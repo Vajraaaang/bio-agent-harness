@@ -6,7 +6,13 @@ from pathlib import Path
 
 from devbench.core._files import hash_bounded_file, read_bounded_json
 from devbench.engine.workflow_operations import OperationBlocked
-from rna_kernels.m2_contract import KERNEL_AXES, OUTPUTS, WAVE2_KERNELS, wave2_outputs
+from rna_kernels.m2_contract import (
+    KERNEL_AXES,
+    OUTPUTS,
+    WAVE2_KERNELS,
+    WAVE3_KERNELS,
+    wave2_outputs,
+)
 
 from ._sources import canonical
 
@@ -47,7 +53,7 @@ def m2_kernels(cell_assays, images):
             cell_assays,
         )
         for name, axis in KERNEL_AXES.items()
-        if name not in WAVE2_KERNELS
+        if name not in WAVE2_KERNELS and name not in WAVE3_KERNELS
     }
 
 
@@ -82,10 +88,18 @@ def _admitted_ports(name, bindings, params, purpose):
 
 
 def validate_bindings(name, bindings, params, purpose):
+    if name in WAVE3_KERNELS:
+        from .registry_m2_wave3 import validate_wave3
+
+        return validate_wave3(name, bindings, params, purpose)
     if name in WAVE2_KERNELS:
         from .registry_m2_wave2 import validate_wave2
 
         return validate_wave2(name, bindings, params, purpose)
+    return _validate_qc(name, bindings, params, purpose)
+
+
+def _validate_qc(name, bindings, params, purpose):
     required, allowed = _admitted_ports(name, bindings, params, purpose)
     if (
         not {"expression", *required} <= bindings.keys()
@@ -139,7 +153,8 @@ def execute_m2(ctx, jobs, rid, plan, bindings, directory, stage, image):
         "operation": name,
         "parameters": params,
         "primary_count_admitted": bool(
-            bindings["expression"]["detail"].get("count_1_verified")
+            "expression" in bindings
+            and bindings["expression"]["detail"].get("count_1_verified")
             and not bindings["expression"]["detail"].get("donor_conflict_halted")
         ),
         "inputs": {
@@ -150,6 +165,8 @@ def execute_m2(ctx, jobs, rid, plan, bindings, directory, stage, image):
             for port, rec in bindings.items()
         },
     }
+    if name in WAVE3_KERNELS:
+        request["epistemic_purpose"] = plan["epistemic_purpose"]
     request_sha = _dispatch(jobs, rid, plan, stage, canonical(request), WORKER, image)
     files = _collect_m2(stage / "outputs", directory, name, request_sha)
     if name == "scrna_cross_species_integrate":
@@ -157,6 +174,14 @@ def execute_m2(ctx, jobs, rid, plan, bindings, directory, stage, image):
 
         verify_homology(stage / "inputs", filenames, files, params)
     outcome = _outcome(directory, name, params, request, files)
+    if name in WAVE3_KERNELS and KERNEL_AXES[name] == "B1":
+        from .registry_m2_b1 import verify_b1_source
+
+        verify_b1_source(
+            stage / "inputs" / filenames["expression"],
+            read_bounded_json(directory / "result.json", 16 * 1024**2),
+        )
+
     if name in {"scrna_clusterde", "scrna_cadet"}:
         from devbench.engine.nb_marker_confirmation import verify_m2_marker_execution
 
@@ -251,6 +276,13 @@ def _verify_wave2(name, result, request, files):
 def _outcome(directory, name, params, request, files):
     result = read_bounded_json(directory / "result.json", 16 * 1024**2)
     limits = []
+    if name in WAVE3_KERNELS:
+        from .registry_m2_wave3 import diagnostic_only, verify_wave3
+
+        verify_wave3(name, result, request, files)
+        if diagnostic_only(name, result):
+            limits.append("Model diagnostics failed. No effects are available.")
+        limits.append("This method has L1 execution evidence in this regime.")
     if name in WAVE2_KERNELS:
         _verify_wave2(name, result, request, files)
     if name == "donor_forensics":
@@ -275,7 +307,10 @@ def _outcome(directory, name, params, request, files):
         limits.append(receipt.caveat)
     elif result.get("status") == "runtime_unavailable":
         raise OperationBlocked("runtime_prerequisite_missing")
-    elif result.get("status") not in {"completed", "partial"}:
+    elif name not in WAVE3_KERNELS and result.get("status") not in {
+        "completed",
+        "partial",
+    }:
         raise OperationBlocked("scientific_refusal")
     if name == "scrna_ambient_decontamination":
         _verify_ambient(result, files, request)

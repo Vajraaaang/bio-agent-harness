@@ -13,6 +13,7 @@ from devharness_controlled.native_contracts import (
     M2_QC_IMAGES,
     M2_WAVE2_CUDA_IMAGES,
     M2_WAVE2_IMAGES,
+    M2_WAVE3_IMAGES,
 )
 
 
@@ -64,6 +65,8 @@ class MountedWorkerRegistry:
             worker.ceiling
         ):
             raise ValueError("Worker request exceeds the registry resource ceiling")
+        if image_id in M2_WAVE3_IMAGES.values() and profile.memory_mb > 4096:
+            raise ValueError("M2-3 worker exceeds 4 GiB memory ceiling")
         if not local and worker.image_ids and image_id not in worker.image_ids:
             raise ValueError("Worker image differs from the registry pin")
         if local and worker.local_function is None:
@@ -99,6 +102,7 @@ BUILTIN_WORKERS = MountedWorkerRegistry(
                     *M2_QC_IMAGES.values(),
                     *M2_CUDA_IMAGES.values(),
                     *M2_WAVE2_IMAGES.values(),
+                    *M2_WAVE3_IMAGES.values(),
                     *M2_WAVE2_CUDA_IMAGES.values(),
                 )
             ),

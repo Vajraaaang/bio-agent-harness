@@ -101,5 +101,9 @@
   },
   "m2_qc_image_ids": {
     "linux/arm64": "sha256:d70cda716390f8966de7998c918000a2da43050cd433bd5c701843fd3ce2a02d"
+  },
+  "m2_wave3_image_ids": {
+    "linux/arm64": "sha256:474e7420bf0b30d18ac52d2da51289991838a6d6eae25a36b843257c0b43da60",
+    "linux/amd64": "sha256:7bfc7549f0161146784e1564dbaa1c19f54d9acf1926eeba2deea992f95a92ed"
   }
 }

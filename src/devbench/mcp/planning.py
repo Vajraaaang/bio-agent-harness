@@ -297,6 +297,8 @@ def _admit_input_purpose(plan, step, bound):
     name = kernel.get("kernel_id")
     require_within_species(name, bound)
     purpose = plan["epistemic_purpose"]
+    if name == "scrna_neighborhood_da" and purpose == "confirmatory":
+        raise OperationBlocked("scientific_refusal")
     if purpose == "confirmatory" and any(
         r["detail"].get("donor_conflict_halted")
         or r["ref"]["representation_class"] == "ambient_adjusted_counts"

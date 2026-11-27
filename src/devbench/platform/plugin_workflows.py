@@ -1585,9 +1585,9 @@ def _answer_runtime(
             runtime_sha256=info["runtime_sha256"],
         )
     from devharness_controlled.native_contracts import (
+        M2_WAVE3_IMAGES,
         limma_voom_kernel_images,
         pathway_kernel_images,
-        sccoda_kernel_images,
         single_cell_kernel_images,
     )
 
@@ -1604,7 +1604,10 @@ def _answer_runtime(
             "bulk_condition_contrast",
             limma_voom_kernel_images(),
         ),
-        "compositional_abundance": ("scrna_sccoda", sccoda_kernel_images()),
+        "compositional_abundance": (
+            "scrna_sccoda",
+            frozenset(M2_WAVE3_IMAGES.values()),
+        ),
         "pathway_enrichment": ("rna_pathway_tested", pathway_kernel_images()),
         "overrepresentation": ("rna_pathway_tested", pathway_kernel_images()),
         "regulon_activity": ("rna_pathway_tested", pathway_kernel_images()),

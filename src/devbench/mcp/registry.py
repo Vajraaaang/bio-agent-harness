@@ -120,10 +120,9 @@ def _other_research_kernels():
 
 @cache
 def catalog():
-    from devbench.core.scrna_composition import CompositionSpec
-
     from .registry_m2 import m2_kernels
     from .registry_m2_wave2 import wave2_kernels
+    from .registry_m2_wave3 import wave3_kernels
 
     camera = obj(
         {
@@ -140,11 +139,6 @@ def catalog():
         "Ports: expression (normalized gene-by-sample CSV), metadata "
         "(CSV with sample_id, independent biological-unit and condition columns), "
         "and reference (JSON mapping set IDs to lists of measured genes)."
-    )
-    composition = CompositionSpec.model_json_schema()
-    composition["description"] = (
-        "Port: composition (JSON CompositionInput with independently declared "
-        "biological-unit profiles and complete cell-type counts)."
     )
     network = _network_parameters()
     network["description"] = (
@@ -226,9 +220,7 @@ def catalog():
             camera,
             pins.pathway_kernel_images(),
         ),
-        "scrna_sccoda": Kernel(
-            ("B3",), (SUMMARY,), composition, pins.sccoda_kernel_images(), _CELL
-        ),
+        **wave3_kernels(_CELL, frozenset(pins.M2_WAVE3_IMAGES.values())),
         "network_regulon_enrichment": enrichment,
         "network_motif_enrichment": enrichment,
     }
@@ -351,6 +343,7 @@ def _repository_row(ctx, name, kernel, live, include_schema):
         KERNEL_AXES,
         OUTPUTS,
         WAVE2_KERNELS,
+        WAVE3_KERNELS,
         wave2_outputs,
     )
 
@@ -365,7 +358,10 @@ def _repository_row(ctx, name, kernel, live, include_schema):
             _image(ctx, kernel, live & set(pins.M2_CUDA_IMAGES.values())) is not None
         )
     extra = {}
-    if name in WAVE2_KERNELS:
+    if name in WAVE3_KERNELS:
+        extra["supports_plot_sidecar"] = True
+        extra["output_representations"] = [SUMMARY]
+    elif name in WAVE2_KERNELS:
         extra["supports_plot_sidecar"] = True
         extra["output_representations"] = sorted(
             {OUTPUTS[p].representation for p in wave2_outputs(name)}

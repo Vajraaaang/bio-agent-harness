@@ -21,25 +21,14 @@ from devbench.core.rna_pathway_analysis import (
     PathwayResult,
     admit_pathway_request,
 )
-from devbench.core.scrna_composition import (
-    MAX_COMPOSITION_BYTES,
-    CompositionInput,
-    CompositionSpec,
-    ScCODARuntime,
-    read_composition_receipt,
-)
 from devbench.engine.mounted_kernel_oci import run_mounted_container
 from devbench.engine.workflow_operations import OperationBlocked
-from devharness_controlled.native_contracts import SCCODA_VERSIONS
-from rna_kernels.canonical import canonical_json
 from rna_kernels.pathways import MAX_MATRIX_BYTES, MAX_RESULT_BYTES
-from rna_kernels.scrna_composition import CompositionRequest
 
 from ._sources import pinned_file, text_input
 from .registry import catalog
 
 _PATHWAY_WORKER = "devharness_server.tools_rna_pathways"
-_SCCODA_WORKER = "devharness_server.tools_scrna_composition"
 
 
 def _input_bytes(binding, limit):
@@ -321,23 +310,6 @@ def _network(jobs, plan, bindings, stage, ctx):
     )
 
 
-def _composition(bindings, inputs, image, params):
-    _ports(bindings, {"composition": "derived_summary"})
-    data = CompositionInput.model_validate_json(
-        _input_bytes(bindings["composition"], MAX_COMPOSITION_BYTES)
-    )
-    spec = CompositionSpec.model_validate_json(contract_json_bytes(params))
-    runtime = ScCODARuntime(image_id=image, **SCCODA_VERSIONS)
-    raw = canonical_json(data.model_dump(mode="json"))
-    config = canonical_json(spec.model_dump(mode="json"))
-    request = CompositionRequest(
-        input_sha256=_write(inputs / "composition_input.json", raw),
-        spec_sha256=_write(inputs / "composition_spec.json", config),
-        runtime=runtime,
-    )
-    return canonical_json(request.model_dump(mode="json")), (data, spec, runtime)
-
-
 def _dispatch(jobs, rid, plan, stage, request, module, image):
     attempt = uuid4().hex
     request_sha = _write(stage / "inputs/request.json", request)
@@ -349,6 +321,9 @@ def _dispatch(jobs, rid, plan, stage, request, module, image):
     }
     jobs.stage(rid, step="curated_kernel", mounted_container=binding)
     override = plan.get("resource_override") or {}
+    from rna_kernels.m2_contract import WAVE3_KERNELS
+
+    wave3 = plan["kernel"]["kernel_id"] in WAVE3_KERNELS
     result = run_mounted_container(
         stage,
         request_sha=request_sha,
@@ -360,6 +335,7 @@ def _dispatch(jobs, rid, plan, stage, request, module, image):
         resource_profile={
             "memory_mb": override.get("memory_mb", 2048),
             "timeout_sec": override.get("timeout_sec", 14_400),
+            **({"scratch_mb": 1024} if wave3 else {}),
             "gpu": override.get("gpu", False),
             "cpus": override.get("cpus", 2),
         },
@@ -403,27 +379,6 @@ def _pathway_results(stage, request_sha):
     return raw, metrics, list(result.assumptions)
 
 
-def _composition_results(stage, request_sha, context):
-    data, spec, runtime = context
-    raw, actual = _read_output(
-        stage, request_sha, "composition_result.json", MAX_COMPOSITION_BYTES
-    )
-    result = read_composition_receipt(
-        stage / "outputs/composition_result.json",
-        actual,
-        data=data,
-        spec=spec,
-        runtime=runtime,
-    )
-    if result.status != "succeeded":
-        raise OperationBlocked("scientific_refusal")
-    return (
-        raw,
-        {"cell_types": len(data.cell_types), "biological_units": len(data.samples)},
-        [result.closure_note],
-    )
-
-
 def execute_mounted_kernel(jobs, rid, plan, bindings, output_dir, *, ctx=None):
     name = plan["kernel"]["kernel_id"]
     kernel = catalog().get(name)
@@ -445,19 +400,14 @@ def execute_mounted_kernel(jobs, rid, plan, bindings, output_dir, *, ctx=None):
         from .registry_bulk import execute_bulk
 
         return execute_bulk(jobs, rid, plan, bindings, output_dir, stage, image)
-    if name == "scrna_sccoda":
-        request, context = _composition(bindings, inputs, image, params)
-        request_sha = _dispatch(jobs, rid, plan, stage, request, _SCCODA_WORKER, image)
-        raw, metrics, limits = _composition_results(stage, request_sha, context)
-    else:
-        assay = (
-            _camera(bindings, inputs, params)
-            if name == "rna_pathway_camera"
-            else _network(jobs, plan, bindings, stage, ctx)
-        )
-        request = contract_json_bytes(assay.model_dump(mode="json"))
-        request_sha = _dispatch(jobs, rid, plan, stage, request, _PATHWAY_WORKER, image)
-        raw, metrics, limits = _pathway_results(stage, request_sha)
+    assay = (
+        _camera(bindings, inputs, params)
+        if name == "rna_pathway_camera"
+        else _network(jobs, plan, bindings, stage, ctx)
+    )
+    request = contract_json_bytes(assay.model_dump(mode="json"))
+    request_sha = _dispatch(jobs, rid, plan, stage, request, _PATHWAY_WORKER, image)
+    raw, metrics, limits = _pathway_results(stage, request_sha)
     result = output_dir / "result.json"
     _write(result, raw)
     return {

@@ -1,0 +1,485 @@
+{
+  "calibration_status": "uncalibrated_L1",
+  "clinical_release_allowed": false,
+  "controls": "Same measured-gene inventory, directed effects, SEs and CIs, BH probabilities, and LODO flags; single-threaded R. AMD64 execution used local architecture emulation.",
+  "coordinator_runtime": {
+    "arch": "arm64",
+    "packages": {
+      "anndata": "0.12.19",
+      "h5py": "3.16.0",
+      "numpy": "2.5.3",
+      "pandas": "2.3.3",
+      "pyarrow": "23.0.1",
+      "scipy": "1.18.1"
+    },
+    "python": "3.13.18",
+    "scope": "One host generated identical H5AD inputs and ran BH, LODO summaries, and Parquet serialization for each R architecture. These twelve checks isolate R worker numerics; the full MCP coordinator was not replayed on both architectures here."
+  },
+  "evidence_level": "L1",
+  "lanes": {
+    "cross_arch_calibrated_match": {
+      "artifacts": {
+        "P-P.moderate.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "61dbf7df373e8a709700ee043de507c06934c2bb2bd6ccfabbf9de14170edc61",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "d941c07094ad2b8e7177aca25fe26b3356e346f6753d426371e18a8888ccd903",
+          "target_gene_table_sha256": "815a0243e69d771f99ed96736a1c0355b9412d2b4b6b2be29bf0043b82f03e60"
+        },
+        "P-P.null.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "b837adb67de82c5ba0c78ab18414e814f91db69e5098bc5405f4ff0b913d06c7",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "d3e1aaf04ebd5115d81d441073a14c102e2930bc70889ab09b140d4e135be0ef",
+          "target_gene_table_sha256": "6ed369932f2096b686861da12788af20ee6cf515e7ad2c49e4b7925b3d7a22c8"
+        },
+        "P-P.small.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "3a803bc4eb86d72c0c88dd8c903fbf5250bc65d0e2132e767b4de8534377919f",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "c96d45857d64a5340a565222de645b4945be4dd344347425c32f864fbeef194c",
+          "target_gene_table_sha256": "ac4c7e18092ef3869ae622421f8f80c5923838193538d8b52f4b7cbd10f0de48"
+        },
+        "S-I.moderate.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "c126db8490fabd3e4ab5b868253e18a599e379aa67a8806d04be5acfc031e184",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "5ed63722000d753dd672a860ff366966b7a1cebdc49ef3f793758bb93614aa29",
+          "target_gene_table_sha256": "4c883b07d796298ed6960e8f0192fb8f2a0d39f707e33fa188f8565189d5e522"
+        },
+        "S-I.null.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "ba3a9949d3cd3ea9a4147cf6764360638105b43e0ca48450cd92ec55ae219d6a",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "9b76228a14923eea3ee9802688b2070c7cda644f3633b1c7a08cbc579b621dd8",
+          "target_gene_table_sha256": "a346f4b67236fe5d16322427636e71a95a7f6e061d0c6da9cbcfe55cba155e3a"
+        },
+        "S-I.small.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "9699cb2802e5cddbbdf799fb9492e464a28c58aacd05a5e46ddcb63580c98b83",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "b21cf9dafb618ecc8b76166a521372140629c67a572267dd74a7560b29668c84",
+          "target_gene_table_sha256": "c0e213741fa91eeb6f52a54446fa4bc3965f0282aeceb3d87622442885cd7107"
+        },
+        "S-P.moderate.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "4c61fd3ad7c548cba7bc5affa823c57c1972197bf6cef5a981236d440f1e8156",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "c6448513ab91d6a01ed41f869b5f47b37f8cab6b318f31cb3083924cd47af91a",
+          "target_gene_table_sha256": "e2756034b1649c89795e0c8cdf2943effd3f2630a9a818a8549b2249b51e271a"
+        },
+        "S-P.null.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "c1a019ed3b943fd1b880479bda96f338e2cbf71908a34dd33f2396be8dd555a4",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "1f246ba32d069b01b7b9e595e2ffd752ab856d879bcc1fdc6c3533a79af5f14d",
+          "target_gene_table_sha256": "e46a2984d6195dcfa1d88f240a04f2d7499077443826b5b8ef25bbbe87c44e8f"
+        },
+        "S-P.small.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "b4acaa17ae5041c0825666565010ce7aa92a06af7d4f3759eaefe5317e86f582",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "9ed3b19ed77fe23c7e1a8f1e46b21651fcd65d73e0132607cd534f1a50d3993e",
+          "target_gene_table_sha256": "b192646eb5eb442a57b140482b744d3d5211f05ee46bfb29533f6799da996cab"
+        },
+        "unbalanced.moderate.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "838318b5d90527c6cc63c89960b5b6d6d74f534df4431c47eb8a56b89880b0df",
+          "packages": {
+            "dreamlet": "1.10.0",
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "dreamlet",
+          "source_gene_table_sha256": "f236c1f44b0f290c977b8498ca39e4387ff13a693d67e9801e63271f969c6fd5",
+          "target_gene_table_sha256": "35df19e9308b05829b9320cab70956c5fd48d87618fe4479fc91fb1e2d5d453e"
+        },
+        "unbalanced.null.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "a975f1dc3b04aed2cb7ebaf59b07dde6428ebae8504187550ccf7adb794c0967",
+          "packages": {
+            "dreamlet": "1.10.0",
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "dreamlet",
+          "source_gene_table_sha256": "ee1e3855a488fcf6699fe0010754253ff102e9aa53972610f595ac2346b25efa",
+          "target_gene_table_sha256": "9e499b5294c971c9f6b767044e4307da50669eeeaf6146130a5df175b428293b"
+        },
+        "unbalanced.small.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "cbc20a0e18b6144d6ee1cd76c5f97f11dcd44d9091c391c7ed478228d90b3f6a",
+          "packages": {
+            "dreamlet": "1.10.0",
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "dreamlet",
+          "source_gene_table_sha256": "dfe23d33d291d798f164e270e19c4bd3622be350ae1f180983bd9852e25a7e9f",
+          "target_gene_table_sha256": "62042343e1ea0d70ebedc1a657dcde108fee08ebaa92a7dceff0fa304f48075e"
+        }
+      },
+      "checks": {
+        "bh_source": {
+          "compared": 576,
+          "failed": 0,
+          "max_delta": 0
+        },
+        "bh_target": {
+          "compared": 576,
+          "failed": 0,
+          "max_delta": 0
+        },
+        "continuous": {
+          "compared": 2880,
+          "failed": 0,
+          "max_delta": 5.6321088959254695e-08
+        },
+        "discovery_direction": {
+          "compared": 108,
+          "failed": 0
+        },
+        "discovery_set": {
+          "compared": 576,
+          "failed": 0
+        },
+        "p_value.linear": {
+          "compared": 576,
+          "failed": 0,
+          "max_delta": 1.6369004041116852e-08
+        },
+        "p_value.log10": {
+          "compared": 576,
+          "failed": 0,
+          "max_delta": 2.600588056012043e-08
+        },
+        "probability_order": {
+          "compared": 1152,
+          "failed": 0
+        },
+        "q_value.linear": {
+          "compared": 576,
+          "failed": 0,
+          "max_delta": 2.773907525899233e-08
+        },
+        "q_value.log10": {
+          "compared": 576,
+          "failed": 0,
+          "max_delta": 2.343880822763822e-08
+        },
+        "runtime": {
+          "compared": 24,
+          "failed": 0
+        },
+        "structure": {
+          "compared": 8389,
+          "failed": 0
+        }
+      },
+      "result": {
+        "failures": [],
+        "passed": true,
+        "studies": 12
+      },
+      "source_runtime": {
+        "arch": "arm64",
+        "confidence_thresholds": {
+          "null": 0.075,
+          "planted_fdp": 0.07
+        },
+        "delta_per_endpoint": 0.0020833333333333333,
+        "effects": {
+          "moderate": 1.0,
+          "null": 0.0,
+          "small": 0.35
+        },
+        "gene_count": 48,
+        "heldout": true,
+        "null_n": 1,
+        "planted_n": 1,
+        "protocol_source_sha256": "58821a6b701cccc96576d4beccc74f080a18911554d1c172d939912c2835c831",
+        "qualification": "uncalibrated_L1",
+        "regimes": [
+          "S-I",
+          "S-P",
+          "P-P",
+          "unbalanced"
+        ],
+        "runtime_id": "sha256:06777e8c365f86d11febc4ad5e916e82272718711ebf608531370b0cd2c6e4e4",
+        "study_seed": 7146391
+      },
+      "target_runtime": {
+        "arch": "amd64",
+        "confidence_thresholds": {
+          "null": 0.075,
+          "planted_fdp": 0.07
+        },
+        "delta_per_endpoint": 0.0020833333333333333,
+        "effects": {
+          "moderate": 1.0,
+          "null": 0.0,
+          "small": 0.35
+        },
+        "gene_count": 48,
+        "heldout": true,
+        "null_n": 1,
+        "planted_n": 1,
+        "protocol_source_sha256": "58821a6b701cccc96576d4beccc74f080a18911554d1c172d939912c2835c831",
+        "qualification": "uncalibrated_L1",
+        "regimes": [
+          "S-I",
+          "S-P",
+          "P-P",
+          "unbalanced"
+        ],
+        "runtime_id": "sha256:0cfadd399855b8fd9a45a047519a64787330660ced53f6d3d9cb1a0fd5186154",
+        "study_seed": 7146391
+      }
+    },
+    "exact_match_same_arch": {
+      "artifacts": {
+        "P-P.moderate.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "61dbf7df373e8a709700ee043de507c06934c2bb2bd6ccfabbf9de14170edc61",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "d941c07094ad2b8e7177aca25fe26b3356e346f6753d426371e18a8888ccd903",
+          "target_gene_table_sha256": "d941c07094ad2b8e7177aca25fe26b3356e346f6753d426371e18a8888ccd903"
+        },
+        "P-P.null.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "b837adb67de82c5ba0c78ab18414e814f91db69e5098bc5405f4ff0b913d06c7",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "d3e1aaf04ebd5115d81d441073a14c102e2930bc70889ab09b140d4e135be0ef",
+          "target_gene_table_sha256": "d3e1aaf04ebd5115d81d441073a14c102e2930bc70889ab09b140d4e135be0ef"
+        },
+        "P-P.small.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "3a803bc4eb86d72c0c88dd8c903fbf5250bc65d0e2132e767b4de8534377919f",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "c96d45857d64a5340a565222de645b4945be4dd344347425c32f864fbeef194c",
+          "target_gene_table_sha256": "c96d45857d64a5340a565222de645b4945be4dd344347425c32f864fbeef194c"
+        },
+        "S-I.moderate.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "c126db8490fabd3e4ab5b868253e18a599e379aa67a8806d04be5acfc031e184",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "5ed63722000d753dd672a860ff366966b7a1cebdc49ef3f793758bb93614aa29",
+          "target_gene_table_sha256": "5ed63722000d753dd672a860ff366966b7a1cebdc49ef3f793758bb93614aa29"
+        },
+        "S-I.null.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "ba3a9949d3cd3ea9a4147cf6764360638105b43e0ca48450cd92ec55ae219d6a",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "9b76228a14923eea3ee9802688b2070c7cda644f3633b1c7a08cbc579b621dd8",
+          "target_gene_table_sha256": "9b76228a14923eea3ee9802688b2070c7cda644f3633b1c7a08cbc579b621dd8"
+        },
+        "S-I.small.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "9699cb2802e5cddbbdf799fb9492e464a28c58aacd05a5e46ddcb63580c98b83",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "b21cf9dafb618ecc8b76166a521372140629c67a572267dd74a7560b29668c84",
+          "target_gene_table_sha256": "b21cf9dafb618ecc8b76166a521372140629c67a572267dd74a7560b29668c84"
+        },
+        "S-P.moderate.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "4c61fd3ad7c548cba7bc5affa823c57c1972197bf6cef5a981236d440f1e8156",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "c6448513ab91d6a01ed41f869b5f47b37f8cab6b318f31cb3083924cd47af91a",
+          "target_gene_table_sha256": "c6448513ab91d6a01ed41f869b5f47b37f8cab6b318f31cb3083924cd47af91a"
+        },
+        "S-P.null.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "c1a019ed3b943fd1b880479bda96f338e2cbf71908a34dd33f2396be8dd555a4",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "1f246ba32d069b01b7b9e595e2ffd752ab856d879bcc1fdc6c3533a79af5f14d",
+          "target_gene_table_sha256": "1f246ba32d069b01b7b9e595e2ffd752ab856d879bcc1fdc6c3533a79af5f14d"
+        },
+        "S-P.small.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "b4acaa17ae5041c0825666565010ce7aa92a06af7d4f3759eaefe5317e86f582",
+          "packages": {
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "edger_v4",
+          "source_gene_table_sha256": "9ed3b19ed77fe23c7e1a8f1e46b21651fcd65d73e0132607cd534f1a50d3993e",
+          "target_gene_table_sha256": "9ed3b19ed77fe23c7e1a8f1e46b21651fcd65d73e0132607cd534f1a50d3993e"
+        },
+        "unbalanced.moderate.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "838318b5d90527c6cc63c89960b5b6d6d74f534df4431c47eb8a56b89880b0df",
+          "packages": {
+            "dreamlet": "1.10.0",
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "dreamlet",
+          "source_gene_table_sha256": "f236c1f44b0f290c977b8498ca39e4387ff13a693d67e9801e63271f969c6fd5",
+          "target_gene_table_sha256": "f236c1f44b0f290c977b8498ca39e4387ff13a693d67e9801e63271f969c6fd5"
+        },
+        "unbalanced.null.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "a975f1dc3b04aed2cb7ebaf59b07dde6428ebae8504187550ccf7adb794c0967",
+          "packages": {
+            "dreamlet": "1.10.0",
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "dreamlet",
+          "source_gene_table_sha256": "ee1e3855a488fcf6699fe0010754253ff102e9aa53972610f595ac2346b25efa",
+          "target_gene_table_sha256": "ee1e3855a488fcf6699fe0010754253ff102e9aa53972610f595ac2346b25efa"
+        },
+        "unbalanced.small.0": {
+          "boundary_band_genes": [],
+          "input_sha256": "cbc20a0e18b6144d6ee1cd76c5f97f11dcd44d9091c391c7ed478228d90b3f6a",
+          "packages": {
+            "dreamlet": "1.10.0",
+            "edgeR": "4.10.7",
+            "limma": "3.68.5"
+          },
+          "solver": "dreamlet",
+          "source_gene_table_sha256": "dfe23d33d291d798f164e270e19c4bd3622be350ae1f180983bd9852e25a7e9f",
+          "target_gene_table_sha256": "dfe23d33d291d798f164e270e19c4bd3622be350ae1f180983bd9852e25a7e9f"
+        }
+      },
+      "checks": {
+        "runtime": {
+          "compared": 36,
+          "failed": 0
+        },
+        "sha256": {
+          "compared": 12,
+          "failed": 0
+        }
+      },
+      "result": {
+        "failures": [],
+        "passed": true,
+        "studies": 12
+      },
+      "source_runtime": {
+        "arch": "arm64",
+        "confidence_thresholds": {
+          "null": 0.075,
+          "planted_fdp": 0.07
+        },
+        "delta_per_endpoint": 0.0020833333333333333,
+        "effects": {
+          "moderate": 1.0,
+          "null": 0.0,
+          "small": 0.35
+        },
+        "gene_count": 48,
+        "heldout": true,
+        "null_n": 1,
+        "planted_n": 1,
+        "protocol_source_sha256": "58821a6b701cccc96576d4beccc74f080a18911554d1c172d939912c2835c831",
+        "qualification": "uncalibrated_L1",
+        "regimes": [
+          "S-I",
+          "S-P",
+          "P-P",
+          "unbalanced"
+        ],
+        "runtime_id": "sha256:06777e8c365f86d11febc4ad5e916e82272718711ebf608531370b0cd2c6e4e4",
+        "study_seed": 7146391
+      },
+      "target_runtime": {
+        "arch": "arm64",
+        "confidence_thresholds": {
+          "null": 0.075,
+          "planted_fdp": 0.07
+        },
+        "delta_per_endpoint": 0.0020833333333333333,
+        "effects": {
+          "moderate": 1.0,
+          "null": 0.0,
+          "small": 0.35
+        },
+        "gene_count": 48,
+        "heldout": true,
+        "null_n": 1,
+        "planted_n": 1,
+        "protocol_source_sha256": "58821a6b701cccc96576d4beccc74f080a18911554d1c172d939912c2835c831",
+        "qualification": "uncalibrated_L1",
+        "regimes": [
+          "S-I",
+          "S-P",
+          "P-P",
+          "unbalanced"
+        ],
+        "runtime_id": "sha256:06777e8c365f86d11febc4ad5e916e82272718711ebf608531370b0cd2c6e4e4",
+        "study_seed": 7146391
+      }
+    }
+  },
+  "scientific_scope": "gene statistics and donor influence on twelve holdout studies (one per endpoint); separate larger panels evaluate primary fits"
+}

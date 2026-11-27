@@ -1,0 +1,60 @@
+{
+  "calibration_status": "uncalibrated_L1",
+  "cells_per_donor_arm": 16,
+  "clinical_release_allowed": false,
+  "contrast": {
+    "categorical_covariates": [],
+    "condition_key": "condition",
+    "contrast_axis": "condition",
+    "denominator": "A",
+    "donor_key": "donor",
+    "heterogeneous_independent": false,
+    "numerator": "B",
+    "numeric_covariates": [],
+    "population": null,
+    "population_key": null,
+    "sample_key": "specimen",
+    "seed": 0
+  },
+  "deleting_D0_effect": -0.28199099359689,
+  "deletion_value_basis": "D0 is uniquely identified as both a sign reversal and the largest absolute shift from the positive full-cohort estimate.",
+  "design": "paired_fixed",
+  "donors": 6,
+  "evidence_level": "L1",
+  "image": "sha256:1d80b26f1ec83253466d9346722e01bcf017f7ec9e86970b3e4cb08775010839",
+  "method": "edger_v4",
+  "operation": "scrna_pseudobulk_dreamlet",
+  "planted_counts_per_cell": {
+    "case_D0": 200,
+    "case_other_donors": 8,
+    "control_all_donors": 10
+  },
+  "seed": 217863,
+  "source_sha256": {
+    "expression": "dd8f2d618f3c9a0ed298ff0a0938d8eba65f712f1d2b6549e41441a176115112"
+  },
+  "target": {
+    "ci_high": 0.710813230440381,
+    "ci_level": 0.95,
+    "ci_low": -0.1426998617523,
+    "effect": 0.284056684344041,
+    "estimate_status": "estimated",
+    "gene_id": "g10",
+    "influence_flags": [
+      "sign_flip",
+      "shift_exceeds_full_fit_se"
+    ],
+    "lodo_expected": 6,
+    "lodo_refits": 6,
+    "lodo_sign_flip_donors": [
+      "D0"
+    ],
+    "lodo_significance_change_donors": [],
+    "max_abs_effect_change": 0.566047677940931,
+    "most_influential_donor": "D0",
+    "p_value": 0.228694492452311,
+    "q_value": 0.5615575555014377,
+    "se": 0.215895045789319,
+    "standard_error": 0.215895045789319
+  }
+}
