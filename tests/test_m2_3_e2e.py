@@ -207,3 +207,58 @@ def test_tasccoda_tree_effects_through_mcp(plane):
         assert diagnostics["chains"] >= 4 and diagnostics["divergent_transitions"] == 0
         assert diagnostics["max_r_hat"] <= 1.01
         assert min(diagnostics["min_ess_bulk"], diagnostics["min_ess_tail"]) >= 400
+
+
+def test_completed_sccoda_requires_passing_primary_diagnostics(tmp_path):
+    from devbench.core._hashing import canonical_sha256
+    from devbench.engine.workflow_operations import OperationBlocked
+    from devbench.mcp.registry_m2_wave3 import verify_wave3
+
+    spec = _spec()
+    params = spec.model_dump(mode="json")
+    sha = "a" * 64
+    request = {"parameters": params, "inputs": {"composition": {"sha256": sha}}}
+    sidecar = tmp_path / "plot_sidecar.json"
+    sidecar.write_text(
+        json.dumps(
+            dict(
+                axis_labels={"x": "Condition", "y": "Donors"},
+                transformations=[],
+                sample_count=4,
+                donor_count=4,
+                columns=["condition", "count"],
+                rows=[["vehicle", 4]],
+            )
+        )
+    )
+    files = {"plot_sidecar": {"path": sidecar}, "result": {}}
+    result = dict(
+        operation="scrna_sccoda",
+        status="failed",
+        reason="primary_sampling_diagnostics_failed",
+        calibration_status="uncalibrated_L1",
+        clinical_release_allowed=False,
+        input_sha256={"composition": sha},
+        spec_sha256=canonical_sha256(params),
+        method="scCODA",
+        sampling=dict(
+            chains=spec.num_chains,
+            warmup=spec.num_warmup,
+            draws=spec.num_samples,
+            seed=spec.seed,
+            divergent_transitions=1,
+            mean_acceptance_probability=0.9,
+            max_r_hat=1.02,
+            min_ess_bulk=300,
+            min_ess_tail=300,
+            monitored_parameters=2,
+            between_chain_convergence="failed",
+        ),
+        effects=[],
+    )
+    verify_wave3("scrna_sccoda", result, request, files)
+    result.update(status="completed", effects=[{"cell_type": "state A"}])
+    for reason in ("primary_sampling_diagnostics_failed", None):
+        with pytest.raises(OperationBlocked) as blocked:
+            verify_wave3("scrna_sccoda", dict(result, reason=reason), request, files)
+        assert blocked.value.state == "scientific_refusal"

@@ -103,7 +103,7 @@
     "linux/arm64": "sha256:d70cda716390f8966de7998c918000a2da43050cd433bd5c701843fd3ce2a02d"
   },
   "m2_wave3_image_ids": {
-    "linux/arm64": "sha256:474e7420bf0b30d18ac52d2da51289991838a6d6eae25a36b843257c0b43da60",
-    "linux/amd64": "sha256:7bfc7549f0161146784e1564dbaa1c19f54d9acf1926eeba2deea992f95a92ed"
+    "linux/arm64": "sha256:0accdbb16a4f1b4139a64a772ca0f6a7b9cf95840caeb0f1883eea4d868cc8a2",
+    "linux/amd64": "sha256:acee1fa68257605371955c58c99cc5a45c6984bbcdd3331fddaa13ba79a0364f"
   }
 }

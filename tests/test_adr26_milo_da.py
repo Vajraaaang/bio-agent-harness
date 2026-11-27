@@ -413,3 +413,13 @@ def test_milode_rejects_locally_unreplicated_neighborhood():
         ],
         check=True,
     )
+
+
+def test_reject_single_level_categorical_covariate():
+    p = mm.MiloParameters.model_validate(_params(covariates=["batch"]))
+    obs = _metadata([(f"d{i}", "a" if i % 2 else "b") for i in range(8)])
+    obs["cov_0"] = pd.Categorical(["single batch"] * len(obs))
+    with pytest.raises(
+        ValueError, match="^Rank-deficient or saturated donor-level design$"
+    ):
+        mm._prepare_design(obs, p)

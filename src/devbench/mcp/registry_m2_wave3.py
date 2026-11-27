@@ -188,16 +188,19 @@ def _verify_sampling(result, request, files):
         params.seed,
     ):
         raise OperationBlocked("plan_identity_mismatch")
-    if result.get("reason") == "primary_sampling_diagnostics_failed":
-        if primary.between_chain_convergence == "passed":
-            raise OperationBlocked("scientific_refusal")
+    primary_failed = primary.between_chain_convergence != "passed"
+    if primary_failed != (
+        result.get("reason") == "primary_sampling_diagnostics_failed"
+    ) or (primary_failed and result.get("status") != "failed"):
+        raise OperationBlocked("scientific_refusal")
+    if primary_failed:
         return
     alternate = SamplingDiagnostics.model_validate(
         result["reference_sensitivity"]["sampling"]
     )
-    if primary.between_chain_convergence != "passed" or (
-        alternate.between_chain_convergence == "passed"
-    ) != (result["status"] == "completed"):
+    if (alternate.between_chain_convergence == "passed") != (
+        result["status"] == "completed"
+    ):
         raise OperationBlocked("scientific_refusal")
 
     if result["status"] == "completed":

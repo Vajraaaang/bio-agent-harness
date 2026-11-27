@@ -115,6 +115,8 @@ def _design_rank(design, fixed, p):
         1 if pd.api.types.is_numeric_dtype(design[k]) else design[k].nunique() - 1
         for k in fixed
     ]
+    if any(width < 1 for width in widths):
+        raise ValueError("Rank-deficient or saturated donor-level design")
     if len(design) * (1 + sum(widths)) > 8_000_000:
         raise ValueError("Specimen model matrix exceeds the fitting budget")
     columns = [np.ones(len(design))]
