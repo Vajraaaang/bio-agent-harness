@@ -1,0 +1,352 @@
+[
+  {
+    "package": "Formula",
+    "version": "1.2-6",
+    "file": "Formula.tar.gz",
+    "url": "https://codeload.github.com/cran/Formula/tar.gz/8651cc84f0c94c6b6a599ceb7dff43b8e0e1794f",
+    "sha256": "ef7116558d3508b555239ff69bc241bd4f60dfd007eb4c5bba5816a09234261b"
+  },
+  {
+    "package": "MatrixModels",
+    "version": "0.5-4",
+    "file": "MatrixModels.tar.gz",
+    "url": "https://codeload.github.com/cran/MatrixModels/tar.gz/aa89bf1bc5ba19fc9d9ca1e8318ff14b1631848c",
+    "sha256": "6c980b5fece383f7fa5f6d6691a8f6346693021ec2d77eaa514958d0a49724e3"
+  },
+  {
+    "package": "RcppGreedySetCover",
+    "version": "0.1.1",
+    "file": "RcppGreedySetCover.tar.gz",
+    "url": "https://codeload.github.com/cran/RcppGreedySetCover/tar.gz/b34f99cc28d99798d0a1079eed69b073a3081a2d",
+    "sha256": "c9c065e78d994d379d926cf1176f88bee27afdd7557521c21b07aa52125e5376"
+  },
+  {
+    "package": "carData",
+    "version": "3.0-6",
+    "file": "carData.tar.gz",
+    "url": "https://codeload.github.com/cran/carData/tar.gz/b7d1f48e05ff8e64a5fe9ccb2c64bdef2d91f400",
+    "sha256": "30ebaf8db5e1125796620c85ec249a709e6e80306d496df40fed9b881e6d9cfb"
+  },
+  {
+    "package": "corrplot",
+    "version": "0.95",
+    "file": "corrplot.tar.gz",
+    "url": "https://codeload.github.com/cran/corrplot/tar.gz/a18f3674b69387d5ed3c397f2cc239c48f4d62ce",
+    "sha256": "44ce8fd0ded8d9ac3bcae0f12177954fc8ac0b281f4d2bf8ad4f97e907ca8dcc"
+  },
+  {
+    "package": "dichromat",
+    "version": "2.0-1",
+    "file": "dichromat.tar.gz",
+    "url": "https://codeload.github.com/cran/dichromat/tar.gz/934479f3832c00eea4ca10629059f20d2acd99bd",
+    "sha256": "2f1d58413559c11fdbaf2ebf5092ea98ae042cabca93fde2830942ed6ea36be9"
+  },
+  {
+    "package": "foreach",
+    "version": "1.5.2",
+    "file": "foreach.tar.gz",
+    "url": "https://codeload.github.com/cran/foreach/tar.gz/d4bac0edb0db3ab7e5ee7eab172f1bfe0fa0c0b7",
+    "sha256": "385b420dd99b2f9685fed3a2af6c270ebcc76cd7acf34314d0ecc1599f7847d5"
+  },
+  {
+    "package": "furrr",
+    "version": "0.4.0",
+    "file": "furrr.tar.gz",
+    "url": "https://codeload.github.com/cran/furrr/tar.gz/d391ff3179de584dc8a4a56f984a661d789d3561",
+    "sha256": "7d8b6095bd693bd76db2b952931b7826af26304210846b83640dae2bf269d797"
+  },
+  {
+    "package": "ggsci",
+    "version": "5.2.0",
+    "file": "ggsci.tar.gz",
+    "url": "https://codeload.github.com/cran/ggsci/tar.gz/2478ae6c5eaeb792d2133a674b1168e9cd91123d",
+    "sha256": "c12990442a621f3722ca512b4e3baca3d30172a972f80a169166c806549a9af3"
+  },
+  {
+    "package": "ggsignif",
+    "version": "0.6.4",
+    "file": "ggsignif.tar.gz",
+    "url": "https://codeload.github.com/cran/ggsignif/tar.gz/fff18a45f888db4af77226bc887dfe4630c37225",
+    "sha256": "84a673c0f3b958d8f5b38471f81446770e0b7f7caa0b6d467ff34b90d5f62827"
+  },
+  {
+    "package": "glmGamPoi",
+    "version": "1.24.0",
+    "file": "glmGamPoi.tar.gz",
+    "url": "https://codeload.github.com/bioc/glmGamPoi/tar.gz/ce78f68693dadf1c125634b9701833a1c5d71d0b",
+    "sha256": "04ef88e284d19b6a65fd45ec850ffaa14a5632adb793f34a155d29bc732e0055"
+  },
+  {
+    "package": "gower",
+    "version": "1.0.2",
+    "file": "gower.tar.gz",
+    "url": "https://codeload.github.com/cran/gower/tar.gz/3b1d485b1b844583e611526f6ddea0a16297a43b",
+    "sha256": "ac297a7372c6c0531e95945b639984b2a863b18621db3fe0100833e4d434227f"
+  },
+  {
+    "package": "lava",
+    "version": "1.11",
+    "file": "lava.tar.gz",
+    "url": "https://codeload.github.com/cran/lava/tar.gz/76694d1c863cdd0529b814a7a2301c17ea5dc6ae",
+    "sha256": "074397696c8ada81e42d057621baf3fe287ce8b7071c038cca7c4b06c9d25508"
+  },
+  {
+    "package": "maps",
+    "version": "3.4.4",
+    "file": "maps.tar.gz",
+    "url": "https://codeload.github.com/cran/maps/tar.gz/855d35c1d7de76e013a2f686d8c4c3a4f77d068e",
+    "sha256": "44732a3d36bb86f17d061db5e883a97f55feb2ff3add2c7e1b89e8a77654900f"
+  },
+  {
+    "package": "pbmcapply",
+    "version": "1.5.1",
+    "file": "pbmcapply.tar.gz",
+    "url": "https://codeload.github.com/cran/pbmcapply/tar.gz/7ffae297d54a47a3e0cbd5ae3cb54284b6806168",
+    "sha256": "41a7aa1873b3f1c35e9944c7bdea3d7147b790d8c9ae2c3bca00a6fe29279e98"
+  },
+  {
+    "package": "polynom",
+    "version": "1.4-1",
+    "file": "polynom.tar.gz",
+    "url": "https://codeload.github.com/cran/polynom/tar.gz/6d0ae2f3fa19eb0487d68aacc3f5638e39ff2284",
+    "sha256": "a3cefd97353c1d22f0754ef2f5b82c6131f0abdd3e93e4ec3289edbefc9f643e"
+  },
+  {
+    "package": "randomForest",
+    "version": "4.7-1.2",
+    "file": "randomForest.tar.gz",
+    "url": "https://codeload.github.com/cran/randomForest/tar.gz/0ad64d71e886bff5b241cbc31a3240bf0e822914",
+    "sha256": "61dfb9caba9fc569310cdd60455fc7e506882a9800b2e0f1bd58eba4c53fb430"
+  },
+  {
+    "package": "rngtools",
+    "version": "1.5.2",
+    "file": "rngtools.tar.gz",
+    "url": "https://codeload.github.com/cran/rngtools/tar.gz/b59989150923f3e5ddfe3a105feeaaa88ac17349",
+    "sha256": "4e45110e14bd5e2b7ee002f07ba59a3d12074e1984e904ff0a7f940f02f9108e"
+  },
+  {
+    "package": "shape",
+    "version": "1.4.6.1",
+    "file": "shape.tar.gz",
+    "url": "https://codeload.github.com/cran/shape/tar.gz/398818969b4503a2b4435ddb1ace081985e402f4",
+    "sha256": "36035825e99d4f57b67df7cbe71ac1e3fe79882eccdd085641a37cf4f931c4d1"
+  },
+  {
+    "package": "sparsevctrs",
+    "version": "0.4.0",
+    "file": "sparsevctrs.tar.gz",
+    "url": "https://codeload.github.com/cran/sparsevctrs/tar.gz/d4cd491005ccb31666abd005ef494003670a4d44",
+    "sha256": "7d8da8352d8126ff02a395244ad3718b57a2f0cc792f99a123962da61813a995"
+  },
+  {
+    "package": "speckle",
+    "version": "1.12.0",
+    "file": "speckle.tar.gz",
+    "url": "https://codeload.github.com/bioc/speckle/tar.gz/cced36d6e8ac6e22132a9647f36181a6d51b551e",
+    "sha256": "264a3fca73180351bb0205529ed2cedbd885c3df0e2c028bacfde77e9c782532"
+  },
+  {
+    "package": "tester",
+    "version": "0.3.1",
+    "file": "tester.tar.gz",
+    "url": "https://codeload.github.com/cran/tester/tar.gz/78cdf69d7bb4f92f7f4957392ae89d9f037e2d30",
+    "sha256": "aef217af23a02c119150f9cea338b715f1e8d3b6338a1c0372bc09d03aed826f"
+  },
+  {
+    "package": "timechange",
+    "version": "0.4.0",
+    "file": "timechange.tar.gz",
+    "url": "https://codeload.github.com/cran/timechange/tar.gz/75b64ac8c776e2583436d10bc72fbafbc7e7a0be",
+    "sha256": "049134c6360ff91dcd63f974e1b2d66214a0e819302ddd67fd5b36ca30e9bc8e"
+  },
+  {
+    "package": "trust",
+    "version": "0.1-9",
+    "file": "trust.tar.gz",
+    "url": "https://codeload.github.com/cran/trust/tar.gz/2eef2538b124efd9a28e838f78d4f7a6e7b61920",
+    "sha256": "0ee0c024cc505d6212e0c9c7db7f6dfba106d7b82d06928fa78742e7b25e88c4"
+  },
+  {
+    "package": "tzdb",
+    "version": "0.5.0",
+    "file": "tzdb.tar.gz",
+    "url": "https://codeload.github.com/cran/tzdb/tar.gz/0178245e09f6ea354223a2afa5ba77be303cd34a",
+    "sha256": "b5e55d6f366b011dee04eea8cd628e9d167d5a7fd77d9eb564235c261c1906e6"
+  },
+  {
+    "package": "warp",
+    "version": "0.2.3",
+    "file": "warp.tar.gz",
+    "url": "https://codeload.github.com/cran/warp/tar.gz/c08e76c949e25a6f5e7cdcd1f5e88af58b46eab2",
+    "sha256": "cbe91660a8796f3337b55987842eb405b60b66b851524e5655488fb7ecd2f7f2"
+  },
+  {
+    "package": "clock",
+    "version": "0.7.4",
+    "file": "clock.tar.gz",
+    "url": "https://codeload.github.com/cran/clock/tar.gz/10436e76d346dcd1fa81feb58891797e4654ac02",
+    "sha256": "534525e4109838747ff7b35ec7f2eb7103d053746e1be2c5e4d514bdae1121b7"
+  },
+  {
+    "package": "diagram",
+    "version": "1.6.5",
+    "file": "diagram.tar.gz",
+    "url": "https://codeload.github.com/cran/diagram/tar.gz/cbd34289489eb22ca87b24139717affc1d1d446d",
+    "sha256": "eca638e483cb53e83a2de8ee79cc897810116fa4087b731bc97b678bd6892017"
+  },
+  {
+    "package": "doFuture",
+    "version": "1.4.0",
+    "file": "doFuture.tar.gz",
+    "url": "https://codeload.github.com/cran/doFuture/tar.gz/e907f45898fe735c250268fe41e73805b205f3ed",
+    "sha256": "f16cabeeffe040eef32854da547e67e65489a30b3798d01b96461823aa5309f8"
+  },
+  {
+    "package": "doRNG",
+    "version": "1.8.6.3",
+    "file": "doRNG.tar.gz",
+    "url": "https://codeload.github.com/cran/doRNG/tar.gz/1e940f08785604c475b95974ec82f30a5fbd2d37",
+    "sha256": "42e057b77a42be8ebf83f3ff55ba5f3b98521505e03fd69c7403d684f3c1c24f"
+  },
+  {
+    "package": "glmnet",
+    "version": "5.2",
+    "file": "glmnet.tar.gz",
+    "url": "https://codeload.github.com/cran/glmnet/tar.gz/37f9d27dc16194893c946582e94feb51fdcd6670",
+    "sha256": "4053ece33b16194897c90a5189df9c78bf398628a8e230f7afdf5b3d26d8faab"
+  },
+  {
+    "package": "hardhat",
+    "version": "1.4.4",
+    "file": "hardhat.tar.gz",
+    "url": "https://codeload.github.com/cran/hardhat/tar.gz/77cbda0d25ce89f299e94434b33980c93455e300",
+    "sha256": "da559e1980e488b3ae61e1d182de33fd4fcdebfc736564161ab07556dd866cc0"
+  },
+  {
+    "package": "lemur",
+    "version": "1.10.2",
+    "file": "lemur.tar.gz",
+    "url": "https://codeload.github.com/bioc/lemur/tar.gz/fd8a2bff2addf568c6fe521529d0a074a6e1e38e",
+    "sha256": "b4d57887141d6aad6e1ad166ad1faef19fe26212e740d5ca39c36ef245b75b21"
+  },
+  {
+    "package": "lubridate",
+    "version": "1.9.5",
+    "file": "lubridate.tar.gz",
+    "url": "https://codeload.github.com/cran/lubridate/tar.gz/2a75bd6ad7890dbd24a2d387b4540dd2cc67d6fd",
+    "sha256": "f574db159f3ef2609533412412f712bca93dc53ab39fac5b816b72dfd43a999d"
+  },
+  {
+    "package": "mapproj",
+    "version": "1.2.12",
+    "file": "mapproj.tar.gz",
+    "url": "https://codeload.github.com/cran/mapproj/tar.gz/bcfecb9a7436a18c901db22898a349193764251d",
+    "sha256": "aed45788199080079c8d36b0ab19ac2a283e686fba128598757840c1ec0e2e69"
+  },
+  {
+    "package": "quantreg",
+    "version": "6.1",
+    "file": "quantreg.tar.gz",
+    "url": "https://codeload.github.com/cran/quantreg/tar.gz/43abb16645d5e78d1377896ebd19d760efd2ace9",
+    "sha256": "47b384b6d4d8e8bd791123712a0e15e6326c82aceb3e3d5fc664654a299ff4f7"
+  },
+  {
+    "package": "slider",
+    "version": "0.3.3",
+    "file": "slider.tar.gz",
+    "url": "https://codeload.github.com/cran/slider/tar.gz/51e2ad6b103b63d51da37760594457e2ac7c12b0",
+    "sha256": "1b0bad8940c514c58b51a7f98dbb0233fa3609a698a880d6b6a0f0181e58d165"
+  },
+  {
+    "package": "car",
+    "version": "3.1-5",
+    "file": "car.tar.gz",
+    "url": "https://codeload.github.com/cran/car/tar.gz/6dd8b5e1e4bffb797d325df38d3f557cf0899a2f",
+    "sha256": "9b4cace188d58532a33ba3b17150799ec0f3de715c71a5a764ffdfeaccfa012f"
+  },
+  {
+    "package": "nebula",
+    "version": "1.5.9",
+    "file": "nebula.tar.gz",
+    "url": "https://codeload.github.com/cran/nebula/tar.gz/47b39a4421a98648a6814766f09eeb38b1c68106",
+    "sha256": "b0c38cf9d3500fa29fe47851c67ec496663d49ff41a83e4a59abc76659352987"
+  },
+  {
+    "package": "pals",
+    "version": "1.10",
+    "file": "pals.tar.gz",
+    "url": "https://codeload.github.com/cran/pals/tar.gz/ef9c7c7d6036b553cd0284219ca1468b03e29c35",
+    "sha256": "a143d97c73532df4df20f1ac2c62391f859092c62f5ab2982dce89592296bdb7"
+  },
+  {
+    "package": "parsnip",
+    "version": "1.7.0",
+    "file": "parsnip.tar.gz",
+    "url": "https://codeload.github.com/cran/parsnip/tar.gz/4a585ba64807aec7c869753c7aefc24644e25477",
+    "sha256": "714b85d45757e303ca2c416fc81e9550fcdf6acb7178bbeac5f949ba821ffa9b"
+  },
+  {
+    "package": "prodlim",
+    "version": "2026.03.11",
+    "file": "prodlim.tar.gz",
+    "url": "https://codeload.github.com/cran/prodlim/tar.gz/34704b0c048c5bed656f59aef12797f7e66f8c37",
+    "sha256": "b751dea94aaff8ef6ae426cb6a396c8a81dd84965102ec7d5e86af64772ce2db"
+  },
+  {
+    "package": "rsample",
+    "version": "1.3.2",
+    "file": "rsample.tar.gz",
+    "url": "https://codeload.github.com/cran/rsample/tar.gz/a4ff81bc1f58f1acc879b26ae006ae9f588a03ed",
+    "sha256": "466bbe0381e249e17e47e472769a9aa9b2a9216e56454ed094b4fb2939bd3ff3"
+  },
+  {
+    "package": "yardstick",
+    "version": "1.5.0",
+    "file": "yardstick.tar.gz",
+    "url": "https://codeload.github.com/cran/yardstick/tar.gz/e6a70866796ed96edc18a8fb455f21333c6f69e3",
+    "sha256": "29a2020c6eecdb2aeea7b1a09a655f68c559d6d846e28698f37e5deda06581a2"
+  },
+  {
+    "package": "ipred",
+    "version": "0.9-16",
+    "file": "ipred.tar.gz",
+    "url": "https://codeload.github.com/cran/ipred/tar.gz/3eb8c561a6ecd24042fb937306abb0a530f507b2",
+    "sha256": "728ce65b17d4181f605ea0ca62325fff23d93989175f6b09600723cb2de9a90c"
+  },
+  {
+    "package": "rstatix",
+    "version": "1.1.0",
+    "file": "rstatix.tar.gz",
+    "url": "https://codeload.github.com/cran/rstatix/tar.gz/6a121727004a8a41cf9c3f57975df83ae5f295a0",
+    "sha256": "1065877368d70316312e02ce0bee5920f9493a6d36573f1c86ad1615f6dec156"
+  },
+  {
+    "package": "ggpubr",
+    "version": "1.0.0",
+    "file": "ggpubr.tar.gz",
+    "url": "https://codeload.github.com/cran/ggpubr/tar.gz/76630de24e83bfc34f194e21ca722c9cfaa71568",
+    "sha256": "993cd7e0eeb2240111fae9ab09b91a91db2f59e81bea9947b1f74191833651af"
+  },
+  {
+    "package": "recipes",
+    "version": "1.4.0",
+    "file": "recipes.tar.gz",
+    "url": "https://codeload.github.com/cran/recipes/tar.gz/6eecbff084021d941518d2247621314566fc2abf",
+    "sha256": "d0349c7b7d551aa1a247fe124d76baef4779e7b5b7e197c896a5c96d77e19de2"
+  },
+  {
+    "package": "Augur",
+    "version": "1.0.3",
+    "file": "Augur.tar.gz",
+    "url": "https://codeload.github.com/neurorestore/Augur/tar.gz/b252b84e4af687d9817813b1db409267eb44ec3f",
+    "sha256": "57b4ba62c4979b768e92f112aba23168d7aa8c6edad26ae768c8bf2ac619af5c"
+  },
+  {
+    "package": "miloDE",
+    "version": "0.1.0",
+    "file": "miloDE.tar.gz",
+    "url": "https://codeload.github.com/MarioniLab/miloDE/tar.gz/8e3c91fe961797eaef76f4a395977e8ba11150dd",
+    "sha256": "62f7812136f6900aeed922c790889913b822f0f5bd86ac1beb6d204e19b1e41a"
+  }
+]

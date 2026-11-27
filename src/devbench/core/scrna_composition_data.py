@@ -5,6 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 
 import h5py
+import numpy as np
 
 from rna_kernels.canonical import canonical_json
 
@@ -24,15 +25,15 @@ _MAX_CELLS = 250_000
 
 
 def _observation_columns(
-    group: h5py.Group, names: tuple[str, str, str]
-) -> tuple[list[str], ...]:
+    group: h5py.Group, names: tuple[str, ...], covariates: tuple[str, ...]
+) -> tuple[tuple[list[str], ...], int]:
     index_name = group.attrs.get("_index", "_index")
     index = _node(group, index_name)
     if (
         not isinstance(index, h5py.Dataset)
         or index.ndim != 1
         or not 1 <= len(index) <= _MAX_CELLS
-        or index_name in names
+        or index_name in (*names, *covariates)
     ):
         raise ValueError("Composition requires a bounded, separate observation ID axis")
     remaining = _MAX_METADATA_BYTES
@@ -49,7 +50,98 @@ def _observation_columns(
         result.append(list(values))
     if len(set(result[0])) != len(index):
         raise ValueError("Composition observation identifiers must be unique")
-    return tuple(result)
+    return tuple(result), remaining
+
+
+def _numeric_column(node, size, budget):
+    if node.shape != (size,) or node.nbytes > budget or node.dtype.kind not in "iuf":
+        raise ValueError("Invalid numeric composition covariate shape, size or dtype")
+    values = node[:]
+    if not np.isfinite(values).all():
+        raise ValueError("Composition covariates must be finite and complete")
+    if values.dtype.kind in "iu" and (
+        np.any(values > 2**53) or np.any(values < -(2**53))
+    ):
+        raise ValueError("Composition integer covariate exceeds exact float precision")
+    return values, node.nbytes
+
+
+def _categorical_values(element, size, budget):
+    levels, codes = _node(element, "categories"), _node(element, "codes")
+    if (
+        not isinstance(levels, h5py.Dataset)
+        or levels.ndim != 1
+        or not 1 <= len(levels) <= size
+        or not isinstance(codes, h5py.Dataset)
+        or codes.shape != (size,)
+        or codes.dtype.kind not in "iu"
+        or codes.nbytes > budget
+    ):
+        raise ValueError("Unsupported categorical composition covariate encoding")
+    indices = codes[:]
+    if np.any(indices < 0) or np.any(indices >= len(levels)):
+        raise ValueError("Composition covariates must be finite and complete")
+    budget -= codes.nbytes
+    if levels.dtype.kind in "iuf":
+        numeric, used = _numeric_column(levels, len(levels), budget)
+        # Numeric category labels are factors, even when the labels are ordered.
+        labels = list(map(str, numeric.tolist()))
+    else:
+        labels, used = _annotation(levels, len(levels), budget)
+    if any(not isinstance(v, str) or v.strip() != v for v in labels) or len(
+        set(labels)
+    ) != len(labels):
+        raise ValueError(
+            "Composition covariate categories must be unique explicit labels"
+        )
+    return (labels[i] for i in indices), codes.nbytes + used
+
+
+def _covariate_values(element, size, budget):
+    if isinstance(element, h5py.Dataset) and element.dtype.kind in "iuf":
+        return _numeric_column(element, size, budget)
+    if isinstance(element, h5py.Group):
+        encoding = element.attrs.get("encoding-type")
+        if encoding == "categorical":
+            return _categorical_values(element, size, budget)
+        if encoding in ("nullable-integer", "nullable-float"):
+            mask = _node(element, "mask")
+            if (
+                not isinstance(mask, h5py.Dataset)
+                or mask.dtype.kind != "b"
+                or mask.shape != (size,)
+                or mask.nbytes > budget
+                or np.any(mask[:])
+            ):
+                raise ValueError("Composition covariates must be finite and complete")
+            values = _node(element, "values")
+            if not isinstance(values, h5py.Dataset):
+                raise ValueError("Invalid nullable numeric composition covariate")
+            column, used = _numeric_column(values, size, budget - mask.nbytes)
+            return column, used + mask.nbytes
+    values, used = _annotation(element, size, budget)
+    if any(not isinstance(v, str) or v != v.strip() for v in values):
+        raise ValueError("Composition covariate labels must be complete and explicit")
+    return values, used
+
+
+def _profile_covariates(obs, names, donors, groups, remaining):
+    profiles: dict[tuple[str, str], dict[str, str | float]] = {}
+    for name in names:
+        values, used = _covariate_values(_node(obs, name), len(donors), remaining)
+        remaining -= used
+        for donor, condition, value in zip(donors, groups, values, strict=True):
+            profile = profiles.setdefault((donor, condition), {})
+            scalar = value if isinstance(value, str) else float(value)
+            if profile.setdefault(name, scalar) != scalar:
+                raise ValueError(
+                    "Composition covariate varies within a donor-condition profile"
+                )
+            if len(profiles) > MAX_COMPOSITION_PROFILES:
+                raise ValueError(
+                    "Observed profile count exceeds the composition axis bound"
+                )
+    return profiles
 
 
 def read_observed_composition(
@@ -72,11 +164,31 @@ def read_observed_composition(
         observation_group = _node(handle, "obs")
         if not isinstance(observation_group, h5py.Group):
             raise ValueError("Expected a complete H5AD observation metadata group")
-        cells, donors, groups, types = _observation_columns(observation_group, names)
+        names_with_batch = (
+            (*names, declaration.batch_column) if declaration.batch_column else names
+        )
+        raw_columns, remaining = _observation_columns(
+            observation_group, names_with_batch, declaration.covariates
+        )
+        cells, donors, groups, types, *extra = raw_columns
+        covariates = _profile_covariates(
+            observation_group, declaration.covariates, donors, groups, remaining
+        )
+    batches: dict[tuple[str, str], str] = {}
+    if extra:
+        for donor, group, batch in zip(donors, groups, extra[0], strict=True):
+            if batches.setdefault((donor, group), batch) != batch:
+                raise ValueError("Composition profile spans multiple declared batches")
     columns = (cells, donors, groups, types)
     if qc_selection is not None:
         columns = _select_composition_cells(columns, declaration, qc_selection)
-    return _aggregate(*columns, declaration, qc_selection=qc_selection)
+    return _aggregate(
+        *columns,
+        declaration,
+        batches=batches,
+        covariates=covariates,
+        qc_selection=qc_selection,
+    )
 
 
 def _select_composition_cells(
@@ -98,8 +210,11 @@ def _select_composition_cells(
     retained_cells, retained_donors, retained_groups, retained_types = zip(
         *retained, strict=True
     )
-    return list(retained_cells), list(retained_donors), list(retained_groups), list(
-        retained_types
+    return (
+        list(retained_cells),
+        list(retained_donors),
+        list(retained_groups),
+        list(retained_types),
     )
 
 
@@ -111,6 +226,8 @@ def _aggregate(
     declaration: CompositionObservationSpec,
     *,
     qc_selection: AcceptedQCSelection | None = None,
+    batches: dict[tuple[str, str], str],
+    covariates: dict[tuple[str, str], dict[str, str | float]],
 ) -> CompositionInput:
     cell_types = tuple(sorted(set(types)))
     if len(cell_types) > MAX_COMPOSITION_CELL_TYPES:
@@ -134,6 +251,8 @@ def _aggregate(
         CompositionSample(
             biological_unit_id=donor,
             condition=group,
+            batch=batches.get((donor, group)),
+            covariates=covariates.get((donor, group), {}),
             cells_observed=by_type.total(),
             counts=tuple(by_type[label] for label in cell_types),
         )

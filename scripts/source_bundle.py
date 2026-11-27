@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 
 # Room for separately packaged kernel and validation modules. Byte limits still apply.
 SOURCE_BUNDLE_MAX_FILES = 832
+SOURCE_BUNDLE_MAX_BYTES = 17_000_000
 _SRC_PACKAGES = (
     "devbench",
     "devbench_engine",
@@ -303,7 +304,11 @@ def _bundle_source_candidates(root):
         return checkout_source_paths(root, *build_files, *packages)
     candidates = [root / name for name in build_files]
     for package in packages:
-        candidates.extend((root / package).rglob("*"))
+        member = root / package
+        if member.is_file():
+            candidates.append(member)
+        else:
+            candidates.extend(member.rglob("*"))
     return candidates
 
 
@@ -346,7 +351,7 @@ def _read_bundle_sources(root, candidates):
         total += len(content)
         if (
             len(content) > 2_000_000
-            or total - plotly_size > 16_000_000
+            or total - plotly_size > SOURCE_BUNDLE_MAX_BYTES
             or len(selected) >= SOURCE_BUNDLE_MAX_FILES
         ):
             raise ValueError(
@@ -534,7 +539,10 @@ def _validated_source_members(payload, destination):
         if len(plotly) > 1 or any(entry.file_size != _PLOTLY_BYTES for entry in plotly):
             raise ValueError("Invalid packaged Plotly bundle size or member count")
         plotly_size = _PLOTLY_BYTES if plotly else 0
-        if len(entries) > SOURCE_BUNDLE_MAX_FILES or total - plotly_size > 16_000_000:
+        if (
+            len(entries) > SOURCE_BUNDLE_MAX_FILES
+            or total - plotly_size > SOURCE_BUNDLE_MAX_BYTES
+        ):
             raise ValueError(
                 "Source archive exceeds file count or uncompressed byte limit"
             )
@@ -636,6 +644,7 @@ def source_bundle_extractor_source():
     return "\n".join(
         [
             f"SOURCE_BUNDLE_MAX_FILES = {SOURCE_BUNDLE_MAX_FILES}",
+            f"SOURCE_BUNDLE_MAX_BYTES = {SOURCE_BUNDLE_MAX_BYTES}",
             f"_SRC_PACKAGES = {_SRC_PACKAGES!r}",
             f"_PLOTLY_RESOURCE = {_PLOTLY_RESOURCE!r}",
             f"_PLOTLY_BYTES = {_PLOTLY_BYTES}",

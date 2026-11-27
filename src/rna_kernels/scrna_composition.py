@@ -131,3 +131,117 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+PARAMETERS = {COMPOSITION_OPERATION: CompositionSpec}
+
+
+def composition_files(op, path, outputs, data, report, sidecar):
+    from pydantic_core import to_jsonable_python
+
+    report = to_jsonable_python(report)
+    report.update(
+        operation=op,
+        input_sha256={
+            "composition": sha256(
+                read_bounded_file(path, MAX_COMPOSITION_BYTES)
+            ).hexdigest()
+        },
+        evidence_level="L1",
+        calibration_status="uncalibrated_L1",
+        clinical_release_allowed=False,
+    )
+    if not sidecar.get("rows"):
+        sidecar = {
+            "axis_labels": {"x": "Condition", "y": "Biological units"},
+            "transformations": ["Unique declared units per condition."],
+            "columns": ["condition", "count"],
+            "rows": [
+                [
+                    group,
+                    len(
+                        {
+                            r.biological_unit_id
+                            for r in data.samples
+                            if r.condition == group
+                        }
+                    ),
+                ]
+                for group in sorted({r.condition for r in data.samples})
+            ],
+        }
+    sidecar.update(
+        sample_count=len(data.samples),
+        donor_count=len({r.biological_unit_id for r in data.samples}),
+    )
+    files = {
+        "result": outputs / "result.json",
+        "plot_sidecar": outputs / "plot_sidecar.json",
+    }
+    files["result"].write_bytes(canonical_json(report))
+    files["plot_sidecar"].write_bytes(canonical_json(sidecar))
+    return files
+
+
+def run_m2(op, paths, params, outputs):
+    from importlib.metadata import PackageNotFoundError, version
+
+    from devbench.core.scrna_composition_solver import fit_summary
+
+    if op != COMPOSITION_OPERATION:
+        raise ValueError("Unexpected composition operation")
+    spec = CompositionSpec.model_validate(params)
+    path = paths["composition"]
+    data = CompositionInput.model_validate_json(
+        read_bounded_file(path, MAX_COMPOSITION_BYTES)
+    )
+    audit = run_sccoda(data, spec)
+    report = audit.model_dump()
+    report.pop("format")
+    report.pop("runtime")
+    report["parameters"] = spec.model_dump(mode="json")
+    if audit.status != "refused":
+        try:
+            packages = {
+                name: version(name)
+                for name in (
+                    "pertpy",
+                    "numpyro",
+                    "jax",
+                    "jaxlib",
+                    "arviz",
+                    "arviz_stats",
+                    "anndata",
+                )
+            }
+            report["package_versions"] = packages
+            if packages["pertpy"] != "1.5.0" or packages["numpyro"] != "0.21.0":
+                report.update(status="unavailable", reason="scCODA_version_mismatch")
+            else:
+                report.update(fit_summary(data, spec))
+        except (PackageNotFoundError, ImportError) as error:
+            report.update(
+                status="unavailable", reason=f"dependency_unavailable: {error}"
+            )
+    if report["status"] == "unavailable":
+        report["status"] = "runtime_unavailable"
+    if report["status"] == "succeeded":
+        report["status"] = "completed"
+    return composition_files(
+        op,
+        path,
+        outputs,
+        data,
+        report,
+        {
+            "axis_labels": {"x": "Cell type", "y": "Relative log coefficient"},
+            "transformations": [
+                f"Posterior median and {spec.credible_interval_level:.1%} interval."
+            ],
+            "columns": ["condition", "cell_type", "effect", "lower", "upper"],
+            "rows": [
+                [r.condition, r.cell_type, r.posterior_median, r.ci_low, r.ci_high]
+                for r in report["effects"]
+            ],
+        },
+    )

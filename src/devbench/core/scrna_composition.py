@@ -8,7 +8,13 @@ from math import fsum, isclose
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    BeforeValidator,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from rna_kernels.canonical import canonical_json
 
@@ -36,9 +42,20 @@ NontrivialProbability = Annotated[float, Field(gt=0.0, lt=1.0)]
 ResultStatus = Literal["succeeded", "refused", "unavailable", "failed"]
 
 
+Covariates = Annotated[
+    tuple[Label, ...],
+    Field(max_length=16),
+    BeforeValidator(lambda value: tuple(value) if isinstance(value, list) else value),
+]
+
+
 class CompositionSample(FrozenContract):
     biological_unit_id: Label
     condition: Label
+    covariates: dict[Label, Label | float] = Field(
+        default_factory=dict, max_length=16, exclude_if=lambda v: not v
+    )
+    batch: Label | None = Field(default=None, exclude_if=lambda v: v is None)
     cells_observed: Annotated[int, Field(gt=0, le=2**31 - 1)]
     counts: Annotated[
         tuple[Count, ...], Field(min_length=1, max_length=MAX_COMPOSITION_CELL_TYPES)
@@ -71,19 +88,21 @@ class CompositionObservationSpec(FrozenContract):
     biological_unit_column: Label
     condition_column: Label
     cell_type_column: Label
+    batch_column: Label | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    covariates: Covariates = Field(default=(), exclude_if=lambda v: not v)
 
     @model_validator(mode="after")
     def check_observation_roles(self) -> "CompositionObservationSpec":
-        if (
-            len(
-                {
-                    self.biological_unit_column,
-                    self.condition_column,
-                    self.cell_type_column,
-                }
-            )
-            != 3
-        ):
+        columns = (
+            self.biological_unit_column,
+            self.condition_column,
+            self.cell_type_column,
+            *self.covariates,
+        )
+        if self.batch_column is not None:
+            columns += (self.batch_column,)
+        if len(set(columns)) != len(columns):
             raise ValueError("Composition observation roles require distinct columns")
         return self
 
@@ -107,7 +126,26 @@ class CompositionSpec(FrozenContract):
     seed: Annotated[int, Field(ge=0, le=2**32 - 1)]
     num_warmup: Annotated[int, Field(ge=100, le=5_000)] = 1_000
     num_samples: Annotated[int, Field(ge=200, le=10_000)] = 1_000
-    target_accept_probability: Annotated[float, Field(ge=0.8, le=0.99)] = 0.9
+    num_chains: Annotated[int, Field(ge=4, le=8)] = Field(
+        default=4,
+        validation_alias=AliasChoices("num_chains", "chains"),
+        exclude_if=lambda v: v == 4,
+    )
+    covariates: Covariates = Field(default=(), exclude_if=lambda v: not v)
+    credible_interval_level: NontrivialProbability = Field(
+        default=0.95, exclude_if=lambda v: v == 0.95
+    )
+    dense_mass: bool = Field(default=False, exclude_if=lambda v: not v)
+    paired: bool = Field(default=False, exclude_if=lambda v: not v)
+    adjust_batch: bool = Field(default=False, exclude_if=lambda v: not v)
+    alternate_reference: Label | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
+    # Child -> parent. Omit the root as a key. Leaves must equal the observed axis.
+    tree_parents: dict[Label, Label] | None = Field(
+        default=None, max_length=255, exclude_if=lambda v: v is None
+    )
+    target_accept_probability: Annotated[float, Field(ge=0.8, le=0.999)] = 0.9
 
 
 class ScCODARuntime(FrozenContract):
@@ -135,12 +173,24 @@ class ScCODARuntime(FrozenContract):
 class CompositionEffect(FrozenContract):
     condition: Label
     cell_type: Label
-    posterior_inclusion_probability: Probability
+    posterior_inclusion_probability: Probability | None
     credible_effect: bool
     relative_log_coefficient: float | None
 
+    posterior_median: float | None = None
+    ci_low: float | None = None
+    ci_high: float | None = None
+    credible_interval_level: NontrivialProbability | None = None
+
     @model_validator(mode="after")
     def check_reported_effect(self) -> "CompositionEffect":
+        if self.posterior_median is not None and (
+            self.ci_low is None
+            or self.ci_high is None
+            or not self.ci_low <= self.posterior_median <= self.ci_high
+            or self.credible_interval_level is None
+        ):
+            raise ValueError("Unordered posterior interval")
         if self.credible_effect != (self.relative_log_coefficient not in (None, 0.0)):
             raise ValueError("Only selected effects carry a nonzero coefficient")
         if self.relative_log_coefficient == 0:
@@ -148,7 +198,7 @@ class CompositionEffect(FrozenContract):
         return self
 
 
-class SamplingDiagnostics(FrozenContract):
+class LegacySamplingDiagnostics(FrozenContract):
     algorithm: Literal["NUTS"] = "NUTS"
     chains: Literal[1] = 1
     draws: Annotated[int, Field(ge=1)]
@@ -159,11 +209,70 @@ class SamplingDiagnostics(FrozenContract):
     )
 
 
+class SamplingDiagnostics(FrozenContract):
+    algorithm: Literal["NUTS"] = "NUTS"
+    chains: Annotated[int, Field(ge=4, le=8)]
+    draws: Annotated[int, Field(ge=200)]
+    warmup: Annotated[int, Field(ge=100)]
+    seed: int
+    divergent_transitions: Count
+    mean_acceptance_probability: Probability
+    max_r_hat: float | None
+    min_ess_bulk: float | None
+    min_ess_tail: float | None
+    monitored_parameters: Count
+    between_chain_convergence: Literal["passed", "failed"]
+
+    @model_validator(mode="after")
+    def verify_gate(self) -> "SamplingDiagnostics":
+        passed = (
+            self.divergent_transitions == 0
+            and self.monitored_parameters > 0
+            and self.mean_acceptance_probability > 0
+            and self.max_r_hat is not None
+            and 0 < self.max_r_hat <= 1.01
+            and self.min_ess_bulk is not None
+            and self.min_ess_bulk >= 400
+            and self.min_ess_tail is not None
+            and self.min_ess_tail >= 400
+        )
+        if passed != (self.between_chain_convergence == "passed"):
+            raise ValueError("Inconsistent multi-chain convergence gate")
+        return self
+
+
+class ReferenceSensitivity(FrozenContract):
+    reference_cell_type: Label
+    sampling: SamplingDiagnostics
+    # Paired posterior summaries on the SAME alternate-reference log-ratio scale.
+    comparisons: tuple["ReferenceComparison", ...] = ()
+
+
+class ReferenceComparison(FrozenContract):
+    condition: Label
+    cell_type: Label
+    credible_interval_level: NontrivialProbability
+    primary_rebased_median: float
+    alternate_median: float
+    primary_rebased_interval: tuple[float, float]
+    alternate_interval: tuple[float, float]
+
+
+class TreeNodeEffect(FrozenContract):
+    condition: Label
+    node: Label
+    posterior_median: float
+    ci_low: float
+    ci_high: float
+    credible_interval_level: NontrivialProbability
+    reference_constrained: bool
+
+
 def _posterior_fdr(effects: tuple[CompositionEffect, ...]) -> float | None:
     selected = [
         1.0 - row.posterior_inclusion_probability
         for row in effects
-        if row.credible_effect
+        if row.credible_effect and row.posterior_inclusion_probability is not None
     ]
     return fsum(selected) / len(selected) if selected else None
 
@@ -171,14 +280,16 @@ def _posterior_fdr(effects: tuple[CompositionEffect, ...]) -> float | None:
 class CompositionResult(FrozenContract):
     """Bayesian effect family with separate custody and estimation diagnostics."""
 
-    format: Literal["devbench.scrna.sccoda/1"] = "devbench.scrna.sccoda/1"
-    method: Literal["scCODA"] = "scCODA"
+    format: Literal["devbench.scrna.sccoda/1", "devbench.scrna.sccoda/2"] = (
+        "devbench.scrna.sccoda/2"
+    )
+    method: Literal["scCODA", "tascCODA"] = "scCODA"
     inference_scope: Literal["bayesian_relative_cell_type_composition"] = (
         "bayesian_relative_cell_type_composition"
     )
-    design_scope: Literal["independent_unit_condition_only"] = (
-        "independent_unit_condition_only"
-    )
+    design_scope: Literal[
+        "independent_unit_condition_only", "condition_with_fixed_covariates"
+    ] = "independent_unit_condition_only"
     status: ResultStatus
     reason: str | None
     input_sha256: Digest
@@ -195,7 +306,9 @@ class CompositionResult(FrozenContract):
     effects: tuple[CompositionEffect, ...] = ()
     measured_zero_count: Count | None = None
     zero_replacement: Annotated[float, Field(ge=0.5, le=0.5)] | None = None
-    sampling: SamplingDiagnostics | None = None
+    sampling: LegacySamplingDiagnostics | SamplingDiagnostics | None = None
+    reference_sensitivity: ReferenceSensitivity | None = None
+    node_effects: tuple[TreeNodeEffect, ...] = ()
     runtime: ScCODARuntime | None = None
     closure_note: str = _CLOSURE
 
@@ -210,7 +323,12 @@ class CompositionResult(FrozenContract):
     def check_estimation_status(self) -> "CompositionResult":
         if self.status == "succeeded":
             self._assert_complete_fit()
-        elif self.effects or self.est_fdr is not None or not self.reason:
+        elif (
+            self.effects
+            or self.node_effects
+            or self.est_fdr is not None
+            or not self.reason
+        ):
             raise ValueError("A blocked result requires a reason and no effects")
         return self
 
@@ -224,6 +342,30 @@ class CompositionResult(FrozenContract):
             raise ValueError("A completed fit requires posterior and runtime evidence")
         if self.sampling.divergent_transitions:
             raise ValueError("Divergent posterior sampling cannot publish effects")
+        if self.format.endswith("/2"):
+            if (
+                not isinstance(self.sampling, SamplingDiagnostics)
+                or self.sampling.between_chain_convergence != "passed"
+                or self.reference_sensitivity is None
+                or self.reference_sensitivity.sampling.between_chain_convergence
+                != "passed"
+                or not self.reference_sensitivity.comparisons
+                or any(
+                    row.ci_low is None
+                    or row.ci_high is None
+                    or row.posterior_median is None
+                    for row in self.effects
+                )
+                or (self.method == "tascCODA") != bool(self.node_effects)
+            ):
+                raise ValueError("Incomplete multi-chain composition evidence")
+        if any(
+            (r.posterior_inclusion_probability is None) != (self.method == "tascCODA")
+            for r in self.effects
+        ):
+            raise ValueError(
+                "Inclusion probabilities belong to the scCODA spike-and-slab model"
+            )
         actual = _posterior_fdr(self.effects)
         if actual is None:
             if self.est_fdr is not None:
@@ -245,15 +387,15 @@ class _CompositionSupport:
 
 
 def _audit_composition(
-    data: CompositionInput, spec: CompositionSpec
+    data: CompositionInput, spec: CompositionSpec, *, legacy: bool = False
 ) -> _CompositionSupport:
     donors: dict[str, set[str]] = {}
     for sample in data.samples:
         donors.setdefault(sample.condition, set()).add(sample.biological_unit_id)
     units = {condition: len(ids) for condition, ids in sorted(donors.items())}
-    reason = _unit_admission(data, spec, units)
+    reason = _unit_admission(data, spec, units, legacy=legacy)
     if reason is None:
-        reason = _count_admission(data, spec)
+        reason = _count_admission(data, spec, legacy=legacy)
     if reason is not None:
         return _CompositionSupport(units, reason)
     zeros = sum(count == 0 for sample in data.samples for count in sample.counts)
@@ -261,22 +403,51 @@ def _audit_composition(
 
 
 def _unit_admission(
-    data: CompositionInput, spec: CompositionSpec, units: dict[str, int]
+    data: CompositionInput,
+    spec: CompositionSpec,
+    units: dict[str, int],
+    *,
+    legacy: bool = False,
 ) -> str | None:
-    if len({sample.biological_unit_id for sample in data.samples}) != len(data.samples):
+    if not spec.paired and len(
+        {sample.biological_unit_id for sample in data.samples}
+    ) != len(data.samples):
         return "repeated_biological_unit"
     if len(units) < 2 or len(units) > 32 or spec.baseline_condition not in units:
         return "unsupported_condition_design"
     if min(units.values()) < 3:
         return "insufficient_biological_units"
-    if len(data.samples) * len(data.cell_types) * spec.num_samples > (
-        _MAX_POSTERIOR_SAMPLE_CELLS
-    ):
+    try:
+        from .scrna_composition_design import design_matrix, tree_axis
+
+        if not legacy:
+            _, columns = design_matrix(
+                data,
+                spec.baseline_condition,
+                spec.paired,
+                spec.adjust_batch,
+                spec.covariates,
+            )
+            if (
+                spec.dense_mass
+                and len(columns) * (len(data.cell_types) + len(spec.tree_parents or {}))
+                > 64
+            ):
+                return "dense_metric_dimension_bound_exceeded"
+        if spec.tree_parents is not None:
+            tree_axis(data.cell_types, spec.tree_parents)
+    except ValueError as error:
+        return str(error)
+    if len(data.samples) * len(data.cell_types) * spec.num_samples * (
+        1 if legacy else spec.num_chains
+    ) > (_MAX_POSTERIOR_SAMPLE_CELLS):
         return "posterior_size_bound_exceeded"
     return None
 
 
-def _count_admission(data: CompositionInput, spec: CompositionSpec) -> str | None:
+def _count_admission(
+    data: CompositionInput, spec: CompositionSpec, *, legacy: bool = False
+) -> str | None:
     if len(set(data.cell_types)) != len(data.cell_types):
         return "duplicate_cell_types"
     if spec.reference_cell_type not in data.cell_types:
@@ -296,7 +467,32 @@ def _count_admission(data: CompositionInput, spec: CompositionSpec) -> str | Non
     }
     if observed_reference != {sample.condition for sample in data.samples}:
         return "reference_cell_type_absent_in_condition"
+    return None if legacy else _alternate_admission(data, spec)
+
+
+def _alternate_admission(data: CompositionInput, spec: CompositionSpec) -> str | None:
+    if spec.alternate_reference == spec.reference_cell_type:
+        return "alternate_reference_matches_primary"
+    if (
+        spec.alternate_reference is not None
+        and spec.alternate_reference not in data.cell_types
+    ):
+        return "alternate_reference_cell_type_missing"
+    if not eligible_alternates(data, spec):
+        return "no_alternate_reference_present_in_all_conditions"
     return None
+
+
+def eligible_alternates(data: CompositionInput, spec: CompositionSpec) -> list[str]:
+    conditions = {sample.condition for sample in data.samples}
+    return [
+        name
+        for index, name in enumerate(data.cell_types)
+        if name != spec.reference_cell_type
+        and spec.alternate_reference in (None, name)
+        and {row.condition for row in data.samples if row.counts[index] > 0}
+        == conditions
+    ]
 
 
 def run_sccoda(
@@ -308,6 +504,10 @@ def run_sccoda(
     """Validate a frozen count panel before invoking the pinned sample-level fit."""
     support = _audit_composition(data, spec)
     common = CompositionResult(
+        method="tascCODA" if spec.tree_parents is not None else "scCODA",
+        design_scope="condition_with_fixed_covariates"
+        if spec.paired or spec.adjust_batch or spec.covariates
+        else "independent_unit_condition_only",
         status="refused" if support.reason else "unavailable",
         reason=support.reason or "scCODA_runtime_unavailable",
         input_sha256=canonical_sha256(data.model_dump(mode="json")),
@@ -345,16 +545,57 @@ def _verify_result_axes(
     actual = [(row.condition, row.cell_type) for row in result.effects]
     if len(actual) != len(expected) or set(actual) != expected:
         raise ValueError("Composition receipt does not cover the full Bayesian family")
+    if result.format.endswith("/1") and not isinstance(
+        result.sampling, LegacySamplingDiagnostics
+    ):
+        raise ValueError("Historical receipt must retain single-chain diagnostics")
     if result.sampling is None or result.sampling.draws != spec.num_samples:
         raise ValueError("Composition receipt does not match the frozen draw count")
+    if result.format.endswith("/2"):
+        _verify_multichain_plan(result, spec, data, conditions)
     if result.zero_replacement != (0.5 if result.measured_zero_count else None):
         raise ValueError("Composition receipt disagrees with measured-zero treatment")
+
+
+def _verify_multichain_plan(result, spec, data, conditions):
+    primary = result.sampling
+    alternate = result.reference_sensitivity
+    if (
+        not isinstance(primary, SamplingDiagnostics)
+        or alternate is None
+        or primary.seed != spec.seed
+        or any(
+            (diag.chains, diag.warmup, diag.draws)
+            != (spec.num_chains, spec.num_warmup, spec.num_samples)
+            for diag in (primary, alternate.sampling)
+        )
+        or alternate.reference_cell_type != eligible_alternates(data, spec)[0]
+    ):
+        raise ValueError("Posterior evidence differs from the declared sampling plan")
+    comparisons = [(r.condition, r.cell_type) for r in alternate.comparisons]
+    expected_alt = {
+        (g, c)
+        for g in conditions
+        for c in data.cell_types
+        if c != alternate.reference_cell_type
+    }
+    if len(comparisons) != len(expected_alt) or set(comparisons) != expected_alt:
+        raise ValueError("Alternate reference comparison axis mismatch")
+    if any(
+        r.credible_interval_level != spec.credible_interval_level
+        for r in (*result.effects, *result.node_effects, *alternate.comparisons)
+    ):
+        raise ValueError("Posterior interval level differs from the declared plan")
+    node_axis = [(r.condition, r.node) for r in result.node_effects]
+    expected_nodes = {(g, n) for g in conditions for n in (spec.tree_parents or {})}
+    if len(node_axis) != len(expected_nodes) or set(node_axis) != expected_nodes:
+        raise ValueError("Tree effect axis mismatch")
 
 
 def write_composition_receipt(path: Path, result: CompositionResult) -> str:
     if not path.is_absolute() or path != path.resolve():
         raise ValueError("Composition receipt requires an absolute nonsymlink path")
-    payload = canonical_json(result.model_dump(mode="json"))
+    payload = _receipt_bytes(result)
     if len(payload) > MAX_COMPOSITION_BYTES:
         raise ValueError("Composition receipt exceeds its byte bound")
     digest = sha256(payload).hexdigest()
@@ -384,6 +625,22 @@ def write_composition_receipt(path: Path, result: CompositionResult) -> str:
     return digest
 
 
+def _receipt_bytes(result: CompositionResult) -> bytes:
+    fields = result.model_dump(mode="json")
+    if result.format.endswith("/1"):
+        fields.pop("reference_sensitivity")
+        fields.pop("node_effects")
+        for row in fields["effects"]:
+            for key in (
+                "posterior_median",
+                "ci_low",
+                "ci_high",
+                "credible_interval_level",
+            ):
+                row.pop(key)
+    return canonical_json(fields)
+
+
 def read_composition_receipt(
     path: Path,
     digest: str,
@@ -396,7 +653,7 @@ def read_composition_receipt(
     if sha256(payload).hexdigest() != digest:
         raise ValueError("Composition receipt digest mismatch")
     result = CompositionResult.model_validate_json(payload)
-    if canonical_json(result.model_dump(mode="json")) != payload:
+    if _receipt_bytes(result) != payload:
         raise ValueError("Composition receipt must use its canonical byte encoding")
     if result.input_sha256 != canonical_sha256(data.model_dump(mode="json")):
         raise ValueError("Receipt does not bind the supplied composition input")
@@ -410,7 +667,20 @@ def read_composition_receipt(
 def _verify_audit(
     result: CompositionResult, data: CompositionInput, spec: CompositionSpec
 ) -> None:
-    support = _audit_composition(data, spec)
+    legacy = result.format.endswith("/1")
+    if legacy and (
+        spec.tree_parents is not None
+        or spec.paired
+        or spec.adjust_batch
+        or spec.alternate_reference is not None
+        or spec.covariates
+        or spec.dense_mass
+        or spec.credible_interval_level != 0.95
+        or spec.num_chains != 4
+        or any(r.batch is not None or r.covariates for r in data.samples)
+    ):
+        raise ValueError("Legacy receipt cannot bind a multi-chain design")
+    support = _audit_composition(data, spec, legacy=legacy)
     actual = (
         result.reference_cell_type,
         result.baseline_condition,

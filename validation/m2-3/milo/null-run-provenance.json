@@ -1,0 +1,31 @@
+{
+  "architecture": "arm64",
+  "bioconductor": "3.23",
+  "blas_threads": 1,
+  "both_fixed_effect_csvs_reproduced_byte_for_byte": true,
+  "candidate_method": "miloR 2.8.1",
+  "cpus": 1,
+  "draws_sha256": {
+    "independent": "a741cd900e79ca37a36d1568084c373fa7234cd0c51129a3d6beb3c203ce7f8b",
+    "paired": "76d89ca912fcdbf04fdda027d992b7b45e81ea697394a1051c3ddee066a31f6e",
+    "repeated": "e089758fb53b95022e36b26b97fd7ecd4265b306997f316c7267266c918e9f17"
+  },
+  "first_image": "sha256:ad182b2b28b051d0bde455f0efe63106efef40ad75cab48e518b04128e6957de",
+  "fixed_effect_replay_image": "sha256:06777e8c365f86d11febc4ad5e916e82272718711ebf608531370b0cd2c6e4e4",
+  "frozen_graph": {
+    "d": 3,
+    "k": 15,
+    "prop_fixed": 0.05,
+    "prop_repeated": 0.008,
+    "seed": 123
+  },
+  "repeated_pilot_draws": 4,
+  "scope": "Synthetic global-null studies, donor level, graph-overlap spatial FDR alpha=0.05",
+  "source_sha256": {
+    "src/rna_kernels/r/scrna_milo.R": "b4508a0033e855bd24c3422d9729d1c7186077e349444d9645932b494729d265",
+    "src/rna_kernels/r/scrna_milo_common.R": "4741bf957513a759bc6b63edb9b1349e9ab26d222f4ca47c63be942faf32384d",
+    "validation/m2-3/milo/donor_null.R": "0cdf0c896d7714ec9a9970540b156b677139f2bcf4bb965b228c1cde50a09554"
+  },
+  "strata": 3,
+  "total_family_delta": 0.025
+}

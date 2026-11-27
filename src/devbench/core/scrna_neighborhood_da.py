@@ -98,7 +98,11 @@ class NeighborhoodDAReceipt(FrozenContract):
     receipt_sha256: Sha256
     specification_sha256: Sha256
     specification: NeighborhoodDASpec
-    method: Literal["donor_nb_glm_milo_spatial_fdr"] = "donor_nb_glm_milo_spatial_fdr"
+    method: Literal["exploratory_donor_nb_glm_spatial_fdr"] = (
+        "exploratory_donor_nb_glm_spatial_fdr"
+    )
+    evidence_level: Literal["L1"] = "L1"
+    confirmatory_eligible: Literal[False] = False
     claim_scope: Literal["relative_neighborhood_abundance"] = (
         "relative_neighborhood_abundance"
     )

@@ -1,0 +1,259 @@
+{
+  "calibration_status": "uncalibrated_L1",
+  "clinical_release_allowed": false,
+  "image": "sha256:06777e8c365f86d11febc4ad5e916e82272718711ebf608531370b0cd2c6e4e4",
+  "primary_only": true,
+  "qualification": "Diagnostic sample sizes are below ADR-17 requirements; these seeds appear once in the subsequent full campaign.",
+  "registration": {
+    "delta_per_endpoint": 0.0020833333333333333,
+    "effects": {
+      "moderate": 1.0,
+      "null": 0.0,
+      "small": 0.35
+    },
+    "genes": 48,
+    "null_studies": 30,
+    "planted_studies_per_amplitude": 20,
+    "regime_names": [
+      "S-I",
+      "S-P",
+      "P-P",
+      "unbalanced"
+    ],
+    "study_seed": 7146391
+  },
+  "strata": {
+    "P-P.moderate": {
+      "any_discovery": 20,
+      "ci_coverage": 0.95625,
+      "completed": 20,
+      "directional_power": 1.0,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 960,
+      "mean_observed_fdp": 0.03222222222222222,
+      "solver": "edger_v4",
+      "studies": 20,
+      "study_metrics_sha256": "b2290bf1060dc270af8a9a2be4357d9b0c2bfe419f15f3339cacb35a0bec52ff",
+      "upper": 0.658098954712517,
+      "versions": {
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    },
+    "P-P.null": {
+      "any_discovery": 0,
+      "ci_coverage": 0.9569444444444445,
+      "completed": 30,
+      "directional_power": null,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 1440,
+      "mean_observed_fdp": 0.0,
+      "solver": "edger_v4",
+      "studies": 30,
+      "study_metrics_sha256": "a773476eebda85048aef887dc19dd6aca712556cfd746bc5060a2bcc024d506c",
+      "upper": 0.18599833711878228,
+      "versions": {
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    },
+    "P-P.small": {
+      "any_discovery": 13,
+      "ci_coverage": 0.9572916666666667,
+      "completed": 20,
+      "directional_power": 0.1875,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 960,
+      "mean_observed_fdp": 0.0125,
+      "solver": "edger_v4",
+      "studies": 20,
+      "study_metrics_sha256": "db5bedc85f54c0ef0bbbdb003228becadd00f6019df6c36372267c63448beaec",
+      "upper": 0.6386274698330208,
+      "versions": {
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    },
+    "S-I.moderate": {
+      "any_discovery": 20,
+      "ci_coverage": 0.9458333333333333,
+      "completed": 20,
+      "directional_power": 0.60625,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 960,
+      "mean_observed_fdp": 0.050595238095238096,
+      "solver": "edger_v4",
+      "studies": 20,
+      "study_metrics_sha256": "6e6ec3db153c0de21bc588c5d30699675bf397fcd4b817892e9dd5598fccd102",
+      "upper": 0.6771140492707977,
+      "versions": {
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    },
+    "S-I.null": {
+      "any_discovery": 1,
+      "ci_coverage": 0.9611111111111111,
+      "completed": 30,
+      "directional_power": null,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 1440,
+      "mean_observed_fdp": 0.03333333333333333,
+      "solver": "edger_v4",
+      "studies": 30,
+      "study_metrics_sha256": "a038ef8da7ed3e62803880701613d4cc459fd1b02107dc49a889ad84ffb808b0",
+      "upper": 0.24832523894876582,
+      "versions": {
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    },
+    "S-I.small": {
+      "any_discovery": 5,
+      "ci_coverage": 0.9479166666666666,
+      "completed": 20,
+      "directional_power": 0.025,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 960,
+      "mean_observed_fdp": 0.09,
+      "solver": "edger_v4",
+      "studies": 20,
+      "study_metrics_sha256": "be29592404977edb2d1b1f003686a4036b5d529b53a82aaa178519fbd207e542",
+      "upper": 0.7452749319826721,
+      "versions": {
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    },
+    "S-P.moderate": {
+      "any_discovery": 20,
+      "ci_coverage": 0.9510416666666667,
+      "completed": 20,
+      "directional_power": 0.99375,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 960,
+      "mean_observed_fdp": 0.05777777777777778,
+      "solver": "edger_v4",
+      "studies": 20,
+      "study_metrics_sha256": "10ee3ea85d0348eef882480863b11cb4a0ea304ec3e9453b1b323793ab47417e",
+      "upper": 0.6833191123320851,
+      "versions": {
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    },
+    "S-P.null": {
+      "any_discovery": 2,
+      "ci_coverage": 0.9590277777777778,
+      "completed": 30,
+      "directional_power": null,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 1440,
+      "mean_observed_fdp": 0.06666666666666667,
+      "solver": "edger_v4",
+      "studies": 30,
+      "study_metrics_sha256": "ae3a546feb16f77cffaa4200795e3b81334ae8e0814a09893a8dd7f365ce7877",
+      "upper": 0.30041707996671346,
+      "versions": {
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    },
+    "S-P.small": {
+      "any_discovery": 7,
+      "ci_coverage": 0.9583333333333334,
+      "completed": 20,
+      "directional_power": 0.075,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 960,
+      "mean_observed_fdp": 0.0375,
+      "solver": "edger_v4",
+      "studies": 20,
+      "study_metrics_sha256": "fcc87239ac57120670228d0161ac6d2c248c4ebc022fe3550bc66727472a1c1a",
+      "upper": 0.6729270381733519,
+      "versions": {
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    },
+    "unbalanced.moderate": {
+      "any_discovery": 20,
+      "ci_coverage": 0.953125,
+      "completed": 20,
+      "directional_power": 0.98125,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 960,
+      "mean_observed_fdp": 0.042222222222222223,
+      "solver": "dreamlet",
+      "studies": 20,
+      "study_metrics_sha256": "3a13e1f895306a0a90785aa94293ae20f7242a5e2d9ba7263de553a879997142",
+      "upper": 0.6675002038704116,
+      "versions": {
+        "dreamlet": "1.10.0",
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    },
+    "unbalanced.null": {
+      "any_discovery": 0,
+      "ci_coverage": 0.9506944444444444,
+      "completed": 30,
+      "directional_power": null,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 1440,
+      "mean_observed_fdp": 0.0,
+      "solver": "dreamlet",
+      "studies": 30,
+      "study_metrics_sha256": "82a273a8f02575f2499e4bd7ec917f0068f421e6996a307fcc79de5e8e1edc05",
+      "upper": 0.18599833711878228,
+      "versions": {
+        "dreamlet": "1.10.0",
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    },
+    "unbalanced.small": {
+      "any_discovery": 9,
+      "ci_coverage": 0.9666666666666667,
+      "completed": 20,
+      "directional_power": 0.10625,
+      "endpoint_gate_met": false,
+      "failed_genes": 0,
+      "failures": [],
+      "fitted_genes": 960,
+      "mean_observed_fdp": 0.0,
+      "solver": "dreamlet",
+      "studies": 20,
+      "study_metrics_sha256": "39f5538e7b0b5b6316108d3fb5407a4e4f133862e1d8acb88443ecda190cb4eb",
+      "upper": 0.6250859711470741,
+      "versions": {
+        "dreamlet": "1.10.0",
+        "edgeR": "4.10.7",
+        "limma": "3.68.5"
+      }
+    }
+  },
+  "study_count": 280
+}

@@ -18,6 +18,7 @@ from devbench.platform.adaptive_workflow_state import (
     InputLink,
 )
 from devharness_controlled.native_contracts import (
+    M2_WAVE3_IMAGES,
     SCCODA_VERSIONS,
     nb_countsplit_kernel_images,
     nb_fit_kernel_images,
@@ -129,8 +130,13 @@ def _require_image(
         if executor.mounted_image_id not in pathway_kernel_images():
             raise PermissionError("Tier A requires a pinned pathway runtime")
         return
-    if operation == _SCCODA and executor.mounted_image_id not in sccoda_kernel_images():
-        raise PermissionError("Tier A requires a pinned scCODA runtime")
+    if operation == _SCCODA:
+        # Explicit historical runtimes can replay their reviewed v1 workflow.
+        if executor.mounted_image_id not in sccoda_kernel_images() | frozenset(
+            M2_WAVE3_IMAGES.values()
+        ):
+            raise PermissionError("Tier A requires a pinned scCODA runtime")
+        return
     if operation == DONOR_TRAJECTORY:
         trajectory_images = (
             reviewed_trajectory_kernel_images()

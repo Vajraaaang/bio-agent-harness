@@ -180,3 +180,54 @@ def raw_primary(
         filtered_genes=int(sum(codes == 1)),
         solver_version=evidence["solver_version"],
     )
+
+
+def population_profiles(
+    source, obs, selected, cell_level, scratch, population_arms=None
+):
+    """Sum selected cells into specimens and retain the full specimen roster."""
+    by = ["donor", "condition", "sample"]
+    units = obs.drop_duplicates(by).loc[:, by].reset_index(drop=True)
+    if population_arms:
+        units = (
+            units[["donor", "sample"]]
+            .drop_duplicates()
+            .merge(pd.DataFrame({"condition": population_arms}), how="cross")[by]
+        )
+    keys = pd.MultiIndex.from_frame(units)
+    codes = keys.get_indexer(pd.MultiIndex.from_frame(obs[by]))
+    n, g = source.shape
+    if len(units) * g * 24 > MAX_MATRIX_BYTES or (
+        cell_level and int(selected.sum()) * g * 32 > MAX_MATRIX_BYTES
+    ):
+        raise ValueError("B1 matrix exceeds the admitted memory budget")
+    sums = np.zeros((len(units), g), dtype="<f8")
+    sizes = np.bincount(codes[selected], minlength=len(units))
+    offset = 0
+    source.validate_sparse_storage()
+    with (scratch / "cells.bin").open("wb") as handle:
+        for block in source.iter_rows():
+            stop = offset + block.n_obs
+            validate_counts(block.X)
+            keep = selected[offset:stop]
+            local = codes[offset:stop][keep]
+            x = block.X[keep]
+            for k in np.unique(local):
+                sums[k] += np.asarray(
+                    x[local == k].sum(axis=0, dtype=np.float64)
+                ).ravel()
+            if cell_level and len(local):
+                dense = x.toarray() if hasattr(x, "toarray") else x
+                np.asarray(dense, dtype="<f8").tofile(handle)
+            offset = stop
+    libraries = sums.sum(axis=1)
+    if offset != n or np.any(libraries >= 2**53):
+        raise ValueError("B1 pseudobulk counts exceed exact accumulation bounds")
+    units["cell_count"] = sizes
+    units["library_size"] = libraries.astype(np.int64)
+    units["profile_status"] = np.select(
+        [sizes == 0, libraries == 0],
+        ["absent_population", "measured_zero"],
+        default="observed",
+    )
+    return units, sums, codes

@@ -106,3 +106,30 @@ def wave2_outputs(operation):
     if operation == "scrna_nb_countsplit":
         ports.update(("clustering_counts", "inference_counts"))
     return ports
+
+
+# Wave-three adapters expose a per-operation parameter model and run_m2.
+# Each adapter emits result.json and plot_sidecar.json. Receipts bind their
+# input_sha256 mapping, operation, calibration_status and clinical release flag.
+WAVE3_KERNELS = {
+    "scrna_pseudobulk_dreamlet": "rna_kernels.scrna_pseudobulk_de",
+    "scrna_nebula_glmm": "rna_kernels.scrna_pseudobulk_de",
+    "scrna_lemur_de": "rna_kernels.scrna_pseudobulk_de",
+    "scrna_milo_da": "rna_kernels.mounted_milo",
+    "scrna_milode": "rna_kernels.mounted_milo",
+    "scrna_sccoda": "rna_kernels.scrna_composition",
+    "scrna_propeller": "rna_kernels.scrna_propeller",
+}
+WAVE3_AXES = {
+    op: "B1" if module.endswith("scrna_pseudobulk_de") else "B3"
+    for op, module in WAVE3_KERNELS.items()
+}
+KERNEL_AXES.update(WAVE3_AXES)
+
+
+def wave3_purpose_allowed(name, params, purpose):
+    if purpose == "confirmatory":
+        return False
+    if name == "scrna_milo_da" and params.get("method") == "pertpy":
+        return purpose == "method_benchmark"
+    return True

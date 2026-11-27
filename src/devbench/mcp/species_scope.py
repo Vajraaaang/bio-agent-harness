@@ -88,6 +88,10 @@ def h5ad_scope(stream, until):
 def require_within_species(name, bindings):
     if name not in {
         "bulk_de",
+        "scrna_pseudobulk_dreamlet",
+        "scrna_nebula_glmm",
+        "scrna_lemur_de",
+        "scrna_milode",
         "scrna_clusterde",
         "scrna_cadet",
         "scrna_nb_countsplit",
