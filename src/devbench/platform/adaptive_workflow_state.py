@@ -28,7 +28,16 @@ BasisKind = Literal[
 RevisionReason = Literal[
     "diagnostic_revisit", "method_change", "design_change", "retry", "claim_revision"
 ]
-RetirementReason = Literal["irrelevant", "duplicate", "superseded", "scope_change"]
+RetirementReason = Literal[
+    "irrelevant", "duplicate", "superseded", "scope_change", "falsified"
+]
+BranchKind = Literal[
+    "primary",
+    "sensitivity",
+    "competing_hypothesis",
+    "method_benchmark",
+    "exploratory_scratch",
+]
 
 
 class BasisUse(AdaptiveRecord):
@@ -126,6 +135,11 @@ class InputLink(AdaptiveRecord):
 class AdaptiveStep(AdaptiveRecord):
     step_id: Identity
     branch_id: Identity
+    aim_id: Identity | None = Field(default=None, exclude_if=lambda v: v is None)
+    branch_kind: BranchKind | None = Field(default=None, exclude_if=lambda v: v is None)
+    representation_id: Identity | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     operation_id: Identity
     profile: ProcedureProfile
     environment_sha256: Digest
@@ -447,25 +461,41 @@ class _State:
         self._taint(versions)
         return True
 
+    def _apply_graph_invalidation(self, record):
+        for step, use in record["steps"]:
+            if step not in self.nodes:
+                # Frozen plugin plans may precede local step registration.
+                continue
+            key = step, self.generations[step]
+            if use == "compute":
+                self.tombstones[key] = record["reason"]
+                self.generations[step] += 1
+            else:
+                self.claim_stale[key] = record["reason"]
+        for version, status in record["artifacts"]:
+            if status == "retain" and version not in self.stale_versions:
+                self.comparison_versions.add(version)
+            elif status == "stale":
+                self.comparison_versions.discard(version)
+                self.stale_versions.add(version)
+
     def apply(self, event, record):
-        if event == "basis":
-            self._apply_basis(record)
-        elif event == "artifact":
-            self._apply_artifact(record)
-        elif event == "step":
-            self._apply_step(record)
-        elif event == "retire":
-            self._apply_retirement(record)
-        elif event == "hold":
-            self._apply_hold(record)
-        elif event == "sweep":
+        handlers = {
+            "graph_invalidation": self._apply_graph_invalidation,
+            "basis": self._apply_basis,
+            "artifact": self._apply_artifact,
+            "step": self._apply_step,
+            "retire": self._apply_retirement,
+            "hold": self._apply_hold,
+            "outcome": self._apply_outcome,
+            "controller": self._apply_controller,
+        }
+        if event == "sweep":
             self.sweeps[record["sweep_id"]] = record["members"]
         elif event == "dispatch":
             self.dispatches[record["token"]["attempt_id"]] = record
-        elif event == "outcome":
-            self._apply_outcome(record)
-        elif event == "controller":
-            self._apply_controller(record)
+        elif event in handlers:
+            handlers[event](record)
         else:
             raise OperationConflict("Unknown adaptive authority event")
 
@@ -480,7 +510,11 @@ class _State:
     def _apply_basis(self, record):
         key = record["basis_id"]
         old = self.basis.get(key)
-        self.basis[key] = record
+        self.basis[key] = {
+            k: v for k, v in record.items() if k not in {"graph_managed", "reason"}
+        }
+        if record.get("graph_managed"):
+            return
         if old is None or old["sha256"] == record["sha256"]:
             return
         seeds = [
@@ -502,19 +536,21 @@ class _State:
 
     def _apply_step(self, record):
         node = AdaptiveStep.model_validate(record["step"])
-        if node.step_id in self.nodes:
+        if node.step_id in self.nodes and not record.get("graph_managed"):
             self.invalidate(
                 [(node.step_id, "compute")],
                 record["reason"],
                 retain_comparisons=record["reason"] == "diagnostic_revisit",
             )
-        else:
+        elif node.step_id not in self.nodes:
             self.generations[node.step_id] = 1
         self.nodes[node.step_id] = node
 
     def _apply_retirement(self, record):
         branch = record["branch_id"]
-        self.retired[branch] = record
+        self.retired[branch] = {k: v for k, v in record.items() if k != "graph_managed"}
+        if record.get("graph_managed"):
+            return
         members = {
             step for step, node in self.nodes.items() if node.branch_id == branch
         }

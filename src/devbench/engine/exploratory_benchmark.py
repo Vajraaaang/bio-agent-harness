@@ -236,7 +236,7 @@ def _step_identity(state, node):
 def _partition_manifest(db, partition, plan):
     if partition.lineage != "partition-" + plan.cohort_sha256:
         raise PermissionError("Benchmark cohort differs from the admitted partition")
-    record = _lookup(db, partition.lineage, "partition-manifest")
+    record = partition.current_manifest(db)
     if record is None or record["record"]["event"] != "partition_sealed":
         raise OperationBlocked("exploratory_benchmark_partition_not_sealed")
     return record

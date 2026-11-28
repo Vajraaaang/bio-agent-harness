@@ -41,6 +41,164 @@ SCHEMA = {
         "scientific_records(lineage_id,revision))"
     ),
 }
+EPISTEMIC_SCHEMA = {
+    "investigation_inputs": """CREATE TABLE investigation_inputs (
+    lineage_id TEXT NOT NULL,
+    input_id TEXT NOT NULL,
+    artifact_version_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    file_kind TEXT NOT NULL CHECK(file_kind IN (
+        'expression','metadata','reference','manifest','spatial'
+    )),
+    investigation_role TEXT NOT NULL CHECK(investigation_role IN (
+        'primary_cohort','reference_atlas','gene_set_collection',
+        'ligand_receptor_resource','external_replication_cohort',
+        'genotype_panel','prior_study_table','follow_up_experiment'
+    )),
+    data_classification TEXT NOT NULL CHECK(data_classification IN (
+        'synthetic','public','private','clinical','unclassified'
+    )),
+    count1_status TEXT NOT NULL CHECK(count1_status IN (
+        'verified','suspect_transform','override_verified','not_counts','not_applicable'
+    )),
+    registered_revision INTEGER NOT NULL,
+    registered_at_ns INTEGER NOT NULL,
+    metadata_json TEXT NOT NULL,
+    PRIMARY KEY (lineage_id, input_id),
+    FOREIGN KEY (lineage_id, registered_revision)
+        REFERENCES scientific_records(lineage_id, revision)
+)""",
+    "investigation_metadata": """CREATE TABLE investigation_metadata (
+    lineage_id TEXT PRIMARY KEY,
+    privacy_floor TEXT NOT NULL CHECK(privacy_floor IN (
+        'synthetic','public','private','clinical'
+    )),
+    clinical_release_allowed INTEGER NOT NULL DEFAULT 0
+        CHECK(clinical_release_allowed = 0),
+    max_aims INTEGER NOT NULL DEFAULT 256 CHECK(max_aims >= 1),
+    max_aim_revisions INTEGER NOT NULL DEFAULT 12 CHECK(max_aim_revisions >= 3),
+    max_steps INTEGER NOT NULL DEFAULT 4096 CHECK(max_steps >= 64),
+    updated_revision INTEGER NOT NULL
+)""",
+    "representation_vault": """CREATE TABLE representation_vault (
+    lineage_id TEXT NOT NULL,
+    version_id TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    representation_class TEXT NOT NULL CHECK(representation_class IN (
+        'raw_reads_or_droplets',
+        'count_1_raw_counts',
+        'ambient_adjusted_counts',
+        'size_factor_normalized',
+        'integrated_latent_or_graph',
+        'spatial_geometry_and_residuals',
+        'aggregated_unit_counts',
+        'derived_summary',
+        'metadata_only',
+        'reference_only'
+    )),
+    biological_unit TEXT NOT NULL,
+    unit_membership_sha256 TEXT NOT NULL,
+    learned_scope TEXT NOT NULL CHECK(learned_scope IN (
+        'none','partition_only','full_cohort','unknown'
+    )),
+    epistemic_tier TEXT NOT NULL CHECK(epistemic_tier IN (
+        'custody','exploratory','diagnostic','calibrated','confirmatory'
+    )),
+    claim_tier TEXT NOT NULL CHECK(claim_tier IN (
+        'none','L1_execution_verified','L2_statistically_calibrated','L3_scientifically_supported'
+    )),
+    storage_uri TEXT NOT NULL,
+    stale INTEGER NOT NULL DEFAULT 0 CHECK(stale IN (0, 1)),
+    comparison_retained INTEGER NOT NULL DEFAULT 0 CHECK(comparison_retained IN
+        (0, 1)),
+    producer_step_id TEXT,
+    producer_generation INTEGER,
+    created_revision INTEGER NOT NULL,
+    PRIMARY KEY (lineage_id, version_id)
+)""",
+    "aim_epistemic_state": """CREATE TABLE aim_epistemic_state (
+    lineage_id TEXT NOT NULL,
+    aim_id TEXT NOT NULL,
+    aim_version INTEGER NOT NULL CHECK(aim_version >= 1),
+    inference_class TEXT NOT NULL,
+    epistemic_state TEXT NOT NULL CHECK(epistemic_state IN (
+        'E0','E1','E2','E3','E4','E5','E6','E_ABSTAIN'
+    )),
+    claim_tier TEXT NOT NULL CHECK(claim_tier IN (
+        'none','L1_execution_verified','L2_statistically_calibrated','L3_scientifically_supported'
+    )),
+    ai_critic_verified INTEGER NOT NULL DEFAULT 0 CHECK(ai_critic_verified IN (0, 1)),
+    l3_corroboration_basis TEXT NOT NULL DEFAULT 'none'
+        CHECK(l3_corroboration_basis IN (
+        'none','external_replication','orthogonal_validation','human_expert_panel'
+    )),
+    disposition TEXT CHECK(disposition IN (
+        'awaiting_information','scientific_refusal','provisional_exploratory',
+        'negative_finding','supported_confirmatory'
+    )),
+    primary_branch_id TEXT,
+    invalidated_by_basis TEXT,
+    updated_revision INTEGER NOT NULL,
+    PRIMARY KEY (lineage_id, aim_id)
+)""",
+    "branch_registry": """CREATE TABLE branch_registry (
+    lineage_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
+    aim_id TEXT,
+    branch_kind TEXT NOT NULL CHECK(branch_kind IN (
+        'primary','sensitivity','competing_hypothesis',
+        'method_benchmark','exploratory_scratch'
+    )),
+    parent_branch_id TEXT,
+    status TEXT NOT NULL CHECK(status IN ('active','retired','promoted')),
+    retirement_reason TEXT CHECK(retirement_reason IS NULL OR retirement_reason IN (
+        'falsified','superseded','duplicate','irrelevant','scope_change'
+    )),
+    evidence_sha256 TEXT,
+    updated_revision INTEGER NOT NULL,
+    PRIMARY KEY (lineage_id, branch_id)
+)""",
+    "dependency_edges": """CREATE TABLE dependency_edges (
+    lineage_id TEXT NOT NULL,
+    source_kind TEXT NOT NULL CHECK(source_kind IN (
+        'basis','artifact','step','aim','joint_bh_family'
+    )),
+    source_id TEXT NOT NULL,
+    target_kind TEXT NOT NULL CHECK(target_kind IN (
+        'artifact','step','aim','joint_bh_family','critic_review'
+    )),
+    target_id TEXT NOT NULL,
+    edge_use TEXT NOT NULL CHECK(edge_use IN ('compute','claim','multiplicity')),
+    PRIMARY KEY (lineage_id, source_kind, source_id, target_kind, target_id, edge_use)
+)""",
+    "idx_dep_source": """CREATE INDEX idx_dep_source ON
+        dependency_edges(lineage_id, source_kind, source_id)""",
+    "idx_dep_target": """CREATE INDEX idx_dep_target ON
+        dependency_edges(lineage_id, target_kind, target_id)""",
+    "critic_reviews": """CREATE TABLE critic_reviews (
+    lineage_id TEXT NOT NULL,
+    review_id TEXT NOT NULL,
+    aim_id TEXT NOT NULL,
+    aim_version INTEGER NOT NULL,
+    gate TEXT NOT NULL CHECK(gate IN ('design_promotion_E5','claim_release_E6')),
+    critic_origin TEXT NOT NULL CHECK(critic_origin IN (
+        'deterministic_verifier','ai_critic_review','human_expert_panel','hybrid'
+    )),
+    subject_sha256 TEXT NOT NULL,
+    masked_packet_sha256 TEXT NOT NULL,
+    status TEXT NOT NULL CHECK(status IN (
+        'awaiting_reviews','passed','needs_evidence',
+        'unresolved_disagreement','vetoed','stale_evidence'
+    )),
+    veto_codes_json TEXT NOT NULL,
+    updated_revision INTEGER NOT NULL,
+    PRIMARY KEY (lineage_id, review_id)
+)""",
+}
+
+_V1_VERSION_DDL = SCHEMA["scientific_schema"]
+SCHEMA["scientific_schema"] = _V1_VERSION_DDL.replace("version=1", "version=2")
+
 RECORD_LOOKUP_INDEX = "scientific_records_record_id_kind"
 _RECORD_LOOKUP_SQL = (
     f"CREATE INDEX IF NOT EXISTS {RECORD_LOOKUP_INDEX} "
@@ -92,7 +250,8 @@ DAEMON_SCHEMA = {
         session_id TEXT NOT NULL, plan_id TEXT NOT NULL, plan_sha256 TEXT NOT NULL,
         actor_id TEXT NOT NULL, surface TEXT NOT NULL, auth_method TEXT NOT NULL,
         granted_at_utc TEXT NOT NULL, rationale TEXT NOT NULL,
-        UNIQUE(session_id,plan_id,plan_sha256,actor_id,surface,auth_method,rationale))""",
+        UNIQUE(session_id,plan_id,plan_sha256,actor_id,surface,auth_method,
+        rationale))""",
 }
 # Keep exact v1 DDL readable on an inert connection. A writer upgrades the
 # complete grant table atomically, leaving all existing frozen identities intact.
@@ -188,19 +347,38 @@ def _legacy_approval_schema(found):
     return {}
 
 
+def _projection_schema(connection):
+    projections = dict(
+        connection.execute(
+            "SELECT name,sql FROM sqlite_master WHERE name IN ("
+            + ",".join("?" for _ in EPISTEMIC_SCHEMA)
+            + ")",
+            tuple(EPISTEMIC_SCHEMA),
+        )
+    )
+    if projections and projections != EPISTEMIC_SCHEMA:
+        raise OperationConflict("Incomplete or unsupported epistemic graph schema")
+    return projections
+
+
 def check_schema(connection):
     found = dict(
         connection.execute(
             "SELECT name,sql FROM sqlite_master WHERE name GLOB 'scientific_*'"
         )
     )
-    if not found:
+    projections = _projection_schema(connection)
+    if not found and not projections:
         return False
     # Existing read-only ledgers can predate this performance-only index.
     index = found.pop(RECORD_LOOKUP_INDEX, None)
     if index is not None and index != _RECORD_LOOKUP_SQL.replace("IF NOT EXISTS ", ""):
         raise OperationConflict("Invalid scientific records lookup index")
     expected = dict(SCHEMA)
+    version = 2 if projections else 1
+    expected["scientific_schema"] = (
+        SCHEMA["scientific_schema"] if projections else _V1_VERSION_DDL
+    )
     if _PROJECTION_TABLE in found:
         expected[_PROJECTION_TABLE] = _PROJECTION_SQL
     for extension in (EXECUTION_SCHEMA, DISCLOSURE_SCHEMA, DAEMON_SCHEMA):
@@ -209,7 +387,7 @@ def check_schema(connection):
     expected.update(_legacy_approval_schema(found))
     if found != expected or [
         row[0] for row in connection.execute("SELECT version FROM scientific_schema")
-    ] != [1]:
+    ] != [version]:
         raise OperationConflict("Incomplete or unsupported scientific authority schema")
     if found.keys() & EXECUTION_SCHEMA.keys() and [
         row[0]
@@ -231,12 +409,89 @@ def check_schema(connection):
     return True
 
 
+def _backfill_epistemic_projections(db):
+    from devbench.engine.partition_authority import backfill_partition_graph
+    from devbench.mcp.aims import backfill_critic_requests
+    from devbench.mcp.context import project_artifact, project_input
+    from devbench.mcp.plan_graph import index_plan
+    from devbench.platform.adaptive_workflow import backfill_adaptive_graph
+    from devbench.platform.thesis_aims import backfill_aim_graph
+
+    tables = {
+        r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    for (lineage,) in db.execute("SELECT DISTINCT lineage_id FROM scientific_records"):
+        backfill_adaptive_graph(db, lineage)
+        backfill_aim_graph(db, lineage)
+        backfill_partition_graph(db, lineage)
+    if "mcp_sessions" not in tables:
+        return
+    backfill_critic_requests(db)
+    for row in db.execute("SELECT * FROM mcp_branches"):
+        db.execute(
+            """INSERT INTO branch_registry VALUES (?,?,?,?,?,?,NULL,NULL,?)
+            ON CONFLICT(lineage_id,branch_id) DO NOTHING""",
+            (
+                row["session_id"],
+                row["branch_id"],
+                row["aim_id"],
+                row["branch_kind"],
+                row["parent_branch_id"],
+                row["status"],
+                ScientificAuthority._revision(db, row["session_id"]),
+            ),
+        )
+    for row in db.execute(
+        "SELECT a.*,s.classification AS floor FROM mcp_artifacts a JOIN "
+        "mcp_sessions s USING(session_id)"
+    ):
+        sid = row["session_id"]
+        ref, detail = json.loads(row["ref_json"]), json.loads(row["detail_json"])
+        admission = db.execute(
+            """SELECT revision,payload FROM scientific_records WHERE lineage_id=?
+            AND kind='execution_event' AND
+        json_extract(payload,'$.event')='mcp_input_admitted'
+            AND json_extract(payload,'$.state.artifact_id')=? ORDER BY revision
+        LIMIT 1""",
+            (sid, ref["artifact_id"]),
+        ).fetchone()
+        revision = admission[0] if admission else ScientificAuthority._revision(db, sid)
+        project_artifact(
+            db,
+            sid,
+            ref,
+            row["path"],
+            detail,
+            revision,
+            row["producer_step_id"],
+            stale=row["status"] == "stale",
+        )
+        if admission:
+            # v1 did not retain a wall-clock timestamp. Zero denotes unavailable.
+            project_input(
+                db, sid, ref, detail, row["classification"], row["floor"], revision, 0
+            )
+    if "mcp_frozen_plans" in tables:
+        for row in db.execute("SELECT plan_json FROM mcp_frozen_plans ORDER BY rowid"):
+            index_plan(db, json.loads(row[0]))
+
+
 def install_schema(connection):
     """Caller holds the migration transaction. SQLite DDL rolls back on failure."""
     if not check_schema(connection):
         for sql in SCHEMA.values():
             connection.execute(sql)
-        connection.execute("INSERT INTO scientific_schema VALUES (1)")
+        for statement in EPISTEMIC_SCHEMA.values():
+            connection.execute(statement)
+        connection.execute("INSERT INTO scientific_schema VALUES (2)")
+    elif connection.execute("SELECT version FROM scientific_schema").fetchone()[0] == 1:
+        # Only the singleton version marker has an incompatible v1 CHECK.
+        connection.execute("DROP TABLE scientific_schema")
+        connection.execute(SCHEMA["scientific_schema"])
+        for statement in EPISTEMIC_SCHEMA.values():
+            connection.execute(statement)
+        connection.execute("INSERT INTO scientific_schema VALUES (2)")
+        _backfill_epistemic_projections(connection)
     connection.execute(_RECORD_LOOKUP_SQL)
 
 

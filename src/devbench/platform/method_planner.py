@@ -734,6 +734,8 @@ class ScientificMethodPlanner:
         label_column,
         evaluation_units,
         allow_data_execution=False,
+        cohort_id=None,
+        forensic_evidence_sha256=None,
     ):
         """Materialize the verified cohort in the adaptive evaluator's workspace."""
         from devbench.engine.partition_authority import (
@@ -747,12 +749,30 @@ class ScientificMethodPlanner:
                 "Protected partitioning requires fresh data execution authority"
             )
         backend = self.exploratory_executor(session_id, ledger, ())
-        artifact = self.methods.get("artifact", artifact_id)
-        if artifact["artifact_type"] != "anndata":
-            raise ValueError("Protected partitioning requires a registered H5AD")
+        # Mounted matrices already have a streaming source pin or immutable copy.
+        if backend.zarr_vault.contains(artifact_id):
+            pin = backend.zarr_vault.attestation(artifact_id)
+            source = Path(pin["canonical_path"])
+            with ledger._database() as db:
+                from devbench.engine.partition_authority import embargoed
+
+                if any(
+                    embargoed(db, sha)
+                    for sha in backend.zarr_vault.member_digests(artifact_id, pin)
+                ):
+                    raise PermissionError(
+                        "Protected evaluation content is already embargoed"
+                    )
+            source_sha = artifact_id
+        else:
+            artifact = self.methods.get("artifact", artifact_id)
+            if artifact["artifact_type"] != "anndata":
+                raise ValueError("Protected partitioning requires registered AnnData")
+            source = self.methods.artifact_path(artifact_id)
+            source_sha = artifact["sha256"]
         manifest = materialize_counts(
-            self.methods.artifact_path(artifact_id),
-            artifact["sha256"],
+            source,
+            source_sha,
             provenance,
             verify_provenance=verify_provenance,
             count_path=count_path,
@@ -762,8 +782,19 @@ class ScientificMethodPlanner:
             training_vault=backend.training,
             evaluation_vault=backend.evaluation,
         )
-        partition = PartitionAuthority(ledger, manifest["cohort_sha256"])
-        return partition, manifest, seal_holdout(partition, manifest)
+        partition = PartitionAuthority(
+            ledger,
+            manifest["cohort_sha256"],
+            lineage_id=session_id,
+            cohort_id=cohort_id,
+        )
+        return (
+            partition,
+            manifest,
+            seal_holdout(
+                partition, manifest, forensic_evidence_sha256=forensic_evidence_sha256
+            ),
+        )
 
     def export_scientific_contract(self, session_id):
         """Export the optional companion separately from the six-field record."""

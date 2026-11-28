@@ -662,9 +662,8 @@ class CampaignSelectionInvoker:
                         reservation,
                         error_type=type(error).__name__,
                     )
-        if (
-            campaign["policy"]["kind"] == LOCAL_INTERACTIVE_CODEX
-            and isinstance(error, HarnessResourceInterrupt)
+        if campaign["policy"]["kind"] == LOCAL_INTERACTIVE_CODEX and isinstance(
+            error, HarnessResourceInterrupt
         ):
             status = ledger.get_model_reservation(reservation)["status"]
             state = (
@@ -902,7 +901,7 @@ class AdaptiveController:
         challenger=None,
         review_builder=None,
         literature_handles=(),
-        max_decisions=24,
+        max_decisions=None,
         review_limits=None,
         benchmark_catalog=(),
         thesis_lifecycle=None,
@@ -924,8 +923,10 @@ class AdaptiveController:
                 "Adaptive controller requires trusted campaign and disclosure "
                 "capabilities"
             )
-        if type(max_decisions) is not int or not 2 <= max_decisions <= 24:
-            raise ValueError("Controller engineering ceiling is 2 to 24 decisions")
+        self._use_retained_decision_grant = max_decisions is None
+        max_decisions = 64 if max_decisions is None else max_decisions
+        if type(max_decisions) is not int or max_decisions < 2:
+            raise ValueError("Controller requires a grant of at least two decisions")
         if type(action_catalog) is not dict or len(action_catalog) > 64:
             raise ValueError("Controller requires a bounded admitted action catalog")
         self.action_catalog = {
@@ -1228,6 +1229,10 @@ class AdaptiveController:
             )
         with ledger._database() as db:
             db.execute("BEGIN")
+            if self._use_retained_decision_grant:
+                retained = workflow.controller_state(connection=db)["binding"]
+                if retained:
+                    self.max_decisions = retained["max_decisions"]
             context, _ = self.broker._context_policy(db, self.context_id)
             if (
                 context["role"] != "controller"

@@ -7,16 +7,20 @@ import time
 import uuid
 from contextlib import contextmanager, nullcontext
 from copy import deepcopy
+from typing import get_args
 
 from pydantic import TypeAdapter
 
 from devbench.adaptive.models import AdaptiveRecord as AdaptiveRecord
 from devbench.adaptive.models import ConsumerPurpose as ConsumerPurpose
 from devbench.adaptive.models import Port as Port
+from devbench.core.execution_contracts import RepresentationClass
 from devbench.core.procedure_profile import ProcedureProfile as ProcedureProfile
+from devbench.engine.epistemic_graph import add_edge
 from devbench.engine.partition_authority import PartitionAuthority, embargoed
 from devbench.engine.scientific_authority import (
     _ID,
+    _SHA,
     _check_lineage,
     _matches,
     _row,
@@ -47,6 +51,9 @@ from .adaptive_workflow_state import (
     BasisUse as BasisUse,
 )
 from .adaptive_workflow_state import (
+    BranchKind,
+)
+from .adaptive_workflow_state import (
     Digest as Digest,
 )
 from .adaptive_workflow_state import (
@@ -75,7 +82,7 @@ from .adaptive_workflow_state import (
 )
 
 ADAPTIVE_MODE = "adaptive/1"
-_MAX_STEPS = 512
+_MAX_STEPS = 4096
 RESEARCH_INFERENCE = "admitted_research_inference"
 _RECOVERABLE_BACKENDS = {
     "local_registered_tier_a_1",
@@ -90,6 +97,343 @@ def request_digest(envelope):
 
 def validate_dag(nodes):
     return _validate_dag(nodes, maximum_steps=_MAX_STEPS)
+
+
+_COUNT_MODELS = {
+    "bulk_condition_contrast",
+    "bulk_dtu",
+    "bulk_de",
+    "bulk_nb_de",
+    "pseudobulk_de",
+    "pseudobulk_nb",
+    "scrna_pseudobulk_de",
+    "scrna_pseudobulk",
+    "scrna_pseudobulk_dreamlet",
+    "scrna_nebula_glmm",
+    "scrna_nb_countsplit",
+    "bulk_transcript_usage",
+    "scrna_pseudobulk_contrast",
+    "scrna_countsplit_confirmation",
+}
+_CONTINUOUS_CLASSES = {
+    "size_factor_normalized",
+    "integrated_latent_or_graph",
+    "spatial_geometry_and_residuals",
+}
+
+
+def admit_representation(
+    operation, representation, *, learned_scope="none", held_out=False
+):
+    """Reject class-incompatible requests before a backend is selected."""
+    if held_out and learned_scope in {"full_cohort", "unknown"}:
+        raise OperationBlocked("adaptive_held_out_full_cohort_or_unknown_learned_state")
+    if operation in _COUNT_MODELS and representation in _CONTINUOUS_CLASSES:
+        raise OperationBlocked("adaptive_COUNT-1_measurement_history")
+
+
+_TRANSIENT_FAILURES = frozenset(
+    {
+        "worker_sigkill",
+        "sigkill",
+        "worker_oom_killed",
+        "worker_interrupted",
+        "deadline_exceeded",
+        "plugin_worker_deadline_exceeded",
+        "exploratory_coordinator_interrupted",
+        "tier_a_coordinator_interrupted",
+    }
+)
+_CONTRACT_FAILURES = frozenset(
+    {
+        "syntax_error",
+        "syntaxerror",
+        "import_error",
+        "importerror",
+        "schema_violation",
+        "file_format_mismatch",
+        "missing_column",
+        "cell_type_mismatch",
+        "output_port_mismatch",
+    }
+)
+_SCIENTIFIC_FAILURES = frozenset(
+    {
+        "non_convergence",
+        "nonconvergence",
+        "solver_nonconvergence",
+        "dispersion_nonconvergence",
+        "rank_deficient",
+        "rank_deficient_or_confounded_design",
+        "rank_sensitivity_hold",
+        "q-design",
+        "single_donor_driven_signal",
+        "null_fdr_failure",
+        "critic_veto",
+        "missing_modality",
+    }
+)
+
+
+def _failure_class(reason):
+    code = (reason or "").casefold()
+    if code in _TRANSIENT_FAILURES:
+        return 1
+    if code in _CONTRACT_FAILURES:
+        return 2
+    if code in _SCIENTIFIC_FAILURES:
+        return 3
+    return None
+
+
+_COUNT_HISTORY = frozenset(
+    {
+        "raw",
+        "raw_counts",
+        "counted",
+        "umi_counts",
+        "non_umi_counts",
+        "integer_counts",
+        "pseudobulk",
+        "lane_sum",
+        "count-1",
+    }
+)
+
+
+def _check_count_ancestor(item, step):
+    from devbench.core.contrast_design import (
+        TIER_A_COUNT_REPRESENTATIONS,
+        TIER_A_MOUNTED_COUNT_REPRESENTATIONS,
+    )
+
+    representation = item["representation"]
+    history = tuple(value.casefold() for value in item["measurement_history"])
+    if (
+        representation == "tximport_counts_h5"
+        and history == ("tximport_estimated_counts",)
+        and step.operation_id == "bulk_condition_contrast"
+    ):
+        return
+    if (
+        not history
+        or not set(history) <= _COUNT_HISTORY
+        or representation
+        not in {
+            *TIER_A_COUNT_REPRESENTATIONS,
+            *TIER_A_MOUNTED_COUNT_REPRESENTATIONS,
+            "count_1_raw_counts",
+            "aggregated_unit_counts",
+        }
+    ):
+        raise OperationBlocked("adaptive_COUNT-1_measurement_history")
+
+
+def _step_edges(step):
+    target = ("step", step.step_id)
+    yield "basis", "branch:" + step.branch_id, *target, "compute"
+    for ref in step.basis:
+        yield "basis", ref.basis_id, *target, ref.use
+    for link in step.inputs:
+        yield (
+            "step" if link.source_port else "artifact",
+            link.source_id,
+            *target,
+            link.use,
+        )
+    if step.representation_id:
+        yield "artifact", step.representation_id, *target, "compute"
+    if step.aim_id:
+        use = "compute" if step.primary or step.branch_kind == "primary" else "claim"
+        yield *target, "aim", step.aim_id, use
+
+
+def _index_step(db, lineage, step, revision):
+    for edge in _step_edges(step):
+        add_edge(db, lineage, *edge)
+    branch = db.execute(
+        "SELECT aim_id,branch_kind,status FROM branch_registry WHERE lineage_id=? "
+        "AND branch_id=?",
+        (lineage, step.branch_id),
+    ).fetchone()
+    kind = step.branch_kind or ("primary" if step.primary else "exploratory_scratch")
+    if step.primary and step.aim_id and (branch[1] if branch else kind) != "primary":
+        raise OperationBlocked("adaptive_primary_promotion_requires_e4_or_aim_revision")
+    if branch is None:
+        _insert_branch(db, lineage, step.branch_id, step.aim_id, kind, None, revision)
+    elif (
+        branch[2] == "retired"
+        or (step.branch_kind and step.branch_kind != branch[1])
+        or (step.aim_id and branch[0] and branch[0] != step.aim_id)
+    ):
+        raise OperationBlocked("adaptive_branch_scope_mismatch")
+
+
+def _insert_branch(db, lineage, identity, aim, kind, parent, revision):
+    if (
+        aim
+        and kind == "primary"
+        and db.execute(
+            "SELECT 1 FROM branch_registry WHERE lineage_id=? AND aim_id=? AND "
+            "branch_kind='primary' AND status!='retired'",
+            (lineage, aim),
+        ).fetchone()
+    ):
+        raise OperationBlocked("adaptive_existing_primary_branch")
+    db.execute(
+        "INSERT INTO branch_registry VALUES(?,?,?,?,?,'active',NULL,NULL,?)",
+        (lineage, identity, aim, kind, parent, revision),
+    )
+    if aim and kind == "primary":
+        db.execute(
+            "UPDATE aim_epistemic_state SET primary_branch_id=?,updated_revision=? "
+            "WHERE lineage_id=? AND aim_id=?",
+            (identity, revision, lineage, aim),
+        )
+
+
+def _index_artifact(
+    db,
+    lineage,
+    item,
+    revision,
+    *,
+    producer=(None, None),
+    basis=(),
+    parents=(),
+    stale=False,
+    comparison=False,
+):
+    version = item["version_id"]
+    rep = item.get("representation_class") or item["representation"]
+    if rep not in get_args(RepresentationClass):
+        # Legacy wire representations carry their own dispatch contracts.
+        rep = "derived_summary"
+    source_step, generation = producer
+    claim_tier = "L1_execution_verified" if source_step else "none"
+    db.execute(
+        "INSERT INTO representation_vault VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            lineage,
+            version,
+            item["sha256"],
+            rep,
+            item["biological_unit"],
+            item["unit_membership_sha256"],
+            item.get("learned_scope", "none"),
+            "exploratory" if source_step else "custody",
+            claim_tier,
+            "sha256:" + item["sha256"],
+            int(stale),
+            int(comparison and not stale),
+            source_step,
+            generation,
+            revision,
+        ),
+    )
+    for key in basis:
+        add_edge(db, lineage, "basis", key, "artifact", version)
+    for parent in parents:
+        add_edge(db, lineage, "artifact", parent, "artifact", version)
+    if source_step:
+        add_edge(db, lineage, "step", source_step, "artifact", version)
+
+
+def _legacy_graph_revisions(db, lineage):
+    revisions = {}
+    for row in db.execute(
+        "SELECT revision,payload FROM scientific_records WHERE lineage_id=? AND "
+        "kind='adaptive_event' ORDER BY revision",
+        (lineage,),
+    ):
+        event = json.loads(row[1])
+        body = event["state"]
+        if event["event"] == "artifact":
+            revisions[body["artifact"]["version_id"]] = row[0]
+        elif event["event"] == "outcome":
+            for item in body["outputs"].values():
+                revisions[item["version_id"]] = row[0]
+        elif event["event"] == "step":
+            revisions[("step", body["step"]["step_id"])] = row[0]
+        elif event["event"] == "retire":
+            revisions[("branch", body["branch_id"])] = row[0]
+    return revisions
+
+
+def backfill_adaptive_graph(db, lineage):
+    """Reconstruct v2 indexes from digest-verified v1 events in revision order."""
+    state, _ = load_scientific_projection(
+        db,
+        lineage,
+        "adaptive",
+        initial=_State,
+        apply=_State.apply_verified,
+        restore=_State.from_checkpoint,
+    )
+    revisions = _legacy_graph_revisions(db, lineage)
+    by_branch = {}
+    for step in state.nodes.values():
+        by_branch.setdefault(step.branch_id, []).append(step)
+    # Rebuild one retired branch at a time before admitting the live primaries.
+    for key, record in state.retired.items():
+        for step in by_branch.pop(key, ()):
+            _index_step(db, lineage, step, revisions[("step", step.step_id)])
+        db.execute(
+            "UPDATE branch_registry SET status='retired', retirement_reason=?, "
+            "evidence_sha256=?, updated_revision=? WHERE lineage_id=? AND "
+            "branch_id=?",
+            (
+                record["reason"],
+                record["evidence_sha256"],
+                revisions[("branch", key)],
+                lineage,
+                key,
+            ),
+        )
+    for steps in by_branch.values():
+        for step in steps:
+            _index_step(db, lineage, step, revisions[("step", step.step_id)])
+    for version, (artifact, producer) in state.artifacts.items():
+        _index_artifact(
+            db,
+            lineage,
+            artifact,
+            revisions[version],
+            producer=producer or (None, None),
+            basis=state.sources.get(version, ()),
+            parents=state.derived_parents.get(version, ()),
+            stale=version in state.stale_versions,
+            comparison=version in state.comparison_versions,
+        )
+        if producer:
+            envelope = state.dispatches[state.latest[producer]["attempt_id"]][
+                "envelope"
+            ]
+            _index_output_ancestry(db, lineage, version, envelope)
+
+
+def _index_output_ancestry(db, lineage, version, envelope):
+    for key, ref in envelope["basis"].items():
+        add_edge(db, lineage, "basis", key, "artifact", version, ref["use"])
+    # Frozen pins bind the real generation, even if a later step is revised
+    # to consume a different input.
+    uses = {link["port"]["name"]: link["use"] for link in envelope["step"]["inputs"]}
+    for pin in envelope["pins"]:
+        add_edge(
+            db,
+            lineage,
+            "artifact",
+            pin["version_id"],
+            "artifact",
+            version,
+            uses[pin["port"]],
+        )
+
+
+def _replay_rows(db, query, parameters):
+    cursor = db.execute(query, parameters)
+    while chunk := cursor.fetchmany(256):
+        yield from chunk
 
 
 def _sealed_nb_input(step, link, artifact):
@@ -156,6 +500,16 @@ class AdaptiveWorkflow:
         )
 
     def _event(self, db, event, state, *, projection=None):
+        db.execute("SAVEPOINT adaptive_graph_event")
+        try:
+            return self._append_graph_event(db, event, state, projection)
+        except BaseException:
+            db.execute("ROLLBACK TO adaptive_graph_event")
+            raise
+        finally:
+            db.execute("RELEASE adaptive_graph_event")
+
+    def _append_graph_event(self, db, event, state, projection):
         prior, head = self._projection(db) if projection is None else projection
         if event == "controller":
             previous = prior.controller
@@ -175,7 +529,10 @@ class AdaptiveWorkflow:
             if len(state["decisions"]) > count:
                 change["decision"] = state["decisions"][-1]
             state = change
-        return append_scientific_projection_event(
+        managed = state.get("graph_managed", False)
+        if event in {"basis", "step", "retire"}:
+            state = {**state, "graph_managed": True}
+        revision = append_scientific_projection_event(
             self.authority,
             db,
             self.lineage_id,
@@ -188,6 +545,94 @@ class AdaptiveWorkflow:
                 "state_sha256": request_digest(state),
             },
             head.snapshot(prior.checkpoint_state),
+        )
+
+        if event in {"basis", "step", "retire"} and not managed:
+            self._invalidate_change(db, prior, event, state)
+        self._index_graph_event(db, prior, event, state, revision)
+        return self.authority._revision(db, self.lineage_id)
+
+    def _index_graph_event(self, db, prior, event, state, revision):
+        if event == "step":
+            step = AdaptiveStep.model_validate(state["step"])
+            if old := prior.nodes.get(step.step_id):
+                for edge in set(_step_edges(old)) - set(_step_edges(step)):
+                    db.execute(
+                        "DELETE FROM dependency_edges WHERE lineage_id=? AND "
+                        "source_kind=? AND source_id=? AND target_kind=? AND "
+                        "target_id=? AND edge_use=?",
+                        (self.lineage_id, *edge),
+                    )
+            _index_step(db, self.lineage_id, step, revision)
+        elif event == "artifact":
+            _index_artifact(
+                db,
+                self.lineage_id,
+                state["artifact"],
+                revision,
+                basis=state["basis"],
+                parents=state.get("parents", ()),
+            )
+        elif event == "outcome":
+            envelope = prior.dispatches[state["attempt_id"]]["envelope"]
+            for item in state["outputs"].values():
+                _index_artifact(
+                    db,
+                    self.lineage_id,
+                    item,
+                    revision,
+                    producer=(envelope["step"]["step_id"], envelope["generation"]),
+                )
+                _index_output_ancestry(
+                    db, self.lineage_id, item["version_id"], envelope
+                )
+        elif event == "retire":
+            db.execute(
+                "UPDATE branch_registry SET "
+                "status='retired',retirement_reason=?,evidence_sha256=?, "
+                "updated_revision=? WHERE lineage_id=? AND branch_id=?",
+                (
+                    state["reason"],
+                    state["evidence_sha256"],
+                    revision,
+                    self.lineage_id,
+                    state["branch_id"],
+                ),
+            )
+
+    def _invalidate_change(self, db, prior, event, body):
+        from devbench.engine.epistemic_graph import propagate_invalidation
+
+        if event == "basis":
+            identity = body["basis_id"]
+            old = prior.basis.get(identity)
+            if not old or old["sha256"] == body["sha256"]:
+                return
+            seeds = [("basis", identity, "compute")]
+            reason = body.get("reason") or body["kind"] + "_corrected"
+            revoke = identity.startswith("donor-forensics:")
+            retain = reason == "diagnostic_revisit" and not revoke
+        elif event == "step":
+            if body["reason"] is None:
+                return
+            seeds = [("step", body["step"]["step_id"], "compute")]
+            reason = body["reason"]
+            retain = reason == "diagnostic_revisit"
+            revoke = False
+        else:
+            seeds = [("basis", "branch:" + body["branch_id"], "compute")]
+            reason = body["reason"]
+            revoke = reason == "scope_change" or (
+                reason == "falsified" and body.get("data_integrity", False)
+            )
+            retain = not revoke
+        propagate_invalidation(
+            db,
+            self.lineage_id,
+            seeds,
+            reason,
+            retain_comparisons=retain,
+            revoke_comparisons=revoke,
         )
 
     def _mutate(self, event, record, validate, expected_revision, *, connection=None):
@@ -210,6 +655,18 @@ class AdaptiveWorkflow:
                     "Adaptive mutation requires its current scientific lineage revision"
                 )
             projection = self._projection(db)
+            if (event == "step" and record["reason"] is None) or event == "sweep":
+                limit = db.execute(
+                    "SELECT max_steps FROM investigation_metadata WHERE lineage_id=?",
+                    (self.lineage_id,),
+                ).fetchone()
+                needed = (
+                    len(record["members"])
+                    if event == "sweep"
+                    else len(projection[0].nodes) + 1
+                )
+                if needed > (limit[0] if limit else _MAX_STEPS):
+                    raise OperationBlocked("adaptive_step_budget_extension_required")
             validate(projection[0])
             if event == "artifact" and record.get("parents"):
                 self._validate_artifact_parents(db, projection[0], record["parents"])
@@ -217,19 +674,56 @@ class AdaptiveWorkflow:
                 self._check_revision_budget(db, projection[0], record)
             return self._event(db, event, record, projection=projection)
 
+    def _failed_step_revision(self, db, state, record, current, classification):
+        step_id = record["step"]["step_id"]
+        attempt = state.dispatches[current["attempt_id"]]
+        receipt = self.authority._checked_attempt(db, attempt["token"])
+        if current["receipt_sha256"] != record["evidence_sha256"]:
+            raise OperationBlocked("adaptive_recovery_requires_exact_failure_receipt")
+        previous = state.nodes[step_id].model_dump(mode="json")
+        reason = record["reason"]
+        if classification == 1:
+            if receipt["cleanup_state"] != "confirmed":
+                raise OperationBlocked("adaptive_retry_requires_confirmed_cleanup")
+            if reason != "retry" or record["step"] != previous:
+                raise OperationBlocked("infrastructure_retry_requires_unchanged_step")
+        elif classification == 2:
+            if (
+                reason not in {"diagnostic_revisit", "method_change"}
+                or record["step"] == previous
+            ):
+                raise OperationBlocked("adaptive_contract_repair_requires_revised_step")
+        elif (
+            reason not in {"design_change", "method_change", "claim_revision"}
+            or not record.get("actor")
+            or record["step"] == previous
+        ):
+            raise OperationBlocked(
+                "adaptive_scientific_failure_requires_attributed_pivot"
+            )
+
     def _check_revision_budget(self, db, state, record):
         step_id = record["step"]["step_id"]
-        reasons = [
-            row[0]
-            for row in db.execute(
-                "SELECT json_extract(payload,'$.state.reason') FROM scientific_records "
+        current = state.outcome(step_id)
+        classification = current and current.get("failure_class")
+        if classification is None and current and current["status"] == "failed":
+            classification = _failure_class(current["reason"])
+        if classification:
+            self._failed_step_revision(db, state, record, current, classification)
+            record["recovery_class"] = classification
+        history = list(
+            db.execute(
+                "SELECT json_extract(payload,'$.state.reason'), "
+                "json_extract(payload,'$.state.recovery_class') "
+                "FROM scientific_records "
                 "WHERE lineage_id=? AND kind='adaptive_event' "
                 "AND json_extract(payload,'$.event')='step' "
                 "AND json_extract(payload,'$.state.step.step_id')=? "
                 "AND json_extract(payload,'$.state.reason') IS NOT NULL",
                 (self.lineage_id, step_id),
             )
-        ]
+        )
+        reasons = [reason for reason, _ in history]
         if record["reason"] == "retry":
             if record["step"] != state.nodes[step_id].model_dump(mode="json"):
                 raise OperationBlocked("infrastructure_retry_requires_unchanged_step")
@@ -237,7 +731,20 @@ class AdaptiveWorkflow:
                 raise OperationBlocked(
                     "unchanged_infrastructure_retry_budget_exhausted",
                 )
-        elif sum(reason != "retry" for reason in reasons) >= 3:
+        elif classification in {2, 3}:
+            if classification == 2:
+                limit = 5 if state.nodes[step_id].oci_method_version_id else 2
+                exhausted = "adaptive_contract_repair_budget_exhausted"
+            else:
+                limit = db.execute(
+                    "SELECT coalesce((SELECT max_aim_revisions "
+                    "FROM investigation_metadata WHERE lineage_id=?),12)",
+                    (self.lineage_id,),
+                ).fetchone()[0]
+                exhausted = "scientific_revision_budget_exhausted"
+            if sum(kind == classification for _, kind in history) >= limit:
+                raise OperationBlocked(exhausted)
+        elif not classification and sum(reason != "retry" for reason in reasons) >= 3:
             raise OperationBlocked("scientific_revision_budget_exhausted")
 
     def record_basis(
@@ -246,6 +753,7 @@ class AdaptiveWorkflow:
         kind: BasisKind,
         sha256: Digest,
         *,
+        reason=None,
         expected_revision=None,
         connection=None,
     ):
@@ -254,12 +762,27 @@ class AdaptiveWorkflow:
         )
 
         def validate(state):
+            if (
+                basis_id.startswith("input:")
+                and basis_id in state.basis
+                and state.basis[basis_id]["sha256"] != sha256
+            ):
+                raise OperationConflict("An investigation input basis is immutable")
             if basis_id in state.basis and state.basis[basis_id]["kind"] != kind:
                 raise OperationConflict("Attributed basis cannot change kind")
 
         return self._mutate(
             "basis",
-            {"basis_id": basis_id, "kind": kind, "sha256": sha256},
+            {
+                "basis_id": basis_id,
+                "kind": kind,
+                "sha256": sha256,
+                **(
+                    {"reason": TypeAdapter(RevisionReason).validate_python(reason)}
+                    if reason
+                    else {}
+                ),
+            },
             validate,
             expected_revision,
             connection=connection,
@@ -308,7 +831,53 @@ class AdaptiveWorkflow:
             planner, self, connection=connection
         )
 
-    def replay_identity(self, *, connection=None, planner=None):
+    def replay_record_pages(
+        self, *, after_revision=0, through_revision=None, connection=None
+    ):
+        """Stream record identities for local replay, resuming at a page boundary.
+
+        Each page records a stable high-water revision. A resumed export may run
+        while later events are appended by pinning that revision on subsequent
+        calls. Callers must already have local replay custody.
+        """
+        from devbench.engine.workflow_operations import WorkflowOperationLedger
+
+        if connection is None:
+            reader = WorkflowOperationLedger(
+                self.ledger.path, readonly=True, inert=True
+            )
+            flow = AdaptiveWorkflow(reader, self.lineage_id)
+            with flow._read_connection() as db:
+                yield from flow.replay_record_pages(
+                    after_revision=after_revision,
+                    through_revision=through_revision,
+                    connection=db,
+                )
+            return
+        require_same_ledger_transaction(connection, self.ledger)
+        head = self.authority._revision(connection, self.lineage_id)
+        through = head if through_revision is None else through_revision
+        if (
+            type(after_revision) is not int
+            or type(through) is not int
+            or not 0 <= after_revision <= through <= head
+        ):
+            raise ValueError("Invalid replay revision interval")
+        cursor = connection.execute(
+            """SELECT revision,sha256 FROM scientific_records
+            WHERE lineage_id=? AND revision>? AND revision<=? ORDER BY revision""",
+            (self.lineage_id, after_revision, through),
+        )
+        while batch := cursor.fetchmany(256):
+            yield {
+                "through_revision": through,
+                "after_revision": batch[-1][0],
+                "records": [
+                    {"revision": revision, "sha256": sha} for revision, sha in batch
+                ],
+            }
+
+    def replay_identity(self, *, connection=None, planner=None, digest_only=False):
         """Structural capture witness only; it grants no access or execution."""
         if connection is None:
             from devbench.engine.workflow_operations import WorkflowOperationLedger
@@ -318,19 +887,20 @@ class AdaptiveWorkflow:
             )
             flow = AdaptiveWorkflow(reader, self.lineage_id)
             with flow._read_connection() as db:
-                return flow.replay_identity(connection=db, planner=planner)
+                return flow.replay_identity(
+                    connection=db, planner=planner, digest_only=digest_only
+                )
         with self._read_connection(connection) as db:
-            rows = db.execute(
-                "SELECT revision,sha256 FROM scientific_records WHERE lineage_id=? "
-                "ORDER BY revision LIMIT 4097",
-                (self.lineage_id,),
-            ).fetchall()
-            if len(rows) > 4096:
-                raise OperationBlocked("replay_scientific_record_bound_exceeded")
             document = {
                 "format": "devbench.investigation-capture/1",
                 "lineage_id": self.lineage_id,
-                "records": [{"revision": row[0], "sha256": row[1]} for row in rows],
+                "records": []
+                if digest_only
+                else [
+                    record
+                    for page in self.replay_record_pages(connection=db)
+                    for record in page["records"]
+                ],
             }
             campaigns, reservations = [], []
             if db.execute(
@@ -348,17 +918,14 @@ class AdaptiveWorkflow:
                 if len(campaigns) > 64:
                     raise OperationBlocked("replay_model_campaign_bound_exceeded")
                 for campaign in campaigns:
-                    rows = db.execute(
+                    rows = _replay_rows(
+                        db,
                         "SELECT campaign_id,node,attempt,status,request_digest,"
                         "limits_digest,capture_digest,"
                         "error_type,charge_basis FROM model_reservations WHERE "
-                        "campaign_id=? ORDER BY node,attempt LIMIT 4097",
+                        "campaign_id=? ORDER BY node,attempt",
                         (campaign["campaign_id"],),
-                    ).fetchall()
-                    if len(rows) + len(reservations) > 4096:
-                        raise OperationBlocked(
-                            "replay_model_reservation_bound_exceeded"
-                        )
+                    )
                     reservations.extend(dict(row) for row in rows)
             document.update(model_campaigns=campaigns, model_reservations=reservations)
             access = {}
@@ -389,7 +956,111 @@ class AdaptiveWorkflow:
                     "material_sha256": request_digest(material),
                 }
             )
-            return {**document, "sha256": request_digest(document)}
+            return self._capture_digest(db, document, digest_only)
+
+    def _capture_digest(self, db, document, digest_only):
+        # Capture identities describe many bounded records; their canonical
+        # aggregate digest uses the same bytes as v1 without a per-event cap.
+        encoder = json.JSONEncoder(
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        checksum = hashlib.sha256()
+        checksum.update(b"{")
+        for i, key in enumerate(sorted(document)):
+            if i:
+                checksum.update(b",")
+            checksum.update(encoder.encode(key).encode() + b":")
+            if key == "records" and digest_only:
+                checksum.update(b"[")
+                first = True
+                for page in self.replay_record_pages(connection=db):
+                    for record in page["records"]:
+                        if not first:
+                            checksum.update(b",")
+                        checksum.update(encoder.encode(record).encode())
+                        first = False
+                checksum.update(b"]")
+            else:
+                for chunk in encoder.iterencode(document[key]):
+                    checksum.update(chunk.encode())
+        checksum.update(b"}")
+        return {**({} if digest_only else document), "sha256": checksum.hexdigest()}
+
+    def _original_record_pages(self, db, after_revision=0):
+        """Verify each payload and outbox marker within the pinned read snapshot."""
+        from devbench.engine.scientific_authority import _projection_event
+
+        cursor = db.execute(
+            """SELECT r.*,o.sha256 AS outbox_digest
+            FROM scientific_records r LEFT JOIN scientific_outbox o
+            ON r.lineage_id=o.lineage_id AND r.revision=o.revision
+            WHERE r.lineage_id=? AND r.revision>? ORDER BY r.revision""",
+            (self.lineage_id, after_revision),
+        )
+        while rows := cursor.fetchmany(64):
+            page = []
+            for row in rows:
+                _projection_event(row)
+                page.append(
+                    {
+                        key: row[key]
+                        for key in (
+                            "revision",
+                            "record_id",
+                            "kind",
+                            "sha256",
+                            "payload",
+                        )
+                    }
+                )
+            yield page
+
+    def stream_replay_records(self, *, entitlement, planner=None, after_revision=0):
+        """Export verified original payload pages under an exact live audit grant.
+
+        Resume after the last emitted revision using the same capture entitlement.
+        A changed ledger root requires fresh authorization for its new history.
+        """
+        from devbench.analysis.bundles import _inert_entitlement
+        from devbench.engine.workflow_operations import WorkflowOperationLedger
+
+        grant = _inert_entitlement(entitlement)
+        grant.require(grant.content_sha256)
+        ledger = WorkflowOperationLedger(self.ledger.path, readonly=True, inert=True)
+        reader = AdaptiveWorkflow(ledger, self.lineage_id)
+        with reader._read_connection() as db:
+            identity = reader.replay_identity(
+                connection=db, planner=planner, digest_only=True
+            )
+            grant.require(identity["sha256"])
+            upper = reader.authority._revision(db, self.lineage_id)
+            if type(after_revision) is not int or not 0 <= after_revision <= upper:
+                raise ValueError("Invalid replay revision interval")
+            reader._require_replay_scope(db)
+            for page in reader._original_record_pages(db, after_revision):
+                grant.require(identity["sha256"])
+                yield {
+                    "capture_sha256": identity["sha256"],
+                    "through_revision": upper,
+                    "after_revision": page[-1]["revision"],
+                    "records": page,
+                }
+
+    def _require_replay_scope(self, db):
+        if db.execute(
+            """SELECT 1 FROM scientific_records WHERE lineage_id=?
+            AND kind='adaptive_event' AND json_extract(payload,'$.event')='step'
+            AND (json_extract(payload,'$.state.step.held_out')=1 OR
+                 json_extract(payload,'$.state.step.purpose')='protected_evaluation')
+            LIMIT 1""",
+            (self.lineage_id,),
+        ).fetchone():
+            raise PermissionError(
+                "restricted_replay_excludes_protected_evaluation_lineages"
+            )
 
     def replay_snapshot(self, *, entitlement, planner=None):
         """Capture actual owner-resolved history, never infer current permission."""
@@ -407,23 +1078,18 @@ class AdaptiveWorkflow:
         with flow._read_connection() as db:
             identity = flow.replay_identity(connection=db, planner=planner)
             entitlement.require(identity["sha256"])
-            rows = db.execute(
-                "SELECT * FROM scientific_records WHERE lineage_id=? ORDER BY "
-                "revision LIMIT 4097",
-                (self.lineage_id,),
-            ).fetchall()
+            from devbench.analysis.bundles import REPLAY_MAX_BYTES
+
+            flow._require_replay_scope(db)
+            # The legacy whole-snapshot method feeds a single bounded ZIP member.
+            # Larger histories remain exportable via stream_replay_records.
             originals = []
-            for row in rows:
-                verified = _row(row)
-                originals.append(
-                    {
-                        "revision": row["revision"],
-                        "record_id": row["record_id"],
-                        "kind": row["kind"],
-                        "sha256": verified["sha256"],
-                        "payload": row["payload"],
-                    }
-                )
+            size = 0
+            for page in flow._original_record_pages(db):
+                size += sum(len(row["payload"].encode()) for row in page)
+                if size > REPLAY_MAX_BYTES:
+                    raise ValueError("replay_required_member_exceeds_bound")
+                originals.extend(page)
             state = flow._state(db)
             material = flow._replay_material(planner, db)
             if (
@@ -447,13 +1113,12 @@ class AdaptiveWorkflow:
             if db.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='scientific_attempts'"
             ).fetchone():
-                ids = db.execute(
+                ids = _replay_rows(
+                    db,
                     "SELECT attempt_id FROM scientific_attempts WHERE lineage_id=? "
-                    "ORDER BY attempt_id LIMIT 129",
+                    "ORDER BY attempt_id",
                     (self.lineage_id,),
-                ).fetchall()
-                if len(ids) > 128:
-                    raise OperationBlocked("replay_attempt_bound_exceeded")
+                )
                 for (attempt_id,) in ids:
                     token = reader.scientific._load_state(
                         db, self.lineage_id, attempt_id
@@ -531,12 +1196,13 @@ class AdaptiveWorkflow:
 
     def bind_controller(self, binding):
         """An engineering sublimit and catalog cannot reset the external grant."""
+        binding = {"max_decisions": 64, **binding}
         _json(binding)
         if (
             type(binding.get("max_decisions")) is not int
-            or not 1 <= binding["max_decisions"] <= 24
+            or binding["max_decisions"] < 1
         ):
-            raise ValueError("Controller decision ceiling is 24")
+            raise ValueError("Controller decision grant must be positive")
         with self.authority._execution_tx(self.lineage_id) as db:
             state = self._state(db).controller
             if state["binding"] is not None:
@@ -673,8 +1339,367 @@ class AdaptiveWorkflow:
         if campaign is not None:
             self.ledger._dispatchable(db, campaign)
 
+    def record_ranked_iteration(
+        self, aim_id, step_id, port, *, features, threats, unknowns
+    ):
+        """Pin a ranked diagnostic whose document hashes to the accepted output."""
+        from devbench.core._hashing import canonical_sha256
+
+        if not features or len(set(features)) != len(features):
+            raise ValueError("A ranked diagnostic requires distinct ordered features")
+        document = {
+            "features": list(features),
+            "threats": list(threats),
+            "unknowns": list(unknowns),
+        }
+        for values in document.values():
+            if any(not isinstance(v, str) or not v for v in values):
+                raise ValueError("Diagnostic identifiers must be nonempty strings")
+        with self._graph_transaction(None) as db:
+            row = db.execute(
+                "SELECT aim_version,epistemic_state,invalidated_by_basis "
+                "FROM aim_epistemic_state WHERE lineage_id=? AND aim_id=?",
+                (self.lineage_id, aim_id),
+            ).fetchone()
+            state = self._state(db)
+            node = state.nodes.get(step_id)
+            if (
+                not row
+                or row[1] not in {"E2", "E3"}
+                or row[2]
+                or not node
+                or node.aim_id != aim_id
+            ):
+                raise OperationBlocked("exploratory_iteration_aim_mismatch")
+            output = self._current_use(
+                db, step_id, port, "claim", state.generations[step_id]
+            )
+            if output.sha256 != canonical_sha256(document):
+                raise OperationBlocked("exploratory_iteration_artifact_mismatch")
+            prior = db.execute(
+                "SELECT 1 FROM scientific_records WHERE lineage_id=? AND record_id=?",
+                (
+                    self.lineage_id,
+                    "rank-"
+                    + request_digest(
+                        [aim_id, row[0], step_id, port, state.generations[step_id]]
+                    ),
+                ),
+            ).fetchone()
+            if prior:
+                raise OperationConflict("Ranked iteration already recorded")
+            body = {
+                "aim_id": aim_id,
+                "aim_version": row[0],
+                "step": step_id,
+                "port": port,
+                "generation": state.generations[step_id],
+                "artifact_sha256": output.sha256,
+                "top": list(features[:100]),
+                "unknowns": sorted(set(unknowns)),
+                "threats": sorted(set(threats)),
+            }
+            return self.authority._append_execution_record(
+                db,
+                self.lineage_id,
+                {
+                    "kind": "execution_event",
+                    "record_id": "rank-"
+                    + request_digest(
+                        [aim_id, row[0], step_id, port, state.generations[step_id]]
+                    ),
+                    "event": "exploratory_ranked_iteration",
+                    "state": body,
+                    "state_sha256": request_digest(body),
+                },
+            )
+
+    def _rank_agreement(self, db, aim, version):
+        rows = db.execute(
+            """SELECT * FROM scientific_records WHERE lineage_id=?
+            AND kind='execution_event' AND record_id LIKE 'rank-%'
+            AND json_extract(payload,'$.state.aim_id')=?
+            AND json_extract(payload,'$.state.aim_version')=?
+            ORDER BY revision DESC LIMIT 3""",
+            (self.lineage_id, aim, version),
+        )
+        snapshots = []
+        for row in rows:
+            body = _row(row)["record"]["state"]
+            try:
+                value = self._current_use(
+                    db, body["step"], body["port"], "claim", body["generation"]
+                )
+            except OperationBlocked:
+                return []
+            if value.sha256 != body["artifact_sha256"]:
+                return []
+            snapshots.append(body)
+        if len(snapshots) != 3:
+            return []
+        snapshots.reverse()
+        comparisons = []
+        for before, after in zip(snapshots[:-1], snapshots[1:], strict=True):
+            left, right = before["top"], after["top"]
+            common = set(left) & set(right)
+            if len(common) < 2 or set(before["unknowns"]) != set(after["unknowns"]):
+                return []
+            # Spearman on the intersection and Jaccard on the union.
+            rank = {f: i for i, f in enumerate(f for f in left if f in common)}
+            distances = sum(
+                (i - rank[f]) ** 2
+                for i, f in enumerate(f for f in right if f in common)
+            )
+            n = len(common)
+            comparisons.append(
+                {
+                    "jaccard": n / len(set(left) | set(right)),
+                    "spearman": 1 - 6 * distances / (n * (n * n - 1)),
+                    "new_threats": sorted(
+                        set(after["threats"]) - set(before["threats"])
+                    ),
+                    "unknowns": after["unknowns"],
+                }
+            )
+        return comparisons
+
+    def _remaining_interim_actions(self, db, state, aim, assessment):
+        remaining = set(assessment["permissible_interim_actions"])
+        evidence = assessment.get("evidence_sha256")
+        if not evidence:
+            return len(remaining)
+        from devbench.mcp.daemon_graph_state import completed_interim_actions
+
+        remaining.difference_update(
+            completed_interim_actions(db, self.lineage_id, state, aim, evidence)
+        )
+        for step in state.nodes.values():
+            outcome = state.outcome(step.step_id)
+            if step.aim_id != aim or not outcome or not outcome["accepted_record_id"]:
+                continue
+            dispatch = state.dispatches[outcome["attempt_id"]]["envelope"]
+            pin = dispatch["basis"].get("answerability:" + evidence)
+            action = (
+                "diagnostic_flagging"
+                if step.operation_id == "matrix_audit"
+                else step.operation_id
+            )
+            if action not in remaining or not pin or pin["sha256"] != evidence:
+                continue
+            for port in outcome["outputs"]:
+                try:
+                    self._current_use(
+                        db, step.step_id, port, "claim", dispatch["generation"]
+                    )
+                except OperationBlocked:
+                    continue
+                remaining.discard(action)
+                break
+        return len(remaining)
+
+    def _stopping_aim_facts(self, db, adaptive):
+        from devbench.analysis.scientific_review_holds import ReviewHoldLifecycle
+
+        from .thesis_aims import ThesisAimLifecycle, _EvidenceContext, _outcome_current
+
+        sid = self.lineage_id
+        rows = list(
+            db.execute("SELECT * FROM aim_epistemic_state WHERE lineage_id=?", (sid,))
+        )
+        if not rows or any(row["invalidated_by_basis"] for row in rows):
+            return {}
+        aims = ThesisAimLifecycle(self.ledger, sid)._projection(db)[0].aims
+        ctx = _EvidenceContext(self, db, adaptive)
+        if any(row["aim_id"] not in aims for row in rows):
+            return {}
+        transitions = {}
+        for row in db.execute(
+            """SELECT * FROM scientific_records WHERE lineage_id=?
+                AND kind='execution_event'
+                AND json_extract(payload,'$.event')='epistemic_transition'
+                ORDER BY revision""",
+            (sid,),
+        ):
+            event = _row(row)["record"]["state"]
+            transitions[event["aim_id"], event["aim_version"], event["to"]] = event[
+                "evidence"
+            ]
+        facts = {}
+        approved = [aim for aim in aims.values() if aim.approval]
+        all_current = bool(approved) and all(
+            _outcome_current(aim, ctx) for aim in approved
+        )
+        dispositions = [r["disposition"] for r in rows]
+        only_abstaining = all(r["epistemic_state"] == "E_ABSTAIN" for r in rows)
+        if only_abstaining:
+            assessments = [
+                transitions.get((r["aim_id"], r["aim_version"], "E_ABSTAIN"), {}).get(
+                    "assessment", {}
+                )
+                for r in rows
+            ]
+            if all(
+                a and a.get("disposition") == d and "permissible_interim_actions" in a
+                for a, d in zip(assessments, dispositions, strict=True)
+            ):
+                facts.update(
+                    active_dispositions=dispositions,
+                    interim_actions_remaining=sum(
+                        self._remaining_interim_actions(db, adaptive, row["aim_id"], a)
+                        for row, a in zip(rows, assessments, strict=True)
+                    ),
+                )
+        if len(rows) == 1 and rows[0]["epistemic_state"] in {"E2", "E3"}:
+            row = rows[0]
+            aim = aims[row["aim_id"]]
+            if aim.definition.kind == "exploratory":
+                facts.update(
+                    epistemic_state=row["epistemic_state"],
+                    exploratory=True,
+                    iterations=self._rank_agreement(
+                        db, row["aim_id"], row["aim_version"]
+                    ),
+                )
+        if not all_current:
+            return facts
+        review = ReviewHoldLifecycle(self.authority, sid).state(connection=db)
+        holds = sum(h["status"] == "open" for h in review["holds"].values()) + len(
+            adaptive.holds
+        )
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='mcp_holds'").fetchone():
+            holds += db.execute(
+                "SELECT count(*) FROM mcp_holds WHERE session_id=? "
+                "AND status='pending'",
+                (sid,),
+            ).fetchone()[0]
+        self._closed_aim_facts(db, facts, rows, approved, transitions, holds)
+        return facts
+
+    def _closed_aim_facts(self, db, facts, rows, approved, transitions, holds):
+        sid = self.lineage_id
+        confirmed = [
+            aim
+            for aim in approved
+            if aim.definition.kind == "confirmatory"
+            and aim.outcome.status in {"supported", "no_significant_finding"}
+        ]
+        gates_current = all(
+            {
+                r[0]
+                for r in db.execute(
+                    "SELECT gate FROM critic_reviews "
+                    "WHERE lineage_id=? AND aim_id=? AND aim_version=? "
+                    "AND status='passed'",
+                    (sid, aim.definition.aim_id, aim.version),
+                )
+            }
+            == {"design_promotion_E5", "claim_release_E6"}
+            for aim in confirmed
+        )
+        if holds or not gates_current:
+            return
+        last = db.execute(
+            """SELECT * FROM scientific_records WHERE lineage_id=? AND
+            kind='execution_event'
+            AND json_extract(payload,'$.event')='research_package_sealed'
+            ORDER BY revision DESC LIMIT 1""",
+            (sid,),
+        ).fetchone()
+        seal = _row(last)["record"]["state"] if last else {}
+        facts.update(
+            all_current=True,
+            open_holds=0,
+            critic_passed=True,
+            approved_dispositions=[aim.outcome.status for aim in approved],
+            package_sealed=seal.get("clinical_release_allowed") is False
+            and seal.get("outcome") == "completed"
+            and _matches(_SHA, seal.get("package_root_sha256"))
+            and seal.get("aims_revision") == max(r["updated_revision"] for r in rows),
+        )
+        if confirmed and all(
+            aim.outcome.status == "no_significant_finding" for aim in confirmed
+        ):
+            facts["primary_negative"] = [
+                transitions.get((a.definition.aim_id, a.version, "E6"), {})
+                for a in confirmed
+            ]
+
+    def stopping_condition(self, *, connection=None, resumption_conditions=()):
+        """Evaluate approved aims, verified transitions and campaign limits."""
+        from devbench.engine.epistemic_graph import evaluate_stopping
+
+        def evaluate(db):
+            state = self._state(db)
+            binding = state.controller["binding"] or {}
+            campaign = (
+                self._controller_campaign(db, state.controller)
+                if "campaign_identity_sha256" in binding
+                else {}
+            )
+            execution = self.authority._load_state(db, self.lineage_id) or {}
+            cancelled = any(
+                row.get("status") == "cancelled" for row in (campaign, execution)
+            )
+            aim_condition = None
+            if (
+                not cancelled
+                and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='aim_epistemic_state'"
+                ).fetchone()
+            ):
+                aim_condition = evaluate_stopping(self._stopping_aim_facts(db, state))
+                if aim_condition and aim_condition["condition"] in {"S1", "S2", "S3"}:
+                    return aim_condition
+            exhausted = (
+                len(state.controller["decisions"])
+                >= binding.get("max_decisions", math.inf)
+                or execution.get("reserved_jobs", 0)
+                >= execution.get("max_jobs", math.inf)
+                or time.time()
+                >= min(
+                    campaign.get("deadline_epoch", math.inf),
+                    execution.get("expires_at", math.inf),
+                )
+            )
+            if exhausted or cancelled:
+                active = self._pending(db, state)
+                unreleased = (
+                    db.execute(
+                        "SELECT 1 FROM scientific_attempts WHERE lineage_id=? "
+                        "AND json_extract(state_json,'$.cleanup_state') "
+                        "IS NOT 'confirmed' LIMIT 1",
+                        (self.lineage_id,),
+                    ).fetchone()
+                    if execution
+                    else None
+                )
+                verified = sum(
+                    bool(
+                        state.outcome(step)
+                        and state.outcome(step)["status"] == "succeeded"
+                    )
+                    for step in state.nodes
+                    if state.nodes[step].branch_id not in state.retired
+                )
+                return evaluate_stopping(
+                    {
+                        "budget_exhausted": exhausted,
+                        "cancelled": cancelled,
+                        "resumption_conditions": list(resumption_conditions)
+                        or ["Obtain a new attributed budget grant."],
+                        "verified_steps": verified,
+                        "cleanup_state": "pending"
+                        if active or unreleased
+                        else "confirmed",
+                    }
+                )
+            return aim_condition
+
+        return self._read_projection(evaluate, connection=connection)
+
     def _controller_stop_outcome(self, db, controller, outcome):
         """A truthful stop retains cancellation even after the last plan read."""
+        outcome = {k: v for k, v in outcome.items() if k != "stopping_condition"}
         campaign = self._controller_campaign(db, controller)
         if campaign is not None and campaign["status"] == "cancelled":
             outcome = {
@@ -690,6 +1715,16 @@ class AdaptiveWorkflow:
                 outcome["status"] = (
                     "partial" if outcome["completed_steps"] else "unresolved"
                 )
+        condition = self.stopping_condition(
+            connection=db,
+            resumption_conditions=outcome.get("resumption_conditions", ()),
+        )
+        if condition:
+            outcome = {**outcome, "stopping_condition": condition["condition"]}
+            if condition["condition"] in {"S1", "S2", "S3", "S5", "S6"}:
+                outcome["status"] = condition["status"]
+            if condition["condition"] == "S6":
+                outcome["reason"] = "cancelled"
         return outcome
 
     def stop_controller(self, outcome):
@@ -698,7 +1733,13 @@ class AdaptiveWorkflow:
             if state["outcome"] is not None:
                 return deepcopy(state["outcome"])
             outcome = outcome(db) if callable(outcome) else outcome
-            if outcome["status"] not in {"partial", "unresolved"}:
+            condition = self.stopping_condition(connection=db)
+            authorized = (
+                condition
+                and condition["condition"] in {"S1", "S2", "S3"}
+                and outcome["status"] == condition["status"]
+            )
+            if not authorized and outcome["status"] not in {"partial", "unresolved"}:
                 raise PermissionError(
                     "Completed outcomes require the atomic selected-stop gate"
                 )
@@ -744,7 +1785,11 @@ class AdaptiveWorkflow:
                     raise OperationBlocked(
                         "current_reviews_and_resolved_scope_required"
                     )
-            elif outcome["status"] not in {"partial", "unresolved"}:
+            elif outcome.get("stopping_condition") not in {
+                "S1",
+                "S2",
+                "S3",
+            } and outcome["status"] not in {"partial", "unresolved"}:
                 raise ValueError("Unknown controller terminal disposition")
             result = {"status": "stopped", "reason": outcome["reason"]}
             state["decisions"].append(
@@ -760,6 +1805,56 @@ class AdaptiveWorkflow:
             state["outcome"] = deepcopy(outcome)
             self._event(db, "controller", state)
             return deepcopy(outcome)
+
+    def extend_decision_budget(
+        self,
+        max_decisions,
+        *,
+        actor,
+        rationale,
+        expected_revision,
+        expected_outcome_sha256,
+    ):
+        """Link a larger decision grant to the exact retained suspension."""
+        TypeAdapter(tuple[Identity, Digest]).validate_python(
+            (actor, expected_outcome_sha256)
+        )
+        if (
+            not isinstance(rationale, str)
+            or not rationale.strip()
+            or len(rationale) > 1600
+        ):
+            raise ValueError("Decision budget extension requires a rationale")
+        with self._graph_transaction(None) as db:
+            sid = self.lineage_id
+            state = self._state(db).controller
+            if (
+                expected_revision != self.authority._revision(db, sid)
+                or state["outcome"] is None
+                or request_digest(state["outcome"]) != expected_outcome_sha256
+            ):
+                raise OperationConflict(
+                    "Decision grant requires the current suspended outcome"
+                )
+            if (
+                type(max_decisions) is not int
+                or max_decisions <= state["binding"]["max_decisions"]
+            ):
+                raise ValueError("Decision extension must increase the retained limit")
+            self.authority._event(
+                db,
+                sid,
+                "adaptive_decision_grant_extended",
+                {
+                    "actor": actor,
+                    "rationale": rationale,
+                    "previous_grant": request_digest(state["binding"]),
+                    "max_decisions": max_decisions,
+                    "expected_outcome_sha256": expected_outcome_sha256,
+                },
+            )
+            state["binding"] = {**state["binding"], "max_decisions": max_decisions}
+            return self._event(db, "controller", state)
 
     def resume_controller(self, *, expected_outcome_sha256, expected_revision=None):
         with self.authority._execution_tx(self.lineage_id) as db:
@@ -861,10 +1956,19 @@ class AdaptiveWorkflow:
             for link in step.inputs
         ):
             raise ValueError("Immutable input version is unregistered")
-        validate_dag({**state.nodes, step.step_id: step})
+        _validate_dag(
+            {**state.nodes, step.step_id: step}, maximum_steps=len(state.nodes) + 1
+        )
 
     def _edit_step(
-        self, step, reason, evidence_sha256, expected_revision, *, connection=None
+        self,
+        step,
+        reason,
+        evidence_sha256,
+        expected_revision,
+        *,
+        connection=None,
+        actor=None,
     ):
         step = AdaptiveStep.model_validate(
             step.model_dump() if isinstance(step, AdaptiveStep) else step
@@ -884,6 +1988,11 @@ class AdaptiveWorkflow:
             {
                 "step": step.model_dump(mode="json"),
                 "reason": reason,
+                **(
+                    {"actor": TypeAdapter(Identity).validate_python(actor)}
+                    if actor is not None
+                    else {}
+                ),
                 "evidence_sha256": evidence_sha256,
             },
             validate,
@@ -936,11 +2045,235 @@ class AdaptiveWorkflow:
             return self._envelope(state, step.step_id, actor, db=db)
 
     def revise(
-        self, step, *, reason, evidence_sha256, expected_revision=None, connection=None
+        self,
+        step,
+        *,
+        reason,
+        evidence_sha256,
+        expected_revision=None,
+        connection=None,
+        actor=None,
     ):
         return self._edit_step(
-            step, reason, evidence_sha256, expected_revision, connection=connection
+            step,
+            reason,
+            evidence_sha256,
+            expected_revision,
+            connection=connection,
+            actor=actor,
         )
+
+    @contextmanager
+    def _graph_transaction(self, connection):
+        if connection is not None:
+            require_same_ledger_transaction(connection, self.ledger)
+        with (
+            self.authority._execution_tx(self.lineage_id)
+            if connection is None
+            else nullcontext(connection)
+        ) as db:
+            yield db
+
+    def extend_step_budget(self, max_steps, *, actor, rationale, expected_revision):
+        TypeAdapter(Identity).validate_python(actor)
+        if (
+            not isinstance(rationale, str)
+            or not rationale.strip()
+            or len(rationale) > 1600
+        ):
+            raise ValueError("Step budget extensions require a rationale")
+        with self._graph_transaction(None) as db:
+            sid = self.lineage_id
+            current = self.authority._revision(db, sid)
+            if current != expected_revision or current == 0:
+                raise OperationConflict(
+                    "Step budget extension requires the current revision"
+                )
+            meta = db.execute(
+                "SELECT max_steps FROM investigation_metadata WHERE lineage_id=?",
+                (sid,),
+            ).fetchone()
+            old = meta[0] if meta else _MAX_STEPS
+            if type(max_steps) is not int or not old < max_steps < 2**63:
+                raise ValueError("Step extension must increase the retained budget")
+            revision = self.authority._event(
+                db,
+                sid,
+                "adaptive_step_budget_extended",
+                {
+                    "previous": old,
+                    "max_steps": max_steps,
+                    "actor": actor,
+                    "rationale": rationale,
+                },
+            )
+            db.execute(
+                "INSERT INTO "
+                "investigation_metadata(lineage_id,privacy_floor,max_steps, "
+                "updated_revision) VALUES(?,'private',?,?) ON "
+                "CONFLICT(lineage_id) DO UPDATE SET max_steps=excluded.max_steps, "
+                "updated_revision=excluded.updated_revision",
+                (sid, max_steps, revision),
+            )
+            return revision
+
+    def fork_branch(
+        self,
+        branch_id,
+        branch_kind,
+        *,
+        parent_branch_id=None,
+        aim_id=None,
+        connection=None,
+    ):
+        TypeAdapter(
+            tuple[Identity, BranchKind, Identity | None, Identity | None]
+        ).validate_python((branch_id, branch_kind, parent_branch_id, aim_id))
+        sid = self.lineage_id
+        with self._graph_transaction(connection) as db:
+            current = self.authority._revision(db, sid)
+            if (
+                not current
+                or db.execute(
+                    "SELECT 1 FROM branch_registry WHERE lineage_id=? AND branch_id=?",
+                    (sid, branch_id),
+                ).fetchone()
+            ):
+                raise OperationConflict(
+                    "Branch requires a new identity in an existing investigation"
+                )
+            if (
+                parent_branch_id
+                and not db.execute(
+                    "SELECT 1 FROM branch_registry WHERE lineage_id=? AND "
+                    "branch_id=? AND status!='retired'",
+                    (sid, parent_branch_id),
+                ).fetchone()
+            ):
+                raise OperationBlocked("adaptive_parent_branch_not_current")
+            _insert_branch(
+                db, sid, branch_id, aim_id, branch_kind, parent_branch_id, current + 1
+            )
+            return self.authority._event(
+                db,
+                sid,
+                "adaptive_branch_forked",
+                {
+                    "branch_id": branch_id,
+                    "branch_kind": branch_kind,
+                    "aim_id": aim_id,
+                    "parent_branch_id": parent_branch_id,
+                },
+            )
+
+    def promote_branch(self, branch_id, *, evidence_sha256, connection=None):
+        """Promotion consumes an immutable, aim-bound decision from the authority."""
+        TypeAdapter(tuple[Identity, Digest]).validate_python(
+            (branch_id, evidence_sha256)
+        )
+        sid = self.lineage_id
+        with self._graph_transaction(connection) as db:
+            row = db.execute(
+                """
+                SELECT b.aim_id,a.aim_version FROM branch_registry b
+                JOIN aim_epistemic_state a USING(lineage_id,aim_id)
+                WHERE b.lineage_id=? AND b.branch_id=? AND b.status='active'
+                AND b.branch_kind IN ('method_benchmark','sensitivity')
+                AND a.invalidated_by_basis IS NULL""",
+                (sid, branch_id),
+            ).fetchone()
+            if not row:
+                raise OperationBlocked("adaptive_branch_not_promotable")
+            aim, version = row
+            if db.execute(
+                """SELECT 1 FROM scientific_records WHERE lineage_id=?
+                    AND kind='execution_event'
+                    AND json_extract(payload,'$.event')='adaptive_branch_promoted'
+                    AND json_extract(payload,'$.state.evidence_sha256')=?
+                    AND json_extract(payload,'$.state.aim_id')=?
+                    AND json_extract(payload,'$.state.aim_version')=? LIMIT 1""",
+                (sid, evidence_sha256, aim, version),
+            ).fetchone():
+                raise OperationBlocked("adaptive_promotion_decision_already_consumed")
+            records = db.execute(
+                """SELECT * FROM scientific_records WHERE lineage_id=?
+                  AND kind='execution_event'
+              AND (json_extract(payload,'$.state.evidence_sha256')=? OR sha256=?)""",
+                (sid, evidence_sha256, evidence_sha256),
+            )
+            for record in records:
+                event = _row(record)["record"]
+                body = event["state"]
+                if (
+                    event["event"] == "thesis_aims"
+                    and body.get("action") == "revise"
+                    and body.get("actor")
+                    and body.get("rationale")
+                    and (
+                        body["aim"]["definition"]["aim_id"],
+                        body["aim"]["version"],
+                        body.get("evidence_sha256"),
+                    )
+                    == (aim, version, evidence_sha256)
+                ):
+                    break
+                if (
+                    event["event"] == "benchmark_protocol_receipt"
+                    and record["sha256"] == evidence_sha256
+                    and (
+                        body.get("aim_id"),
+                        body.get("aim_version"),
+                        body.get("selected_branch"),
+                        body.get("evaluation_partition"),
+                        body.get("criteria_frozen_before_fit"),
+                        body.get("baseline_comparison_passed"),
+                    )
+                    in {
+                        (aim, version, branch_id, part, True, True)
+                        for part in ("training", "null")
+                    }
+                ):
+                    break
+            else:
+                raise OperationBlocked(
+                    "adaptive_primary_promotion_requires_e4_or_aim_revision"
+                )
+            old = db.execute(
+                "SELECT branch_id FROM branch_registry WHERE lineage_id=? AND "
+                "aim_id=? AND branch_kind='primary' AND status!='retired'",
+                (sid, aim),
+            ).fetchone()
+            if old:
+                self.retire_branch(
+                    old[0],
+                    reason="superseded",
+                    evidence_sha256=evidence_sha256,
+                    connection=db,
+                )
+            revision = self.authority._event(
+                db,
+                sid,
+                "adaptive_branch_promoted",
+                {
+                    "branch_id": branch_id,
+                    "aim_id": aim,
+                    "aim_version": version,
+                    "evidence_sha256": evidence_sha256,
+                },
+            )
+            db.execute(
+                "UPDATE branch_registry SET branch_kind='primary', "
+                "status='promoted', evidence_sha256=?, updated_revision=? WHERE "
+                "lineage_id=? AND branch_id=?",
+                (evidence_sha256, revision, sid, branch_id),
+            )
+            db.execute(
+                "UPDATE aim_epistemic_state SET "
+                "primary_branch_id=?,updated_revision=? WHERE lineage_id=? AND "
+                "aim_id=?",
+                (branch_id, revision, sid, aim),
+            )
+            return revision
 
     def retire_branch(
         self,
@@ -950,28 +2283,35 @@ class AdaptiveWorkflow:
         evidence_sha256,
         expected_revision=None,
         connection=None,
+        data_integrity=False,
     ):
         TypeAdapter(tuple[Identity, RetirementReason, Digest]).validate_python(
             (branch_id, reason, evidence_sha256)
         )
-
-        def validate(state):
-            if branch_id in state.retired or not any(
-                node.branch_id == branch_id for node in state.nodes.values()
-            ):
+        if type(data_integrity) is not bool or (
+            data_integrity and reason != "falsified"
+        ):
+            raise ValueError("Data-integrity retirement requires falsification")
+        sid = self.lineage_id
+        with self._graph_transaction(connection) as db:
+            if not db.execute(
+                "SELECT 1 FROM branch_registry WHERE lineage_id=? AND branch_id=? "
+                "AND status!='retired'",
+                (sid, branch_id),
+            ).fetchone():
                 raise OperationConflict("Branch is absent or already retired")
-
-        return self._mutate(
-            "retire",
-            {
-                "branch_id": branch_id,
-                "reason": reason,
-                "evidence_sha256": evidence_sha256,
-            },
-            validate,
-            expected_revision,
-            connection=connection,
-        )
+            return self._mutate(
+                "retire",
+                {
+                    "branch_id": branch_id,
+                    "reason": reason,
+                    "evidence_sha256": evidence_sha256,
+                    **({"data_integrity": True} if data_integrity else {}),
+                },
+                lambda _: None,
+                expected_revision,
+                connection=db,
+            )
 
     def hold(self, step_id, reason, *, evidence_sha256, expected_revision=None):
         TypeAdapter(tuple[Identity, Identity | None, Digest]).validate_python(
@@ -1001,7 +2341,7 @@ class AdaptiveWorkflow:
         TypeAdapter(tuple[Identity, dict[Identity, Identity | None]]).validate_python(
             (sweep_id, members)
         )
-        if not members or len(members) > _MAX_STEPS:
+        if not members:
             raise ValueError("Sweep needs a bounded, complete membership")
 
         def validate(state):
@@ -1099,6 +2439,42 @@ class AdaptiveWorkflow:
             raise OperationBlocked("adaptive_input_version_invalidated")
         return raw
 
+    @staticmethod
+    def _admit_ancestry(state, step, link, artifact):
+        # Tier A binds the expression port to its frozen PipelineSpec at dispatch.
+        # The same operation implements both Gaussian and count-model fits.
+        operation = step.operation_id
+        if operation == "bulk_condition_contrast" and (
+            link.port.name != "expression" or link.port.artifact_kind != "counts"
+        ):
+            operation = "bulk_continuous_contrast"
+        if operation not in _COUNT_MODELS and not step.held_out:
+            return
+        count_input = operation in _COUNT_MODELS and (
+            artifact.kind == "counts"
+            or artifact.representation_class
+            in {"count_1_raw_counts", "aggregated_unit_counts"}
+        )
+        for version in state.artifact_ancestors(
+            (artifact.version_id,), include_execution=True
+        ):
+            ancestor = state.artifacts[version][0]
+            admit_representation(
+                operation,
+                ancestor.get("representation_class") or ancestor["representation"],
+                learned_scope=ancestor["learned_scope"],
+                held_out=step.held_out,
+            )
+
+            if (
+                count_input
+                and ancestor.get("representation_class")
+                not in {"metadata_only", "reference_only"}
+                and ancestor["kind"]
+                not in {"sample_metadata", "membership_view", "design_matrix"}
+            ):
+                _check_count_ancestor(ancestor, step)
+
     def _input(self, state, step, link):
         raw = (
             self._pinned_input(state, step, link)
@@ -1108,6 +2484,7 @@ class AdaptiveWorkflow:
         if raw is None:
             return None
         artifact = ArtifactVersion.model_validate(raw)
+        self._admit_ancestry(state, step, link, artifact)
         if (
             artifact.kind != link.port.artifact_kind
             or artifact.representation not in step.profile.input_representations
@@ -1382,6 +2759,8 @@ class AdaptiveWorkflow:
             raise OperationBlocked("manual_local_oci_requires_unbound_controller")
         self._controller_admission(db, state.controller)
         step = state.nodes[step_id]
+        if step.profile.profile_id == "daemon-frozen-plan":
+            raise OperationBlocked("adaptive_step_requires_daemon_dispatch")
         if manual_local_oci and step.oci_method_version_id is None:
             raise OperationBlocked("manual_local_oci_step_required")
         if step.branch_id in state.retired:
@@ -1502,13 +2881,24 @@ class AdaptiveWorkflow:
             return "scientific_budget_exhausted"
         return None
 
-    def _status(self, db, state):
+    def _status(self, db, state, *, daemon=None):
+        from devbench.mcp.daemon_graph_state import daemon_outcomes
+
+        if daemon is None:
+            daemon = daemon_outcomes(db, self.lineage_id, state)
         execution_block = self._execution_block(db)
         ready, blocked, outcomes = [], {}, {}
         pending = self._pending(db, state)
-        for identity in validate_dag(state.nodes):
+        for identity in _validate_dag(state.nodes, maximum_steps=len(state.nodes)):
             step = state.nodes[identity]
-            outcome = state.outcome(identity)
+            outcome = state.outcome(identity) or next(
+                (
+                    row
+                    for row in reversed(daemon.get(identity, ()))
+                    if row["generation"] == state.generations[identity]
+                ),
+                None,
+            )
             if step.branch_id in state.retired:
                 continue
             if identity in state.holds:
@@ -1836,8 +3226,6 @@ class AdaptiveWorkflow:
         )
 
     def _check_dispatch_key(self, db, identity):
-        from devbench.engine.tier_a_executor import TIER_A_INTERRUPTED
-
         state = self._state(db)
         matches = [
             row
@@ -1855,11 +3243,8 @@ class AdaptiveWorkflow:
             if (
                 outcome is not None
                 and outcome["status"] == "failed"
-                and outcome["reason"]
-                in {
-                    "exploratory_coordinator_interrupted",
-                    TIER_A_INTERRUPTED,
-                }
+                and (outcome.get("failure_class") or _failure_class(outcome["reason"]))
+                == 1
                 and attempt["cleanup_state"] == "confirmed"
             ):
                 continue
@@ -2024,6 +3409,7 @@ class AdaptiveWorkflow:
             if identity is not None:
                 self._check_dispatch_key(db, identity)
                 record["idempotency_key"] = identity
+                record["code_sha256"] = code_sha256
             self._event(db, "dispatch", record)
 
         token = self.authority.reserve_attempt(
@@ -2101,6 +3487,44 @@ class AdaptiveWorkflow:
         ):
             raise OperationBlocked(reason)
 
+    @staticmethod
+    def _failed_custody(receipt, verify):
+        """Classify verified local diagnostics, keeping the stderr bytes in custody."""
+        from devbench.engine.exploratory_oci import ExploratoryOCI
+
+        cls = _failure_class(receipt.reason)
+        evidence = {}
+        if receipt.io_sha256:
+            evidence["io_sha256"] = receipt.io_sha256
+        owner = getattr(verify, "__self__", None)
+        if (
+            type(owner) is ExploratoryOCI
+            and receipt.reason == "exploratory_execution_failed"
+        ):
+            io = owner._load(owner.runs / receipt.job_id / "io.json")
+            if owner._identity(io) != receipt.io_sha256:
+                raise OperationConflict("Retained diagnostic receipt changed")
+            runtime = io["runtime"]
+            stderr = runtime.get("stderr", "")
+            if isinstance(stderr, str):
+                evidence["stderr_sha256"] = hashlib.sha256(stderr.encode()).hexdigest()
+            # Only fixed signatures of an interpreter error justify a code repair.
+            if runtime.get("error_type") in {"SyntaxError", "ImportError"} or (
+                isinstance(stderr, str)
+                and any(
+                    line.startswith(
+                        ("SyntaxError:", "ImportError:", "ModuleNotFoundError:")
+                    )
+                    for line in stderr.splitlines()
+                )
+            ):
+                cls = 2
+            elif runtime.get("exit_code") in {137, -9}:
+                cls = 1
+        if cls:
+            evidence["failure_class"] = cls
+        return evidence
+
     def complete(self, token, receipt, *, verify):
         """Reconcile a verified receipt against the exact persisted dispatch."""
         receipt = StepReceipt.model_validate(receipt)
@@ -2174,6 +3598,10 @@ class AdaptiveWorkflow:
                     else receipt.reason
                 ),
             )
+            if receipt.status == "failed":
+                outcome.update(self._failed_custody(receipt, verify))
+            elif classification := _failure_class(outcome["reason"]):
+                outcome["failure_class"] = classification
             self._record_failed(token, outcome)
             if pin_mismatch:
                 raise ValueError(
@@ -2411,6 +3839,17 @@ class AdaptiveWorkflow:
         with self.ledger._database() as db:
             db.execute("BEGIN")
             state = self._state(db)
+            if (
+                step_id in state.nodes
+                and state.nodes[step_id].profile.profile_id == "daemon-frozen-plan"
+            ):
+                from devbench.mcp.daemon_graph_state import daemon_outcomes
+
+                return tuple(
+                    daemon_outcomes(db, self.lineage_id, state, step_id).get(
+                        step_id, ()
+                    )
+                )
             return tuple(
                 outcome
                 for attempt, outcome in state.outcomes.items()
@@ -2428,7 +3867,13 @@ class AdaptiveWorkflow:
                 or state.generations.get(step_id) != generation
             ):
                 raise OperationConflict("Controller evidence changed before dispatch")
-            return state.outcome(step_id) if step_id in status["outcomes"] else None
+            if step_id not in status["outcomes"]:
+                return None
+            if state.nodes[step_id].profile.profile_id == "daemon-frozen-plan":
+                from devbench.mcp.daemon_graph_state import daemon_outcomes
+
+                return daemon_outcomes(db, self.lineage_id, state, step_id)[step_id][-1]
+            return state.outcome(step_id)
 
     def _projected_dependencies(self, state, node):
         dependencies = set()
@@ -2465,7 +3910,10 @@ class AdaptiveWorkflow:
 
         def read(db):
             state = self._state(db)
-            status = self._status(db, state)
+            from devbench.mcp.daemon_graph_state import daemon_outcomes
+
+            daemon = daemon_outcomes(db, self.lineage_id, state)
+            status = self._status(db, state, daemon=daemon)
             rows = []
             for step_id, node in sorted(state.nodes.items()):
                 current = state.outcome(step_id)
@@ -2524,9 +3972,26 @@ class AdaptiveWorkflow:
                     "status": outcome["status"],
                     "reason": outcome["reason"],
                     "receipt_sha256": outcome["receipt_sha256"],
+                    **(
+                        {
+                            key: outcome[key]
+                            for key in ("io_sha256", "stderr_sha256", "failure_class")
+                            if key in outcome
+                        }
+                    ),
+                    **(
+                        {"script_sha256": state.dispatches[attempt]["code_sha256"]}
+                        if outcome["status"] == "failed"
+                        and state.dispatches[attempt].get("code_sha256")
+                        and state.dispatches[attempt]["envelope"]["step"].get(
+                            "oci_method_version_id"
+                        )
+                        else {}
+                    ),
                 }
                 for attempt, outcome in state.outcomes.items()
             ]
+            historical.extend(outcome for runs in daemon.values() for outcome in runs)
             snapshot = {
                 "mode": ADAPTIVE_MODE,
                 "steps": rows,

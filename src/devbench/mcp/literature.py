@@ -570,6 +570,51 @@ def query_literature(ctx, args, db):
         return _pinned_query(ctx, db, args, sid, sha, private)
 
 
+def _index_literature(db, sid, args, corpus, records):
+    from devbench.engine.epistemic_graph import add_edge, propagate_invalidation
+    from devbench.engine.scientific_authority import ScientificAuthority
+
+    artifact = "literature-" + corpus
+    add_edge(db, sid, "basis", "literature:" + corpus, "artifact", artifact, "claim")
+    if binding := args.get("evidence_binding"):
+        aim = db.execute(
+            """SELECT json_extract(p.plan_json,'$.aim_id')
+             FROM scientific_daemon_runs r JOIN mcp_frozen_plans p USING(plan_id)
+             WHERE r.session_id=? AND r.run_id=?""",
+            (sid, binding["run_id"]),
+        ).fetchone()
+        if aim and aim[0]:
+            add_edge(db, sid, "artifact", artifact, "aim", aim[0], "claim")
+    for item in records:
+        source = "literature:" + digest([item.get("doi"), item.get("pmid")])
+        add_edge(db, sid, "basis", source, "artifact", artifact, "claim")
+        if item["retraction_status"] == "retracted":
+            marker = "retraction-" + digest([source, corpus])
+            if db.execute(
+                "SELECT 1 FROM scientific_records WHERE lineage_id=? AND record_id=?",
+                (sid, marker),
+            ).fetchone():
+                continue
+            proof = {"source": source, "snapshot_sha256": corpus}
+            ScientificAuthority._append_execution_record(
+                db,
+                sid,
+                {
+                    "kind": "execution_event",
+                    "record_id": marker,
+                    "event": "literature_retraction",
+                    "state": proof,
+                    "state_sha256": digest(proof),
+                },
+            )
+            propagate_invalidation(
+                db,
+                sid,
+                [("basis", source, "claim")],
+                "literature_corpus_source_retracted",
+            )
+
+
 def _pinned_query(ctx, db, args, sid, sha, private):
     if private and not (sha and ctx.offline_only):
         raise OperationBlocked(PRIVATE)
@@ -610,4 +655,5 @@ def _pinned_query(ctx, db, args, sid, sha, private):
         "INSERT OR IGNORE INTO mcp_literature_snapshots VALUES (?,?,?)",
         (sid, result_sha, canonical(snapshot).decode()),
     )
+    _index_literature(db, sid, args, result_sha, records)
     return [{**item, "snapshot_sha256": result_sha} for item in records]

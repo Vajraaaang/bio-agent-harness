@@ -477,9 +477,10 @@ class WorkflowOperationLedger:
             raise OperationConflict(
                 "Checkpointed scientific authority requires a WAL database"
             )
-        if (
-            not self.readonly
-            and not connection.execute(
+        if not self.readonly and (
+            connection.execute("SELECT version FROM scientific_schema").fetchone()[0]
+            == 1
+            or not connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
                 (RECORD_LOOKUP_INDEX,),
             ).fetchone()

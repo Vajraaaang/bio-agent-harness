@@ -115,10 +115,10 @@ def _packet(data, error=False):
     )
 
 
-def _error(ctx, category, args=None, diagnostics=None):
+def _error(ctx, category, args=None, diagnostics=None, reason=None):
     data = {
         "error": "OperationBlocked",
-        "reason": category,
+        "reason": reason or category,
         "category": category,
         "remediation": _REMEDIATION[category],
     }
@@ -172,7 +172,7 @@ def _invalid(error):
 def _category(error):
     if isinstance(error, OperationBlocked):
         reason = error.state
-        if reason == "ledger_busy":
+        if reason == "ledger_busy" or reason.endswith("_budget_extension_required"):
             return "resource_quota_exceeded"
         if reason in CATEGORIES["enum"]:
             return reason
@@ -218,6 +218,12 @@ def _fit_result(name, data):
         ):
             raise OperationBlocked("resource_quota_exceeded")
         del data["_offset"]
+    if name == "list_investigation_state":
+        while len(data["aims"]) > 1 and not within_budget():
+            data["aims"].pop()
+            data["epistemic_aim_states"].pop()
+            data["next_aim_offset"] = data.get("_offset", 0) + len(data["aims"])
+        data.pop("_offset", None)
     if not within_budget():
         raise OperationBlocked("resource_quota_exceeded")
     if not validator(name, output=True).is_valid(data):
@@ -259,11 +265,24 @@ def dispatch(ctx, name, arguments, meta=None):
             )
         module = import_module("devbench.mcp." + _MODULES[name])
         result = getattr(module, name)(ctx, arguments)
+        if name == "list_investigation_state":
+            result["_offset"] = arguments.get("aim_offset", 0)
         if name == "query_artifact_table":
             result["_offset"] = arguments.get("offset", 0)
         return _fit_result(name, result)
     except Exception as exc:
-        return _error(ctx, _category(exc), arguments)
+        reason = (
+            exc.state
+            if isinstance(exc, OperationBlocked)
+            and exc.state
+            in {
+                "adaptive_COUNT-1_measurement_history",
+                "adaptive_held_out_full_cohort_or_unknown_learned_state",
+                "epistemic_transition_guard_failed",
+            }
+            else None
+        )
+        return _error(ctx, _category(exc), arguments, reason=reason)
 
 
 def _ui_supported(server):

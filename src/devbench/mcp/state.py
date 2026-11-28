@@ -14,12 +14,12 @@ def opaque_id(value):
     return "id-" + digest(value)[:32] if value is not None else None
 
 
-def aims(db, sid, private=False):
+def aims(db, sid, private=False, *, limit=40, offset=0):
     result = []
     for row in db.execute(
         "SELECT aim_id,version,status,body FROM mcp_aims WHERE session_id=? "
-        "ORDER BY rowid DESC LIMIT 40",
-        (sid,),
+        "ORDER BY rowid DESC LIMIT ? OFFSET ?",
+        (sid, limit, offset),
     ):
         if private:
             result.append({"aim_id": opaque_id(row["aim_id"]), "status": row["status"]})
@@ -32,6 +32,119 @@ def aims(db, sid, private=False):
                     "definition": json.loads(row["body"]),
                 }
             )
+    return result
+
+
+def _probe_snapshot(ctx, db, sid, identity):
+    from devbench.engine.scientific_authority import _row
+    from devbench.platform.thesis_aims import (
+        ThesisAimLifecycle,
+        _Aim,
+        _stale_explanation_evidence,
+    )
+
+    latest = db.execute(
+        """SELECT * FROM scientific_records WHERE lineage_id=?
+          AND kind='execution_event' AND record_id LIKE 'thesis-aim-%'
+          AND json_extract(payload,'$.state.aim.definition.aim_id')=?
+          ORDER BY revision DESC LIMIT 1""",
+        (sid, identity),
+    ).fetchone()
+    if not latest:
+        return {}
+    aim = _Aim.model_validate(_row(latest)["record"]["state"]["aim"])
+    if not aim.assessed_explanations:
+        return {}
+    context = ThesisAimLifecycle(ctx.authority.ledger, sid)._evidence_context(db)
+    stale = _stale_explanation_evidence(aim, context)
+    return {
+        p.explanation_id: {
+            "status": "stale_evidence" if p.explanation_id in stale else "assessed",
+            "conclusion": None if p.explanation_id in stale else p.conclusion,
+            "receipt_sha256": p.evidence.receipt_sha256,
+        }
+        for p in aim.assessed_explanations
+    }
+
+
+def epistemic_page(ctx, db, sid, revision, floor, items, private):
+    result = []
+    for item in items:
+        if private:
+            # Deliberately omit text, actual IDs, scopes, dependencies and gate packets.
+            aim = {"aim_id": item["aim_id"], "status": item["status"]}
+        else:
+            row = db.execute(
+                "SELECT * FROM aim_epistemic_state WHERE lineage_id=? AND aim_id=?",
+                (sid, item["aim_id"]),
+            ).fetchone()
+            if not row:
+                continue
+            d = item["definition"]
+            spec = d.get("research_spec", {})
+            reviews = db.execute(
+                """SELECT gate,status,critic_origin,subject_sha256 FROM critic_reviews
+                    WHERE lineage_id=? AND aim_id=? AND aim_version=? ORDER BY
+        updated_revision""",
+                (sid, item["aim_id"], row["aim_version"]),
+            )
+            aim = {
+                k: row[k]
+                for k in (
+                    "aim_id",
+                    "inference_class",
+                    "epistemic_state",
+                    "claim_tier",
+                    "l3_corroboration_basis",
+                    "primary_branch_id",
+                    "disposition",
+                )
+            }
+            aim.update(
+                version=row["aim_version"],
+                kind=d["kind"],
+                question=d["question"],
+                estimand=d["estimand"],
+                biological_unit=spec.get("biological_unit"),
+                depends_on=d.get("depends_on", []),
+                ai_critic_verified=bool(row["ai_critic_verified"]),
+                multiplicity_family_id=(d.get("multiplicity") or {}).get("family_id"),
+                stale_dependencies=[row["invalidated_by_basis"]]
+                if row["invalidated_by_basis"]
+                else [],
+                critic_gates={r["gate"]: dict(r) for r in reviews},
+                active_holds=[
+                    r[0]
+                    for r in db.execute(
+                        """SELECT hold_id FROM mcp_holds WHERE session_id=?
+                            AND json_extract(body,'$.aim_id')=? AND
+        status='pending' ORDER BY rowid LIMIT 32""",
+                        (sid, item["aim_id"]),
+                    )
+                ],
+                sensitivity_branches=[
+                    r[0]
+                    for r in db.execute(
+                        """SELECT branch_id FROM branch_registry
+                            WHERE lineage_id=? AND aim_id=? AND
+        branch_kind='sensitivity' AND status!='retired'
+                            ORDER BY rowid LIMIT 64""",
+                        (sid, item["aim_id"]),
+                    )
+                ],
+            )
+            aim["post_fit_probes"] = _probe_snapshot(ctx, db, sid, item["aim_id"])
+        result.append(
+            {
+                "format": "devbench.epistemic-aim-state/1",
+                "session_id": sid,
+                "lineage_id": sid,
+                "revision": revision,
+                "privacy_floor": floor,
+                "clinical_release_allowed": False,
+                "aim": aim,
+            }
+        )
     return result
 
 
@@ -111,8 +224,8 @@ def list_investigation_state(ctx, args):
         branches = []
         for row in db.execute(
             "SELECT branch_id,branch_kind,status,parent_branch_id,aim_id "
-            "FROM mcp_branches "
-            "WHERE session_id=? AND (status!='retired' OR ?) "
+            "FROM branch_registry "
+            "WHERE lineage_id=? AND (status!='retired' OR ?) "
             "ORDER BY rowid DESC LIMIT 64",
             (sid, args.get("include_retired_branches", False)),
         ):
@@ -150,6 +263,15 @@ def list_investigation_state(ctx, args):
             holds = [{**row, "hold_id": opaque_id(row["hold_id"])} for row in holds]
         holds.extend(_plan_holds(ctx, db, sid, private, 32 - len(holds)))
         classification = state["classification"]
+        floor = (
+            "private"
+            if private and classification in PUBLIC | {"unclassified"}
+            else classification
+        )
+        offset, limit = args.get("aim_offset", 0), args.get("aim_limit", 8)
+        page = aims(db, sid, private, limit=limit + 1, offset=offset)
+        more = len(page) > limit
+        page = page[:limit]
         return {
             "session_id": sid,
             "revision": state["revision"],
@@ -158,7 +280,11 @@ def list_investigation_state(ctx, args):
             if private and classification in PUBLIC
             else classification,
             "redacted": private,
-            "aims": aims(db, sid, private),
+            "aims": page,
+            "epistemic_aim_states": epistemic_page(
+                ctx, db, sid, state["revision"], floor, page, private
+            ),
+            "next_aim_offset": offset + len(page) if more else None,
             "branches": branches,
             "artifacts": _artifacts(
                 ctx, db, sid, private, args.get("artifact_limit", 50)

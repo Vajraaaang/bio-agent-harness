@@ -294,6 +294,97 @@ def _answerability_status(problem, missing, axis):
     return status, reason
 
 
+def _assess_scope(ctx, args, records, diagnostics, problem, missing):
+    from devbench.engine.epistemic_graph import calibrated_abstention
+    from devbench.platform.plugin_jobs import digest
+
+    scope = args.get("requested_scope", "confirmatory")
+    if problem in {
+        "Declared design columns are missing.",
+        "Missing values prevent a complete design.",
+        "The design table is empty.",
+    }:
+        missing.append(problem)
+        problem = None
+    closed = args.get("inventory_complete") is True
+    roles = {r["detail"].get("input", {}).get("investigation_role") for r in records}
+    if (
+        "genotypes" in args.get("required_measurements", ())
+        and "genotype_panel" not in roles
+    ):
+        registered = ctx.authority.daemon_read(
+            lambda db: db.execute(
+                "SELECT 1 FROM investigation_inputs WHERE lineage_id=? "
+                "AND investigation_role='genotype_panel' LIMIT 1",
+                (args.get("session_id"),),
+            ).fetchone()
+        )
+        if closed and records and not registered:
+            problem = (
+                "The registered cohort has no genotype measurements for this analysis."
+            )
+        else:
+            missing.append("Genotype panel or verification of its availability.")
+    if not records:
+        return problem, None
+    count = (diagnostics or {}).get("biological_units_per_group") or {}
+    small = bool(
+        count
+        and (
+            sum(count.values()) <= 2
+            or args.get("requested_scope") == "exploratory"
+            and min(count.values()) <= 2
+        )
+    )
+    descriptive = any(r["ref"]["kind"] == "expression_matrix" for r in records)
+    limited = small or args.get("label_origin") == "unsplit_post_clustering"
+    if limited and not problem:
+        problem = "Replicate count or label selection precludes confirmatory inference."
+    if not (missing or problem):
+        return None, None
+    proof = digest(
+        {
+            "artifacts": [r["ref"]["sha256"] for r in records],
+            "design": args.get("design"),
+            "diagnostics": diagnostics,
+            "problem": problem,
+            "missing": missing,
+            "requested_scope": scope,
+            "required_measurements": args.get("required_measurements", []),
+            "inventory_complete": closed,
+            "label_origin": args.get("label_origin"),
+        }
+    )
+    issue = {
+        "scope": scope,
+        "hard": True,
+        "irrecoverable": bool(problem),
+        "evidence_sha256": proof,
+        "reason": problem or missing[0],
+    }
+    assessment = calibrated_abstention(
+        requested_scope=scope,
+        blockers=[issue],
+        inspected=True,
+        exploratory_valid=descriptive
+        and limited
+        and not _conflicted_design(True, None, records),
+        diagnostic_valid=descriptive,
+    )
+    assessment["evidence_sha256"] = proof
+    if problem:
+        assessment.update(
+            refusal_code="requested_inference_unidentifiable",
+            experimental_remediation=(
+                "Collect the missing measurement, independent units, "
+                "or independently assigned labels for the contrast."
+            ),
+        )
+    else:
+        assessment.update(missing_fields=list(missing), unblocking_action=missing[0])
+    return problem, assessment
+
+
 def check_answerability(ctx, args):
     until = deadline()
     sid = args.get("session_id")
@@ -325,12 +416,25 @@ def check_answerability(ctx, args):
         missing.append(
             "A compatible kernel, verified input representation and available runtime."
         )
+    problem, assessment = _assess_scope(
+        ctx, args, records, diagnostics, problem, missing
+    )
     status, reason = _answerability_status(problem, missing, axis)
+    if assessment and assessment["disposition"] == "provisional_exploratory":
+        status = "tier2_exploratory_only"
+        reason = (
+            "Descriptive exploration is available with inferential statistics withheld."
+        )
     ctx.require_public(sid)
     return {
         "status": status,
         "reason": reason,
-        "epistemic_state": "E_ABSTAIN" if problem else "E0",
+        "epistemic_state": "E2"
+        if assessment and assessment["disposition"] == "provisional_exploratory"
+        else "E_ABSTAIN"
+        if problem
+        else "E0",
+        "assessment": assessment,
         "axis_b_class": axis,
         "design_diagnostics": diagnostics,
         "missing_evidence": missing,
