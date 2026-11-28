@@ -284,6 +284,23 @@ def _empty_recommendation():
 
 
 class ScientificMethodPlanner:
+    @staticmethod
+    def assess_methods(candidates, summary):
+        """Assess open-world scientific candidates before consulting any registry."""
+        from devbench.analysis.method_planner_contract import _reject_capabilities
+
+        _reject_capabilities(summary)
+        roster = validate_scientific_candidates({"candidates": candidates})
+        if not roster or not isinstance(summary.get("observed"), dict):
+            raise ValueError(
+                "Scientific assessment requires candidates and observations"
+            )
+        if not isinstance(summary.get("unknowns"), list):
+            raise ValueError("Scientific assessment requires explicit unknowns")
+        if any("action_scope" not in method for method in roster):
+            raise ValueError("Scientific assessment requires an explicit action scope")
+        return [_applicability(candidate, summary) for candidate in roster]
+
     def __init__(self, methods: MethodService):
         self.methods = methods
         # Runtime objects are not serialized permissions. Restoring references

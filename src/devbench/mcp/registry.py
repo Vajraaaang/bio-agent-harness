@@ -541,6 +541,9 @@ def list_kernels_and_methods(ctx, args):
     if sid:
         ctx.session(sid)
         ctx.require_public(sid)
+    from .benchmark import method_assessments
+
+    assessments = method_assessments(ctx, args)
     include_schema = args.get("include_parameter_schema", False)
     live = _live_images(ctx)
     assay = (args.get("assay") or "").casefold().replace("-", "_")
@@ -564,7 +567,11 @@ def list_kernels_and_methods(ctx, args):
     if not include_schema:
         result = [{**row, "parameter_schema": None} for row in result]
     images = [] if args.get("lane") == "tier1_curated" else tier2_base_images()
-    return {"kernels": result, "tier2_base_images": images}
+    return {
+        "kernels": result,
+        "tier2_base_images": images,
+        "method_assessments": assessments,
+    }
 
 
 def resolve_kernel(ctx, kernel_id, version, *, session_id=None):

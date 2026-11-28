@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from sqlite3 import Connection
 
@@ -16,6 +18,19 @@ from devbench.platform.thesis_aims import AimEvidence
 from .approval import FORMAT, _current_basis
 from .context import check_embargo, guarded_digest
 from .receipts import _record_id
+
+_OFFLINE_REVIEW: ContextVar[str | None] = ContextVar(
+    "offline_review_lineage", default=None
+)
+
+
+@contextmanager
+def offline_review_scope(ctx, sid):
+    token = _OFFLINE_REVIEW.set(sid if ctx.offline_only else None)
+    try:
+        yield
+    finally:
+        _OFFLINE_REVIEW.reset(token)
 
 
 def _blocked():
@@ -44,7 +59,7 @@ def _event(db, sid, name, state_fields):
     return _projection_event(row)
 
 
-def _frozen(db, sid, aim_id, version, plan_id):
+def _frozen(db, sid, aim_id, version, plan_id, *, confirmatory=False):
     row = db.execute(
         "SELECT plan_json,plan_sha256 FROM mcp_frozen_plans "
         "WHERE session_id=? AND plan_id=?",
@@ -59,7 +74,11 @@ def _frozen(db, sid, aim_id, version, plan_id):
         or plan.get("aim_id") != aim_id
         or plan.get("aim_version") != version
         or plan["epistemic_purpose"]
-        not in {"exploratory", "qc_diagnostic", "sensitivity_probe"}
+        not in (
+            {"confirmatory"}
+            if confirmatory
+            else {"exploratory", "qc_diagnostic", "sensitivity_probe"}
+        )
     ):
         raise _blocked()
     _current_basis(db, plan)
@@ -156,7 +175,12 @@ def _archive(db, sid, plan, receipt, sha):
     roots = [*plan["session_roots"], sha]
     check_embargo(db, roots)
     if guarded_digest(db, sid, roots):
-        raise _blocked()
+        from .approval import _manual_grants
+
+        if _OFFLINE_REVIEW.get() != sid or not _manual_grants(
+            db, plan, digest(plan), private=True
+        ):
+            raise _blocked()
     for ref in receipt["outputs"].values():
         if ref["sha256"] != sha or ref["claim_tier"] != "L1_execution_verified":
             continue
@@ -199,3 +223,35 @@ def verify_descriptive_evidence(
         return _archive(db, lineage, plan, receipt, evidence.artifact_sha256)
     except (ValueError, KeyError, TypeError, OSError, OperationConflict) as error:
         raise _blocked() from error
+
+
+def verify_confirmatory_evidence(db, lineage, aim_id, version, ref):
+    """Authenticate an exact post-fit primary, its preregistration and archive."""
+    evidence = AimEvidence.model_validate(ref)
+    match = re.fullmatch(r"plugin-([0-9a-f]{32})", evidence.step_id)
+    if not match or not evidence.artifact_sha256:
+        raise _blocked()
+    plan, sha, revision = _frozen(
+        db, lineage, aim_id, version, match[1], confirmatory=True
+    )
+    if plan["branch_kind"] != "primary" or plan["execution_lane"] != "tier1_curated":
+        raise _blocked()
+    binding = {"aim_id": aim_id, "aim_version": version, "evidence.plan_sha256": sha}
+    start = _event(db, lineage, "epistemic_transition", {**binding, "to": "E5"})
+    end = _event(
+        db,
+        lineage,
+        "epistemic_transition",
+        {
+            **binding,
+            "from": "E5",
+            "to": "E3",
+            "evidence.receipt_sha256": evidence.receipt_sha256,
+        },
+    )
+    if not revision < start["revision"] < end["revision"]:
+        raise _blocked()
+    receipt = _sealed_receipt(db, lineage, plan, sha, evidence, revision)
+    if receipt["probability_bounds_status"] != "verified":
+        raise _blocked()
+    return _archive(db, lineage, plan, receipt, evidence.artifact_sha256)

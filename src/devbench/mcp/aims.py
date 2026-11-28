@@ -69,6 +69,10 @@ def _mutate_aim(ctx, args, db, lifecycle):
             json.loads(prior["body"])
         ):
             raise OperationBlocked("plan_identity_mismatch")
+    if action == "assess_explanation" and "probe_id" in request["assessment"]:
+        from .probes import assess_probe
+
+        return assess_probe(ctx, db, lifecycle, identity, request["assessment"])
     if action == "record_outcome":
         _guard_outcome(ctx, db, lifecycle, identity, request)
     if action == "revise_aim" and request.get("evidence_sha256"):
@@ -178,6 +182,8 @@ def _guard_outcome(ctx, db, lifecycle, identity, request):
             "E6",
             {
                 "disposition": target,
+                "p_value": None,
+                "q_value": None,
                 "bounded_exploration": descriptive,
                 "verified_artifacts": descriptive,
                 "uncertainty_recorded": bool(outcome.get("uncertainty")),
@@ -266,6 +272,14 @@ def _branch(ctx, args, db):
         if not changed:
             raise OperationBlocked("stale_revision_conflict")
         return {"invalidated_steps": _invalidate(db, sid, "branch_id", key)}
+    if args["branch_kind"] == "primary" and (
+        args["parent_branch_id"] == key
+        or args.get("candidate_outputs")
+        or args.get("promotion_evidence_sha256")
+    ):
+        from .benchmark import promote
+
+        return promote(ctx, db, args)
     parent = db.execute(
         "SELECT * FROM mcp_branches WHERE session_id=? AND branch_id=? "
         "AND status='active'",
@@ -278,6 +292,11 @@ def _branch(ctx, args, db):
         ).fetchone()
     ):
         raise OperationBlocked("stale_revision_conflict")
+    if args["branch_kind"] == "primary" and parent["branch_kind"] in (
+        "sensitivity",
+        "method_benchmark",
+    ):
+        raise OperationBlocked("adaptive_primary_promotion_requires_e4_or_aim_revision")
     aim = args.get("aim_id", parent["aim_id"])
     if (
         aim
@@ -575,6 +594,20 @@ def manage_research_aim(ctx, args):
         "package_root_sha256": None,
         "clinical_release_allowed": False,
     }
+    if action == "request_critic_review" and (
+        args.get("gate") or args.get("critic_origin") or args.get("plan_id")
+    ):
+        from .critic import adjudicate
+
+        reviewed = adjudicate(ctx, args)
+        if ctx.protected(sid):
+            reviewed["critic_audit"] = {**reviewed["critic_audit"], "findings": []}
+        return {
+            **base,
+            **reviewed,
+            "aims": [],
+            "studio_url": ctx.handoff(sid, ctx.protected(sid))["studio_url"],
+        }
     if action == "list":
         return ctx.authority.daemon_read(
             lambda db: {
@@ -613,6 +646,14 @@ def manage_research_aim(ctx, args):
         if private and not private_snapshot:
             raise OperationBlocked(PRIVATE)
         updates = _apply(ctx, args, db, lifecycle, release)
+        if action == "record_outcome":
+            db.execute(
+                """UPDATE mcp_sessions SET epistemic_state=(
+                SELECT epistemic_state FROM aim_epistemic_state
+                WHERE lineage_id=? AND aim_id=?)
+                WHERE session_id=?""",
+                (sid, args["aim_id"], sid),
+            )
         from .server import check_deadline
 
         check_deadline()

@@ -239,11 +239,42 @@ def _revert_aim(db, lineage_id, identity, forensic, cause, use, revision):
         WHERE lineage_id=? AND aim_id=?""",
         (cause, revert, revision, lineage_id, identity),
     )
+    if cause.startswith("thesis-aim:") and _has_table(db, "falsification_probes"):
+        db.execute(
+            "UPDATE falsification_probes SET status='stale_evidence' WHERE "
+            "lineage_id=? AND aim_id=?",
+            (lineage_id, identity),
+        )
     if _has_table(db, "mcp_aims"):
         db.execute(
             "UPDATE mcp_aims SET status='invalidated' WHERE session_id=? AND aim_id=?",
             (lineage_id, identity),
         )
+
+
+def _invalidate_probes(db, lineage_id, impact):
+    if not _has_table(db, "falsification_probes"):
+        return
+    for (kind, identity), use in impact.items():
+        if kind != "step" or use != "compute":
+            continue
+        db.execute(
+            """UPDATE falsification_probes SET status='stale_evidence'
+            WHERE lineage_id=? AND json_extract(evidence_json,'$.step_id')=?""",
+            (lineage_id, identity),
+        )
+        if _has_table(db, "scientific_daemon_runs"):
+            db.execute(
+                """UPDATE falsification_probes SET status='stale_evidence'
+                WHERE lineage_id=? AND fit_sha256 IN
+                (SELECT json_extract(payload,'$.state.receipt_sha256')
+                 FROM scientific_records WHERE lineage_id=?
+                 AND json_extract(payload,'$.event')='mcp_terminal_receipt'
+                 AND json_extract(payload,'$.state.run_id') IN
+                 (SELECT run_id FROM scientific_daemon_runs WHERE
+                 session_id=? AND 'plugin-'||plan_id=?))""",
+                (lineage_id, lineage_id, lineage_id, identity),
+            )
 
 
 def _apply_impact(db, lineage_id, adaptive, impact, cause, reason, forensic, retain):
@@ -285,6 +316,7 @@ def _apply_impact(db, lineage_id, adaptive, impact, cause, reason, forensic, ret
                 "WHERE lineage_id=? AND review_id=?",
                 (revision, lineage_id, identity),
             )
+    _invalidate_probes(db, lineage_id, impact)
     # Bounded immutable records keep large fanouts below the record-byte limit.
     for offset in range(0, max(len(steps), len(artifacts)), 64):
         _record(

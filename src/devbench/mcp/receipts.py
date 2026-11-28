@@ -101,6 +101,33 @@ def seal_terminal(authority, db, row):
         raise OperationBlocked("plan_identity_mismatch")
 
 
+def _json_probabilities(path):
+    from devbench.core._hashing import decode_receipt_json
+
+    raw = decode_receipt_json(read_bounded_file(path, 32 * 1024 * 1024))
+    rows = raw.get("rows") if isinstance(raw, dict) else None
+    if (
+        not isinstance(rows, list)
+        or not rows
+        or not isinstance(rows[0], dict)
+        or not {"p_value", "q_value"} <= rows[0].keys()
+    ):
+        return 0
+    count = 0
+    for row in rows:
+        p, q = row["p_value"], row["q_value"]
+        if p is None and q is None:
+            continue
+        if (
+            type(p) not in {int, float}
+            or type(q) not in {int, float}
+            or not 0 <= p <= q <= 1
+        ):
+            return -1
+        count += 1
+    return count
+
+
 def _probability_bounds(files):
     """Verify the full numerical family of each declared Parquet result."""
     import numpy as np
@@ -108,6 +135,12 @@ def _probability_bounds(files):
 
     observed = 0
     for ref, path, _ in files.values():
+        if ref["kind"] == "table" and ref["format"] == "json":
+            count = _json_probabilities(path)
+            if count < 0:
+                return "failed"
+            observed += count
+            continue
         if ref["kind"] != "table" or ref["format"] != "parquet":
             continue
         table = pq.ParquetFile(path)
@@ -318,10 +351,17 @@ def publish(ctx, db, row, files, result, directory):
             "clinical_release_allowed": False,
         },
     )
+    aim_state = db.execute(
+        "SELECT epistemic_state FROM aim_epistemic_state "
+        "WHERE lineage_id=? AND aim_id=?",
+        (sid, plan.get("aim_id")),
+    ).fetchone()
     db.execute(
         "UPDATE mcp_sessions SET epistemic_state=? WHERE session_id=?",
         (
-            "E5"
+            aim_state[0]
+            if aim_state
+            else "E5"
             if plan["epistemic_purpose"] == "confirmatory" and not exploratory_ceiling
             else "E2",
             sid,
@@ -393,8 +433,62 @@ def verified_receipt(ctx, sid, rid, db, *, local_offline=False, allow_stale=Fals
 
 def get_run_receipt(ctx, args):
     sid = args["session_id"]
+
     # A client can reuse the digest of this exact document in post-evidence
     # literature bindings, even after the daemon's loopback port has changed.
-    return ctx.authority.daemon_read(
-        lambda db: verified_receipt(ctx, sid, args["run_id"], db)
-    )
+    def read(db):
+        receipt = verified_receipt(ctx, sid, args["run_id"], db)
+        plan = ctx.jobs.plan(sid, receipt["plan_id"])
+        if plan.get("epistemic_purpose") != "confirmatory" or not plan.get("aim_id"):
+            return receipt
+        from .critic import RELEASE, current_review
+
+        decision = current_review(db, plan, RELEASE)
+        if not decision or decision["fit_sha256"] != digest(receipt):
+            return receipt
+        review = decision["review"]
+        released = db.execute(
+            "SELECT claim_tier,ai_critic_verified FROM aim_epistemic_state "
+            "WHERE lineage_id=? AND aim_id=? AND aim_version=? AND "
+            "epistemic_state='E6' AND invalidated_by_basis IS NULL",
+            (sid, plan["aim_id"], plan["aim_version"]),
+        ).fetchone()
+        return {
+            **receipt,
+            "execution_receipt_sha256": digest(receipt),
+            "critic_audit": {
+                "status": "passed" if review["status"] == "passed" else "flagged",
+                "critic_origin": review["critic_origin"],
+                "findings": review["veto_codes"],
+            },
+            "ai_critic_verified": bool(released and released["ai_critic_verified"]),
+            "claim_tier": released["claim_tier"] if released else receipt["claim_tier"],
+            **(
+                {
+                    "selection_conditional": True,
+                    "selection_receipt_sha256": decision["selection_receipt_sha256"],
+                }
+                if decision["selection_receipt_sha256"]
+                else {}
+            ),
+        }
+
+    data = ctx.authority.daemon_read(read)
+    from .schemas import PAYLOAD_BYTES
+    from .server import _packet
+
+    if (
+        len(_packet(data).model_dump_json(by_alias=True, exclude_none=True).encode())
+        > PAYLOAD_BYTES - 128
+    ):
+        data.setdefault("execution_receipt_sha256", digest(data))
+        data.update(metrics={}, summary_tables=[], projection_truncated=True)
+        data["limitations"] = [
+            "Full previews are retained under the execution receipt digest."
+        ]
+        for ref in data["outputs"].values():
+            ref.pop("schema_preview", None)
+        for pair in data["figure_artifacts"]:
+            for key in ("artifact", "sidecar"):
+                pair[key].pop("schema_preview", None)
+    return data

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -31,6 +32,7 @@ from devbench.engine.epistemic_graph import add_edge, invalidation_record
 from devbench.engine.partition_authority import PartitionAuthority, embargoed
 from devbench.engine.scientific_authority import (
     _check_lineage,
+    _projection_event,
     append_scientific_projection_event,
     load_scientific_projection,
     require_same_ledger_transaction,
@@ -246,6 +248,12 @@ class ExplanationAssessment(AdaptiveRecord):
     conclusion: Literal["supported", "weakened", "inconclusive"]
     evidence: AimEvidence
     rationale: Text
+    probe_receipt_sha256: Digest | None = Field(
+        default=None, exclude_if=lambda x: x is None
+    )
+    infeasibility_reason: Text | None = Field(
+        default=None, exclude_if=lambda x: x is None
+    )
 
 
 class AimBinding(AdaptiveRecord):
@@ -435,7 +443,25 @@ class _EvidenceContext:
     adaptive: AdaptiveState
 
 
+def _daemon_evidence(ref, context):
+    node = context.adaptive.nodes.get(ref.step_id)
+    return ref.step_id.startswith("plugin-") and (
+        node is None or node.profile.profile_id == "daemon-frozen-plan"
+    )
+
+
 def _verify_evidence(ref: AimEvidence, aim: _Aim, context: _EvidenceContext) -> None:
+    if aim.definition.kind == "confirmatory" and _daemon_evidence(ref, context):
+        from devbench.mcp.aim_evidence import verify_confirmatory_evidence
+
+        verify_confirmatory_evidence(
+            context.db,
+            context.workflow.lineage_id,
+            aim.definition.aim_id,
+            aim.version,
+            ref,
+        )
+        return
     adaptive = context.adaptive
     if ref.step_id not in adaptive.nodes:
         raise OperationBlocked("thesis_aim_evidence_step_unregistered")
@@ -531,18 +557,41 @@ def _outcome_current(aim: _Aim, context: _EvidenceContext) -> bool:
         return False
     try:
         if aim.outcome.status in _POSITIVE_OUTCOMES:
-            _require_blinded_outcome(aim, aim.outcome)
+            _require_blinded_outcome(aim, aim.outcome, context)
         _check_outcome_evidence(aim, aim.outcome, context)
     except OperationBlocked:
         return False
     return True
 
 
-def _require_blinded_outcome(aim: _Aim, outcome: AimOutcome) -> None:
+def _require_blinded_outcome(aim: _Aim, outcome: AimOutcome, context=None) -> None:
     if not aim.definition.blinded_review_required:
         return
     panel = aim.review_panel
     if panel is None:
+        if (
+            context
+            and len(outcome.evidence) == 1
+            and outcome.evidence[0].step_id.startswith("plugin-")
+        ):
+            from devbench.mcp.critic import RELEASE, current_review
+            from devbench.mcp.review_evidence import frozen
+
+            plan = frozen(
+                context.db,
+                context.workflow.lineage_id,
+                outcome.evidence[0].step_id.removeprefix("plugin-"),
+                aim.definition.aim_id,
+                aim.version,
+            )
+            bound = current_review(
+                context.db,
+                plan,
+                RELEASE,
+                canonical_sha256(outcome.model_dump(mode="json")),
+            )
+            if bound and bound["review"]["status"] == "passed":
+                return
         raise OperationBlocked("thesis_blinded_review_required")
     outcome_digest = canonical_sha256(outcome.model_dump(mode="json"))
     if panel.subject.outcome_sha256 != outcome_digest:
@@ -560,6 +609,31 @@ def _verify_explanation_evidence(
     node = context.adaptive.nodes.get(assessment.evidence.step_id)
     if node is not None and node.branch_id in context.adaptive.retired:
         raise OperationBlocked("thesis_aim_evidence_not_current")
+    if assessment.probe_receipt_sha256 is not None:
+        receipt = current_probe_receipt(
+            context.db, context.workflow.lineage_id, assessment.probe_receipt_sha256
+        )
+        result = receipt["result"]
+        if (
+            receipt["aim_id"] != aim.definition.aim_id
+            or receipt["aim_version"] != aim.version
+            or receipt["explanation_id"] != assessment.explanation_id
+            or receipt["evidence"] != assessment.evidence.model_dump(mode="json")
+            or result["conclusion"] != assessment.conclusion
+            or result["infeasibility_reason"] != assessment.infeasibility_reason
+        ):
+            raise OperationBlocked("thesis_probe_conclusion_mismatch")
+        if _daemon_evidence(assessment.evidence, context):
+            from devbench.mcp.aim_evidence import verify_descriptive_evidence
+
+            verify_descriptive_evidence(
+                context.db,
+                context.workflow.lineage_id,
+                aim.definition.aim_id,
+                aim.version,
+                assessment.evidence,
+            )
+            return
     _verify_evidence(assessment.evidence, aim, context)
 
 
@@ -595,7 +669,9 @@ def _check_positive_evidence(
         ):
             raise OperationBlocked("thesis_blinded_review_evidence_unavailable")
     if aim.definition.kind == "confirmatory" and not any(
-        context.adaptive.nodes[reference.step_id].primary for reference in evidence
+        _daemon_evidence(reference, context)
+        or context.adaptive.nodes[reference.step_id].primary
+        for reference in evidence
     ):
         raise OperationBlocked("thesis_aim_primary_evidence_required")
     _check_competing_explanations(aim, context)
@@ -634,7 +710,26 @@ def _review_contributors(state, aim, context, evidence, opener) -> set[str]:
         and row["aim_version"] == aim.version
         and row["actor"] is not None
     )
+    for assessment in aim.assessed_explanations:
+        if assessment.probe_receipt_sha256:
+            receipt = current_probe_receipt(
+                context.db, context.workflow.lineage_id, assessment.probe_receipt_sha256
+            )
+            contributors.add(receipt["actor"])
     for ref in (*evidence, *(item.evidence for item in aim.assessed_explanations)):
+        if _daemon_evidence(ref, context):
+            for author, approver in context.db.execute(
+                """SELECT COALESCE(json_extract(p.plan_json,'$.author_id'),
+                                'mcp-scientist'), a.actor_id
+                   FROM mcp_frozen_plans p LEFT JOIN scientific_plan_approvals a
+                   USING(session_id,plan_id,plan_sha256)
+                   WHERE p.session_id=? AND p.plan_id=?""",
+                (context.workflow.lineage_id, ref.step_id.removeprefix("plugin-")),
+            ):
+                contributors.add(author)
+                if approver:
+                    contributors.add(approver)
+            continue
         result = context.adaptive.outcome(ref.step_id)
         dispatch = context.adaptive.dispatches[result["attempt_id"]]
         contributors.add(dispatch["envelope"]["actor"])
@@ -1627,7 +1722,7 @@ class ThesisAimLifecycle:
             if status in _POSITIVE_OUTCOMES:
                 _check_family_members(state, aim, all_approved=True)
                 _check_dependencies(state, aim, context)
-                _require_blinded_outcome(aim, outcome)
+                _require_blinded_outcome(aim, outcome, context)
             _check_outcome_evidence(aim, outcome, context)
             return aim.model_copy(update={"outcome": outcome}), []
 
@@ -1823,3 +1918,158 @@ def _outcome_status(aim: _Aim, context: _EvidenceContext) -> str:
     if aim.outcome is None:
         return "ready"
     return aim.outcome.status if _outcome_current(aim, context) else "invalidated"
+
+
+def current_probe_receipt(db: Connection, lineage: str, digest: str) -> dict:
+    """Read the current projection and authenticate it against the outbox event."""
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='falsification_probes'"
+    ).fetchone():
+        raise OperationBlocked("thesis_probe_receipt_stale")
+    row = db.execute(
+        """SELECT * FROM falsification_probes WHERE lineage_id=?
+           AND receipt_sha256=? AND status='current'""",
+        (lineage, digest),
+    ).fetchone()
+    event = db.execute(
+        """SELECT r.*,o.sha256 AS outbox_digest FROM scientific_records r
+           JOIN scientific_outbox o USING(lineage_id,revision) WHERE r.lineage_id=?
+           AND r.kind='execution_event'
+           AND json_extract(r.payload,'$.event')='falsification_probe_executed'
+           AND json_extract(r.payload,'$.state.receipt_sha256')=?""",
+        (lineage, digest),
+    ).fetchone()
+    if row is None or event is None:
+        raise OperationBlocked("thesis_probe_receipt_stale")
+    try:
+        checked = _projection_event(event)["record"]["state"]["receipt"]
+    except OperationConflict as exc:
+        raise OperationBlocked("thesis_probe_receipt_mismatch") from exc
+    if (
+        canonical_sha256(checked) != digest
+        or any(
+            row[k] != checked[k]
+            for k in (
+                "lineage_id",
+                "aim_id",
+                "aim_version",
+                "fit_sha256",
+                "explanation_id",
+                "actor",
+            )
+        )
+        or checked["result"] != json.loads(row["result_json"])
+        or checked["evidence"] != json.loads(row["evidence_json"])
+        or any(checked["result"][k] != row[k] for k in ("probe_id", "phase"))
+    ):
+        raise OperationBlocked("thesis_probe_receipt_mismatch")
+    return checked
+
+
+def record_executed_probe(
+    lifecycle: ThesisAimLifecycle,
+    db: Connection,
+    *,
+    aim_id: str,
+    version: int,
+    explanation_id: str,
+    evidence,
+    result: dict,
+    actor: str,
+    fit_sha256: str | None,
+) -> str:
+    """Bind a computed result to its prospectively declared explanation.
+
+    Use distinct explanation IDs for pre-fit retention and post-fit composition.
+    Both assessments then remain visible on the aim throughout its lifecycle.
+    """
+    require_same_ledger_transaction(db, lifecycle.ledger)
+    ref = AimEvidence.model_validate(evidence)
+    if not ref.artifact_sha256:
+        raise ValueError("Executed probes require a current measured artifact")
+    if result["phase"] == "post_fit":
+        TypeAdapter(Digest).validate_python(fit_sha256)
+    elif result["phase"] != "pre_fit" or fit_sha256 is not None:
+        raise ValueError("Pre-fit probes cannot reference a primary fit")
+    actor = TypeAdapter(Identity).validate_python(actor)
+    receipt = {
+        "format": "devbench.falsification-probe/1",
+        "lineage_id": lifecycle.lineage_id,
+        "aim_id": aim_id,
+        "aim_version": version,
+        "fit_sha256": fit_sha256,
+        "explanation_id": explanation_id,
+        "actor": actor,
+        "evidence": ref.model_dump(mode="json"),
+        "result": result,
+    }
+    digest = canonical_sha256(receipt)
+    assessment = ExplanationAssessment(
+        explanation_id=explanation_id,
+        evidence=ref,
+        conclusion=result["conclusion"],
+        probe_receipt_sha256=digest,
+        infeasibility_reason=result["infeasibility_reason"],
+        rationale=(
+            result["infeasibility_reason"]
+            or ", ".join(result["hold_codes"] or result["advisories"])
+            or "Measured sensitivity did not support this explanation."
+        ),
+    )
+    db.execute(
+        """CREATE TABLE IF NOT EXISTS falsification_probes (
+           lineage_id TEXT NOT NULL, aim_id TEXT NOT NULL, aim_version INTEGER NOT NULL,
+           probe_id TEXT NOT NULL, phase TEXT NOT NULL, receipt_sha256 TEXT NOT NULL,
+           fit_sha256 TEXT, status TEXT NOT NULL, result_json TEXT NOT NULL,
+           evidence_json TEXT NOT NULL, actor TEXT NOT NULL,
+           explanation_id TEXT NOT NULL,
+           PRIMARY KEY (lineage_id, receipt_sha256))"""
+    )
+    existing = db.execute(
+        "SELECT status FROM falsification_probes "
+        "WHERE lineage_id=? AND receipt_sha256=?",
+        (lifecycle.lineage_id, digest),
+    ).fetchone()
+    if existing:
+        if existing[0] != "current":
+            raise OperationBlocked("thesis_probe_receipt_stale")
+        state, _ = lifecycle._projection(db)
+        aim = _lookup_aim(state, aim_id)
+        if aim.version != version or aim.invalidated_by:
+            raise OperationBlocked("thesis_probe_receipt_stale")
+        _verify_explanation_evidence(assessment, aim, lifecycle._evidence_context(db))
+        return digest
+    db.execute("SAVEPOINT retain_probe")
+    try:
+        db.execute(
+            """INSERT INTO falsification_probes
+               (lineage_id,aim_id,aim_version,probe_id,phase,receipt_sha256,fit_sha256,
+                status,result_json,evidence_json,actor,explanation_id)
+               VALUES (?,?,?,?,?,?,?,'current',?,?,?,?)""",
+            (
+                lifecycle.lineage_id,
+                aim_id,
+                version,
+                result["probe_id"],
+                result["phase"],
+                digest,
+                fit_sha256,
+                _json(result),
+                _json(receipt["evidence"]),
+                actor,
+                explanation_id,
+            ),
+        )
+        lifecycle.authority._event(
+            db,
+            lifecycle.lineage_id,
+            "falsification_probe_executed",
+            {"receipt_sha256": digest, "receipt": receipt},
+        )
+        lifecycle.assess_explanation(aim_id, assessment, version=version, connection=db)
+    except BaseException:
+        db.execute("ROLLBACK TO retain_probe")
+        raise
+    finally:
+        db.execute("RELEASE retain_probe")
+    return digest
