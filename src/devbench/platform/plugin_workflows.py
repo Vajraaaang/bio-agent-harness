@@ -3182,7 +3182,12 @@ class Plugin:
             if digest(plan) != args.plan_sha256:
                 raise OperationBlocked("plan_identity_mismatch")
             require_plugin_dependencies(self.jobs, plan)
-        row = self.jobs.launch(args.session_id, args.plan_id, args.plan_sha256)
+        row = self.jobs.launch(
+            args.session_id,
+            args.plan_id,
+            args.plan_sha256,
+            allow_external_input_files=self.discovery.allow_external_files,
+        )
         return self._status(row, plan)
 
     def _allow_external(

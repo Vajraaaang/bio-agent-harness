@@ -178,7 +178,10 @@ class _OptionalImage(TypedDict, total=False):
 
 
 def ensure_offline_studio(
-    workspace: Path, input_root: Path, mounted_image_id: str | None
+    workspace: Path,
+    input_root: Path,
+    mounted_image_id: str | None,
+    allow_external_input_files: bool = False,
 ) -> str | None:
     """Make Studio available. The MCP handoff publishes its URL passively."""
     from devbench.daemon.ipc import DaemonError, daemon_status, start_daemon
@@ -196,6 +199,7 @@ def ensure_offline_studio(
                 input_root=input_root,
                 offline_only=True,
                 _mcp_bootstrap=True,
+                allow_external_input_files=allow_external_input_files,
                 **options,
             )
         except DaemonError:
@@ -686,7 +690,14 @@ class JobStore:
             return dict(row)
         return None
 
-    def launch(self, sid: str, plan_id: str, sha: str) -> dict[str, Any]:
+    def launch(
+        self,
+        sid: str,
+        plan_id: str,
+        sha: str,
+        *,
+        allow_external_input_files: bool = False,
+    ) -> dict[str, Any]:
         from devbench.daemon import ipc
         from devbench.daemon.supervisor import local_supervisor
 
@@ -713,7 +724,12 @@ class JobStore:
             return supervisor.submit(sid, plan_id, sha, **resources)
         if ipc.daemon_status(self.workspace).get("status") != "running":
             # Starting a reviewed job alone must not take an interactive Studio lock.
-            ipc.start_daemon(self.workspace, offline_only=True, defer_studio=True)
+            ipc.start_daemon(
+                self.workspace,
+                offline_only=True,
+                defer_studio=True,
+                allow_external_input_files=allow_external_input_files,
+            )
         return ipc.request(
             self.workspace,
             "submit",

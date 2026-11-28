@@ -285,6 +285,7 @@ def build_server(
                         plugin.jobs.workspace,
                         plugin.input_root,
                         plugin.mounted_image_id,
+                        plugin.discovery.allow_external_files,
                     )
             result = await anyio.to_thread.run_sync(getattr(plugin, handler), args)
             response = _checked_tool_success(name, result)

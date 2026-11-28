@@ -1119,7 +1119,8 @@ def test_stdio_large_private_h5ad_retains_reference_without_copy(workspace_tmp_p
         app.close()
 
 
-def test_stdio_explicit_files_outside_input_root(workspace_tmp_path):
+@pytest.mark.parametrize("auto_studio", [False, True], ids=["deferred", "auto-studio"])
+def test_stdio_explicit_files_outside_input_root(workspace_tmp_path, auto_studio):
     inputs = workspace_tmp_path / "inputs"
     inputs.mkdir()
     external = workspace_tmp_path / "other-folder"
@@ -1134,12 +1135,13 @@ def test_stdio_explicit_files_outside_input_root(workspace_tmp_path):
         args = [
             "-m",
             "devbench.platform.plugin_mcp",
-            "--no-auto-studio",
             "--input-root",
             str(inputs),
             "--workspace",
             str(workspace),
         ]
+        if not auto_studio:
+            args.append("--no-auto-studio")
         if allow_external:
             args.append("--allow-external-input-files")
         params = StdioServerParameters(
