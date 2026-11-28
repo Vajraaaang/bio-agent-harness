@@ -388,6 +388,11 @@ def record_gate1(
 def _gate1(db, plan, sha, grants):
     if any(status in {"pending", "flagged"} for _, status in _review_holds(db, plan)):
         return False
+    if plan.get("aim_id") and plan.get("epistemic_purpose") == "confirmatory":
+        from .critic import DESIGN, current_review
+
+        bound = current_review(db, plan, DESIGN)
+        return bool(bound and bound["review"]["status"] == "passed" and grants)
     rows = db.execute(
         "SELECT * FROM scientific_records WHERE lineage_id=? AND record_id LIKE "
         "'gate1-%' AND json_extract(payload,'$.state.plan_sha256')=? "
@@ -529,6 +534,18 @@ def require_governance(
             policy_sha=policy_sha,
             gate1=gate1,
         )
+        if (
+            gate1
+            and plan.get("aim_id")
+            and plan.get("epistemic_purpose") == "confirmatory"
+        ):
+            from .epistemic_guards import require_current_design
+
+            try:
+                require_current_design(authority, connection, plan, offline_only)
+            except PermissionError as error:
+                # The queue can hold this job and continue dispatching independent work.
+                raise OperationBlocked("outcome_blind_critic_required") from error
 
     return check(db) if db is not None else authority.daemon_read(check)
 

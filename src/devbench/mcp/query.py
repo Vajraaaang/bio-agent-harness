@@ -177,10 +177,12 @@ def _project(names, sequence):
 
 
 @contextmanager
-def table_source(ctx, record, slot, until):
+def table_source(ctx, record, slot, until, *, local_offline=False):
     _check_slot(record, slot)
     fmt = record["ref"]["format"]
-    with verify_artifact_file(ctx, record, until=until) as stream:
+    with verify_artifact_file(
+        ctx, record, until=until, allow_private=local_offline and ctx.offline_only
+    ) as stream:
         if fmt in {"h5ad", "h5mu"}:
             yield from _h5_reader(stream, slot)
             return

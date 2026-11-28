@@ -23,8 +23,11 @@ _Dimension = Literal[
 _Rating = Literal["supports", "needs_evidence", "veto"]
 _DIMS = {"units", "design", "provenance", "claim_scope", "alternatives", "follow_up"}
 PanelStatus = Literal[
-    "awaiting_independent_reviews", "passed", "needs_evidence",
-    "unresolved_disagreement", "vetoed",
+    "awaiting_independent_reviews",
+    "passed",
+    "needs_evidence",
+    "unresolved_disagreement",
+    "vetoed",
 ]
 
 
@@ -43,6 +46,63 @@ class BlindedAimSubject(AdaptiveRecord):
     def distinct_reviewers(self) -> Self:
         if len({actor.casefold() for actor in self.reviewers}) != len(self.reviewers):
             raise ValueError("Blinded review requires two or more distinct reviewers")
+        return self
+
+    def sha256(self) -> str:
+        return canonical_sha256(self.model_dump(mode="json"))
+
+
+CriticGate = Literal["design_promotion_E5", "claim_release_E6"]
+CriticOrigin = Literal[
+    "deterministic_verifier", "ai_critic_review", "human_expert_panel", "hybrid"
+]
+Constituent = Literal[
+    "deterministic_verifier", "ai_critic_review", "human_expert_panel"
+]
+
+
+class BlindedAimSubjectV2(AdaptiveRecord):
+    """An additive gate-specific subject. V1 retains its original wire bytes."""
+
+    format: Literal["devbench.blinded-aim-subject/2"] = "devbench.blinded-aim-subject/2"
+    aim_id: _Principal
+    aim_version: int = Field(gt=0, strict=True)
+    approved_aim_sha256: Sha256
+    outcome_sha256: Sha256 | None = None
+    masked_packet_sha256: Sha256
+    gate: CriticGate
+    classification: Literal[
+        "public", "synthetic", "private", "clinical", "unclassified"
+    ] = "unclassified"
+    critic_origin: CriticOrigin
+    reviewers: tuple[_Principal, ...] = Field(min_length=1, max_length=10)
+    constituents: dict[_Principal, Constituent]
+
+    @model_validator(mode="after")
+    def check_assignments(self) -> Self:
+        if len({actor.casefold() for actor in self.reviewers}) != len(self.reviewers):
+            raise ValueError("Critic assignments must be distinct")
+        if self.constituents.keys() != set(self.reviewers):
+            raise ValueError("Each reviewer must have an exact constituent role")
+        counts = Counter(self.constituents.values())
+        if self.critic_origin == "hybrid":
+            if (
+                counts["deterministic_verifier"] != 1
+                or counts["ai_critic_review"] > 1
+                or not (counts["ai_critic_review"] or counts["human_expert_panel"] >= 2)
+            ):
+                raise ValueError(
+                    "Hybrid review requires distinct verifier and challenger or panel"
+                )
+        elif self.critic_origin not in counts or any(
+            role not in {"deterministic_verifier", self.critic_origin}
+            for role in counts
+        ):
+            raise ValueError("Constituent role differs from critic origin")
+        if counts["human_expert_panel"] == 1:
+            raise ValueError("A human panel requires two distinct reviewers")
+        if self.gate == "design_promotion_E5" and self.outcome_sha256 is not None:
+            raise ValueError("Gate 1 is outcome-blind")
         return self
 
     def sha256(self) -> str:
@@ -83,7 +143,8 @@ BlindedReviewVerifier = Callable[[BlindedAimSubject, BlindedAimAssessment], bool
 
 
 def panel_projection(
-    subject: BlindedAimSubject, assessments: tuple[BlindedAimAssessment, ...],
+    subject: BlindedAimSubject,
+    assessments: tuple[BlindedAimAssessment, ...],
 ) -> dict:
     dispositions = {assessment.disposition() for assessment in assessments}
     has_quorum = len(assessments) == len(subject.reviewers)
@@ -118,7 +179,9 @@ def review_metrics(panels: Iterable[dict]) -> dict:
     for item in records:
         codes.update(item["veto_codes"])
     return {
-        "panels": len(records), "adjudicated": adjudicated, "passed": passed,
+        "panels": len(records),
+        "adjudicated": adjudicated,
+        "passed": passed,
         "adjudicated_pass_rate": passed / adjudicated if adjudicated else None,
         "stale_panels": sum(item["status"] == "stale_evidence" for item in records),
         "needs_evidence_panels": sum(

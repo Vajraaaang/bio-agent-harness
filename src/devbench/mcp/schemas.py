@@ -259,6 +259,20 @@ FREEZE = obj(
         "exploratory_code": nullable(CODE),
         "input_bindings": mapping(OPAQUE),
         "parameter_origins": mapping(ORIGINS),
+        "benchmark_protocol": OBJECT,
+        "scientific_candidates": array(OBJECT, 32, 1),
+        "review_design": DESIGN,
+        "review_assay": ID,
+        "marker_policy": enum(
+            "not_cluster_markers",
+            "unsplit",
+            "naive_poisson_thinning",
+            "ClusterDE",
+            "CADET",
+            "prior_free_nb_split",
+        ),
+        "probe_policy": OBJECT,
+        "probe_id": ID,
         "basis_uses": array(
             obj({"basis_id": ID, "sha256": SHA, "use": enum("claim", "compute")}), 32
         ),
@@ -331,6 +345,9 @@ def aim_actions():
                 "parent_branch_id": ID,
                 "branch_id": ID,
                 "branch_kind": BRANCH,
+                "promotion_evidence_sha256": SHA,
+                "benchmark_basis_id": ID,
+                "candidate_outputs": mapping(obj({"run_id": ID, "output_port": ID})),
                 **aim,
                 **rationale,
             },
@@ -359,7 +376,20 @@ def aim_actions():
         "freeze_joint_bh": ({"plan": OBJECT, **rationale}, ("plan",)),
         "release_joint_bh": ({"family_id": ID, **rationale}, ("family_id",)),
         "request_critic_review": (
-            {**aim, "plan_id": ID, "gate": enum(1, 2), **rationale},
+            {
+                **aim,
+                "plan_id": ID,
+                "gate": enum(1, 2),
+                "critic_origin": enum(
+                    "deterministic_verifier",
+                    "ai_critic_review",
+                    "human_expert_panel",
+                    "hybrid",
+                ),
+                "outcome": OBJECT,
+                "corroboration_run_id": ID,
+                **rationale,
+            },
             ("aim_id",),
         ),
         "record_outcome": (
@@ -450,6 +480,7 @@ INPUTS = {
                     "biological_unit": nullable(TEXT),
                     "count_provenance": nullable(TEXT),
                     "raw_unfiltered_droplets": BOOL,
+                    "assay": ID,
                 },
                 ("origin", "source"),
             ),
@@ -470,6 +501,7 @@ INPUTS = {
             "artifact_ids": array(ID, 128),
             "design": nullable(DESIGN),
             "candidate_kernels": array(ID, 128),
+            "scientific_candidates": array(OBJECT, 32, 1),
         },
         ("question_text", "assay", "entry_point"),
     ),
@@ -481,6 +513,7 @@ INPUTS = {
             "lane": default(enum(*LANE["enum"], "all"), "all"),
             "include_parameter_schema": default(BOOL, False),
             "kernel_ids": nullable(array(ID, 128)),
+            "scientific_candidates": array(OBJECT, 32, 1),
         },
         (),
     ),
@@ -861,6 +894,29 @@ SUCCESS = {
         }
     ),
 }
+
+
+# Optional projections preserve historical responses and sealed receipt bytes.
+for _tool in ("check_answerability", "list_kernels_and_methods"):
+    SUCCESS[_tool]["properties"]["method_assessments"] = array(OBJECT, 32)
+SUCCESS["manage_research_aim"]["properties"].update(
+    critic_audit=OBJECT,
+    probe_receipt_sha256=SHA,
+    selection_receipt_sha256=SHA,
+    selection_conditional=BOOL,
+    selected_method=nullable(ID),
+    baseline_comparison_passed=BOOL,
+)
+SUCCESS["freeze_analysis_plan"]["properties"]["benchmark_basis"] = obj(
+    {"basis_id": ID, "sha256": SHA}
+)
+SUCCESS["list_investigation_state"]["properties"]["projection_truncated"] = BOOL
+SUCCESS["get_run_receipt"]["properties"].update(
+    projection_truncated=BOOL,
+    execution_receipt_sha256=SHA,
+    selection_receipt_sha256=SHA,
+    selection_conditional=BOOL,
+)
 
 
 @cache

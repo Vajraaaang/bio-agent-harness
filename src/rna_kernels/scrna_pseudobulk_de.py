@@ -350,6 +350,17 @@ def _summarize(root, cfg, genes, units):
         rows.append(
             _gene_result(genes[g - 1], base, ok, roster, len(expected), cfg["method"])
         )
+        # Preserve every actual frozen-solver refit for prospective ADR-30 scoring.
+        rows[-1]["donor_refits"] = [
+            {
+                "omitted_unit": roster[int(r.fit_id) - 1],
+                "log2fc": finite(r.effect),
+                "p_value": finite(r.p_value),
+                "q_value": finite(r.q_value),
+                "estimate_status": r.status,
+            }
+            for r in fit.itertuples()
+        ]
     sensitivity = []
     for r in frame[(frame.fit_id == 0) & (frame.solver != cfg["method"])].itertuples():
         sensitivity.append(

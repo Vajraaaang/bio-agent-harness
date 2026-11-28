@@ -185,6 +185,7 @@ def _settings(ctx, plan):
         key = step.get("step_key", "root")
         pins[key] = {
             "kernel_id": kernel["kernel_id"],
+            "capability_axes": kernel["capability_axes"],
             "calibration_status": kernel["calibration_status"],
             "version": kernel["version"],
             "oci_image_digest": select_image(
@@ -255,6 +256,14 @@ def _basis(ctx, db, plan):
     plan.update(aim_id=aim_id, aim_version=aim["version"])
 
 
+def _require_origin(row, origin):
+    if row is not None:
+        return
+    if origin == "user_prespecified":
+        raise ValueError("User-prespecified parameters require an exact retained fact")
+    raise OperationBlocked("awaiting_information")
+
+
 def _origins(ctx, db, plan):
     parameters = (plan.get("kernel") or plan["exploratory_code"]).get("parameters", {})
     origins = plan.get("parameter_origins", {})
@@ -273,12 +282,13 @@ def _origins(ctx, db, plan):
             "ORDER BY revision DESC LIMIT 1",
             (plan["session_id"], name, origin, digest(parameters[name])),
         ).fetchone()
-        if row is None:
-            raise OperationBlocked("awaiting_information")
+        _require_origin(row, origin)
         state = _row(row)["record"]["state"]
         fact_sha = state.get("fact_sha256", "")
-        if not approval.SHA.fullmatch(fact_sha):
-            raise OperationBlocked("awaiting_information")
+        _require_origin(
+            approval.SHA.fullmatch(fact_sha) if isinstance(fact_sha, str) else None,
+            origin,
+        )
         if origin == "user_prespecified":
             from devbench.engine.epistemic_graph import validate_attribution
 
@@ -463,7 +473,16 @@ def _advance_plan(db, plan, roots):
     if row[0] == "E6" or (row[0] == "E_ABSTAIN" and not _interim_diagnostic(db, plan)):
         raise OperationBlocked("epistemic_transition_guard_failed")
     if purpose == "method_benchmark" and row[0] != "E4":
-        raise OperationBlocked("epistemic_transition_guard_failed")
+        transition_aim(
+            *args,
+            "E4",
+            {
+                "protocol_frozen": True,
+                "classical_baseline": True,
+                "outcome_blind": True,
+                "benchmark_basis": plan["benchmark_basis"],
+            },
+        )
     if purpose == "sensitivity_probe" and row[0] not in {"E2", "E3", "E5"}:
         raise OperationBlocked("epistemic_transition_guard_failed")
     if row[0] == "E0" and purpose in {"qc_diagnostic", "exploratory"}:
@@ -541,6 +560,18 @@ def _freeze(ctx, db, plan):
     )
     from .plan_graph import register_plan
 
+    if (
+        plan.get("benchmark_protocol")
+        or plan["epistemic_purpose"] == "method_benchmark"
+        and plan.get("aim_id")
+    ):
+        from .benchmark import bind_protocol
+
+        bind_protocol(ctx, db, plan)
+    if plan.get("probe_id"):
+        from .probes import bind_probe_phase
+
+        bind_probe_phase(db, plan)
     register_plan(ctx, db, plan)
     _advance_plan(db, plan, roots)
     encoded = canonical(plan)
@@ -579,6 +610,20 @@ def _freeze(ctx, db, plan):
 
 def freeze_analysis_plan(ctx, args):
     plan = copy.deepcopy(args)
+    if plan.get("benchmark_protocol") and not plan.get("scientific_candidates"):
+        from .benchmark import protocol_proposals
+
+        plan["scientific_candidates"] = protocol_proposals(plan["benchmark_protocol"])
+    if plan.get("scientific_candidates"):
+        from .benchmark import method_assessments
+
+        observations = ctx.authority.daemon_read(
+            lambda db: [
+                ctx.artifact(plan["session_id"], r["artifact_id"], r["sha256"], db)
+                for r in plan["input_bindings"].values()
+            ]
+        )
+        plan["method_assessments"] = method_assessments(ctx, plan, observations)
     script, code_warnings = _script_pins(ctx, plan)
     pin, warnings = _settings(ctx, plan)
     warnings.extend(code_warnings)
@@ -636,6 +681,11 @@ def freeze_analysis_plan(ctx, args):
         "approval_required": "local_studio_or_cli" if private else required,
         "runtime_pin": {} if private else pin,
         "static_preflight_warnings": [] if private else sorted(set(warnings)),
+        **(
+            {"benchmark_basis": plan["benchmark_basis"]}
+            if plan.get("benchmark_basis") and not private
+            else {}
+        ),
         **handoff,
     }
 
@@ -733,6 +783,21 @@ def submit_reviewed_run(ctx, args):
     verify_frozen_plan(plan, args["session_id"], args["plan_id"], args["plan_sha256"])
     if ctx.supervisor is None:
         raise OperationBlocked("runtime_prerequisite_missing")
+    if plan.get("aim_id") and plan["epistemic_purpose"] == "confirmatory":
+        from .critic import DESIGN, adjudicate, current_review
+
+        review = ctx.authority.daemon_read(lambda db: current_review(db, plan, DESIGN))
+        if not review:
+            adjudicate(
+                ctx,
+                {
+                    "session_id": plan["session_id"],
+                    "aim_id": plan["aim_id"],
+                    "plan_id": plan["plan_id"],
+                    "gate": 1,
+                    "expected_revision": ctx.session(plan["session_id"])["revision"],
+                },
+            )
     check_deadline()
     row = ctx.supervisor.submit(**args)
     return get_run_status(

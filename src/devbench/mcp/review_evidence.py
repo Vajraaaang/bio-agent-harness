@@ -1,0 +1,475 @@
+"""Resolve gate inputs from the same versioned scientific ledger as the frozen fit."""
+
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pyarrow.parquet as pq
+
+from devbench.core._files import read_bounded_file
+from devbench.core._hashing import decode_receipt_json
+from devbench.engine.scientific_authority import verify_frozen_plan
+from devbench.engine.workflow_operations import OperationBlocked
+from devbench.platform.plugin_jobs import digest
+
+from . import approval
+from ._sources import deadline
+from .aim_evidence import _event
+from .answerability import _contrast_checks, _design_frame, _formula, _make_matrix
+from .receipts import verified_receipt
+
+
+def frozen(db, sid, pid, aim, version):
+    row = db.execute(
+        "SELECT plan_json,plan_sha256 FROM mcp_frozen_plans WHERE session_id=? "
+        "AND plan_id=?",
+        (sid, pid),
+    ).fetchone()
+    if row is None:
+        raise OperationBlocked("plan_identity_mismatch")
+    plan = json.loads(row[0])
+    verify_frozen_plan(plan, sid, pid, row[1])
+    if (plan.get("aim_id"), plan.get("aim_version")) != (aim, version):
+        raise OperationBlocked("plan_identity_mismatch")
+    approval._current_basis(db, plan)
+    return plan
+
+
+def primary_fit(ctx, db, sid, aid, version):
+    transition = _event(
+        db,
+        sid,
+        "epistemic_transition",
+        {"aim_id": aid, "aim_version": version, "from": "E5", "to": "E3"},
+    )
+    binding = transition["record"]["state"]["evidence"]
+    sealed = _event(
+        db,
+        sid,
+        "mcp_terminal_receipt",
+        {"receipt_sha256": binding["receipt_sha256"], "status": "completed"},
+    )
+    receipt = verified_receipt(
+        ctx, sid, sealed["record"]["state"]["run_id"], db, local_offline=True
+    )
+    plan = frozen(db, sid, receipt["plan_id"], aid, version)
+    if (
+        receipt["plan_sha256"] != binding["plan_sha256"]
+        or plan["epistemic_purpose"] != "confirmatory"
+        or plan["branch_kind"] != "primary"
+        or digest(receipt) != binding["receipt_sha256"]
+    ):
+        raise OperationBlocked("plan_identity_mismatch")
+    return plan, receipt
+
+
+def read_output(ctx, db, sid, ref):
+    item = ctx.artifact(sid, ref["artifact_id"], ref["sha256"], db)
+    raw = read_bounded_file(
+        Path(item["path"]), min(ref["size_bytes"], 32 * 1024 * 1024)
+    )
+    if hashlib.sha256(raw).hexdigest() != ref["sha256"]:
+        raise OperationBlocked("plan_identity_mismatch")
+    return raw
+
+
+_FIT_COLUMNS = {
+    "hypothesis_id": (
+        "hypothesis_id",
+        "gene_id",
+        "feature_id",
+        "tested_id",
+        "gene",
+        "id",
+    ),
+    "p_value": ("p_value", "pvalue", "p"),
+    "q_value": ("q_value", "padj", "adjusted_p_value", "q"),
+    "log2fc": (
+        "log2fc",
+        "log2FC",
+        "log2FoldChange",
+        "log2_fold_change",
+        "effect",
+    ),
+    "estimate_status": ("estimate_status",),
+    "dispersion": ("dispersion",),
+    "variance": ("variance",),
+    "donor_refits": ("donor_refits",),
+}
+
+
+def _primary_tables(ctx, db, receipt):
+    for ref in receipt["outputs"].values():
+        if ref["kind"] == "table" and ref["format"] == "json":
+            doc = decode_receipt_json(read_output(ctx, db, receipt["session_id"], ref))
+            raw = doc.get("rows") if isinstance(doc, dict) else None
+            if isinstance(raw, list) and doc.get("operation") == "scrna_sceptre":
+                raw = [
+                    {
+                        **r,
+                        "hypothesis_id": digest(
+                            [r["role"], r["guide_target"], r["gene"]]
+                        ),
+                    }
+                    for r in raw
+                ]
+            if raw and isinstance(raw, list) and isinstance(raw[0], dict):
+                keys = {
+                    k: next((c for c in names if c in raw[0]), None)
+                    for k, names in _FIT_COLUMNS.items()
+                }
+                if all(keys[k] for k in ("hypothesis_id", "p_value", "q_value")):
+                    yield (
+                        ref,
+                        [{k: r[name] for k, name in keys.items() if name} for r in raw],
+                    )
+            continue
+        if ref["kind"] != "table" or ref["format"] != "parquet":
+            continue
+        artifact = ctx.artifact(
+            receipt["session_id"], ref["artifact_id"], ref["sha256"], db
+        )
+        from .intake import verify_artifact_file
+
+        with verify_artifact_file(
+            ctx, artifact, allow_private=ctx.offline_only
+        ) as stream:
+            table = pq.ParquetFile(stream)
+            columns = set(table.schema_arrow.names)
+            names = {
+                key: next((s for s in alternatives if s in columns), None)
+                for key, alternatives in _FIT_COLUMNS.items()
+            }
+            if not all(names[k] for k in ("hypothesis_id", "p_value", "q_value")):
+                continue
+            if table.metadata.num_rows > 100_000:
+                raise OperationBlocked("resource_quota_exceeded")
+            rows = []
+            for batch in table.iter_batches(
+                batch_size=2048, columns=[n for n in names.values() if n]
+            ):
+                rows.extend(
+                    {key: r[name] for key, name in names.items() if name}
+                    for r in batch.to_pylist()
+                )
+            yield ref, rows
+
+
+def primary_table(ctx, db, receipt):
+    tables = list(_primary_tables(ctx, db, receipt))
+    if len(tables) != 1:
+        raise OperationBlocked("thesis_aim_primary_evidence_required")
+    return tables[0]
+
+
+def native_profile_mask(source, plan):
+    """Use exactly the population and nonzero profiles admitted by the B1 solver."""
+    import pandas as pd
+
+    from rna_kernels.scrna_pseudobulk_de import OPERATIONS, Parameters, _model_metadata
+
+    from .registry_m2_b1 import _profile_inventory
+
+    kernel = plan.get("kernel") or {}
+    if kernel.get("kernel_id") not in OPERATIONS:
+        return None
+    params = Parameters.model_validate(kernel["parameters"])
+    meta, _, selected, _ = _model_metadata(source.obs, params)
+    roster = _profile_inventory(source, params)
+    cols = ["donor", "condition", "sample"]
+    observed = roster.loc[roster.profile_status == "observed", cols]
+    effective = pd.MultiIndex.from_frame(meta[cols]).isin(
+        pd.MultiIndex.from_frame(observed)
+    )
+    return np.asarray(selected, dtype=bool) & effective
+
+
+def design_evidence(ctx, db, plan):
+    design = plan.get("review_design")
+    if not design:
+        return {}, []
+    sid = plan["session_id"]
+    meta = next(
+        (
+            b
+            for b in plan["input_bindings"].values()
+            if b["artifact_id"] == design["metadata_artifact_id"]
+        ),
+        None,
+    )
+    if meta is None or not design.get("contrast"):
+        return {}, []
+    item = ctx.artifact(sid, meta["artifact_id"], meta["sha256"], db)
+    terms, names, categorical = _formula(design["formula"])
+    if design["contrast"]["factor"] not in names:
+        return {}, []
+    from rna_kernels.scrna_pseudobulk_de import OPERATIONS
+
+    native = (plan.get("kernel") or {}).get("kernel_id") in OPERATIONS
+    ids = None
+    if native:
+        from .probe_measurements import assay_source
+
+        if meta != plan["input_bindings"].get("expression"):
+            return {}, []
+        with assay_source(ctx, db, plan) as source:
+            ids = set(source.obs.index[native_profile_mask(source, plan)].astype(str))
+    frame, error, _ = _design_frame(
+        ctx, sid, design, names, deadline(), artifact=item, observation_ids=ids
+    )
+    if error or frame is None or frame.empty:
+        return {}, []
+    counts, reason = _contrast_checks(design, frame, names)
+    unit, contrast = design["biological_unit"], design["contrast"]
+    nuisance = design.get("batch_columns", [])
+    matrix = _make_matrix(
+        [*terms, *([n] for n in nuisance if n not in names)],
+        frame.copy(),
+        categorical | {unit, contrast["factor"], *nuisance},
+    )
+    rank = int(np.linalg.matrix_rank(np.asarray(matrix)))
+    groups = frame[[unit, contrast["factor"]]].drop_duplicates()
+    units = [
+        {"unit_id": str(u), "arm": str(a)}
+        for u, a in groups.itertuples(index=False, name=None)
+    ]
+    return {
+        "design_rank": rank,
+        "design_columns": matrix.shape[1],
+        "design_identifiable": not reason and len(frame) > rank and bool(counts),
+        "units_sha256": digest(sorted({r["unit_id"] for r in units})),
+    }, units
+
+
+def read_probe_payload(ctx, db, sid, ref):
+    data = decode_receipt_json(read_output(ctx, db, sid, ref))
+    if not isinstance(data, dict):
+        raise ValueError("Probe output requires a measured JSON object")
+    return data
+
+
+def _figure_pair(ctx, db, receipt, pair, table_ref):
+    import io
+
+    from devbench.platform.adaptive_workflow_state import ArtifactVersion
+    from devbench.platform.plugin_jobs import canonical
+
+    sid = receipt["session_id"]
+    image, side = pair["artifact"], pair["sidecar"]
+    image_raw, side_raw = (read_output(ctx, db, sid, ref) for ref in (image, side))
+    data = decode_receipt_json(side_raw)
+    columns = data["columns"]
+    if not columns or len(columns) > 32 or len(set(columns)) != len(columns):
+        raise ValueError("Unverified figure dimensions")
+    # Replay the sidecar's declared columns against the actual retained result table.
+    record = ctx.artifact(sid, table_ref["artifact_id"], table_ref["sha256"], db)
+    from .intake import verify_artifact_file
+
+    with verify_artifact_file(ctx, record, allow_private=ctx.offline_only) as stream:
+        pf = pq.ParquetFile(stream)
+        batch = next(pf.iter_batches(batch_size=4096, columns=columns), None)
+        expected = [[r[c] for c in columns] for r in batch.to_pylist()] if batch else []
+    equal = bool(expected) and canonical(expected) == canonical(data["rows"])
+    # Only a rendering report retained with the producer may attest pixel custody.
+    reports = [
+        ref
+        for port, ref in receipt["outputs"].items()
+        if port in {"render_report", "figure_report"} and ref["format"] == "json"
+    ]
+    if len(reports) != 1 or receipt["execution_lane"] != "tier1_curated":
+        raise ValueError("Figure lacks a current trusted renderer report")
+    report = read_output(ctx, db, sid, reports[0])
+    if (
+        decode_receipt_json(report).get("plot", {}).get("source_table_sha256")
+        != table_ref["sha256"]
+    ):
+        raise ValueError("Renderer report belongs to another numerical table")
+    blobs = {
+        image["sha256"]: image_raw,
+        side["sha256"]: side_raw,
+        hashlib.sha256(report).hexdigest(): report,
+    }
+
+    def version(sha, kind, fmt):
+        return ArtifactVersion(
+            version_id=sha,
+            sha256=sha,
+            kind=kind,
+            representation=fmt,
+            biological_unit="figure",
+            unit_membership_sha256=table_ref["sha256"],
+        )
+
+    return {
+        "reference": {
+            "step_id": receipt["run_id"],
+            "figure_port": "image",
+            "numeric_port": "sidecar",
+            "report_port": "report",
+            "figure_suffix": "." + image["format"],
+            "numeric_suffix": ".json",
+        },
+        "figure": version(image["sha256"], "figure", image["format"]),
+        "numeric": version(side["sha256"], "table", "json"),
+        "report": version(hashlib.sha256(report).hexdigest(), "table", "json"),
+        "opener": lambda a: io.BytesIO(blobs[a.sha256]),
+        "expected_numeric_sha256": side["sha256"] if equal else None,
+    }
+
+
+def figures(ctx, db, receipt, table_ref):
+    pairs = []
+    for pair in receipt["figure_artifacts"]:
+        try:
+            pairs.append(_figure_pair(ctx, db, receipt, pair, table_ref))
+        except (KeyError, ValueError, TypeError, StopIteration):
+            pairs.append({})  # Unverifiable rendering is itself a veto.
+    return pairs
+
+
+def matrix_units(ctx, db, plan, matrices):
+    """Read the actual donor and arm mapping and library sizes from the bound assay."""
+    import h5py
+
+    from devbench.core.expression_io import BackedExpression
+
+    from .intake import verify_artifact_file
+
+    design = plan.get("review_design", {})
+    if len(matrices) != 1 or not design.get("contrast"):
+        return set(), None
+    ref, detail = matrices[0]
+    unit = design["biological_unit"]
+    if ref["format"] != "h5ad" or unit.casefold() not in {
+        "donor",
+        "donor_id",
+        "subject",
+        "subject_id",
+        "animal_id",
+        "individual",
+    }:
+        return set(), None
+    record = ctx.artifact(plan["session_id"], ref["artifact_id"], ref["sha256"], db)
+    with (
+        verify_artifact_file(ctx, record, allow_private=ctx.offline_only) as stream,
+        h5py.File(stream, "r") as file,
+    ):
+        matrix = BackedExpression(file, None)
+        factor = design["contrast"]["factor"]
+        if unit not in matrix.obs or factor not in matrix.obs:
+            return set(), None
+        if matrix.obs[[unit, factor]].isna().any().any():
+            return set(), None
+        layout = matrix.obs[[unit, factor]].astype(str).copy()
+        layout["depth"] = np.concatenate(
+            [
+                np.asarray(block.X.sum(axis=1)).ravel()
+                for block in matrix.iter_rows(block_rows=256, max_bytes=16 << 20)
+            ]
+        )
+        effective = native_profile_mask(matrix, plan)
+        if effective is not None:
+            layout = layout.loc[effective]
+        depths = (
+            layout.groupby([unit, factor], observed=True)["depth"].sum().reset_index()
+        )
+        medians = depths.groupby(factor, observed=True)["depth"].median()
+        arms = [design["contrast"][k] for k in ("numerator", "denominator")]
+        if not set(arms) <= set(medians.index):
+            return set(), None
+        arm_depths = medians.loc[arms]
+        ratio = (
+            float(arm_depths.max() / arm_depths.min()) if arm_depths.min() > 0 else None
+        )
+        return set(layout[[unit, factor]].itertuples(index=False, name=None)), ratio
+
+
+def executed_design(plan):
+    """Normalize the actual Tier 1 solver arguments for comparison with its review."""
+    kernel = plan.get("kernel") or {}
+    params = kernel.get("parameters", {})
+    from rna_kernels.scrna_pseudobulk_de import OPERATIONS, Parameters
+
+    if kernel.get("kernel_id") in OPERATIONS:
+        params = Parameters.model_validate(params).model_dump()
+    unit = params.get("biological_unit_column", params.get("donor_key"))
+    factor = params.get("condition_column", params.get("condition_key"))
+    if (
+        not unit
+        or not factor
+        or not params.get("numerator")
+        or not params.get("denominator")
+    ):
+        return None
+    if params.get("contrast_axis") == "population":
+        factor = params.get("population_key")
+    covariates = [
+        *params.get("technical_factors", ()),
+        *params.get("continuous_covariates", ()),
+        *params.get("categorical_covariates", ()),
+        *params.get("numeric_covariates", ()),
+    ]
+    terms = [factor, *covariates]
+    if params.get("unit_design") == "paired_fixed":
+        terms.append(unit)
+    return (
+        unit,
+        {
+            "factor": factor,
+            "numerator": params["numerator"],
+            "denominator": params["denominator"],
+        },
+        set(terms),
+        covariates,
+    )
+
+
+def admitted_design(plan, units=()):
+    executed = executed_design(plan)
+    declared = plan.get("review_design") or {}
+    if not executed or not declared:
+        return False
+    unit, contrast, terms, covariates = executed
+    from rna_kernels.scrna_pseudobulk_de import OPERATIONS
+
+    if plan["kernel"]["kernel_id"] in OPERATIONS and len(
+        {r["unit_id"] for r in units}
+    ) < len(units):
+        terms.add(unit)
+    formula, _, _ = _formula(declared["formula"])
+    return (
+        declared["biological_unit"] == unit
+        and declared.get("contrast") == contrast
+        and frozenset(tuple(t) for t in formula)
+        == frozenset([(), *((t,) for t in terms)])
+        and set(declared.get("batch_columns", ())) <= set(covariates)
+        and not plan.get("graph_steps")
+        and not plan.get("sweep_spec")
+    )
+
+
+def cohort_assay(plan, matrices):
+    from devbench.analysis.falsification_probes import _assay
+
+    assays = {
+        _assay(d["provenance_declaration"]["assay"])
+        for _, d in matrices
+        if d.get("provenance_declaration", {}).get("assay")
+    }
+    kernel = (plan.get("kernel") or {}).get("kernel_id", "")
+    if kernel.startswith(("scrna_", "snrna_")) and not assays:
+        assays.add("snrnaseq" if kernel.startswith("snrna_") else "scrnaseq")
+    if not assays or len(assays) != 1:
+        return None
+    assay = assays.pop()
+    if assay not in {"scrnaseq", "snrnaseq", "pseudobulk", "p1", "bulk", "spatial"}:
+        return None
+    if kernel.startswith(("scrna_", "snrna_")) and assay not in {
+        "scrnaseq",
+        "snrnaseq",
+        "pseudobulk",
+        "p1",
+    }:
+        return None
+    return assay if assay == _assay(plan.get("review_assay", "")) else None

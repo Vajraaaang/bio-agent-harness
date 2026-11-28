@@ -21,6 +21,9 @@ from devbench.platform.adaptive_workflow import (
 )
 from devbench.platform.adaptive_workflow_state import Digest, Identity
 
+from .benchmark_protocol import freeze_protocol as freeze_protocol
+from .benchmark_protocol import select_benchmark as select_benchmark
+from .benchmark_protocol import stage_benchmark_split as stage_benchmark_split
 from .exploratory_oci import ExploratoryOCI
 from .method_executor import EXPLORATORY_IMAGE, EXPLORATORY_IMAGE_ID
 from .methods import exploratory_method

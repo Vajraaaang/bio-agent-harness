@@ -48,6 +48,7 @@ _POLICY_HOLDS = {
     "private_data_local_studio_only": "awaiting_offline",
     "explicit_plan_approval_required": "awaiting_approval",
     "outcome_blind_critic_required": "awaiting_approval",
+    "awaiting_review": "awaiting_approval",
 }
 _LOCAL: dict[Path, Supervisor] = {}
 _LOCAL_LOCK = threading.Lock()
@@ -1101,7 +1102,13 @@ class Supervisor:
                 self._enforce(plan, plan_sha256, protected, db=db)
                 from devbench.mcp.epistemic_guards import enter_confirmatory
 
-                enter_confirmatory(self.authority, db, plan, plan_sha256)
+                enter_confirmatory(
+                    self.authority,
+                    db,
+                    plan,
+                    plan_sha256,
+                    offline_only=self.offline_only,
+                )
             row = self._enqueue_run(db, fields, parent)
         self.jobs.project_run(row)
         self._wake.set()

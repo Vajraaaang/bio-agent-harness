@@ -269,6 +269,20 @@ def _index_step(db, lineage, step, revision):
         raise OperationBlocked("adaptive_branch_scope_mismatch")
 
 
+def benchmark_protocol_frozen(db, sid, aim, version):
+    return (
+        db.execute(
+            """SELECT 1 FROM scientific_records WHERE lineage_id=?
+               AND kind='execution_event'
+               AND json_extract(payload,'$.event')='benchmark_protocol_frozen'
+               AND json_extract(payload,'$.state.aim_id')=?
+               AND json_extract(payload,'$.state.aim_version')=? LIMIT 1""",
+            (sid, aim, version),
+        ).fetchone()
+        is not None
+    )
+
+
 def _insert_branch(db, lineage, identity, aim, kind, parent, revision):
     if (
         aim
@@ -763,7 +777,7 @@ class AdaptiveWorkflow:
 
         def validate(state):
             if (
-                basis_id.startswith("input:")
+                basis_id.startswith(("input:", "basis:benchmark_protocol:"))
                 and basis_id in state.basis
                 and state.basis[basis_id]["sha256"] != sha256
             ):
@@ -1435,33 +1449,9 @@ class AdaptiveWorkflow:
             if value.sha256 != body["artifact_sha256"]:
                 return []
             snapshots.append(body)
-        if len(snapshots) != 3:
-            return []
-        snapshots.reverse()
-        comparisons = []
-        for before, after in zip(snapshots[:-1], snapshots[1:], strict=True):
-            left, right = before["top"], after["top"]
-            common = set(left) & set(right)
-            if len(common) < 2 or set(before["unknowns"]) != set(after["unknowns"]):
-                return []
-            # Spearman on the intersection and Jaccard on the union.
-            rank = {f: i for i, f in enumerate(f for f in left if f in common)}
-            distances = sum(
-                (i - rank[f]) ** 2
-                for i, f in enumerate(f for f in right if f in common)
-            )
-            n = len(common)
-            comparisons.append(
-                {
-                    "jaccard": n / len(set(left) | set(right)),
-                    "spearman": 1 - 6 * distances / (n * (n * n - 1)),
-                    "new_threats": sorted(
-                        set(after["threats"]) - set(before["threats"])
-                    ),
-                    "unknowns": after["unknowns"],
-                }
-            )
-        return comparisons
+        from devbench.analysis.falsification_probes import rank_agreement
+
+        return rank_agreement(snapshots[::-1])
 
     def _remaining_interim_actions(self, db, state, aim, assessment):
         remaining = set(assessment["permissible_interim_actions"])
@@ -2207,6 +2197,7 @@ class AdaptiveWorkflow:
                 if (
                     event["event"] == "thesis_aims"
                     and body.get("action") == "revise"
+                    and not benchmark_protocol_frozen(db, sid, aim, version)
                     and body.get("actor")
                     and body.get("rationale")
                     and (

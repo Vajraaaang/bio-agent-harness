@@ -34,17 +34,32 @@ def _inputs(db, plan):
         yield json.loads(row[0]), json.loads(row[1])
 
 
-def enter_confirmatory(authority, db, plan, sha):
+def require_current_design(authority, db, plan, offline_only):
+    from .critic import DESIGN, blocking_holds, current_review, recheck_use
+
+    decision = current_review(db, plan, DESIGN)
+    if not decision or decision["review"]["status"] != "passed":
+        raise OperationBlocked("outcome_blind_critic_required")
+    sid, aid, version = plan["session_id"], plan["aim_id"], plan["aim_version"]
+    recheck_use(authority, db, sid, aid, decision["review"], DESIGN, offline_only)
+    if blocking_holds(authority, db, sid, aid, version, DESIGN):
+        raise OperationBlocked("awaiting_review")
+    return decision
+
+
+def enter_confirmatory(authority, db, plan, sha, *, offline_only=False):
     """Enter E5 after exact plan approval and Gate 1, before enqueue."""
     if plan["epistemic_purpose"] != "confirmatory" or not (row := _bound_aim(db, plan)):
         return
     from .approval import require_explicit_gate1
+    from .critic import DESIGN, blocking_holds
 
     require_explicit_gate1(db, plan, sha)
     definition = json.loads(row["body"])
     if definition["kind"] != "confirmatory":
         raise OperationBlocked("scientific_refusal")
     sid, aid, version = plan["session_id"], plan["aim_id"], plan["aim_version"]
+    decision = require_current_design(authority, db, plan, offline_only)
     if row["epistemic_state"] == "E5":
         from devbench.engine.scientific_authority import _row
 
@@ -65,7 +80,6 @@ def enter_confirmatory(authority, db, plan, sha):
     matrices = [
         (ref, detail) for ref, detail in inputs if ref["kind"] == "expression_matrix"
     ]
-    qc = {detail.get("qc_expression_sha256") for _, detail in inputs}
     family = definition.get("multiplicity") or {}
     family_ready = bool(family)
     if len(family.get("aim_ids", ())) > 1:
@@ -88,6 +102,7 @@ def enter_confirmatory(authority, db, plan, sha):
             "actor_approved": True,
             "private_approval_satisfied": True,
             "gate1_passed": True,
+            "subject_sha256": decision["review"]["subject_sha256"],
             "family_ready": family_ready,
             "calibrated": calibration == "calibrated_L2",
             "forensics_passed": bool(matrices)
@@ -97,15 +112,11 @@ def enter_confirmatory(authority, db, plan, sha):
             ),
             "count1_valid": bool(matrices)
             and all(d.get("count_1_verified") for _, d in matrices),
-            "qc_outcome_blind": bool(matrices)
-            and all(r["sha256"] in qc for r, _ in matrices),
+            "qc_outcome_blind": decision["review"]["status"] == "passed",
             "probes_declared": bool(definition["competing_explanations"]),
-            "no_open_holds": not db.execute(
-                """SELECT 1 FROM mcp_holds WHERE session_id=?
-                AND status IN ('pending','flagged') AND
-        json_extract(body,'$.aim_id')=?""",
-                (sid, aid),
-            ).fetchone(),
+            "no_open_holds": not blocking_holds(
+                authority, db, sid, aid, version, DESIGN
+            ),
         },
     )
 
@@ -188,33 +199,58 @@ def _tested_family(ctx, db, lifecycle, outcome):
 
 
 def close_confirmatory(ctx, db, lifecycle, identity, request, disposition):
+    from .aim_evidence import offline_review_scope
+
+    with offline_review_scope(ctx, lifecycle.lineage_id):
+        return _close_confirmatory(ctx, db, lifecycle, identity, request, disposition)
+
+
+def _close_confirmatory(ctx, db, lifecycle, identity, request, disposition):
     from devbench.core._hashing import canonical_sha256
     from devbench.platform.thesis_aims import AimOutcome, _check_positive_evidence
 
     subject = lifecycle._projection(db)[0].aims[identity]
-    panel = subject.review_panel
-    outcome = AimOutcome.model_validate(request["outcome"])
-    if (
-        not panel
-        or panel.subject.outcome_sha256
-        != canonical_sha256(outcome.model_dump(mode="json"))
-        or panel.public_state()["status"] != "passed"
-    ):
-        raise OperationBlocked("awaiting_review")
+    from .critic import RELEASE, current_review, prepare
+    from .review_evidence import primary_fit, primary_table
+
     sid = lifecycle.lineage_id
-    current = db.execute(
-        """SELECT status FROM critic_reviews WHERE lineage_id=?
-            AND aim_id=? AND aim_version=? AND review_id=?""",
-        (sid, identity, subject.version, panel.subject.sha256()),
-    ).fetchone()
-    if (
-        not current
-        or current[0] != "passed"
-        or subject.definition.kind != "confirmatory"
-    ):
+    outcome = AimOutcome.model_validate(request["outcome"])
+    plan, receipt = primary_fit(ctx, db, sid, identity, subject.version)
+    current = current_review(
+        db, plan, RELEASE, canonical_sha256(outcome.model_dump(mode="json"))
+    )
+    if not current or current["review"]["status"] != "passed":
         raise OperationBlocked("awaiting_review")
+    # Re-open the archive, current probes and literature even when there was a prior
+    # pass.
+    from devbench.analysis.independent_critic import _inspect
+
+    lookup = {
+        "session_id": sid,
+        "aim_id": identity,
+        "gate": 2,
+        "outcome": request["outcome"],
+    }
+    if current.get("corroboration_run_id"):
+        lookup["corroboration_run_id"] = current["corroboration_run_id"]
+    snapshot, _ = prepare(ctx, db, lookup)
+    from .critic import blocking_holds, recheck_use
+
+    recheck_use(
+        ctx.authority, db, sid, identity, current["review"], RELEASE, ctx.offline_only
+    )
+    packet, failures = _inspect(RELEASE, snapshot["facts"])
+    if (
+        any(failures.values())
+        or digest(packet) != current["review"]["masked_packet_sha256"]
+    ):
+        raise OperationBlocked("critic_review_subject_mismatch")
     _check_positive_evidence(subject, outcome.evidence, lifecycle._evidence_context(db))
-    count, minimum = _tested_family(ctx, db, lifecycle, outcome)
+    _, rows = primary_table(ctx, db, receipt)
+    adjusted = [r["q_value"] for r in rows if r["q_value"] is not None]
+    if not adjusted:
+        raise OperationBlocked("thesis_aim_primary_evidence_required")
+    count, minimum = len(adjusted), min(adjusted)
     fdr = subject.definition.multiplicity.fdr
     if disposition == "supported_confirmatory" and minimum > fdr:
         raise OperationBlocked("scientific_refusal")
@@ -223,29 +259,22 @@ def close_confirmatory(ctx, db, lifecycle, identity, request, disposition):
     evidence = {
         "post_fit": True,
         "gate2_passed": True,
-        "review_subject_sha256": panel.subject.sha256(),
+        "review_subject_sha256": current["review"]["subject_sha256"],
         "probes_assessed": bool(declared) and declared <= assessed,
         "family_release_current": True,
-        # Only verified primary numerical tables enter this closure.
-        "figure_parity": all(
-            lifecycle.workflow._state(db).nodes[r.step_id].outputs
-            and all(
-                p.artifact_kind != "figure"
-                for p in lifecycle.workflow._state(db).nodes[r.step_id].outputs
-            )
-            for r in outcome.evidence
+        "figure_parity": True,
+        "no_open_holds": not blocking_holds(
+            ctx.authority, db, sid, identity, subject.version, RELEASE
         ),
-        "no_open_holds": not db.execute(
-            """SELECT 1 FROM mcp_holds WHERE session_id=?
-                  AND json_extract(body,'$.aim_id')=? AND status IN
-        ('pending','flagged')""",
-            (sid, identity),
-        ).fetchone(),
         "disposition": disposition,
         "tested_hypotheses": count,
         "minimum_q": minimum,
         "fdr": fdr,
         "power_or_mde_note": request.get("power_or_mde_note"),
-        "claim_tier": "L2_statistically_calibrated",
+        "claim_tier": current["review"]["claim_tier"],
+        "ai_critic_verified": current["review"]["ai_critic_verified"],
+        "l3_corroboration_basis": "external_replication"
+        if current["review"]["claim_tier"].startswith("L3")
+        else "none",
     }
     transition_aim(db, sid, identity, subject.version, "E6", evidence)

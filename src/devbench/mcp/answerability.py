@@ -61,8 +61,21 @@ def _formula(formula):
     return terms, list(dict.fromkeys(names)), categorical
 
 
-def _design_frame(ctx, sid, design, names, until):
-    artifact = authorized_artifact(ctx, sid, design["metadata_artifact_id"])
+def _consistent_parents(parent_maps, row, unit):
+    for key, parents in parent_maps.items():
+        if parents.setdefault(row[key], row[unit]) != row[unit]:
+            return False
+        if len(parents) > _MAX_UNITS * 8:
+            raise OperationBlocked(QUOTA)
+    return True
+
+
+def _design_frame(
+    ctx, sid, design, names, until, *, artifact=None, observation_ids=None
+):
+    internal = artifact is not None
+    if artifact is None:
+        artifact = authorized_artifact(ctx, sid, design["metadata_artifact_id"])
     unit = design["biological_unit"]
     sample_columns = [
         c for c in (design.get("capture_column"), design.get("specimen_column")) if c
@@ -72,24 +85,28 @@ def _design_frame(ctx, sid, design, names, until):
     slot = "obs" if artifact["ref"]["format"] in {"h5ad", "h5mu"} else "default"
     units = set()
     parent_maps = {name: {} for name in sample_columns}
-    with table_source(ctx, artifact, slot, until) as source:
+    with table_source(ctx, artifact, slot, until, local_offline=internal) as source:
+        if observation_ids is not None:
+            columns = list(dict.fromkeys([source.fields[0], *columns]))
         if set(columns) - set(source.fields):
             return None, "Declared design columns are missing.", artifact
         for i, values in enumerate(source.rows(columns)):
             if i % 512 == 0:
                 check_time(until)
             row = dict(zip(columns, values, strict=True))
+            if (
+                observation_ids is not None
+                and str(row[source.fields[0]]) not in observation_ids
+            ):
+                continue
             if any(v is None or v == "" for v in values):
                 return None, "Missing values prevent a complete design.", artifact
-            for key, parents in parent_maps.items():
-                if parents.setdefault(row[key], row[unit]) != row[unit]:
-                    return (
-                        None,
-                        "The specimen or capture maps to conflicting biological units.",
-                        artifact,
-                    )
-                if len(parents) > _MAX_UNITS * 8:
-                    raise OperationBlocked(QUOTA)
+            if not _consistent_parents(parent_maps, row, unit):
+                return (
+                    None,
+                    "The specimen or capture maps to conflicting biological units.",
+                    artifact,
+                )
             units.add(tuple(row[n] for n in dict.fromkeys([unit, *names, *groups])))
             if len(units) > _MAX_UNITS:
                 raise OperationBlocked(QUOTA)
@@ -409,6 +426,9 @@ def check_answerability(ctx, args):
             "Unresolved donor or count-provenance conflict prevents "
             "biological-unit inference."
         )
+    from .benchmark import method_assessments
+
+    assessments = method_assessments(ctx, args, records, diagnostics)
     kernels = _recommendations(ctx, args, axis, records)
     if axis != "B_OPEN" and not records:
         missing.append("Registered measurement artifacts for the specified question.")
@@ -439,4 +459,5 @@ def check_answerability(ctx, args):
         "design_diagnostics": diagnostics,
         "missing_evidence": missing,
         "recommended_kernels": kernels,
+        "method_assessments": assessments,
     }

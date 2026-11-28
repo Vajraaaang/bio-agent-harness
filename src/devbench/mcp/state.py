@@ -134,6 +134,22 @@ def epistemic_page(ctx, db, sid, revision, floor, items, private):
                 ],
             )
             aim["post_fit_probes"] = _probe_snapshot(ctx, db, sid, item["aim_id"])
+            if row["epistemic_state"] in {"E2", "E3"} and d["kind"] == "exploratory":
+                from devbench.engine.epistemic_graph import evaluate_stopping
+                from devbench.platform.adaptive_workflow import AdaptiveWorkflow
+
+                comparisons = AdaptiveWorkflow(
+                    ctx.authority.ledger, sid
+                )._rank_agreement(db, item["aim_id"], row["aim_version"])
+                advisory = evaluate_stopping(
+                    {
+                        "epistemic_state": row["epistemic_state"],
+                        "exploratory": True,
+                        "iterations": comparisons,
+                    }
+                )
+                if advisory:
+                    aim["suggested_stop"] = advisory["suggested_stop"]
         result.append(
             {
                 "format": "devbench.epistemic-aim-state/1",
@@ -254,7 +270,7 @@ def list_investigation_state(ctx, args):
             dict(row)
             for row in db.execute(
                 "SELECT hold_id,status FROM mcp_holds WHERE session_id=? "
-                "AND status='pending' "
+                "AND status IN ('pending','flagged') "
                 "ORDER BY rowid DESC LIMIT 32",
                 (sid,),
             )
@@ -294,4 +310,35 @@ def list_investigation_state(ctx, args):
             **ctx.handoff(sid, private),
         }
 
-    return ctx.authority.daemon_read(snapshot)
+    return _bounded_state(
+        ctx.authority.daemon_read(snapshot), args.get("aim_offset", 0)
+    )
+
+
+def _bounded_state(data, offset):
+    from .schemas import PAYLOAD_BYTES
+    from .server import _packet
+
+    def oversized():
+        return (
+            len(
+                _packet(data).model_dump_json(by_alias=True, exclude_none=True).encode()
+            )
+            > PAYLOAD_BYTES - 256
+        )
+
+    while len(data["aims"]) > 1 and oversized():
+        data["aims"].pop()
+        data["epistemic_aim_states"].pop()
+        data["next_aim_offset"] = offset + len(data["aims"])
+    if oversized():
+        data["projection_truncated"] = True
+        for a in data["aims"]:
+            a.pop("definition", None)
+        for row in data["artifacts"]:
+            if row.get("artifact"):
+                row["artifact"].pop("schema_preview", None)
+        for section in ("artifacts", "runs", "branches", "pending_holds"):
+            while data[section] and oversized():
+                del data[section][len(data[section]) // 2 :]
+    return data
