@@ -80,7 +80,6 @@ class VerifiedField(AdaptiveRecord):
     claim_scope: str
     failure_reason: str | None = None
 
-
     def source_identity(self) -> dict[str, str | None]:
         return {
             "step_id": self.step_id,
@@ -219,10 +218,7 @@ def extract_field(
             )
         return list(_gene_rows(artifact, opener))
     document = _json_output(artifact, opener)
-    if (
-        is_exploratory_thesis_artifact(artifact)
-        and "gene_statistics" in reference.path
-    ):
+    if is_exploratory_thesis_artifact(artifact) and "gene_statistics" in reference.path:
         validate_gene_fields(document, inferential_scope=False)
     if (
         artifact.representation == "scrna_donor_trajectory_result_json"
@@ -320,9 +316,7 @@ def _negative_families(
         yield projected[1]
 
 
-def validate_negative_aims(
-    manifest: dict[str, Any], answer: dict[str, Any]
-) -> None:
+def validate_negative_aims(manifest: dict[str, Any], answer: dict[str, Any]) -> None:
     """Check negative conclusions against their exact cited tested families."""
     negative_aims = tuple(negative_confirmatory_aims(manifest["aim_lifecycle"]))
     if not negative_aims:
@@ -372,6 +366,18 @@ def validate_answer(schema: Any, answer: dict[str, Any]) -> None:
         raise ValidationError(f"Answer failed {error.validator} at {path}") from None
 
 
+def verify_figure_bytes(suffix: str, raw: bytes) -> None:
+    """Recheck a serialized thesis image or its paired numeric data."""
+    _verify_diagnostic_file_type(suffix, raw)
+    if suffix == ".png":
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as decoded:
+            if decoded.format != "PNG" or decoded.width * decoded.height > 16_000_000:
+                raise ValueError("Thesis PNG does not match its bounded image contract")
+            decoded.verify()
+
+
 def read_figure_pair(
     reference: FigureRef,
     *,
@@ -396,15 +402,8 @@ def read_figure_pair(
         )
     image = _artifact_bytes(figure, opener)
     data = _artifact_bytes(numeric, opener)
-    _verify_diagnostic_file_type(reference.figure_suffix, image)
-    _verify_diagnostic_file_type(reference.numeric_suffix, data)
-    if reference.figure_suffix == ".png":
-        from PIL import Image
-
-        with Image.open(io.BytesIO(image)) as decoded:
-            if decoded.format != "PNG" or decoded.width * decoded.height > 16_000_000:
-                raise ValueError("Thesis PNG does not match its bounded image contract")
-            decoded.verify()
+    verify_figure_bytes(reference.figure_suffix, image)
+    verify_figure_bytes(reference.numeric_suffix, data)
     assessment = declared.get("scientific_assessment")
     return (
         image,

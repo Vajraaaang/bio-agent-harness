@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import platform
 from pathlib import Path
 
 from devbench.core._files import hash_bounded_file, read_bounded_file
@@ -302,6 +303,14 @@ def publish(ctx, db, row, files, result, directory):
                 "source_sha256": ref["sha256"],
                 "parent_sha256s": plan["session_roots"],
                 **qc_products.get(port, {}),
+                **(
+                    {
+                        "sealed_representation": "joint_bh_unadjusted_parquet",
+                        "permitted_uses": [],
+                    }
+                    if plan.get("joint_family_id")
+                    else {}
+                ),
                 "execution_lane": plan["execution_lane"],
                 "exploratory_only": exploratory_only,
                 "clinical_release_allowed": False,
@@ -329,10 +338,18 @@ def publish(ctx, db, row, files, result, directory):
         "outputs": receipt["outputs"],
         "execution_lane": plan["execution_lane"],
         "oci_isolated": True,
+        "coordinator_architecture": platform.machine(),
         "claim_tier": "L1_execution_verified",
         "exploratory_only": exploratory_only,
         "clinical_release_allowed": False,
     }
+    mounted = {
+        port: spec["mounted_replay"]
+        for port, (_, _, spec) in files.items()
+        if spec.get("mounted_replay")
+    }
+    if mounted:
+        manifest["mounted_replay"] = mounted
     receipt["replay_bundle_sha256"] = digest(manifest)
     with (directory / "manifest.json").open("xb") as handle:
         handle.write(canonical(manifest))
@@ -418,16 +435,19 @@ def verified_receipt(ctx, sid, rid, db, *, local_offline=False, allow_stale=Fals
         )
     ):
         raise OperationBlocked("plan_identity_mismatch")
-    for ref in receipt["outputs"].values():
-        artifact = ctx.artifact(
-            sid, ref["artifact_id"], ref["sha256"], db, allow_stale=allow_stale
-        )
-        ctx.check_source(db, sid, ref["sha256"])
-        if (
-            hash_bounded_file(Path(artifact["path"]), ref["size_bytes"])
-            != ref["sha256"]
-        ):
-            raise OperationBlocked("plan_identity_mismatch")
+    from .joint_multiplicity import receipt_access
+
+    with receipt_access(sid, rid):
+        for ref in receipt["outputs"].values():
+            artifact = ctx.artifact(
+                sid, ref["artifact_id"], ref["sha256"], db, allow_stale=allow_stale
+            )
+            ctx.check_source(db, sid, ref["sha256"])
+            if (
+                hash_bounded_file(Path(artifact["path"]), ref["size_bytes"])
+                != ref["sha256"]
+            ):
+                raise OperationBlocked("plan_identity_mismatch")
     return receipt
 
 
@@ -437,8 +457,35 @@ def get_run_receipt(ctx, args):
     # A client can reuse the digest of this exact document in post-evidence
     # literature bindings, even after the daemon's loopback port has changed.
     def read(db):
-        receipt = verified_receipt(ctx, sid, args["run_id"], db)
+        from .joint_multiplicity import receipt_access
+
+        with receipt_access(sid, args["run_id"]):
+            receipt = verified_receipt(ctx, sid, args["run_id"], db)
         plan = ctx.jobs.plan(sid, receipt["plan_id"])
+        if plan.get("joint_family_id"):
+            from .joint_multiplicity import pooled_ref
+
+            projection = {
+                **receipt,
+                "metrics": {},
+                "summary_tables": [],
+                "outputs": {},
+                "figure_artifacts": [],
+                "limitations": [
+                    "Member outputs are sealed for the atomic joint release."
+                ],
+                "execution_receipt_sha256": digest(receipt),
+            }
+            try:
+                pooled, release_sha = pooled_ref(ctx, db, plan, receipt)
+            except OperationBlocked:
+                return projection
+            projection.update(
+                outputs={"pooled": pooled},
+                joint_release_sha256=release_sha,
+                limitations=list(receipt["limitations"]),
+            )
+            return projection
         if plan.get("epistemic_purpose") != "confirmatory" or not plan.get("aim_id"):
             return receipt
         from .critic import RELEASE, current_review

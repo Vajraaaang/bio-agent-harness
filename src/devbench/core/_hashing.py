@@ -37,14 +37,14 @@ def decode_receipt_json(content: bytes | bytearray | str) -> Any:
     return value
 
 
-def workflow_json(value: Any) -> str:
+def workflow_json(value: Any, *, max_nodes: int = 4096, max_bytes: int = 65536) -> str:
     """Encode the finite, depth- and size-bounded operation ledger payload."""
     count = 0
 
     def check(item: Any, depth: int = 0) -> None:
         nonlocal count
         count += 1
-        if depth > 32 or count > 4096:
+        if depth > 32 or count > max_nodes:
             raise ValueError("Workflow JSON structure exceeds bounds")
         if (item is None or type(item) in (str, bool, int)
                 or type(item) is float and math.isfinite(item)):
@@ -62,8 +62,8 @@ def workflow_json(value: Any) -> str:
     check(value)
     try:
         encoded = contract_json_bytes(value)
-        if len(encoded) > 65536:
-            raise ValueError("Workflow JSON exceeds 64 KiB")
+        if len(encoded) > max_bytes:
+            raise ValueError(f"Workflow JSON exceeds {max_bytes // 1024} KiB")
     except (UnicodeError, OverflowError) as exc:
         raise ValueError("Invalid workflow JSON") from exc
     return encoded.decode("utf-8")

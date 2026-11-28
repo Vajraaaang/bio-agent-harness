@@ -374,11 +374,31 @@ def test_figure_sidecar_package_and_read_only_receipt_on_real_oci(control):
         assert (
             hashlib.sha256(
                 (
-                    ctx.workspace / "research-packages" / sid / (root + ".json")
+                    ctx.workspace
+                    / "research-packages"
+                    / sid
+                    / root
+                    / "thesis-package-receipt.json"
                 ).read_bytes()
             ).hexdigest()
             == root
         )
+        from devbench.analysis.thesis_replay import replay_thesis_package
+
+        inputs = ctx.workspace.parent / "hydration"
+        inputs.mkdir(mode=0o700)
+        (inputs / reg["artifact"]["sha256"]).write_bytes(matrix.read_bytes())
+        replay = replay_thesis_package(
+            ctx.workspace / "research-packages" / sid / root,
+            root,
+            output=ctx.workspace.parent / "repeat",
+            input_root=inputs,
+            allow_data_execution=True,
+            exploratory_owner=ctx.workspace,
+        )
+        assert replay["mcp_steps"]["run-" + rid]["outputs"] == {
+            name: item["sha256"] for name, item in receipt["outputs"].items()
+        }
         evidence = ctx.artifact(sid, ref["artifact_id"])["path"]
         from pathlib import Path
 
@@ -569,18 +589,13 @@ def test_package_preserves_receipt_after_aim_revision(control):
                 "expected_revision": revised["revision"],
             },
         )
-        manifest = json.loads(
-            (
-                ctx.workspace
-                / "research-packages"
-                / sid
-                / (pkg["package_root_sha256"] + ".json")
-            ).read_bytes()
-        )
-        assert manifest["receipts"] == [receipt]
+        package = ctx.workspace / "research-packages" / sid / pkg["package_root_sha256"]
+        dag = json.loads((package / "custody/execution_dag.json").read_bytes())
+        inventory = json.loads((package / "custody/data_inventory.json").read_bytes())
+        assert dag["receipts"] == [receipt]
         assert any(
             row["artifact"] == ref and row["status"] == "stale"
-            for row in manifest["inputs_and_outputs"]
+            for row in inventory["observed"]
         )
         binding = {k: ref[k] for k in ("artifact_id", "sha256")}
         for name, args in (

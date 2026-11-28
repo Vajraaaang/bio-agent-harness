@@ -88,6 +88,26 @@ form.onsubmit = async event => {
 };
 </script>"""
 
+_HANDOFF_FORM = """\
+<h1>Open Companion Studio</h1><p role="status">Checking the handoff code.</p>
+<script nonce="__NONCE__">
+(async () => {
+  const code = location.hash.slice(1);
+  history.replaceState(null, '', '/handoff');
+  try {
+    const response = await fetch('/api/studio/handoff', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      credentials: 'omit', redirect: 'error', body: JSON.stringify({code})
+    });
+    if (!response.ok) throw Error();
+    location.replace('/');
+  } catch {
+    document.querySelector('[role=status]').textContent =
+      'This handoff has expired or was already used.';
+  }
+})();
+</script>"""
+
 _APPROVAL_FORM = """\
 <h1>Approve a frozen plan</h1>
 <form><label>Session ID<input name="session_id" required pattern="[0-9a-f]{32}"></label>
@@ -630,6 +650,35 @@ class _WorkbenchHandler:
         self._headers(200, "application/json", len(data), session_cookie=cookie)
         self.wfile.write(data)
 
+    def _handoff_route(self):
+        codes = getattr(self.server, "handoff_codes", None)
+        if codes is None or not getattr(self._default_app, "offline_only", False):
+            return False
+        if self.command == "GET" and self.path == "/handoff":
+            self._form_page(_HANDOFF_FORM, 200)
+            return True
+        if self.command != "POST" or self.path != "/api/studio/handoff":
+            return False
+        lengths = self.headers.get_all("Content-Length") or []
+        if (
+            len(lengths) != 1
+            or not lengths[0].isdigit()
+            or int(lengths[0]) > 256
+            or self.headers.get("Transfer-Encoding") is not None
+        ):
+            raise ValueError("Invalid handoff request")
+        body = self._read_request_body()
+        origin = "http://127.0.0.1:" + str(self.server.server_address[1])
+        if (
+            not isinstance(body, dict)
+            or set(body) != {"code"}
+            or not codes.consume(origin, body["code"])
+        ):
+            raise PermissionError("Invalid or expired handoff")
+        self._static_response = True
+        self._json({"status": "redeemed"}, admitted=True)
+        return True
+
     def _authenticate(self, target):
         """Serve public sign-in assets or authenticate before touching the workspace."""
         if self.command == "GET" and self.path == _WORKER_PATH:
@@ -641,6 +690,8 @@ class _WorkbenchHandler:
                 browser_bootstrap=True,
             )
             self.wfile.write(_SESSION_WORKER)
+            return False
+        if self._handoff_route():
             return False
         bearer = self._bearer(target)
         self._auth_method = "bearer" if bearer else "session_cookie"

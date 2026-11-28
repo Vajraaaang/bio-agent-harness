@@ -385,22 +385,10 @@ def _scope(ctx, db, plan, aim):
 
 
 def _literature(db, sid, receipt):
-    flags = []
-    if db.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='mcp_literature_snapshots'"
-    ).fetchone():
-        for sha, raw in db.execute(
-            "SELECT sha256,payload FROM mcp_literature_snapshots WHERE "
-            "session_id=? AND "
-            "json_extract(payload,'$.evidence_binding.run_id')=?",
-            (sid, receipt["run_id"]),
-        ):
-            doc = json.loads(raw)
-            if digest(doc) != sha or doc["evidence_binding"][
-                "receipt_sha256"
-            ] != digest(receipt):
-                raise OperationBlocked("plan_identity_mismatch")
-            flags.extend(r.get("retraction_status", "unknown") for r in doc["records"])
+    from .literature import literature_audit
+
+    audit = literature_audit(db, sid, run_id=receipt["run_id"], statuses_only=True)
+    flags = list(audit["statuses"])
     codes = receipt.get("limitations", []) + receipt["critic_audit"]["findings"]
     flags.extend(
         {
@@ -426,9 +414,14 @@ def _literature(db, sid, receipt):
 
 def _release(ctx, db, plan, receipt, outcome, aim, facts):
     table, rows = primary_table(ctx, db, receipt)
+    authority_sha = digest(receipt)
+    if plan.get("joint_family_id"):
+        from .joint_multiplicity import pooled_ref
+
+        _, authority_sha = pooled_ref(ctx, db, plan, receipt)
     ref = {
         "step_id": "plugin-" + plan["plan_id"],
-        "receipt_sha256": digest(receipt),
+        "receipt_sha256": authority_sha,
         "artifact_sha256": table["sha256"],
     }
     if not outcome or [r.model_dump(mode="json") for r in outcome.evidence] != [ref]:
@@ -440,7 +433,9 @@ def _release(ctx, db, plan, receipt, outcome, aim, facts):
         claim_status=outcome.status,
         rows=rows,
         tested_universe=[r["hypothesis_id"] for r in rows],
-        tested_universe_sha256=aim.definition.multiplicity.hypotheses_sha256
+        tested_universe_sha256=digest(plan["joint_specification"]["feature_ids"])
+        if plan.get("joint_family_id")
+        else aim.definition.multiplicity.hypotheses_sha256
         if aim.definition.multiplicity
         else None,
         figure_pairs=figures(ctx, db, receipt, table),

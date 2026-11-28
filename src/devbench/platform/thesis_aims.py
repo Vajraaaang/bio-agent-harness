@@ -138,7 +138,7 @@ class AimMultiplicity(AdaptiveRecord):
     family_id: Identity
     aim_ids: tuple[Identity, ...] = Field(min_length=1)
     hypotheses_sha256: Digest
-    adjustment: Literal["BH"] = "BH"
+    adjustment: Literal["BH", "BY", "holm", "stageR_OFDR"] = "BH"
     fdr: float = Field(gt=0, lt=1, strict=True)
 
     @model_validator(mode="after")

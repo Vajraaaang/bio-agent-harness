@@ -272,6 +272,7 @@ FREEZE = obj(
             "prior_free_nb_split",
         ),
         "probe_policy": OBJECT,
+        "joint_specification": OBJECT,
         "probe_id": ID,
         "basis_uses": array(
             obj({"basis_id": ID, "sha256": SHA, "use": enum("claim", "compute")}), 32
@@ -785,6 +786,7 @@ SUCCESS = {
             "branches": array(OBJECT),
             "epistemic_aim_states": array(OBJECT),
             "next_aim_offset": nullable(integer()),
+            "research_package": nullable(OBJECT),
             "artifacts": array(
                 obj(
                     {
@@ -867,6 +869,7 @@ SUCCESS = {
             "literature_records": nullable(array(OBJECT)),
             "critic_review_id": nullable(ID),
             "package_root_sha256": nullable(SHA),
+            "launch_hint": nullable(TEXT),
             "clinical_release_allowed": {"const": False},
             "aims": array(OBJECT),
             "studio_url": nullable(TEXT),
@@ -912,6 +915,7 @@ SUCCESS["freeze_analysis_plan"]["properties"]["benchmark_basis"] = obj(
 )
 SUCCESS["list_investigation_state"]["properties"]["projection_truncated"] = BOOL
 SUCCESS["get_run_receipt"]["properties"].update(
+    joint_release_sha256=SHA,
     projection_truncated=BOOL,
     execution_receipt_sha256=SHA,
     selection_receipt_sha256=SHA,

@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 from importlib import import_module
 from time import monotonic
+from uuid import uuid4
 
 import anyio
 import mcp.types as mt
 from mcp.server.lowlevel import Server
 from mcp.server.lowlevel.helper_types import ReadResourceContents
+from mcp.server.stdio import stdio_server as stdio_server
 
+from devbench.daemon.handoff import loopback_origin
 from devbench.engine.dispatch_deadline import check_deadline as check_deadline
 from devbench.engine.dispatch_deadline import deadline as _DEADLINE
 from devbench.engine.workflow_operations import OperationBlocked, OperationConflict
 from devbench.platform.plugin_jobs import canonical
 from devbench.platform.plugin_mcp_ui import CARD_NAMES, MIME, RESOURCE_META, card_html
 
+from .elicitation import INTERACTIVE_SESSION, disabled_environment, handoff_result
 from .schemas import CATEGORIES, INPUTS, PAYLOAD_BYTES, output_schema, validator
 
 _MODULES = {
@@ -130,6 +136,8 @@ def _error(ctx, category, args=None, diagnostics=None, reason=None):
             sid if isinstance(sid, str) and re.fullmatch("[0-9a-f]{32}", sid) else ""
         )
         data.update(ctx.handoff(safe_sid, private=True))
+    if category == "awaiting_review":
+        data.update(ctx.handoff("", private=True))
     if category == "awaiting_review" and args and sid:
         import re
         import shlex
@@ -279,6 +287,10 @@ def dispatch(ctx, name, arguments, meta=None):
                 "adaptive_COUNT-1_measurement_history",
                 "adaptive_held_out_full_cohort_or_unknown_learned_state",
                 "epistemic_transition_guard_failed",
+                "literature_corpus_source_retracted",
+                "literature_corpus_correction_requires_review",
+                "thesis_required_review_aim_not_closed",
+                "thesis_approved_aim_not_closed",
             }
             else None
         )
@@ -291,7 +303,51 @@ def _ui_supported(server):
     return "io.modelcontextprotocol/ui" in (capabilities.get("extensions") or {})
 
 
-def build_server(ctx):
+async def offer_handoff(request, result, live_origin, codes, timeout: float) -> None:
+    if (
+        not INTERACTIVE_SESSION.get()
+        or disabled_environment(os.environ)
+        or live_origin is None
+        or codes is None
+        or timeout <= 0
+        or not handoff_result(result.structuredContent or {})
+    ):
+        return
+
+    code = None
+    accepted = False
+    try:
+        session = request.session
+        params = session.client_params
+        capability = params.capabilities.elicitation if params else None
+        if capability is None or capability.url is None:
+            return
+        origin = live_origin()
+        if not loopback_origin(origin):
+            return
+        code = codes.issue(origin)
+        with anyio.move_on_after(min(2.0, timeout)):
+            response = await session.elicit_url(
+                message="Open offline Companion Studio to continue local review.",
+                url=f"{origin}/handoff#{code}",
+                elicitation_id=uuid4().hex,
+                related_request_id=request.request_id,
+            )
+            accepted = response.action == "accept"
+    except asyncio.CancelledError:
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise
+    except Exception:
+        # Host rejection, malformed replies, disconnects and lost Studio availability
+        # cannot alter the canonical (already constructed) tool response.
+        pass
+    finally:
+        if code is not None and not accepted:
+            codes.revoke(code)
+
+
+def build_server(ctx, *, live_origin=None, codes=None):
     server = Server("devharness-rna")
 
     @server.list_tools()
@@ -346,7 +402,8 @@ def build_server(ctx):
         args = request.params.arguments or {}
         name = request.params.name
         meta = request.params.meta
-        deadline = _DEADLINE.set(monotonic() + 4.65)
+        started = monotonic()
+        deadline = _DEADLINE.set(started + 4.65)
         try:
             with anyio.fail_after(4.85):
                 reply = await anyio.to_thread.run_sync(
@@ -361,6 +418,13 @@ def build_server(ctx):
             reply = _error(ctx, "resource_quota_exceeded")
         finally:
             _DEADLINE.reset(deadline)
+        await offer_handoff(
+            server.request_context,
+            reply,
+            live_origin,
+            codes,
+            started + 4.85 - monotonic(),
+        )
         return mt.ServerResult(reply)
 
     # SDK's default validation embeds the rejected JSON instance in error text.

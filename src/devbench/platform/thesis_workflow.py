@@ -170,13 +170,20 @@ def _check_confirmatory(
     if step.purpose not in _CONFIRMATORY:
         return None
     family = binding.multiplicity
-    if family is None or step.operation_id != "bulk_condition_contrast":
+    if family is None or (
+        len(family.aim_ids) == 1 and step.operation_id != "bulk_condition_contrast"
+    ):
         raise OperationBlocked("thesis_confirmatory_family_binding_unavailable")
     if family.aim_ids != (binding.aim_id,):
         retained = joint_plans.read(family.family_id, connection=db)
         member = next(
             item for item in retained.plan.members if item.aim_id == binding.aim_id
         )
+        if (
+            member.analysis_family is None
+            and step.operation_id != "bulk_condition_contrast"
+        ):
+            raise OperationBlocked("thesis_confirmatory_family_binding_unavailable")
         if step.comparison and not step.primary:
             if member.step_id is None:
                 raise OperationBlocked("thesis_joint_bh_step_unbound")
@@ -218,7 +225,9 @@ class ThesisWorkflow:
         self.lineage_id = lineage_id
         self.flow = AdaptiveWorkflow(ledger, lineage_id)
         self.aims = ThesisAimLifecycle(
-            ledger, lineage_id, authorize_operator=authorize_operator,
+            ledger,
+            lineage_id,
+            authorize_operator=authorize_operator,
             verify_blinded_review=verify_blinded_review,
         )
         self._verify_attestation = verify_attestation
@@ -273,7 +282,12 @@ class ThesisWorkflow:
             )
             if trajectory_evidence is not None:
                 self._approve_trajectory(
-                    db, binding, scoped, inputs, decision, measurements,
+                    db,
+                    binding,
+                    scoped,
+                    inputs,
+                    decision,
+                    measurements,
                     trajectory_evidence,
                 )
             proof = _AnswerabilityBinding(
@@ -472,7 +486,8 @@ class ThesisWorkflow:
                                 "reviewer": evidence.reviewer,
                             }
                         }
-                        if evidence is not None else {}
+                        if evidence is not None
+                        else {}
                     ),
                     **{
                         key: verdict[key]
@@ -583,13 +598,34 @@ def check_thesis_backend(
 def _check_compiled_family(
     envelope: _DOCUMENT, scope: _DOCUMENT, specification: Any
 ) -> None:
+    from devbench.core.joint_bh import JointBHSpecification
+
+    if isinstance(specification, JointBHSpecification) and scope.get("joint_bh"):
+        joint = JointBHFitScope.model_validate(scope["joint_bh"])
+        step = envelope["step"]
+        expected = JointBHMember.from_specification(
+            scope["aim_id"], specification, step_id=step["step_id"]
+        )
+        if (
+            not step.get("primary")
+            or step["operation_id"] != specification.operation_id
+            or step["parameters_sha256"] != expected.parameters_sha256
+            or expected != joint.member
+            or joint.plan_sha256 != scope["hypotheses_sha256"]
+            or "joint_bh_reference" in scope
+        ):
+            raise OperationBlocked("thesis_aim_confirmatory_family_unbound")
+        return
     if type(specification) is not PipelineSpec:
         raise OperationBlocked("thesis_aim_confirmatory_family_unbound")
     hypotheses = scope["hypotheses_sha256"]
     if "joint_bh" in scope:
         joint = JointBHFitScope.model_validate(scope["joint_bh"])
         expected = JointBHMember.from_pipeline(
-            scope["aim_id"], specification, step_id=envelope["step"]["step_id"]
+            scope["aim_id"],
+            specification,
+            step_id=envelope["step"]["step_id"],
+            analysis_family=joint.member.analysis_family,
         )
         valid = (
             "joint_bh_reference" not in scope

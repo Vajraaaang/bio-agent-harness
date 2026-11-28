@@ -72,6 +72,8 @@ def _daemon_parser():
     )
     start.add_argument(
         "--literature-provider",
+        nargs="?",
+        const="europe_pmc",
         choices=LITERATURE_PROVIDERS,
         help="Allow public literature queries through this fixed host broker",
     )

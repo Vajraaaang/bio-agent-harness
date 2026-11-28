@@ -28,6 +28,12 @@ def add_edge(
 ) -> None:
     if not db.in_transaction:
         raise RuntimeError("Graph edges require the authority transaction")
+    if (
+        source_kind == "basis"
+        and source_id.startswith(("basis:literature:", "basis:literature_framing:"))
+        and edge_use != "claim"
+    ):
+        raise ValueError("Literature supports claims only")
     db.execute(
         "INSERT INTO dependency_edges VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING",
         (lineage_id, source_kind, source_id, target_kind, target_id, edge_use),
@@ -141,7 +147,7 @@ def _outgoing_edges(db, lineage_id, kind, identity, node, retiring, aim_dependen
         yield target, child, edge
 
 
-def _closure(db, lineage_id, adaptive, seeds, retain, revoked):
+def _closure(db, lineage_id, adaptive, seeds, retain, revoked, *, literature=False):
     from collections import deque
     from functools import cache, partial
 
@@ -152,7 +158,7 @@ def _closure(db, lineage_id, adaptive, seeds, retain, revoked):
     while queue:
         kind, identity, use = queue.popleft()
         node = adaptive.nodes.get(identity) if kind == "step" else None
-        if node and node.role == "claim":
+        if node and node.role == "claim" and not literature:
             use = "compute"
         key = (kind, identity)
         if impact.get(key) in (use, "compute"):
@@ -291,7 +297,12 @@ def _apply_impact(db, lineage_id, adaptive, impact, cause, reason, forensic, ret
             )
         if (
             kind in {"joint_bh_family", "aim", "critic_review"}
-            or (kind == "artifact" and identity.startswith("partition:"))
+            or (
+                kind == "artifact"
+                and identity.startswith(
+                    ("partition:", "thesis-package-", "literature-")
+                )
+            )
             or (kind == "step" and identity.startswith("plugin-"))
         ):
             revision = _record(
@@ -365,7 +376,19 @@ def propagate_invalidation(
     )
     revoked = revoke_comparisons or forensic or reason == "scope_change"
     retain = (retain_comparisons or reason == "diagnostic_revisit") and not revoked
-    impact = _closure(db, lineage_id, adaptive, seeds, retain, revoked)
+    publication_seeds = [
+        seed
+        for seed in seeds
+        if seed[0] == "basis"
+        and seed[1].startswith(
+            ("literature:", "basis:literature:", "basis:literature_framing:")
+        )
+    ]
+    impact = _closure(
+        db, lineage_id, adaptive, publication_seeds, retain, revoked, literature=True
+    )
+    ordinary = [seed for seed in seeds if seed not in publication_seeds]
+    impact.update(_closure(db, lineage_id, adaptive, ordinary, retain, revoked))
     db.execute("SAVEPOINT epistemic_invalidation")
     try:
         _apply_impact(db, lineage_id, adaptive, impact, cause, reason, forensic, retain)

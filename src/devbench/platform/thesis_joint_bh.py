@@ -7,15 +7,13 @@ from sqlite3 import Connection, Row
 from pydantic import Field, TypeAdapter
 
 from devbench.adaptive.models import AdaptiveRecord
-from devbench.core._hashing import canonical_sha256
+from devbench.core._hashing import canonical_json, canonical_sha256
 from devbench.core.joint_bh import JointBHPlan, PlanID
 from devbench.engine.epistemic_graph import add_edge
 from devbench.engine.scientific_authority import _projection_event
 from devbench.engine.workflow_operations import (
     OperationBlocked,
     OperationConflict,
-    _digest,
-    _json,
 )
 
 from .adaptive_workflow_state import Digest, Identity
@@ -30,7 +28,7 @@ class RetainedJointBHPlan(AdaptiveRecord):
     actor: Identity
     rationale: Text
     registered_at: int = Field(gt=0)
-    aim_versions: dict[Identity, int] = Field(max_length=32)
+    aim_versions: dict[Identity, int] = Field(max_length=256)
     aim_definitions_sha256: Digest
 
 
@@ -38,7 +36,7 @@ def read_joint_event(db: Connection, lineage_id: str | None, key: str) -> Row | 
     rows = db.execute(
         """SELECT r.lineage_id,r.revision,r.record_id,r.kind,r.binding_id,
           r.publication_unit,
-          CASE WHEN length(CAST(r.payload AS BLOB)) <= 65536 THEN r.payload END
+          CASE WHEN length(CAST(r.payload AS BLOB)) <= 16000000 THEN r.payload END
             AS payload,
           r.sha256,o.sha256 AS outbox_digest FROM scientific_records r
           LEFT JOIN scientific_outbox o ON r.lineage_id=o.lineage_id
@@ -62,7 +60,7 @@ def _read_plan(
     record = _projection_event(row)["record"]
     if record["event"] != _EVENT:
         raise OperationConflict("Invalid joint BH record namespace")
-    retained = RetainedJointBHPlan.model_validate_json(_json(record["state"]))
+    retained = RetainedJointBHPlan.model_validate_json(canonical_json(record["state"]))
     if retained.plan.family_id != family_id:
         raise OperationConflict("Joint BH record differs from its family identity")
     return key, retained, row["revision"]
@@ -76,14 +74,22 @@ def _inventory(
         aim_ids=plan.aim_ids,
         hypotheses_sha256=plan.sha256(),
         fdr=plan.fdr,
+        adjustment=plan.procedure or "BH",
     )
     members = {}
-    for aim_id in plan.aim_ids:
+    for member in plan.members:
+        aim_id = member.aim_id
         aim = state.aims.get(aim_id)
         if (
             aim is None
             or aim.invalidated_by is not None
             or aim.definition.kind != "confirmatory"
+            or (
+                member.analysis_family is not None
+                and aim.definition.research_spec is not None
+                and member.analysis_family
+                != aim.definition.research_spec.inference_class
+            )
             or aim.definition.multiplicity != scope
         ):
             raise OperationBlocked("thesis_joint_bh_aim_scope_changed")
@@ -143,9 +149,55 @@ def _check_current(state: _Projection, retained: RetainedJointBHPlan) -> None:
 def _require_prospective(adaptive: AdaptiveState, plan: JointBHPlan) -> None:
     steps = {member.step_id for member in plan.members}
     parameters = {member.parameters_sha256 for member in plan.members}
+    parameters.update(
+        member.source_parameters_sha256
+        for member in plan.members
+        if member.source_parameters_sha256 is not None
+    )
     for dispatch in adaptive.dispatches.values():
-        step = dispatch["envelope"]["step"]
-        if step["step_id"] in steps or step["parameters_sha256"] in parameters:
+        envelope = dispatch["envelope"]
+        step = envelope["step"]
+        prior = envelope.get("thesis_scope", {}).get("joint_bh", {}).get("member", {})
+        if (
+            step["step_id"] in steps
+            or step["parameters_sha256"] in parameters
+            or prior.get("source_parameters_sha256") in parameters
+        ):
+            raise OperationConflict("Freeze the plan before a member fit is dispatched")
+
+
+def _require_prospective_daemon(db, lineage, plan):
+    from json import loads
+
+    from devbench.engine.scientific_authority import verify_frozen_plan
+    from devbench.mcp.execution import _units
+    from devbench.mcp.joint_multiplicity import kernel_parameters_identity
+
+    native = {
+        m.source_parameters_sha256 for m in plan.members if m.source_parameters_sha256
+    }
+    if (
+        not native
+        or not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='mcp_frozen_plans'"
+        ).fetchone()
+    ):
+        return
+    ids = {m.step_id for m in plan.members}
+    for row in db.execute(
+        """SELECT p.plan_id,p.plan_sha256,p.plan_json FROM mcp_frozen_plans p
+        WHERE p.session_id=? AND EXISTS (SELECT 1 FROM scientific_daemon_runs r
+            WHERE r.session_id=p.session_id AND r.plan_id=p.plan_id
+            AND (r.dispatched_at IS NOT NULL
+                 OR r.status IN ('running','completed','failed')))""",
+        (lineage,),
+    ):
+        pid, sha, raw = row
+        prior = loads(raw)
+        verify_frozen_plan(prior, lineage, pid, sha)
+        if "plugin-" + pid in ids or any(
+            kernel_parameters_identity(unit) in native for _, unit in _units(prior)
+        ):
             raise OperationConflict("Freeze the plan before a member fit is dispatched")
 
 
@@ -192,6 +244,7 @@ class ThesisJointBHRegistry:
             if any(aim.approval is not None for aim in members.values()):
                 raise OperationConflict("Freeze the plan before the first aim approval")
             _require_prospective(self.aims.workflow._state(db), plan)
+            _require_prospective_daemon(db, lineage, plan)
             _project_joint_plan(db, lineage, plan)
             declared = RetainedJointBHPlan(
                 plan=plan,
@@ -210,7 +263,7 @@ class ThesisJointBHRegistry:
                     "event": _EVENT,
                     "record_id": key,
                     "state": document,
-                    "state_sha256": _digest(_json(document)),
+                    "state_sha256": canonical_sha256(document),
                 },
             )
 

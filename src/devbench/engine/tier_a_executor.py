@@ -562,6 +562,46 @@ class TierAExecutor:
                 "Tier A cannot open protected input, family or plan bytes"
             )
 
+    def register_joint_specification(self, specification):
+        from devbench.core.joint_bh import JointBHSpecification
+
+        spec = JointBHSpecification.model_validate(specification)
+        self._require_unprotected((spec.source_parameters_sha256,))
+        with self._parameters.open(spec.source_parameters_sha256):
+            pass
+        return self._parameters.put(canonical_json(spec.model_dump(mode="json")))
+
+    def _joint_specification(self, envelope):
+        from devbench.core.joint_bh import JointBHFitScope, JointBHSpecification
+
+        member = JointBHFitScope.model_validate(
+            envelope["thesis_scope"]["joint_bh"]
+        ).member
+        if member.source_parameters_sha256 is None:
+            return self._pipeline(envelope)
+        self._require_unprotected(
+            (member.parameters_sha256, member.source_parameters_sha256)
+        )
+        with self._parameters.open(member.parameters_sha256) as stream:
+            spec = JointBHSpecification.model_validate_json(stream.read())
+        if (
+            spec.operation_id != envelope["step"]["operation_id"]
+            or spec.source_parameters_sha256 != member.source_parameters_sha256
+        ):
+            raise ValueError("Joint member native parameter identity changed")
+        return spec
+
+    @contextmanager
+    def _open_joint_output(self, artifact):
+        if artifact.representation != JOINT_BH_INPUT or artifact.permitted_uses:
+            raise PermissionError("Only a sealed joint member may be adjusted")
+        if is_single_cell_output(artifact):
+            with _open_retained_single_cell_output(self, artifact) as stream:
+                yield stream
+            return
+        with self._open_bulk_output(artifact) as stream:
+            yield stream
+
     def _pipeline(self, envelope):
         plan_sha = envelope["step"]["parameters_sha256"]
         self._require_unprotected(
@@ -1272,6 +1312,7 @@ class TierAExecutor:
             summary=result,
             spec=spec,
         )
+        self._outputs.put(canonical_json(result))
         evidence = self._mounted_rank_evidence(directory, result)
         latent = result.get("latent_diagnostics")
         if latent is not None:

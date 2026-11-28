@@ -761,7 +761,9 @@ def _copy_stdin(client: socket.socket, source: int) -> None:
 
 
 @contextmanager
-def _mcp_connection(workspace: Path, input_root: Path, options: dict):
+def _mcp_connection(
+    workspace: Path, input_root: Path, options: dict, interactive: bool
+):
     deadline = time.monotonic() + _START_TIMEOUT
     while True:
         record = start_daemon(
@@ -771,7 +773,11 @@ def _mcp_connection(workspace: Path, input_root: Path, options: dict):
             try:
                 client = stack.enter_context(_connect(workspace, record, timeout=30))
                 stream = stack.enter_context(client.makefile("rb"))
-                _send(client, "mcp", {})
+                _send(
+                    client,
+                    "mcp",
+                    {"interactive_url_elicitation": True} if interactive else {},
+                )
                 _response(stream)
             except (ConnectionError, FileNotFoundError):
                 pass
@@ -787,9 +793,17 @@ def _mcp_connection(workspace: Path, input_root: Path, options: dict):
         time.sleep(0.05)
 
 
-def stdio_shim(workspace: Path, input_root: Path, **options) -> int:
+def stdio_shim(
+    workspace: Path,
+    input_root: Path,
+    *,
+    interactive_url_elicitation: bool = False,
+    **options,
+) -> int:
     """Bridge MCP bytes concurrently; closing this client only closes its session."""
-    with _mcp_connection(workspace, input_root, options) as (client, stream):
+    with _mcp_connection(
+        workspace, input_root, options, interactive_url_elicitation
+    ) as (client, stream):
         client.settimeout(None)
         threading.Thread(
             target=_copy_stdin,

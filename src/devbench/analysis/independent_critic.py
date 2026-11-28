@@ -372,6 +372,11 @@ def _claim(facts, veto):
             else "literature_corpus_correction_unreviewed"
         )
         veto("provenance", code)
+        if _sequence(statuses):
+            if "retracted" in statuses:
+                veto("provenance", "literature_corpus_source_retracted")
+            if "correction_unreviewed" in statuses:
+                veto("provenance", "literature_corpus_correction_requires_review")
     family, claim = facts.get("analysis_family"), facts.get("claim_text")
     if (
         family not in {*(f"B{i}" for i in range(1, 13)), "B_OPEN"}

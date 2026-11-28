@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from uuid import uuid4
 
@@ -447,7 +446,7 @@ def _waiver(ctx, args, db):
             "INSERT INTO mcp_holds VALUES (?,?,'pending',?)",
             (sid, hold_id, canonical(subject).decode()),
         )
-        return {"status": "awaiting_review"}
+        return {"status": "awaiting_review", **ctx.handoff("", private=True)}
     if json.loads(row["body"]) != subject or row["status"] != "pending":
         raise OperationBlocked("plan_identity_mismatch")
     require_explicit_gate1(db, plan, args["plan_sha256"])
@@ -465,79 +464,6 @@ def _waiver(ctx, args, db):
         (sid, hold_id),
     )
     return {"status": "waived"}
-
-
-def _package(ctx, args, db):
-    from .receipts import verified_receipt
-
-    sid = args["session_id"]
-    # Dataset bytes remain content-addressed external inputs; frozen scripts,
-    # parameter choices, retention paths and verified evidence make replay possible.
-    records = db.execute(
-        "SELECT * FROM mcp_artifacts WHERE session_id=? ORDER BY artifact_id", (sid,)
-    )
-    artifacts = [
-        {
-            "artifact": json.loads(r["ref_json"]),
-            "path": r["path"],
-            "provenance": json.loads(r["detail_json"]),
-            "status": r["status"],
-        }
-        for r in records
-    ]
-    plans = []
-    if db.execute(
-        "SELECT 1 FROM sqlite_master WHERE name='mcp_frozen_plans'"
-    ).fetchone():
-        for row in db.execute(
-            "SELECT * FROM mcp_frozen_plans WHERE session_id=? ORDER BY plan_id", (sid,)
-        ):
-            plan = json.loads(row["plan_json"])
-            if digest(plan) != row["plan_sha256"]:
-                raise OperationBlocked("plan_identity_mismatch")
-            plans.append({"plan": plan, "sha256": row["plan_sha256"]})
-    runs = db.execute(
-        "SELECT run_id FROM scientific_daemon_runs WHERE session_id=? AND "
-        "status IN ('completed','failed','cancelled') ORDER BY run_id",
-        (sid,),
-    )
-    receipts = [
-        verified_receipt(ctx, sid, row[0], db, allow_stale=True) for row in runs
-    ]
-    if not receipts:
-        raise OperationBlocked("awaiting_information")
-    manifest = {
-        "format": "devbench.research-package/1",
-        "session_id": sid,
-        "revision": ctx.session(sid, db)["revision"],
-        "spec": args.get("spec", {}),
-        "aims": aims(db, sid),
-        "inputs_and_outputs": artifacts,
-        "plans": plans,
-        "receipts": receipts,
-        "clinical_release_allowed": False,
-    }
-    from devbench.engine.provenance import canonical_json
-
-    raw = canonical_json(manifest)
-    sha = hashlib.sha256(raw).hexdigest()
-    path = ctx.workspace / "research-packages" / sid / (sha + ".json")
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if path.resolve() != path:
-        raise OperationBlocked("input_scope_violation")
-    if path.exists():
-        from devbench.core._files import hash_bounded_file
-
-        if hash_bounded_file(path, len(raw)) != sha:
-            raise OperationBlocked("plan_identity_mismatch")
-    else:
-        # Publish complete bytes atomically before recording their root.
-        from devbench.engine.tier_a_executor import _write_record
-
-        _write_record(path, manifest)
-        if hashlib.sha256(path.read_bytes()).hexdigest() != sha:
-            raise OperationBlocked("plan_identity_mismatch")
-    return {"package_root_sha256": sha, "status": "built"}
 
 
 def _apply(ctx, args, db, lifecycle, release):
@@ -565,7 +491,12 @@ def _apply(ctx, args, db, lifecycle, release):
             }
         }
     if action == "release_joint_bh":
-        item = release(db)
+        if release is None:
+            from .joint_multiplicity import release as release_daemon_family
+
+            item = release_daemon_family(ctx, db, lifecycle, args["family_id"])
+        else:
+            item = release(db)
         return {
             "joint_bh_state": {
                 "status": "released",
@@ -578,7 +509,9 @@ def _apply(ctx, args, db, lifecycle, release):
         return _critic(args, db)
     if action == "record_waiver":
         return _waiver(ctx, args, db)
-    return _package(ctx, args, db)
+    from .research_package import build
+
+    return build(ctx, args, db)
 
 
 def manage_research_aim(ctx, args):
@@ -592,6 +525,7 @@ def manage_research_aim(ctx, args):
         "literature_records": None,
         "critic_review_id": None,
         "package_root_sha256": None,
+        "launch_hint": None,
         "clinical_release_allowed": False,
     }
     if action == "request_critic_review" and (
@@ -636,9 +570,15 @@ def manage_research_aim(ctx, args):
             allow_data_execution=True,
             mounted_image_id=ctx.plugin.mounted_image_id,
         )
-        release = prepare_joint_bh_release(
-            lifecycle.workflow, executor, args["family_id"]
-        )
+        from devbench.platform.thesis_joint_bh import ThesisJointBHRegistry
+
+        retained = ThesisJointBHRegistry(lifecycle).read(args["family_id"])
+        if not all(
+            (m.step_id or "").startswith("plugin-") for m in retained.plan.members
+        ):
+            release = prepare_joint_bh_release(
+                lifecycle.workflow, executor, args["family_id"]
+            )
     with ctx.authority.daemon_transaction() as db:
         if ctx.session(sid, db)["revision"] != args["expected_revision"]:
             raise OperationBlocked("stale_revision_conflict")
@@ -673,5 +613,7 @@ def manage_research_aim(ctx, args):
             **updates,
             "revision": revision,
             "aims": aims(db, sid, private, limit=8),
-            "studio_url": ctx.handoff(sid, private)["studio_url"],
+            "studio_url": updates.get(
+                "studio_url", ctx.handoff(sid, private)["studio_url"]
+            ),
         }

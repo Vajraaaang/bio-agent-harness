@@ -3694,6 +3694,16 @@ class AdaptiveWorkflow:
                 },
             )
 
+    def _pooled_use(self, db, state, result, use, port):
+        from .thesis_joint_bh_release import current_joint_bh_release
+        release, aim_id = current_joint_bh_release(
+            self, db, state, result, claim=use == "claim"
+        )
+        member = next(m for m in release.plan.members if m.aim_id == aim_id)
+        if port != (member.output_port or "result"):
+            raise OperationBlocked("adaptive_current_use_unavailable")
+        return release.outputs[aim_id]
+
     def _current_use(self, db, step_id, port, use, generation):
         from devbench.core.joint_bh import JOINT_BH_INPUT
         from rna_kernels.scrna_upstream_contract import NB_SEALED_REPRESENTATIONS
@@ -3724,12 +3734,7 @@ class AdaptiveWorkflow:
             raise OperationBlocked("adaptive_current_use_unavailable")
         self._check_derived_delivery(db, state, artifact["version_id"])
         if artifact["representation"] == JOINT_BH_INPUT:
-            from .thesis_joint_bh_release import current_joint_bh_release
-
-            release, aim_id = current_joint_bh_release(
-                self, db, state, result, claim=use == "claim"
-            )
-            return release.outputs[aim_id]
+            return self._pooled_use(db, state, result, use, port)
         step = state.nodes[step_id]
         if use == "claim" and step.purpose == RESEARCH_INFERENCE:
             envelope = state.dispatches[result["attempt_id"]]["envelope"]
@@ -3766,8 +3771,13 @@ class AdaptiveWorkflow:
                 release, _ = current_joint_bh_release(
                     self, db, state, state.outcome(step_id), claim=False
                 )
+                ports = {
+                    m.aim_id: m.output_port or "result" for m in release.plan.members
+                }
                 pending = [
-                    state.outcomes[item.attempt_id]["outputs"][port]["version_id"]
+                    state.outcomes[item.attempt_id]["outputs"][ports[item.aim_id]][
+                        "version_id"
+                    ]
                     for item in release.sources
                 ]
                 basis = [release.plan_sha256, release.receipt_sha256()]

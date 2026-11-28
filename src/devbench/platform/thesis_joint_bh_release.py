@@ -9,10 +9,10 @@ from dataclasses import dataclass
 from sqlite3 import Connection, Row
 from typing import Any, BinaryIO, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from devbench.adaptive.models import AdaptiveRecord
-from devbench.core._hashing import canonical_sha256
+from devbench.core._hashing import canonical_json, canonical_sha256
 from devbench.core.contrast_design import TIER_A_BULK_OUTPUT, PipelineSpec
 from devbench.core.joint_bh import (
     JOINT_BH_INPUT,
@@ -20,6 +20,7 @@ from devbench.core.joint_bh import (
     JointBHFitScope,
     JointBHMember,
     JointBHPlan,
+    JointSpecification,
     adjust_joint_bh,
 )
 from devbench.engine.epistemic_graph import add_edge
@@ -33,8 +34,6 @@ from devbench.engine.tier_a_executor import TierAExecutor
 from devbench.engine.workflow_operations import (
     OperationBlocked,
     OperationConflict,
-    _digest,
-    _json,
 )
 
 from .adaptive_workflow import AdaptiveWorkflow, request_digest
@@ -49,7 +48,7 @@ from .thesis_joint_bh import (
 
 _EVENT = "thesis_joint_bh_result"
 _RECORD = "thesis-joint-bh-result-"
-_VERSION = re.compile(r"joint-bh-pooled-([a-f0-9]{64})-([0-9]{1,2})")
+_VERSION = re.compile(r"joint-bh-pooled-([a-f0-9]{64})-([0-9]{1,3})")
 
 
 class JointFitSource(AdaptiveRecord):
@@ -63,9 +62,9 @@ class JointFitSource(AdaptiveRecord):
 
 
 class JointBHRelease(AdaptiveRecord):
-    format: Literal["devbench.thesis-joint-bh-release/1"] = (
-        "devbench.thesis-joint-bh-release/1"
-    )
+    format: Literal[
+        "devbench.thesis-joint-bh-release/1", "devbench.thesis-joint-bh-release/2"
+    ] = "devbench.thesis-joint-bh-release/1"
     lineage_id: Identity
     family_id: Identity
     plan_sha256: Digest
@@ -73,8 +72,45 @@ class JointBHRelease(AdaptiveRecord):
     publication_sha256: Digest
     fdr: float = Field(gt=0, lt=1)
     attempted_hypotheses: int = Field(ge=2)
-    sources: tuple[JointFitSource, ...] = Field(min_length=2, max_length=32)
-    outputs: dict[Identity, ArtifactVersion] = Field(min_length=2, max_length=32)
+    sources: tuple[JointFitSource, ...] = Field(min_length=2, max_length=256)
+    outputs: dict[Identity, ArtifactVersion] = Field(min_length=2, max_length=256)
+
+    @model_validator(mode="after")
+    def verify_frozen_release(self) -> JointBHRelease:
+        expected_format = (
+            "devbench.thesis-joint-bh-release/" + self.plan.format.rsplit("/", 1)[1]
+        )
+        if (
+            self.format != expected_format
+            or self.family_id != self.plan.family_id
+            or self.plan_sha256 != self.plan.sha256()
+            or self.fdr != self.plan.fdr
+            or self.attempted_hypotheses
+            != sum(m.feature_count for m in self.plan.members)
+            or tuple((s.aim_id, s.step_id) for s in self.sources)
+            != tuple((m.aim_id, m.step_id) for m in self.plan.members)
+            or self.outputs.keys() != set(self.plan.aim_ids)
+            or self.publication_sha256
+            != canonical_sha256(
+                {
+                    "format": self.format,
+                    "lineage_id": self.lineage_id,
+                    "plan_sha256": self.plan_sha256,
+                    "sources": [s.model_dump(mode="json") for s in self.sources],
+                }
+            )
+        ):
+            raise ValueError("Joint release differs from its frozen family or sources")
+        for index, aim_id in enumerate(self.plan.aim_ids):
+            artifact = self.outputs[aim_id]
+            if (
+                artifact.version_id != _output_version(self.publication_sha256, index)
+                or artifact.representation != "parquet"
+                or artifact.permitted_uses
+                != ("checked_observation", "admitted_research_inference")
+            ):
+                raise ValueError("Joint release output binding changed")
+        return self
 
     def receipt_sha256(self) -> str:
         return canonical_sha256(self.model_dump(mode="json"))
@@ -83,6 +119,8 @@ class JointBHRelease(AdaptiveRecord):
 @dataclass(frozen=True, slots=True)
 class _MemberFit:
     source: JointFitSource
+    port: str
+    outputs_digest: str
     artifact: ArtifactVersion
     envelope: dict[str, Any]
 
@@ -92,12 +130,7 @@ def _require_accepted(fit: _MemberFit, attempt: dict[str, Any]) -> None:
         attempt["acceptance_state"] != "accepted"
         or attempt["output_record_id"] != fit.source.accepted_record_id
         or attempt["verification_sha256"] != fit.source.receipt_sha256
-        or attempt["artifact_sha256"]
-        != request_digest(
-            {
-                TIER_A_BULK_OUTPUT: fit.artifact.model_dump(mode="json"),
-            }
-        )
+        or attempt["artifact_sha256"] != fit.outputs_digest
     ):
         raise OperationConflict("Joint BH member acceptance identity changed")
 
@@ -129,7 +162,10 @@ def _member_fit(
         raise OperationBlocked("thesis_joint_bh_member_failed")
     dispatch = state.dispatches[outcome["attempt_id"]]
     envelope = dispatch["envelope"]
-    artifact = ArtifactVersion.model_validate(outcome["outputs"][TIER_A_BULK_OUTPUT])
+    port = member.output_port or TIER_A_BULK_OUTPUT
+    if port not in outcome["outputs"]:
+        raise OperationBlocked("thesis_joint_bh_member_output_changed")
+    artifact = ArtifactVersion.model_validate(outcome["outputs"][port])
     if artifact.version_id in state.stale_versions:
         raise OperationBlocked("thesis_joint_bh_member_invalidated")
     _require_member_scope(envelope, retained, member, artifact)
@@ -152,7 +188,9 @@ def _member_fit(
         artifact_sha256=artifact.sha256,
         accepted_record_id=outcome["accepted_record_id"],
     )
-    fit = _MemberFit(evidence, artifact, envelope)
+    fit = _MemberFit(
+        evidence, port, request_digest(outcome["outputs"]), artifact, envelope
+    )
     _require_accepted(fit, flow.authority._checked_attempt(db, dispatch["token"]))
     return fit
 
@@ -189,10 +227,20 @@ class _FamilySnapshot:
         return tuple(item.source for item in self.fits)
 
     @property
+    def release_format(
+        self,
+    ) -> Literal[
+        "devbench.thesis-joint-bh-release/1", "devbench.thesis-joint-bh-release/2"
+    ]:
+        if self.retained.plan.procedure is None:
+            return "devbench.thesis-joint-bh-release/1"
+        return "devbench.thesis-joint-bh-release/2"
+
+    @property
     def publication_sha256(self) -> str:
         return canonical_sha256(
             {
-                "format": "devbench.thesis-joint-bh-release/1",
+                "format": self.release_format,
                 "lineage_id": self.lineage_id,
                 "plan_sha256": self.retained.plan.sha256(),
                 "sources": [item.model_dump(mode="json") for item in self.sources],
@@ -219,7 +267,7 @@ def _snapshot(
 
 def _decode_release(row: Row) -> JointBHRelease:
     record = _projection_event(row)["record"]
-    release = JointBHRelease.model_validate_json(_json(record["state"]))
+    release = JointBHRelease.model_validate_json(canonical_json(record["state"]))
     if (
         record["event"] != _EVENT
         or record["record_id"] != _RECORD + release.publication_sha256
@@ -240,7 +288,8 @@ def _require_current_release(
 ) -> None:
     plan = snapshot.retained.plan
     if (
-        release.plan_sha256 != plan.sha256()
+        release.format != snapshot.release_format
+        or release.plan_sha256 != plan.sha256()
         or release.plan != plan
         or release.family_id != plan.family_id
         or release.fdr != plan.fdr
@@ -287,23 +336,35 @@ def _published_artifact(fit: _MemberFit, version: str, digest: str) -> ArtifactV
 
 def _adjust(executor: TierAExecutor, snapshot: _FamilySnapshot) -> JointBHRelease:
     plan = snapshot.retained.plan
-    specifications: dict[str, PipelineSpec] = {}
+    specifications: dict[str, JointSpecification] = {}
     measures = {}
+    opener = (
+        executor._open_joint_output
+        if plan.procedure is not None
+        else executor._open_bulk_output
+    )
     for fit in snapshot.fits:
         source = fit.source
         receipt = executor.load_receipt(fit.envelope, attempt_id=source.attempt_id)
         if (
             receipt is None
             or request_digest(receipt.model_dump(mode="json")) != source.receipt_sha256
-            or receipt.outputs.get(TIER_A_BULK_OUTPUT) != fit.artifact
+            or request_digest(receipt.model_dump(mode="json")["outputs"])
+            != fit.outputs_digest
+            or receipt.outputs.get(fit.port) != fit.artifact
         ):
             raise OperationBlocked("thesis_joint_bh_member_receipt_changed")
-        specification = executor._pipeline(fit.envelope)
+        specification = (
+            executor._joint_specification(fit.envelope)
+            if plan.procedure is not None
+            else executor._pipeline(fit.envelope)
+        )
         specifications[source.aim_id] = specification
         measures[source.aim_id] = read_probabilities(
             fit.artifact,
-            executor._open_bulk_output,
+            opener,
             family_sha256=specification.family_sha256,
+            generic=not isinstance(specification, PipelineSpec),
         )
     adjusted = adjust_joint_bh(
         plan, specifications=specifications, measurements=measures
@@ -314,15 +375,18 @@ def _adjust(executor: TierAExecutor, snapshot: _FamilySnapshot) -> JointBHReleas
         aim_id = fit.source.aim_id
         raw = encode_pooled_table(
             fit.artifact,
-            executor._open_bulk_output,
+            opener,
             adjusted[aim_id],
             publication_sha256=publication,
+            generic=not isinstance(specifications[aim_id], PipelineSpec),
+            **({"procedure": plan.procedure} if plan.procedure is not None else {}),
         )
         sha256 = executor._outputs.put(raw)
         outputs[aim_id] = _published_artifact(
             fit, _output_version(publication, index), sha256
         )
     return JointBHRelease(
+        format=snapshot.release_format,
         lineage_id=snapshot.lineage_id,
         family_id=plan.family_id,
         plan_sha256=plan.sha256(),
@@ -424,7 +488,7 @@ def prepare_joint_bh_release(
                 "event": _EVENT,
                 "record_id": _RECORD + release.publication_sha256,
                 "state": document,
-                "state_sha256": _digest(_json(document)),
+                "state_sha256": canonical_sha256(document),
             },
         )
         _project_joint_release(db, release)

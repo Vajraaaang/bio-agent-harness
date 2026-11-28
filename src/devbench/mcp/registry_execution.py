@@ -310,7 +310,7 @@ def _network(jobs, plan, bindings, stage, ctx):
     )
 
 
-def _dispatch(jobs, rid, plan, stage, request, module, image):
+def _dispatch(jobs, rid, plan, stage, request, module, image, *, observed=None):
     attempt = uuid4().hex
     request_sha = _write(stage / "inputs/request.json", request)
     binding = {
@@ -347,6 +347,8 @@ def _dispatch(jobs, rid, plan, stage, request, module, image):
         or result.get("error_type") is not None
     ):
         raise OperationBlocked("runtime_prerequisite_missing")
+    if observed is not None:
+        observed.update(platform=result["platform"], image_id=image)
     return request_sha
 
 

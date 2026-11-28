@@ -526,6 +526,9 @@ def _freeze(ctx, db, plan):
     state = ctx.session(sid, db)
     db.execute(_PLAN_TABLE)
     _basis(ctx, db, plan)
+    from .joint_multiplicity import bind_plan
+
+    bind_plan(ctx, db, plan)
     for unit in (plan, *_steps(plan)):
         _origins(
             ctx,

@@ -12,13 +12,10 @@ from pathlib import Path
 from typing import Any
 
 import anyio
-from mcp.server import Server
-from mcp.server.lowlevel.helper_types import ReadResourceContents
-from mcp.server.stdio import stdio_server
-from mcp.types import CallToolResult, Resource, TextContent, Tool, ToolAnnotations
 from pydantic import BaseModel, ValidationError
 
 from devbench.engine.workflow_operations import OperationBlocked, OperationConflict
+from devbench.mcp.server import ReadResourceContents, Server, mt, stdio_server
 
 from . import plugin_workflows as workflows
 from .plugin_jobs import MAX_DOCUMENT_BYTES, canonical
@@ -127,7 +124,7 @@ def _validation_diagnostics(
 
 def _tool_error(
     plugin: Plugin, name: str, arguments: dict[str, Any], error: Exception
-) -> CallToolResult:
+) -> mt.CallToolResult:
     if isinstance(error, OperationBlocked):
         reason = error.state
     elif isinstance(error, (ValueError, KeyError)):
@@ -156,9 +153,9 @@ def _tool_error(
             result["launch_hint"] = PRIVATE_LAUNCH_HINT
     if name in _TOOLS and not output_validator(name).is_valid(result):
         result = {"error": "OperationBlocked", "reason": "internal_tool_error"}
-    return CallToolResult(
+    return mt.CallToolResult(
         isError=True,
-        content=[TextContent(type="text", text=canonical(result).decode())],
+        content=[mt.TextContent(type="text", text=canonical(result).decode())],
         structuredContent=result,
     )
 
@@ -182,7 +179,7 @@ def _open_studio_handoff(
     return origin
 
 
-def _checked_tool_success(name: str, result: dict[str, Any]) -> CallToolResult:
+def _checked_tool_success(name: str, result: dict[str, Any]) -> mt.CallToolResult:
     # Validate the actual JSON that crosses the wire. The SDK can include the
     # offending instance in error text if handed an invalid tuple response.
     try:
@@ -194,8 +191,8 @@ def _checked_tool_success(name: str, result: dict[str, Any]) -> CallToolResult:
             or not output_validator(name).is_valid(structured)
         ):
             raise ValueError("Invalid tool result")
-        return CallToolResult(
-            content=[TextContent(type="text", text=payload)],
+        return mt.CallToolResult(
+            content=[mt.TextContent(type="text", text=payload)],
             structuredContent=structured,
         )
     except Exception:
@@ -219,12 +216,12 @@ def build_server(
     @server.list_tools()
     async def list_tools():
         return [
-            Tool(
+            mt.Tool(
                 name=name,
                 description=description,
                 inputSchema=model.model_json_schema(),
                 outputSchema=output_schema(name),
-                annotations=ToolAnnotations(
+                annotations=mt.ToolAnnotations(
                     readOnlyHint=readonly,
                     destructiveHint=False,
                     openWorldHint=name == "execute_reviewed_plan"
@@ -244,7 +241,7 @@ def build_server(
     @server.list_resources()
     async def list_resources():
         return [
-            Resource(
+            mt.Resource(
                 uri=f"ui://devharness/{card}",
                 name=title,
                 mimeType=MIME,
@@ -269,7 +266,7 @@ def build_server(
     async def call_tool(
         name: str,
         arguments: dict[str, Any],
-    ) -> CallToolResult:
+    ) -> mt.CallToolResult:
         nonlocal opened_studio
         result: dict[str, Any]
         try:
