@@ -223,8 +223,34 @@ def publish(ctx, db, row, files, result, directory):
         else plan["data_classification"]
     )
     _publish_forensic_holds(db, plan, files)
+    exploratory_ceiling = any(
+        spec.get("exploratory_ceiling") for _, _, spec in files.values()
+    )
+    from .context import roots_query
+
+    inherited_ceiling = plan["epistemic_purpose"] == "exploratory" and bool(
+        roots_query(
+            db,
+            None,
+            plan["session_roots"],
+            "SELECT 1 FROM ancestry JOIN mcp_velocity_outputs USING(sha256) LIMIT 1",
+        ).fetchone()
+    )
+    exploratory_only = (
+        plan["exploratory_only"] or exploratory_ceiling or inherited_ceiling
+    )
     qc_products = _qc_products(plan)
     for port, (ref, path, spec) in files.items():
+        if spec.get("failed_ntc_calibration") is True:
+            db.execute(
+                "INSERT OR IGNORE INTO mcp_failed_ntc_outputs VALUES (?)",
+                (ref["sha256"],),
+            )
+        if spec.get("velocity_derived") is True:
+            db.execute(
+                "INSERT OR IGNORE INTO mcp_velocity_outputs VALUES (?)",
+                (ref["sha256"],),
+            )
         if ref["representation_class"] == "ambient_adjusted_counts":
             db.execute(
                 "INSERT OR IGNORE INTO mcp_noncount_roots VALUES (?)", (ref["sha256"],)
@@ -241,7 +267,7 @@ def publish(ctx, db, row, files, result, directory):
                 "parent_sha256s": plan["session_roots"],
                 **qc_products.get(port, {}),
                 "execution_lane": plan["execution_lane"],
-                "exploratory_only": plan["exploratory_only"],
+                "exploratory_only": exploratory_only,
                 "clinical_release_allowed": False,
                 "contains_expression_matrix": ref["kind"] == "expression_matrix",
             },
@@ -268,7 +294,7 @@ def publish(ctx, db, row, files, result, directory):
         "execution_lane": plan["execution_lane"],
         "oci_isolated": True,
         "claim_tier": "L1_execution_verified",
-        "exploratory_only": plan["exploratory_only"],
+        "exploratory_only": exploratory_only,
         "clinical_release_allowed": False,
     }
     receipt["replay_bundle_sha256"] = digest(manifest)
@@ -288,7 +314,12 @@ def publish(ctx, db, row, files, result, directory):
     )
     db.execute(
         "UPDATE mcp_sessions SET epistemic_state=? WHERE session_id=?",
-        ("E5" if plan["epistemic_purpose"] == "confirmatory" else "E2", sid),
+        (
+            "E5"
+            if plan["epistemic_purpose"] == "confirmatory" and not exploratory_ceiling
+            else "E2",
+            sid,
+        ),
     )
     return receipt
 

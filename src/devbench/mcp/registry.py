@@ -123,6 +123,7 @@ def catalog():
     from .registry_m2 import m2_kernels
     from .registry_m2_wave2 import wave2_kernels
     from .registry_m2_wave3 import wave3_kernels
+    from .registry_m2_wave4 import wave4_kernels
 
     camera = obj(
         {
@@ -219,6 +220,11 @@ def catalog():
             (NORMALIZED, "metadata_only", REFERENCE),
             camera,
             pins.pathway_kernel_images(),
+        ),
+        **wave4_kernels(
+            _CELL,
+            frozenset(pins.M2_WAVE4_IMAGES.values()),
+            frozenset(pins.M2_SCENIC_IMAGES.values()),
         ),
         **wave3_kernels(_CELL, frozenset(pins.M2_WAVE3_IMAGES.values())),
         "network_regulon_enrichment": enrichment,
@@ -344,6 +350,7 @@ def _repository_row(ctx, name, kernel, live, include_schema):
         OUTPUTS,
         WAVE2_KERNELS,
         WAVE3_KERNELS,
+        WAVE4_KERNELS,
         wave2_outputs,
     )
 
@@ -358,7 +365,16 @@ def _repository_row(ctx, name, kernel, live, include_schema):
             _image(ctx, kernel, live & set(pins.M2_CUDA_IMAGES.values())) is not None
         )
     extra = {}
-    if name in WAVE3_KERNELS:
+    if (
+        name in WAVE3_KERNELS
+        or name in WAVE4_KERNELS
+        or name
+        in {
+            "rna_pathway_camera",
+            "network_regulon_enrichment",
+            "network_motif_enrichment",
+        }
+    ):
         extra["supports_plot_sidecar"] = True
         extra["output_representations"] = [SUMMARY]
     elif name in WAVE2_KERNELS:
@@ -377,6 +393,12 @@ def _repository_row(ctx, name, kernel, live, include_schema):
             "scrna_doublets": [SUMMARY],
             "scrna_ambient_decontamination": ["raw_reads_or_droplets"],
         }[name]
+    if name == "fit_donor_trajectory":
+        extra["optional_representations"] = [COUNTS, SUMMARY]
+    if include_schema and extra.get("supports_plot_sidecar"):
+        from .plot_sidecars import plot_sidecar_schema
+
+        extra["plot_sidecar_schema"] = plot_sidecar_schema()
     return {
         **extra,
         "kernel_id": name,

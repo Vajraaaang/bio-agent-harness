@@ -354,6 +354,21 @@ def require_current_pooled_pathway_input(
         )
 
 
+def _estimated_family_rows(table, columns):
+    if table.metadata.num_rows > 100_000:
+        raise ValueError("Gene-statistics evidence exceeds its row budget")
+    if set(columns) - set(table.schema_arrow.names):
+        raise PermissionError("Required fitted statistic absent from retained DE")
+    for batch in table.iter_batches(batch_size=1024, columns=columns):
+        for row in batch.to_pylist():
+            if row["estimate_status"] != "estimated":
+                continue
+            p, q = row["p_value"], row["q_value"]
+            if p is None or q is None or not 0 <= p <= q <= 1:
+                raise ValueError("Retained gene-statistics probabilities are invalid")
+            yield row
+
+
 def _verify_retained_tested_family(
     executor: TierAExecutor,
     workflow: AdaptiveWorkflow,
@@ -375,27 +390,25 @@ def _verify_retained_tested_family(
     columns = ["gene_id", "estimate_status", "p_value", "q_value"]
     if directional_foreground:
         columns.append("effect")
+    basis = request.plan.rank_basis
+    retained_ranks = []
+    if basis != "signed_logp":
+        columns.append(basis)
     with open_pathway_input(executor, "pathway_statistics", artifact) as stream:
         table = pq.ParquetFile(stream)
-        if table.metadata.num_rows > 100_000:
-            raise ValueError("Gene-statistics evidence exceeds its row budget")
-        for batch in table.iter_batches(batch_size=1024, columns=columns):
-            for row in batch.to_pylist():
-                if row["estimate_status"] != "estimated":
-                    continue
-                p, q = row["p_value"], row["q_value"]
-                if p is None or q is None or not 0 <= p <= q <= 1:
-                    raise ValueError(
-                        "Retained gene-statistics probabilities are invalid"
-                    )
-                gene = row["gene_id"]
-                if gene in directional_foreground and not matches_foreground_direction(
-                    row.get("effect"), direction
-                ):
-                    raise PermissionError(
-                        "ORA foreground conflicts with the retained effect direction"
-                    )
-                genes.append(gene)
+        for row in _estimated_family_rows(table, columns):
+            gene = row["gene_id"]
+            if gene in directional_foreground and not matches_foreground_direction(
+                row.get("effect"), direction
+            ):
+                raise PermissionError(
+                    "ORA foreground conflicts with the retained effect direction"
+                )
+            genes.append(gene)
+            if basis != "signed_logp":
+                retained_ranks.append(row[basis])
+    if basis != "signed_logp" and tuple(retained_ranks) != request.ranked_scores:
+        raise PermissionError("Ranked statistics differ from retained fitted DE values")
     if tuple(genes) != universe.genes:
         raise PermissionError(
             "Pathway analysis requires the exact ordered filtered tested background"

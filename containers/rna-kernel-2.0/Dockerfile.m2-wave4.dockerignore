@@ -1,0 +1,9 @@
+**
+!src/devbench/core/*.py
+!src/devbench/analysis/*.py
+!src/rna_kernels/*.py
+!src/rna_kernels/r/*.R
+!containers/rna-kernel-2.0/r-m2-wave4-sources.lock.json
+!containers/rna-kernel-2.0/install-m2-wave4.R
+!containers/rna-kernel-2.0/python-m2-wave4-arm64.lock
+!src/devharness_server/tools_scrna_composition.py

@@ -11,6 +11,7 @@ from rna_kernels.m2_contract import (
     OUTPUTS,
     WAVE2_KERNELS,
     WAVE3_KERNELS,
+    WAVE4_KERNELS,
     wave2_outputs,
 )
 
@@ -53,7 +54,9 @@ def m2_kernels(cell_assays, images):
             cell_assays,
         )
         for name, axis in KERNEL_AXES.items()
-        if name not in WAVE2_KERNELS and name not in WAVE3_KERNELS
+        if name not in WAVE2_KERNELS
+        and name not in WAVE3_KERNELS
+        and name not in WAVE4_KERNELS
     }
 
 
@@ -88,6 +91,10 @@ def _admitted_ports(name, bindings, params, purpose):
 
 
 def validate_bindings(name, bindings, params, purpose):
+    if name in WAVE4_KERNELS:
+        from .registry_m2_wave4 import validate_wave4
+
+        return validate_wave4(name, bindings, params, purpose)
     if name in WAVE3_KERNELS:
         from .registry_m2_wave3 import validate_wave3
 
@@ -165,8 +172,12 @@ def execute_m2(ctx, jobs, rid, plan, bindings, directory, stage, image):
             for port, rec in bindings.items()
         },
     }
-    if name in WAVE3_KERNELS:
+    if name in WAVE3_KERNELS or name in WAVE4_KERNELS:
         request["epistemic_purpose"] = plan["epistemic_purpose"]
+    if name in WAVE4_KERNELS:
+        from .registry_m2_wave4 import bind_wave4_evidence
+
+        bind_wave4_evidence(ctx, plan, bindings, stage, request)
     request_sha = _dispatch(jobs, rid, plan, stage, canonical(request), WORKER, image)
     files = _collect_m2(stage / "outputs", directory, name, request_sha)
     if name == "scrna_cross_species_integrate":
@@ -174,6 +185,15 @@ def execute_m2(ctx, jobs, rid, plan, bindings, directory, stage, image):
 
         verify_homology(stage / "inputs", filenames, files, params)
     outcome = _outcome(directory, name, params, request, files)
+    if name == "scrna_sceptre":
+        from rna_kernels.scrna_perturbation import verify_sceptre_result
+
+        verify_sceptre_result(
+            read_bounded_json(directory / "result.json", 16 * 1024**2),
+            params,
+            request["epistemic_purpose"],
+            guides_path=stage / "inputs" / filenames["guides"],
+        )
     if name in WAVE3_KERNELS and KERNEL_AXES[name] == "B1":
         from .registry_m2_b1 import verify_b1_source
 
@@ -276,6 +296,10 @@ def _verify_wave2(name, result, request, files):
 def _outcome(directory, name, params, request, files):
     result = read_bounded_json(directory / "result.json", 16 * 1024**2)
     limits = []
+    if name in WAVE4_KERNELS:
+        from .registry_m2_wave4 import verify_wave4_outcome
+
+        limits.extend(verify_wave4_outcome(name, result, request, files))
     if name in WAVE3_KERNELS:
         from .registry_m2_wave3 import diagnostic_only, verify_wave3
 
@@ -286,25 +310,7 @@ def _outcome(directory, name, params, request, files):
     if name in WAVE2_KERNELS:
         _verify_wave2(name, result, request, files)
     if name == "donor_forensics":
-        from devbench.core._hashing import canonical_sha256
-        from devbench.core.donor_forensics import (
-            DonorForensicsParameters,
-            DonorForensicsReceipt,
-        )
-
-        receipt = DonorForensicsReceipt.model_validate(result)
-        validated = DonorForensicsParameters.model_validate(params)
-        if receipt.input_sha256 != {
-            p: v["sha256"] for p, v in request["inputs"].items()
-        } or receipt.parameters_sha256 != canonical_sha256(
-            validated.model_dump(mode="json")
-        ):
-            raise OperationBlocked("plan_identity_mismatch")
-        if receipt.status == "conflict_halted":
-            files["result"]["forensic_conflict_sha256"] = request["inputs"][
-                "expression"
-            ]["sha256"]
-        limits.append(receipt.caveat)
+        limits.append(_verify_forensics(result, params, request, files))
     elif result.get("status") == "runtime_unavailable":
         raise OperationBlocked("runtime_prerequisite_missing")
     elif name not in WAVE3_KERNELS and result.get("status") not in {
@@ -379,3 +385,25 @@ def _verify_ambient(result, files, request):
             or handle["X"].attrs.get("representation") != "ambient_adjusted_counts"
         ):
             raise OperationBlocked("plan_identity_mismatch")
+
+
+def _verify_forensics(result, params, request, files):
+    from devbench.core._hashing import canonical_sha256
+    from devbench.core.donor_forensics import (
+        DonorForensicsParameters,
+        DonorForensicsReceipt,
+    )
+
+    receipt = DonorForensicsReceipt.model_validate(result)
+    validated = DonorForensicsParameters.model_validate(params)
+    if receipt.input_sha256 != {
+        p: v["sha256"] for p, v in request["inputs"].items()
+    } or receipt.parameters_sha256 != canonical_sha256(
+        validated.model_dump(mode="json")
+    ):
+        raise OperationBlocked("plan_identity_mismatch")
+    if receipt.status == "conflict_halted":
+        files["result"]["forensic_conflict_sha256"] = request["inputs"]["expression"][
+            "sha256"
+        ]
+    return receipt.caveat

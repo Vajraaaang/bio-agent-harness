@@ -1,0 +1,4 @@
+**
+!src/devbench/core/*.py
+!src/rna_kernels/*.py
+!src/rna_kernels/r/*.R

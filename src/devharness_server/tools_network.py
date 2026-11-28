@@ -71,16 +71,23 @@ def regulon_enrichment(
     max_results: int = 100,
 ) -> dict:
     """BH-corrected overlap with an explicit TF-target TSV (tf,target columns)."""
-    _validate_enrichment(selected_genes, background_genes, max_results)
+    universe = _validate_enrichment(selected_genes, background_genes, max_results)
     path = str(Path(reference_path).expanduser().resolve())
     # Header validation is cheap and gives callers a direct schema error.
     next(_table_rows(path, {"tf", "target"}), None)
-    return run_sandboxed(
+    result = run_sandboxed(
         _enrichment_worker,
         (selected_genes, background_genes, path, "regulon", max_results),
         max_mem_mb=2000,
         timeout_sec=60,
     )
+    result["provenance"].update(
+        background_source="verified upstream DE tested universe",
+        result_receipt_sha256=universe.result_receipt_sha256,
+        gene_statistics_sha256=universe.gene_statistics_sha256,
+        filter_receipt_sha256=universe.filter_receipt_sha256,
+    )
+    return result
 
 
 def motif_enrichment(
@@ -94,12 +101,19 @@ def motif_enrichment(
     The TSV requires gene,motif,hit and explicit hit/no-hit status for every
     background gene and tested motif. Unmeasured genes cannot become negatives.
     """
-    _validate_enrichment(foreground_genes, background_genes, max_results)
+    universe = _validate_enrichment(foreground_genes, background_genes, max_results)
     path = str(Path(motif_hits_path).expanduser().resolve())
     next(_table_rows(path, {"gene", "motif", "hit"}), None)
-    return run_sandboxed(
+    result = run_sandboxed(
         _enrichment_worker,
         (foreground_genes, background_genes, path, "motif", max_results),
         max_mem_mb=2000,
         timeout_sec=60,
     )
+    result["provenance"].update(
+        background_source="verified upstream DE tested universe",
+        result_receipt_sha256=universe.result_receipt_sha256,
+        gene_statistics_sha256=universe.gene_statistics_sha256,
+        filter_receipt_sha256=universe.filter_receipt_sha256,
+    )
+    return result

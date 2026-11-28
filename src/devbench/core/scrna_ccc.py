@@ -485,6 +485,7 @@ def fit_cell_communication(
         if any(row["p_value"] is not None for row in rows)
         else "no_estimable_interactions",
         "claim_scope": "correlational_coexpression",
+        "evidence_relation": "coexpression_association",
         "clinical_release_allowed": False,
         "n_cells": len(metadata),
         "n_donors": len(donors),
@@ -519,3 +520,44 @@ def fit_cell_communication(
         ),
     }
     return {**receipt, "receipt_sha256": canonical_sha256(receipt)}
+
+
+def read_bounded_assay(path, obs_columns, *, raw_counts=False):
+    """Read X and named metadata, bounding decoded sizes before materialization."""
+    import anndata as ad
+    import h5py
+    from anndata.io import read_elem
+    from scipy import sparse
+
+    from .h5ad_gene_blocks import _axis, _header
+    from .hdf5_custody import validate_hdf5_tree
+
+    with h5py.File(path, "r") as handle:
+        validate_hdf5_tree(handle)
+        node = handle["X"]
+        (cells, genes), _ = _header(node)
+        if not 0 < cells * genes <= DENSE_WORK_ENTRIES:
+            raise ValueError("invalid_or_oversized_single_cell_assay")
+        validate_hdf5_tree(node, max_materialized_bytes=2 * DENSE_WORK_ENTRIES * 8)
+        cell_ids = _axis(handle, "obs", cells)
+        gene_ids = _axis(handle, "var", genes)
+        obs = pd.DataFrame(index=cell_ids)
+        for key in obs_columns:
+            if key not in handle["obs"]:
+                raise ValueError("Required biological metadata column is missing")
+            column = handle["obs"][key]
+            validate_hdf5_tree(column, max_materialized_bytes=8 << 20)
+            obs[key] = read_elem(column)
+        data = ad.AnnData(X=read_elem(node), obs=obs, var=pd.DataFrame(index=gene_ids))
+    values = data.X.data if sparse.issparse(data.X) else data.X
+    if (
+        values.dtype.kind not in "iuf"
+        or not np.isfinite(values).all()
+        or np.any(values < 0)
+    ):
+        raise ValueError("assay_requires_finite_nonnegative_measurements")
+    if raw_counts and (
+        np.any(values > 2**31 - 1) or not np.equal(values, np.floor(values)).all()
+    ):
+        raise ValueError("multinichenet_requires_raw_integer_counts")
+    return data

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from hashlib import sha256
-from math import isfinite
+from math import copysign, isfinite, log10
+from threading import RLock
 from typing import TYPE_CHECKING, Annotated, Literal
+from weakref import WeakValueDictionary
 
 from pydantic import Field, model_serializer, model_validator
 from scipy.stats import hypergeom
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
     from devbench.core.scrna_marker_inference import MarkerCustodyVerifier, MarkerResult
 
 PathwayMethod = Literal["camera", "fgsea", "ora", "decoupleR"]
+RankBasis = Literal["signed_logp", "wald_stat", "moderated_t"]
 ForegroundDirection = Literal["all", "up_only", "down_only"]
 _GENE_LIMIT = 100_000
 _SET_LIMIT = 4_096
@@ -82,16 +85,24 @@ class PathwayPlan(FrozenContract):
     min_set_size: int = Field(default=15, ge=2, le=_GENE_LIMIT)
     max_set_size: int = Field(default=500, ge=2, le=_GENE_LIMIT)
     seed: int = Field(default=0, ge=0, lt=2**31)
+    rank_basis: RankBasis = "signed_logp"
 
     @model_serializer(mode="wrap")
     def _preserve_undirected_plan(self, serialize):
         fields = serialize(self)
+        if self.rank_basis == "signed_logp":
+            fields.pop("rank_basis", None)
         if self.foreground_direction == "all":
             fields.pop("foreground_direction", None)
         return fields
 
     @model_validator(mode="after")
     def _check_collection(self) -> PathwayPlan:
+        if self.rank_basis != "signed_logp" and self.method not in (
+            "fgsea",
+            "decoupleR",
+        ):
+            raise ValueError("A fitted ranking statistic requires a ranked method")
         if self.foreground_direction != "all" and self.method != "ora":
             raise ValueError("Foreground direction requires ORA")
         _distinct([item.set_id for item in self.gene_sets], "Gene-set collection")
@@ -281,6 +292,18 @@ class PathwayResult(FrozenContract):
     causal_binding_evidence: Literal["unassessed"] = "unassessed"
     clinical_release_allowed: Literal[False] = False
 
+    evidence_relation: Literal["curated_tf_target", "motif_presence"] | None = None
+    source_result_sha256: Sha256 | None = None
+
+    @model_serializer(mode="wrap")
+    def _preserve_historical_results(self, serialize):
+        fields = serialize(self)
+        if self.evidence_relation is None:
+            fields.pop("evidence_relation", None)
+        if self.source_result_sha256 is None:
+            fields.pop("source_result_sha256", None)
+        return fields
+
     @model_validator(mode="after")
     def _check_claim(self) -> PathwayResult:
         if self.status != "completed" and (
@@ -317,6 +340,17 @@ def _require_universe(
     _check_universe_scope(universe)
     if not callable(verify_universe) or verify_universe(universe) is not True:
         raise PermissionError("Tested-gene and filtering receipts are unverified")
+
+
+def require_registered_de_universe(universe, verifier):
+    if (
+        not isinstance(universe, TestedGeneUniverse)
+        or universe.selection_origin != "registered_de"
+    ):
+        raise PermissionError(
+            "Standalone enrichment requires a registered DE tested universe"
+        )
+    _require_universe(universe, verifier)
 
 
 def _check_universe_scope(universe: TestedGeneUniverse) -> None:
@@ -366,6 +400,15 @@ def _check_ranks(universe: TestedGeneUniverse, scores: tuple[float, ...]) -> Non
         raise PermissionError(
             "Ranked statistics differ from the verified result receipt"
         )
+
+
+def fitted_pathway_rank(p_value: float, statistic: float, basis: RankBasis) -> float:
+    """Rank by signed significance or by a retained model statistic."""
+    if not isinstance(statistic, (float, int)) or not isfinite(statistic):
+        raise ValueError("Pathway ranking requires a finite fitted statistic")
+    if basis == "signed_logp":
+        return copysign(-log10(max(p_value, 1e-300)), statistic) if statistic else 0.0
+    return float(statistic)
 
 
 def ranked_scores_sha256(genes: tuple[str, ...], scores: tuple[float, ...]) -> str:
@@ -418,6 +461,38 @@ def _method_for_plan(plan: PathwayPlan, camera: CameraInput | None) -> PathwayMe
     return "camera"
 
 
+# A JSON round-trip preserves historical evidence but cannot confer host authority.
+# The id disambiguates value-equal Pydantic models, including model_copy results.
+_LIVE_ADMISSIONS: WeakValueDictionary[tuple[int, str], PathwayRequest] = (
+    WeakValueDictionary()
+)
+_ADMISSIONS_LOCK = RLock()
+
+
+def _admission_key(request: PathwayRequest) -> tuple[int, str]:
+    payload = contract_json_bytes(request.model_dump(mode="json"))
+    return id(request), sha256(payload).hexdigest()
+
+
+def _remember_admission(request: PathwayRequest) -> PathwayRequest:
+    with _ADMISSIONS_LOCK:
+        _LIVE_ADMISSIONS[_admission_key(request)] = request
+    return request
+
+
+def require_pathway_admission(request: PathwayRequest) -> None:
+    with _ADMISSIONS_LOCK:
+        if _LIVE_ADMISSIONS.get(_admission_key(request)) is not request:
+            raise PermissionError("Pathway request lacks verified host admission")
+
+
+def require_live_mounted_admission(digest: str) -> None:
+    """Local library callers must hold an independently admitted request alive."""
+    with _ADMISSIONS_LOCK:
+        if not any(sha == digest for _, sha in _LIVE_ADMISSIONS.keys()):
+            raise PermissionError("Mounted request lacks verified host admission")
+
+
 def admit_pathway_request(
     plan: PathwayPlan,
     *,
@@ -443,7 +518,9 @@ def admit_pathway_request(
             )
         if universe is not None or foreground or ranked_scores is not None:
             raise ValueError("CAMERA request has unexpected gene-list inputs")
-        return PathwayRequest(plan=plan, method=method, camera=camera)
+        return _remember_admission(
+            PathwayRequest(plan=plan, method=method, camera=camera)
+        )
     if universe is None or camera is not None:
         raise ValueError("Gene-list analysis requires its exact tested universe")
     _require_universe(universe, verify_universe)
@@ -455,12 +532,14 @@ def admit_pathway_request(
         proof = _verified_markers(
             universe, chosen, marker_result, verify_marker, plan.foreground_direction
         )
-        return PathwayRequest(
-            plan=plan,
-            method=method,
-            universe=universe,
-            foreground=chosen,
-            marker_rows_sha256=proof,
+        return _remember_admission(
+            PathwayRequest(
+                plan=plan,
+                method=method,
+                universe=universe,
+                foreground=chosen,
+                marker_rows_sha256=proof,
+            )
         )
     if ranked_scores is None or set(ranked_scores) != set(universe.genes):
         raise ValueError("Ranked analysis requires finite scores for every tested gene")
@@ -468,11 +547,13 @@ def admit_pathway_request(
         raise PermissionError(
             "Post-clustering scores require a qualified ranking route"
         )
-    return PathwayRequest(
-        plan=plan,
-        method=method,
-        universe=universe,
-        ranked_scores=tuple(ranked_scores[gene] for gene in universe.genes),
+    return _remember_admission(
+        PathwayRequest(
+            plan=plan,
+            method=method,
+            universe=universe,
+            ranked_scores=tuple(ranked_scores[gene] for gene in universe.genes),
+        )
     )
 
 
@@ -559,6 +640,12 @@ def with_bh(rows: Sequence[PathwayRow]) -> tuple[PathwayRow, ...]:
 
 
 def execute_ora(request: PathwayRequest) -> PathwayResult:
+    """Run a coordinator-admitted ORA request in the current host process."""
+    require_pathway_admission(request)
+    return _execute_admitted_ora(request)
+
+
+def _execute_admitted_ora(request: PathwayRequest) -> PathwayResult:
     """Exact upper-tail competitive ORA over the frozen tested universe."""
     if request.method != "ora" or request.universe is None:
         raise ValueError("Expected an admitted ORA request")

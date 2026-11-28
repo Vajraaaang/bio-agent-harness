@@ -676,3 +676,127 @@ def fit_perturbation_response(
             ),
         },
     )
+
+
+class PerturbationComparison(FrozenContract):
+    """An evaluated, prospective B10 comparison on a common held-out partition."""
+
+    stage: Literal["E4"]
+    model_id: Label
+    input_sha256: Sha256
+    frozen_plan_sha256: Sha256
+    predictor_run_sha256: Sha256
+    additive_linear_run_sha256: Sha256
+    control_mean_run_sha256: Sha256
+    evaluation_sha256: Sha256
+    split_unit: Literal["donor", "perturbation"]
+    training_units: tuple[Label, ...] = Field(min_length=1)
+    evaluation_units: tuple[Label, ...] = Field(min_length=1)
+    metric: Label
+    predictor_score: float = Field(allow_inf_nan=False)
+    additive_linear_score: float = Field(allow_inf_nan=False)
+    control_mean_score: float = Field(allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def disjoint_execution(self):
+        if self.model_id in {"additive_linear", "control_mean"}:
+            raise ValueError("A deep predictor must be distinct from the baselines")
+        training, evaluation = set(self.training_units), set(self.evaluation_units)
+        if (
+            training & evaluation
+            or len(training) != len(self.training_units)
+            or len(evaluation) != len(self.evaluation_units)
+        ):
+            raise ValueError(
+                "The frozen training and evaluation units must be disjoint"
+            )
+        if (
+            len(
+                {
+                    self.frozen_plan_sha256,
+                    self.predictor_run_sha256,
+                    self.additive_linear_run_sha256,
+                    self.control_mean_run_sha256,
+                    self.evaluation_sha256,
+                }
+            )
+            != 5
+        ):
+            raise ValueError("Distinct frozen plan, executions and evaluation required")
+        return self
+
+
+def _require_benchmark_record(resolve_record, digest, fields):
+    """Only a trusted host resolver may return a retained frozen or executed record."""
+    from .scientific_types import content_sha256
+
+    record = resolve_record(digest)
+    if (
+        not isinstance(record, dict)
+        or content_sha256(record) != digest
+        or any(record.get(key) != value for key, value in fields.items())
+    ):
+        raise ValueError("Unverified or mismatched E4 benchmark record")
+
+
+def require_perturbation_comparison(
+    *, purpose, model_id, input_sha256, comparison=None, resolve_record=None
+):
+    """Bind both executed baselines to the prospectively frozen held-out split.
+
+    The host supplies the ledger resolver. It must return only authenticated
+    frozen plans and accepted terminal records for the current lineage.
+    """
+    if purpose not in {"confirmatory", "E5"}:
+        return
+    if (
+        not isinstance(comparison, PerturbationComparison)
+        or comparison.model_id != model_id
+        or comparison.input_sha256 != input_sha256
+        or resolve_record is None
+    ):
+        raise ValueError(
+            "Verified executed E4 additive-linear and control-mean comparison required"
+        )
+    protocol = {
+        "stage": "E4",
+        "input_sha256": input_sha256,
+        "candidates": [model_id, "additive_linear", "control_mean"],
+        "split_unit": comparison.split_unit,
+        "training_units": list(comparison.training_units),
+        "evaluation_units": list(comparison.evaluation_units),
+        "metric": comparison.metric,
+    }
+    _require_benchmark_record(resolve_record, comparison.frozen_plan_sha256, protocol)
+    executions = {
+        model_id: comparison.predictor_run_sha256,
+        "additive_linear": comparison.additive_linear_run_sha256,
+        "control_mean": comparison.control_mean_run_sha256,
+    }
+    scores = {
+        model_id: comparison.predictor_score,
+        "additive_linear": comparison.additive_linear_score,
+        "control_mean": comparison.control_mean_score,
+    }
+    for method, digest in executions.items():
+        _require_benchmark_record(
+            resolve_record,
+            digest,
+            {
+                "status": "completed",
+                "method": method,
+                "plan_sha256": comparison.frozen_plan_sha256,
+                "input_sha256": input_sha256,
+            },
+        )
+    _require_benchmark_record(
+        resolve_record,
+        comparison.evaluation_sha256,
+        {
+            "status": "completed",
+            "plan_sha256": comparison.frozen_plan_sha256,
+            "executions": executions,
+            "metric": comparison.metric,
+            "scores": scores,
+        },
+    )

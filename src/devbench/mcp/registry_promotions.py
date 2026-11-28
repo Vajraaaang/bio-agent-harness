@@ -235,3 +235,62 @@ def workspace_kernels(ctx, sid):
         return result
 
     return ctx.authority.daemon_read(read)
+
+
+def require_b10_comparison(ctx, plan, step):
+    """Reopen the reviewed benchmark for a proposed workspace perturbation fit."""
+    from devbench.core.perturbation_analysis import (
+        PerturbationComparison,
+        require_perturbation_comparison,
+    )
+
+    sid = plan["session_id"]
+    kernel = step["kernel"]
+    descriptor, source = workspace_kernels(ctx, sid)[
+        kernel["kernel_id"], kernel["version"]
+    ]
+    promo_sid = source["session_id"]
+    inputs = step.get("input_bindings", plan["input_bindings"])
+    expr = inputs.get("expression") or inputs.get("counts")
+    if not expr:
+        raise OperationBlocked("scientific_refusal")
+
+    def verify(db):
+        review = _evidence(
+            db,
+            promo_sid,
+            source["script_sha256"],
+            descriptor["evidence"]["independent_review"],
+            "independent_review",
+        )
+        packet = review.get("perturbation_comparison")
+        if not packet:
+            raise OperationBlocked("scientific_refusal")
+        comparison = PerturbationComparison.model_validate_json(canonical(packet))
+
+        def resolve(sha):
+            # Record IDs are allocated by the out-of-band evaluator, scoped to
+            # the reviewed method version and lineage. Never read request data.
+            row = db.execute(
+                "SELECT * FROM scientific_records WHERE lineage_id=? AND record_id=?",
+                (promo_sid, "perturbation-benchmark-" + sha),
+            ).fetchone()
+            if row is None:
+                return None
+            event = _row(row)["record"]
+            if event.get("event") != "perturbation_benchmark_evidence":
+                return None
+            return event.get("state")
+
+        require_perturbation_comparison(
+            purpose=plan["epistemic_purpose"],
+            model_id=source["script_sha256"],
+            input_sha256=expr["sha256"],
+            comparison=comparison,
+            resolve_record=resolve,
+        )
+
+    try:
+        ctx.authority.daemon_read(verify)
+    except ValueError as error:
+        raise OperationBlocked("scientific_refusal") from error

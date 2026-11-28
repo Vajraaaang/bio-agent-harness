@@ -321,9 +321,9 @@ def _dispatch(jobs, rid, plan, stage, request, module, image):
     }
     jobs.stage(rid, step="curated_kernel", mounted_container=binding)
     override = plan.get("resource_override") or {}
-    from rna_kernels.m2_contract import WAVE3_KERNELS
+    from rna_kernels.m2_contract import WAVE3_KERNELS, WAVE4_KERNELS
 
-    wave3 = plan["kernel"]["kernel_id"] in WAVE3_KERNELS
+    wave3 = plan["kernel"]["kernel_id"] in WAVE3_KERNELS | WAVE4_KERNELS
     result = run_mounted_container(
         stage,
         request_sha=request_sha,
@@ -409,17 +409,56 @@ def execute_mounted_kernel(jobs, rid, plan, bindings, output_dir, *, ctx=None):
     request_sha = _dispatch(jobs, rid, plan, stage, request, _PATHWAY_WORKER, image)
     raw, metrics, limits = _pathway_results(stage, request_sha)
     result = output_dir / "result.json"
-    _write(result, raw)
+    verified = PathwayResult.model_validate_json(raw)
+    relations = {
+        "network_regulon_enrichment": "curated_tf_target",
+        "network_motif_enrichment": "motif_presence",
+    }
+    if name in relations:
+        # Preserve the exact native worker bytes in stage/outputs and link the
+        # daemon's semantic projection back to that validated result.
+        projected = verified.model_copy(
+            update={
+                "evidence_relation": relations[name],
+                "source_result_sha256": sha256(raw).hexdigest(),
+            }
+        )
+        _write(result, contract_json_bytes(projected.model_dump(mode="json")))
+    else:
+        _write(result, raw)
+    # Older immutable pathway images return the verified table. Derive the
+    # companion directly from those accepted bytes rather than alter their ABI.
+    from .plot_sidecars import verify_plot_sidecar
+
+    side_path = output_dir / "plot_sidecar.json"
+    samples = assay.camera.samples if assay.camera else ()
+    units = assay.camera.biological_units if assay.camera else ()
+    side = {
+        "axis_labels": {"x": "Gene set", "y": "Adjusted probability"},
+        "transformations": ["Benjamini-Hochberg adjustment"],
+        "sample_count": len(samples),
+        "donor_count": len(set(units)),
+        "columns": ["set_id", "p_value", "q_value"],
+        "rows": [[r.set_id, r.p_value, r.q_value] for r in verified.results[:4096]],
+    }
+    _write(side_path, contract_json_bytes(side))
+    verify_plot_sidecar(side_path, "json")
     return {
         "metrics": metrics,
         "tables": [],
         "files": {
+            "plot_sidecar": {
+                "path": side_path,
+                "kind": "plot_sidecar",
+                "format": "json",
+                "representation_class": "derived_summary",
+            },
             "result": {
                 "path": result,
                 "kind": "table",
                 "format": "json",
                 "representation_class": "derived_summary",
-            }
+            },
         },
         "limitations": limits,
     }

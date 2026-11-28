@@ -105,5 +105,11 @@
   "m2_wave3_image_ids": {
     "linux/arm64": "sha256:0accdbb16a4f1b4139a64a772ca0f6a7b9cf95840caeb0f1883eea4d868cc8a2",
     "linux/amd64": "sha256:acee1fa68257605371955c58c99cc5a45c6984bbcdd3331fddaa13ba79a0364f"
+  },
+  "m2_wave4_image_ids": {
+    "linux/arm64": "sha256:91580b57f331b249ad0d0bc20ec861e350f9f657147999e2e469d93c1d930845"
+  },
+  "m2_scenic_image_ids": {
+    "linux/amd64": "sha256:f154d7a50b3d9b5d23c3a5d43f5a1b5543c11546f484844ae928f42be45f1f8c"
   }
 }

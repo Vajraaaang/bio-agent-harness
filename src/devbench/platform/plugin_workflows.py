@@ -1985,6 +1985,7 @@ def _pathway_answer(plugin, args, profiles, runtime):
         binding["de_source"],
         q_max=choice.foreground_q_max,
         ranked=method != "ora",
+        rank_basis=choice.pathway_plan.rank_basis,
     )
     requested = admit_pathway_request(
         choice.pathway_plan,
@@ -3880,10 +3881,17 @@ def _summary_table(
     return {"caption": caption, "columns": columns, "rows": rows[:20]}
 
 
-def _parquet_rows(parquet) -> Iterable[dict[str, Any]]:
+def _parquet_rows(parquet, extra_columns=()) -> Iterable[dict[str, Any]]:
     for batch in parquet.iter_batches(
         batch_size=1024,
-        columns=["gene_id", "effect", "p_value", "q_value", "estimate_status"],
+        columns=[
+            "gene_id",
+            "effect",
+            "p_value",
+            "q_value",
+            "estimate_status",
+            *extra_columns,
+        ],
     ):
         yield from batch.to_pylist()
 
@@ -5558,11 +5566,12 @@ def _pathway_de_source(flow, db, state, step_id):
     }
 
 
-def _pathway_universe(executor, source, *, q_max, ranked):
+def _pathway_universe(executor, source, *, q_max, ranked, rank_basis="signed_logp"):
     import pyarrow.parquet as pq
 
     from devbench.core.rna_pathway_analysis import (
         TestedGeneUniverse,
+        fitted_pathway_rank,
         ranked_scores_sha256,
     )
     from devbench.platform.adaptive_workflow_state import ArtifactVersion
@@ -5573,7 +5582,10 @@ def _pathway_universe(executor, source, *, q_max, ranked):
         parquet = pq.ParquetFile(stream)
         if parquet.metadata.num_rows > 100_000:
             raise OperationBlocked("pathway_tested_family_exceeds_row_budget")
-        for row in _parquet_rows(parquet):
+        extra = (rank_basis,) if ranked and rank_basis != "signed_logp" else ()
+        if extra and rank_basis not in parquet.schema_arrow.names:
+            raise OperationBlocked("retained_fitted_ranking_statistic_unavailable")
+        for row in _parquet_rows(parquet, extra):
             if row["estimate_status"] != "estimated":
                 continue
             p, q, label = row["p_value"], row["q_value"], row["gene_id"]
@@ -5582,13 +5594,16 @@ def _pathway_universe(executor, source, *, q_max, ranked):
             if label in scores:
                 raise OperationBlocked("pathway_tested_family_duplicate_gene")
             effect = row["effect"]
-            if ranked and (effect is None or not math.isfinite(effect)):
-                raise OperationBlocked("pathway_requires_finite_ranked_effects")
-            scores[label] = (
-                (math.copysign(-math.log10(max(p, 1e-300)), effect) if effect else 0.0)
-                if ranked
-                else effect
-            )
+            if ranked:
+                statistic = row[rank_basis] if extra else effect
+                try:
+                    scores[label] = fitted_pathway_rank(p, statistic, rank_basis)
+                except ValueError as error:
+                    raise OperationBlocked(
+                        "pathway_requires_finite_ranked_effects"
+                    ) from error
+            else:
+                scores[label] = effect
             if not ranked and q <= q_max:
                 foreground.append(label)
     genes = tuple(scores)
@@ -5647,7 +5662,11 @@ def _queue_reviewed_pathway(flow, executor, plan, binding):
 
     source = binding["de_source"]
     universe, scores = _pathway_universe(
-        executor, source, q_max=q_max, ranked=switch != "ora"
+        executor,
+        source,
+        q_max=q_max,
+        ranked=switch != "ora",
+        rank_basis=pathway.rank_basis,
     )
     artifact = source["artifact"]
     output_id = artifact["version_id"]

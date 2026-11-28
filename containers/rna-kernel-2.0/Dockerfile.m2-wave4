@@ -1,0 +1,21 @@
+# Build contexts are locally staged archives and the platform-matched M2-3 image.
+FROM science_base AS python_runtime
+USER root
+COPY containers/rna-kernel-2.0/python-m2-wave4-arm64.lock /opt/rna/
+RUN --network=none --mount=type=bind,from=python_sources,target=/archives,readonly \
+    python3.13 -m pip install --no-index --no-deps --no-cache-dir --no-build-isolation \
+      --require-hashes --find-links=/archives --target=/opt/rna/wave4-python \
+      -r /opt/rna/python-m2-wave4-arm64.lock
+ENV PYTHONPATH=/opt/rna/wave4-python:${PYTHONPATH}
+RUN --network=none python3.13 -c 'import cellrank, palantir, scvelo, moscot, decoupler, liana; from pertpy.tools import Mixscape, Cinemaot'
+
+FROM python_runtime AS science
+COPY containers/rna-kernel-2.0/r-m2-wave4-sources.lock.json containers/rna-kernel-2.0/install-m2-wave4.R /opt/rna/
+ENV R_LIBS_USER=/opt/rna/m2-wave4-R:${R_LIBS_USER}
+RUN --network=none --mount=type=bind,from=packages,target=/packages,readonly Rscript --vanilla /opt/rna/install-m2-wave4.R
+
+FROM science AS worker
+COPY src/devbench/core/ /opt/rna/runtime/devbench/core/
+COPY src/devbench/analysis/ /opt/rna/runtime/devbench/analysis/
+COPY src/rna_kernels/ /opt/rna/runtime/rna_kernels/
+USER 65532:65532

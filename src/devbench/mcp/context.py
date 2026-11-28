@@ -19,6 +19,8 @@ _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS mcp_admissions (
         request_sha256 TEXT PRIMARY KEY, session_id TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS mcp_private_digests (sha256 TEXT PRIMARY KEY)""",
+    """CREATE TABLE IF NOT EXISTS mcp_failed_ntc_outputs (sha256 TEXT PRIMARY KEY)""",
+    """CREATE TABLE IF NOT EXISTS mcp_velocity_outputs (sha256 TEXT PRIMARY KEY)""",
     """CREATE TABLE IF NOT EXISTS mcp_donor_conflicts (sha256 TEXT PRIMARY KEY)""",
     """CREATE TABLE IF NOT EXISTS mcp_noncount_roots (sha256 TEXT PRIMARY KEY)""",
     """CREATE TABLE IF NOT EXISTS mcp_artifacts (
@@ -200,6 +202,26 @@ class ControlPlane:
             "SELECT 1 FROM ancestry JOIN mcp_donor_conflicts USING(sha256) LIMIT 1",
         ).fetchone():
             record["detail"]["donor_conflict_halted"] = True
+        if roots_query(
+            db,
+            None,
+            [
+                record["ref"]["sha256"],
+                record["detail"].get("source_sha256") or record["ref"]["sha256"],
+            ],
+            "SELECT 1 FROM ancestry JOIN mcp_velocity_outputs USING(sha256) LIMIT 1",
+        ).fetchone():
+            record["detail"]["velocity_derived"] = True
+        if roots_query(
+            db,
+            None,
+            [
+                record["ref"]["sha256"],
+                record["detail"].get("source_sha256") or record["ref"]["sha256"],
+            ],
+            "SELECT 1 FROM ancestry JOIN mcp_failed_ntc_outputs USING(sha256) LIMIT 1",
+        ).fetchone():
+            record["detail"]["failed_ntc_calibration"] = True
         return record
 
     def protected(self, sid=None, digests=(), db=None):
