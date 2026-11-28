@@ -183,13 +183,26 @@ def analyze_singlecell_tool(
 
     timeout = settings.get("timeout_sec", 180)
     memory = settings.get("max_mem_mb", 2048)
+    call = (tool_name, public_task, *(str(path) for path in paths), settings, True)
+    worker = _analyze_singlecell_worker
+    if tool_name in {"regulon_enrichment", "motif_enrichment"}:
+        from rna_kernels.network import current_enrichment_universe
+
+        universe = current_enrichment_universe()
+        if universe is not None:
+            worker = _analyze_verified_enrichment
+            call = (universe, *call)
     with worker_limits(deadline=time.monotonic() + timeout, max_mem_mb=memory):
-        return run_sandboxed(
-            _analyze_singlecell_worker,
-            (tool_name, public_task, *(str(path) for path in paths), settings, True),
-            timeout_sec=timeout,
-            max_mem_mb=memory,
-        )
+        return run_sandboxed(worker, call, timeout_sec=timeout, max_mem_mb=memory)
+
+
+def _analyze_verified_enrichment(universe, *args):
+    # Spawned processes do not inherit the coordinator's ContextVars. This
+    # private argument comes from the host-owned worker pipe, outside tool JSON.
+    from rna_kernels.network import verified_enrichment_scope
+
+    with verified_enrichment_scope(universe, lambda actual: actual == universe):
+        return _analyze_singlecell_worker(*args)
 
 
 class _Unavailable(ValueError):
@@ -1308,10 +1321,7 @@ def _state_effect_definition(
         == (contrast.reference_condition, contrast.comparison_condition)
     ):
         return legacy
-    return (
-        "Donor-level within-publicly-annotated-type contrast: "
-        + contrast.describe()
-    )
+    return "Donor-level within-publicly-annotated-type contrast: " + contrast.describe()
 
 
 def _state_zero_condition_genes(subset, levels):
@@ -2605,10 +2615,20 @@ def _enrichment(data, target, settings, diagnostics):
     selection = data.context.get("enrichment_query_selection")
     if not isinstance(query, list) or not query or len(set(query)) != len(query):
         raise _Unavailable("fixed_public_enrichment_query_unavailable")
-    if background != list(data.gene_ids) or not set(query) <= set(background):
+    if (
+        not isinstance(background, list)
+        or not set(background) <= set(data.gene_ids)
+        or not set(query) <= set(background)
+    ):
         raise _Unavailable("enrichment_requires_complete_ordered_measured_background")
     if not isinstance(selection, dict) or selection.get("query_count") != len(query):
         raise _Unavailable("enrichment_query_selection_provenance_unavailable")
+    from rna_kernels.network import require_enrichment_axes
+
+    try:
+        universe = require_enrichment_axes(query, background)
+    except PermissionError as error:
+        raise _Unavailable("verified_de_tested_universe_required") from error
     motif = target["target_id"] == "motif_occurrence"
     key = "motif_hit_annotation" if motif else "regulon_annotation"
     reference = data.annotations.get(key)
@@ -2659,8 +2679,11 @@ def _enrichment(data, target, settings, diagnostics):
         estimate["odds_ratio"] = numerator / denominator if denominator else None
     diagnostics.update(
         query_selection=selection,
+        de_receipt_sha256=universe.result_receipt_sha256,
+        evidence_relation="motif_presence" if motif else "curated_tf_target",
         query_reselected_by_analysis=False,
-        background_includes_zero_expression_genes=True,
+        background_scope=universe.background_scope,
+        filter_receipt_sha256=universe.filter_receipt_sha256,
         reference_genes_outside_background=len(outside),
         annotation_version=reference.get("version"),
         tested_annotation_sets=len(estimates),
@@ -2685,7 +2708,7 @@ def _enrichment(data, target, settings, diagnostics):
         evidence_scope="motif_occurrence" if motif else "curated_membership",
         payload=payload,
         limitation_codes=[
-            "conditional_on_fixed_expression_selected_query",
+            "conditional_on_verified_de_foreground",
             "annotation_overlap_is_not_biological_fdr_calibration",
             "motif_or_curated_membership_is_not_binding",
         ],

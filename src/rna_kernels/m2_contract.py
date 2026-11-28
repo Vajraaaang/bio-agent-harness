@@ -133,3 +133,64 @@ def wave3_purpose_allowed(name, params, purpose):
     if name == "scrna_milo_da" and params.get("method") == "pertpy":
         return purpose == "method_benchmark"
     return True
+
+
+# Each wave-four adapter exposes PARAMETERS[operation] and
+# run_m2(operation, paths, parameters, outputs, *, epistemic_purpose).
+WAVE4_KERNELS = {
+    **dict.fromkeys(
+        (
+            "fit_donor_trajectory",
+            "scrna_cellrank2",
+            "scrna_lamian",
+            "scrna_condiments",
+            "scrna_tradeseq",
+            "scrna_palantir",
+        ),
+        "rna_kernels.scrna_trajectories",
+    ),
+    "rna_decoupler_consensus": "rna_kernels.pathways",
+    "rna_scenic_plus": "rna_kernels.pathways",
+    "scrna_ccc_liana": "rna_kernels.scrna_ccc_liana",
+    "scrna_multinichenet": "rna_kernels.scrna_ccc_liana",
+    **dict.fromkeys(
+        ("scrna_sceptre", "scrna_mixscape", "scrna_cinema_ot"),
+        "rna_kernels.scrna_perturbation",
+    ),
+}
+WAVE4_AXES = {
+    op: {
+        "rna_kernels.scrna_trajectories": "B6",
+        "rna_kernels.pathways": "B5",
+        "rna_kernels.scrna_ccc_liana": "B9",
+        "rna_kernels.scrna_perturbation": "B10",
+    }[module]
+    for op, module in WAVE4_KERNELS.items()
+}
+KERNEL_AXES.update(WAVE4_AXES)
+
+
+def write_wave4_outputs(operation, paths, parameters, outputs, result, sidecar):
+    """Seal the finite solver result and its companion plot data."""
+    result = {
+        "sample_count": sidecar["sample_count"],
+        "donor_count": sidecar["donor_count"],
+        **result,
+        "plot_axis_labels": sidecar["axis_labels"],
+        "plot_transformations": sidecar["transformations"],
+        "operation": operation,
+        "parameters": parameters,
+        "input_sha256": {port: source_digest(path) for port, path in paths.items()},
+        "calibration_status": "uncalibrated_L1",
+        "claim_tier": "L1_execution_verified",
+        "clinical_release_allowed": False,
+    }
+    files = {}
+    for port, payload in (("result", result), ("plot_sidecar", sidecar)):
+        path = outputs / OUTPUTS[port].filename
+        with path.open("x", encoding="utf-8") as stream:
+            json.dump(
+                payload, stream, sort_keys=True, allow_nan=False, separators=(",", ":")
+            )
+        files[port] = path
+    return files

@@ -225,6 +225,7 @@ def test_pathway_review_ranks_by_signed_evidence_and_derives_directional_foregro
                 "estimated",
             ],
             "effect": [100.0, 0.5, -0.4, None, -0.2],
+            "wald_stat": [0.67, 3.9, -3.3, None, -40.0],
             "p_value": [0.5, 0.0001, 0.001, None, 0.0],
             "q_value": [0.6, 0.001, 0.01, None, 0.0],
         }
@@ -250,6 +251,22 @@ def test_pathway_review_ranks_by_signed_evidence_and_derives_directional_foregro
     assert scores == pytest.approx(
         {"noisy": 0.30103, "strong": 4, "negative": -3, "underflow": -300}
     )
+    wald_universe, wald_scores = plugin_mcp._pathway_universe(
+        executor, source, q_max=None, ranked=True, rank_basis="wald_stat"
+    )
+    assert wald_scores == {
+        "noisy": 0.67,
+        "strong": 3.9,
+        "negative": -3.3,
+        "underflow": -40.0,
+    }
+    assert wald_universe.ranked_scores_sha256 != universe.ranked_scores_sha256
+    with pytest.raises(
+        Exception, match="retained_fitted_ranking_statistic_unavailable"
+    ):
+        plugin_mcp._pathway_universe(
+            executor, source, q_max=None, ranked=True, rank_basis="moderated_t"
+        )
     universe, effects = plugin_mcp._pathway_universe(
         executor, source, q_max=0.05, ranked=False
     )

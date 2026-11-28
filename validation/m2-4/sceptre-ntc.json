@@ -1,0 +1,374 @@
+{
+  "fixture": "tests.test_perturbation_sceptre_ntc.make_screen",
+  "data_seed": 20261127,
+  "oci_image": "sha256:91580b57f331b249ad0d0bc20ec861e350f9f657147999e2e469d93c1d930845",
+  "clinical_release_allowed": false,
+  "runs": [
+    {
+      "fixture": "clean",
+      "request_sha256": "94552480b1560414b52f85a7ded17a6df77889f7285ef6dcbd40a7b470c7c067",
+      "operation": "scrna_sceptre",
+      "output_sha256": {
+        "result.json": "396c80565d03f6f87e8fe147c244ca715dba9da301962d60da4199b21e370d91",
+        "plot_sidecar.json": "7795891c8f274242f11654a671e268aac7be67c7186ca19287f2b5ff6a2666f5"
+      },
+      "assignment": {
+        "n_assigned": 1561,
+        "n_multi_assigned": 0,
+        "n_qc_cells": 1561,
+        "package_version": "0.99.0"
+      },
+      "calibration_status": "uncalibrated_L1",
+      "claim_tier": "L1_execution_verified",
+      "epistemic_purpose": "confirmatory",
+      "input_sha256": {
+        "expression": "a71e6f4df3df8a3c44dfe45df9ba88bce94f88e5fa9384281963a45639f07086",
+        "guides": "4f37a5fdc3dce674402a8c21ae59fd413f00e766543225822f81217bab68dca6"
+      },
+      "ntc_alpha": 0.05,
+      "ntc_binomial_reference_lower95": 0.03959211113456285,
+      "ntc_binomial_reference_p": 0.21408181452654773,
+      "ntc_calibration_status": "calibrated",
+      "ntc_central_80pct_span": 0.8140000000000001,
+      "ntc_conservative_cdf_gap": 0.03037500000000004,
+      "ntc_conservative_cdf_limit": 0.34483919558657167,
+      "ntc_dependence": "Pairs share cells, guides and responses in one screen.",
+      "ntc_effective_guides": 7.856149604411412,
+      "ntc_effective_p_levels": 140.6351931330472,
+      "ntc_effective_responses": 46.217207334273624,
+      "ntc_lambda": 1.0669293837891236,
+      "ntc_lambda_ceiling": 1.5,
+      "ntc_qq": [
+        [
+          0.01,
+          0.00394893055510211
+        ],
+        [
+          0.05,
+          0.039
+        ],
+        [
+          0.1,
+          0.076
+        ],
+        [
+          0.25,
+          0.212
+        ],
+        [
+          0.5,
+          0.486
+        ],
+        [
+          0.75,
+          0.74
+        ],
+        [
+          0.9,
+          0.89
+        ]
+      ],
+      "ntc_qq_support": "informative",
+      "ntc_rejection_rate": 0.0625,
+      "ntc_rejections": 16,
+      "ntc_unit": "guide_response_pair",
+      "parameters": {
+        "calibration_pairs": 256,
+        "categorical_covariates": [
+          "batch"
+        ],
+        "donor_key": "donor",
+        "guide_threshold": 5,
+        "moi": "low",
+        "numeric_covariates": [],
+        "seed": 0
+      },
+      "planted_pair": [
+        {
+          "effect": -2.77575093590945,
+          "estimate_status": "estimated",
+          "gene": "gene0",
+          "guide_target": "perturbation",
+          "n_nonzero_control": 1258,
+          "n_nonzero_treated": 85,
+          "p_value": 5.47187639650784e-74,
+          "q_value": 5.47187639650784e-74,
+          "role": "discovery"
+        }
+      ]
+    },
+    {
+      "fixture": "unmodeled_batch",
+      "request_sha256": "bebfc0243a16abaa550ba04c807805973c4ff66ece040ea19d95f1b9197ecbe8",
+      "operation": "scrna_sceptre",
+      "output_sha256": {
+        "result.json": "b9bc6e35990f8deb7bcc5095ee3481593ee6e0d82a616dcb96aa5025e6d8cfc9",
+        "plot_sidecar.json": "d5f596fd52e4e31318b79f237eedf0fb58d315733f7aca803327fdb5a8e5b851"
+      },
+      "assignment": {
+        "n_assigned": 1561,
+        "n_multi_assigned": 0,
+        "n_qc_cells": 1561,
+        "package_version": "0.99.0"
+      },
+      "calibration_status": "uncalibrated_L1",
+      "claim_tier": "L1_execution_verified",
+      "epistemic_purpose": "exploratory",
+      "input_sha256": {
+        "expression": "a71e6f4df3df8a3c44dfe45df9ba88bce94f88e5fa9384281963a45639f07086",
+        "guides": "4f37a5fdc3dce674402a8c21ae59fd413f00e766543225822f81217bab68dca6"
+      },
+      "ntc_alpha": 0.05,
+      "ntc_binomial_reference_lower95": 0.06548758734317094,
+      "ntc_binomial_reference_p": 0.002547721433677395,
+      "ntc_calibration_status": "miscalibrated_inflated",
+      "ntc_central_80pct_span": 0.816,
+      "ntc_conservative_cdf_gap": 0.0008157182983171,
+      "ntc_conservative_cdf_limit": 0.34483919558657167,
+      "ntc_dependence": "Pairs share cells, guides and responses in one screen.",
+      "ntc_effective_guides": 7.856149604411412,
+      "ntc_effective_p_levels": 134.84773662551441,
+      "ntc_effective_responses": 46.217207334273624,
+      "ntc_lambda": 1.417595978287152,
+      "ntc_lambda_ceiling": 1.5,
+      "ntc_qq": [
+        [
+          0.01,
+          0.004607120590246106
+        ],
+        [
+          0.05,
+          0.031
+        ],
+        [
+          0.1,
+          0.052
+        ],
+        [
+          0.25,
+          0.163
+        ],
+        [
+          0.5,
+          0.422
+        ],
+        [
+          0.75,
+          0.7
+        ],
+        [
+          0.9,
+          0.868
+        ]
+      ],
+      "ntc_qq_support": "informative",
+      "ntc_rejection_rate": 0.09375,
+      "ntc_rejections": 24,
+      "ntc_unit": "guide_response_pair",
+      "parameters": {
+        "calibration_pairs": 256,
+        "categorical_covariates": [],
+        "donor_key": "donor",
+        "guide_threshold": 5,
+        "moi": "low",
+        "numeric_covariates": [],
+        "seed": 0
+      },
+      "planted_pair": [
+        {
+          "effect": -2.75652550804155,
+          "estimate_status": "estimated",
+          "gene": "gene0",
+          "guide_target": "perturbation",
+          "n_nonzero_control": 1258,
+          "n_nonzero_treated": 85,
+          "p_value": 1.8880570727505798e-48,
+          "q_value": 1.8880570727505798e-48,
+          "role": "discovery"
+        }
+      ]
+    },
+    {
+      "fixture": "inflated",
+      "request_sha256": "388b429da8f2634238a7217a17b431dcbe89ba810274999046b1b529b92c77a8",
+      "operation": "scrna_sceptre",
+      "output_sha256": {
+        "result.json": "3be4bc206887cf2d1fd3352160a01c680b3dc001acab6d01a99325687ab7adc6",
+        "plot_sidecar.json": "69716cda421c79aa49096aa8a35391791fa05be7732aca4c42a03faeb8feb07b"
+      },
+      "assignment": {
+        "n_assigned": 1561,
+        "n_multi_assigned": 0,
+        "n_qc_cells": 1561,
+        "package_version": "0.99.0"
+      },
+      "calibration_status": "uncalibrated_L1",
+      "claim_tier": "L1_execution_verified",
+      "epistemic_purpose": "exploratory",
+      "input_sha256": {
+        "expression": "df2a9d7299d804aee67dd2a21d55737e808c0479d6f73dd677a8e01a95b8a909",
+        "guides": "4f37a5fdc3dce674402a8c21ae59fd413f00e766543225822f81217bab68dca6"
+      },
+      "ntc_alpha": 0.05,
+      "ntc_binomial_reference_lower95": 0.9883661238368368,
+      "ntc_binomial_reference_p": 0.0,
+      "ntc_calibration_status": "miscalibrated_inflated",
+      "ntc_central_80pct_span": 8.999709568217861e-17,
+      "ntc_conservative_cdf_gap": 9.02779661431517e-35,
+      "ntc_conservative_cdf_limit": 0.34483919558657167,
+      "ntc_dependence": "Pairs share cells, guides and responses in one screen.",
+      "ntc_effective_guides": 7.856149604411412,
+      "ntc_effective_p_levels": 1.0,
+      "ntc_effective_responses": 46.217207334273624,
+      "ntc_lambda": 213.95886685471655,
+      "ntc_lambda_ceiling": 1.5,
+      "ntc_qq": [
+        [
+          0.01,
+          2.630916600530185e-31
+        ],
+        [
+          0.05,
+          2.960346917517617e-30
+        ],
+        [
+          0.1,
+          1.479983795633845e-28
+        ],
+        [
+          0.25,
+          3.72234864965981e-26
+        ],
+        [
+          0.5,
+          5.845720055799155e-23
+        ],
+        [
+          0.75,
+          6.657099229195872e-20
+        ],
+        [
+          0.9,
+          8.999709568232661e-17
+        ]
+      ],
+      "ntc_qq_support": "uninformative_p_value_dispersion",
+      "ntc_rejection_rate": 1.0,
+      "ntc_rejections": 256,
+      "ntc_unit": "guide_response_pair",
+      "parameters": {
+        "calibration_pairs": 256,
+        "categorical_covariates": [],
+        "donor_key": "donor",
+        "guide_threshold": 5,
+        "moi": "low",
+        "numeric_covariates": [],
+        "seed": 0
+      },
+      "planted_pair": [
+        {
+          "effect": -2.75652550804155,
+          "estimate_status": "estimated",
+          "gene": "gene0",
+          "guide_target": "perturbation",
+          "n_nonzero_control": 1258,
+          "n_nonzero_treated": 85,
+          "p_value": 1e-250,
+          "q_value": 1e-250,
+          "role": "discovery"
+        }
+      ]
+    },
+    {
+      "fixture": "high",
+      "request_sha256": "fc7b840a091ad6d109d421d29a2c2d8d546fa90aa2900eaa32df160e7c493a29",
+      "operation": "scrna_sceptre",
+      "output_sha256": {
+        "result.json": "cef81e97fc07f18a6ccdbc869a0d2671164f8acf2cda40f2752b5c9e8f700bc6",
+        "plot_sidecar.json": "90936295716d6038b9fca08e5cbf2a0c480ef0bae116ac4b470a48b7f0377eee"
+      },
+      "assignment": {
+        "n_assigned": 1561,
+        "n_multi_assigned": 1398,
+        "n_qc_cells": 1561,
+        "package_version": "0.99.0"
+      },
+      "calibration_status": "uncalibrated_L1",
+      "claim_tier": "L1_execution_verified",
+      "epistemic_purpose": "confirmatory",
+      "input_sha256": {
+        "expression": "118d74936ab271b0b0c04d95a43c0cea0185ed9f57b0bda3b8be499187adca72",
+        "guides": "4f37a5fdc3dce674402a8c21ae59fd413f00e766543225822f81217bab68dca6"
+      },
+      "ntc_alpha": 0.05,
+      "ntc_binomial_reference_lower95": 0.01846076615109013,
+      "ntc_binomial_reference_p": 0.8967321967400277,
+      "ntc_calibration_status": "calibrated",
+      "ntc_central_80pct_span": 0.756,
+      "ntc_conservative_cdf_gap": 0.09265625,
+      "ntc_conservative_cdf_limit": 0.34483919558657167,
+      "ntc_dependence": "Pairs share cells, guides and responses in one screen.",
+      "ntc_effective_guides": 7.856149604411412,
+      "ntc_effective_p_levels": 125.06870229007633,
+      "ntc_effective_responses": 46.217207334273624,
+      "ntc_lambda": 0.6591175359056206,
+      "ntc_lambda_ceiling": 1.5,
+      "ntc_qq": [
+        [
+          0.01,
+          0.021378363487559247
+        ],
+        [
+          0.05,
+          0.078
+        ],
+        [
+          0.1,
+          0.166
+        ],
+        [
+          0.25,
+          0.307
+        ],
+        [
+          0.5,
+          0.584
+        ],
+        [
+          0.75,
+          0.784
+        ],
+        [
+          0.9,
+          0.922
+        ]
+      ],
+      "ntc_qq_support": "informative",
+      "ntc_rejection_rate": 0.03515625,
+      "ntc_rejections": 9,
+      "ntc_unit": "guide_response_pair",
+      "parameters": {
+        "calibration_pairs": 256,
+        "categorical_covariates": [],
+        "donor_key": "donor",
+        "guide_threshold": 5,
+        "moi": "high",
+        "numeric_covariates": [],
+        "seed": 0
+      },
+      "planted_pair": [
+        {
+          "effect": -2.75652550804155,
+          "estimate_status": "estimated",
+          "gene": "gene0",
+          "guide_target": "perturbation",
+          "n_nonzero_control": 1258,
+          "n_nonzero_treated": 85,
+          "p_value": 1e-250,
+          "q_value": 1e-250,
+          "role": "discovery"
+        }
+      ]
+    }
+  ]
+}

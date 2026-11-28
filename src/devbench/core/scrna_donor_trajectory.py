@@ -80,11 +80,19 @@ class DonorTrajectorySpec(BaseModel):
     def check_design_roles(self) -> Self:
         if self.numerator == self.denominator:
             raise ValueError("distinct_trajectory_conditions_required")
+        reserved = set(_COORDINATE_COLUMNS)
+        if self.axis_kind == "collection_age":
+            reserved.add("collection_age")
+        if self.method == "tradeSeq":
+            reserved.add("lineage")
         if len(set(self.technical_factors)) != len(self.technical_factors) or set(
             self.technical_factors
-        ).intersection(_COORDINATE_COLUMNS):
+        ).intersection(reserved):
             raise ValueError("distinct_trajectory_technical_roles_required")
-        if self.bin_count <= self.knot_count + 2:
+        if (
+            self.method == "donor_fixed_spline"
+            and self.bin_count <= self.knot_count + 2
+        ):
             raise ValueError(
                 "frozen_bins_must_allow_spline_residual_degrees_of_freedom"
             )
@@ -156,7 +164,7 @@ class DonorTrajectoryResult(TypedDict):
     method: Literal["donor_fixed_cubic_regression_spline"]
     claim_scope: Literal["candidate_research_inference", "exploratory_only"]
     clinical_release_allowed: Literal[False]
-    axis_kind: Literal["inferred_pseudotime"]
+    axis_kind: Literal["inferred_pseudotime", "collection_age"]
     axis_selection: Literal["same_expression", "independent", "unknown"]
     conditions: dict[str, str]
     n_cells: int
@@ -172,13 +180,37 @@ class DonorTrajectoryResult(TypedDict):
     gene_statistics: list[TrajectoryGeneStatistic]
 
 
+class TradeSeqTrajectoryResult(TypedDict):
+    format: Literal["devbench.tradeseq-trajectory-result/1"]
+    specification_sha256: str
+    status: Literal["completed"]
+    method: Literal["tradeSeq"]
+    claim_scope: Literal["exploratory_only"]
+    clinical_release_allowed: Literal[False]
+    axis_kind: str
+    axis_selection: str
+    test_unit: Literal["cell"]
+    n_cells: int
+    n_donors: int
+    donors_per_condition: dict[str, int]
+    conditions: dict[str, str]
+    lineages: list[str]
+    lineage_source: str
+    n_knots: int
+    bh_families: dict[str, int]
+    input_sha256s: dict[str, str]
+    input_receipts: dict[str, str]
+    package_versions: dict[str, str]
+    transformations: list[str]
+    rows: list[dict[str, Any]]
+
+
 def _execution_scope(
     spec: DonorTrajectorySpec,
     verify_inference: Callable[[DonorTrajectorySpec], bool] | None,
+    observed_time: bool,
 ) -> bool:
-    if spec.method == "tradeSeq":
-        raise ValueError("cell_level_tradeSeq_refused: use a donor-level fit")
-    if spec.axis_kind != "inferred_pseudotime":
+    if spec.axis_kind == "collection_age" and not observed_time:
         raise ValueError("inferred_pseudotime_required: collection age is a reference")
     if spec.measurement != "normalized_expression" or (
         spec.layer and spec.layer.casefold() in {"counts", "raw", "raw_counts"}
@@ -203,10 +235,16 @@ def _coordinate(row: dict[str, str], spec: DonorTrajectorySpec) -> tuple[str, _C
     if None in row or any(value is None for value in row.values()):
         raise ValueError("trajectory_coordinate_row_width_mismatch")
     try:
-        time = float(row["pseudotime"])
+        time = float(
+            row[
+                "collection_age" if spec.axis_kind == "collection_age" else "pseudotime"
+            ]
+        )
     except ValueError as error:
         raise ValueError("pseudotime_requires_numeric_coordinates") from error
-    if not 0 <= time <= 1:
+    if not math.isfinite(time) or (
+        spec.axis_kind == "inferred_pseudotime" and not 0 <= time <= 1
+    ):
         raise ValueError("pseudotime_outside_frozen_shared_support")
     condition = _declared_label(row["condition"])
     if condition not in {spec.numerator, spec.denominator}:
@@ -221,6 +259,9 @@ def _coordinate(row: dict[str, str], spec: DonorTrajectorySpec) -> tuple[str, _C
 
 def _read_coordinates(path: Path, spec: DonorTrajectorySpec) -> dict[str, _Cell]:
     expected = {*_COORDINATE_COLUMNS, *spec.technical_factors}
+    if spec.axis_kind == "collection_age":
+        expected.remove("pseudotime")
+        expected.add("collection_age")
     cells: dict[str, _Cell] = {}
     try:
         with bound_query_file(
@@ -661,8 +702,10 @@ def fit_donor_trajectory(
     *,
     verify_inference: Callable[[DonorTrajectorySpec], bool] | None = None,
     evidence: DonorTrajectoryEvidence | None = None,
-) -> DonorTrajectoryResult:
-    """Fit fixed cubic curves on an explicitly comparable pseudotime window.
+    observed_time: bool = False,
+    verify_counts: Callable[[DonorTrajectorySpec], bool] | None = None,
+) -> DonorTrajectoryResult | TradeSeqTrajectoryResult:
+    """Fit donor curves, or a cell-level tradeSeq NB-GAM on admitted raw counts.
 
     The declaration represents one selected shared lineage on a frozen [0, 1]
     scale. Covariates are categorical and constant within each donor/arm.
@@ -671,7 +714,21 @@ def fit_donor_trajectory(
     records for prospective design, normalization, and axis/feature separation.
     """
     spec = DonorTrajectorySpec.model_validate(spec)
-    inferential = _execution_scope(spec, verify_inference)
+    if spec.method == "tradeSeq":
+        if (
+            spec.measurement != "raw_counts"
+            or spec.intent != "exploratory"
+            or evidence is not None
+        ):
+            raise ValueError(
+                "cell_level_tradeSeq_refused: exploratory raw counts required"
+            )
+        if verify_counts is None or verify_counts(spec) is not True:
+            raise ValueError("trajectory_verified_count_ancestry_required")
+        from rna_kernels.scrna_trajectories import _fit_admitted_tradeseq
+
+        return _fit_admitted_tradeseq(expression_path, coordinates_path, spec)
+    inferential = _execution_scope(spec, verify_inference, observed_time)
     if evidence is not None:
         _check_trajectory_evidence(spec, evidence, inferential)
     cells_by_id = _read_coordinates(coordinates_path, spec)
@@ -684,6 +741,17 @@ def fit_donor_trajectory(
         if set(store.sample_names) != set(cells_by_id):
             raise ValueError("trajectory_coordinate_ids_must_match_expression")
         cells = [cells_by_id[identity] for identity in store.sample_names]
+        collection_bounds = None
+        if spec.axis_kind == "collection_age":
+            low = min(cell.pseudotime for cell in cells)
+            high = max(cell.pseudotime for cell in cells)
+            if not high > low or not math.isfinite(high - low):
+                raise ValueError("collection_age_requires_nonzero_finite_range")
+            collection_bounds = [low, high]
+            cells = [
+                cell._replace(pseudotime=(cell.pseudotime - low) / (high - low))
+                for cell in cells
+            ]
         arms = _donor_arms(cells, spec)
         model = _donor_model(cells, arms, spec)
         bins = _pseudotime_bins(cells, arms, spec)
@@ -707,7 +775,7 @@ def fit_donor_trajectory(
         if inferential
         else "exploratory_only",
         "clinical_release_allowed": False,
-        "axis_kind": "inferred_pseudotime",
+        "axis_kind": spec.axis_kind,
         "axis_selection": spec.axis_selection,
         "conditions": {"numerator": spec.numerator, "denominator": spec.denominator},
         "n_cells": len(cells),
@@ -725,7 +793,18 @@ def fit_donor_trajectory(
             "minimum_eligible_bins_per_donor_arm": bins.minimum_eligible_bins,
             "excluded_donor_bins": bins.excluded_bins,
             "excluded_cells": bins.excluded_cells,
-            "effect_pseudotime_bounds": list(bins.effect_bounds),
+            **(
+                {"effect_pseudotime_bounds": list(bins.effect_bounds)}
+                if collection_bounds is None
+                else {
+                    "collection_age_range": collection_bounds,
+                    "effect_collection_age_bounds": [
+                        collection_bounds[0]
+                        + t * (collection_bounds[1] - collection_bounds[0])
+                        for t in bins.effect_bounds
+                    ],
+                }
+            ),
             "exclusions_applied": bool(bins.excluded_bins),
         },
         "condition_number_validated": True,
@@ -742,7 +821,11 @@ def fit_donor_trajectory(
             "donor shape contrasts with the smaller arm residual degrees of freedom."
         ),
         "limitations": [
-            "Inference conditions on the frozen spline and shared inferred axis.",
+            (
+                "Inference conditions on the frozen spline and shared inferred axis."
+                if collection_bounds is None
+                else "Collection ages were scaled over the frozen cohort range."
+            ),
             "Collection age and inferred pseudotime measure different quantities.",
             (
                 "Paired inference assumes Gaussian pair differences with common "

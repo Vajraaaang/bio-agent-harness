@@ -26,6 +26,7 @@ def test_registry_projects_observed_availability_and_filters(monkeypatch):
     assert unavailable["tier2_base_images"] == []
     assert {k["kernel_id"] for k in unavailable["kernels"]} == {
         "rna_pathway_camera",
+        "rna_decoupler_consensus",
         "network_regulon_enrichment",
         "network_motif_enrichment",
     }
@@ -581,6 +582,31 @@ def test_governed_bulk_to_enrichment_requires_verified_predecessor(workspace_tmp
             {"expression": counts, "metadata": meta},
         )
         artifact = de["outputs"]["statistics"]
+        # The historical stdio server can select this previously completed
+        # daemon run. Its participant-facing gene-list arguments remain unchanged.
+        from devharness_server.dispatcher import ToolDispatcher
+        from devharness_server.enrichment_custody import CanonicalDE
+
+        bound = CanonicalDE(workspace, sid, de["run_id"])
+        retained = bound.resolve(0.05, None)
+        dispatcher = ToolDispatcher(inputs, enrichment_source=bound)
+        standalone_args = {
+            "selected_genes": list(retained.selected),
+            "background_genes": list(retained.genes),
+            "reference_path": str(inputs / "reference.tsv"),
+        }
+        standalone = json.loads(
+            dispatcher.execute("regulon_enrichment", standalone_args)
+        )
+        assert standalone["provenance"]["gene_statistics_sha256"] == artifact["sha256"]
+        with pytest.raises(PermissionError, match="differ"):
+            dispatcher.execute(
+                "regulon_enrichment",
+                {
+                    **standalone_args,
+                    "background_genes": [*retained.genes, "unmeasured"],
+                },
+            )
         result, _ = run(
             "network_regulon_enrichment",
             {"tested_step_id": de["run_id"], "foreground_q_max": 0.05},

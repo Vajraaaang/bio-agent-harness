@@ -13,6 +13,9 @@ from rna_kernels.pathways import (
     SUMMARY_FORMAT as SUMMARY_FORMAT,
 )
 from rna_kernels.pathways import (
+    _run_coordinator_mounted_pathways as _run_coordinator_mounted_pathways,
+)
+from rna_kernels.pathways import (
     execute_pathway_request as execute_pathway_request,
 )
 from rna_kernels.pathways import (

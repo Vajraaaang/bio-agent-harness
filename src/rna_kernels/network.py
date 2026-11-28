@@ -6,6 +6,8 @@ overlap and measured sequence-motif hits are separate forms of evidence.
 
 import csv
 import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 from numbers import Real
 from pathlib import Path
 from typing import Literal, TypedDict
@@ -399,6 +401,7 @@ def _network_worker(
         ),
     }[aggregation]
     return {
+        "evidence_relation": "coexpression_association",
         "edges": edges[:max_edges],
         "candidate_universe": candidates,
         "provenance": {
@@ -574,9 +577,62 @@ def infer_regulatory_network(
     )
 
 
-def _validate_enrichment(
-    selected: list[str], background: list[str], max_results: int
-) -> None:
+_DE_CUSTODY = ContextVar("standalone_de_universe", default=None)
+
+
+@contextmanager
+def verified_enrichment_scope(universe, verify_universe):
+    """Bind a coordinator-owned receipt verifier outside the participant tool schema."""
+    from devbench.core.rna_pathway_analysis import require_registered_de_universe
+
+    require_registered_de_universe(universe, verify_universe)
+    token = _DE_CUSTODY.set((universe, verify_universe))
+    try:
+        yield
+    finally:
+        _DE_CUSTODY.reset(token)
+
+
+@contextmanager
+def unbound_enrichment_scope():
+    """A different dispatcher's active receipt cannot authorize this call."""
+    token = _DE_CUSTODY.set(None)
+    try:
+        yield
+    finally:
+        _DE_CUSTODY.reset(token)
+
+
+def current_enrichment_universe():
+    """Project the coordinator's active binding into a private spawned worker."""
+    custody = _DE_CUSTODY.get()
+    if custody is None:
+        return None
+    universe, verifier = custody
+    from devbench.core.rna_pathway_analysis import require_registered_de_universe
+
+    require_registered_de_universe(universe, verifier)
+    return universe
+
+
+def require_enrichment_axes(selected, background):
+    from devbench.core.rna_pathway_analysis import require_registered_de_universe
+
+    custody = _DE_CUSTODY.get()
+    if custody is None:
+        raise PermissionError(
+            "Enrichment requires verified upstream DE tested-universe custody"
+        )
+    universe, verifier = custody
+    require_registered_de_universe(universe, verifier)
+    if tuple(background) != universe.genes or tuple(selected) != universe.selected:
+        raise PermissionError(
+            "Submitted axes differ from the verified DE tested universe or foreground"
+        )
+    return universe
+
+
+def _validate_enrichment(selected: list[str], background: list[str], max_results: int):
     _genes(selected, "selected_genes")
     _genes(background, "background_genes")
     if not set(selected).issubset(background):
@@ -588,6 +644,7 @@ def _validate_enrichment(
             "Enrichment requires background genes outside the selected set"
         )
     _bounded_int(max_results, "max_results", 1, 500)
+    return require_enrichment_axes(selected, background)
 
 
 def _table_rows(path: str, required: set):
@@ -714,6 +771,9 @@ def _enrichment_worker(
     untestable: list[dict] = []
     rows = _enrichment_rows(selected, background, sets, field, untestable=untestable)
     return {
+        "evidence_relation": "curated_tf_target"
+        if kind == "regulon"
+        else "motif_presence",
         "results": rows[:max_results],
         "untestable": untestable[:max_results],
         "provenance": {
@@ -773,11 +833,11 @@ def admit_verified_enrichment(
     from devbench.core.rna_pathway_analysis import (
         GeneSet,
         PathwayPlan,
-        _require_universe,
         admit_pathway_request,
+        require_registered_de_universe,
     )
 
-    _require_universe(universe, verify_universe)
+    require_registered_de_universe(universe, verify_universe)
     memberships, _ = reference_sets(str(reference), kind, set(universe.genes))
     sets = tuple(
         GeneSet(set_id=label, genes=tuple(sorted(genes)))

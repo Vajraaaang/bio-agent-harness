@@ -132,6 +132,9 @@ class ToolDispatcher:
         allowed_root: Path | None = None,
         *,
         allow_artifact_writes: bool = False,
+        enrichment_source=None,
+        foreground_q_max: float = 0.05,
+        enrichment_component: str | None = None,
     ) -> None:
         self.allowed_root = (
             Path(allowed_root).resolve() if allowed_root is not None else None
@@ -143,6 +146,15 @@ class ToolDispatcher:
                 raise ValueError(
                     "Artifact writes require an existing assigned workspace"
                 )
+        self._de = None
+        if not _runtime_scope.PARTICIPANT_RUNTIME:
+            from devharness_server.enrichment_custody import DispatcherDE
+
+            self._de = DispatcherDE(
+                enrichment_source,
+                q_max=foreground_q_max,
+                component=enrichment_component,
+            )
         self.tools: dict[str, Callable] = {}
         contract = dict(_PARTICIPANT_TOOL_CONTRACT)
         if not _runtime_scope.PARTICIPANT_RUNTIME:
@@ -205,7 +217,11 @@ class ToolDispatcher:
                             raise PermissionError(
                                 f"Tool input {key} is outside the assigned workspace"
                             )
-            result = json_safe(function(**arguments_dict))
+            result = json_safe(
+                self._de.dispatch(function, tool_name, arguments_dict)
+                if self._de is not None
+                else function(**arguments_dict)
+            )
             encoded = json.dumps(
                 result, separators=(",", ":"), ensure_ascii=False, allow_nan=False
             )

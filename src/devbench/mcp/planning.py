@@ -164,6 +164,14 @@ def _settings(ctx, plan):
         )
         if (
             kernel["promotion_scope"] == "workspace"
+            and "B10" in kernel["capability_axes"]
+            and plan["epistemic_purpose"] == "confirmatory"
+        ):
+            from .registry_promotions import require_b10_comparison
+
+            require_b10_comparison(ctx, plan, step)
+        if (
+            kernel["promotion_scope"] == "workspace"
             and plan["epistemic_purpose"] == "confirmatory"
             and kernel["calibration_status"] != "calibrated_L2"
         ):
@@ -301,8 +309,15 @@ def _admit_input_purpose(plan, step, bound):
         raise OperationBlocked("scientific_refusal")
     if purpose == "confirmatory" and any(
         r["detail"].get("donor_conflict_halted")
+        or r["detail"].get("failed_ntc_calibration")
         or r["ref"]["representation_class"] == "ambient_adjusted_counts"
         for r in records
+    ):
+        raise OperationBlocked("scientific_refusal")
+    if (
+        purpose != "exploratory"
+        and any(r["detail"].get("velocity_derived") for r in records)
+        and (KERNEL_AXES.get(name) != "B6" or "orthogonal_corroboration" not in bound)
     ):
         raise OperationBlocked("scientific_refusal")
     if name in KERNEL_AXES:
@@ -337,6 +352,13 @@ def _bind_inputs(ctx, db, plan, pins):
         }
         records = list(bound.values())
         m2_admitted = _admit_input_purpose(plan, step, bound)
+        if {
+            "trajectory_evidence",
+            "orthogonal_corroboration",
+        } & bound.keys() and m2_admitted:
+            from .registry_m2_wave4 import verify_trajectory_evidence
+
+            verify_trajectory_evidence(ctx, db, plan["session_id"], bound)
         if code := step.get("exploratory_code"):
             warnings.extend(approval_preflight.input_warnings(code, records))
         roots.update(record["ref"]["sha256"] for record in records)

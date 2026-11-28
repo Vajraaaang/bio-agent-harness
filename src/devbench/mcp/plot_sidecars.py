@@ -136,3 +136,55 @@ def verify_plot_sidecar(path: Path, fmt: str):
             for row in zip(*(col.to_pylist() for col in batch.columns), strict=True)
         ),
     )
+
+
+def plot_sidecar_schema():
+    """JSON companion consumed by verify_plot_sidecar, including its size bounds."""
+    return {
+        "type": "object",
+        "required": [
+            "axis_labels",
+            "transformations",
+            "sample_count",
+            "donor_count",
+            "columns",
+            "rows",
+        ],
+        "properties": {
+            "axis_labels": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": 4,
+                "additionalProperties": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200,
+                },
+            },
+            "transformations": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {"type": "string", "minLength": 1, "maxLength": 200},
+            },
+            "sample_count": {"type": "integer", "minimum": 0},
+            "donor_count": {"type": "integer", "minimum": 0},
+            "columns": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 32,
+                "uniqueItems": True,
+                "items": {"type": "string", "minLength": 1, "maxLength": 128},
+            },
+            "rows": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 4096,
+                "items": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 32,
+                    "items": {"type": ["number", "string", "boolean", "null"]},
+                },
+            },
+        },
+    }

@@ -587,6 +587,7 @@ KERNEL_ITEM["properties"].update(
     optional_representations=array(REPRESENTATIONS),
     output_representations=array(REPRESENTATIONS),
     supports_plot_sidecar=BOOL,
+    plot_sidecar_schema=OBJECT,
 )
 SUCCESS = {
     "inspect_runtime_capabilities": obj(
