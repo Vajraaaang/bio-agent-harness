@@ -11,9 +11,11 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from pydantic import TypeAdapter
+
 from devbench.core._files import read_bounded_file
 from devbench.core.contrast_design import PipelineSpec
-from devbench.core.joint_bh import JOINT_BH_INPUT, adjust_joint_bh
+from devbench.core.joint_bh import JOINT_BH_INPUT, JointSpecification, adjust_joint_bh
 from devbench.engine.joint_bh_parquet import encode_pooled_table, read_probabilities
 from devbench.platform.adaptive_workflow_state import ArtifactVersion
 from devbench.platform.thesis_joint_bh_release import JointBHRelease
@@ -58,15 +60,95 @@ def bind_mounted_releases(
     return current
 
 
-def _read_plan(root: Path, recipe: dict[str, Any]) -> PipelineSpec:
-    raw = read_bounded_file(root / recipe["plan_path"], 1_000_000)
+def _read_plan(root: Path, recipe: dict[str, Any]) -> JointSpecification:
+    relative = Path(recipe["plan_path"])
+    if relative.is_absolute() or ".." in relative.parts:
+        raise ValueError("Joint replay plan must be relative to its sealed package")
+    raw = read_bounded_file(root / relative, 16_000_000)
     if hashlib.sha256(raw).hexdigest() != recipe["parameters_sha256"]:
         raise ValueError("Joint BH replay member plan differs from its captured digest")
-    return PipelineSpec.model_validate_json(raw)
+    return TypeAdapter(JointSpecification).validate_json(raw)
 
 
 def _open_fit(path: Path, _artifact: ArtifactVersion) -> BinaryIO:
     return path.open("rb")
+
+
+def _arch_matches(step, source_sha, target_sha, comparisons):
+    from rna_kernels.numerical_equivalence import CROSS_ARCH
+
+    report = (comparisons or {}).get(step) or {}
+    return (
+        report.get("mode") == CROSS_ARCH
+        and report.get("passed") is True
+        and report.get("source_sha256") == source_sha
+        and report.get("target_sha256") == target_sha
+    )
+
+
+def _pooled_comparison_rows(raw):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    with pq.ParquetFile(pa.BufferReader(raw)) as table:
+        cols = table.schema_arrow.names
+        key = next(k for k in ("hypothesis_id", "gene_id", "feature_id") if k in cols)
+        effect = next((k for k in ("log2fc", "log2FC", "effect") if k in cols), None)
+        return table.read(
+            columns=[key, "p_value", "q_value", *([effect] if effect else [])]
+        ).to_pylist()
+
+
+def _same_probability(a, b):
+    import math
+
+    if a is None or b is None:
+        return a is b
+    return (
+        0 <= a <= 1
+        and 0 <= b <= 1
+        and abs(a - b) <= 1e-5
+        and abs(math.log10(max(a, 1e-300)) - math.log10(max(b, 1e-300))) <= 5e-4
+    )
+
+
+def _compare_adjusted_values(x, y, alpha):
+    for key in x:
+        a, b = x[key], y[key]
+        if key in ("hypothesis_id", "gene_id", "feature_id"):
+            if a != b:
+                raise ValueError("Cross-architecture pooled hypothesis changed")
+        elif key in ("p_value", "q_value"):
+            if not _same_probability(a, b):
+                raise ValueError("Cross-architecture pooled probability changed")
+        elif (
+            x["q_value"] is not None
+            and min(x["q_value"], y["q_value"]) <= alpha
+            and (a is None or b is None or (a > 0) - (a < 0) != (b > 0) - (b < 0))
+        ):
+            raise ValueError("Cross-architecture discovered effect direction changed")
+
+
+def _compare_pooled_rows(original, regenerated, alpha):
+    left, right = (
+        _pooled_comparison_rows(original),
+        _pooled_comparison_rows(regenerated),
+    )
+    if len(left) != len(right):
+        raise ValueError("Cross-architecture pooled inventory changed")
+    for x, y in zip(left, right, strict=True):
+        if x.keys() != y.keys():
+            raise ValueError("Cross-architecture pooled columns changed")
+        _compare_adjusted_values(x, y, alpha)
+        if x["q_value"] is None:
+            continue
+        if (
+            not x["p_value"] <= x["q_value"]
+            or not y["p_value"] <= y["q_value"]
+            or (x["q_value"] <= alpha) != (y["q_value"] <= alpha)
+            and max(abs(x["q_value"] - alpha), abs(y["q_value"] - alpha)) > 2e-5
+        ):
+            raise ValueError("Cross-architecture pooled discovery agreement failed")
 
 
 def replay_mounted_release(
@@ -75,21 +157,40 @@ def replay_mounted_release(
     destination: Path,
     recipes: Mapping[str, dict[str, Any]],
     fitted_files: Mapping[str, Path],
+    *,
+    comparisons=None,
+    input_root=None,
 ) -> dict[str, str]:
+    if release.receipt_sha256() not in bind_mounted_releases(
+        {release.receipt_sha256(): release.model_dump(mode="json")}, recipes
+    ):
+        raise ValueError("Joint replay requires every bound member fit")
     specifications = {}
     measurements = {}
     artifacts = {}
     paths = {}
+    calibrated = False
     for source in release.sources:
         aim_id = source.aim_id
         specification = _read_plan(root, recipes[source.step_id])
         specifications[aim_id] = specification
         path = fitted_files[source.step_id]
         paths[aim_id] = path
+        from devbench.core._files import hash_bounded_file
+
+        target_sha = hash_bounded_file(path, MAX_PARQUET_BYTES)
+        if target_sha != source.artifact_sha256:
+            if not _arch_matches(
+                source.step_id, source.artifact_sha256, target_sha, comparisons
+            ):
+                raise ValueError(
+                    "Joint fit differs without a verified ADR-16 comparison"
+                )
+            calibrated = True
         artifact = release.outputs[aim_id].model_copy(
             update={
                 "representation": JOINT_BH_INPUT,
-                "sha256": source.artifact_sha256,
+                "sha256": target_sha,
                 "permitted_uses": (),
             }
         )
@@ -98,6 +199,7 @@ def replay_mounted_release(
             artifact,
             partial(_open_fit, path),
             family_sha256=specification.family_sha256,
+            generic=not isinstance(specification, PipelineSpec),
         )
 
     pooled = adjust_joint_bh(
@@ -115,16 +217,43 @@ def replay_mounted_release(
                 partial(_open_fit, path),
                 pooled[aim_id],
                 publication_sha256=release.publication_sha256,
+                generic=not isinstance(specifications[aim_id], PipelineSpec),
+                **(
+                    {"procedure": release.plan.procedure}
+                    if release.plan.procedure is not None
+                    else {}
+                ),
             )
             identity = hashlib.sha256(raw).hexdigest()
-            if (
-                len(raw) > MAX_PARQUET_BYTES
-                or identity != release.outputs[aim_id].sha256
-            ):
-                raise ValueError(
-                    "Joint BH replay did not reproduce the exact pooled Parquet"
-                )
+            _check_pooled_identity(
+                raw,
+                identity,
+                release.outputs[aim_id].sha256,
+                root,
+                input_root,
+                calibrated,
+                release.fdr,
+            )
             (staging / f"aim-{ordinal:02d}.parquet").write_bytes(raw)
             digests[aim_id] = identity
         staging.rename(output)
     return digests
+
+
+def _check_pooled_identity(
+    raw, identity, expected, root, input_root, calibrated, alpha
+):
+    if len(raw) > MAX_PARQUET_BYTES:
+        raise ValueError("Joint replay exceeds its byte budget")
+    if identity != expected:
+        if not calibrated:
+            raise ValueError(
+                "Joint BH replay did not reproduce the exact pooled Parquet"
+            )
+        reference = root / "results/cross_aim_bh" / (expected + ".parquet")
+        if not reference.is_file() and input_root is not None:
+            reference = input_root / expected
+        original = read_bounded_file(reference, MAX_PARQUET_BYTES)
+        if hashlib.sha256(original).hexdigest() != expected:
+            raise ValueError("Original pooled artifact changed")
+        _compare_pooled_rows(original, raw, alpha)

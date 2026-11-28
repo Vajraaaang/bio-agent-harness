@@ -99,64 +99,97 @@ _FIT_COLUMNS = {
 }
 
 
-def _primary_tables(ctx, db, receipt):
-    for ref in receipt["outputs"].values():
-        if ref["kind"] == "table" and ref["format"] == "json":
-            doc = decode_receipt_json(read_output(ctx, db, receipt["session_id"], ref))
-            raw = doc.get("rows") if isinstance(doc, dict) else None
-            if isinstance(raw, list) and doc.get("operation") == "scrna_sceptre":
-                raw = [
-                    {
-                        **r,
-                        "hypothesis_id": digest(
-                            [r["role"], r["guide_target"], r["gene"]]
-                        ),
-                    }
-                    for r in raw
-                ]
-            if raw and isinstance(raw, list) and isinstance(raw[0], dict):
-                keys = {
-                    k: next((c for c in names if c in raw[0]), None)
-                    for k, names in _FIT_COLUMNS.items()
+def inferential_rows(stream, fmt):
+    """Read the bounded, ordered native hypothesis table from a verified member."""
+    if fmt == "json":
+        raw_bytes = stream.read(32 * 1024**2 + 1)
+        if len(raw_bytes) > 32 * 1024**2:
+            raise OperationBlocked("resource_quota_exceeded")
+        doc = decode_receipt_json(raw_bytes)
+        rows = doc.get("rows") if isinstance(doc, dict) else None
+        if not rows or not isinstance(rows, list) or not isinstance(rows[0], dict):
+            return None
+        if len(rows) > 100_000:
+            raise OperationBlocked("resource_quota_exceeded")
+        if doc.get("operation") == "scrna_sceptre":
+            rows = [
+                {
+                    **r,
+                    "hypothesis_id": digest([r["role"], r["guide_target"], r["gene"]]),
                 }
-                if all(keys[k] for k in ("hypothesis_id", "p_value", "q_value")):
-                    yield (
-                        ref,
-                        [{k: r[name] for k, name in keys.items() if name} for r in raw],
-                    )
-            continue
-        if ref["kind"] != "table" or ref["format"] != "parquet":
+                for r in rows
+            ]
+        names = _fit_names(set(rows[0]))
+        return _project_rows(rows, names) if names else None
+    if fmt != "parquet":
+        return None
+    with pq.ParquetFile(
+        stream,
+        thrift_string_size_limit=65536,
+        thrift_container_size_limit=16384,
+        arrow_extensions_enabled=False,
+    ) as table:
+        names = _fit_names(set(table.schema_arrow.names))
+        if not names:
+            return None
+        if (
+            table.metadata.num_rows > 100_000
+            or sum(
+                table.metadata.row_group(i).total_byte_size
+                for i in range(table.num_row_groups)
+            )
+            > 256 * 1024**2
+        ):
+            raise OperationBlocked("resource_quota_exceeded")
+        return [
+            row
+            for batch in table.iter_batches(
+                batch_size=2048, columns=list(names.values())
+            )
+            for row in _project_rows(batch.to_pylist(), names)
+        ]
+
+
+def _fit_names(columns):
+    keys = {
+        key: next((name for name in alternatives if name in columns), None)
+        for key, alternatives in _FIT_COLUMNS.items()
+    }
+    return (
+        {key: name for key, name in keys.items() if name}
+        if all(keys[k] for k in ("hypothesis_id", "p_value", "q_value"))
+        else {}
+    )
+
+
+def _project_rows(rows, names):
+    return [{k: r[name] for k, name in names.items()} for r in rows]
+
+
+def _primary_tables(ctx, db, receipt):
+    from .intake import verify_artifact_file
+
+    for ref in receipt["outputs"].values():
+        if ref["kind"] != "table" or ref["format"] not in {"json", "parquet"}:
             continue
         artifact = ctx.artifact(
             receipt["session_id"], ref["artifact_id"], ref["sha256"], db
         )
-        from .intake import verify_artifact_file
-
         with verify_artifact_file(
             ctx, artifact, allow_private=ctx.offline_only
         ) as stream:
-            table = pq.ParquetFile(stream)
-            columns = set(table.schema_arrow.names)
-            names = {
-                key: next((s for s in alternatives if s in columns), None)
-                for key, alternatives in _FIT_COLUMNS.items()
-            }
-            if not all(names[k] for k in ("hypothesis_id", "p_value", "q_value")):
-                continue
-            if table.metadata.num_rows > 100_000:
-                raise OperationBlocked("resource_quota_exceeded")
-            rows = []
-            for batch in table.iter_batches(
-                batch_size=2048, columns=[n for n in names.values() if n]
-            ):
-                rows.extend(
-                    {key: r[name] for key, name in names.items() if name}
-                    for r in batch.to_pylist()
-                )
+            rows = inferential_rows(stream, ref["format"])
+        if rows is not None:
             yield ref, rows
 
 
 def primary_table(ctx, db, receipt):
+    from .joint_multiplicity import pooled_ref
+
+    plan = ctx.jobs.plan(receipt["session_id"], receipt["plan_id"])
+    if plan.get("joint_family_id"):
+        ref, _ = pooled_ref(ctx, db, plan, receipt)
+        receipt = {**receipt, "outputs": {"pooled": ref}}
     tables = list(_primary_tables(ctx, db, receipt))
     if len(tables) != 1:
         raise OperationBlocked("thesis_aim_primary_evidence_required")

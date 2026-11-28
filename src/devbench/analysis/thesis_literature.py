@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
+from contextlib import nullcontext
 from datetime import datetime
 from sqlite3 import Connection
 from typing import TYPE_CHECKING, Annotated, Any, Literal
@@ -146,7 +148,7 @@ def _publication_view(
     state: _Document,
     ref: _Document,
     snapshot: _Document,
-    assessment: _Document,
+    assessment: _Document | None,
 ) -> _Document | None:
     status = _status_view(snapshot["extraction"], snapshot["metadata"])
     if status is None:
@@ -156,7 +158,13 @@ def _publication_view(
     ):
         raise OperationBlocked("literature_corpus_source_retracted")
     notices = {key: state["notices"].get(key, []) for key in ref["identifiers"]}
-    if ref["sha256"] != assessment["assessment"]["snapshot_id"]:
+    if assessment is None:
+        if any(
+            set(values) - set(state.get("reviewed_notices", ()))
+            for values in notices.values()
+        ):
+            raise OperationBlocked("literature_corpus_correction_requires_review")
+    elif ref["sha256"] != assessment["assessment"]["snapshot_id"]:
         _, visible = _notice_updates({"notices": {}}, status)
         if any(
             set(names) - set(visible.get(key, [])) for key, names in notices.items()
@@ -190,6 +198,181 @@ def _retrievals(snapshot: _Document) -> list[_Document]:
     ):
         raise OperationBlocked("literature_retrieval_timestamp_unverified")
     return responses
+
+
+class _TransactionBroker(EvidenceBroker):
+    """Publish a disclosure within the daemon's existing fenced WAL transaction."""
+
+    def __init__(self, authority, connection):
+        from devbench.engine.scientific_authority import require_same_ledger_transaction
+
+        require_same_ledger_transaction(connection, authority.ledger)
+        self.authority = authority
+        self.connection = connection
+
+    def _transaction(self):
+        return nullcontext(self.connection)
+
+
+def freeze_broker_query(authority, db, sid, corpus, snapshot):
+    """Bind the metadata disclosure, retrievals, and prospective comparison scope."""
+    broker = _TransactionBroker(authority, db)
+    context = "mcp-" + sid
+    recipient, _ = broker._context_policy(db, context)
+    policy = recipient["policy_sha256"]
+    binding = {
+        "session_id": sid,
+        "phase": snapshot["phase"],
+        "evidence": snapshot["evidence_binding"],
+    }
+    source = "literature-source-" + digest([corpus, binding])
+    roots = sorted(set(snapshot["origin"]["sha256s"]))
+    broker._put(
+        db,
+        "source",
+        source,
+        {
+            "source_id": source,
+            "content_sha256": corpus,
+            "classification": "structural",
+            "parents": [],
+            "roots": roots,
+            "units": [],
+            "populations": [],
+            "tags": [],
+        },
+    )
+    result = {"records": snapshot["records"], "snapshot_sha256": corpus}
+
+    def build(identity, _context, _policy, _source):
+        receipt = LiteratureQueryReceipt(
+            format="devbench.literature-query-receipt/1",
+            disclosure_reservation_id=identity,
+            query_sha256=snapshot["query_sha256"],
+            snapshot_id=corpus,
+            policy_sha256=policy,
+            claim_binding_sha256=digest(binding),
+            content_identity_sha256=digest(_retrievals(snapshot)),
+        )
+        return {**result, "query_receipt": receipt.model_dump(mode="json")}
+
+    page = broker.release_query_page(
+        context,
+        source,
+        snapshot["query_sha256"],
+        policy,
+        build,
+        dependencies=tuple(roots),
+        _reservation_id=digest([sid, corpus])[:32],
+    )
+    reference = LiteratureQueryReference(
+        operation_id="query-" + corpus, receipt=page["query_receipt"]
+    )
+    plan = None
+    if snapshot["phase"] == "post_evidence":
+        evidence = snapshot["evidence_binding"]["receipt_sha256"]
+        claim = ClaimSpec(
+            claim_id="bibliography-" + evidence,
+            revision=1,
+            question="Which notices apply to the retrieved publications for this run?",
+            population="Retrieved publications",
+            biological_unit="Publication",
+            estimand="Publication notice status",
+            scale="Bibliographic metadata",
+            contrast="Not applicable",
+            direction="not_applicable",
+            claim_class="checked_observation",
+            effect_fields=(),
+            uncertainty_fields=(),
+            family_id=None,
+            exposure="structural",
+            evidence_ids=(evidence,),
+            required_checks=("publication-notice-audit",),
+        )
+        plan = LiteratureComparisonPlan(
+            claim=claim,
+            scope_description="Retrieved material at sealing revision",
+            selection_rule="All distinct DOI or PMID records in the bounded query.",
+            comparison_dimensions=(
+                "Resolved publication identity",
+                "Retraction or correction status",
+            ),
+            corpus=(reference,),
+        )
+    return {
+        "reference": reference.model_dump(mode="json"),
+        "plan": plan.model_dump(mode="json") if plan else None,
+        "plan_sha256": plan.sha256() if plan else None,
+    }
+
+
+def verify_broker_query(db, sid, corpus, snapshot, frozen):
+    reference = LiteratureQueryReference.model_validate(frozen["reference"])
+    receipt = reference.receipt
+    binding = {
+        "session_id": sid,
+        "phase": snapshot["phase"],
+        "evidence": snapshot["evidence_binding"],
+    }
+    if (
+        receipt.snapshot_id != corpus
+        or receipt.query_sha256 != snapshot["query_sha256"]
+        or receipt.content_identity_sha256 != digest(_retrievals(snapshot))
+        or receipt.claim_binding_sha256 != digest(binding)
+    ):
+        raise OperationBlocked("literature_query_receipt_unverified")
+    _verify_disclosure(
+        db,
+        reference,
+        {
+            "spec": {"context_id": "mcp-" + sid},
+            "result": {"records": snapshot["records"], "snapshot_sha256": corpus},
+        },
+        binding,
+    )
+    if snapshot["phase"] == "post_evidence":
+        plan = LiteratureComparisonPlan.model_validate_json(json.dumps(frozen["plan"]))
+        if plan.corpus != (reference,) or plan.sha256() != frozen["plan_sha256"]:
+            raise OperationBlocked("literature_comparison_plan_not_frozen")
+
+
+def broker_publication_view(row, aliases, notices, reviewed):
+    """Apply the same publication-status guard used by the thesis comparison."""
+    retracted = any(n["status"] == "retracted" for n in notices)
+    corrections = [digest(n) for n in notices if n["status"] == "correction_unreviewed"]
+    state = {
+        "retracted": dict.fromkeys(aliases, retracted),
+        "notices": dict.fromkeys(aliases, corrections),
+        "reviewed_notices": corrections if reviewed else [],
+    }
+    metadata = {
+        "resolved_identifiers": {k: row[k] for k in ("pmid", "doi")},
+        "title": None,
+        "reported_retracted": row.get("retraction_status") == "retracted",
+        "publication_version": None,
+        "version_type": None,
+        "license_code": None,
+        "observed_links": [],
+        "notice_coverage": "retrieved_metadata_only",
+    }
+    try:
+        _publication_view(
+            state,
+            {"identifiers": aliases},
+            {"metadata": metadata, "extraction": None},
+            None,
+        )
+    except OperationBlocked as error:
+        return (
+            "retracted"
+            if error.state == "literature_corpus_source_retracted"
+            else "correction_unreviewed"
+        ), error.state
+    if corrections:
+        return "correction_reviewed", None
+    return (
+        "current" if row.get("retraction_status") == "not_flagged" else "unknown"
+    ), None
 
 
 def _source_record(

@@ -171,7 +171,9 @@ def _artifacts(ctx, db, sid, private, limit):
         (sid, limit),
     ):
         ref = json.loads(row["ref_json"])
-        blocked = embargoed(db, ref["sha256"])
+        from .joint_multiplicity import seal_denied
+
+        blocked = embargoed(db, ref["sha256"]) or seal_denied(db, ref["sha256"])
         visible = not private and not blocked
         if visible:
             ctx.check_source(db, sid, ref["sha256"])
@@ -229,6 +231,27 @@ def _plan_holds(ctx, db, sid, private, limit):
                 item.update(plan_id=plan["plan_id"], reason=error.state)
             held.append(item)
     return held
+
+
+def _package_state(db, sid):
+    from devbench.engine.epistemic_graph import invalidation_record
+    from devbench.engine.scientific_authority import _projection_event
+
+    row = db.execute(
+        """SELECT r.*,o.sha256 AS outbox_digest FROM scientific_records r
+           JOIN scientific_outbox o USING(lineage_id,revision)
+           WHERE r.lineage_id=?
+             AND json_extract(r.payload,'$.event')='thesis_package_sealed'
+           ORDER BY r.revision DESC LIMIT 1""",
+        (sid,),
+    ).fetchone()
+    if row is None:
+        return None
+    sealed = _projection_event(row)["record"]["state"]
+    stale = invalidation_record(
+        db, sid, "artifact", "thesis-package-" + sealed["root_sha256"]
+    )
+    return {**sealed, "status": "claim_stale" if stale else "sealed"}
 
 
 def list_investigation_state(ctx, args):
@@ -307,6 +330,7 @@ def list_investigation_state(ctx, args):
             ),
             "runs": runs,
             "pending_holds": holds,
+            "research_package": None if private else _package_state(db, sid),
             **ctx.handoff(sid, private),
         }
 

@@ -575,6 +575,16 @@ def _approval_provenance(frozen_plan, surface, auth_method, policy_sha256, check
     return script_sha256
 
 
+def _record_limits(record):
+    options = {}
+    if record.get("event") in {"thesis_joint_bh_plan", "thesis_joint_bh_result"} and (
+        (record.get("state") or {}).get("plan", {}).get("format")
+        == "devbench.thesis-joint-bh/2"
+    ):
+        options = {"max_bytes": 16_000_000, "max_nodes": 1_000_000}
+    return options
+
+
 def _record_payload(record):
     if (
         type(record) is not dict
@@ -591,6 +601,7 @@ def _record_payload(record):
         if record["kind"] in {"execution_event", "disclosure_event", "adaptive_event"}
         else set()
     )
+    options = _record_limits(record)
     if "checkpoint" in record:
         optional.add("checkpoint")
         marker = record["checkpoint"]
@@ -621,7 +632,7 @@ def _record_payload(record):
         raise ValueError("Invalid output attempt identity")
     if record["kind"] in {"execution_event", "disclosure_event", "adaptive_event"} and (
         type(record.get("state")) is not dict
-        or _digest(_json(record["state"])) != record["state_sha256"]
+        or _digest(_json(record["state"], **options)) != record["state_sha256"]
     ):
         raise ValueError("Invalid scientific execution event")
     deps = record.get("dependencies", [])
@@ -641,7 +652,8 @@ def _record_payload(record):
     ):
         raise ValueError("Invalid typed scientific dependencies")
     return _json(
-        {**record, "dependencies": sorted(deps, key=lambda dep: dep["record_id"])}
+        {**record, "dependencies": sorted(deps, key=lambda dep: dep["record_id"])},
+        **options,
     )
 
 

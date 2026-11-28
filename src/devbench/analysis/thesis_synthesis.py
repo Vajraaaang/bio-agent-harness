@@ -53,7 +53,8 @@ if TYPE_CHECKING:
     from devbench.platform.thesis_aims import ThesisAimLifecycle
 
 THESIS_RECEIPT = "thesis-package-receipt.json"
-FORMAT = "devbench.adaptive-thesis/1"
+LEGACY_FORMAT = "devbench.adaptive-thesis/1"
+FORMAT = "devbench.adaptive-thesis/2"
 _PACKAGED = re.compile(
     r"[A-Za-z][A-Za-z0-9_.-]{0,127}(?:/[A-Za-z0-9][A-Za-z0-9_.-]{0,127}){0,3}",
 )
@@ -88,7 +89,10 @@ class ThesisSynthesisSpec(AdaptiveRecord):
     question: Note
     outcome: Literal["completed", "partial", "refused", "abstained"]
     expected_revision: Annotated[int, Field(gt=0, strict=True)]
-    answer_schema_sha256: Digest
+    answer_schema_sha256: Digest | None = None
+    package_mode: Literal["general_research", "benchmark_schema_bound"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     fields: dict[Identity, AnswerFieldRef] = Field(default_factory=dict, max_length=64)
     primary_branch_id: Identity | None = None
     data_notes: dict[
@@ -178,12 +182,11 @@ def _resolve_fields(workflow, db, state, spec):
             unavailable[name] = error.state
         else:
             step = state.nodes[reference.step_id]
-            if (
-                name == "gene_statistics"
-                and (
-                    (step.comparison and not step.primary)
-                    or (spec.primary_branch_id is not None
-                        and binding.branch_id != spec.primary_branch_id)
+            if name == "gene_statistics" and (
+                (step.comparison and not step.primary)
+                or (
+                    spec.primary_branch_id is not None
+                    and binding.branch_id != spec.primary_branch_id
                 )
             ):
                 raise ValueError(
@@ -282,8 +285,7 @@ def _check_completed_aims(spec: ThesisSynthesisSpec, aims: dict[str, Any]) -> No
         if event["action"] == "approve"
     }
     if any(
-        row.get("approval") is not None or row["aim_id"] in approved
-        for row in unclosed
+        row.get("approval") is not None or row["aim_id"] in approved for row in unclosed
     ):
         raise OperationBlocked("thesis_approved_aim_not_closed")
 
@@ -322,8 +324,12 @@ def _negative_primary_fields(
     for aim in negative_confirmatory_aims(aims):
         for citation in aim["outcome"]["evidence"]:
             binding = _cited_bulk_result(
-                workflow, db, state, citation,
-                representations={"parquet", JOINT_BH_INPUT}, primary_only=True,
+                workflow,
+                db,
+                state,
+                citation,
+                representations={"parquet", JOINT_BH_INPUT},
+                primary_only=True,
             )
             if binding is not None:
                 fields.setdefault(aim["aim_id"], []).append(binding)
@@ -388,7 +394,7 @@ def _cited_joint_fields(
             yield binding
 
 
-def _snapshot(workflow, spec, aim_lifecycle):
+def _snapshot(workflow, spec, aim_lifecycle, *, connection=None, v2=False):
     def read(db):
         revision = workflow.authority._revision(db, workflow.lineage_id)
         if revision != spec.expected_revision:
@@ -439,9 +445,10 @@ def _snapshot(workflow, spec, aim_lifecycle):
             "figures": figures,
             "absent": absent,
             "literature": literature,
+            **(_v2_snapshot(db, workflow, state, aims) if v2 else {}),
         }
 
-    return workflow._read_projection(read)
+    return workflow._read_projection(read, connection=connection)
 
 
 def _design_summary(
@@ -553,8 +560,7 @@ def _render_replay_methods(runtime: dict[str, Any]) -> list[str]:
         "",
         "## Replay",
         "",
-        "Run `replay_bundle/replay.py` with "
-        "`--expected-root` to verify the package.",
+        "Run `replay_bundle/replay.py` with `--expected-root` to verify the package.",
     ]
     if runtime["numerical_replay_available"]:
         fits = "Tier A" if runtime.get("compact_fit_replay") else "mounted"
@@ -766,7 +772,7 @@ def _manifest(spec, snapshot, valid, figures, runtime):
     declaration = spec.model_dump(mode="json")
     aims = snapshot["aims"]["research_aims"]
     return {
-        "format": FORMAT,
+        "format": LEGACY_FORMAT,
         "question": spec.question,
         "outcome": spec.outcome,
         "primary_branch_id": spec.primary_branch_id,
@@ -833,7 +839,7 @@ def _write_package(root: Path, files: dict[str, bytes]) -> str:
         raise ValueError("Thesis package exceeds its file or byte budget")
     receipt = canonical_json(
         {
-            "format": FORMAT,
+            "format": LEGACY_FORMAT,
             "files": {name: _sha(raw) for name, raw in files.items()},
         }
     )
@@ -855,7 +861,9 @@ def write_thesis_package(
     workflow: AdaptiveWorkflow,
     spec: ThesisSynthesisSpec,
     *,
-    answer_schema: Path,
+    answer_schema: Path | None = None,
+    package_mode: Literal["general_research", "benchmark_schema_bound"] | None = None,
+    input_root: Path | None = None,
     open_artifact: OpenArtifact,
     aim_lifecycle: ThesisAimLifecycle | None = None,
     tier_a_executor: TierAExecutor | None = None,
@@ -864,6 +872,20 @@ def write_thesis_package(
     """Write the synthesis terminal artifacts from authorized, accepted evidence."""
     from .thesis_replay import replay_files
 
+    mode = package_mode or spec.package_mode
+    if mode or answer_schema is None:
+        return _write_v2(
+            root,
+            workflow,
+            spec,
+            answer_schema=answer_schema,
+            open_artifact=open_artifact,
+            mode=mode or "general_research",
+            input_root=input_root,
+            aim_lifecycle=aim_lifecycle,
+            tier_a_executor=tier_a_executor,
+            exploratory_executor=exploratory_executor,
+        )
     root = require_protected_storage(_canonical_path(root))
     schema_raw = read_bounded_file(_canonical_path(answer_schema), MAX_SCHEMA_BYTES)
     if _sha(schema_raw) != spec.answer_schema_sha256:
@@ -898,7 +920,7 @@ def write_thesis_package(
     if workflow.status()["revision"] != spec.expected_revision:
         raise OperationConflict("Thesis evidence changed before publication")
     return {
-        "format": FORMAT,
+        "format": LEGACY_FORMAT,
         "root_sha256": _write_package(root, files),
         "answer_status": validity["status"],
         "outcome": spec.outcome,
@@ -915,7 +937,7 @@ def _verify_files(root: Path, expected_root: str) -> set[str]:
     files = receipt.get("files") if isinstance(receipt, dict) else None
     if (
         not isinstance(receipt, dict)
-        or receipt.get("format") != FORMAT
+        or receipt.get("format") != LEGACY_FORMAT
         or not isinstance(files, dict)
         or len(files) > _MAX_FILES
     ):
@@ -939,16 +961,27 @@ def _verify_files(root: Path, expected_root: str) -> set[str]:
     return set(files)
 
 
-def verify_thesis_package(root: Path, expected_root: str) -> dict[str, Any]:
+def verify_thesis_package(
+    root: Path, expected_root: str, *, input_root: Path | None = None
+) -> dict[str, Any]:
     """Verify an immutable package against a separately retained root."""
     root = _canonical_path(root)
+    raw_receipt = read_bounded_file(root / THESIS_RECEIPT, _MAX_METADATA)
+    if _sha(raw_receipt) != expected_root:
+        raise ValueError(
+            "Thesis package differs from independently retained receipt root"
+        )
+    if decode_receipt_json(raw_receipt).get("format") == FORMAT:
+        from .thesis_package_v2 import verify_snapshot_package
+
+        return verify_snapshot_package(root, expected_root, input_root=input_root)
     paths = _verify_files(root, expected_root)
     manifest = decode_receipt_json(
         read_bounded_file(root / "provenance_manifest.json", _MAX_METADATA)
     )
     schema_raw = read_bounded_file(root / "answer_schema.json", MAX_SCHEMA_BYTES)
     if (
-        manifest["format"] != FORMAT
+        manifest["format"] != LEGACY_FORMAT
         or manifest["clinical_release_allowed"] is not False
         or _sha(schema_raw) != manifest["answer_schema_sha256"]
     ):
@@ -987,3 +1020,445 @@ def verify_thesis_package(root: Path, expected_root: str) -> dict[str, Any]:
         "root_sha256": expected_root,
         "scope": "package_consistency_with_retained_evidence",
     }
+
+
+def _all_v2_outputs(workflow, db, state):
+    tables = {}
+    forensic = {}
+    for step_id, node in sorted(state.nodes.items()):
+        current = state.outcome(step_id)
+        if not current or current["status"] != "succeeded":
+            continue
+        for port, item in current["outputs"].items():
+            is_forensic = (
+                node.operation_id == "donor_forensics"
+                and "json" in item["representation"]
+            )
+            if not is_forensic and item["representation"] not in {
+                "parquet",
+                JOINT_BH_INPUT,
+                "exploratory_parquet",
+            }:
+                continue
+            try:
+                selected = forensic if is_forensic else tables
+                selected[step_id, port] = _resolve_output(
+                    workflow, db, state, step_id, port
+                )
+            except OperationBlocked:
+                continue
+    return tables, forensic
+
+
+def _v2_snapshot(db, workflow, state, aims):
+    from devbench.analysis.scientific_review_holds import ReviewHoldLifecycle
+    from devbench.engine.epistemic_graph import validate_attribution
+    from devbench.engine.scientific_authority import _row
+    from devbench.mcp.literature import literature_audit
+
+    sid = workflow.lineage_id
+
+    def rows(table):
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name=?", (table,)
+        ).fetchone():
+            return []
+        cursor = db.execute(
+            f"SELECT * FROM {table} WHERE lineage_id=? ORDER BY rowid", (sid,)
+        )
+        columns = [c[0] for c in cursor.description]
+        return [dict(zip(columns, r, strict=True)) for r in cursor]
+
+    registered = rows("investigation_inputs")
+    privacy = rows("investigation_metadata")
+    epistemic = {r["aim_id"]: r for r in rows("aim_epistemic_state")}
+    for aim in aims["research_aims"]:
+        if row := epistemic.get(aim["aim_id"]):
+            aim.update(
+                {k: v for k, v in row.items() if k not in {"lineage_id", "aim_version"}}
+            )
+        research = aim.get("research_spec") or {}
+        aim["target_estimand"] = research.get("target_estimand") or aim.get("estimand")
+        aim.setdefault("inference_class", research.get("inference_class"))
+        aim.setdefault("epistemic_state", None)
+        for requirement in aim["requirement_sources"]:
+            if requirement["origin"] == "user_prespecified":
+                validate_attribution(
+                    db,
+                    sid,
+                    requirement["name"],
+                    requirement["value_sha256"],
+                    requirement["source_sha256"],
+                )
+    events = []
+    for row in db.execute(
+        """SELECT * FROM scientific_records WHERE lineage_id=? AND
+        json_extract(payload,'$.event') IN
+        ('benchmark_protocol_frozen','benchmark_protocol_receipt')
+        ORDER BY revision""",
+        (sid,),
+    ):
+        events.append({"sha256": row["sha256"], "record": _row(row)["record"]})
+    review_state = ReviewHoldLifecycle(workflow.authority, sid)._state(db)
+    lineage = rows("representation_vault")
+    versions = {row["version_id"]: row for row in lineage}
+    for name, (raw, _) in state.artifacts.items():
+        if name in versions:
+            versions[name]["parent_sha256"] = raw.get("parent_sha256")
+            versions[name]["measurement_history"] = raw.get("measurement_history", [])
+    tables, forensic = _all_v2_outputs(workflow, db, state)
+    return {
+        "registered": registered,
+        "privacy_floor": privacy[0]["privacy_floor"] if privacy else "private",
+        "lineage": lineage,
+        "edges": rows("dependency_edges"),
+        "branches": rows("branch_registry"),
+        "all_inputs": [
+            raw for raw, producer in state.artifacts.values() if producer is None
+        ],
+        "reviews": rows("critic_reviews"),
+        "holds": list(review_state["holds"].values()),
+        "review_history": review_state["history"],
+        "probes": rows("falsification_probes"),
+        "benchmarks": events,
+        "tables": tables,
+        "forensic_fields": list(forensic.values()),
+        "literature_audit": literature_audit(db, sid),
+        "basis": state.basis,
+    }
+
+
+def _v2_answer(spec, snapshot, answer_schema, open_artifact, artifacts):
+    from . import thesis_package_v2 as v2
+
+    answer = {}
+    if answer_schema is not None:
+        schema_raw = read_bounded_file(_canonical_path(answer_schema), MAX_SCHEMA_BYTES)
+        if _sha(schema_raw) != spec.answer_schema_sha256:
+            raise ValueError("Thesis answer schema digest mismatch")
+        artifacts[v2.SCHEMA_PATH] = schema_raw
+        answer, raw, _ = _assemble_answer(
+            spec, decode_receipt_json(schema_raw), snapshot, open_artifact
+        )
+        if raw is not None:
+            artifacts[v2.ANSWER_PATH] = raw
+    else:
+        for key, binding in snapshot["fields"].items():
+            value = extract_field(spec.fields[key], binding, open_artifact)
+            validate_gene_fields(
+                {key: value}, inferential_scope=binding.claim_scope in _INFERENCE
+            )
+            answer[key] = value
+
+    return answer
+
+
+def _vault_sources(snapshot, input_root, tier_a_executor):
+    sources = (
+        {}
+        if input_root is None
+        else {
+            r["sha256"]: _canonical_path(input_root) / r["sha256"]
+            for r in snapshot["lineage"]
+        }
+    )
+    if tier_a_executor:
+        for row in snapshot["lineage"]:
+            digest = row["sha256"]
+            for vault in (
+                tier_a_executor.training,
+                tier_a_executor.mounted_zarr,
+                tier_a_executor._outputs,
+            ):
+                if (candidate := vault.root / digest).exists():
+                    sources.setdefault(digest, candidate)
+                    break
+
+    return sources
+
+
+def _external_pointer(row, path, name=None):
+    from devharness_core.provenance import hash_artifact
+
+    actual = hash_artifact(path, max_entries=100_000)
+    digest = row["sha256"]
+    if actual["sha256"] != digest:
+        raise ValueError("Vault bytes differ from the registered digest")
+    if actual["size_bytes"] <= MAX_ARTIFACT_BYTES:
+        return None
+    entry = {
+        "version_id": row["version_id"],
+        "sha256": digest,
+        "byte_size": actual["size_bytes"],
+        "representation_class": row["representation_class"],
+        "hydration_protocol": "local_directory_keyed_by_sha256",
+    }
+    if name is not None:
+        entry["package_path"] = name
+    return entry
+
+
+def _source_matrices(snapshot, sources):
+    pointers = []
+    external = {}
+    for row in snapshot["lineage"]:
+        if row["representation_class"] in {
+            "derived_summary",
+            "metadata_only",
+            "reference_only",
+        }:
+            continue
+        if (path := sources.get(row["sha256"])) and path.exists():
+            if pointer := _external_pointer(row, path):
+                pointers.append(pointer)
+                external[row["sha256"]] = path
+        else:
+            raise ValueError(
+                "Matrix custody requires a local digest-keyed input source"
+            )
+    return pointers, external
+
+
+def _package_tables(snapshot, sources, artifacts, open_artifact):
+    from devbench.platform.adaptive_workflow_state import ArtifactVersion
+
+    pointers, external = _source_matrices(snapshot, sources)
+    table_index = []
+    table_bindings = [
+        ("tables", binding.artifact, binding.step_id)
+        for binding in snapshot["tables"].values()
+        if binding.artifact
+    ]
+    for release in snapshot["joint_publications"].values():
+        for aim_id, raw_output in release["outputs"].items():
+            table_bindings.append(
+                ("cross_aim_bh", ArtifactVersion.model_validate(raw_output), aim_id)
+            )
+    for area, artifact, step_id in table_bindings:
+        digest = artifact.sha256
+        name = f"results/{area}/{digest}.parquet"
+        if not any(row["path"] == name for row in table_index):
+            with open_artifact(artifact) as stream:
+                raw_table = stream.read(MAX_ARTIFACT_BYTES + 1)
+            if len(raw_table) <= MAX_ARTIFACT_BYTES:
+                if _sha(raw_table) != digest:
+                    raise ValueError("Thesis table differs from accepted receipt")
+                artifacts[name] = raw_table
+            else:
+                if digest not in sources:
+                    raise ValueError(
+                        "Large result table requires a local digest-keyed source"
+                    )
+                pointer = _external_pointer(
+                    {
+                        "sha256": digest,
+                        "version_id": artifact.version_id,
+                        "representation_class": "derived_summary",
+                    },
+                    sources[digest],
+                    name,
+                )
+                if pointer is None:
+                    raise ValueError("Large result table source size mismatch")
+                pointers.append(pointer)
+                external[digest] = sources[digest]
+        table_index.append({"step_id": step_id, "path": name, "sha256": digest})
+    return table_index, pointers, external
+
+
+def _write_v2(
+    root,
+    workflow,
+    spec,
+    *,
+    answer_schema,
+    open_artifact,
+    mode,
+    input_root,
+    aim_lifecycle,
+    tier_a_executor,
+    exploratory_executor,
+):
+    from . import thesis_package_v2 as v2
+    from .thesis_replay import replay_files
+    from .thesis_synthesis_evidence import _json_output
+
+    if mode not in {"general_research", "benchmark_schema_bound"} or (
+        mode == "benchmark_schema_bound"
+    ) != (answer_schema is not None and spec.answer_schema_sha256 is not None):
+        raise ValueError("Benchmark mode requires the exact bound answer schema")
+    if mode == "general_research" and (
+        answer_schema is not None or spec.answer_schema_sha256 is not None
+    ):
+        raise ValueError("General research mode cannot bind a benchmark schema")
+    root = require_protected_storage(_canonical_path(root))
+    with workflow._read_connection() as db:
+        snapshot = _snapshot(workflow, spec, aim_lifecycle, connection=db, v2=True)
+        # Existing replay capturers take a workflow reader. Bind every projection
+        # they request to this same transaction without mutating the live reader.
+        from copy import copy
+        from functools import partial
+
+        reader = copy(workflow)
+        reader._read_projection = partial(workflow._read_projection, connection=db)
+        replay, runtime = replay_files(
+            reader,
+            spec,
+            tier_a_executor,
+            joint_publications=snapshot["joint_publications"],
+            exploratory_executor=exploratory_executor,
+            v2=True,
+        )
+    figures, pairings = _figure_files(snapshot, open_artifact)
+    for pair in pairings:
+        pair.update(
+            image_sha256=_sha(figures[pair["image"]]),
+            data_sha256=_sha(figures[pair["numeric_sidecar"]]),
+        )
+    artifacts = {**figures, **replay}
+    index = decode_receipt_json(artifacts.pop(v2.INDEX))
+    parameters = decode_receipt_json(artifacts.pop(v2.PARAMETERS))
+    answer = _v2_answer(spec, snapshot, answer_schema, open_artifact, artifacts)
+    # Snapshot paths and current claim bindings come solely from the retained ledger.
+    aims = snapshot["aims"]
+    history = aims.pop("revision_history", [])
+    inventory = _design_summary(spec, snapshot)
+    inventory.update(
+        observed_inputs=snapshot["all_inputs"], registered_inputs=snapshot["registered"]
+    )
+    publications = snapshot["joint_publications"]
+    negative = read_negative_families(
+        snapshot["negative_primary_fields"], open_artifact
+    )
+    sources = _vault_sources(snapshot, input_root, tier_a_executor)
+    table_index, pointers, external = _package_tables(
+        snapshot, sources, artifacts, open_artifact
+    )
+    for i, release in enumerate(publications.values(), 1):
+        artifacts[f"results/cross_aim_bh/plan-{i:03d}.json"] = canonical_json(
+            release["plan"]
+        )
+    references = [
+        r
+        for r in snapshot["registered"]
+        if r["file_kind"] == "reference"
+        or r["investigation_role"]
+        in {"reference_atlas", "gene_set_collection", "ligand_receptor_resource"}
+    ]
+    findings = [
+        {
+            "field": k,
+            "value": v,
+            "statement": f"{k} recorded {len(v)} rows."
+            if isinstance(v, list)
+            else f"{k} recorded {canonical_json(v).decode()}.",
+        }
+        for k, v in answer.items()
+    ]
+    forensic = [
+        {
+            "receipt_sha256": field.receipt_sha256,
+            "artifact_sha256": field.artifact.sha256,
+            "report": _json_output(field.artifact, open_artifact),
+        }
+        for field in snapshot["forensic_fields"]
+        if field.artifact is not None
+    ]
+    records = {
+        v2.INDEX: index,
+        v2.PARAMETERS: parameters,
+        v2.PATHS["data_inventory_path"]: inventory,
+        v2.PATHS["aim_lifecycle_path"]: aims,
+        v2.HISTORY: history,
+        v2.PATHS["execution_dag_path"]: {
+            **snapshot["dag"],
+            "lineage_id": workflow.lineage_id,
+            "branches": snapshot["branches"],
+            "basis": snapshot["basis"],
+        },
+        v2.REFERENCES: {"references": references},
+        v2.PATHS["representation_lineage_path"]: {
+            "artifacts": snapshot["lineage"],
+            "edges": snapshot["edges"],
+            "external_large_artifacts": pointers,
+        },
+        v2.PATHS["forensics_report_path"]: {
+            "procedures": forensic,
+            "status": "recorded" if forensic else "no_receipt_recorded",
+        },
+        v2.PATHS["critic_reviews_path"]: {
+            "reviews": snapshot["reviews"],
+            "holds": snapshot["holds"],
+            "history": snapshot["review_history"],
+        },
+        v2.PATHS["falsification_probes_path"]: {"probes": snapshot["probes"]},
+        v2.PATHS["benchmark_comparisons_path"]: {"comparisons": snapshot["benchmarks"]},
+        v2.PATHS["literature_comparison_path"]: {
+            **snapshot["literature_audit"],
+            **(
+                {"adaptive_comparison": snapshot["literature"]}
+                if snapshot["literature"] is not None
+                else {}
+            ),
+        },
+        v2.FINDINGS: {
+            "findings": findings,
+            "fields": {
+                k: v.model_dump(mode="json") for k, v in snapshot["fields"].items()
+            },
+            "unavailable_fields": snapshot["missing"],
+            "tables": table_index,
+            "methods": snapshot["methods"],
+            "limitations": [u for u in spec.data_notes.get("unknowns", ())],
+        },
+    }
+    declaration = spec.model_dump(mode="json")
+    manifest = {
+        "lineage_id": workflow.lineage_id,
+        "ledger_revision": spec.expected_revision,
+        "adaptive_root_sha256": snapshot["adaptive_root_sha256"],
+        "package_mode": mode,
+        "question": spec.question,
+        "privacy_floor": snapshot["privacy_floor"],
+        "outcome": spec.outcome,
+        "requirement_sources": {
+            "synthesis": declaration["requirement_sources"],
+            "aims": {
+                a["aim_id"]: a["requirement_sources"] for a in aims["research_aims"]
+            },
+        },
+        "follow_up": declaration["follow_up"],
+        "figures": pairings,
+        "unavailable_figures": snapshot["absent"],
+        "runtime": runtime,
+        "negative_aim_families": negative,
+        "cross_aim_bh": publications,
+        "external_large_artifacts": pointers,
+    }
+    # Keep the revision fixed during publication, including its filesystem rename.
+    with workflow.ledger._database() as fence_db:
+        fence_db.execute("BEGIN IMMEDIATE")
+
+        def fence():
+            if (
+                workflow.authority._revision(fence_db, workflow.lineage_id)
+                != spec.expected_revision
+            ):
+                raise OperationConflict("Thesis evidence changed before publication")
+
+        seal = v2.write_snapshot_package(
+            root,
+            manifest=manifest,
+            records=records,
+            artifacts=artifacts,
+            revision_fence=fence,
+            external_sources=external,
+        )
+        v2.index_seal(
+            fence_db,
+            workflow.lineage_id,
+            spec.expected_revision,
+            seal["root_sha256"],
+            snapshot["literature_audit"],
+        )
+        return seal

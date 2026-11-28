@@ -24,6 +24,8 @@ from devharness_core.provenance import copy_artifact, hash_artifact
 from rna_kernels.canonical import canonical_json
 from rna_kernels.mounted_bulk import MAX_MATRIX_BYTES, MAX_PARQUET_BYTES
 from rna_kernels.numerical_equivalence import (
+    CROSS_ARCH,
+    SAME_ARCH,
     ReplayRuntime,
     verify_numerical_equivalence,
 )
@@ -197,6 +199,68 @@ def _capture_mounted_transport(executor, envelope, pipeline, saved):
     return raw, files, {"image_id": image_id, "platform": transport["platform"]}
 
 
+def _capture_source_summary(executor, result, spec, recipe, files):
+    if "image_id" not in recipe:
+        return
+    from devbench.engine.tier_a_executor import _RECORD_LIMIT, _read_record
+    from rna_kernels.mounted_bulk import MAX_SUMMARY_BYTES
+
+    io_record = _read_record(
+        executor._directory(result["attempt_id"]) / "io.json", _RECORD_LIMIT
+    )
+    digest = io_record["tool"]["result_sha256"]
+    recipe["source_summary_sha256"] = digest
+    recipe["package_versions"] = dict(KERNEL_VERSIONS)
+    recipe["alpha"] = (
+        spec.discovery_threshold if spec.discovery_threshold is not None else 0.05
+    )
+    if (executor._outputs.root / digest).is_file():
+        with executor._outputs.open(digest) as stream:
+            summary = stream.read(MAX_SUMMARY_BYTES + 1)
+        if (
+            len(summary) > MAX_SUMMARY_BYTES
+            or hashlib.sha256(summary).hexdigest() != digest
+        ):
+            raise ValueError("Mounted source summary differs from its accepted result")
+        recipe["source_summary_path"] = f"replay_bundle/requests/summary-{digest}.json"
+        files[recipe["source_summary_path"]] = summary
+
+
+def _freeze_scripts(workflow, spec, exploratory_executor, exploratory, files):
+    if not exploratory or exploratory_executor is None:
+        return
+    from .thesis_exploratory_replay import _material
+
+    def freeze_scripts(db):
+        if (
+            workflow.authority._revision(db, workflow.lineage_id)
+            != spec.expected_revision
+        ):
+            raise OperationConflict(
+                "Thesis replay requires its current ledger revision"
+            )
+        state = workflow._state(db)
+        for recipe in exploratory:
+            material = _material(
+                db, workflow, exploratory_executor, state, recipe["step_id"]
+            )
+            if material.recipe != recipe:
+                raise OperationConflict(
+                    "Tier B material differs from its captured recipe"
+                )
+            for path, key in (
+                (material.source, "source_sha256"),
+                (material.lock, "lock_sha256"),
+            ):
+                digest = recipe[key]
+                content = read_bounded_file(path, 16_000_000)
+                if hashlib.sha256(content).hexdigest() != digest:
+                    raise ValueError("Tier B frozen source or lock digest changed")
+                files[f"replay_bundle/tier2_scripts/{digest}"] = content
+
+    workflow._read_projection(freeze_scripts)
+
+
 def replay_files(
     workflow: AdaptiveWorkflow,
     spec: ThesisSynthesisSpec,
@@ -204,6 +268,7 @@ def replay_files(
     *,
     joint_publications: Mapping[str, Any] | None = None,
     exploratory_executor: ExploratoryOCI | None = None,
+    v2: bool = False,
 ) -> tuple[dict[str, bytes], dict[str, Any]]:
     from devbench.engine.tier_a_executor import TierAExecutor
     from devharness_controlled.native_contracts import (
@@ -246,6 +311,8 @@ def replay_files(
             if captured is None:
                 continue
             recipe, request, plan, method = captured
+            if v2:
+                _capture_source_summary(executor, result, spec, recipe, files)
             recipes.append(recipe)
             files[recipe["request_path"]] = request
             files[recipe["plan_path"]] = plan
@@ -255,6 +322,8 @@ def replay_files(
             workflow, executor, spec.expected_revision
         )
         files.update(captured_files)
+    if v2:
+        _freeze_scripts(workflow, spec, exploratory_executor, exploratory, files)
     selected = bind_mounted_releases(
         publications,
         {recipe["step_id"]: recipe for recipe in recipes},
@@ -286,7 +355,7 @@ def replay_files(
     locked.update(single_cell_kernel_images())
     files[_INDEX] = canonical_json(
         {
-            "format": _FORM,
+            "format": "devbench.thesis-mounted-replay/2" if v2 else _FORM,
             "target_comparison": (
                 "exact_artifact_bytes_same_architecture"
                 if single_cell or exploratory
@@ -442,6 +511,9 @@ def _run_recipe(
     recipe: dict[str, Any],
     *,
     recovered=None,
+    v2=False,
+    comparisons=None,
+    target_arch=None,
 ) -> str:
     output.mkdir(mode=0o700)
     stage = output / ".work"
@@ -456,19 +528,114 @@ def _run_recipe(
     request = read_bounded_file(root / recipe["request_path"], _MAX_REQUEST)
     if hashlib.sha256(request).hexdigest() != recipe["request_sha256"]:
         raise ValueError("Thesis replay request digest mismatch")
+    target_recipe = recipe
+    if v2:
+        if not compact:
+            target_recipe = _target_recipe(recipe, target_arch)
+        elif _cpu(recipe["platform"]) != _cpu(platform.machine()) or (
+            target_arch is not None and _cpu(target_arch) != _cpu(platform.machine())
+        ):
+            raise ValueError("Compact fits require their original architecture")
     if compact:
         replay_compact_fit(root, stage, request, recipe)
     else:
         (inputs / "request.json").write_bytes(request)
-        _replay_mounted_fit(stage, recipe)
+        _replay_mounted_fit(stage, target_recipe)
     genes = stage / "outputs" / "genes.parquet"
     digest = hash_bounded_file(genes, MAX_PARQUET_BYTES)
-    if digest != recipe["genes_sha256"]:
+    if v2 and not compact:
+        comparison = _compare_recipe(root, source, recipe, target_recipe, genes)
+        if not comparison["passed"]:
+            raise ValueError(
+                f"Mounted ADR-16 replay failed: {comparison['violations'][:3]}"
+            )
+        comparisons[recipe["step_id"]] = comparison
+    elif digest != recipe["genes_sha256"]:
         raise ValueError("Thesis replay did not reproduce the exact genes.parquet")
     genes.rename(output / "genes.parquet")
     (stage / "outputs" / "summary.json").rename(output / "summary.json")
     shutil.rmtree(stage)
     return digest
+
+
+def _cpu(value):
+    normalized = value.lower().removeprefix("linux/")
+    return {"aarch64": "arm64", "x86_64": "amd64"}.get(normalized, normalized)
+
+
+def _target_recipe(recipe, target_arch):
+    from devharness_controlled.native_contracts import KERNEL_LOCK
+
+    cpu = _cpu(target_arch or platform.machine())
+    original = _cpu(recipe["platform"])
+    if original == cpu:
+        return recipe
+    if {original, cpu} != {"arm64", "amd64"}:
+        raise ValueError("Cross-architecture replay requires a locked arm64/amd64 pair")
+    lock = read_bounded_json(KERNEL_LOCK, _MAX_REQUEST)
+    matches = {
+        pair["linux/" + cpu]
+        for pair in lock.values()
+        if isinstance(pair, dict)
+        and pair.get("linux/" + original) == recipe["image_id"]
+        and "linux/" + cpu in pair
+    }
+    if len(matches) != 1:
+        raise ValueError(
+            "Matching target architecture image is unavailable or ambiguous"
+        )
+    return {**recipe, "platform": "linux/" + cpu, "image_id": matches.pop()}
+
+
+def _compare_recipe(root, source, recipe, target_recipe, genes):
+    from rna_kernels.mounted_bulk import MAX_SUMMARY_BYTES
+
+    same = _cpu(recipe["platform"]) == _cpu(target_recipe["platform"])
+    target_bytes = read_bounded_file(genes, MAX_PARQUET_BYTES)
+    source_digest = recipe["genes_sha256"]
+    source_path = root / "results/tables" / (source_digest + ".parquet")
+    if not source_path.is_file():
+        source_path = source / source_digest
+    if same and hashlib.sha256(target_bytes).hexdigest() == source_digest:
+        # The externally sealed source SHA uniquely determines the original bytes.
+        source_bytes = target_bytes
+    else:
+        source_bytes = read_bounded_file(source_path, MAX_PARQUET_BYTES)
+        if hashlib.sha256(source_bytes).hexdigest() != source_digest:
+            raise ValueError("Mounted replay source table digest mismatch")
+    kwargs = {}
+    if not same:
+        summary_digest = recipe["source_summary_sha256"]
+        summary_path = (
+            root / recipe["source_summary_path"]
+            if recipe.get("source_summary_path")
+            else source / summary_digest
+        )
+        content = read_bounded_file(summary_path, MAX_SUMMARY_BYTES)
+        if hashlib.sha256(content).hexdigest() != summary_digest:
+            raise ValueError("Mounted replay source summary digest mismatch")
+        kwargs = {
+            "source_summary": json.loads(content),
+            "target_summary": read_bounded_json(
+                genes.parent / "summary.json", MAX_SUMMARY_BYTES
+            ),
+        }
+    return verify_numerical_equivalence(
+        source_bytes,
+        target_bytes,
+        mode=SAME_ARCH if same else CROSS_ARCH,
+        source_runtime=ReplayRuntime(
+            recipe["platform"],
+            recipe["image_id"],
+            recipe.get("package_versions", {}),
+            1,
+        ),
+        target_runtime=ReplayRuntime(
+            target_recipe["platform"], target_recipe["image_id"], KERNEL_VERSIONS, 1
+        ),
+        alpha=recipe["alpha"],
+        **kwargs,
+    )
 
 
 def _replay_mounted_fit(stage: Path, recipe: dict[str, Any]) -> None:
@@ -500,6 +667,7 @@ def replay_thesis_package(
     input_root: Path,
     allow_data_execution: bool = False,
     exploratory_owner: Path | None = None,
+    target_arch: str | None = None,
 ) -> dict[str, Any]:
     """Re-execute retained Tier A fits with exactly the captured local bytes."""
     from .thesis_qc_replay import qc_coordinator_identity, run_qc_derivations
@@ -509,16 +677,21 @@ def replay_thesis_package(
         raise PermissionError(
             "Numerical replay requires explicit data execution authority"
         )
-    verified = verify_thesis_package(root, expected_root)
+    verified = verify_thesis_package(root, expected_root, input_root=input_root)
     index = read_bounded_json(root / _INDEX, 1_000_000)
     single_cell = index.get("single_cell_steps", [])
     exploratory = index.get("exploratory_steps", [])
     qc_derivations = index.get("qc_derivations", [])
-    if index["format"] != _FORM or not (index["steps"] or single_cell or exploratory):
+    v2 = verified.get("format") == "devbench.adaptive-thesis/2"
+    mcp_steps = index.get("mcp_steps", []) if v2 else []
+    if index["format"] != ("devbench.thesis-mounted-replay/2" if v2 else _FORM) or not (
+        index["steps"] or single_cell or exploratory or mcp_steps
+    ):
         raise ValueError("No mounted numerical replay was captured")
     recipes = {recipe["step_id"]: recipe for recipe in index["steps"]}
     identities = [
-        recipe["step_id"] for recipe in (*index["steps"], *single_cell, *exploratory)
+        recipe["step_id"]
+        for recipe in (*index["steps"], *single_cell, *exploratory, *mcp_steps)
     ]
     if len(set(identities)) != len(identities):
         raise ValueError("Thesis replay contains duplicate steps")
@@ -526,7 +699,14 @@ def replay_thesis_package(
     releases = bind_mounted_releases(manifest.get("cross_aim_bh", {}), recipes)
     if list(releases) != index.get("cross_aim_bh", []):
         raise ValueError("Thesis replay does not bind the complete pooled family")
-    if releases and index.get("cross_aim_coordinator") != coordinator_identity():
+    coordinator = index.get("cross_aim_coordinator")
+    actual_coordinator = coordinator_identity()
+    portable_pool = (
+        v2
+        and coordinator
+        and coordinator.get("packages") == actual_coordinator["packages"]
+    )
+    if releases and coordinator != actual_coordinator and not portable_pool:
         raise ValueError("Joint BH replay requires its recorded coordinator runtime")
     if qc_derivations and index.get("qc_coordinator") != qc_coordinator_identity():
         raise ValueError("QC replay requires its recorded coordinator runtime")
@@ -548,15 +728,34 @@ def replay_thesis_package(
         recovered,
     )
     digests = {}
+    comparisons: dict[str, Any] = {}
     fitted_files = {}
     for position, recipe in enumerate(index["steps"], start=1):
         fitted = destination / f"fit-{position:03d}"
-        digest = _run_recipe(root, fitted, source, recipe, recovered=recovered)
+        if v2:
+            digest = _run_recipe(
+                root,
+                fitted,
+                source,
+                recipe,
+                recovered=recovered,
+                v2=True,
+                comparisons=comparisons,
+                target_arch=target_arch,
+            )
+        else:
+            digest = _run_recipe(root, fitted, source, recipe, recovered=recovered)
         digests[recipe["step_id"]] = digest
         fitted_files[recipe["step_id"]] = fitted / "genes.parquet"
     pooled = {
         identity: replay_mounted_release(
-            release, root, destination, recipes, fitted_files
+            release,
+            root,
+            destination,
+            recipes,
+            fitted_files,
+            comparisons=comparisons,
+            input_root=source,
         )
         for identity, release in releases.items()
     }
@@ -571,9 +770,18 @@ def replay_thesis_package(
         recovered=recovered,
     )
     custom = _replay_exploratory_steps(destination, exploratory_plans)
+    mcp, daemon_pools = _replay_mcp(
+        root, source, destination, mcp_steps, exploratory_owner
+    )
+    all_pooled = _require_pooled_inventory(manifest, pooled, daemon_pools, v2)
+    exact = bool(digests) and all(
+        digest == recipes[step]["genes_sha256"] for step, digest in digests.items()
+    )
     return {
         **verified,
-        **({"exact_genes_parquet_match": True} if digests else {}),
+        **({"mcp_steps": mcp} if mcp else {}),
+        **({"numerical_equivalence": comparisons} if comparisons else {}),
+        **({"exact_genes_parquet_match": exact} if digests else {}),
         "steps": digests,
         **(
             {"exact_single_cell_artifacts_match": True, "single_cell_steps": cells}
@@ -591,11 +799,33 @@ def replay_thesis_package(
             else {}
         ),
         **(
-            {"exact_pooled_parquet_match": True, "cross_aim_bh": pooled}
-            if pooled
+            {
+                "exact_pooled_parquet_match": all(
+                    out == releases[key].outputs[aim].sha256
+                    for key, outputs in pooled.items()
+                    for aim, out in outputs.items()
+                ),
+                "cross_aim_bh": all_pooled,
+            }
+            if all_pooled
             else {}
         ),
     }
+
+
+def _require_pooled_inventory(manifest, pooled, daemon_pools, v2):
+    all_pooled = {**pooled, **daemon_pools}
+    if v2 and set(all_pooled) != set(manifest.get("cross_aim_bh", {})):
+        raise ValueError("Numerical replay omitted a declared joint release")
+    return all_pooled
+
+
+def _replay_mcp(root, source, destination, steps, owner):
+    if not steps:
+        return {}, {}
+    from devbench.mcp.package_replay import replay_mcp_steps
+
+    return replay_mcp_steps(root, source, destination, steps, owner)
 
 
 def _prepare_exploratory_steps(owner, manifest, recipes):
@@ -604,7 +834,9 @@ def _prepare_exploratory_steps(owner, manifest, recipes):
     if owner is None:
         raise PermissionError("Tier B replay requires its local owner")
     return prepare_exploratory_replay(
-        owner, manifest["execution_dag"]["lineage_id"], recipes
+        owner,
+        manifest.get("lineage_id") or manifest["execution_dag"]["lineage_id"],
+        recipes,
     )
 
 
@@ -662,6 +894,7 @@ def main(argv: list[str] | None = None) -> None:
         "--output", type=Path, help="Fresh canonical absolute output directory"
     )
     parser.add_argument("--allow-data-execution", action="store_true")
+    parser.add_argument("--target-arch", choices=["arm64", "amd64"])
     parser.add_argument(
         "--tier-b-owner", type=Path, help="Live local Tier B method and ledger root"
     )
@@ -679,8 +912,11 @@ def main(argv: list[str] | None = None) -> None:
             input_root=args.input_root,
             allow_data_execution=True,
             exploratory_owner=args.tier_b_owner,
+            target_arch=args.target_arch,
         )
-    elif any(specified) or args.tier_b_owner is not None:
+    elif (
+        any(specified) or args.tier_b_owner is not None or args.target_arch is not None
+    ):
         parser.error(
             "Numerical replay requires --input-root, --output "
             "and --allow-data-execution"

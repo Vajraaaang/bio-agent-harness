@@ -25,9 +25,65 @@ def _open_member(artifact: ArtifactVersion, opener: OpenMember):
         yield checked
 
 
+@contextmanager
+def _native_member(artifact, opener):
+    import hashlib
+
+    import pyarrow.parquet as pq
+
+    if artifact.representation != JOINT_BH_INPUT or artifact.permitted_uses:
+        raise PermissionError("A native joint member requires sealed receipt custody")
+    with opener(artifact) as stream:
+        if not 0 < stream.seek(0, 2) <= 256 * 1024**2:
+            raise ValueError("Native member exceeds its byte limit")
+        stream.seek(0)
+        if hashlib.file_digest(stream, "sha256").hexdigest() != artifact.sha256:
+            raise ValueError("Native joint member bytes changed")
+        stream.seek(0)
+        with pq.ParquetFile(
+            stream,
+            thrift_string_size_limit=65536,
+            thrift_container_size_limit=16384,
+            arrow_extensions_enabled=False,
+        ) as reader:
+            meta = reader.metadata
+            if (
+                not 0 < meta.num_rows <= 100_000
+                or sum(
+                    meta.row_group(i).total_byte_size
+                    for i in range(meta.num_row_groups)
+                )
+                > 256 * 1024**2
+            ):
+                raise ValueError("Native joint table exceeds its decoded limit")
+            names = reader.schema_arrow.names
+            feature = next(
+                (k for k in ("hypothesis_id", "feature_id", "gene_id") if k in names),
+                None,
+            )
+            if not feature or "p_value" not in names or len(set(names)) != len(names):
+                raise ValueError(
+                    "Native table lacks an unambiguous attempted hypothesis inventory"
+                )
+            yield reader, feature
+
+
 def read_probabilities(
-    artifact: ArtifactVersion, opener: OpenMember, *, family_sha256: str
+    artifact: ArtifactVersion,
+    opener: OpenMember,
+    *,
+    family_sha256: str,
+    generic: bool = False,
 ) -> tuple[tuple[str, float | None], ...]:
+    if generic:
+        with _native_member(artifact, opener) as (reader, feature):
+            return tuple(
+                (row[feature], row["p_value"])
+                for batch in reader.iter_batches(
+                    columns=[feature, "p_value"], batch_size=2048, use_threads=False
+                )
+                for row in batch.to_pylist()
+            )
     with _open_member(artifact, opener) as (reader, footer):
         if footer["family_sha256"] != family_sha256:
             raise ValueError("Joint BH member differs from the compiled family")
@@ -54,10 +110,43 @@ def encode_pooled_table(
     adjusted: Sequence[JointBHRow],
     *,
     publication_sha256: str,
+    procedure: str | None = None,
+    generic: bool = False,
 ) -> bytes:
     import pyarrow as pa
     import pyarrow.parquet as pq
 
+    if generic:
+        with _native_member(artifact, opener) as (reader, feature):
+            data = reader.read(use_threads=False)
+            if data[feature].to_pylist() != [row.gene_id for row in adjusted]:
+                raise ValueError("Native pooled inventory differs from the frozen rows")
+            names = set(data.schema.names)
+            data = data.drop_columns(
+                sorted(
+                    names
+                    & {
+                        "q_value",
+                        "q",
+                        "padj",
+                        "adjusted_p_value",
+                        "q_local",
+                        "q_budget",
+                    }
+                )
+            )
+            data = data.append_column(
+                "q_value", pa.array([r.q_value for r in adjusted], type=pa.float64())
+            )
+            metadata = {
+                **(data.schema.metadata or {}),
+                b"devbench.joint": canonical_json(
+                    {"procedure": procedure, "publication_sha256": publication_sha256}
+                ),
+            }
+            sink = pa.BufferOutputStream()
+            pq.write_table(data.replace_schema_metadata(metadata), sink)
+            return sink.getvalue().to_pybytes()
     with _open_member(artifact, opener) as (reader, footer):
         original = reader.schema_arrow
         fields = [field for field in original if field.name not in _LOCAL_ADJUSTMENTS]
@@ -67,7 +156,7 @@ def encode_pooled_table(
                 _METADATA: canonical_json(
                     {
                         **footer,
-                        "multiplicity_method": "cross_aim_bh",
+                        "multiplicity_method": procedure or "cross_aim_bh",
                         "multiplicity_sha256": publication_sha256,
                     }
                 )

@@ -242,8 +242,16 @@ def execute_bulk(jobs, rid, plan, bindings, output_dir, stage, image):
     from .registry_execution import _dispatch
 
     request, family = _request(jobs, plan, bindings, stage)
+    observed = {}
     sha = _dispatch(
-        jobs, rid, plan, stage, canonical(request), "rna_kernels.mounted_bulk", image
+        jobs,
+        rid,
+        plan,
+        stage,
+        canonical(request),
+        "rna_kernels.mounted_bulk",
+        image,
+        observed=observed,
     )
     outputs = stage / "outputs"
     summary = json.loads(read_bounded_file(outputs / "summary.json", MAX_SUMMARY_BYTES))
@@ -268,6 +276,24 @@ def execute_bulk(jobs, rid, plan, bindings, output_dir, stage, image):
         outputs / "genes.parquet", output_dir / "genes.parquet", summary["genes_sha256"]
     )
     _verify_parquet(table["path"], summary, family)
+    # Keep the verified worker request and summary before the OCI staging area
+    # is removed. The terminal manifest binds this metadata to the output bytes.
+    from devharness_controlled.native_contracts import KERNEL_VERSIONS
+
+    replay = {
+        **observed,
+        "request": request,
+        "request_sha256": sha,
+        "summary": summary,
+        "genes_sha256": summary["genes_sha256"],
+        "package_versions": dict(KERNEL_VERSIONS),
+        "inputs": {
+            request["expression"]: request["expression_sha256"],
+            "metadata.csv": request["metadata_sha256"],
+            "family.json": request["family_sha256"],
+        },
+    }
+    table["mounted_replay"] = replay
     files = {"statistics": table}
     sensitivity = summary.get("rank_sensitivity") or {}
     if sensitivity.get("artifact_sha256"):

@@ -220,9 +220,13 @@ def _kernel_pins(monkeypatch):
     monkeypatch.setattr(registry, "select_image", lambda *a, **kw: "sha256:" + "b" * 64)
 
 
-def _study(ctx, axis="B7", external_sid=None, *, assess_retention=True):
-    aid = "replicate" if external_sid else "aim"
-    prefix = "external-" if external_sid else ""
+def _cohort_prefix(aid):
+    return {"aim": "", "replicate": "external-"}.get(aid, aid + "-")
+
+
+def _cohort_aim(ctx, axis="B7", external_sid=None, *, aim_id=None, large=False):
+    aid = aim_id or ("replicate" if external_sid else "aim")
+    prefix = _cohort_prefix(aid)
     path = ctx.input_root / (prefix + "cohort.h5ad")
     data = _cohort()
     data.obs["donor_id"] = [f"{prefix}d{i // 2}" for i in range(16)]
@@ -238,6 +242,10 @@ def _study(ctx, axis="B7", external_sid=None, *, assess_retention=True):
         "g1" if k == "gene_0" else "g2" if k == "gene_1" else k for k in data.var_names
     ]
     data.var["ruvg_negative_control"] = data.var_names == "g2"
+    if large:
+        import numpy as np
+
+        data.uns["synthetic_instrument_readings"] = np.zeros(16_010_000, dtype="uint8")
     data.write_h5ad(path)
     args = _admission(path)
     args["provenance_declaration"].update(biological_unit="donor_id", assay="bulk")
@@ -285,9 +293,18 @@ def _study(ctx, axis="B7", external_sid=None, *, assess_retention=True):
             "requirement_sources": [],
         },
     )
+    return reg, aim
+
+
+def _study(ctx, axis="B7", external_sid=None, *, assess_retention=True, approved=None):
+    reg, aim = approved or _cohort_aim(ctx, axis, external_sid)
     sid = reg["session_id"]
-    _call(ctx, sid, "propose_aim", definition=aim.model_dump(mode="json"))
-    _call(ctx, sid, "approve_aim", aim_id=aid)
+    aid = aim.aim_id
+    prefix = _cohort_prefix(aid)
+    ref = reg["artifact"]
+    if approved is None:
+        _call(ctx, sid, "propose_aim", definition=aim.model_dump(mode="json"))
+        _call(ctx, sid, "approve_aim", aim_id=aid)
     args = {**_audit_plan(reg), "aim_id": aid}
     _freeze(ctx, args)
     exp = _freeze(ctx, {**args, "epistemic_purpose": "exploratory"})
@@ -357,7 +374,7 @@ def _comparison(ctx, reg, args, axis="B7"):
         aim_id=aid,
     )
     source = ctx.workspace / "fixture-truth.csv"
-    prefix = "external-" if aid == "replicate" else ""
+    prefix = _cohort_prefix(aid)
     source.write_text(
         "item_id,unit_id,partition,truth,x\n"
         "f1,fit1,fit,1,-1\nf2,fit2,fit,1,1\na,tr1,training,4,2\nb,tr2,training,9,3\n"
@@ -533,18 +550,30 @@ def _comparison(ctx, reg, args, axis="B7"):
 
 
 def _primary(
-    control, monkeypatch, axis="B7", marker="not_cluster_markers", external_sid=None
+    control,
+    monkeypatch,
+    axis="B7",
+    marker="not_cluster_markers",
+    external_sid=None,
+    *,
+    approved=None,
+    joint_specification=None,
 ):
     from devbench.analysis.falsification_probes import applicable_probes
 
     _kernel_pins(monkeypatch)
-    reg, args, diag, pre = _study(control, axis, external_sid)
+    reg, args, diag, pre = _study(control, axis, external_sid, approved=approved)
     sid = reg["session_id"]
     branch, selected = _comparison(control, reg, args, axis)
     primary = _freeze(
         control,
         {
             **args,
+            **(
+                {"joint_specification": joint_specification}
+                if joint_specification
+                else {}
+            ),
             "epistemic_purpose": "confirmatory",
             "kernel": selected,
             "branch_id": branch,
@@ -646,6 +675,10 @@ def _assess_null(control, sid, diag, primary):
     ],
 )
 def test_full_mcp_gates_and_receipts(control, monkeypatch, origin):
+    _adjudicated_study(control, monkeypatch, origin)
+
+
+def _adjudicated_study(control, monkeypatch, origin, after_close=None):
     sid, diag, primary, reviewed = _primary(control, monkeypatch)
     assert reviewed["status"] == "passed", reviewed
     fit, outcome = _fit(control, sid, primary)
@@ -734,6 +767,8 @@ def test_full_mcp_gates_and_receipts(control, monkeypatch, origin):
         released["selection_conditional"]
         and len(released["selection_receipt_sha256"]) == 64
     )
+    if after_close:
+        after_close(control, sid, released)
     if corroboration:
         from devbench.engine.epistemic_graph import propagate_invalidation
 

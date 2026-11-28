@@ -236,6 +236,8 @@ def verify_confirmatory_evidence(db, lineage, aim_id, version, ref):
     )
     if plan["branch_kind"] != "primary" or plan["execution_lane"] != "tier1_curated":
         raise _blocked()
+    if plan.get("joint_family_id"):
+        evidence = _joint_source_evidence(db, lineage, plan, evidence)
     binding = {"aim_id": aim_id, "aim_version": version, "evidence.plan_sha256": sha}
     start = _event(db, lineage, "epistemic_transition", {**binding, "to": "E5"})
     end = _event(
@@ -255,3 +257,50 @@ def verify_confirmatory_evidence(db, lineage, aim_id, version, ref):
     if receipt["probability_bounds_status"] != "verified":
         raise _blocked()
     return _archive(db, lineage, plan, receipt, evidence.artifact_sha256)
+
+
+def _joint_source_evidence(db, sid, plan, citation):
+    from devbench.engine.epistemic_graph import invalidation_record
+    from devbench.platform.thesis_joint_bh import read_joint_event
+    from devbench.platform.thesis_joint_bh_release import _decode_release
+
+    row = db.execute(
+        """SELECT record_id FROM scientific_records WHERE lineage_id=?
+        AND json_extract(payload,'$.event')='thesis_joint_bh_result'
+        AND json_extract(payload,'$.state_sha256')=?""",
+        (sid, citation.receipt_sha256),
+    ).fetchone()
+    if row is None:
+        raise _blocked()
+    event = read_joint_event(db, sid, row[0])
+    release = _decode_release(event)
+    aim = plan["aim_id"]
+    stale = invalidation_record(db, sid, "joint_bh_family", release.family_id)
+    if (
+        release.family_id != plan["joint_family_id"]
+        or aim not in release.outputs
+        or release.outputs[aim].sha256 != citation.artifact_sha256
+        or stale
+        and stale["revision"] > event["revision"]
+    ):
+        raise _blocked()
+    ref = release.outputs[aim]
+    file = db.execute(
+        "SELECT path,ref_json FROM mcp_artifacts WHERE session_id=? AND artifact_id=? "
+        "AND sha256=? AND status='current'",
+        (sid, ref.version_id, ref.sha256),
+    ).fetchone()
+    if (
+        not file
+        or hash_bounded_file(Path(file[0]), json.loads(file[1])["size_bytes"])
+        != ref.sha256
+    ):
+        raise _blocked()
+    source = next(s for s in release.sources if s.aim_id == aim)
+    if source.step_id != citation.step_id:
+        raise _blocked()
+    return AimEvidence(
+        step_id=source.step_id,
+        receipt_sha256=source.receipt_sha256,
+        artifact_sha256=source.artifact_sha256,
+    )

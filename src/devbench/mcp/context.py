@@ -263,6 +263,10 @@ class ControlPlane:
                 (sid, aid),
             ).fetchone()
         )
+        from .joint_multiplicity import protected_member
+
+        if protected_member(record, sid):
+            raise OperationBlocked("thesis_joint_bh_member_unpublished")
         if sha is not None and sha != record["ref"]["sha256"]:
             raise OperationBlocked("plan_identity_mismatch")
         if record["status"] != "current" and not (
@@ -343,19 +347,21 @@ class ControlPlane:
         check_embargo(db, digests)
 
     def handoff(self, sid, private=False):
-        origin = self.studio_url
+        from devbench.daemon.handoff import loopback_origin
+
+        origin = (self.studio_url or "").rstrip("/")
+        if not loopback_origin(origin):
+            origin = None
         if private and not self.offline_only:
             origin = None
-        url = (
-            origin.rstrip("/") + "/?session_id=" + sid + "&view=workflows"
-            if origin
-            else None
-        )
+        path = f"/?session_id={sid}&view=workflows" if sid else "/"
+        url = origin + path if origin else None
         return {
             "studio_url": url,
             "launch_hint": "devbench workbench --workspace <workspace> "
             "--input-root <input-root> "
-            "--offline-only --enable-scientific --allow-data-execution"
+            "--offline-only --no-auto-browser "
+            "--enable-scientific --allow-data-execution"
             if private
             else None,
         }
@@ -445,6 +451,10 @@ class ControlPlane:
             db.execute("INSERT OR IGNORE INTO mcp_private_digests VALUES (?)", (sha,))
 
     def check_source(self, db, sid, sha):
+        from .joint_multiplicity import seal_denied
+
+        if seal_denied(db, sha):
+            raise OperationBlocked("thesis_joint_bh_member_unpublished")
         self.check_embargo([sha], db)
         found = False
         for row in db.execute(
