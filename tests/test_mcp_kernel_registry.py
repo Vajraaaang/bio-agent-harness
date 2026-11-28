@@ -231,9 +231,77 @@ def test_bulk_routes_freeze_scale_validate_family_and_bind_outputs(workspace_tmp
     assert result["files"]["statistics"]["format"] == "parquet"
 
 
+def _retain_b10_comparison(authority, db, sid, model_id, input_sha):
+    from devbench.core.scientific_types import content_sha256
+
+    def retain(state):
+        sha = content_sha256(state)
+        authority._append_execution_record(
+            db,
+            sid,
+            {
+                "kind": "execution_event",
+                "record_id": "perturbation-benchmark-" + sha,
+                "event": "perturbation_benchmark_evidence",
+                "state": state,
+                "state_sha256": sha,
+            },
+        )
+        return sha
+
+    scores = {model_id: 0.4, "additive_linear": 0.5, "control_mean": 0.8}
+    protocol = {
+        "stage": "E4",
+        "input_sha256": input_sha,
+        "candidates": list(scores),
+        "split_unit": "donor",
+        "training_units": ["d1"],
+        "evaluation_units": ["d2"],
+        "metric": "rmse",
+    }
+    plan_sha = retain(protocol)
+    runs = {
+        method: retain(
+            {
+                "status": "completed",
+                "method": method,
+                "plan_sha256": plan_sha,
+                "input_sha256": input_sha,
+            }
+        )
+        for method in scores
+    }
+    eval_sha = retain(
+        {
+            "status": "completed",
+            "plan_sha256": plan_sha,
+            "executions": runs,
+            "scores": scores,
+            "metric": "rmse",
+        }
+    )
+    return {
+        **{k: v for k, v in protocol.items() if k != "candidates"},
+        "model_id": model_id,
+        "frozen_plan_sha256": plan_sha,
+        "predictor_run_sha256": runs[model_id],
+        "predictor_score": scores[model_id],
+        "additive_linear_run_sha256": runs["additive_linear"],
+        "additive_linear_score": scores["additive_linear"],
+        "control_mean_run_sha256": runs["control_mean"],
+        "control_mean_score": scores["control_mean"],
+        "evaluation_sha256": eval_sha,
+    }
+
+
 @pytest.mark.wal
+@pytest.mark.parametrize(
+    ("axis", "has_comparison"),
+    [("B_OPEN", False), ("B10", False), ("B10", True)],
+    ids=["open", "b10-missing-comparison", "b10-verified-comparison"],
+)
 def test_workspace_promotion_binds_independent_evidence_and_signed_scope(
-    workspace_tmp_path, monkeypatch
+    workspace_tmp_path, monkeypatch, axis, has_comparison
 ):
     from devbench.daemon.supervisor import Supervisor
     from devbench.mcp import approval, planning, registry_promotions
@@ -306,7 +374,7 @@ def test_workspace_promotion_binds_independent_evidence_and_signed_scope(
             "method_version_id": version,
             "input_ports": {"expression": "count_1_raw_counts"},
             "parameter_schema": schema,
-            "capability_axes": ["B_OPEN"],
+            "capability_axes": [axis],
             "calibrated_regimes": ["synthetic-fixture"],
             "evidence": {},
         }
@@ -327,7 +395,13 @@ def test_workspace_promotion_binds_independent_evidence_and_signed_scope(
                 "deterministic_verification_passed": True,
             },
         }
+        second_data = b"gene,c,d\ny,3,4\n"
+        second_sha = hashlib.sha256(second_data).hexdigest()
         with ctx.authority.daemon_transaction() as db:
+            if has_comparison:
+                proof["independent_review"]["perturbation_comparison"] = (
+                    _retain_b10_comparison(ctx.authority, db, sid, version, second_sha)
+                )
             for event, observations in proof.items():
                 state = {
                     "method_version_id": version,
@@ -385,10 +459,8 @@ def test_workspace_promotion_binds_independent_evidence_and_signed_scope(
             promoted["calibration_status"] == "uncalibrated_L1"
             and not promoted["calibrated_regimes"]
         )
-        second_data = b"gene,c,d\ny,3,4\n"
         second_path = inputs / "other.csv"
         second_path.write_bytes(second_data)
-        second_sha = hashlib.sha256(second_data).hexdigest()
         second_ref = {
             **ref,
             "artifact_id": "counts-" + second_sha,
@@ -429,10 +501,19 @@ def test_workspace_promotion_binds_independent_evidence_and_signed_scope(
             },
         }
         del run_request["exploratory_code"]
+        confirmatory = {**run_request, "epistemic_purpose": "confirmatory"}
+        if axis == "B10":
+            if has_comparison:
+                registry_promotions.require_b10_comparison(
+                    ctx, confirmatory, confirmatory
+                )
+            else:
+                with pytest.raises(OperationBlocked, match="scientific_refusal"):
+                    registry_promotions.require_b10_comparison(
+                        ctx, confirmatory, confirmatory
+                    )
         with pytest.raises(OperationBlocked, match="scientific_refusal"):
-            planning.freeze_analysis_plan(
-                ctx, {**run_request, "epistemic_purpose": "confirmatory"}
-            )
+            planning.freeze_analysis_plan(ctx, confirmatory)
         run_plan = planning.freeze_analysis_plan(ctx, run_request)
         assert run_plan["runtime_pin"]["oci_image_digest"] == image
         if live:

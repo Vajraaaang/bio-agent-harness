@@ -249,6 +249,7 @@ def require_b10_comparison(ctx, plan, step):
     descriptor, source = workspace_kernels(ctx, sid)[
         kernel["kernel_id"], kernel["version"]
     ]
+    promo_sid = source["session_id"]
     inputs = step.get("input_bindings", plan["input_bindings"])
     expr = inputs.get("expression") or inputs.get("counts")
     if not expr:
@@ -257,7 +258,7 @@ def require_b10_comparison(ctx, plan, step):
     def verify(db):
         review = _evidence(
             db,
-            sid,
+            promo_sid,
             source["script_sha256"],
             descriptor["evidence"]["independent_review"],
             "independent_review",
@@ -265,14 +266,14 @@ def require_b10_comparison(ctx, plan, step):
         packet = review.get("perturbation_comparison")
         if not packet:
             raise OperationBlocked("scientific_refusal")
-        comparison = PerturbationComparison.model_validate(packet)
+        comparison = PerturbationComparison.model_validate_json(canonical(packet))
 
         def resolve(sha):
             # Record IDs are allocated by the out-of-band evaluator, scoped to
             # the reviewed method version and lineage. Never read request data.
             row = db.execute(
                 "SELECT * FROM scientific_records WHERE lineage_id=? AND record_id=?",
-                (sid, "perturbation-benchmark-" + sha),
+                (promo_sid, "perturbation-benchmark-" + sha),
             ).fetchone()
             if row is None:
                 return None

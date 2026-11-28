@@ -398,3 +398,163 @@ def test_implicit_velocity_gate_blocks_before_fitting_and_preserves_ancestry():
     assert not uses_velocity_axis(
         "scrna_tradeseq", {"pseudotime_key": "diffusion_pseudotime"}
     )
+
+
+@pytest.fixture
+def trajectory_review(workspace_tmp_path):
+    from functools import partial
+    from types import SimpleNamespace
+
+    from devbench.core.rna_answerability import (
+        AnswerabilityRequest,
+        AttestedMeasurement,
+        DesignEvidence,
+        RuntimeEvidence,
+    )
+    from devbench.mcp.registry_m2_wave4 import verify_trajectory_evidence
+    from devbench.platform.thesis_aims import ThesisAimLifecycle
+    from devbench.platform.thesis_workflow import ThesisWorkflow
+    from devharness_controlled.native_contracts import TRAJECTORY_KERNEL_IMAGES
+    from tests.test_thesis_aims import _aim, _approve
+    from tests.test_tier_a_donor_trajectory import _trajectory_step
+
+    sources, _ = _sources(workspace_tmp_path / "dataset", {"intent": "confirmatory"})
+    flow, executor, step, pins = _trajectory_step(
+        workspace_tmp_path, TRAJECTORY_KERNEL_IMAGES["linux/arm64"], sources
+    )
+    evidence = _candidate_evidence(sources)
+    orthogonal = workspace_tmp_path / "corroboration.json"
+    orthogonal.write_text(
+        json.dumps(
+            {
+                "format": "devbench.trajectory-corroboration/1",
+                "kind": "lineage_tracing",
+                "expression_sha256": evidence.normalized_expression_sha256,
+                "coordinates_sha256": evidence.coordinates_sha256,
+                "evidence_receipt_sha256": evidence.independence_receipt_sha256,
+            }
+        )
+    )
+    evidence = evidence.model_copy(
+        update={"independence_receipt_sha256": source_digest(orthogonal)}
+    )
+    review = workspace_tmp_path / "trajectory-evidence.json"
+    review.write_text(evidence.model_dump_json())
+    paths = {
+        "expression": sources["trajectory_expression"],
+        "coordinates": sources["trajectory_coordinates"],
+        "trajectory_evidence": review,
+        "orthogonal_corroboration": orthogonal,
+    }
+    measurements = (
+        AttestedMeasurement(
+            kind="normalized_expression",
+            artifact_sha256=evidence.normalized_expression_sha256,
+            receipt_sha256=evidence.normalization_receipt_sha256,
+            feature_axis_sha256=evidence.feature_axis_sha256,
+            observation_axis_sha256="a" * 64,
+        ),
+        AttestedMeasurement(
+            kind="inferred_pseudotime",
+            artifact_sha256=evidence.coordinates_sha256,
+            receipt_sha256=evidence.axis_receipt_sha256,
+            observation_axis_sha256="a" * 64,
+        ),
+    )
+    design = DesignEvidence(
+        biological_unit="donor",
+        receipt_sha256=evidence.design_receipt_sha256,
+        observation_axis_sha256="a" * 64,
+        estimability="estimable",
+        independent_units_per_group=(8, 8),
+    )
+    runtime = RuntimeEvidence(
+        question="donor_trajectory",
+        tier="tier_a",
+        operation_id="fit_donor_trajectory",
+        runtime_sha256=executor.environment_sha256,
+    )
+    lifecycle = ThesisWorkflow(
+        flow.ledger,
+        flow.lineage_id,
+        verify_attestation=lambda db, item: item
+        in (*measurements, design, runtime, evidence),
+    )
+    bind = partial(
+        lifecycle.bind_step,
+        step,
+        aim_id="trajectory",
+        request=AnswerabilityRequest(
+            family_id=7,
+            question="donor_trajectory",
+            assay="single_nucleus_rna_seq",
+            entry_point="annotated_object",
+        ),
+        measurements=measurements,
+        design=design,
+        runtime=runtime,
+        trajectory_evidence=evidence,
+        backend_id=executor.backend_id,
+    )
+    definition = _aim(
+        "trajectory",
+        kind="confirmatory",
+        input_sha256s=tuple(pins.values()),
+        evaluation_sha256s=[evidence.normalized_expression_sha256],
+        multiplicity={
+            "family_id": "trajectory-testing",
+            "aim_ids": ["trajectory"],
+            "hypotheses_sha256": evidence.hypotheses_sha256(),
+            "fdr": 0.05,
+        },
+    )
+    aims = ThesisAimLifecycle(
+        flow.ledger,
+        flow.lineage_id,
+        authorize_operator=lambda actor: actor == "researcher",
+    )
+    aims.propose(definition)
+    _approve(aims, "trajectory")
+    bind()
+
+    def verify():
+        bindings = {
+            port: {"path": path, "detail": {}, "ref": {"sha256": source_digest(path)}}
+            for port, path in paths.items()
+        }
+        with flow._read_connection() as db:
+            verify_trajectory_evidence(
+                SimpleNamespace(authority=flow.authority), db, flow.lineage_id, bindings
+            )
+
+    return aims, definition, bind, verify, orthogonal
+
+
+@pytest.mark.wal
+def test_trajectory_review_uses_current_aim_proof(trajectory_review):
+    from devbench.engine.workflow_operations import OperationBlocked
+    from tests.test_thesis_aims import _approve
+
+    aims, definition, bind, verify, _ = trajectory_review
+    verify()
+    aims.revise(
+        definition.model_copy(update={"question": "Do paired donor curves differ?"}),
+        actor="researcher",
+        rationale="Clarify the frozen comparison",
+    )
+    _approve(aims, "trajectory")
+    with pytest.raises(OperationBlocked, match="scientific_refusal$"):
+        verify()
+    bind()
+    verify()
+
+
+@pytest.mark.wal
+@pytest.mark.parametrize("document", [[1, 2, 3], None])
+def test_trajectory_review_rejects_nonobject_corroboration(trajectory_review, document):
+    from devbench.engine.workflow_operations import OperationBlocked
+
+    _, _, _, verify, orthogonal = trajectory_review
+    orthogonal.write_text(json.dumps(document))
+    with pytest.raises(OperationBlocked, match="scientific_refusal$"):
+        verify()

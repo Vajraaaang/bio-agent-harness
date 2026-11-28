@@ -94,22 +94,23 @@ def validate_wave4(name, bindings, params, purpose):
         raise OperationBlocked("input_scope_violation")
 
 
-def verify_trajectory_evidence(ctx, db, sid, bindings):
-    """An uploaded review must match a prospectively attested record in this lineage."""
+def _trajectory_binding_digest(record):
+    return record.get("detail", {}).get("source_sha256") or record["ref"]["sha256"]
+
+
+def _read_trajectory_binding(record):
     from hashlib import sha256
 
+    data = read_bounded_file(Path(record["path"]), 65536)
+    if sha256(data).hexdigest() != _trajectory_binding_digest(record):
+        raise OperationBlocked("plan_identity_mismatch")
+    return decode_receipt_json(data)
+
+
+def verify_trajectory_evidence(ctx, db, sid, bindings):
+    """An uploaded review must match a prospectively attested record in this lineage."""
     from devbench.core.trajectory_evidence import DonorTrajectoryEvidence
     from devbench.platform.thesis_workflow import _records, _verified_proof
-
-    def bound_digest(record):
-        return record.get("detail", {}).get("source_sha256") or record["ref"]["sha256"]
-
-    def read(port):
-        rec = bindings[port]
-        data = read_bounded_file(Path(rec["path"]), 65536)
-        if sha256(data).hexdigest() != bound_digest(rec):
-            raise OperationBlocked("plan_identity_mismatch")
-        return decode_receipt_json(data)
 
     if not {"trajectory_evidence", "orthogonal_corroboration"} & bindings.keys():
         return
@@ -122,15 +123,19 @@ def verify_trajectory_evidence(ctx, db, sid, bindings):
         "ref", {}
     ).get("sha256")
     evidence = (
-        DonorTrajectoryEvidence.model_validate(read("trajectory_evidence"))
+        DonorTrajectoryEvidence.model_validate(
+            _read_trajectory_binding(bindings["trajectory_evidence"])
+        )
         if "trajectory_evidence" in bindings
         else None
     )
     orthogonal = (
-        read("orthogonal_corroboration")
+        _read_trajectory_binding(bindings["orthogonal_corroboration"])
         if "orthogonal_corroboration" in bindings
         else None
     )
+    if "orthogonal_corroboration" in bindings and not isinstance(orthogonal, dict):
+        raise OperationBlocked("scientific_refusal")
     for row in _records(db, sid):
         proof, _ = _verified_proof(row)
         retained = proof.trajectory_evidence
@@ -152,24 +157,27 @@ def verify_trajectory_evidence(ctx, db, sid, bindings):
             or orthogonal.get("expression_sha256") != expr
             or orthogonal.get("coordinates_sha256") != coord_sha
             or retained.independence_basis != "orthogonal_assay"
-            or bound_digest(bindings["orthogonal_corroboration"])
+            or _trajectory_binding_digest(bindings["orthogonal_corroboration"])
             != retained.independence_receipt_sha256
         ):
             continue
         from devbench.platform.thesis_aims import ThesisAimLifecycle
 
         aims = ThesisAimLifecycle(ctx.authority.ledger, sid)
-        current = aims.require_step_basis(
-            {proof.aim.basis_id: {"sha256": proof.aim.basis_sha256}},
-            input_sha256s={
-                expr,
-                retained.coordinates_sha256,
-                retained.specification_sha256,
-            },
-            confirmatory_fit=True,
-            connection=db,
-            hypotheses_sha256=retained.hypotheses_sha256(),
-        )
+        try:
+            current = aims.require_step_basis(
+                {proof.aim.basis_id: {"sha256": proof.aim.basis_sha256}},
+                input_sha256s={
+                    expr,
+                    retained.coordinates_sha256,
+                    retained.specification_sha256,
+                },
+                confirmatory_fit=True,
+                connection=db,
+                hypotheses_sha256=retained.hypotheses_sha256(),
+            )
+        except OperationBlocked:
+            continue
         if current == (proof.aim,):
             return
     raise OperationBlocked("scientific_refusal")
