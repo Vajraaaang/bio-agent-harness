@@ -244,7 +244,8 @@ def _step_edges(step):
     if step.representation_id:
         yield "artifact", step.representation_id, *target, "compute"
     if step.aim_id:
-        yield *target, "aim", step.aim_id, "compute"
+        use = "compute" if step.primary or step.branch_kind == "primary" else "claim"
+        yield *target, "aim", step.aim_id, use
 
 
 def _index_step(db, lineage, step, revision):
@@ -274,7 +275,7 @@ def _insert_branch(db, lineage, identity, aim, kind, parent, revision):
         and kind == "primary"
         and db.execute(
             "SELECT 1 FROM branch_registry WHERE lineage_id=? AND aim_id=? AND "
-            "branch_kind='primary'",
+            "branch_kind='primary' AND status!='retired'",
             (lineage, aim),
         ).fetchone()
     ):
@@ -370,8 +371,28 @@ def backfill_adaptive_graph(db, lineage):
         restore=_State.from_checkpoint,
     )
     revisions = _legacy_graph_revisions(db, lineage)
+    by_branch = {}
     for step in state.nodes.values():
-        _index_step(db, lineage, step, revisions[("step", step.step_id)])
+        by_branch.setdefault(step.branch_id, []).append(step)
+    # Rebuild one retired branch at a time before admitting the live primaries.
+    for key, record in state.retired.items():
+        for step in by_branch.pop(key, ()):
+            _index_step(db, lineage, step, revisions[("step", step.step_id)])
+        db.execute(
+            "UPDATE branch_registry SET status='retired', retirement_reason=?, "
+            "evidence_sha256=?, updated_revision=? WHERE lineage_id=? AND "
+            "branch_id=?",
+            (
+                record["reason"],
+                record["evidence_sha256"],
+                revisions[("branch", key)],
+                lineage,
+                key,
+            ),
+        )
+    for steps in by_branch.values():
+        for step in steps:
+            _index_step(db, lineage, step, revisions[("step", step.step_id)])
     for version, (artifact, producer) in state.artifacts.items():
         _index_artifact(
             db,
@@ -389,19 +410,6 @@ def backfill_adaptive_graph(db, lineage):
                 "envelope"
             ]
             _index_output_ancestry(db, lineage, version, envelope)
-    for key, record in state.retired.items():
-        db.execute(
-            "UPDATE branch_registry SET status='retired', retirement_reason=?, "
-            "evidence_sha256=?, updated_revision=? WHERE lineage_id=? AND "
-            "branch_id=?",
-            (
-                record["reason"],
-                record["evidence_sha256"],
-                revisions[("branch", key)],
-                lineage,
-                key,
-            ),
-        )
 
 
 def _index_output_ancestry(db, lineage, version, envelope):
@@ -703,17 +711,19 @@ class AdaptiveWorkflow:
         if classification:
             self._failed_step_revision(db, state, record, current, classification)
             record["recovery_class"] = classification
-        reasons = [
-            row[0]
-            for row in db.execute(
-                "SELECT json_extract(payload,'$.state.reason') FROM scientific_records "
+        history = list(
+            db.execute(
+                "SELECT json_extract(payload,'$.state.reason'), "
+                "json_extract(payload,'$.state.recovery_class') "
+                "FROM scientific_records "
                 "WHERE lineage_id=? AND kind='adaptive_event' "
                 "AND json_extract(payload,'$.event')='step' "
                 "AND json_extract(payload,'$.state.step.step_id')=? "
                 "AND json_extract(payload,'$.state.reason') IS NOT NULL",
                 (self.lineage_id, step_id),
             )
-        ]
+        )
+        reasons = [reason for reason, _ in history]
         if record["reason"] == "retry":
             if record["step"] != state.nodes[step_id].model_dump(mode="json"):
                 raise OperationBlocked("infrastructure_retry_requires_unchanged_step")
@@ -721,18 +731,19 @@ class AdaptiveWorkflow:
                 raise OperationBlocked(
                     "unchanged_infrastructure_retry_budget_exhausted",
                 )
-        elif classification == 2:
-            limit = 5 if state.nodes[step_id].oci_method_version_id else 2
-            repairs = db.execute(
-                """SELECT count(*) FROM scientific_records
-                WHERE lineage_id=? AND kind='adaptive_event'
-                AND json_extract(payload,'$.event')='step'
-                AND json_extract(payload,'$.state.step.step_id')=?
-                AND json_extract(payload,'$.state.recovery_class')=2""",
-                (self.lineage_id, step_id),
-            ).fetchone()[0]
-            if repairs >= limit:
-                raise OperationBlocked("adaptive_contract_repair_budget_exhausted")
+        elif classification in {2, 3}:
+            if classification == 2:
+                limit = 5 if state.nodes[step_id].oci_method_version_id else 2
+                exhausted = "adaptive_contract_repair_budget_exhausted"
+            else:
+                limit = db.execute(
+                    "SELECT coalesce((SELECT max_aim_revisions "
+                    "FROM investigation_metadata WHERE lineage_id=?),12)",
+                    (self.lineage_id,),
+                ).fetchone()[0]
+                exhausted = "scientific_revision_budget_exhausted"
+            if sum(kind == classification for _, kind in history) >= limit:
+                raise OperationBlocked(exhausted)
         elif not classification and sum(reason != "retry" for reason in reasons) >= 3:
             raise OperationBlocked("scientific_revision_budget_exhausted")
 
@@ -1566,7 +1577,12 @@ class AdaptiveWorkflow:
 
     def _closed_aim_facts(self, db, facts, rows, approved, transitions, holds):
         sid = self.lineage_id
-        confirmed = [aim for aim in approved if aim.definition.kind == "confirmatory"]
+        confirmed = [
+            aim
+            for aim in approved
+            if aim.definition.kind == "confirmatory"
+            and aim.outcome.status in {"supported", "no_significant_finding"}
+        ]
         gates_current = all(
             {
                 r[0]
@@ -1624,6 +1640,16 @@ class AdaptiveWorkflow:
             cancelled = any(
                 row.get("status") == "cancelled" for row in (campaign, execution)
             )
+            aim_condition = None
+            if (
+                not cancelled
+                and db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='aim_epistemic_state'"
+                ).fetchone()
+            ):
+                aim_condition = evaluate_stopping(self._stopping_aim_facts(db, state))
+                if aim_condition and aim_condition["condition"] in {"S1", "S2", "S3"}:
+                    return aim_condition
             exhausted = (
                 len(state.controller["decisions"])
                 >= binding.get("max_decisions", math.inf)
@@ -1667,11 +1693,7 @@ class AdaptiveWorkflow:
                         else "confirmed",
                     }
                 )
-            if not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='aim_epistemic_state'"
-            ).fetchone():
-                return None
-            return evaluate_stopping(self._stopping_aim_facts(db, state))
+            return aim_condition
 
         return self._read_projection(evaluate, connection=connection)
 

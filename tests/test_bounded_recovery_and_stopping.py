@@ -202,3 +202,136 @@ def test_stopping_preserves_confirmatory_work_and_unfinished_diagnostics():
     )
     with pytest.raises(ValueError):
         evaluate_stopping({"budget_exhausted": True})
+
+
+@pytest.mark.wal
+@pytest.mark.parametrize("ceiling", [None, 3])
+def test_class_three_pivots_consume_the_durable_step_budget(tmp_path, ceiling):
+    from devbench.engine.workflow_operations import OperationBlocked
+    from devbench.platform.adaptive_workflow import AdaptiveWorkflow
+    from tests.test_investigation_invalidation import Worker, make, step
+
+    class Nonconvergent(Worker):
+        def run(self, envelope):
+            return (
+                super()
+                .run(envelope)
+                .model_copy(
+                    update={
+                        "reason": "solver_nonconvergence",
+                        "cleanup_state": "confirmed",
+                    }
+                )
+            )
+
+    flow = make(tmp_path)
+    if ceiling is not None:
+        with flow.authority._execution_tx("study") as db:
+            db.execute(
+                "INSERT INTO investigation_metadata "
+                "(lineage_id,privacy_floor,max_aim_revisions,updated_revision) "
+                "VALUES ('study','synthetic',?,0)",
+                (ceiling,),
+            )
+    node = step("fit")
+    flow.insert(node)
+    worker = Nonconvergent(fail={"fit"})
+    for i in range((ceiling or 12) + 1):
+        failed = flow.dispatch("fit", worker, actor="scientist")
+        assert failed["status"] == "failed"
+        node = node.model_copy(update={"parameters_sha256": _digest(f"model {i}")})
+        change = {
+            "reason": "method_change",
+            "actor": "scientist",
+            "evidence_sha256": failed["receipt_sha256"],
+        }
+        if i == (ceiling or 12):
+            reopened = AdaptiveWorkflow(flow.ledger, "study")
+            revision = reopened.status()["revision"]
+            with pytest.raises(
+                OperationBlocked, match="scientific_revision_budget_exhausted"
+            ):
+                reopened.revise(node, **change)
+            assert reopened.status()["revision"] == revision
+        else:
+            flow.revise(node, **change)
+
+
+@pytest.mark.wal
+def test_sealed_mixed_aims_finish_at_quota_and_cancellation_wins(tmp_path):
+    from devbench.engine.epistemic_graph import transition_aim
+    from tests.test_thesis_aims import _aim, _approve, _lifecycle, _run_evidence
+
+    flow, aims = _lifecycle(tmp_path)
+    aims.propose(_aim("explore"))
+    aims.propose(
+        _aim(
+            "confirm",
+            kind="confirmatory",
+            evaluation_sha256s=[_digest("cohort")],
+            multiplicity={
+                "family_id": "family",
+                "aim_ids": ["confirm"],
+                "fdr": 0.05,
+                "hypotheses_sha256": _digest("family"),
+            },
+        )
+    )
+    for name in ("explore", "confirm"):
+        _approve(aims, name)
+    evidence = _run_evidence(flow, aims, "explore")
+    aims.record_outcome(
+        "explore",
+        version=1,
+        status="provisional_exploratory",
+        evidence=[evidence],
+        rationale="Describe the cohort",
+        uncertainty="Small cohort",
+    )
+    with flow.authority._execution_tx("study") as db:
+        transition_aim(
+            db,
+            "study",
+            "confirm",
+            1,
+            "E_ABSTAIN",
+            {
+                "disposition": "scientific_refusal",
+                "blocker_verified": True,
+                "alternatives_assessed": True,
+            },
+        )
+    aims.record_outcome(
+        "confirm",
+        version=1,
+        status="refused",
+        rationale="Missing modality",
+        uncertainty="Unavailable on this cohort",
+    )
+    with flow.authority._execution_tx("study") as db:
+        revision = db.execute(
+            "SELECT max(updated_revision) FROM aim_epistemic_state "
+            "WHERE lineage_id='study'"
+        ).fetchone()[0]
+        flow.authority._event(
+            db,
+            "study",
+            "research_package_sealed",
+            {
+                "outcome": "completed",
+                "clinical_release_allowed": False,
+                "package_root_sha256": _digest("sealed"),
+                "aims_revision": revision,
+            },
+        )
+        assert flow.stopping_condition(connection=db) == {
+            "condition": "S1",
+            "status": "completed",
+        }
+        execution = flow.authority._load_state(db, "study")
+        assert execution["reserved_jobs"] > 0
+        execution["max_jobs"] = execution["reserved_jobs"]
+        flow.authority._save_state(db, "study", execution)
+    assert flow.stopping_condition() == {"condition": "S1", "status": "completed"}
+    flow.authority.cancel_execution("study", actor="researcher")
+    assert flow.stopping_condition()["condition"] == "S6"

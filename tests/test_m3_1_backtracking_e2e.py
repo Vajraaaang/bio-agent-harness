@@ -550,3 +550,469 @@ def test_native_new_refusal_requires_verified_blocker_even_for_legacy_shape(
             rationale="Assumption",
             uncertainty="Unchecked",
         )
+
+
+def test_uncited_siblings_preserve_r1_outcome_and_joint_family(
+    control, workspace_tmp_path
+):
+    from devbench.daemon import ipc
+    from devbench.platform.plugin_jobs import digest as receipt_digest
+    from tests.test_investigation_invalidation import artifact, link
+    from tests.test_research_daemon import _stop_when_idle, _until
+
+    path = control.input_root / "counts.csv"
+    path.write_text("gene,one,two\na,1,2\n")
+    enrolled = _ok(control, NAMES[2], _admission(path))
+    sid = enrolled["session_id"]
+    flow = AdaptiveWorkflow(control.authority.ledger, sid)
+    aims = ThesisAimLifecycle(
+        flow.ledger, sid, authorize_operator=lambda a: a == "researcher"
+    )
+    _, executor, envelope = _fixture(workspace_tmp_path / "family-definition")
+    _, spec, _ = executor.validate(envelope)
+    plan, _ = _propose_pool(
+        aims,
+        spec.model_copy(update={"expression_sha256": enrolled["artifact"]["sha256"]}),
+        "fit",
+    )
+    registry = ThesisJointBHRegistry(aims)
+    _freeze(registry, plan)
+    for aim in plan.aim_ids:
+        _approve(aims, aim)
+
+    def manage(action, **fields):
+        return _ok(
+            control,
+            NAMES[9],
+            {
+                "session_id": sid,
+                "expected_revision": control.session(sid)["revision"],
+                "action": action,
+                **fields,
+            },
+        )
+
+    for branch, kind in (("raw", "primary"), ("scratch", "exploratory_scratch")):
+        manage(
+            "fork_branch",
+            parent_branch_id="primary",
+            branch_id=branch,
+            branch_kind=kind,
+            aim_id="first",
+        )
+    audit = {
+        **_audit_plan(enrolled),
+        "aim_id": "first",
+        "epistemic_purpose": "exploratory",
+    }
+    raw = _ok(control, NAMES[10], {**audit, "branch_id": "raw"})
+    scratch = _ok(control, NAMES[10], {**audit, "branch_id": "scratch"})
+    raw_step = "plugin-" + raw["plan_id"]
+    flow.record_basis("ambient:arm", "learned_state", digest("original ambient"))
+    flow.register_artifact(
+        artifact("corrected", representation_class="ambient_adjusted_counts"),
+        basis=("ambient:arm",),
+    )
+    flow.insert(
+        step(
+            "s-r2",
+            link("counts", "corrected", immutable=True),
+            aim_id="first",
+            branch_id="ambient-check",
+            branch_kind="sensitivity",
+        )
+    )
+    flow.insert(step("uncited", aim_id="first", branch_kind="exploratory_scratch"))
+
+    try:
+        ipc.start_daemon(
+            control.workspace, input_root=control.input_root, offline_only=True
+        )
+        rid = ipc.request(
+            control.workspace,
+            "submit",
+            **{k: raw[k] for k in ("session_id", "plan_id", "plan_sha256")},
+        )["run_id"]
+        _until(
+            lambda: control.jobs.managed_run(rid)["cleanup_state"] == "confirmed",
+            timeout=45,
+        )
+        receipt = _ok(control, NAMES[8], {"session_id": sid, "run_id": rid})
+        evidence = {
+            "step_id": raw_step,
+            "receipt_sha256": receipt_digest(receipt),
+            "artifact_sha256": next(iter(receipt["outputs"].values()))["sha256"],
+        }
+        manage(
+            "record_outcome",
+            aim_id="first",
+            outcome={
+                "status": "provisional_exploratory",
+                "rationale": "Describe the R1 matrix",
+                "uncertainty": "Replication unknown",
+                "evidence": [evidence],
+            },
+        )
+    finally:
+        _stop_when_idle(control.workspace)
+
+    def assert_current():
+        assert registry.read(plan.family_id).plan == plan
+        listing = _ok(control, NAMES[5], {"session_id": sid})
+        primary = next(
+            s["aim"]
+            for s in listing["epistemic_aim_states"]
+            if s["aim"]["aim_id"] == "first"
+        )
+        assert (
+            primary["epistemic_state"],
+            primary["disposition"],
+            primary["primary_branch_id"],
+        ) == ("E6", "provisional_exploratory", "raw")
+        assert not primary["stale_dependencies"]
+        assert (
+            next(a["status"] for a in listing["aims"] if a["aim_id"] == "first")
+            == "outcome_recorded"
+        )
+        assert flow._read_projection(flow._state).generations[raw_step] == 1
+        retained = aims._read(lambda db: aims._projection(db)[0].aims["first"], None)
+        assert retained.outcome.evidence[0].model_dump(mode="json") == evidence
+
+    assert_current()
+    flow.retire_branch(
+        "uncited", reason="irrelevant", evidence_sha256=digest("native audit")
+    )
+    assert_current()
+    manage(
+        "retire_branch",
+        branch_id="scratch",
+        reason="irrelevant",
+        evidence_sha256=digest("scratch audit"),
+    )
+    assert_current()
+    flow.record_basis("ambient:arm", "learned_state", digest("corrected ambient"))
+    assert_current()
+    state = flow._read_projection(flow._state)
+    assert "corrected" in state.stale_versions
+    assert all(
+        state.generations[k] == 2
+        for k in ("uncited", "s-r2", "plugin-" + scratch["plan_id"])
+    )
+    flow.retire_branch(
+        "raw", reason="falsified", evidence_sha256=digest("primary audit")
+    )
+    with pytest.raises(OperationBlocked, match="thesis_joint_bh_member_invalidated"):
+        registry.read(plan.family_id)
+
+
+def test_claim_only_ambient_revision_preserves_open_joint_member(workspace_tmp_path):
+    from tests.test_investigation_invalidation import artifact, link
+
+    flow, executor, envelope = _fixture(workspace_tmp_path, insert=False)
+    _, spec, _ = executor.validate(envelope)
+    aims = ThesisAimLifecycle(
+        flow.ledger, flow.lineage_id, authorize_operator=lambda a: a == "researcher"
+    )
+    plan, _ = _propose_pool(aims, spec, "primary-fit")
+    registry = ThesisJointBHRegistry(aims)
+    _freeze(registry, plan)
+    for name in plan.aim_ids:
+        _approve(aims, name)
+    before = aims.require_ready("first")
+    flow.record_basis("ambient:arm", "learned_state", digest("original"))
+    flow.register_artifact(
+        artifact("r2", representation_class="ambient_adjusted_counts"),
+        basis=("ambient:arm",),
+    )
+    flow.insert(
+        step(
+            "sensitivity",
+            link("counts", "r2", immutable=True),
+            aim_id="first",
+            branch_kind="sensitivity",
+        )
+    )
+    flow.record_basis("ambient:arm", "learned_state", digest("revised"))
+
+    with flow.authority._execution_tx(flow.lineage_id) as db:
+        assert flow._state(db).generations["sensitivity"] == 2
+        assert tuple(
+            db.execute(
+                "SELECT primary_branch_id,epistemic_state,invalidated_by_basis,"
+                "claim_tier FROM aim_epistemic_state WHERE lineage_id=? "
+                "AND aim_id='first'",
+                (flow.lineage_id,),
+            ).fetchone()
+        ) == (None, "E3", "ambient:arm", "none")
+        assert registry.read(plan.family_id, connection=db).plan == plan
+        assert aims.require_ready("first", connection=db) == before
+
+
+def test_literature_retraction_preserves_joint_release_but_stales_claim(
+    workspace_tmp_path,
+):
+    from devbench.core.thesis_blinded_review import BlindedAimAssessment
+    from devbench.engine.epistemic_graph import add_edge, propagate_invalidation
+    from devbench.platform.thesis_aims import _binding, _outcome_current
+
+    flow, executor, envelope = _fixture(workspace_tmp_path, step_id="fit", insert=False)
+    node, spec, inputs = executor.validate(envelope)
+    other, second, other_inputs = _second_cohort(
+        flow, executor, node, spec, inputs, peer_signal=False
+    )
+    sid = flow.lineage_id
+    aims = ThesisAimLifecycle(
+        flow.ledger,
+        sid,
+        authorize_operator=lambda a: a == "researcher",
+        verify_blinded_review=lambda subject, a: a.receipt_sha256
+        == digest(subject.sha256() + a.reviewer),
+    )
+    plan, _ = _propose_pool(aims, spec, node.step_id, second=second)
+    definition = flow._read_projection(
+        lambda db: aims._projection(db)[0].aims["first"].definition
+    )
+    aims.revise(
+        definition.model_copy(update={"blinded_review_required": True}),
+        actor="researcher",
+        rationale="Require independent review of the pooled claim.",
+    )
+    registry = ThesisJointBHRegistry(aims)
+    _freeze(registry, plan)
+    for name in plan.aim_ids:
+        _approve(aims, name)
+    binding = aims.require_ready("first")
+    design = _bind_fit(flow, node, executor, spec)
+    _bind_fit(flow, other, executor, second, aim_id="second")
+    actions = _research_actions(
+        flow,
+        executor,
+        {**inputs, **{"other-" + k: v for k, v in other_inputs.items()}},
+        {
+            "sha256": design,
+            "metrics": {"estimable": True},
+            "scientific_validity_established": False,
+        },
+        step_ids=(node.step_id, other.step_id),
+    )
+    for fit in (node, other):
+        assert actions.perform_adaptive(flow, fit.step_id)["status"] == "succeeded"
+    release = actions.publish_joint_bh(flow, plan.family_id)
+    for aim_id, fit, version in (("first", node, 2), ("second", other, 1)):
+        result = flow.current_use(fit.step_id, "result", purpose="export")
+        outcome = AimOutcome(
+            status="supported",
+            rationale="Synthetic pooled comparison.",
+            uncertainty="Limited to this fixture.",
+            evidence=(
+                {
+                    "step_id": fit.step_id,
+                    "receipt_sha256": release.receipt_sha256(),
+                    "artifact_sha256": result.sha256,
+                },
+            ),
+        )
+        if aim_id == "first":
+            reviewers = ("reader-a", "reader-b")
+            aims.open_blinded_review(
+                aim_id,
+                version=version,
+                outcome=outcome,
+                reviewers=reviewers,
+                actor="researcher",
+                rationale="Review the scoped outcome.",
+                masked_packet_sha256=digest("masked comparison"),
+            )
+            subject = flow._read_projection(
+                lambda db: aims._projection(db)[0]
+                .aims["first"]
+                .review_panel.subject.sha256()
+            )
+            for reader in reviewers:
+                aims.submit_blinded_review(
+                    aim_id,
+                    version=version,
+                    assessment=BlindedAimAssessment(
+                        reviewer=reader,
+                        subject_sha256=subject,
+                        receipt_sha256=digest(subject + reader),
+                        ratings=dict.fromkeys(
+                            (
+                                "units",
+                                "design",
+                                "provenance",
+                                "claim_scope",
+                                "alternatives",
+                                "follow_up",
+                            ),
+                            "supports",
+                        ),
+                        rationale="Reviewed the masked fixture.",
+                    ),
+                )
+        aims.record_outcome(aim_id, version=version, **outcome.model_dump())
+
+    basis = "literature:cohort-study"
+    with flow.authority._execution_tx(sid) as db:
+        first = aims._projection(db)[0].aims["first"]
+        assert _outcome_current(first, aims._evidence_context(db))
+        # Supply the remaining gate projections and seal for the S1 precondition.
+        revision = flow.authority._revision(db, sid)
+        for aim_id, version, gate in (
+            ("first", 2, "design_promotion_E5"),
+            ("second", 1, "design_promotion_E5"),
+            ("second", 1, "claim_release_E6"),
+        ):
+            review_id = aim_id + gate
+            db.execute(
+                "INSERT INTO critic_reviews VALUES "
+                "(?,?,?,?,?,'deterministic_verifier',?,?,'passed','[]',?)",
+                (
+                    sid,
+                    review_id,
+                    aim_id,
+                    version,
+                    gate,
+                    digest(review_id),
+                    digest(review_id),
+                    revision,
+                ),
+            )
+        aim_revision = db.execute(
+            "SELECT max(updated_revision) FROM aim_epistemic_state WHERE lineage_id=?",
+            (sid,),
+        ).fetchone()[0]
+        flow.authority._event(
+            db,
+            sid,
+            "research_package_sealed",
+            {
+                "outcome": "completed",
+                "clinical_release_allowed": False,
+                "package_root_sha256": digest("sealed"),
+                "aims_revision": aim_revision,
+            },
+        )
+        assert flow.stopping_condition(connection=db) == {
+            "condition": "S1",
+            "status": "completed",
+        }
+        add_edge(db, sid, "basis", basis, "aim", "first", "claim")
+        propagate_invalidation(
+            db, sid, [("basis", basis, "claim")], "literature_corpus_source_retracted"
+        )
+
+    with flow.authority._execution_tx(sid) as db:
+        assert registry.read(plan.family_id, connection=db).plan == plan
+        first = aims._projection(db)[0].aims["first"]
+        assert _binding(first) == binding
+        assert not _outcome_current(first, aims._evidence_context(db))
+        assert tuple(
+            db.execute(
+                "SELECT epistemic_state,invalidated_by_basis,claim_tier "
+                "FROM aim_epistemic_state WHERE lineage_id=? AND aim_id='first'",
+                (sid,),
+            ).fetchone()
+        ) == ("E3", basis, "none")
+        assert flow.stopping_condition(connection=db) is None
+    panel = next(
+        row["blinded_review"]
+        for row in aims.scientific_context()["research_aims"]
+        if row["aim_id"] == "first"
+    )
+    assert (panel["status"], panel["adjudicated"], panel["reason"]) == (
+        "stale_evidence",
+        False,
+        "thesis_aim_claim_stale",
+    )
+    assert (
+        flow.current_use(node.step_id, "result", purpose="cache")
+        == release.outputs["first"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("initial", "phase", "later", "use"),
+    [
+        ("qc-mask:arm", "E1", "literature:doi1", "claim"),
+        ("donor-forensics:arm", "E0", "literature:doi1", "claim"),
+        ("donor-forensics:arm", "E0", "qc-mask:arm", "compute"),
+    ],
+)
+def test_less_severe_invalidation_keeps_active_compute_block(
+    workspace_tmp_path, initial, phase, later, use
+):
+    from devbench.engine.epistemic_graph import add_edge, propagate_invalidation
+    from tests.test_thesis_aims import _lifecycle
+
+    flow, aims = _lifecycle(workspace_tmp_path)
+    sid = flow.lineage_id
+    aims.propose(_aim("target"))
+    _approve(aims, "target")
+    assert aims.require_ready("target").version == 1
+
+    for basis, edge_use in ((initial, "compute"), (later, use)):
+        with flow.authority._execution_tx(sid) as db:
+            add_edge(db, sid, "basis", basis, "aim", "target", edge_use)
+            report = propagate_invalidation(
+                db, sid, [("basis", basis, edge_use)], "correction"
+            )
+            assert report.impact[("aim", "target")] == edge_use
+        with flow._read_connection() as db:
+            row = db.execute(
+                "SELECT epistemic_state,invalidated_by_basis FROM aim_epistemic_state "
+                "WHERE lineage_id=? AND aim_id='target'",
+                (sid,),
+            ).fetchone()
+            assert tuple(row) == (phase, initial)
+            assert aims._projection(db)[0].aims["target"].invalidated_by == initial
+            with pytest.raises(
+                OperationBlocked, match="thesis_aim_approval_or_revision_required"
+            ):
+                aims.require_ready("target", connection=db)
+
+
+def test_revised_aim_accepts_claim_only_invalidation_with_current_joint_family(
+    workspace_tmp_path,
+):
+    from devbench.engine.epistemic_graph import add_edge, propagate_invalidation
+
+    flow, executor, envelope = _fixture(workspace_tmp_path, insert=False)
+    _, spec, _ = executor.validate(envelope)
+    sid = flow.lineage_id
+    aims = ThesisAimLifecycle(
+        flow.ledger, sid, authorize_operator=lambda a: a == "researcher"
+    )
+    plan, _ = _propose_pool(aims, spec, "primary-fit")
+    with flow.authority._execution_tx(sid) as db:
+        add_edge(db, sid, "basis", "donor-forensics:arm", "aim", "first", "compute")
+        propagate_invalidation(
+            db, sid, [("basis", "donor-forensics:arm", "compute")], "mapping_corrected"
+        )
+        first = aims._projection(db)[0].aims["first"]
+        assert first.invalidated_by == "donor-forensics:arm"
+
+    aims.revise(
+        first.definition, actor="researcher", rationale="Use the corrected mapping"
+    )
+    registry = ThesisJointBHRegistry(aims)
+    _freeze(registry, plan)
+    for name in plan.aim_ids:
+        _approve(aims, name)
+    binding = aims.require_ready("first")
+    assert binding.version == 2
+    with flow.authority._execution_tx(sid) as db:
+        query = (
+            "SELECT aim_version,epistemic_state,invalidated_by_basis "
+            "FROM aim_epistemic_state WHERE lineage_id=? AND aim_id='first'"
+        )
+        assert tuple(db.execute(query, (sid,)).fetchone()) == (2, "E0", None)
+        basis = "literature:doi1"
+        add_edge(db, sid, "basis", basis, "aim", "first", "claim")
+        propagate_invalidation(
+            db, sid, [("basis", basis, "claim")], "literature_corpus_source_retracted"
+        )
+        assert tuple(db.execute(query, (sid,)).fetchone()) == (2, "E3", basis)
+    assert aims.require_ready("first") == binding
+    retained = registry.read(plan.family_id)
+    assert retained.plan == plan and retained.aim_versions["first"] == 2

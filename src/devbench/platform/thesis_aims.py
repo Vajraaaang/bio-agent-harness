@@ -27,7 +27,7 @@ from devbench.core.thesis_blinded_review import (
     panel_projection,
     review_metrics,
 )
-from devbench.engine.epistemic_graph import add_edge
+from devbench.engine.epistemic_graph import add_edge, invalidation_record
 from devbench.engine.partition_authority import PartitionAuthority, embargoed
 from devbench.engine.scientific_authority import (
     _check_lineage,
@@ -507,8 +507,27 @@ def _verify_artifact(ref, aim, adaptive, current, envelope) -> None:
     raise OperationBlocked("thesis_aim_evidence_artifact_unadmitted")
 
 
+def _claim_stale(aim: _Aim, context: _EvidenceContext) -> bool:
+    if not context.db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='aim_epistemic_state'"
+    ).fetchone():
+        return False
+    return (
+        context.db.execute(
+            "SELECT 1 FROM aim_epistemic_state WHERE lineage_id=? AND aim_id=? "
+            "AND aim_version=? AND invalidated_by_basis IS NOT NULL",
+            (context.workflow.lineage_id, aim.definition.aim_id, aim.version),
+        ).fetchone()
+        is not None
+    )
+
+
 def _outcome_current(aim: _Aim, context: _EvidenceContext) -> bool:
-    if aim.outcome is None or aim.invalidated_by is not None:
+    if (
+        aim.outcome is None
+        or aim.invalidated_by is not None
+        or _claim_stale(aim, context)
+    ):
         return False
     try:
         if aim.outcome.status in _POSITIVE_OUTCOMES:
@@ -950,14 +969,22 @@ class ThesisAimLifecycle:
         if db.execute(
             "SELECT 1 FROM sqlite_master WHERE name='aim_epistemic_state'"
         ).fetchone():
-            for key, version, basis in db.execute(
-                "SELECT aim_id,aim_version,invalidated_by_basis FROM "
+            for key, version, phase, basis in db.execute(
+                "SELECT aim_id,aim_version,epistemic_state,invalidated_by_basis FROM "
                 "aim_epistemic_state "
                 "WHERE lineage_id=? AND invalidated_by_basis IS NOT NULL",
                 (self.lineage_id,),
             ):
                 aim = state.aims.get(key)
                 if aim and aim.version == version and not aim.invalidated_by:
+                    if phase == "E3":
+                        record = invalidation_record(db, self.lineage_id, "aim", key)
+                        impact = record["record"]["state"] if record else {}
+                        if (
+                            impact.get("use") == "claim"
+                            and impact.get("basis") == basis
+                        ):
+                            continue
                     state.aims[key] = aim.model_copy(update={"invalidated_by": basis})
         return state, head
 
@@ -1782,6 +1809,8 @@ def _current_panel_state(
     recorded = panel.public_state()
     try:
         _binding(aim)
+        if _claim_stale(aim, context):
+            raise OperationBlocked("thesis_aim_claim_stale")
         _check_family_members(state, aim, all_approved=True)
         _check_dependencies(state, aim, context)
         _check_positive_evidence(aim, panel.evidence, context)

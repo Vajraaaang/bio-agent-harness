@@ -609,3 +609,64 @@ def test_adaptive_readback_of_real_daemon_receipt_and_retired_generation(
         assert flow.history(node) == (outcome,)
         with pytest.raises(OperationBlocked):
             flow.current_use(node, "receipt", purpose="query")
+
+
+def test_promoting_sensitivity_retires_old_step_without_invalidating_aim(tmp_path):
+    from tests.test_thesis_aims import _aim, _lifecycle
+
+    flow, aims = _lifecycle(tmp_path)
+    definition = _aim("contrast")
+    aims.propose(definition)
+    evidence = digest("attributed design revision")
+    aims.revise(
+        definition,
+        actor="researcher",
+        rationale="Change the design",
+        evidence_sha256=evidence,
+    )
+    flow.insert(step("old-fit", aim_id="contrast", branch_kind="primary"))
+    flow.fork_branch("alternative", "sensitivity", aim_id="contrast")
+    flow.promote_branch("alternative", evidence_sha256=evidence)
+    with flow.authority._execution_tx("study") as db:
+        aim = db.execute(
+            "SELECT primary_branch_id,invalidated_by_basis,epistemic_state "
+            "FROM aim_epistemic_state WHERE lineage_id='study' AND aim_id='contrast'"
+        ).fetchone()
+        assert tuple(aim) == ("alternative", None, "E0")
+        old = db.execute(
+            "SELECT status,retirement_reason FROM branch_registry "
+            "WHERE lineage_id='study' AND branch_id='old-fit'"
+        ).fetchone()
+        assert tuple(old) == ("retired", "superseded")
+        assert flow._state(db).generations["old-fit"] == 2
+
+
+def test_replacement_primary_and_migrated_retired_primary(tmp_path):
+    from devbench.platform.adaptive_workflow import backfill_adaptive_graph
+    from tests.test_thesis_aims import _aim, _lifecycle
+
+    flow, aims = _lifecycle(tmp_path)
+    definition = _aim("contrast")
+    aims.propose(definition)
+    for name in ("first", "second"):
+        flow.insert(
+            step(name, branch_id="original", branch_kind="primary", aim_id="contrast")
+        )
+    flow.retire_branch(
+        "original", reason="falsified", evidence_sha256=digest("diagnostic")
+    )
+    aims.revise(definition, actor="researcher", rationale="Correct the design")
+    flow.insert(step("replacement", branch_kind="primary", aim_id="contrast"))
+    with pytest.raises(OperationBlocked, match="adaptive_existing_primary_branch"):
+        flow.fork_branch("duplicate", "primary", aim_id="contrast")
+    with flow.authority._execution_tx("study") as db:
+        db.execute("DELETE FROM branch_registry WHERE lineage_id='study'")
+        db.execute("DELETE FROM dependency_edges WHERE lineage_id='study'")
+        backfill_adaptive_graph(db, "study")
+        branches = dict(
+            db.execute(
+                "SELECT branch_id,status FROM branch_registry "
+                "WHERE lineage_id='study' AND aim_id='contrast'"
+            )
+        )
+        assert branches == {"original": "retired", "replacement": "active"}

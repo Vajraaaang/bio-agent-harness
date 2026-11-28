@@ -8,6 +8,8 @@ from sqlite3 import Connection
 Node = tuple[str, str]
 Seed = tuple[str, str, str]
 
+_REVERT_RANK = {"E0": 0, "E1": 1, "E2": 2, "E3": 3}
+
 
 @dataclass(frozen=True)
 class InvalidationReport:
@@ -89,9 +91,62 @@ def _seed_events(seed_events):
     return seeds
 
 
+def _aim_dependencies(db, lineage_id, aim_id):
+    from .scientific_authority import _projection_event
+
+    # Membership and actual citations can share the same indexed edge. Inspect
+    # the newest immutable lifecycle record, including on pre-fix v2 ledgers.
+    latest = db.execute(
+        """SELECT r.*,o.sha256 AS outbox_digest FROM scientific_records r
+           LEFT JOIN scientific_outbox o USING(lineage_id,revision)
+           WHERE r.lineage_id=? AND r.kind='execution_event'
+           AND r.record_id LIKE 'thesis-aim-%'
+           AND json_extract(r.payload,'$.state.aim.definition.aim_id')=?
+           ORDER BY r.revision DESC LIMIT 1""",
+        (lineage_id, aim_id),
+    ).fetchone()
+    outcome = (
+        _projection_event(latest)["record"]["state"]["aim"]["outcome"]
+        if latest
+        else None
+    )
+    row = db.execute(
+        """SELECT a.disposition,b.branch_id FROM aim_epistemic_state a
+           LEFT JOIN branch_registry b ON b.lineage_id=a.lineage_id
+             AND b.branch_id=a.primary_branch_id AND b.status!='retired'
+           WHERE a.lineage_id=? AND a.aim_id=?""",
+        (lineage_id, aim_id),
+    ).fetchone()
+    citations = {ref["step_id"] for ref in outcome["evidence"]} if outcome else set()
+    return citations, bool(outcome or (row and row[0])), row[1] if row else None
+
+
+def _outgoing_edges(db, lineage_id, kind, identity, node, retiring, aim_dependencies):
+    for target, child, edge in db.execute(
+        """SELECT target_kind,target_id,edge_use FROM dependency_edges
+           WHERE lineage_id=? AND source_kind=? AND source_id=?
+           ORDER BY target_kind,target_id""",
+        (lineage_id, kind, identity),
+    ):
+        if kind == "step" and target == "aim":
+            cited, closed, primary = aim_dependencies(child)
+            if identity not in cited:
+                if retiring:
+                    continue
+                if node and not node.primary and node.branch_kind != "primary":
+                    if closed or primary:
+                        continue
+                    # Old ledgers indexed uncited sensitivity membership as compute.
+                    edge = "claim"
+        yield target, child, edge
+
+
 def _closure(db, lineage_id, adaptive, seeds, retain, revoked):
     from collections import deque
+    from functools import cache, partial
 
+    aim_dependencies = cache(partial(_aim_dependencies, db, lineage_id))
+    retiring = any(k == "basis" and i.startswith("branch:") for k, i, _ in seeds)
     queue = deque(seeds)
     impact: dict[Node, str] = {}
     while queue:
@@ -103,11 +158,8 @@ def _closure(db, lineage_id, adaptive, seeds, retain, revoked):
         if impact.get(key) in (use, "compute"):
             continue
         impact[key] = use
-        for target, child, edge in db.execute(
-            """SELECT target_kind,target_id,edge_use FROM dependency_edges
-               WHERE lineage_id=? AND source_kind=? AND source_id=? ORDER BY
-        target_kind,target_id""",
-            (lineage_id, kind, identity),
+        for target, child, edge in _outgoing_edges(
+            db, lineage_id, kind, identity, node, retiring, aim_dependencies
         ):
             if kind == "artifact" and retain and target == "step" and edge == "compute":
                 consumer = adaptive.nodes.get(child)
@@ -169,6 +221,17 @@ def _revert_aim(db, lineage_id, identity, forensic, cause, use, revision):
         if cause.startswith(("qc-mask:", "ambient:"))
         else "E2"
     )
+    existing = db.execute(
+        "SELECT epistemic_state,invalidated_by_basis FROM aim_epistemic_state "
+        "WHERE lineage_id=? AND aim_id=?",
+        (lineage_id, identity),
+    ).fetchone()
+    if (
+        existing is not None
+        and existing[1] is not None
+        and _REVERT_RANK.get(existing[0], 99) < _REVERT_RANK[revert]
+    ):
+        revert, cause = existing
     db.execute(
         """UPDATE aim_epistemic_state SET invalidated_by_basis=?,
         epistemic_state=?,claim_tier='none',disposition=NULL,
