@@ -2,8 +2,8 @@
 
 - **Spec Suite Root:** [README.md](README.md) · [01](01-baseline-audit-and-gaps.md) · [02](02-problem-space-and-methods.md) · [03](03-adaptive-research-design.md) · [04](04-system-architecture-and-governance.md) · [05](05-codex-and-mcp-integration.md) · [06](06-milestones-and-evaluation.md)
 - **Audited Code Baseline:** `18161fdabd162084732a4dd3c74e1ea42254a81b` (Merge PR #13; delta from `ad1d74724e1e4d12a3c0fe6840e6521bd34a445b`)
-- **Latest Landed Code on `main`:** `M0-0` `83877f5`, `M0-1` `970069c`, `M1-1` `292d16fa`, `M0-2` `9c65882`, `M0-3` `4c32136`, `M0-4` `7e27cc7`, `M0-5` `5dec889`, `M0-closeout` `0d0a6d8`, `M1-2` `66e3c0c`, `M1-3` `89249e9`, `M1-4` `d4111ef`, `M2-1` `56dfe5c`, `M2-2` `f498dbe`, `M2-3` `eb1bc14`, `M2-4` `a8662ba` (merge `b643c6c`)
-- **Current Phase:** **`M0`, `M1` & `M2` Complete; `M3` Ready for Kickoff** (`M0-1`–`M0-5`, `M0-closeout`, `M1-1`–`M1-4`, and `M2-1`–`M2-4` [merge `b643c6c` / `a8662ba`] landed on `main`; all ratified `M0`–`M2` ADRs `ADR-15`–`ADR-28` implemented; `M3` baseline decisions `ADR-29`–`ADR-34` ratified; `M3` implementation next)
+- **Latest Landed Code on `main`:** `M0-0` `83877f5`, `M0-1` `970069c`, `M1-1` `292d16fa`, `M0-2` `9c65882`, `M0-3` `4c32136`, `M0-4` `7e27cc7`, `M0-5` `5dec889`, `M0-closeout` `0d0a6d8`, `M1-2` `66e3c0c`, `M1-3` `89249e9`, `M1-4` `d4111ef`, `M2-1` `56dfe5c`, `M2-2` `f498dbe`, `M2-3` `eb1bc14`, `M2-4` `a8662ba` (merge `b643c6c`), `M3-1` `fa9971a`
+- **Current Phase:** **`M0`, `M1` & `M2` Complete; `M3` In Progress** (`M0-1`–`M0-5`, `M0-closeout`, `M1-1`–`M1-4`, `M2-1`–`M2-4`, and `M3-1` landed on `main`; all `M0`–`M2` ADRs `ADR-15`–`ADR-28` implemented; `M3` baseline decisions `ADR-29`–`ADR-34` ratified; `M3-2` next)
 - **Permanent Non-Goal:** `clinical_release_allowed = false` (`L4` permanently out of scope)
 
 ---
@@ -71,22 +71,32 @@
 
 ---
 
-## 5. Milestone Rollup (`M0`–`M5`)
+## 5. `M3` Implementation PR Board
+
+| Order | PR ID & Branch | Status | Target Files & Scope | Acceptance Gates |
+|---|---|---|---|---|
+| **1** | `M3-1` (`m3/epistemic-graph-and-transitive-invalidation`) | `[done]` (`116fb74` / `fa9971a`) | Additive SQLite WAL `version = 2` 7-table projection DDL (`scientific_authority.py`), unified atomic transitive DAG invalidation (`epistemic_graph.py` bridging `plugin_graph`, `AdaptiveWorkflow`, `ThesisAimLifecycle`, `JointBHRelease`, and `critic_reviews`), lifted continuity & `PartitionVault` caps (`>32` aims, `>3` revisions, `4096` steps, out-of-core H5AD/Zarr `PartitionVault`), structured `ResearchAimSpec` + `B_OPEN`, `E0`–`E6`+`E_ABSTAIN` guards, Representation Admission Matrix (`AC-3.4`), 5-way abstention, and 3-class bounded recovery (`S1`–`S6`). | `M3` #1, `AC-3.1`, `AC-3.4`, `AC-3.5`, `AC-3.7`, `AC-3.9` |
+| **2** | `M3-2` (`m3/benchmarking-falsification-and-critic`) | `[todo]` | Wire `ScientificMethodPlanner` & generalize `exploratory_benchmark.py` (`E4` frozen `BenchmarkProtocol` + classical-baseline gates), executable `E3` post-fit falsification probes (`ADR-30` leverage-asymmetric `FP-LODO` + advisory `S4` convergence, `FP-AMBIENT`, `FP-DEPTH`, `FP-COMP`, `FP-NULL`), and `ADR-29` hybrid 3-layer Non-Author Independent Critic/Verifier (Gate 1 pre-`E5` & Gate 2 claim release, `deterministic_verifier` + isolated `ai_critic_review`/`hybrid` + `human_expert_panel`, additive `devbench.blinded-aim-subject/2`). | `M3` #2, #3, `ADR-29`, `ADR-30`, `AC-3.6`, `AC-3.8` |
+| **3** | `M3-3` (`m3/literature-broker-multiplicity-and-thesis-package-v2`) | `[todo]` | Implement `ADR-31` hardened host-side read-only Daemon Literature Broker + retraction audit blocking `E6` seal (`edge_use="claim"`), `ADR-32` cross-aim Joint Multiplicity `devbench.thesis-joint-bh/2` (`BH`/`BY`/`holm`/`stageR_OFDR`, `256` members), `ADR-33` uniform private handoff + optional 5-gate loopback URL elicitation, `ADR-34` `mcp>=1.29.1,<2` transport isolation guard, and 7-deliverable `devbench.adaptive-thesis/2` Thesis Research Package (`thesis_synthesis.py` + `thesis_replay.py` lifting `128 MB` cap + `ADR-16` replay) + `M3` closeout. | `M3` #4, `ADR-31`–`ADR-34`, `AC-3.10` |
+
+---
+
+## 6. Milestone Rollup (`M0`–`M5`)
 
 | Milestone | Status | Dependencies | Target Claim Level | Canonical Acceptance Reference |
 |---|---|---|---|---|
 | **`M0`** — Hygiene, Bug Fixes & Calibration Triage | **Done** (`M0-1`–`M0-5` & `M0-closeout` landed; `B-P`/`P-P` `calibrated_L2`, `B-I`/`S-I`/`S-P` `uncalibrated_L1`) | Baseline `18161fd` | `L1` + `L2` (DE triage) | [06](06-milestones-and-evaluation.md) `M0` #1–#6; [01](01-baseline-audit-and-gaps.md) `BA-1`–`BA-3`, `BA-7` |
 | **`M1`** — Local Daemon, 13-Tool MCP, Dual-Lane Sandbox & Portable Codex Plugin | **Done** (`M1-1`–`M1-4` landed on `main`) | `M0` | `L1` | [06](06-milestones-and-evaluation.md) `M1` #1–#5; [04](04-system-architecture-and-governance.md) §8; [05](05-codex-and-mcp-integration.md) §9 |
 | **`M2`** — Single-Cell / Single-Nucleus Core (`P1`) | **Done** (`M2-1`–`M2-4` landed on `main`; `M2-4` `5b3b596` / `a8662ba`, merge `b643c6c`) | `M0`, `M1` | `L1` + `L2` (`P1`) | [06](06-milestones-and-evaluation.md) `M2` #1–#5; [02](02-problem-space-and-methods.md) §7 |
-| **`M3`** — Adaptive Investigation Graph (`E0`–`E6`), Multi-Aim Continuity & Critic | **Ready for Kickoff** (`ADR-29`–`ADR-34` ratified; zero blocking `M3` open decisions) | `M1`, `M2` | `L1` + `L2` | [06](06-milestones-and-evaluation.md) `M3` #1–#4; [03](03-adaptive-research-design.md) `AC-3.1`–`AC-3.10` |
+| **`M3`** — Adaptive Investigation Graph (`E0`–`E6`), Multi-Aim Continuity & Critic | **In Progress** (`M3-1` done; `ADR-29`–`ADR-34` ratified; `M3-2` next) | `M1`, `M2` | `L1` + `L2` | [06](06-milestones-and-evaluation.md) `M3` #1–#4; [03](03-adaptive-research-design.md) `AC-3.1`–`AC-3.10` |
 | **`M4`** — Bulk Hardening (`P2`) & Modality Extensions (`P3`) | Pending | `M2` | `L1` + `L2` (`P2`/`P3`) | [06](06-milestones-and-evaluation.md) `M4` #1–#3 |
 | **`M5`** — End-to-End Scientific Evaluation (Scorecards 1–6) & External Benchmarks | Pending | `M3`, `M4` | `L3` (`L4` held) | [06](06-milestones-and-evaluation.md) `M5` #1–#3, §5 |
 
 ---
 
-## 6. Outstanding Blockers & Open Decisions
+## 7. Outstanding Blockers & Open Decisions
 
-- **Blocking `M0`–`M3` Open Decisions:** **None (`0`).** (`UD-01`–`UD-20` and the `UD-24` policy core are ratified via `ADR-15`–`ADR-34`; `M0-1`–`M0-5` & `M0-closeout`, `M1-1`–`M1-4`, and `M2-1`–`M2-4` [`5b3b596` / `a8662ba`, merge `b643c6c`] have landed on `main`, implementing all ratified `M0`–`M2` decisions `ADR-15`–`ADR-28`; `ADR-29`–`ADR-34` settle all universal `M3` decisions for `M3` kickoff.) *(Empirical note resolved in `M0-5`/`M0-closeout`: all 7 `S-I` drift genes resolved—`g025` delta `1.894318e-14`—and baked `arm64`/`amd64` ADR-16 parity passed with zero violations on `routed_de_image_ids`.)*
+- **Blocking `M0`–`M3` Open Decisions:** **None (`0`).** (`UD-01`–`UD-20` and the `UD-24` policy core are ratified via `ADR-15`–`ADR-34`; `M0-1`–`M0-5` & `M0-closeout`, `M1-1`–`M1-4`, `M2-1`–`M2-4` [`5b3b596` / `a8662ba`, merge `b643c6c`], and `M3-1` [`116fb74` / `fa9971a`, merge `8fadd9c`] have landed on `main`, implementing all ratified `M0`–`M2` decisions `ADR-15`–`ADR-28` and `M3-1`; `ADR-29`–`ADR-34` settle all remaining `M3` decisions for `M3-2` and `M3-3`.) *(Empirical note resolved in `M0-5`/`M0-closeout`: all 7 `S-I` drift genes resolved—`g025` delta `1.894318e-14`—and baked `arm64`/`amd64` ADR-16 parity passed with zero violations on `routed_de_image_ids`.)*
 - **Open Decisions for `M4`–`M5`:** `UD-21`–`UD-23` (and `M5`-only `Q6.3` / named budgets in `UD-24`) in [README.md §6](README.md#6-consolidated-unresolved-questions--open-decisions-register).
 - **Open `M5` Operational Items (under `UD-24`):** `Q6.3` (pin exact `scBench`, `BixBench`, `BioAgent Bench` commit SHAs) and naming concrete campaign individuals + compute/model spend budgets at `M5` admission lock.
 - **Resolved Doc Note:** Pre-existing anchor typo in [`05-codex-and-mcp-integration.md §6`](05-codex-and-mcp-integration.md#6-dataartifact-access-visualization--private-data-handoff-protocol) (`#42-tier-2--governed-exploratory-code-sandbox` -> `#42-tier-2-governed-exploratory-code-sandbox` in [04](04-system-architecture-and-governance.md)) is now fixed.
