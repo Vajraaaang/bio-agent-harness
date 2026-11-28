@@ -401,15 +401,18 @@ def _retention(data, policy):
     else:
         n_assignments = math.comb(len(left) + len(right), len(left))
         method = "donor_permutation" if n_assignments <= 10000 else "mann_whitney"
-        p = float(
-            stats.mannwhitneyu(
-                list(left.values()),
-                list(right.values()),
-                method=stats.PermutationMethod(n_resamples=n_assignments)
-                if method == "donor_permutation"
-                else "asymptotic",
-            ).pvalue
-        )
+        if len(set(left.values()) | set(right.values())) == 1:
+            p = 1.0
+        else:
+            p = float(
+                stats.mannwhitneyu(
+                    list(left.values()),
+                    list(right.values()),
+                    method=stats.PermutationMethod(n_resamples=n_assignments)
+                    if method == "donor_permutation"
+                    else "asymptotic",
+                ).pvalue
+            )
     return (
         {
             "retention_p_value": p,

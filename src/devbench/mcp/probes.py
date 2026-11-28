@@ -11,7 +11,7 @@ from devbench.engine.workflow_operations import OperationBlocked
 from devbench.platform.plugin_jobs import canonical, digest
 from devbench.platform.thesis_aims import current_probe_receipt, record_executed_probe
 
-from .aim_evidence import _event, verify_descriptive_evidence
+from .aim_evidence import _event, offline_review_scope, verify_descriptive_evidence
 from .review_evidence import (
     design_evidence,
     frozen,
@@ -146,6 +146,11 @@ def persist_hold(ctx, db, aid, gate, review, sid):
 
 
 def assess_probe(ctx, db, lifecycle, aid, assessment):
+    with offline_review_scope(ctx, lifecycle.lineage_id):
+        return _assess_probe(ctx, db, lifecycle, aid, assessment)
+
+
+def _assess_probe(ctx, db, lifecycle, aid, assessment):
     if set(assessment) != {"probe_id", "explanation_id", "evidence"}:
         raise ValueError(
             "Executable probes accept only a declared probe and accepted "

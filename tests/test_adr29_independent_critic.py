@@ -665,3 +665,106 @@ def test_ambient_exemption_requires_independent_inventory():
     assert "VETO_UNASSESSED_AMBIENT" in run(data)["veto_codes"]
     data["unavailable_probe_inputs"] = {"FP-AMBIENT": "missing_raw_droplet_matrix"}
     assert run(data)["status"] == "passed"
+
+
+@pytest.mark.parametrize(
+    "origin,online", [(ic.HUMAN, False), ("hybrid", False), ("hybrid", True)]
+)
+@pytest.mark.parametrize(
+    "ratings",
+    [
+        ("supports", "supports"),
+        ("supports", "needs_evidence"),
+        ("supports", "veto"),
+        ("veto", "supports"),
+    ],
+)
+def test_signed_panel_hold_survives_poll_and_admits_disposition(
+    tmp_path, origin, online, ratings
+):
+    log = ledger(tmp_path / "authority.sqlite")
+    lifecycle = ic.CriticReviewHoldLifecycle(log.scientific, "study")
+    keys = {r: Ed25519PrivateKey.generate() for r in ("one", "two")}
+    enrollment = {r: k.public_key().public_bytes_raw().hex() for r, k in keys.items()}
+    registry = tmp_path / "panel"
+    kwargs = dict(
+        panel=ic.local_panel(registry, enrollment),
+        critic_origin=origin,
+        classification="private",
+        offline_only=True,
+    )
+    if online:
+
+        def challenge(subject, packet):
+            return BlindedAimAssessment(
+                reviewer="challenger",
+                subject_sha256=subject.sha256(),
+                receipt_sha256="d" * 64,
+                ratings=dict.fromkeys(ic.DIMENSIONS, "supports"),
+                rationale="Independent public assessment.",
+            )
+
+        kwargs.update(
+            classification="public",
+            offline_only=False,
+            challenger=ic.IsolatedChallenger("challenger", challenge),
+        )
+    opened = run(**kwargs)
+    subject = opened["subject_sha256"]
+
+    def hold(review):
+        return lifecycle.open_critic_hold(aim_id="aim", gate=ic.RELEASE, review=review)
+
+    wait = hold(opened)
+    assert (
+        lifecycle.state()["holds"][wait]["objection"]["predicate"]["owner_id"]
+        == "signed-panel-quorum"
+    )
+    adverse_hold = None
+    for name, rating in zip(("one", "two"), ratings, strict=True):
+        envelope = signed_envelope(keys[name], name, subject)
+        assessment = envelope["assessment"]
+        assessment["ratings"]["claim_scope"] = rating
+        if rating == "veto":
+            assessment["veto_codes"] = ["VETO_HUMAN_CLAIM"]
+        envelope["signature"] = keys[name].sign(canonical_json(assessment)).hex()
+        ic.submit_signed_assessment(registry, enrollment, envelope)
+        reviewed = run(**kwargs)
+        if name == "one" and rating == "veto":
+            assert reviewed["status"] == "vetoed"
+            adverse_hold = hold(reviewed)
+        elif name == "one":
+            assert reviewed["status"] == "needs_evidence"
+            assert hold(reviewed) == wait
+            with log.scientific._execution_tx("study") as db:
+                assert not lifecycle.resolve_panel_quorum(db, wait, reviewed)
+    if set(ratings) == {"supports"}:
+        assert reviewed["status"] == "passed"
+        with log.scientific._execution_tx("study") as db:
+            assert lifecycle.resolve_panel_quorum(db, wait, reviewed)
+    else:
+        assert reviewed["status"] == (
+            "vetoed" if "veto" in ratings else "needs_evidence"
+        )
+        replacement = hold(reviewed)
+        assert replacement != wait
+        if adverse_hold:
+            assert replacement == adverse_hold
+        substance = lifecycle.state()["holds"][replacement]
+        assert substance["status"] == "open"
+        assert substance["objection"]["predicate"]["kind"] == "CounterevidenceResolved"
+        assert hold(reviewed) == replacement
+    assert lifecycle.state()["holds"][wait]["status"] == "resolved"
+
+
+@pytest.mark.parametrize("status", ["supported", "partially_supported"])
+def test_positive_claim_requires_discovery_at_frozen_fdr(status):
+    data = facts()
+    data.update(
+        claim_status=status,
+        rows=[{"hypothesis_id": "gene", "p_value": 0.1, "q_value": 0.2}],
+    )
+    review = run(data)
+    assert review["status"] == "vetoed"
+    assert review["assessments"][0]["ratings"]["claim_scope"] == "veto"
+    assert "VETO_CONTRADICTED_CLAIM" in review["veto_codes"]

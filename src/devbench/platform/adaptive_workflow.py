@@ -269,6 +269,20 @@ def _index_step(db, lineage, step, revision):
         raise OperationBlocked("adaptive_branch_scope_mismatch")
 
 
+def benchmark_protocol_frozen(db, sid, aim, version):
+    return (
+        db.execute(
+            """SELECT 1 FROM scientific_records WHERE lineage_id=?
+               AND kind='execution_event'
+               AND json_extract(payload,'$.event')='benchmark_protocol_frozen'
+               AND json_extract(payload,'$.state.aim_id')=?
+               AND json_extract(payload,'$.state.aim_version')=? LIMIT 1""",
+            (sid, aim, version),
+        ).fetchone()
+        is not None
+    )
+
+
 def _insert_branch(db, lineage, identity, aim, kind, parent, revision):
     if (
         aim
@@ -2183,6 +2197,7 @@ class AdaptiveWorkflow:
                 if (
                     event["event"] == "thesis_aims"
                     and body.get("action") == "revise"
+                    and not benchmark_protocol_frozen(db, sid, aim, version)
                     and body.get("actor")
                     and body.get("rationale")
                     and (

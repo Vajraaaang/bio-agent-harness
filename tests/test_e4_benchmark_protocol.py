@@ -10,6 +10,7 @@ import pytest
 from devbench.engine import benchmark_protocol as bp
 from devbench.engine.exploratory_images import EXPLORATORY_IMAGE_ID
 from devbench.mcp import context, receipts
+from devbench.mcp.critic import _selection
 from devbench.mcp.planning import _PLAN_TABLE
 from devbench.platform.method_planner import ScientificMethodPlanner
 from devbench.platform.plugin_jobs import canonical, digest
@@ -234,6 +235,16 @@ def test_receipt_and_promotion_use_reopened_independently_scored_outputs(tmp_pat
         path.write_bytes(raw)
         flow.promote_branch(
             "compare", evidence_sha256=chosen["selection_receipt_sha256"], connection=db
+        )
+        plan = {
+            **_SCOPE,
+            "session_id": flow.lineage_id,
+            "exploratory_code": codes[1],
+            "input_bindings": {"features": {"sha256": split["target_input_sha256"]}},
+        }
+        assert _selection(db, plan, digest(["h1"])) == (
+            chosen["selection_receipt_sha256"],
+            True,
         )
 
 
@@ -898,3 +909,55 @@ def test_equal_null_error_requires_real_gain_on_next_frozen_criterion():
             "deep": {"null_fpr": 0.04, "power": 0.800000000001},
         },
     ) == ("classical", True)
+
+
+@pytest.mark.parametrize("promote_before_freeze", [False, True])
+def test_frozen_protocol_requires_benchmark_receipt_after_aim_revision(
+    tmp_path, promote_before_freeze
+):
+    from devbench.engine.workflow_operations import OperationBlocked
+    from devbench.platform.thesis_aims import ThesisAimLifecycle
+    from tests.test_thesis_aims import _aim
+
+    flow, protocol, _, _ = _setup(tmp_path)
+    aims = ThesisAimLifecycle(
+        flow.ledger,
+        flow.lineage_id,
+        authorize_operator=lambda actor: actor == "researcher",
+    )
+    definition = _aim("revised")
+    aims.propose(definition)
+    evidence = digest("diagnosis leading to aim version two")
+    aims.revise(
+        definition,
+        actor="researcher",
+        rationale="Revise the estimand",
+        evidence_sha256=evidence,
+    )
+    flow.fork_branch("alternative", "sensitivity", aim_id="revised")
+    flow.fork_branch("comparison", "method_benchmark", aim_id="revised")
+    plan = {
+        "session_id": flow.lineage_id,
+        "aim_id": "revised",
+        "aim_version": 2,
+        "branch_id": "alternative",
+    }
+    with flow.authority._execution_tx(flow.lineage_id) as db:
+        if promote_before_freeze:
+            flow.promote_branch("alternative", evidence_sha256=evidence, connection=db)
+            assert _selection(db, plan, None) == (None, True)
+        bp.freeze_protocol(
+            flow,
+            db,
+            {**protocol, "axis_b_class": "B_OPEN"},
+            aim_id="revised",
+            aim_version=2,
+            branch_id="comparison",
+        )
+        if promote_before_freeze:
+            assert _selection(db, plan, None) == (None, False)
+        else:
+            with pytest.raises(OperationBlocked, match="promotion_requires_e4"):
+                flow.promote_branch(
+                    "comparison", evidence_sha256=evidence, connection=db
+                )

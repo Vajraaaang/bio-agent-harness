@@ -233,6 +233,20 @@ def test_conditioned_loss_requires_measured_association(probe, axis, code):
     assert not _probe(probe, data, axis=axis)["hold_codes"]
 
 
+def test_uniform_unpaired_retention_has_hashable_finite_probability():
+    from devbench.core._hashing import canonical_sha256
+
+    rows = [
+        {"arm": arm, "unit_id": f"{arm}-{n}", "retained": 10, "total": 10}
+        for arm in ("A", "B")
+        for n in range(9)
+    ]
+    result = _probe("FP-COMP", {"retention": rows}, phase="pre_fit")
+    assert result["metrics"]["test"] == "mann_whitney"
+    assert result["metrics"]["retention_p_value"] == 1.0
+    assert len(canonical_sha256(result)) == 64
+
+
 def test_retention_uses_donor_rates_and_rejects_pseudoreplication():
     rows = [
         {"arm": a, "unit_id": f"{a}{i}", "retained": n + i, "total": 100}

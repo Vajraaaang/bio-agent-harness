@@ -392,6 +392,8 @@ def _claim(facts, veto):
     }
     if status == "no_significant_finding" and _has_discoveries(facts):
         veto("claim_scope", "VETO_CONTRADICTED_CLAIM")
+    if status in ("supported", "partially_supported") and not _has_discoveries(facts):
+        veto("claim_scope", "VETO_CONTRADICTED_CLAIM")
     if status not in claims:
         veto("claim_scope", "VETO_CLAIM_SCOPE_UNVERIFIED")
     return {
@@ -870,10 +872,39 @@ def recheck_critic_authorization(
     return True
 
 
+def has_human_panel(review):
+    return HUMAN in ((review.get("subject") or {}).get("constituents") or {}).values()
+
+
+def _waiting_for_panel(review):
+    if review["status"] != "needs_evidence" or not has_human_panel(review):
+        return False
+    roles = review["subject"]["constituents"]
+    submitted = {a["reviewer"] for a in review["assessments"]}
+    missing = roles.keys() - submitted
+    return (
+        bool(missing)
+        and all(roles[r] == HUMAN for r in missing)
+        and all(
+            set(a["ratings"].values()) == {"supports"} for a in review["assessments"]
+        )
+    )
+
+
 class CriticReviewHoldLifecycle(ReviewHoldLifecycle):
     def resolve_panel_quorum(self, connection, hold_id, review):
-        """Verify the missing signatures against the unchanged panel subject."""
-        if review["status"] != "passed" or review["critic_origin"] != HUMAN:
+        """Discharge a signature wait after quorum or a substantive panel response."""
+        if not has_human_panel(review):
+            return False
+        subject = BlindedAimSubjectV2.model_validate(review["subject"])
+        if subject.sha256() != review["subject_sha256"]:
+            return False
+        assessments = _current_assessments(review, subject)
+        if review["status"] != "passed" and not any(
+            subject.constituents[item.reviewer] == HUMAN
+            and item.disposition() != "supports"
+            for item in assessments
+        ):
             return False
         flow = _BoundHold(self.authority, self.lineage_id, connection)
         state = flow.state(connection=connection)
@@ -951,6 +982,26 @@ class _BoundHold(ReviewHoldLifecycle):
     def _write(self, action, build, **kwargs):
         return super()._write(action, build, connection=self.db, **kwargs)
 
+    def _continue_panel_hold(self, state, entity_id, review, evidence_id, review_sha):
+        if not has_human_panel(review):
+            return None
+        for hold_id, hold in state["holds"].items():
+            if hold["status"] != "open" or entity_id not in hold["scope"]:
+                continue
+            binding = state["cycles"][hold["cycle_id"]]["binding"]
+            if binding["inputs_sha256"] != review["subject_sha256"]:
+                continue
+            if hold["objection"]["predicate"]["owner_id"] == "signed-panel-quorum":
+                lifecycle = CriticReviewHoldLifecycle(self.authority, self.lineage_id)
+                if lifecycle.resolve_panel_quorum(self.db, hold_id, review):
+                    return None
+            if evidence_id not in state["evidence"]:
+                self.register_evidence(
+                    evidence_id, review_sha, relevant_entity_ids=[entity_id]
+                )
+            return hold_id
+        return None
+
     def _admit(
         self,
         aim_id,
@@ -970,6 +1021,11 @@ class _BoundHold(ReviewHoldLifecycle):
         )
         if prior:
             return prior["hold_id"]
+        existing = self._continue_panel_hold(
+            state, entity_id, review, evidence_id, review_sha
+        )
+        if existing is not None:
+            return existing
         self.register_entities([{"entity_id": entity_id, "kind": "claim"}])
         self.register_evidence(evidence_id, review_sha, relevant_entity_ids=[entity_id])
         binding = ReviewBinding(
@@ -995,14 +1051,7 @@ class _BoundHold(ReviewHoldLifecycle):
             evidence_ids=[evidence_id],
             entity_ids=[entity_id],
         )
-        waiting_quorum = (
-            review["status"] == "needs_evidence"
-            and review["critic_origin"] == HUMAN
-            and all(
-                set(a["ratings"].values()) == {"supports"}
-                for a in review["assessments"]
-            )
-        )
+        waiting_quorum = _waiting_for_panel(review)
         decision = self.admit_objection(
             cycle_id,
             {

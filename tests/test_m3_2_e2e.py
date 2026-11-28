@@ -41,7 +41,16 @@ def _freeze(ctx, args):
     return ctx.jobs.plan(args["session_id"], res["plan_id"])
 
 
-def _output(ctx, plan, doc, *, fitted=False, port="result", contradict_plot=False):
+def _output(
+    ctx,
+    plan,
+    doc,
+    *,
+    fitted=False,
+    port="result",
+    contradict_plot=False,
+    split_files=None,
+):
     """Test transport publishes actual files through the production acceptance path."""
     sid, pid, rid = plan["session_id"], plan["plan_id"], uuid4().hex
     folder = ctx.workspace / "runs" / rid / "control-plane"
@@ -80,6 +89,20 @@ def _output(ctx, plan, doc, *, fitted=False, port="result", contradict_plot=Fals
             (rid, sid, pid, digest(plan)),
         )
         files = {port: (ref, path, {})}
+        for name, source in (split_files or {}).items():
+            matrix = folder / source.name
+            matrix.write_bytes(source.read_bytes())
+            files[name] = (
+                {
+                    **ref,
+                    "kind": "expression_matrix",
+                    "format": "h5ad",
+                    "size_bytes": matrix.stat().st_size,
+                    "sha256": hashlib.sha256(matrix.read_bytes()).hexdigest(),
+                },
+                matrix,
+                {},
+            )
         if contradict_plot:
             from PIL import Image, ImageDraw
 
@@ -197,7 +220,7 @@ def _kernel_pins(monkeypatch):
     monkeypatch.setattr(registry, "select_image", lambda *a, **kw: "sha256:" + "b" * 64)
 
 
-def _study(ctx, axis="B7", external_sid=None):
+def _study(ctx, axis="B7", external_sid=None, *, assess_retention=True):
     aid = "replicate" if external_sid else "aim"
     prefix = "external-" if external_sid else ""
     path = ctx.input_root / (prefix + "cohort.h5ad")
@@ -304,17 +327,18 @@ def _study(ctx, axis="B7", external_sid=None):
         for i in range(8)
     ]
     _, evidence = _output(ctx, pre, {"retention": retention})
-    _call(
-        ctx,
-        sid,
-        "assess_explanation",
-        aim_id=aid,
-        assessment={
-            "probe_id": "FP-COMP",
-            "explanation_id": "retention",
-            "evidence": evidence,
-        },
-    )
+    if assess_retention:
+        _call(
+            ctx,
+            sid,
+            "assess_explanation",
+            aim_id=aid,
+            assessment={
+                "probe_id": "FP-COMP",
+                "explanation_id": "retention",
+                "evidence": evidence,
+            },
+        )
     return reg, args, diag, pre
 
 
@@ -1210,3 +1234,218 @@ def test_dispatch_holds_ineligible_reviewer_and_starts_next_job(control, monkeyp
         for child in children:
             child.terminate()
             child.wait(timeout=5)
+
+
+@pytest.mark.parametrize("classification", ["private", "clinical"])
+def test_offline_probe_requires_matching_private_grant(control, classification):
+    import json
+
+    from devbench.engine.workflow_operations import OperationBlocked
+    from devbench.mcp.aim_evidence import verify_descriptive_evidence
+    from devbench.mcp.probes import assess_probe
+    from devbench.platform.thesis_aims import ThesisAimLifecycle
+
+    reg, _, _, plan = _study(control, assess_retention=False)
+    sid = reg["session_id"]
+    sensitive = control.input_root / "additional.csv"
+    sensitive.write_text("gene,s1,s2\na,1,2\n")
+    _ok(
+        control,
+        NAMES[2],
+        {
+            **_admission(sensitive, classification),
+            "session_id": sid,
+            "expected_revision": control.session(sid)["revision"],
+        },
+    )
+    assert control.protected(sid)
+    lifecycle = ThesisAimLifecycle(control.authority.ledger, sid)
+    with control.authority.daemon_transaction() as db:
+        receipt = json.loads(
+            db.execute(
+                "SELECT receipt_json FROM scientific_daemon_runs "
+                "WHERE session_id=? AND plan_id=?",
+                (sid, plan["plan_id"]),
+            ).fetchone()[0]
+        )
+        ref = {
+            "step_id": "plugin-" + plan["plan_id"],
+            "receipt_sha256": digest(receipt),
+            "artifact_sha256": receipt["outputs"]["result"]["sha256"],
+        }
+        assessment = {
+            "probe_id": "FP-COMP",
+            "explanation_id": "retention",
+            "evidence": ref,
+        }
+        with pytest.raises(
+            OperationBlocked, match="thesis_aim_daemon_evidence_unverified"
+        ):
+            assess_probe(control, db, lifecycle, "aim", assessment)
+    _grant(control, plan)
+    with control.authority.daemon_transaction() as db:
+        control.offline_only = False
+        with pytest.raises(
+            OperationBlocked, match="thesis_aim_daemon_evidence_unverified"
+        ):
+            assess_probe(control, db, lifecycle, "aim", assessment)
+        control.offline_only = True
+        result = assess_probe(control, db, lifecycle, "aim", assessment)
+        assert (
+            db.execute(
+                "SELECT status FROM falsification_probes WHERE receipt_sha256=?",
+                (result["probe_receipt_sha256"],),
+            ).fetchone()[0]
+            == "current"
+        )
+        with pytest.raises(
+            OperationBlocked, match="thesis_aim_daemon_evidence_unverified"
+        ):
+            verify_descriptive_evidence(db, sid, "aim", 1, ref)
+
+
+def test_prior_free_nb_split_requires_verified_inference_fold(control):
+    import json
+
+    from devbench.mcp.critic import _markers
+    from rna_kernels.scrna_nb_countsplit import run_m2
+    from tests.test_m2_2_e2e import _data, _plan, _register
+
+    data = _data()
+    counts = control.input_root / "counts.h5ad"
+    data.write_h5ad(counts)
+    reg = _ok(control, NAMES[2], _admission(counts))
+    manifest = control.input_root / "split_dispersion.json"
+    manifest.write_bytes(
+        canonical(
+            {
+                "format": "devbench.nb-split-dispersion/1",
+                "analysis_counts_sha256": reg["artifact"]["sha256"],
+                "source_sha256": digest("generating theta"),
+                "source_receipt_sha256": digest("generator"),
+                "origin": "known",
+                "prior_free": True,
+                "feature_ids": data.var_names.tolist(),
+                "theta": [4.0] * data.n_vars,
+            }
+        )
+    )
+    req = _plan(reg, "scrna_nb_countsplit")
+    req["marker_policy"] = "prior_free_nb_split"
+    req["input_bindings"]["split_dispersion"] = _register(
+        control, reg, manifest, "reference_only"
+    )
+    split = _freeze(control, req)
+    local = control.workspace / "split-fixture"
+    local.mkdir()
+    files = run_m2(
+        "scrna_nb_countsplit",
+        {"expression": counts, "split_dispersion": manifest},
+        {},
+        local,
+    )
+    receipt, _ = _output(
+        control,
+        split,
+        json.loads(files["result"].read_bytes()),
+        split_files={
+            port: files[port] for port in ("inference_counts", "clustering_counts")
+        },
+    )
+    consumer = {**split, "kernel": {"kernel_id": "downstream", "parameters": {}}}
+
+    def bound(port):
+        ref = receipt["outputs"][port]
+        return {
+            **consumer,
+            "input_bindings": {
+                "expression": {k: ref[k] for k in ("artifact_id", "sha256")}
+            },
+        }
+
+    with control.authority.daemon_transaction() as db:
+        assert _markers(db, split, []) == "prior_free_nb_split"
+        assert (
+            _markers(
+                db,
+                {
+                    **split,
+                    "input_bindings": {
+                        "expression": req["input_bindings"]["expression"]
+                    },
+                },
+                [],
+            )
+            == "unverified"
+        )
+        assert _markers(db, consumer, []) == "unverified"
+        assert _markers(db, bound("clustering_counts"), []) == "unverified"
+        assert _markers(db, bound("inference_counts"), []) == "prior_free_nb_split"
+        for policy in ("unsplit", "naive_poisson_thinning"):
+            assert (
+                _markers(db, {**bound("inference_counts"), "marker_policy": policy}, [])
+                == policy
+            )
+        db.execute(
+            "UPDATE scientific_daemon_runs SET receipt_json='{}' WHERE run_id=?",
+            (receipt["run_id"],),
+        )
+        assert _markers(db, bound("inference_counts"), []) == "unverified"
+
+
+@pytest.mark.parametrize(
+    "origin, rating", [("hybrid", "supports"), ("human_expert_panel", "veto")]
+)
+def test_panel_poll_updates_mcp_hold_projection(control, monkeypatch, origin, rating):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from devbench.analysis import independent_critic as ic
+    from tests.test_adr29_independent_critic import signed_envelope
+
+    sid, _, plan, _ = _primary(control, monkeypatch)
+    keys = {name: Ed25519PrivateKey.generate() for name in ("one", "two")}
+    public = {
+        name: key.public_key().public_bytes_raw().hex() for name, key in keys.items()
+    }
+    directory = control.workspace / ".critic-panels" / digest(sid)
+    control.config.update(
+        critic_panel_public_keys=public, critic_panel_registry=str(directory.parent)
+    )
+    request = {
+        "aim_id": "aim",
+        "gate": 1,
+        "plan_id": plan["plan_id"],
+        "critic_origin": origin,
+    }
+
+    def poll():
+        return _call(control, sid, "request_critic_review", **request)["status"]
+
+    def holds():
+        return control.authority.daemon_read(
+            lambda db: dict(
+                db.execute(
+                    "SELECT hold_id,status FROM mcp_holds WHERE session_id=?", (sid,)
+                )
+            )
+        )
+
+    assert poll() == "needs_evidence"
+    (waiting,) = holds()
+    subject = next(directory.glob("*/subject.json")).parent.name
+    ic.submit_signed_assessment(
+        directory, public, signed_envelope(keys["one"], "one", subject)
+    )
+    assert poll() == "needs_evidence"
+    assert holds() == {waiting: "flagged"}
+    second = signed_envelope(keys["two"], "two", subject)
+    if rating == "veto":
+        assessment = second["assessment"]
+        assessment["ratings"]["design"] = rating
+        assessment["veto_codes"] = ["VETO_PANEL_DESIGN"]
+        second["signature"] = keys["two"].sign(canonical(assessment)).hex()
+    ic.submit_signed_assessment(directory, public, second)
+    assert poll() == ("passed" if rating == "supports" else "vetoed")
+    current = holds()
+    assert current.pop(waiting) == "passed"
+    assert list(current.values()) == ([] if rating == "supports" else ["flagged"])

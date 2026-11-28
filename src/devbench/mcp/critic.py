@@ -9,6 +9,7 @@ from devbench.analysis.independent_critic import (
     HUMAN,
     RELEASE,
     VERIFIER,
+    has_human_panel,
     host_challenger,
     host_panel,
     run_critic,
@@ -17,6 +18,7 @@ from devbench.engine.benchmark_protocol import executable_digest
 from devbench.engine.epistemic_graph import add_edge
 from devbench.engine.scientific_authority import _lookup, _row
 from devbench.engine.workflow_operations import OperationBlocked
+from devbench.platform.adaptive_workflow import benchmark_protocol_frozen
 from devbench.platform.plugin_jobs import canonical, digest
 from devbench.platform.thesis_aims import AimOutcome, ThesisAimLifecycle
 
@@ -39,20 +41,18 @@ def _selection(db, plan, unit_sha):
         "AND branch_id=?",
         (plan["session_id"], plan["branch_id"]),
     ).fetchone()
+    frozen_comparison = benchmark_protocol_frozen(
+        db, plan["session_id"], plan["aim_id"], plan["aim_version"]
+    )
     if not branch or branch["status"] != "promoted":
-        frozen_comparison = db.execute(
-            """SELECT 1 FROM scientific_records WHERE lineage_id=?
-          AND json_extract(payload,'$.event')='benchmark_protocol_frozen'
-          AND json_extract(payload,'$.state.aim_id')=?
-          AND json_extract(payload,'$.state.aim_version')=?""",
-            (plan["session_id"], plan["aim_id"], plan["aim_version"]),
-        ).fetchone()
-        return None, frozen_comparison is None
+        return None, not frozen_comparison
     row = db.execute(
         "SELECT * FROM scientific_records WHERE lineage_id=? AND sha256=?",
         (plan["session_id"], branch[0]),
     ).fetchone()
     if not row:
+        if frozen_comparison:
+            return None, False
         prior = db.execute(
             """SELECT * FROM scientific_records WHERE lineage_id=?
             AND json_extract(payload,'$.event')='thesis_aims'
@@ -110,7 +110,85 @@ def _verified_matrices(db, sid, inputs):
     return matrices, fors, provenance
 
 
-def _markers(plan, inputs):
+def _bound_nb_split(db, plan):
+    if (
+        plan.get("execution_lane") != "tier1_curated"
+        or (plan.get("kernel") or {}).get("kernel_id") != "scrna_nb_countsplit"
+        or plan.get("graph_steps")
+        or plan.get("sweep_spec")
+    ):
+        return False
+    dispersion = plan["input_bindings"].get("split_dispersion") or {}
+    return (
+        db.execute(
+            """SELECT 1 FROM mcp_artifacts WHERE session_id=? AND artifact_id=?
+           AND sha256=? AND status='current' AND
+           json_extract(ref_json,'$.representation_class')='reference_only'""",
+            (
+                plan["session_id"],
+                dispersion.get("artifact_id"),
+                dispersion.get("sha256"),
+            ),
+        ).fetchone()
+        is not None
+    )
+
+
+def _verified_nb_inference_counts(db, plan):
+    from devbench.engine.scientific_authority import verify_frozen_plan
+    from devbench.engine.workflow_operations import OperationConflict
+
+    from .aim_evidence import _archive, _event
+    from .daemon_graph_state import _seal
+
+    sid = plan["session_id"]
+    bound = plan["input_bindings"].get("expression") or {}
+    run = db.execute(
+        """SELECT r.*, p.plan_json, a.ref_json FROM mcp_artifacts a
+           JOIN scientific_daemon_runs r ON r.session_id=a.session_id
+             AND r.run_id=a.producer_step_id
+           JOIN mcp_frozen_plans p ON p.session_id=r.session_id AND p.plan_id=r.plan_id
+             AND p.plan_sha256=r.plan_sha256
+           WHERE a.session_id=? AND a.artifact_id=? AND a.sha256=?
+             AND a.status='current' AND r.status='completed'
+             AND r.cleanup_state='confirmed'""",
+        (sid, bound.get("artifact_id"), bound.get("sha256")),
+    ).fetchone()
+    if run is None:
+        return False
+    try:
+        producer = json.loads(run["plan_json"])
+        verify_frozen_plan(producer, sid, run["plan_id"], run["plan_sha256"])
+        if not _bound_nb_split(db, producer):
+            return False
+        approval._current_basis(db, producer)
+        freeze = _event(
+            db,
+            sid,
+            "mcp_plan_frozen",
+            {
+                "plan_id": run["plan_id"],
+                "plan_sha256": run["plan_sha256"],
+                "branch_id": producer["branch_id"],
+            },
+        )
+        _, _, receipt = _seal(db, sid, run, producer, freeze["revision"])
+        output = receipt["outputs"].get("inference_counts")
+        return bool(
+            output
+            and output.get("kind") == "expression_matrix"
+            and output.get("format") == "h5ad"
+            and output == json.loads(run["ref_json"])
+            and output["artifact_id"] == bound["artifact_id"]
+            and output["sha256"] == bound["sha256"]
+            and receipt["execution_lane"] == "tier1_curated"
+            and _archive(db, sid, producer, receipt, bound["sha256"])
+        )
+    except (OperationBlocked, OperationConflict, ValueError, OSError, KeyError):
+        return False
+
+
+def _markers(db, plan, inputs):
     policy = plan.get("marker_policy")
     reps = {r["representation_class"] for r, _ in inputs}
     unexpected = reps & {"integrated_latent_or_graph", "ambient_adjusted_counts"}
@@ -119,7 +197,11 @@ def _markers(plan, inputs):
     kernel = (plan.get("kernel") or {}).get("kernel_id", "")
     if policy in {"unsplit", "naive_poisson_thinning"}:
         return policy
-    if policy in {"ClusterDE", "CADET", "prior_free_nb_split"}:
+    if policy == "prior_free_nb_split":
+        if _bound_nb_split(db, plan) or _verified_nb_inference_counts(db, plan):
+            return policy
+        return "unverified"
+    if policy in {"ClusterDE", "CADET"}:
         return (
             policy
             if kernel.casefold() in {"scrna_clusterde", "scrna_cadet"}
@@ -287,7 +369,7 @@ def _scope(ctx, db, plan, aim):
                 db, plan, digest(plan), private=approval.protected_scope(db, plan)
             )
         ),
-        "marker_policy": _markers(plan, inputs),
+        "marker_policy": _markers(db, plan, inputs),
         "analysis_family": axis,
         "assay": assay,
         "evidence_roots": sorted(
@@ -673,9 +755,7 @@ def retain_review(ctx, db, sid, gate, binding, review):
                 rid,
                 "claim",
             )
-        if review["status"] != "passed":
-            persist_hold(ctx, db, binding["aim_id"], gate, review, sid)
-        elif review["critic_origin"] == HUMAN:
+        if has_human_panel(review):
             from devbench.analysis.independent_critic import CriticReviewHoldLifecycle
 
             holds = CriticReviewHoldLifecycle(ctx.authority, sid)
@@ -690,6 +770,8 @@ def retain_review(ctx, db, sid, gate, binding, review):
                         "WHERE session_id=? AND hold_id=?",
                         (sid, hold),
                     )
+        if review["status"] != "passed":
+            persist_hold(ctx, db, binding["aim_id"], gate, review, sid)
     return {
         "critic_review_id": rid,
         "status": review["status"],
