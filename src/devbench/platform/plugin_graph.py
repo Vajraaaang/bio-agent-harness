@@ -163,7 +163,7 @@ def plugin_dispatch_identity(ledger, executor, envelope):
 
 
 def _dependency_refs(plan):
-    refs = plan.get("dependencies", [])
+    refs = plan.get("dependencies", plan.get("depends_on", []))
     if not isinstance(refs, list) or len(refs) + len(plan["profiles"]) > 16:
         raise OperationBlocked("plugin_dependency_scope_invalid")
     ids = []
@@ -271,7 +271,15 @@ def _registration(plan):
     step_id = "plugin-" + plan_id
     step = AdaptiveStep(
         step_id=step_id,
-        branch_id=step_id,
+        branch_id=plan.get("branch_id", step_id),
+        branch_kind=plan.get("branch_kind"),
+        aim_id=plan.get("aim_id"),
+        representation_id=plan.get("representation_id")
+        or (
+            next(iter(plan["input_bindings"].values()))["artifact_id"]
+            if plan.get("input_bindings")
+            else None
+        ),
         operation_id=operation,
         profile=profile,
         environment_sha256=pinned["environment_sha256"],
@@ -294,17 +302,42 @@ def _registration(plan):
         outputs=tuple(
             {"name": name, "artifact_kind": kind} for name, kind in ports.items()
         ),
-        basis=({"basis_id": "workbench-intake"}, {"basis_id": "workbench-exposure"}),
+        basis=(
+            {"basis_id": "workbench-intake"},
+            {"basis_id": "workbench-exposure"},
+            *(
+                {"basis_id": ref["basis_id"], "use": ref.get("use", "compute")}
+                for ref in plan.get("basis_uses", ())
+            ),
+            *(
+                [
+                    {
+                        "basis_id": "thesis-aim:"
+                        + digest([plan["aim_id"], plan["aim_version"]])
+                    }
+                ]
+                if plan.get("aim_id") and plan.get("aim_version")
+                else []
+            ),
+        ),
         purpose="checked_observation",
         shared_units=False,
     )
     return step, sources
 
 
-def _register(flow, step, sources):
+def _check_basis_pins(basis, pins):
+    for ref in pins:
+        found = basis.get(ref["basis_id"])
+        if not found or found["sha256"] != ref["sha256"]:
+            raise OperationBlocked("plugin_graph_basis_changed")
+
+
+def _register(flow, step, sources, *, basis_pins=()):
     # Atomic registration allows a retry after a crash before graph dispatch.
     with flow.authority._execution_tx(flow.lineage_id) as db:
         state = flow._state(db)
+        _check_basis_pins(state.basis, basis_pins)
         for artifact in sources:
             previous = state.artifacts.get(artifact.version_id)
             if previous is None:
@@ -456,6 +489,7 @@ class RegisteredPluginExecutor:
         self.code_sha256 = plan["graph_runtime"]["code_sha256"]
 
     def validate(self, envelope):
+        _check_basis_pins(envelope["basis"], self.plan.get("basis_uses", ()))
         if (
             envelope["lineage_id"] != self.plan["session_id"]
             or envelope["environment_sha256"]
@@ -648,7 +682,7 @@ def run_registered_plugin_step(jobs, rid, plan, *, execute, verify_sources):
                 raise
             time.sleep(0.015 * (attempt + 1))
     step, sources = _registration(plan)
-    _register(flow, step, sources)
+    _register(flow, step, sources, basis_pins=plan.get("basis_uses", ()))
     executor = RegisteredPluginExecutor(
         flow.ledger, jobs, rid, plan, execute, verify_sources
     )

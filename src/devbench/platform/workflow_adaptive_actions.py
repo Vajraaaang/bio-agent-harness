@@ -146,9 +146,7 @@ def register_adaptive_output_source(
         scopes = _adaptive_output_parent_scopes(
             workflow, broker, context_id, role, parents, provenance["dependencies"]
         )
-        roots = tuple(
-            sorted({root for source in scopes for root in source["roots"]})
-        )
+        roots = tuple(sorted({root for source in scopes for root in source["roots"]}))
         identity = (
             "adaptive-output-"
             + request_digest([workflow.lineage_id, version, sorted(parents)])[:48]
@@ -227,8 +225,12 @@ class _AdaptiveControllerActions:
 
     def _controller_source_ancestry(self, workflow, step_id, port, decision_sources):
         return register_adaptive_output_source(
-            workflow, step_id, port, decision_sources,
-            broker=self.controller.broker, context_id=self.controller.context_id,
+            workflow,
+            step_id,
+            port,
+            decision_sources,
+            broker=self.controller.broker,
+            context_id=self.controller.context_id,
             role="controller",
         )
 
@@ -297,7 +299,8 @@ class _AdaptiveControllerActions:
             except OperationBlocked as error:
                 if not (
                     error.state.startswith("thesis_joint_bh_")
-                    or error.state in {
+                    or error.state
+                    in {
                         "adaptive_use_invalidated",
                         "adaptive_use_held_or_retired",
                         "adaptive_current_use_unavailable",
@@ -397,7 +400,13 @@ class _AdaptiveControllerActions:
             query_results,
             connection=db,
         )
+        condition = workflow.stopping_condition(connection=db)
         return {
+            **(
+                {"suggested_stop": "S4"}
+                if condition and condition["condition"] == "S4"
+                else {}
+            ),
             "decision_kind": "adaptive_controller",
             "revision": status["revision"],
             **deepcopy(self.planner.get(workflow.lineage_id)["context"]),
@@ -406,7 +415,8 @@ class _AdaptiveControllerActions:
             "blocked": status["blocked"],
             **(
                 {BRIEF_CONTEXT_KEY: True}
-                if eligible_ready_research(current, status["ready"]) else {}
+                if eligible_ready_research(current, status["ready"])
+                else {}
             ),
             "scientific_state": adaptive_authoritative_scientific_context(
                 workflow,
@@ -540,7 +550,11 @@ class _AdaptiveControllerActions:
 
         if is_single_cell_output(value):
             return self._preview_single_cell_output(
-                value, source_id, item, budget, disclosure,
+                value,
+                source_id,
+                item,
+                budget,
+                disclosure,
             )
         if value.representation == "exploratory_parquet":
             from devbench.engine.exploratory_oci import ExploratoryOCI
@@ -1145,6 +1159,14 @@ class _AdaptiveControllerActions:
         state = workflow.controller_state()
         if state["outcome"] is not None:
             return None
+        condition = workflow.stopping_condition()
+        if (
+            state["pending"] is None
+            and condition
+            and condition["condition"] in {"S1", "S2", "S3"}
+        ):
+            self.stop_adaptive(workflow, condition["condition"])
+            return None
         if len(state["decisions"]) >= self.controller.max_decisions:
             self.stop_adaptive(workflow, "controller_decision_budget_exhausted")
             return None
@@ -1320,7 +1342,8 @@ class _AdaptiveControllerActions:
         broker._check(context, policy, source, set())
         if (
             source["classification"] != "structural"
-            or policy.allow_outcomes or policy.allow_statistics
+            or policy.allow_outcomes
+            or policy.allow_statistics
         ):
             raise AccessDenied("Local research disclosure must be structural")
         return set(source["roots"])
@@ -1451,9 +1474,14 @@ class _AdaptiveControllerActions:
             return
         broker = self.controller.broker
         with workflow._read_connection() as db:
-            receipt = broker._get(db, "reservation", evidence.get(
-                "controller_disclosure_reservation_id", "",
-            ))
+            receipt = broker._get(
+                db,
+                "reservation",
+                evidence.get(
+                    "controller_disclosure_reservation_id",
+                    "",
+                ),
+            )
             source = broker._source(db, receipt["source_id"])
         if (
             receipt["context_id"] != self.controller.context_id

@@ -240,6 +240,7 @@ STEPS = array(
             "input_bindings": mapping(OPAQUE),
             "depends_on": array(ID, 16),
             "parameters": OBJECT,
+            "parameter_origins": mapping(ORIGINS),
         },
         ("step_key", "plan_kind"),
     ),
@@ -258,6 +259,10 @@ FREEZE = obj(
         "exploratory_code": nullable(CODE),
         "input_bindings": mapping(OPAQUE),
         "parameter_origins": mapping(ORIGINS),
+        "basis_uses": array(
+            obj({"basis_id": ID, "sha256": SHA, "use": enum("claim", "compute")}), 32
+        ),
+        "held_out": BOOL,
         "sweep_spec": nullable(
             obj(
                 {
@@ -317,7 +322,7 @@ def aim_actions():
         "list": ({}, ()),
         "propose_aim": ({"definition": OBJECT, **rationale}, ("definition",)),
         "revise_aim": (
-            {**aim, "definition": OBJECT, **rationale},
+            {**aim, "definition": OBJECT, "evidence_sha256": SHA, **rationale},
             ("aim_id", "definition"),
         ),
         "approve_aim": ({**aim, "aim_version_sha256": SHA, **rationale}, ("aim_id",)),
@@ -331,7 +336,18 @@ def aim_actions():
             },
             ("parent_branch_id", "branch_id", "branch_kind"),
         ),
-        "retire_branch": ({"branch_id": ID, **rationale}, ("branch_id",)),
+        "retire_branch": (
+            {
+                "branch_id": ID,
+                "reason": enum(
+                    "falsified", "superseded", "duplicate", "irrelevant", "scope_change"
+                ),
+                "evidence_sha256": SHA,
+                "data_integrity": BOOL,
+                **rationale,
+            },
+            ("branch_id", "reason", "evidence_sha256"),
+        ),
         "assess_explanation": (
             {**aim, "assessment": OBJECT, **rationale},
             ("aim_id", "assessment"),
@@ -347,7 +363,13 @@ def aim_actions():
             ("aim_id",),
         ),
         "record_outcome": (
-            {**aim, "outcome": OBJECT, **rationale},
+            {
+                **aim,
+                "outcome": OBJECT,
+                "answerability": OBJECT,
+                "power_or_mde_note": string(1600),
+                **rationale,
+            },
             ("aim_id", "outcome"),
         ),
         "query_literature": (
@@ -438,6 +460,10 @@ INPUTS = {
         {
             "session_id": nullable(SESSION),
             "question_text": string(2000),
+            "requested_scope": enum("exploratory", "confirmatory", "diagnostic"),
+            "required_measurements": array(ID, 32),
+            "inventory_complete": BOOL,
+            "label_origin": enum("unsplit_post_clustering", "independent", "unknown"),
             "axis_b_class": nullable(AXIS),
             "assay": ID,
             "entry_point": ID,
@@ -462,6 +488,8 @@ INPUTS = {
         {
             "session_id": SESSION,
             "include_retired_branches": default(BOOL, False),
+            "aim_offset": integer(),
+            "aim_limit": integer(1, 40),
             "artifact_limit": default(integer(1, 100), 50),
             "run_limit": default(integer(1, 50), 20),
         },
@@ -670,8 +698,9 @@ SUCCESS = {
                 "ready", "awaiting_information", "refused", "tier2_exploratory_only"
             ),
             "reason": TEXT,
-            "epistemic_state": enum("E0", "E_ABSTAIN"),
+            "epistemic_state": enum("E0", "E2", "E_ABSTAIN"),
             "axis_b_class": AXIS,
+            "assessment": nullable(OBJECT),
             "design_diagnostics": nullable(
                 obj(
                     {
@@ -721,6 +750,8 @@ SUCCESS = {
             "epistemic_state": TEXT,
             "aims": array(OBJECT),
             "branches": array(OBJECT),
+            "epistemic_aim_states": array(OBJECT),
+            "next_aim_offset": nullable(integer()),
             "artifacts": array(
                 obj(
                     {

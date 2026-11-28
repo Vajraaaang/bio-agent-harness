@@ -40,9 +40,21 @@ from .workbench_ui_projection import (
 )
 
 FORMAT = "devbench.investigation/1"
-MAX_RECORD_BYTES = 2 * 1024**2
-MAX_INVESTIGATIONS = 100
-MAX_TURNS = 256
+
+
+def _configured_limit(name: str, default: int) -> int:
+    """Local operator configuration, independent of client-supplied requests."""
+    value = int(os.environ.get("DEVBENCH_WORKBENCH_" + name, default))
+    if not 1 <= value < 2**63 - 1:
+        raise ValueError("Expected a positive Workbench resource budget for " + name)
+    return value
+
+
+# Flat files keep the v1 reader/writer bound unless the operator extends it.
+MAX_RECORD_BYTES = _configured_limit("LEGACY_RECORD_BYTES", 2 * 1024**2)
+MAX_LEDGER_RECORD_BYTES = _configured_limit("RECORD_BYTES", 16 * 1024**2)
+MAX_INVESTIGATIONS = _configured_limit("MAX_INVESTIGATIONS", 4096)
+MAX_TURNS = _configured_limit("MAX_TURNS", 4096)
 MAX_ANCESTORS = 16
 MAX_SELECTION = 1000
 DECLARATIONS = {
@@ -82,7 +94,7 @@ def _now():
 
 def _copy(value):
     encoded = json.dumps(value, allow_nan=False)
-    if len(encoded.encode()) > MAX_RECORD_BYTES:
+    if len(encoded.encode()) > max(MAX_RECORD_BYTES, MAX_LEDGER_RECORD_BYTES):
         raise ValueError("Investigation record exceeds its retained size bound")
     return json.loads(encoded)
 
@@ -104,7 +116,7 @@ def _identity(value, name="investigation identity"):
     return value
 
 
-def classify_question(question):
+def _legacy_question_hint(question):
     """A transparent local routing inference; never a user method requirement."""
     text = question.lower()
     request = classify_request(question)
@@ -153,6 +165,53 @@ def classify_question(question):
         "requires_confirmation": True,
         "basis": "Question text routing only; method selection and scientific "
         "assumptions require review.",
+    }
+
+
+def classify_question(question, research_spec=None):
+    """Route explicit scientific framing; retain text-only Studio records."""
+    if research_spec is None:
+        return _legacy_question_hint(question)
+    from .thesis_aims import ResearchAimSpec
+
+    scope = ResearchAimSpec.model_validate(research_spec)
+    kind = {
+        "B1": "differential_contrast",
+        "B2": "qc_and_integration",
+        "B3": "differential_contrast",
+        "B4": "differential_contrast",
+        "B5": "trajectory_or_regulon",
+        "B6": "trajectory_or_regulon",
+        "B7": "batch_effect_audit",
+    }.get(scope.inference_class, "method_selection")
+    return {
+        "kind": kind,
+        "source": "research_aim_spec",
+        "inferred": False,
+        "requires_confirmation": True,
+        "research_spec": scope.model_dump(mode="json"),
+        "basis": "Scientific scope supplied in the structured research aim.",
+    }
+
+
+def _framed_request(question, intent):
+    if "research_spec" not in intent:
+        return classify_request(question)
+    scope = intent["research_spec"]
+    category = (
+        "inferential_analysis"
+        if scope["epistemic_designation"] == "confirmatory"
+        else "exploratory_computation"
+    )
+    return {
+        "format": "devbench.workbench-request/1",
+        "category": category,
+        "descriptive_topics": [],
+        "remaining_action": category,
+        "routing_hint": "research_aim_spec",
+        "matrix_computation_required": False,
+        "scope_requires_clarification": False,
+        "authority": "Analysis requires approval of the scoped plan.",
     }
 
 
@@ -410,11 +469,11 @@ class InvestigationService(
         row = db.execute(
             "SELECT revision, substr(payload,1,?), sha256 "
             "FROM workbench_investigations_v1 WHERE identity=?",
-            (MAX_RECORD_BYTES + 1, identity),
+            (MAX_LEDGER_RECORD_BYTES + 1, identity),
         ).fetchone()
         if row is not None and (
             type(row[1]) is not bytes
-            or len(row[1]) > MAX_RECORD_BYTES
+            or len(row[1]) > MAX_LEDGER_RECORD_BYTES
             or hashlib.sha256(row[1]).hexdigest() != row[2]
         ):
             raise OperationConflict("Workbench investigation state integrity mismatch")
@@ -440,8 +499,7 @@ class InvestigationService(
             identities.update(_identity(row[0]) for row in ledger._read(indexed))
         if len(identities) > MAX_INVESTIGATIONS:
             raise ValueError(
-                "Investigation limit reached; preserve history and use a fresh "
-                "workspace"
+                "Investigation limit reached. Increase the configured inventory budget."
             )
         return sorted(identities)
 
@@ -564,9 +622,16 @@ class InvestigationService(
         if value.get("job_id") is not None:
             _identity(value["job_id"], "job identity")
         if value["source"] is None:
-            if any(value.get(key) for key in (
-                "profile", "sources", "selection", "job_id", "scientific_session_id",
-            )):
+            if any(
+                value.get(key)
+                for key in (
+                    "profile",
+                    "sources",
+                    "selection",
+                    "job_id",
+                    "scientific_session_id",
+                )
+            ):
                 raise ValueError("A planning-only investigation cannot bind data")
             return
         if not self._within_input_roots(value["source"]):
@@ -654,9 +719,9 @@ class InvestigationService(
         # atomic_json writes indented JSON plus a final newline. Enforce the
         # reader's byte bound on that exact representation before replacing it.
         raw = (json.dumps(retained, indent=2, allow_nan=False) + "\n").encode()
-        if len(raw) > MAX_RECORD_BYTES:
-            raise ValueError("Investigation record exceeds its retained size bound")
         ledger = self._open_ledger(write=True)
+        if len(raw) > (MAX_RECORD_BYTES if ledger is None else MAX_LEDGER_RECORD_BYTES):
+            raise ValueError("Investigation record exceeds its retained size bound")
         if ledger is None:
             self._check_ledger_owner(retained["id"], None, None)
             self.root.mkdir(mode=0o700, exist_ok=True)
@@ -738,8 +803,11 @@ class InvestigationService(
         selection = record.get("selection")
         population = {
             "kind": (
-                "unbound" if record["source"] is None
-                else "selection_context" if selection else "all_observations"
+                "unbound"
+                if record["source"] is None
+                else "selection_context"
+                if selection
+                else "all_observations"
             ),
             "scope": population_scope,
             "selection_sha256": digest(selection) if selection else None,
@@ -767,8 +835,11 @@ class InvestigationService(
             "source": record["source"],
             "source_sha256": source_hash,
             "input_kind": (
-                "none" if record["source"] is None
-                else "source_set" if record.get("sources") else "single_source"
+                "none"
+                if record["source"] is None
+                else "source_set"
+                if record.get("sources")
+                else "single_source"
             ),
             "input_set_sha256": set_hash,
             "source_binding_status": "verified" if profile else "pending",
@@ -809,7 +880,9 @@ class InvestigationService(
         record["operation_pending"] = pending or native_pending or scientific_pending
         purely_descriptive = (record.get("request") or {}).get(
             "category"
-        ) == "descriptive_retrieval" and not record["request"].get("cell_type_comparison")
+        ) == "descriptive_retrieval" and not record["request"].get(
+            "cell_type_comparison"
+        )
         stages = [
             {
                 "step": step,
@@ -903,10 +976,18 @@ class InvestigationService(
         history.append(source)
         record["planning_source"] = _copy(source)
 
-    def list(self):
+    def list(self, *, limit=100, after=None):
+        if type(limit) is not int or not 1 <= limit <= MAX_INVESTIGATIONS:
+            raise ValueError("Use a bounded investigation page size")
+        if after is not None:
+            _identity(after)
         with self._lock:
+            identities = [
+                key for key in self._record_ids() if after is None or key > after
+            ]
+            page = identities[:limit]
             summaries = []
-            for identity in self._record_ids():
+            for identity in page:
                 record = self._load(identity)
                 status = record["status"]
                 if record.get("job_id"):
@@ -951,6 +1032,7 @@ class InvestigationService(
                     )
             return {
                 "format": "devbench.investigations/1",
+                "next_cursor": page[-1] if len(identities) > limit else None,
                 "investigations": sorted(
                     summaries, key=lambda row: row["updated_at"], reverse=True
                 ),
@@ -1138,7 +1220,8 @@ class InvestigationService(
                         "required": not role_pending or key == "role",
                         **(
                             {"requires_source_role": "expression"}
-                            if role_pending and key != "role" else {}
+                            if role_pending and key != "role"
+                            else {}
                         ),
                         "guidance": "This declaration applies only to this source. "
                         "File names do not establish assay, alignment or biological "
@@ -1300,10 +1383,18 @@ class InvestigationService(
 
     @staticmethod
     def _no_sources(body):
-        if "source" in body or any(body.get(field) for field in (
-            "declarations", "source_declarations", "expected_sha256",
-            "expected_sha256s", "selection", "parent_job", "analyst_profile",
-        )):
+        if "source" in body or any(
+            body.get(field)
+            for field in (
+                "declarations",
+                "source_declarations",
+                "expected_sha256",
+                "expected_sha256s",
+                "selection",
+                "parent_job",
+                "analyst_profile",
+            )
+        ):
             raise ValueError("Attach a dataset before supplying data bindings")
         return [], [], None
 
@@ -1332,6 +1423,7 @@ class InvestigationService(
             if self.app.status(parent_job).get("source") not in sources:
                 raise ValueError("Parent job must use this investigation input")
 
+        intent = classify_question(question, body.get("research_spec"))
         identity = uuid.uuid4().hex
         expected = hashes[0] if hashes and len(sources) == 1 else None
         record = {
@@ -1340,7 +1432,7 @@ class InvestigationService(
             "thread_id": identity,
             "project_id": project_id,
             "question_id": uuid.uuid4().hex,
-            "request": classify_request(question),
+            "request": _framed_request(question, intent),
             "expected_source_sha256": body.get("expected_sha256", expected),
             "revision": 0,
             "created_at": _now(),
@@ -1361,7 +1453,7 @@ class InvestigationService(
             "context_inheritance": _copy(context_inheritance)
             if context_inheritance
             else None,
-            "intent": classify_question(question),
+            "intent": intent,
             "user_parameter_requirements": requirements,
             "requirements_source": "explicit_request_records_only",
             "scientific_context": _context(body.get("scientific_context") or {}),
@@ -1398,12 +1490,9 @@ class InvestigationService(
             "user_parameter_requirements",
             "scientific_context",
             "analyst_profile",
+            "research_spec",
         }
-        if (
-            not isinstance(body, dict)
-            or set(body) - allowed
-            or "question" not in body
-        ):
+        if not isinstance(body, dict) or set(body) - allowed or "question" not in body:
             raise ValueError("Investigation creation requires a question")
         question, pins = split_pinned_context(
             _text(body["question"], "biological question")
@@ -1437,7 +1526,7 @@ class InvestigationService(
         if len(self._record_ids()) >= MAX_INVESTIGATIONS:
             raise ValueError(
                 "Investigation limit reached; preserve history and "
-                "use a fresh workspace"
+                "increase the configured inventory budget"
             )
         parent = (
             self._load(body["parent_investigation"])
@@ -1455,8 +1544,11 @@ class InvestigationService(
             {
                 "question": record["question"],
                 "parent_job": record["parent_job"],
-                **({"pinned_context": record["pinned_context"]}
-                   if record.get("pinned_context") else {}),
+                **(
+                    {"pinned_context": record["pinned_context"]}
+                    if record.get("pinned_context")
+                    else {}
+                ),
             },
             step=2,
             role="user",
@@ -1758,6 +1850,90 @@ class InvestigationService(
             step=1 if record["profile"] is None else 3,
         )
 
+    @staticmethod
+    def _compare_descriptions(record, request, profiles, answers, content):
+        if request.get("motor_program_comparison"):
+            from devbench.analysis.workbench_motor_programs import (
+                compare_motor_programs,
+            )
+
+            steps, tables, message, completion = compare_motor_programs(
+                profiles, answers
+            )
+            content.update(
+                message=message,
+                completion=completion,
+                tables=[*tables, *content["tables"]],
+            )
+            content["limitations"].extend(
+                [
+                    "Existing motor annotations anchor the screen. A strong motor "
+                    "program outside those annotations is recorded separately.",
+                    "Branchial and visceral motor neurons share the core marker "
+                    "program. Named nuclei and hindbrain origin require independent "
+                    "evidence.",
+                    "Observed candidate proportions depend on expression detection, "
+                    "sampling, depth and annotation. Developmental effects and "
+                    "statistical significance remain untested.",
+                ]
+            )
+            record["description_operation"]["comparison_steps"] = steps
+        elif comparison := request.get("cell_type_comparison"):
+            from devbench.analysis.workbench_cell_type_comparison import (
+                compare_cell_types,
+            )
+
+            steps, tables, message, completion = compare_cell_types(
+                profiles,
+                answers,
+                comparison["declared_days"],
+            )
+            content.update(
+                message=message,
+                completion=completion,
+                tables=[*tables, *content["tables"]],
+            )
+            if "stored_count_layer_audit" in request["descriptive_topics"]:
+                qc = [
+                    next(
+                        (
+                            table
+                            for table in answer["tables"]
+                            if table.get("source_ref") == "layers/counts"
+                        ),
+                        None,
+                    )
+                    for answer in answers
+                ]
+                completed = sum(table is not None for table in qc)
+                steps.insert(
+                    1,
+                    {
+                        "title": "Process and validate stored count matrices",
+                        "status": "completed"
+                        if completed == len(profiles)
+                        else "partial",
+                        "detail": (
+                            f"Read and validated the stored counts in {completed} of "
+                            f"{len(profiles)} files and recalculated depth and "
+                            "detected features."
+                        ),
+                    },
+                )
+                if completed < len(profiles):
+                    content["completion"] = "partial"
+                content["limitations"].append(
+                    "Count diagnostics verify the numeric representation of the stored "
+                    "layer. Count provenance and biological sample identity remain "
+                    "unverified."
+                )
+            content["limitations"].append(
+                "These are shifts in proportions of stored labels. Cell annotations "
+                "and biological replication were not independently validated; no "
+                "developmental effect or statistical significance was estimated."
+            )
+            record["description_operation"]["comparison_steps"] = steps
+
     def _handle_dataset_description(self, record):
         from devbench.analysis.workbench_descriptions import make_description
 
@@ -1820,54 +1996,7 @@ class InvestigationService(
                 if any(item["completion"] != "unavailable" for item in answers)
                 else "unavailable",
             }
-        if request.get("motor_program_comparison"):
-            from devbench.analysis.workbench_motor_programs import compare_motor_programs
-
-            steps, tables, message, completion = compare_motor_programs(profiles, answers)
-            content.update(message=message, completion=completion, tables=[*tables, *content["tables"]])
-            content["limitations"].extend([
-                "Existing motor annotations anchor the screen. A strong motor program outside those annotations is recorded separately.",
-                "Branchial and visceral motor neurons share the core marker program. Named nuclei and hindbrain origin require independent evidence.",
-                "Observed candidate proportions depend on expression detection, sampling, depth and annotation. Developmental effects and statistical significance remain untested.",
-            ])
-            record["description_operation"]["comparison_steps"] = steps
-        elif comparison := request.get("cell_type_comparison"):
-            from devbench.analysis.workbench_cell_type_comparison import compare_cell_types
-
-            steps, tables, message, completion = compare_cell_types(
-                profiles, answers, comparison["declared_days"],
-            )
-            content.update(
-                message=message, completion=completion,
-                tables=[*tables, *content["tables"]],
-            )
-            if "stored_count_layer_audit" in request["descriptive_topics"]:
-                qc = [
-                    next((table for table in answer["tables"]
-                          if table.get("source_ref") == "layers/counts"), None)
-                    for answer in answers
-                ]
-                completed = sum(table is not None for table in qc)
-                steps.insert(1, {
-                    "title": "Process and validate stored count matrices",
-                    "status": "completed" if completed == len(profiles) else "partial",
-                    "detail": (
-                        f"Read and validated the stored counts in {completed} of "
-                        f"{len(profiles)} files and recalculated depth and detected features."
-                    ),
-                })
-                if completed < len(profiles):
-                    content["completion"] = "partial"
-                content["limitations"].append(
-                    "Count diagnostics verify the numeric representation of the stored "
-                    "layer. Count provenance and biological sample identity remain unverified."
-                )
-            content["limitations"].append(
-                "These are shifts in proportions of stored labels. Cell annotations "
-                "and biological replication were not independently validated; no "
-                "developmental effect or statistical significance was estimated."
-            )
-            record["description_operation"]["comparison_steps"] = steps
+        self._compare_descriptions(record, request, profiles, answers, content)
         if record.get("selection"):
             content["limitations"].append(
                 "These are full-source metadata summaries. Selected rows were not "
@@ -1882,14 +2011,17 @@ class InvestigationService(
             record,
             "methods",
             "Motor-neuron marker scoring and comparison"
-            if request.get("motor_program_comparison") else "Descriptive composition comparison"
-            if request.get("cell_type_comparison") else "Descriptive metadata inspection",
+            if request.get("motor_program_comparison")
+            else "Descriptive composition comparison"
+            if request.get("cell_type_comparison")
+            else "Descriptive metadata inspection",
             {
                 "method": "trusted_supervised_read_only_description",
                 "scope": (
                     "Bounded reads of the named stored counts layer and observation "
                     "labels. No filtering or model session."
-                    if {"stored_count_layer_audit", MOTOR_PROGRAM_TOPIC} & set(request["descriptive_topics"])
+                    if {"stored_count_layer_audit", MOTOR_PROGRAM_TOPIC}
+                    & set(request["descriptive_topics"])
                     else "Bounded stored dimensions and selected annotation values; "
                     "no matrix computation or model session."
                 ),
@@ -2236,7 +2368,8 @@ class InvestigationService(
         inherited = record.get("context_inheritance") or {}
         session_id = inherited.get("retained_workflow_session_id")
         if (
-            not session_id or not self._uses_interactive_runtime(record)
+            not session_id
+            or not self._uses_interactive_runtime(record)
             or inherited.get("validated") is False
             or inherited.get("overridden_fields")
             or set(inherited.get("explicit_request_fields", ())) - {"selection_scope"}
@@ -2258,11 +2391,14 @@ class InvestigationService(
         record["scientific_session_id"] = session_id
         record["scientific_context"]["session_id"] = session_id
         record["adaptive_lineage"].update(
-            planner_session_id=session_id, execution_mode="adaptive/1",
+            planner_session_id=session_id,
+            execution_mode="adaptive/1",
         )
         record.update(status="adaptive_workflow", workflow_mode="adaptive/1")
         self._turn(
-            record, "scientific_action", "Linked to the current research workflow",
+            record,
+            "scientific_action",
+            "Linked to the current research workflow",
             {
                 "session_id": session_id,
                 "scope": "New question; prior evidence and reviews keep their scope.",
@@ -2280,13 +2416,24 @@ class InvestigationService(
             else "Attach a dataset to check its measurements and biological units. "
             "Include experimental metadata if the question depends on groups or QC."
         )
-        record.update(
-            status="awaiting_information", required_action="attach_dataset"
-        )
+        record.update(status="awaiting_information", required_action="attach_dataset")
         self._turn(
-            record, "clarification", "Data needed to investigate this question",
-            {"guidance": guidance}, step=2,
+            record,
+            "clarification",
+            "Data needed to investigate this question",
+            {"guidance": guidance},
+            step=2,
         )
+
+    def _analysis_clarifications(self, record):
+        fields = self._clarifications(record)
+        if self._uses_interactive_runtime(record):
+            if not fields and record.get("sources"):
+                from .workbench_interactive import bulk_intake_fields
+
+                fields.extend(bulk_intake_fields(record))
+            fields.extend(self._interactive_intake_fields(record))
+        return fields
 
     def _prepare(self, record, *, description_only=False):
         record.pop("required_action", None)
@@ -2295,7 +2442,9 @@ class InvestigationService(
         record["clarification_fields"] = []
         request = record.setdefault("request", classify_request(record["question"]))
         self._seed_adaptive_intake(record)
-        if self._prepare_description(
+        if request.get(
+            "routing_hint"
+        ) != "research_aim_spec" and self._prepare_description(
             record, request, description_only=description_only
         ):
             return
@@ -2307,23 +2456,17 @@ class InvestigationService(
                 for profile in record["source_profiles"]
             ):
                 self._ask_to_clarify_request(
-                    record, request,
+                    record,
+                    request,
                     input_limit_mb=MAX_SOURCE_BYTES // 1_000_000,
                 )
                 return
         self._bind_singlecell_scope(record)
-        if (
-            self._resolve_selection_scope(record)
-            or self._attach_follow_up_workflow(record)
+        if self._resolve_selection_scope(record) or self._attach_follow_up_workflow(
+            record
         ):
             return
-        fields = self._clarifications(record)
-        if self._uses_interactive_runtime(record):
-            if not fields and record.get("sources"):
-                from .workbench_interactive import bulk_intake_fields
-
-                fields.extend(bulk_intake_fields(record))
-            fields.extend(self._interactive_intake_fields(record))
+        fields = self._analysis_clarifications(record)
         if fields:
             record.update(status="awaiting_information", clarification_fields=fields)
             self._turn(
@@ -2354,16 +2497,24 @@ class InvestigationService(
                 return True
             if record["scientific_context"].get("allow_data_execution") is not True:
                 field = {
-                    "field": "allow_data_execution", "scope": "scientific_context",
+                    "field": "allow_data_execution",
+                    "scope": "scientific_context",
                     "label": "Run the local motor-neuron marker screen",
-                    "type": "boolean", "required": True,
+                    "type": "boolean",
+                    "required": True,
                     "guidance": "Read the full stored counts from each attached file. "
-                    "The output contains provisional labels and preserves unresolved cells.",
+                    "The output contains provisional labels and preserves unresolved "
+                    "cells.",
                 }
-                record.update(status="awaiting_information", clarification_fields=[field])
+                record.update(
+                    status="awaiting_information", clarification_fields=[field]
+                )
                 self._turn(
-                    record, "clarification", "Approve the local marker screen",
-                    {"fields": [field], "guidance": field["guidance"]}, step=3,
+                    record,
+                    "clarification",
+                    "Approve the local marker screen",
+                    {"fields": [field], "guidance": field["guidance"]},
+                    step=3,
                 )
                 return True
         if "stored_count_layer_audit" in request["descriptive_topics"] and (
@@ -2412,12 +2563,16 @@ class InvestigationService(
 
     def _record_diagnostic(self, record, code):
         record.update(
-            status="awaiting_information", required_action=code,
+            status="awaiting_information",
+            required_action=code,
             diagnostic_code=code,
         )
         self._turn(
-            record, "clarification", "Workbench configuration needed",
-            {"code": code}, step=2,
+            record,
+            "clarification",
+            "Workbench configuration needed",
+            {"code": code},
+            step=2,
         )
 
     def _retrieve_description(self, record):
@@ -2437,10 +2592,9 @@ class InvestigationService(
         self._handle_dataset_description(record)
 
     def _ask_to_clarify_request(self, record, request, *, input_limit_mb=None):
-        matrix_requested = (
-            request["remaining_action"] == "exploratory_computation"
-            and request.get("matrix_computation_required")
-        )
+        matrix_requested = request[
+            "remaining_action"
+        ] == "exploratory_computation" and request.get("matrix_computation_required")
         if input_limit_mb is not None:
             guidance = (
                 f"Joint planning accepts up to {input_limit_mb} MB per source. "
@@ -2470,8 +2624,10 @@ class InvestigationService(
         record.update(
             status="awaiting_information",
             required_action=(
-                "input_set_size_limit" if input_limit_mb is not None
-                else "bounded_matrix_computation" if matrix_requested
+                "input_set_size_limit"
+                if input_limit_mb is not None
+                else "bounded_matrix_computation"
+                if matrix_requested
                 else "clarify_intent"
             ),
             clarification_fields=[field],
@@ -2638,10 +2794,9 @@ class InvestigationService(
         if self.app.allow_model_execution and "data_classification" not in context:
             fields.extend(_grant_fields())
         observed = record["profile"]["observed"]
-        if (
-            observed.get("file_type") == "h5ad"
-            and record["declarations"].get("assay", "scrna") in {"scrna", "snrna"}
-        ):
+        if observed.get("file_type") == "h5ad" and record["declarations"].get(
+            "assay", "scrna"
+        ) in {"scrna", "snrna"}:
             if not context.get("counts_layer"):
                 fields.append(self._measurement_layer_field(observed))
             if "biological_independence" not in context and observed.get("obs_columns"):
@@ -2668,24 +2823,30 @@ class InvestigationService(
     def _biological_unit_fields(columns):
         return [
             {
-                "field": "unit_column", "scope": "biological_independence",
-                "label": "Biological unit column", "type": "select",
+                "field": "unit_column",
+                "scope": "biological_independence",
+                "label": "Biological unit column",
+                "type": "select",
                 "required": False,
                 "options": [{"value": name, "label": name} for name in columns],
                 "guidance": "Choose a column from experimental records. Leave it "
                 "blank if the biological units are unknown.",
             },
             {
-                "field": "evidence", "scope": "biological_independence",
-                "label": "Evidence for biological unit identity", "type": "text",
+                "field": "evidence",
+                "scope": "biological_independence",
+                "label": "Evidence for biological unit identity",
+                "type": "text",
                 "required": False,
                 "guidance": "Record how samples or cells map to donors, subjects, "
                 "or other biological units.",
             },
             {
-                "field": "independent", "scope": "biological_independence",
+                "field": "independent",
+                "scope": "biological_independence",
                 "label": "Confirm the biological units are independently sampled",
-                "type": "boolean", "required": False,
+                "type": "boolean",
+                "required": False,
             },
         ]
 
@@ -2695,12 +2856,12 @@ class InvestigationService(
         context = record["scientific_context"]
         layer = context.get("counts_layer")
         return (
-            record["intent"]["kind"] in {"qc_and_integration", "batch_effect_audit"}
+            "research_spec" not in record["intent"]
+            and record["intent"]["kind"] in {"qc_and_integration", "batch_effect_audit"}
             and observed.get("file_type") in {"h5ad", ".h5ad", "anndata"}
             and declarations.get("assay") == "scrna"
             and declarations.get("measurement") == "umi_counts"
-            and declarations.get("capture_unit_key")
-            in observed.get("obs_columns", [])
+            and declarations.get("capture_unit_key") in observed.get("obs_columns", [])
             and (layer is None or layer in ["X", *observed.get("layers", [])])
         )
 
@@ -2814,10 +2975,12 @@ class InvestigationService(
         if context.get("batch_col") and batch not in column_names:
             raise ValueError("The declared batch column is absent from AnnData")
         overrides = {
-            name: column for name, column, previous in (
+            name: column
+            for name, column, previous in (
                 ("capture_key", capture, previous_capture),
                 ("batch_key", batch, parameters.get("batch_key")),
-            ) if column != previous
+            )
+            if column != previous
         }
         if "counts_layer" in context:
             layer = None if context["counts_layer"] == "X" else context["counts_layer"]
@@ -2993,7 +3156,10 @@ class InvestigationService(
         sid = context["session_id"]
         grant = self._current_grants.get(record["id"], {})
         binding = bind_investigation_session(
-            self.app, record, scientific._plan(sid), self._open_ledger(write=True),
+            self.app,
+            record,
+            scientific._plan(sid),
+            self._open_ledger(write=True),
             allow_model_execution=grant.get("allow_model_execution") is True,
         )
         record["adaptive_lineage"]["execution_mode"] = "adaptive/1"
@@ -4713,6 +4879,7 @@ class InvestigationService(
     def _validate_action_fields(self, record, name, body):
         fields = {
             "clarify": {
+                "research_spec",
                 "declarations",
                 "source_declarations",
                 "question",
@@ -4722,6 +4889,7 @@ class InvestigationService(
             "review": {"reviewer", "decision", "rationale", "confirmations"},
             "run": {"allow_data_execution"},
             "follow_up": {
+                "research_spec",
                 "question",
                 "selection",
                 "proposal_mode",
@@ -4857,6 +5025,8 @@ class InvestigationService(
             "user_parameter_requirements": body.get("user_parameter_requirements", []),
             "scientific_context": context,
         }
+        if "research_spec" in body:
+            followup["research_spec"] = body["research_spec"]
         if record.get("sources"):
             for name in ("source", "declarations", "expected_sha256"):
                 followup.pop(name)
@@ -4876,6 +5046,20 @@ class InvestigationService(
             project_id=record.get("project_id"),
         )
 
+    @staticmethod
+    def _unchanged_clarification(record, body, question, fields, source_answers):
+        return (
+            record["status"] == "awaiting_information"
+            and fields
+            and all(field.get("scope") == "request" for field in fields)
+            and question == record["question"]
+            and body.get("declarations", {}) == {}
+            and body.get("scientific_context", {}) == {}
+            and "user_parameter_requirements" not in body
+            and "research_spec" not in body
+            and source_answers in ([], [{} for _ in record.get("sources", [])])
+        )
+
     def _clarify_investigation(self, record, body, *, defer_description):
         if record.get("job_id") or record["status"] not in {
             "awaiting_information",
@@ -4891,48 +5075,31 @@ class InvestigationService(
         )
         source_answers = body.get("source_declarations", [])
         fields = record.get("clarification_fields", ())
-        if (
-            record["status"] == "awaiting_information"
-            and fields
-            and all(field.get("scope") == "request" for field in fields)
-            and question == record["question"]
-            and body.get("declarations", {}) == {}
-            and body.get("scientific_context", {}) == {}
-            and "user_parameter_requirements" not in body
-            and source_answers in ([], [{} for _ in record.get("sources", [])])
+        if self._unchanged_clarification(
+            record, body, question, fields, source_answers
         ):
             return self._response(record)
         if record["source"] is None:
             self._revise_question_and_context(record, body, question)
             self._turn(
-                record, "user_question", "Your revised question",
-                {"question": record["question"]}, step=2, role="user",
+                record,
+                "user_question",
+                "Your revised question",
+                {"question": record["question"]},
+                step=2,
+                role="user",
             )
             self._prepare_without_data(record)
             return None
-        if defer_description and classify_request(question)["descriptive_topics"]:
+        if (
+            defer_description
+            and "research_spec" not in body
+            and classify_request(question)["descriptive_topics"]
+        ):
             return self._defer_descriptive_clarification(record, body)
         supplied, source_answers = self._clarify_declarations(record, body)
         self._revise_question_and_context(record, body, question)
-        content = {
-            "declarations": supplied,
-            "question": record["question"],
-            "user_parameter_requirements": record["user_parameter_requirements"],
-        }
-        if source_answers is not None:
-            content["source_declarations"] = _copy(source_answers)
-        if supplied or any(source_answers or ()) or (
-            "scientific_context" in body or "user_parameter_requirements" in body
-        ):
-            self._turn(
-                record, "clarification_answer", "Input declarations recorded",
-                content, step=1, role="user",
-            )
-        elif "question" in body:
-            self._turn(
-                record, "user_question", "Your revised question",
-                {"question": record["question"]}, step=2, role="user",
-            )
+        self._record_clarification_turn(record, body, supplied, source_answers)
         describing = bool(record.get("request", {}).get("descriptive_topics"))
         if describing:
             self._begin_description_attempt(record, deferred=False)
@@ -4946,6 +5113,37 @@ class InvestigationService(
                 "failed" if record["status"] == "operation_failed" else "completed",
             )
         return None
+
+    def _record_clarification_turn(self, record, body, supplied, source_answers):
+        content = {
+            "declarations": supplied,
+            "question": record["question"],
+            "user_parameter_requirements": record["user_parameter_requirements"],
+        }
+        if source_answers is not None:
+            content["source_declarations"] = _copy(source_answers)
+        if (
+            supplied
+            or any(source_answers or ())
+            or ("scientific_context" in body or "user_parameter_requirements" in body)
+        ):
+            self._turn(
+                record,
+                "clarification_answer",
+                "Input declarations recorded",
+                content,
+                step=1,
+                role="user",
+            )
+        elif "question" in body:
+            self._turn(
+                record,
+                "user_question",
+                "Your revised question",
+                {"question": record["question"]},
+                step=2,
+                role="user",
+            )
 
     def _clarify_declarations(self, record, body):
         if record.get("sources"):
@@ -4997,13 +5195,19 @@ class InvestigationService(
 
     def _revise_question_and_context(self, record, body, question, *, reclassify=False):
         question, pins = split_pinned_context(question)
-        if "question" in body or reclassify:
+        if "question" in body or "research_spec" in body or reclassify:
             if question != record["question"]:
                 record["question_id"] = uuid.uuid4().hex
+            scope = (
+                body.get("research_spec")
+                if question != record["question"]
+                else body.get("research_spec", record["intent"].get("research_spec"))
+            )
+            intent = classify_question(question, scope)
             record.update(
                 question=question,
-                intent=classify_question(question),
-                request=classify_request(question),
+                intent=intent,
+                request=_framed_request(question, intent),
             )
         if "question" in body:
             record.pop("pinned_context", None)
@@ -5197,7 +5401,9 @@ class InvestigationService(
             "retain their original scopes.",
         }
         if parent.get("workflow_mode") == "adaptive/1":
-            attribution.update(retained_workflow_session_id=parent["scientific_session_id"])
+            attribution.update(
+                retained_workflow_session_id=parent["scientific_session_id"]
+            )
         return context, attribution
 
     @staticmethod

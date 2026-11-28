@@ -190,6 +190,9 @@ def publish(ctx, db, row, files, result, directory):
     from .context import store_artifact
 
     plan = row["plan"]
+    from .approval import _current_basis
+
+    _current_basis(db, plan)
     sid = row["session_id"]
     receipt = _base(row, plan["execution_lane"])
     receipt.update(
@@ -301,6 +304,9 @@ def publish(ctx, db, row, files, result, directory):
     with (directory / "manifest.json").open("xb") as handle:
         handle.write(canonical(manifest))
     (directory / "manifest.json").chmod(0o400)
+    from .epistemic_guards import record_postfit
+
+    record_postfit(db, plan, receipt)
     _seal(ctx.authority, db, receipt)
     ctx.event(
         db,

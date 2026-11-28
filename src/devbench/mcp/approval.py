@@ -364,6 +364,20 @@ def record_gate1(
             for hold_id, prior_status in _review_holds(db, plan):
                 if prior_status == "pending":
                     db.execute(
+                        """UPDATE critic_reviews SET status=?,subject_sha256=?,
+        masked_packet_sha256=?,
+                               updated_revision=? WHERE lineage_id=? AND
+        review_id=? AND status='awaiting_reviews'""",
+                        (
+                            "passed" if status == "passed" else "vetoed",
+                            subject_sha,
+                            subject_sha,
+                            jobs.authority._revision(db, sid),
+                            sid,
+                            hold_id,
+                        ),
+                    )
+                    db.execute(
                         "UPDATE mcp_holds SET status=? WHERE session_id=? "
                         "AND hold_id=?",
                         (status, sid, hold_id),
@@ -463,6 +477,10 @@ def _admit(db, plan, sha, protected, *, offline_only, policy_sha, gate1):
 
 
 def _current_basis(db, plan):
+    from devbench.engine.epistemic_graph import invalidation_record
+
+    if invalidation_record(db, plan["session_id"], "step", "plugin-" + plan["plan_id"]):
+        raise OperationBlocked("stale_revision_conflict")
     branch = db.execute(
         "SELECT status FROM mcp_branches WHERE session_id=? AND branch_id=?",
         (plan["session_id"], plan["branch_id"]),
@@ -474,7 +492,11 @@ def _current_basis(db, plan):
             "SELECT version,status FROM mcp_aims WHERE session_id=? AND aim_id=?",
             (plan["session_id"], plan["aim_id"]),
         ).fetchone()
-        if aim is None or aim[0] != plan["aim_version"] or aim[1] == "retired":
+        if (
+            aim is None
+            or aim[0] != plan["aim_version"]
+            or aim[1] in {"invalidated", "retired"}
+        ):
             raise OperationBlocked("stale_revision_conflict")
     for binding in plan.get("depends_on") or ():
         row = db.execute(

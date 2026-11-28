@@ -1099,6 +1099,9 @@ class Supervisor:
 
                 check_deadline()
                 self._enforce(plan, plan_sha256, protected, db=db)
+                from devbench.mcp.epistemic_guards import enter_confirmatory
+
+                enter_confirmatory(self.authority, db, plan, plan_sha256)
             row = self._enqueue_run(db, fields, parent)
         self.jobs.project_run(row)
         self._wake.set()

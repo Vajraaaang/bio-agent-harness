@@ -115,6 +115,7 @@ _SOURCE_MODULES = (
     "devbench.core.scrna_donor_trajectory",
     "devbench.core.scrna_marker_inference",
     "devbench.core.trajectory_evidence",
+    "devbench.engine.epistemic_graph",
     "devbench.engine.method_executor",
     "devbench.engine.nb_marker_confirmation",
     "devbench.engine.joint_bh_parquet",

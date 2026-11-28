@@ -9,6 +9,7 @@ from pydantic import Field, TypeAdapter
 from devbench.adaptive.models import AdaptiveRecord
 from devbench.core._hashing import canonical_sha256
 from devbench.core.joint_bh import JointBHPlan, PlanID
+from devbench.engine.epistemic_graph import add_edge
 from devbench.engine.scientific_authority import _projection_event
 from devbench.engine.workflow_operations import (
     OperationBlocked,
@@ -94,6 +95,42 @@ def _inventory(
     return members, definitions, versions
 
 
+def _project_joint_plan(db: Connection, lineage: str, plan: JointBHPlan) -> None:
+    for member in plan.members:
+        add_edge(
+            db,
+            lineage,
+            "aim",
+            member.aim_id,
+            "joint_bh_family",
+            plan.family_id,
+            "multiplicity",
+        )
+        if member.step_id:
+            add_edge(
+                db,
+                lineage,
+                "step",
+                member.step_id,
+                "joint_bh_family",
+                plan.family_id,
+                "multiplicity",
+            )
+
+
+def _check_family_invalidation(db, lineage, family_id, frozen_revision):
+    from devbench.engine.epistemic_graph import invalidation_record
+
+    row = invalidation_record(db, lineage, "joint_bh_family", family_id)
+    if row and row["revision"] > frozen_revision:
+        event = row["record"]["state"]
+        if event["reason"] == "aim_revision" or str(event["basis"]).startswith(
+            "thesis-aim:"
+        ):
+            raise OperationBlocked("thesis_joint_bh_aim_versions_changed")
+        raise OperationBlocked("thesis_joint_bh_member_invalidated")
+
+
 def _check_current(state: _Projection, retained: RetainedJointBHPlan) -> None:
     _, definitions, versions = _inventory(state, retained.plan)
     if (
@@ -147,13 +184,15 @@ class ThesisJointBHRegistry:
             if retained is not None:
                 if retained.plan != plan:
                     raise OperationConflict("A retained joint BH plan is immutable")
-                _check_current(state, retained)
                 assert revision is not None
+                _check_family_invalidation(db, lineage, plan.family_id, revision)
+                _check_current(state, retained)
                 return revision
             members, definitions, versions = _inventory(state, plan)
             if any(aim.approval is not None for aim in members.values()):
                 raise OperationConflict("Freeze the plan before the first aim approval")
             _require_prospective(self.aims.workflow._state(db), plan)
+            _project_joint_plan(db, lineage, plan)
             declared = RetainedJointBHPlan(
                 plan=plan,
                 actor=actor,
@@ -181,10 +220,11 @@ class ThesisJointBHRegistry:
         identity = TypeAdapter(PlanID).validate_python(family_id)
 
         def read_current(db: Connection) -> RetainedJointBHPlan:
-            _, retained, _ = _read_plan(db, self.aims.lineage_id, identity)
+            _, retained, revision = _read_plan(db, self.aims.lineage_id, identity)
             if retained is None:
                 raise OperationBlocked("thesis_joint_bh_plan_missing")
             state, _ = self.aims._projection(db)
+            _check_family_invalidation(db, self.aims.lineage_id, identity, revision)
             _check_current(state, retained)
             return retained
 

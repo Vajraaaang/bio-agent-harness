@@ -27,6 +27,7 @@ from devbench.core.thesis_blinded_review import (
     panel_projection,
     review_metrics,
 )
+from devbench.engine.epistemic_graph import add_edge
 from devbench.engine.partition_authority import PartitionAuthority, embargoed
 from devbench.engine.scientific_authority import (
     _check_lineage,
@@ -48,7 +49,13 @@ from .adaptive_workflow_state import _State as AdaptiveState
 
 _STREAM = "thesis_aims"
 _FORMAT = "devbench.thesis-aim-lifecycle/1"
-_MAX_AIMS = 32
+OUTCOME_DISPOSITIONS = {
+    "supported": "supported_confirmatory",
+    "no_significant_finding": "negative_finding",
+    "provisional_exploratory": "provisional_exploratory",
+    "refused": "scientific_refusal",
+    "unresolved": "awaiting_information",
+}
 _BASIS_PREFIX = "thesis-aim:"
 _POSITIVE_OUTCOMES = frozenset({"supported", "no_significant_finding"})
 
@@ -61,7 +68,8 @@ OutcomeStatus = Literal[
     "no_significant_finding",
     "unresolved",
     "refused",
-    "failed",
+    "failed",  # Historical operational failures remain available to replay.
+    "provisional_exploratory",
 ]
 _Document = dict[str, Any]
 
@@ -72,9 +80,48 @@ class AimRequirement(AdaptiveRecord):
     name: Identity
     value_sha256: Digest
     origin: Literal[
-        "user_prespecified", "assistant_proposed", "fixture_default", "derived"
+        "user_prespecified",
+        "operator_approved",
+        "assistant_proposed",
+        "fixture_default",
+        "derived",
     ]
     source_sha256: Digest
+
+
+class ResearchAimSpec(AdaptiveRecord):
+    """Scientific framing supplied with a new or revised research question."""
+
+    inference_class: Literal[
+        "B1",
+        "B2",
+        "B3",
+        "B4",
+        "B5",
+        "B6",
+        "B7",
+        "B8",
+        "B9",
+        "B10",
+        "B11",
+        "B12",
+        "B_OPEN",
+    ]
+    target_estimand: Text
+    biological_unit: Text
+    unit_independence_status: Literal["observed", "declared", "unknown"]
+    required_measurements: tuple[Identity, ...] = Field(min_length=1)
+    epistemic_designation: AimKind = "exploratory"
+    falsification_criteria: tuple[Text, ...] = Field(min_length=1)
+    requirement_sources: tuple[AimRequirement, ...]
+
+    @model_validator(mode="after")
+    def validate_criteria(self) -> ResearchAimSpec:
+        if len(set(self.falsification_criteria)) < (
+            2 if self.inference_class == "B_OPEN" else 1
+        ):
+            raise ValueError("Open aims require two distinct falsification criteria")
+        return self
 
 
 class CompetingExplanation(AdaptiveRecord):
@@ -87,7 +134,7 @@ class AimMultiplicity(AdaptiveRecord):
     """One declared BH testing scope, possibly shared by several aims."""
 
     family_id: Identity
-    aim_ids: tuple[Identity, ...] = Field(min_length=1, max_length=_MAX_AIMS)
+    aim_ids: tuple[Identity, ...] = Field(min_length=1)
     hypotheses_sha256: Digest
     adjustment: Literal["BH"] = "BH"
     fdr: float = Field(gt=0, lt=1, strict=True)
@@ -113,17 +160,28 @@ class AimDefinition(AdaptiveRecord):
         default=(), max_length=8
     )
     requirement_sources: tuple[AimRequirement, ...] = Field(default=(), max_length=16)
+    research_spec: ResearchAimSpec | None = None
     blinded_review_required: bool = Field(default=False, strict=True)
 
     @model_serializer(mode="wrap")
     def retain_legacy_aim_digest(self, handler):
         data = handler(self)
+        if self.research_spec is None:
+            data.pop("research_spec", None)
         if not self.blinded_review_required:
             data.pop("blinded_review_required", None)
         return data
 
     @model_validator(mode="after")
     def _scope(self) -> AimDefinition:
+        if (spec := self.research_spec) and (
+            spec.target_estimand != self.estimand
+            or spec.epistemic_designation != self.kind
+            or spec.requirement_sources != self.requirement_sources
+        ):
+            raise ValueError(
+                "Structured research scope must match its retained aim definition"
+            )
         groups = (
             self.input_sha256s,
             self.evaluation_sha256s,
@@ -175,7 +233,7 @@ class AimOutcome(AdaptiveRecord):
 
     @model_validator(mode="after")
     def _require_evidence(self) -> AimOutcome:
-        if self.status in _POSITIVE_OUTCOMES and (
+        if self.status in _POSITIVE_OUTCOMES | {"provisional_exploratory"} and (
             not self.evidence
             or any(ref.artifact_sha256 is None for ref in self.evidence)
         ):
@@ -529,7 +587,23 @@ def _check_outcome_evidence(aim: _Aim, outcome: AimOutcome, context) -> None:
         _check_positive_evidence(aim, outcome.evidence, context)
     else:
         for reference in outcome.evidence:
-            _verify_evidence(reference, aim, context)
+            node = context.adaptive.nodes.get(reference.step_id)
+            if (
+                outcome.status == "provisional_exploratory"
+                and reference.step_id.startswith("plugin-")
+                and (node is None or node.profile.profile_id == "daemon-frozen-plan")
+            ):
+                from devbench.mcp.aim_evidence import verify_descriptive_evidence
+
+                verify_descriptive_evidence(
+                    context.db,
+                    context.workflow.lineage_id,
+                    aim.definition.aim_id,
+                    aim.version,
+                    reference,
+                )
+            else:
+                _verify_evidence(reference, aim, context)
 
 
 def _review_contributors(state, aim, context, evidence, opener) -> set[str]:
@@ -560,12 +634,269 @@ def _check_dependencies(
         parent = _lookup_aim(state, identity)
         if (
             parent.outcome is None
-            or parent.outcome.status not in _POSITIVE_OUTCOMES
+            or parent.outcome.status
+            not in _POSITIVE_OUTCOMES | {"provisional_exploratory"}
             or not _outcome_current(parent, context)
         ):
             raise OperationBlocked("thesis_aim_dependency_not_current")
         visited.add(identity)
         pending.extend(parent.definition.depends_on)
+
+
+def _load_aims(db, lineage):
+    return load_scientific_projection(
+        db,
+        lineage,
+        _STREAM,
+        initial=_Projection,
+        apply=_apply_event,
+        restore=_Projection.model_validate,
+    )
+
+
+def _active_aim_count(state):
+    return sum(
+        aim.outcome is None and aim.invalidated_by is None
+        for aim in state.aims.values()
+    )
+
+
+def _budget(db, lineage):
+    db.execute(
+        "INSERT OR IGNORE INTO "
+        "investigation_metadata(lineage_id,privacy_floor,updated_revision) "
+        "VALUES (?,'private',0)",
+        (lineage,),
+    )
+    row = db.execute(
+        "SELECT max_aims,max_aim_revisions FROM investigation_metadata WHERE "
+        "lineage_id=?",
+        (lineage,),
+    ).fetchone()
+    return {"max_aims": row[0], "max_aim_revisions": row[1]}
+
+
+def _evidence_edges(db, lineage, evidence, target, key, use):
+    from .thesis_joint_bh_release import cited_pooled_version
+
+    yield "step", evidence.step_id, target, key, use
+    version = cited_pooled_version(db, lineage, evidence)
+    if version:
+        yield "artifact", version, target, key, use
+
+
+def _aim_edges(db, lineage, aim):
+    definition = aim.definition
+    key = definition.aim_id
+    yield "basis", _basis_id(aim), "aim", key, "compute"
+    for parent in definition.depends_on:
+        yield "aim", parent, "aim", key, "compute"
+    if family := definition.multiplicity:
+        yield "aim", key, "joint_bh_family", family.family_id, "multiplicity"
+    for evidence in aim.outcome.evidence if aim.outcome else ():
+        yield from _evidence_edges(db, lineage, evidence, "aim", key, "compute")
+    for assessment in aim.assessed_explanations:
+        # An open aim can replace a stale assessment. A closed outcome and any
+        # review of it depend on all the assessments used for the conclusion.
+        explanation = "explanation:" + canonical_sha256(
+            [key, aim.version, assessment.model_dump(mode="json")]
+        )
+        yield from _evidence_edges(
+            db, lineage, assessment.evidence, "artifact", explanation, "compute"
+        )
+        if aim.outcome:
+            yield "artifact", explanation, "aim", key, "claim"
+        if aim.review_panel:
+            yield (
+                "artifact",
+                explanation,
+                "critic_review",
+                aim.review_panel.subject.sha256(),
+                "claim",
+            )
+    if panel := aim.review_panel:
+        yield "aim", key, "critic_review", panel.subject.sha256(), "claim"
+        for evidence in panel.evidence:
+            yield from _evidence_edges(
+                db, lineage, evidence, "critic_review", panel.subject.sha256(), "claim"
+            )
+
+
+def _remove_aim_edges(db, lineage, aim):
+    # Delete only the superseded version's current dependency index. The immutable
+    # aim event, approvals, and past results remain in scientific_records.
+    db.executemany(
+        "DELETE FROM dependency_edges WHERE lineage_id=? AND source_kind=? "
+        "AND source_id=? AND target_kind=? AND target_id=? AND edge_use=?",
+        ((lineage, *edge) for edge in _aim_edges(db, lineage, aim)),
+    )
+
+
+def _project_aim(db, lineage, aim, action, revision):
+    key = aim.definition.aim_id
+    spec = aim.definition.research_spec
+    if action in {"propose", "revise", "backfill"}:
+        db.execute(
+            """INSERT INTO aim_epistemic_state(
+              lineage_id,aim_id,aim_version,inference_class,epistemic_state,claim_tier,
+              invalidated_by_basis,updated_revision) VALUES (?,?,?,?,'E0','none',?,?)
+              ON CONFLICT(lineage_id,aim_id) DO UPDATE SET
+              aim_version=excluded.aim_version,
+              inference_class=excluded.inference_class,
+              epistemic_state='E0',claim_tier='none',
+              ai_critic_verified=0,l3_corroboration_basis='none',disposition=NULL,
+              primary_branch_id=NULL,invalidated_by_basis=excluded.invalidated_by_basis,
+              updated_revision=excluded.updated_revision""",
+            (
+                lineage,
+                key,
+                aim.version,
+                spec.inference_class if spec else "B_OPEN",
+                aim.invalidated_by,
+                revision,
+            ),
+        )
+    else:
+        db.execute(
+            "UPDATE aim_epistemic_state SET updated_revision=? WHERE lineage_id=? "
+            "AND aim_id=?",
+            (revision, lineage, key),
+        )
+    if (
+        aim.outcome
+        and not aim.invalidated_by
+        and (
+            spec
+            or aim.definition.kind != "confirmatory"
+            or aim.outcome.status not in _POSITIVE_OUTCOMES
+        )
+        and (disposition := OUTCOME_DISPOSITIONS.get(aim.outcome.status))
+    ):
+        # Preserve exploratory claim ceilings on migration.
+        if (
+            not spec
+            and aim.definition.kind == "exploratory"
+            and aim.outcome.status in _POSITIVE_OUTCOMES
+        ):
+            disposition = "provisional_exploratory"
+        phase = (
+            "E_ABSTAIN"
+            if disposition in {"awaiting_information", "scientific_refusal"}
+            else "E6"
+        )
+        db.execute(
+            "UPDATE aim_epistemic_state SET disposition=?,epistemic_state=? WHERE "
+            "lineage_id=? AND aim_id=?",
+            (disposition, phase, lineage, key),
+        )
+    if (
+        db.execute("SELECT 1 FROM sqlite_master WHERE name='mcp_sessions'").fetchone()
+        and db.execute(
+            "SELECT 1 FROM mcp_sessions WHERE session_id=?", (lineage,)
+        ).fetchone()
+    ):
+        status = (
+            "invalidated"
+            if aim.invalidated_by
+            else "outcome_recorded"
+            if aim.outcome
+            else "approved"
+            if aim.approval
+            else "proposed"
+        )
+        db.execute(
+            """INSERT INTO mcp_aims VALUES (?,?,?,?,?)
+                 ON CONFLICT(session_id,aim_id) DO UPDATE SET version=excluded.version,
+                      status=excluded.status,body=excluded.body""",
+            (
+                lineage,
+                key,
+                aim.version,
+                status,
+                _json(aim.definition.model_dump(mode="json")),
+            ),
+        )
+    for edge in _aim_edges(db, lineage, aim):
+        add_edge(db, lineage, *edge)
+    if panel := aim.review_panel:
+        view = panel.public_state()
+        status = (
+            "awaiting_reviews"
+            if view["status"] == "awaiting_independent_reviews"
+            else view["status"]
+        )
+        db.execute(
+            """INSERT INTO critic_reviews VALUES (?,?,?,?,
+              'claim_release_E6','human_expert_panel',?,?,?,?,?)
+              ON CONFLICT(lineage_id,review_id) DO UPDATE SET status=excluded.status,
+              veto_codes_json=excluded.veto_codes_json,
+              updated_revision=excluded.updated_revision
+              WHERE critic_reviews.status!='stale_evidence'""",
+            (
+                lineage,
+                panel.subject.sha256(),
+                key,
+                aim.version,
+                panel.subject.sha256(),
+                panel.subject.masked_packet_sha256,
+                "stale_evidence" if aim.invalidated_by else status,
+                _json(sorted(view["veto_codes"])),
+                revision,
+            ),
+        )
+
+
+def backfill_aim_graph(db: Connection, lineage: str) -> None:
+    """Rebuild current edges and snapshot state while preserving sealed v1 events."""
+    from .thesis_joint_bh import _project_joint_plan, _read_plan
+    from .thesis_joint_bh_release import _decode_release, _project_joint_release
+
+    state, head = _load_aims(db, lineage)
+    for aim in state.aims.values():
+        _project_aim(db, lineage, aim, "backfill", head.revision)
+    for entry in state.history:
+        if "review_subject" not in entry:
+            continue
+        subject = BlindedAimSubject.model_validate(entry["review_subject"])
+        current = state.aims[subject.aim_id]
+        if current.version == subject.aim_version:
+            continue
+        db.execute(
+            """INSERT OR IGNORE INTO critic_reviews VALUES (
+                   ?,?,?,?,'claim_release_E6','human_expert_panel',?,?,
+                   'stale_evidence','[]',?)""",
+            (
+                lineage,
+                subject.sha256(),
+                subject.aim_id,
+                subject.aim_version,
+                subject.sha256(),
+                subject.masked_packet_sha256,
+                head.revision,
+            ),
+        )
+    rows = db.execute(
+        "SELECT json_extract(payload,'$.state.plan.family_id') FROM scientific_records "
+        "WHERE lineage_id=? AND record_id GLOB 'thesis-joint-bh-*' "
+        "AND json_extract(payload,'$.event')='thesis_joint_bh_plan'",
+        (lineage,),
+    )
+    for (family_id,) in rows:
+        _, retained, _ = _read_plan(db, lineage, family_id)
+        if retained:
+            _project_joint_plan(db, lineage, retained.plan)
+    from .thesis_joint_bh import read_joint_event
+
+    for (key,) in db.execute(
+        "SELECT record_id FROM scientific_records WHERE lineage_id=? AND record_id "
+        "GLOB "
+        "'thesis-joint-bh-result-*'",
+        (lineage,),
+    ):
+        row = read_joint_event(db, lineage, key)
+        if row is None:
+            raise OperationConflict("Joint BH release disappeared during migration")
+        _project_joint_release(db, _decode_release(row))
 
 
 class ThesisAimLifecycle:
@@ -614,14 +945,21 @@ class ThesisAimLifecycle:
         return actor, rationale
 
     def _projection(self, db: Connection):
-        return load_scientific_projection(
-            db,
-            self.lineage_id,
-            _STREAM,
-            initial=_Projection,
-            apply=_apply_event,
-            restore=_Projection.model_validate,
-        )
+        state, head = _load_aims(db, self.lineage_id)
+        # Inert inspection of a v1 ledger never creates or migrates tables.
+        if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='aim_epistemic_state'"
+        ).fetchone():
+            for key, version, basis in db.execute(
+                "SELECT aim_id,aim_version,invalidated_by_basis FROM "
+                "aim_epistemic_state "
+                "WHERE lineage_id=? AND invalidated_by_basis IS NOT NULL",
+                (self.lineage_id,),
+            ):
+                aim = state.aims.get(key)
+                if aim and aim.version == version and not aim.invalidated_by:
+                    state.aims[key] = aim.model_copy(update={"invalidated_by": basis})
+        return state, head
 
     def _change(
         self,
@@ -632,6 +970,7 @@ class ThesisAimLifecycle:
         connection: Connection | None,
         actor: str | None = None,
         rationale: str | None = None,
+        evidence_sha256: str | None = None,
     ) -> int:
         self.ledger._writable()
         _check_lineage(self.lineage_id, expected_revision)
@@ -653,6 +992,9 @@ class ThesisAimLifecycle:
                     "Research aim mutation requires a current revision"
                 )
             state, head = self._projection(db)
+            snapshot = head.snapshot(
+                lambda: _load_aims(db, self.lineage_id)[0].model_dump(mode="json")
+            )
             changed, invalidated = build(state, db)
             event = {
                 "format": _FORMAT,
@@ -663,6 +1005,10 @@ class ThesisAimLifecycle:
                 "rationale": rationale,
                 "recorded_at": time.time_ns(),
             }
+            if evidence_sha256 is not None:
+                event["evidence_sha256"] = TypeAdapter(Digest).validate_python(
+                    evidence_sha256
+                )
             record = {
                 "kind": "execution_event",
                 "event": _STREAM,
@@ -672,20 +1018,64 @@ class ThesisAimLifecycle:
             }
             db.execute("SAVEPOINT thesis_aim_change")
             try:
+                if action in {"propose", "revise"}:
+                    self._retain_requirements(db, changed.definition)
                 self._sync_basis(db, action, state, changed, invalidated)
-                return append_scientific_projection_event(
+                revision = append_scientific_projection_event(
                     self.authority,
                     db,
                     self.lineage_id,
                     _STREAM,
                     record,
-                    head.snapshot(lambda: state.model_dump(mode="json")),
+                    snapshot,
                 )
+                _project_aim(db, self.lineage_id, changed, action, revision)
+                if action in {"propose", "revise"}:
+                    revision = self._record_checkpoints(
+                        db, state, changed, action, actor, rationale, revision
+                    )
+                return revision
             except BaseException:
                 db.execute("ROLLBACK TO thesis_aim_change")
                 raise
             finally:
                 db.execute("RELEASE thesis_aim_change")
+
+    def _record_checkpoints(
+        self, db, state, changed, action, actor, rationale, revision
+    ):
+        checkpoint = {
+            "aim_id": changed.definition.aim_id,
+            "actor": actor,
+            "rationale": rationale,
+        }
+        limits = _budget(db, self.lineage_id)
+        if action == "revise":
+            count = changed.version - 1
+            name = "max_aim_revisions"
+            if count == 3:
+                revision = self.authority._event(
+                    db,
+                    self.lineage_id,
+                    "aim_revision_audit_checkpoint",
+                    {**checkpoint, "revisions": count},
+                )
+        else:
+            count = 1 + _active_aim_count(state)
+            name = "max_aims"
+        if count == limits[name]:
+            revision = self.authority._event(
+                db,
+                self.lineage_id,
+                "aim_budget_checkpoint",
+                {
+                    **checkpoint,
+                    "budget": name,
+                    "limit": count,
+                    "resumption": "attributed_budget_extension",
+                },
+            )
+        return revision
 
     def _sync_basis(self, db, action, state, changed, invalidated) -> None:
         if action == "approve":
@@ -700,13 +1090,22 @@ class ThesisAimLifecycle:
                 },
             )
         elif action == "revise":
+            from devbench.engine.epistemic_graph import propagate_invalidation
+
+            before = state.aims[changed.definition.aim_id]
+            seeds = [
+                ("basis", _basis_id(before), "compute"),
+                ("aim", changed.definition.aim_id, "compute"),
+            ]
             for identity in (changed.definition.aim_id, *invalidated):
                 previous = state.aims[identity]
                 if previous.approval is not None:
+                    seeds.append(("basis", _basis_id(previous), "compute"))
                     self.workflow._event(
                         db,
                         "basis",
                         {
+                            "graph_managed": True,
                             "basis_id": _basis_id(previous),
                             "kind": "fact",
                             "sha256": canonical_sha256(
@@ -720,18 +1119,122 @@ class ThesisAimLifecycle:
                         },
                     )
 
+            propagate_invalidation(db, self.lineage_id, seeds, "aim_revision")
+            _remove_aim_edges(db, self.lineage_id, before)
+
+    def extend_budget(
+        self,
+        *,
+        actor,
+        rationale,
+        max_aims=None,
+        max_aim_revisions=None,
+        expected_revision=None,
+        connection=None,
+    ) -> int:
+        """Attribute a larger grant to the operator, retaining the previous limits."""
+        actor, rationale = self._actor(actor, rationale)
+        if connection is not None:
+            require_same_ledger_transaction(connection, self.ledger)
+        tx = (
+            self.authority._execution_tx(self.lineage_id)
+            if connection is None
+            else nullcontext(connection)
+        )
+        with tx as db:
+            revision = self.authority._revision(db, self.lineage_id)
+            if (
+                not revision
+                or expected_revision is not None
+                and expected_revision != revision
+            ):
+                raise OperationConflict(
+                    "Budget extension requires the current lineage revision"
+                )
+            prior = _budget(db, self.lineage_id)
+            grants = dict(prior)
+            for name, value in (
+                ("max_aims", max_aims),
+                ("max_aim_revisions", max_aim_revisions),
+            ):
+                if value is not None:
+                    if type(value) is not int or not prior[name] < value < 2**63:
+                        raise ValueError(
+                            "Budget extensions require strictly larger integer limits"
+                        )
+                    grants[name] = value
+            if grants == prior:
+                raise ValueError("Budget extension requires at least one increase")
+            revision = self.authority._event(
+                db,
+                self.lineage_id,
+                "aim_budget_extended",
+                {
+                    "actor": actor,
+                    "rationale": rationale,
+                    "prior": prior,
+                    "limits": grants,
+                },
+            )
+            db.execute(
+                "UPDATE investigation_metadata SET "
+                "max_aims=?,max_aim_revisions=?,updated_revision=? WHERE "
+                "lineage_id=?",
+                (
+                    grants["max_aims"],
+                    grants["max_aim_revisions"],
+                    revision,
+                    self.lineage_id,
+                ),
+            )
+            return revision
+
     def _validate_definition(
-        self, state: _Projection, definition: AimDefinition
+        self, state: _Projection, definition: AimDefinition, db: Connection
     ) -> None:
         _validate_dependencies(state, definition)
         _require_frozen_family(state, definition)
-        for record in definition.requirement_sources:
-            if record.origin == "user_prespecified" and self._user_requirements.get(
-                record.name
-            ) != (record.value_sha256, record.source_sha256):
-                raise ValueError(
-                    "A user attribution requires an exact retained user requirement"
+
+    def _retain_requirements(self, db, definition):
+        from devbench.engine.epistemic_graph import validate_attribution
+
+        for item in definition.requirement_sources:
+            if item.origin != "user_prespecified":
+                continue
+            key = "requirement:" + item.source_sha256
+            supplied = self._user_requirements.get(item.name)
+            if supplied == (item.value_sha256, item.source_sha256):
+                current = self.workflow._state(db).basis.get(key)
+                if current is None:
+                    self.workflow._event(
+                        db,
+                        "basis",
+                        {"basis_id": key, "kind": "fact", "sha256": item.source_sha256},
+                    )
+                    self.authority._event(
+                        db,
+                        self.lineage_id,
+                        "parameter_requirement_retained",
+                        {
+                            "name": item.name,
+                            "origin": item.origin,
+                            "value_sha256": item.value_sha256,
+                            "fact_sha256": item.source_sha256,
+                        },
+                    )
+            try:
+                validate_attribution(
+                    db,
+                    self.lineage_id,
+                    item.name,
+                    item.value_sha256,
+                    item.source_sha256,
                 )
+            except ValueError as error:
+                raise ValueError(
+                    "A user attribution requires an exact retained user requirement "
+                    "fact"
+                ) from error
 
     def propose(
         self,
@@ -742,14 +1245,14 @@ class ThesisAimLifecycle:
     ) -> int:
         definition = AimDefinition.model_validate(definition)
 
-        def build(state, _):
+        def build(state, db):
             if definition.aim_id in state.aims:
                 raise OperationConflict(
                     "An existing aim requires an attributed revision"
                 )
-            if len(state.aims) >= _MAX_AIMS:
-                raise OperationBlocked("thesis_aim_inventory_full")
-            self._validate_definition(state, definition)
+            if _active_aim_count(state) >= _budget(db, self.lineage_id)["max_aims"]:
+                raise OperationBlocked("thesis_aim_budget_extension_required")
+            self._validate_definition(state, definition, db)
             return _Aim(definition=definition), []
 
         return self._change(
@@ -765,19 +1268,27 @@ class ThesisAimLifecycle:
         *,
         actor: str,
         rationale: str,
+        evidence_sha256: str | None = None,
         expected_revision: int | None = None,
         connection: Connection | None = None,
     ) -> int:
         actor, rationale = self._actor(actor, rationale)
         definition = AimDefinition.model_validate(definition)
 
-        def build(state, _):
+        def build(state, db):
             old = _lookup_aim(state, definition.aim_id)
+            limits = _budget(db, self.lineage_id)
+            if (old.outcome or old.invalidated_by) and _active_aim_count(
+                state
+            ) >= limits["max_aims"]:
+                raise OperationBlocked("thesis_aim_budget_extension_required")
+            if old.version - 1 >= limits["max_aim_revisions"]:
+                raise OperationBlocked("thesis_aim_revision_budget_extension_required")
             if old.definition.blinded_review_required and not (
                 definition.blinded_review_required
             ):
                 raise OperationBlocked("thesis_blinded_review_requirement_locked")
-            self._validate_definition(state, definition)
+            self._validate_definition(state, definition, db)
             return _Aim(definition=definition, version=old.version + 1), _invalidated(
                 state, definition.aim_id
             )
@@ -787,6 +1298,7 @@ class ThesisAimLifecycle:
             build,
             actor=actor,
             rationale=rationale,
+            evidence_sha256=evidence_sha256,
             expected_revision=expected_revision,
             connection=connection,
         )
@@ -1067,6 +1579,23 @@ class ThesisAimLifecycle:
                     "Aim outcome requires an unused current version"
                 )
             _binding(aim)
+            if aim.definition.research_spec is not None or status in {
+                "refused",
+                "unresolved",
+            }:
+                disposition = OUTCOME_DISPOSITIONS.get(status)
+                current = db.execute(
+                    "SELECT epistemic_state,disposition FROM aim_epistemic_state "
+                    "WHERE lineage_id=? AND aim_id=? AND aim_version=?",
+                    (self.lineage_id, aim_id, version),
+                ).fetchone()
+                phase = "E_ABSTAIN" if status in {"refused", "unresolved"} else "E6"
+                if (
+                    not disposition
+                    or current is None
+                    or (current[0], current[1]) != (phase, disposition)
+                ):
+                    raise OperationBlocked("thesis_aim_guarded_disposition_required")
             context = self._evidence_context(db)
             if status in _POSITIVE_OUTCOMES:
                 _check_family_members(state, aim, all_approved=True)
@@ -1103,6 +1632,9 @@ class ThesisAimLifecycle:
                 item.explanation_id for item in aim.definition.competing_explanations
             }
             prior = {item.explanation_id for item in aim.assessed_explanations}
+            context = self._evidence_context(db)
+            if assessment.explanation_id in prior:
+                prior -= _stale_explanation_evidence(aim, context).keys()
             if assessment.explanation_id not in declared - prior:
                 raise OperationConflict(
                     "Explanation is unregistered or already assessed"
@@ -1114,11 +1646,14 @@ class ThesisAimLifecycle:
                 raise ValueError(
                     "A discriminating conclusion requires an accepted artifact"
                 )
-            _verify_explanation_evidence(assessment, aim, self._evidence_context(db))
+            _verify_explanation_evidence(assessment, aim, context)
+            previous = tuple(
+                item
+                for item in aim.assessed_explanations
+                if item.explanation_id != assessment.explanation_id
+            )
             return aim.model_copy(
-                update={
-                    "assessed_explanations": (*aim.assessed_explanations, assessment)
-                }
+                update={"assessed_explanations": (*previous, assessment)}
             ), []
 
         return self._change(
@@ -1178,6 +1713,14 @@ def _check_ready(
     aim: _Aim,
     context: _EvidenceContext,
 ) -> AimBinding:
+    if (
+        aim.invalidated_by
+        and aim.definition.depends_on
+        and not any(
+            aim.invalidated_by == parent for parent in aim.definition.depends_on
+        )
+    ):
+        _check_dependencies(state, aim, context)
     binding = _binding(aim)
     if aim.outcome is not None:
         raise OperationBlocked("thesis_aim_outcome_requires_revision")
@@ -1189,6 +1732,20 @@ def _check_ready(
 def _context_row(state: _Projection, aim: _Aim, context: _EvidenceContext) -> _Document:
     row = aim.model_dump(mode="json", exclude={"definition", "review_panel"})
     row.update(aim.definition.model_dump(mode="json"))
+    if aim.outcome:
+        current = (
+            context.db.execute(
+                "SELECT disposition FROM aim_epistemic_state WHERE lineage_id=? AND "
+                "aim_id=? AND aim_version=?",
+                (context.workflow.lineage_id, aim.definition.aim_id, aim.version),
+            ).fetchone()
+            if context.db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='aim_epistemic_state'"
+            ).fetchone()
+            else None
+        )
+        if current:
+            row["disposition"] = current[0]
     if stale := _stale_explanation_evidence(aim, context):
         row["stale_explanation_evidence"] = stale
     if aim.review_panel is not None:

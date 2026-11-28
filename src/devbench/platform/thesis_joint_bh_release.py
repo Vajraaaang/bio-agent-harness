@@ -22,6 +22,7 @@ from devbench.core.joint_bh import (
     JointBHPlan,
     adjust_joint_bh,
 )
+from devbench.engine.epistemic_graph import add_edge
 from devbench.engine.joint_bh_parquet import encode_pooled_table, read_probabilities
 from devbench.engine.partition_authority import embargoed
 from devbench.engine.scientific_authority import (
@@ -334,6 +335,47 @@ def _adjust(executor: TierAExecutor, snapshot: _FamilySnapshot) -> JointBHReleas
     )
 
 
+def cited_pooled_version(db: Connection, lineage: str, evidence) -> str | None:
+    """Resolve an exact pooled citation even after its release has become stale."""
+    if evidence.artifact_sha256 is None:
+        return None
+    rows = db.execute(
+        """SELECT record_id FROM scientific_records WHERE lineage_id=?
+           AND kind='execution_event' AND record_id GLOB 'thesis-joint-bh-result-*'
+           AND json_extract(payload,'$.state_sha256')=?""",
+        (lineage, evidence.receipt_sha256),
+    )
+    for (key,) in rows:
+        row = read_joint_event(db, lineage, key)
+        if row is None:
+            raise OperationConflict("Cited pooled release disappeared")
+        release = _decode_release(row)
+        if release.receipt_sha256() != evidence.receipt_sha256:
+            raise OperationConflict("Pooled release receipt identity changed")
+        for source in release.sources:
+            artifact = release.outputs[source.aim_id]
+            if (
+                source.step_id == evidence.step_id
+                and artifact.sha256 == evidence.artifact_sha256
+            ):
+                return artifact.version_id
+        raise OperationConflict("Pooled citation differs from its member or output")
+    return None
+
+
+def _project_joint_release(db: Connection, release: JointBHRelease) -> None:
+    for artifact in release.outputs.values():
+        add_edge(
+            db,
+            release.lineage_id,
+            "joint_bh_family",
+            release.family_id,
+            "artifact",
+            artifact.version_id,
+            "multiplicity",
+        )
+
+
 def prepare_joint_bh_release(
     flow: AdaptiveWorkflow,
     executor: TierAExecutor,
@@ -385,6 +427,7 @@ def prepare_joint_bh_release(
                 "state_sha256": _digest(_json(document)),
             },
         )
+        _project_joint_release(db, release)
         return release
 
     return apply

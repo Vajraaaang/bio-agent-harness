@@ -310,7 +310,8 @@ def _public_aim(row, flow, db, *, inventory=None, evidence_context=None):
         }
         cited_assessments = {
             item["explanation_id"]: {
-                key: value for key, value in item["evidence"].items()
+                key: value
+                for key, value in item["evidence"].items()
                 if value is not None
             }
             for item in row["assessed_explanations"]
@@ -416,7 +417,9 @@ def thesis_view(app, session_id: str) -> dict[str, Any]:
             "actions": capabilities,
             "packages": (
                 thesis_export_inventory(
-                    app, session_id, revision,
+                    app,
+                    session_id,
+                    revision,
                     allow_export=capabilities["synthesize"]["enabled"],
                 )
                 if policy.allow_outcomes and policy.allow_statistics
@@ -500,8 +503,31 @@ def _synthesize(app, session_id, flow, request, ledger_revision):
         answer_schema=schema,
     )
     revision = request["expected_revision"]
+    from devbench.analysis.thesis_synthesis import verify_thesis_package
+    from devbench.engine.workflow_operations import OperationConflict
+
+    verify_thesis_package(destination, package["root_sha256"])
+    with flow.authority._execution_tx(session_id) as db:
+        _check_graph_revision(flow, revision, connection=db)
+        if flow.authority._revision(db, session_id) != ledger_revision:
+            raise OperationConflict("Thesis evidence changed before sealing")
+        aim_revision = db.execute(
+            "SELECT coalesce(max(updated_revision),0) FROM aim_epistemic_state "
+            "WHERE lineage_id=?",
+            (session_id,),
+        ).fetchone()[0]
+        revision = flow.authority._event(
+            db,
+            session_id,
+            "research_package_sealed",
+            {
+                "package_root_sha256": package["root_sha256"],
+                "aims_revision": aim_revision,
+                "clinical_release_allowed": False,
+                "outcome": package["outcome"],
+            },
+        )
     record_thesis_export(app, session_id, package_id, package, revision)
-    _check_graph_revision(flow, revision)
     return {
         "revision": revision,
         "package": {**package, "directory": str(destination), "package_id": package_id},

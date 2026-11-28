@@ -10,10 +10,13 @@ from pathlib import Path
 
 from rna_kernels.canonical import canonical_json
 
+from ._files import read_bounded_json
 from .input_files import _open_file, _signature
 from .population_data import bound_query_file
 
-_MAX_PARTITION = 16_000_000
+# Historical single-object import limit, retained for arbitrary caller bytes.
+_LEGACY_OBJECT_LIMIT = 16_000_000
+_CHUNK_BYTES = 1024**2
 _SHA = re.compile(r"[a-f0-9]{64}")
 
 
@@ -35,7 +38,7 @@ def digest(value):
 
 
 class PartitionVault:
-    def __init__(self, root, *, max_bytes: int = _MAX_PARTITION):
+    def __init__(self, root, *, max_bytes: int = _LEGACY_OBJECT_LIMIT):
         if type(max_bytes) is not int or max_bytes < 1:
             raise ValueError("Partition vault requires a positive byte bound")
         self.max_bytes = max_bytes
@@ -99,6 +102,19 @@ class PartitionVault:
             pass
         return identity
 
+    def put_partition_stream(self, stream):
+        """Seal coordinator-generated partition bytes and their ordered chunk root."""
+        with tempfile.NamedTemporaryFile(dir=self.root) as pending:
+            manifest = _chunk_manifest(stream, pending)
+            identity = manifest["content_sha256"]
+            self._publish(pending, identity)
+        with tempfile.NamedTemporaryFile(dir=self.root) as pending:
+            pending.write(canonical_json(manifest))
+            self._publish(pending, identity + ".chunks")
+        with self.open(identity):
+            pass
+        return identity
+
     def _publish(self, pending, identity):
         destination = _path(self.root / identity)
         pending.flush()
@@ -128,7 +144,43 @@ class PartitionVault:
     def open(self, identity):
         if type(identity) is not str or _SHA.fullmatch(identity) is None:
             raise ValueError("Partition objects require an exact content digest")
-        with bound_query_file(
-            _path(self.root / identity), identity, self.max_bytes
-        ) as stream:
+        manifest_path = _path(self.root / (identity + ".chunks"))
+        maximum = self.max_bytes
+        manifest = None
+        if manifest_path.exists():
+            manifest = read_bounded_json(manifest_path, 1024)
+            if (
+                type(manifest) is not dict
+                or manifest.get("content_sha256") != identity
+                or type(manifest.get("size_bytes")) is not int
+                or manifest["size_bytes"] < 1
+            ):
+                raise ValueError("Invalid partition chunk manifest")
+            maximum = manifest["size_bytes"]
+        with bound_query_file(_path(self.root / identity), identity, maximum) as stream:
+            if manifest is not None:
+                if _chunk_manifest(stream) != manifest:
+                    raise ValueError(
+                        "Partition chunk manifest differs from sealed bytes"
+                    )
+                stream.seek(0)
             yield stream
+
+
+def _chunk_manifest(stream, sink=None):
+    # Hash each fixed-size leaf. Its order and the exact byte length are bound
+    # by the manifest; retain the flat digest for older evaluator envelopes.
+    content, leaves, size = sha256(), sha256(), 0
+    while block := stream.read(_CHUNK_BYTES):
+        content.update(block)
+        leaves.update(sha256(block).digest())
+        size += len(block)
+        if sink is not None:
+            sink.write(block)
+    return {
+        "format": "devbench.partition-chunks/1",
+        "size_bytes": size,
+        "chunk_bytes": _CHUNK_BYTES,
+        "chunks_sha256": leaves.hexdigest(),
+        "content_sha256": content.hexdigest(),
+    }

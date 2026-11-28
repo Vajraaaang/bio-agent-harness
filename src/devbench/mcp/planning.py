@@ -185,6 +185,7 @@ def _settings(ctx, plan):
         key = step.get("step_key", "root")
         pins[key] = {
             "kernel_id": kernel["kernel_id"],
+            "calibration_status": kernel["calibration_status"],
             "version": kernel["version"],
             "oci_image_digest": select_image(
                 ctx,
@@ -247,6 +248,8 @@ def _basis(ctx, db, plan):
     ).fetchone()
     if aim is None or (branch["aim_id"] is not None and branch["aim_id"] != aim_id):
         raise OperationBlocked("input_scope_violation")
+    if aim["status"] == "invalidated":
+        raise OperationBlocked("stale_revision_conflict")
     if plan["epistemic_purpose"] == "confirmatory" and aim["status"] != "approved":
         raise OperationBlocked("awaiting_review")
     plan.update(aim_id=aim_id, aim_version=aim["version"])
@@ -276,6 +279,12 @@ def _origins(ctx, db, plan):
         fact_sha = state.get("fact_sha256", "")
         if not approval.SHA.fullmatch(fact_sha):
             raise OperationBlocked("awaiting_information")
+        if origin == "user_prespecified":
+            from devbench.engine.epistemic_graph import validate_attribution
+
+            validate_attribution(
+                db, plan["session_id"], name, digest(parameters[name]), fact_sha
+            )
         from devbench.platform.adaptive_workflow import AdaptiveWorkflow
 
         basis = (
@@ -303,6 +312,16 @@ def _admit_input_purpose(plan, step, bound):
     from .species_scope import require_within_species
 
     name = kernel.get("kernel_id")
+    from devbench.platform.adaptive_workflow import admit_representation
+
+    for r in records:
+        if r["ref"]["kind"] in {"expression_matrix", "embedding"}:
+            admit_representation(
+                name,
+                r["ref"]["representation_class"],
+                learned_scope=r["detail"].get("learned_scope", "unknown"),
+                held_out=plan.get("held_out", False),
+            )
     require_within_species(name, bound)
     purpose = plan["epistemic_purpose"]
     if name == "scrna_neighborhood_da" and purpose == "confirmatory":
@@ -394,12 +413,115 @@ def _bind_inputs(ctx, db, plan, pins):
     return sorted(roots), warnings
 
 
+def _interim_diagnostic(db, plan):
+    from devbench.engine.scientific_authority import _row
+
+    if (
+        plan["epistemic_purpose"] != "qc_diagnostic"
+        or plan.get("graph_steps")
+        or (plan.get("kernel") or {}).get("kernel_id") != "matrix_audit"
+    ):
+        return False
+    row = db.execute(
+        """SELECT * FROM scientific_records WHERE lineage_id=?
+            AND json_extract(payload,'$.event')='epistemic_transition'
+            AND json_extract(payload,'$.state.aim_id')=?
+            AND json_extract(payload,'$.state.aim_version')=?
+            AND json_extract(payload,'$.state.to')='E_ABSTAIN'
+            ORDER BY revision DESC LIMIT 1""",
+        (plan["session_id"], plan["aim_id"], plan["aim_version"]),
+    ).fetchone()
+    if not row:
+        return False
+    assessment = _row(row)["record"]["state"]["evidence"].get("assessment", {})
+    proof = assessment.get("evidence_sha256")
+    return bool(
+        proof
+        and "diagnostic_flagging" in assessment.get("permissible_interim_actions", ())
+        and any(
+            pin["basis_id"] == "answerability:" + proof and pin["sha256"] == proof
+            for pin in plan.get("basis_uses", ())
+        )
+    )
+
+
+def _advance_plan(db, plan, roots):
+    from devbench.engine.epistemic_graph import transition_aim
+
+    aim = plan.get("aim_id")
+    if not aim:
+        return
+    row = db.execute(
+        "SELECT epistemic_state FROM aim_epistemic_state WHERE lineage_id=? "
+        "AND aim_id=?",
+        (plan["session_id"], aim),
+    ).fetchone()
+    if not row:
+        return
+    args = (db, plan["session_id"], aim, plan["aim_version"])
+    purpose = plan["epistemic_purpose"]
+    if row[0] == "E6" or (row[0] == "E_ABSTAIN" and not _interim_diagnostic(db, plan)):
+        raise OperationBlocked("epistemic_transition_guard_failed")
+    if purpose == "method_benchmark" and row[0] != "E4":
+        raise OperationBlocked("epistemic_transition_guard_failed")
+    if purpose == "sensitivity_probe" and row[0] not in {"E2", "E3", "E5"}:
+        raise OperationBlocked("epistemic_transition_guard_failed")
+    if row[0] == "E0" and purpose in {"qc_diagnostic", "exploratory"}:
+        if not roots or not plan["input_bindings"]:
+            raise OperationBlocked("awaiting_information")
+        transition_aim(
+            *args, "E1", {"inputs_verified": True, "privacy_floor_set": True}
+        )
+    if purpose == "exploratory" and row[0] in {"E0", "E1"}:
+        transition_aim(
+            *args,
+            "E2",
+            {
+                "representation_admitted": bool(roots),
+                "verified_input_sha256s": roots,
+                "runtime_pin_sha256": digest(plan["runtime_pin"]),
+            },
+        )
+    if purpose == "sensitivity_probe" and row[0] == "E2":
+        accepted = db.execute(
+            """SELECT 1 FROM mcp_artifacts a JOIN scientific_daemon_runs r
+            ON r.session_id=a.session_id AND r.run_id=a.producer_step_id JOIN
+        mcp_frozen_plans p
+            ON p.plan_id=r.plan_id WHERE a.session_id=? AND
+        json_extract(p.plan_json,'$.aim_id')=?
+            AND a.status='current' AND r.status='completed' LIMIT 1""",
+            (plan["session_id"], aim),
+        ).fetchone()
+        transition_aim(
+            *args,
+            "E3",
+            {
+                "accepted_artifact": bool(accepted),
+                "defined_check": bool(plan["objective"]),
+            },
+        )
+
+
 def _freeze(ctx, db, plan):
     sid = plan["session_id"]
     state = ctx.session(sid, db)
     db.execute(_PLAN_TABLE)
     _basis(ctx, db, plan)
-    _origins(ctx, db, plan)
+    for unit in (plan, *_steps(plan)):
+        _origins(
+            ctx,
+            db,
+            {**plan, **unit, "parameter_origins": unit.get("parameter_origins", {})},
+        )
+    if pins := plan.get("basis_uses"):
+        from devbench.platform.adaptive_workflow import AdaptiveWorkflow
+
+        bases = AdaptiveWorkflow(ctx.authority.ledger, sid)._state(db).basis
+        if any(
+            bases.get(pin["basis_id"], {}).get("sha256") != pin["sha256"]
+            for pin in pins
+        ):
+            raise OperationBlocked("stale_revision_conflict")
     roots, warnings = _bind_inputs(ctx, db, plan, plan["runtime_pin"])
     private = ctx.protected(sid, roots, db)
     for dep in plan.get("depends_on") or ():
@@ -417,6 +539,10 @@ def _freeze(ctx, db, plan):
             else state["classification"]
         ),
     )
+    from .plan_graph import register_plan
+
+    register_plan(ctx, db, plan)
+    _advance_plan(db, plan, roots)
     encoded = canonical(plan)
     sha = hashlib.sha256(encoded).hexdigest()
     verify_frozen_plan(plan, sid, plan["plan_id"], sha)

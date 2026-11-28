@@ -110,7 +110,98 @@ def artifact_record(row):
     }
 
 
+def project_artifact(
+    db, sid, ref, path, detail, revision, producer=None, *, stale=False
+):
+    from devbench.engine.epistemic_graph import add_edge
+
+    identifier = ref["artifact_id"]
+    rep = ref["representation_class"]
+    scope = "unknown" if rep == "integrated_latent_or_graph" else "none"
+    run = (
+        db.execute(
+            "SELECT plan_id FROM scientific_daemon_runs WHERE session_id=? AND "
+            "run_id=?",
+            (sid, producer),
+        ).fetchone()
+        if producer
+        else None
+    )
+    step = "plugin-" + run[0] if run else None
+    db.execute(
+        """INSERT INTO representation_vault
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,0,?,?,?) ON CONFLICT(lineage_id,version_id)
+        DO NOTHING""",
+        (
+            sid,
+            identifier,
+            ref["sha256"],
+            rep,
+            (detail.get("provenance_declaration") or {}).get("biological_unit")
+            or "unknown",
+            digest({"membership": "unknown", "input_sha256": ref["sha256"]}),
+            scope,
+            "exploratory" if producer else "custody",
+            ref["claim_tier"],
+            str(path),
+            int(stale),
+            step,
+            1 if step else None,
+            revision,
+        ),
+    )
+    if step:
+        add_edge(db, sid, "step", step, "artifact", identifier)
+
+
+def project_input(
+    db, sid, ref, detail, classification, floor, revision, registered_at_ns
+):
+    floor = "private" if floor == "unclassified" else floor
+    db.execute(
+        """INSERT INTO investigation_metadata (lineage_id,privacy_floor,
+        updated_revision)
+        VALUES (?,?,?) ON CONFLICT(lineage_id) DO UPDATE SET
+        privacy_floor=excluded.privacy_floor,
+        updated_revision=excluded.updated_revision""",
+        (sid, floor, revision),
+    )
+    entry = detail.get("input", {})
+    if "investigation_role" not in entry:
+        return
+    counts = (
+        "verified"
+        if detail.get("count_1_verified")
+        else "suspect_transform"
+        if (detail.get("count_1_forensics") or {}).get("suspected_transformed")
+        else "not_counts"
+        if ref["kind"] == "expression_matrix"
+        else "not_applicable"
+    )
+    db.execute(
+        """INSERT INTO investigation_inputs VALUES (?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(lineage_id,input_id) DO NOTHING""",
+        (
+            sid,
+            ref["artifact_id"],
+            ref["artifact_id"],
+            ref["sha256"],
+            entry["file_kind"],
+            entry["investigation_role"],
+            classification,
+            counts,
+            revision,
+            registered_at_ns,
+            canonical(detail).decode(),
+        ),
+    )
+
+
 def store_artifact(db, sid, ref, path, classification, detail, producer=None):
+    from devbench.engine.scientific_authority import ScientificAuthority
+
+    revision = ScientificAuthority._revision(db, sid)
+    project_artifact(db, sid, ref, path, detail, revision, producer)
     db.execute(
         """INSERT INTO mcp_artifacts VALUES (?,?,?,?,?,?,?,'current',?)
            ON CONFLICT(session_id,artifact_id) DO NOTHING""",
@@ -277,6 +368,11 @@ class ControlPlane:
         db.execute(
             "INSERT INTO mcp_branches VALUES (?,'primary','primary','active',"
             "NULL,NULL)",
+            (sid,),
+        )
+        db.execute(
+            "INSERT INTO branch_registry VALUES "
+            "(?,'primary',NULL,'primary',NULL,'active',NULL,NULL,1)",
             (sid,),
         )
         basis = {
@@ -482,7 +578,10 @@ class ControlPlane:
         db.execute(
             "UPDATE mcp_sessions SET classification=? WHERE session_id=?", (floor, sid)
         )
-        return self.event(
+        import time
+
+        registered = time.time_ns()
+        revision = self.event(
             db,
             sid,
             "mcp_input_admitted",
@@ -492,5 +591,8 @@ class ControlPlane:
                 "representation_class": ref["representation_class"],
                 "classification": floor,
                 "declaration_sha256": digest(detail),
+                "registered_at_ns": registered,
             },
         )
+        project_input(db, sid, ref, detail, classification, floor, revision, registered)
+        return revision
