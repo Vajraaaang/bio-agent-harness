@@ -76,6 +76,25 @@ jobs:
             tests/test_phenotype_prediction.py \
             tests/test_cross_arch_equivalence.py \
             tests/test_bulk_solver_routing.py
+      - name: Verify long-read, multimodal, eQTL/ASE, SOMA, and meta-analysis contracts
+        run: |
+          .venv/bin/python -m pytest -q \
+            tests/test_adr36_eqtl_ase_somatic.py \
+            tests/test_adr41_answerability_and_release_coverage.py \
+            tests/test_m4_3_extensions_and_release_e2e.py \
+            tests/test_m4_longread_isoforms.py \
+            tests/test_m4_multimodal_repertoire.py \
+            tests/test_m4_nfcore_upstream.py \
+            tests/test_m4_soma_and_meta_analysis.py
+      - name: Verify six-scorecard evaluation harness and release accounting
+        run: |
+          .venv/bin/python -m pytest -q \
+            tests/test_rna_release_evaluation_accounting.py \
+            tests/test_evaluation_admission_and_bounds.py \
+            tests/test_evaluation_scorecards_1_to_4.py \
+            tests/test_external_benchmarks_and_expert_panel.py \
+            tests/test_capability_envelope_dossier.py \
+            tests/test_evaluation_scorecards_e2e.py
       - name: Verify daemon, protocol, privacy and complete installed plugin suite
         run: |
           .venv/bin/python integrations/codex/devharness/scripts/configure.py --mirror-clients all --mirror-root "$RUNNER_TEMP/mirrors"
