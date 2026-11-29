@@ -18,6 +18,7 @@ from tests.test_research_daemon import (
     _admission,
     _audit_plan,
     _daemon,
+    _has_matrix_audit_image,
     _rpc,
     _stdio_session,
 )
@@ -532,6 +533,8 @@ def test_resume_saved_matrix_audit(tmp_path, pin_matches):
 
 
 def test_package_preserves_receipt_after_aim_revision(control):
+    if not _has_matrix_audit_image():
+        pytest.skip("Pinned matrix_audit OCI image unavailable")
     from devbench.daemon import ipc
     from tests.test_research_daemon import _stop_when_idle, _until
 

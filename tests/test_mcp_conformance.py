@@ -152,7 +152,12 @@ async def _exercise(client, path):
             "entry_point": "count_matrix",
         },
     )
-    await wire.call("list_kernels_and_methods", {"kernel_ids": ["matrix_audit"]})
+    audit_meta = await wire.call(
+        "list_kernels_and_methods", {"kernel_ids": ["matrix_audit"]}
+    )
+    matrix_ready = bool(
+        audit_meta["kernels"] and audit_meta["kernels"][0]["runtime_ready"]
+    )
     metadata = path.with_name("samples.csv")
     metadata.write_text(
         "unit,group\n" + "".join(f"unit-{i},{'x' * 600}\n" for i in range(200))
@@ -186,33 +191,43 @@ async def _exercise(client, path):
     assert large["truncated"] and large["next_offset"] == large["returned_rows"]
     plan = await wire.call("freeze_analysis_plan", _audit_plan(admitted))
     identity = {k: plan[k] for k in ("session_id", "plan_id", "plan_sha256")}
-    submitted = await wire.call("submit_reviewed_run", identity)
-    key = {**session, "run_id": submitted["run_id"]}
-    assert (await wire.call("submit_reviewed_run", identity))["run_id"] == key["run_id"]
-    async with asyncio.timeout(60):
-        while (status := await wire.call("get_run_status", key))["status"] in {
-            "queued",
-            "running",
-        }:
-            await asyncio.sleep(0.1)
-    assert status["status"] == "completed"
-    receipt = await wire.call("get_run_receipt", key)
-    assert receipt["clinical_release_allowed"] is False
-    cancel_plan = await wire.call(
-        "freeze_analysis_plan",
-        {**_audit_plan(admitted), "objective": "Verify cancellation"},
-    )
-    identity = {k: cancel_plan[k] for k in identity}
-    active = await wire.call("submit_reviewed_run", identity)
-    cancellation = {**session, "run_id": active["run_id"], "reason": "Fixture complete"}
-    assert (await wire.call("cancel_run", cancellation))["status"] == "cancelled"
-    async with asyncio.timeout(30):
-        while (await wire.call("cancel_run", cancellation))[
-            "cleanup_state"
-        ] != "confirmed":
-            await asyncio.sleep(0.1)
-    final = await wire.call("cancel_run", cancellation)
-    assert final["status"] == "already_terminal"
+    if matrix_ready:
+        submitted = await wire.call("submit_reviewed_run", identity)
+        key = {**session, "run_id": submitted["run_id"]}
+        assert (await wire.call("submit_reviewed_run", identity))["run_id"] == key[
+            "run_id"
+        ]
+        async with asyncio.timeout(60):
+            while (status := await wire.call("get_run_status", key))["status"] in {
+                "queued",
+                "running",
+            }:
+                await asyncio.sleep(0.1)
+        assert status["status"] == "completed"
+        receipt = await wire.call("get_run_receipt", key)
+        assert receipt["clinical_release_allowed"] is False
+        cancel_plan = await wire.call(
+            "freeze_analysis_plan",
+            {**_audit_plan(admitted), "objective": "Verify cancellation"},
+        )
+        identity = {k: cancel_plan[k] for k in identity}
+        active = await wire.call("submit_reviewed_run", identity)
+        cancellation = {
+            **session,
+            "run_id": active["run_id"],
+            "reason": "Fixture complete",
+        }
+        assert (await wire.call("cancel_run", cancellation))["status"] == "cancelled"
+        async with asyncio.timeout(30):
+            while (await wire.call("cancel_run", cancellation))[
+                "cleanup_state"
+            ] != "confirmed":
+                await asyncio.sleep(0.1)
+        final = await wire.call("cancel_run", cancellation)
+        assert final["status"] == "already_terminal"
+    else:
+        blocked_runtime = await wire.call("submit_reviewed_run", identity, error=True)
+        assert blocked_runtime["category"] == "runtime_prerequisite_missing"
     held = await wire.call(
         "freeze_analysis_plan",
         {
@@ -226,7 +241,13 @@ async def _exercise(client, path):
     assert blocked["category"] == "awaiting_review"
     assert "devbench approve" in blocked["launch_hint"]
     assert held["plan_sha256"] in blocked["launch_hint"]
-    assert wire.successes == set(NAMES)
+    expected_tools = (
+        set(NAMES)
+        if matrix_ready
+        else set(NAMES)
+        - {"submit_reviewed_run", "get_run_status", "get_run_receipt", "cancel_run"}
+    )
+    assert wire.successes == expected_tools
 
 
 def test_extension_free_sdk_client(workspace_tmp_path):

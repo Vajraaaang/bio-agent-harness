@@ -50,13 +50,6 @@ Method qualification needs independent calibration and comparator evidence on
 the claimed data and design scope (`clinical_release_allowed = false`). A
 hash-verified receipt records execution evidence and supports later inspection.
 
-Key audits and validation suites recorded in the repository:
-
-- [RNA capability audit](audits/2026-11-23-rna-capabilities/README.md) · [Execution release gate](audits/2026-11-23-rna-capabilities/execution-release-gate.md)
-- [edgeR ablation & parity audit](audits/2026-11-26-m0-edger-ablation/README.md) · [ClusterDE planted verification](audits/2026-11-27-m2-2/verification.md)
-- [Research agent implementation status](specs/rna-research-agent/STATUS.md)
-- Domain validation archives: [M1-3](../validation/m1-3/verification.md) · [M2-3](../validation/m2-3/verification.md) · [M2-4](../validation/m2-4/verification.md) · [M4-1](../validation/m4-1/README.md) · [M4-2](../validation/m4-2/README.md)
-
 The detailed protocol defines phase and evidence requirements. The earlier
 documentation snapshot preserves historical experimental reports.
 [Evaluation protocol](agentic-rna-v24-evaluation-protocol.md) · [Documentation archive](https://github.com/Vajraaaang/bio-agent-harness/tree/ad1d74724e1e4d12a3c0fe6840e6521bd34a445b/docs)

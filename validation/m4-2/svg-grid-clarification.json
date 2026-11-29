@@ -1,5 +1,0 @@
-{
-  "schema":"devbench.m4-svg-grid-admission/1",
-  "clarification":"The default SVG analysis requires a nonsingular 11-kernel mixture. The grid sensitivity registered in svg-grid-protocol.json is invoked only with allow_projection_recovery=True and records sparkx_kernel_mode for each section. Failed default fits are retained in svg-mixture-grid-failure.json and its Parquet table. The final mirror sensitivity was run using the explicit opt-in on the same input stages.",
-  "clinical_release_allowed":false
-}

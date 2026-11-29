@@ -31,7 +31,7 @@ def _engine_inventory(ctx):
         if not cached or (cached[0] is not None and monotonic() - cached[0] >= 2):
             cached = ctx._engine_probe = (None, _PROBES.submit(_probe_engines))
     try:
-        rows = cached[1].result(timeout=remaining(2))
+        rows = cached[1].result(timeout=remaining(5))
         with _PROBE_LOCK:
             if ctx._engine_probe is cached and cached[0] is None:
                 ctx._engine_probe = (monotonic(), cached[1])

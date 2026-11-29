@@ -8,4 +8,3 @@ include docs/assets/workflow-map.png docs/assets/workflow-map.gif docs/assets/wo
 recursive-include tests *.py *.R
 recursive-include .github/workflows *.yml
 recursive-include containers/native-nb *.R Dockerfile
-recursive-include validation *.json

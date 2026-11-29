@@ -76,7 +76,7 @@ DevHarness exposes **51 registered Tier 1 kernels** across upstream intake, bulk
 | **Programs & Perturbations (`B5`, `B6`, `B9`, `B10`)** | Donor trajectories (`CellRank 2`, `Lamian`, `condiments`, `tradeSeq`, `Palantir`), `CAMERA`/`decoupler`/`SCENIC+`, `LIANA`/`MultiNicheNet`, `SCEPTRE`/`Mixscape`/`CINEMA-OT` | Verified upstream fits, mapped gene/ligand–receptor universes, and replicated control groups |
 | **Spatial (`B8`)** | `SpatialData` v0.8+ intake, tissue-mask graphs, depth-conditioned `SPARK-X` / `nnSVG`, `Banksy`, `RCTD`, `Giotto` | Expression matrices with physical coordinates, tissue masks, donor IDs, and section IDs |
 
-Exact prerequisites, parameter schemas, and review points are documented in [Workflows](docs/capabilities.md) and [Implementation Status](docs/specs/rna-research-agent/STATUS.md).
+Exact prerequisites, parameter schemas, and review points are documented in [Workflows](docs/capabilities.md) and [MCP Tools](docs/mcp-tools.md).
 
 ---
 
@@ -103,7 +103,7 @@ A workspace-scoped daemon (`devbench daemon`) coordinates SQLite WAL investigati
 ## Evaluation
 
 - **DevBench Harness** — Evaluates AI agents across matched **baseline**, **optional-tool**, and **enforced-tool** conditions against synthetic and public transcriptomics tasks with deterministic biological/mathematical graders (`src/devbench_engine/`). See [Evaluation](docs/evaluation.md).
-- **Evidence Boundaries (`L1`–`L4`)** — Tier 1 CI verifies `L1` software contracts, custody, and privacy boundaries on macOS and Linux. `L2` calibration applies only to explicitly benchmarked regimes (such as paired bulk DE routing and depth-conditioned `SPARK-X` at 18/1,200 complete-null studies, Clopper–Pearson UCB 0.0262 ≤ 0.075), while bulk DTU engines remain `uncalibrated_L1` and external `L3` evaluation remains pending. **Clinical use is permanently out of scope (`clinical_release_allowed = false`).** See [STATUS.md](docs/specs/rna-research-agent/STATUS.md) and the [RNA Capability Audit](docs/audits/2026-11-23-rna-capabilities/README.md).
+- **Evidence Boundaries (`L1`–`L4`)** — Tier 1 CI verifies `L1` software contracts, custody, and privacy boundaries on macOS and Linux. `L2` calibration applies only to explicitly benchmarked regimes (such as paired bulk DE routing and depth-conditioned `SPARK-X` at 18/1,200 complete-null studies, Clopper–Pearson UCB 0.0262 ≤ 0.075), while bulk DTU engines remain `uncalibrated_L1` and external `L3` evaluation remains pending. **Clinical use is permanently out of scope (`clinical_release_allowed = false`).** See [Evaluation](docs/evaluation.md).
 
 ---
 

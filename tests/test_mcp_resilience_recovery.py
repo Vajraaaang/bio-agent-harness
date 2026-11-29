@@ -18,6 +18,7 @@ from tests.test_research_daemon import (
     _audit_plan,
     _daemon,
     _freeze,
+    _has_matrix_audit_image,
     _json,
     _ready,
     _state,
@@ -131,6 +132,8 @@ def test_input_design_and_digest_refusals(workspace_tmp_path):
 
 
 def test_killed_stdio_client_reconnects_to_live_audit_and_receipt(workspace_tmp_path):
+    if not _has_matrix_audit_image():
+        pytest.skip("Pinned matrix_audit OCI image unavailable")
     from devbench.daemon import ipc
     from devbench.engine.workflow_operations import LEDGER_NAME
 

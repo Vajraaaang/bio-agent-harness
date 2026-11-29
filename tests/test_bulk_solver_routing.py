@@ -227,9 +227,7 @@ def test_qualified_stratum_receipts_require_all_frozen_gates():
 
     from scipy.stats import binomtest
 
-    audit = (
-        Path(__file__).resolve().parents[1] / "docs/audits/2026-11-26-m0-edger-ablation"
-    )
+    audit = Path(__file__).resolve().parent / "fixtures/edger_calibration"
     evidence = json.loads((audit / "validation-evidence.json").read_bytes())
     replay = json.loads((audit / "parity-receipts.json").read_bytes())
     history = evidence["historical"]

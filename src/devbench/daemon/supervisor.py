@@ -323,7 +323,7 @@ def _stop_detached_children(row, grace):
     for child in remaining:
         with suppress(psutil.NoSuchProcess):
             child.kill()
-    _, remaining = psutil.wait_procs(remaining, timeout=2)
+    _, remaining = psutil.wait_procs(remaining, timeout=5)
     return not remaining
 
 
@@ -347,7 +347,7 @@ def _stop_group(row, grace):
         return False
     with suppress(ProcessLookupError):
         os.killpg(pid, signal.SIGTERM)
-    for sig, seconds in ((None, grace), (signal.SIGKILL, 2)):
+    for sig, seconds in ((None, grace), (signal.SIGKILL, 5)):
         if sig:
             # The original group can outlive its leader. Never hit a reused PID.
             if _leader_reused(pid, row["create_time"]):

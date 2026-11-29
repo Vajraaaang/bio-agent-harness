@@ -66,6 +66,17 @@ def _stop_when_idle(workspace):
     _until(stopped, timeout=60)
 
 
+def _has_matrix_audit_image() -> bool:
+    from devbench.mcp.runtime import _probe_engines
+    from devharness_controlled import native_contracts as pins
+
+    pinned = pins.pathway_kernel_images()
+    for row in _probe_engines():
+        if row.get("name") == "docker" and row.get("available"):
+            return bool(pinned & set(row.get("local_image_ids", ())))
+    return False
+
+
 @contextmanager
 def _daemon(root, *, offline_only=True, **options):
     from devbench.daemon import ipc
@@ -1245,21 +1256,22 @@ def test_cold_mcp_private_plan_executes_only_after_offline_studio_consent(
             == 403
         )
         assert _authority(workspace).plan_approval(**identity) is None
-        status, _, response = _http(
-            origin, route, method="POST", headers=headers, body=json.dumps(payload)
-        )
-        assert status == 202, response
-        rid = json.loads(response)["run_id"]
+        if legacy or _has_matrix_audit_image():
+            status, _, response = _http(
+                origin, route, method="POST", headers=headers, body=json.dumps(payload)
+            )
+            assert status == 202, response
+            rid = json.loads(response)["run_id"]
 
-        def completed():
-            row = ipc.request(workspace, "run_status", run_id=rid)
-            return row if row["cleanup_state"] == "confirmed" else None
+            def completed():
+                row = ipc.request(workspace, "run_status", run_id=rid)
+                return row if row["cleanup_state"] == "confirmed" else None
 
-        row = _until(completed, timeout=45)
-        assert row["status"] == "completed", row["error_text"]
-        grant = _authority(workspace).plan_approval(**identity)
-        assert grant["surface"] == "studio" and grant["auth_method"] == "bearer"
-        asyncio.run(request(rid))
+            row = _until(completed, timeout=45)
+            assert row["status"] == "completed", row["error_text"]
+            grant = _authority(workspace).plan_approval(**identity)
+            assert grant["surface"] == "studio" and grant["auth_method"] == "bearer"
+            asyncio.run(request(rid))
         assert not opened.exists()
     finally:
         _stop_when_idle(workspace)
