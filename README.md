@@ -103,7 +103,7 @@ A workspace-scoped daemon (`devbench daemon`) coordinates SQLite WAL investigati
 ## Evaluation
 
 - **DevBench Harness** — Evaluates AI agents across matched **baseline**, **optional-tool**, and **enforced-tool** conditions against synthetic and public transcriptomics tasks with deterministic biological/mathematical graders (`src/devbench_engine/`). See [Evaluation](docs/evaluation.md).
-- **Evidence Boundaries (`L1`–`L4`)** — Tier 1 CI verifies `L1` software contracts, custody, and privacy boundaries on macOS and Linux. `L2` calibration applies only to explicitly benchmarked regimes (such as `M0` paired bulk DE routing and `M4-2` depth-conditioned `SPARK-X` at 18/1,200 complete-null studies, Clopper–Pearson UCB 0.0262 ≤ 0.075), while `M4-1` DTU engines remain `uncalibrated_L1` and `M4-3` / `M5` (`L3` external evaluation) remain pending. **Clinical use is permanently out of scope (`clinical_release_allowed = false`).** See [STATUS.md](docs/specs/rna-research-agent/STATUS.md) and the [RNA Capability Audit](docs/audits/2026-11-23-rna-capabilities/README.md).
+- **Evidence Boundaries (`L1`–`L4`)** — Tier 1 CI verifies `L1` software contracts, custody, and privacy boundaries on macOS and Linux. `L2` calibration applies only to explicitly benchmarked regimes (such as paired bulk DE routing and depth-conditioned `SPARK-X` at 18/1,200 complete-null studies, Clopper–Pearson UCB 0.0262 ≤ 0.075), while bulk DTU engines remain `uncalibrated_L1` and external `L3` evaluation remains pending. **Clinical use is permanently out of scope (`clinical_release_allowed = false`).** See [STATUS.md](docs/specs/rna-research-agent/STATUS.md) and the [RNA Capability Audit](docs/audits/2026-11-23-rna-capabilities/README.md).
 
 ---
 
