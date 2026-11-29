@@ -107,6 +107,7 @@ def catalog():
     from .registry_m2_wave3 import wave3_kernels
     from .registry_m2_wave4 import wave4_kernels
     from .registry_m4_bulk import m4_kernels
+    from .registry_m4_extensions import extension_kernels
     from .registry_m4_spatial import spatial_kernels
 
     camera = obj(
@@ -169,6 +170,7 @@ def catalog():
     )
     return {
         **_other_research_kernels(),
+        **extension_kernels(),
         **spatial_kernels(),
         **m4_kernels(_BULK, _CELL),
         **wave2_kernels(
@@ -242,10 +244,15 @@ def tier2_base_images():
 
 
 def _platform(image):
-    from devbench.engine.m4_images import BULK_PLATFORMS, SPATIAL_PLATFORMS
+    from devbench.engine.m4_images import (
+        BULK_PLATFORMS,
+        EXTENSION_PLATFORMS,
+        SPATIAL_PLATFORMS,
+    )
 
     return (
-        SPATIAL_PLATFORMS.get(image)
+        EXTENSION_PLATFORMS.get(image)
+        or SPATIAL_PLATFORMS.get(image)
         or BULK_PLATFORMS.get(image)
         or pins.kernel_test_platform(image)
     )
@@ -314,6 +321,11 @@ def select_image(
     if not kernel or not kernel.images:
         return None
     live = _live_images(ctx, _image_backend(kernel_id))
+    if parameters and (
+        (kernel_id == "longread_isoforms" and parameters.get("engine") == "isoquant")
+        or (kernel_id == "somatic_rna" and parameters.get("kind") == "inferred_cnvs")
+    ):
+        live = {image for image in live if _platform(image) == "linux/amd64"}
     if kernel_id == "bulk_splicing" and parameters:
         from devbench.engine.m4_images import BULK_PLATFORMS, installed_pins
 
@@ -322,7 +334,12 @@ def select_image(
             if parameters["method"] == "majiq_v2"
             else set(BULK_PLATFORMS)
         )
-    if kernel_id == "spatial_deconvolution":
+    if kernel_id == "multimodal_integration":
+        from devbench.engine.m4_images import installed_pins
+
+        cuda = installed_pins("multimodal_cuda")
+        live = (live & cuda) if require_gpu else (live - cuda)
+    elif kernel_id == "spatial_deconvolution":
         from devbench.engine.m4_images import installed_pins
 
         cuda = installed_pins("spatial_cuda")
@@ -344,11 +361,12 @@ def _image_backend(name):
     from rna_kernels.m2_contract import KERNEL_AXES
 
     from .registry_m4_bulk import NAMES
+    from .registry_m4_extensions import NAMES as extensions
     from .registry_m4_spatial import NAMES as spatial
 
     return (
         "mounted"
-        if name in KERNEL_AXES or name in NAMES or name in spatial
+        if name in KERNEL_AXES or name in NAMES or name in spatial or name in extensions
         else "docker"
     )
 
@@ -419,6 +437,11 @@ def _repository_row(ctx, name, kernel, live, include_schema):
         }[name]
     if name == "fit_donor_trajectory":
         extra["optional_representations"] = [COUNTS, SUMMARY]
+    if name == "multimodal_integration":
+        from devbench.engine.m4_images import installed_pins
+
+        profile["gpu_supported"] = bool(installed_pins("multimodal_cuda") & live)
+        extra["output_representations"] = ["integrated_latent_or_graph", SUMMARY]
     if include_schema and extra.get("supports_plot_sidecar"):
         from .plot_sidecars import plot_sidecar_schema
 
@@ -566,8 +589,9 @@ def list_kernels_and_methods(ctx, args):
         ctx.session(sid)
         ctx.require_public(sid)
     from .benchmark import method_assessments
+    from .registry_m4_extensions import comparator_methods
 
-    assessments = method_assessments(ctx, args)
+    assessments = method_assessments(ctx, args) + comparator_methods(args)
     include_schema = args.get("include_parameter_schema", False)
     live = _live_images(ctx)
     assay = (args.get("assay") or "").casefold().replace("-", "_")
@@ -591,8 +615,21 @@ def list_kernels_and_methods(ctx, args):
     if not include_schema:
         result = [{**row, "parameter_schema": None} for row in result]
     images = [] if args.get("lane") == "tier1_curated" else tier2_base_images()
+    offset = args.get("kernel_offset", 0)
+    limit = args.get("kernel_limit", len(result))
+    page = result[offset : offset + limit]
+    pagination = {}
+    if offset or len(page) < len(result):
+        pagination = {
+            "_kernel_offset": offset,
+            "total_kernels": len(result),
+            "next_kernel_offset": offset + len(page)
+            if offset + len(page) < len(result)
+            else None,
+        }
     return {
-        "kernels": result,
+        "kernels": page,
+        **pagination,
         "tier2_base_images": images,
         "method_assessments": assessments,
     }
@@ -657,3 +694,28 @@ def execute_kernel(jobs, rid, plan, bindings, output_dir, *, ctx=None):
     from .registry_execution import execute_mounted_kernel
 
     return execute_mounted_kernel(jobs, rid, plan, bindings, output_dir, ctx=ctx)
+
+
+def fit_discovery_page(data, within_budget):
+    """Share repeated M4 defaults and page any remaining large catalogue."""
+    from .registry_m4_extensions import NAMES
+
+    offset = data.pop("_kernel_offset", 0)
+    if within_budget():
+        return
+    defaults = _profile(True)
+    for row in data["kernels"]:
+        profile = row["resource_profile"]
+        if row["kernel_id"] in NAMES and defaults.items() <= profile.items():
+            data.setdefault("resource_profiles", {})["m4"] = defaults
+            row["resource_profile"] = {
+                "$ref": "m4",
+                **{k: v for k, v in profile.items() if k not in defaults},
+            }
+    if within_budget():
+        return
+    kernels = data["kernels"]
+    data.setdefault("total_kernels", offset + len(kernels))
+    while len(kernels) > 1 and not within_budget():
+        del kernels[-max(1, len(kernels) // 8) :]
+        data["next_kernel_offset"] = offset + len(kernels)

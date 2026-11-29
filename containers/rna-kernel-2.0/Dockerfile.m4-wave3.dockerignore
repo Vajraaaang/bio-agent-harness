@@ -1,0 +1,5 @@
+**
+!containers/rna-kernel-2.0/Dockerfile.m4-wave3.*.lock
+!src/rna_kernels/*.py
+!src/rna_kernels/r/*.R
+!containers/rna-kernel-2.0/Dockerfile.m4-wave3.bioconductor.yaml

@@ -256,3 +256,19 @@ def spatial_metadata(tree, selected, count_slot):
         and min(counts.values()) >= 3,
     )
     return info
+
+
+def mudata_modalities(tree):
+    """Identify MuData modality subgroups without opening matrix contents."""
+    metadata = tree.metadata
+    root = metadata.get(".zattrs", metadata.get("zarr.json", {}).get("attributes", {}))
+    if str(root.get("encoding-type", "")).casefold() != "mudata":
+        return ()
+    names = {
+        key.split("/")[1]
+        for key in metadata
+        if key.startswith("mod/") and len(key.split("/")) >= 3
+    }
+    if not 0 < len(names) <= 128:
+        raise ValueError("MuData requires a bounded modality inventory")
+    return tuple(sorted(names))

@@ -1,0 +1,67 @@
+#!/opt/rna/spatial-python/bin/python3.13
+"""Pass plain FASTQ data to STAR without executing a decompressor on scratch."""
+
+import gzip
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+NATIVE = "/usr/bin/STAR"
+
+
+def unpack_mate(argument, directory, mate, budget):
+    files = []
+    for index, member in enumerate(argument.split(",")):
+        source = Path(member).resolve(strict=True)
+        if not source.is_file() or not any(
+            source.is_relative_to(root) for root in ("/inputs", "/tmp/community")
+        ):
+            raise ValueError("FASTQ outside the worker's input and working directories")
+        target = directory / f"mate-{mate}-{index}.fq"
+        with gzip.open(source, "rb") as reads, target.open("xb") as output:
+            while block := reads.read(1 << 20):
+                budget -= len(block)
+                if budget < 0:
+                    raise ValueError("Decompressed FASTQ exceeds available scratch")
+                output.write(block)
+        files.append(str(target))
+    return ",".join(files), budget
+
+
+def chemistry_fds(arguments):
+    if "--soloCBwhitelist" not in arguments:
+        return ()
+    value = arguments[arguments.index("--soloCBwhitelist") + 1]
+    if not value.startswith("/dev/fd/"):
+        return ()
+    descriptor = int(value.removeprefix("/dev/fd/"))
+    if descriptor < 3 or not stat.S_ISFIFO(os.fstat(descriptor).st_mode):
+        raise ValueError("Expected an open read-only chemistry pipe")
+    return (descriptor,)
+
+
+def main(arguments):
+    if "--readFilesCommand" not in arguments:
+        os.execv(NATIVE, [NATIVE, *arguments])
+    index = arguments.index("--readFilesCommand")
+    if arguments[index + 1 : index + 2] != ["zcat"] or "--readFilesIn" not in arguments:
+        raise ValueError("Expected the frozen paired gzip invocation")
+    del arguments[index : index + 2]
+    first = arguments.index("--readFilesIn") + 1
+    with tempfile.TemporaryDirectory(dir="/tmp/community") as root:
+        budget = shutil.disk_usage(root).free // 2
+        for mate in (first, first + 1):
+            arguments[mate], budget = unpack_mate(
+                arguments[mate], Path(root), mate, budget
+            )
+        return subprocess.run(
+            [NATIVE, *arguments], pass_fds=chemistry_fds(arguments), check=False
+        ).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -549,3 +549,49 @@ def test_unused_chemistry_barcode_is_not_a_verified_empty_droplet(
     assert cap["raw_droplets"] == 2 and cap["filtered_cells"] == 1
     assert cap["uncalled_barcodes_with_umis"] == 0
     assert cap["empty_droplets_verified"] is False
+
+
+def test_full_star_axis_gzip_preserves_order_counts_and_capture(tmp_path, monkeypatch):
+    import anndata as ad
+
+    from devbench.mcp.registry_m4_bulk import _publish_upstream
+
+    plan, output, _, sha = _run(tmp_path, monkeypatch, "starsolo")
+    raw = output / "X.R0.barcodes.tsv"
+    packed = raw.with_suffix(".tsv.gz")
+    packed.write_bytes(gzip.compress(raw.read_bytes()))
+    raw.unlink()
+    receipt = api._summary(plan, output, sha)
+    summary = receipt["custody"]["captures"][0]
+    assert summary["raw_axis_uncompressed_sha256"] == api.TENX_V3["canonical_sha256"]
+    assert summary["raw_axis_uncompressed_bytes"] == 34
+    api.worker.write_json(output / "summary.json", receipt)
+    vault = tmp_path / "published_capture"
+    vault.mkdir()
+    files = _publish_upstream(plan, output, sha, vault)
+    capture = ad.read_h5ad(files["capture_0_R0"]["path"])
+    assert capture.shape == (2, 1)
+    assert capture.obs_names.tolist() == ["AAAAAAAAAAAAAAAA", "AAAAAAAAAAAAAAAC"]
+    assert capture.obs.capture_id.tolist() == ["X", "X"]
+    assert capture.X.toarray().tolist() == [[3], [4]]
+
+
+@pytest.mark.parametrize(
+    "attack", ["order", "extra_bytes", "filtered_umi", "duplicate_encoding"]
+)
+def test_full_star_axis_rejects_corrupt_custody(tmp_path, monkeypatch, attack):
+    _, output, _, _ = _run(tmp_path, monkeypatch, "starsolo")
+    raw = output / "X.R0.barcodes.tsv"
+    data = raw.read_bytes()
+    if attack == "order":
+        data = b"".join(reversed(data.splitlines(keepends=True)))
+    if attack == "extra_bytes":
+        data += b"A" * 1000000
+    raw.with_suffix(".tsv.gz").write_bytes(gzip.compress(data))
+    if attack != "duplicate_encoding":
+        raw.unlink()
+    if attack == "filtered_umi":
+        matrix = output / "X.R1.matrix.mtx"
+        matrix.write_bytes(matrix.read_bytes().replace(b"1 1 4", b"1 1 5"))
+    with pytest.raises(ValueError, match="barcode|Filtered UMI"):
+        api._capture_summary({"sample": "X"}, output, PROFILE["max_output_bytes"])

@@ -32,7 +32,9 @@ _CONFIGURE = (
 )
 
 
-def _install_configured_plugin(root, inputs, workspace):
+def _install_configured_plugin(
+    root, inputs, workspace, *, protocol="compatibility", image_id=None
+):
     codex = shutil.which("codex")
     if codex is None:
         pytest.skip("Installing the local fixture requires the Codex CLI")
@@ -58,12 +60,36 @@ def _install_configured_plugin(root, inputs, workspace):
             str(inputs),
             "--workspace",
             str(workspace),
+            *(
+                ["--mounted-image-id", image_id]
+                if image_id
+                else ["--catalog-images"]
+                if protocol == "research"
+                else []
+            ),
             "--output",
             str(exported),
             "--write-marketplace",
             str(marketplace),
         ]
     )
+    if protocol in {"compatibility", "motor_programs"}:
+        # Historical Workbench cases exercise the shipped compatibility server.
+        # Install that configuration before making a connection or hashing the manifest.
+        config_path = exported / ".mcp.json"
+        config = json.loads(config_path.read_text())
+        args = config["mcpServers"]["devharness"]["args"]
+        entry = args.index("devbench.platform.cli")
+        assert args[entry + 1] == "mcp"
+        args[entry : entry + 2] = [
+            "examples.motor_programs.server"
+            if protocol == "motor_programs"
+            else "devbench.platform.plugin_mcp"
+        ]
+        args[args.index("--no-auto-browser")] = "--no-auto-studio"
+        config_path.write_text(json.dumps(config))
+    elif protocol != "research":
+        raise ValueError("unknown fixture protocol")
     env = {
         key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ
     }
@@ -282,15 +308,10 @@ def test_installed_plugin_composes_two_private_studio_graph_operations(
     declarations = [
         {"path": str(path), "data_classification": "private"} for path in paths
     ]
-    settings, _ = _install_configured_plugin(workspace_tmp_path, inputs, workspace)
-    # Invoke the installed optional recipe with the workspace configuration
-    # from the installed plugin. The research control plane has no motor ops.
-    args = list(settings["args"])
-    entry = args.index("devbench.platform.plugin_mcp")
-    args[entry] = "examples.motor_programs.server"
-    parameters = StdioServerParameters(
-        **{**settings, "args": [*args, "--no-auto-studio"]}
+    settings, _ = _install_configured_plugin(
+        workspace_tmp_path, inputs, workspace, protocol="motor_programs"
     )
+    parameters = StdioServerParameters(**settings)
 
     async def exercise(port):
         origin = f"http://127.0.0.1:{port}"

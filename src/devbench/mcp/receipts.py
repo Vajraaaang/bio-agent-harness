@@ -7,7 +7,7 @@ import json
 import platform
 from pathlib import Path
 
-from devbench.core._files import hash_bounded_file, read_bounded_file
+from devbench.core._files import hash_bounded_file, read_bounded_file, read_bounded_json
 from devbench.engine.scientific_authority import _row
 from devbench.engine.workflow_operations import OperationBlocked
 from devbench.platform.plugin_jobs import canonical, digest
@@ -65,6 +65,10 @@ def _seal(authority, db, receipt):
 def _terminal_receipt(row, lane):
     receipt = _base(row, lane)
     receipt["limitations"] = ["The run produced no accepted scientific output."]
+    from .schemas import MULTIMODAL_DEFERRALS
+
+    if "error_text" in row.keys() and row["error_text"] in MULTIMODAL_DEFERRALS:
+        receipt["deferred_reason"] = row["error_text"]
     receipt["replay_bundle_sha256"] = digest(
         {
             k: row[k]
@@ -279,6 +283,72 @@ def _qc_products(plan):
     }
 
 
+def worker_execution_identity(workspace, db, row, plan):
+    """Recover the actual supervised OCI attempt for one accepted kernel."""
+    if (
+        plan.get("graph_steps")
+        or plan.get("sweep_spec")
+        or plan.get("plan_kind") != "tier1_kernel"
+    ):
+        return {}
+    retained = db.execute(
+        "SELECT stage_json FROM scientific_daemon_runs WHERE session_id=? AND run_id=?",
+        (row["session_id"], row["run_id"]),
+    ).fetchone()
+    stage = json.loads(retained[0]).get("mounted_container") if retained else None
+    if not stage:
+        return {}
+    root = Path(stage["stage"]).parent
+    if (
+        not root.is_relative_to(workspace / "runs" / row["run_id"])
+        or root.resolve(strict=True) != root
+    ):
+        raise OperationBlocked("plan_identity_mismatch")
+    if not (root / "oci-create-intent.json").is_file():
+        return {}
+    intent, created, cleanup = [
+        read_bounded_json(root / name, 65536)
+        for name in ("oci-create-intent.json", "oci-created.json", "oci-cleanup.json")
+    ]
+    image = plan["runtime_pin"]["oci_image_digest"]
+    if (
+        intent["name"] != "devbench-rna-tier-a-" + stage["attempt_id"]
+        or stage["image_id"] != image
+        or any(
+            r["image_id"] != image
+            or r["request_sha256"] != stage["request_sha"]
+            or r["name"] != intent["name"]
+            for r in (intent, created, cleanup)
+        )
+        or created["container_id"] != cleanup["container_id"]
+        or cleanup["cleanup_confirmed"] is not True
+    ):
+        raise OperationBlocked("plan_identity_mismatch")
+    executor = plan["runtime_pin"].get("script_sha256")
+    if intent.get("worker_module"):
+        executor = digest(
+            {"module": intent["worker_module"], "oci_image_digest": image}
+        )
+    if not executor:
+        from .registry import catalog
+
+        # Historical workspace promotions predate executable identity in the pin.
+        if plan["kernel"]["kernel_id"] not in catalog():
+            return {}
+        raise OperationBlocked("plan_identity_mismatch")
+    return {
+        "worker_execution": {
+            "attempt_id": stage["attempt_id"],
+            "producer_step_id": row["run_id"],
+            "accepted_record_id": _record_id(row["run_id"], "completed"),
+            "oci_image_digest": image,
+            "executor_contract_sha256": executor,
+            "request_sha256": stage["request_sha"],
+            "container_id": created["container_id"],
+        }
+    }
+
+
 def publish(ctx, db, row, files, result, directory):
     from .context import store_artifact
 
@@ -288,6 +358,7 @@ def publish(ctx, db, row, files, result, directory):
     _current_basis(db, plan)
     sid = row["session_id"]
     receipt = _base(row, plan["execution_lane"])
+    receipt.update(worker_execution_identity(ctx.workspace, db, row, plan))
     receipt.update(
         claim_tier="L1_execution_verified",
         metrics=result["metrics"],
@@ -335,11 +406,23 @@ def publish(ctx, db, row, files, result, directory):
             "SELECT 1 FROM ancestry JOIN mcp_velocity_outputs USING(sha256) LIMIT 1",
         ).fetchone()
     )
+    from .context import m4_exploratory_ancestry
+
+    m4_inherited = m4_exploratory_ancestry(db, plan["session_roots"])
     exploratory_only = (
-        plan["exploratory_only"] or exploratory_ceiling or inherited_ceiling
+        m4_inherited
+        or plan["exploratory_only"]
+        or exploratory_ceiling
+        or inherited_ceiling
     )
     qc_products = _qc_products(plan)
     for port, (ref, path, spec) in files.items():
+        if m4_inherited or spec.get("m4_exploratory_only"):
+            hashes = {ref["sha256"], *spec.get("m4_exploratory_members", ())}
+            db.executemany(
+                "INSERT OR IGNORE INTO mcp_m4_exploratory_outputs VALUES (?)",
+                [(sha,) for sha in hashes],
+            )
         if spec.get("failed_ntc_calibration") is True:
             db.execute(
                 "INSERT OR IGNORE INTO mcp_failed_ntc_outputs VALUES (?)",
@@ -350,7 +433,10 @@ def publish(ctx, db, row, files, result, directory):
                 "INSERT OR IGNORE INTO mcp_velocity_outputs VALUES (?)",
                 (ref["sha256"],),
             )
-        if ref["representation_class"] == "ambient_adjusted_counts":
+        if ref["representation_class"] in {
+            "ambient_adjusted_counts",
+            "integrated_latent_or_graph",
+        }:
             db.execute(
                 "INSERT OR IGNORE INTO mcp_noncount_roots VALUES (?)", (ref["sha256"],)
             )

@@ -24,6 +24,7 @@ def installed_pins(name):
     variable = {
         "nfcore_rnaseq": "DEVBENCH_M4_RNASEQ_IMAGE",
         "nfcore_scrnaseq": "DEVBENCH_M4_SCRNASEQ_IMAGE",
+        "multimodal_cuda": "DEVBENCH_M4_MULTIMODAL_CUDA_IMAGE",
         "spatial_cuda": "DEVBENCH_M4_SPATIAL_CUDA_IMAGE",
         "spatial_giotto": "DEVBENCH_M4_SPATIAL_GIOTTO_IMAGE",
         "majiq_v2": "DEVBENCH_M4_MAJIQ_V2_IMAGE",
@@ -32,3 +33,13 @@ def installed_pins(name):
     if value and not re.fullmatch(r"sha256:[a-f0-9]{64}", value):
         raise ValueError("Invalid operator-configured M4 image digest")
     return frozenset([value]) if value else frozenset()
+
+
+# Config ID verified on the locally built, offline wave 3 worker.
+EXTENSION_ARM = (
+    "sha256:99bf3d5018f4be988fe149eb6ebe99a8ea779449cf25ad84fef8fb8425c6f43a"
+)
+EXTENSION_AMD = (
+    "sha256:f7c9403a3181451e84f60c775e7fb988415cdf5a3cc5731804df7b28f4ca0701"
+)
+EXTENSION_PLATFORMS = {EXTENSION_ARM: "linux/arm64", EXTENSION_AMD: "linux/amd64"}

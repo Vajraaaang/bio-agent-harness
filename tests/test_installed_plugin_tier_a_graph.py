@@ -127,6 +127,7 @@ async def _review_and_run(port, api):
         api,
         origin=f"http://127.0.0.1:{port}",
         body=submitted,
+        timeout=180,
     )
     assert status == 200, raw[:900]
     return digest([*approvals, (submitted, json.loads(raw))])
@@ -182,9 +183,7 @@ def test_installed_plugin_bulk_de_and_tested_gene_pathway(workspace_tmp_path, re
         pytest.skip(
             "A native pinned mounted RNA image must already be installed locally"
         )
-    parameters = StdioServerParameters(
-        **{**settings, "args": [*settings["args"], "--no-auto-studio"]}
-    )
+    parameters = StdioServerParameters(**settings)
     image = settings["args"][settings["args"].index("--mounted-image-id") + 1]
     fixture_sha = digest(
         [sha256(Path(x["path"]).read_bytes()).hexdigest() for x in declarations]

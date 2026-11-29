@@ -176,8 +176,10 @@ def _settings(ctx, plan):
             and kernel["calibration_status"] != "calibrated_L2"
         ):
             raise OperationBlocked("scientific_refusal")
+        from .registry_m4_extensions import route_multimodal_device
         from .registry_m4_spatial import route_spatial_device
 
+        route_multimodal_device(ctx, plan, request, kernel)
         route_spatial_device(ctx, plan, request, kernel)
         _kernel_overrides(plan, kernel)
         params = kernel.get("parameter_schema")
@@ -209,6 +211,13 @@ def _settings(ctx, plan):
             pins[key]["script_sha256"] = hash_bounded_file(
                 Path(__file__).with_name("matrix_audit.py"), SCRIPT_BYTES
             )
+        if kernel["promotion_scope"] == "workspace":
+            from .registry_promotions import workspace_kernels
+
+            _, source = workspace_kernels(ctx, plan["session_id"])[
+                (kernel["kernel_id"], kernel["version"])
+            ]
+            pins[key]["script_sha256"] = source["script_sha256"]
     root = pins.get("root", {})
     return {**root, "steps": pins}, sorted(set(warnings))
 
@@ -368,9 +377,14 @@ def _admit_input_purpose(plan, step, bound):
     ):
         raise OperationBlocked("scientific_refusal")
     from .registry_m4_bulk import admit_m4_plan
+    from .registry_m4_extensions import admit_extension_plan
     from .registry_m4_spatial import admit_spatial_plan
 
-    if admit_spatial_plan(plan, kernel, bound) or admit_m4_plan(plan, kernel, bound):
+    if (
+        admit_extension_plan(plan, kernel, bound)
+        or admit_spatial_plan(plan, kernel, bound)
+        or admit_m4_plan(plan, kernel, bound)
+    ):
         return True
     if name in KERNEL_AXES:
         for variant in (plan.get("sweep_spec") or {}).get("parameter_sets", [{}]):
@@ -443,6 +457,12 @@ def _bind_inputs(ctx, db, plan, pins):
                 and not record["detail"].get("count_1_verified")
             ):
                 raise OperationBlocked("scientific_refusal")
+    from .context import m4_exploratory_ancestry
+
+    if plan["epistemic_purpose"] == "confirmatory" and m4_exploratory_ancestry(
+        db, roots
+    ):
+        raise OperationBlocked("scientific_refusal")
     return sorted(roots), warnings
 
 

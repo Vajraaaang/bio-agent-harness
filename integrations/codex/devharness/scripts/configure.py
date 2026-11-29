@@ -622,6 +622,7 @@ def configure(
     *,
     expected_version=None,
     mounted_image_id=None,
+    catalog_images=False,
     write_marketplace=None,
     allow_external_input_files=False,
     legacy_codex_manifest=True,
@@ -650,8 +651,13 @@ def configure(
         raise ValueError("Mounted image ID must be a complete SHA-256 image digest")
     pinned_images = info.pop("pinned_images")
     preferred_images = info.pop("preferred_images", ())
-    image = mounted_image_id or _detect_image(
-        pinned_images, workspace, preferred=preferred_images
+    if catalog_images and mounted_image_id is not None:
+        raise ValueError("Select either catalogue images or a single mounted image")
+    image = (
+        None
+        if catalog_images
+        else mounted_image_id
+        or _detect_image(pinned_images, workspace, preferred=preferred_images)
     )
     marketplace = None
     if write_marketplace is not None:
@@ -721,6 +727,11 @@ def main():
         binding.add_argument(f"--{name}", type=Path)
     parser.add_argument("--expect-version")
     parser.add_argument("--mounted-image-id")
+    parser.add_argument(
+        "--catalog-images",
+        action="store_true",
+        help="Select the registered image for each frozen kernel.",
+    )
     parser.add_argument("--write-marketplace", type=Path)
     parser.add_argument("--allow-external-input-files", action="store_true")
     parser.add_argument("--no-legacy-codex-manifest", action="store_true")
@@ -751,6 +762,7 @@ def main():
                     *paths,
                     expected_version=args.expect_version,
                     mounted_image_id=args.mounted_image_id,
+                    catalog_images=args.catalog_images,
                     write_marketplace=args.write_marketplace,
                     allow_external_input_files=args.allow_external_input_files,
                     legacy_codex_manifest=not args.no_legacy_codex_manifest,

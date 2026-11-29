@@ -550,12 +550,58 @@ def _capture(out, prefix, path, capture):
             s.split("\t")[0] for s in (out / (prefix + name)).read_text().splitlines()
         ]
 
-    matrix = mmread(out / (prefix + "matrix.mtx"), spmatrix=True).T.tocsr()
-    obs = pd.DataFrame(index=axis("barcodes.tsv"))
-    obs["capture_id"] = capture
-    ad.AnnData(
-        matrix, obs=obs, var=pd.DataFrame(index=axis("features.tsv"))
-    ).write_h5ad(path)
+    matrix = mmread(out / (prefix + "matrix.mtx"), spmatrix=True).T
+    genes = pd.DataFrame(index=axis("features.tsv"))
+    packed = out / (prefix + "barcodes.tsv.gz")
+    if packed.exists():
+        _write_packed_capture(path, capture, matrix, genes, packed)
+    else:
+        obs = pd.DataFrame(index=axis("barcodes.tsv"))
+        obs["capture_id"] = capture
+        ad.AnnData(matrix.tocsr(), obs=obs, var=genes).write_h5ad(path)
+
+
+def _write_packed_capture(path, capture, matrix, genes, packed):
+    import anndata as ad
+    import h5py
+    import numpy as np
+    import pandas as pd
+    from scipy.sparse import csc_matrix
+
+    from devbench.analysis.nfcore_upstream import TENX_V3, _packed_barcode_chunks
+
+    cells, features = matrix.shape
+    if cells != TENX_V3["barcode_count"] or features != len(genes):
+        raise ValueError("Raw matrix does not cover the full pinned barcode axis")
+    empty = pd.DataFrame(
+        {"capture_id": pd.Categorical([], categories=[capture])},
+        index=pd.Index([], dtype=str),
+    )
+    # Keep pointers on the short feature axis. A 6.8M-row dense index must
+    # never be materialized as a DataFrame or variable-length string dataset.
+    ad.AnnData(csc_matrix((0, features)), obs=empty, var=genes).write_h5ad(path)
+    with h5py.File(path, "r+") as h5:
+        del h5["X"]
+        ad.io.write_elem(
+            h5, "X", matrix.tocsc(), dataset_kwargs={"compression": "gzip"}
+        )
+        obs = h5["obs"]
+        del obs["_index"]
+        idx = obs.create_dataset(
+            "_index", (cells,), dtype="S16", compression="gzip", shuffle=True
+        )
+        idx.attrs.update({"encoding-type": "string-array", "encoding-version": "0.2.0"})
+        group = obs["capture_id"]
+        del group["codes"]
+        codes = group.create_dataset(
+            "codes", (cells,), dtype="int8", compression="gzip", fillvalue=0
+        )
+        codes.attrs.update({"encoding-type": "array", "encoding-version": "0.2.0"})
+        offset = 0
+        for block in _packed_barcode_chunks(packed):
+            barcodes = np.frombuffer(block, dtype="S17").astype("S16")
+            idx[offset : offset + len(barcodes)] = barcodes
+            offset += len(barcodes)
 
 
 def admit_m4_plan(plan, kernel, bound):

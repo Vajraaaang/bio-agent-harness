@@ -1157,6 +1157,12 @@ def _spawn_worker(workspace: Path, rid: str) -> subprocess.Popen:
             "TMPDIR",
             "DYLD_LIBRARY_PATH",
             "LD_LIBRARY_PATH",
+            "DEVBENCH_M4_SPATIAL_GIOTTO_IMAGE",
+            "DEVBENCH_M4_SPATIAL_CUDA_IMAGE",
+            "DEVBENCH_M4_MULTIMODAL_CUDA_IMAGE",
+            "DEVBENCH_M4_RNASEQ_IMAGE",
+            "DEVBENCH_M4_SCRNASEQ_IMAGE",
+            "DEVBENCH_M4_MAJIQ_V2_IMAGE",
         )
         if key in os.environ
     }

@@ -20,6 +20,8 @@ _SCHEMA = (
         request_sha256 TEXT PRIMARY KEY, session_id TEXT NOT NULL)""",
     """CREATE TABLE IF NOT EXISTS mcp_private_digests (sha256 TEXT PRIMARY KEY)""",
     """CREATE TABLE IF NOT EXISTS mcp_failed_ntc_outputs (sha256 TEXT PRIMARY KEY)""",
+    """CREATE TABLE IF NOT EXISTS mcp_m4_exploratory_outputs (
+        sha256 TEXT PRIMARY KEY)""",
     """CREATE TABLE IF NOT EXISTS mcp_velocity_outputs (sha256 TEXT PRIMARY KEY)""",
     """CREATE TABLE IF NOT EXISTS mcp_donor_conflicts (sha256 TEXT PRIMARY KEY)""",
     """CREATE TABLE IF NOT EXISTS mcp_noncount_roots (sha256 TEXT PRIMARY KEY)""",
@@ -65,6 +67,18 @@ _ROOTS_SQL = """WITH RECURSIVE ancestry(sha256) AS (
 
 def roots_query(db, sid, digests, query):
     return db.execute(_ROOTS_SQL + query, (json.dumps(list(digests)), sid))
+
+
+def m4_exploratory_ancestry(db, roots):
+    return bool(
+        roots_query(
+            db,
+            None,
+            roots,
+            "SELECT 1 FROM ancestry JOIN mcp_m4_exploratory_outputs "
+            "USING(sha256) LIMIT 1",
+        ).fetchone()
+    )
 
 
 def guarded_digest(db, sid, digests):

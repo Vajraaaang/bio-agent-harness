@@ -41,9 +41,7 @@ def test_installed_plugin_runs_registered_oci_and_projects_the_same_graph(
     source = inputs / "expression.csv"
     source.write_text("gene_id,s1,s2,s3,s4\ngene_a,1,2,3,4\ngene_b,3,1,4,2\n")
     settings, _ = _install_configured_plugin(workspace_tmp_path, inputs, workspace)
-    parameters = StdioServerParameters(
-        **{**settings, "args": [*settings["args"], "--no-auto-studio"]}
-    )
+    parameters = StdioServerParameters(**settings)
 
     async def exercise(port):
         async with (

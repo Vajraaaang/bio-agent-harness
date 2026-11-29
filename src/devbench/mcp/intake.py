@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from collections.abc import Mapping
 from contextlib import contextmanager
 from itertools import batched
@@ -100,6 +101,14 @@ def _file_format(path, hidden=False):
 
 
 def _store_format(tree, hidden=False):
+    from .intake_zarr import mudata_modalities
+
+    if mudata_modalities(tree):
+        return "mudata_zarr"
+    if {"Genome", "SA", "SAindex", "genomeParameters.txt"} <= tree.top_names:
+        return "star_index"
+    if tree.top_names and all(n.endswith((".bam", ".bam.bai")) for n in tree.top_names):
+        return "bam_cohort"
     if tree.mtx_members:
         return "10x_mtx"
     if {"tables", "images", "points", "shapes", "labels"} & tree.top_names:
@@ -286,6 +295,9 @@ def _zarr_sparse_forensics(tree, n, m):
 
 
 def _soma_profile(tree):
+    from .soma_snapshot import control_rss
+
+    control_rss()
     # Open only locally inventoried frames, never a member URI supplied by a
     # collection. A store without a readable schema cannot be released as public.
     try:
@@ -310,6 +322,7 @@ def _soma_profile(tree):
             raise OperationBlocked(QUOTA)
     if DirectoryInventory(tree.path, tree.until).sha256 != tree.sha256:
         raise OperationBlocked("plan_identity_mismatch")
+    control_rss()
     var = list(dict.fromkeys(name for _, columns in variables for name in columns))
     n_var = variables[0][0] if len(variables) == 1 else None
     return (
@@ -375,6 +388,17 @@ def _directory_profile(tree, fmt, layers, hidden, selection=None):
         path = tree.path / name
         with pinned_file(path, tree.until, expected=sha) as (stream, _, _):
             return mtx_profile(stream, path, tree.until)
+    if fmt in {"star_index", "bam_cohort"}:
+        from .auxiliary_intake import extension_directory_sensitive
+
+        return axes(), unassessed(), extension_directory_sensitive(tree, fmt), False
+    if fmt == "mudata_zarr":
+        return (
+            axes(),
+            unassessed("Select an individual modality for COUNT-1 forensics."),
+            any(_sensitive_metadata(v) for v in tree.metadata.values()),
+            True,
+        )
     if fmt == "tiledbsoma":
         return _soma_profile(tree)
     if any(_sensitive_metadata(meta) for meta in tree.metadata.values()):
@@ -469,10 +493,19 @@ def _zarr_donors(tree, details):
     )
 
 
+def _pinned_chemistry_sha():
+    from devbench.analysis.nfcore_upstream import TENX_V3
+
+    return TENX_V3["sha256"]
+
+
 def _file_details(stream, sha, hidden, path, fmt, kind, layers, until):
     donor = None
     if hidden:
         details = axes(), unassessed(), True, True
+    elif fmt == "txt" and sha == _pinned_chemistry_sha():
+        # These exact immutable public reference bytes were fully hashed by pinned_file.
+        details = axes(), unassessed(), False, False
     elif fmt in _AUXILIARY_FORMATS:
         # The public control plane retains a digest manifest only. The
         # mounted consumer validates the tool-specific binary layout.
@@ -498,6 +531,10 @@ def _inspect(ctx, entry, layers, until, *, admit, selection=None):
     spatial = None
     donor = None
     species_scope = None
+    if re.match(
+        r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|//|census:)", str(entry["path"]), re.I
+    ):
+        raise OperationBlocked("soma_remote_egress_blocked")
     hidden = _known_private(ctx.input_root, entry)
     if hidden and not admit:
         raise OperationBlocked(PRIVATE)
@@ -610,6 +647,15 @@ def register_investigation_input(ctx, args):
 
     detail = {
         "species_scope": profile.get("species_scope"),
+        **(
+            {
+                "modality_ancestry_sha256": args["provenance_declaration"].get(
+                    "modality_ancestry_sha256"
+                )
+            }
+            if fmt in {"h5mu", "mudata_zarr"}
+            else {}
+        ),
         **({"spatialdata": profile["spatialdata"]} if "spatialdata" in profile else {}),
         "input": entry,
         "provenance_declaration": args["provenance_declaration"],
@@ -629,11 +675,22 @@ def register_investigation_input(ctx, args):
             )
         ),
     }
+    from .registry_m4_extensions import physical_slots
+
+    if classification in PUBLIC:
+        detail["physical_assay_primitives"] = physical_slots(
+            Path(profile["canonical_path"]), fmt, sha, deadline()
+        )
     if primitive := splicing_measurement(profile, representation, deadline()):
         detail["splicing_measurement"] = primitive
     if members:
         detail["member_sha256s"] = members
-    if fmt in {"mtx", "10x_mtx", "opaque"} | _AUXILIARY_FORMATS:
+    if fmt == "mudata_zarr":
+        fmt = "zarr"
+    if (
+        fmt
+        in {"mtx", "10x_mtx", "opaque", "star_index", "bam_cohort"} | _AUXILIARY_FORMATS
+    ):
         sha, size, detail["manifest"] = _manifest_ref(profile)
         fmt = "json"
     kind = _KINDS[entry["file_kind"]]

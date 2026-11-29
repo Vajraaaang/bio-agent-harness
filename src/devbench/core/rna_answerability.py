@@ -89,6 +89,8 @@ Measurement = Literal[
     "small_rna_counts",
     "backsplice_counts",
     "repeat_counts",
+    "repeat_multimapping_evidence",
+    "dual_genome_assignments",
     "spliced_counts",
     "unspliced_counts",
     "nascent_rna_measurements",
@@ -484,7 +486,7 @@ RNA_QUESTIONS: Mapping[str, QuestionContract] = MappingProxyType(
         ),
         "repeat_rna_expression": QuestionContract(
             14,
-            (("repeat_counts",),),
+            (("repeat_counts",), ("repeat_multimapping_evidence",)),
             reference_required=True,
             min_units_per_group=2,
         ),
@@ -493,6 +495,9 @@ RNA_QUESTIONS: Mapping[str, QuestionContract] = MappingProxyType(
             (("spliced_counts",), ("unspliced_counts",)),
             assays=(*_CELLS, *_SPATIAL),
             align="both",
+        ),
+        "nascent_rna_expression": QuestionContract(
+            15, (("nascent_rna_measurements",),)
         ),
         "rna_turnover": QuestionContract(
             15,
@@ -511,6 +516,9 @@ RNA_QUESTIONS: Mapping[str, QuestionContract] = MappingProxyType(
             align="both",
             min_units_per_group=2,
             reference_required=True,
+        ),
+        "host_pathogen_expression": QuestionContract(
+            16, (("organism_resolved_summary",), ("dual_genome_assignments",))
         ),
         "multi_organism_inventory": QuestionContract(
             16,
@@ -568,6 +576,22 @@ RNA_QUESTIONS: Mapping[str, QuestionContract] = MappingProxyType(
                 ("independent_evaluation_partition",),
             ),
         ),
+    }
+)
+
+
+# These physical measurement contracts are outside the M0–M4 Tier 1 catalogue.
+# Organism inventory remains a descriptive intake question with its own scope.
+EXPLORATORY_A3_MODALITIES: Mapping[str, str] = MappingProxyType(
+    {
+        "small_rna_expression": "small_nc_circ_repeat",
+        "circular_rna_usage": "small_nc_circ_repeat",
+        "repeat_rna_expression": "small_nc_circ_repeat",
+        "nascent_rna_expression": "kinetics_mod_riboseq",
+        "rna_turnover": "kinetics_mod_riboseq",
+        "rna_modification": "kinetics_mod_riboseq",
+        "translation_efficiency": "kinetics_mod_riboseq",
+        "host_pathogen_expression": "host_pathogen",
     }
 )
 
@@ -708,8 +732,27 @@ class AnswerabilityDecision(_Record):
     representation_class: RepresentationClass | None = None
     claim_tier: ClaimTier = "none"
     execution_route: (
-        Literal["tier_a", "tier_b", "intake", "tier2_exploratory_only"] | None
+        Literal[
+            "tier_a",
+            "tier_b",
+            "intake",
+            "tier2_exploratory_only",
+            "tier2_exploratory_route",
+        ]
+        | None
     ) = None
+    claim_tier_ceiling: ClaimTier | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    route_disposition: Literal["tier2_exploratory_route", "deferred_post_m4"] | None = (
+        Field(default=None, exclude_if=lambda value: value is None)
+    )
+    epistemic_state: Literal["E_ABSTAIN"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    promotion_gate: Literal["E4"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     runtime: RuntimeEvidence | None = None
     claim_scope: (
         Literal[
@@ -815,14 +858,16 @@ def assess_answerability(
     )
     if request.requires_read_archive_download:
         return result.model_copy(update={"reason": "read_archive_download"})
-    if request.requires_count_model and not _attested_count_inputs(measurements):
-        return result.model_copy(update={"reason": "count1_ancestry_required"})
     if contract is not None and request.family_id not in (
         None,
         contract.family_id,
         "B_OPEN",
     ):
         return result
+    if contract and request.question in EXPLORATORY_A3_MODALITIES:
+        return _assess_a3_modality(result, contract, measurements, design)
+    if request.requires_count_model and not _attested_count_inputs(measurements):
+        return result.model_copy(update={"reason": "count1_ancestry_required"})
     if not _axis_compatible(request, axes):
         return result.model_copy(update={"reason": "axis_b_class_incompatible"})
     if (
@@ -839,12 +884,77 @@ def assess_answerability(
         return result.model_copy(update={"reason": "reference_pins_conflict"})
     if primary == "B_OPEN":
         return _assess_open(result, contract, measurements, design, runtime)
-    if contract is None:
-        return result
     return _assess_registered(result, contract, measurements, design, runtime)
 
 
+def _assess_a3_modality(result, contract, measurements, design):
+    """Check physical assay evidence for exploration, without certifying a fit."""
+    result = result.model_copy(update={"axis_a": ("A3",), "axis_b_class": "B_OPEN"})
+    candidates = tuple(
+        tuple(item for item in measurements if item.kind in group)
+        for group in contract.measurements
+    )
+    missing = tuple(
+        group
+        for group, options in zip(contract.measurements, candidates, strict=True)
+        if not options
+    )
+    if missing:
+        return result.model_copy(
+            update={
+                "reason": "scientific_refusal",
+                "epistemic_state": "E_ABSTAIN",
+                "claim_tier_ceiling": "none",
+                "route_disposition": "deferred_post_m4",
+                "missing_measurements": missing,
+            }
+        )
+    if result.request.requires_count_model and not _attested_count_inputs(measurements):
+        return result.model_copy(update={"reason": "count1_ancestry_required"})
+    if any(len(options) != 1 for options in candidates):
+        return result.model_copy(update={"reason": "ambiguous_measurement_selection"})
+    selected = tuple(options[0] for options in candidates)
+    if contract.assays and result.request.assay not in (
+        *contract.assays,
+        "open",
+        "custom",
+    ):
+        return result.model_copy(update={"reason": "assay_incompatible"})
+    # Exploratory intake can proceed before design/reference qualification. Reject
+    # contradictory bindings and preserve the existing controlled-access checks.
+    issue = _measurement_issue(
+        replace(contract, align="none", reference_required=False), selected
+    )
+    if issue:
+        return result.model_copy(update={"status": issue[0], "reason": issue[1]})
+    if result.request.question != "host_pathogen_expression" and _reference_conflict(
+        _references(selected)
+    ):
+        return result.model_copy(update={"reason": "reference_pins_conflict"})
+    issue = _axis_issue(contract.align, selected)
+    if issue and issue[0] == "refused":
+        return result.model_copy(update={"reason": issue[1]})
+    if design is not None:
+        issue = _design_issue(result.request, contract, selected, design)
+        if issue and issue[0] == "refused":
+            return result.model_copy(update={"reason": issue[1]})
+    return result.model_copy(
+        update={
+            "status": "tier2_exploratory_only",
+            "reason": "tier2_exploratory_route",
+            "execution_route": "tier2_exploratory_route",
+            "claim_scope": "exploratory_only",
+            "claim_tier": "L1_execution_verified",
+            "claim_tier_ceiling": "L1_execution_verified",
+            "route_disposition": "tier2_exploratory_route",
+            "promotion_gate": "E4",
+        }
+    )
+
+
 def _assess_registered(result, contract, measurements, design, runtime):
+    if contract is None:
+        return result
     request = result.request
     contract = _specialize_contract(request, contract, runtime)
     selected, issue = _select_measurements(request, contract, measurements)
@@ -1017,10 +1127,10 @@ def _axis_issue(
         axes.append({item.observation_axis_sha256 for item in selected})
     if align in {"both", "features"}:
         axes.append({item.feature_axis_sha256 for item in selected})
+    if any(len(axis - {None}) > 1 for axis in axes):
+        return "refused", "measurement_axes_incompatible"
     if any(None in axis for axis in axes):
         return "awaiting_information", "measurement_axes_unverified"
-    if any(len(axis) != 1 for axis in axes):
-        return "refused", "measurement_axes_incompatible"
     return None
 
 

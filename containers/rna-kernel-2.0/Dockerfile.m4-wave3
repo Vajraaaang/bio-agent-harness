@@ -1,0 +1,64 @@
+# M4_BASE is an operator-inspected M4 Wave 2 Linux image for TARGETARCH.
+# The deps context contains staged packages only. Each .conda.lock row contains
+# SHA-256, distribution URL and package MD5 for the explicit offline installer.
+ARG M4_BASE
+FROM ${M4_BASE} AS native
+ARG TARGETARCH
+USER root
+COPY containers/rna-kernel-2.0/Dockerfile.m4-wave3.${TARGETARCH}.conda.lock /opt/rna/m4-conda.lock
+RUN --network=none --mount=type=bind,from=deps,target=/deps,readonly --mount=type=cache,target=/mamba,id=m43-native-${TARGETARCH} <<'SH'
+set -eu
+case "$TARGETARCH" in
+    arm64) checksum=3bb56786e21b9b24024f599fe9185b4a59dc3f9f59937a42311ee583adbbb23c ;;
+    amd64) checksum=701f39c06f8e6a670a0e186c8479b9e5c0502a2f0cda6cef65d83bdd2875e8bd ;;
+esac
+echo "$checksum  /deps/bin/micromamba" | sha256sum -c -
+cd /deps/conda
+awk '{n=split($2,p,"/"); print $1 "  " p[n]}' /opt/rna/m4-conda.lock | sha256sum -c --quiet -
+awk 'BEGIN {print "@EXPLICIT"} {n=split($2,p,"/"); print "file:///deps/conda/" p[n] "#" $3}' /opt/rna/m4-conda.lock >/tmp/m4-explicit.txt
+unset R_HOME R_LIBS_USER PYTHONPATH
+echo '51a33c432e65261ef81a7c2039b17cbdf7a0b417376fdb7ada4d618566f7074e  /deps/bioc/packages/3.20/data/annotation/src/contrib/GenomeInfoDbData_1.2.13.tar.gz' | sha256sum -c -
+export BIOCONDUCTOR_MIRROR=file:///deps/bioc
+MAMBA_ROOT_PREFIX=/mamba /deps/bin/micromamba create --no-rc --offline --yes --prefix /opt/rna/longread --file /tmp/m4-explicit.txt
+mkdir -p /opt/rna/m4-tools
+for tool in sqanti3_qc.py sqanti3_filter.py Rscript isoquant.py; do
+    if [ -x "/opt/rna/longread/bin/$tool" ]; then
+        printf '%s\n' '#!/bin/sh' 'unset R_HOME R_LIBS_USER PYTHONPATH' 'export PATH=/opt/rna/longread/bin:$PATH' "exec /opt/rna/longread/bin/$tool \"\$@\"" > "/opt/rna/m4-tools/$tool"
+        chmod +x "/opt/rna/m4-tools/$tool"
+    fi
+done
+/opt/rna/m4-tools/Rscript -e 'stopifnot(requireNamespace("bambu", quietly=TRUE))'
+/opt/rna/m4-tools/sqanti3_qc.py --version
+/opt/rna/m4-tools/sqanti3_filter.py rules --version
+SH
+
+FROM native AS science
+ARG TARGETARCH
+COPY containers/rna-kernel-2.0/Dockerfile.m4-wave3.${TARGETARCH}.apt.lock /opt/rna/m4-apt.lock
+COPY containers/rna-kernel-2.0/Dockerfile.m4-wave3.${TARGETARCH}.python.lock /opt/rna/m4-python.lock
+RUN --network=none --mount=type=bind,from=deps,target=/deps,readonly <<'SH'
+set -eu
+cd /deps/apt
+sha256sum --check --quiet /opt/rna/m4-apt.lock
+awk '{ print $2 }' /opt/rna/m4-apt.lock | xargs -r dpkg -i
+mkdir -p /opt/rna/m4-python /opt/rna/m4-wasp
+# WASP2 1.4 needs the old anndata ABI. Keep that import in the native CLI.
+sed -e '/^anndata==/Id' /opt/rna/m4-python.lock >/tmp/science.lock
+sed -n -e '/^anndata==/Ip' /opt/rna/m4-python.lock >/tmp/wasp.lock
+python -m pip install --no-index --no-deps --require-hashes --find-links=/deps/wheels --target=/opt/rna/m4-python -r /tmp/science.lock
+python -m pip install --no-index --no-deps --require-hashes --find-links=/deps/wheels --target=/opt/rna/m4-wasp -r /tmp/wasp.lock
+for tool in wasp2-map wasp2-count wasp2-analyze; do
+    printf '%s\n' '#!/bin/sh' 'export PYTHONPATH=/opt/rna/m4-wasp:$PYTHONPATH' "exec /opt/rna/m4-python/bin/$tool \"\$@\"" > "/opt/rna/m4-tools/$tool"
+    chmod +x "/opt/rna/m4-tools/$tool"
+done
+SH
+ENV PATH=/opt/rna/m4-tools:/opt/rna/spatial-python/bin:${PATH}
+ENV PYTHONPATH=/opt/rna/runtime:/opt/rna/m4-python:/opt/rna/scrna-python:/opt/rna/python
+RUN --network=none python -c 'import scvi, scirpy, tiledbsoma, tiledb, pysam; from tensorqtl import cis, trans'
+
+FROM science AS worker
+COPY containers/rna-kernel-2.0/Dockerfile.m4-wave3.bioconductor.yaml /opt/rna/bioconductor-config.yaml
+ENV BIOCONDUCTOR_CONFIG_FILE=file:///opt/rna/bioconductor-config.yaml
+COPY src/rna_kernels/ /opt/rna/runtime/rna_kernels/
+USER 65532:65532
+RUN --network=none python -c 'import rna_kernels.mounted_m4_extensions'

@@ -92,6 +92,7 @@ def test_historical_worker_entrypoints_and_frozen_r_resources():
     assert {p.name for p in historical.glob("*.R")} | {
         "bulk_dtu_engines.R",
         "spatial_sparkx_nnsvg.R",
+        "longread_bambu.R",
         "spatial_banksy_rctd.R",
     } == {p.name for p in canonical.glob("*.R")}
     for old in historical.glob("*.R"):

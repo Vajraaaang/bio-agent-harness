@@ -436,6 +436,9 @@ def check_answerability(ctx, args):
     design = args.get("design")
     axis = args.get("axis_b_class") or "B_OPEN"
     records = _inputs(ctx, args)
+    modality = _open_modality(ctx, args, records)
+    if modality is not None:
+        return modality
     missing = []
     if args["assay"] not in {*get_args(Assay), "open", "custom"}:
         missing.append("A supported assay or an explicit open/custom assay.")
@@ -488,4 +491,60 @@ def check_answerability(ctx, args):
         "missing_evidence": missing,
         "recommended_kernels": kernels,
         "method_assessments": assessments,
+    }
+
+
+def _open_modality(ctx, args, records):
+    from devbench.core.rna_answerability import (
+        EXPLORATORY_A3_MODALITIES,
+        AnswerabilityRequest,
+        AttestedMeasurement,
+        assess_answerability,
+    )
+
+    question = args.get("question_id") or args["question_text"].strip()
+    if question not in EXPLORATORY_A3_MODALITIES:
+        return None
+    measurements = []
+    for record in records:
+        detail = record["detail"]
+        ref = record["ref"]
+        slots = list(detail.get("physical_assay_primitives", []))
+        if detail.get("count_1_verified") and detail.get("contains_expression_matrix"):
+            slots.append("gene_counts")
+        for slot in slots:
+            measurements.append(
+                AttestedMeasurement(
+                    kind=slot,
+                    artifact_sha256=detail["source_sha256"],
+                    receipt_sha256=ref["sha256"],
+                    slot=slot,
+                    representation_class=ref["representation_class"],
+                )
+            )
+    decision = assess_answerability(
+        AnswerabilityRequest(
+            question=question,
+            assay=args["assay"],
+            entry_point=args["entry_point"],
+            axis_b_class="B_OPEN",
+        ),
+        measurements=tuple(measurements),
+    )
+    ctx.require_public(args.get("session_id"))
+    ok = decision.status == "tier2_exploratory_only"
+    return {
+        "status": decision.status,
+        "reason": decision.reason,
+        "epistemic_state": "E2" if ok else "E_ABSTAIN",
+        "axis_b_class": "B_OPEN",
+        "claim_tier_ceiling": decision.claim_tier_ceiling or "none",
+        "route_disposition": decision.route_disposition or "deferred_post_m4",
+        "missing_evidence": [
+            " or ".join(group) for group in decision.missing_measurements
+        ],
+        "assessment": None,
+        "design_diagnostics": None,
+        "method_assessments": [],
+        "recommended_kernels": [],
     }

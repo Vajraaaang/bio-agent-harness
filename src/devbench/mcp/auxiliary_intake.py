@@ -173,3 +173,40 @@ def splicing_measurement(profile, representation, until):
                     return None
                 width = len(fields)
     return "junction_counts" if width is not None else None
+
+
+def extension_directory_sensitive(tree, fmt):
+    """Apply the regular BAM/index header policy to every bound cohort member."""
+    from ._sources import pinned_file, scoped_path
+
+    star_names = {
+        "Genome",
+        "SA",
+        "SAindex",
+        "Log.out",
+        "chrLength.txt",
+        "chrName.txt",
+        "chrNameLength.txt",
+        "chrStart.txt",
+        "exonGeTrInfo.tab",
+        "exonInfo.tab",
+        "geneInfo.tab",
+        "genomeParameters.txt",
+        "sjdbInfo.txt",
+        "sjdbList.fromGTF.out.tab",
+        "sjdbList.out.tab",
+        "transcriptInfo.tab",
+    }
+    if fmt == "star_index" and not tree.top_names <= star_names:
+        return True
+    for name in tree.top_names:
+        path = scoped_path(tree.path, name)
+        if not path.is_file():
+            return True
+        if fmt == "star_index" and name in {"Genome", "SA", "SAindex"}:
+            continue
+        kind = path.suffix[1:] if fmt == "bam_cohort" else "txt"
+        with pinned_file(path, tree.until) as (stream, _, _):
+            if auxiliary_sensitive(stream, kind, tree.until):
+                return True
+    return False

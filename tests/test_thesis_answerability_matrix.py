@@ -36,7 +36,11 @@ class _Probe:
     intake_only: bool = False
 
 
-_GENE_EXPRESSION = ("gene_counts", "normalized_expression", "estimated_gene_counts")
+_GENE_EXPRESSION: tuple[Measurement, ...] = (
+    "gene_counts",
+    "normalized_expression",
+    "estimated_gene_counts",
+)
 _PROBES = (
     _Probe(
         1,
@@ -240,11 +244,6 @@ def _digest(label: str) -> str:
 
 
 def _attestation(kind: Measurement) -> AttestedMeasurement:
-    coordinate_metadata = (
-        {"coordinate_frame": "fixture-slide", "coordinate_units": "micrometres"}
-        if kind == "spatial_coordinates"
-        else {}
-    )
     return AttestedMeasurement(
         kind=kind,
         artifact_sha256=_digest(kind + " artifact"),
@@ -257,7 +256,8 @@ def _attestation(kind: Measurement) -> AttestedMeasurement:
             annotation_source="fixture reference",
             annotation_release="1",
         ),
-        **coordinate_metadata,
+        coordinate_frame="fixture-slide" if kind == "spatial_coordinates" else None,
+        coordinate_units="micrometres" if kind == "spatial_coordinates" else None,
     )
 
 
@@ -438,8 +438,15 @@ def test_family_probe_enforces_decisive_measurements(probe):
     ready = assess_answerability(
         request, measurements=complete, design=design, runtime=runtime
     )
-    assert ready.status == "ready"
-    assert ready.execution_route == ("intake" if probe.intake_only else tier)
+    exploratory = probe.question == "circular_rna_usage"
+    assert ready.status == ("tier2_exploratory_only" if exploratory else "ready")
+    assert ready.execution_route == (
+        "tier2_exploratory_route"
+        if exploratory
+        else "intake"
+        if probe.intake_only
+        else tier
+    )
     assert ready.claim_scope == (
         "checked_observation"
         if probe.intake_only
@@ -452,12 +459,14 @@ def test_family_probe_enforces_decisive_measurements(probe):
     blocked = assess_answerability(
         request, measurements=partial, design=design, runtime=runtime
     )
-    assert blocked.status == "awaiting_information"
-    assert blocked.reason == "missing_measurements"
+    assert blocked.status == ("refused" if exploratory else "awaiting_information")
+    assert blocked.reason == (
+        "scientific_refusal" if exploratory else "missing_measurements"
+    )
     assert blocked.missing_measurements == probe.missing
     assert blocked.execution_route is None
 
-    if not probe.intake_only:
+    if not probe.intake_only and not exploratory:
         unavailable = assess_answerability(
             request, measurements=complete, design=design
         )

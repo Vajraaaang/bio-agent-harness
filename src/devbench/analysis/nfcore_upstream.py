@@ -485,7 +485,7 @@ def _setup(plan, session):
     return params, config, {"argv": argv, "environment": env}
 
 
-def _artifact_names(plan):
+def _artifact_names(plan, output=None):
     if plan["route"] == "salmon":
         return {
             "raw-counts.tsv",
@@ -499,7 +499,16 @@ def _artifact_names(plan):
     for row in plan["samples"]:
         for tier in ("R0", "R1"):
             for asset in ("matrix.mtx", "features.tsv", "barcodes.tsv"):
-                names.add(f"{row['sample']}.{tier}.{asset}")
+                name = f"{row['sample']}.{tier}.{asset}"
+                if (
+                    output is not None
+                    and plan["route"] == "starsolo"
+                    and tier == "R0"
+                    and asset == "barcodes.tsv"
+                    and (output / (name + ".gz")).exists()
+                ):
+                    name += ".gz"
+                names.add(name)
     return names
 
 
@@ -673,40 +682,84 @@ def _matrix(path, shape, limit):
     return entries
 
 
+def _packed_barcode_chunks(path):
+    """Verify exact release-ordered barcode bytes as they are consumed in blocks."""
+    expected = TENX_V3["barcode_count"] * 17
+    digest = hashlib.sha256()
+    size = 0
+    with (
+        _open_bounded(path, 100_000_000) as (raw, _),
+        gzip.GzipFile(fileobj=raw) as src,
+    ):
+        while block := src.read(min(17 * 65536, expected - size + 1)):
+            size += len(block)
+            if size > expected or len(block) % 17:
+                raise ValueError("Invalid full chemistry barcode axis length")
+            digest.update(block)
+            yield block
+    if size != expected or digest.hexdigest() != TENX_V3["canonical_sha256"]:
+        raise ValueError("Raw barcode axis differs from the pinned uncompressed bytes")
+
+
+def _raw_axis_projection(path, called, limit):
+    """Map only called barcodes to sparse raw column indices."""
+    packed = path.with_suffix(".tsv.gz")
+    if packed.exists():
+        if path.exists():
+            raise ValueError("Ambiguous raw barcode encoding")
+        indices = {barcode.encode(): i for i, barcode in enumerate(called)}
+        raw_to_called = {}
+        offset = 0
+        for chunk in _packed_barcode_chunks(packed):
+            for i, barcode in enumerate(chunk.splitlines(), start=offset):
+                if barcode in indices:
+                    raw_to_called[i] = indices[barcode]
+            offset += len(chunk) // 17
+        evidence = {
+            "raw_axis_encoding": "gzip",
+            "raw_axis_uncompressed_sha256": TENX_V3["canonical_sha256"],
+            "raw_axis_uncompressed_bytes": offset * 17,
+        }
+        return offset, raw_to_called, evidence
+    cells = _axis(path, limit)
+    indices = {barcode: i for i, barcode in enumerate(called)}
+    return len(cells), {i: indices[c] for i, c in enumerate(cells) if c in indices}, {}
+
+
 def _capture_summary(sample, output, limit):
-    matrices, axes = [], []
-    for tier in ("R0", "R1"):
-        prefix = sample["sample"] + "." + tier + "."
-        genes, cells = [
-            _axis(output / (prefix + name), limit)
-            for name in ("features.tsv", "barcodes.tsv")
-        ]
-        matrices.append(
-            _matrix(output / (prefix + "matrix.mtx"), (len(genes), len(cells)), limit)
-        )
-        axes.append((genes, cells))
-    (genes0, cells0), (genes1, cells1) = axes
-    if genes0 != genes1 or not set(cells1) <= set(cells0):
+    raw, filtered = (sample["sample"] + "." + tier + "." for tier in ("R0", "R1"))
+    genes = _axis(output / (raw + "features.tsv"), limit)
+    called = _axis(output / (filtered + "barcodes.tsv"), limit)
+    n_raw, positions, evidence = _raw_axis_projection(
+        output / (raw + "barcodes.tsv"), called, limit
+    )
+    if genes != _axis(output / (filtered + "features.tsv"), limit) or len(
+        positions
+    ) != len(called):
         raise ValueError("Filtered capture has no exact raw feature/barcode ancestry")
-    if len(cells0) == len(cells1):
+    if n_raw == len(called):
         raise ValueError(
             "Raw and called barcode axes coincide; unfiltered background unavailable"
         )
-    indices = {c: i for i, c in enumerate(cells1)}
+    matrices = [
+        _matrix(output / (prefix + "matrix.mtx"), (len(genes), n_cells), limit)
+        for prefix, n_cells in ((raw, n_raw), (filtered, len(called)))
+    ]
     retained = {
-        (g, indices[cells0[c]]): n
+        (g, positions[c]): n
         for (g, c), n in matrices[0].items()
-        if cells0[c] in indices and n
+        if c in positions and n
     }
     if retained != {k: n for k, n in matrices[1].items() if n}:
         raise ValueError("Filtered UMI values differ from corresponding raw droplets")
     return {
         "sample": sample["sample"],
-        "features": len(genes0),
-        "raw_droplets": len(cells0),
-        "filtered_cells": len(cells1),
+        **evidence,
+        "features": len(genes),
+        "raw_droplets": n_raw,
+        "filtered_cells": len(called),
         "uncalled_barcodes_with_umis": len(
-            {c for (_, c), n in matrices[0].items() if n and cells0[c] not in indices}
+            {c for (_, c), n in matrices[0].items() if n and c not in positions}
         ),
         "empty_droplets_verified": False,
         "count1_admissible": True,
@@ -804,8 +857,12 @@ def _verify_raw_barcode_membership(plan, output, limit):
     unknown = {
         barcode.removesuffix("-1").encode()
         for row in plan["samples"]
+        if not (output / (row["sample"] + ".R0.barcodes.tsv.gz")).exists()
         for barcode in _axis(output / (row["sample"] + ".R0.barcodes.tsv"), limit)
     }
+    # Compressed full axes are independently authenticated in _capture_summary.
+    if not unknown:
+        return
     ref = plan["inventory"]["chemistry_reference"]
     for barcode in _barcode_rows(Path(ref["path"]), ref["barcode_count"]):
         unknown.discard(barcode)
@@ -908,6 +965,13 @@ def _transfer_alevin(row, published, paths, output, budget, limit):
             raise ValueError("Expanded single-cell matrices exceed output budget")
 
 
+def _large_star_axis(source, limit):
+    # ISIZE selects an encoding only; _packed_barcode_chunks verifies every byte.
+    with _open_bounded(source, limit) as (stream, _):
+        stream.seek(-4, os.SEEK_END)
+        return int.from_bytes(stream.read(4), "little") > MAX_ROWS * 17
+
+
 def _science_files(plan, output, paths, budget):
     published = ROOT / "published"
     if plan["route"] == "salmon":
@@ -952,16 +1016,18 @@ def _science_files(plan, output, paths, budget):
         source = published / "star" / sample / (sample + ".Solo.out") / "Gene"
         for tier, src in (("R0", "raw"), ("R1", "filtered")):
             for asset in ("matrix.mtx", "barcodes.tsv", "features.tsv"):
-                _copy(
-                    source / src / (asset + ".gz"),
-                    output / (sample + "." + tier + "." + asset),
-                    budget,
-                    unzip=True,
+                native = source / src / (asset + ".gz")
+                packed = (
+                    tier == "R0"
+                    and asset == "barcodes.tsv"
+                    and _large_star_axis(native, plan["resources"]["max_output_bytes"])
                 )
+                name = sample + "." + tier + "." + asset + (".gz" if packed else "")
+                _copy(native, output / name, budget, unzip=not packed)
 
 
-def _selected_files(plan):
-    files = set(_artifact_names(plan))
+def _selected_files(plan, output=None):
+    files = set(_artifact_names(plan, output))
     if plan["route"] != "salmon":
         files.add("chemistry.json")
     for row in plan["samples"]:
@@ -1242,7 +1308,7 @@ def _genetic_evidence(plan, output, limit):
 def _summary(plan, output, request_sha):
     limit = plan["resources"]["max_output_bytes"]
     commands = _trace(plan, output)
-    expected = GENERIC_FILES | _selected_files(plan) | commands
+    expected = GENERIC_FILES | _selected_files(plan, output) | commands
     files = [p for p in output.iterdir() if p.name != "summary.json"]
     if (
         any(p.is_symlink() or not p.is_file() for p in files)

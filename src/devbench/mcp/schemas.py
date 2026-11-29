@@ -98,7 +98,7 @@ ROLE = enum(
 )
 LANE = enum("tier1_curated", "tier2_exploratory")
 PLAN_KIND = enum("tier1_kernel", "tier2_exploratory_code")
-AXIS = enum("A0", *(f"B{i}" for i in range(1, 13)), "B_OPEN")
+AXIS = enum("A0", "A3", "C1", *(f"B{i}" for i in range(1, 13)), "B_OPEN")
 ORIGINS = enum(
     "user_prespecified",
     "operator_approved",
@@ -481,6 +481,7 @@ INPUTS = {
                     "source": string(2000),
                     "biological_unit": nullable(TEXT),
                     "count_provenance": nullable(TEXT),
+                    "modality_ancestry_sha256": SHA,
                     "spatial_count_slot": obj({"table": ID, "counts_layer": ID}),
                     "raw_unfiltered_droplets": BOOL,
                     "assay": ID,
@@ -492,6 +493,7 @@ INPUTS = {
     ),
     "check_answerability": obj(
         {
+            "question_id": ID,
             "session_id": nullable(SESSION),
             "question_text": string(2000),
             "requested_scope": enum("exploratory", "confirmatory", "diagnostic"),
@@ -712,6 +714,7 @@ SUCCESS = {
                         "donor_forensics": nullable(OBJECT),
                         "data_classification": CLASSIFICATION,
                         "spatialdata": OBJECT,
+                        "modalities": array(ID, 128),
                     },
                     (
                         "canonical_path",
@@ -957,3 +960,45 @@ StrictValidator = validators.extend(
 @cache
 def validator(name, *, output=False):
     return StrictValidator(output_schema(name) if output else INPUTS[name])
+
+
+SUCCESS["check_answerability"]["properties"].update(
+    claim_tier_ceiling=CLAIM,
+    route_disposition=enum("tier2_exploratory_route", "deferred_post_m4"),
+)
+
+SUCCESS["get_run_receipt"]["properties"]["worker_execution"] = obj(
+    {
+        "attempt_id": SESSION,
+        "producer_step_id": SESSION,
+        "accepted_record_id": ID,
+        "oci_image_digest": TEXT,
+        "executor_contract_sha256": SHA,
+        "request_sha256": SHA,
+        "container_id": SHA,
+    }
+)
+
+MULTIMODAL_DEFERRALS = (
+    "cuda_unavailable_cpu_not_enabled",
+    "cpu_budget_requires_capture_ids",
+    "cpu_budget_exceeded",
+)
+SUCCESS["get_run_receipt"]["properties"]["deferred_reason"] = enum(
+    *MULTIMODAL_DEFERRALS
+)
+
+INPUTS["list_kernels_and_methods"]["properties"].update(
+    kernel_offset=integer(), kernel_limit=integer(1, 128)
+)
+SUCCESS["list_kernels_and_methods"]["properties"].update(
+    resource_profiles=mapping(OBJECT),
+    total_kernels=integer(),
+    next_kernel_offset=nullable(integer()),
+)
+KERNEL_ITEM["properties"]["resource_profile"] = {
+    **OBJECT,
+    "description": (
+        "An inline profile or a $ref to resource_profiles with per-kernel overrides."
+    ),
+}

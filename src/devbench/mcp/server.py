@@ -201,6 +201,24 @@ def _category(error):
     return "invalid_request"
 
 
+def _fit_artifact_page(data, within_budget):
+    while data["rows"] and not within_budget():
+        removed = max(1, len(data["rows"]) // 4)
+        del data["rows"][-removed:]
+        data["returned_rows"] = len(data["rows"])
+        data["truncated"] = True
+        if data["rows"]:
+            # The next offset advances only by rows actually returned.
+            data["next_offset"] = data["_offset"] + len(data["rows"])
+    if (
+        not data["rows"]
+        and data["total_matching_rows"] > data["_offset"]
+        and data["truncated"]
+    ):
+        raise OperationBlocked("resource_quota_exceeded")
+    del data["_offset"]
+
+
 def _fit_result(name, data):
     def within_budget():
         return (
@@ -210,22 +228,12 @@ def _fit_result(name, data):
             <= PAYLOAD_BYTES - 128
         )
 
+    if name == "list_kernels_and_methods":
+        from .registry import fit_discovery_page
+
+        fit_discovery_page(data, within_budget)
     if name == "query_artifact_table":
-        while data["rows"] and not within_budget():
-            removed = max(1, len(data["rows"]) // 4)
-            del data["rows"][-removed:]
-            data["returned_rows"] = len(data["rows"])
-            data["truncated"] = True
-            if data["rows"]:
-                # The next offset advances only by rows actually returned.
-                data["next_offset"] = data["_offset"] + len(data["rows"])
-        if (
-            not data["rows"]
-            and data["total_matching_rows"] > data["_offset"]
-            and data["truncated"]
-        ):
-            raise OperationBlocked("resource_quota_exceeded")
-        del data["_offset"]
+        _fit_artifact_page(data, within_budget)
     if name == "list_investigation_state":
         while len(data["aims"]) > 1 and not within_budget():
             data["aims"].pop()
@@ -284,6 +292,7 @@ def dispatch(ctx, name, arguments, meta=None):
             if isinstance(exc, OperationBlocked)
             and exc.state
             in {
+                "soma_remote_egress_blocked",
                 "missing_splicing_measurements",
                 "adaptive_COUNT-1_measurement_history",
                 "adaptive_held_out_full_cohort_or_unknown_learned_state",

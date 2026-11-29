@@ -1250,6 +1250,39 @@ class _WorkbenchHandler:
         return _UNHANDLED_ROUTE
 
     def _research_routes(self, request: _Request):
+        receipt = re.fullmatch(
+            r"/api/scientific/research/([0-9a-f]{32})/runs/([0-9a-f]{32})",
+            request.target.path,
+        )
+        if receipt:
+            if request.mutation or request.target.query or not request.app.offline_only:
+                raise PermissionError("Local offline Studio receipt readback required")
+            from types import SimpleNamespace
+
+            from devbench.mcp.context import ControlPlane
+            from devbench.mcp.receipts import get_run_receipt
+
+            from .plugin_jobs import JobStore
+
+            jobs = JobStore(request.app.workspace)
+            ctx = ControlPlane(
+                SimpleNamespace(jobs=jobs, input_root=request.app.input_roots[0])
+            )
+            sid, rid = receipt.groups()
+            ctx.require_public(sid)
+            result = get_run_receipt(ctx, {"session_id": sid, "run_id": rid})
+            plan = jobs.plan(sid, result["plan_id"])
+            ctx.require_public(sid)
+            return self._json(
+                {
+                    "receipt": result,
+                    "kernel": {k: plan["kernel"][k] for k in ("kernel_id", "version")},
+                    "runtime_pin": {
+                        "oci_image_digest": plan["runtime_pin"].get("oci_image_digest")
+                    },
+                },
+                admitted=True,
+            )
         package = re.fullmatch(
             r"/api/scientific/thesis/([0-9a-f]{32})/package/([0-9a-f]{32})",
             request.target.path,

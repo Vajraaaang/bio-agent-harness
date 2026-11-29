@@ -102,40 +102,9 @@ def test_selective_marker_custody(plane, name):
         "scrna_nb_countsplit": {},
     }[name]
     plan = _plan(reg, name, params)
-    genes = data.var_names.tolist()
-    if name != "scrna_clusterde":
-        if name == "scrna_cadet":
-            port = "reference"
-            evidence = {
-                "format": "devbench.cadet-reference/1",
-                "null_regime": "independent_nb_features_and_units",
-                "feature_ids": genes,
-                "mean": [12.0] * len(genes),
-                "theta": [4.0] * len(genes),
-                "covariance": np.eye(len(genes)).tolist(),
-                "origin": "known",
-                "source_sha256": hashlib.sha256(
-                    b"frozen independent generator"
-                ).hexdigest(),
-            }
-        else:
-            port = "split_dispersion"
-            evidence = {
-                "format": "devbench.nb-split-dispersion/1",
-                "analysis_counts_sha256": reg["artifact"]["sha256"],
-                "source_sha256": hashlib.sha256(b"generating theta").hexdigest(),
-                "source_receipt_sha256": hashlib.sha256(
-                    b"frozen independent generator"
-                ).hexdigest(),
-                "origin": "known",
-                "prior_free": True,
-                "feature_ids": genes,
-                "theta": [4.0] * len(genes),
-            }
-        config = plane.input_root / (port + ".json")
-        from rna_kernels.canonical import canonical_json
-
-        config.write_bytes(canonical_json(evidence))
+    extra = marker_reference(plane.input_root, data, name, reg["artifact"]["sha256"])
+    if extra:
+        port, config = extra
         plan["input_bindings"][port] = _register(plane, reg, config, "reference_only")
     receipt = _run(plane, plan)
     assert receipt["outputs"]["plot_sidecar"]["kind"] == "plot_sidecar"
@@ -368,3 +337,42 @@ def test_pooled_qualified_integration_refused_at_freeze(plane, key):
         refused.isError
         and refused.structuredContent["category"] == "scientific_refusal"
     )
+
+
+def marker_reference(root, data, name, expression_sha):
+    genes = data.var_names.tolist()
+    if name != "scrna_clusterde":
+        if name == "scrna_cadet":
+            port = "reference"
+            evidence = {
+                "format": "devbench.cadet-reference/1",
+                "null_regime": "independent_nb_features_and_units",
+                "feature_ids": genes,
+                "mean": [12.0] * len(genes),
+                "theta": [4.0] * len(genes),
+                "covariance": np.eye(len(genes)).tolist(),
+                "origin": "known",
+                "source_sha256": hashlib.sha256(
+                    b"frozen independent generator"
+                ).hexdigest(),
+            }
+        else:
+            port = "split_dispersion"
+            evidence = {
+                "format": "devbench.nb-split-dispersion/1",
+                "analysis_counts_sha256": expression_sha,
+                "source_sha256": hashlib.sha256(b"generating theta").hexdigest(),
+                "source_receipt_sha256": hashlib.sha256(
+                    b"frozen independent generator"
+                ).hexdigest(),
+                "origin": "known",
+                "prior_free": True,
+                "feature_ids": genes,
+                "theta": [4.0] * len(genes),
+            }
+        config = root / (port + ".json")
+        from rna_kernels.canonical import canonical_json
+
+        config.write_bytes(canonical_json(evidence))
+        return port, config
+    return None

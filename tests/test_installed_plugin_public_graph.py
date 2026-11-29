@@ -287,9 +287,7 @@ def test_installed_plugin_reconnect_resumes_a_multifamily_graph(
     fixture_sha = digest(
         [sha256(path.read_bytes()).hexdigest() for path in inputs_bound]
     )
-    parameters = StdioServerParameters(
-        **{**settings, "args": [*settings["args"], "--no-auto-studio"]}
-    )
+    parameters = StdioServerParameters(**settings)
 
     async def exercise(port):
         origin = f"http://127.0.0.1:{port}"
@@ -393,9 +391,7 @@ def test_installed_plugin_projects_existing_native_solvers(workspace_tmp_path, r
         workspace_tmp_path, inputs, workspace
     )
     installed_sha = sha256(manifest_path.read_bytes()).hexdigest()
-    parameters = StdioServerParameters(
-        **{**settings, "args": [*settings["args"], "--no-auto-studio"]}
-    )
+    parameters = StdioServerParameters(**settings)
 
     async def exercise(port):
         async with (
@@ -451,9 +447,7 @@ def test_installed_plugin_completes_a_registered_private_route(
         workspace_tmp_path, inputs, workspace
     )
     installed_sha = sha256(manifest_path.read_bytes()).hexdigest()
-    parameters = StdioServerParameters(
-        **{**settings, "args": [*settings["args"], "--no-auto-studio"]}
-    )
+    parameters = StdioServerParameters(**settings)
 
     async def exercise(port):
         origin = f"http://127.0.0.1:{port}"

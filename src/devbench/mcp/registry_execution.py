@@ -333,7 +333,11 @@ def _dispatch(
             {"scratch_mb": 1024}
             if wave3
             or module
-            in {"rna_kernels.mounted_m4_bulk", "rna_kernels.mounted_m4_spatial"}
+            in {
+                "rna_kernels.mounted_m4_bulk",
+                "rna_kernels.mounted_m4_spatial",
+                "rna_kernels.mounted_m4_extensions",
+            }
             else {}
         ),
         "gpu": override.get("gpu", False),
@@ -404,9 +408,13 @@ def execute_mounted_kernel(jobs, rid, plan, bindings, output_dir, *, ctx=None):
     from rna_kernels.m2_contract import KERNEL_AXES
 
     from .registry_m4_bulk import NAMES, execute_m4
+    from .registry_m4_extensions import NAMES as extensions
+    from .registry_m4_extensions import execute_extension
     from .registry_m4_spatial import NAMES as spatial
     from .registry_m4_spatial import execute_spatial
 
+    if name in extensions:
+        return execute_extension(jobs, rid, plan, bindings, output_dir, stage, image)
     if name in spatial:
         return execute_spatial(jobs, rid, plan, bindings, output_dir, stage, image)
     if name in NAMES:
