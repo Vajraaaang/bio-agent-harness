@@ -257,6 +257,11 @@ def _group_exists(pid):
         os.killpg(pid, 0)
     except ProcessLookupError:
         return False
+    except PermissionError:
+        # On macOS (Darwin), killpg(pgid, 0) can transiently return EPERM while an
+        # exiting child in the group is being reaped by PID 1. Treat as alive so
+        # cleanup keeps polling until ESRCH confirms complete teardown.
+        return True
     return True
 
 

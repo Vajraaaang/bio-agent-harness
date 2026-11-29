@@ -300,7 +300,7 @@ def test_upstream_freeze_and_custody_projection(control, tmp_path, monkeypatch, 
 def _e4_panel(path):
     import csv
 
-    from scripts.benchmark_m4_dtu_calibration import generate
+    from tests.fixtures.dtu_calibration import generate
 
     with path.open("x", newline="") as stream:
         out = csv.writer(stream)

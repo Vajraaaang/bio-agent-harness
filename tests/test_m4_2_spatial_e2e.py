@@ -20,7 +20,7 @@ from devbench.engine.m4_images import SPATIAL_PLATFORMS
 from devbench.mcp.runtime import available_images
 from devbench.mcp.server import dispatch
 from rna_kernels.spatial_io import _mask_arrow
-from scripts.benchmark_m4_spatial_depth_null import generate
+from tests.fixtures.spatial_depth_null import generate
 from tests.test_mcp_13_tool_control_plane import _ok, control
 from tests.test_research_daemon import _admission
 

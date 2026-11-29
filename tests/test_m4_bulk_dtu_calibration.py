@@ -6,7 +6,7 @@ from copy import deepcopy
 import pytest
 
 from rna_kernels.bulk_dtu_mounted import ENGINES, r_gene_statistics, run_r_studies
-from scripts import benchmark_m4_dtu_calibration as calibration
+from tests.fixtures import dtu_calibration as calibration
 
 
 def test_freeze_is_exclusive_and_generators_disjoint(tmp_path):

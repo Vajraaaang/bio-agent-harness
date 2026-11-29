@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -35,7 +36,7 @@ def _capability(name, *, available, isolated, **details):
     }
 
 
-def _installed_image_ids(runtime, registry):
+def _installed_image_ids(runtime, registry, *, timeout=None):
     from devharness_controlled.native_contracts import kernel_test_platform
 
     from .exploratory_images import EXPLORATORY_IMAGE_ID, EXPLORATORY_IMAGES
@@ -46,7 +47,10 @@ def _installed_image_ids(runtime, registry):
     }
     for worker in registry.workers.values():
         curated.update(worker.image_ids)
-    rows = runtime._call(["image", "ls", "--no-trunc", "--format", "{{.ID}}"])
+    call_kwargs = {"timeout": timeout} if timeout is not None else {}
+    rows = runtime._call(
+        ["image", "ls", "--no-trunc", "--format", "{{.ID}}"], **call_kwargs
+    )
     installed = {"sha256:" + row.removeprefix("sha256:") for row in rows.splitlines()}
     # Disclose only catalog pins; a user's unrelated local image names stay private.
     return sorted(
@@ -70,8 +74,9 @@ class DockerBackend:
             runtime.isolate_client(Path(area) / "config")
             yield runtime
 
-    def identity(self, runtime):
-        daemon_id = runtime._call(["info", "--format", "{{.ID}}"])
+    def identity(self, runtime, *, timeout=None):
+        call_kwargs = {"timeout": timeout} if timeout is not None else {}
+        daemon_id = runtime._call(["info", "--format", "{{.ID}}"], **call_kwargs)
         if not re.fullmatch(r"[A-Za-z0-9:._-]{1,256}", daemon_id):
             raise NativeRuntimeError("Mounted Docker daemon identity unavailable")
         return {"endpoint": runtime.endpoint, "daemon_id": daemon_id}
@@ -79,8 +84,8 @@ class DockerBackend:
     def probe(self):
         try:
             with self.session() as runtime:
-                self.identity(runtime)
-                images = _installed_image_ids(runtime, self.registry)
+                self.identity(runtime, timeout=2)
+                images = _installed_image_ids(runtime, self.registry, timeout=2)
         except (OSError, ValueError, RuntimeError):
             return _capability(
                 self.name, available=False, isolated=False, local_image_ids=[]
@@ -269,8 +274,9 @@ def _delegated(host):
         return False
 
 
-def _rootless_info(runtime):
-    facts = runtime._call(["info", "--format", "json"], json_result=True)
+def _rootless_info(runtime, *, timeout=None):
+    call_kwargs = {"timeout": timeout} if timeout is not None else {}
+    facts = runtime._call(["info", "--format", "json"], json_result=True, **call_kwargs)
     host = facts["host"]
     if (
         host.get("os") != "linux"
@@ -300,8 +306,8 @@ class PodmanBackend(DockerBackend):
             authfile.chmod(0o600)
             yield self.runtime_factory(authfile)
 
-    def identity(self, runtime):
-        store = _rootless_info(runtime)["store"]
+    def identity(self, runtime, *, facts=None, timeout=None):
+        store = (facts or _rootless_info(runtime, timeout=timeout))["store"]
         root = Path(store["graphRoot"])
         if not root.is_absolute() or root.resolve(strict=True) != root:
             raise NativeRuntimeError("Podman graph root is not canonical")
@@ -325,9 +331,10 @@ class PodmanBackend(DockerBackend):
     def probe(self):
         try:
             with self.session() as runtime:
-                self.identity(runtime)
-                delegated = _delegated(_rootless_info(runtime)["host"])
-                images = _installed_image_ids(runtime, self.registry)
+                facts = _rootless_info(runtime, timeout=2)
+                self.identity(runtime, facts=facts)
+                delegated = _delegated(facts["host"])
+                images = _installed_image_ids(runtime, self.registry, timeout=2)
         except (OSError, ValueError, RuntimeError, KeyError):
             return _capability(
                 self.name,
@@ -1505,20 +1512,29 @@ class ApptainerBackend:
         return proof
 
 
+def _probe_apptainer():
+    try:
+        return ApptainerBackend().probe()
+    except (ValueError, RecursionError):
+        # Malformed HPC configuration must not invalidate other engines' probes.
+        return _capability(
+            "apptainer", available=False, isolated=False, local_image_ids=[]
+        )
+
+
 def probe_container_backends(*, allow_non_oci_public_fallback=False):
     """Inspect live engines and the explicitly configured public fallback."""
     fallback = NonOciPublicFallbackBackend(
         allow_non_oci_public_fallback=allow_non_oci_public_fallback
     )
-    results = {
-        engine.name: engine.probe()
-        for engine in (DockerBackend(), PodmanBackend(), fallback)
-    }
-    try:
-        results["apptainer"] = ApptainerBackend().probe()
-    except (ValueError, RecursionError):
-        # Malformed HPC configuration must not invalidate other engines' probes.
-        results["apptainer"] = _capability(
-            "apptainer", available=False, isolated=False, local_image_ids=[]
-        )
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        docker = pool.submit(DockerBackend().probe)
+        podman = pool.submit(PodmanBackend().probe)
+        apptainer = pool.submit(_probe_apptainer)
+        results = {
+            "docker": docker.result(),
+            "podman": podman.result(),
+            fallback.name: fallback.probe(),
+            "apptainer": apptainer.result(),
+        }
     return results
