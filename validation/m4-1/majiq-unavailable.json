@@ -1,0 +1,37 @@
+{
+  "format": "devbench.bulk-splicing/1",
+  "status": "unavailable",
+  "reason": "splicing_package_version_unavailable",
+  "calibration_status": "uncalibrated",
+  "clinical_release_allowed": false,
+  "method": "majiq_v2",
+  "measurement": "majiq_build",
+  "image_id": "sha256:a7393864c6b207c58fa759df3aa2ca6f018e3feccff510c278dcc26f9545aa2c",
+  "input_sha256s": {
+    "metadata": "96cce48f373a48944067187875766e13dbd55f7b61adab3b9408be8e181bc6c9",
+    "splicegraph": "6f4d5bde2a9bd11a65e56a5994ce18d7dd5944c4c70ec7e170a0584affcab4b7",
+    "build_s0": "94448881c82ca34aa9dcea8a2f25a698cef8eb0eaedb73ce7d612c0a291a83d1",
+    "build_s1": "3cf70cd22ba92d9d85b8e7357a0a91988936d59dee613956780eca5b6889b641",
+    "build_s2": "76da7c25946f1a0876e946e7fa53701610860f2883e42350e776c8281a4cedd9",
+    "build_s3": "561b330f148778b73d2f5e6b618703ccb79b71404ac6facabbd60cea199f72b2",
+    "build_s4": "14796ea21fcd95c70d86e6053e81ae8539574289d58622882355ebcf45c88c67",
+    "build_s5": "afe492391147b79bc5f86bb2d87095e1447c7519da4a354a056e12735f333d9f",
+    "build_s6": "31c56e57bfc00acf288ae30d2e46c712b3992eef5acd080f83044c79757abff0",
+    "build_s7": "9a91b8ec93081e871d5535a8efe94990f30da958cd24648236680fabc1f7ba33",
+    "build_s8": "b7547f8a07b9ef0ad70efb9eb3c7af96f0da88ba2dc966238366cb63b2b04633",
+    "build_s9": "9d32cf3605cf20a27d052e21733f6e69a96a3e4c06a83a3fec7fe5a20684f8a4",
+    "build_s10": "d0a749b9ad4de49000e1a40f1fb915571e83f48ed946a32788ce757823f96363",
+    "build_s11": "168d2ba2997d450036867b37769c7e9fc86adcb2d7279a4c08c8a54f3b75e0de",
+    "build_s12": "39eff97b68659a13c054a81f620c27c118c5178df0bf662a371b477db96a1eb5",
+    "build_s13": "42f9f3431c878f2b8e11c6b6b65388bc0924830328042859c0ffce085fc8f58c",
+    "build_s14": "0219d3f70dbd6a50842414473053852f7e7697639bf436ac535bd59cbce3410b",
+    "build_s15": "df65699366f6b3c599b6e00709c20fd3b499b65ba3d04e428f6d6d877532705b"
+  },
+  "biological_units": 16,
+  "junction_projection_sha256": null,
+  "condition_order": [
+    "a",
+    "b"
+  ],
+  "receipt_sha256": "433aceddd25498d09f7d288b6d3f36b02cb6bace290fd2466ca5c982055afaec"
+}

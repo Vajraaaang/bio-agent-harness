@@ -75,10 +75,32 @@ def _text_sensitive(reader, fmt, until):
     return fmt == "vcf"
 
 
+def _fastq_sensitive(reader, until):
+    # Canonical four-line FASTQ records. Check identifiers and preserve read custody.
+    seen = False
+    while header := reader.readline(MAX_HEADER_BYTES + 1):
+        check_time(until)
+        seq, plus, qual = (reader.readline(MAX_HEADER_BYTES + 1) for _ in range(3))
+        if (
+            not header.startswith(b"@")
+            or not plus.startswith(b"+")
+            or max(map(len, (header, seq, plus, qual))) > MAX_HEADER_BYTES
+            or not seq.strip()
+            or len(seq.rstrip(b"\r\n")) != len(qual.rstrip(b"\r\n"))
+        ):
+            raise ValueError("Malformed FASTQ record")
+        if clinical(header.decode("utf-8")) or clinical(plus.decode("utf-8")):
+            return True
+        seen = True
+    if not seen:
+        raise ValueError("Missing FASTQ records")
+    return False
+
+
 def auxiliary_sensitive(stream, fmt, until):
     """Unsupported/opaque native layouts retain local private custody."""
     try:
-        if fmt in {"rds", "annoy", "pt"}:
+        if fmt in {"rds", "annoy", "pt", "majiq", "sql"}:
             # Binary reference internals cannot be screened for identifiers.
             return True
         if fmt == "h5":
@@ -91,6 +113,8 @@ def auxiliary_sensitive(stream, fmt, until):
                 if magic[:2] == b"\x1f\x8b"
                 else stream
             )
+            if fmt in {"fastq", "fq"}:
+                return _fastq_sensitive(reader, until)
             if fmt == "bam":
                 return _bam_sensitive(reader)
             if fmt in {"bai", "tbi", "csi"}:
@@ -98,3 +122,54 @@ def auxiliary_sensitive(stream, fmt, until):
             return _text_sensitive(reader, fmt, until)
     except (ValueError, KeyError, OSError, UnicodeError, struct.error, EOFError):
         return True
+
+
+def splicing_measurement(profile, representation, until):
+    """Recognize native measurement structure before advertising B4 to the caller."""
+    import re
+    from pathlib import Path
+
+    from ._sources import pinned_file, text_input
+
+    fmt = profile["format"]
+    if representation != "raw_reads_or_droplets" or fmt not in {
+        "counts",
+        "tsv",
+        "majiq",
+    }:
+        return None
+    path = Path(profile["canonical_path"])
+    with pinned_file(path, until, expected=profile["sha256"]) as (stream, _, _):
+        if fmt == "majiq":
+            from rna_kernels.bulk_splicing import _validate_majiq_build
+
+            try:
+                _validate_majiq_build(stream)
+            except ValueError:
+                return None
+            return "majiq_build"
+        magic = stream.read(2)
+        stream.seek(0)
+        with text_input(stream, magic == b"\x1f\x8b") as data:
+            header = data.readline(MAX_HEADER_BYTES + 1).split()
+            width = None
+            for line in iter(lambda: data.readline(MAX_HEADER_BYTES + 1), ""):
+                check_time(until)
+                fields = line.split()
+                match = (
+                    re.fullmatch(r"[^:\s]+:(\d+):(\d+):[^:\s]+(?::[^:\s]+)?", fields[0])
+                    if fields
+                    else None
+                )
+                if (
+                    len(line) > MAX_HEADER_BYTES
+                    or not match
+                    or int(match[1]) >= int(match[2])
+                    or len(fields) < 3
+                    or len(header) not in {len(fields), len(fields) - 1}
+                    or (width is not None and len(fields) != width)
+                    or not all(re.fullmatch(r"[0-9]{1,15}", v) for v in fields[1:])
+                ):
+                    return None
+                width = len(fields)
+    return "junction_counts" if width is not None else None

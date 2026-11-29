@@ -370,7 +370,7 @@ def test_standalone_source_verifier_runs_without_repository_imports(tmp_path):
     assert (
         namespace["SOURCE_BUNDLE_MAX_FILES"]
         == source_bundle.SOURCE_BUNDLE_MAX_FILES
-        == 832
+        == 864
     )
     verify = namespace["extract_source_bundle"]
     assert (

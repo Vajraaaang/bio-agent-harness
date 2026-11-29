@@ -180,7 +180,15 @@ def _settings(ctx, plan):
         params = kernel.get("parameter_schema")
         if params:
             _validate_parameters(params, request["parameters"], plan.get("sweep_spec"))
-        if not kernel["runtime_ready"]:
+        image = select_image(
+            ctx,
+            kernel["kernel_id"],
+            session_id=plan["session_id"],
+            version=kernel["version"],
+            parameters=request["parameters"],
+            require_gpu=(plan.get("resource_override") or {}).get("gpu", False),
+        )
+        if not image:
             warnings.append("kernel_runtime_prerequisite_missing")
         key = step.get("step_key", "root")
         pins[key] = {
@@ -188,13 +196,7 @@ def _settings(ctx, plan):
             "capability_axes": kernel["capability_axes"],
             "calibration_status": kernel["calibration_status"],
             "version": kernel["version"],
-            "oci_image_digest": select_image(
-                ctx,
-                kernel["kernel_id"],
-                session_id=plan["session_id"],
-                version=kernel["version"],
-                require_gpu=(plan.get("resource_override") or {}).get("gpu", False),
-            ),
+            "oci_image_digest": image,
             "required_representations": kernel["required_representations"],
         }
         if (
@@ -312,6 +314,28 @@ def _origins(ctx, db, plan):
                 raise OperationBlocked("scientific_refusal")
 
 
+def _admit_representations(plan, kernel, bound):
+    from devbench.platform.adaptive_workflow import admit_representation
+
+    from .registry_m4_bulk import NORM, dtu_uses_scaled_tpm
+
+    name = kernel.get("kernel_id")
+    variants = (plan.get("sweep_spec") or {}).get("parameter_sets", [{}])
+    scaled_dtu = name == "bulk_dtu" and {
+        dtu_uses_scaled_tpm(name, {**kernel.get("parameters", {}), **variant}, bound)
+        for variant in variants
+    } == {True}
+    for r in bound.values():
+        if r["ref"]["kind"] in {"expression_matrix", "embedding"}:
+            representation = r["ref"]["representation_class"]
+            admit_representation(
+                None if scaled_dtu and representation == NORM else name,
+                representation,
+                learned_scope=r["detail"].get("learned_scope", "unknown"),
+                held_out=plan.get("held_out", False),
+            )
+
+
 def _admit_input_purpose(plan, step, bound):
     records = bound.values()
     from rna_kernels.m2_contract import KERNEL_AXES
@@ -322,16 +346,7 @@ def _admit_input_purpose(plan, step, bound):
     from .species_scope import require_within_species
 
     name = kernel.get("kernel_id")
-    from devbench.platform.adaptive_workflow import admit_representation
-
-    for r in records:
-        if r["ref"]["kind"] in {"expression_matrix", "embedding"}:
-            admit_representation(
-                name,
-                r["ref"]["representation_class"],
-                learned_scope=r["detail"].get("learned_scope", "unknown"),
-                held_out=plan.get("held_out", False),
-            )
+    _admit_representations(plan, kernel, bound)
     require_within_species(name, bound)
     purpose = plan["epistemic_purpose"]
     if name == "scrna_neighborhood_da" and purpose == "confirmatory":
@@ -349,6 +364,10 @@ def _admit_input_purpose(plan, step, bound):
         and (KERNEL_AXES.get(name) != "B6" or "orthogonal_corroboration" not in bound)
     ):
         raise OperationBlocked("scientific_refusal")
+    from .registry_m4_bulk import admit_m4_plan
+
+    if admit_m4_plan(plan, kernel, bound):
+        return True
     if name in KERNEL_AXES:
         for variant in (plan.get("sweep_spec") or {}).get("parameter_sets", [{}]):
             parameters = {**kernel["parameters"], **variant}

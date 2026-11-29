@@ -310,7 +310,9 @@ def _network(jobs, plan, bindings, stage, ctx):
     )
 
 
-def _dispatch(jobs, rid, plan, stage, request, module, image, *, observed=None):
+def _dispatch(
+    jobs, rid, plan, stage, request, module, image, *, observed=None, profile=None
+):
     attempt = uuid4().hex
     request_sha = _write(stage / "inputs/request.json", request)
     binding = {
@@ -324,21 +326,26 @@ def _dispatch(jobs, rid, plan, stage, request, module, image, *, observed=None):
     from rna_kernels.m2_contract import WAVE3_KERNELS, WAVE4_KERNELS
 
     wave3 = plan["kernel"]["kernel_id"] in WAVE3_KERNELS | WAVE4_KERNELS
+    profile = profile or {
+        "memory_mb": override.get("memory_mb", 2048),
+        "timeout_sec": override.get("timeout_sec", 14_400),
+        **(
+            {"scratch_mb": 1024}
+            if wave3 or module == "rna_kernels.mounted_m4_bulk"
+            else {}
+        ),
+        "gpu": override.get("gpu", False),
+        "cpus": override.get("cpus", 2),
+    }
     result = run_mounted_container(
         stage,
         request_sha=request_sha,
         image_id=image,
         attempt_id=attempt,
         worker_module=module,
-        timeout=override.get("timeout_sec", 14_400),
-        memory_mb=override.get("memory_mb", 2048),
-        resource_profile={
-            "memory_mb": override.get("memory_mb", 2048),
-            "timeout_sec": override.get("timeout_sec", 14_400),
-            **({"scratch_mb": 1024} if wave3 else {}),
-            "gpu": override.get("gpu", False),
-            "cpus": override.get("cpus", 2),
-        },
+        timeout=profile["timeout_sec"],
+        memory_mb=profile["memory_mb"],
+        resource_profile=profile,
         data_classification=plan.get("data_classification", "unclassified"),
         epistemic_purpose=plan.get("epistemic_purpose", "exploratory"),
     )
@@ -394,6 +401,10 @@ def execute_mounted_kernel(jobs, rid, plan, bindings, output_dir, *, ctx=None):
     params = plan["kernel"]["parameters"]
     from rna_kernels.m2_contract import KERNEL_AXES
 
+    from .registry_m4_bulk import NAMES, execute_m4
+
+    if name in NAMES:
+        return execute_m4(jobs, rid, plan, bindings, output_dir, stage, image)
     if name in KERNEL_AXES:
         from .registry_m2 import execute_m2
 

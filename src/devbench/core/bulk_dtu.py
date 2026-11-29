@@ -190,7 +190,7 @@ def _gene_usage(
         "gene_p": None,
         "gene_q": None,
         "status": "unestimable",
-        "screening_eligible": False,
+        "screening_eligible": len(features) > 1,
         "biological_units_per_group": support,
         "zero_total_samples_dropped": samples.index[
             sample_counts.sum(axis=1) == 0
@@ -324,6 +324,84 @@ def _usage_counts(
     return counts
 
 
+def _donor_leverage(counts, features, units, arm, lengths, spec):
+    """Descriptive equal-donor usage contrasts on each gene's positive-depth units."""
+    depths = counts.sum(axis=1)
+    keep = depths > 0
+    depths, counts = depths[keep], counts[keep]
+    donors, arms = np.asarray(units)[keep], arm[keep].astype(int)
+    sizes = np.bincount(arms, minlength=2)
+    if min(sizes) < 2:
+        return {"status": "insufficient_positive_depth_units"}
+
+    weights = counts if lengths is None else counts * (lengths.min() / lengths)
+    usage = weights / weights.sum(axis=1, keepdims=True)
+    means = np.vstack([usage[arms == group].mean(axis=0) for group in (0, 1)])
+    full = means[1] - means[0]
+    # Removing donor i changes its arm's mean by (mean - x_i) / (n_arm - 1).
+    change = ((2 * arms - 1) / (sizes[arms] - 1))[:, None] * (means[arms] - usage)
+    omitted = full + change
+    donor, feature = np.unravel_index(np.abs(change).argmax(), change.shape)
+
+    def event(d, f):
+        return {
+            "donor_id": str(donors[d]),
+            "feature_id": str(features[f]),
+            "full_usage_contrast": float(full[f]),
+            "leave_one_out_usage_contrast": float(omitted[d, f]),
+            "absolute_change": float(abs(change[d, f])),
+        }
+
+    # Do not interpret cancellation at floating-point zero as a directional flip.
+    zero = 8 * np.finfo(float).eps
+    flips = ((full > zero) & (omitted < -zero)) | ((full < -zero) & (omitted > zero))
+    reversal = bool(flips.any())
+    first = np.unravel_index(flips.argmax(), flips.shape) if reversal else None
+    deepest = int(np.argmax(depths))
+    high, low = float(depths[deepest]), float(min(depths))
+    ratio = high / low
+    return {
+        "status": "descriptive",
+        "contrast": "numerator_minus_denominator",
+        "contrast_levels": [spec.contrast.numerator, spec.contrast.denominator],
+        "weighting": "one_vote_per_positive_depth_donor_within_arm",
+        "covariate_adjustment": "none",
+        "depth_scale": spec.count_scale,
+        "usage_scale": (
+            "inverse_effective_length_within_gene_fraction"
+            if lengths is not None
+            else "within_gene_feature_fraction"
+        ),
+        "positive_depth_donors": len(donors),
+        "deepest_donor": str(donors[deepest]),
+        "max_depth_to_min_positive_depth": ratio if math.isfinite(ratio) else None,
+        "deepest_fraction_of_gene_total": high / float(depths.sum()),
+        "deepest_fraction_of_within_arm_gene_total": (
+            high / float(depths[arms == arms[deepest]].sum())
+        ),
+        "largest_leave_one_donor_out_change": event(donor, feature),
+        "any_sign_reversal": reversal,
+        "sign_reversal_example": event(*first) if first is not None else None,
+        "sign_zero_roundoff": float(zero),
+    }
+
+
+def _annotate_leverage(statistics, groups, frame, pooled, units, design, lengths, spec):
+    for gene in statistics:
+        if gene["gene_p"] is None:
+            continue
+        features = groups[gene["gene_id"]]
+        positions = frame.columns.get_indexer(features)
+        gene["donor_leverage"] = _donor_leverage(
+            pooled[:, positions],
+            features,
+            units,
+            design[:, 1],
+            lengths[positions] if lengths is not None else None,
+            spec,
+        )
+
+
 def fit_bulk_dtu(
     counts_path: Path,
     metadata_path: Path,
@@ -331,6 +409,9 @@ def fit_bulk_dtu(
     spec: BulkDTUSpec,
     *,
     effective_lengths_path: Path | None = None,
+    engine: str = "python_beta_binomial_ql",
+    image_id: str | None = None,
+    mounted: bool = False,
 ) -> dict[str, Any]:
     """Fit usage on digest-pinned sample-by-feature counts and a complete map.
 
@@ -353,22 +434,36 @@ def fit_bulk_dtu(
     lengths = _lengths(effective_lengths_path, spec, role, frame.columns)
     pooled = np.zeros((len(units), counts.shape[1]))
     np.add.at(pooled, pd.Index(units).get_indexer(samples["donor_id"]), counts)
-    statistics = []
-    for gene, features in groups.items():
-        columns = frame.columns.get_indexer(features)
-        statistics.append(
-            _gene_usage(
-                str(gene),
-                list(features),
-                pooled[:, columns],
-                design,
-                samples,
-                counts[:, columns],
-                lengths[columns] if lengths is not None else None,
-                (contrast.denominator, contrast.numerator),
+    runtime = {}
+    if engine == "python_beta_binomial_ql":
+        statistics = []
+        for gene, features in groups.items():
+            columns = frame.columns.get_indexer(features)
+            statistics.append(
+                _gene_usage(
+                    str(gene),
+                    list(features),
+                    pooled[:, columns],
+                    design,
+                    samples,
+                    counts[:, columns],
+                    lengths[columns] if lengths is not None else None,
+                    (contrast.denominator, contrast.numerator),
+                )
             )
+        tested, screened = _stagewise(statistics, spec.target_ofdr)
+    else:
+        from rna_kernels.bulk_dtu_mounted import r_gene_statistics
+
+        if spec.count_scale != "raw_counts" or lengths is not None:
+            raise ValueError("r_dtu_engine_requires_unadjusted_raw_counts")
+        statistics, runtime = r_gene_statistics(
+            engine, image_id, mounted, pooled, groups,
+            frame.columns, design, spec.target_ofdr,
         )
-    tested, screened = _stagewise(statistics, spec.target_ofdr)
+        tested = sum(g["gene_p"] is not None for g in statistics)
+        screened = sum(g["status"] == "screened" for g in statistics)
+    _annotate_leverage(statistics, groups, frame, pooled, units, design, lengths, spec)
     observed_warnings = []
     if spec.count_scale == "raw_counts" and lengths is None:
         observed_warnings.append(
@@ -398,6 +493,9 @@ def fit_bulk_dtu(
             "design_diagnostics": diagnostics,
             "gene_statistics": statistics,
             "warnings": observed_warnings,
+            "engine": engine,
+            "runtime": runtime,
+            "calibration_status": "uncalibrated",
             "method": (
                 "Donor beta-binomial quasi-likelihood logistic regression with "
                 "Pearson moment intraclass correlation and a Wald t test with "
@@ -407,7 +505,7 @@ def fit_bulk_dtu(
                 "Shaffer confirmation produces alpha-specific tx_q values for "
                 "isoform usage changes distinct from total gene differential "
                 "expression."
-            ),
+            ) if engine == "python_beta_binomial_ql" else f"{engine} + stageR DTU",
             "length_handling": (
                 "inverse_effective_length_within_gene_rescaled_to_original_gene_total"
                 if lengths is not None

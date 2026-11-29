@@ -1,0 +1,1146 @@
+{
+  "adr16": {
+    "DRIMSeq": {
+      "alternate_runtime": {
+        "architecture": "x86_64",
+        "blas_threads": 1,
+        "confirmation": "stageR_dtu",
+        "engine": "DRIMSeq",
+        "image_id": "sha256:12c2c389c477792be6fcd0ceb293de0001b350abb17279aeb30ca1ce0d4dd650",
+        "packages": {
+          "DRIMSeq": "1.40.0",
+          "edgeR": "4.10.7",
+          "satuRn": "1.20.0",
+          "stageR": "1.34.0"
+        },
+        "r_script_sha256": "c30cc92ff78c449fb1f06920af24af9aaf152079fb9bbc756231812374e65249",
+        "r_version": "R version 4.6.1 (2026-06-24)"
+      },
+      "baseline_sha256": "96ae180e67168975dd5760f09afba660774bb692f932cca83540844a536267d0",
+      "cross_arch_calibrated_match": true,
+      "cross_arch_sha256": "be6b45a3e36fb0dbad38ad376dfd81b4a8ab92570b2e2d8fd5195c579e8658f7",
+      "exact_match_same_arch": true,
+      "input_sha256": "459a5367c6308de3bba96257f5a5bee5401817edcd94a3a8aa68aadf04ac9854",
+      "replay_sha256": "96ae180e67168975dd5760f09afba660774bb692f932cca83540844a536267d0",
+      "sentinel": "first equal_depth planted study"
+    },
+    "edgeR_diffSplice": {
+      "alternate_runtime": {
+        "architecture": "x86_64",
+        "blas_threads": 1,
+        "confirmation": "stageR_dtu",
+        "engine": "edgeR_diffSplice",
+        "image_id": "sha256:12c2c389c477792be6fcd0ceb293de0001b350abb17279aeb30ca1ce0d4dd650",
+        "packages": {
+          "DRIMSeq": "1.40.0",
+          "edgeR": "4.10.7",
+          "satuRn": "1.20.0",
+          "stageR": "1.34.0"
+        },
+        "r_script_sha256": "c30cc92ff78c449fb1f06920af24af9aaf152079fb9bbc756231812374e65249",
+        "r_version": "R version 4.6.1 (2026-06-24)"
+      },
+      "baseline_sha256": "912c7d357a24e704708f469e99e2bc5eabb9df340a94943bbab52451a7f350c8",
+      "cross_arch_calibrated_match": true,
+      "cross_arch_sha256": "703ecf7d17244cf952f1948fbe6f27303149b1546e1a63ebb49ac9479e545216",
+      "exact_match_same_arch": true,
+      "input_sha256": "459a5367c6308de3bba96257f5a5bee5401817edcd94a3a8aa68aadf04ac9854",
+      "replay_sha256": "912c7d357a24e704708f469e99e2bc5eabb9df340a94943bbab52451a7f350c8",
+      "sentinel": "first equal_depth planted study"
+    },
+    "python_beta_binomial_ql": {
+      "alternate_runtime": {
+        "architecture": "x86_64",
+        "blas": [
+          {
+            "architecture": "Nehalem",
+            "internal_api": "openblas",
+            "num_threads": 1,
+            "version": "0.3.34.106.0"
+          },
+          {
+            "architecture": "Nehalem",
+            "internal_api": "openblas",
+            "num_threads": 1,
+            "version": "0.3.31.dev"
+          }
+        ],
+        "blas_threads": 1,
+        "engine": "python_beta_binomial_ql",
+        "image_id": "sha256:12c2c389c477792be6fcd0ceb293de0001b350abb17279aeb30ca1ce0d4dd650",
+        "os": "Linux",
+        "packages": {
+          "numpy": "2.5.3",
+          "scipy": "1.18.1",
+          "statsmodels": "0.14.6"
+        },
+        "python": "3.13.18",
+        "python_abi": "cpython-313-x86_64-linux-gnu",
+        "source_sha256": "14449f6bd13ae99ca96920740c69c06ca3a52701841e1438407b1cd3e1cc5fd6"
+      },
+      "baseline_sha256": "5bca9ee04bdd712b9e6fa6bd9fe6fad6e8b5f11687805e2ac9dde639207680f0",
+      "cross_arch_calibrated_match": true,
+      "cross_arch_sha256": "7ca6a0c2a5ccd2498f01c7797d44f746fb39d0ffe04eb0500fa34a918b22c737",
+      "exact_match_same_arch": true,
+      "input_sha256": "459a5367c6308de3bba96257f5a5bee5401817edcd94a3a8aa68aadf04ac9854",
+      "replay_sha256": "5bca9ee04bdd712b9e6fa6bd9fe6fad6e8b5f11687805e2ac9dde639207680f0",
+      "sentinel": "first equal_depth planted study"
+    },
+    "satuRn": {
+      "alternate_runtime": {
+        "architecture": "x86_64",
+        "blas_threads": 1,
+        "confirmation": "stageR_dtu",
+        "engine": "satuRn",
+        "image_id": "sha256:12c2c389c477792be6fcd0ceb293de0001b350abb17279aeb30ca1ce0d4dd650",
+        "packages": {
+          "DRIMSeq": "1.40.0",
+          "edgeR": "4.10.7",
+          "satuRn": "1.20.0",
+          "stageR": "1.34.0"
+        },
+        "r_script_sha256": "c30cc92ff78c449fb1f06920af24af9aaf152079fb9bbc756231812374e65249",
+        "r_version": "R version 4.6.1 (2026-06-24)"
+      },
+      "baseline_sha256": "35d986ba2bc57ead0220b5872f1d5ba5e50cc89d812536649ca693e5beeac093",
+      "cross_arch_calibrated_match": true,
+      "cross_arch_sha256": "028301e6f7e9582ef9d2e2da38b1a434b7df077987c0cc0c75d7c9b54d7b54dd",
+      "exact_match_same_arch": true,
+      "input_sha256": "459a5367c6308de3bba96257f5a5bee5401817edcd94a3a8aa68aadf04ac9854",
+      "replay_sha256": "35d986ba2bc57ead0220b5872f1d5ba5e50cc89d812536649ca693e5beeac093",
+      "sentinel": "first equal_depth planted study"
+    }
+  },
+  "benchmark_source_sha256": "b963ace03a23f85dca517a65a38c0cb13d193fd065e0f3b2d4c4cfc6b1d6d548",
+  "calibration_status": "uncalibrated",
+  "cells": {
+    "DRIMSeq": {
+      "depth_100x": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.0992880551022012,
+              "mean": 0.13083333333333333,
+              "upper": 0.16759219271143397
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.042500337609874955,
+              "mean": 0.05695945945945946,
+              "upper": 0.07145786511281489
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 3,
+          "unestimated_tx": 91
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.025304503805924514,
+              "mean": 0.06777777777777777,
+              "upper": 0.11036690593471378
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.4642100777680708,
+              "mean": 0.5358333333333334,
+              "upper": 0.6073825834782135
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.027342163507651368,
+              "mean": 0.055757575757575756,
+              "upper": 0.08407274044982606
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 2,
+          "unestimated_tx": 57
+        }
+      },
+      "equal_depth": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.08247378168763339,
+              "mean": 0.11166666666666666,
+              "upper": 0.1463496632709201
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.027185755745278664,
+              "mean": 0.04148648648648649,
+              "upper": 0.05581293735808142
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 105,
+          "unestimated_tx": 3840
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.03341038282283414,
+              "mean": 0.07583333333333334,
+              "upper": 0.11838590758369977
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.43733967689377823,
+              "mean": 0.5104166666666666,
+              "upper": 0.5839257549303498
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.009048916520763246,
+              "mean": 0.037171717171717175,
+              "upper": 0.06535653733714049
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 57,
+          "unestimated_tx": 2022
+        }
+      },
+      "multi_isoform": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.0992880551022012,
+              "mean": 0.13083333333333333,
+              "upper": 0.16759219271143397
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.03997699241794472,
+              "mean": 0.05388357256778309,
+              "upper": 0.067793549722735
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 22800,
+          "transcripts_in_fitted_studies": 250800,
+          "unestimated_genes": 140,
+          "unestimated_tx": 3351
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.047112660121725415,
+              "mean": 0.07999092111592111,
+              "upper": 0.11276148643011508
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.3272328231778824,
+              "mean": 0.36475,
+              "upper": 0.402340538341857
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.026216256844223323,
+              "mean": 0.05397707231040565,
+              "upper": 0.08175219133598287
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 11400,
+          "transcripts_in_fitted_studies": 125400,
+          "unestimated_genes": 64,
+          "unestimated_tx": 1572
+        }
+      },
+      "one_leverage_donor": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.13661701563269626,
+              "mean": 0.1725,
+              "upper": 0.21300052110428416
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.04748633943561758,
+              "mean": 0.062004504504504517,
+              "upper": 0.07640505736370495
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 109,
+          "unestimated_tx": 4037
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.044707276540887145,
+              "mean": 0.09416666666666666,
+              "upper": 0.1437870181397538
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.21864765945435974,
+              "mean": 0.2816666666666667,
+              "upper": 0.3439518640796021
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.03432804415771243,
+              "mean": 0.06262626262626263,
+              "upper": 0.09094195307191855
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 66,
+          "unestimated_tx": 2230
+        }
+      }
+    },
+    "edgeR_diffSplice": {
+      "depth_100x": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.9325258002539507,
+              "mean": 0.9566666666666667,
+              "upper": 0.9742974465617982
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.1846780712511078,
+              "mean": 0.20040540540540544,
+              "upper": 0.21614066407843568
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.622690206117653,
+              "mean": 0.6825,
+              "upper": 0.7427307964844528
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.19661295103858897,
+              "mean": 0.25083333333333335,
+              "upper": 0.30477418198856715
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.18524706410452793,
+              "mean": 0.2153030303030303,
+              "upper": 0.24531104384244798
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        }
+      },
+      "equal_depth": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.08829206693251043,
+              "mean": 0.11833333333333333,
+              "upper": 0.15376829934633582
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.042184339316100265,
+              "mean": 0.05657657657657658,
+              "upper": 0.07103764175099832
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.037283951658474,
+              "mean": 0.08944444444444444,
+              "upper": 0.14193660972927719
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.1700110361232214,
+              "mean": 0.22541666666666665,
+              "upper": 0.28119099179208734
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.031178860114590288,
+              "mean": 0.05954545454545453,
+              "upper": 0.08799573044019167
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        }
+      },
+      "multi_isoform": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.20184238023283052,
+              "mean": 0.24333333333333335,
+              "upper": 0.2884371043983256
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.0525833066619642,
+              "mean": 0.06651913875598085,
+              "upper": 0.08044838437035642
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 22800,
+          "transcripts_in_fitted_studies": 250800,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.07753157137482025,
+              "mean": 0.11856499518999518,
+              "upper": 0.15953551332087357
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.09998427737418752,
+              "mean": 0.13208333333333333,
+              "upper": 0.16401560776746954
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.04230325472951055,
+              "mean": 0.07009700176366843,
+              "upper": 0.09788570611461742
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 11400,
+          "transcripts_in_fitted_studies": 125400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        }
+      },
+      "one_leverage_donor": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.5020461313809963,
+              "mean": 0.5525,
+              "upper": 0.6022161455613619
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.10559913475917584,
+              "mean": 0.12051801801801801,
+              "upper": 0.1353933241360042
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.40999100273575345,
+              "mean": 0.4981944444444444,
+              "upper": 0.5859628884508159
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.08533431709587655,
+              "mean": 0.1325,
+              "upper": 0.17929978235600366
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.10220133574140758,
+              "mean": 0.1311111111111111,
+              "upper": 0.16004843777634434
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        }
+      }
+    },
+    "python_beta_binomial_ql": {
+      "depth_100x": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.0020721806013031174,
+              "mean": 0.008333333333333333,
+              "upper": 0.021757138432090723
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.00589408205044323,
+              "mean": 0.019932432432432434,
+              "upper": 0.03397893287470343
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.0,
+              "mean": 0.0030555555555555553,
+              "upper": 0.031296116827477384
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.2161308327485566,
+              "mean": 0.27875,
+              "upper": 0.34121896825631426
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.0,
+              "mean": 0.015454545454545453,
+              "upper": 0.04327707303748812
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        }
+      },
+      "equal_depth": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.01939713050656713,
+              "mean": 0.035,
+              "upper": 0.05724736487135228
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.010560591880276131,
+              "mean": 0.024639639639639645,
+              "upper": 0.03876025241747438
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 49
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.0,
+              "mean": 0.019166666666666665,
+              "upper": 0.052036983345601764
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.22575379432093223,
+              "mean": 0.29,
+              "upper": 0.35420719391160616
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.0,
+              "mean": 0.02106060606060606,
+              "upper": 0.04901378458595279
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 0,
+          "unestimated_tx": 27
+        }
+      },
+      "multi_isoform": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.0020721806013031174,
+              "mean": 0.008333333333333333,
+              "upper": 0.021757138432090723
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.023844593538711246,
+              "mean": 0.03771531100478469,
+              "upper": 0.051601229987039914
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 22800,
+          "transcripts_in_fitted_studies": 250800,
+          "unestimated_genes": 0,
+          "unestimated_tx": 16
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.0,
+              "mean": 0.006809523809523809,
+              "upper": 0.03523451180338421
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.0916264048807523,
+              "mean": 0.12458333333333334,
+              "upper": 0.15740682667219855
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.008078488750553413,
+              "mean": 0.035811287477954146,
+              "upper": 0.06354860301770249
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 11400,
+          "transcripts_in_fitted_studies": 125400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 9
+        }
+      },
+      "one_leverage_donor": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.004239225013592887,
+              "mean": 0.0125,
+              "upper": 0.02782154317036347
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.008982145825619682,
+              "mean": 0.023063063063063063,
+              "upper": 0.03710770847955284
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 59
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.0,
+              "mean": 0.006388888888888888,
+              "upper": 0.035909068580106965
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.1065289893216471,
+              "mean": 0.16041666666666668,
+              "upper": 0.21316219737389547
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.0,
+              "mean": 0.020101010101010102,
+              "upper": 0.04801852837018853
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 0,
+          "unestimated_tx": 32
+        }
+      }
+    },
+    "satuRn": {
+      "depth_100x": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.9931459074741691,
+              "mean": 1.0,
+              "upper": 1.0
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.5738727196350616,
+              "mean": 0.5900450450450451,
+              "upper": 0.6060646582997052
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.7444516855656993,
+              "mean": 0.7743055555555555,
+              "upper": 0.8041939877252917
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.8351383966520992,
+              "mean": 0.8795833333333334,
+              "upper": 0.9239567967744099
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.533292419958577,
+              "mean": 0.5632828282828283,
+              "upper": 0.593202122413892
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        }
+      },
+      "equal_depth": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.048432824298573054,
+              "mean": 0.07166666666666667,
+              "upper": 0.10097718691809099
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.03490152719653888,
+              "mean": 0.04927927927927929,
+              "upper": 0.06368870503887339
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.005257586502436462,
+              "mean": 0.041944444444444444,
+              "upper": 0.07870299903377823
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.3613290945914015,
+              "mean": 0.4325,
+              "upper": 0.5040310145240412
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.016115479512028994,
+              "mean": 0.04424242424242424,
+              "upper": 0.0724434746168804
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        }
+      },
+      "multi_isoform": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.013958094021444746,
+              "mean": 0.0275,
+              "upper": 0.047812936070741406
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.03674293339185258,
+              "mean": 0.05063397129186603,
+              "upper": 0.06453659563658813
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 22800,
+          "transcripts_in_fitted_studies": 250800,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.0,
+              "mean": 0.026999398749398745,
+              "upper": 0.05674656451651473
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.3010329047283528,
+              "mean": 0.33958333333333335,
+              "upper": 0.37808577796304826
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.020038603564641665,
+              "mean": 0.04779541446208113,
+              "upper": 0.07555250876348271
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 11400,
+          "transcripts_in_fitted_studies": 125400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        }
+      },
+      "one_leverage_donor": {
+        "null": {
+          "attempted": 1200,
+          "completed": 1200,
+          "estimates": {
+            "ofdp": {
+              "interval": "exact_clopper_pearson",
+              "lower": 0.5389782723912508,
+              "mean": 0.5891666666666666,
+              "upper": 0.638101957551453
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.3020482149824312,
+              "mean": 0.31768018018018024,
+              "upper": 0.33320557478087953
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 4800,
+          "transcripts_in_fitted_studies": 44400,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        },
+        "planted": {
+          "attempted": 600,
+          "completed": 600,
+          "estimates": {
+            "ofdp": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.18520759617880928,
+              "mean": 0.2536111111111111,
+              "upper": 0.32183228744434506
+            },
+            "power": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.38548196486937386,
+              "mean": 0.4579166666666667,
+              "upper": 0.5298667986422947
+            },
+            "type_i": {
+              "interval": "WSR_predictable_plugin_empirical_bernstein",
+              "lower": 0.23848464695494948,
+              "mean": 0.2678282828282828,
+              "upper": 0.29725604189236193
+            }
+          },
+          "failures": [],
+          "genes_in_fitted_studies": 2400,
+          "transcripts_in_fitted_studies": 22200,
+          "unestimated_genes": 0,
+          "unestimated_tx": 0
+        }
+      }
+    }
+  },
+  "checkpoint_producer_sha256": "173decf781aae007b5ce45e7c7ae2d61ec520cb539b45c81f31077fc5a5f67ae",
+  "clinical_release_allowed": false,
+  "format": "devbench.m4-dtu-calibration/1",
+  "protocol_sha256": "3724a3d54f8d9e142493b5d6409243db027598201a79e7168227ed4cbd0f3879",
+  "r_source_sha256": "c30cc92ff78c449fb1f06920af24af9aaf152079fb9bbc756231812374e65249",
+  "runtimes": {
+    "DRIMSeq": {
+      "architecture": "aarch64",
+      "blas_threads": 1,
+      "confirmation": "stageR_dtu",
+      "engine": "DRIMSeq",
+      "image_id": "sha256:06d9e86c863de514112b438ee34516348f33143e4cdd04358ff60c4afdc56a0f",
+      "packages": {
+        "DRIMSeq": "1.40.0",
+        "edgeR": "4.10.7",
+        "satuRn": "1.20.0",
+        "stageR": "1.34.0"
+      },
+      "r_script_sha256": "c30cc92ff78c449fb1f06920af24af9aaf152079fb9bbc756231812374e65249",
+      "r_version": "R version 4.6.1 (2026-06-24)"
+    },
+    "edgeR_diffSplice": {
+      "architecture": "aarch64",
+      "blas_threads": 1,
+      "confirmation": "stageR_dtu",
+      "engine": "edgeR_diffSplice",
+      "image_id": "sha256:06d9e86c863de514112b438ee34516348f33143e4cdd04358ff60c4afdc56a0f",
+      "packages": {
+        "DRIMSeq": "1.40.0",
+        "edgeR": "4.10.7",
+        "satuRn": "1.20.0",
+        "stageR": "1.34.0"
+      },
+      "r_script_sha256": "c30cc92ff78c449fb1f06920af24af9aaf152079fb9bbc756231812374e65249",
+      "r_version": "R version 4.6.1 (2026-06-24)"
+    },
+    "python_beta_binomial_ql": {
+      "architecture": "arm64",
+      "blas": [],
+      "blas_threads": 1,
+      "custody": "local_venv",
+      "engine": "python_beta_binomial_ql",
+      "image_id": null,
+      "os": "Darwin",
+      "packages": {
+        "numpy": "2.5.3",
+        "scipy": "1.18.1",
+        "statsmodels": "0.14.6"
+      },
+      "python": "3.13.18",
+      "python_abi": "cpython-313-darwin",
+      "source_sha256": "14449f6bd13ae99ca96920740c69c06ca3a52701841e1438407b1cd3e1cc5fd6"
+    },
+    "satuRn": {
+      "architecture": "aarch64",
+      "blas_threads": 1,
+      "confirmation": "stageR_dtu",
+      "engine": "satuRn",
+      "image_id": "sha256:06d9e86c863de514112b438ee34516348f33143e4cdd04358ff60c4afdc56a0f",
+      "packages": {
+        "DRIMSeq": "1.40.0",
+        "edgeR": "4.10.7",
+        "satuRn": "1.20.0",
+        "stageR": "1.34.0"
+      },
+      "r_script_sha256": "c30cc92ff78c449fb1f06920af24af9aaf152079fb9bbc756231812374e65249",
+      "r_version": "R version 4.6.1 (2026-06-24)"
+    }
+  },
+  "seed_337": {
+    "1": {
+      "failed": 0,
+      "n": 250,
+      "raw_type_i_rejections": 15
+    },
+    "100": {
+      "failed": 0,
+      "n": 250,
+      "raw_type_i_rejections": 13
+    }
+  },
+  "selected_primary": null,
+  "study_receipt_roots": {
+    "DRIMSeq": {
+      "depth_100x": {
+        "null": "19fdb8caa4fec4615a537ecbfcd34eeb262c8d3e2c80a2cc12097a8b463053f2",
+        "planted": "2eb3869b852c089a4d3e1c4064aba2cba157f3345808b116f524f703c8de24d0"
+      },
+      "equal_depth": {
+        "null": "ea09f7c01046e791e7c08e7d79358657465642de0d0cc565d175e87e68f955ef",
+        "planted": "43242ad7a93078e0b31cf5dc46b9965076709aaaf87db62f59fffd91b2d1ebb2"
+      },
+      "multi_isoform": {
+        "null": "00249b6c219087d8b985938c912a06f9b3345815d510ff50e79ff7d9c96ba29e",
+        "planted": "983edec4ac74b4bc7eee853308006a0f9f36450a853ff1d929b7a0ac4330305f"
+      },
+      "one_leverage_donor": {
+        "null": "7ac375e4780a795796d08ca985f03def9a9592cee8285c55e09e6a6385d43588",
+        "planted": "a9d3ae8ad68ba884a74c1104f564f07b5af535d69f7727cf892ed10f07cd626e"
+      }
+    },
+    "edgeR_diffSplice": {
+      "depth_100x": {
+        "null": "f1616558a3b5171c0fb11cfed6985c96ad276656632846213393c7990653bec4",
+        "planted": "9f7e7fe165b88b77a76ae7692390b66d1969bb28e982544da3f7434c2bcbdf4d"
+      },
+      "equal_depth": {
+        "null": "70965fd4453f7b7d345c3902976ae71efae77db286ddbedc3e58c2edcbf4de1d",
+        "planted": "00238e2c2b8966412a006f979c2ed083504dd0eeb67ff035e565359345776055"
+      },
+      "multi_isoform": {
+        "null": "69bfa8041315cb9750cb86c8dbf3b4ea0d26cb742e2f4f3ddd55886a5138690d",
+        "planted": "b25b4aabd1960ae2a1743e1e0d63b176e639dbf12908108db1f511e1523a4e74"
+      },
+      "one_leverage_donor": {
+        "null": "c00dee0c20dbbf157a715f7e33e8df2ca7bfa405fa44247662b3049d5c1c9e8e",
+        "planted": "7e80e9ae5c81770eaffabf2f46e6a6fcbce301bea2dcd72191174d58c628ad25"
+      }
+    },
+    "python_beta_binomial_ql": {
+      "depth_100x": {
+        "null": "8adee5d79b739ee2ba6b97c984d2e29047ec1f35c67757405b7222f386199b02",
+        "planted": "9ec30279d3cdda6588f0c50f36a0e571e999b458a0356aeac25eeaddc4089b46"
+      },
+      "equal_depth": {
+        "null": "a2267728d46fd43724b41d5dcda3d57032af570d4adb9769ecb349c5c468010c",
+        "planted": "09f1d262f53796fada7522ca5450fda04e0f2ce8ef626cafd0e724f08e9750fb"
+      },
+      "multi_isoform": {
+        "null": "858961ceeac066fe396d2364aa6cc2d9f511e8aa6caad0d355c5847e53b9cb1d",
+        "planted": "f6db468900ec247cad0257e84f84383638185b2ae06ca3f27de1d0505d981121"
+      },
+      "one_leverage_donor": {
+        "null": "d82a547f1d402ecc853914bf789499de3ea215ccf9d6c0d35969f1915299fa27",
+        "planted": "ee9b2ebc5c8487bdee8a82c887cf55b84d066902a4a6f6f01eacec50df10611d"
+      }
+    },
+    "satuRn": {
+      "depth_100x": {
+        "null": "793848417440936a24eaefe28cea263cd60d877019a8985b1c415fa9b2936a9f",
+        "planted": "20ee614b59504234195a27f1ce441ad9976e4660c3916cec3e93852439376a17"
+      },
+      "equal_depth": {
+        "null": "c5f832d15081dacd0cb578ff21b01ec37eee791d1de274b20a9fe8f6e17bc0e0",
+        "planted": "c7c39e44787cdfb53241b669b69ebf75021b9cf9404af2f5b4832115123ecf31"
+      },
+      "multi_isoform": {
+        "null": "892150c435b56830527e932c28222edccb3fc7c2c576a114df87d4ce879d1ad9",
+        "planted": "14183abb57dbdf9a7ad0b6126b929bbdef35c79dc9acaeac10a5b170216df424"
+      },
+      "one_leverage_donor": {
+        "null": "c8d64b12de53273f3c0c95c0f8333f49c33b229a675ab970634ccaeb1b850bfc",
+        "planted": "334c71e00b2a365f508a3b23bd0a8c4448e5e9fd8cf4ca593472dc44bd03fea2"
+      }
+    }
+  }
+}

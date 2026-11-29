@@ -19,6 +19,14 @@ from devharness_core.provenance import canonical_json, hash_artifact
 from .method_executor import LocalDockerExecutor, _path
 from .method_validation import finite_json
 
+# Upstream FASTQ workflows have distinct plans, inventory and output custody.
+# The historical differentialabundance registration retains its original contract.
+from .nfcore_upstream import (
+    execute_upstream_plan as execute_upstream_plan,
+    freeze_upstream_plan as freeze_upstream_plan,
+    verify_upstream_outputs as verify_upstream_outputs,
+)
+
 COMMIT = '30ed7741fc392127156c2fb10cfa3d69d216b54b'
 FILES = {'result.json', 'gene-statistics.tsv', 'task-evidence.json', 'execution-manifest.json'}
 PROFILE = {'cpu': 1, 'memory_mb': 2048, 'timeout_seconds': 30, 'pids': 128,

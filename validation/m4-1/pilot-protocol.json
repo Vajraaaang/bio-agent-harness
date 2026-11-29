@@ -1,0 +1,43 @@
+{
+  "format": "devbench.m4-dtu-protocol/1",
+  "tier": "pilot",
+  "methods": [
+    "python_beta_binomial_ql",
+    "satuRn",
+    "DRIMSeq",
+    "edgeR_diffSplice"
+  ],
+  "regimes": [
+    "equal_depth",
+    "depth_100x",
+    "multi_isoform",
+    "one_leverage_donor"
+  ],
+  "truths": [
+    "null",
+    "planted"
+  ],
+  "studies_per_regime": {
+    "null": 6,
+    "planted": 6
+  },
+  "alpha": 0.05,
+  "familywise_delta": 0.025,
+  "delta_divisor": 96,
+  "cohort_id_offset": 1000000,
+  "nominal_target": 0.05,
+  "null_upper_limit": 0.075,
+  "planted_upper_limit": 0.07,
+  "power_floor": 0.5,
+  "seed_root": 2026112841,
+  "seed_337_regression": "historical 250 draws per depth",
+  "generator_source_sha256": "c1f48576c029592c3484718b08ea6e82c89b1cd91e4d819910026d49359dea8f",
+  "raw_type_I": "fraction of all true-null features rejected before adjustment per study",
+  "OFDR": "mean fraction of screened parents that are null or have any false confirmed child",
+  "power": "mean fraction of true changed transcripts stage-wise confirmed",
+  "intervals": "exact one-sided CP for null any-screen; other bounded study means WSR predictable plug-in empirical Bernstein",
+  "qualification": "release only; all cells, null UCBs <=0.075, planted UCBs <=0.070, planted power lower bound >=0.5, complete estimation, ADR-16 parity; largest worst-cell power; tied methods abstain",
+  "methods_detail": "satuRn model p and Bonferroni min-p screen (one complementary test when k=2); DRIMSeq gene/feature LRT; edgeR v4 QL diffSplice gene F and exon tests; pinned stageR dtu with missing padded at one",
+  "missing": "report coverage, missing values never called; any missing estimate disqualifies method",
+  "stopping": "fixed cohort count, no interim decisions, no held-out tuning"
+}

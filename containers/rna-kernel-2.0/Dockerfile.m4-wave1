@@ -1,0 +1,28 @@
+# Supply the inspected, architecture-matched local M2 image and a staged
+# 'packages' build context containing the hash-checked DRIMSeq source archive.
+ARG M4_BASE
+FROM ${M4_BASE} AS science
+USER root
+ENV R_LIBS_USER=/opt/rna/m4-R:${R_LIBS_USER}
+COPY containers/rna-kernel-2.0/install-m4-wave1.R /opt/rna/
+RUN --network=none --mount=type=bind,from=packages,target=/packages,readonly Rscript --vanilla /opt/rna/install-m4-wave1.R
+FROM science AS worker
+# Native package from Bioconda's noarch channel, with dependencies already in M2.
+RUN --network=none --mount=type=bind,from=packages,target=/packages,readonly \
+    python3.13 - <<'PYTHON'
+import hashlib, io, subprocess, tarfile, zipfile
+from pathlib import Path
+pkg = Path("/packages/leafcutter-2.0.3-pyhd8ed1ab_0.conda")
+assert hashlib.sha256(pkg.read_bytes()).hexdigest() == "d70e20d4b223668f14064b5da5fa6d27c4a22155ecc18bde7dbd11d506498f7a"
+with zipfile.ZipFile(pkg) as archive:
+    name, = [n for n in archive.namelist() if n.startswith("pkg-")]
+    raw = subprocess.run(["zstd", "-dc"], input=archive.read(name), capture_output=True, check=True)
+    with tarfile.open(fileobj=io.BytesIO(raw.stdout)) as files:
+        for member in files:
+            if member.name.startswith("site-packages/"):
+                files.extract(member, "/opt/rna/m4-leafcutter", filter="data")
+PYTHON
+ENV PYTHONPATH=/opt/rna/m4-leafcutter/site-packages:${PYTHONPATH}
+COPY src/rna_kernels/ /opt/rna/runtime/rna_kernels/
+COPY src/devbench/core/ /opt/rna/runtime/devbench/core/
+USER 65532:65532

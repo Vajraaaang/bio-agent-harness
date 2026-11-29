@@ -1,0 +1,35 @@
+{
+  "format": "devbench.m4-reviewed-worker-images/1",
+  "images": [
+    {
+      "platform": "linux/arm64",
+      "image_id": "sha256:01cfa118b10edf0bdd06114fa769dc9c3886cf2edcff4b3cbe66c4ff07a619e9",
+      "build_base_image_id": "sha256:91580b57f331b249ad0d0bc20ec861e350f9f657147999e2e469d93c1d930845",
+      "verified_sources": {
+        "devbench/core/bulk_dtu.py": "14449f6bd13ae99ca96920740c69c06ca3a52701841e1438407b1cd3e1cc5fd6",
+        "devbench/core/bulk_deconvolution.py": "b0b284af15b1af18533968a0fe70696c54d0bf7b3917f073a2e3855c252f72e4",
+        "devbench/core/phenotype_prediction.py": "55298255221cc9888d55383389b289d526554becb511e295ddbeeab6b62cb110",
+        "rna_kernels/bulk_dtu_mounted.py": "131019218e24cfe47503a7969d9d2946bf3a55847307ccfa2f3a3f89815d3a9f",
+        "rna_kernels/bulk_splicing.py": "83abbcf1d9874ea0c139af04f8f4d3655e52a25f5106113b6b03c9fd900d55a5",
+        "rna_kernels/mounted_m4_bulk.py": "5abbd8d28d5348daa06772eb64b7ba505c69d8c3f01eca33d12df14b57c47780",
+        "rna_kernels/m4_dtu_panel.py": "efa50854a9b65c6b7322a90d780a0d1621dc2b84b8c0e7cf6fcf16438f312484",
+        "rna_kernels/r/bulk_dtu_engines.R": "c30cc92ff78c449fb1f06920af24af9aaf152079fb9bbc756231812374e65249"
+      }
+    },
+    {
+      "platform": "linux/amd64",
+      "image_id": "sha256:175b7621f619b3de36bb6e3837ae2ba640b1e7d80cfc9beaa6f5f1f478868230",
+      "build_base_image_id": "sha256:acee1fa68257605371955c58c99cc5a45c6984bbcdd3331fddaa13ba79a0364f",
+      "verified_sources": {
+        "devbench/core/bulk_dtu.py": "14449f6bd13ae99ca96920740c69c06ca3a52701841e1438407b1cd3e1cc5fd6",
+        "devbench/core/bulk_deconvolution.py": "b0b284af15b1af18533968a0fe70696c54d0bf7b3917f073a2e3855c252f72e4",
+        "devbench/core/phenotype_prediction.py": "55298255221cc9888d55383389b289d526554becb511e295ddbeeab6b62cb110",
+        "rna_kernels/bulk_dtu_mounted.py": "131019218e24cfe47503a7969d9d2946bf3a55847307ccfa2f3a3f89815d3a9f",
+        "rna_kernels/bulk_splicing.py": "83abbcf1d9874ea0c139af04f8f4d3655e52a25f5106113b6b03c9fd900d55a5",
+        "rna_kernels/mounted_m4_bulk.py": "5abbd8d28d5348daa06772eb64b7ba505c69d8c3f01eca33d12df14b57c47780",
+        "rna_kernels/m4_dtu_panel.py": "efa50854a9b65c6b7322a90d780a0d1621dc2b84b8c0e7cf6fcf16438f312484",
+        "rna_kernels/r/bulk_dtu_engines.R": "c30cc92ff78c449fb1f06920af24af9aaf152079fb9bbc756231812374e65249"
+      }
+    }
+  ]
+}
