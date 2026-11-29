@@ -314,6 +314,28 @@ def _origins(ctx, db, plan):
                 raise OperationBlocked("scientific_refusal")
 
 
+def _admit_representations(plan, kernel, bound):
+    from devbench.platform.adaptive_workflow import admit_representation
+
+    from .registry_m4_bulk import NORM, dtu_uses_scaled_tpm
+
+    name = kernel.get("kernel_id")
+    variants = (plan.get("sweep_spec") or {}).get("parameter_sets", [{}])
+    scaled_dtu = name == "bulk_dtu" and {
+        dtu_uses_scaled_tpm(name, {**kernel.get("parameters", {}), **variant}, bound)
+        for variant in variants
+    } == {True}
+    for r in bound.values():
+        if r["ref"]["kind"] in {"expression_matrix", "embedding"}:
+            representation = r["ref"]["representation_class"]
+            admit_representation(
+                None if scaled_dtu and representation == NORM else name,
+                representation,
+                learned_scope=r["detail"].get("learned_scope", "unknown"),
+                held_out=plan.get("held_out", False),
+            )
+
+
 def _admit_input_purpose(plan, step, bound):
     records = bound.values()
     from rna_kernels.m2_contract import KERNEL_AXES
@@ -324,16 +346,7 @@ def _admit_input_purpose(plan, step, bound):
     from .species_scope import require_within_species
 
     name = kernel.get("kernel_id")
-    from devbench.platform.adaptive_workflow import admit_representation
-
-    for r in records:
-        if r["ref"]["kind"] in {"expression_matrix", "embedding"}:
-            admit_representation(
-                name,
-                r["ref"]["representation_class"],
-                learned_scope=r["detail"].get("learned_scope", "unknown"),
-                held_out=plan.get("held_out", False),
-            )
+    _admit_representations(plan, kernel, bound)
     require_within_species(name, bound)
     purpose = plan["epistemic_purpose"]
     if name == "scrna_neighborhood_da" and purpose == "confirmatory":

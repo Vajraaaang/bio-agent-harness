@@ -648,3 +648,82 @@ def test_deconvolution_projection_preserves_annotated_gene_axis(tmp_path, fmt):
         "retained_shared_gene_ids",
     ):
         assert actual[key] == expected[key]
+
+
+@pytest.mark.parametrize(
+    ("engine", "scale", "rep", "lengths", "reason"),
+    [
+        ("python_beta_binomial_ql", "scaledTPM", "size_factor_normalized", False, None),
+        (
+            "python_beta_binomial_ql",
+            "raw_counts",
+            "size_factor_normalized",
+            False,
+            "adaptive_COUNT-1_measurement_history",
+        ),
+        ("satuRn", "raw_counts", COUNTS, True, "scientific_refusal"),
+        ("satuRn", "scaledTPM", "size_factor_normalized", False, "scientific_refusal"),
+    ],
+)
+def test_dtu_scale_freeze_and_binding(control, engine, scale, rep, lengths, reason):
+    from devbench.mcp.execution import _bind
+
+    name, params, files = _case(control.input_root, "bulk_dtu")
+    path, kind, _ = files["counts"]
+    files["counts"] = (path, kind, rep)
+    if lengths:
+        offsets = control.input_root / "lengths.csv"
+        offsets.write_text("transcript_id,effective_length\nt1,100\n")
+        files["effective_lengths"] = (offsets, "reference", REF)
+    body = _plan(
+        control, files, name, {**params, "engine": engine, "count_scale": scale}
+    )
+    packet = dispatch(control, "freeze_analysis_plan", body)
+    if reason:
+        assert packet.isError and packet.structuredContent["reason"] == reason
+    else:
+        assert not packet.isError, packet
+        plan = control.jobs.plan(
+            body["session_id"], packet.structuredContent["plan_id"]
+        )
+        assert _bind(control, plan)["counts"]["ref"]["representation_class"] == rep
+        held = dispatch(control, "freeze_analysis_plan", {**body, "held_out": True})
+        assert held.isError
+        assert held.structuredContent["reason"] == (
+            "adaptive_held_out_full_cohort_or_unknown_learned_state"
+        )
+
+
+def test_m4_image_architectures_and_dtu_discovery(monkeypatch):
+    from devbench.mcp import registry
+    from devbench.mcp.registry_m4_bulk import NORM, discovery_details
+
+    optional = "sha256:" + "a" * 64
+    monkeypatch.setenv("DEVBENCH_M4_MAJIQ_V2_IMAGE", optional)
+    registry.catalog.cache_clear()
+    try:
+        images = registry.registered_image_ids()
+        for image, platform in BULK_PLATFORMS.items():
+            assert images[image]["architecture"] == platform
+        assert images[optional]["architecture"] == "operator_pinned"
+        assert discovery_details("bulk_dtu", {})["optional_representations"] == [NORM]
+    finally:
+        registry.catalog.cache_clear()
+
+
+def test_dtu_scale_sweep_admits_only_uniform_python_scaled_tpm(control):
+    from devbench.mcp.registry_m4_bulk import NORM
+
+    name, params, files = _case(control.input_root, "bulk_dtu")
+    path, kind, _ = files["counts"]
+    files["counts"] = (path, kind, NORM)
+    body = _plan(control, files, name, {**params, "count_scale": "scaledTPM"})
+    body["sweep_spec"] = {
+        "kind": "parameter_grid",
+        "parameter_sets": [{"target_ofdr": 0.04}, {"target_ofdr": 0.05}],
+    }
+    _ok(control, "freeze_analysis_plan", body)
+    body["sweep_spec"]["parameter_sets"][1]["count_scale"] = "raw_counts"
+    refusal = dispatch(control, "freeze_analysis_plan", body)
+    assert refusal.isError
+    assert refusal.structuredContent["reason"] == "adaptive_COUNT-1_measurement_history"

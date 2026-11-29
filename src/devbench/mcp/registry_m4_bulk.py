@@ -174,6 +174,17 @@ def _splicing(bindings, params):
     _port(bindings["metadata"], META, {"csv"})
 
 
+def dtu_uses_scaled_tpm(name, params, bindings):
+    if name != "bulk_dtu":
+        return False
+    scaled = params.get("count_scale") == "scaledTPM"
+    if params.get("engine") != "python_beta_binomial_ql" and (
+        scaled or "effective_lengths" in bindings
+    ):
+        raise OperationBlocked("scientific_refusal")
+    return scaled
+
+
 def validate_m4(name, bindings, params, purpose):
     if purpose == "confirmatory":
         raise OperationBlocked("scientific_refusal")
@@ -185,6 +196,7 @@ def validate_m4(name, bindings, params, purpose):
     if name == "bulk_splicing":
         _splicing(bindings, params)
         return
+    dtu_uses_scaled_tpm(name, params, bindings)
     if name == "bulk_dtu" and params.get("evaluation_layout"):
         if (
             purpose != "method_benchmark"
@@ -582,6 +594,6 @@ def discovery_details(name, profile):
             if name == "nfcore_scrnaseq"
             else [COUNTS, REF, SUMMARY]
         }
-    if name == "bulk_deconvolution":
+    if name in {"bulk_dtu", "bulk_deconvolution"}:
         return {"optional_representations": [NORM], "output_representations": [SUMMARY]}
     return {"output_representations": [SUMMARY]} if name in NAMES else {}

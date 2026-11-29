@@ -255,8 +255,7 @@ def registered_image_ids():
                 {
                     "image_id": image,
                     "lane": "tier1_curated",
-                    "architecture": pins.kernel_test_platform(image)
-                    or "operator_pinned",
+                    "architecture": _platform(image) or "operator_pinned",
                     "capabilities": [],
                 },
             )
