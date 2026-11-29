@@ -1,83 +1,112 @@
+<div align="center">
+
 # DevHarness
 
-**A review-gated MCP server for AI-assisted RNA-seq.** Give Codex, Claude Code, Cursor, or a custom agent tools to inspect local data, check experimental design, and carry out reviewed workflows with verifiable receipts.
+**A review-gated MCP control plane and local workbench for AI-assisted RNA-seq.**
 
-[![Public software verification](https://github.com/Vajraaaang/bio-agent-harness/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Vajraaaang/bio-agent-harness/actions/workflows/ci.yml)
-[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-3776AB)](pyproject.toml)
-[![MIT license](https://img.shields.io/badge/License-MIT-216F57)](LICENSE)
+Give Codex, Claude Code, Cursor, or any STDIO MCP client bounded tools to inspect local expression data, audit experimental design and biological units, freeze immutable analysis plans, and verify SHA-256 execution receipts.
 
-[Quickstart](#quickstart) · [Public PBMC case study](examples/single-cell-rnaseq/README.md) · [Workflows](docs/capabilities.md) · [MCP reference](docs/mcp-tools.md) · [Evaluation](docs/evaluation.md) · [Interactive Studio demo](https://vajraaaang.github.io/bio-agent-harness/)
+[![CI](https://img.shields.io/github/actions/workflow/status/Vajraaaang/bio-agent-harness/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0a0a0a)](https://github.com/Vajraaaang/bio-agent-harness/actions/workflows/ci.yml)
+[![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-262626?style=flat-square&labelColor=0a0a0a)](pyproject.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-262626?style=flat-square&labelColor=0a0a0a)](LICENSE)
+[![Scope: Research Only](https://img.shields.io/badge/Scope-Computational%20Research-525252?style=flat-square&labelColor=0a0a0a)](AGENTS.md)
 
-![Reviewed RNA-seq workflow from input inspection to reviewing findings, with a branch for missing evidence and a loop to revise the plan.](docs/assets/workflow-map.gif)
+[Quickstart](#quickstart) · [Capabilities](#capabilities) · [Workflows](#workflows) · [MCP Tools](#mcp-tools) · [Architecture](#architecture) · [Evaluation](#evaluation) · [PBMC Case Study](examples/single-cell-rnaseq/README.md) · [Studio Demo](https://vajraaaang.github.io/bio-agent-harness/)
 
-[Static workflow map](docs/assets/workflow-map.png)
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-map-dark.gif" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-map.gif" />
+  <img alt="Reviewed RNA-seq workflow from input inspection to reviewing findings, with an E_ABSTAIN refusal branch for missing evidence and a revision loop to recheck and refreeze the plan." src="docs/assets/workflow-map.gif" width="100%" />
+</picture>
+
+<sub>Static maps: [Light PNG](docs/assets/workflow-map.png) · [Dark PNG](docs/assets/workflow-map-dark.png)</sub>
+
+</div>
+
+---
 
 ## Quickstart
 
-**1. Install.** Clone the repository, open its root in a terminal, and sync the locked environment.
+**1. Install** — Provision the locked Python 3.13 environment (`uv`-managed SQLite ≥ 3.51.3 for scientific WAL) on native macOS or Linux. See [Installation](docs/installation.md) for runtime and container details.
 
 ```sh
 uv sync --locked --extra dev --python-preference only-managed
 ```
 
-Use a native macOS or Linux runtime. See the runtime and SQLite checks if startup fails. [Installation](docs/installation.md)
-
-**2. Connect an MCP client.** The [Codex plugin](docs/quickstart.md#install-the-codex-plugin)
-includes eight RNA research skills. For direct STDIO registration in Codex,
-run the following from the repository root.
+**2. Connect an MCP client** — Register the workspace-scoped STDIO server in Codex (or install the [Codex plugin](docs/quickstart.md#install-the-codex-plugin) with eight modular RNA research skills). Claude Code, Cursor, and generic STDIO clients use the same server command; see [Client setup](docs/quickstart.md).
 
 ```sh
 repo="$(pwd -P)"
 input_root="$repo/examples/bulk-rnaseq/data"
 workspace="$repo/results/mcp-quickstart"
 mkdir -p "$workspace"
+
 codex mcp add devharness -- "$repo/.venv/bin/devbench" mcp \
   --input-root "$input_root" --workspace "$workspace" --no-auto-browser
 ```
 
-Claude Code, Cursor, and generic STDIO clients can use the same server command.
-[Client setup](docs/quickstart.md)
-
-**3. Ask a question.** In your client, give it the absolute paths to
-`counts.csv` and `design.csv` in the example input directory.
+**3. Run your first investigation** — Pass the absolute paths to `counts.csv` and `design.csv` in your client:
 
 > Use DevHarness to inspect these files. The synthetic study has distinct donors identified by `donor_id`. Check whether treated versus control is estimable with `~ condition + batch`. If the contrast is blocked, explain why and run a descriptive audit of the original counts.
 
-The [bulk walkthrough](examples/bulk-rnaseq/README.md) shows the design refusal and matrix-audit receipt.
+See the [bulk walkthrough](examples/bulk-rnaseq/README.md) for the expected design refusal and matrix-audit receipt, or the [Kang PBMC single-cell walkthrough](examples/single-cell-rnaseq/README.md) for a worked multi-donor plan revision.
 
-## What the server does
+---
 
-- **Checks the study design.** Inspect counts and metadata, confirm the biological unit, and check model rank and contrast estimability before model fitting.
-- **Binds review to the plan.** Freeze input identities, parameters, and the route. Numerical runs follow the approval rules for that exact plan.
-- **Retains execution evidence.** Read back bounded results, artifact identities, and the execution receipt. Keep the receipt digest to verify the retained evidence later.
+## Capabilities
+
+- **Design, Unit & `COUNT-1` Gates (`A0`–`A2`)** — Audits measurement ancestry back to nonnegative integer counts, distinguishes donors/subjects from repeated cells or technical captures, verifies full-rank estimable contrasts before model fitting, and issues structured `E_ABSTAIN` holds when evidence is missing.
+- **Epistemic Investigation Graph (`E0`–`E6`)** — Tracks aims, branches, and dependencies in a SQLite WAL ledger with atomic transitive invalidation, frozen `E4` method benchmarks, post-fit falsification probes (`FP-LODO`, `FP-DEPTH`, `FP-AMBIENT`, `FP-COMP`, `FP-NULL`), cross-aim joint multiplicity (`BH`, `BY`, `Holm`, `stageR_OFDR`), read-only literature retraction checks, and a 3-layer Non-Author Critic.
+- **Dual-Lane Execution & Custody** — Routes across **51 registered Tier 1 kernels** or a **Tier 2** offline exploratory Python/R sandbox over Docker, rootless Podman, or HPC Apptainer (`--network none`), with out-of-core H5AD/Zarr/`SpatialData` streaming and SHA-256 content-addressed receipts.
+- **Private-Data Isolation** — Keeps `private` and `unclassified` investigations confined to the local offline Workbench/Studio (`--offline-only`) with opaque handles and zero external model disclosure.
+
+---
 
 ## Workflows
 
-| Workflow | Typical starting point |
-| --- | --- |
-| Bulk differential expression and Salmon quantification | Replicated gene counts and study design, or staged reads with pinned references |
-| Single-cell QC, doublets, preparation, and integration | Original counts with capture and batch annotations |
-| Donor-level pseudobulk and scCODA composition | Accepted QC selection, donor identities, and cell-type labels |
-| Neighborhood abundance and bulk deconvolution | A declared embedding or a matched cell-type reference |
-| Pathway testing and spatial patterns | A verified fit and mapped gene sets, or expression with physical coordinates |
-| Cell–cell coexpression and perturbation response | Replicated observations and a declared reference or control group |
-| Phenotype prediction | Donor-linked outcomes with a locked independent evaluation partition |
+DevHarness exposes **51 registered Tier 1 kernels** across upstream intake, bulk, single-cell, perturbation, and spatial transcriptomics:
 
-The exact methods, required inputs, and review points are in the [workflow guide](docs/capabilities.md).
+| Domain | Registered Scope | Starting Point |
+| --- | --- | --- |
+| **Upstream & Custody (`A0`–`A2`)** | `matrix_audit`, `donor_forensics`, ambient decontamination (`CellBender`, `SoupX`, `DecontX`), doublets, droplet QC, offline `nf-core/rnaseq` & `nf-core/scrnaseq` | Raw reads/manifests or unfiltered/filtered count matrices with capture and donor declarations |
+| **Bulk & Prediction (`B1`, `B3`, `B4`, `B12`)** | Regime-routed bulk DE (`edgeR v4`, `limma-voom`, `DESeq2`), continuous contrasts, `bulk_dtu` & `LeafCutter` splicing, `bulk_deconvolution`, `phenotype_prediction` | Replicated count matrices and design metadata, or donor-linked outcomes with locked partitions |
+| **Single-Cell Core (`B1`–`B3`, `B7`)** | Qualified integration (`scib-metrics`, cross-species), reference annotation, `ClusterDE`/`CADET`/count-splitting, donor pseudobulk (`dreamlet`, `NEBULA`, `lemur`), `miloR` DA, `scCODA`/`propeller` | Accepted QC selection, donor identities, cell-type labels, and compatible representations |
+| **Programs & Perturbations (`B5`, `B6`, `B9`, `B10`)** | Donor trajectories (`CellRank 2`, `Lamian`, `condiments`, `tradeSeq`, `Palantir`), `CAMERA`/`decoupler`/`SCENIC+`, `LIANA`/`MultiNicheNet`, `SCEPTRE`/`Mixscape`/`CINEMA-OT` | Verified upstream fits, mapped gene/ligand–receptor universes, and replicated control groups |
+| **Spatial (`B8`)** | `SpatialData` v0.8+ intake, tissue-mask graphs, depth-conditioned `SPARK-X` / `nnSVG`, `Banksy`, `RCTD`, `Giotto` | Expression matrices with physical coordinates, tissue masks, donor IDs, and section IDs |
 
-## MCP tools
+Exact prerequisites, parameter schemas, and review points are documented in [Workflows](docs/capabilities.md) and [Implementation Status](docs/specs/rna-research-agent/STATUS.md).
 
-The daemon publishes 13 tools for intake, design checks, aim management, plan review, execution and bounded readback. Start with `inspect_runtime_capabilities` to discover local methods and runtimes. [Request examples and tool reference](docs/mcp-tools.md)
+---
+
+## MCP Tools
+
+`devbench mcp` attaches a STDIO client to the workspace daemon and exposes **13 typed tools** with JSON `outputSchema` and explicit read-only annotations:
+
+| Stage | Tools | Role |
+| --- | --- | --- |
+| **Inspection & Custody** | `inspect_runtime_capabilities`, `inspect_inputs`, `register_investigation_input`, `check_answerability`, `list_kernels_and_methods`, `list_investigation_state` | Probe local runtimes/images, inspect bounded inputs, register digest-bound files, verify design estimability, and resume sessions |
+| **Planning & Review** | `manage_research_aim`, `freeze_analysis_plan`, `submit_reviewed_run`, `cancel_run` | Maintain epistemic aims/branches, request Critic review or joint multiplicity, freeze exact plan digests, and submit or cancel runs |
+| **Verification & Readback** | `get_run_status`, `get_run_receipt`, `query_artifact_table` | Poll run completion, verify SHA-256 terminal receipts and plot bindings, and paginate bounded artifact tables (`<= 200` rows/call) |
+
+Eight modular agent skills in [`.agents/skills/`](.agents/skills/) (`rna-research-core`, `scrna-snrna-qc-integration`, `pseudobulk-and-de`, `composition-and-da`, `trajectory-and-programs`, `spatial-and-ccc`, `method-benchmarking-and-critic`, and `private-data-studio`) guide Codex, Claude Code, and Cursor through the `E0`–`E6` protocol. See [MCP Tool Reference](docs/mcp-tools.md) for payload examples.
+
+---
 
 ## Architecture
 
-The MCP server and local Workbench share investigation state. [Architecture and trust boundaries](docs/architecture.md)
+A workspace-scoped daemon (`devbench daemon`) coordinates SQLite WAL investigation state, bounded input projections, worker pools, and container isolation across both the STDIO MCP shim (`devbench mcp`) and the local loopback Workbench (`devbench workbench` / `devbench approve`). Every frozen plan receives an immutable `plan_sha256` bound to its inputs, parameters, and runtime image before execution. See [Architecture and trust boundaries](docs/architecture.md) for the full execution flow.
+
+---
 
 ## Evaluation
 
-DevBench defines matched baseline, optional-tool, and enforced-tool conditions.
-The public software checks exercise statistical safeguards and the execution
-contracts against synthetic inputs. [Evaluation design and runnable checks](docs/evaluation.md)
+- **DevBench Harness** — Evaluates AI agents across matched **baseline**, **optional-tool**, and **enforced-tool** conditions against synthetic and public transcriptomics tasks with deterministic biological/mathematical graders (`src/devbench_engine/`). See [Evaluation](docs/evaluation.md).
+- **Evidence Boundaries (`L1`–`L4`)** — Tier 1 CI verifies `L1` software contracts, custody, and privacy boundaries on macOS and Linux. `L2` calibration applies only to explicitly benchmarked regimes (such as `M0` paired bulk DE routing and `M4-2` depth-conditioned `SPARK-X` at 18/1,200 complete-null studies, Clopper–Pearson UCB 0.0262 ≤ 0.075), while `M4-1` DTU engines remain `uncalibrated_L1` and `M4-3` / `M5` (`L3` external evaluation) remain pending. **Clinical use is permanently out of scope (`clinical_release_allowed = false`).** See [STATUS.md](docs/specs/rna-research-agent/STATUS.md) and the [RNA Capability Audit](docs/audits/2026-11-23-rna-capabilities/README.md).
 
-DevHarness is for computational research. Code is [MIT licensed](LICENSE).
-See the [data and reference terms](NOTICE.md) for third-party material.
+---
+
+## License & Scope
+
+DevHarness is built strictly for **computational RNA-seq research**. Original code is [MIT licensed](LICENSE); see [NOTICE.md](NOTICE.md) for third-party data and reference terms.

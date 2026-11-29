@@ -30,7 +30,7 @@ flowchart LR
 
 | Layer | Source |
 | --- | --- |
-| Typed requests and local STDIO transport | [MCP server](../src/devbench/platform/plugin_mcp.py) |
+| Typed requests and local STDIO transport | [MCP server](../src/devbench/mcp/server.py) · [Workspace daemon](../src/devbench/daemon/server.py) |
 | Measurement requirements and design | [Answerability registry](../src/devbench/core/rna_answerability.py) · [Contrast design](../src/devbench/core/contrast_design.py) |
 | Runs and coordinated review | [Job store](../src/devbench/platform/plugin_jobs.py) · [Investigation service](../src/devbench/platform/workbench_investigations.py) |
 | Local application and replay | [Workbench service](../src/devbench/platform/workbench_ui.py) · [Replay verification](../src/devbench/analysis/thesis_replay.py) |
