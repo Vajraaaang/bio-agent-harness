@@ -1,0 +1,556 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:devbench:spatial-reference-cohorts:1",
+  "title": "ADR-37 spatial reference cohorts version 1",
+  "description": "Exact section-to-donor relations and archive URL uniqueness are checked against the hashed source CSV by reference_cohort.",
+  "type": "object",
+  "required": [
+    "schema",
+    "clinical_release_allowed",
+    "evidence_level",
+    "spatialdata_conversion",
+    "cohorts"
+  ],
+  "properties": {
+    "schema": {
+      "const": "devbench.spatial-reference-cohorts/1"
+    },
+    "clinical_release_allowed": {
+      "const": false
+    },
+    "evidence_level": {
+      "const": "L1 metadata custody"
+    },
+    "spatialdata_conversion": {
+      "$ref": "#/$defs/conversion"
+    },
+    "cohorts": {
+      "type": "object",
+      "required": [
+        "kuppe_2022",
+        "spatialDLPFC"
+      ],
+      "properties": {
+        "kuppe_2022": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/cohort"
+            },
+            {
+              "properties": {
+                "study_total_donors": {
+                  "const": 23
+                },
+                "observed_spatial_donors": {
+                  "const": 20
+                },
+                "observed_spatial_sections": {
+                  "const": 28
+                },
+                "multi_section_donors": {
+                  "const": 5
+                },
+                "sections": {
+                  "minItems": 28,
+                  "maxItems": 28
+                },
+                "archives": {
+                  "minItems": 30,
+                  "maxItems": 30
+                },
+                "access": {
+                  "$ref": "#/$defs/zenodoAccess"
+                }
+              }
+            }
+          ]
+        },
+        "spatialDLPFC": {
+          "allOf": [
+            {
+              "$ref": "#/$defs/cohort"
+            },
+            {
+              "properties": {
+                "study_total_donors": {
+                  "const": 10
+                },
+                "observed_spatial_donors": {
+                  "const": 10
+                },
+                "observed_spatial_sections": {
+                  "const": 30
+                },
+                "multi_section_donors": {
+                  "const": 10
+                },
+                "sections": {
+                  "minItems": 30,
+                  "maxItems": 30
+                },
+                "archives": {
+                  "minItems": 2,
+                  "maxItems": 2
+                },
+                "access": {
+                  "$ref": "#/$defs/libdAccess"
+                }
+              }
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "httpsUrl": {
+      "type": "string",
+      "format": "uri",
+      "pattern": "^https://[^\\s]+$"
+    },
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "providerDigest": {
+      "type": "string",
+      "pattern": "^(md5:[0-9a-f]{32}|sha256:[0-9a-f]{64})$"
+    },
+    "section": {
+      "type": "object",
+      "required": [
+        "section_id",
+        "donor_id",
+        "section_annotation"
+      ],
+      "properties": {
+        "section_id": {
+          "$ref": "#/$defs/text"
+        },
+        "donor_id": {
+          "$ref": "#/$defs/text"
+        },
+        "section_annotation": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "additionalProperties": false
+    },
+    "metadata": {
+      "type": "object",
+      "required": [
+        "path",
+        "url",
+        "size_bytes",
+        "sha256",
+        "evidence",
+        "columns"
+      ],
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+\\.csv$"
+        },
+        "url": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "evidence": {
+          "const": "verified_metadata_bytes"
+        },
+        "columns": {
+          "$ref": "#/$defs/section"
+        }
+      },
+      "additionalProperties": false
+    },
+    "conversion": {
+      "type": "object",
+      "required": [
+        "target",
+        "public_conversion_executed",
+        "public_store_sha256",
+        "source_counts",
+        "table",
+        "frame",
+        "shapes",
+        "images",
+        "admission"
+      ],
+      "properties": {
+        "target": {
+          "const": "SpatialData >=0.8 (OME-NGFF Zarr and GeoParquet)"
+        },
+        "public_conversion_executed": {
+          "type": "boolean"
+        },
+        "public_store_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source_counts": {
+          "$ref": "#/$defs/text"
+        },
+        "table": {
+          "$ref": "#/$defs/text"
+        },
+        "frame": {
+          "$ref": "#/$defs/text"
+        },
+        "shapes": {
+          "$ref": "#/$defs/text"
+        },
+        "images": {
+          "$ref": "#/$defs/text"
+        },
+        "admission": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "public_conversion_executed": {
+                "const": true
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "public_store_sha256": {
+                "$ref": "#/$defs/sha256"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "public_store_sha256": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "archive": {
+      "type": "object",
+      "required": [
+        "role",
+        "url",
+        "provider_checksum",
+        "locally_verified_sha256",
+        "local_status"
+      ],
+      "properties": {
+        "role": {
+          "enum": [
+            "visium_section",
+            "study_snRNA_reference",
+            "study_snATAC_reference",
+            "visium_spatialexperiment",
+            "snrna_singlecellexperiment"
+          ]
+        },
+        "url": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "section_id": {
+          "$ref": "#/$defs/text"
+        },
+        "provider_size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "provider_checksum": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/providerDigest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "locally_verified_sha256": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/sha256"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "local_status": {
+          "enum": [
+            "not_downloaded",
+            "upstream_checksum_verified",
+            "locally_hashed_unpinned"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "local_status": {
+                "const": "not_downloaded"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "locally_verified_sha256": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "locally_verified_sha256": {
+                "$ref": "#/$defs/sha256"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "role": {
+                "const": "visium_section"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "section_id"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "section_id"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "local_status": {
+                "const": "upstream_checksum_verified"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "provider_checksum": {
+                "$ref": "#/$defs/providerDigest"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "local_status": {
+                "const": "locally_hashed_unpinned"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "provider_checksum": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "zenodoAccess": {
+      "type": "object",
+      "required": [
+        "data_license",
+        "license_url",
+        "record_urls",
+        "scope"
+      ],
+      "properties": {
+        "data_license": {
+          "const": "CC-BY-4.0"
+        },
+        "license_url": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "record_urls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/httpsUrl"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "scope": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "additionalProperties": false
+    },
+    "libdAccess": {
+      "type": "object",
+      "required": [
+        "data_license",
+        "data_license_status",
+        "software_license",
+        "software_license_url",
+        "project_terms",
+        "project_terms_url",
+        "experimenthub_metadata",
+        "package_doi",
+        "raw_access",
+        "raw_access_urls"
+      ],
+      "properties": {
+        "data_license": {
+          "type": "null"
+        },
+        "data_license_status": {
+          "$ref": "#/$defs/text"
+        },
+        "software_license": {
+          "const": "Artistic-2.0"
+        },
+        "software_license_url": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "project_terms": {
+          "$ref": "#/$defs/text"
+        },
+        "project_terms_url": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "experimenthub_metadata": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "package_doi": {
+          "$ref": "#/$defs/text"
+        },
+        "raw_access": {
+          "$ref": "#/$defs/text"
+        },
+        "raw_access_urls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/httpsUrl"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "cohort": {
+      "type": "object",
+      "required": [
+        "title",
+        "paper_doi",
+        "study_total_donors",
+        "observed_spatial_donors",
+        "observed_spatial_sections",
+        "multi_section_donors",
+        "metadata",
+        "sections",
+        "archives",
+        "access",
+        "annotation",
+        "reference_pairing"
+      ],
+      "properties": {
+        "title": {
+          "$ref": "#/$defs/text"
+        },
+        "paper_doi": {
+          "$ref": "#/$defs/text"
+        },
+        "study_total_donors": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "observed_spatial_donors": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "observed_spatial_sections": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "multi_section_donors": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "metadata": {
+          "$ref": "#/$defs/metadata"
+        },
+        "sections": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/section"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "archives": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/archive"
+          },
+          "minItems": 1,
+          "uniqueItems": true
+        },
+        "archive_locator_source": {
+          "$ref": "#/$defs/httpsUrl"
+        },
+        "access": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/zenodoAccess"
+            },
+            {
+              "$ref": "#/$defs/libdAccess"
+            }
+          ]
+        },
+        "annotation": {
+          "$ref": "#/$defs/text"
+        },
+        "reference_pairing": {
+          "$ref": "#/$defs/text"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

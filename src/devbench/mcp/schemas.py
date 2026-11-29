@@ -481,6 +481,7 @@ INPUTS = {
                     "source": string(2000),
                     "biological_unit": nullable(TEXT),
                     "count_provenance": nullable(TEXT),
+                    "spatial_count_slot": obj({"table": ID, "counts_layer": ID}),
                     "raw_unfiltered_droplets": BOOL,
                     "assay": ID,
                 },
@@ -710,7 +711,19 @@ SUCCESS = {
                         "count_1_forensics": FORENSICS,
                         "donor_forensics": nullable(OBJECT),
                         "data_classification": CLASSIFICATION,
-                    }
+                        "spatialdata": OBJECT,
+                    },
+                    (
+                        "canonical_path",
+                        "sha256",
+                        "merkle_root_sha256",
+                        "format",
+                        "size_bytes",
+                        "axes",
+                        "count_1_forensics",
+                        "donor_forensics",
+                        "data_classification",
+                    ),
                 ),
                 32,
             )

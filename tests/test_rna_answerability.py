@@ -247,7 +247,7 @@ def test_embedding_cannot_substitute_for_spatial_coordinates():
         _measurement("spatial_coordinates", slot="obsm/spatial")
 
 
-def test_spatial_pattern_uses_curated_operation_and_domains_stay_unbound():
+def test_spatial_pattern_and_domains_require_their_own_curated_runtime():
     request = AnswerabilityRequest(
         family_id=9,
         question="spatial_pattern",
@@ -271,7 +271,27 @@ def test_spatial_pattern_uses_curated_operation_and_domains_stay_unbound():
     )
     assert result.status == "ready"
     assert result.execution_route == "tier_a"
-    assert RNA_QUESTIONS["spatial_domains"].curated_operation is None
+    assert RNA_QUESTIONS["spatial_domains"].curated_operation == "spatial_banksy"
+    domains = request.model_copy(update={"question": "spatial_domains"})
+    inputs = (
+        _measurement("gene_counts"),
+        coords,
+        _measurement("spatial_segmentation", slot="shapes/tissue"),
+    )
+    assert assess_answerability(domains, measurements=inputs).status == "unavailable"
+    assert (
+        assess_answerability(domains, measurements=inputs, runtime=runtime).status
+        == "unavailable"
+    )
+    banksy = runtime.model_copy(
+        update={"question": "spatial_domains", "operation_id": "spatial_banksy"}
+    )
+    assert (
+        assess_answerability(
+            domains, measurements=inputs, runtime=banksy
+        ).execution_route
+        == "tier_a"
+    )
 
 
 def test_ase_requires_exact_genotype_sample_and_variant_axes():

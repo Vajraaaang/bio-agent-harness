@@ -102,11 +102,43 @@ def seal_terminal(authority, db, row):
         raise OperationBlocked("plan_identity_mismatch")
 
 
+def _spatial_group_probabilities(raw):
+    refits = raw.get("lodo_refits", [])
+    if not isinstance(refits, list):
+        return None
+    rows = []
+    for fit in (raw, *refits):
+        if not isinstance(fit, dict):
+            return None
+        group = fit.get("group_fit", [])
+        if not isinstance(group, list):
+            return None
+        for row in group:
+            if not isinstance(row, dict) or not {"p", "q"} <= row.keys():
+                return None
+            rows.append({"p_value": row["p"], "q_value": row["q"]})
+    return rows
+
+
 def _json_probabilities(path):
     from devbench.core._hashing import decode_receipt_json
 
     raw = decode_receipt_json(read_bounded_file(path, 32 * 1024 * 1024))
     rows = raw.get("rows") if isinstance(raw, dict) else None
+    if isinstance(raw, dict) and raw.get("schema") == "devbench.spatial-svg/1":
+        rows = [
+            row
+            for section in raw["sections"]
+            for name in ("sparkx_unadjusted", "sparkx_depth_conditioned", "nnsvg")
+            for row in (section.get(name) or {}).values()
+        ]
+    elif (
+        isinstance(raw, dict)
+        and raw.get("schema") == "devbench.spatial-domains-deconv/1"
+    ):
+        rows = _spatial_group_probabilities(raw)
+        if rows is None:
+            return -1
     if (
         not isinstance(rows, list)
         or not rows
@@ -286,6 +318,9 @@ def publish(ctx, db, row, files, result, directory):
         if ctx.protected(sid, plan["session_roots"], db)
         else plan["data_classification"]
     )
+    from .registry_m4_spatial import publish_spatial_gate
+
+    publish_spatial_gate(ctx, db, plan, receipt, files)
     _publish_forensic_holds(db, plan, files)
     exploratory_ceiling = any(
         spec.get("exploratory_ceiling") for _, _, spec in files.values()

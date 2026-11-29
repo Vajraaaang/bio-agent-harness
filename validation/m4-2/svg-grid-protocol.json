@@ -1,0 +1,8 @@
+{
+  "schema":"devbench.m4-svg-grid-recovery/1",
+  "basis":"Published synthetic mirror integer-grid coordinates produced singular mixture crossproducts in the first fit recorded in svg-mixture-grid-failure.json. Prospective numerical recovery after that failed attempt; no estimated p-values existed in that attempt.",
+  "decision":"Before any expression fit, calculate all 11 SPARK-X location transforms (SPARK 1.1.1 transloc_func) and their intercept-centered crossproducts. If the projection is singular, retain missing estimates. If only nonlinear transforms are singular, use official SPARK::sparkx(option='single') projection on both tracks. Otherwise use the frozen 11-kernel mixture on both tracks. Never jitter observations or switch on gene-level outcomes.",
+  "singularity":"Any nonfinite matrix or norm-one reciprocal condition number <= machine double epsilon. Geometry-only route within each donor/section.",
+  "qualification":"The release 100x depth-null benchmark applies only to the observed 11-kernel mixture. Projection-only recovery on regular grids has L1 scope; it requires its own frozen null and power study.",
+  "clinical_release_allowed":false
+}

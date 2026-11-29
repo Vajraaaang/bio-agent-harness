@@ -107,6 +107,7 @@ def catalog():
     from .registry_m2_wave3 import wave3_kernels
     from .registry_m2_wave4 import wave4_kernels
     from .registry_m4_bulk import m4_kernels
+    from .registry_m4_spatial import spatial_kernels
 
     camera = obj(
         {
@@ -168,6 +169,7 @@ def catalog():
     )
     return {
         **_other_research_kernels(),
+        **spatial_kernels(),
         **m4_kernels(_BULK, _CELL),
         **wave2_kernels(
             _CELL,
@@ -240,9 +242,13 @@ def tier2_base_images():
 
 
 def _platform(image):
-    from devbench.engine.m4_images import BULK_PLATFORMS
+    from devbench.engine.m4_images import BULK_PLATFORMS, SPATIAL_PLATFORMS
 
-    return BULK_PLATFORMS.get(image) or pins.kernel_test_platform(image)
+    return (
+        SPATIAL_PLATFORMS.get(image)
+        or BULK_PLATFORMS.get(image)
+        or pins.kernel_test_platform(image)
+    )
 
 
 def registered_image_ids():
@@ -316,7 +322,17 @@ def select_image(
             if parameters["method"] == "majiq_v2"
             else set(BULK_PLATFORMS)
         )
-    if require_gpu:
+    if kernel_id == "spatial_deconvolution":
+        from devbench.engine.m4_images import installed_pins
+
+        cuda = installed_pins("spatial_cuda")
+        if require_gpu:
+            live &= cuda
+        elif parameters and parameters.get("method") == "rctd":
+            live -= cuda
+        else:
+            live -= cuda  # A GPU grant must be frozen before selecting a CUDA worker.
+    elif require_gpu:
         live &= set(pins.M2_CUDA_IMAGES.values()) | set(
             pins.M2_WAVE2_CUDA_IMAGES.values()
         )
@@ -328,8 +344,13 @@ def _image_backend(name):
     from rna_kernels.m2_contract import KERNEL_AXES
 
     from .registry_m4_bulk import NAMES
+    from .registry_m4_spatial import NAMES as spatial
 
-    return "mounted" if name in KERNEL_AXES or name in NAMES else "docker"
+    return (
+        "mounted"
+        if name in KERNEL_AXES or name in NAMES or name in spatial
+        else "docker"
+    )
 
 
 def _profile(mounted):
@@ -365,8 +386,9 @@ def _repository_row(ctx, name, kernel, live, include_schema):
             _image(ctx, kernel, live & set(pins.M2_CUDA_IMAGES.values())) is not None
         )
     from .registry_m4_bulk import discovery_details
+    from .registry_m4_spatial import discovery_details as spatial_details
 
-    extra = discovery_details(name, profile)
+    extra = discovery_details(name, profile) | spatial_details(name, profile, live)
     if (
         name in WAVE3_KERNELS
         or name in WAVE4_KERNELS

@@ -1,0 +1,101 @@
+{
+  "archive_sha256": "5e686df13b7fd268cd05d12f63fca3f41bd55f46a225f7ab3a23c6b071f8d7e2",
+  "classification": "synthetic",
+  "clinical_release_allowed": false,
+  "runs": {
+    "spatial_banksy": {
+      "claim_scope": "within_section_spatial_pattern",
+      "clinical_release_allowed": false,
+      "critic_audit": {
+        "critic_origin": "deterministic_verifier",
+        "findings": [
+          "VETO_UNASSESSED_LODO"
+        ],
+        "status": "flagged"
+      },
+      "image_id": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+      "limitations": [
+        "B8 numerical worker status executed. Execution evidence only."
+      ],
+      "lodo_refits": 20,
+      "lodo_scope": "whole-donor omission before spatial model fitting",
+      "n_donors": 20,
+      "n_sections": 28,
+      "plan_sha256": "e23c9263928fb66cc71d47ea7439b99ad4be04e7c16ee23b09dba3ec4fd6c95e",
+      "receipt_sha256": "44da0a90ad039334e6392933dca46b88ca6bb81813f432c665b2980c2f926637",
+      "status": "executed"
+    },
+    "spatial_deconvolution": {
+      "claim_scope": "within_section_spatial_pattern",
+      "clinical_release_allowed": false,
+      "critic_audit": {
+        "critic_origin": "deterministic_verifier",
+        "findings": [],
+        "status": "not_run"
+      },
+      "image_id": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+      "limitations": [
+        "B8 numerical worker status executed. Execution evidence only."
+      ],
+      "lodo_refits": 10,
+      "lodo_scope": "donor-level endpoint refit, fitted spot representation held fixed",
+      "n_donors": 10,
+      "n_sections": 30,
+      "plan_sha256": "e09fc61f31d56e2a3dc93367a766b0f650e831bd970704bb67e34a5e866beecf",
+      "receipt_sha256": "daf0bf54cc85a0376e69e67f2d9440c4dd1e1581e1e06e2137601f38dfefacc7",
+      "status": "executed"
+    },
+    "spatial_svg": {
+      "claim_scope": "within_section_spatial_pattern",
+      "clinical_release_allowed": false,
+      "critic_audit": {
+        "critic_origin": "deterministic_verifier",
+        "findings": [
+          "capture_depth_confounded"
+        ],
+        "status": "flagged"
+      },
+      "image_id": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+      "limitations": [
+        "B8 numerical worker status completed. Execution evidence only."
+      ],
+      "lodo_refits": 0,
+      "lodo_scope": null,
+      "n_donors": 1,
+      "n_sections": 1,
+      "plan_sha256": "8ef1fca7def4ccb05739f1a1d55c7ecbe27b20276bee84bbb2b791d9a5951416",
+      "receipt_sha256": "04cc84f6fac510308b251b00a813ab591ce885e68c29087c98d4f4efa397d1be",
+      "release_holds": [
+        {
+          "aim_id": "spatial-depth",
+          "aim_version": 1,
+          "gate": "claim_release_E6",
+          "kind": "scientific_review",
+          "subject_sha256": "4bb0e7676f8c4f845cce5fbb4801f57f561368161689ed8cd55c25df6cd323c7"
+        }
+      ],
+      "status": "completed"
+    },
+    "spatial_tissue_graph": {
+      "claim_scope": "within_section_spatial_pattern",
+      "clinical_release_allowed": false,
+      "critic_audit": {
+        "critic_origin": "deterministic_verifier",
+        "findings": [],
+        "status": "not_run"
+      },
+      "image_id": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+      "limitations": [
+        "B8 numerical worker status completed. Execution evidence only."
+      ],
+      "lodo_refits": 0,
+      "lodo_scope": null,
+      "n_donors": 1,
+      "n_sections": 1,
+      "plan_sha256": "4782a807c9e264c5bc219ec87ef3ec4b2b56f849dd7b0ce2b577eacb89298cdc",
+      "receipt_sha256": "18d0f528ce0151cc22c29c230f94afd34cc6a1aed4027208b178d9abadf930c8",
+      "status": "completed"
+    }
+  },
+  "schema": "devbench.m4-spatial-mounted-validation/1"
+}

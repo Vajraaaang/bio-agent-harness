@@ -82,7 +82,8 @@ def _design_frame(
     ]
     groups = design.get("batch_columns", [])
     columns = list(dict.fromkeys([unit, *names, *groups, *sample_columns]))
-    slot = "obs" if artifact["ref"]["format"] in {"h5ad", "h5mu"} else "default"
+    annotated = artifact["ref"]["format"] in {"h5ad", "h5mu", "spatialdata_zarr"}
+    slot = "obs" if annotated else "default"
     units = set()
     parent_maps = {name: {} for name in sample_columns}
     with table_source(ctx, artifact, slot, until, local_offline=internal) as source:
@@ -249,6 +250,19 @@ def _recommendations(ctx, args, axis, records):
             records
         ):
             continue
+        from .registry_m4_spatial import NAMES
+
+        if kernel["kernel_id"] in NAMES and not any(
+            r["detail"].get("spatialdata", {}).get("masks") for r in records
+        ):
+            continue
+        if kernel["kernel_id"] == "spatial_deconvolution" and not any(
+            r["detail"].get("source_format") == "h5ad"
+            and r["detail"].get("count_1_verified")
+            and "cell_type" in r["detail"]["axes"]["obs_columns"]
+            for r in records
+        ):
+            continue
         needs = kernel["required_representations"]
         assumptions = [f"Required representation: {n}." for n in needs]
         if needs and not set(needs) <= representations:
@@ -353,6 +367,9 @@ def _assess_scope(ctx, args, records, diagnostics, problem, missing):
 
         if not splice_measurements_present(records):
             missing.append("missing_splicing_measurements")
+    from .registry_m4_spatial import comparative_design_error
+
+    problem = problem or comparative_design_error(args, records)
     if not records:
         return problem, None
     count = (diagnostics or {}).get("biological_units_per_group") or {}

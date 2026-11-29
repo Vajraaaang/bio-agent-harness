@@ -176,6 +176,9 @@ def _settings(ctx, plan):
             and kernel["calibration_status"] != "calibrated_L2"
         ):
             raise OperationBlocked("scientific_refusal")
+        from .registry_m4_spatial import route_spatial_device
+
+        route_spatial_device(ctx, plan, request, kernel)
         _kernel_overrides(plan, kernel)
         params = kernel.get("parameter_schema")
         if params:
@@ -365,8 +368,9 @@ def _admit_input_purpose(plan, step, bound):
     ):
         raise OperationBlocked("scientific_refusal")
     from .registry_m4_bulk import admit_m4_plan
+    from .registry_m4_spatial import admit_spatial_plan
 
-    if admit_m4_plan(plan, kernel, bound):
+    if admit_spatial_plan(plan, kernel, bound) or admit_m4_plan(plan, kernel, bound):
         return True
     if name in KERNEL_AXES:
         for variant in (plan.get("sweep_spec") or {}).get("parameter_sets", [{}]):

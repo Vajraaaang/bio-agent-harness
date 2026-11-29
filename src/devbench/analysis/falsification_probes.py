@@ -56,7 +56,12 @@ def _assay(value):
 
 
 def applicable_probes(
-    *, phase: str, axis_b_class: str, assay: str, depth_imbalance: bool = False
+    *,
+    phase: str,
+    axis_b_class: str,
+    assay: str,
+    depth_imbalance: bool = False,
+    spatial_lodo: bool = False,
 ) -> set[str]:
     """The pre-fit set describes available diagnostics, not obligations on E2."""
     if axis_b_class not in _AXES or phase not in {"pre_fit", "post_fit"}:
@@ -64,7 +69,7 @@ def applicable_probes(
     if phase == "pre_fit":
         return {"FP-COMP", "FP-STAB"} if axis_b_class in {"B2", "B7"} else {"FP-COMP"}
     probes = {"FP-NULL"}
-    if axis_b_class in _LODO:
+    if axis_b_class in _LODO or (axis_b_class == "B8" and spatial_lodo):
         probes.add("FP-LODO")
     if axis_b_class in _AMBIENT and _assay(assay) in _SINGLE:
         probes.add("FP-AMBIENT")
@@ -686,6 +691,7 @@ def execute_probe(
         axis_b_class=axis_b_class,
         assay=data.get("assay", ""),
         depth_imbalance=True,
+        spatial_lodo=axis_b_class == "B8" and probe_id == "FP-LODO",
     )
     if (
         phase == "pre_fit"
@@ -709,6 +715,8 @@ def execute_probe(
     try:
         if probe_id == "FP-COMP" and phase == "pre_fit":
             metrics, holds, advisories = _retention(data, policy)
+        elif probe_id == "FP-DEPTH" and axis_b_class == "B8" and "sections" in data:
+            metrics, holds, advisories = _spatial_depth(data, policy)
         elif probe_id in {"FP-DEPTH", "FP-COMP"}:
             metrics, holds, advisories = _conditioned(
                 data, policy, depth=probe_id == "FP-DEPTH"
@@ -784,3 +792,103 @@ def s4_advisory(*, epistemic_state, phase, snapshots, researcher_continues=False
             "iterations": rank_agreement(snapshots),
         }
     )
+
+
+def _spatial_depth(data, policy):
+    """Evaluate collapse of matched gene calls within each section."""
+    fdr = _fdr(policy)
+    holds = []
+    missing = 0
+    tested = 0
+    seen = set()
+    for section in data["sections"]:
+        key = (_key(section["donor_id"]), _key(section["section_id"]))
+        if key in seen:
+            raise ValueError("duplicate spatial fit section")
+        seen.add(key)
+        before, after = (
+            section["sparkx_unadjusted"],
+            section["sparkx_depth_conditioned"],
+        )
+        rho = section["gene_depth_correlations"]
+        if not before or before.keys() != after.keys() or before.keys() != rho.keys():
+            raise ValueError("unmatched paired spatial feature family")
+        for gene, row in before.items():
+            left, right = row["q_value"], after[gene]["q_value"]
+            if left is None or right is None:
+                missing += 1
+                continue
+            tested += 1
+            if _prob(left) <= fdr and _prob(right) > fdr:
+                if rho[gene] is None:
+                    missing += 1
+                    continue
+                corr = _number(rho[gene])
+                if abs(corr) > 1:
+                    raise ValueError("invalid depth correlation")
+                if abs(corr) > 0.6:
+                    holds.append([*key, gene, corr])
+    _need(holds or (tested and not missing), "incomplete_spatial_depth_estimates")
+    return (
+        {
+            "lost_correlated_hits_preview": holds[:20],
+            "n_lost_correlated_hits": len(holds),
+            "n_missing": missing,
+            "n_tested": tested,
+        },
+        ["capture_depth_confounded"] if holds else [],
+        [],
+    )
+
+
+def spatial_probe_inputs(result):
+    """Extract paired section fits and whole-donor refits."""
+    if result.get("schema") == "devbench.spatial-svg/1":
+        return {"FP-DEPTH": {"sections": result["sections"]}}
+    if not result.get("group_fit"):
+        return {}
+    rep = result["replication"]
+    if not rep["group_comparison_eligible"]:
+        raise ValueError("comparative fit exceeds donor scope")
+    sections = rep["sections_by_donor"]
+
+    def rows(items):
+        return [
+            {
+                "feature_id": r["endpoint"],
+                "log2fc": r["effect"],
+                "p_value": r["p"],
+                "q_value": r["q"],
+                "dispersion": r["variance"],
+            }
+            for r in items
+        ]
+
+    refits = []
+    for fit in result["lodo_refits"]:
+        omitted = fit["omitted_donor"]
+        if sorted(fit["omitted_sections"]) != sorted(sections[omitted]):
+            raise ValueError("partial donor deletion")
+        refits.append(
+            {
+                "omitted_unit": omitted,
+                "unit_ids": fit["retained_donors"],
+                "rows": rows(fit["group_fit"]),
+            }
+        )
+    return {
+        "FP-LODO": {
+            "units": [{"unit_id": d, "arm": a} for d, a in rep["donor_arms"].items()],
+            "full": rows(result["group_fit"]),
+            "refits": refits,
+        }
+    }
+
+
+def spatial_probes(result):
+    return [
+        execute_probe(
+            probe, phase="post_fit", axis_b_class="B8", data=data, policy={"fdr": 0.05}
+        )
+        for probe, data in spatial_probe_inputs(result).items()
+    ]

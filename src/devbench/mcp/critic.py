@@ -303,7 +303,13 @@ def _scope(ctx, db, plan, aim):
     select_sha, baseline = _selection(db, plan, design.get("units_sha256"))
     declared = {p.explanation_id for p in aim.definition.competing_explanations}
     required = applicable_probes(
-        phase="post_fit", axis_b_class=axis, assay=assay, depth_imbalance=imbalance
+        phase="post_fit",
+        axis_b_class=axis,
+        assay=assay,
+        depth_imbalance=imbalance,
+        spatial_lodo=axis == "B8"
+        and len({r["unit_id"] for r in units}) >= 4
+        and bool((plan.get("review_design") or {}).get("contrast")),
     )
     planned = plan.get("probe_policy", {})
     primary_admitted = (

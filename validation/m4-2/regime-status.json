@@ -1,0 +1,47 @@
+{
+  "clinical_release_allowed": false,
+  "evidence_scope": "Synthetic complete-null error control only on the frozen jittered grid; no power or biological replication claim.",
+  "exploratory_projection_on_regular_grid": "uncalibrated_L1",
+  "methods": {
+    "moran_unadjusted": {
+      "nominal_fdr": 0.05,
+      "regime": "100x_capture_depth_complete_null_discontinuous_tissue",
+      "status": "uncalibrated_L1",
+      "studies": 1200,
+      "studies_with_false_calls": 1200,
+      "upper_confidence_bound": 1.0
+    },
+    "nnsvg": {
+      "nominal_fdr": 0.05,
+      "regime": "100x_capture_depth_complete_null_discontinuous_tissue",
+      "status": "uncalibrated_L1",
+      "studies": 1200,
+      "studies_with_false_calls": 1200,
+      "upper_confidence_bound": 1.0
+    },
+    "sparkx_depth_conditioned": {
+      "nominal_fdr": 0.05,
+      "regime": "100x_capture_depth_complete_null_discontinuous_tissue",
+      "status": "calibrated_L2",
+      "studies": 1200,
+      "studies_with_false_calls": 18,
+      "upper_confidence_bound": 0.026194736497072484
+    },
+    "sparkx_unadjusted": {
+      "nominal_fdr": 0.05,
+      "regime": "100x_capture_depth_complete_null_discontinuous_tissue",
+      "status": "uncalibrated_L1",
+      "studies": 1200,
+      "studies_with_false_calls": 1200,
+      "upper_confidence_bound": 1.0
+    }
+  },
+  "schema": "devbench.spatial-regime-status/1",
+  "source_sha256": {
+    "depth-nnsvg/depth-results.json": "8786a2fd7c7cc80707b68957be1d04470faee7081e51dcdc69cf13a33a5ab7c9",
+    "depth-nnsvg/recovery-custody.json": "38e7f479270b81b8e2b77b70bfb8ed14050881d5ab9dbaa647138031ce5d1ba4",
+    "depth-protocol-v2.json": "0ea2fdab8f4e84db7dd51e6231c3f1bc088c6e26cdaf69b052cc8e7ebb74aeec",
+    "release-worker-replay.json": "9d25adcb2cd49110cddc9dcf9451c0b3bec1eecfbdd41a8517a776c577544561",
+    "worker-images.json": "1e1f0f050601961a0d575eb4640a6b20e8c060fcf834173a1e8524728827e7f8"
+  }
+}

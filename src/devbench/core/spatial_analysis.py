@@ -12,6 +12,23 @@ from scipy.sparse import csr_matrix
 from scipy.spatial import cKDTree
 from scipy.special import ndtr
 
+from rna_kernels.spatial_graphs import build_tissue_graph as build_tissue_graph
+from rna_kernels.spatial_io import (
+    inspect_spatialdata as inspect_spatialdata,
+)
+from rna_kernels.spatial_io import (
+    read_spatial_inputs as read_spatial_inputs,
+)
+from rna_kernels.spatial_io import (
+    stage_spatial_inputs as stage_spatial_inputs,
+)
+from rna_kernels.spatial_io import (
+    stage_spatialdata as stage_spatialdata,
+)
+from rna_kernels.spatial_io import (
+    verify_spatial_stage as verify_spatial_stage,
+)
+
 from ._rna_solver_inputs import (
     Label,
     adjust_probabilities,
