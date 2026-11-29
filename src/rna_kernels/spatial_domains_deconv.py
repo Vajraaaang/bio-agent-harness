@@ -391,9 +391,10 @@ def _fit_contrast(
                 "status": "fitted" if p is not None else "degenerate_variance",
             }
         )
-    fitted = [row for row in rows if row["p"] is not None]
-    for row, q in zip(fitted, bh_adjust([row["p"] for row in fitted]), strict=True):
-        row["q"] = q
+    adjusted = bh_adjust([1.0 if row["p"] is None else row["p"] for row in rows])
+    for row, q in zip(rows, adjusted, strict=True):
+        if row["p"] is not None:
+            row["q"] = q
     return {
         "group_effect": dict(zip(keys, effects.tolist(), strict=True)),
         "group_fit": rows,

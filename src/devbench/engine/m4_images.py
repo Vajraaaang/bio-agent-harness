@@ -12,8 +12,8 @@ BULK_PLATFORMS = {
     AMD64_BULK_IMAGE: "linux/amd64",
 }
 
-SPATIAL_ARM = "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0"
-SPATIAL_AMD = "sha256:85aa957872ecbbca30e55725b483200d62ebf467d02cd578b29f6a8e8a1b1d61"
+SPATIAL_ARM = "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680"
+SPATIAL_AMD = "sha256:939a2d2a9de1f3e28013829c7ded73c2fe3c2453464ec74569ff24f61fc4d5f3"
 SPATIAL_PLATFORMS = {SPATIAL_ARM: "linux/arm64", SPATIAL_AMD: "linux/amd64"}
 
 UPSTREAM = {"nfcore_rnaseq": "nf-core/rnaseq", "nfcore_scrnaseq": "nf-core/scrnaseq"}

@@ -66,7 +66,7 @@ def test_uneven_sections_equal_donors_whole_donor_refits():
     stats_by_name = {r["endpoint"]: r for r in fit["group_fit"]}
     expected = stats.ttest_ind([0, 1, 2], [3, 4, 5], equal_var=False)
     assert stats_by_name["x"]["p"] == pytest.approx(expected.pvalue)
-    assert stats_by_name["x"]["p"] <= stats_by_name["x"]["q"] <= 1
+    assert stats_by_name["x"]["q"] == pytest.approx(min(1.0, 2 * expected.pvalue))
     assert stats_by_name["flat"]["p"] is None
     assert stats_by_name["flat"]["q"] is None
     json.dumps(fit, allow_nan=False)
@@ -178,3 +178,45 @@ def test_descriptive_never_fits_group_comparison():
     result = domain._replicated_fit(spots, {"weights": weights}, rep, True)
     assert "group_fit" not in result
     assert all("group_fit" not in refit for refit in result["lodo_refits"])
+
+
+@pytest.mark.parametrize(
+    "payload,status",
+    [
+        (
+            {
+                "group_fit": [{"p": 0.05, "q": 0.1}],
+                "lodo_refits": [{"group_fit": [{"p": 0, "q": 1}]}],
+            },
+            "verified",
+        ),
+        ({"lodo_refits": [{"group_fit": [{"p": 0.1, "q": 0.2}]}]}, "verified"),
+        ({}, "not_evaluated"),
+        ({"group_fit": [{"p": None, "q": None}], "lodo_refits": [{}]}, "not_evaluated"),
+        ({"group_fit": [{"p": 0.8, "q": 0.1}]}, "failed"),
+        (
+            {
+                "group_fit": [{"p": 0.1, "q": 0.2}],
+                "lodo_refits": [{"group_fit": [{"p": 0.1, "q": None}]}],
+            },
+            "failed",
+        ),
+        ({"lodo_refits": [{"group_fit": [{"p": None, "q": 0.2}]}]}, "failed"),
+        ({"group_fit": [{"p": 0}]}, "failed"),
+        ({"group_fit": [{"p": -1, "q": 1}]}, "failed"),
+        ({"group_fit": [{"p": 0, "q": 2}]}, "failed"),
+        ({"lodo_refits": {}}, "failed"),
+        ({"lodo_refits": [None]}, "failed"),
+        ({"group_fit": False}, "failed"),
+        ({"group_fit": [False]}, "failed"),
+    ],
+)
+def test_spatial_probability_bounds(tmp_path, payload, status):
+    from devbench.mcp.receipts import _probability_bounds
+
+    path = tmp_path / "result.json"
+    path.write_text(
+        json.dumps({"schema": "devbench.spatial-domains-deconv/1", **payload})
+    )
+    files = {"result": ({"kind": "table", "format": "json"}, path, {})}
+    assert _probability_bounds(files) == status

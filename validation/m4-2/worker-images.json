@@ -28,7 +28,7 @@
       },
       "base_image": "sha256:01cfa118b10edf0bdd06114fa769dc9c3886cf2edcff4b3cbe66c4ff07a619e9",
       "dockerfile_target": "giotto",
-      "image_id": "sha256:4d46d584de0a1a37c18dc0208b7449adca8a7cb51676cfc9172ba09692c6e046",
+      "image_id": "sha256:e0b231040415e1a05ca98cfcf3656000ccfdaec395321df0dcad9f9d5d04340d",
       "platform": "linux/arm64",
       "python_packages": {
         "pyarrow": "26.0.1",
@@ -41,7 +41,7 @@
         "rna_kernels/mounted_m4_spatial.py": "ffa968b40e1028d58a04c8c4ad98517761911c0b1446ff50a8850a327bc263e0",
         "rna_kernels/r/spatial_banksy_rctd.R": "5eb9b361ed7242ee3e36282a0061a803819071f64da9a2bf4e14a0c4fe8981b2",
         "rna_kernels/r/spatial_sparkx_nnsvg.R": "457e57024c4770b3aa47231c75307641684ab060b658970f63d09436a730d96a",
-        "rna_kernels/spatial_domains_deconv.py": "0f5bf279e8a11e47b6d9c4eb3acc4ac6644cd15e996203145873e1aea17fe61d",
+        "rna_kernels/spatial_domains_deconv.py": "911d3d7d38bd6052b6f96b19e68a11f92271d382e5fb91205c9223c11f32cd39",
         "rna_kernels/spatial_graphs.py": "4b627d25afc93f7db2e20f0859e78c2a95636983174c13d701acd681bc58a4d4",
         "rna_kernels/spatial_io.py": "43dd39857419ea11f88b2793d21609a408d49a8eff737988f2f0037800d862f0",
         "rna_kernels/spatial_svg.py": "2417294f5a67c45dad97963dafc34a9f2d1ef3f5ce7345cd2b3873cbb2b2c813"
@@ -59,7 +59,7 @@
       },
       "base_image": "sha256:175b7621f619b3de36bb6e3837ae2ba640b1e7d80cfc9beaa6f5f1f478868230",
       "dockerfile_target": "cpu",
-      "image_id": "sha256:85aa957872ecbbca30e55725b483200d62ebf467d02cd578b29f6a8e8a1b1d61",
+      "image_id": "sha256:939a2d2a9de1f3e28013829c7ded73c2fe3c2453464ec74569ff24f61fc4d5f3",
       "platform": "linux/amd64",
       "python_packages": {
         "pyarrow": "26.0.1",
@@ -72,7 +72,7 @@
         "rna_kernels/mounted_m4_spatial.py": "ffa968b40e1028d58a04c8c4ad98517761911c0b1446ff50a8850a327bc263e0",
         "rna_kernels/r/spatial_banksy_rctd.R": "5eb9b361ed7242ee3e36282a0061a803819071f64da9a2bf4e14a0c4fe8981b2",
         "rna_kernels/r/spatial_sparkx_nnsvg.R": "457e57024c4770b3aa47231c75307641684ab060b658970f63d09436a730d96a",
-        "rna_kernels/spatial_domains_deconv.py": "0f5bf279e8a11e47b6d9c4eb3acc4ac6644cd15e996203145873e1aea17fe61d",
+        "rna_kernels/spatial_domains_deconv.py": "911d3d7d38bd6052b6f96b19e68a11f92271d382e5fb91205c9223c11f32cd39",
         "rna_kernels/spatial_graphs.py": "4b627d25afc93f7db2e20f0859e78c2a95636983174c13d701acd681bc58a4d4",
         "rna_kernels/spatial_io.py": "43dd39857419ea11f88b2793d21609a408d49a8eff737988f2f0037800d862f0",
         "rna_kernels/spatial_svg.py": "2417294f5a67c45dad97963dafc34a9f2d1ef3f5ce7345cd2b3873cbb2b2c813"
@@ -90,7 +90,7 @@
       },
       "base_image": "sha256:01cfa118b10edf0bdd06114fa769dc9c3886cf2edcff4b3cbe66c4ff07a619e9",
       "dockerfile_target": "cpu",
-      "image_id": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+      "image_id": "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680",
       "platform": "linux/arm64",
       "python_packages": {
         "pyarrow": "26.0.1",
@@ -103,7 +103,7 @@
         "rna_kernels/mounted_m4_spatial.py": "ffa968b40e1028d58a04c8c4ad98517761911c0b1446ff50a8850a327bc263e0",
         "rna_kernels/r/spatial_banksy_rctd.R": "5eb9b361ed7242ee3e36282a0061a803819071f64da9a2bf4e14a0c4fe8981b2",
         "rna_kernels/r/spatial_sparkx_nnsvg.R": "457e57024c4770b3aa47231c75307641684ab060b658970f63d09436a730d96a",
-        "rna_kernels/spatial_domains_deconv.py": "0f5bf279e8a11e47b6d9c4eb3acc4ac6644cd15e996203145873e1aea17fe61d",
+        "rna_kernels/spatial_domains_deconv.py": "911d3d7d38bd6052b6f96b19e68a11f92271d382e5fb91205c9223c11f32cd39",
         "rna_kernels/spatial_graphs.py": "4b627d25afc93f7db2e20f0859e78c2a95636983174c13d701acd681bc58a4d4",
         "rna_kernels/spatial_io.py": "43dd39857419ea11f88b2793d21609a408d49a8eff737988f2f0037800d862f0",
         "rna_kernels/spatial_svg.py": "2417294f5a67c45dad97963dafc34a9f2d1ef3f5ce7345cd2b3873cbb2b2c813"

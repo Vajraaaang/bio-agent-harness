@@ -310,3 +310,63 @@ def test_nested_mirror_fits(control, cohort, name):
         )
     else:
         assert result["weights"] and result["cell2location_deferred_reason"]
+
+
+def test_registered_spatial_axes_support_comparative_design(control):
+    from devbench.engine.workflow_operations import OperationBlocked
+    from devbench.mcp._sources import deadline
+    from devbench.mcp.query import table_source
+    from devbench.mcp.review_evidence import design_evidence
+
+    data = synthetic_mirror("kuppe_2022")
+    plan = _plan(control, "spatial_banksy", data, {"comparative": True})
+    aid = plan["input_bindings"]["expression"]["artifact_id"]
+    sid = plan["session_id"]
+    design = {
+        "metadata_artifact_id": aid,
+        "formula": "~arm",
+        "biological_unit": "donor_id",
+        "contrast": {
+            "factor": "arm",
+            "numerator": "infarction",
+            "denominator": "control",
+        },
+        "forensics_verified": True,
+    }
+    answer = _ok(
+        control,
+        "check_answerability",
+        {
+            "session_id": sid,
+            "question_text": "Compare spatial domains across donor arms.",
+            "entry_point": "count_matrix",
+            "axis_b_class": "B8",
+            "assay": "spatial_transcriptomics",
+            "requested_scope": "exploratory",
+            "artifact_ids": [aid],
+            "design": design,
+            "candidate_kernels": ["spatial_banksy"],
+        },
+    )
+    assert answer["design_diagnostics"]["biological_units_per_group"] == {
+        "infarction": 16,
+        "control": 4,
+    }
+    plan["review_design"] = design
+    _ok(control, "freeze_analysis_plan", plan)
+    evidence, units = control.authority.daemon_read(
+        lambda db: design_evidence(control, db, plan)
+    )
+    assert evidence["design_identifiable"] and len(units) == 20
+    assert {(u["unit_id"], u["arm"]) for u in units} == {
+        (s["donor_id"], s["arm"]) for s in data[0]
+    }
+    record = control.artifact(sid, aid)
+    with table_source(control, record, "var", deadline()) as table:
+        assert list(table.rows([table.fields[0]], 2, 2)) == [(g,) for g in data[2][2:4]]
+    for slot in ("default", "X", "plot_sidecar"):
+        with (
+            pytest.raises(OperationBlocked, match="input_scope_violation"),
+            table_source(control, record, slot, deadline()),
+        ):
+            pass

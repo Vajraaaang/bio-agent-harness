@@ -176,10 +176,77 @@ def _project(names, sequence):
     return Table(names, rows, None)
 
 
+def _spatial_axis_table(view, slot, count, until):
+    import zarr
+
+    from devbench.core.zarr_expression_store import _check_array
+    from rna_kernels.spatial_io import _column
+
+    from .intake import _LocalArrayStore
+
+    for key, meta in view.metadata.items():
+        if key.startswith(slot + "/") and key.endswith("/.zarray"):
+            _check_array(meta)
+            if meta["dtype"] == "|O" and meta.get("filters") != [{"id": "vlen-utf8"}]:
+                raise ValueError("Unsupported spatial annotation codec")
+    axis = zarr.open_group(zarr.storage.KVStore(_LocalArrayStore(view)), mode="r")[slot]
+    index = axis.attrs["_index"]
+    names = [index, *axis.attrs["column-order"]]
+    if len(set(names)) != len(names) or not set(names) <= set(axis.keys()):
+        raise ValueError("Invalid spatial annotation header")
+    if any(map(clinical, names)):
+        raise OperationBlocked(PRIVATE)
+
+    def rows(columns, start=0, limit=None):
+        stop = count if limit is None else min(count, start + limit)
+        projected = []
+        for name in columns:
+            check_time(until)
+            if name not in names:
+                raise OperationBlocked(SCOPE)
+            values = _column(axis[name], 250_000)
+            if len(values) != count:
+                raise ValueError("Spatial annotation length differs from axis")
+            projected.append(map(_json_scalar, values[start:stop]))
+        return zip(*projected, strict=True)
+
+    return Table(names, rows, count)
+
+
+def _spatial_zarr_reader(ctx, record, slot, until, local_offline):
+    from ._sources import DirectoryInventory
+    from .intake import _artifact_path, _recheck, _spatial_table
+    from .intake_zarr import inspected_store
+
+    detail = record["detail"]
+    inventory = DirectoryInventory(_artifact_path(ctx, record), until)
+    if inventory.sha256 != (detail.get("source_sha256") or record["ref"]["sha256"]):
+        raise OperationBlocked("plan_identity_mismatch")
+    roots = (inventory.sha256, *inventory.member_sha256s)
+    allow_private = local_offline and ctx.offline_only
+    _recheck(ctx, record, roots, until, allow_private)
+    info = detail.get("spatialdata") or {}
+    if not info.get("count_table") or not info.get("counts_layer"):
+        raise OperationBlocked(SCOPE)
+    selected = _spatial_table(
+        inventory, {"table": info["count_table"], "counts_layer": info["counts_layer"]}
+    )
+    if selected is None:
+        raise OperationBlocked(SCOPE)
+    count = detail["axes"]["observations" if slot == "obs" else "features"]
+    if type(count) is not int or not 0 <= count <= 250_000:
+        raise OperationBlocked(QUOTA)
+    yield _spatial_axis_table(inspected_store(selected), slot, count, until)
+    _recheck(ctx, record, roots, until, allow_private)
+
+
 @contextmanager
 def table_source(ctx, record, slot, until, *, local_offline=False):
     _check_slot(record, slot)
     fmt = record["ref"]["format"]
+    if fmt == "spatialdata_zarr":
+        yield from _spatial_zarr_reader(ctx, record, slot, until, local_offline)
+        return
     with verify_artifact_file(
         ctx, record, until=until, allow_private=local_offline and ctx.offline_only
     ) as stream:
@@ -201,7 +268,7 @@ def _check_slot(record, slot):
     ref = record["ref"]
     fmt = ref["format"]
     detail = record.get("detail") or {}
-    if slot in {"obs", "var"} and fmt not in {"h5ad", "h5mu"}:
+    if slot in {"obs", "var"} and fmt not in {"h5ad", "h5mu", "spatialdata_zarr"}:
         raise OperationBlocked(SCOPE)
     raw = (
         ref["kind"] == "expression_matrix"
@@ -219,7 +286,7 @@ def _check_slot(record, slot):
         raise OperationBlocked(SCOPE)
     if slot == "plot_sidecar" and ref["kind"] != "plot_sidecar":
         raise OperationBlocked(SCOPE)
-    if fmt in {"h5ad", "h5mu"} and slot not in {"obs", "var"}:
+    if fmt in {"h5ad", "h5mu", "spatialdata_zarr"} and slot not in {"obs", "var"}:
         raise OperationBlocked(SCOPE)
 
 

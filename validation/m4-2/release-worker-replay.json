@@ -66,7 +66,7 @@
       "runtimes": {
         "source": {
           "blas_threads": 1,
-          "image_digest": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+          "image_digest": "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -78,7 +78,7 @@
         },
         "target": {
           "blas_threads": 1,
-          "image_digest": "sha256:85aa957872ecbbca30e55725b483200d62ebf467d02cd578b29f6a8e8a1b1d61",
+          "image_digest": "sha256:939a2d2a9de1f3e28013829c7ded73c2fe3c2453464ec74569ff24f61fc4d5f3",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -158,7 +158,7 @@
       "runtimes": {
         "source": {
           "blas_threads": 1,
-          "image_digest": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+          "image_digest": "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -170,7 +170,7 @@
         },
         "target": {
           "blas_threads": 1,
-          "image_digest": "sha256:85aa957872ecbbca30e55725b483200d62ebf467d02cd578b29f6a8e8a1b1d61",
+          "image_digest": "sha256:939a2d2a9de1f3e28013829c7ded73c2fe3c2453464ec74569ff24f61fc4d5f3",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -254,7 +254,7 @@
       "runtimes": {
         "source": {
           "blas_threads": 1,
-          "image_digest": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+          "image_digest": "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -266,7 +266,7 @@
         },
         "target": {
           "blas_threads": 1,
-          "image_digest": "sha256:85aa957872ecbbca30e55725b483200d62ebf467d02cd578b29f6a8e8a1b1d61",
+          "image_digest": "sha256:939a2d2a9de1f3e28013829c7ded73c2fe3c2453464ec74569ff24f61fc4d5f3",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -303,7 +303,7 @@
     }
   },
   "method_definition": "Unsigned spatial omnibus with no directional coefficient. Depth rho is a separate diagnostic.",
-  "primary_image": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+  "primary_image": "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680",
   "protocol_sha256": "0ea2fdab8f4e84db7dd51e6231c3f1bc088c6e26cdaf69b052cc8e7ebb74aeec",
   "runtime": [
     {
@@ -361,7 +361,7 @@
       "runtimes": {
         "source": {
           "blas_threads": 1,
-          "image_digest": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+          "image_digest": "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -373,7 +373,7 @@
         },
         "target": {
           "blas_threads": 1,
-          "image_digest": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+          "image_digest": "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -411,7 +411,7 @@
       "runtimes": {
         "source": {
           "blas_threads": 1,
-          "image_digest": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+          "image_digest": "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -423,7 +423,7 @@
         },
         "target": {
           "blas_threads": 1,
-          "image_digest": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+          "image_digest": "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -461,7 +461,7 @@
       "runtimes": {
         "source": {
           "blas_threads": 1,
-          "image_digest": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+          "image_digest": "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -473,7 +473,7 @@
         },
         "target": {
           "blas_threads": 1,
-          "image_digest": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+          "image_digest": "sha256:ddd737f4554c9e87f36ed60b1f28f93bd30e3405203a92c14137f71cecb30680",
           "package_versions": {
             "CompQuadForm": "1.4.4",
             "Matrix": "1.7.6",
@@ -493,6 +493,6 @@
     }
   },
   "scope": "Frozen study 0. Interpret architecture and emulation with worker-images.json.",
-  "target_image": "sha256:85aa957872ecbbca30e55725b483200d62ebf467d02cd578b29f6a8e8a1b1d61",
+  "target_image": "sha256:939a2d2a9de1f3e28013829c7ded73c2fe3c2453464ec74569ff24f61fc4d5f3",
   "worker_sha256": "457e57024c4770b3aa47231c75307641684ab060b658970f63d09436a730d96a"
 }

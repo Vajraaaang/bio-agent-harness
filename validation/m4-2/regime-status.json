@@ -41,7 +41,7 @@
     "depth-nnsvg/depth-results.json": "8786a2fd7c7cc80707b68957be1d04470faee7081e51dcdc69cf13a33a5ab7c9",
     "depth-nnsvg/recovery-custody.json": "38e7f479270b81b8e2b77b70bfb8ed14050881d5ab9dbaa647138031ce5d1ba4",
     "depth-protocol-v2.json": "0ea2fdab8f4e84db7dd51e6231c3f1bc088c6e26cdaf69b052cc8e7ebb74aeec",
-    "release-worker-replay.json": "ec4c27c0ff0f1513c9ad7e2b87544dde62bd3e1f1ab55beb86a8e05adf482dcb",
-    "worker-images.json": "c4f9bfc44745b0b1aa423bc5fa1e8bfbf634cb2bd6f155af29c80cc6847b196b"
+    "release-worker-replay.json": "9d25adcb2cd49110cddc9dcf9451c0b3bec1eecfbdd41a8517a776c577544561",
+    "worker-images.json": "1e1f0f050601961a0d575eb4640a6b20e8c060fcf834173a1e8524728827e7f8"
   }
 }

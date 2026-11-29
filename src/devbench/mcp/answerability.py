@@ -82,7 +82,8 @@ def _design_frame(
     ]
     groups = design.get("batch_columns", [])
     columns = list(dict.fromkeys([unit, *names, *groups, *sample_columns]))
-    slot = "obs" if artifact["ref"]["format"] in {"h5ad", "h5mu"} else "default"
+    annotated = artifact["ref"]["format"] in {"h5ad", "h5mu", "spatialdata_zarr"}
+    slot = "obs" if annotated else "default"
     units = set()
     parent_maps = {name: {} for name in sample_columns}
     with table_source(ctx, artifact, slot, until, local_offline=internal) as source:
