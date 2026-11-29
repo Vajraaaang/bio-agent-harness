@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "devharness"
 version = "0.5.0.dev0"
-description = "Memory-supervised temporal transcriptomics tools and deterministic agent benchmarks"
+description = "Review-gated MCP control plane, epistemic investigation graph, and local workbench for AI-assisted RNA-seq"
 readme = "README.md"
 requires-python = ">=3.13"
 license = {text = "MIT"}

@@ -30,11 +30,13 @@ before reading the matrix. [Frozen plan](kang-plan.json) · [Pseudobulk methods]
 | CD14+ monocyte support | 2,932 control cells, 2,765 stimulated cells, **8 of 8 eligible donor pairs** | Keep 16 donor-by-condition libraries for the revised fit. |
 | Capture-adjusted design | On the supported libraries, the local DevHarness design compiler reported rank **9 of 10** and a non-estimable condition contrast | Hold the capture-adjusted question. Revise the estimand to an exploratory association across the observed preparations. |
 
-MCP inspection of the original H5AD returned `local_workflow_unavailable`.
-The runner preserves the refusal, reads the original H5AD locally with
-AnnData, and obtains a DevHarness inspection receipt for the derived pseudobulk counts.
-The decision record binds the revision to the first plan and diagnostics.
-[Observed evidence](kang-evidence.json)
+The runner inspects both the source H5AD (via out-of-core HDF5 streaming) and
+the derived pseudobulk counts directly through `devbench mcp` `inspect_inputs`,
+while reading donor/cell support locally with AnnData for the pseudobulk fit.
+The decision record binds the revision to the first plan and diagnostics. The
+archived [observed evidence](kang-evidence.json) preserves the earlier
+walkthrough snapshot recorded when H5AD MCP inspection returned
+`local_workflow_unavailable`.
 
 ## Revised fit
 

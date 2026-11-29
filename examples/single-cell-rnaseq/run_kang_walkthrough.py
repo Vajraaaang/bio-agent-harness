@@ -26,6 +26,7 @@ from scipy.stats import false_discovery_control
 
 from devbench.core.contrast_design import DesignSpec, compile_contrast_design
 from devbench.core.count_profiles import CountProfile, CountProfiles, ProfileKey
+from devbench.daemon.ipc import stop_daemon
 
 PLAN = Path(__file__).resolve().with_name("kang-plan.json")
 DATA_SHA256 = "e6a5adac64dcdeb36eaba27db49b63e0c64bb0ed4a64c6705971506b41c39830"
@@ -46,19 +47,26 @@ def write_json(path, data):
 async def inspect_mcp(path, workspace, trace_path):
     request = {
         "inputs": [
-            {"path": str(path), "data_classification": "public", "role": "expression"}
+            {
+                "path": str(path),
+                "file_kind": "expression",
+                "data_classification": "public",
+            }
         ]
     }
     options = StdioServerParameters(
         command=sys.executable,
         args=[
+            "-I",
+            "-B",
             "-m",
             "devbench.platform.cli",
-            "plugin-mcp",
+            "mcp",
             "--input-root",
             str(path.parent),
             "--workspace",
             str(workspace),
+            "--no-auto-browser",
         ],
         env={
             key: os.environ[key]
@@ -66,11 +74,18 @@ async def inspect_mcp(path, workspace, trace_path):
             if key in os.environ
         },
     )
-    async with asyncio.timeout(60), stdio_client(options) as (reader, writer):
-        async with ClientSession(reader, writer) as client:
-            await client.initialize()
-            reply = await client.call_tool("inspect_rna_inputs", request)
-    result = reply.structuredContent
+    try:
+        async with asyncio.timeout(60), stdio_client(options) as (reader, writer):
+            async with ClientSession(reader, writer) as client:
+                await client.initialize()
+                reply = await client.call_tool("inspect_inputs", request)
+    finally:
+        if workspace.exists():
+            try:
+                stop_daemon(workspace)
+            except ValueError:
+                pass
+    result = dict(reply.structuredContent or {})
     write_json(
         trace_path,
         {"arguments": request, "is_error": reply.isError, "response": result},
@@ -83,7 +98,9 @@ async def inspect_mcp(path, workspace, trace_path):
     return {
         "status": "inspected",
         "sha256": item["sha256"],
-        "inspection_receipt_sha256": item["inspection_receipt_sha256"],
+        "format": item["format"],
+        "axes": item["axes"],
+        "count_1_forensics": item["count_1_forensics"],
     }
 
 
@@ -346,10 +363,7 @@ def run(path, output):
             output / "mcp-inspection.json",
         )
     )
-    if (
-        source_inspection["status"] == "held"
-        and source_inspection["reason"] != "local_workflow_unavailable"
-    ):
+    if source_inspection["status"] != "inspected":
         raise ValueError(f"Source inspection refused: {source_inspection['reason']}")
 
     adata = anndata.read_h5ad(path, backed="r")

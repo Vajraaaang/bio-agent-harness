@@ -11,29 +11,64 @@ from pathlib import Path
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from devbench.daemon.ipc import stop_daemon
+
 EXAMPLES = Path(__file__).resolve().parent
 
 
-def input_file(path: Path, role: str = "expression") -> dict:
-    return {"path": str(path), "role": role, "data_classification": "synthetic"}
+def input_file(path: Path, file_kind: str = "expression") -> dict:
+    return {
+        "path": str(path),
+        "file_kind": file_kind,
+        "data_classification": "synthetic",
+    }
 
 
 async def bulk(call, input_root: Path) -> dict:
     counts = input_file(input_root / "counts.csv")
     design = input_file(input_root / "design.csv", "metadata")
-    await call("inspect_rna_inputs", {"inputs": [counts, design]})
+    await call("inspect_inputs", {"inputs": [counts, design]})
+    counts_reg = await call(
+        "register_investigation_input",
+        {
+            "input": {**counts, "investigation_role": "primary_cohort"},
+            "representation_class": "count_1_raw_counts",
+            "provenance_declaration": {
+                "origin": "user_declaration",
+                "source": "synthetic bulk example",
+                "count_provenance": (
+                    "Integer synthetic counts generated for this example."
+                ),
+            },
+        },
+    )
+    design_reg = await call(
+        "register_investigation_input",
+        {
+            "session_id": counts_reg["session_id"],
+            "expected_revision": counts_reg["revision"],
+            "input": {**design, "investigation_role": "primary_cohort"},
+            "representation_class": "metadata_only",
+            "provenance_declaration": {
+                "origin": "user_declaration",
+                "source": "synthetic bulk example",
+            },
+        },
+    )
+    session_id = counts_reg["session_id"]
+    counts_art = counts_reg["artifact"]
+    design_art = design_reg["artifact"]
     answer = await call(
         "check_answerability",
         {
-            "request": {
-                "family_id": 1,
-                "question": "differential_expression",
-                "assay": "bulk_rna_seq",
-                "entry_point": "count_matrix",
-            },
-            "inputs": [counts, design],
-            "local_design": {
-                "metadata": design,
+            "session_id": session_id,
+            "question_text": "Differential expression between treated and control.",
+            "axis_b_class": "B1",
+            "assay": "bulk_rna_seq",
+            "entry_point": "count_matrix",
+            "artifact_ids": [counts_art["artifact_id"], design_art["artifact_id"]],
+            "design": {
+                "metadata_artifact_id": design_art["artifact_id"],
                 "formula": "~ condition + batch",
                 "contrast": {
                     "factor": "condition",
@@ -45,19 +80,31 @@ async def bulk(call, input_root: Path) -> dict:
             },
         },
     )
-    if answer["reason"] != "rank_deficient_or_confounded_design":
+    if (
+        answer["status"] != "refused"
+        or answer["epistemic_state"] != "E_ABSTAIN"
+        or set((answer.get("design_diagnostics") or {}).get("confounded_terms", []))
+        != {"condition", "batch"}
+    ):
         raise RuntimeError(f"Unexpected bulk design outcome ({answer['reason']})")
     plan = await call(
-        "plan_rna_workflow",
+        "freeze_analysis_plan",
         {
-            "operation": "matrix_audit",
+            "session_id": session_id,
+            "branch_id": "primary",
+            "epistemic_purpose": "qc_diagnostic",
             "objective": "Describe the stored synthetic bulk counts.",
-            "measurement": "non_umi_counts",
-            "inputs": [counts],
+            "plan_kind": "tier1_kernel",
+            "kernel": {"kernel_id": "matrix_audit", "version": "1", "parameters": {}},
+            "input_bindings": {
+                "expression": {
+                    key: counts_art[key] for key in ("artifact_id", "sha256")
+                }
+            },
         },
     )
     identity = {key: plan[key] for key in ("session_id", "plan_id", "plan_sha256")}
-    run = await call("execute_reviewed_plan", identity)
+    run = await call("submit_reviewed_run", identity)
     run_key = {key: run[key] for key in ("session_id", "run_id")}
     while run["status"] in {"queued", "running"}:
         await asyncio.sleep(0.5)
@@ -66,11 +113,17 @@ async def bulk(call, input_root: Path) -> dict:
         raise RuntimeError(
             f"Matrix audit ended with status {run['status']}. See trace.json."
         )
-    receipt = await call("get_execution_receipt", run_key)
+    receipt = await call("get_run_receipt", run_key)
     return {
-        "bulk_de": {"status": answer["status"], "reason": answer["reason"]},
+        "bulk_de": {
+            "status": answer["status"],
+            "reason": answer["reason"],
+            "epistemic_state": answer["epistemic_state"],
+            "design_diagnostics": answer["design_diagnostics"],
+        },
         "matrix_audit": {
             "status": run["status"],
+            "claim_tier": receipt["claim_tier"],
             "metrics": receipt["metrics"],
             "replay_bundle_sha256": receipt["replay_bundle_sha256"],
         },
@@ -123,29 +176,51 @@ def write_single_cell_fixture(input_root: Path) -> dict:
 
 
 async def single_cell(call, input_root: Path) -> dict:
-    inputs = [input_file(input_root / "cells.h5ad")]
-    await call("inspect_rna_inputs", {"inputs": inputs})
+    cells = input_file(input_root / "cells.h5ad")
+    await call("inspect_inputs", {"inputs": [cells]})
+    cells_reg = await call(
+        "register_investigation_input",
+        {
+            "input": {**cells, "investigation_role": "primary_cohort"},
+            "representation_class": "count_1_raw_counts",
+            "provenance_declaration": {
+                "origin": "user_declaration",
+                "source": "synthetic single-cell example",
+                "count_provenance": "Integer counts generated by this example.",
+            },
+        },
+    )
+    session_id = cells_reg["session_id"]
+    cells_art = cells_reg["artifact"]
     results = {}
-    for name, family, question in (
-        ("pseudobulk", 1, "differential_cell_state"),
-        ("composition", 3, "compositional_abundance"),
+    for name, axis_b_class, question in (
+        (
+            "pseudobulk",
+            "B1",
+            "Differential cell state between treated and control across donors.",
+        ),
+        (
+            "composition",
+            "B3",
+            "Compositional abundance differences between treated and control.",
+        ),
     ):
         answer = await call(
             "check_answerability",
             {
-                "request": {
-                    "family_id": family,
-                    "question": question,
-                    "assay": "single_cell_rna_seq",
-                    "entry_point": "annotated_object",
-                },
-                "inputs": inputs,
-                "measurement": "umi_counts",
-                "count_provenance": "Integer counts generated by this example.",
-                "counts_layer": "counts",
+                "session_id": session_id,
+                "question_text": question,
+                "axis_b_class": axis_b_class,
+                "assay": "single_cell_rna_seq",
+                "entry_point": "annotated_object",
+                "artifact_ids": [cells_art["artifact_id"]],
             },
         )
-        results[name] = {key: answer[key] for key in ("status", "reason")}
+        results[name] = {
+            "status": answer["status"],
+            "reason": answer["reason"],
+            "epistemic_state": answer["epistemic_state"],
+        }
     return results
 
 
@@ -160,13 +235,16 @@ async def demo(scenario: str, output: Path) -> dict:
     options = StdioServerParameters(
         command=sys.executable,
         args=[
+            "-I",
+            "-B",
             "-m",
             "devbench.platform.cli",
-            "plugin-mcp",
+            "mcp",
             "--input-root",
             str(input_root),
             "--workspace",
             str(workspace),
+            "--no-auto-browser",
         ],
         env={
             key: os.environ[key]
@@ -210,6 +288,11 @@ async def demo(scenario: str, output: Path) -> dict:
         (output / "trace.json").write_text(
             json.dumps(trace, indent=2) + "\n", encoding="utf-8"
         )
+        if workspace.exists():
+            try:
+                stop_daemon(workspace)
+            except ValueError:
+                pass
 
 
 def main() -> None:

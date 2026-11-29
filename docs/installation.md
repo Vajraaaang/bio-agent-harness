@@ -29,17 +29,20 @@ For a separately installed system or Conda Python, the plugin configurator can c
 ## Numerical runtimes
 
 The Python runtime supports input inspection, design checks, matrix audits,
-and the local Python solvers. Some workflows require a digest-pinned kernel
-image or staged analysis runtime. Use a configured local container engine and
-an image accepted by the matching operation, such as the bulk, single-cell, or
-scCODA kernel. Pass the full image ID with `--mounted-image-id` where the entry
-point supports it. Follow the runtime diagnostic if a plan reports the
-required route as unavailable. [Kernel build definitions](../containers/rna-kernel-2.0) · [Workflow prerequisites](capabilities.md)
+and pure-Python Tier 1 solvers. Containerized Tier 1 R/Python kernels and the
+Tier 2 exploratory sandbox use a configured local container backend (**Docker**,
+**Podman**, or **Apptainer**) with digest-pinned images (`--mounted-image-id`
+where supported). Follow the runtime diagnostic returned by `check_answerability`
+or `inspect_runtime_capabilities` if a required image or package is absent.
+[RNA kernel image](../containers/rna-kernel-2.0) · [Native NB image](../containers/native-nb) · [Exploratory sandbox](../containers/exploratory-science) · [Workflow prerequisites](capabilities.md)
 
-## Local Workbench
+## Workspace daemon, approval, and Workbench
 
-Use the same input root and workspace as MCP when opening a shared
-investigation. Start the loopback application after the SQLite check.
+The STDIO `devbench mcp` entry point attaches to a workspace-scoped
+`devbench daemon` (owner-only socket and SQLite WAL ledger). Routes that require
+human sign-off hold at Critic Gate 1 until approved via `devbench approve` or
+the local Workbench Studio. Start the loopback Workbench against the same input
+root and workspace after the SQLite check:
 
 ```sh
 mkdir -p "$repo/results/mcp-quickstart"
