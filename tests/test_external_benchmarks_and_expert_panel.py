@@ -225,6 +225,26 @@ def test_reliability_uses_original_votes_and_requires_complete_dispute_resolutio
     assert not adjudicate_panel(_panel(data)).adjudicated
 
 
+def test_three_primary_reviewers_require_whole_panel_agreement():
+    data = external_fixture(6)
+    study, run = _study(data)
+    reviewers = study["panel"]["reviewers"]
+    reviewers.append({**reviewers[0], "person_id": "synthetic-D"})
+    majority = {dim: (1 if i % 2 == 0 else 5) for i, dim in enumerate(RUBRIC)}
+    dissent = {dim: 6 - score for dim, score in majority.items()}
+    ballots = run["panel"]
+    for person, scores in (
+        ("synthetic-A", majority), ("synthetic-B", majority), ("synthetic-D", dissent)
+    ):
+        ballots["reviewers"][person] = {"scores": {"case-01": scores}}
+    ballots["resolution"] = {"scores": {"case-01": majority}}
+
+    panel = adjudicate_panel(_panel(data))
+    assert panel.alpha_ordinal is not None and panel.alpha_ordinal < 0.70
+    assert panel.quadratic_kappa is None
+    assert panel.reliable is panel.adjudicated is False
+
+
 def test_poor_substantive_rubric_scores_cannot_pass_on_agreement():
     data = external_fixture(6)
     _, run = _study(data)

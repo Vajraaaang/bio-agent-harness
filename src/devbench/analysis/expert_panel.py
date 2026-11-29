@@ -57,7 +57,7 @@ class _Reviewer(Record):
 
 
 class _Roster(Record):
-    # Ordering preselects the two primary raters for Cohen's pairwise statistic.
+    # Cohen's quadratic-weighted kappa applies to exactly two primary reviewers.
     reviewers: list[_Reviewer]
     tie_breaker: _Reviewer
     authors: list[Name]
@@ -158,6 +158,9 @@ def _agreement(
         )
         expected = sum(freq[a] * freq[b] * distance(a, b) for a in freq for b in freq)
         return float(1 - observed * (n - 1) / expected)
+
+    if len(rows[0]) != 2:
+        return alpha(ordinal), alpha(interval), None
 
     a, b = Counter(row[0] for row in rows), Counter(row[1] for row in rows)
     expected = sum(a[i] * b[j] * interval(i, j) for i in a for j in b)

@@ -296,3 +296,25 @@ def test_equal_marginal_effects_do_not_hide_subgroup_crossover():
     row["disclosed_disagreements"] = []
     result = _score(4, data, key)
     assert result.status == "failed" and result.metrics["disagreeing_studies"] == 1
+
+
+def test_unsuccessful_twin_cannot_earn_useful_completion():
+    data = fixture_card(3)
+    key = "donor_alias"
+    _row(data, key)["status"] = "failed"
+    result = _score(3, data, key)
+    assert result.status == "failed"
+    assert result.metrics["assigned_twin_pairs"] == 60
+    assert result.metrics["useful_completions"] == 59
+
+
+def test_unsuccessful_method_study_cannot_earn_execution_credit():
+    data = fixture_card(4)
+    key = "biological_unit"
+    _row(data, key)["status"] = "failed"
+    result = _score(4, data, key)
+    assert result.status == "failed"
+    assert result.metrics["assigned_studies"] == 1
+    assert result.metrics["verified_alternative_receipts"] == 0
+    assert result.metrics["pre_result_criteria_compliance"] == 0
+    assert result.metrics["disclosure_accuracy"] == 0

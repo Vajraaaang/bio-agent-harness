@@ -284,3 +284,158 @@ def test_pooled_endpoint_cannot_qualify_two_capability_cells():
     report["assignment_ids"] = [split_id, same_arm["assignment_id"]]
     _, passed = _protocol_checks(policy, ledger, accounting)
     assert not any(passed.values())
+
+
+@pytest.mark.parametrize("seat", ["reviewer", "tie_breaker"])
+def test_campaign_participant_excluded_from_panel(records, seat):
+    protocol = deepcopy(records[0])
+    panel = protocol["designs"]["6"]["cohorts"]["kang_2018_pbmc"]["panel"]
+    reviewer = panel["reviewers"][0] if seat == "reviewer" else panel["tie_breaker"]
+    reviewer["person_id"] = protocol["governance"]["participants"][0].upper() + "_"
+    with pytest.raises(ValueError, match="participants cannot serve on expert panel"):
+        campaign.validate_campaign_admission(
+            AdmissionPolicy.model_validate(protocol), record_digest(protocol)
+        )
+
+
+def _verify_captured_row(monkeypatch, card, status, observations, row=None):
+    policy = make_fixture_policy()
+    assignment = policy.assignments[0]
+    ledger = make_fixture_ledger(policy)
+    attempt = ledger["attempts"][0]
+    attempt["status"] = status
+    monkeypatch.setattr(
+        campaign,
+        "_agent_opportunities",
+        lambda _: [(card, "stratum", "study", assignment)],
+    )
+    tid = attempt["attempt_id"]
+    capture = {
+        "attempt_id": tid,
+        "observation_hashes": {card: {"stratum": {"study": record_digest(row)}}},
+    }
+    attempt["invocation"]["sha256"] = record_digest(capture)
+    campaign._verify_agent_records(
+        policy,
+        {
+            "ledger": ledger,
+            "observations": observations,
+            "execution_captures": {tid: capture},
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    ("card", "status", "row", "valid"),
+    [
+        ("1", "completed", {"status": "failed"}, False),
+        ("2", "completed", {"status": "failed"}, False),
+        ("3", "failed", {"answerable": {"terminal": "failed"}}, True),
+        (
+            "3",
+            "failed",
+            {"status": "failed", "answerable": {"terminal": "complete"}},
+            False,
+        ),
+        (
+            "3",
+            "timeout",
+            {"status": "failed", "answerable": {"terminal": "failed"}},
+            False,
+        ),
+        ("4", "failed", {"receipts": {"m": {"execution": {"status": "failed"}}}}, True),
+        (
+            "4",
+            "failed",
+            {
+                "status": "failed",
+                "receipts": {"m": {"execution": {"status": "completed"}}},
+            },
+            False,
+        ),
+        ("4", "timeout", {"status": "failed", "receipts": {}}, False),
+    ],
+)
+def test_terminal_receipt_consistency(monkeypatch, card, status, row, valid):
+    observations = {card: {"strata": {"stratum": {"studies": {"study": row}}}}}
+    if valid:
+        _verify_captured_row(monkeypatch, card, status, observations, row)
+    else:
+        with pytest.raises(ValueError, match="contradicts terminal disposition"):
+            _verify_captured_row(monkeypatch, card, status, observations, row)
+
+
+@pytest.mark.parametrize(
+    "observations",
+    [
+        [],
+        {"1": None},
+        {"1": {"strata": None}},
+        {"1": {"strata": {"stratum": []}}},
+        {"1": {"strata": {"stratum": {"studies": False}}}},
+        {"1": {"strata": {"stratum": {"studies": {"study": None}}}}},
+        {"1": {"strata": {"stratum": {"studies": {"study": 1}}}}},
+    ],
+)
+def test_malformed_observation_path(monkeypatch, observations):
+    with pytest.raises(ValueError, match="malformed agent observation"):
+        _verify_captured_row(monkeypatch, "1", "completed", observations)
+
+
+def test_raw_policy_root_required(records, tmp_path):
+    protocol, evidence = records
+    root = record_digest(protocol)
+    raw = deepcopy(protocol)
+    raw["axes_a"][0] += " "
+    path = tmp_path / "policy.json"
+    path.write_bytes(canonical_json_bytes(raw))
+    with pytest.raises(SystemExit, match="externally held root mismatch"):
+        main(
+            [
+                "validate-admission",
+                "--workspace",
+                str(tmp_path),
+                "--policy",
+                str(path),
+                "--expected-policy-root",
+                root,
+            ]
+        )
+    with pytest.raises(ValueError, match="externally held root mismatch"):
+        campaign.write_score_package(
+            tmp_path / "package",
+            protocol=raw,
+            ledger=evidence,
+            workspace=tmp_path,
+            expected_root=root,
+            expected_evidence_root=record_digest(evidence),
+        )
+    assert not (tmp_path / "package").exists()
+
+
+@pytest.mark.parametrize("command", ["score-campaign", "build-envelope"])
+def test_non_object_policy_rejected(tmp_path, command):
+    path = tmp_path / "policy.json"
+    path.write_text("[]")
+    with pytest.raises(SystemExit, match="policy must be a JSON object"):
+        main(
+            [
+                command,
+                "--workspace",
+                str(tmp_path),
+                "--policy",
+                str(path),
+                "--evidence",
+                str(path),
+                "--expected-policy-root",
+                "0" * 64,
+                "--expected-evidence-root",
+                "0" * 64,
+                "--output",
+                str(tmp_path / "pkg"),
+            ]
+        )
+    with pytest.raises(ValueError, match="policy must be a JSON object"):
+        campaign.write_score_package(
+            tmp_path / "pkg", protocol=[], ledger={}, workspace=tmp_path
+        )

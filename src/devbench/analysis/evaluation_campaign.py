@@ -106,6 +106,38 @@ def _verify_exposure_history(row, assignment, attempts):
         )
 
 
+def _agent_observation(observations, card, name, sid):
+    node = observations
+    for key in (card, "strata", name, "studies", sid):
+        if not isinstance(node, dict):
+            raise ValueError("malformed agent observation")
+        if key not in node:
+            return None
+        node = node[key]
+    if not isinstance(node, dict):
+        raise ValueError("malformed agent observation")
+    return node
+
+
+def _matches_terminal(card, row, status):
+    if card in ("1", "2"):
+        return row.get("status") == status
+    if "status" in row and row["status"] != status:
+        return False
+    if status == "completed":
+        return True
+    if card == "3":
+        answer = row.get("answerable")
+        return isinstance(answer, dict) and answer.get("terminal") != "complete"
+    receipts = row.get("receipts", {})
+    return isinstance(receipts, dict) and not any(
+        isinstance(receipt, dict)
+        and isinstance(receipt.get("execution"), dict)
+        and receipt["execution"].get("status") == "completed"
+        for receipt in receipts.values()
+    )
+
+
 def _verify_agent_records(policy, evidence):
     observations = evidence["observations"]
     ledger = evidence["ledger"]
@@ -117,16 +149,10 @@ def _verify_agent_records(policy, evidence):
     expected: dict[str, dict] = defaultdict(dict)
     for card, name, sid, assignment in _agent_opportunities(policy):
         attempt = attempts[ends[assignment.assignment_id]]
-        row = (
-            observations.get(card, {})
-            .get("strata", {})
-            .get(name, {})
-            .get("studies", {})
-            .get(sid)
-        )
+        row = _agent_observation(observations, card, name, sid)
         if row is None:
             continue  # Scorers retain the assigned opportunity and withhold the gate.
-        if attempt["status"] != "completed" and row.get("status") != attempt["status"]:
+        if not _matches_terminal(card, row, attempt["status"]):
             raise ValueError("scorecard observation contradicts terminal disposition")
         if card == "1":
             _verify_exposure_history(row, assignment, attempts)
@@ -148,6 +174,19 @@ def _verify_agent_records(policy, evidence):
             raise ValueError("scorecard output lacks matching runtime invocation")
 
 
+def _check_panel_participants(design, participants):
+    from .expert_panel import _identity
+
+    excluded = {_identity(person) for person in participants}
+    for cohort in design["cohorts"].values():
+        panel = cohort["panel"]
+        if any(
+            _identity(r["person_id"]) in excluded
+            for r in (*panel["reviewers"], panel["tie_breaker"])
+        ):
+            raise ValueError("participants cannot serve on expert panel")
+
+
 def validate_campaign_admission(
     policy: AdmissionPolicy, expected_root: str, ledger: dict | None = None
 ) -> None:
@@ -164,7 +203,11 @@ def validate_campaign_admission(
             design: dict[str, Any] = data.design
             cells = [s["cell"] for s in design["strata"].values()]
         else:
-            (validate_external_design if number == 5 else validate_thesis_design)(data)
+            if number == 5:
+                validate_external_design(data)
+            else:
+                validate_thesis_design(data)
+                _check_panel_participants(data.design, policy.governance.participants)
             cells = [data.design]
         if any(
             c["axis_a"] not in policy.axes_a or c["axis_b"] not in policy.axes_b
@@ -261,6 +304,12 @@ def _publish_fresh(output: Path, members: dict[str, bytes]) -> None:
         os.close(lock)
 
 
+def _policy_at_root(protocol, expected_root):
+    if v1.record_digest(protocol) != expected_root:
+        raise ValueError("externally held root mismatch")
+    return AdmissionPolicy.model_validate(protocol)
+
+
 def write_score_package(
     output,
     *,
@@ -270,12 +319,14 @@ def write_score_package(
     expected_root=None,
     expected_evidence_root=None,
 ):
+    if not isinstance(protocol, dict):
+        raise ValueError("policy must be a JSON object")
     if protocol.get("format") != "devbench.six-scorecard-policy/1":
         return v1.write_score_package(
             output, protocol=protocol, ledger=ledger, workspace=workspace
         )
     path = v1._fresh(output, workspace)
-    policy = AdmissionPolicy.model_validate(protocol)
+    policy = _policy_at_root(protocol, expected_root)
     envelope = score_campaign(
         policy,
         ledger,
@@ -412,8 +463,10 @@ def main(argv=None) -> int:
             )
         else:
             protocol = read(args.policy)
+            if not isinstance(protocol, dict):
+                raise ValueError("policy must be a JSON object")
             if args.command == "validate-admission":
-                policy = AdmissionPolicy.model_validate(protocol)
+                policy = _policy_at_root(protocol, args.expected_policy_root)
                 validate_campaign_admission(policy, args.expected_policy_root)
                 result = {
                     "admission": "admitted",

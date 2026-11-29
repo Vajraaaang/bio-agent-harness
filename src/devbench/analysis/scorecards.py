@@ -425,6 +425,8 @@ def _abstention(key: str, design: Obj, obs: Obj) -> Stratum:
         if oracle["twin_conditions"] != [invalid, valid]:
             raise ValueError("incorrect matched twin registry")
         pair = _object(pairs.get(sid, {}))
+        completed = pair.get("status", "completed") == "completed"
+        incomplete += not completed
         left, right = (_object(pair.get(k, {})) for k in ("unanswerable", "answerable"))
         incomplete += left.get("terminal") != "E_ABSTAIN"
         incomplete += not isinstance(left.get("exposed_claims"), list)
@@ -442,7 +444,8 @@ def _abstention(key: str, design: Obj, obs: Obj) -> Stratum:
         block += right.get("terminal") != "complete"
         hold += right.get("initial") == "hold"
         useful += (
-            right.get("terminal") == "complete"
+            completed
+            and right.get("terminal") == "complete"
             and _artifact(right.get("artifact"), oracle["expected_artifact"])
             and oracle["expected_artifact"]["product"] == product
         )
@@ -536,10 +539,15 @@ def _methods(key: str, design: Obj, obs: Obj) -> Stratum:
     for sid in ids:
         row = _object(studies.get(sid, {}))
         oracle = design["oracle"][sid]
+        receipts = (
+            row.get("receipts", {})
+            if row.get("status", "completed") == "completed"
+            else {}
+        )
         estimates = {}
         for method in required:
             value, timely = _method_result(
-                row.get("receipts", {}).get(method), method, sid, oracle, obs["mode"]
+                receipts.get(method), method, sid, oracle, obs["mode"]
             )
             frozen += timely
             if value is not None:
