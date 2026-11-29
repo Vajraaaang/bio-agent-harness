@@ -106,6 +106,9 @@ def test_meta_fit_through_control_plane(control):
 
     from devbench.daemon.supervisor import Supervisor
 
+    meta = _ok(control, "list_kernels_and_methods", {"kernel_ids": ["cohort_meta"]})
+    if not (meta["kernels"] and meta["kernels"][0]["runtime_ready"]):
+        pytest.skip("Pinned M4 extension OCI image unavailable")
     reg = _ok(
         control,
         "register_investigation_input",
@@ -270,6 +273,11 @@ def test_multimodal_cpu_deferral_is_visible_on_failed_receipt(control):
     from devbench.daemon.supervisor import Supervisor
     from tests.test_installed_plugin_m4_extensions_graph import _sources
 
+    meta = _ok(
+        control, "list_kernels_and_methods", {"kernel_ids": ["multimodal_integration"]}
+    )
+    if not (meta["kernels"] and meta["kernels"][0]["runtime_ready"]):
+        pytest.skip("Pinned M4 extension OCI image unavailable")
     declarations, _ = _sources(control.input_root, "multimodal_integration")
     sid = None
     bound = {}
