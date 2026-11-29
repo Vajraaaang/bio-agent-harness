@@ -128,9 +128,18 @@ class _LocalArrayStore(Mapping):
         path = scoped_path(self.tree.path, physical)
         sha = self.tree.array_chunks[key]
         with pinned_file(path, self.tree.until, expected=sha) as (stream, _, size):
-            if size > 32 * BLOCK:
+            part = getattr(self.tree, "chunk_slices", {}).get(key)
+            if part is None:
+                start, length = 0, size
+            else:
+                start, length = part
+            if length > 32 * BLOCK:
                 raise OperationBlocked(QUOTA)
-            return stream.read()
+            stream.seek(start)
+            data = stream.read(length)
+            if len(data) != length:
+                raise OperationBlocked("plan_identity_mismatch")
+            return data
 
     def __iter__(self):
         return iter(self.tree.array_chunks.keys() | self.tree.metadata.keys())
@@ -311,7 +320,7 @@ def _soma_profile(tree):
     )
 
 
-def _spatial_table(tree):
+def _spatial_table(tree, selection=None):
     tables = {
         key.split("/")[1]
         for key in tree.metadata
@@ -319,26 +328,44 @@ def _spatial_table(tree):
         and len(key.split("/")) > 3
         and key.split("/")[2] == "X"
     }
+    if selection:
+        tables &= {selection["table"]}
     if len(tables) != 1:
         return None
     prefix = "tables/" + next(iter(tables)) + "/"
+    layer = (selection or {}).get("counts_layer", "X")
+
+    def project(inventory):
+        result = {}
+        for key, value in inventory.items():
+            if not key.startswith(prefix):
+                continue
+            key = key[len(prefix) :]
+            if layer != "X":
+                if key.startswith("X/"):
+                    continue
+                if key.startswith("layers/" + layer + "/"):
+                    key = "X/" + key[len("layers/" + layer + "/") :]
+            result[key] = value
+        return result
+
+    chunks = project(tree.array_chunks)
+    paths = {}
+    if layer != "X":
+        paths = {
+            k: "layers/" + layer + "/" + k[2:] for k in chunks if k.startswith("X/")
+        }
     return SimpleNamespace(
         path=tree.path / prefix,
         until=tree.until,
-        array_chunks={
-            k[len(prefix) :]: v
-            for k, v in tree.array_chunks.items()
-            if k.startswith(prefix)
-        },
-        metadata={
-            k[len(prefix) :]: v
-            for k, v in tree.metadata.items()
-            if k.startswith(prefix)
-        },
+        sha256=tree.sha256,
+        metadata=project(tree.metadata),
+        array_chunks=chunks,
+        chunk_paths=paths,
     )
 
 
-def _directory_profile(tree, fmt, layers, hidden):
+def _directory_profile(tree, fmt, layers, hidden, selection=None):
     if tree.clinical or hidden:
         return axes(), unassessed(), True, True
     if fmt == "10x_mtx":
@@ -353,7 +380,7 @@ def _directory_profile(tree, fmt, layers, hidden):
     if any(_sensitive_metadata(meta) for meta in tree.metadata.values()):
         return axes(), unassessed(), True, True
     if fmt == "spatialdata_zarr":
-        tree = _spatial_table(tree)
+        tree = _spatial_table(tree, selection)
         if tree is None:
             return (
                 axes(),
@@ -467,7 +494,8 @@ def _file_details(stream, sha, hidden, path, fmt, kind, layers, until):
     return details, donor
 
 
-def _inspect(ctx, entry, layers, until, *, admit):
+def _inspect(ctx, entry, layers, until, *, admit, selection=None):
+    spatial = None
     donor = None
     species_scope = None
     hidden = _known_private(ctx.input_root, entry)
@@ -483,7 +511,15 @@ def _inspect(ctx, entry, layers, until, *, admit):
         tainted = member_custody(ctx, members, until)
         hidden = hidden or tainted or ctx.protected(digests=(sha,))
         fmt = _store_format(tree, hidden or tree.clinical)
-        details = _directory_profile(tree, fmt, layers, hidden)
+        details = _directory_profile(tree, fmt, layers, hidden, selection)
+        if fmt == "spatialdata_zarr" and not hidden and not details[2]:
+            from .intake_zarr import spatial_metadata
+
+            spatial = spatial_metadata(
+                tree,
+                _spatial_table(tree, selection),
+                (selection or {}).get("counts_layer", "X"),
+            )
         if (
             fmt == "zarr"
             and not hidden
@@ -513,6 +549,7 @@ def _inspect(ctx, entry, layers, until, *, admit):
         raise OperationBlocked(PRIVATE)
     return (
         {
+            **({"spatialdata": spatial} if spatial and label in PUBLIC else {}),
             **({"species_scope": species_scope} if admit else {}),
             "canonical_path": str(path),
             "format": fmt,
@@ -557,7 +594,14 @@ def _manifest_ref(profile):
 
 def register_investigation_input(ctx, args):
     entry = args["input"]
-    profile, expression, members = _inspect(ctx, entry, True, deadline(), admit=True)
+    profile, expression, members = _inspect(
+        ctx,
+        entry,
+        True,
+        deadline(),
+        admit=True,
+        selection=args["provenance_declaration"].get("spatial_count_slot"),
+    )
     fmt, size, sha = profile["format"], profile["size_bytes"], profile["sha256"]
     classification = profile["data_classification"]
     checked = profile["count_1_forensics"]
@@ -566,6 +610,7 @@ def register_investigation_input(ctx, args):
 
     detail = {
         "species_scope": profile.get("species_scope"),
+        **({"spatialdata": profile["spatialdata"]} if "spatialdata" in profile else {}),
         "input": entry,
         "provenance_declaration": args["provenance_declaration"],
         "axes": profile["axes"],

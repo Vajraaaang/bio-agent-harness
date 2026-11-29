@@ -1,0 +1,331 @@
+{
+  "cross_arch": {
+    "nnsvg": {
+      "passed": false,
+      "reason": "incomplete_or_unavailable_estimates"
+    },
+    "sparkx_depth_conditioned": {
+      "alpha": 0.05,
+      "boundary_band": [
+        0.04998,
+        0.05002
+      ],
+      "boundary_band_genes": [],
+      "checks": {
+        "bh_source": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 2.7755575615628914e-16
+        },
+        "bh_target": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 2.7755575615628914e-16
+        },
+        "continuous": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 0.0
+        },
+        "discovery_set": {
+          "compared": 32,
+          "failed": 0
+        },
+        "p_value.linear": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 1.9984014443252818e-15
+        },
+        "p_value.log10": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 1.4432899320127035e-15
+        },
+        "probability_order": {
+          "compared": 64,
+          "failed": 0
+        },
+        "q_value.linear": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 9.992007221626409e-16
+        },
+        "q_value.log10": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 4.440892098500626e-16
+        },
+        "runtime": {
+          "compared": 2,
+          "failed": 0
+        },
+        "structure": {
+          "compared": 295,
+          "failed": 0
+        }
+      },
+      "debug_oracle": false,
+      "mode": "cross_arch_calibrated_match",
+      "passed": true,
+      "policy": "ADR-16",
+      "runtimes": {
+        "source": {
+          "blas_threads": 1,
+          "image_digest": "sha256:fc34dd0509e390021b9209e24d1f96b551279a5c5758dd9e7dd51d7859967f39",
+          "package_versions": {
+            "CompQuadForm": "1.4.4",
+            "Matrix": "1.7.6",
+            "R": "4.6.1",
+            "SPARK": "1.1.1",
+            "arrow": "26.0.1.1"
+          }
+        },
+        "target": {
+          "blas_threads": 1,
+          "image_digest": "sha256:5ae5c0c6cdbc4d1d4c81a7b2448ceb5707c1d06bf7f7d4d7c83fa7c3ddb14bab",
+          "package_versions": {
+            "CompQuadForm": "1.4.4",
+            "Matrix": "1.7.6",
+            "R": "4.6.1",
+            "SPARK": "1.1.1",
+            "arrow": "26.0.1.1"
+          }
+        }
+      },
+      "same_arch": false,
+      "source_arch": "arm64",
+      "source_sha256": "9df9da9f262c9715f2326ab7980885b832417783f4cc2ee73c054ca22597c9e8",
+      "target_arch": "amd64",
+      "target_sha256": "60f7f605f744ecbb1982583fbbfb94ceff84eeb84e03b26ac1d65c713f46554c",
+      "violations": []
+    },
+    "sparkx_unadjusted": {
+      "alpha": 0.05,
+      "boundary_band": [
+        0.04998,
+        0.05002
+      ],
+      "boundary_band_genes": [],
+      "checks": {
+        "bh_source": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 4.5606021083089745e-31
+        },
+        "bh_target": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 2.0954117794933126e-31
+        },
+        "continuous": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 0.0
+        },
+        "discovery_direction": {
+          "compared": 32,
+          "failed": 0
+        },
+        "discovery_set": {
+          "compared": 32,
+          "failed": 0
+        },
+        "p_value.linear": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 1.5000683150843303e-29
+        },
+        "p_value.log10": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 1.1368683772161603e-13
+        },
+        "probability_order": {
+          "compared": 64,
+          "failed": 0
+        },
+        "q_value.linear": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 1.5999085234013646e-29
+        },
+        "q_value.log10": {
+          "compared": 32,
+          "failed": 0,
+          "max_delta": 9.947598300641403e-14
+        },
+        "runtime": {
+          "compared": 2,
+          "failed": 0
+        },
+        "structure": {
+          "compared": 295,
+          "failed": 0
+        }
+      },
+      "debug_oracle": false,
+      "mode": "cross_arch_calibrated_match",
+      "passed": true,
+      "policy": "ADR-16",
+      "runtimes": {
+        "source": {
+          "blas_threads": 1,
+          "image_digest": "sha256:fc34dd0509e390021b9209e24d1f96b551279a5c5758dd9e7dd51d7859967f39",
+          "package_versions": {
+            "CompQuadForm": "1.4.4",
+            "Matrix": "1.7.6",
+            "R": "4.6.1",
+            "SPARK": "1.1.1",
+            "arrow": "26.0.1.1"
+          }
+        },
+        "target": {
+          "blas_threads": 1,
+          "image_digest": "sha256:5ae5c0c6cdbc4d1d4c81a7b2448ceb5707c1d06bf7f7d4d7c83fa7c3ddb14bab",
+          "package_versions": {
+            "CompQuadForm": "1.4.4",
+            "Matrix": "1.7.6",
+            "R": "4.6.1",
+            "SPARK": "1.1.1",
+            "arrow": "26.0.1.1"
+          }
+        }
+      },
+      "same_arch": false,
+      "source_arch": "arm64",
+      "source_sha256": "cfedb2ef1d5e36c6e050846919305af2bf6395a0ec858e8d3c7ec120b1031655",
+      "target_arch": "amd64",
+      "target_sha256": "f48e80103aef381cce795f899eb77816a199bde3e97b986d41657d8d16353133",
+      "violations": []
+    }
+  },
+  "effect_field": "Per-gene raw expression versus total count Spearman rho. The SVG test is unsigned.",
+  "protocol_sha256": "0ea2fdab8f4e84db7dd51e6231c3f1bc088c6e26cdaf69b052cc8e7ebb74aeec",
+  "same_arch": {
+    "nnsvg": {
+      "passed": false,
+      "reason": "incomplete_or_unavailable_estimates"
+    },
+    "sparkx_depth_conditioned": {
+      "alpha": 0.05,
+      "boundary_band_genes": [],
+      "checks": {
+        "runtime": {
+          "compared": 3,
+          "failed": 0
+        },
+        "sha256": {
+          "compared": 1,
+          "failed": 0
+        }
+      },
+      "debug_oracle": false,
+      "mode": "exact_match_same_arch",
+      "passed": true,
+      "policy": "ADR-16",
+      "runtimes": {
+        "source": {
+          "blas_threads": 1,
+          "image_digest": "sha256:fc34dd0509e390021b9209e24d1f96b551279a5c5758dd9e7dd51d7859967f39",
+          "package_versions": {
+            "CompQuadForm": "1.4.4",
+            "Matrix": "1.7.6",
+            "R": "4.6.1",
+            "SPARK": "1.1.1",
+            "arrow": "26.0.1.1"
+          }
+        },
+        "target": {
+          "blas_threads": 1,
+          "image_digest": "sha256:fc34dd0509e390021b9209e24d1f96b551279a5c5758dd9e7dd51d7859967f39",
+          "package_versions": {
+            "CompQuadForm": "1.4.4",
+            "Matrix": "1.7.6",
+            "R": "4.6.1",
+            "SPARK": "1.1.1",
+            "arrow": "26.0.1.1"
+          }
+        }
+      },
+      "same_arch": true,
+      "source_arch": "arm64",
+      "source_sha256": "9df9da9f262c9715f2326ab7980885b832417783f4cc2ee73c054ca22597c9e8",
+      "target_arch": "arm64",
+      "target_sha256": "9df9da9f262c9715f2326ab7980885b832417783f4cc2ee73c054ca22597c9e8",
+      "violations": []
+    },
+    "sparkx_unadjusted": {
+      "alpha": 0.05,
+      "boundary_band_genes": [],
+      "checks": {
+        "runtime": {
+          "compared": 3,
+          "failed": 0
+        },
+        "sha256": {
+          "compared": 1,
+          "failed": 0
+        }
+      },
+      "debug_oracle": false,
+      "mode": "exact_match_same_arch",
+      "passed": true,
+      "policy": "ADR-16",
+      "runtimes": {
+        "source": {
+          "blas_threads": 1,
+          "image_digest": "sha256:fc34dd0509e390021b9209e24d1f96b551279a5c5758dd9e7dd51d7859967f39",
+          "package_versions": {
+            "CompQuadForm": "1.4.4",
+            "Matrix": "1.7.6",
+            "R": "4.6.1",
+            "SPARK": "1.1.1",
+            "arrow": "26.0.1.1"
+          }
+        },
+        "target": {
+          "blas_threads": 1,
+          "image_digest": "sha256:fc34dd0509e390021b9209e24d1f96b551279a5c5758dd9e7dd51d7859967f39",
+          "package_versions": {
+            "CompQuadForm": "1.4.4",
+            "Matrix": "1.7.6",
+            "R": "4.6.1",
+            "SPARK": "1.1.1",
+            "arrow": "26.0.1.1"
+          }
+        }
+      },
+      "same_arch": true,
+      "source_arch": "arm64",
+      "source_sha256": "cfedb2ef1d5e36c6e050846919305af2bf6395a0ec858e8d3c7ec120b1031655",
+      "target_arch": "arm64",
+      "target_sha256": "cfedb2ef1d5e36c6e050846919305af2bf6395a0ec858e8d3c7ec120b1031655",
+      "violations": []
+    }
+  },
+  "source_image": "sha256:fc34dd0509e390021b9209e24d1f96b551279a5c5758dd9e7dd51d7859967f39",
+  "source_runtime": {
+    "BLAS": "/usr/lib/aarch64-linux-gnu/openblas-pthread/libblas.so.3",
+    "CompQuadForm": "1.4.4",
+    "Matrix": "1.7.6",
+    "R": "R version 4.6.1 (2026-06-24)",
+    "SPARK": "1.1.1",
+    "arch": "aarch64",
+    "arrow": "26.0.1.1",
+    "nnSVG": null,
+    "threads": "1"
+  },
+  "study": 0,
+  "target_image": "sha256:5ae5c0c6cdbc4d1d4c81a7b2448ceb5707c1d06bf7f7d4d7c83fa7c3ddb14bab",
+  "target_runtime": {
+    "BLAS": "/usr/lib/x86_64-linux-gnu/openblas-pthread/libblas.so.3",
+    "CompQuadForm": "1.4.4",
+    "Matrix": "1.7.6",
+    "R": "R version 4.6.1 (2026-06-24)",
+    "SPARK": "1.1.1",
+    "arch": "x86_64",
+    "arrow": "26.0.1.1",
+    "nnSVG": null,
+    "threads": "1"
+  }
+}

@@ -87,7 +87,9 @@ def canonical(document):
 class DirectoryInventory:
     """Stream a deterministic directory tree and bounded metadata."""
 
-    def __init__(self, path, until):
+    def __init__(self, path, until, *, index_spatial=False):
+        self.index_spatial = index_spatial
+        self.spatial_files = {}
         self.path = path
         self.until = until
         self.size = 0
@@ -162,7 +164,17 @@ class DirectoryInventory:
                     data.extend(block)
             if _signature(os.fstat(child)) != _signature(info):
                 raise OperationBlocked("plan_identity_mismatch")
-        if "X" in parts[:-1] or parts[0] in {"obs", "var"}:
+        if self.index_spatial and (len(parts) == 1 or parts[0] in {"tables", "shapes"}):
+            self.spatial_files["/".join(parts)] = hasher.hexdigest()
+        if (
+            "X" in parts[:-1]
+            or parts[0] in {"obs", "var"}
+            or (
+                parts[0] == "tables"
+                and len(parts) > 3
+                and parts[2] in {"obs", "var", "layers"}
+            )
+        ):
             self.array_chunks["/".join(parts)] = hasher.hexdigest()
         self._retain(parts, name, data, collect, hasher.hexdigest())
         self.size += info.st_size

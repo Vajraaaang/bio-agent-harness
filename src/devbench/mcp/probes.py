@@ -104,6 +104,22 @@ def _postfit_inputs(ctx, db, plan, data):
         spec.get("parameters", {})
     ) != digest((plan.get("kernel") or plan["exploratory_code"]).get("parameters", {})):
         raise OperationBlocked("probe_preregistration_mismatch")
+    from .registry_m4_spatial import NAMES
+
+    name = (primary.get("kernel") or {}).get("kernel_id")
+    if name in NAMES and plan["probe_id"] in {"FP-DEPTH", "FP-LODO"}:
+        # Read the paired tracks from the accepted primary result.
+        result = read_probe_payload(ctx, db, sid, fit["outputs"]["result"])
+        if data.get("primary_result_sha256") != fit["outputs"]["result"]["sha256"]:
+            raise OperationBlocked("probe_fit_binding_required")
+        from devbench.analysis.falsification_probes import spatial_probe_inputs
+
+        measurements = spatial_probe_inputs(result).get(plan["probe_id"])
+        if measurements is None:
+            raise OperationBlocked("probe_fit_binding_required")
+        data.clear()
+        data.update(measurements)
+        return spec.get("policy", {}), digest(fit)
     _, rows = primary_table(ctx, db, fit)
     _, units = design_evidence(ctx, db, primary)
     if not units:

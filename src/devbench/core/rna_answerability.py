@@ -422,12 +422,14 @@ RNA_QUESTIONS: Mapping[str, QuestionContract] = MappingProxyType(
             assays=_SPATIAL,
             align="observations",
             curated_operation="spatial_pattern",
+            curated_alternatives=("spatial_tissue_graph", "spatial_svg"),
         ),
         "spatial_domains": QuestionContract(
             9,
             (_EXPRESSION, ("spatial_coordinates",), ("spatial_segmentation",)),
             assays=_SPATIAL,
             align="observations",
+            curated_operation="spatial_banksy",
         ),
         "cell_communication": QuestionContract(
             10,

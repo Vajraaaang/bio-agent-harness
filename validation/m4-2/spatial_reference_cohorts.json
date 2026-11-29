@@ -1,0 +1,667 @@
+{
+  "schema": "devbench.spatial-reference-cohorts/1",
+  "clinical_release_allowed": false,
+  "evidence_level": "L1 metadata custody",
+  "spatialdata_conversion": {
+    "target": "SpatialData >=0.8 (OME-NGFF Zarr and GeoParquet)",
+    "public_conversion_executed": false,
+    "public_store_sha256": null,
+    "source_counts": "Verify the raw-count assay and all ancestry before count-based analysis.",
+    "table": "Spot rows join on donor_id, section_id and the section-local barcode. Preserve the original barcode and a globally unique spot_id.",
+    "frame": "Use one native full-resolution image-pixel frame per section. Bind Visium image scale factors or SPE spatialCoords to that frame. Convert to micrometres only with verified section-specific scaling.",
+    "shapes": "Bind same-section tissue polygons and spot geometries through an explicit coordinateSystem and region/instance keys; preserve holes and disconnected pieces.",
+    "images": "Retain lazy multiscale image pointers with transforms.",
+    "admission": "Verify archive digests on operator-approved staging; inspect gene IDs, raw-count ancestry, coordinate units, masks, transformations, paired reference identities and annotation coverage; retain per-member hashes."
+  },
+  "cohorts": {
+    "kuppe_2022": {
+      "title": "Spatial multi-omic map of human myocardial infarction",
+      "paper_doi": "10.1038/s41586-022-05060-x",
+      "study_total_donors": 23,
+      "observed_spatial_donors": 20,
+      "observed_spatial_sections": 28,
+      "multi_section_donors": 5,
+      "metadata": {
+        "path": "metadata-Visium.csv",
+        "url": "https://zenodo.org/records/6580069/files/metadata-Visium.csv",
+        "size_bytes": 1078,
+        "sha256": "848e0f28e4e4296dce3d53b4f40442311568210a577cadde12b75e54edbc6ebd",
+        "evidence": "verified_metadata_bytes",
+        "columns": {
+          "section_id": "hca_sample_id",
+          "donor_id": "patient",
+          "section_annotation": "major_labl"
+        }
+      },
+      "sections": [
+        {
+          "section_id": "10X0027",
+          "donor_id": "P5",
+          "section_annotation": "FZ"
+        },
+        {
+          "section_id": "10X0017",
+          "donor_id": "P3",
+          "section_annotation": "IZ"
+        },
+        {
+          "section_id": "10X0026",
+          "donor_id": "P3",
+          "section_annotation": "BZ"
+        },
+        {
+          "section_id": "10X0020",
+          "donor_id": "P3",
+          "section_annotation": "RZ"
+        },
+        {
+          "section_id": "10X0018",
+          "donor_id": "P2",
+          "section_annotation": "IZ"
+        },
+        {
+          "section_id": "10X0025",
+          "donor_id": "P2",
+          "section_annotation": "BZ"
+        },
+        {
+          "section_id": "10X009",
+          "donor_id": "P4",
+          "section_annotation": "FZ"
+        },
+        {
+          "section_id": "10X001",
+          "donor_id": "P1",
+          "section_annotation": "CTRL"
+        },
+        {
+          "section_id": "ACH002",
+          "donor_id": "P17",
+          "section_annotation": "CTRL"
+        },
+        {
+          "section_id": "ACH0024",
+          "donor_id": "P12",
+          "section_annotation": "BZ"
+        },
+        {
+          "section_id": "ACH0010",
+          "donor_id": "P13",
+          "section_annotation": "IZ"
+        },
+        {
+          "section_id": "ACH005",
+          "donor_id": "P14",
+          "section_annotation": "FZ"
+        },
+        {
+          "section_id": "ACH006",
+          "donor_id": "P18",
+          "section_annotation": "FZ"
+        },
+        {
+          "section_id": "ACH008",
+          "donor_id": "P19",
+          "section_annotation": "FZ"
+        },
+        {
+          "section_id": "ACH0016",
+          "donor_id": "P16",
+          "section_annotation": "IZ"
+        },
+        {
+          "section_id": "ACH007",
+          "donor_id": "P20",
+          "section_annotation": "FZ"
+        },
+        {
+          "section_id": "ACH0022",
+          "donor_id": "P6",
+          "section_annotation": "RZ"
+        },
+        {
+          "section_id": "ACH0011",
+          "donor_id": "P15",
+          "section_annotation": "IZ"
+        },
+        {
+          "section_id": "ACH0013",
+          "donor_id": "P9",
+          "section_annotation": "IZ"
+        },
+        {
+          "section_id": "ACH0021",
+          "donor_id": "P6",
+          "section_annotation": "RZ"
+        },
+        {
+          "section_id": "ACH0015",
+          "donor_id": "P15",
+          "section_annotation": "IZ"
+        },
+        {
+          "section_id": "ACH003",
+          "donor_id": "P7",
+          "section_annotation": "CTRL"
+        },
+        {
+          "section_id": "ACH004",
+          "donor_id": "P8",
+          "section_annotation": "CTRL"
+        },
+        {
+          "section_id": "ACH0028",
+          "donor_id": "P2",
+          "section_annotation": "RZ"
+        },
+        {
+          "section_id": "ACH0023",
+          "donor_id": "P9",
+          "section_annotation": "RZ"
+        },
+        {
+          "section_id": "ACH0014",
+          "donor_id": "P10",
+          "section_annotation": "IZ"
+        },
+        {
+          "section_id": "ACH0019",
+          "donor_id": "P11",
+          "section_annotation": "RZ"
+        },
+        {
+          "section_id": "ACH0012",
+          "donor_id": "P9",
+          "section_annotation": "IZ"
+        }
+      ],
+      "archives": [
+        {
+          "role": "visium_section",
+          "section_id": "10X0027",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_10X0027.tar.gz",
+          "provider_size_bytes": 606321475,
+          "provider_checksum": "md5:25d94006ff0c1d5c87166dce83089e58",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "10X0017",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_10X0017.tar.gz",
+          "provider_size_bytes": 744293012,
+          "provider_checksum": "md5:747bc2c58651a4bf074fbf88c4d9d609",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "10X0026",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_10X0026.tar.gz",
+          "provider_size_bytes": 1083937146,
+          "provider_checksum": "md5:adcea49427ee28eb15b6ee78d1e8461e",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "10X0020",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_10X0020.tar.gz",
+          "provider_size_bytes": 739644347,
+          "provider_checksum": "md5:b434d0522595c5a5b920b2dc2d4c211c",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "10X0018",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_10X0018.tar.gz",
+          "provider_size_bytes": 797689996,
+          "provider_checksum": "md5:dbaa32a0a38ef3aec3bd19138b5d339e",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "10X0025",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_10X0025.tar.gz",
+          "provider_size_bytes": 724995112,
+          "provider_checksum": "md5:bedb80d5fa0513a2dc4d59b819b8e2d6",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "10X009",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_10X009.tar.gz",
+          "provider_size_bytes": 612898145,
+          "provider_checksum": "md5:d6d4c9c0c41aad6d2f8bef3f55af96c3",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "10X001",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_10X001.tar.gz",
+          "provider_size_bytes": 778727946,
+          "provider_checksum": "md5:2269dfcd63a632d832895e1bbfb4d080",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH002",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH002.tar.gz",
+          "provider_size_bytes": 338064979,
+          "provider_checksum": "md5:23aa4814f812adf71a055c815dc343b0",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0024",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0024.tar.gz",
+          "provider_size_bytes": 595097689,
+          "provider_checksum": "md5:15777a71a8eb4d797e69fcd3f4e9a341",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0010",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0010.tar.gz",
+          "provider_size_bytes": 339065486,
+          "provider_checksum": "md5:d7232da9ebb87b48eb9ee67a8ada6c63",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH005",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH005.tar.gz",
+          "provider_size_bytes": 538994474,
+          "provider_checksum": "md5:0381de723e85e83d5338b365dfbb01ae",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH006",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH006.tar.gz",
+          "provider_size_bytes": 366172094,
+          "provider_checksum": "md5:eb465989ebc2a223bf222901dd476941",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH008",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH008.tar.gz",
+          "provider_size_bytes": 473723105,
+          "provider_checksum": "md5:591bf5d48ed6285b4e141bbd71fbfb70",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0016",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0016.tar.gz",
+          "provider_size_bytes": 493458623,
+          "provider_checksum": "md5:1ee255acbebbd4c7a67e2a36162fce92",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH007",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH007.tar.gz",
+          "provider_size_bytes": 367084299,
+          "provider_checksum": "md5:1486224d79dd45bc7c3fdc4dc05ade6f",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0022",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0022.tar.gz",
+          "provider_size_bytes": 707153395,
+          "provider_checksum": "md5:7f1336a366aa794ee777910163ce9b3c",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0011",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0011.tar.gz",
+          "provider_size_bytes": 897722036,
+          "provider_checksum": "md5:c373a65ecc421187c0f57843b228df83",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0013",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0013.tar.gz",
+          "provider_size_bytes": 1059611521,
+          "provider_checksum": "md5:40ae8547c98791aa58df6f7c04bc7455",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0021",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0021.tar.gz",
+          "provider_size_bytes": 490522626,
+          "provider_checksum": "md5:4973d9e2b929761d694576301959dbf2",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0015",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0015.tar.gz",
+          "provider_size_bytes": 748220731,
+          "provider_checksum": "md5:80a3649b4b9ffc5be3f2130b7cc2a542",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH003",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH003.tar.gz",
+          "provider_size_bytes": 503120367,
+          "provider_checksum": "md5:c26dc875eac3d369f094891ed0767944",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH004",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH004.tar.gz",
+          "provider_size_bytes": 418488916,
+          "provider_checksum": "md5:11a80cbe4d46e75a0cc35a1d50cfad83",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0028",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0028.tar.gz",
+          "provider_size_bytes": 580430069,
+          "provider_checksum": "md5:987f05f36374e8022d1b9b67c062b6fc",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0023",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0023.tar.gz",
+          "provider_size_bytes": 594244619,
+          "provider_checksum": "md5:c43b57f2b095ecda97592ef7959199aa",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0014",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0014.tar.gz",
+          "provider_size_bytes": 730907192,
+          "provider_checksum": "md5:e7ed63801db1305d9033e0763790eb07",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0019",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0019.tar.gz",
+          "provider_size_bytes": 320133241,
+          "provider_checksum": "md5:4120b574b50bda31f3590a45272ab28b",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "visium_section",
+          "section_id": "ACH0012",
+          "url": "https://zenodo.org/records/6580069/files/10X_Visium_ACH0012.tar.gz",
+          "provider_size_bytes": 828387031,
+          "provider_checksum": "md5:c84603839825fe981d22b6ce440880f3",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "study_snRNA_reference",
+          "url": "https://zenodo.org/records/6578047/files/snRNA-seq-submission.h5ad",
+          "provider_size_bytes": 7873528926,
+          "provider_checksum": "md5:2f29836441e63760d313c9401b848257",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "study_snATAC_reference",
+          "url": "https://zenodo.org/records/6578047/files/snATAC-seq-submission.h5ad",
+          "provider_size_bytes": 13119800479,
+          "provider_checksum": "md5:ba7156b8f0ace7f12e010f0e5f88e272",
+          "locally_verified_sha256": null,
+          "local_status": "not_downloaded"
+        }
+      ],
+      "access": {
+        "data_license": "CC-BY-4.0",
+        "license_url": "https://creativecommons.org/licenses/by/4.0/",
+        "record_urls": [
+          "https://zenodo.org/records/6580069",
+          "https://zenodo.org/records/6578047"
+        ],
+        "scope": "The licenses attached to the two Zenodo deposits cover these deposited files."
+      },
+      "annotation": "major_labl and patient_region_id describe sampled regions per section. Spot-level pathology labels, masks and registration remain unverified.",
+      "reference_pairing": "The study supplies snRNA and snATAC objects. Donor-level reference overlap and cell labels must be checked after staging."
+    },
+    "spatialDLPFC": {
+      "title": "A data-driven single-cell and spatial transcriptomic map of the human prefrontal cortex",
+      "paper_doi": "10.1126/science.adh1938",
+      "study_total_donors": 10,
+      "observed_spatial_donors": 10,
+      "observed_spatial_sections": 30,
+      "multi_section_donors": 10,
+      "metadata": {
+        "path": "spe_sample_info.csv",
+        "url": "https://raw.githubusercontent.com/LieberInstitute/spatialDLPFC/c9dfac534ad3c6b475716718485776ec3f5c86e8/processed-data/rdata/spe/01_build_spe/spe_sample_info.csv",
+        "size_bytes": 1650,
+        "sha256": "84f27820c79aff05788974553bc3284f769ffe36dc501a7f143200f3cb5cfb10",
+        "evidence": "verified_metadata_bytes",
+        "columns": {
+          "section_id": "sample_id",
+          "donor_id": "subjects",
+          "section_annotation": "regions"
+        }
+      },
+      "sections": [
+        {
+          "section_id": "Br2743_ant",
+          "donor_id": "Br2743",
+          "section_annotation": "anterior"
+        },
+        {
+          "section_id": "Br2743_mid",
+          "donor_id": "Br2743",
+          "section_annotation": "middle"
+        },
+        {
+          "section_id": "Br2743_post",
+          "donor_id": "Br2743",
+          "section_annotation": "posterior"
+        },
+        {
+          "section_id": "Br3942_ant",
+          "donor_id": "Br3942",
+          "section_annotation": "anterior"
+        },
+        {
+          "section_id": "Br3942_mid",
+          "donor_id": "Br3942",
+          "section_annotation": "middle"
+        },
+        {
+          "section_id": "Br3942_post",
+          "donor_id": "Br3942",
+          "section_annotation": "posterior"
+        },
+        {
+          "section_id": "Br6423_ant",
+          "donor_id": "Br6423",
+          "section_annotation": "anterior"
+        },
+        {
+          "section_id": "Br6423_mid",
+          "donor_id": "Br6423",
+          "section_annotation": "middle"
+        },
+        {
+          "section_id": "Br6423_post",
+          "donor_id": "Br6423",
+          "section_annotation": "posterior"
+        },
+        {
+          "section_id": "Br8492_ant",
+          "donor_id": "Br8492",
+          "section_annotation": "anterior"
+        },
+        {
+          "section_id": "Br8492_mid",
+          "donor_id": "Br8492",
+          "section_annotation": "middle"
+        },
+        {
+          "section_id": "Br8492_post",
+          "donor_id": "Br8492",
+          "section_annotation": "posterior"
+        },
+        {
+          "section_id": "Br2720_ant_2",
+          "donor_id": "Br2720",
+          "section_annotation": "anterior"
+        },
+        {
+          "section_id": "Br2720_mid",
+          "donor_id": "Br2720",
+          "section_annotation": "middle"
+        },
+        {
+          "section_id": "Br2720_post",
+          "donor_id": "Br2720",
+          "section_annotation": "posterior"
+        },
+        {
+          "section_id": "Br6432_ant_2",
+          "donor_id": "Br6432",
+          "section_annotation": "anterior"
+        },
+        {
+          "section_id": "Br6432_mid",
+          "donor_id": "Br6432",
+          "section_annotation": "middle"
+        },
+        {
+          "section_id": "Br6432_post",
+          "donor_id": "Br6432",
+          "section_annotation": "posterior"
+        },
+        {
+          "section_id": "Br6471_ant",
+          "donor_id": "Br6471",
+          "section_annotation": "anterior"
+        },
+        {
+          "section_id": "Br6471_mid",
+          "donor_id": "Br6471",
+          "section_annotation": "middle"
+        },
+        {
+          "section_id": "Br6471_post",
+          "donor_id": "Br6471",
+          "section_annotation": "posterior"
+        },
+        {
+          "section_id": "Br6522_ant",
+          "donor_id": "Br6522",
+          "section_annotation": "anterior"
+        },
+        {
+          "section_id": "Br6522_mid",
+          "donor_id": "Br6522",
+          "section_annotation": "middle"
+        },
+        {
+          "section_id": "Br6522_post",
+          "donor_id": "Br6522",
+          "section_annotation": "posterior"
+        },
+        {
+          "section_id": "Br8325_ant",
+          "donor_id": "Br8325",
+          "section_annotation": "anterior"
+        },
+        {
+          "section_id": "Br8325_mid_2",
+          "donor_id": "Br8325",
+          "section_annotation": "middle"
+        },
+        {
+          "section_id": "Br8325_post",
+          "donor_id": "Br8325",
+          "section_annotation": "posterior"
+        },
+        {
+          "section_id": "Br8667_ant",
+          "donor_id": "Br8667",
+          "section_annotation": "anterior"
+        },
+        {
+          "section_id": "Br8667_mid",
+          "donor_id": "Br8667",
+          "section_annotation": "middle"
+        },
+        {
+          "section_id": "Br8667_post",
+          "donor_id": "Br8667",
+          "section_annotation": "posterior"
+        }
+      ],
+      "archives": [
+        {
+          "role": "visium_spatialexperiment",
+          "url": "https://www.dropbox.com/s/y2ifv5v8g68papf/spe_filtered_final_with_clusters_and_deconvolution_results.rds?dl=1",
+          "locally_verified_sha256": null,
+          "provider_checksum": null,
+          "local_status": "not_downloaded"
+        },
+        {
+          "role": "snrna_singlecellexperiment",
+          "url": "https://www.dropbox.com/s/5919zt00vm1ht8e/sce_DLPFC_annotated.zip?dl=1",
+          "locally_verified_sha256": null,
+          "provider_checksum": null,
+          "local_status": "not_downloaded"
+        }
+      ],
+      "archive_locator_source": "https://github.com/LieberInstitute/spatialLIBD/blob/5600a175184666e86e8e2e71c7119a8ab767ee2c/R/fetch_data.R",
+      "access": {
+        "data_license": null,
+        "data_license_status": "No explicit blanket dataset license in the cited project README or ExperimentHub metadata.",
+        "software_license": "Artistic-2.0",
+        "software_license_url": "https://github.com/LieberInstitute/spatialDLPFC/blob/c9dfac534ad3c6b475716718485776ec3f5c86e8/LICENSE",
+        "project_terms": "Authors provide public processed data and request citation of Huuki-Myers et al. (2024). spatialLIBD also requests its package citation.",
+        "project_terms_url": "https://github.com/LieberInstitute/spatialDLPFC/blob/c9dfac534ad3c6b475716718485776ec3f5c86e8/README.md",
+        "experimenthub_metadata": "https://github.com/LieberInstitute/spatialLIBD/blob/5600a175184666e86e8e2e71c7119a8ab767ee2c/inst/extdata/metadata_spatialDLPFC.csv",
+        "package_doi": "10.1186/s12864-022-08601-w",
+        "raw_access": "Public Globus endpoints jhpce#spatialDLPFC and jhpce#DLPFC_snRNAseq; NIMH NDA study 2619 has its own access process.",
+        "raw_access_urls": [
+          "https://research.libd.org/globus/",
+          "https://doi.org/10.15154/7893-6778"
+        ]
+      },
+      "annotation": "Authors registered inferred BayesSpace domains against external Maynard 2021 layer and white-matter labels. Independent spot-level layer truth on these 30 sections has not been verified.",
+      "reference_pairing": "The spatialDLPFC study includes 19 snRNA samples. Verify individual section and donor overlap from the staged reference."
+    }
+  }
+}

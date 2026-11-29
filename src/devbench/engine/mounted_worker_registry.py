@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from devbench.core.execution_contracts import ResourceProfile
-from devbench.engine.m4_images import BULK_PLATFORMS, installed_pins
+from devbench.engine.m4_images import BULK_PLATFORMS, SPATIAL_PLATFORMS, installed_pins
 from devharness_controlled.native_contracts import (
     M2_CUDA_IMAGES,
     M2_QC_IMAGES,
@@ -91,6 +91,21 @@ _CPU = ResourceProfile(32, 65536, 2048, 16384, 72 * 3600)
 _SCRNA = ResourceProfile(32, 65536, 4096, 32768, 72 * 3600, gpu=True)
 BUILTIN_WORKERS = MountedWorkerRegistry(
     (
+        *(
+            (
+                MountedWorker(
+                    "rna_kernels.mounted_m4_spatial",
+                    ResourceProfile(2, 4096, 512, 4096, 259200, gpu=True),
+                    image_ids=spatial,
+                ),
+            )
+            if (
+                spatial := frozenset(SPATIAL_PLATFORMS)
+                | installed_pins("spatial_cuda")
+                | installed_pins("spatial_giotto")
+            )
+            else ()
+        ),
         MountedWorker(
             "rna_kernels.mounted_m4_bulk",
             _CPU,

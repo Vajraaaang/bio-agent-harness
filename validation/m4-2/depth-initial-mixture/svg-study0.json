@@ -1,0 +1,751 @@
+{
+  "calibration_status": "uncalibrated_L1",
+  "capture_depth_confounded": true,
+  "claim_scope": "within_section_spatial_pattern",
+  "clinical_release_allowed": false,
+  "count_1_verified": false,
+  "depth_correlation_rho": 0.856927243445897,
+  "image_id": "sha256:fc34dd0509e390021b9209e24d1f96b551279a5c5758dd9e7dd51d7859967f39",
+  "runtime": {
+    "BLAS": "/usr/lib/aarch64-linux-gnu/openblas-pthread/libblas.so.3",
+    "CompQuadForm": "1.4.4",
+    "Matrix": "1.7.6",
+    "R": "R version 4.6.1 (2026-06-24)",
+    "SPARK": "1.1.1",
+    "arch": "aarch64",
+    "arrow": "26.0.1.1",
+    "nnSVG": null,
+    "threads": "1"
+  },
+  "schema": "devbench.spatial-svg/1",
+  "sections": [
+    {
+      "capture_depth_confounded": true,
+      "collapsed_gene_ids": [
+        "gene00",
+        "gene01",
+        "gene02",
+        "gene03",
+        "gene04",
+        "gene05",
+        "gene06",
+        "gene07",
+        "gene08",
+        "gene09",
+        "gene10",
+        "gene11",
+        "gene12",
+        "gene13",
+        "gene14",
+        "gene15",
+        "gene16",
+        "gene17",
+        "gene18",
+        "gene19",
+        "gene20",
+        "gene21",
+        "gene22",
+        "gene23",
+        "gene24",
+        "gene25",
+        "gene26",
+        "gene27",
+        "gene28",
+        "gene29",
+        "gene30",
+        "gene31"
+      ],
+      "depth_correlation_rho": 0.826298592833496,
+      "donor_id": "d0000",
+      "gene_depth_correlations": {
+        "gene00": 0.796847325498138,
+        "gene01": 0.822373250299752,
+        "gene02": 0.794770473564602,
+        "gene03": 0.799567598377658,
+        "gene04": 0.813234063528234,
+        "gene05": 0.780689304603035,
+        "gene06": 0.773426882272043,
+        "gene07": 0.786214840077434,
+        "gene08": 0.775766265808892,
+        "gene09": 0.826298592833496,
+        "gene10": 0.79201753401111,
+        "gene11": 0.795108248585029,
+        "gene12": 0.824802753080605,
+        "gene13": 0.776372013449231,
+        "gene14": 0.815446693202038,
+        "gene15": 0.803575989607618,
+        "gene16": 0.80442275556588,
+        "gene17": 0.806350176373546,
+        "gene18": 0.7659338439193,
+        "gene19": 0.760378741662339,
+        "gene20": 0.773949025717579,
+        "gene21": 0.757709302676043,
+        "gene22": 0.814193407476741,
+        "gene23": 0.798711249556912,
+        "gene24": 0.769922698889683,
+        "gene25": 0.823977441089264,
+        "gene26": 0.782685691197149,
+        "gene27": 0.785609723792559,
+        "gene28": 0.802251382511043,
+        "gene29": 0.792784761057685,
+        "gene30": 0.790301767654214,
+        "gene31": 0.794515870019095
+      },
+      "moran_unadjusted": {
+        "gene00": {
+          "missing_reason": null,
+          "p_value": 0.21818487814439907,
+          "q_value": 0.24075572760761277
+        },
+        "gene01": {
+          "missing_reason": null,
+          "p_value": 0.004009019042860581,
+          "q_value": 0.007546388786561094
+        },
+        "gene02": {
+          "missing_reason": null,
+          "p_value": 0.054689528196988496,
+          "q_value": 0.07608977836102747
+        },
+        "gene03": {
+          "missing_reason": null,
+          "p_value": 0.008490422026105747,
+          "q_value": 0.015094083601965772
+        },
+        "gene04": {
+          "missing_reason": null,
+          "p_value": 0.025703604199023993,
+          "q_value": 0.03916739687470323
+        },
+        "gene05": {
+          "missing_reason": null,
+          "p_value": 4.109245264417482e-09,
+          "q_value": 6.574792423067971e-08
+        },
+        "gene06": {
+          "missing_reason": null,
+          "p_value": 0.3072021655254462,
+          "q_value": 0.3276823098938093
+        },
+        "gene07": {
+          "missing_reason": null,
+          "p_value": 0.12670295720971703,
+          "q_value": 0.15016646780410906
+        },
+        "gene08": {
+          "missing_reason": null,
+          "p_value": 0.11254093325213205,
+          "q_value": 0.13851191784877792
+        },
+        "gene09": {
+          "missing_reason": null,
+          "p_value": 0.19649179168202668,
+          "q_value": 0.22456204763660192
+        },
+        "gene10": {
+          "missing_reason": null,
+          "p_value": 0.08387006181534346,
+          "q_value": 0.10735367912363962
+        },
+        "gene11": {
+          "missing_reason": null,
+          "p_value": 0.0011699462233589605,
+          "q_value": 0.002591784443374432
+        },
+        "gene12": {
+          "missing_reason": null,
+          "p_value": 2.05943743004953e-06,
+          "q_value": 1.3180399552316992e-05
+        },
+        "gene13": {
+          "missing_reason": null,
+          "p_value": 6.168428387828332e-10,
+          "q_value": 1.9738970841050664e-08
+        },
+        "gene14": {
+          "missing_reason": null,
+          "p_value": 0.5086059175631522,
+          "q_value": 0.5086059175631522
+        },
+        "gene15": {
+          "missing_reason": null,
+          "p_value": 0.014296978087571304,
+          "q_value": 0.023620073658449037
+        },
+        "gene16": {
+          "missing_reason": null,
+          "p_value": 0.0002530400667232553,
+          "q_value": 0.0008478551730501183
+        },
+        "gene17": {
+          "missing_reason": null,
+          "p_value": 2.0169786270976177e-07,
+          "q_value": 1.6135829016780941e-06
+        },
+        "gene18": {
+          "missing_reason": null,
+          "p_value": 0.0006170150845822514,
+          "q_value": 0.001794952973330186
+        },
+        "gene19": {
+          "missing_reason": null,
+          "p_value": 3.0036824623059624e-05,
+          "q_value": 0.00015957464540279707
+        },
+        "gene20": {
+          "missing_reason": null,
+          "p_value": 0.00026495474157816197,
+          "q_value": 0.0008478551730501183
+        },
+        "gene21": {
+          "missing_reason": null,
+          "p_value": 2.603856618177235e-08,
+          "q_value": 2.7774470593890507e-07
+        },
+        "gene22": {
+          "missing_reason": null,
+          "p_value": 0.00010996075465573932,
+          "q_value": 0.00043984301862295727
+        },
+        "gene23": {
+          "missing_reason": null,
+          "p_value": 3.490695368186186e-05,
+          "q_value": 0.00015957464540279707
+        },
+        "gene24": {
+          "missing_reason": null,
+          "p_value": 0.050699545418822566,
+          "q_value": 0.07374479333646919
+        },
+        "gene25": {
+          "missing_reason": null,
+          "p_value": 0.014762546036530646,
+          "q_value": 0.023620073658449037
+        },
+        "gene26": {
+          "missing_reason": null,
+          "p_value": 0.32475054476466525,
+          "q_value": 0.3352263687893319
+        },
+        "gene27": {
+          "missing_reason": null,
+          "p_value": 0.07940588448895869,
+          "q_value": 0.10587451265194492
+        },
+        "gene28": {
+          "missing_reason": null,
+          "p_value": 0.0009323796445866922,
+          "q_value": 0.002486345718897846
+        },
+        "gene29": {
+          "missing_reason": null,
+          "p_value": 0.003629126902460931,
+          "q_value": 0.007258253804921862
+        },
+        "gene30": {
+          "missing_reason": null,
+          "p_value": 0.001166042175992011,
+          "q_value": 0.002591784443374432
+        },
+        "gene31": {
+          "missing_reason": null,
+          "p_value": 0.001214898957831765,
+          "q_value": 0.002591784443374432
+        }
+      },
+      "n_fitted_spots": 144,
+      "n_spots": 144,
+      "nnsvg": {
+        "gene00": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene01": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene02": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene03": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene04": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene05": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene06": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene07": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene08": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene09": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene10": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene11": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene12": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene13": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene14": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene15": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene16": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene17": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene18": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene19": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene20": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene21": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene22": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene23": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene24": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene25": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene26": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene27": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene28": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene29": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene30": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        },
+        "gene31": {
+          "missing_reason": "R_package_nnSVG_unavailable",
+          "p_value": null,
+          "q_value": null
+        }
+      },
+      "section_id": "s",
+      "sparkx_depth_conditioned": {
+        "gene00": {
+          "missing_reason": null,
+          "p_value": 0.593801227671844,
+          "q_value": 0.945405671413511
+        },
+        "gene01": {
+          "missing_reason": null,
+          "p_value": 0.873482128695014,
+          "q_value": 0.945405671413511
+        },
+        "gene02": {
+          "missing_reason": null,
+          "p_value": 0.313188993819776,
+          "q_value": 0.945405671413511
+        },
+        "gene03": {
+          "missing_reason": null,
+          "p_value": 0.0998475701173387,
+          "q_value": 0.945405671413511
+        },
+        "gene04": {
+          "missing_reason": null,
+          "p_value": 0.415366977158216,
+          "q_value": 0.945405671413511
+        },
+        "gene05": {
+          "missing_reason": null,
+          "p_value": 0.737117099107414,
+          "q_value": 0.945405671413511
+        },
+        "gene06": {
+          "missing_reason": null,
+          "p_value": 0.529377815544714,
+          "q_value": 0.945405671413511
+        },
+        "gene07": {
+          "missing_reason": null,
+          "p_value": 0.630674970602009,
+          "q_value": 0.945405671413511
+        },
+        "gene08": {
+          "missing_reason": null,
+          "p_value": 0.44042345948425,
+          "q_value": 0.945405671413511
+        },
+        "gene09": {
+          "missing_reason": null,
+          "p_value": 0.861605305566868,
+          "q_value": 0.945405671413511
+        },
+        "gene10": {
+          "missing_reason": null,
+          "p_value": 0.696530823699368,
+          "q_value": 0.945405671413511
+        },
+        "gene11": {
+          "missing_reason": null,
+          "p_value": 0.510236060088155,
+          "q_value": 0.945405671413511
+        },
+        "gene12": {
+          "missing_reason": null,
+          "p_value": 0.915861744181839,
+          "q_value": 0.945405671413511
+        },
+        "gene13": {
+          "missing_reason": null,
+          "p_value": 0.813268163565691,
+          "q_value": 0.945405671413511
+        },
+        "gene14": {
+          "missing_reason": null,
+          "p_value": 0.217995786336481,
+          "q_value": 0.945405671413511
+        },
+        "gene15": {
+          "missing_reason": null,
+          "p_value": 0.894245323505307,
+          "q_value": 0.945405671413511
+        },
+        "gene16": {
+          "missing_reason": null,
+          "p_value": 0.47070388295503,
+          "q_value": 0.945405671413511
+        },
+        "gene17": {
+          "missing_reason": null,
+          "p_value": 0.293621709289358,
+          "q_value": 0.945405671413511
+        },
+        "gene18": {
+          "missing_reason": null,
+          "p_value": 0.570793064445842,
+          "q_value": 0.945405671413511
+        },
+        "gene19": {
+          "missing_reason": null,
+          "p_value": 0.130424383947451,
+          "q_value": 0.945405671413511
+        },
+        "gene20": {
+          "missing_reason": null,
+          "p_value": 0.794531177825062,
+          "q_value": 0.945405671413511
+        },
+        "gene21": {
+          "missing_reason": null,
+          "p_value": 0.423550364216355,
+          "q_value": 0.945405671413511
+        },
+        "gene22": {
+          "missing_reason": null,
+          "p_value": 0.158758155704195,
+          "q_value": 0.945405671413511
+        },
+        "gene23": {
+          "missing_reason": null,
+          "p_value": 0.799917600125516,
+          "q_value": 0.945405671413511
+        },
+        "gene24": {
+          "missing_reason": null,
+          "p_value": 0.819718899679762,
+          "q_value": 0.945405671413511
+        },
+        "gene25": {
+          "missing_reason": null,
+          "p_value": 0.581052526602135,
+          "q_value": 0.945405671413511
+        },
+        "gene26": {
+          "missing_reason": null,
+          "p_value": 0.976256032785572,
+          "q_value": 0.976256032785572
+        },
+        "gene27": {
+          "missing_reason": null,
+          "p_value": 0.898561745511751,
+          "q_value": 0.945405671413511
+        },
+        "gene28": {
+          "missing_reason": null,
+          "p_value": 0.542964361268773,
+          "q_value": 0.945405671413511
+        },
+        "gene29": {
+          "missing_reason": null,
+          "p_value": 0.874202872563256,
+          "q_value": 0.945405671413511
+        },
+        "gene30": {
+          "missing_reason": null,
+          "p_value": 0.00900129062705246,
+          "q_value": 0.288041300065679
+        },
+        "gene31": {
+          "missing_reason": null,
+          "p_value": 0.737798579679422,
+          "q_value": 0.945405671413511
+        }
+      },
+      "sparkx_unadjusted": {
+        "gene00": {
+          "missing_reason": null,
+          "p_value": 1.00368134968505e-17,
+          "q_value": 1.28471212759686e-17
+        },
+        "gene01": {
+          "missing_reason": null,
+          "p_value": 1.1260008547381e-18,
+          "q_value": 2.1117740989773e-18
+        },
+        "gene02": {
+          "missing_reason": null,
+          "p_value": 1.38588711267225e-19,
+          "q_value": 4.03167160050108e-19
+        },
+        "gene03": {
+          "missing_reason": null,
+          "p_value": 1.05329663049303e-18,
+          "q_value": 2.10659326098607e-18
+        },
+        "gene04": {
+          "missing_reason": null,
+          "p_value": 2.06476673629053e-17,
+          "q_value": 2.44713094671471e-17
+        },
+        "gene05": {
+          "missing_reason": null,
+          "p_value": 1.03993211456076e-16,
+          "q_value": 1.07347831180466e-16
+        },
+        "gene06": {
+          "missing_reason": null,
+          "p_value": 7.52446969617635e-17,
+          "q_value": 8.30286311302218e-17
+        },
+        "gene07": {
+          "missing_reason": null,
+          "p_value": 1.24965875360777e-17,
+          "q_value": 1.53804154290187e-17
+        },
+        "gene08": {
+          "missing_reason": null,
+          "p_value": 6.04986285279537e-19,
+          "q_value": 1.29063740859634e-18
+        },
+        "gene09": {
+          "missing_reason": null,
+          "p_value": 8.59526261400915e-18,
+          "q_value": 1.14603501520122e-17
+        },
+        "gene10": {
+          "missing_reason": null,
+          "p_value": 8.43148666102211e-20,
+          "q_value": 3.53016038419151e-19
+        },
+        "gene11": {
+          "missing_reason": null,
+          "p_value": 4.38409661525418e-18,
+          "q_value": 6.53899218952916e-18
+        },
+        "gene12": {
+          "missing_reason": null,
+          "p_value": 2.51366919340015e-19,
+          "q_value": 6.18749339913882e-19
+        },
+        "gene13": {
+          "missing_reason": null,
+          "p_value": 1.18787293067473e-18,
+          "q_value": 2.1117740989773e-18
+        },
+        "gene14": {
+          "missing_reason": null,
+          "p_value": 1.93043225266471e-18,
+          "q_value": 3.08869160426354e-18
+        },
+        "gene15": {
+          "missing_reason": null,
+          "p_value": 3.02692367845214e-17,
+          "q_value": 3.45934134680245e-17
+        },
+        "gene16": {
+          "missing_reason": null,
+          "p_value": 4.90571958364082e-20,
+          "q_value": 2.88367215747777e-19
+        },
+        "gene17": {
+          "missing_reason": null,
+          "p_value": 3.26212198252108e-19,
+          "q_value": 7.45627881719105e-19
+        },
+        "gene18": {
+          "missing_reason": null,
+          "p_value": 9.847441012396e-20,
+          "q_value": 3.53016038419151e-19
+        },
+        "gene19": {
+          "missing_reason": null,
+          "p_value": 1.92392862940222e-18,
+          "q_value": 3.08869160426354e-18
+        },
+        "gene20": {
+          "missing_reason": null,
+          "p_value": 1.09584993076714e-19,
+          "q_value": 3.53016038419151e-19
+        },
+        "gene21": {
+          "missing_reason": null,
+          "p_value": 6.66133814775094e-16,
+          "q_value": 6.66133814775094e-16
+        },
+        "gene22": {
+          "missing_reason": null,
+          "p_value": 4.75975537761681e-18,
+          "q_value": 6.62226835146687e-18
+        },
+        "gene23": {
+          "missing_reason": null,
+          "p_value": 1.38550407136851e-20,
+          "q_value": 1.47787100945975e-19
+        },
+        "gene24": {
+          "missing_reason": null,
+          "p_value": 1.86653927780258e-19,
+          "q_value": 4.97743807414021e-19
+        },
+        "gene25": {
+          "missing_reason": null,
+          "p_value": 9.81208595567731e-17,
+          "q_value": 1.04662250193891e-16
+        },
+        "gene26": {
+          "missing_reason": null,
+          "p_value": 1.10317512005985e-19,
+          "q_value": 3.53016038419151e-19
+        },
+        "gene27": {
+          "missing_reason": null,
+          "p_value": 4.54517603519539e-21,
+          "q_value": 9.7319253173982e-20
+        },
+        "gene28": {
+          "missing_reason": null,
+          "p_value": 6.08245332337388e-21,
+          "q_value": 9.7319253173982e-20
+        },
+        "gene29": {
+          "missing_reason": null,
+          "p_value": 4.4955571303013e-18,
+          "q_value": 6.53899218952916e-18
+        },
+        "gene30": {
+          "missing_reason": null,
+          "p_value": 2.9699504565129e-20,
+          "q_value": 2.37596036521032e-19
+        },
+        "gene31": {
+          "missing_reason": null,
+          "p_value": 5.40688529527082e-20,
+          "q_value": 2.88367215747777e-19
+        }
+      },
+      "zero_library_spot_ids": []
+    }
+  ],
+  "stage_manifest_sha256": "28da82dc848ceb0b860ab8ace638f5dd17d98cb27d816abced58853592c976b7",
+  "status": "completed",
+  "worker_sha256": "e823252075947369c077429610892cd60d8a6213c91d55f7f7495cfbef641f58"
+}

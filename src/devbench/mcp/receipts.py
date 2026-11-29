@@ -107,6 +107,13 @@ def _json_probabilities(path):
 
     raw = decode_receipt_json(read_bounded_file(path, 32 * 1024 * 1024))
     rows = raw.get("rows") if isinstance(raw, dict) else None
+    if isinstance(raw, dict) and raw.get("schema") == "devbench.spatial-svg/1":
+        rows = [
+            row
+            for section in raw["sections"]
+            for name in ("sparkx_unadjusted", "sparkx_depth_conditioned", "nnsvg")
+            for row in (section.get(name) or {}).values()
+        ]
     if (
         not isinstance(rows, list)
         or not rows
@@ -286,6 +293,9 @@ def publish(ctx, db, row, files, result, directory):
         if ctx.protected(sid, plan["session_roots"], db)
         else plan["data_classification"]
     )
+    from .registry_m4_spatial import publish_spatial_gate
+
+    publish_spatial_gate(ctx, db, plan, receipt, files)
     _publish_forensic_holds(db, plan, files)
     exploratory_ceiling = any(
         spec.get("exploratory_ceiling") for _, _, spec in files.values()

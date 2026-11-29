@@ -12,6 +12,10 @@ BULK_PLATFORMS = {
     AMD64_BULK_IMAGE: "linux/amd64",
 }
 
+SPATIAL_ARM = "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0"
+SPATIAL_AMD = "sha256:85aa957872ecbbca30e55725b483200d62ebf467d02cd578b29f6a8e8a1b1d61"
+SPATIAL_PLATFORMS = {SPATIAL_ARM: "linux/arm64", SPATIAL_AMD: "linux/amd64"}
+
 UPSTREAM = {"nfcore_rnaseq": "nf-core/rnaseq", "nfcore_scrnaseq": "nf-core/scrnaseq"}
 
 
@@ -20,6 +24,8 @@ def installed_pins(name):
     variable = {
         "nfcore_rnaseq": "DEVBENCH_M4_RNASEQ_IMAGE",
         "nfcore_scrnaseq": "DEVBENCH_M4_SCRNASEQ_IMAGE",
+        "spatial_cuda": "DEVBENCH_M4_SPATIAL_CUDA_IMAGE",
+        "spatial_giotto": "DEVBENCH_M4_SPATIAL_GIOTTO_IMAGE",
         "majiq_v2": "DEVBENCH_M4_MAJIQ_V2_IMAGE",
     }[name]
     value = os.environ.get(variable)

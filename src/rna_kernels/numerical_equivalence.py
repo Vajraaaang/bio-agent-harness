@@ -474,6 +474,7 @@ def _cross_arch(report, source, target, summaries, alpha):
     omnibus = a.get("comparison") == b.get("comparison") and a.get("comparison") in (
         "nested",
         "lrt",
+        "spatial_omnibus",
     )
     _check_sensitivity(report, left, right, alpha)
     _discoveries(report, left, right, alpha, omnibus)

@@ -331,7 +331,9 @@ def _dispatch(
         "timeout_sec": override.get("timeout_sec", 14_400),
         **(
             {"scratch_mb": 1024}
-            if wave3 or module == "rna_kernels.mounted_m4_bulk"
+            if wave3
+            or module
+            in {"rna_kernels.mounted_m4_bulk", "rna_kernels.mounted_m4_spatial"}
             else {}
         ),
         "gpu": override.get("gpu", False),
@@ -402,7 +404,11 @@ def execute_mounted_kernel(jobs, rid, plan, bindings, output_dir, *, ctx=None):
     from rna_kernels.m2_contract import KERNEL_AXES
 
     from .registry_m4_bulk import NAMES, execute_m4
+    from .registry_m4_spatial import NAMES as spatial
+    from .registry_m4_spatial import execute_spatial
 
+    if name in spatial:
+        return execute_spatial(jobs, rid, plan, bindings, output_dir, stage, image)
     if name in NAMES:
         return execute_m4(jobs, rid, plan, bindings, output_dir, stage, image)
     if name in KERNEL_AXES:

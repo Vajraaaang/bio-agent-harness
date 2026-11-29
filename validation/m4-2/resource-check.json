@@ -1,0 +1,21 @@
+{
+  "schema": "devbench.spatial-resource-check/1",
+  "control_plane": {
+    "command": "/usr/bin/time -l .venv/bin/python (DirectoryInventory, selected count slot forensics and spatial_metadata on fresh Zarr v3 and v2 stores)",
+    "processed_stores": 2,
+    "observations_per_store": 4,
+    "peak_rss_bytes": 258916352,
+    "sample_scope": "synthetic native writer fixtures"
+  },
+  "mounted_workers": [
+    {
+      "operation": "spatial_deconvolution",
+      "container_id": "1ee9c6e53795d2303f7fe49e865f8920fa6eda8522c010f6f2381f3f69f56623",
+      "image_id": "sha256:a3ec01287b9bbeb521a5390bd75e5a8a640e2b9e6c3b5a9e089a5c7d1ba4d3b0",
+      "observed_memory_current": 1857941504,
+      "observed_peak_bytes_at_sample": 1859432448,
+      "limit_bytes": 2147483648
+    }
+  ],
+  "clinical_release_allowed": false
+}

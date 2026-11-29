@@ -1,0 +1,7 @@
+**
+!containers/rna-kernel-2.0/install-m4-wave2.R
+!src/rna_kernels/*.py
+!src/rna_kernels/r/*.R
+!src/devbench/core/*.py
+!containers/rna-kernel-2.0/Dockerfile.m4-wave2.*.lock
+!src/devharness_core/units.py

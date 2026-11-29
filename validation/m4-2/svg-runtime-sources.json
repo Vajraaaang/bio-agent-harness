@@ -1,0 +1,61 @@
+{
+  "local_image_ids": {
+    "devharness-m4-wave1-science:amd64": "sha256:12c2c389c477792be6fcd0ceb293de0001b350abb17279aeb30ca1ce0d4dd650",
+    "devharness-m4-wave1-science:arm64": "sha256:06d9e86c863de514112b438ee34516348f33143e4cdd04358ff60c4afdc56a0f",
+    "devharness-m4-wave2-science:arm64": "sha256:f3d55b3722d8e565683078b858c88a6a154be93a7ada591750e4eab6f0c14f6b",
+    "devharness-m42-spatial-svg-nn:amd64": "sha256:1741c839eeed4604a866a23116aebd46e646b3146ec4aadb5d8a1a6ef065a5cc",
+    "devharness-m42-spatial-svg-nn:arm64": "sha256:beefcf4bce8c448e0b9dea927576b1c692867dbffe4500902d97978dc0f44c1b",
+    "devharness-m42-spatial-svg:amd64": "sha256:5ae5c0c6cdbc4d1d4c81a7b2448ceb5707c1d06bf7f7d4d7c83fa7c3ddb14bab",
+    "devharness-m42-spatial-svg:arm64": "sha256:fc34dd0509e390021b9209e24d1f96b551279a5c5758dd9e7dd51d7859967f39"
+  },
+  "offline_install": "Started each dedicated runtime from matching staged devharness-m4-wave1-science architecture. Installed staged CompQuadForm, matlab, pracma, plus doParallel on amd64, into isolated /svg. Upstream SPARK archive contains prebuilt objects. Extracted, removed src/*.so and src/*.o, appended CXX_STD=CXX17 to src/Makevars, then R CMD INSTALL --preclean. Added /svg to R_LIBS. All installation and fitting containers used --network none. For optional comparison installed magick, SpatialExperiment, rdist, BRISC and nnSVG in a separate /nn library from the recorded tarballs. Canonical Wave 2 science image uses its repository Dockerfile and package lock.",
+  "protocols": [
+    "depth-protocol.json",
+    "depth-protocol-v2.json",
+    "svg-grid-protocol.json"
+  ],
+  "schema": "devbench.m4-svg-build-provenance/1",
+  "scope": "Available package archives, executed R package versions and local OCI image IDs are separate evidence.",
+  "sources": {
+    "BRISC_1.0.6.tar.gz": {
+      "sha256": "59be51a6e50d2f784491f27058318d19ce74cc0899808cef2840c6e83a19b1de",
+      "url": "https://cran.r-project.org/src/contrib/BRISC_1.0.6.tar.gz"
+    },
+    "CompQuadForm_1.4.4.tar.gz": {
+      "sha256": "84af2087bf7cd6dfb7aa9468fd88939267559f46c0dc7bea9d010314f42fa143",
+      "url": "https://cran.r-project.org/src/contrib/CompQuadForm_1.4.4.tar.gz"
+    },
+    "SPARK_1.1.1.tar.gz": {
+      "sha256": "3823e69f444a2fb800e24eff726a92460dd28f878977686cb0ad5ae3bd3490b4",
+      "url": "https://codeload.github.com/xzhoulab/SPARK/tar.gz/a8b4bf27b804604dfda53da42992f100b8e4e727"
+    },
+    "SpatialExperiment_1.22.0.tar.gz": {
+      "sha256": "a57f4be93e48d6345c14332a3aded3cdd5ecd8c37c59b7f8a534fd63587432b3",
+      "url": "https://bioconductor.org/packages/3.23/bioc/src/contrib/SpatialExperiment_1.22.0.tar.gz"
+    },
+    "doParallel_1.0.17.tar.gz": {
+      "sha256": "b96a25ad105a654d70c7b4ca27290dc9967bc47f4668b2763927a886b178abd7",
+      "url": "https://cran.r-project.org/src/contrib/doParallel_1.0.17.tar.gz"
+    },
+    "magick_2.9.1.tar.gz": {
+      "sha256": "26ac6072279def657f7fef2875b23cff330dc1ab22a410f10daea56ed425219d",
+      "url": "https://cran.r-project.org/src/contrib/magick_2.9.1.tar.gz"
+    },
+    "matlab_1.0.4.1.tar.gz": {
+      "sha256": "fc3fba560b73a9bf0a4f317340856c91af2c9dcc80f5df291f3f7e6d6ac4fd50",
+      "url": "https://cran.r-project.org/src/contrib/matlab_1.0.4.1.tar.gz"
+    },
+    "nnSVG_1.16.1.tar.gz": {
+      "sha256": "a970f8502bbc27db9cdb8b050f85d66593344b7ca7856af546487cf05d241f59",
+      "url": "https://bioconductor.org/packages/3.23/bioc/src/contrib/nnSVG_1.16.1.tar.gz"
+    },
+    "pracma_2.4.6.tar.gz": {
+      "sha256": "1857b831ec7da6eb651574ccdb12e1baef4c7150cbdc6380cf9fd70e60ae4552",
+      "url": "https://cran.r-project.org/src/contrib/pracma_2.4.6.tar.gz"
+    },
+    "rdist_0.0.6.tar.gz": {
+      "sha256": "a9a440ecd2ed6605ff7d20e5b5b2d24ecb818e43dabdbe3aa86da459a9a13fb5",
+      "url": "https://cran.r-project.org/src/contrib/rdist_0.0.6.tar.gz"
+    }
+  }
+}

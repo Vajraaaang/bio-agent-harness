@@ -204,6 +204,15 @@ def allowed_bundle_path(name):
         and path.parts[1] in _SRC_PACKAGES
     ):
         return allowed_bundle_path(path.relative_to("src").as_posix())
+    # The portable coordinator dispatches these workers by immutable OCI ID.
+    # The normal wheel carries their sources and the offline cohort fixture builder.
+    if name in {
+        "rna_kernels/mounted_m4_spatial.py",
+        "rna_kernels/spatial_domains_deconv.py",
+        "rna_kernels/spatial_svg.py",
+        "devbench/core/spatial_reference_cohorts.py",
+    }:
+        return False
     denied = {
         ".git",
         ".venv",

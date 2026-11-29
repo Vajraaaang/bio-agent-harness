@@ -68,6 +68,9 @@ _RESOURCES.update(
     for name in tuple(_RESOURCES)
     if name.startswith("devharness_server/r/")
 )
+_RESOURCES.update(
+    {"rna_kernels/r/spatial_sparkx_nnsvg.R", "rna_kernels/r/spatial_banksy_rctd.R"}
+)
 _BUILD_FILES = (
     "examples/__init__.py",
     "examples/motor_programs/__init__.py",

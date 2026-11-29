@@ -66,7 +66,20 @@ class DTUChoice(_SolverChoice):
     transcript_reference: ReferencePin
 
 
+SPATIAL_MOUNTED_OPERATIONS = frozenset(
+    {
+        "spatial_tissue_graph",
+        "spatial_svg",
+        "spatial_banksy",
+        "spatial_deconvolution",
+        "spatial_giotto",
+    }
+)
+
+
 class SpatialChoice(_SolverChoice):
+    """Legacy CSV spatial solver."""
+
     operation: Literal["spatial_pattern"]
     parameters: SpatialPatternSpec
 
