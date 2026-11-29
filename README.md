@@ -59,14 +59,14 @@ See the [bulk walkthrough](examples/bulk-rnaseq/README.md) for the expected desi
 
 - **Design, Unit & `COUNT-1` Gates (`A0`–`A2`)** — Audits measurement ancestry back to nonnegative integer counts, distinguishes donors/subjects from repeated cells or technical captures, verifies full-rank estimable contrasts before model fitting, and issues structured `E_ABSTAIN` holds when evidence is missing.
 - **Epistemic Investigation Graph (`E0`–`E6`)** — Tracks aims, branches, and dependencies in a SQLite WAL ledger with atomic transitive invalidation, frozen `E4` method benchmarks, post-fit falsification probes (`FP-LODO`, `FP-DEPTH`, `FP-AMBIENT`, `FP-COMP`, `FP-NULL`), cross-aim joint multiplicity (`BH`, `BY`, `Holm`, `stageR_OFDR`), read-only literature retraction checks, and a 3-layer Non-Author Critic.
-- **Dual-Lane Execution & Custody** — Routes across **51 registered Tier 1 kernels** or a **Tier 2** offline exploratory Python/R sandbox over Docker, rootless Podman, or HPC Apptainer (`--network none`), with out-of-core H5AD/Zarr/`SpatialData` streaming and SHA-256 content-addressed receipts.
+- **Dual-Lane Execution & Custody** — Routes across **59 registered Tier 1 kernels** or a **Tier 2** offline exploratory Python/R sandbox over Docker, rootless Podman, or HPC Apptainer (`--network none`), with out-of-core H5AD/Zarr/`SpatialData`/`TileDB-SOMA` streaming and SHA-256 content-addressed receipts.
 - **Private-Data Isolation** — Keeps `private` and `unclassified` investigations confined to the local offline Workbench/Studio (`--offline-only`) with opaque handles and zero external model disclosure.
 
 ---
 
 ## Workflows
 
-DevHarness exposes **51 registered Tier 1 kernels** across upstream intake, bulk, single-cell, perturbation, and spatial transcriptomics:
+DevHarness exposes **59 registered Tier 1 kernels** across upstream intake, bulk, single-cell, long-read, multimodal, eQTL/ASE, meta-analysis, perturbation, and spatial transcriptomics:
 
 | Domain | Registered Scope | Starting Point |
 | --- | --- | --- |
