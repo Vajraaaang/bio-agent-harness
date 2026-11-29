@@ -238,11 +238,17 @@ def _recommendations(ctx, args, axis, records):
         "lane": "tier1_curated",
         "kernel_ids": args.get("candidate_kernels") or None,
     }
+    from .registry_m4_bulk import splice_measurements_present
+
     representations = {r["ref"]["representation_class"] for r in records}
     if not any(r["detail"].get("count_1_verified") for r in records):
         representations -= {"count_1_raw_counts", "aggregated_unit_counts"}
     result = []
     for kernel in list_kernels_and_methods(ctx, filters)["kernels"]:
+        if kernel["kernel_id"] == "bulk_splicing" and not splice_measurements_present(
+            records
+        ):
+            continue
         needs = kernel["required_representations"]
         assumptions = [f"Required representation: {n}." for n in needs]
         if needs and not set(needs) <= representations:
@@ -342,6 +348,11 @@ def _assess_scope(ctx, args, records, diagnostics, problem, missing):
             )
         else:
             missing.append("Genotype panel or verification of its availability.")
+    if args.get("candidate_kernels") == ["bulk_splicing"]:
+        from .registry_m4_bulk import splice_measurements_present
+
+        if not splice_measurements_present(records):
+            missing.append("missing_splicing_measurements")
     if not records:
         return problem, None
     count = (diagnostics or {}).get("biological_units_per_group") or {}

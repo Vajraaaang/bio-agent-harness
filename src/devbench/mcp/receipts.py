@@ -175,6 +175,27 @@ def _probability_bounds(files):
     return "verified" if observed else "not_evaluated"
 
 
+def _upstream_holds(db, unit, custody):
+    # Only the verified nf-core custody adapter can mark these read bindings.
+    params = unit["kernel"]["parameters"]
+    reads = {s[mate] for s in params["samples"] for mate in ("fastq_1", "fastq_2")}
+    for port, sha in custody.get("upstream_conflicts", {}).items():
+        if port not in reads:
+            raise OperationBlocked("plan_identity_mismatch")
+        ref = unit["input_bindings"][port]
+        row = db.execute(
+            "SELECT detail_json FROM mcp_artifacts WHERE session_id=? "
+            "AND artifact_id=? AND sha256=?",
+            (unit["session_id"], ref["artifact_id"], ref["sha256"]),
+        ).fetchone()
+        if row is None or json.loads(row[0]).get("source_sha256", ref["sha256"]) != sha:
+            raise OperationBlocked("plan_identity_mismatch")
+        db.executemany(
+            "INSERT OR IGNORE INTO mcp_donor_conflicts VALUES (?)",
+            [(ref["sha256"],), (sha,)],
+        )
+
+
 def _publish_forensic_holds(db, plan, files):
     # Bind forensic holds to the verified input digest in the frozen unit.
     # Arbitrary Tier 2 output declarations never grant forensic authority.
@@ -182,6 +203,12 @@ def _publish_forensic_holds(db, plan, files):
 
     units = list(_units(plan))
     for key, unit in units:
+        if (
+            unit["plan_kind"] == "tier1_kernel"
+            and unit["kernel"]["kernel_id"] == "nfcore_rnaseq"
+        ):
+            port = "custody" if len(units) == 1 else key + ".custody"
+            _upstream_holds(db, unit, files[port][2])
         if (
             unit["plan_kind"] == "tier1_kernel"
             and unit["kernel"]["kernel_id"] == "donor_forensics"
@@ -303,6 +330,7 @@ def publish(ctx, db, row, files, result, directory):
                 "source_sha256": ref["sha256"],
                 "parent_sha256s": plan["session_roots"],
                 **qc_products.get(port, {}),
+                **spec.get("upstream_lineage", {}),
                 **(
                     {
                         "sealed_representation": "joint_bh_unadjusted_parquet",

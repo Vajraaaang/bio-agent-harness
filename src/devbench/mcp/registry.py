@@ -59,11 +59,8 @@ def _other_research_kernels():
     # must not grant a host-Python fallback when the isolated image is absent.
     from devbench.platform.plugin_rna_solvers import (
         CCCChoice,
-        DeconvolutionChoice,
-        DTUChoice,
         NeighborhoodChoice,
         PerturbationChoice,
-        PredictionChoice,
         SpatialChoice,
     )
 
@@ -77,14 +74,6 @@ def _other_research_kernels():
             NeighborhoodChoice,
         ),
         (
-            "bulk_deconvolution",
-            "B3",
-            (NORMALIZED, REFERENCE, "metadata_only"),
-            _BULK,
-            DeconvolutionChoice,
-        ),
-        ("bulk_dtu", "B4", (COUNTS, REFERENCE, "metadata_only"), _BULK, DTUChoice),
-        (
             "spatial_pattern",
             "B8",
             (COUNTS, "spatial_geometry_and_residuals"),
@@ -97,13 +86,6 @@ def _other_research_kernels():
             (COUNTS, "metadata_only"),
             _CELL,
             PerturbationChoice,
-        ),
-        (
-            "phenotype_prediction",
-            "B12",
-            (COUNTS, "metadata_only"),
-            _BULK,
-            PredictionChoice,
         ),
     )
     return {
@@ -124,6 +106,7 @@ def catalog():
     from .registry_m2_wave2 import wave2_kernels
     from .registry_m2_wave3 import wave3_kernels
     from .registry_m2_wave4 import wave4_kernels
+    from .registry_m4_bulk import m4_kernels
 
     camera = obj(
         {
@@ -185,6 +168,7 @@ def catalog():
     )
     return {
         **_other_research_kernels(),
+        **m4_kernels(_BULK, _CELL),
         **wave2_kernels(
             _CELL,
             frozenset(pins.M2_WAVE2_IMAGES.values()),
@@ -255,6 +239,12 @@ def tier2_base_images():
     return images
 
 
+def _platform(image):
+    from devbench.engine.m4_images import BULK_PLATFORMS
+
+    return BULK_PLATFORMS.get(image) or pins.kernel_test_platform(image)
+
+
 def registered_image_ids():
     """Map immutable offline catalog IDs to the capabilities built into each image."""
     result = {}
@@ -265,7 +255,8 @@ def registered_image_ids():
                 {
                     "image_id": image,
                     "lane": "tier1_curated",
-                    "architecture": pins.kernel_test_platform(image),
+                    "architecture": pins.kernel_test_platform(image)
+                    or "operator_pinned",
                     "capabilities": [],
                 },
             )
@@ -299,13 +290,13 @@ def _image(ctx, kernel, live):
     native_arch = "linux/" + {"x86_64": "amd64", "aarch64": "arm64"}.get(
         platform.machine(), platform.machine()
     )
-    native = [
-        image for image in compatible if pins.kernel_test_platform(image) == native_arch
-    ]
+    native = [image for image in compatible if _platform(image) == native_arch]
     return min(native or compatible, default=None)
 
 
-def select_image(ctx, kernel_id, *, session_id=None, version=None, require_gpu=False):
+def select_image(
+    ctx, kernel_id, *, session_id=None, version=None, require_gpu=False, parameters=None
+):
     kernel = catalog().get(kernel_id)
     if kernel is None and session_id:
         promoted = workspace_kernels(ctx, session_id)
@@ -318,6 +309,14 @@ def select_image(ctx, kernel_id, *, session_id=None, version=None, require_gpu=F
     if not kernel or not kernel.images:
         return None
     live = _live_images(ctx, _image_backend(kernel_id))
+    if kernel_id == "bulk_splicing" and parameters:
+        from devbench.engine.m4_images import BULK_PLATFORMS, installed_pins
+
+        live &= (
+            installed_pins("majiq_v2")
+            if parameters["method"] == "majiq_v2"
+            else set(BULK_PLATFORMS)
+        )
     if require_gpu:
         live &= set(pins.M2_CUDA_IMAGES.values()) | set(
             pins.M2_WAVE2_CUDA_IMAGES.values()
@@ -329,7 +328,9 @@ def _image_backend(name):
     # Scripts and matrix_audit use the Docker-specific governed script runner.
     from rna_kernels.m2_contract import KERNEL_AXES
 
-    return "mounted" if name in KERNEL_AXES else "docker"
+    from .registry_m4_bulk import NAMES
+
+    return "mounted" if name in KERNEL_AXES or name in NAMES else "docker"
 
 
 def _profile(mounted):
@@ -364,7 +365,9 @@ def _repository_row(ctx, name, kernel, live, include_schema):
         profile["gpu_supported"] = (
             _image(ctx, kernel, live & set(pins.M2_CUDA_IMAGES.values())) is not None
         )
-    extra = {}
+    from .registry_m4_bulk import discovery_details
+
+    extra = discovery_details(name, profile)
     if (
         name in WAVE3_KERNELS
         or name in WAVE4_KERNELS

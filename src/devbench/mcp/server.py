@@ -284,6 +284,7 @@ def dispatch(ctx, name, arguments, meta=None):
             if isinstance(exc, OperationBlocked)
             and exc.state
             in {
+                "missing_splicing_measurements",
                 "adaptive_COUNT-1_measurement_history",
                 "adaptive_held_out_full_cohort_or_unknown_learned_state",
                 "epistemic_transition_guard_failed",

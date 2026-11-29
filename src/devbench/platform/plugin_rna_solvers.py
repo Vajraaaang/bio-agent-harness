@@ -151,6 +151,8 @@ _INPUT_BINDINGS = {
         "counts": "expression",
         "metadata": "metadata",
         "independent_evaluation_partition": "reference",
+        "external_counts": "expression",
+        "external_metadata": "metadata",
     },
 }
 
@@ -209,7 +211,7 @@ def bind_sources(
     spec = choice.parameters.model_dump(mode="json")
     selected = {}
     for field, role in _INPUT_BINDINGS[choice.operation].items():
-        expected = spec[field + "_sha256"]
+        expected = spec.get(field + "_sha256")
         if expected is None:
             continue
         candidates = [
@@ -382,6 +384,37 @@ def _dtu_evidence(
     )
 
 
+def _prediction_v2_evidence(prediction, sources, counts, metadata, genes, measured):
+    from devbench.core.phenotype_prediction import _donor_data, _donor_folds
+
+    _, donors = _donor_data(counts, metadata, prediction.task_type)
+    for train, _ in _donor_folds(donors, prediction.n_splits, prediction):
+        list(_donor_folds(donors.iloc[train], prediction.inner_splits, prediction))
+    evaluation = sources.get("independent_evaluation_partition") or sources.get(
+        "external_counts"
+    )
+    if evaluation is None:
+        raise OperationBlocked("independent_evaluation_partition_required")
+    # The fit opens holdout outcomes only after freezing its full development model.
+    outcomes = "event" if prediction.task_type == "survival" else "label"
+    ids = tuple(metadata.index)
+    measured.extend(
+        (
+            ObservedMeasurement(
+                sources["metadata"], "phenotype_outcomes", outcomes, ids
+            ),
+            ObservedMeasurement(
+                evaluation,
+                "independent_evaluation_partition",
+                "holdout_bound_to_training",
+                ids,
+                tuple(genes),
+            ),
+        )
+    )
+    return SolverEvidence(measured, tuple(donors.groupby(outcomes).size().tolist()))
+
+
 def _count_evidence(
     choice: SpatialChoice | PerturbationChoice | PredictionChoice,
     sources: dict[str, dict[str, Any]],
@@ -443,6 +476,16 @@ def _count_evidence(
             measured, tuple(min(arm) for arm in zip(*groups, strict=True))
         )
     prediction = choice.parameters
+    if prediction.format == "devbench.phenotype-prediction/2":
+        return _prediction_v2_evidence(
+            prediction, sources, counts, metadata, genes, measured
+        )
+    return _prediction_v1_evidence(prediction, sources, metadata, genes, measured)
+
+
+def _prediction_v1_evidence(prediction, sources, metadata, genes, measured):
+    ids, features = tuple(metadata.index), tuple(genes)
+    annotation = sources["metadata"]
     evaluation = sources.get("independent_evaluation_partition")
     if evaluation is None:
         raise OperationBlocked("independent_evaluation_partition_required")
@@ -546,5 +589,7 @@ def execute_solver(
         counts,
         metadata,
         choice.parameters,
-        independent_evaluation_partition=paths["independent_evaluation_partition"],
+        independent_evaluation_partition=paths.get("independent_evaluation_partition"),
+        external_counts_path=paths.get("external_counts"),
+        external_metadata_path=paths.get("external_metadata"),
     )

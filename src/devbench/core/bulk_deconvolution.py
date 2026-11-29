@@ -14,7 +14,7 @@ https://doi.org/10.1038/s41467-018-08023-x.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, TypedDict
+from typing import Any, Literal, NamedTuple, NotRequired, TypedDict
 
 import numpy as np
 import pandas as pd
@@ -40,7 +40,9 @@ _Floats = NDArray[np.float64]
 class BulkDeconvolutionSpec(FrozenContract):
     """Bind expression and metadata bytes, their scales, and the fit policy."""
 
-    format: Literal["devbench.bulk-deconvolution/1"] = "devbench.bulk-deconvolution/1"
+    format: Literal[
+        "devbench.bulk-deconvolution/1", "devbench.bulk-deconvolution/2"
+    ] = "devbench.bulk-deconvolution/1"
     bulk_sha256: Sha256
     reference_sha256: Sha256
     metadata_sha256: Sha256
@@ -87,7 +89,15 @@ class BulkDeconvolutionSample(TypedDict):
 
 
 class BulkDeconvolutionReceipt(TypedDict):
-    format: Literal["devbench.bulk-deconvolution-result/1"]
+    format: Literal[
+        "devbench.bulk-deconvolution-result/1", "devbench.bulk-deconvolution-result/2"
+    ]
+    omitted_cell_type_sensitivity: NotRequired[dict[str, dict[str, Any]]]
+    omitted_cell_type_risk: NotRequired[dict[str, Any]]
+    cell_size_factor_sensitivity: NotRequired[dict[str, Any]]
+    cell_size_identifiability_disclosure: NotRequired[str]
+    reference_donor_uncertainty: NotRequired[dict[str, dict[str, Any]]]
+    uncertainty_disclosure: NotRequired[str]
     specification_sha256: str
     specification: dict[str, Any]
     input_sha256s: dict[str, str]
@@ -280,32 +290,58 @@ def _shared_axis(
     )
 
 
-def _reference_profiles(
+class _DonorProfiles(NamedTuple):
+    donor_ids: list[str]
+    abundance: _Floats
+    mean_library_size: _Floats
+
+
+def _donor_profiles(
     reference: _Expression,
     groups: dict[str, dict[str, list[int]]],
     excluded: set[str],
     shared_rows: list[int],
-) -> _Reference:
-    cell_types = tuple(sorted(groups))
+) -> dict[str, _DonorProfiles]:
     retained = np.asarray([gene not in excluded for gene in reference.genes])
-    mean_abundance, variance, library_sizes = [], [], []
-    for cell_type in cell_types:
-        donor_groups = groups[cell_type]
+    profiles = {}
+    for cell_type, donor_groups in groups.items():
+        donor_ids = sorted(donor_groups)
         totals = np.column_stack(
             [
                 reference.values[:, donor_groups[donor]].sum(axis=1)
-                for donor in sorted(donor_groups)
+                for donor in donor_ids
             ]
         )
         libraries = totals[retained].sum(axis=0)
         if np.any(libraries <= 0):
             raise ValueError("deconvolution_donor_cell_type_has_no_retained_expression")
-        abundance = totals[shared_rows] / libraries
-        mean = abundance.mean(axis=1)
-        mean_abundance.append(mean)
+        cells_per_donor = [len(donor_groups[donor]) for donor in donor_ids]
+        profiles[cell_type] = _DonorProfiles(
+            donor_ids, totals[shared_rows] / libraries, libraries / cells_per_donor
+        )
+    return profiles
+
+
+def _reference_profiles(
+    profiles: dict[str, _DonorProfiles], *, omitted_donor: str | None = None
+) -> _Reference:
+    cell_types = tuple(sorted(profiles))
+    donors = {}
+    mean_abundance, variance, library_sizes = [], [], []
+    for cell_type in cell_types:
+        profile = profiles[cell_type]
+        abundance, libraries = profile.abundance, profile.mean_library_size
+        donor_ids = profile.donor_ids
+        if omitted_donor in donor_ids:
+            keep = [i for i, donor in enumerate(donor_ids) if donor != omitted_donor]
+            if len(keep) < 2:
+                raise ValueError("insufficient_donors_after_reference_donor_drop")
+            donor_ids = [donor_ids[i] for i in keep]
+            abundance, libraries = abundance[:, keep], libraries[keep]
+        donors[cell_type] = donor_ids
+        mean_abundance.append(abundance.mean(axis=1))
         variance.append(abundance.var(axis=1, ddof=1))
-        cells_per_donor = [len(donor_groups[donor]) for donor in sorted(donor_groups)]
-        library_sizes.append(np.mean(libraries / cells_per_donor))
+        library_sizes.append(np.mean(libraries))
     sizes = np.asarray(library_sizes)
     relative_sizes = sizes / sizes.max()
     signature = np.column_stack(mean_abundance) * relative_sizes
@@ -318,7 +354,7 @@ def _reference_profiles(
         raise ValueError("deconvolution_reference_signatures_unidentifiable")
     return _Reference(
         cell_types,
-        {cell_type: sorted(groups[cell_type]) for cell_type in cell_types},
+        donors,
         sizes,
         relative_sizes,
         signature,
@@ -459,6 +495,196 @@ def _fit_sample(
     }
 
 
+def _refit_reference(
+    profiles: dict[str, _DonorProfiles],
+    spec: BulkDeconvolutionSpec,
+    *,
+    omitted_donor: str | None = None,
+) -> tuple[_Reference | None, str]:
+    if not profiles:
+        return None, "no_reference_types_after_drop"
+    try:
+        reference = _reference_profiles(profiles, omitted_donor=omitted_donor)
+    except (ValueError, np.linalg.LinAlgError) as error:
+        return None, str(error)
+    minimum = max(spec.min_shared_genes, len(profiles) + 1)
+    if np.count_nonzero(reference.signature.any(axis=1)) < minimum:
+        return None, "deconvolution_insufficient_shared_genes_with_signal"
+    return reference, ""
+
+
+def _omitted_type_sensitivity(
+    donor_profiles: dict[str, _DonorProfiles],
+    samples: list[BulkDeconvolutionSample],
+    target: _Floats,
+    spec: BulkDeconvolutionSpec,
+    genes: list[str],
+) -> dict[str, dict[str, Any]]:
+    results: dict[str, dict[str, Any]] = {row["sample_id"]: {} for row in samples}
+    for omitted in sorted(donor_profiles):
+        remaining = {k: v for k, v in donor_profiles.items() if k != omitted}
+        reference, failure = _refit_reference(remaining, spec)
+        for i, row in enumerate(samples):
+            baseline, rmse = row["proportions"], row["rmse"]
+            if baseline is None:
+                fit = _failure(row["sample_id"], "baseline_not_estimable")
+            elif reference is None:
+                fit = _failure(row["sample_id"], failure)
+            else:
+                fit = _fit_sample(
+                    row["sample_id"], target[:, i], reference, spec, genes
+                )
+            reduced = fit["proportions"]
+            results[row["sample_id"]][omitted] = {
+                "status": fit["status"],
+                "missing_reason": fit["missing_reason"],
+                "proportions": reduced,
+                "rmse": fit["rmse"],
+                "rmse_change": fit["rmse"] - rmse
+                if fit["rmse"] is not None and rmse is not None
+                else None,
+                "max_retained_proportion_change": max(
+                    abs(reduced[k] - baseline[k]) for k in reduced
+                )
+                if reduced is not None and baseline is not None
+                else None,
+            }
+    return results
+
+
+def _omission_risk(
+    signature: _Floats,
+    target: _Floats,
+    samples: list[BulkDeconvolutionSample],
+    drops: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    basis, _ = np.linalg.qr(signature, mode="reduced")
+    threshold = 0.10
+    results = {}
+    for index, sample in enumerate(samples):
+        name = sample["sample_id"]
+        observed = target[:, index]
+        score = increase = worst = sensitive = None
+        status = "not_estimable"
+        if np.any(observed):
+            observed = observed / observed.sum()
+            norm = np.linalg.norm(observed)
+            residual = observed - basis @ (basis.T @ observed)
+            score = float(np.linalg.norm(residual) / norm)
+            status = (
+                "elevated_unexplained_expression"
+                if score > threshold
+                else "omission_unresolved"
+            )
+            changes = {
+                cell_type: row["rmse_change"]
+                for cell_type, row in drops[name].items()
+                if row["rmse_change"] is not None
+            }
+            if changes:
+                worst = max(changes, key=changes.__getitem__)
+                increase = max(
+                    0.0, float(changes[worst] * np.sqrt(observed.size) / norm)
+                )
+                if increase > threshold or len(changes) == len(drops[name]):
+                    sensitive = increase > threshold
+        results[name] = {
+            "status": status,
+            "relative_outside_span_residual": score,
+            "worst_drop_cell_type": worst,
+            "max_drop_relative_rmse_increase": increase,
+            "drop_sensitive": sensitive,
+        }
+    return {
+        "by_sample": results,
+        "relative_l2_threshold": threshold,
+        "disclosure": (
+            "The outside-span score divides the unweighted orthogonal residual norm "
+            "by the bulk profile norm on retained shared genes. A score above the "
+            "fixed descriptive threshold flags unexplained expression. Differences "
+            "in cell state, measurement or reference coverage can produce this signal. "
+            "An absent population inside the reference span can escape detection. "
+            "Drop sensitivity uses the largest increase in reconstruction RMSE "
+            "divided by the bulk profile RMS. It measures dependence on represented "
+            "types. Neither screen has calibrated error rates."
+        ),
+    }
+
+
+def _size_factor_sensitivity(sample: BulkDeconvolutionSample) -> dict[str, Any] | None:
+    proportions = sample["proportions"]
+    if proportions is None:
+        return None
+    results: dict[str, Any] = {}
+    for name in proportions:
+        results[name] = {}
+        for factor in (0.5, 2.0):
+            # A type's RNA contribution is proportional to size times fraction.
+            # Holding that contribution fixed gives the exact inverse rescaling.
+            adjusted = dict(proportions)
+            adjusted[name] /= factor
+            total = sum(adjusted.values())
+            results[name][str(factor)] = {k: v / total for k, v in adjusted.items()}
+    return results
+
+
+def _donor_uncertainty(
+    profiles: dict[str, _DonorProfiles],
+    samples: list[BulkDeconvolutionSample],
+    target: _Floats,
+    spec: BulkDeconvolutionSpec,
+    genes: list[str],
+) -> dict[str, dict[str, Any]]:
+    donors = sorted(
+        {donor for profile in profiles.values() for donor in profile.donor_ids}
+    )
+    results: dict[str, dict[str, Any]] = {
+        row["sample_id"]: {
+            "status": "not_estimable",
+            "bounds": None,
+            "donors_refit": [],
+            "failed_refits": {},
+            "missing_reason": "baseline_not_estimable"
+            if row["proportions"] is None
+            else None,
+        }
+        for row in samples
+    }
+    for donor in donors:
+        reference, failure = _refit_reference(profiles, spec, omitted_donor=donor)
+        for i, row in enumerate(samples):
+            if row["proportions"] is None:
+                continue
+            result = results[row["sample_id"]]
+            if reference is None:
+                result["failed_refits"][donor] = failure
+                continue
+            fit = _fit_sample(row["sample_id"], target[:, i], reference, spec, genes)
+            fractions = fit["proportions"]
+            if fractions is None:
+                result["failed_refits"][donor] = fit["missing_reason"]
+                continue
+            result["donors_refit"].append(donor)
+            current = result["bounds"] or {}
+            for name, value in fractions.items():
+                bounds = current.setdefault(name, {"lower": value, "upper": value})
+                bounds["lower"] = min(bounds["lower"], value)
+                bounds["upper"] = max(bounds["upper"], value)
+            result["bounds"] = current
+    for result in results.values():
+        if result["failed_refits"]:
+            result["bounds"] = None
+            reasons = set(result["failed_refits"].values())
+            result["missing_reason"] = (
+                reasons.pop()
+                if len(reasons) == 1
+                else "incomplete_reference_donor_refits"
+            )
+        elif result["bounds"] is not None:
+            result["status"] = "estimated"
+    return results
+
+
 def fit_bulk_deconvolution(
     bulk_path: Path,
     reference_path: Path,
@@ -480,7 +706,8 @@ def fit_bulk_deconvolution(
     shared_genes, target, shared_reference_rows = _shared_axis(
         bulk, reference, excluded, max(spec.min_shared_genes, len(groups) + 1)
     )
-    profiles = _reference_profiles(reference, groups, excluded, shared_reference_rows)
+    donor_profiles = _donor_profiles(reference, groups, excluded, shared_reference_rows)
+    profiles = _reference_profiles(donor_profiles)
     samples = [
         _fit_sample(sample, target[:, index], profiles, spec, shared_genes)
         for index, sample in enumerate(bulk.observations)
@@ -541,6 +768,35 @@ def fit_bulk_deconvolution(
         ],
         "samples": samples,
     }
+    if spec.format == "devbench.bulk-deconvolution/2":
+        receipt["format"] = "devbench.bulk-deconvolution-result/2"
+        receipt["omitted_cell_type_sensitivity"] = _omitted_type_sensitivity(
+            donor_profiles, samples, target, spec, shared_genes
+        )
+        receipt["omitted_cell_type_risk"] = _omission_risk(
+            profiles.signature,
+            target,
+            samples,
+            receipt["omitted_cell_type_sensitivity"],
+        )
+        receipt["cell_size_factor_sensitivity"] = {
+            row["sample_id"]: _size_factor_sensitivity(row) for row in samples
+        }
+        receipt["cell_size_identifiability_disclosure"] = (
+            "Bulk RNA identifies relative RNA contributions. Cell fractions depend "
+            "on assumed relative RNA content per cell. Multiplying one type's size "
+            "by the indicated factor holds its RNA contribution fixed."
+        )
+        receipt["reference_donor_uncertainty"] = _donor_uncertainty(
+            donor_profiles, samples, target, spec, shared_genes
+        )
+        receipt["uncertainty_disclosure"] = (
+            "Bounds are minima and maxima across leave-one-reference-donor-out "
+            "refits. Every refit requires two remaining donors per type. "
+            "These sensitivity ranges have no calibrated confidence coverage. "
+            "An absent population can mimic represented types even at zero residual. "
+            "Dropping each known type measures sensitivity to reference composition."
+        )
     receipt["receipt_sha256"] = canonical_sha256(
         {key: value for key, value in receipt.items() if key != "receipt_sha256"}
     )

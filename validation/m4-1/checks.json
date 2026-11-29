@@ -1,0 +1,59 @@
+{
+  "base_commit": "80d52396f2de2ae9b43c7bec6bd3d9cc1aefb8ee",
+  "python": "3.13.18",
+  "stdlib_sqlite": "3.54.1",
+  "acceptance": {
+    "command": "DEVBENCH_RNA_KERNEL_TEST_IMAGE=sha256:cf15dbd3a904d471df6c68990057f4ededa6420f9870dc107b61e193e4d2af91 .venv/bin/pytest tests/test_bulk_dtu.py tests/test_m4_bulk_dtu_calibration.py tests/test_m4_bulk_splicing.py tests/test_bulk_deconvolution.py tests/test_m4_bulk_deconvolution_hardening.py tests/test_phenotype_prediction.py tests/test_m4_phenotype_prediction_v2.py tests/test_community_workflow.py tests/test_m4_nfcore_upstream.py tests/test_m4_1_bulk_hardening_e2e.py tests/test_adr18_benchmark_mode_separation.py tests/test_adr32_joint_multiplicity_v2.py tests/test_m3_3_e2e.py tests/test_mcp*.py tests/test_e4_benchmark_protocol.py",
+    "summary": "451 passed, 4 warnings in 422.72s (0:07:02)",
+    "log_sha256": "0293691abe468f659e7e8d5f3ff9646c9e1e72a7f038f2765b0d06cae47bdff0"
+  },
+  "pure_python_ci": {
+    "command": ".venv/bin/pytest -q tests/test_scientific_core_boundary.py tests/test_scrna_ccc.py tests/test_scrna_neighborhood_da.py tests/test_bulk_deconvolution.py tests/test_bulk_dtu.py tests/test_spatial_analysis.py tests/test_perturbation_analysis.py tests/test_phenotype_prediction.py tests/test_cross_arch_equivalence.py tests/test_bulk_solver_routing.py",
+    "summary": "189 passed, 1 warning in 12.04s",
+    "log_sha256": "c44d1a543436b6135103510c82359da687dc76298b810193c3c6f63e5bdb0913"
+  },
+  "wheel": {
+    "command": ".venv/bin/python -m scripts.verify_wheel_custody --project \"$PWD\"",
+    "summary": "632 passed, 49 skipped, 1 warning in 861.55s (0:14:21)",
+    "log_sha256": "9ea58581c56870ae6ea9d29e178c1aba615599b97fcf3ee49749ff4932ffea7f"
+  },
+  "unfiltered": {
+    "command": ".venv/bin/pytest",
+    "summary": "142 failed, 14146 passed, 752 skipped, 26 warnings, 4 errors in 5051.13s (1:24:11)",
+    "log_sha256": "1f1757d566de74a145ccad3903720272724a0d148c15f75921f4746a53613870",
+    "clean_base_reproductions": {
+      "failures": 139,
+      "setup_errors": 4
+    },
+    "stable_revision_reruns": {
+      "schema_and_bundle_revision_mismatch_passed": 2,
+      "one_time_episode_infrastructure_failure_passed": 1
+    },
+    "remaining_cause_unknown": "The one-time episode failure passed on the final checkout and clean base. Its cause is unconfirmed.",
+    "collection_scope": "The broad run started before final repairs. The final acceptance run verified all changed scientific and MCP paths.",
+    "detail": "regression-comparison.tsv"
+  },
+  "ruff": {
+    "command": ".venv/bin/ruff check src tests",
+    "diagnostics": 38740,
+    "baseline": 38740,
+    "added": 0
+  },
+  "mypy": {
+    "command": ".venv/bin/mypy src",
+    "errors": 415,
+    "affected_files": 16,
+    "baseline_errors": 415,
+    "added": 0
+  },
+  "analysis_extra_rerun": {
+    "scope": "48 legacy tests in analysis_full_metrics, analysis_parameter_binding and analysis_tenx, using locked optional analysis dependencies",
+    "summary": "48 passed in 77.78s (0:01:17)",
+    "log_sha256": "3c4f7bc790506674933af067c38fef851c7f14f677eceb261cdf23065bb132ae"
+  },
+  "adr18": {
+    "historical_R_pairs_compared_bytewise": true,
+    "only_research_side_addition": "bulk_dtu_engines.R",
+    "legacy_server_edits": 0
+  }
+}

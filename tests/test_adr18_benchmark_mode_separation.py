@@ -87,7 +87,9 @@ def test_historical_worker_entrypoints_and_frozen_r_resources():
     ]
     historical = ROOT / "src/devharness_server/r"
     canonical = ROOT / "src/rna_kernels/r"
-    assert {p.name for p in historical.glob("*.R")} == {
+    # M4 DTU engines are research-only. Every historical script stays mirrored.
+    assert not (historical / "bulk_dtu_engines.R").exists()
+    assert {p.name for p in historical.glob("*.R")} | {"bulk_dtu_engines.R"} == {
         p.name for p in canonical.glob("*.R")
     }
     for old in historical.glob("*.R"):

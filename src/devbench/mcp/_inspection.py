@@ -136,22 +136,31 @@ def _decimal_row(values, probe):
         probe.integer = probe.nonnegative = False
 
 
+def _matrix_layout(header, kind):
+    sample_rows = kind == "expression" and header[0].casefold() == "sample_id"
+    matrix = _gene_matrix(header) or (
+        kind == "expression"
+        and len(header) > 1
+        and (sample_rows or header[0].casefold() in FEATURE_KEYS)
+    )
+    columns = [
+        i for i in range(1, len(header)) if sample_rows or header[i] != "chromosome"
+    ]
+    return matrix and bool(columns), sample_rows, columns
+
+
 def csv_profile(stream, path, kind, until):
     rows = table_rows(stream, path, until)
     header = next(rows, [])
     if not header or len(set(header)) != len(header):
         raise ValueError("Table header is missing or ambiguous")
     sensitive = any(map(clinical, header))
-    expression = _gene_matrix(header) or (
-        kind == "expression"
-        and header[0].casefold() in FEATURE_KEYS
-        and len(header) > 1
-    )
+    expression, sample_rows, columns = _matrix_layout(header, kind)
     if sensitive:
         return axes(), unassessed(), True, expression
     probe = (
         CountInspection(
-            CountDistribution(major_width=len(header) - 1, libraries_in_rows=False)
+            CountDistribution(major_width=len(columns), libraries_in_rows=sample_rows)
         )
         if expression
         else None
@@ -161,12 +170,13 @@ def csv_profile(stream, path, kind, until):
         if len(row) != len(header):
             raise ValueError("Inconsistent table row width")
         if probe is not None:
-            _decimal_row(row[1:], probe)
+            _decimal_row([row[i] for i in columns], probe)
         if kind == "manifest" and any(clinical(value) for value in row):
             sensitive = True
         count += 1
     if probe is not None:
-        return axes(len(header) - 1, count), probe.report(), sensitive, True
+        shape = (count, len(columns)) if sample_rows else (len(columns), count)
+        return axes(*shape), probe.report(), sensitive, True
     return axes(count, len(header), obs=header), unassessed(), sensitive, False
 
 
@@ -336,15 +346,15 @@ def parquet_profile(stream, kind, until):
     if not names or len(set(names)) != len(names):
         raise ValueError("Parquet fields are ambiguous")
     sensitive = _arrow_sensitive(schema)
-    matrix = _gene_matrix(names)
+    matrix, sample_rows, columns = _matrix_layout(names, kind)
     count = fragment.metadata.num_rows
     if sensitive or not matrix or kind != "expression":
         return axes(count, len(names), obs=names), unassessed(), sensitive, matrix
     probe = CountInspection(
-        CountDistribution(major_width=len(names) - 1, libraries_in_rows=False)
+        CountDistribution(major_width=len(columns), libraries_in_rows=sample_rows)
     )
     for batch in fragment.to_batches(
-        columns=names[1:],
+        columns=[names[i] for i in columns],
         batch_size=512,
         batch_readahead=0,
         fragment_readahead=0,
@@ -357,7 +367,8 @@ def parquet_profile(stream, kind, until):
         probe.observe(
             np.column_stack([a.to_numpy(zero_copy_only=False) for a in batch.columns])
         )
-    return axes(len(names) - 1, count), probe.report(), False, True
+    shape = (count, len(columns)) if sample_rows else (len(columns), count)
+    return axes(*shape), probe.report(), False, True
 
 
 def _arrow_sensitive(fields):

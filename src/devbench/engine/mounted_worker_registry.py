@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from devbench.core.execution_contracts import ResourceProfile
+from devbench.engine.m4_images import BULK_PLATFORMS, installed_pins
 from devharness_controlled.native_contracts import (
     M2_CUDA_IMAGES,
     M2_QC_IMAGES,
@@ -90,6 +91,23 @@ _CPU = ResourceProfile(32, 65536, 2048, 16384, 72 * 3600)
 _SCRNA = ResourceProfile(32, 65536, 4096, 32768, 72 * 3600, gpu=True)
 BUILTIN_WORKERS = MountedWorkerRegistry(
     (
+        MountedWorker(
+            "rna_kernels.mounted_m4_bulk",
+            _CPU,
+            image_ids=frozenset(BULK_PLATFORMS) | installed_pins("majiq_v2"),
+        ),
+        *(
+            (
+                MountedWorker(
+                    "devbench.analysis.nfcore_upstream", _CPU, image_ids=upstream
+                ),
+            )
+            if (
+                upstream := installed_pins("nfcore_rnaseq")
+                | installed_pins("nfcore_scrnaseq")
+            )
+            else ()
+        ),
         MountedWorker(
             "devbench.engine.mounted_population_qc",
             _CPU,

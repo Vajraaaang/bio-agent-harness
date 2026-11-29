@@ -39,6 +39,12 @@ from ._sources import (
 
 PUBLIC = {"public", "synthetic"}
 _AUXILIARY_FORMATS = {
+    "fastq",
+    "fq",
+    "gtf",
+    "counts",
+    "majiq",
+    "sql",
     "bam",
     "bai",
     "vcf",
@@ -556,6 +562,8 @@ def register_investigation_input(ctx, args):
     classification = profile["data_classification"]
     checked = profile["count_1_forensics"]
     representation = args["representation_class"]
+    from .auxiliary_intake import splicing_measurement
+
     detail = {
         "species_scope": profile.get("species_scope"),
         "input": entry,
@@ -576,12 +584,19 @@ def register_investigation_input(ctx, args):
             )
         ),
     }
+    if primitive := splicing_measurement(profile, representation, deadline()):
+        detail["splicing_measurement"] = primitive
     if members:
         detail["member_sha256s"] = members
     if fmt in {"mtx", "10x_mtx", "opaque"} | _AUXILIARY_FORMATS:
         sha, size, detail["manifest"] = _manifest_ref(profile)
         fmt = "json"
     kind = _KINDS[entry["file_kind"]]
+    if (
+        detail["source_format"] in {"fastq", "fq"}
+        and representation == "raw_reads_or_droplets"
+    ):
+        kind = "raw_reads"
     artifact = {
         "artifact_id": "a-" + sha,
         "sha256": sha,

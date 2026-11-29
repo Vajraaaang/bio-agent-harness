@@ -180,7 +180,15 @@ def _settings(ctx, plan):
         params = kernel.get("parameter_schema")
         if params:
             _validate_parameters(params, request["parameters"], plan.get("sweep_spec"))
-        if not kernel["runtime_ready"]:
+        image = select_image(
+            ctx,
+            kernel["kernel_id"],
+            session_id=plan["session_id"],
+            version=kernel["version"],
+            parameters=request["parameters"],
+            require_gpu=(plan.get("resource_override") or {}).get("gpu", False),
+        )
+        if not image:
             warnings.append("kernel_runtime_prerequisite_missing")
         key = step.get("step_key", "root")
         pins[key] = {
@@ -188,13 +196,7 @@ def _settings(ctx, plan):
             "capability_axes": kernel["capability_axes"],
             "calibration_status": kernel["calibration_status"],
             "version": kernel["version"],
-            "oci_image_digest": select_image(
-                ctx,
-                kernel["kernel_id"],
-                session_id=plan["session_id"],
-                version=kernel["version"],
-                require_gpu=(plan.get("resource_override") or {}).get("gpu", False),
-            ),
+            "oci_image_digest": image,
             "required_representations": kernel["required_representations"],
         }
         if (
@@ -349,6 +351,10 @@ def _admit_input_purpose(plan, step, bound):
         and (KERNEL_AXES.get(name) != "B6" or "orthogonal_corroboration" not in bound)
     ):
         raise OperationBlocked("scientific_refusal")
+    from .registry_m4_bulk import admit_m4_plan
+
+    if admit_m4_plan(plan, kernel, bound):
+        return True
     if name in KERNEL_AXES:
         for variant in (plan.get("sweep_spec") or {}).get("parameter_sets", [{}]):
             parameters = {**kernel["parameters"], **variant}

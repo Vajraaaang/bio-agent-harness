@@ -353,6 +353,7 @@ RNA_QUESTIONS: Mapping[str, QuestionContract] = MappingProxyType(
         "splice_junction_usage": QuestionContract(
             4,
             (("splice_junction_counts",),),
+            curated_operation="bulk_splicing",
             min_units_per_group=2,
             reference_required=True,
         ),

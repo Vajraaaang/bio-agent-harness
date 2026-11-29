@@ -98,7 +98,7 @@ ROLE = enum(
 )
 LANE = enum("tier1_curated", "tier2_exploratory")
 PLAN_KIND = enum("tier1_kernel", "tier2_exploratory_code")
-AXIS = enum(*(f"B{i}" for i in range(1, 13)), "B_OPEN")
+AXIS = enum("A0", *(f"B{i}" for i in range(1, 13)), "B_OPEN")
 ORIGINS = enum(
     "user_prespecified",
     "operator_approved",
@@ -140,6 +140,7 @@ ARTIFACT = obj(
         "sha256": SHA,
         "kind": enum(
             "expression_matrix",
+            "raw_reads",
             "metadata",
             "reference",
             "table",
