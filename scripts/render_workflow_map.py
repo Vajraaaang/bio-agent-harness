@@ -1,4 +1,4 @@
-"""Render crisp monochrome light and dark workflow-map PNG and GIF assets."""
+"""Render monochrome light/dark E0-E6 Epistemic Investigation Graph PNG and GIF."""
 
 from __future__ import annotations
 
@@ -10,37 +10,24 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 WIDTH = 1720
-HEIGHT = 480
+HEIGHT = 680
 SCALE = 2
 CANVAS_W = WIDTH * SCALE
 CANVAS_H = HEIGHT * SCALE
 
-Y_RAIL = 178
-Y_BRANCH = 278
-Y_LOOP = 414
-X_REJOIN = 434
-BRANCH_END_X = 596
+Y_MID = 226
+Y_TOP = 136
+Y_BOT = 316
+Y_ABSTAIN = 454
+Y_LOOP = 598
 
-STATIONS = (
-    ("01", "Inspect inputs", "Counts, units & metadata", 178, "circle"),
-    ("02", "Check design", "Rank, units & contrast", 519, "diamond"),
-    ("03", "Freeze plan", "Inputs, route & digest", 860, "circle"),
-    ("04", "Review & run", "Exact plan & runtime", 1201, "circle"),
-    ("05", "Review findings", "Readback · verified receipt", 1542, "square"),
-)
-
-BRANCH_PTS: list[tuple[float, float]] = [
-    (519.0, float(Y_RAIL + 17)),
-    (519.0, float(Y_BRANCH)),
-    (float(BRANCH_END_X), float(Y_BRANCH)),
-]
-
-LOOP_PTS: list[tuple[float, float]] = [
-    (1542.0, float(Y_RAIL + 12)),
-    (1542.0, float(Y_LOOP)),
-    (float(X_REJOIN), float(Y_LOOP)),
-    (float(X_REJOIN), float(Y_RAIL + 4)),
-]
+X_ABSTAIN_GATE = 236
+X_ABSTAIN_END = 298
+X_FORK = 456
+X_JOIN_E4 = 712
+X_PROMOTE = 646
+X_G1 = 788
+X_G2 = 1336
 
 
 @dataclass(frozen=True)
@@ -60,7 +47,7 @@ LIGHT = Theme(
     bg=255,
     surface=245,
     border=212,
-    rail_idle=212,
+    rail_idle=205,
     muted=115,
     secondary=82,
     ink=10,
@@ -71,11 +58,156 @@ DARK = Theme(
     bg=10,
     surface=23,
     border=42,
-    rail_idle=64,
+    rail_idle=68,
     muted=135,
     secondary=168,
     ink=255,
 )
+
+
+@dataclass(frozen=True)
+class CardSpec:
+    key: str
+    badge: str
+    tag: str
+    title: str
+    sub: str
+    micro: str
+    cx: int
+    cy: int
+    w: int
+    h: int
+
+
+CARDS: tuple[CardSpec, ...] = (
+    CardSpec(
+        "E0",
+        "E0",
+        "ANSWERABILITY",
+        "Scope",
+        "Aim, units & rank",
+        "check_answerability",
+        132,
+        Y_MID,
+        164,
+        88,
+    ),
+    CardSpec(
+        "E1",
+        "E1",
+        "CUSTODY",
+        "Custody & Vault",
+        "COUNT-1 · forensics",
+        "R0–R6 multi-rep vault",
+        344,
+        Y_MID,
+        172,
+        88,
+    ),
+    CardSpec(
+        "E2",
+        "E2",
+        "TIER 2",
+        "Exploratory",
+        "Sandboxed discovery",
+        "L1 only · no confirmatory p/q",
+        589,
+        Y_TOP,
+        214,
+        84,
+    ),
+    CardSpec(
+        "E4",
+        "E4",
+        "L2 GATE",
+        "Benchmark",
+        "Frozen criteria & null",
+        "PartitionVault · baselines",
+        589,
+        Y_BOT,
+        214,
+        84,
+    ),
+    CardSpec(
+        "E5",
+        "E5",
+        "TIER 1",
+        "Confirmatory",
+        "Frozen plan_sha256",
+        "Calibrated Tier 1 kernels",
+        950,
+        Y_MID,
+        184,
+        88,
+    ),
+    CardSpec(
+        "E3",
+        "E3",
+        "POST-FIT",
+        "Falsification",
+        "FP-LODO · DEPTH · NULL",
+        "AMBIENT · COMP probes",
+        1172,
+        Y_MID,
+        184,
+        88,
+    ),
+    CardSpec(
+        "E6",
+        "E6",
+        "SYNTHESIS",
+        "Multi-Aim Synthesis",
+        "Joint BH · BY · Holm · stageR",
+        "Retraction check · SHA-256 pkg",
+        1538,
+        Y_MID,
+        236,
+        88,
+    ),
+)
+
+SPINE_PTS: list[tuple[float, float]] = [
+    (214.0, float(Y_MID)),
+    (258.0, float(Y_MID)),
+]
+
+FORK_TOP_PTS: list[tuple[float, float]] = [
+    (430.0, float(Y_MID)),
+    (float(X_FORK), float(Y_MID)),
+    (float(X_FORK), float(Y_TOP)),
+    (482.0, float(Y_TOP)),
+]
+
+FORK_BOT_PTS: list[tuple[float, float]] = [
+    (float(X_FORK), float(Y_MID)),
+    (float(X_FORK), float(Y_BOT)),
+    (482.0, float(Y_BOT)),
+]
+
+E4_JOIN_PTS: list[tuple[float, float]] = [
+    (696.0, float(Y_BOT)),
+    (float(X_JOIN_E4), float(Y_BOT)),
+    (float(X_JOIN_E4), float(Y_MID)),
+    (float(X_G1 - 26), float(Y_MID)),
+]
+
+ABSTAIN_PTS: list[tuple[float, float]] = [
+    (float(X_ABSTAIN_GATE), float(Y_MID + 8)),
+    (float(X_ABSTAIN_GATE), float(Y_ABSTAIN)),
+    (float(X_ABSTAIN_END), float(Y_ABSTAIN)),
+]
+
+LOOP_E6_PTS: list[tuple[float, float]] = [
+    (1538.0, float(Y_MID + 44)),
+    (1538.0, float(Y_LOOP)),
+    (132.0, float(Y_LOOP)),
+    (132.0, float(Y_MID + 44)),
+]
+
+LOOP_E3_PTS: list[tuple[float, float]] = [
+    (1172.0, float(Y_MID + 44)),
+    (1172.0, float(Y_LOOP)),
+]
 
 
 def _find_font_face(
@@ -128,13 +260,16 @@ def _load_fonts() -> dict[str, ImageFont.FreeTypeFont]:
         ),
     )
     return {
-        "title": _find_font_face(sans_bold, 24 * SCALE),
-        "subtitle": _find_font_face(sans_regular, 14 * SCALE),
-        "branch_title": _find_font_face(sans_bold, 19 * SCALE),
-        "branch_subtitle": _find_font_face(sans_regular, 14 * SCALE),
+        "card_title": _find_font_face(sans_bold, 18 * SCALE),
+        "card_sub": _find_font_face(sans_regular, 12 * SCALE),
+        "card_micro": _find_font_face(mono, 10 * SCALE),
+        "badge": _find_font_face(mono_bold, 10 * SCALE),
         "eyebrow": _find_font_face(mono_bold, 11 * SCALE),
-        "badge": _find_font_face(mono_bold, 11 * SCALE),
-        "micro": _find_font_face(mono, 11 * SCALE),
+        "micro": _find_font_face(mono, 10.5 * SCALE),
+        "gate_title": _find_font_face(sans_bold, 13 * SCALE),
+        "gate_sub": _find_font_face(sans_regular, 11 * SCALE),
+        "branch_title": _find_font_face(sans_bold, 17 * SCALE),
+        "branch_sub": _find_font_face(sans_regular, 13 * SCALE),
     }
 
 
@@ -172,17 +307,16 @@ def _point_along_polyline(
     return points[-1]
 
 
-def _draw_polyline_segment(
+def _draw_polyline(
     draw: ImageDraw.ImageDraw,
     points: list[tuple[float, float]],
-    frac: float,
     fill: int,
-    width: int,
-) -> tuple[float, float]:
+    width: float,
+    frac: float = 1.0,
+) -> None:
     total = _polyline_length(points)
     target = max(0.0, min(1.0, frac)) * total
     acc = 0.0
-    end_pt = points[0]
     for (x1, y1), (x2, y2) in pairwise(points):
         seg = math.hypot(x2 - x1, y2 - y1)
         if acc >= target:
@@ -191,9 +325,8 @@ def _draw_polyline_segment(
             draw.line(
                 [(x1 * SCALE, y1 * SCALE), (x2 * SCALE, y2 * SCALE)],
                 fill=fill,
-                width=width * SCALE,
+                width=round(width * SCALE),
             )
-            end_pt = (x2, y2)
         else:
             local = (target - acc) / seg
             ex = x1 + (x2 - x1) * local
@@ -201,15 +334,13 @@ def _draw_polyline_segment(
             draw.line(
                 [(x1 * SCALE, y1 * SCALE), (ex * SCALE, ey * SCALE)],
                 fill=fill,
-                width=width * SCALE,
+                width=round(width * SCALE),
             )
-            end_pt = (ex, ey)
             break
         acc += seg
-    return end_pt
 
 
-def _draw_arrow_head(
+def _draw_arrow(
     draw: ImageDraw.ImageDraw,
     tip_x: float,
     tip_y: float,
@@ -220,65 +351,20 @@ def _draw_arrow_head(
     tx, ty = tip_x * SCALE, tip_y * SCALE
     s = size * SCALE
     if direction == "right":
-        pts = [(tx, ty), (tx - s * 1.3, ty - s * 0.72), (tx - s * 1.3, ty + s * 0.72)]
+        pts = [(tx, ty), (tx - s * 1.35, ty - s * 0.72), (tx - s * 1.35, ty + s * 0.72)]
     elif direction == "left":
-        pts = [(tx, ty), (tx + s * 1.3, ty - s * 0.72), (tx + s * 1.3, ty + s * 0.72)]
+        pts = [(tx, ty), (tx + s * 1.35, ty - s * 0.72), (tx + s * 1.35, ty + s * 0.72)]
     elif direction == "up":
-        pts = [(tx, ty), (tx - s * 0.72, ty + s * 1.3), (tx + s * 0.72, ty + s * 1.3)]
+        pts = [(tx, ty), (tx - s * 0.72, ty + s * 1.35), (tx + s * 0.72, ty + s * 1.35)]
     else:
-        pts = [(tx, ty), (tx - s * 0.72, ty - s * 1.3), (tx + s * 0.72, ty - s * 1.3)]
+        pts = [(tx, ty), (tx - s * 0.72, ty - s * 1.35), (tx + s * 0.72, ty - s * 1.35)]
     draw.polygon(pts, fill=fill)
 
 
-def _draw_node(
-    draw: ImageDraw.ImageDraw,
-    x: float,
-    y: float,
-    shape: str,
-    theme: Theme,
-    active: float,
-) -> None:
-    cx, cy = x * SCALE, y * SCALE
-    stroke_col = _lerp_int(theme.muted, theme.ink, active)
-    inner_bg = _lerp_int(theme.bg, theme.ink, active)
-    center_col = _lerp_int(theme.muted, theme.bg, active)
-    border_w = 2 * SCALE
-
-    if shape == "circle":
-        r = 13 * SCALE
-        draw.ellipse(
-            [cx - r, cy - r, cx + r, cy + r],
-            fill=inner_bg,
-            outline=stroke_col,
-            width=border_w,
-        )
-        ir = 4 * SCALE
-        draw.ellipse([cx - ir, cy - ir, cx + ir, cy + ir], fill=center_col)
-    elif shape == "diamond":
-        d = 17 * SCALE
-        pts = [(cx, cy - d), (cx + d, cy), (cx, cy + d), (cx - d, cy)]
-        draw.polygon(pts, fill=inner_bg, outline=stroke_col, width=border_w)
-        id_ = 5.5 * SCALE
-        ipts = [(cx, cy - id_), (cx + id_, cy), (cx, cy + id_), (cx - id_, cy)]
-        draw.polygon(ipts, fill=center_col)
-    elif shape == "square":
-        h = 12 * SCALE
-        draw.rounded_rectangle(
-            [cx - h, cy - h, cx + h, cy + h],
-            radius=3 * SCALE,
-            fill=inner_bg,
-            outline=stroke_col,
-            width=border_w,
-        )
-        ih = 4 * SCALE
-        draw.rectangle([cx - ih, cy - ih, cx + ih, cy + ih], fill=center_col)
-
-
-def _draw_chrome_and_base_rails(
+def _draw_header_and_frame(
     draw: ImageDraw.ImageDraw,
     theme: Theme,
     fonts: dict[str, ImageFont.FreeTypeFont],
-    static_mode: bool,
 ) -> None:
     pad = 16 * SCALE
     draw.rounded_rectangle(
@@ -288,206 +374,382 @@ def _draw_chrome_and_base_rails(
         outline=theme.border,
         width=SCALE,
     )
-    header_y = 40 * SCALE
     draw.text(
-        (48 * SCALE, header_y),
-        "REVIEWED WORKFLOW // E0–E6",
+        (42 * SCALE, 39 * SCALE),
+        "EPISTEMIC INVESTIGATION GRAPH // E0–E6",
         font=fonts["eyebrow"],
         fill=theme.secondary,
         anchor="lm",
     )
     draw.text(
-        ((WIDTH - 48) * SCALE, header_y),
-        "SHA-256 RECEIPTS  ·  LOCAL CUSTODY",
+        ((WIDTH - 42) * SCALE, 39 * SCALE),
+        "SQLITE WAL LEDGER  ·  3-LAYER CRITIC  ·  SHA-256 RECEIPTS",
         font=fonts["micro"],
         fill=theme.secondary,
         anchor="rm",
     )
     draw.line(
-        [(pad, 64 * SCALE), (CANVAS_W - pad, 64 * SCALE)],
+        [(pad, 62 * SCALE), (CANVAS_W - pad, 62 * SCALE)],
         fill=theme.border,
         width=SCALE,
     )
 
-    rail_x0, rail_x1 = STATIONS[0][3], STATIONS[-1][3]
-    draw.line(
-        [(rail_x0 * SCALE, Y_RAIL * SCALE), (rail_x1 * SCALE, Y_RAIL * SCALE)],
-        fill=theme.rail_idle,
-        width=2 * SCALE,
+
+def _draw_base_connectors(
+    draw: ImageDraw.ImageDraw,
+    theme: Theme,
+    fonts: dict[str, ImageFont.FreeTypeFont],
+) -> None:
+    c = theme.rail_idle
+    # Main horizontal segments
+    _draw_polyline(draw, [(214.0, float(Y_MID)), (258.0, float(Y_MID))], c, 1.8)
+    _draw_polyline(
+        draw, [(430.0, float(Y_MID)), (float(X_G1 - 26), float(Y_MID))], c, 1.8
     )
-    for pts in (BRANCH_PTS, LOOP_PTS):
-        for (x1, y1), (x2, y2) in pairwise(pts):
-            draw.line(
-                [(x1 * SCALE, y1 * SCALE), (x2 * SCALE, y2 * SCALE)],
-                fill=theme.rail_idle,
-                width=2 * SCALE,
-            )
+    _draw_polyline(
+        draw, [(float(X_G1 + 26), float(Y_MID)), (858.0, float(Y_MID))], c, 1.8
+    )
+    _draw_polyline(draw, [(1042.0, float(Y_MID)), (1080.0, float(Y_MID))], c, 1.8)
+    _draw_polyline(
+        draw, [(1264.0, float(Y_MID)), (float(X_G2 - 26), float(Y_MID))], c, 1.8
+    )
+    _draw_polyline(
+        draw, [(float(X_G2 + 26), float(Y_MID)), (1420.0, float(Y_MID))], c, 1.8
+    )
 
-    arrow_base = theme.secondary if static_mode else theme.muted
-    for idx in range(4):
-        mid_x = (STATIONS[idx][3] + STATIONS[idx + 1][3]) * 0.5
-        _draw_arrow_head(draw, mid_x + 4, Y_RAIL, "right", 4.5, arrow_base)
-    _draw_arrow_head(draw, 988 - 4, Y_LOOP, "left", 4.5, arrow_base)
-    _draw_arrow_head(draw, X_REJOIN, Y_RAIL + 7, "up", 4.5, arrow_base)
+    # E1 -> E2, E1 -> E4, E4 -> G1, E2 -> E4 promote
+    _draw_polyline(draw, FORK_TOP_PTS, c, 1.6)
+    _draw_polyline(draw, FORK_BOT_PTS, c, 1.6)
+    _draw_polyline(draw, E4_JOIN_PTS, c, 1.6)
+    _draw_polyline(
+        draw,
+        [(float(X_PROMOTE), float(Y_TOP + 42)), (float(X_PROMOTE), float(Y_MID - 8))],
+        c,
+        1.4,
+    )
+    _draw_polyline(
+        draw,
+        [(float(X_PROMOTE), float(Y_MID + 8)), (float(X_PROMOTE), float(Y_BOT - 42))],
+        c,
+        1.4,
+    )
+    draw.text(
+        (float(X_PROMOTE + 8) * SCALE, float(Y_MID - 24) * SCALE),
+        "PROMOTE",
+        font=fonts["micro"],
+        fill=theme.muted,
+        anchor="lm",
+    )
+
+    # E_ABSTAIN & SQLite WAL invalidation tracks
+    _draw_polyline(draw, ABSTAIN_PTS, c, 1.6)
+    _draw_polyline(draw, LOOP_E6_PTS, c, 1.6)
+    _draw_polyline(draw, LOOP_E3_PTS, c, 1.6)
+
+    # Static directional arrowheads
+    for ax, ay, d in (
+        (257, Y_MID, "right"),
+        (481, Y_TOP, "right"),
+        (481, Y_BOT, "right"),
+        (X_PROMOTE, Y_BOT - 43, "down"),
+        (X_G1 - 27, Y_MID, "right"),
+        (857, Y_MID, "right"),
+        (1079, Y_MID, "right"),
+        (X_G2 - 27, Y_MID, "right"),
+        (1419, Y_MID, "right"),
+        (X_ABSTAIN_END, Y_ABSTAIN, "right"),
+        (760, Y_LOOP, "left"),
+        (132, Y_MID + 45, "up"),
+    ):
+        _draw_arrow(draw, float(ax), float(ay), d, 4.2, theme.muted)
 
 
-def _draw_active_rails(
+def _draw_active_spine(
+    draw: ImageDraw.ImageDraw,
+    theme: Theme,
+    spine_prog: float,
+    spine_alpha: float,
+) -> None:
+    if spine_prog <= 0 or spine_alpha <= 0:
+        return
+    col = _lerp_int(theme.rail_idle, theme.ink, spine_alpha)
+    segs: list[
+        tuple[float, float, list[tuple[float, float]], tuple[float, float, str] | None]
+    ] = [
+        (
+            0.0,
+            0.08,
+            [(214.0, float(Y_MID)), (258.0, float(Y_MID))],
+            (257, Y_MID, "right"),
+        ),
+        (
+            0.14,
+            0.34,
+            [(430.0, float(Y_MID)), (float(X_G1 - 26), float(Y_MID))],
+            (X_G1 - 27, Y_MID, "right"),
+        ),
+        (
+            0.36,
+            0.44,
+            [(float(X_G1 + 26), float(Y_MID)), (858.0, float(Y_MID))],
+            (857, Y_MID, "right"),
+        ),
+        (
+            0.54,
+            0.62,
+            [(1042.0, float(Y_MID)), (1080.0, float(Y_MID))],
+            (1079, Y_MID, "right"),
+        ),
+        (
+            0.70,
+            0.78,
+            [(1264.0, float(Y_MID)), (float(X_G2 - 26), float(Y_MID))],
+            (X_G2 - 27, Y_MID, "right"),
+        ),
+        (
+            0.82,
+            0.90,
+            [(float(X_G2 + 26), float(Y_MID)), (1420.0, float(Y_MID))],
+            (1419, Y_MID, "right"),
+        ),
+    ]
+    for s0, s1, pts, arrow in segs:
+        if spine_prog > s0:
+            local = min(1.0, (spine_prog - s0) / (s1 - s0))
+            _draw_polyline(draw, pts, col, 2.8, local)
+            if local > 0.95 and arrow is not None:
+                _draw_arrow(draw, float(arrow[0]), float(arrow[1]), arrow[2], 4.8, col)
+    if spine_prog > 0.14:
+        sub = min(1.0, (spine_prog - 0.14) / 0.18)
+        _draw_polyline(draw, FORK_TOP_PTS, col, 2.2, sub)
+        _draw_polyline(draw, FORK_BOT_PTS, col, 2.2, sub)
+        if sub > 0.95:
+            _draw_arrow(draw, 481, float(Y_TOP), "right", 4.4, col)
+            _draw_arrow(draw, 481, float(Y_BOT), "right", 4.4, col)
+    if spine_prog > 0.25:
+        _draw_polyline(
+            draw, E4_JOIN_PTS, col, 2.2, min(1.0, (spine_prog - 0.25) / 0.12)
+        )
+
+
+def _draw_active_paths(
     draw: ImageDraw.ImageDraw,
     theme: Theme,
     *,
-    primary_prog: float,
-    primary_alpha: float,
-    branch_prog: float,
-    branch_alpha: float,
+    spine_prog: float,
+    spine_alpha: float,
+    abstain_prog: float,
+    abstain_alpha: float,
     loop_prog: float,
     loop_alpha: float,
 ) -> None:
-    rail_x0, rail_x1 = float(STATIONS[0][3]), float(STATIONS[-1][3])
-    if primary_prog > 0 and primary_alpha > 0:
-        col = _lerp_int(theme.rail_idle, theme.ink, primary_alpha)
-        end_x = _lerp(rail_x0, rail_x1, primary_prog)
-        draw.line(
-            [(rail_x0 * SCALE, Y_RAIL * SCALE), (end_x * SCALE, Y_RAIL * SCALE)],
-            fill=col,
-            width=3 * SCALE,
-        )
-        for idx in range(4):
-            mid_x = (STATIONS[idx][3] + STATIONS[idx + 1][3]) * 0.5
-            if end_x >= mid_x + 4:
-                _draw_arrow_head(draw, mid_x + 4, Y_RAIL, "right", 5.0, col)
+    _draw_active_spine(draw, theme, spine_prog, spine_alpha)
 
-    if branch_prog > 0 and branch_alpha > 0:
-        col = _lerp_int(theme.rail_idle, theme.ink, branch_alpha)
-        _draw_polyline_segment(draw, BRANCH_PTS, branch_prog, col, 3)
+    if abstain_prog > 0 and abstain_alpha > 0:
+        col = _lerp_int(theme.rail_idle, theme.ink, abstain_alpha)
+        _draw_polyline(draw, ABSTAIN_PTS, col, 2.8, abstain_prog)
+        if abstain_prog > 0.95:
+            _draw_arrow(draw, float(X_ABSTAIN_END), float(Y_ABSTAIN), "right", 4.8, col)
 
     if loop_prog > 0 and loop_alpha > 0:
         col = _lerp_int(theme.rail_idle, theme.ink, loop_alpha)
-        _draw_polyline_segment(draw, LOOP_PTS, loop_prog, col, 3)
-        if loop_prog > 0.45:
-            _draw_arrow_head(draw, 988 - 4, Y_LOOP, "left", 5.0, col)
+        _draw_polyline(draw, LOOP_E6_PTS, col, 2.8, loop_prog)
+        _draw_polyline(draw, LOOP_E3_PTS, col, 2.4, min(1.0, loop_prog * 3.0))
+        if loop_prog > 0.55:
+            _draw_arrow(draw, 760, float(Y_LOOP), "left", 4.8, col)
         if loop_prog > 0.96:
-            _draw_arrow_head(draw, X_REJOIN, Y_RAIL + 7, "up", 5.0, col)
+            _draw_arrow(draw, 132, float(Y_MID + 45), "up", 4.8, col)
 
-    rejoin_col = _lerp_int(
-        theme.secondary, theme.ink, loop_alpha if loop_prog > 0.96 else 0.0
+
+def _draw_card(
+    draw: ImageDraw.ImageDraw,
+    theme: Theme,
+    fonts: dict[str, ImageFont.FreeTypeFont],
+    card: CardSpec,
+    active: float,
+) -> None:
+    x0 = (card.cx - card.w * 0.5) * SCALE
+    y0 = (card.cy - card.h * 0.5) * SCALE
+    x1 = (card.cx + card.w * 0.5) * SCALE
+    y1 = (card.cy + card.h * 0.5) * SCALE
+    on = active >= 0.5
+
+    draw.rounded_rectangle(
+        [x0, y0, x1, y1],
+        radius=7 * SCALE,
+        fill=theme.surface if on else theme.bg,
+        outline=theme.ink if on else theme.border,
+        width=round((2.0 if on else 1.2) * SCALE),
     )
-    rj_r = 4 * SCALE
-    draw.ellipse(
-        [
-            X_REJOIN * SCALE - rj_r,
-            Y_RAIL * SCALE - rj_r,
-            X_REJOIN * SCALE + rj_r,
-            Y_RAIL * SCALE + rj_r,
-        ],
-        fill=theme.bg,
-        outline=rejoin_col,
-        width=2 * SCALE,
+
+    # Top row inside card: code pill left, micro tag right
+    bx0 = x0 + 12 * SCALE
+    by0 = y0 + 11 * SCALE
+    pw, ph = 28 * SCALE, 17 * SCALE
+    draw.rounded_rectangle(
+        [bx0, by0, bx0 + pw, by0 + ph],
+        radius=3.5 * SCALE,
+        fill=theme.ink if on else theme.surface,
+        outline=theme.ink if on else theme.border,
+        width=SCALE,
+    )
+    draw.text(
+        (bx0 + pw * 0.5, by0 + ph * 0.5),
+        card.badge,
+        font=fonts["badge"],
+        fill=theme.bg if on else theme.ink,
+        anchor="mm",
+    )
+    draw.text(
+        (x1 - 12 * SCALE, by0 + ph * 0.5),
+        card.tag,
+        font=fonts["micro"],
+        fill=theme.secondary,
+        anchor="rm",
+    )
+
+    # Title, subtitle, and bottom micro-caption
+    draw.text(
+        (bx0, y0 + 44 * SCALE),
+        card.title,
+        font=fonts["card_title"],
+        fill=theme.ink if on else theme.secondary,
+        anchor="lm",
+    )
+    draw.text(
+        (bx0, y0 + 62 * SCALE),
+        card.sub,
+        font=fonts["card_sub"],
+        fill=theme.secondary,
+        anchor="lm",
+    )
+    draw.text(
+        (bx0, y0 + 76 * SCALE),
+        card.micro,
+        font=fonts["card_micro"],
+        fill=theme.muted,
+        anchor="lm",
     )
 
 
-def _draw_stations_and_branches(
+def _draw_gates_and_branches(
     draw: ImageDraw.ImageDraw,
     theme: Theme,
     fonts: dict[str, ImageFont.FreeTypeFont],
     *,
-    node_states: list[float],
-    branch_active: float,
+    abstain_active: float,
+    g1_active: float,
+    g2_active: float,
     loop_active: float,
 ) -> None:
-    for (num, title, subtitle, x, shape), active in zip(
-        STATIONS, node_states, strict=True
-    ):
-        pill_w, pill_h, pill_cy = 18 * SCALE, 11 * SCALE, 96 * SCALE
-        pill_on = active >= 0.5
-        draw.rounded_rectangle(
-            [
-                x * SCALE - pill_w,
-                pill_cy - pill_h,
-                x * SCALE + pill_w,
-                pill_cy + pill_h,
-            ],
-            radius=4 * SCALE,
-            fill=theme.ink if pill_on else theme.surface,
-            outline=theme.ink if pill_on else theme.border,
-            width=SCALE,
+    # Answerability junction dot at (X_ABSTAIN_GATE, Y_MID)
+    ab_on = abstain_active >= 0.5
+    jr = 7 * SCALE
+    jx, jy = X_ABSTAIN_GATE * SCALE, Y_MID * SCALE
+    draw.ellipse(
+        [jx - jr, jy - jr, jx + jr, jy + jr],
+        fill=theme.ink if ab_on else theme.bg,
+        outline=theme.ink if ab_on else theme.secondary,
+        width=2 * SCALE,
+    )
+
+    # Critic Gate diamonds (G1, G2)
+    gates = (
+        (X_G1, "GATE 1", "Design Critic", "Outcome-blind", g1_active),
+        (X_G2, "GATE 2", "Claim Critic", "3-layer release check", g2_active),
+    )
+    for gx, top_lbl, title_lbl, sub_lbl, act in gates:
+        on = act >= 0.5
+        cx, cy = gx * SCALE, Y_MID * SCALE
+        d = 24 * SCALE
+        pts = [(cx, cy - d), (cx + d, cy), (cx, cy + d), (cx - d, cy)]
+        draw.polygon(
+            pts,
+            fill=theme.ink if on else theme.bg,
+            outline=theme.ink if on else theme.secondary,
+            width=2 * SCALE,
         )
+        id_ = 7 * SCALE
+        ipts = [(cx, cy - id_), (cx + id_, cy), (cx, cy + id_), (cx - id_, cy)]
+        draw.polygon(ipts, fill=theme.bg if on else theme.muted)
+
         draw.text(
-            (x * SCALE, pill_cy),
-            num,
+            (cx, (Y_MID - 38) * SCALE),
+            top_lbl,
             font=fonts["badge"],
-            fill=theme.bg if pill_on else theme.ink,
+            fill=theme.ink if on else theme.secondary,
             anchor="mm",
         )
         draw.text(
-            (x * SCALE, 124 * SCALE),
-            title,
-            font=fonts["title"],
-            fill=theme.ink if pill_on else theme.secondary,
+            (cx, (Y_MID + 42) * SCALE),
+            title_lbl,
+            font=fonts["gate_title"],
+            fill=theme.ink if on else theme.secondary,
             anchor="mm",
         )
         draw.text(
-            (x * SCALE, 149 * SCALE),
-            subtitle,
-            font=fonts["subtitle"],
+            (cx, (Y_MID + 58) * SCALE),
+            sub_lbl,
+            font=fonts["gate_sub"],
             fill=theme.secondary,
             anchor="mm",
         )
-        _draw_node(draw, x, Y_RAIL, shape, theme, active)
 
-    br_on = branch_active >= 0.5
+    # E_ABSTAIN terminal & copy
     br_r = 6 * SCALE
     draw.ellipse(
         [
-            BRANCH_END_X * SCALE - br_r,
-            Y_BRANCH * SCALE - br_r,
-            BRANCH_END_X * SCALE + br_r,
-            Y_BRANCH * SCALE + br_r,
+            X_ABSTAIN_END * SCALE - br_r,
+            Y_ABSTAIN * SCALE - br_r,
+            X_ABSTAIN_END * SCALE + br_r,
+            Y_ABSTAIN * SCALE + br_r,
         ],
-        fill=_lerp_int(theme.bg, theme.ink, branch_active),
-        outline=_lerp_int(theme.muted, theme.ink, branch_active),
+        fill=theme.ink if ab_on else theme.bg,
+        outline=theme.ink if ab_on else theme.muted,
         width=2 * SCALE,
     )
     draw.text(
-        (618 * SCALE, 255 * SCALE),
+        (318 * SCALE, (Y_ABSTAIN - 22) * SCALE),
         "E_ABSTAIN // HOLD",
         font=fonts["badge"],
-        fill=theme.secondary if br_on else theme.muted,
+        fill=theme.secondary if ab_on else theme.muted,
         anchor="lm",
     )
     draw.text(
-        (618 * SCALE, 278 * SCALE),
-        "Request evidence or refuse fit",
+        (318 * SCALE, Y_ABSTAIN * SCALE),
+        "Scientific refusal or awaiting info",
         font=fonts["branch_title"],
-        fill=theme.ink if br_on else theme.secondary,
+        fill=theme.ink if ab_on else theme.secondary,
         anchor="lm",
     )
     draw.text(
-        (618 * SCALE, 302 * SCALE),
-        "Missing evidence, donor replication, or non-estimable contrast",
-        font=fonts["branch_subtitle"],
+        (318 * SCALE, (Y_ABSTAIN + 23) * SCALE),
+        "Rank-deficient confounding, missing donor replication, or failed COUNT-1",
+        font=fonts["branch_sub"],
         fill=theme.secondary,
         anchor="lm",
     )
 
+    # Transitive invalidation feedback copy (centered above Y_LOOP)
     lp_on = loop_active >= 0.5
     draw.text(
-        (988 * SCALE, 344 * SCALE),
-        "LOOP // REVISION",
+        (940 * SCALE, (Y_LOOP - 66) * SCALE),
+        "SQLITE WAL // ATOMIC TRANSITIVE INVALIDATION",
         font=fonts["badge"],
         fill=theme.secondary if lp_on else theme.muted,
         anchor="mm",
     )
     draw.text(
-        (988 * SCALE, 367 * SCALE),
-        "Revise aim or plan",
+        (940 * SCALE, (Y_LOOP - 43) * SCALE),
+        "Revise aim (E0) or upstream custody (E1)",
         font=fonts["branch_title"],
         fill=theme.ink if lp_on else theme.secondary,
         anchor="mm",
     )
     draw.text(
-        (988 * SCALE, 391 * SCALE),
-        "Recheck design, freeze a new plan, and review it",
-        font=fonts["branch_subtitle"],
+        (940 * SCALE, (Y_LOOP - 20) * SCALE),
+        "Dependent branches, plans, and downstream claims invalidate atomically",
+        font=fonts["branch_sub"],
         fill=theme.secondary,
         anchor="mm",
     )
@@ -497,64 +759,57 @@ def _render_frame(
     theme: Theme,
     fonts: dict[str, ImageFont.FreeTypeFont],
     *,
-    primary_prog: float,
-    primary_alpha: float,
-    branch_prog: float,
-    branch_alpha: float,
+    card_states: dict[str, float],
+    g1_active: float,
+    g2_active: float,
+    abstain_active: float,
+    spine_prog: float,
+    spine_alpha: float,
+    abstain_prog: float,
+    abstain_alpha: float,
     loop_prog: float,
     loop_alpha: float,
-    node_states: list[float],
     bead_pos: tuple[float, float] | None,
-    static_mode: bool = False,
 ) -> Image.Image:
     img = Image.new("L", (CANVAS_W, CANVAS_H), theme.bg)
     draw = ImageDraw.Draw(img)
 
-    _draw_chrome_and_base_rails(draw, theme, fonts, static_mode)
-    _draw_active_rails(
+    _draw_header_and_frame(draw, theme, fonts)
+    _draw_base_connectors(draw, theme, fonts)
+    _draw_active_paths(
         draw,
         theme,
-        primary_prog=primary_prog,
-        primary_alpha=primary_alpha,
-        branch_prog=branch_prog,
-        branch_alpha=branch_alpha,
+        spine_prog=spine_prog,
+        spine_alpha=spine_alpha,
+        abstain_prog=abstain_prog,
+        abstain_alpha=abstain_alpha,
         loop_prog=loop_prog,
         loop_alpha=loop_alpha,
     )
-    branch_active = (
-        0.65 if static_mode else (branch_alpha if branch_prog > 0.9 else 0.0)
-    )
-    loop_active = 0.65 if static_mode else (loop_alpha if loop_prog > 0.25 else 0.0)
-    _draw_stations_and_branches(
+    for card in CARDS:
+        _draw_card(draw, theme, fonts, card, card_states.get(card.key, 0.0))
+
+    _draw_gates_and_branches(
         draw,
         theme,
         fonts,
-        node_states=node_states,
-        branch_active=branch_active,
-        loop_active=loop_active,
+        abstain_active=abstain_active,
+        g1_active=g1_active,
+        g2_active=g2_active,
+        loop_active=loop_alpha if loop_prog > 0.25 else 0.0,
     )
 
     if bead_pos is not None:
         bx, by = bead_pos
-        outer_r, inner_r = 7 * SCALE, 3.5 * SCALE
+        ro, ri = 6.5 * SCALE, 3 * SCALE
         draw.ellipse(
-            [
-                bx * SCALE - outer_r,
-                by * SCALE - outer_r,
-                bx * SCALE + outer_r,
-                by * SCALE + outer_r,
-            ],
+            [bx * SCALE - ro, by * SCALE - ro, bx * SCALE + ro, by * SCALE + ro],
             fill=theme.bg,
             outline=theme.ink,
             width=2 * SCALE,
         )
         draw.ellipse(
-            [
-                bx * SCALE - inner_r,
-                by * SCALE - inner_r,
-                bx * SCALE + inner_r,
-                by * SCALE + inner_r,
-            ],
+            [bx * SCALE - ri, by * SCALE - ri, bx * SCALE + ri, by * SCALE + ri],
             fill=theme.ink,
         )
 
@@ -577,129 +832,133 @@ def _grayscale_palette_image(gray_img: Image.Image) -> Image.Image:
     return out
 
 
+def _spine_card_states(p: float) -> tuple[dict[str, float], float, float]:
+    states = {
+        "E0": 1.0 if p >= 0.0 else 0.0,
+        "E1": 1.0 if p >= 0.08 else 0.0,
+        "E2": 1.0 if p >= 0.22 else 0.0,
+        "E4": 1.0 if p >= 0.22 else 0.0,
+        "E5": 1.0 if p >= 0.44 else 0.0,
+        "E3": 1.0 if p >= 0.62 else 0.0,
+        "E6": 1.0 if p >= 0.90 else 0.0,
+    }
+    g1 = 1.0 if p >= 0.34 else 0.0
+    g2 = 1.0 if p >= 0.78 else 0.0
+    return states, g1, g2
+
+
+def _append_spine_phase(
+    theme: Theme,
+    fonts: dict[str, ImageFont.FreeTypeFont],
+    frames: list[Image.Image],
+    durations: list[int],
+) -> None:
+    for i in range(44):
+        p = _ease_in_out(i / 35.0) if i < 36 else 1.0
+        bead: tuple[float, float] | None = None
+        if i < 36:
+            bx = _lerp(132.0, 1538.0, p)
+            if not any(abs(bx - c.cx) < c.w * 0.45 for c in CARDS if c.cy == Y_MID):
+                bead = (bx, float(Y_MID))
+        states, g1, g2 = _spine_card_states(p)
+        alpha = 1.0 if i < 39 else _lerp(1.0, 0.35, (i - 38) / 5.0)
+        if i >= 39:
+            states = {k: 0.0 for k in states}
+            g1 = g2 = 0.0
+        gray = _render_frame(
+            theme,
+            fonts,
+            card_states=states,
+            g1_active=g1,
+            g2_active=g2,
+            abstain_active=0.0,
+            spine_prog=p,
+            spine_alpha=alpha,
+            abstain_prog=0.0,
+            abstain_alpha=0.0,
+            loop_prog=0.0,
+            loop_alpha=0.0,
+            bead_pos=bead,
+        )
+        frames.append(_grayscale_palette_image(gray))
+        durations.append(90 if i == 36 else 55)
+
+
+def _append_abstain_phase(
+    theme: Theme,
+    fonts: dict[str, ImageFont.FreeTypeFont],
+    frames: list[Image.Image],
+    durations: list[int],
+) -> None:
+    for i in range(22):
+        ap = _ease_in_out(i / 13.0) if i < 14 else 1.0
+        a_alpha = 1.0 if i < 18 else _lerp(1.0, 0.0, (i - 17) / 4.0)
+        bead = _point_along_polyline(ABSTAIN_PTS, ap) if i < 14 else None
+        active = 1.0 if i < 18 else 0.0
+        gray = _render_frame(
+            theme,
+            fonts,
+            card_states={"E0": active},
+            g1_active=0.0,
+            g2_active=0.0,
+            abstain_active=active,
+            spine_prog=1.0,
+            spine_alpha=0.25,
+            abstain_prog=ap,
+            abstain_alpha=a_alpha,
+            loop_prog=0.0,
+            loop_alpha=0.0,
+            bead_pos=bead,
+        )
+        frames.append(_grayscale_palette_image(gray))
+        durations.append(90 if i == 14 else 55)
+
+
+def _append_loop_phase(
+    theme: Theme,
+    fonts: dict[str, ImageFont.FreeTypeFont],
+    frames: list[Image.Image],
+    durations: list[int],
+) -> None:
+    for i in range(26):
+        lp = _ease_in_out(i / 15.0) if i < 16 else 1.0
+        tail = 0.0 if i < 21 else (i - 20) / 5.0
+        l_alpha = 1.0 if i < 21 else _lerp(1.0, 0.0, tail)
+        bead = _point_along_polyline(LOOP_E6_PTS, lp) if i < 16 else None
+        states = {
+            "E0": 1.0 if lp > 0.92 and tail < 0.7 else 0.0,
+            "E3": 1.0 if i < 18 else 0.0,
+            "E6": 1.0 if i < 18 else 0.0,
+        }
+        gray = _render_frame(
+            theme,
+            fonts,
+            card_states=states,
+            g1_active=0.0,
+            g2_active=0.0,
+            abstain_active=0.0,
+            spine_prog=1.0,
+            spine_alpha=_lerp(0.25, 0.0, tail),
+            abstain_prog=0.0,
+            abstain_alpha=0.0,
+            loop_prog=lp,
+            loop_alpha=l_alpha,
+            bead_pos=bead,
+        )
+        frames.append(_grayscale_palette_image(gray))
+        durations.append(90 if i == 16 else 55)
+
+
 def _generate_animation_frames(
     theme: Theme,
     fonts: dict[str, ImageFont.FreeTypeFont],
 ) -> tuple[list[Image.Image], list[int]]:
-    """Build 96 seamless frames for primary run, refusal branch, and loop."""
+    """Build 92 seamless frames for E0->E6 spine, E_ABSTAIN, and invalidation loop."""
     frames: list[Image.Image] = []
     durations: list[int] = []
-
-    rail_x0 = float(STATIONS[0][3])
-    rail_x1 = float(STATIONS[-1][3])
-
-    # Phase 1: 0..43 (44 frames) — primary path 01 -> 05 + hold
-    for i in range(44):
-        if i < 34:
-            p = _ease_in_out(i / 33.0)
-            bead_x = _lerp(rail_x0, rail_x1, p)
-            bead = (bead_x, float(Y_RAIL))
-        else:
-            p = 1.0
-            bead = None
-        cur_x = _lerp(rail_x0, rail_x1, p)
-        nodes = [
-            1.0
-            if cur_x >= sx - 6
-            else max(0.0, 1.0 - (sx - cur_x) / 90.0)
-            if cur_x >= sx - 90
-            else 0.0
-            for _, _, _, sx, _ in STATIONS
-        ]
-        if i >= 38:
-            fade = (i - 37) / 6.0
-            alpha = _lerp(1.0, 0.35, fade)
-            nodes = [_lerp(n, 0.25, fade) for n in nodes]
-        else:
-            alpha = 1.0
-        gray = _render_frame(
-            theme,
-            fonts,
-            primary_prog=p,
-            primary_alpha=alpha,
-            branch_prog=0.0,
-            branch_alpha=0.0,
-            loop_prog=0.0,
-            loop_alpha=0.0,
-            node_states=nodes,
-            bead_pos=bead,
-        )
-        frames.append(_grayscale_palette_image(gray))
-        durations.append(75 if i == 34 else 55)
-
-    # Phase 2: 44..67 (24 frames) — refusal branch from 02 Check design
-    for i in range(24):
-        if i < 15:
-            bp = _ease_in_out(i / 14.0)
-            b_alpha = 1.0
-            bead = _point_along_polyline(BRANCH_PTS, bp)
-        elif i < 19:
-            bp = 1.0
-            b_alpha = 1.0
-            bead = None
-        else:
-            bp = 1.0
-            b_alpha = _lerp(1.0, 0.0, (i - 18) / 5.0)
-            bead = None
-        diamond_active = 1.0 if i < 19 else _lerp(1.0, 0.15, (i - 18) / 5.0)
-        nodes = [0.2, diamond_active, 0.2, 0.2, 0.2]
-        gray = _render_frame(
-            theme,
-            fonts,
-            primary_prog=1.0,
-            primary_alpha=0.35,
-            branch_prog=bp,
-            branch_alpha=b_alpha,
-            loop_prog=0.0,
-            loop_alpha=0.0,
-            node_states=nodes,
-            bead_pos=bead,
-        )
-        frames.append(_grayscale_palette_image(gray))
-        durations.append(80 if i == 15 else 55)
-
-    # Phase 3: 68..95 (28 frames) — revision loop 05 -> 02 and clean reset
-    for i in range(28):
-        if i < 18:
-            lp = _ease_in_out(i / 17.0)
-            l_alpha = 1.0
-            bead = _point_along_polyline(LOOP_PTS, lp)
-            fade_tail = 0.0
-        elif i < 22:
-            lp = 1.0
-            l_alpha = 1.0
-            bead = None
-            fade_tail = 0.0
-        else:
-            lp = 1.0
-            fade_tail = (i - 21) / 6.0
-            l_alpha = _lerp(1.0, 0.0, fade_tail)
-            bead = None
-        n2 = 1.0 if lp > 0.92 else 0.15
-        n5 = 0.85 if i < 18 else _lerp(0.85, 0.0, fade_tail)
-        nodes = [
-            _lerp(0.2, 0.8 if fade_tail > 0.4 else 0.0, fade_tail),
-            _lerp(n2, 0.0, fade_tail),
-            _lerp(0.2, 0.0, fade_tail),
-            _lerp(0.2, 0.0, fade_tail),
-            n5,
-        ]
-        p_alpha = _lerp(0.35, 0.0, fade_tail)
-        gray = _render_frame(
-            theme,
-            fonts,
-            primary_prog=1.0,
-            primary_alpha=p_alpha,
-            branch_prog=0.0,
-            branch_alpha=0.0,
-            loop_prog=lp,
-            loop_alpha=l_alpha,
-            node_states=nodes,
-            bead_pos=bead,
-        )
-        frames.append(_grayscale_palette_image(gray))
-        durations.append(75 if i == 18 else 55)
-
+    _append_spine_phase(theme, fonts, frames, durations)
+    _append_abstain_phase(theme, fonts, frames, durations)
+    _append_loop_phase(theme, fonts, frames, durations)
     return frames, durations
 
 
@@ -711,19 +970,22 @@ def render_all(out_dir: Path) -> None:
         (LIGHT, out_dir / "workflow-map.png", out_dir / "workflow-map.gif"),
         (DARK, out_dir / "workflow-map-dark.png", out_dir / "workflow-map-dark.gif"),
     )
+    all_on = {c.key: 1.0 for c in CARDS}
     for theme, png_path, gif_path in variants:
         static_gray = _render_frame(
             theme,
             fonts,
-            primary_prog=1.0,
-            primary_alpha=1.0,
-            branch_prog=1.0,
-            branch_alpha=0.55,
+            card_states=all_on,
+            g1_active=1.0,
+            g2_active=1.0,
+            abstain_active=1.0,
+            spine_prog=1.0,
+            spine_alpha=1.0,
+            abstain_prog=1.0,
+            abstain_alpha=0.75,
             loop_prog=1.0,
-            loop_alpha=0.55,
-            node_states=[1.0, 1.0, 1.0, 1.0, 1.0],
+            loop_alpha=0.75,
             bead_pos=None,
-            static_mode=True,
         )
         static_gray.convert("RGB").save(png_path, format="PNG", optimize=True)
 

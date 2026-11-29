@@ -18,7 +18,7 @@ Give Codex, Claude Code, Cursor, or any STDIO MCP client bounded tools to inspec
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-map-dark.gif" />
   <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-map.gif" />
-  <img alt="Reviewed RNA-seq workflow from input inspection to reviewing findings, with an E_ABSTAIN refusal branch for missing evidence and a revision loop to recheck and refreeze the plan." src="docs/assets/workflow-map.gif" width="100%" />
+  <img alt="Epistemic Investigation Graph (E0 Scope through E6 Multi-Aim Synthesis) showing E1 Custody & Vault, dual E2 Exploratory and E4 Benchmark lanes, Critic Gate 1, E5 Confirmatory fit, E3 Falsification probes, Critic Gate 2, E_ABSTAIN hold branch, and SQLite WAL atomic transitive invalidation loop." src="docs/assets/workflow-map.gif" width="100%" />
 </picture>
 
 <sub>Static maps: [Light PNG](docs/assets/workflow-map.png) · [Dark PNG](docs/assets/workflow-map-dark.png)</sub>
