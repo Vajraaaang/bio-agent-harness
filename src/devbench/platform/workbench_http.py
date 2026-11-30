@@ -63,11 +63,8 @@ minlength="64" maxlength="64" pattern="[0-9a-f]{64}"></label>
 <button>Connect</button></form><p role="status"></p>
 <script nonce="__NONCE__">
 const form = document.querySelector('form');
-form.onsubmit = async event => {
-  event.preventDefault();
-  const message = document.querySelector('[role=status]');
-  const token = form.elements.token.value;
-  form.reset();
+const message = document.querySelector('[role=status]');
+async function connectWithToken(token) {
   try {
     const result = await fetch('/api/studio/session', {
       method: 'POST', headers: {Authorization: 'Bearer ' + token}, redirect: 'error'
@@ -85,7 +82,19 @@ form.onsubmit = async event => {
   } catch {
     message.textContent = 'Could not connect. Check the current token and try again.';
   }
+}
+form.onsubmit = async event => {
+  event.preventDefault();
+  const token = form.elements.token.value;
+  form.reset();
+  await connectWithToken(token);
 };
+const autoToken = /^#token=([0-9a-f]{64})$/.exec(location.hash || '')?.[1];
+if (autoToken) {
+  history.replaceState(null, '', location.pathname + location.search);
+  message.textContent = 'Connecting to Companion Studio…';
+  connectWithToken(autoToken);
+}
 </script>"""
 
 _HANDOFF_FORM = """\
