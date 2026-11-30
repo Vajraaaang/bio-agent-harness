@@ -4307,14 +4307,43 @@ def _matrix_summary(result: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _matrix_preview(workspace: Path, result: dict[str, Any]) -> str | None:
+    import io
+
+    from PIL import Image
+
     from .workbench_matrix_audit_plot import read_matrix_plot_blob
 
     artifact = result["plot_artifacts"]["figure"]
     if artifact is None:
         return None
     blob = read_matrix_plot_blob(workspace, artifact["sha256"])
-    if len(blob) > 36_000 or not blob.startswith(b"\x89PNG\r\n\x1a\n"):
+    if not blob.startswith(b"\x89PNG\r\n\x1a\n"):
         return None
+    try:
+        with Image.open(io.BytesIO(blob)) as verified:
+            if verified.format != "PNG":
+                return None
+            verified.verify()
+    except Exception:
+        return None
+    if len(blob) > 36_000:
+        with Image.open(io.BytesIO(blob)) as source:
+            source.load()
+            for size in ((720, 320), (540, 240), (420, 187), (320, 142), (240, 107)):
+                thumb = source.copy()
+                thumb.thumbnail(size, Image.Resampling.LANCZOS)
+                for quantize in (False, True):
+                    candidate_img = thumb.convert("RGB").quantize(colors=256) if quantize else thumb
+                    buf = io.BytesIO()
+                    candidate_img.save(buf, format="PNG", optimize=True, compress_level=9)
+                    candidate = buf.getvalue()
+                    if len(candidate) <= 36_000:
+                        blob = candidate
+                        break
+                if len(blob) <= 36_000:
+                    break
+        if len(blob) > 36_000:
+            return None
     return "data:image/png;base64," + base64.b64encode(blob).decode("ascii")
 
 

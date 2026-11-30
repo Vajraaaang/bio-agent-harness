@@ -570,7 +570,7 @@ def test_package_preserves_receipt_after_aim_revision(control):
         )
         assert ctx.jobs.managed_run(rid)["status"] == "completed"
         receipt = _ok(ctx, NAMES[8], {"session_id": sid, "run_id": rid})
-        (ref,) = receipt["outputs"].values()
+        ref = receipt["outputs"]["summary"]
         revised = _ok(
             ctx,
             NAMES[9],

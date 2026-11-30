@@ -786,7 +786,7 @@ def _check_figures(manifest, root, files):
                     "Figure and numeric sidecar differ from the rendering receipt"
                 )
             suffix = Path(name).suffix
-            expected = {".png", ".pdf"} if key == "image" else {".json", ".csv"}
+            expected = {".png", ".pdf", ".svg"} if key == "image" else {".json", ".csv"}
             if suffix not in expected or name not in files:
                 raise ValueError("Invalid thesis figure pair")
             from .thesis_synthesis_evidence import verify_figure_bytes

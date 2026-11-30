@@ -11,6 +11,7 @@ from copy import deepcopy
 import hashlib
 import json
 import math
+import re
 
 from devharness_core.provenance import canonical_json
 
@@ -19,6 +20,65 @@ from .scientific_plot_contract import MAX_BYTES, require_fields, require_unique
 INPUT_FORMAT = "devbench.scientific-plot-input/1"
 TOOL_FORMAT = "devbench.saved-tool-output/1"
 SCRNA_FORMAT = "devbench.saved-scrna-tables/1"
+SIDECAR_FORMAT = "devbench.plot-sidecar/1"
+_FORBIDDEN_SIDECAR_COLUMNS = frozenset(
+    {"cell_id", "barcode", "raw_counts", "subject_id", "ensembl_id", "patient_id"}
+)
+_FORBIDDEN_ROW_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:cell_id|barcode|raw_counts|subject_id|ensembl_id)(?:[^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_NONFINITE_STRINGS = frozenset(
+    {
+        "nan",
+        "+nan",
+        "-nan",
+        "inf",
+        "+inf",
+        "-inf",
+        "infinity",
+        "+infinity",
+        "-infinity",
+    }
+)
+_CLINICAL_TOKENS = ("patient_id", "patientid", "mrn", "dob", "ssn", "diagnosis")
+_CLINICAL_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z])(?:patient[-_ ]?id|patientid|mrn|dob|ssn|diagnosis)(?:[^a-z]|$)",
+    re.IGNORECASE,
+)
+_PRIVATE_CLASSIFICATIONS = frozenset(
+    {"private", "clinical", "private_clinical", "controlled_access"}
+)
+_KERNEL_TO_CAPABILITY = {
+    "donor_forensics": "donor_forensics",
+    "scrna_clusterde": "scrna_clusterde",
+    "scrna_cadet": "scrna_clusterde",
+    "scrna_nb_countsplit": "scrna_clusterde",
+    "scrna_milo_da": "milo_beeswarm",
+    "scrna_milode": "milo_beeswarm",
+    "scrna_neighborhood_da": "milo_beeswarm",
+    "scrna_sccoda": "sccoda_effects",
+    "scrna_propeller": "sccoda_effects",
+    "bulk_deconvolution": "deconvolution_diagnostics",
+    "scrna_ccc": "ccc_dotplot",
+    "scrna_ccc_liana": "ccc_dotplot",
+    "scrna_multinichenet": "ccc_dotplot",
+    "phenotype_prediction": "prediction_roc_pr",
+    "cohort_meta": "meta_forest",
+    "benchmark_pareto": "benchmark_pareto",
+    "bulk_de": "bulk_volcano",
+    "bulk_continuous_contrast": "bulk_volcano",
+    "rna_pathway_camera": "enrichment_dotplot",
+    "network_regulon_enrichment": "enrichment_dotplot",
+    "network_motif_enrichment": "motif_enrichment",
+    "spatial_svg": "spatial_expression",
+    "spatial_banksy": "spatial_expression",
+    "spatial_tissue_graph": "spatial_expression",
+    "spatial_deconvolution": "spatial_expression",
+    "spatial_giotto": "spatial_expression",
+    "spatial_pattern": "spatial_expression",
+    "cohort_meta_funnel": "meta_funnel",
+}
 SAVED_NETWORK_ALGORITHMS = {
     "lagged time-mean multivariable ridge association": "time_mean",
     "lagged sample-order multivariable ridge association": "sample",
@@ -641,6 +701,11 @@ def _scrna(document):
 def prepare_report_plot_input(metadata, *, audit=None):
     """Engine report arrays with explicit names; never reads report paths."""
     _bounded(metadata)
+    _scan_clinical_tokens(metadata, "saved_plot_clinical_or_private_token_disallowed")
+    _scan_forbidden_row_tokens(metadata, "saved_plot_clinical_or_private_token_disallowed")
+    if audit is not None:
+        _scan_clinical_tokens(audit, "saved_plot_clinical_or_private_token_disallowed")
+        _scan_forbidden_row_tokens(audit, "saved_plot_clinical_or_private_token_disallowed")
     plots, limits = [], []
     artifacts = metadata.get("report_artifacts", {})
     if isinstance(artifacts, dict):
@@ -680,6 +745,547 @@ def prepare_report_plot_input(metadata, *, audit=None):
     return _validate_packet(_packet(plots, limits, "Saved execution and scientific evidence"))
 
 
+def _has_clinical_token(text: str) -> bool:
+    low = text.casefold()
+    if _CLINICAL_TOKEN_RE.search(low) or "private_data_local_studio_only" in low:
+        return True
+    try:
+        from devbench.mcp._sources import PRIVATE, clinical
+        return bool(clinical(text)) or PRIVATE.casefold() in low
+    except Exception:
+        return False
+
+
+def _scan_clinical_tokens(obj, error_message: str) -> None:
+    if isinstance(obj, str):
+        if _has_clinical_token(obj):
+            raise ValueError(error_message)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                k_norm = k.strip().casefold()
+                if k_norm == "clinical_release_allowed":
+                    if k != "clinical_release_allowed" or v is not False:
+                        raise ValueError(error_message)
+                    continue
+                if k_norm == "clinical_metadata":
+                    if v is not False and v is not None:
+                        raise ValueError(error_message)
+                    continue
+                if (
+                    k_norm == "data_classification"
+                    and v is not None
+                    and (
+                        not isinstance(v, str)
+                        or v.strip().casefold() in _PRIVATE_CLASSIFICATIONS
+                    )
+                ):
+                    raise ValueError(error_message)
+            if _has_clinical_token(k if isinstance(k, str) else str(k)):
+                raise ValueError(error_message)
+            _scan_clinical_tokens(v, error_message)
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for item in obj:
+            _scan_clinical_tokens(item, error_message)
+
+
+def _has_forbidden_row_token(text: str) -> bool:
+    return bool(_FORBIDDEN_ROW_TOKEN_RE.search(text))
+
+
+def _scan_forbidden_row_tokens(obj, error_message: str) -> None:
+    if isinstance(obj, str):
+        if _has_forbidden_row_token(obj):
+            raise ValueError(error_message)
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == "paired_by" and v == "cell_id":
+                continue
+            if _has_forbidden_row_token(k if isinstance(k, str) else str(k)):
+                raise ValueError(error_message)
+            _scan_forbidden_row_tokens(v, error_message)
+    elif isinstance(obj, (list, tuple, set, frozenset)):
+        for item in obj:
+            _scan_forbidden_row_tokens(item, error_message)
+
+
+def _is_sidecar_document(document: dict) -> bool:
+    if document.get("format") == SIDECAR_FORMAT:
+        return True
+    required = {"axis_labels", "transformations", "sample_count", "donor_count", "columns", "rows"}
+    return required <= set(document)
+
+
+def _unique_sidecar_id(raw_val, idx: int, seen_ids: set[str]) -> str:
+    text = str(raw_val).strip() if raw_val is not None else ""
+    base = text[:160] if text else f"row_{idx}"
+    candidate = base
+    if candidate in seen_ids:
+        suffix = 2
+        while f"{base[:140]}#{suffix}" in seen_ids:
+            suffix += 1
+        candidate = f"{base[:140]}#{suffix}"
+    seen_ids.add(candidate)
+    return candidate
+
+
+def _sidecar_scatter_projection(columns, rows, axis_labels, col_index, *, plot_kind=None, transformations=(), sample_count=0, donor_count=0):
+    """Project arbitrary valid quantitative sidecar columns into scatter_marginals without fabricating missing columns."""
+    col_lower = {c.casefold(): i for i, c in enumerate(columns)}
+    id_col = next((col_lower[k] for k in ("gene_symbol", "gene_id", "gene", "feature_label", "id", "study_id", "term", "set_id", "cell_type", "sample_id", "method", "check") if k in col_lower), None)
+
+    # Check if (log2fc/effect, q_value/p_value) volcano-style projection applies
+    lfc_idx = next((col_lower[k] for k in ("log2fc", "effect", "estimate") if k in col_lower), None)
+    prob_idx = next((col_lower[k] for k in ("q_value", "p_value", "spatial_fdr", "q", "p") if k in col_lower), None)
+
+    x_values, y_values, row_dicts = [], [], []
+    seen_ids: set[str] = set()
+    if lfc_idx is not None and prob_idx is not None and (plot_kind in (None, "bulk_volcano", "volcano") or "q_value" in col_lower or "p_value" in col_lower):
+        x_name = axis_labels.get("x") or columns[lfc_idx]
+        y_name = axis_labels.get("y") or f"-log10({columns[prob_idx]})"
+        x_unit = "log2_fold_change"
+        y_unit = "-log10_probability"
+        x_transform = "identity"
+        y_transform = "negative_log10"
+        for idx, rec in enumerate(rows):
+            rec_id = _unique_sidecar_id(rec[id_col] if id_col is not None else None, idx, seen_ids)
+            raw_x = rec[lfc_idx]
+            raw_p = rec[prob_idx]
+            reason = None
+            x_val = float(raw_x) if (type(raw_x) in (int, float) and math.isfinite(raw_x)) else None
+            if type(raw_p) in (int, float) and math.isfinite(raw_p):
+                if raw_p == 0:
+                    y_val = None
+                    reason = "probability_zero_has_no_finite_negative_log10"
+                elif raw_p < 0 or raw_p > 1:
+                    raise ValueError("saved_plot_sidecar_probability_out_of_range")
+                else:
+                    y_val = -math.log10(float(raw_p))
+            else:
+                y_val = None
+                reason = "saved_probability_missing"
+            if x_val is None and reason is None:
+                reason = "saved_effect_missing"
+            if x_val is not None:
+                x_values.append(x_val)
+            if y_val is not None:
+                y_values.append(y_val)
+            entry = {
+                "id": rec_id,
+                "key": f"sidecar:{idx}:{rec_id[:120]}",
+                "entity_kind": "gene" if any(k in col_lower for k in ("gene_symbol", "gene_id", "gene")) else "observation",
+                "x": x_val,
+                "y": y_val,
+                "group": plot_kind or "sidecar_summary",
+                "status": "recorded" if reason is None else "missing",
+                "details": {
+                    "columns": dict(zip(columns, rec)),
+                    "transformations": list(transformations),
+                    "sample_count": sample_count,
+                    "donor_count": donor_count,
+                },
+            }
+            if reason is not None:
+                entry["reason"] = reason
+            row_dicts.append(entry)
+    else:
+        # Pick up to two numeric columns, or index vs single numeric column
+        numeric_cols = [
+            i for i, c in enumerate(columns)
+            if any(type(rec[i]) in (int, float) for rec in rows if rec[i] is not None)
+        ]
+        if not numeric_cols:
+            raise UnsupportedSavedPlotSource("sidecar_has_no_numeric_columns")
+        xi = numeric_cols[0] if len(numeric_cols) >= 2 else None
+        yi = numeric_cols[1] if len(numeric_cols) >= 2 else numeric_cols[0]
+        x_name = axis_labels.get("x") or (columns[xi] if xi is not None else "Row index")
+        y_name = axis_labels.get("y") or columns[yi]
+        x_unit = "index" if xi is None else columns[xi]
+        y_unit = columns[yi]
+        x_transform = "identity"
+        y_transform = "identity"
+        for idx, rec in enumerate(rows):
+            rec_id = _unique_sidecar_id(rec[id_col] if id_col is not None else None, idx, seen_ids)
+            x_val = float(idx) if xi is None else (float(rec[xi]) if type(rec[xi]) in (int, float) and math.isfinite(rec[xi]) else None)
+            y_val = float(rec[yi]) if type(rec[yi]) in (int, float) and math.isfinite(rec[yi]) else None
+            reason = None if (x_val is not None and y_val is not None) else "saved_sidecar_coordinate_missing"
+            if x_val is not None:
+                x_values.append(x_val)
+            if y_val is not None:
+                y_values.append(y_val)
+            entry = {
+                "id": rec_id,
+                "key": f"sidecar:{idx}:{rec_id[:120]}",
+                "entity_kind": "observation",
+                "x": x_val,
+                "y": y_val,
+                "group": plot_kind or "sidecar_summary",
+                "status": "recorded" if reason is None else "missing",
+                "details": {
+                    "columns": dict(zip(columns, rec)),
+                    "transformations": list(transformations),
+                    "sample_count": sample_count,
+                    "donor_count": donor_count,
+                },
+            }
+            if reason is not None:
+                entry["reason"] = reason
+            row_dicts.append(entry)
+
+    return _request(
+        "scatter_marginals",
+        {
+            "x_measurement": {"id": "sidecar_x", "name": str(x_name), "unit": str(x_unit), "declared_transform": x_transform},
+            "y_measurement": {"id": "sidecar_y", "name": str(y_name), "unit": str(y_unit), "declared_transform": y_transform},
+            "rows": row_dicts,
+            "x_bin_edges": _display_histogram_edges(x_values),
+            "y_bin_edges": _display_histogram_edges(y_values),
+            "histogram_scale": "count",
+        },
+        "sidecar-scatter",
+    )
+
+
+def prepare_plot_input_from_sidecar(
+    sidecar_payload: dict,
+    *,
+    capability: str | None = None,
+    title: str | None = None,
+    source_label: str | None = None,
+    epistemic_status: str | None = None,
+    evidence_level: str | None = None,
+    tested_universe_size: int | None = None,
+    reference_group: str | None = None,
+    result_context: dict | None = None,
+) -> dict:
+    """Project a validated devbench.plot-sidecar/1 or raw plot_sidecar.json into devbench.scientific-plot-input/1."""
+    _bounded(sidecar_payload)
+    if not isinstance(sidecar_payload, dict):
+        raise UnsupportedSavedPlotSource("sidecar_payload_must_be_object")
+    require_fields(
+        sidecar_payload,
+        ("axis_labels", "transformations", "sample_count", "donor_count", "columns", "rows"),
+        (
+            "format",
+            "plot_kind",
+            "capability_id",
+            "operation",
+            "epistemic_status",
+            "evidence_level",
+            "source_label",
+            "chart_type",
+            "title",
+            "subtitle",
+            "tested_universe_size",
+            "reference_group",
+            "uncertainty_columns",
+            "color_encoding",
+            "layer_or_unit",
+            "clinical_release_allowed",
+        ),
+    )
+
+    def _opt_str(key: str, max_len: int, *, allow_none: bool = False) -> None:
+        if key not in sidecar_payload:
+            return
+        val = sidecar_payload[key]
+        if val is None and allow_none:
+            return
+        if (
+            not isinstance(val, str)
+            or not val.strip()
+            or len(val) > max_len
+            or _has_clinical_token(val)
+            or _has_forbidden_row_token(val)
+        ):
+            raise ValueError(f"saved_plot_sidecar_{key}_invalid")
+
+    _opt_str("format", 128)
+    _opt_str("plot_kind", 128)
+    _opt_str("capability_id", 128)
+    _opt_str("operation", 128)
+    _opt_str("chart_type", 64)
+    _opt_str("title", 240)
+    _opt_str("subtitle", 400)
+    _opt_str("reference_group", 128, allow_none=True)
+    _opt_str("color_encoding", 128)
+    _opt_str("layer_or_unit", 128)
+    _opt_str("source_label", 240)
+
+    if "epistemic_status" in sidecar_payload and sidecar_payload["epistemic_status"] not in {
+        "exploratory",
+        "confirmatory",
+        "descriptive",
+    }:
+        raise ValueError("saved_plot_sidecar_epistemic_status_invalid")
+    if "evidence_level" in sidecar_payload and sidecar_payload["evidence_level"] not in {"L1", "L2", "L3"}:
+        raise ValueError("saved_plot_sidecar_evidence_level_invalid")
+    if "tested_universe_size" in sidecar_payload:
+        u_size = sidecar_payload["tested_universe_size"]
+        if type(u_size) is not int or u_size < 0:
+            raise ValueError("saved_plot_sidecar_tested_universe_size_invalid")
+    if "clinical_release_allowed" in sidecar_payload and sidecar_payload["clinical_release_allowed"] is not False:
+        raise ValueError("saved_plot_sidecar_clinical_release_forbidden")
+
+    if capability is not None and (not isinstance(capability, str) or not capability.strip() or len(capability) > 128 or _has_clinical_token(capability) or _has_forbidden_row_token(capability)):
+        raise ValueError("saved_plot_sidecar_capability_invalid")
+    if title is not None and (not isinstance(title, str) or not title.strip() or len(title) > 240 or _has_clinical_token(title) or _has_forbidden_row_token(title)):
+        raise ValueError("saved_plot_sidecar_title_invalid")
+    if source_label is not None and (not isinstance(source_label, str) or not source_label.strip() or len(source_label) > 240 or _has_clinical_token(source_label) or _has_forbidden_row_token(source_label)):
+        raise ValueError("saved_plot_sidecar_source_label_invalid")
+    if reference_group is not None and (not isinstance(reference_group, str) or not reference_group.strip() or len(reference_group) > 128 or _has_clinical_token(reference_group) or _has_forbidden_row_token(reference_group)):
+        raise ValueError("saved_plot_sidecar_reference_group_invalid")
+    if tested_universe_size is not None and (type(tested_universe_size) is not int or tested_universe_size < 0):
+        raise ValueError("saved_plot_sidecar_tested_universe_size_invalid")
+
+    axes = sidecar_payload["axis_labels"]
+    if (
+        not isinstance(axes, dict)
+        or not 1 <= len(axes) <= 4
+        or not all(
+            isinstance(k, str)
+            and k.strip()
+            and len(k) <= 64
+            and not _has_clinical_token(k)
+            and not _has_forbidden_row_token(k)
+            and isinstance(v, str)
+            and v.strip()
+            and len(v) <= 200
+            and not _has_clinical_token(v)
+            and not _has_forbidden_row_token(v)
+            for k, v in axes.items()
+        )
+    ):
+        raise ValueError("saved_plot_sidecar_axis_labels_invalid")
+    transforms = sidecar_payload["transformations"]
+    if (
+        not isinstance(transforms, list)
+        or len(transforms) > 16
+        or not all(
+            isinstance(t, str)
+            and t.strip()
+            and len(t) <= 200
+            and not _has_clinical_token(t)
+            and not _has_forbidden_row_token(t)
+            for t in transforms
+        )
+    ):
+        raise ValueError("saved_plot_sidecar_transformations_invalid")
+    sample_count = sidecar_payload["sample_count"]
+    donor_count = sidecar_payload["donor_count"]
+    if type(sample_count) is not int or sample_count < 0 or type(donor_count) is not int or donor_count < 0 or donor_count > sample_count:
+        raise ValueError("saved_plot_sidecar_sample_or_donor_count_invalid")
+    columns = sidecar_payload["columns"]
+    rows = sidecar_payload["rows"]
+    if (
+        not isinstance(columns, list)
+        or not 1 <= len(columns) <= 32
+        or len(set(columns)) != len(columns)
+        or not all(isinstance(c, str) and c.strip() and len(c) <= 128 and not _has_clinical_token(c) for c in columns)
+    ):
+        raise ValueError("saved_plot_sidecar_columns_invalid")
+    if any(c.casefold() in _FORBIDDEN_SIDECAR_COLUMNS or _has_forbidden_row_token(c) for c in columns):
+        raise ValueError("saved_plot_sidecar_forbids_raw_cell_or_count_columns")
+    if "uncertainty_columns" in sidecar_payload:
+        ucols = sidecar_payload["uncertainty_columns"]
+        if (
+            not isinstance(ucols, list)
+            or len(ucols) > 16
+            or len(set(ucols)) != len(ucols)
+            or not all(
+                isinstance(c, str)
+                and c.strip()
+                and len(c) <= 128
+                and not _has_clinical_token(c)
+                and not _has_forbidden_row_token(c)
+                for c in ucols
+            )
+            or not set(ucols) <= set(columns)
+        ):
+            raise ValueError("saved_plot_sidecar_uncertainty_columns_invalid")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 4096:
+        raise ValueError("saved_plot_sidecar_rows_invalid")
+    for rec in rows:
+        if not isinstance(rec, (list, tuple)) or len(rec) != len(columns):
+            raise ValueError("saved_plot_sidecar_row_width_mismatch")
+        for val in rec:
+            if val is not None and not isinstance(val, (str, int, float, bool)):
+                raise ValueError("saved_plot_sidecar_cell_type_invalid")
+            if type(val) is float and not math.isfinite(val):
+                raise ValueError("saved_plot_sidecar_nonfinite_number")
+            if isinstance(val, str):
+                if val.strip().casefold() in _NONFINITE_STRINGS:
+                    raise ValueError("saved_plot_sidecar_nonfinite_number")
+                if _has_clinical_token(val) or _has_forbidden_row_token(val):
+                    raise ValueError("saved_plot_sidecar_clinical_or_private_token_forbidden")
+
+    col_lower = {c.casefold(): i for i, c in enumerate(columns)}
+    from .scientific_plot_suite import _registry
+    registered_caps = set(_registry())
+
+    def _map_cap(val: str | None) -> str | None:
+        if not isinstance(val, str) or not val.strip():
+            return None
+        return _KERNEL_TO_CAPABILITY.get(val, val)
+
+    if result_context is not None:
+        if not isinstance(result_context, dict):
+            raise ValueError("saved_plot_sidecar_result_context_invalid")
+
+        _scan_clinical_tokens(result_context, "saved_plot_sidecar_result_context_invalid")
+        _scan_forbidden_row_tokens(result_context, "saved_plot_sidecar_result_context_invalid")
+        ctx_op = result_context.get("operation")
+        if ctx_op is not None and (
+            not isinstance(ctx_op, str) or not ctx_op.strip() or len(ctx_op) > 128
+        ):
+            raise ValueError("saved_plot_sidecar_result_context_invalid")
+    else:
+        ctx_op = None
+    if capability is not None:
+        resolved = _map_cap(capability)
+    else:
+        pk = _map_cap(sidecar_payload.get("plot_kind"))
+        cid = _map_cap(sidecar_payload.get("capability_id"))
+        op = _map_cap(sidecar_payload.get("operation"))
+        ctx = _map_cap(ctx_op)
+        if pk in registered_caps:
+            resolved = pk
+        elif cid in registered_caps:
+            resolved = cid
+        elif op in registered_caps:
+            resolved = op
+        elif ctx in registered_caps:
+            resolved = ctx
+        else:
+            resolved = pk or cid or op or ctx
+
+    eff_source_label = source_label if source_label is not None else sidecar_payload.get("source_label")
+    eff_reference_group = reference_group if reference_group is not None else sidecar_payload.get("reference_group")
+    eff_tested_universe_size = (
+        tested_universe_size
+        if tested_universe_size is not None
+        else sidecar_payload.get("tested_universe_size")
+    )
+    eff_title = title if title is not None else sidecar_payload.get("title")
+    plots = []
+    if resolved == "sccoda_effects" and {"cell_type", "effect", "lower", "upper"} <= set(col_lower):
+        effects = []
+        for idx, rec in enumerate(rows):
+            effects.append({
+                "id": f"eff-{idx}",
+                "cell_type": str(rec[col_lower["cell_type"]]),
+                "log_fold_change": rec[col_lower["effect"]],
+                "ci_lower": rec[col_lower["lower"]],
+                "ci_upper": rec[col_lower["upper"]],
+            })
+        cov = str(rows[0][col_lower["condition"]]) if "condition" in col_lower else "covariate"
+        ref_ct = eff_reference_group or str(rows[0][col_lower["cell_type"]])
+        payload = {"effects": effects, "reference_cell_type": ref_ct, "covariate": cov, "biological_unit_count": donor_count}
+        if eff_source_label:
+            payload["source_label"] = eff_source_label
+        plots.append(_request("sccoda_effects", payload, "sidecar-sccoda"))
+    elif resolved in {"ccc_dotplot", "ccc_network"} and {"sender", "receiver"} <= set(col_lower) and ({"ligand", "receptor"} <= set(col_lower) or {"ligand_complex", "receptor_complex"} <= set(col_lower)):
+        lig_k = "ligand" if "ligand" in col_lower else "ligand_complex"
+        rec_k = "receptor" if "receptor" in col_lower else "receptor_complex"
+        mag_k = next((k for k in ("magnitude_score", "score", "mean") if k in col_lower), None)
+        p_k = next((k for k in ("specificity_p", "p_value", "q_value") if k in col_lower), None)
+        if mag_k is not None:
+            interactions = []
+            for idx, rec in enumerate(rows):
+                interactions.append({
+                    "id": f"ccc-{idx}",
+                    "sender": str(rec[col_lower["sender"]]),
+                    "receiver": str(rec[col_lower["receiver"]]),
+                    "ligand": str(rec[col_lower[lig_k]]),
+                    "receptor": str(rec[col_lower[rec_k]]),
+                    "magnitude_score": rec[col_lower[mag_k]],
+                    "specificity_p": rec[col_lower[p_k]] if p_k is not None else 1.0,
+                    "n_donors": donor_count,
+                })
+            payload = {"interactions": interactions, "n_donors": donor_count, "epistemic_status": "exploratory", "associative_only": True}
+            if eff_source_label:
+                payload["source_label"] = eff_source_label
+            plots.append(_request(resolved, payload, f"sidecar-{resolved}"))
+    elif resolved == "milo_beeswarm" and "cell_type" in col_lower and any(k in col_lower for k in ("log2fc", "effect")) and any(k in col_lower for k in ("spatial_fdr", "q_value", "fdr")):
+        lfc_k = "log2fc" if "log2fc" in col_lower else "effect"
+        fdr_k = next(k for k in ("spatial_fdr", "q_value", "fdr") if k in col_lower)
+        nhoods = [
+            {"id": f"nh-{idx}", "cell_type": str(rec[col_lower["cell_type"]]), "log2fc": rec[col_lower[lfc_k]], "spatial_fdr": rec[col_lower[fdr_k]]}
+            for idx, rec in enumerate(rows)
+        ]
+        payload = {"neighborhoods": nhoods, "spatial_fdr_alpha": 0.1, "biological_unit_count": donor_count}
+        if eff_source_label:
+            payload["source_label"] = eff_source_label
+        plots.append(_request("milo_beeswarm", payload, "sidecar-milo"))
+    elif resolved == "benchmark_pareto" and {"method", "x_value", "y_value"} <= set(col_lower):
+        methods = [{"id": str(rec[col_lower["method"]]), "x_value": rec[col_lower["x_value"]], "y_value": rec[col_lower["y_value"]]} for rec in rows]
+        payload = {
+            "methods": methods,
+            "x_metric": {"name": axes.get("x", "Metric X"), "unit": "unit"},
+            "y_metric": {"name": axes.get("y", "Metric Y"), "unit": "unit"},
+            "frozen_criteria": list(transforms) or ["Frozen sidecar benchmark criteria"],
+        }
+        if eff_source_label:
+            payload["source_label"] = eff_source_label
+        plots.append(_request("benchmark_pareto", payload, "sidecar-pareto"))
+
+    if not plots:
+        plots.append(_sidecar_scatter_projection(
+            columns,
+            rows,
+            axes,
+            col_lower,
+            plot_kind=resolved or sidecar_payload.get("plot_kind"),
+            transformations=transforms,
+            sample_count=sample_count,
+            donor_count=donor_count,
+        ))
+
+    limits = [
+        f"Projected from plot sidecar (sample_count={sample_count}, donor_count={donor_count}; transforms={'; '.join(transforms) or 'none'})."
+    ]
+    if epistemic_status or sidecar_payload.get("epistemic_status"):
+        limits.append(f"Declared epistemic_status={epistemic_status or sidecar_payload.get('epistemic_status')}.")
+    if eff_tested_universe_size is not None:
+        limits.append(f"Declared tested_universe_size={eff_tested_universe_size}.")
+    return _packet(plots, limits, eff_title or "Saved plot sidecar projection")
+
+
+def _extended_saved_domain(document):
+    """Project unwrapped or TOOL_FORMAT saved results for newly wired domains (A1, B2, B3, B9, B12, C1, C2)."""
+    _scan_clinical_tokens(document, "saved_plot_clinical_or_private_token_disallowed")
+    from .scientific_plot_suite import _registry
+    registry = _registry()
+    fmt = document.get("format")
+    cap = document.get("capability") or document.get("capability_id")
+    op = document.get("operation")
+    if isinstance(cap, str) and cap in registry and isinstance(document.get("data"), dict):
+        return _packet([_request(cap, deepcopy(document["data"]))], document.get("limitations", []), f"Saved {cap} output")
+    if isinstance(op, str) and op in _KERNEL_TO_CAPABILITY:
+        target_cap = _KERNEL_TO_CAPABILITY[op]
+        payload = deepcopy(document.get("result") if isinstance(document.get("result"), dict) else document)
+        for k in ("format", "operation", "limitations", "source_label"):
+            payload.pop(k, None)
+        if target_cap in registry:
+            spec = registry[target_cap][1]
+            if all(req in payload for req in spec["required"]):
+                filtered = {k: v for k, v in payload.items() if k in set(spec["required"]) | set(spec.get("optional", []))}
+                return _packet([_request(target_cap, filtered)], document.get("limitations", []), f"Saved {op} output")
+    if fmt == "devbench.phenotype-prediction-result/1" or ({"outer_folds", "roc_curve", "pr_curve"} <= set(document)):
+        req_keys = set(registry["prediction_roc_pr"][1]["required"]) | set(registry["prediction_roc_pr"][1]["optional"])
+        filtered = {k: deepcopy(v) for k, v in document.items() if k in req_keys}
+        return _packet([_request("prediction_roc_pr", filtered)], document.get("limitations", []), "Saved phenotype prediction")
+    if {"estimator", "ci_method", "tau2", "i2", "q_stat", "pooled_effect", "pooled_ci", "studies"} <= set(document):
+        req_keys = set(registry["meta_forest"][1]["required"]) | set(registry["meta_forest"][1]["optional"])
+        filtered = {k: deepcopy(v) for k, v in document.items() if k in req_keys}
+        return _packet([_request("meta_forest", filtered)], document.get("limitations", []), "Saved cohort meta-analysis")
+    if {"interactions"} <= set(document) and isinstance(document.get("interactions"), list):
+        req_keys = set(registry["ccc_dotplot"][1]["required"]) | set(registry["ccc_dotplot"][1]["optional"])
+        filtered = {k: deepcopy(v) for k, v in document.items() if k in req_keys}
+        return _packet([_request("ccc_dotplot", filtered)], document.get("limitations", []), "Saved CCC interactions")
+    return None
+
+
 def prepare_plot_input_from_saved(document):
     """Return a validated input packet from explicit saved scientific schemas.
 
@@ -691,12 +1297,31 @@ def prepare_plot_input_from_saved(document):
         raise UnsupportedSavedPlotSource("saved_plot_requires_explicit_result_object")
     try:
         if document.get("format") == INPUT_FORMAT:
+            _scan_clinical_tokens(document, "saved_plot_clinical_or_private_token_disallowed")
+            _scan_forbidden_row_tokens(document, "saved_plot_clinical_or_private_token_disallowed")
             packet = document
+        elif _is_sidecar_document(document):
+            packet = prepare_plot_input_from_sidecar(document)
         elif document.get("format") == TOOL_FORMAT:
             require_fields(document, ("format", "tool_name", "result", "parameters"), ("context",))
             tool, result, parameters = document["tool_name"], document["result"], document["parameters"]
+            if (
+                not isinstance(tool, str)
+                or not tool.strip()
+                or len(tool) > 128
+                or _has_clinical_token(tool)
+                or _has_forbidden_row_token(tool)
+            ):
+                raise ValueError("saved_plot_sidecar_result_context_invalid")
             if not isinstance(result, dict) or not isinstance(parameters, dict):
                 raise ValueError("saved_tool_output_requires_result_and_parameters_objects")
+            if document.get("context") is not None:
+                _scan_clinical_tokens(document["context"], "saved_plot_sidecar_result_context_invalid")
+                _scan_forbidden_row_tokens(document["context"], "saved_plot_sidecar_result_context_invalid")
+            _scan_clinical_tokens(parameters, "saved_plot_clinical_or_private_token_disallowed")
+            _scan_clinical_tokens(result, "saved_plot_clinical_or_private_token_disallowed")
+            _scan_forbidden_row_tokens(parameters, "saved_plot_clinical_or_private_token_disallowed")
+            _scan_forbidden_row_tokens(result, "saved_plot_clinical_or_private_token_disallowed")
             if tool == "fit_temporal_trajectory":
                 packet = _temporal(result, parameters, document.get("context", {}))
             elif tool == "infer_lineage":
@@ -706,28 +1331,43 @@ def prepare_plot_input_from_saved(document):
             elif tool == "infer_regulatory_network":
                 packet = _regulatory(result)
             else:
-                raise UnsupportedSavedPlotSource("saved_tool_plot_adapter_unsupported:" + str(tool))
+                ext = _extended_saved_domain({**parameters, "operation": tool, "result": result})
+                if ext is None and _is_sidecar_document(result):
+                    ext = prepare_plot_input_from_sidecar(result, result_context={"operation": tool})
+                if ext is None:
+                    raise UnsupportedSavedPlotSource("saved_tool_plot_adapter_unsupported:" + str(tool))
+                packet = ext
         elif document.get("format") == SCRNA_FORMAT:
+            _scan_clinical_tokens(document, "saved_plot_clinical_or_private_token_disallowed")
             packet = _scrna(document)
         elif document.get("format") in {
                 "devbench.scrna-population-audit/1", "devbench.scrna-population-design/1",
                 "devbench.scrna-population-pseudobulk/1", "devbench.scrna-population-contrast/1",
                 "devbench.scrna-population-summary/1"}:
+            _scan_clinical_tokens(document, "saved_plot_clinical_or_private_token_disallowed")
             from .plot_adapters_scrna_population import saved_population_plot_input
             packet = saved_population_plot_input(document)
         elif isinstance(document.get("diagnostics"), dict) and document["diagnostics"].get("plot_evidence", {}).get("format") == "devbench.bulk-plot-evidence/1":
+            _scan_clinical_tokens(document, "saved_plot_clinical_or_private_token_disallowed")
             packet = _bulk(document)
         elif "lineage_graph" in document and document.get("provenance", {}).get("sampling_time_used") is False:
+            _scan_clinical_tokens(document, "saved_plot_clinical_or_private_token_disallowed")
             packet = _lineage(document)
         elif str(document.get("provenance", {}).get("parameters", {}).get("statistical_method_version", "")).startswith("temporal_glm/"):
+            _scan_clinical_tokens(document, "saved_plot_clinical_or_private_token_disallowed")
             packet = _temporal(document, {}, {})
         elif document.get("provenance", {}).get("evidence_type") in {"supplied curated TF-target overlap", "supplied sequence motif-hit calls"}:
+            _scan_clinical_tokens(document, "saved_plot_clinical_or_private_token_disallowed")
             tool = "regulon_enrichment" if document["provenance"]["evidence_type"] == "supplied curated TF-target overlap" else "motif_enrichment"
             packet = _enrichment(tool, document, {})
         elif document.get("provenance", {}).get("algorithm") in SAVED_NETWORK_ALGORITHMS:
+            _scan_clinical_tokens(document, "saved_plot_clinical_or_private_token_disallowed")
             packet = _regulatory(document)
         else:
-            raise UnsupportedSavedPlotSource("artifact_has_no_supported_saved_scientific_output_schema")
+            ext = _extended_saved_domain(document)
+            if ext is None:
+                raise UnsupportedSavedPlotSource("artifact_has_no_supported_saved_scientific_output_schema")
+            packet = ext
         _bounded(packet)
         return _validate_packet(packet)
     except (KeyError, TypeError, AttributeError, IndexError) as error:

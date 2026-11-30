@@ -119,7 +119,7 @@
       if (color.kind === 'continuous' && (!color.scale || color.scale.kind !== 'linear'
           || !finite(color.scale.min) || !finite(color.scale.max) || color.scale.min > color.scale.max
           || color.scale.clipped_n !== 0)) fail('Saved continuous color range is invalid.');
-      if(color.kind==='continuous'&&!['viridis','magma','coolwarm','RdBu_r'].includes(color.palette||'viridis'))fail('Unsupported declared continuous palette.');
+      if(color.kind==='continuous'&&!['viridis','cividis','batlow','magma','coolwarm','vik','roma','RdBu_r'].includes(color.palette||'viridis'))fail('Unsupported declared continuous palette.');
       const referenceLines=panel.reference_lines||[];
       if(!Array.isArray(referenceLines)||referenceLines.length>256||referenceLines.some(line=>!['x','y'].includes(line.axis)||!finite(line.value)||!text(line.label)||!text(line.source_parameter)||!line.source_ref))fail('Saved QC reference lines require finite source-bound values.');
       const byId = new Map(), rendered = [];
@@ -331,7 +331,7 @@
     }
     function render(){if(!frame&&!disposed)frame=root.requestAnimationFrame(draw);}
     function renderLegend(){legend.replaceChildren();const color=panel().color;
-      if(color.kind==='continuous'){const bar=make('div','sf-colorbar'),name=color.palette||'viridis',domain=panelColorDomain();bar.setAttribute('role','img');bar.setAttribute('aria-label',name+' scale from '+format(domain[0])+' to '+format(domain[1]));bar.setAttribute('style','background:linear-gradient(to right,'+scientificPalettes.lut(name).join(',')+');');legend.append(make('p','',color.label+' · '+name+' · '+format(domain[0])+' to '+format(domain[1])),bar);for(const threshold of model.record.semantics.qc_population_context?.thresholds||[])if(threshold.field===color.field)legend.append(make('p','',threshold.label+' · '+(threshold.batch?'batch '+threshold.batch:'all input cells')));for(const line of panel().reference_lines||[])legend.append(make('p','',line.label));return;}
+      if(color.kind==='continuous'){const bar=make('div','sf-colorbar'),name=color.palette||'viridis',domain=panelColorDomain();bar.setAttribute('role','img');bar.setAttribute('aria-label',name+' scale from '+format(domain[0])+' to '+format(domain[1]));if(bar.style)bar.style.background='linear-gradient(to right,'+scientificPalettes.lut(name).join(',')+')';legend.append(make('p','',color.label+' · '+name+' · '+format(domain[0])+' to '+format(domain[1])),bar);for(const threshold of model.record.semantics.qc_population_context?.thresholds||[])if(threshold.field===color.field)legend.append(make('p','',threshold.label+' · '+(threshold.batch?'batch '+threshold.batch:'all input cells')));for(const line of panel().reference_lines||[])legend.append(make('p','',line.label));return;}
       legend.append(make('p','',color.label));
       for(const category of Object.keys(color.colors)){const row=make('div','sf-category'),check=make('input'),picker=make('input');check.type='checkbox';check.checked=visible.has(category);check.setAttribute('aria-label','Show '+category);picker.type='color';picker.value=colors[category];picker.setAttribute('aria-label','Display color for '+category);
         check.addEventListener('change',()=>{check.checked?visible.add(category):visible.delete(category);page=0;render();renderTable();updateSelection();});picker.addEventListener('input',()=>{colors[category]=picker.value;render();});row.append(check,make('span','',category+' · '+shapes[category]),picker);legend.append(row);}

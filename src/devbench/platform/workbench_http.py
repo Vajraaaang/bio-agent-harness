@@ -602,10 +602,10 @@ class _WorkbenchHandler:
             bytes.fromhex(self.server.daemon_token), b"studio:" + key.encode(), "sha256"
         ).hex()
 
-    def _browser_session(self):
+    def _browser_session(self, target=None):
         keys = self.headers.get_all("X-Workbench-Session") or []
         cookies = self.headers.get_all("Cookie") or []
-        if len(keys) != 1 or not _SECRET.fullmatch(keys[0]) or len(cookies) != 1:
+        if len(cookies) != 1:
             return False
         name = self.server.studio_cookie_name + "="
         values = [
@@ -613,11 +613,27 @@ class _WorkbenchHandler:
             for item in cookies[0].split(";")
             if (part := item.strip()).startswith(name)
         ]
-        return (
-            len(values) == 1
-            and _SECRET.fullmatch(values[0]) is not None
-            and hmac.compare_digest(values[0], self._session_signature(keys[0]))
-        )
+        if len(values) != 1 or _SECRET.fullmatch(values[0]) is None:
+            return False
+        if len(keys) == 1 and _SECRET.fullmatch(keys[0]):
+            return hmac.compare_digest(values[0], self._session_signature(keys[0]))
+        # Chromium bypasses ServiceWorkers for sandbox="allow-scripts" (opaque-origin)
+        # iframes; allow the server-issued HttpOnly SameSite=Strict cookie solely for
+        # same-origin GETs targeting read-only Plotly iframe routes.
+        if (
+            not keys
+            and self.command == "GET"
+            and target is not None
+            and (
+                _PLOTLY_FRAME.fullmatch(target.path)
+                or _RECEIPT_PLOTLY_FRAME.fullmatch(target.path)
+            )
+            and self.headers.get_all("Sec-Fetch-Site") == ["same-origin"]
+            and self.headers.get_all("Sec-Fetch-Dest") == ["iframe"]
+        ):
+            issued = getattr(self.server, "_studio_cookie_tokens", ())
+            return any(hmac.compare_digest(values[0], token) for token in tuple(issued))
+        return False
 
     def _form_page(self, template, code):
         nonce = secrets.token_urlsafe(24)
@@ -641,6 +657,13 @@ class _WorkbenchHandler:
             raise ValueError("Session exchange expects an empty body")
         key = secrets.token_hex(32)
         token = self._session_signature(key)
+        issued = getattr(self.server, "_studio_cookie_tokens", None)
+        if issued is None:
+            from collections import deque
+
+            issued = deque(maxlen=256)
+            self.server._studio_cookie_tokens = issued
+        issued.append(token)
         cookie = (
             f"{self.server.studio_cookie_name}={token}; "
             "HttpOnly; SameSite=Strict; Path=/"
@@ -699,7 +722,7 @@ class _WorkbenchHandler:
         if bearer or (
             not bearer_only
             and self.headers.get_all("Authorization") is None
-            and self._browser_session()
+            and self._browser_session(target)
         ):
             return True
         self.close_connection = True

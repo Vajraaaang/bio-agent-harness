@@ -600,8 +600,55 @@ def verified_receipt(ctx, sid, rid, db, *, local_offline=False, allow_stale=Fals
     return receipt
 
 
+def _encode_figure_preview(ctx, db, sid, figure_artifacts, *, max_bytes=20_000):
+    import base64
+    import io
+
+    for pair in figure_artifacts:
+        art = pair.get("artifact")
+        if not isinstance(art, dict) or art.get("format") != "png":
+            continue
+        item = ctx.artifact(sid, art["artifact_id"], art["sha256"], db)
+        raw = read_bounded_file(Path(item["path"]), 8 * 1024**2)
+        if hashlib.sha256(raw).hexdigest() != art["sha256"]:
+            raise OperationBlocked("plan_identity_mismatch")
+        if len(raw) <= max_bytes and raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            png_bytes = raw
+        else:
+            from PIL import Image
+
+            png_bytes = None
+            with Image.open(io.BytesIO(raw), formats=("PNG",)) as img:
+                base = img.convert("RGB")
+                for box in (
+                    (640, 480),
+                    (480, 360),
+                    (320, 240),
+                    (240, 180),
+                    (160, 120),
+                    (120, 90),
+                ):
+                    resized = base.copy()
+                    resized.thumbnail(box, Image.Resampling.LANCZOS)
+                    for quantize in (False, True):
+                        candidate = resized.quantize(colors=256) if quantize else resized
+                        buf = io.BytesIO()
+                        candidate.save(buf, format="PNG", optimize=True, compress_level=9)
+                        encoded = buf.getvalue()
+                        if len(encoded) <= max_bytes:
+                            png_bytes = encoded
+                            break
+                    if png_bytes is not None:
+                        break
+            if png_bytes is None:
+                continue
+        return "data:image/png;base64," + base64.b64encode(png_bytes).decode("ascii")
+    return None
+
+
 def get_run_receipt(ctx, args):
     sid = args["session_id"]
+    include_preview = bool(args.get("include_figure_preview"))
 
     # A client can reuse the digest of this exact document in post-evidence
     # literature bindings, even after the daemon's loopback port has changed.
@@ -611,6 +658,7 @@ def get_run_receipt(ctx, args):
         with receipt_access(sid, args["run_id"]):
             receipt = verified_receipt(ctx, sid, args["run_id"], db)
         plan = ctx.jobs.plan(sid, receipt["plan_id"])
+        result = receipt
         if plan.get("joint_family_id"):
             from .joint_multiplicity import pooled_ref
 
@@ -634,49 +682,85 @@ def get_run_receipt(ctx, args):
                 joint_release_sha256=release_sha,
                 limitations=list(receipt["limitations"]),
             )
-            return projection
-        if plan.get("epistemic_purpose") != "confirmatory" or not plan.get("aim_id"):
-            return receipt
-        from .critic import RELEASE, current_review
+            result = projection
+        elif plan.get("epistemic_purpose") == "confirmatory" and plan.get("aim_id"):
+            from .critic import RELEASE, current_review
 
-        decision = current_review(db, plan, RELEASE)
-        if not decision or decision["fit_sha256"] != digest(receipt):
-            return receipt
-        review = decision["review"]
-        released = db.execute(
-            "SELECT claim_tier,ai_critic_verified FROM aim_epistemic_state "
-            "WHERE lineage_id=? AND aim_id=? AND aim_version=? AND "
-            "epistemic_state='E6' AND invalidated_by_basis IS NULL",
-            (sid, plan["aim_id"], plan["aim_version"]),
-        ).fetchone()
-        return {
-            **receipt,
-            "execution_receipt_sha256": digest(receipt),
-            "critic_audit": {
-                "status": "passed" if review["status"] == "passed" else "flagged",
-                "critic_origin": review["critic_origin"],
-                "findings": review["veto_codes"],
-            },
-            "ai_critic_verified": bool(released and released["ai_critic_verified"]),
-            "claim_tier": released["claim_tier"] if released else receipt["claim_tier"],
-            **(
-                {
-                    "selection_conditional": True,
-                    "selection_receipt_sha256": decision["selection_receipt_sha256"],
+            decision = current_review(db, plan, RELEASE)
+            if decision and decision["fit_sha256"] == digest(receipt):
+                review = decision["review"]
+                released = db.execute(
+                    "SELECT claim_tier,ai_critic_verified FROM aim_epistemic_state "
+                    "WHERE lineage_id=? AND aim_id=? AND aim_version=? AND "
+                    "epistemic_state='E6' AND invalidated_by_basis IS NULL",
+                    (sid, plan["aim_id"], plan["aim_version"]),
+                ).fetchone()
+                result = {
+                    **receipt,
+                    "execution_receipt_sha256": digest(receipt),
+                    "critic_audit": {
+                        "status": "passed" if review["status"] == "passed" else "flagged",
+                        "critic_origin": review["critic_origin"],
+                        "findings": review["veto_codes"],
+                    },
+                    "ai_critic_verified": bool(
+                        released and released["ai_critic_verified"]
+                    ),
+                    "claim_tier": (
+                        released["claim_tier"] if released else receipt["claim_tier"]
+                    ),
+                    **(
+                        {
+                            "selection_conditional": True,
+                            "selection_receipt_sha256": decision[
+                                "selection_receipt_sha256"
+                            ],
+                        }
+                        if decision["selection_receipt_sha256"]
+                        else {}
+                    ),
                 }
-                if decision["selection_receipt_sha256"]
-                else {}
-            ),
-        }
+        if include_preview and result.get("figure_artifacts"):
+            preview = _encode_figure_preview(
+                ctx, db, sid, result["figure_artifacts"]
+            )
+            if preview is not None:
+                result = {**result, "figure_preview": preview}
+        return result
 
     data = ctx.authority.daemon_read(read)
     from .schemas import PAYLOAD_BYTES
     from .server import _packet
 
-    if (
-        len(_packet(data).model_dump_json(by_alias=True, exclude_none=True).encode())
-        > PAYLOAD_BYTES - 128
-    ):
+    def _size(doc):
+        return len(
+            _packet(doc).model_dump_json(by_alias=True, exclude_none=True).encode()
+        )
+
+    if _size(data) > PAYLOAD_BYTES - 128:
+        if "figure_preview" in data:
+            base_doc = {k: v for k, v in data.items() if k != "figure_preview"}
+            budget = ((PAYLOAD_BYTES - 128 - _size(base_doc) - 128) * 3) // 8
+            smaller = (
+                ctx.authority.daemon_read(
+                    lambda db: _encode_figure_preview(
+                        ctx,
+                        db,
+                        sid,
+                        data.get("figure_artifacts", ()),
+                        max_bytes=min(20_000, budget),
+                    )
+                )
+                if budget >= 512
+                else None
+            )
+            if smaller is not None:
+                data["figure_preview"] = smaller
+            else:
+                data.pop("figure_preview", None)
+            if _size(data) > PAYLOAD_BYTES - 128:
+                data.pop("figure_preview", None)
+    if _size(data) > PAYLOAD_BYTES - 128:
         data.setdefault("execution_receipt_sha256", digest(data))
         data.update(metrics={}, summary_tables=[], projection_truncated=True)
         data["limitations"] = [

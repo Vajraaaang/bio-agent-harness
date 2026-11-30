@@ -58,7 +58,7 @@ class FigureRef(AdaptiveRecord):
     numeric_port: Identity
     report_port: Identity
     report_path: tuple[PathKey, ...] = Field(default=("plot",), max_length=16)
-    figure_suffix: Literal[".png", ".pdf"] = ".png"
+    figure_suffix: Literal[".png", ".pdf", ".svg"] = ".png"
     numeric_suffix: Literal[".csv", ".json"] = ".csv"
 
     @model_validator(mode="after")
@@ -368,6 +368,8 @@ def validate_answer(schema: Any, answer: dict[str, Any]) -> None:
 
 def verify_figure_bytes(suffix: str, raw: bytes) -> None:
     """Recheck a serialized thesis image or its paired numeric data."""
+    if suffix == ".svg" and b"<!DOCTYPE" in raw[:65536].upper():
+        raise ValueError("Thesis SVG document type declarations are unsupported")
     _verify_diagnostic_file_type(suffix, raw)
     if suffix == ".png":
         from PIL import Image

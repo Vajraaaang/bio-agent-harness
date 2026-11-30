@@ -461,7 +461,7 @@ let artifactReads=0,cancelled=0;
 const beforeArtifactFetch=context.fetch;
 context.fetch=async(path,options)=>{
  if(!path.startsWith('/api/scientific/artifacts/'))return beforeArtifactFetch(path,options);
- artifactReads++;assert.equal(options.credentials,'omit');
+ artifactReads++;assert.equal(options.credentials,'same-origin');
  let consumed=false;
  return {ok:true,headers:{get:()=>server.previewType},body:{cancel:async()=>cancelled++,getReader:()=>({read:async()=>consumed?{done:true}:(consumed=true,{done:false,value:server.previewBytes}),cancel:async()=>cancelled++})}};
 };

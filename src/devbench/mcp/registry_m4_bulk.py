@@ -457,11 +457,23 @@ def execute_m4(jobs, rid, plan, bindings, directory, stage, image):
         if name in UPSTREAM
         else _solver_result(out, sha, request, directory)
     )
+    limits = ["Execution evidence only. Clinical release is disabled."]
+    from .kernel_figures import emit_kernel_figure_artifacts
+
+    files, tables = emit_kernel_figure_artifacts(
+        name,
+        directory,
+        files,
+        run_id=rid,
+        metrics={"output_artifacts": len(files)},
+        plan=plan,
+        limitations=limits,
+    )
     return {
         "files": files,
         "metrics": {"output_artifacts": len(files)},
-        "tables": [],
-        "limitations": ["Execution evidence only. Clinical release is disabled."],
+        "tables": tables,
+        "limitations": limits,
     }
 
 
@@ -636,10 +648,19 @@ def discovery_details(name, profile):
     if name in UPSTREAM:
         profile.update(max_cpus=16, max_memory_mb=65536)
         return {
+            "supports_plot_sidecar": True,
             "output_representations": [COUNTS, RAW, SUMMARY]
             if name == "nfcore_scrnaseq"
-            else [COUNTS, REF, SUMMARY]
+            else [COUNTS, REF, SUMMARY],
         }
     if name in {"bulk_dtu", "bulk_deconvolution"}:
-        return {"optional_representations": [NORM], "output_representations": [SUMMARY]}
-    return {"output_representations": [SUMMARY]} if name in NAMES else {}
+        return {
+            "supports_plot_sidecar": True,
+            "optional_representations": [NORM],
+            "output_representations": [SUMMARY],
+        }
+    return (
+        {"supports_plot_sidecar": True, "output_representations": [SUMMARY]}
+        if name in NAMES
+        else {}
+    )

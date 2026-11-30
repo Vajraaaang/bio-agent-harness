@@ -392,9 +392,41 @@ derived table does not equate an omnibus p-value with an endpoint-effect test.
 
 
 _PLOT_OUTPUT_KINDS = {
-    "sets": {"enrichment_dotplot", "motif_enrichment", "gsea_running", "bulk_upset_dispositions"},
-    "curves": {"temporal_spline", "saved_temporal_curve", "temporal_model_comparison", "resource_curve"},
-    "graphs": {"lineage_schematic", "regulatory_network", "execution_dag"},
+    "sets": {
+        "enrichment_dotplot",
+        "motif_enrichment",
+        "gsea_running",
+        "bulk_upset_dispositions",
+        "ccc_dotplot",
+        "meta_forest",
+        "meta_loso",
+        "benchmark_pareto",
+        "bulk_concordance",
+        "scrna_population_contrast_support",
+        "sccoda_effects",
+        "milo_beeswarm",
+        "deconvolution_diagnostics",
+        "scrna_clusterde",
+        "donor_forensics",
+    },
+    "curves": {
+        "temporal_spline",
+        "saved_temporal_curve",
+        "temporal_model_comparison",
+        "resource_curve",
+        "prediction_roc_pr",
+        "prediction_calibration",
+        "survival_kaplan_meier",
+        "meta_funnel",
+        "pseudotime_monotonicity",
+    },
+    "graphs": {
+        "lineage_schematic",
+        "regulatory_network",
+        "execution_dag",
+        "ccc_network",
+        "milo_neighborhood_graph",
+    },
 }
 
 

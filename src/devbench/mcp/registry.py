@@ -442,6 +442,7 @@ def _repository_row(ctx, name, kernel, live, include_schema):
 
         profile["gpu_supported"] = bool(installed_pins("multimodal_cuda") & live)
         extra["output_representations"] = ["integrated_latent_or_graph", SUMMARY]
+    extra["supports_plot_sidecar"] = True
     if include_schema and extra.get("supports_plot_sidecar"):
         from .plot_sidecars import plot_sidecar_schema
 
@@ -698,15 +699,13 @@ def execute_kernel(jobs, rid, plan, bindings, output_dir, *, ctx=None):
 
 def fit_discovery_page(data, within_budget):
     """Share repeated M4 defaults and page any remaining large catalogue."""
-    from .registry_m4_extensions import NAMES
-
     offset = data.pop("_kernel_offset", 0)
     if within_budget():
         return
     defaults = _profile(True)
     for row in data["kernels"]:
         profile = row["resource_profile"]
-        if row["kernel_id"] in NAMES and defaults.items() <= profile.items():
+        if defaults.items() <= profile.items():
             data.setdefault("resource_profiles", {})["m4"] = defaults
             row["resource_profile"] = {
                 "$ref": "m4",

@@ -264,20 +264,36 @@ def execute_spatial(jobs, rid, plan, bound, directory, stage, image):
             )
         )
         files["probes"] = _file(report)
+    limits = [
+        f"B8 numerical worker status {result['status']}. Execution evidence only."
+    ]
+    from .kernel_figures import emit_kernel_figure_artifacts
+
+    files, tables = emit_kernel_figure_artifacts(
+        name,
+        directory,
+        files,
+        run_id=rid,
+        metrics={"output_artifacts": len(files)},
+        plan=plan,
+        limitations=limits,
+    )
     return {
         "files": files,
         "metrics": {"output_artifacts": len(files)},
-        "tables": [],
-        "limitations": [
-            f"B8 numerical worker status {result['status']}. Execution evidence only."
-        ],
+        "tables": tables,
+        "limitations": limits,
     }
 
 
 def discovery_details(name, profile, live):
     if name == "spatial_deconvolution":
         profile["gpu_supported"] = bool(installed_pins("spatial_cuda") & live)
-    return {"output_representations": ["derived_summary"]} if name in NAMES else {}
+    return (
+        {"supports_plot_sidecar": True, "output_representations": ["derived_summary"]}
+        if name in NAMES
+        else {}
+    )
 
 
 def comparative_design_error(args, records):

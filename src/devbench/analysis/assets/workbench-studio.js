@@ -856,7 +856,7 @@
 
   function verifiedFigure(panel, caption, url, media, options, plotly) {
     const card = section(panel, caption, 'studio-table-card');
-    showFigure(panel, card, caption, plotly && options.plotlyFrame?.(plotly), () => {
+    showFigure(panel, card, caption, plotlySource(options, plotly), () => {
       const image = node('img');
       image.className = 'studio-retained-figure';
       image.alt = caption;
@@ -1297,6 +1297,12 @@
     }
   }
 
+  function plotlySource(options, plotly) {
+    if (!plotly || options?.allowPlotly === false) return null;
+    if (typeof options?.plotlyFrame === 'function') return options.plotlyFrame(plotly);
+    return options?.allowPlotly === true ? plotly : null;
+  }
+
   function chartData(table) {
     const rows = table.rows.filter(Array.isArray);
     const validCount = value => Number.isSafeInteger(value) && value >= 0;
@@ -1313,14 +1319,20 @@
           ? `${cellText(predictions)} of ${cellText(cells)} cells flagged` : '',
       }))};
     if (table.caption === 'Composition effects') {
-      const fields = ['Cell type', 'Covariate', 'Posterior inclusion probability', 'Selected', 'Coefficient'];
-      const indices = fields.map(name => table.columns.indexOf(name));
-      if (indices.includes(-1)) return null;
+      const required = ['Cell type', 'Covariate', 'Coefficient'];
+      const reqIndices = required.map(name => table.columns.indexOf(name));
+      if (reqIndices.includes(-1)) return null;
       const lowerIndex = table.columns.indexOf('Credible interval lower');
       const upperIndex = table.columns.indexOf('Credible interval upper');
+      if ((lowerIndex === -1) !== (upperIndex === -1)) return null;
+      const pipIndex = table.columns.indexOf('Posterior inclusion probability');
+      const selIndex = table.columns.indexOf('Selected');
       return {title: 'scCODA relative log coefficients', composition: true, values: rows.map(row => {
-        const [type, covariate, pip, selected, value] = indices.map(index => row[index]);
-        const lower = row[lowerIndex], upper = row[upperIndex];
+        const [type, covariate, value] = reqIndices.map(index => row[index]);
+        const pip = pipIndex !== -1 ? row[pipIndex] : null;
+        const selected = selIndex !== -1 ? row[selIndex] : null;
+        const lower = lowerIndex !== -1 ? row[lowerIndex] : null;
+        const upper = upperIndex !== -1 ? row[upperIndex] : null;
         return {name: `${type} · ${covariate}`, value, selected,
           interval: Number.isFinite(lower) && Number.isFinite(upper) && lower <= value && value <= upper
             ? [lower, upper] : null,
@@ -1335,13 +1347,15 @@
   }
 
   function receiptChart(parent, table, options, plotly) {
+    const frameSource = plotlySource(options, plotly);
     const chart = chartData(table);
-    if (!chart) return false;
-    const rows = chart.values.filter(({value}) => Number.isFinite(value)).slice(0, 16);
-    if (!rows.length) return false;
-    const canConvert = chart.composition && rows.every(({value, interval}) => interval &&
+    const rows = chart ? chart.values.filter(({value}) => Number.isFinite(value)) : [];
+    const hasSvg = Boolean(chart && rows.length);
+    if (!hasSvg && !frameSource) return false;
+    const title = chart?.title || table.caption;
+    const canConvert = hasSvg && chart.composition && rows.every(({value, interval}) => interval &&
       [value, ...interval].map(Math.exp).every(result => Number.isFinite(result) && result > 0));
-    const card = section(parent, chart.title, 'studio-session-card studio-chart');
+    const card = section(parent, title, 'studio-session-card studio-chart');
     const area = node('div'), tip = node('p');
     area.className = 'studio-chart-area';
     tip.className = 'studio-chart-tip';
@@ -1362,11 +1376,11 @@
       const scale = Math.max(Math.abs(smallest), Math.abs(largest), 1);
       const offset = value => 212 + 344 * (value / scale - smallest / scale) /
         ((largest / scale - smallest / scale) || 1);
-      const title = ratio ? 'scCODA relative fold ratios' : chart.title;
+      const svgTitle = ratio ? 'scCODA relative fold ratios' : chart.title;
       const height = rows.length * 30 + 28;
-      const svg = add('svg', {viewBox: `0 0 720 ${height}`, role: 'group', 'aria-label': title, 'data-studio-chart': 'receipt'});
+      const svg = add('svg', {viewBox: `0 0 720 ${height}`, role: 'group', 'aria-label': svgTitle, 'data-studio-chart': 'receipt'});
       const format = value => cellText(value) + (ratio ? '×' : chart.ceiling === 100 ? '%' : '');
-      svg.append(add('title', {}, title), add('line', {
+      svg.append(add('title', {}, svgTitle), add('line', {
         x1: offset(neutral), x2: offset(neutral), y1: 6, y2: height - 19, class: 'studio-chart-axis',
       }), add('text', {x: offset(neutral), y: height - 3, 'text-anchor': 'middle'}, format(neutral)));
       rows.forEach(({name, value, interval, note, selected}, index) => {
@@ -1405,7 +1419,11 @@
     const plot = node('div');
     card.append(plot, disclosure('Numeric sidecar', node('p', 'Derived from verified numeric receipt table'),
       tableView(table.columns, table.rows, table.caption)));
-    showFigure(parent, plot, chart.title, plotly && options.plotlyFrame?.(plotly), () => {
+    showFigure(parent, plot, title, frameSource, () => {
+      if (!hasSvg) {
+        plot.append(node('p', 'Interactive figure unavailable; inspect the numeric sidecar below.'));
+        return;
+      }
       if (canConvert) {
         const controls = node('div');
         controls.className = 'studio-chart-controls';
@@ -1440,7 +1458,8 @@
     for (const {table, run, index} of data.tables)
       if (receiptChart(host, table, options, receiptPlotPath(data, run, index))) shown++;
     for (const run of data.completed) {
-      if (!/^data:image\/png;base64,[A-Za-z0-9+/=]{1,48000}$/.test(run.figure_preview || '')) continue;
+      if (typeof run.figure_preview !== 'string' || run.figure_preview.length > 524288
+          || !/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/i.test(run.figure_preview)) continue;
       const image = node('img');
       image.src = run.figure_preview;
       image.alt = 'Retained figure from ' + humanize(run.operation);

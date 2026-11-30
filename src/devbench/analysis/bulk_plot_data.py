@@ -433,6 +433,19 @@ def _workspace_genes(
     return genes
 
 
+def _assert_clinical_release_allowed_false(value):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str) and key.strip().casefold() == "clinical_release_allowed":
+                if key != "clinical_release_allowed" or item is not False:
+                    raise ValueError("bulk_plot_clinical_release_disallowed")
+                continue
+            _assert_clinical_release_allowed_false(item)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            _assert_clinical_release_allowed_false(item)
+
+
 def build_bulk_plot_workspace(
     result: dict, *, source: dict, public=False, descriptor=None
 ) -> dict:
@@ -441,6 +454,14 @@ def build_bulk_plot_workspace(
     ``source`` must include caller-verified sha256, run_id and retained/synthetic
     kind; its other JSON metadata is copied unchanged. No files are opened.
     """
+    if public:
+        from .bulk_plot_service import _assert_public_custody_tree
+
+        _assert_public_custody_tree(result)
+        _assert_public_custody_tree(source)
+    else:
+        _assert_clinical_release_allowed_false(result)
+        _assert_clinical_release_allowed_false(source)
     payload, diagnostics = _result_payload(result)
     rows = payload.get("gene_statistics")
     if type(rows) is not list or not rows or len(rows) > MAX_GENES:
@@ -1204,6 +1225,18 @@ def _projection(workspace, kind, gene_id):
         "uncertainty_policy": "report_absence",
         "limitations": limitations,
     }
+    n_failed = sum(1 for g in genes if g["estimate_status"] != "estimated")
+    n_zero_q = sum(1 for g in genes if g["q_value"] == 0)
+    clipping_disclosure = (
+        f"{n_zero_q} gene(s) have exact q=0 and no finite -log10(q); omitted without flooring."
+        if n_zero_q > 0
+        else "No p/q flooring or clipping applied."
+    )
+    epistemic_status = (
+        "exploratory"
+        if isinstance(workspace.get("source"), dict) and workspace["source"].get("exploratory")
+        else "descriptive"
+    )
     coverage = {
         "kind": kind,
         "total_entities": len(rows),
@@ -1216,6 +1249,12 @@ def _projection(workspace, kind, gene_id):
         "source_gene_count": len(genes),
         "source_sample_count": len(samples),
         "truncated": False,
+        "n_failed": n_failed,
+        "n_zero_q": n_zero_q,
+        "clipping_disclosure": clipping_disclosure,
+        "epistemic_status": epistemic_status,
+        "evidence_level": "L1",
+        "clinical_release_allowed": False,
         **extra_coverage,
     }
     return data, coverage

@@ -8,30 +8,34 @@ Legacy ``figure-revision/1`` remains a separate, unchanged interface.
 from __future__ import annotations
 
 import hashlib
-from importlib import metadata
 import io
 import os
-from pathlib import Path
 import platform
 import re
 import stat
 import sys
 import tempfile
 import zipfile
+from importlib import metadata
+from pathlib import Path
 
 from devbench.study.contracts import canonical_json_bytes
 from devbench.study.evidence import _read, decode_json
 from devbench.study.permissions import require_protected_storage
-from devharness_core.provenance import ExecutionDAG, canonical_json, hash_artifact, verify_execution
+from devharness_core.provenance import (
+    ExecutionDAG,
+    canonical_json,
+    hash_artifact,
+    verify_execution,
+)
 
 from .figure_revisions import _path
-
 
 FORMAT = "devbench.scientific-plot-revision/1"
 MAX_MEMBER_BYTES = 64 * 1024**2
 MAX_ARCHIVE_BYTES = 256 * 1024**2
 MAX_MEMBERS = 64
-_CODE = ("scientific_plot_artifacts.py", "scientific_plot_contract.py", "scientific_plot_images.py")
+_CODE = ("plot_palettes.py", "scientific_plot_artifacts.py", "scientific_plot_contract.py", "scientific_plot_images.py")
 _PAYLOAD = {"workspace.json", "request.json", "source-binding.json", "renderer-identity.json",
             "manifest.json", "figure.svg", "figure.pdf", "figure.png", *(_CODE)}
 _DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -80,6 +84,7 @@ def scientific_renderer_identity():
     import matplotlib
     from matplotlib import ft2font
     from matplotlib.backends import _backend_agg
+
     from . import scientific_plot_artifacts
     directory = Path(scientific_plot_artifacts.__file__).resolve().parent
     runtime = {"python": list(sys.version_info[:3]), "platform": platform.platform(),
@@ -102,7 +107,7 @@ def fixed_renderer_identity():
 
 def render_fixed_replay(publication, identity):
     """Render retained table geometry; never compute an effect or refit a model."""
-    from .scientific_publication import verify_fixed_publication, fixed_csv
+    from .scientific_publication import fixed_csv, verify_fixed_publication
     if identity != fixed_renderer_identity():
         raise ValueError("fixed_replay_renderer_source_or_environment_changed")
     verify_fixed_publication(publication, publication["publication_sha256"])

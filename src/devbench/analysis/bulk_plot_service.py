@@ -17,18 +17,167 @@ from .bulk_plot_data import (
     numeric_plot_coverage,
     numeric_plot_data,
 )
+from .plot_palettes import OKABE_ITO, OTHER_COLOR, collapse_categories
 
 MAX_RESULT_BYTES = 64_000_000
 
 
 _PUBLIC_SCOPE = "registered_descriptive_presentation"
-_PUBLIC_CAPABILITIES = frozenset(
+_LEGACY_PUBLIC_CAPABILITIES = frozenset(
     {
         "scatter_marginals",
         "bulk_library_qc",
         "bulk_dispersion",
         "scrna_population_cell_counts",
         "scrna_population_contrast_support",
+    }
+)
+_INFERENTIAL_PUBLIC_CAPABILITIES = frozenset(
+    {
+        "bulk_volcano",
+        "bulk_ma_comparison",
+        "bulk_pvalue_histogram",
+        "bulk_independent_filtering",
+        "bulk_concordance",
+        "bulk_upset_dispositions",
+        "bulk_cooks_distance",
+        "bulk_leave_one_pair_out",
+        "bulk_residual_diagnostics",
+        "enrichment_dotplot",
+        "gsea_running",
+        "motif_enrichment",
+        "sccoda_effects",
+        "milo_beeswarm",
+        "milo_neighborhood_graph",
+        "meta_forest",
+        "meta_funnel",
+        "meta_loso",
+        "perturbation_control",
+        "genomic_effect",
+        "prediction_roc_pr",
+        "prediction_calibration",
+        "survival_kaplan_meier",
+        "scrna_clusterde",
+    }
+)
+_DESCRIPTIVE_PUBLIC_CAPABILITIES = frozenset(
+    {
+        "resource_curve",
+        "execution_dag",
+        "bulk_library_qc",
+        "depth_histogram",
+        "depth_ecdf",
+        "batch_boxplot",
+        "qc_violins",
+        "qc_ridges",
+        "qc_joint_scatter",
+        "doublet_diagnostics",
+        "ambient_rna_diagnostics",
+        "donor_forensics",
+        "scatter_marginals",
+        "measurement_correlation",
+        "bulk_pca",
+        "bulk_mds",
+        "bulk_sample_correlation_heatmap",
+        "bulk_sample_distance_heatmap",
+        "bulk_design_diagnostics",
+        "sva_association",
+        "multimodal_heatmap",
+        "repertoire_abundance",
+        "repertoire_overlap",
+        "repertoire_diversity",
+        "bulk_dispersion",
+        "bulk_mean_variance",
+        "bulk_paired_expression",
+        "scrna_pca_scree",
+        "hvg_scatter",
+        "saved_embedding",
+        "embedding_density_centroids",
+        "embedding_hexbin",
+        "embedding_density_contours",
+        "feature_expression",
+        "marker_dotplot",
+        "expression_heatmap",
+        "module_heatmap",
+        "classifier_confidence_histogram",
+        "scrna_population_cell_counts",
+        "scrna_population_contrast_support",
+        "donor_composition",
+        "batch_composition",
+        "deconvolution_diagnostics",
+        "splice_tracks",
+        "temporal_spline",
+        "saved_temporal_curve",
+        "temporal_model_comparison",
+        "pseudotime_monotonicity",
+        "lineage_schematic",
+        "regulatory_network",
+        "rna_velocity",
+        "integration_diagnostics",
+        "orthology_comparison",
+        "spatial_expression",
+        "spatial_segmentation",
+        "ccc_dotplot",
+        "ccc_network",
+        "benchmark_pareto",
+    }
+)
+_PUBLIC_CAPABILITIES = _DESCRIPTIVE_PUBLIC_CAPABILITIES | _INFERENTIAL_PUBLIC_CAPABILITIES
+_CLINICAL_PAT = re.compile(
+    r"(?i)(?:(?:^|[^a-z])(?:patient[-_ ]?id|patientid|mrn|dob|ssn|diagnosis)(?:[^a-z]|$)|clinical\()"
+)
+_FORBIDDEN_ROW_TOKEN_RE = re.compile(
+    r"(^|[^a-z0-9])(?:cell_id|barcode|patient_id|subject_id|raw_counts|ensembl_id)([^a-z0-9]|$)",
+    re.IGNORECASE,
+)
+_PRIVATE_CLASSIFICATIONS = frozenset(
+    {"private", "clinical", "private_clinical", "controlled_access"}
+)
+_TOP_LEVEL_FEATURE_ID_CAPABILITIES = frozenset(
+    {
+        "feature_expression",
+        "spatial_expression",
+        "perturbation_control",
+        "spatial_segmentation",
+        "spatial_tissue_overlay",
+    }
+)
+_STRIP_PRIVATE_KEYS = frozenset(
+    {
+        "raw_counts",
+        "cell_id",
+        "barcode",
+        "raw_audit",
+        "gene_statistics",
+        "subject_id",
+        "feature_id",
+        "ensembl_id",
+    }
+)
+_STRIP_STAT_KEYS = frozenset(
+    {
+        "p_value",
+        "q_value",
+        "pval",
+        "pvalue",
+        "fdr",
+        "adj_p_val",
+        "intervals",
+        "ci_lower",
+        "ci_upper",
+        "p",
+        "q",
+        "padj",
+        "ci_low",
+        "ci_high",
+        "se",
+        "stderr",
+        "standard_error",
+        "adjusted_p_value",
+        "spatial_fdr",
+        "p-value",
+        "q-value",
+        "bh_q",
     }
 )
 _SAFE_LABEL = re.compile(r"[A-Za-z0-9_./: -]{1,200}")
@@ -42,12 +191,30 @@ def _publication_label(value):
         not isinstance(value, str)
         or not _SAFE_LABEL.fullmatch(value)
         or _FORBIDDEN_LABEL.search(value)
+        or _has_clinical_value(value)
     ):
         raise PermissionError("publication_plot_label_withheld")
     return value
 
 
 def _publication_source(source):
+    if not isinstance(source, dict):
+        raise PermissionError("publication_plot_label_withheld")
+    for k, v in source.items():
+        if not isinstance(k, str):
+            raise PermissionError("publication_plot_capability_withheld")
+        k_norm = k.strip().casefold()
+        if k_norm == "data_classification" and (
+            not isinstance(v, str)
+            or v.strip().casefold() in _PRIVATE_CLASSIFICATIONS
+        ):
+            raise PermissionError("publication_plot_capability_withheld")
+        if k_norm == "clinical_metadata" and v is not False and v is not None:
+            raise PermissionError("publication_plot_capability_withheld")
+        if k_norm == "clinical_release_allowed" and (
+            k != "clinical_release_allowed" or v is not False
+        ):
+            raise PermissionError("publication_plot_capability_withheld")
     keys = {
         "sha256",
         "run_id",
@@ -181,32 +348,210 @@ def _public_population_rows(data):
         ]
 
 
+def _has_strict_clinical_value(text):
+    if not isinstance(text, str):
+        return False
+    if (
+        _CLINICAL_PAT.search(text)
+        or "private_data_local_studio_only" in text.casefold()
+    ):
+        return True
+    try:
+        from devbench.mcp._sources import PRIVATE, clinical
+        return bool(clinical(text)) or PRIVATE.casefold() in text.casefold()
+    except Exception:
+        return False
+
+
+def _has_clinical_value(text):
+    if not isinstance(text, str):
+        return False
+    if _FORBIDDEN_ROW_TOKEN_RE.search(text):
+        return True
+    return _has_strict_clinical_value(text)
+
+
+def _assert_public_custody_tree(value):
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                if _has_strict_clinical_value(str(k)):
+                    raise PermissionError("publication_plot_capability_withheld")
+                _assert_public_custody_tree(v)
+                continue
+            k_norm = k.strip().casefold()
+            if k_norm == "clinical_release_allowed":
+                if k != "clinical_release_allowed" or v is not False:
+                    raise PermissionError("publication_plot_capability_withheld")
+                continue
+            if k_norm == "clinical_metadata":
+                if v is not False and v is not None:
+                    raise PermissionError("publication_plot_capability_withheld")
+                continue
+            if (
+                k_norm == "data_classification"
+                and v is not None
+                and (
+                    not isinstance(v, str)
+                    or v.strip().casefold() in _PRIVATE_CLASSIFICATIONS
+                )
+            ):
+                raise PermissionError("publication_plot_capability_withheld")
+            if _has_strict_clinical_value(k):
+                raise PermissionError("publication_plot_capability_withheld")
+            _assert_public_custody_tree(v)
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            _assert_public_custody_tree(item)
+    elif isinstance(value, str) and _has_strict_clinical_value(value):
+        raise PermissionError("publication_plot_capability_withheld")
+
+
+def _sanitize_public_tree(value, *, allow_statistics, preserve_top_keys=frozenset()):
+    if isinstance(value, dict):
+        cleaned = {}
+        for k, v in value.items():
+            if not isinstance(k, str):
+                if _has_clinical_value(str(k)):
+                    raise PermissionError("publication_plot_capability_withheld")
+                cleaned[k] = _sanitize_public_tree(v, allow_statistics=allow_statistics)
+                continue
+            k_norm = k.strip().casefold()
+            if k_norm == "clinical_release_allowed":
+                if k != "clinical_release_allowed" or v is not False:
+                    raise PermissionError("publication_plot_capability_withheld")
+                cleaned[k] = False
+                continue
+            if k_norm == "clinical_metadata" and v is not False and v is not None:
+                raise PermissionError("publication_plot_capability_withheld")
+            if k_norm == "data_classification" and v is not None and (
+                not isinstance(v, str)
+                or v.strip().casefold() in _PRIVATE_CLASSIFICATIONS
+            ):
+                raise PermissionError("publication_plot_capability_withheld")
+            if k_norm in _STRIP_PRIVATE_KEYS and k_norm not in preserve_top_keys:
+                _assert_public_custody_tree(v)
+                continue
+            if _has_clinical_value(k):
+                raise PermissionError("publication_plot_capability_withheld")
+            if not allow_statistics and k_norm in _STRIP_STAT_KEYS and k_norm not in preserve_top_keys:
+                _assert_public_custody_tree(v)
+                continue
+            if (
+                k_norm == "paired_by"
+                and "paired_by" in preserve_top_keys
+                and v == "cell_id"
+            ):
+                cleaned[k] = v
+                continue
+            cleaned[k] = _sanitize_public_tree(v, allow_statistics=allow_statistics)
+        return cleaned
+    if isinstance(value, list):
+        return [_sanitize_public_tree(item, allow_statistics=allow_statistics) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_public_tree(item, allow_statistics=allow_statistics) for item in value)
+    if isinstance(value, set):
+        return {_sanitize_public_tree(item, allow_statistics=allow_statistics) for item in value}
+    if isinstance(value, frozenset):
+        return frozenset(_sanitize_public_tree(item, allow_statistics=allow_statistics) for item in value)
+    if isinstance(value, str) and _has_clinical_value(value):
+        raise PermissionError("publication_plot_capability_withheld")
+    return value
+
+
+def _public_generic_data(data, *, allow_statistics, preserve_top_keys=frozenset()):
+    sanitized = _sanitize_public_tree(
+        data,
+        allow_statistics=allow_statistics,
+        preserve_top_keys=preserve_top_keys,
+    )
+    data.clear()
+    data.update(sanitized)
+
+
 def _publish_packet(packet, descriptor):
     (
         "Rebuild from registered, field-selected inputs. "
         "Geometry is never copied from saved panels."
     )
+    if not isinstance(packet, dict) or not isinstance(packet.get("plots"), list):
+        raise ValueError("scientific_plot_request_invalid")
+    allow_stats = (
+        True
+        if descriptor is None
+        else bool(getattr(descriptor, "allow_statistics", False))
+    )
+    top_fields = {k: v for k, v in packet.items() if k != "plots"}
+    _sanitize_public_tree(top_fields, allow_statistics=allow_stats)
+    from .scientific_plot_contract import require_fields
+    from .scientific_plot_sources import INPUT_FORMAT, _bounded, _text
+
+    _bounded(top_fields)
+    require_fields(packet, ("format", "plots"), ("title", "limitations"))
+    if packet["format"] != INPUT_FORMAT or not 1 <= len(packet["plots"]) <= 64:
+        raise ValueError("scientific_plot_input_envelope_invalid")
+    if "title" in packet:
+        _text(packet["title"], "plot_title")
+    if "limitations" in packet and (
+        not isinstance(packet["limitations"], list)
+        or any(not isinstance(v, str) or not v for v in packet["limitations"])
+    ):
+        raise ValueError("saved_plot_limitations_invalid")
     approved = []
     for plot in packet["plots"]:
-        capability = plot["capability"]
+        if not isinstance(plot, dict):
+            raise ValueError("scientific_plot_request_invalid")
+        plot_id = plot.get("id")
+        if "id" in plot and not isinstance(plot_id, str):
+            raise PermissionError("publication_plot_capability_withheld")
+        capability = plot.get("capability")
+        if not isinstance(capability, str):
+            raise PermissionError("publication_plot_capability_withheld")
+        if _has_clinical_value(plot_id) or _has_clinical_value(capability):
+            raise PermissionError("publication_plot_capability_withheld")
+        _assert_public_custody_tree(plot)
         if capability not in _PUBLIC_CAPABILITIES:
             continue
+        is_inferential = capability in _INFERENTIAL_PUBLIC_CAPABILITIES
         if descriptor is not None:
-            descriptive = capability in {"scatter_marginals", "bulk_dispersion"}
-            if not (
-                descriptor.allow_descriptive
-                if descriptive
-                else descriptor.allow_checked
-            ):
-                continue
+            if capability in {"scrna_population_cell_counts", "scrna_population_contrast_support", "bulk_library_qc"}:
+                if not descriptor.allow_checked:
+                    continue
+            elif is_inferential:
+                if not allow_stats:
+                    continue
+            else:
+                if not descriptor.allow_descriptive:
+                    continue
+        sanitized_plot = _sanitize_public_tree(
+            {k: v for k, v in plot.items() if k != "data"},
+            allow_statistics=allow_stats,
+        )
         data = deepcopy(plot["data"])
-        clean = {
-            "scatter_marginals": _public_scatter_rows,
-            "bulk_library_qc": _public_library_qc,
-            "bulk_dispersion": _public_dispersion_rows,
-        }.get(capability, _public_population_rows)
-        clean(data)
-        approved.append({**plot, "data": data})
+        if capability in _LEGACY_PUBLIC_CAPABILITIES:
+            clean = {
+                "scatter_marginals": _public_scatter_rows,
+                "bulk_library_qc": _public_library_qc,
+                "bulk_dispersion": _public_dispersion_rows,
+            }.get(capability, _public_population_rows)
+            clean(data)
+            data = _sanitize_public_tree(data, allow_statistics=allow_stats)
+        else:
+            preserve_top = (
+                frozenset({"feature_id"})
+                if capability in _TOP_LEVEL_FEATURE_ID_CAPABILITIES
+                else (
+                    frozenset({"paired_by"})
+                    if capability == "multimodal_heatmap"
+                    else frozenset()
+                )
+            )
+            _public_generic_data(
+                data,
+                allow_statistics=allow_stats,
+                preserve_top_keys=preserve_top,
+            )
+        approved.append({**sanitized_plot, "data": data})
     if not approved:
         from .scientific_plot_sources import UnsupportedSavedPlotSource
 
@@ -396,7 +741,19 @@ def _prepared_scientific_workspace(result, source, *, public, descriptor):
     from .scientific_plot_sources import prepare_plot_input_from_saved
     from .scientific_plot_suite import prepare_scientific_plot_workspace
 
-    packet = prepare_plot_input_from_saved(result)
+    if (
+        public
+        and isinstance(result, dict)
+        and result.get("format") == "devbench.scientific-plot-input/1"
+        and isinstance(result.get("plots"), list)
+    ):
+        packet = prepare_plot_input_from_saved(_publish_packet(result, descriptor))
+        published = True
+    else:
+        if public:
+            _assert_public_custody_tree(result)
+        packet = prepare_plot_input_from_saved(result)
+        published = False
     if packet["plots"][0]["capability"] in {
         "scrna_population_cell_counts",
         "scrna_population_contrast_support",
@@ -418,7 +775,8 @@ def _prepared_scientific_workspace(result, source, *, public, descriptor):
             },
         )
     if public:
-        packet = _publish_packet(packet, descriptor)
+        if not published:
+            packet = _publish_packet(packet, descriptor)
         return _seal_public_geometry(
             prepare_scientific_plot_workspace(
                 packet, source=_publication_source(source)
@@ -486,6 +844,8 @@ def _workspace(
             public=public,
             descriptor=descriptor,
         )
+    if public:
+        _assert_public_custody_tree(result)
     return build_bulk_plot_workspace(
         result, source=source, public=public, descriptor=descriptor
     )
@@ -821,13 +1181,31 @@ def _draw_bulk_pdf_pairs(axis, shown, samples, kind, workspace):
 
 def _draw_bulk_pdf_groups(axis, shown, data, _transformed):
     groups = sorted({row[0]["group_id"] for row in shown})
+    collapsed = collapse_categories(groups, max_categories=8) if len(groups) > 8 else None
+    fixed_colors = {
+        "Recorded warning": OKABE_ITO[5],
+        "Estimated": OKABE_ITO[0],
+        "Unavailable": OTHER_COLOR,
+    }
+    non_fixed = [g for g in groups if g not in fixed_colors]
+    group_colors = {}
+    for g in groups:
+        if g in fixed_colors:
+            group_colors[g] = fixed_colors[g]
+        elif collapsed is not None:
+            mapped = collapsed["color_map"].get(g, OTHER_COLOR)
+            group_colors[g] = mapped
+        else:
+            group_colors[g] = OKABE_ITO[non_fixed.index(g) % 7]
+
     for group in groups:
         points = [row for row in shown if row[0]["group_id"] == group]
         x, y = [row[1] for row in points], [row[2] for row in points]
+        color = group_colors[group]
         if data["plot_kind"] == "histogram":
-            axis.bar(x, y, width=0.048, label=group)
+            axis.bar(x, y, width=0.048, label=group, color=color)
         else:
-            axis.scatter(x, y, label=group, s=12, alpha=0.65)
+            axis.scatter(x, y, label=group, s=12, alpha=0.65, color=color)
         for row, xx, yy in points:
             if row["interval"] is not None:
                 interval = row["interval"]

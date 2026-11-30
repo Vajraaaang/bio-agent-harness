@@ -10,12 +10,18 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from copy import deepcopy
 import math
+import random
 import re
 from typing import Any
 
+from .plot_palettes import NEUTRAL_LIGHT, NEUTRAL_SLATE, OKABE_ITO
 from .scientific_plot_contract import (
-    finite_number, line_mark, panel, require_fields, require_unique, row,
+    finite_number, forest_marks, interval_marks, line_mark, panel, require_fields, require_unique, row, sankey_flow_marks,
 )
+
+LARGE_SCALE_POINT_THRESHOLD = 50_000
+LARGE_SCALE_TARGET_POINTS = 25_000
+LARGE_SCALE_SEED = 9445
 
 
 def _spec(required: str, description: str, optional: str = "") -> dict:
@@ -60,7 +66,7 @@ CAPABILITIES = {
     "rna_velocity": _spec("cells embedding_unit vector_unit time_unit time_step projection_method count_unit",
         "Arrows use saved projected velocity vectors and actual spliced/unspliced evidence."),
     "spatial_expression": _spec("spots feature_id coordinate_unit expression_unit registration",
-        "Saved spatial expression at physical coordinates with explicit registration metadata."),
+        "Saved spatial expression at physical coordinates with explicit registration metadata.", "tissue_mask sparkx_depth_diagnostic"),
     "splice_tracks": _spec("chromosome genome_build coordinate_system coverage_unit coverage junctions exons",
         "Canonical G20 coverage, junction/sashimi and strand-aware isoform tracks with declared sample/replicate metadata.", "track_metadata"),
     "perturbation_control": _spec("observations conditions expression_unit feature_id design",
@@ -71,6 +77,33 @@ CAPABILITIES = {
         "Saved genomic position and fold-change/effect views, faceted by chromosome."),
     "sva_association": _spec("associations association_metric unit",
         "Saved surrogate-variable associations with covariates; natural correlation domains are fixed.", "color_domain"),
+    "ccc_dotplot": _spec("interactions",
+        "Associative ligand-receptor sender-to-receiver dotplot encoding magnitude and specificity (strictly exploratory).",
+        "n_donors method epistemic_status associative_only tested_universe_size"),
+    "ccc_network": _spec("interactions",
+        "Associative sender-to-receiver cell-cell communication Sankey flow summary (strictly exploratory).",
+        "n_donors method epistemic_status associative_only layout"),
+    "prediction_roc_pr": _spec("outer_folds roc_curve pr_curve",
+        "Outer-fold nested-CV ROC and precision-recall curves with prevalence baseline (zero tuning leakage).",
+        "positive_prevalence fold_roc_curves fold_pr_curves n_samples n_donors model_id calibration"),
+    "prediction_calibration": _spec("calibration",
+        "Reliability calibration diagram with Brier score, Expected Calibration Error (ECE), and bin-count rug.",
+        "outer_folds brier_score brier_skill_score ece positive_prevalence n_samples n_donors model_id roc_curve pr_curve"),
+    "survival_kaplan_meier": _spec("strata time_unit",
+        "Kaplan-Meier step survival curves with 95% Greenwood CI, censoring ticks, tail <20% at-risk caveat, and number-at-risk panel.",
+        "logrank_p cox_hr cox_ci c_index ipcw_auc tail_at_risk_threshold_fraction n_donors n_events"),
+    "meta_forest": _spec("estimator ci_method tau2 i2 q_stat pooled_effect pooled_ci studies",
+        "REML + HKSJ random-effects forest plot with study weights, pooled diamond, prediction interval, and I2/tau2/Q.",
+        "prediction_interval k effect_unit null_value q_p_value"),
+    "meta_funnel": _spec("pooled_effect studies",
+        "Contour-enhanced meta-analysis funnel plot (emitted only when k >= 10 studies; suppressed otherwise).",
+        "estimator ci_method tau2 i2 q_stat pooled_ci prediction_interval k egger_p effect_unit"),
+    "meta_loso": _spec("omissions full_pooled_effect full_pooled_ci",
+        "Leave-one-study-out (LOSO) sensitivity forest plot displaying pooled effect and heterogeneity shifts.",
+        "estimator ci_method full_i2 effect_unit"),
+    "benchmark_pareto": _spec("methods x_metric y_metric frozen_criteria",
+        "Frozen-criteria calibration, accuracy, and runtime trade-off Pareto frontier with zero preference for existing methods.",
+        "color_metric pareto_direction reference_method"),
 }
 
 
@@ -96,8 +129,8 @@ def _int(value: Any, label: str, minimum: int = 0) -> int:
     return int(number)
 
 
-def _records(value: Any, label: str, required: str, optional: str = "", *, empty: bool = False) -> list[dict]:
-    if not isinstance(value, list) or (not value and not empty) or len(value) > 20000:
+def _records(value: Any, label: str, required: str, optional: str = "", *, empty: bool = False, maximum: int = 20000) -> list[dict]:
+    if not isinstance(value, list) or (not value and not empty) or len(value) > maximum:
         raise ValueError(f"{label} requires a bounded list of source records")
     for record in value:
         require_fields(record, required.split(), [*optional.split(), "status", "reason", "warnings"])
@@ -319,11 +352,49 @@ def _label(r: dict, text: str) -> dict:
             "keys": [r["key"]], "group": r["group"]}
 
 
+def _infer_biological_unit_count(cap: str, data: dict, rows: list[dict]) -> int:
+    if cap in {"resource_curve", "execution_dag", "benchmark_pareto"}:
+        return 0
+    if isinstance(data.get("n_donors"), int):
+        return data["n_donors"]
+    units = set()
+    if isinstance(data.get("biological_units"), dict):
+        units.update(str(v) for v in data["biological_units"].values() if v)
+    for r in rows:
+        details = r.get("details") or {}
+        for key in ("biological_unit_id", "donor_id"):
+            if details.get(key):
+                units.add(str(details[key]))
+    if units:
+        return len(units)
+    return 0
+
+
 def _finish(cap: str, data: dict, title: str, rows: list[dict], **kwargs: Any) -> dict:
     limitations = list(kwargs.pop("limitations", ()))
     if "source_label" in data:
         limitations.append(f"Supplied source label: {_text(data['source_label'], 'source_label')}; this is not independent scientific validation.")
-    return panel(cap, title, rows, limitations=limitations, **kwargs)
+    epistemic_default = "exploratory" if cap in {"rna_velocity", "regulatory_network", "lineage_schematic", "pseudotime_monotonicity", "ccc_dotplot", "ccc_network"} else "descriptive"
+    epistemic_status = kwargs.pop("epistemic_status", epistemic_default)
+    evidence_level = kwargs.pop("evidence_level", "L1")
+    biological_unit_count = kwargs.pop("biological_unit_count", None)
+    if biological_unit_count is None:
+        biological_unit_count = _infer_biological_unit_count(cap, data, rows)
+    observation_count = kwargs.pop("observation_count", len(rows))
+    n_failed = kwargs.pop("n_failed", sum(1 for r in rows if r["status"] == "excluded"))
+    return panel(
+        cap,
+        title,
+        rows,
+        limitations=limitations,
+        epistemic_status=epistemic_status,
+        evidence_level=evidence_level,
+        biological_unit_count=biological_unit_count,
+        observation_count=observation_count,
+        n_failed=n_failed,
+        clinical_release_allowed=False,
+        **kwargs,
+    )
 
 
 def _segments(rows: list[dict]) -> list[list[dict]]:
@@ -573,7 +644,7 @@ def _temporal(cap: str, data: dict) -> list[dict]:
                 points = [[r["x"], r["details"]["upper"]] for r in segment]
                 points += [[r["x"], r["details"]["lower"]] for r in reversed(segment)]
                 marks.append({"type": "polygon", "points": points, "keys": [r["key"] for r in segment],
-                              "group": segment[0]["group"], "style": {"fill": "#56B4E9", "opacity": 0.2}})
+                              "group": segment[0]["group"], "style": {"fill": OKABE_ITO[4], "opacity": 0.2}})
         marks.extend(_curve_marks(ordered))
     n_units = len({r["biological_unit_id"] for r in observations})
     interval_count = sum(r["details"].get("interval_evidence", {}).get("status") == "available" for r in rows)
@@ -868,18 +939,18 @@ def _regulatory(cap: str, data: dict) -> list[dict]:
     ridge_max = max((abs(v) for _, _, _, kind, v, _, _ in prepared if kind == "ridge_association"), default=0) or 1
     for r, a, b, association, value, curated, motif_hit in prepared:
         if association == "ridge_association":
-            stroke, width, group = ("#009E73" if value >= 0 else "#CC79A7"), 1 + 3 * abs(value) / ridge_max, "ridge association"
+            stroke, width, group = (OKABE_ITO[2] if value >= 0 else OKABE_ITO[3]), 1 + 3 * abs(value) / ridge_max, "ridge association"
         elif association == "correlation":
-            stroke, width, group = ("#0072B2" if value >= 0 else "#D55E00"), 1 + 3 * abs(value), "correlation association"
+            stroke, width, group = (OKABE_ITO[0] if value >= 0 else OKABE_ITO[5]), 1 + 3 * abs(value), "correlation association"
         else:
-            stroke, width, group = "#777777", 1, "curated/motif evidence"
+            stroke, width, group = NEUTRAL_SLATE, 1, "curated/motif evidence"
         style = {"stroke": stroke, "stroke_width": width, "dash": [] if curated is True else ([5, 3] if curated is False else [1, 3])}
         marks.append(_line(a, b, group=group,
                            keys=[r["key"], a["key"], b["key"]], style=style))
         if motif_hit is True:
-            marks.append(_point(r, radius=5, shape="diamond", style={"fill": "#CC79A7"}))
+            marks.append(_point(r, radius=5, shape="diamond", style={"fill": OKABE_ITO[3]}))
         elif motif_hit is False:
-            marks.append(_point(r, radius=2, shape="square", style={"fill": "none", "stroke": "#777777"}))
+            marks.append(_point(r, radius=2, shape="square", style={"fill": "none", "stroke": NEUTRAL_SLATE}))
     return [_finish(cap, data, "TF–target evidence graph", rows,
                     axes=_axes("Bipartite role", "layout units", "Node lane", "layout units"), marks=marks,
                     x_categories=["TF", "Target"],
@@ -1173,9 +1244,123 @@ def _velocity(cap: str, data: dict) -> list[dict]:
                 "keys": [r["key"]], "group": r["group"]}])
     return [_finish(cap, data, "Saved RNA velocity projection", rows,
                     axes=_axes("Embedding 1", data["embedding_unit"], "Embedding 2", data["embedding_unit"]), marks=marks,
-                    annotations=[f"Projected vector units: {data['vector_unit']}; display interval: {dt:g} {data['time_unit']}; method: {data['projection_method']}.",
-                                 f"Spliced and unspliced evidence retained in {data['count_unit']}."],
-                    limitations=["Arrows display the saved fitted/projection vectors; no velocity fitting or future cell-state validation is performed."])]
+                    annotations=[
+                        "EXPLORATORY ONLY — RNA velocity depends on steady-state/kinetic assumptions; 2D stream/arrow projections can distort transitions across manifold gaps.",
+                        f"Projected vector units: {data['vector_unit']}; display interval: {dt:g} {data['time_unit']}; method: {data['projection_method']}.",
+                        f"Spliced and unspliced evidence retained in {data['count_unit']}.",
+                    ],
+                    limitations=[
+                        "EXPLORATORY ONLY: RNA velocity arrows are model-dependent estimates under steady-state/kinetic assumptions, not validated cell-state trajectories.",
+                        "Arrows display the saved fitted/projection vectors; no velocity fitting or future cell-state validation is performed.",
+                    ],
+                    epistemic_status="exploratory",
+                    evidence_level="L1")]
+
+
+def _stratified_subsample_indices(items: list, key_fn, *, target: int = LARGE_SCALE_TARGET_POINTS, seed: int = LARGE_SCALE_SEED) -> set[int] | None:
+    n_total = len(items)
+    if n_total <= LARGE_SCALE_POINT_THRESHOLD:
+        return None
+    strata: dict[str, list[int]] = defaultdict(list)
+    for idx, item in enumerate(items):
+        strata[str(key_fn(item))].append(idx)
+    rng = random.Random(seed)
+    chosen: set[int] = set()
+    remainders = []
+    for stratum in sorted(strata):
+        members = strata[stratum]
+        exact = target * len(members) / n_total
+        take = min(len(members), max(1, int(math.floor(exact))))
+        picked = rng.sample(members, take)
+        chosen.update(picked)
+        remainders.append((exact - take, stratum, [m for m in members if m not in chosen]))
+    if len(chosen) < target:
+        pool = [m for _, _, rest in sorted(remainders, reverse=True) for m in rest]
+        extra = min(target - len(chosen), len(pool))
+        if extra > 0:
+            chosen.update(rng.sample(pool, extra))
+    return chosen
+
+
+def _sparkx_depth_panel(cap: str, data: dict) -> dict:
+    records = data["sparkx_depth_diagnostic"]
+    if not isinstance(records, list) or not records:
+        raise ValueError("sparkx_depth_diagnostic must be a nonempty list")
+    rows, marks = [], []
+    confounded = 0
+    for idx, rec in enumerate(records):
+        require_fields(rec, ["gene_id", "unadjusted_q", "depth_conditioned_q"], ["id", "unadjusted_p", "depth_conditioned_p", "total_counts_correlation", "status", "reason"])
+        gid = _text(rec["gene_id"], "sparkx gene_id")
+        uq = finite_number(rec["unadjusted_q"], allow_none=True)
+        dq = finite_number(rec["depth_conditioned_q"], allow_none=True)
+        if uq is not None and not 0.0 <= uq <= 1.0:
+            raise ValueError("sparkx unadjusted_q out of range")
+        if dq is not None and not 0.0 <= dq <= 1.0:
+            raise ValueError("sparkx depth_conditioned_q out of range")
+        reason = _missing(rec, [])
+        if reason is None and (uq is None or dq is None or uq == 0 or dq == 0):
+            reason = rec.get("reason") or ("sparkx_q_zero_no_finite_neglog10" if (uq == 0 or dq == 0) else "sparkx_q_missing")
+        x = None if reason else -math.log10(uq)
+        y = None if reason else -math.log10(dq)
+        is_confounded = bool(reason is None and uq <= 0.05 and dq > 0.05)
+        if is_confounded:
+            confounded += 1
+        group = "Depth-confounded (unadj<=0.05, cond>0.05)" if is_confounded else "Consistent / non-SVG"
+        r = row(
+            rec.get("id", gid),
+            x,
+            y,
+            entity_kind="gene",
+            key=f"sparkx:{gid}:{idx}",
+            group=group,
+            reason=reason,
+            link={"kind": "gene", "id": gid},
+            details=deepcopy(rec),
+        )
+        rows.append(r)
+        if reason is None:
+            color = OKABE_ITO[5] if is_confounded else OKABE_ITO[0]
+            marks.append({
+                "type": "point",
+                "keys": [r["key"]],
+                "group": group,
+                "x": x,
+                "y": y,
+                "radius": 4.0,
+                "shape": "triangle" if is_confounded else "circle",
+                "style": {"fill": color, "stroke": color},
+            })
+    finite_pts = [r for r in rows if r["x"] is not None and r["y"] is not None]
+    if finite_pts:
+        hi = max(max(r["x"], r["y"]) for r in finite_pts)
+        marks.append({
+            "type": "line",
+            "keys": [r["key"] for r in finite_pts],
+            "group": "Identity y = x",
+            "x1": 0.0,
+            "y1": 0.0,
+            "x2": hi,
+            "y2": hi,
+            "style": {"stroke": NEUTRAL_SLATE, "stroke_width": 1.2, "dash": [4, 3]},
+        })
+    return _finish(
+        cap,
+        data,
+        "SPARK-X unadjusted vs depth-conditioned SVG significance",
+        rows,
+        axes=_axes("Unadjusted SPARK-X -log10(q)", "-log10(q)", "Depth-conditioned -log10(q)", "-log10(q)", "negative_log10", "negative_log10"),
+        marks=marks,
+        reference_lines=[
+            {"axis": "x", "value": -math.log10(0.05), "label": "q = 0.05"},
+            {"axis": "y", "value": -math.log10(0.05), "label": "q = 0.05"},
+        ],
+        annotations=[f"Evaluated {len(records)} genes; {confounded} flagged as potential depth-confounded SVGs (unadjusted q<=0.05, depth-conditioned q>0.05)."],
+        limitations=["Spatial SVG significance depends on library-depth conditioning and tissue-mask filtering."],
+        panel_id=f"{cap}:sparkx_depth",
+        epistemic_status="descriptive",
+        evidence_level="L2",
+        tested_universe_size=len(records),
+    )
 
 
 def _spatial(cap: str, data: dict) -> list[dict]:
@@ -1187,14 +1372,20 @@ def _spatial(cap: str, data: dict) -> list[dict]:
         _text(registration[field], f"registration {field}")
     if not isinstance(registration["registered"], bool):
         raise ValueError("registration registered status must be boolean")
-    records = _records(data["spots"], "spatial spots", "id x y expression section_id")
+    records = _records(data["spots"], "spatial spots", "id x y expression section_id", "tissue_mask", maximum=200_000)
+    mask_config = data.get("tissue_mask")
+    mask_ids = set(mask_config) if isinstance(mask_config, list) else None
     sections = list(dict.fromkeys(r["section_id"] for r in records))
     result = []
     for section_index, section in enumerate(sections):
         _text(section, "section id")
-        rows, marks, values = [], [], []
+        rows, valid_items, values = [], [], []
+        masked_out = 0
         for record in (r for r in records if r["section_id"] == section):
             reason = _missing(record, ["x", "y", "expression"])
+            if reason is None and (record.get("tissue_mask") is False or (mask_ids is not None and record["id"] not in mask_ids) or mask_config is False):
+                reason = "off_tissue_background_masked"
+                masked_out += 1
             value = None if reason else _num(record["expression"], "spatial expression")
             r = _r(record, None if reason else _num(record["x"], "physical x"), None if reason else _num(record["y"], "physical y"),
                    kind="spot", group=section, reason=reason,
@@ -1202,13 +1393,38 @@ def _spatial(cap: str, data: dict) -> list[dict]:
             rows.append(r)
             if not reason:
                 values.append(value)
-                marks.append(_point(r, radius=5, value=value))
+                valid_items.append((r, value))
+        chosen = _stratified_subsample_indices(valid_items, lambda item: item[0]["group"])
+        subsampling_disclosure = None
+        marks = []
+        for idx, (r, value) in enumerate(valid_items):
+            if chosen is not None and idx not in chosen:
+                continue
+            marks.append(_point(r, radius=5, value=value))
+        notes = [
+            "Equal physical aspect: one unit on x equals one unit on y; no independent axis stretching.",
+            f"Saved registration metadata: {registration}. Sections are faceted; no alignment is inferred.",
+        ]
+        if mask_config is not None or any("tissue_mask" in rec for rec in records):
+            notes.append(f"Tissue mask applied: {masked_out} off-tissue background spots excluded from overlay marks while retained in source rows.")
+        if chosen is not None:
+            subsampling_disclosure = {
+                "n_shown": len(marks),
+                "n_total": len(valid_items),
+                "seed": LARGE_SCALE_SEED,
+                "method": "deterministic_stratified_subsampling",
+                "strata": "section",
+            }
+            notes.append(f"Large-scale spatial display: {len(marks)} of {len(valid_items)} spots shown (seed={LARGE_SCALE_SEED}).")
         result.append(_finish(cap, data, f"{data['feature_id']}: spatial section {section}", rows,
                               axes=_axes("Physical x", data["coordinate_unit"], "Physical y", data["coordinate_unit"]), marks=marks,
                               color_scale=_color(values, data["feature_id"], _text(data["expression_unit"], "expression unit")),
-                              annotations=[f"Saved registration metadata: {registration}. Sections are faceted; no alignment is inferred."],
+                              annotations=notes,
                               limitations=["Coordinates and registration are supplied observations/declarations; rendering does not validate registration accuracy."],
-                              panel_id=f"{cap}:section:{section_index}"))
+                              panel_id=f"{cap}:section:{section_index}",
+                              subsampling_disclosure=subsampling_disclosure))
+    if data.get("sparkx_depth_diagnostic") is not None:
+        result.append(_sparkx_depth_panel(cap, data))
     return result
 
 
@@ -1508,6 +1724,1029 @@ def _sva(cap: str, data: dict) -> list[dict]:
                     limitations=["Saved associations do not prove confounding removal, batch identifiability, or causal biological effects."])]
 
 
+_CCC_LIMITATION = (
+    "Associative cell-cell communication inference only — physical spatial proximity, receptor protein expression, "
+    "and functional downstream signaling are unverified."
+)
+
+
+def _ccc_interactions(data: dict) -> list[dict]:
+    items = data["interactions"]
+    if not isinstance(items, list) or not 1 <= len(items) <= 20_000:
+        raise ValueError("interactions requires a nonempty bounded list")
+    normalized = []
+    seen_ids = set()
+    for idx, item in enumerate(items):
+        require_fields(
+            item,
+            ["sender", "receiver", "ligand", "receptor", "magnitude_score", "specificity_p"],
+            ["id", "n_donors", "specificity_score", "q_value", "status", "reason", "warnings"],
+        )
+        sender = _text(item["sender"], "ccc sender")
+        receiver = _text(item["receiver"], "ccc receiver")
+        ligand = _text(item["ligand"], "ccc ligand")
+        receptor = _text(item["receptor"], "ccc receptor")
+        rec_id = _text(item["id"], "ccc id") if "id" in item else f"{sender}->{receiver}:{ligand}-{receptor}:{idx}"
+        if rec_id in seen_ids:
+            raise ValueError("ccc interaction ids must be unique")
+        seen_ids.add(rec_id)
+        normalized.append({**deepcopy(item), "id": rec_id, "sender": sender, "receiver": receiver, "ligand": ligand, "receptor": receptor})
+    return normalized
+
+
+def _ccc_dotplot(cap: str, data: dict) -> list[dict]:
+    items = _ccc_interactions(data)
+    pairs = list(dict.fromkeys(f"{item['sender']} -> {item['receiver']}" for item in items))
+    lr_pairs = list(dict.fromkeys(f"{item['ligand']} - {item['receptor']}" for item in items))
+    rows, marks = [], []
+    p_scores: list[float] = []
+    mags: list[float] = []
+    n_donors = data.get("n_donors")
+    donor_counts = [item["n_donors"] for item in items if isinstance(item.get("n_donors"), int)]
+    bio_units = _int(n_donors, "n_donors") if n_donors is not None else (max(donor_counts) if donor_counts else 0)
+    tested_universe = _int(data["tested_universe_size"], "tested_universe_size", 1) if data.get("tested_universe_size") is not None else len(items)
+
+    for item in items:
+        pair_label = f"{item['sender']} -> {item['receiver']}"
+        lr_label = f"{item['ligand']} - {item['receptor']}"
+        reason = _missing(item, ["magnitude_score", "specificity_p"])
+        mag = None if reason else _num(item["magnitude_score"], "ccc magnitude_score", 0)
+        p_val = None if reason else _num(item["specificity_p"], "ccc specificity_p", 0, 1)
+        if reason is None and p_val == 0:
+            reason = "specificity_p_zero_no_finite_neglog10"
+        if reason is None:
+            assert p_val is not None
+            assert mag is not None
+            neglog_p: float | None = -math.log10(p_val)
+        else:
+            neglog_p = None
+        r = _r(
+            item,
+            None if reason else float(pairs.index(pair_label)),
+            None if reason else float(lr_pairs.index(lr_label)),
+            kind="interaction",
+            group=pair_label,
+            reason=reason,
+            details={**item, "pair_label": pair_label, "lr_label": lr_label, "neglog10_specificity_p": neglog_p, "associative_only": True},
+        )
+        rows.append(r)
+        if reason is None:
+            assert mag is not None
+            assert neglog_p is not None
+            mags.append(mag)
+            p_scores.append(neglog_p)
+
+    max_mag = max(mags, default=1.0) or 1.0
+    max_radius = 10.0
+    for r in rows:
+        if r["status"] != "recorded":
+            continue
+        mag = r["details"]["magnitude_score"]
+        neglog_p = r["details"]["neglog10_specificity_p"]
+        marks.append({
+            "type": "point",
+            "keys": [r["key"]],
+            "group": r["group"],
+            "x": r["x"],
+            "y": r["y"],
+            "radius": max(2.5, max_radius * math.sqrt(mag / max_mag)),
+            "size_value": mag,
+            "value": neglog_p,
+            "shape": "circle",
+        })
+
+    method = _text(data["method"], "ccc method") if data.get("method") else "Saved CCC score"
+    return [
+        _finish(
+            cap,
+            data,
+            f"Explorative associative CCC dotplot ({method})",
+            rows,
+            axes=_axes("Sender -> Receiver", "cell_type_pair", "Ligand - Receptor", "lr_pair", "categorical", "categorical"),
+            marks=marks,
+            x_categories=pairs,
+            y_categories=lr_pairs,
+            color_scale=_color(p_scores, "Specificity -log10(p)", "-log10(p)"),
+            size_scale={"label": "Communication magnitude", "unit": "score", "domain": [0, max_mag], "max_radius": max_radius},
+            annotations=[
+                f"EXPLORATORY / ASSOCIATIVE ONLY — Method: {method}; {len(items)} candidate ligand-receptor interactions.",
+                "Dot size encodes interaction magnitude score; color encodes -log10(specificity p).",
+            ],
+            limitations=[_CCC_LIMITATION],
+            epistemic_status="exploratory",
+            evidence_level="L1",
+            biological_unit_count=bio_units,
+            observation_count=len(items),
+            tested_universe_size=tested_universe,
+        )
+    ]
+
+
+def _ccc_network(cap: str, data: dict) -> list[dict]:
+    items = _ccc_interactions(data)
+    n_donors = data.get("n_donors")
+    donor_counts = [item["n_donors"] for item in items if isinstance(item.get("n_donors"), int)]
+    bio_units = _int(n_donors, "n_donors") if n_donors is not None else (max(donor_counts) if donor_counts else 0)
+
+    senders = list(dict.fromkeys(item["sender"] for item in items))
+    receivers = list(dict.fromkeys(item["receiver"] for item in items))
+    rows = []
+    pair_weights: dict[tuple[str, str], float] = defaultdict(float)
+    pair_keys: dict[tuple[str, str], list[str]] = defaultdict(list)
+    sender_keys: dict[str, list[str]] = defaultdict(list)
+    receiver_keys: dict[str, list[str]] = defaultdict(list)
+    sender_totals: dict[str, float] = defaultdict(float)
+    receiver_totals: dict[str, float] = defaultdict(float)
+
+    for item in items:
+        reason = _missing(item, ["magnitude_score"])
+        mag = None if reason else _num(item["magnitude_score"], "ccc magnitude_score", 0)
+        sx_idx = float(senders.index(item["sender"]))
+        ry_idx = float(receivers.index(item["receiver"]))
+        r = _r(
+            item,
+            None if reason else 0.9,
+            None if reason else 0.5 * (sx_idx + ry_idx),
+            kind="interaction",
+            group=f"{item['sender']} -> {item['receiver']}",
+            reason=reason,
+            details={**item, "associative_only": True},
+        )
+        rows.append(r)
+        if reason is None:
+            assert mag is not None
+            if mag > 0:
+                pair = (item["sender"], item["receiver"])
+                pair_weights[pair] += mag
+                pair_keys[pair].append(r["key"])
+                sender_keys[item["sender"]].append(r["key"])
+                receiver_keys[item["receiver"]].append(r["key"])
+                sender_totals[item["sender"]] += mag
+                receiver_totals[item["receiver"]] += mag
+
+    total_flow = max(sum(sender_totals.values()), 1e-9)
+    nodes = []
+    sender_offsets = {}
+    cur_y = 0.0
+    gap = 0.08
+    for idx, s in enumerate(senders):
+        h = max(0.05, sender_totals.get(s, 0.0) / total_flow)
+        keys = sender_keys.get(s) or [rows[0]["key"]]
+        nodes.append({
+            "id": f"S:{s}",
+            "x": 0.0,
+            "y": cur_y,
+            "width": 0.2,
+            "height": h,
+            "label": s,
+            "color": OKABE_ITO[idx % 7],
+            "group": f"Sender: {s}",
+            "keys": keys,
+        })
+        sender_offsets[s] = cur_y
+        cur_y += h + gap
+
+    receiver_offsets = {}
+    cur_y = 0.0
+    for idx, rec in enumerate(receivers):
+        h = max(0.05, receiver_totals.get(rec, 0.0) / total_flow)
+        keys = receiver_keys.get(rec) or [rows[0]["key"]]
+        nodes.append({
+            "id": f"R:{rec}",
+            "x": 1.8,
+            "y": cur_y,
+            "width": 0.2,
+            "height": h,
+            "label": rec,
+            "color": OKABE_ITO[idx % 7],
+            "group": f"Receiver: {rec}",
+            "keys": keys,
+        })
+        receiver_offsets[rec] = cur_y
+        cur_y += h + gap
+
+    flows = []
+    s_cur = dict(sender_offsets)
+    r_cur = dict(receiver_offsets)
+    for (s, rec), weight in pair_weights.items():
+        dh = weight / total_flow
+        sy0 = s_cur[s]
+        sy1 = sy0 + dh
+        s_cur[s] = sy1
+        ty0 = r_cur[rec]
+        ty1 = ty0 + dh
+        r_cur[rec] = ty1
+        s_idx = senders.index(s)
+        flows.append({
+            "source": f"S:{s}",
+            "target": f"R:{rec}",
+            "source_y0": sy0,
+            "source_y1": sy1,
+            "target_y0": ty0,
+            "target_y1": ty1,
+            "color": OKABE_ITO[s_idx % 7],
+            "group": f"{s} -> {rec}",
+            "keys": pair_keys[(s, rec)],
+        })
+
+    marks = sankey_flow_marks(nodes, flows, opacity=0.45, steps=16) if flows else []
+    method = _text(data["method"], "ccc method") if data.get("method") else "Saved CCC flow"
+    return [
+        _finish(
+            cap,
+            data,
+            f"Explorative associative CCC sender-to-receiver network ({method})",
+            rows,
+            axes=_axes("Communication role (Sender -> Receiver)", "sankey_column", "Aggregated relative weight", "fraction"),
+            marks=marks,
+            annotations=[
+                f"EXPLORATORY / ASSOCIATIVE ONLY — Method: {method}; aggregated {len(pair_weights)} directed cell-type pairs across {len(items)} interactions.",
+                "Left nodes are senders; right nodes are receivers; ribbon widths are proportional to summed magnitude score.",
+            ],
+            limitations=[_CCC_LIMITATION],
+            epistemic_status="exploratory",
+            evidence_level="L1",
+            biological_unit_count=bio_units,
+            observation_count=len(items),
+            tested_universe_size=len(items),
+        )
+    ]
+
+
+def _prediction_roc_pr(cap: str, data: dict) -> list[dict]:
+    folds = data["outer_folds"]
+    if not isinstance(folds, list) or not folds:
+        raise ValueError("outer_folds must be a nonempty list")
+    aurocs, auprcs = [], []
+    for f in folds:
+        require_fields(f, ["fold", "auroc", "auprc"], ["brier", "ece"])
+        aurocs.append(_num(f["auroc"], "fold auroc", 0, 1))
+        auprcs.append(_num(f["auprc"], "fold auprc", 0, 1))
+
+    roc_pts = data["roc_curve"]
+    pr_pts = data["pr_curve"]
+    if not isinstance(roc_pts, list) or len(roc_pts) < 2 or not isinstance(pr_pts, list) or len(pr_pts) < 2:
+        raise ValueError("roc_curve and pr_curve must have at least 2 points")
+
+    n_donors = _int(data["n_donors"], "n_donors") if data.get("n_donors") is not None else 0
+    n_samples = _int(data["n_samples"], "n_samples") if data.get("n_samples") is not None else len(folds)
+    model_id = _text(data["model_id"], "model_id") if data.get("model_id") else "Nested-CV classifier"
+    mean_auroc = sum(aurocs) / len(aurocs)
+    mean_auprc = sum(auprcs) / len(auprcs)
+
+    roc_rows, roc_poly = [], []
+    for idx, pt in enumerate(roc_pts):
+        require_fields(pt, ["fpr", "tpr"], ["threshold"])
+        fpr = _num(pt["fpr"], "roc fpr", 0, 1)
+        tpr = _num(pt["tpr"], "roc tpr", 0, 1)
+        r = row(f"roc-{idx}", fpr, tpr, entity_kind="curve_point", key=f"roc:{idx}", group=f"Mean ROC (AUROC={mean_auroc:.3f})", details=deepcopy(pt))
+        roc_rows.append(r)
+        roc_poly.append([fpr, tpr])
+    roc_keys = [r["key"] for r in roc_rows]
+    roc_marks = [
+        {"type": "line", "keys": roc_keys, "group": "Chance diagonal (AUROC=0.5)", "x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 1.0,
+         "style": {"stroke": NEUTRAL_SLATE, "stroke_width": 1.2, "dash": [4, 3]}},
+        line_mark(roc_poly, keys=roc_keys, group=f"Mean ROC (AUROC={mean_auroc:.3f})", style={"stroke": OKABE_ITO[0], "stroke_width": 2.2}),
+    ]
+    for f_idx, fold_curve in enumerate(data.get("fold_roc_curves") or []):
+        f_pts = [[_num(p["fpr"], "fold fpr", 0, 1), _num(p["tpr"], "fold tpr", 0, 1)] for p in fold_curve]
+        if len(f_pts) >= 2:
+            roc_marks.append(line_mark(f_pts, keys=roc_keys, group=f"Outer fold {f_idx}", style={"stroke": OKABE_ITO[4], "stroke_width": 1.0, "opacity": 0.35}))
+
+    roc_panel = _finish(
+        cap,
+        data,
+        f"{model_id}: nested-CV outer-fold ROC",
+        roc_rows,
+        axes=_axes("False positive rate", "fraction", "True positive rate", "fraction"),
+        marks=roc_marks,
+        annotations=[
+            f"Outer-fold nested CV ({len(folds)} folds; zero tuning leakage): mean AUROC = {mean_auroc:.3f} (range {min(aurocs):.3f}–{max(aurocs):.3f}).",
+        ],
+        limitations=["Outer-fold nested-CV discrimination only; external cohort transportability requires independent validation."],
+        panel_id=f"{cap}:roc",
+        epistemic_status="confirmatory" if n_donors > 0 else "descriptive",
+        evidence_level="L2",
+        biological_unit_count=n_donors,
+        observation_count=n_samples,
+    )
+
+    pr_rows, pr_poly = [], []
+    for idx, pt in enumerate(pr_pts):
+        require_fields(pt, ["recall", "precision"], ["threshold"])
+        rec = _num(pt["recall"], "pr recall", 0, 1)
+        prec = _num(pt["precision"], "pr precision", 0, 1)
+        r = row(f"pr-{idx}", rec, prec, entity_kind="curve_point", key=f"pr:{idx}", group=f"Mean PR (AUPRC={mean_auprc:.3f})", details=deepcopy(pt))
+        pr_rows.append(r)
+        pr_poly.append([rec, prec])
+    prevalence = _num(data["positive_prevalence"], "positive_prevalence", 0, 1) if data.get("positive_prevalence") is not None else pr_poly[-1][1]
+    prev_source = "supplied positive_prevalence" if data.get("positive_prevalence") is not None else "terminal recall=1.0 precision"
+    pr_keys = [r["key"] for r in pr_rows]
+    pr_marks = [
+        line_mark(pr_poly, keys=pr_keys, group=f"Mean PR (AUPRC={mean_auprc:.3f})", style={"stroke": OKABE_ITO[5], "stroke_width": 2.2}),
+    ]
+    for f_idx, fold_curve in enumerate(data.get("fold_pr_curves") or []):
+        f_pts = [[_num(p["recall"], "fold recall", 0, 1), _num(p["precision"], "fold precision", 0, 1)] for p in fold_curve]
+        if len(f_pts) >= 2:
+            pr_marks.append(line_mark(f_pts, keys=pr_keys, group=f"Outer fold {f_idx}", style={"stroke": OKABE_ITO[4], "stroke_width": 1.0, "opacity": 0.35}))
+
+    pr_panel = _finish(
+        cap,
+        data,
+        f"{model_id}: nested-CV outer-fold Precision-Recall",
+        pr_rows,
+        axes=_axes("Recall", "fraction", "Precision", "fraction"),
+        marks=pr_marks,
+        reference_lines=[{"axis": "y", "value": prevalence, "label": f"Prevalence baseline ({prevalence:.3f})"}],
+        annotations=[
+            f"Outer-fold nested CV ({len(folds)} folds; zero tuning leakage): mean AUPRC = {mean_auprc:.3f} (range {min(auprcs):.3f}–{max(auprcs):.3f}).",
+            f"Baseline positive prevalence = {prevalence:.3f} ({prev_source}).",
+        ],
+        limitations=["Precision-Recall performance depends on class prevalence; baseline line shows positive class fraction."],
+        panel_id=f"{cap}:pr",
+        epistemic_status="confirmatory" if n_donors > 0 else "descriptive",
+        evidence_level="L2",
+        biological_unit_count=n_donors,
+        observation_count=n_samples,
+    )
+    return [roc_panel, pr_panel]
+
+
+def _prediction_calibration(cap: str, data: dict) -> list[dict]:
+    bins = data["calibration"]
+    if not isinstance(bins, list) or not bins:
+        raise ValueError("calibration bins must be a nonempty list")
+    n_donors = _int(data["n_donors"], "n_donors") if data.get("n_donors") is not None else 0
+    model_id = _text(data["model_id"], "model_id") if data.get("model_id") else "Nested-CV classifier"
+    rows = []
+    valid_pts: list[tuple[dict[str, Any], float, float, int, float | None, float | None]] = []
+    total_n = 0
+    max_bin_n = 1
+    for idx, b in enumerate(bins):
+        require_fields(b, ["bin_mean_pred", "observed_freq", "n"], ["ci_lower", "ci_upper", "status", "reason"])
+        reason = _missing(b, ["bin_mean_pred", "observed_freq", "n"])
+        pred = None if reason else _num(b["bin_mean_pred"], "bin_mean_pred", 0, 1)
+        obs = None if reason else _num(b["observed_freq"], "observed_freq", 0, 1)
+        count = None if reason else _int(b["n"], "bin n", 0)
+        if count is not None:
+            total_n += count
+            max_bin_n = max(max_bin_n, count)
+        ci_lo = _num(b["ci_lower"], "ci_lower", 0, 1) if b.get("ci_lower") is not None else None
+        ci_hi = _num(b["ci_upper"], "ci_upper", 0, 1) if b.get("ci_upper") is not None else None
+        if ci_lo is not None and ci_hi is not None and ci_lo > ci_hi:
+            raise ValueError("calibration ci_lower exceeds ci_upper")
+        r = row(f"cal-bin-{idx}", pred, obs, entity_kind="bin", key=f"cal:{idx}", group="Reliability curve", reason=reason, details=deepcopy(b))
+        rows.append(r)
+        if pred is not None and obs is not None and count is not None:
+            valid_pts.append((r, pred, obs, count, ci_lo, ci_hi))
+
+    valid_pts.sort(key=lambda t: t[1])
+    valid_keys = [t[0]["key"] for t in valid_pts]
+    marks = []
+    if valid_keys:
+        marks.append({"type": "line", "keys": valid_keys, "group": "Perfect calibration y = x", "x1": 0.0, "y1": 0.0, "x2": 1.0, "y2": 1.0,
+                      "style": {"stroke": NEUTRAL_SLATE, "stroke_width": 1.2, "dash": [4, 3]}})
+        if len(valid_pts) >= 2:
+            marks.append(line_mark([[t[1], t[2]] for t in valid_pts], keys=valid_keys, group="Reliability curve",
+                                   style={"stroke": OKABE_ITO[0], "stroke_width": 2.0}))
+        bin_w = min(0.08, 0.7 / max(1, len(valid_pts)))
+        for r, pred, obs, count, ci_lo, ci_hi in valid_pts:
+            if count > 0:
+                marks.append({
+                    "type": "rect",
+                    "keys": [r["key"]],
+                    "group": "Bin count density",
+                    "x": max(0.0, pred - 0.5 * bin_w),
+                    "y": 0.0,
+                    "width": bin_w,
+                    "height": 0.14 * (count / max_bin_n),
+                    "style": {"fill": OKABE_ITO[4], "opacity": 0.35},
+                })
+            if ci_lo is not None and ci_hi is not None:
+                marks.extend(interval_marks(pred, obs, ci_lo, ci_hi, keys=[r["key"]], group="Reliability curve",
+                                            orientation="vertical", color=OKABE_ITO[0], point_radius=4.5))
+            else:
+                marks.append({"type": "point", "keys": [r["key"]], "group": "Reliability curve", "x": pred, "y": obs,
+                              "radius": 4.5, "shape": "circle", "style": {"fill": OKABE_ITO[0], "stroke": OKABE_ITO[0]}})
+
+    folds = data.get("outer_folds") or []
+    brier = data.get("brier_score")
+    if brier is not None:
+        brier = _num(brier, "brier_score", 0.0, 1.0)
+    elif folds and all("brier" in f for f in folds):
+        brier = sum(_num(f["brier"], "fold brier", 0, 1) for f in folds) / len(folds)
+    ece = data.get("ece")
+    if ece is not None:
+        ece = _num(ece, "ece", 0.0, 1.0)
+    elif folds and all("ece" in f for f in folds):
+        ece = sum(_num(f["ece"], "fold ece", 0, 1) for f in folds) / len(folds)
+    notes = [f"Evaluated {len(valid_pts)} calibration bins across {total_n} total predictions."]
+    if brier is not None:
+        notes.append(f"Brier score = {brier:.4f}.")
+    if ece is not None:
+        notes.append(f"Expected Calibration Error (ECE) = {ece:.4f}.")
+    n_samples = _int(data["n_samples"], "n_samples") if data.get("n_samples") is not None else total_n
+    return [
+        _finish(
+            cap,
+            data,
+            f"{model_id}: calibration reliability diagram",
+            rows,
+            axes=_axes("Mean predicted probability", "probability", "Observed positive frequency", "fraction"),
+            marks=marks,
+            annotations=notes,
+            limitations=["Calibration reliability in the tested nested-CV regime does not guarantee transportability to external cohorts."],
+            panel_id=f"{cap}:reliability",
+            epistemic_status="descriptive",
+            evidence_level="L2",
+            biological_unit_count=n_donors,
+            observation_count=n_samples,
+        )
+    ]
+
+
+def _survival_kaplan_meier(cap: str, data: dict) -> list[dict]:
+    time_unit = _text(data["time_unit"], "time_unit")
+    strata = data["strata"]
+    if not isinstance(strata, list) or not strata:
+        raise ValueError("strata must be a nonempty list")
+    tail_frac = _num(data.get("tail_at_risk_threshold_fraction", 0.2), "tail_at_risk_threshold_fraction", 0, 1)
+    n_donors = _int(data["n_donors"], "n_donors") if data.get("n_donors") is not None else 0
+
+    km_rows, km_marks, risk_rows, risk_marks = [], [], [], []
+    tail_times = []
+    stratum_labels = []
+    total_obs = 0
+
+    for s_idx, stratum in enumerate(strata):
+        require_fields(stratum, ["id", "label", "points"], ["status", "reason"])
+        sid = _text(stratum["id"], "stratum id")
+        label = _text(stratum["label"], "stratum label")
+        stratum_labels.append(label)
+        pts = stratum["points"]
+        if not isinstance(pts, list) or not pts:
+            raise ValueError(f"stratum {sid} points must be nonempty")
+        color = OKABE_ITO[s_idx % 7]
+        init_n: int | None = None
+        for pt in pts:
+            require_fields(pt, ["time", "survival", "n_at_risk"], ["n_censored", "ci_lower", "ci_upper", "status", "reason"])
+            if _missing(pt, ["time", "survival", "n_at_risk"]) is None:
+                init_n = _int(pt["n_at_risk"], "initial n_at_risk", 1)
+                break
+        if init_n is not None:
+            total_obs += init_n
+        prev_t = -math.inf
+        prev_s = 1.0
+        stratum_rows = []
+        step_vertices: list[list[float]] = []
+        ci_upper_pts: list[list[float]] = []
+        ci_lower_pts: list[list[float]] = []
+        first_tail_t = None
+
+        for p_idx, pt in enumerate(pts):
+            require_fields(pt, ["time", "survival", "n_at_risk"], ["n_censored", "ci_lower", "ci_upper", "status", "reason"])
+            reason = _missing(pt, ["time", "survival", "n_at_risk"])
+            t = None if reason else _num(pt["time"], "survival time", 0)
+            surv = None if reason else _num(pt["survival"], "survival probability", 0, 1)
+            n_risk = None if reason else _int(pt["n_at_risk"], "n_at_risk", 0)
+            if t is not None:
+                if t < prev_t:
+                    raise ValueError("Kaplan-Meier times must be non-decreasing")
+                prev_t = t
+            n_cens = 0 if pt.get("n_censored") is None else _int(pt["n_censored"], "n_censored", 0)
+            ci_lo = _num(pt["ci_lower"], "km ci_lower", 0, 1) if pt.get("ci_lower") is not None else None
+            ci_hi = _num(pt["ci_upper"], "km ci_upper", 0, 1) if pt.get("ci_upper") is not None else None
+            if surv is not None and ci_lo is not None and ci_hi is not None and not (ci_lo <= surv <= ci_hi):
+                raise ValueError("Kaplan-Meier CI must contain survival estimate")
+
+            r = row(f"{sid}:{p_idx}", t, surv, entity_kind="timepoint", key=f"km:{sid}:{p_idx}", group=label, reason=reason, details=deepcopy(pt))
+            km_rows.append(r)
+            rr = row(f"{sid}:risk:{p_idx}", t, float(s_idx) if reason is None else None, entity_kind="timepoint",
+                     key=f"km_risk:{sid}:{p_idx}", group=label, reason=reason, details={"time": t, "n_at_risk": n_risk, "label": label})
+            risk_rows.append(rr)
+            if t is not None and surv is not None and n_risk is not None:
+                stratum_rows.append(r)
+                if step_vertices and t > step_vertices[-1][0]:
+                    step_vertices.append([t, prev_s])
+                step_vertices.append([t, surv])
+                prev_s = surv
+                if ci_lo is not None and ci_hi is not None:
+                    if ci_upper_pts and t > ci_upper_pts[-1][0]:
+                        ci_upper_pts.append([t, ci_upper_pts[-1][1]])
+                        ci_lower_pts.append([t, ci_lower_pts[-1][1]])
+                    ci_upper_pts.append([t, ci_hi])
+                    ci_lower_pts.append([t, ci_lo])
+                if n_cens > 0:
+                    km_marks.append({"type": "line", "keys": [r["key"]], "group": label, "x1": t, "y1": max(0.0, surv - 0.02),
+                                     "x2": t, "y2": min(1.0, surv + 0.02), "style": {"stroke": color, "stroke_width": 1.6}})
+                if first_tail_t is None and init_n is not None and n_risk < tail_frac * init_n:
+                    first_tail_t = t
+                risk_marks.append({"type": "text", "keys": [rr["key"]], "group": label, "x": t, "y": float(s_idx),
+                                   "text": str(n_risk), "anchor": "middle", "style": {"fill": color}})
+
+        if stratum_rows:
+            s_keys = [r["key"] for r in stratum_rows]
+            if len(ci_upper_pts) >= 2:
+                km_marks.append({"type": "polygon", "keys": s_keys, "group": label, "points": ci_upper_pts + list(reversed(ci_lower_pts)),
+                                 "style": {"fill": color, "opacity": 0.16}})
+            if len(step_vertices) >= 2:
+                km_marks.append(line_mark(step_vertices, keys=s_keys, group=label, style={"stroke": color, "stroke_width": 2.2}))
+            elif len(step_vertices) == 1:
+                km_marks.append({"type": "point", "keys": s_keys, "group": label, "x": step_vertices[0][0], "y": step_vertices[0][1],
+                                 "radius": 4.0, "shape": "circle", "style": {"fill": color}})
+        if first_tail_t is not None:
+            tail_times.append((label, first_tail_t))
+
+    ref_lines = [{"axis": "x", "value": t_val, "label": f"<20% at risk ({lbl})"} for lbl, t_val in tail_times]
+    notes = [f"Kaplan-Meier step survival across {len(strata)} strata; tick marks indicate censored observations."]
+    if data.get("logrank_p") is not None:
+        notes.append(f"Log-rank p = {_num(data['logrank_p'], 'logrank_p', 0, 1):.4g}.")
+    if data.get("cox_hr") is not None:
+        cox_hr = _num(data["cox_hr"], "cox_hr", 0.0)
+        if cox_hr <= 0.0:
+            raise ValueError("cox_hr must be strictly positive")
+        hr_note = f"Cox HR = {cox_hr:.3f}"
+        if data.get("cox_ci") is not None:
+            ci = data["cox_ci"]
+            if not isinstance(ci, (list, tuple)) or len(ci) != 2:
+                raise ValueError("cox_ci must be a 2-element [lower, upper] interval")
+            ci_lo = _num(ci[0], "cox_ci lower", 0.0)
+            ci_hi = _num(ci[1], "cox_ci upper", 0.0)
+            if ci_lo <= 0.0 or ci_hi <= 0.0:
+                raise ValueError("cox_ci bounds must be strictly positive")
+            if ci_lo > ci_hi:
+                raise ValueError("cox_ci lower exceeds upper")
+            hr_note += f" (95% CI {ci_lo:.3f}–{ci_hi:.3f})"
+        notes.append(hr_note + ".")
+    if data.get("c_index") is not None:
+        notes.append(f"Concordance C-index = {_num(data['c_index'], 'c_index', 0, 1):.3f}.")
+    if data.get("ipcw_auc") is not None:
+        notes.append(f"Time-dependent IPCW AUC = {_num(data['ipcw_auc'], 'ipcw_auc', 0, 1):.3f}.")
+    if tail_times:
+        notes.append("Tail caveat: dashed vertical lines mark where remaining number at risk drops below 20% of initial cohort.")
+
+    km_panel = _finish(
+        cap,
+        data,
+        "Kaplan-Meier survival curves",
+        km_rows,
+        axes=_axes(f"Follow-up time ({time_unit})", time_unit, "Survival probability", "probability"),
+        marks=km_marks,
+        reference_lines=ref_lines,
+        annotations=notes,
+        limitations=["Right-tail estimates with <20% at risk have wide uncertainty and should not be over-interpreted."],
+        panel_id=f"{cap}:km",
+        epistemic_status="confirmatory" if (n_donors > 0 and (data.get("logrank_p") is not None or data.get("cox_hr") is not None)) else "descriptive",
+        evidence_level="L2",
+        biological_unit_count=n_donors,
+        observation_count=total_obs,
+    )
+    risk_panel = _finish(
+        cap,
+        data,
+        "Number at risk over follow-up time",
+        risk_rows,
+        axes=_axes(f"Follow-up time ({time_unit})", time_unit, "Stratum", "stratum"),
+        marks=risk_marks,
+        y_categories=stratum_labels,
+        annotations=["Aligned number-at-risk table accompanying the Kaplan-Meier survival panel."],
+        limitations=["At-risk counts reflect retained censoring schedule."],
+        panel_id=f"{cap}:at_risk",
+        epistemic_status="descriptive",
+        evidence_level="L1",
+        biological_unit_count=n_donors,
+        observation_count=total_obs,
+    )
+    return [km_panel, risk_panel]
+
+
+def _normalize_study_record(study: dict, idx: int) -> dict:
+    sid = study.get("id") or study.get("study_id")
+    sid = _text(sid, f"study[{idx}] id")
+    return {**deepcopy(study), "id": sid}
+
+
+def _meta_forest(cap: str, data: dict) -> list[dict]:
+    estimator = _text(data["estimator"], "estimator")
+    ci_method = _text(data["ci_method"], "ci_method")
+    tau2 = _num(data["tau2"], "tau2", 0)
+    i2 = _num(data["i2"], "i2", 0, 100)
+    q_stat = _num(data["q_stat"], "q_stat", 0)
+    pooled_est = _num(data["pooled_effect"], "pooled_effect")
+    pooled_ci = data["pooled_ci"]
+    if not isinstance(pooled_ci, list) or len(pooled_ci) != 2:
+        raise ValueError("pooled_ci must be [lower, upper]")
+    p_lo, p_hi = _num(pooled_ci[0], "pooled_ci[0]"), _num(pooled_ci[1], "pooled_ci[1]")
+    if not (p_lo <= pooled_est <= p_hi):
+        raise ValueError("pooled_ci must contain pooled_effect")
+    pred_ci = data.get("prediction_interval")
+    if pred_ci is not None:
+        if not isinstance(pred_ci, list) or len(pred_ci) != 2:
+            raise ValueError("prediction_interval must be [lower, upper]")
+        pi_lo, pi_hi = _num(pred_ci[0], "prediction_interval[0]"), _num(pred_ci[1], "prediction_interval[1]")
+        if pi_lo > pi_hi:
+            raise ValueError("prediction_interval lower exceeds upper")
+    null_val = _num(data.get("null_value", 0.0), "null_value")
+    effect_unit = _text(data.get("effect_unit", "effect size"), "effect_unit")
+
+    studies_raw = data["studies"]
+    if not isinstance(studies_raw, list) or not studies_raw:
+        raise ValueError("studies must be a nonempty list")
+    studies = [_normalize_study_record(s, idx) for idx, s in enumerate(studies_raw)]
+    require_unique([s["id"] for s in studies], "meta_forest study ids")
+
+    y_offset = 2 if pred_ci is not None else 1
+    y_categories = (["95% Prediction Interval"] if pred_ci is not None else []) + [f"Pooled ({estimator}+{ci_method})"] + [s["id"] for s in studies]
+
+    rows, marks = [], []
+    donor_sum = 0
+    all_have_donors = True
+    raw_weights = []
+    for s in studies:
+        reason = _missing(s, ["effect"])
+        if reason is None and s.get("weight") is not None:
+            raw_weights.append(_num(s["weight"], "weight", 0))
+        elif reason is None and s.get("se") is not None:
+            se = _num(s["se"], "se", 0)
+            raw_weights.append(1.0 / (se * se + tau2) if (se * se + tau2) > 0 else 1.0)
+        else:
+            raw_weights.append(1.0)
+        if isinstance(s.get("n_donors"), int):
+            donor_sum += s["n_donors"]
+        else:
+            all_have_donors = False
+    max_w = max(raw_weights, default=1.0) or 1.0
+
+    if pred_ci is not None:
+        pi_row = row("prediction_interval", pooled_est, 0.0, entity_kind="summary", key="meta:pi", group="Prediction interval",
+                     details={"ci_lower": pi_lo, "ci_upper": pi_hi, "estimator": estimator, "ci_method": ci_method})
+        rows.append(pi_row)
+        marks.extend(interval_marks(pooled_est, 0.0, pi_lo, pi_hi, keys=[pi_row["key"]], group="Prediction interval",
+                                    orientation="horizontal", color=OKABE_ITO[3], point_radius=0.0, stroke_width=2.2))
+
+    pooled_y = 1.0 if pred_ci is not None else 0.0
+    pooled_row = row("pooled", pooled_est, pooled_y, entity_kind="summary", key="meta:pooled", group=f"Pooled ({estimator}+{ci_method})",
+                     details={"pooled_effect": pooled_est, "ci_lower": p_lo, "ci_upper": p_hi, "tau2": tau2, "i2": i2, "q_stat": q_stat})
+    rows.append(pooled_row)
+    marks.extend(forest_marks(pooled_y, pooled_est, p_lo, p_hi, keys=[pooled_row["key"]], group=f"Pooled ({estimator}+{ci_method})",
+                              is_pooled=True, color=OKABE_ITO[5]))
+
+    valid_k = 0
+    for idx, (s, rw) in enumerate(zip(studies, raw_weights)):
+        y_pos = float(idx + y_offset)
+        reason = _missing(s, ["effect"])
+        eff = None if reason else _num(s["effect"], "study effect")
+        ci_lo = s.get("ci_lower")
+        ci_hi = s.get("ci_upper")
+        if eff is not None and (ci_lo is None or ci_hi is None):
+            if s.get("se") is not None:
+                se = _num(s["se"], "study se", 0)
+                ci_lo = eff - 1.96 * se
+                ci_hi = eff + 1.96 * se
+            else:
+                reason = s.get("reason") or "study_ci_or_se_missing"
+        ci_lo_val: float | None = None
+        ci_hi_val: float | None = None
+        if reason is None and eff is not None:
+            ci_lo_val = _num(ci_lo, "study ci_lower")
+            ci_hi_val = _num(ci_hi, "study ci_upper")
+            if not (ci_lo_val <= eff <= ci_hi_val):
+                raise ValueError("study CI must contain study effect")
+            valid_k += 1
+        r = row(s["id"], eff if reason is None else None, y_pos if reason is None else None, entity_kind="study",
+                key=f"study:{s['id']}", group="Study effect", reason=reason, details={**s, "ci_lower": ci_lo_val, "ci_upper": ci_hi_val, "norm_weight": rw / max_w})
+        rows.append(r)
+        if reason is None and eff is not None and ci_lo_val is not None and ci_hi_val is not None:
+            marks.extend(forest_marks(y_pos, eff, ci_lo_val, ci_hi_val, keys=[r["key"]], group="Study effect", weight=rw / max_w, color=OKABE_ITO[0]))
+
+    notes = [
+        f"k={valid_k} studies; estimator={estimator}; CI={ci_method}; tau2={tau2:.4g}; I2={i2:.1f}%; Q={q_stat:.3g}.",
+        f"Pooled effect = {pooled_est:.4g} (95% CI [{p_lo:.4g}, {p_hi:.4g}]).",
+    ]
+    if pred_ci is not None:
+        notes.append(f"95% prediction interval = [{pi_lo:.4g}, {pi_hi:.4g}].")
+    if valid_k < 10:
+        notes.append(f"Funnel plot suppressed (k={valid_k} < 10 studies; small-study asymmetry tests underpowered).")
+
+    return [
+        _finish(
+            cap,
+            data,
+            f"Random-effects meta-analysis forest plot ({estimator} + {ci_method})",
+            rows,
+            axes=_axes("Effect size", effect_unit, "Study / summary", "study"),
+            marks=marks,
+            y_categories=y_categories,
+            reference_lines=[{"axis": "x", "value": null_val, "label": f"Null ({null_val:g})"}],
+            annotations=notes,
+            limitations=["Cross-cohort synthesis assumes harmonized effect definitions; statistical heterogeneity (I2/tau2) limits generalizability."],
+            panel_id=f"{cap}:forest",
+            epistemic_status="confirmatory",
+            evidence_level="L3" if all_have_donors and donor_sum > 0 else "L2",
+            biological_unit_count=donor_sum if all_have_donors else 0,
+            observation_count=len(studies),
+            tested_universe_size=len(studies),
+        )
+    ]
+
+
+def _meta_funnel(cap: str, data: dict) -> list[dict]:
+    pooled_est = _num(data["pooled_effect"], "pooled_effect")
+    effect_unit = _text(data.get("effect_unit", "effect size"), "effect_unit")
+    studies_raw = data["studies"]
+    if not isinstance(studies_raw, list) or not studies_raw:
+        raise ValueError("studies must be a nonempty list")
+    studies = [_normalize_study_record(s, idx) for idx, s in enumerate(studies_raw)]
+    require_unique([s["id"] for s in studies], "meta_funnel study ids")
+
+    donor_sum = sum(s["n_donors"] for s in studies if isinstance(s.get("n_donors"), int))
+    all_have_donors = all(isinstance(s.get("n_donors"), int) for s in studies)
+
+    valid_studies = []
+    for s in studies:
+        reason = _missing(s, ["effect", "se"])
+        if reason is None:
+            eff = _num(s["effect"], "study effect")
+            se = _num(s["se"], "study se", 0)
+            if se <= 0:
+                reason = "nonpositive_standard_error"
+            else:
+                valid_studies.append((s, eff, se))
+
+    # CRITICAL C1 guardrail: suppress funnel plot when k < 10
+    if len(valid_studies) < 10:
+        suppressed_reason = f"Insufficient studies (k={len(valid_studies)} < 10) for contour-enhanced funnel plot; suppressed to avoid misleading asymmetry interpretation."
+        rows = [
+            row(s["id"], None, None, entity_kind="study", key=f"funnel:{s['id']}", group="Suppressed (k < 10)", reason=suppressed_reason, details=s)
+            for s in studies
+        ]
+        p = _finish(
+            cap,
+            data,
+            f"Meta-analysis funnel plot suppressed (k={len(valid_studies)} < 10)",
+            rows,
+            axes=_axes("Effect size", effect_unit, "Standard error", "standard_error"),
+            marks=[],
+            annotations=[suppressed_reason],
+            limitations=["Cochrane/PRISMA guidance: funnel plot asymmetry tests should not be applied when k < 10 studies."],
+            panel_id=f"{cap}:funnel",
+            epistemic_status="descriptive",
+            evidence_level="L1",
+            biological_unit_count=donor_sum if all_have_donors else 0,
+            observation_count=len(studies),
+            tested_universe_size=len(studies),
+        )
+        p["availability"] = {"status": "unavailable", "reason": suppressed_reason}
+        return [p]
+
+    se_max = max(se for _, _, se in valid_studies) * 1.08
+    rows, marks = [], []
+    for s in studies:
+        reason = _missing(s, ["effect", "se"])
+        eff_val: float | None = None if reason else _num(s["effect"], "study effect")
+        se_val: float | None = None if reason else _num(s["se"], "study se", 0)
+        if se_val is not None and se_val <= 0:
+            reason = "nonpositive_standard_error"
+        r = row(s["id"], eff_val if reason is None else None, se_val if reason is None else None, entity_kind="study",
+                key=f"funnel:{s['id']}", group="Study", reason=reason, details=s)
+        rows.append(r)
+
+    valid_keys = [r["key"] for r in rows if r["status"] == "recorded"]
+    # Contour-enhanced significance polygons around null=0 (p < 0.01, 0.05, 0.10)
+    for z_crit, lbl, col, op in (
+        (2.576, "p < 0.01 contour", NEUTRAL_LIGHT, 0.25),
+        (1.960, "0.01 <= p < 0.05", OKABE_ITO[4], 0.14),
+        (1.645, "0.05 <= p < 0.10", OKABE_ITO[1], 0.12),
+    ):
+        marks.append({
+            "type": "polygon",
+            "keys": valid_keys,
+            "group": lbl,
+            "points": [[0.0, 0.0], [-z_crit * se_max, se_max], [z_crit * se_max, se_max]],
+            "style": {"fill": col, "opacity": op},
+        })
+    # Pseudo 95% CI funnel boundary around pooled_effect
+    marks.append(line_mark([[pooled_est - 1.96 * se_max, se_max], [pooled_est, 0.0], [pooled_est + 1.96 * se_max, se_max]],
+                           keys=valid_keys, group="Pseudo 95% CI bounds", style={"stroke": OKABE_ITO[0], "stroke_width": 1.4, "dash": [4, 3]}))
+    for r in rows:
+        if r["status"] == "recorded":
+            point_mark: dict[str, Any] = {
+                "type": "point",
+                "keys": [r["key"]],
+                "group": "Study",
+                "x": r["x"],
+                "y": r["y"],
+                "radius": 4.5,
+                "shape": "circle",
+                "style": {"fill": OKABE_ITO[7], "stroke": OKABE_ITO[7]},
+            }
+            marks.append(point_mark)
+
+    notes = [
+        f"Contour-enhanced funnel plot across k={len(valid_studies)} studies (precision increases toward SE = 0).",
+        f"Pooled effect = {pooled_est:.4g}; shaded contours show null-centered significance regions (p<0.10, p<0.05, p<0.01).",
+    ]
+    if data.get("egger_p") is not None:
+        notes.append(f"Egger regression asymmetry p = {_num(data['egger_p'], 'egger_p', 0, 1):.4g}.")
+    return [
+        _finish(
+            cap,
+            data,
+            f"Contour-enhanced meta-analysis funnel plot (k={len(valid_studies)})",
+            rows,
+            axes=_axes("Effect size", effect_unit, "Standard error (SE=0 highest precision)", "standard_error"),
+            marks=marks,
+            reference_lines=[
+                {"axis": "x", "value": pooled_est, "label": f"Pooled ({pooled_est:.3f})"},
+                {"axis": "x", "value": 0.0, "label": "Null (0)"},
+            ],
+            annotations=notes,
+            limitations=["Funnel asymmetry can reflect heterogeneity, reporting bias, or small-study artifacts rather than publication bias alone."],
+            panel_id=f"{cap}:funnel",
+            epistemic_status="exploratory",
+            evidence_level="L2",
+            biological_unit_count=donor_sum if all_have_donors else 0,
+            observation_count=len(studies),
+            tested_universe_size=len(studies),
+        )
+    ]
+
+
+def _meta_loso(cap: str, data: dict) -> list[dict]:
+    full_est = _num(data["full_pooled_effect"], "full_pooled_effect")
+    full_ci = data["full_pooled_ci"]
+    if not isinstance(full_ci, list) or len(full_ci) != 2:
+        raise ValueError("full_pooled_ci must be [lower, upper]")
+    f_lo, f_hi = _num(full_ci[0], "full_ci[0]"), _num(full_ci[1], "full_ci[1]")
+    if not (f_lo <= full_est <= f_hi):
+        raise ValueError("full_pooled_ci must contain full_pooled_effect")
+    omissions_raw = data["omissions"]
+    if not isinstance(omissions_raw, list) or not omissions_raw:
+        raise ValueError("omissions must be a nonempty list")
+    omissions = []
+    for idx, item in enumerate(omissions_raw):
+        oid = _text(item.get("id") or item.get("omitted_study_id"), f"omission[{idx}] id")
+        omissions.append({**deepcopy(item), "id": oid})
+    require_unique([o["id"] for o in omissions], "meta_loso omission ids")
+    effect_unit = _text(data.get("effect_unit", "effect size"), "effect_unit")
+
+    y_categories = ["Full pooled estimate"] + [f"Leave out {o['id']}" for o in omissions]
+    rows, marks = [], []
+    full_row = row("full_pooled", full_est, 0.0, entity_kind="summary", key="loso:full", group="Full pooled",
+                   details={"pooled_effect": full_est, "ci_lower": f_lo, "ci_upper": f_hi, "i2": data.get("full_i2")})
+    rows.append(full_row)
+    marks.extend(forest_marks(0.0, full_est, f_lo, f_hi, keys=[full_row["key"]], group="Full pooled", is_pooled=True, color=OKABE_ITO[5]))
+
+    shifts, i2_vals = [], []
+    for idx, o in enumerate(omissions):
+        y_pos = float(idx + 1)
+        reason = _missing(o, ["pooled_effect", "ci_lower", "ci_upper"])
+        est = None if reason else _num(o["pooled_effect"], "loso pooled_effect")
+        lo = None if reason else _num(o["ci_lower"], "loso ci_lower")
+        hi = None if reason else _num(o["ci_upper"], "loso ci_upper")
+        if est is not None and lo is not None and hi is not None:
+            if not (lo <= est <= hi):
+                raise ValueError("LOSO CI must contain pooled_effect")
+            shifts.append(abs(est - full_est))
+            if o.get("i2") is not None:
+                i2_vals.append(_num(o["i2"], "loso i2", 0, 100))
+        r = row(o["id"], est if reason is None else None, y_pos if reason is None else None, entity_kind="study",
+                key=f"loso:{o['id']}", group="LOSO estimate", reason=reason, details=o)
+        rows.append(r)
+        if est is not None and lo is not None and hi is not None:
+            marks.extend(forest_marks(y_pos, est, lo, hi, keys=[r["key"]], group="LOSO estimate", weight=0.6, color=OKABE_ITO[0]))
+
+    notes = [f"Leave-one-study-out sensitivity across {len(omissions)} omitted cohorts; max |delta effect| = {max(shifts, default=0.0):.4g}."]
+    if i2_vals:
+        notes.append(f"LOSO I2 range = {min(i2_vals):.1f}%–{max(i2_vals):.1f}%.")
+    return [
+        _finish(
+            cap,
+            data,
+            "Leave-one-study-out (LOSO) meta-analysis sensitivity",
+            rows,
+            axes=_axes("Pooled effect size", effect_unit, "Omitted study", "study"),
+            marks=marks,
+            y_categories=y_categories,
+            reference_lines=[
+                {"axis": "x", "value": full_est, "label": f"Full pooled ({full_est:.3f})"},
+                {"axis": "x", "value": 0.0, "label": "Null (0)"},
+            ],
+            annotations=notes,
+            limitations=["LOSO evaluates sensitivity to individual cohorts; stability does not prove absence of shared bias."],
+            panel_id=f"{cap}:loso",
+            epistemic_status="descriptive",
+            evidence_level="L2",
+            observation_count=len(omissions),
+            tested_universe_size=len(omissions),
+        )
+    ]
+
+
+def _benchmark_pareto(cap: str, data: dict) -> list[dict]:
+    x_metric = data["x_metric"]
+    y_metric = data["y_metric"]
+    require_fields(x_metric, ["name", "unit"], ["transform"])
+    require_fields(y_metric, ["name", "unit"], ["transform"])
+    criteria = data["frozen_criteria"]
+    if not isinstance(criteria, list) or not criteria or not all(isinstance(c, str) and c.strip() for c in criteria):
+        raise ValueError("frozen_criteria must be a nonempty list of strings")
+    direction = data.get("pareto_direction") or {"x": "min", "y": "max"}
+    if set(direction) != {"x", "y"} or direction["x"] not in {"min", "max"} or direction["y"] not in {"min", "max"}:
+        raise ValueError("pareto_direction must map x and y to 'min' or 'max'")
+    methods = _records(data["methods"], "benchmark methods", "id x_value y_value", "label color_value is_pareto metrics")
+
+    rows: list[dict[str, Any]] = []
+    valid_pts: list[tuple[dict[str, Any], float, float, Any]] = []
+    for m in methods:
+        reason = _missing(m, ["x_value", "y_value"])
+        xv = None if reason else _num(m["x_value"], "benchmark x_value")
+        yv = None if reason else _num(m["y_value"], "benchmark y_value")
+        r = _r(m, xv, yv, kind="method", group="Method", reason=reason, details=m)
+        rows.append(r)
+        if xv is not None and yv is not None:
+            valid_pts.append((r, xv, yv, m.get("is_pareto")))
+
+    # Compute Pareto frontier from frozen direction unless explicitly provided on all methods
+    pareto_keys = set()
+    if valid_pts and all(isinstance(item[3], bool) for item in valid_pts):
+        pareto_keys = {item[0]["key"] for item in valid_pts if item[3]}
+    else:
+        for r_i, xi, yi, _ in valid_pts:
+            dominated = False
+            for r_j, xj, yj, _ in valid_pts:
+                if r_j["key"] == r_i["key"]:
+                    continue
+                x_better_eq = (xj <= xi) if direction["x"] == "min" else (xj >= xi)
+                y_better_eq = (yj <= yi) if direction["y"] == "min" else (yj >= yi)
+                x_strict = (xj < xi) if direction["x"] == "min" else (xj > xi)
+                y_strict = (yj < yi) if direction["y"] == "min" else (yj > yi)
+                if x_better_eq and y_better_eq and (x_strict or y_strict):
+                    dominated = True
+                    break
+            if not dominated:
+                pareto_keys.add(r_i["key"])
+
+    marks = []
+    pareto_pts: list[tuple[float, float, str]] = []
+    for r, xv, yv, _ in valid_pts:
+        is_p = r["key"] in pareto_keys
+        r["group"] = "Pareto-optimal" if is_p else "Dominated"
+        label = r["details"].get("label") or r["id"]
+        color = OKABE_ITO[5] if is_p else OKABE_ITO[0]
+        marks.append({
+            "type": "point",
+            "keys": [r["key"]],
+            "group": r["group"],
+            "x": xv,
+            "y": yv,
+            "radius": 6.0 if is_p else 4.5,
+            "shape": "diamond" if is_p else "circle",
+            "style": {"fill": color, "stroke": color},
+        })
+        marks.append({
+            "type": "text",
+            "keys": [r["key"]],
+            "group": r["group"],
+            "x": xv,
+            "y": yv,
+            "text": label,
+            "anchor": "start",
+            "style": {"fill": OKABE_ITO[7]},
+        })
+        if is_p:
+            pareto_pts.append((xv, yv, r["key"]))
+
+    if len(pareto_pts) >= 2:
+        pareto_pts.sort(key=lambda t: t[0])
+        marks.append(line_mark([[p[0], p[1]] for p in pareto_pts], keys=[p[2] for p in pareto_pts],
+                               group="Pareto frontier", style={"stroke": OKABE_ITO[5], "stroke_width": 1.6, "dash": [4, 3]}))
+
+    return [
+        _finish(
+            cap,
+            data,
+            f"Frozen-criteria method benchmarking: {y_metric['name']} vs {x_metric['name']}",
+            rows,
+            axes=_axes(x_metric["name"], x_metric["unit"], y_metric["name"], y_metric["unit"],
+                       x_metric.get("transform", "identity"), y_metric.get("transform", "identity")),
+            marks=marks,
+            annotations=[
+                f"Frozen criteria ({len(criteria)}): {'; '.join(criteria)}.",
+                f"Pareto-optimal ({direction['x']} x, {direction['y']} y): {len(pareto_pts)} of {len(valid_pts)} candidate methods.",
+                "Zero preference is granted to existing implementations.",
+            ],
+            limitations=["Benchmarking reflects the tested synthetic/retained regime only; runtime or retained counts alone cannot establish the best scientific method."],
+            panel_id=f"{cap}:tradeoff",
+            epistemic_status="descriptive",
+            evidence_level="L2",
+            biological_unit_count=0,
+            observation_count=len(methods),
+            tested_universe_size=len(methods),
+        )
+    ]
+
+
 _BUILDERS = {
     "gsea_running": _gsea, "enrichment_dotplot": _enrichment,
     "temporal_spline": _temporal, "temporal_model_comparison": _candidate_comparison,
@@ -1521,6 +2760,11 @@ _BUILDERS = {
     "spatial_expression": _spatial, "splice_tracks": _splice,
     "perturbation_control": _perturbation, "orthology_comparison": _orthology,
     "genomic_effect": _genomic, "sva_association": _sva,
+    "ccc_dotplot": _ccc_dotplot, "ccc_network": _ccc_network,
+    "prediction_roc_pr": _prediction_roc_pr, "prediction_calibration": _prediction_calibration,
+    "survival_kaplan_meier": _survival_kaplan_meier,
+    "meta_forest": _meta_forest, "meta_funnel": _meta_funnel, "meta_loso": _meta_loso,
+    "benchmark_pareto": _benchmark_pareto,
 }
 
 

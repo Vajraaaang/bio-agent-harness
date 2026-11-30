@@ -103,13 +103,25 @@ def _matrix(ctx, jobs, rid, plan, bindings, directory):
         type(n) is int and n >= 0 for n in metrics.values()
     ):
         raise OperationBlocked("scientific_refusal")
+    limits = [
+        "Biological replication requires evidence beyond matrix dimensions."
+    ]
+    from .kernel_figures import emit_kernel_figure_artifacts
+
+    files, tables = emit_kernel_figure_artifacts(
+        "matrix_audit",
+        out.parent,
+        _declarations(["summary.json"], out.parent),
+        run_id=rid,
+        metrics=metrics,
+        plan=plan,
+        limitations=limits,
+    )
     return {
         "metrics": metrics,
-        "tables": [],
-        "files": _declarations(["summary.json"], out.parent),
-        "limitations": [
-            "Biological replication requires evidence beyond matrix dimensions."
-        ],
+        "tables": tables,
+        "files": files,
+        "limitations": limits,
     }
 
 

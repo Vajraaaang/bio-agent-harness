@@ -937,6 +937,7 @@ SUCCESS["get_run_receipt"]["properties"].update(
     execution_receipt_sha256=SHA,
     selection_receipt_sha256=SHA,
     selection_conditional=BOOL,
+    figure_preview=nullable(TEXT),
 )
 
 

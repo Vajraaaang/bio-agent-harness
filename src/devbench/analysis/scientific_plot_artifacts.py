@@ -13,11 +13,12 @@ import math
 import textwrap
 import threading
 
+from .plot_palettes import OKABE_ITO, OTHER_COLOR, OTHER_LABEL, is_diverging, palette_hex, resolve_palette_name
 from .scientific_plot_contract import MAX_MARKS, MAX_ROWS, finite_number, validate_workspace
 
 
 _FIELDS = {"panel_id", "scope", "bounds", "filters", "selected_link", "selected_key", "reference_lines"}
-_COLORS = ("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#F0E442", "#000000")
+_COLORS = OKABE_ITO
 _SHAPES = ("circle", "square", "triangle", "diamond")
 _PATTERNS = ("solid", "hollow", "diagonal", "cross", "dots", "horizontal", "vertical", "crosshatch")
 _PX = 72 / 96  # Saved glyph radii/strokes are CSS pixels; publication geometry uses points.
@@ -94,8 +95,10 @@ def _prepare(workspace, request):
     p = matches[0]
     scale = p["color_scale"]
     if scale is not None:
-        diverging = _palette_name(scale["palette"]) in {"RdBu_r", "coolwarm"}
-        if diverging != (scale["center"] == 0):
+        resolved = _palette_name(scale["palette"])
+        diverging = resolved != "OkabeIto" and is_diverging(resolved)
+        zero_centered = not isinstance(scale["center"], bool) and scale["center"] == 0
+        if diverging != zero_centered:
             raise ValueError("scientific_export_diverging_palette_requires_symmetric_zero_center")
     for mark in p["marks"]:
         if "size_value" in mark and (p["size_scale"] is None or mark["type"] != "point"):
@@ -167,11 +170,21 @@ def _inside(row, bounds):
 
 
 def _equal_aspect(panel):
-    return panel["capability"] in {"spatial_expression", "spatial_tissue_overlay", "spatial_segmentation", "rna_velocity", "saved_embedding", "embedding_hexbin",
-                                   "embedding_density_contours", "embedding_density_centroids"} or (
-        panel["axes"]["x"]["unit"] == panel["axes"]["y"]["unit"] == "embedding_coordinate") or (
-        panel["capability"] == "multimodal_features" and panel["axes"]["x"]["unit"] == panel["axes"]["y"]["unit"]
-        and panel["axes"]["x"]["transform"] == panel["axes"]["y"]["transform"])
+    return (
+        any(m["type"] == "image" for m in panel["marks"])
+        or panel["capability"] in {
+            "spatial_expression", "spatial_tissue_overlay", "spatial_segmentation",
+            "rna_velocity", "saved_embedding", "embedding_hexbin",
+            "embedding_density_contours", "embedding_density_centroids",
+            "spatial_domains", "spatial_deconvolution", "spatial_svg_map",
+            "milo_neighborhood_graph", "integration_embedding", "trajectory_embedding",
+        }
+        or (panel["axes"]["x"]["unit"] == panel["axes"]["y"]["unit"]
+            and panel["axes"]["x"]["unit"] in {"embedding_coordinate", "embedding coordinate", "spatial_coordinate"})
+        or (panel["capability"] == "multimodal_features"
+            and panel["axes"]["x"]["unit"] == panel["axes"]["y"]["unit"]
+            and panel["axes"]["x"]["transform"] == panel["axes"]["y"]["transform"])
+    )
 
 
 def export_coverage(workspace, request):
@@ -247,6 +260,18 @@ def export_coverage(workspace, request):
             "reference_guides": [{**line, "origin": "saved_source_reference"} for line in p["reference_lines"]]
                 + [{**line, "origin": "manual_display_guide"} for line in parameters["reference_lines"]],
             "annotations": list(p["annotations"]), "limitations": [*workspace["limitations"], *p["limitations"]],
+            "epistemic": {
+                "epistemic_status": p.get("epistemic_status", "descriptive"),
+                "evidence_level": p.get("evidence_level", "L1"),
+                "biological_unit_count": p.get("biological_unit_count"),
+                "observation_count": p.get("observation_count"),
+                "tested_universe_size": p.get("tested_universe_size"),
+                "reference_group": p.get("reference_group"),
+                "n_failed": p.get("n_failed"),
+                "clipping_disclosure": deepcopy(p.get("clipping_disclosure")),
+                "subsampling_disclosure": deepcopy(p.get("subsampling_disclosure")),
+                "clinical_release_allowed": False,
+            },
             "equal_aspect": _equal_aspect(p),
             "coverage_meaning": "Missing is a source status and may overlap other counts. Display rows have a submitted mark and a coordinate in bounds; contributing rows include all submitted aggregate/path members. Cropped rows are allowed finite coordinates outside bounds. Mark envelopes use saved vertices (Bezier control hulls), not sampled curves. Submitted geometry is axes-clipped, never dropped or recomputed by viewport."}
     if parameters["scope"] == "complete":
@@ -269,25 +294,30 @@ def export_coverage(workspace, request):
 
 def _categories(panel):
     names = sorted({r["group"] for r in panel["rows"] if r["group"]} | {m["group"] for m in panel["marks"] if m["group"]})
+    has_collapsed_other = OTHER_LABEL in names and len(names) >= 8
     result = {}
+    non_other_idx = 0
     for i, name in enumerate(names):
-        block = i // 8
-        result[name] = {"color": _COLORS[i % 8], "shape": _SHAPES[(block + block // 8) % 4],
+        if has_collapsed_other and name == OTHER_LABEL:
+            result[name] = {"color": OTHER_COLOR, "shape": _SHAPES[1], "pattern": _PATTERNS[0], "dash": []}
+            continue
+        idx = non_other_idx if has_collapsed_other else i
+        non_other_idx += 1
+        block = idx // 8
+        result[name] = {"color": _COLORS[idx % 8], "shape": _SHAPES[(block + block // 8) % 4],
                         "pattern": _PATTERNS[block % 8], "dash": [3 + block % 4 * 2, 2 + block // 4 % 4] if block else []}
     return result
 
 
 def _palette_name(name):
-    return {"diverging": "RdBu_r", "okabe_ito": "OkabeIto"}.get(name, name)
+    return resolve_palette_name(name)
 
 
 def _color(scale, value):
-    from matplotlib import colormaps
-    from matplotlib.colors import to_hex
     lo, hi = scale["domain"]
     fraction = .5 if hi == lo else (value - lo) / (hi - lo)
     index = int(math.floor(min(1., max(0., fraction)) * 255 + .5))
-    return to_hex(colormaps[_palette_name(scale["palette"])](index / 255))
+    return palette_hex(scale["palette"], index)
 
 
 def _style(panel, mark, categories):
@@ -432,7 +462,8 @@ def _draw_mark(ax, panel, mark, style, index, image_cache=None):
     from matplotlib import patheffects
     fill = "none" if style["pattern"] == "hollow" else style["fill"]
     hatch = {"diagonal": "/", "cross": "+", "dots": ".", "horizontal": "-", "vertical": "|", "crosshatch": "x"}.get(style["pattern"])
-    props = {"facecolor": fill, "edgecolor": style["stroke"], "linewidth": style["width"], "alpha": style["opacity"], "hatch": hatch, "clip_on": True}
+    linewidth = 0.0 if style["stroke"] == "none" else style["width"]
+    props = {"facecolor": fill, "edgecolor": style["stroke"], "linewidth": linewidth, "alpha": style["opacity"], "hatch": hatch, "clip_on": True}
     if style["dash"] and any(style["dash"]):
         props["linestyle"] = (0, style["dash"])
     kind = mark["type"]
@@ -599,10 +630,13 @@ def _side_layout(panel, info, entries, width):
             radius = scale["max_radius"] * _PX * math.sqrt(value / scale["domain"][1])
             height = max(14, 2 * radius)
             items.append(("size", y + height / 2, (value, radius, scale["max_radius"] * _PX), None)); y += height + 10
-    for entry in entries:
+    max_sidebar_entries = 36
+    for entry in entries[:max_sidebar_entries]:
         text(entry["label"])
         for start in range(0, len(entry["styles"]), max(1, int(width // 22))):
             items.append(("swatches", y, entry["styles"][start:start + max(1, int(width // 22))], None)); y += 18
+    if len(entries) > max_sidebar_entries:
+        text(f"... +{len(entries) - max_sidebar_entries} more categories (retained in export metadata)")
     if info["selected_annotations"]:
         text("Manual selection annotation", bold=True)
         grouped = {}
@@ -627,7 +661,7 @@ def _draw_sidebar(ax, panel, items, width):
                 ax.add_patch(Rectangle((i * width / 256, y), width / 256 + .01, 10, facecolor=color, linewidth=0, rasterized=False))
             ax.text(0, y + 15, _number(lo), va="top", fontsize=8)
             ax.text(width, y + 15, _number(hi), va="top", ha="right", fontsize=8)
-            if value["center"] == 0:
+            if not isinstance(value["center"], bool) and value["center"] == 0:
                 ax.text(width / 2, y + 15, "0", va="top", ha="center", fontsize=8)
         elif kind == "size":
             number, radius, maximum = value
@@ -780,15 +814,45 @@ def _render_scientific_plots(workspace, request, *, formats):
                     + f": {g['label']} · {g['axis']}={_number(g['value'])} in saved axis coordinates." for g in info["reference_guides"])
     if panel["x_categories"] or panel["y_categories"]:
         captions.append("Dense category ticks may be thinned for legibility; every saved category and source row remains in the export metadata.")
+    epistemic = info["epistemic"]
+    badge_parts = [
+        str(epistemic["epistemic_status"]).capitalize(),
+        str(epistemic["evidence_level"]),
+    ]
+    if epistemic.get("biological_unit_count") is not None:
+        badge_parts.append(f"biological units n={epistemic['biological_unit_count']}")
+    if epistemic.get("observation_count") is not None:
+        badge_parts.append(f"observations m={epistemic['observation_count']}")
+    if epistemic.get("tested_universe_size") is not None:
+        badge_parts.append(f"universe M={epistemic['tested_universe_size']}")
+    if epistemic.get("reference_group") is not None:
+        badge_parts.append(f"ref={epistemic['reference_group']}")
+    if epistemic.get("n_failed"):
+        badge_parts.append(f"failed/excluded={epistemic['n_failed']}")
+    badge_parts.append("clinical_release_allowed = false")
+    badge_raw = " · ".join(badge_parts)
+    captions.append(f"Epistemic custody: {badge_raw}.")
+    if epistemic.get("clipping_disclosure"):
+        clip = epistemic["clipping_disclosure"]
+        clip_text = clip.get("note") or f"{clip.get('n_clipped', 0)} clipped" if isinstance(clip, dict) else str(clip)
+        captions.append(f"Clipping disclosure: {clip_text}")
+    if epistemic.get("subsampling_disclosure"):
+        sub = epistemic["subsampling_disclosure"]
+        sub_text = f"{sub['n_shown']}/{sub['n_total']} shown" if isinstance(sub, dict) else str(sub)
+        captions.append(f"Subsampling disclosure: {sub_text}")
     x_length = max((len(_wrap_points(x, 100, 8).splitlines()) for x in panel["x_categories"]), default=1)
     y_length = max((min(len(x), 30) for x in panel["y_categories"]), default=8)
     left = max(76, y_length * 4.5 + 25)
     plot_width = info.get("publication_plot_box", {}).get("width_points", 510)
     width = left + plot_width + 38 + sidebar_width + 26
+    badge_wrapped = _wrap_points(badge_raw, width - 52, 8.5)
+    badge_height = (badge_wrapped.count("\n") + 1) * 12 + 4
     caption_text = "\n".join(_wrap_points(value, width - 52, 8) for value in captions)
     caption_height = (caption_text.count("\n") + 1) * 11.2
-    top = 32 + (title.count("\n") + 1) * 16
-    bottom = 110 + 10 * x_length if panel["x_categories"] else 62
+    top = 32 + (title.count("\n") + 1) * 16 + badge_height
+    xlabel_wrapped = _wrap_points(_axis_label(panel["axes"]["x"]), plot_width, 9)
+    xlabel_extra = max(0, xlabel_wrapped.count("\n")) * 12
+    bottom = (110 + 10 * x_length if panel["x_categories"] else 62) + xlabel_extra
     main_height = info.get("publication_plot_box", {}).get("height_points", max(360, side_height + 12, 15 * min(25, len(panel["y_categories"]))))
     height = top + main_height + bottom + caption_height + 32
     if width > 1728 or height > 3456:
@@ -802,7 +866,7 @@ def _render_scientific_plots(workspace, request, *, formats):
         try:
             ybottom = caption_height + bottom + 26
             ax = fig.add_axes([left / width, ybottom / height, plot_width / width, main_height / height])
-            ax.set(xlim=bounds[:2], ylim=bounds[2:], xlabel=_wrap_points(_axis_label(panel["axes"]["x"]), plot_width, 9),
+            ax.set(xlim=bounds[:2], ylim=bounds[2:], xlabel=xlabel_wrapped,
                    ylabel=_wrap_points(_axis_label(panel["axes"]["y"]), main_height - 35, 9))
             ax.spines[["top", "right"]].set_visible(False)
             ax.tick_params(labelsize=8)
@@ -831,6 +895,7 @@ def _render_scientific_plots(workspace, request, *, formats):
                 side.set(xlim=(0, sidebar_width), ylim=(main_height, 0)); side.set_axis_off()
                 _draw_sidebar(side, panel, side_items, sidebar_width)
             fig.text(26 / width, 1 - 20 / height, title, ha="left", va="top", fontsize=12, weight="bold")
+            fig.text(26 / width, 1 - (20 + (title.count("\n") + 1) * 16 + 4) / height, badge_wrapped, ha="left", va="top", fontsize=8.5, color="#374151")
             fig.text(26 / width, (caption_height + 18) / height, caption_text, ha="left", va="top", fontsize=8, linespacing=1.4)
             # Keep limits exact even if future Matplotlib tick/reference APIs autoscale.
             ax.set(xlim=bounds[:2], ylim=bounds[2:])

@@ -44,7 +44,7 @@ assert.equal(elements.app.hidden,false,elements['startup-message'].textContent);
 assert.deepEqual(opened,[investigation]);
 assert.equal(calls[0].path,'/api/config');
 assert.deepEqual(Object.keys(calls[0].headers),[]);
-assert.equal(calls[0].credentials,'omit');
+assert.equal(calls[0].credentials,'same-origin');
 assert.equal(calls.some(call=>call.method==='POST'),false);
 """)
 

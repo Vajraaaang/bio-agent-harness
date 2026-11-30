@@ -132,7 +132,7 @@ globalThis.cancelAnimationFrame=id=>frames.delete(id);
 function flush(at){clock=at;const pending=[...frames.values()];frames.clear();pending.forEach(callback=>callback(at));}
 const ctx=new Proxy({}, {get:(target,key)=>key in target?target[key]:(...args)=>calls.push({method:key,args,stroke:target.strokeStyle,lineWidth:target.lineWidth,font:target.font})});
 class Element {
- constructor(tag){this.tagName=tag;this.children=[];this.dataset={};this.attributes={};this.events={};this.value='';this.className='';this.textContent='';this.clientWidth=700;this.ownerDocument=doc;this.classList={add:(name)=>this.className+=' '+name};}
+ constructor(tag){this.tagName=tag;this.children=[];this.dataset={};this.attributes={};this.style={};this.events={};this.value='';this.className='';this.textContent='';this.clientWidth=700;this.ownerDocument=doc;this.classList={add:(name)=>this.className+=' '+name};}
  append(...nodes){for(const node of nodes){node.remove?.();node.parentNode=this;this.children.push(node);}}
  replaceChildren(...nodes){for(const child of this.children)child.parentNode=null;this.children=[];this.append(...nodes);}
  remove(){if(this.parentNode){this.parentNode.children=this.parentNode.children.filter(node=>node!==this);this.parentNode=null;}}

@@ -90,17 +90,38 @@ def _numeric_shape(raw: bytes, suffix: str, figure_sha256: str) -> dict[str, int
     raise ValueError("Use CSV or receipt-bound numeric JSON sidecars")
 
 
+def _svg_shape(raw: bytes) -> dict[str, int]:
+    from xml.etree.ElementTree import ParseError, iterparse
+
+    if not raw or b"<!DOCTYPE" in raw[:65536].upper():
+        raise ValueError("SVG document type declarations are unsupported")
+    try:
+        items = iterparse(BytesIO(raw), events=("start", "end"))
+        root = next(items)[1]
+        if root.tag.split("}")[-1] != "svg":
+            raise ValueError("Invalid SVG root")
+        for event, element in items:
+            if event == "end":
+                element.clear()
+    except (ParseError, StopIteration) as error:
+        raise ValueError("Invalid SVG figure") from error
+    return {}
+
+
 def _figure_check(executor, artifact, spec):
     reference = {"sha256": artifact.sha256, "version_id": artifact.version_id}
-    if Path(spec["path"]).suffix != ".png" or spec["artifact_type"] != "file":
+    suffix = Path(spec["path"]).suffix
+    if spec["artifact_type"] != "file" or suffix not in {".png", ".svg"}:
         return {**reference, "status": "unsupported_plot_verification"}
     try:
-        dimensions = _png_shape(
-            _read(executor.training, artifact.sha256, _MAX_IMAGE_BYTES)
-        )
+        raw = _read(executor.training, artifact.sha256, _MAX_IMAGE_BYTES)
+        if suffix == ".png":
+            dimensions = _png_shape(raw)
+            return {**reference, "status": "verified_png_decode", **dimensions}
+        _svg_shape(raw)
+        return {**reference, "status": "verified_svg"}
     except (ImportError, OSError, SyntaxError, ValueError):
         return {**reference, "status": "invalid_or_unavailable"}
-    return {**reference, "status": "verified_png_decode", **dimensions}
 
 
 def _numeric_check(executor, artifact, spec, figure_sha256):
@@ -116,7 +137,7 @@ def _numeric_check(executor, artifact, spec, figure_sha256):
 
 
 def _projection(figure, numeric, *, receipt_sha256=None):
-    render_verified = figure["status"] == "verified_png_decode"
+    render_verified = figure["status"] in {"verified_png_decode", "verified_svg"}
     return {
         "format": "devbench.exploratory-plot-inspection/1",
         "claimed_scope": "exploratory_only",

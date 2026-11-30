@@ -194,6 +194,10 @@ def _retained_table(raw, *, source_path=None, guard_companion=None):
     )
 
     document = json.loads(raw)
+    if isinstance(document, (dict, list)):
+        from .bulk_plot_service import _assert_public_custody_tree
+
+        _assert_public_custody_tree(document)
     binary = document.get("record_format") == "devbench.scientific-result-manifest/1"
     if binary and (source_path is None or guard_companion is None):
         raise PermissionError(

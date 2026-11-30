@@ -135,7 +135,8 @@
   }
   function paletteName(value) {
     const name = String(value).toLowerCase().replace(/[_\s-]/g, '');
-    if (['viridis', 'magma', 'coolwarm'].includes(name)) return name;
+    if (['viridis', 'cividis', 'batlow', 'magma', 'coolwarm', 'vik', 'roma'].includes(name)) return name;
+    if (name === 'sequential') return 'viridis';
     if (['diverging', 'bluewhitered', 'bluered', 'rdbur'].includes(name)) return 'RdBu_r';
     if (name === 'okabeito') return 'OkabeIto';
     fail('The saved color palette is not supported.');
@@ -150,7 +151,7 @@
       } else {
         const palette = paletteName(s.palette);
         if (s.center !== null && s.center !== 0) fail('A diverging scale must be centered at zero.');
-        const diverging = ['RdBu_r', 'coolwarm'].includes(palette);
+        const diverging = ['RdBu_r', 'coolwarm', 'vik', 'roma'].includes(palette);
         if ((diverging && s.center !== 0) || (s.center === 0 && (Math.abs(s.domain[0] + s.domain[1]) > Math.max(1e-12, Math.abs(s.domain[1]) * 1e-10) || !diverging))) fail('Diverging domains must be symmetric around zero.');
       }
     }
@@ -163,8 +164,12 @@
       if (panel.axes.x.unit !== mark.image.coordinate_unit || panel.axes.y.unit !== mark.image.coordinate_unit || panel.axes.x.transform !== 'identity' || panel.axes.y.transform !== 'identity') fail('Image registration must match both physical coordinate axes without a second transform.');
       return;
     }
-    const fields = ['type', 'keys', 'group', 'style', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'width', 'height', 'rx', 'ry', 'radius', 'points', 'text', 'anchor', 'shape', 'value', 'size_value'];
+    const fields = ['type', 'keys', 'group', 'style', 'x', 'y', 'x1', 'y1', 'x2', 'y2', 'width', 'height', 'rx', 'ry', 'radius', 'points', 'text', 'anchor', 'shape', 'value', 'size_value', 'clipped', 'ci_lower', 'ci_upper'];
     if (Object.keys(mark).some(k => !fields.includes(k))) fail('Only declared scientific geometry fields are supported.');
+    if (mark.clipped !== undefined && typeof mark.clipped !== 'boolean') fail('Mark clipped flag must be boolean.');
+    if (mark.ci_lower !== undefined && !finite(mark.ci_lower)) fail('Mark ci_lower must be finite.');
+    if (mark.ci_upper !== undefined && !finite(mark.ci_upper)) fail('Mark ci_upper must be finite.');
+    if (finite(mark.ci_lower) && finite(mark.ci_upper) && mark.ci_lower > mark.ci_upper) fail('Mark confidence interval bounds are inverted.');
     const required = {point: ['x', 'y', 'radius'], line: ['x1', 'y1', 'x2', 'y2'], arrow: ['x1', 'y1', 'x2', 'y2'], rect: ['x', 'y', 'width', 'height'], ellipse: ['x', 'y', 'rx', 'ry'], text: ['x', 'y']};
     if (Object.hasOwn(required, mark.type)) {
       if (!required[mark.type].every(key => finite(mark[key]))) fail('Mark geometry must be finite.');
@@ -268,18 +273,39 @@
       bounds: fullBounds(p), connections: [], referenceLines: p.reference_lines.slice(), limitations: [...w.limitations, ...p.limitations],
       unavailable: p.availability.status === 'available' ? null : p.availability.reason, scientificPanel: p, scientific: true,
       xLabels: p.x_categories.slice(), yLabels: p.y_categories.slice(), colorScale: p.color_scale, sizeScale: p.size_scale,
-      equalAspect: p.marks.some(m => m.type === 'image') || ['spatial_expression', 'rna_velocity', 'saved_embedding', 'embedding_hexbin', 'embedding_density_contours', 'embedding_density_centroids'].includes(p.capability) ||
-        (p.axes.x.unit === 'embedding_coordinate' && p.axes.y.unit === 'embedding_coordinate') ||
-        (p.capability === 'multimodal_features' && p.axes.x.unit === p.axes.y.unit && p.axes.x.transform === p.axes.y.transform)};
+      equalAspect: p.marks.some(m => m.type === 'image') || [
+        'spatial_expression', 'spatial_tissue_overlay', 'spatial_segmentation',
+        'rna_velocity', 'saved_embedding', 'embedding_hexbin',
+        'embedding_density_contours', 'embedding_density_centroids',
+        'spatial_domains', 'spatial_deconvolution', 'spatial_svg_map',
+        'milo_neighborhood_graph', 'integration_embedding', 'trajectory_embedding',
+      ].includes(p.capability) ||
+        (p.axes.x.unit === p.axes.y.unit && ['embedding_coordinate', 'embedding coordinate', 'spatial_coordinate'].includes(p.axes.x.unit)) ||
+        (p.capability === 'multimodal_features' && p.axes.x.unit === p.axes.y.unit && p.axes.x.transform === p.axes.y.transform),
+      epistemicStatus: p.epistemic_status ?? null,
+      evidenceLevel: p.evidence_level ?? null,
+      biologicalUnitCount: p.biological_unit_count ?? null,
+      observationCount: p.observation_count ?? null,
+      testedUniverseSize: p.tested_universe_size ?? null,
+      referenceGroup: p.reference_group ?? null,
+      clinicalReleaseAllowed: false,
+      clippingDisclosure: p.clipping_disclosure ?? null,
+      subsamplingDisclosure: p.subsampling_disclosure ?? null};
   }
 
   const categoryCache = new WeakMap();
   function categories(model) {
     if (!categoryCache.has(model)) {
       const names = [...new Set([...model.rows.map(r => r.group), ...model.scientificPanel.marks.filter(m => m.type !== 'image').map(m => m.group)].filter(Boolean))].sort();
+      const hasCollapsedOther = names.includes('Other') && names.length >= 8;
+      let nonOtherIdx = 0;
       categoryCache.set(model, new Map(names.map((name, i) => {
-        const block = Math.floor(i / 8), shape = SHAPES[(block + Math.floor(block / 8)) % SHAPES.length], pattern = PATTERNS[block % PATTERNS.length];
-        return [name, {label: name, group: name, color: PALETTES.categorical(i).color, shape, pattern, dash: block ? [3 + (block % 4) * 2, 2 + Math.floor(block / 4) % 4] : [], index: i}];
+        if (hasCollapsedOther && name === 'Other') {
+          return [name, {label: name, group: name, color: '#9E9E9E', shape: 'square', pattern: 'solid', dash: [], index: i}];
+        }
+        const idx = hasCollapsedOther ? nonOtherIdx++ : i;
+        const block = Math.floor(idx / 8), shape = SHAPES[(block + Math.floor(block / 8)) % SHAPES.length], pattern = PATTERNS[block % PATTERNS.length];
+        return [name, {label: name, group: name, color: PALETTES.categorical(idx).color, shape, pattern, dash: block ? [3 + (block % 4) * 2, 2 + Math.floor(block / 4) % 4] : [], index: i}];
       })));
     }
     return categoryCache.get(model);
@@ -496,7 +522,7 @@
     for (const {mark, index} of view.marks) {
       if (mark.type === 'image') {
         const asset = imageAsset(model, mark.image), matrix = imageScreenTransform(mark.image, geometry), payload = mark.image;
-        parts.push('<g data-mark-index="' + index + '" data-mark-type="image" data-source-keys="[]" data-group="tissue_reference"><image data-role="tissue_reference" data-image-sha256="' + payload.sha256 + '" data-registration-id="' + esc(payload.registration_id) + '" width="' + payload.width + '" height="' + payload.height + '" transform="matrix(' + matrix.map(num).join(' ') + ')" preserveAspectRatio="none" style="image-orientation:none" href="data:image/png;base64,' + asset.pngBase64 + '"/></g>');
+        parts.push('<g data-mark-index="' + index + '" data-mark-type="image" data-source-keys="[]" data-group="tissue_reference"><image data-role="tissue_reference" data-image-sha256="' + payload.sha256 + '" data-registration-id="' + esc(payload.registration_id) + '" width="' + payload.width + '" height="' + payload.height + '" transform="matrix(' + matrix.map(num).join(' ') + ')" preserveAspectRatio="none" href="data:image/png;base64,' + asset.pngBase64 + '"/></g>');
         continue;
       }
       const p = screenMark(model, mark, geometry), s = markStyle(model, mark); let fill;

@@ -201,7 +201,10 @@ function numericTables(tables) {
   for (const entry of (tables || []).slice(0, 64)) {
     if (!entry.rows?.length || !entry.columns?.length) continue;
     const table = document.createElement("table");
-    text("caption", entry.caption, table);
+    const cap = entry.rows.length > 20
+      ? entry.caption + " (showing 20 of " + entry.rows.length + " rows)"
+      : entry.caption;
+    text("caption", cap, table);
     const headings = table.createTHead().insertRow();
     for (const column of entry.columns) {
       text("th", column, headings).scope = "col";
@@ -220,6 +223,12 @@ function renderReceipt(data) {
     ["Revision", data.revision], ["Package root SHA-256", data.package_root_sha256],
     ["0 ≤ p ≤ q ≤ 1 check", data.probability_bounds_status],
     ["Replay bundle SHA-256", data.replay_bundle_sha256],
+    ["Epistemic status", data.epistemic_status],
+    ["Evidence level", data.evidence_level || data.claim_tier],
+    ["Biological units", data.biological_unit_count],
+    ["Tested universe", data.tested_universe_size],
+    ["Reference group", data.reference_group],
+    ["Clinical release allowed", data.clinical_release_allowed === false ? "false" : null],
   ]);
   if (data.metrics) {
     const grid = document.createElement("div");
@@ -234,6 +243,13 @@ function renderReceipt(data) {
     body.append(grid);
   }
   numericTables(data.summary_tables);
+  if (Array.isArray(data.figure_artifacts) && data.figure_artifacts.length) {
+    detail("Figure artifacts", data.figure_artifacts.map(item => ({
+      capability: item.capability_id || item.plot_kind || item.kind || "figure",
+      status: item.status || (item.verified === true ? "verified" : "recorded"),
+      sha256: item.sha256 || item.image_sha256 || null,
+    })));
+  }
   if (data.aims) {
     if (!data.aims.length) text("p", "No research aims recorded.");
     else detail("Research aims", data.aims).open = true;
@@ -246,6 +262,7 @@ function renderReceipt(data) {
     img.alt = "Verified RNA analysis preview";
     img.src = preview;
     figure.append(img);
+    text("figcaption", "Verified RNA analysis preview · clinical_release_allowed = false", figure);
     body.append(figure);
   }
   for (const limitation of data.limitations || []) text("p", limitation);

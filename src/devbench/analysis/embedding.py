@@ -22,6 +22,7 @@ from .integration_metrics import (
     assess_integration,
     verify_external_labels,
 )
+from .plot_palettes import OKABE_ITO, OTHER_COLOR, OTHER_LABEL, SHAPES, categorical_top_n
 
 
 def train_scvi(
@@ -374,7 +375,6 @@ def render_integration_embedding(
 ) -> dict:
     """Render the admitted UMAP sidecar and check exact plotted numeric points."""
     try:
-        from matplotlib import colormaps
         from matplotlib.backends.backend_agg import FigureCanvasAgg
         from matplotlib.figure import Figure
         from PIL import Image
@@ -383,39 +383,77 @@ def render_integration_embedding(
 
     frame, data_sha256 = _read_embedding_csv(csv_path, batch_key)
     locations = frame[["UMAP_1", "UMAP_2"]].to_numpy(dtype=float)
-    batch = frame[batch_key]
+    batch = frame[batch_key].astype(str)
     if frame.empty or not frame.index.is_unique or not np.isfinite(locations).all():
         raise ValueError("integration_plot_requires_unique_finite_points")
-    figure = Figure(figsize=(7, 5), dpi=150, layout="constrained")
+    figure = Figure(figsize=(7, 5.4), dpi=150, layout="constrained")
     FigureCanvasAgg(figure)
     axes = figure.subplots()
     groups = sorted(batch.unique())
-    labeled = 1 < len(groups) <= 12
-    panels = (
-        [(group, locations[batch == group]) for group in groups]
-        if labeled
-        else [(None, locations)]
-    )
-    palette = colormaps.get_cmap("tab20")
-    for index, (group, points) in enumerate(panels):
+    labeled = len(groups) > 1
+    traces: list[tuple[str | None, np.ndarray, str, str, int]]
+    if not labeled:
+        traces = [(None, locations, OKABE_ITO[0], SHAPES[0], 2)]
+    elif len(groups) <= 8:
+        traces = [
+            (group, locations[batch == group], OKABE_ITO[index], SHAPES[0], 2)
+            for index, group in enumerate(groups)
+        ]
+    else:
+        collapsed = categorical_top_n(batch.tolist(), max_categories=8, other_label=OTHER_LABEL)
+        mapped = pd.Series(collapsed["mapped_values"], index=batch.index)
+        color_map = collapsed["color_map"]
+        traces = []
+        other_points = locations[mapped == OTHER_LABEL]
+        if len(other_points):
+            traces.append(
+                (
+                    f"{OTHER_LABEL} ({collapsed['collapsed_count']} batches)",
+                    other_points,
+                    OTHER_COLOR,
+                    SHAPES[1],
+                    1,
+                )
+            )
+        for group in collapsed["kept_labels"]:
+            traces.append((group, locations[mapped == group], color_map[group], SHAPES[0], 2))
+
+    for group, points, color, marker, zorder in traces:
         artist = axes.scatter(
             points[:, 0],
             points[:, 1],
             label=group,
-            color=palette(index),
-            s=4,
+            color=color,
+            marker=marker,
+            s=6,
             alpha=0.75,
+            zorder=zorder,
         )
         if not np.array_equal(np.asarray(artist.get_offsets()), points):
             raise ValueError("integration_plot_coordinate_binding_mismatch")
+
+    figure.suptitle(
+        f"{condition}: declared technical batches" if labeled else condition,
+        fontsize=11,
+        fontweight="bold",
+    )
     axes.set(
-        title=f"{condition}: declared technical batches" if labeled else condition,
         xlabel="UMAP 1",
         ylabel="UMAP 2",
         aspect="equal",
     )
+    axes.set_title(
+        "Non-linear embedding: local neighborhoods preserved; global inter-cluster distances are distorted and non-metric.",
+        fontsize=8,
+        color="#4B5563",
+    )
+    figure.supxlabel(
+        f"Exploratory · L1 · {len(frame)} cells · {len(groups)} declared batches · clinical_release_allowed = false",
+        fontsize=7.5,
+        color="#4B5563",
+    )
     if labeled:
-        axes.legend(loc="best", markerscale=2)
+        axes.legend(loc="best", markerscale=2, frameon=False, fontsize=8)
     with io.BytesIO() as buffer:
         figure.savefig(buffer, format="png", metadata={"Software": "devbench"})
         raw = buffer.getvalue()
@@ -434,6 +472,10 @@ def render_integration_embedding(
         "plotted_cells": len(frame),
         "legend_displayed": labeled,
         "color_encoding": "declared_batch" if labeled else "single_color",
+        "palette": "OkabeIto",
+        "epistemic_status": "exploratory",
+        "clinical_release_allowed": False,
+        "distortion_caveat_displayed": True,
         "plot_state": {
             "rendered": True,
             "render_verified": True,

@@ -225,6 +225,20 @@ def execute_m2(ctx, jobs, rid, plan, bindings, directory, stage, image):
             "representation_class": "derived_summary",
         }
         outcome["metrics"]["output_artifacts"] = len(files)
+    from .kernel_figures import emit_kernel_figure_artifacts
+
+    files, outcome["tables"] = emit_kernel_figure_artifacts(
+        name,
+        directory,
+        files,
+        run_id=rid,
+        metrics=outcome["metrics"],
+        plan=plan,
+        tables=outcome["tables"],
+        limitations=outcome["limitations"],
+    )
+    outcome["files"] = files
+    outcome["metrics"]["output_artifacts"] = len(files)
     return outcome
 
 

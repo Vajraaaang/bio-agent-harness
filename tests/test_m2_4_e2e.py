@@ -92,7 +92,7 @@ def run_if_pinned(plane, reg, plan):
         _ok(plane, "freeze_analysis_plan", plan)
         pytest.skip(f"{name} plan frozen; verified OCI image unavailable")
     receipt = _run(plane, plan)
-    assert set(receipt["outputs"]) == {"plot_sidecar", "result"}
+    assert set(receipt["outputs"]) == {"plot_sidecar", "result", "figure", "render_report"}
     side = json.loads(_result(plane, reg, receipt, "plot_sidecar").read_bytes())
     result = json.loads(_result(plane, reg, receipt).read_bytes())
     assert side["rows"] and result["clinical_release_allowed"] is False

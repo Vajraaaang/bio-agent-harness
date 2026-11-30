@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import csv
+import math
 import os
 import re
 import shutil
@@ -30,6 +31,39 @@ _COUNT_MODELS = re.compile(
     r"DESeq\s*\(|DGEList\s*\(|NegativeBinomial\s*\(|glmQLFit\s*\("
 )
 _FIGURES = frozenset({"png", "svg", "plotly_json", "figure"})
+_PRIVATE_CLASSIFICATIONS = frozenset(
+    {"private", "clinical", "private_clinical", "controlled_access"}
+)
+_FORBIDDEN_SIDECAR_KEYS = frozenset(
+    {
+        "cell_id",
+        "barcode",
+        "raw_counts",
+        "feature_id",
+        "ensembl_id",
+        "patient_id",
+        "subject_id",
+        "ssn",
+    }
+)
+_FORBIDDEN_ROW_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:cell_id|barcode|patient_id|subject_id|raw_counts|feature_id|ensembl_id)(?:[^a-z0-9]|$)"
+    r"|(?:^|[^a-z])ssn(?:[^a-z]|$)",
+    re.IGNORECASE,
+)
+_NONFINITE_STRINGS = frozenset(
+    {
+        "nan",
+        "+nan",
+        "-nan",
+        "inf",
+        "+inf",
+        "-inf",
+        "infinity",
+        "+infinity",
+        "-infinity",
+    }
+)
 
 
 def _parse_python(source):
@@ -152,26 +186,317 @@ def _table_columns(path, fmt, spec):
     return names
 
 
+def _check_sidecar_value(value, clinical) -> None:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError("Invalid plot_sidecar statistics key")
+            if k == "clinical_release_allowed":
+                if v is not False:
+                    raise ValueError("plot_sidecar cannot enable clinical release")
+                continue
+            k_norm = k.strip().casefold()
+            if (
+                k_norm in _FORBIDDEN_SIDECAR_KEYS
+                or k_norm in _NONFINITE_STRINGS
+                or "private_data_local_studio_only" in k_norm
+                or _FORBIDDEN_ROW_TOKEN_RE.search(k)
+                or clinical(k)
+            ):
+                raise ValueError("Invalid plot_sidecar statistics key")
+            if k_norm == "data_classification" and v is not None and (
+                not isinstance(v, str)
+                or v.strip().casefold() in _PRIVATE_CLASSIFICATIONS
+            ):
+                raise ValueError("Invalid plot_sidecar data_classification")
+            _check_sidecar_value(v, clinical)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_sidecar_value(item, clinical)
+    elif isinstance(value, str):
+        v_norm = value.strip().casefold()
+        if (
+            v_norm in _FORBIDDEN_SIDECAR_KEYS
+            or v_norm in _NONFINITE_STRINGS
+            or "private_data_local_studio_only" in v_norm
+            or _FORBIDDEN_ROW_TOKEN_RE.search(value)
+            or clinical(value)
+        ):
+            raise ValueError("Invalid plot_sidecar statistics value")
+    elif type(value) is float and not math.isfinite(value):
+        raise ValueError("Non-finite plot_sidecar statistics value")
+
+
+def _check_finite_and_keys(value, clinical) -> None:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str) or not k.strip():
+                raise ValueError("Invalid Parquet plot_sidecar key")
+            if k == "clinical_release_allowed":
+                if v is not False:
+                    raise ValueError("Parquet plot_sidecar cannot enable clinical release")
+                continue
+            k_norm = k.strip().casefold()
+            if (
+                k_norm in _FORBIDDEN_SIDECAR_KEYS
+                or k_norm in _NONFINITE_STRINGS
+                or "private_data_local_studio_only" in k_norm
+                or _FORBIDDEN_ROW_TOKEN_RE.search(k)
+                or clinical(k)
+            ):
+                raise ValueError("Invalid Parquet plot_sidecar key")
+            if k_norm == "data_classification" and v is not None and (
+                not isinstance(v, str)
+                or v.strip().casefold() in _PRIVATE_CLASSIFICATIONS
+            ):
+                raise ValueError("Invalid Parquet plot_sidecar data_classification")
+            _check_finite_and_keys(v, clinical)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_finite_and_keys(item, clinical)
+    elif isinstance(value, str):
+        v_norm = value.strip().casefold()
+        if (
+            v_norm in _FORBIDDEN_SIDECAR_KEYS
+            or v_norm in _NONFINITE_STRINGS
+            or "private_data_local_studio_only" in v_norm
+            or _FORBIDDEN_ROW_TOKEN_RE.search(value)
+            or clinical(value)
+        ):
+            raise ValueError("Invalid Parquet plot_sidecar value")
+    elif type(value) is float and not math.isfinite(value):
+        raise ValueError("Non-finite Parquet plot_sidecar value")
+
+
 def _check_sidecar(data):
     if not isinstance(data, dict):
         raise ValueError("A figure requires a structured plot_sidecar")
-    stats = data.get("plotted_statistics", data.get("statistics"))
-    axes = data.get("axis_labels", data.get("axes"))
     if (
-        not isinstance(stats, (dict, list))
-        or not stats
-        or not isinstance(axes, (dict, list))
+        "clinical_release_allowed" in data
+        and data["clinical_release_allowed"] is not False
+    ):
+        raise ValueError("plot_sidecar cannot enable clinical release")
+    axes = data.get("axis_labels", data.get("axes"))
+    transforms = data.get("transformations")
+    if (
+        not isinstance(axes, (dict, list))
         or not axes
         or any(
             type(data.get(k)) is not int or data[k] < 0
             for k in ("sample_count", "donor_count")
         )
         or data["donor_count"] > data["sample_count"]
-        or not isinstance(data.get("transformations"), list)
+        or not isinstance(transforms, list)
     ):
         raise ValueError(
             "Incomplete plot_sidecar statistics, counts, axes or transformations"
         )
+    from devbench.mcp._sources import clinical
+
+    axis_vals = axes.values() if isinstance(axes, dict) else axes
+    if any(
+        not isinstance(v, str)
+        or not v.strip()
+        or v.strip().casefold() in _FORBIDDEN_SIDECAR_KEYS
+        or v.strip().casefold() in _NONFINITE_STRINGS
+        or clinical(v)
+        for v in axis_vals
+    ):
+        raise ValueError("Invalid plot_sidecar axis labels")
+    if isinstance(axes, dict) and any(
+        not isinstance(k, str)
+        or not k.strip()
+        or k.strip().casefold() in _FORBIDDEN_SIDECAR_KEYS
+        or k.strip().casefold() in _NONFINITE_STRINGS
+        or clinical(k)
+        for k in axes
+    ):
+        raise ValueError("Invalid plot_sidecar axis labels")
+    if any(
+        not isinstance(t, str)
+        or not t.strip()
+        or t.strip().casefold() in _FORBIDDEN_SIDECAR_KEYS
+        or t.strip().casefold() in _NONFINITE_STRINGS
+        or clinical(t)
+        for t in transforms
+    ):
+        raise ValueError("Invalid plot_sidecar transformations")
+    has_stats = False
+    for stats_key in ("plotted_statistics", "statistics"):
+        if stats_key in data and data[stats_key] is not None:
+            stats = data[stats_key]
+            _check_sidecar_value(stats, clinical)
+            if isinstance(stats, (dict, list)) and stats:
+                has_stats = True
+    has_table = "columns" in data and "rows" in data
+    if not has_stats and not has_table:
+        raise ValueError(
+            "Incomplete plot_sidecar statistics, counts, axes or transformations"
+        )
+    if has_table:
+        from devbench.engine.workflow_operations import OperationBlocked
+        from devbench.mcp.plot_sidecars import _rows
+
+        try:
+            _rows(data.get("columns"), data.get("rows") or [])
+        except OperationBlocked as exc:
+            raise ValueError("Invalid plot_sidecar columns or rows") from exc
+    skip_keys = {"clinical_release_allowed"}
+    for k, v in data.items():
+        if k in skip_keys:
+            continue
+        _check_sidecar_value({k: v}, clinical)
+
+
+def _check_parquet_cell(col, val, clinical) -> None:
+    _check_finite_and_keys(val, clinical)
+    if (
+        isinstance(col, str)
+        and col.strip().casefold() == "data_classification"
+        and val is not None
+        and (
+            not isinstance(val, str)
+            or val.strip().casefold() in _PRIVATE_CLASSIFICATIONS
+        )
+    ):
+        raise ValueError("Invalid Parquet plot_sidecar data_classification")
+    if col in ("plotted_statistics", "statistics"):
+        if val is None or (isinstance(val, (dict, list)) and not val):
+            raise ValueError("Incomplete Parquet plot_sidecar statistics")
+        _check_sidecar_value(val, clinical)
+    elif col in ("axis_labels", "axes"):
+        if isinstance(val, dict) and val:
+            if any(
+                not isinstance(k, str)
+                or not k.strip()
+                or k.strip().casefold() in _FORBIDDEN_SIDECAR_KEYS
+                or clinical(k)
+                or not isinstance(v, str)
+                or not v.strip()
+                or clinical(v)
+                for k, v in val.items()
+            ):
+                raise ValueError("Invalid Parquet plot_sidecar axis labels")
+        elif isinstance(val, list) and val:
+            if all(isinstance(item, (list, tuple)) and len(item) == 2 for item in val):
+                if any(
+                    not isinstance(k, str)
+                    or not k.strip()
+                    or k.strip().casefold() in _FORBIDDEN_SIDECAR_KEYS
+                    or clinical(k)
+                    or not isinstance(v, str)
+                    or not v.strip()
+                    or clinical(v)
+                    for k, v in val
+                ):
+                    raise ValueError("Invalid Parquet plot_sidecar axis labels")
+            elif any(
+                not isinstance(v, str)
+                or not v.strip()
+                or v.strip().casefold() in _FORBIDDEN_SIDECAR_KEYS
+                or v.strip().casefold() in _NONFINITE_STRINGS
+                or clinical(v)
+                for v in val
+            ):
+                raise ValueError("Invalid Parquet plot_sidecar axis labels")
+        else:
+            raise ValueError("Invalid Parquet plot_sidecar axis labels")
+    elif col == "transformations":
+        if not isinstance(val, list) or any(
+            not isinstance(t, str) or not t.strip() or clinical(t) for t in val
+        ):
+            raise ValueError("Invalid Parquet plot_sidecar transformations")
+
+
+def _check_parquet_sidecar(path: Path, spec: dict) -> None:
+    import pyarrow.parquet as pq
+
+    from devbench.mcp._sources import clinical
+
+    cols = _table_columns(path, "parquet", spec)
+    with pq.ParquetFile(
+        path,
+        thrift_string_size_limit=262144,
+        thrift_container_size_limit=65536,
+        arrow_extensions_enabled=False,
+    ) as reader:
+        if any(
+            not isinstance(col, str)
+            or not col.strip()
+            or col.strip().casefold() in _FORBIDDEN_SIDECAR_KEYS
+            or col.strip().casefold() in _NONFINITE_STRINGS
+            or "private_data_local_studio_only" in col.strip().casefold()
+            or _FORBIDDEN_ROW_TOKEN_RE.search(col) is not None
+            or (col != "clinical_release_allowed" and clinical(col))
+            for col in cols
+        ):
+            raise ValueError("Invalid Parquet plot_sidecar column")
+
+        metadata = reader.schema_arrow.metadata or {}
+        if b"devbench.plot_sidecar" in metadata:
+            from devbench.core._hashing import decode_receipt_json
+            from devbench.engine.workflow_operations import OperationBlocked
+            from devbench.mcp.plot_sidecars import verify_plot_sidecar
+
+            try:
+                verify_plot_sidecar(path, "parquet")
+            except OperationBlocked as exc:
+                raise ValueError("Invalid Parquet plot_sidecar") from exc
+            parsed = decode_receipt_json(metadata[b"devbench.plot_sidecar"])
+            for k, v in parsed.items():
+                if k == "clinical_release_allowed":
+                    continue
+                _check_sidecar_value({k: v}, clinical)
+            row_count = 0
+            for batch in reader.iter_batches(batch_size=256):
+                for row in batch.to_pylist():
+                    row_count += 1
+                    if row_count > 4096:
+                        raise ValueError("Parquet plot_sidecar exceeds row limit")
+                    if (
+                        "clinical_release_allowed" in row
+                        and row["clinical_release_allowed"] is not False
+                    ):
+                        raise ValueError(
+                            "Parquet plot_sidecar cannot enable clinical release"
+                        )
+                    for col, val in row.items():
+                        _check_parquet_cell(col, val, clinical)
+            if row_count == 0:
+                raise ValueError("Parquet plot_sidecar contains no rows")
+            return
+
+        if not {
+            "plotted_statistics",
+            "sample_count",
+            "donor_count",
+            "axis_labels",
+            "transformations",
+        } <= set(cols):
+            raise ValueError("Parquet plot_sidecar schema is incomplete")
+
+        row_count = 0
+        for batch in reader.iter_batches(batch_size=256):
+            for row in batch.to_pylist():
+                row_count += 1
+                if row_count > 4096:
+                    raise ValueError("Parquet plot_sidecar exceeds row limit")
+                if (
+                    "clinical_release_allowed" in row
+                    and row["clinical_release_allowed"] is not False
+                ):
+                    raise ValueError(
+                        "Parquet plot_sidecar cannot enable clinical release"
+                    )
+                for count_key in ("sample_count", "donor_count"):
+                    if type(row.get(count_key)) is not int or row[count_key] < 0:
+                        raise ValueError("Invalid Parquet plot_sidecar counts")
+                if row["donor_count"] > row["sample_count"]:
+                    raise ValueError("Invalid Parquet plot_sidecar counts")
+                for col, val in row.items():
+                    _check_parquet_cell(col, val, clinical)
+        if row_count == 0:
+            raise ValueError("Parquet plot_sidecar contains no rows")
 
 
 def _check_figure(path, fmt, json_max):
@@ -241,15 +566,7 @@ def validate_ports(contract, step, files):
                     "Each exploratory figure requires its declared plot_sidecar"
                 )
             if port_format(specs[sidecar]) == "parquet":
-                cols = _table_columns(files[sidecar], "parquet", specs[sidecar])
-                if not {
-                    "plotted_statistics",
-                    "sample_count",
-                    "donor_count",
-                    "axis_labels",
-                    "transformations",
-                } <= set(cols):
-                    raise ValueError("Parquet plot_sidecar schema is incomplete")
+                _check_parquet_sidecar(files[sidecar], specs[sidecar])
             else:
                 _check_sidecar(_finite_json(files[sidecar], json_max))
     return hashes

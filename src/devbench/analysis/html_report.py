@@ -1,23 +1,204 @@
 """Offline Plotly views and nbconvert HTML with embedded notebook images."""
 from __future__ import annotations
 
-from html import escape
-from html.parser import HTMLParser
+import gzip
+import hashlib
 import json
-from pathlib import Path
 import subprocess
 import sys
+from functools import lru_cache
+from html import escape
+from html.parser import HTMLParser
+from pathlib import Path
+
+_PLOTLY_BUNDLE_BYTES = 5_185_335
+_PLOTLY_BUNDLE_SHA256 = "df71db19347acf7e283ced77d1c54d06f1f9583219952319d8a6fd749e3b3927"
+
+
+@lru_cache(maxsize=1)
+def _plotlyjs_bundle() -> str:
+    bundle = Path(__file__).resolve().parent / "assets" / "plotly-strict.min.js.gz"
+    with gzip.open(bundle, "rb") as stream:
+        raw = stream.read(_PLOTLY_BUNDLE_BYTES + 1)
+    if (
+        len(raw) != _PLOTLY_BUNDLE_BYTES
+        or hashlib.sha256(raw).hexdigest() != _PLOTLY_BUNDLE_SHA256
+    ):
+        raise ValueError("offline_plotly_bundle_integrity_mismatch")
+    return raw.decode("utf-8")
+
+
+def _trace(trace_type: str, **kwargs) -> dict:
+    spec = dict(kwargs)
+    if "marker_color" in spec:
+        marker_color = spec.pop("marker_color")
+        marker = dict(spec.pop("marker", {}) or {})
+        marker["color"] = marker_color
+        spec["marker"] = marker
+    return {"type": trace_type, **spec}
+
+
+class _OfflineFigure:
+    def __init__(self, *, rows: int = 1, cols: int = 1, subplot_titles=None):
+        self._rows = max(1, int(rows))
+        self._cols = max(1, int(cols))
+        self.data: list[dict] = []
+        self.layout: dict = {"paper_bgcolor": "#ffffff", "plot_bgcolor": "#ffffff"}
+        self._grid: dict[tuple[int, int], tuple[str, str, str, str]] = {}
+        titles = list(subplot_titles or ())
+        h_gap = 0.06 if self._cols > 1 else 0.0
+        v_gap = 0.12 if self._rows > 1 else 0.0
+        cell_w = (1.0 - h_gap * (self._cols - 1)) / self._cols
+        cell_h = (1.0 - v_gap * (self._rows - 1)) / self._rows
+        annotations = []
+        for r in range(1, self._rows + 1):
+            y1 = 1.0 - (r - 1) * (cell_h + v_gap)
+            y0 = max(0.0, y1 - cell_h)
+            for c in range(1, self._cols + 1):
+                x0 = (c - 1) * (cell_w + h_gap)
+                x1 = min(1.0, x0 + cell_w)
+                idx = (r - 1) * self._cols + c
+                x_key = "xaxis" if idx == 1 else f"xaxis{idx}"
+                y_key = "yaxis" if idx == 1 else f"yaxis{idx}"
+                x_short = "x" if idx == 1 else f"x{idx}"
+                y_short = "y" if idx == 1 else f"y{idx}"
+                self._grid[(r, c)] = (x_key, y_key, x_short, y_short)
+                if self._rows > 1 or self._cols > 1:
+                    self.layout[x_key] = {
+                        "domain": [round(x0, 6), round(x1, 6)],
+                        "anchor": y_short,
+                    }
+                    self.layout[y_key] = {
+                        "domain": [round(y0, 6), round(y1, 6)],
+                        "anchor": x_short,
+                    }
+                else:
+                    self.layout[x_key] = {}
+                    self.layout[y_key] = {}
+                if idx - 1 < len(titles) and titles[idx - 1]:
+                    annotations.append(
+                        {
+                            "text": str(titles[idx - 1]),
+                            "x": round((x0 + x1) / 2.0, 6),
+                            "y": round(y1, 6),
+                            "xref": "paper",
+                            "yref": "paper",
+                            "xanchor": "center",
+                            "yanchor": "bottom",
+                            "showarrow": False,
+                            "font": {"size": 14},
+                        }
+                    )
+        if annotations:
+            self.layout["annotations"] = annotations
+
+    def add_trace(self, trace: dict, *, row: int | None = None, col: int | None = None):
+        item = dict(trace)
+        if row is not None and col is not None:
+            _, _, x_short, y_short = self._grid[(row, col)]
+            if x_short != "x":
+                item["xaxis"] = x_short
+            if y_short != "y":
+                item["yaxis"] = y_short
+        self.data.append(item)
+
+    def add_vline(
+        self,
+        *,
+        x: float,
+        line_dash: str = "dash",
+        line_color: str = "#000000",
+        row: int | None = None,
+        col: int | None = None,
+    ):
+        _, _, x_short, y_short = self._grid[(row or 1, col or 1)]
+        self.layout.setdefault("shapes", []).append(
+            {
+                "type": "line",
+                "x0": x,
+                "x1": x,
+                "y0": 0,
+                "y1": 1,
+                "xref": x_short,
+                "yref": f"{y_short} domain",
+                "line": {"color": line_color, "dash": line_dash},
+            }
+        )
+
+    def update_layout(self, **kwargs):
+        for key, value in kwargs.items():
+            if key == "template":
+                self.layout.setdefault("paper_bgcolor", "#ffffff")
+                self.layout.setdefault("plot_bgcolor", "#ffffff")
+            elif key == "title":
+                self.layout["title"] = (
+                    {"text": value} if isinstance(value, str) else dict(value)
+                )
+            elif key == "xaxis_title":
+                self.layout.setdefault("xaxis", {})["title"] = (
+                    {"text": value} if isinstance(value, str) else dict(value)
+                )
+            elif key == "yaxis_title":
+                self.layout.setdefault("yaxis", {})["title"] = (
+                    {"text": value} if isinstance(value, str) else dict(value)
+                )
+            else:
+                self.layout[key] = value
+
+    def _update_axes(self, axis_slot: int, *, title_text=None, row=None, col=None, **kwargs):
+        targets = (
+            [self._grid[(row, col)][axis_slot]]
+            if row is not None and col is not None
+            else [entry[axis_slot] for entry in self._grid.values()]
+        )
+        for axis_key in targets:
+            axis = self.layout.setdefault(axis_key, {})
+            if title_text is not None:
+                axis["title"] = {"text": str(title_text)}
+            axis.update(kwargs)
+
+    def update_xaxes(self, *, title_text=None, row=None, col=None, **kwargs):
+        self._update_axes(0, title_text=title_text, row=row, col=col, **kwargs)
+
+    def update_yaxes(self, *, title_text=None, row=None, col=None, **kwargs):
+        self._update_axes(1, title_text=title_text, row=row, col=col, **kwargs)
+
+    def to_json(self) -> str:
+        return json.dumps({"data": self.data, "layout": self.layout}, allow_nan=False)
+
+
+class _OfflineGO:
+    Figure = _OfflineFigure
+
+    @staticmethod
+    def Scattergl(**kwargs) -> dict:
+        return _trace("scattergl", **kwargs)
+
+    @staticmethod
+    def Scatter(**kwargs) -> dict:
+        return _trace("scatter", **kwargs)
+
+    @staticmethod
+    def Histogram(**kwargs) -> dict:
+        return _trace("histogram", **kwargs)
+
+
+go = _OfflineGO()
+
+
+def _make_subplots(*, rows: int = 1, cols: int = 1, subplot_titles=None) -> _OfflineFigure:
+    return _OfflineFigure(rows=rows, cols=cols, subplot_titles=subplot_titles)
 
 
 def write_interactive_figures(store,conditions,output,*,batch_key,include_kde=True):
     import numpy as np
-    import plotly.graph_objects as go
-    from plotly.subplots import make_subplots
-    from plotly.offline import get_plotlyjs
-    from .figure_artifacts import _table, _saved_qc_context, _json, _file_reference
+
+    from .checkpoints import atomic_json
+    from .figure_artifacts import _file_reference, _json, _saved_qc_context, _table
     from .plot_palettes import OKABE_ITO, PLOTLY_SHAPES
     from .qc_concordance import QC_FIELDS
-    from .checkpoints import atomic_json
+    make_subplots = _make_subplots
+    get_plotlyjs = _plotlyjs_bundle
 
     output=Path(output)
     if not output.is_absolute():
@@ -56,12 +237,18 @@ def write_interactive_figures(store,conditions,output,*,batch_key,include_kde=Tr
         shapes={label:PLOTLY_SHAPES[(index//len(palette))%len(PLOTLY_SHAPES)] for index,label in enumerate(levels)}
         for column,(name,table) in enumerate(tables.items(),start=1):
             labels=mode_labels[name]
+            umap_1=table.UMAP_1.to_numpy(dtype=float)
+            umap_2=table.UMAP_2.to_numpy(dtype=float)
+            finite_coords=np.isfinite(umap_1)&np.isfinite(umap_2)
             for label in sorted(set(labels)):
-                selected=labels==label
-                embedding.add_trace(go.Scattergl(x=table.UMAP_1.to_numpy()[selected].tolist(),y=table.UMAP_2.to_numpy()[selected].tolist(),
+                category_mask=labels==label
+                selected=category_mask&finite_coords
+                excluded_nonfinite=int((category_mask&~finite_coords).sum())
+                embedding.add_trace(go.Scattergl(x=umap_1[selected].tolist(),y=umap_2[selected].tolist(),
                     mode='markers',name=escape(label),legendgroup=escape(label),showlegend=column==1,
                     marker={'size':4,'opacity':.7,'color':colors[label],'symbol':shapes[label]},
                     customdata=table.index.to_numpy()[selected].tolist(),meta={'grouping':mode,'condition':name,
+                        'excluded_nonfinite_coords':excluded_nonfinite,
                         'source_ref':_file_reference(store.path(name+'_graph')/'embedding.csv'),
                         'identity_metadata_sources':{'qc':qc_context['metrics_ref'],
                             'external_reference':_file_reference(store.path('qc')/'external-reference.csv')}},
@@ -78,16 +265,20 @@ def write_interactive_figures(store,conditions,output,*,batch_key,include_kde=Tr
     embedding.update_yaxes(title_text='UMAP 2 (arbitrary units)')
     comparisons=make_subplots(rows=2,cols=3,subplot_titles=[*QC_FIELDS,''])
     for index,field in enumerate(QC_FIELDS):
-        row,column=divmod(index,3);row+=1;column+=1
+        row,column=divmod(index,3)
+        row+=1
+        column+=1
         if field not in reference or field not in qc:
             continue
-        old=reference[field].to_numpy(dtype=float);new=qc[field].to_numpy(dtype=float)
+        old=reference[field].to_numpy(dtype=float)
+        new=qc[field].to_numpy(dtype=float)
         mask=np.isfinite(old)&np.isfinite(new)
         comparisons.add_trace(go.Scattergl(x=old[mask].tolist(),y=new[mask].tolist(),mode='markers',showlegend=False,
             customdata=qc.index.to_numpy()[mask].tolist(),meta={'QC_field':field},
             marker={'size':3,'opacity':.45,'color':palette[0]},hovertemplate='Cell ID=%{customdata}<br>Stored=%{x}<br>Recomputed=%{y}<extra></extra>'),row=row,col=column)
         if mask.any():
-            lo=min(float(old[mask].min()),float(new[mask].min()));hi=max(float(old[mask].max()),float(new[mask].max()))
+            lo=min(float(old[mask].min()),float(new[mask].min()))
+            hi=max(float(old[mask].max()),float(new[mask].max()))
             comparisons.add_trace(go.Scatter(x=[lo,hi],y=[lo,hi],mode='lines',showlegend=False,
                 line={'color':'#000000','dash':'dash'},hoverinfo='skip'),row=row,col=column)
         comparisons.update_xaxes(title_text='Stored',row=row,col=column)
@@ -160,7 +351,10 @@ def write_interactive_figures(store,conditions,output,*,batch_key,include_kde=Tr
 class _HTMLAssets(HTMLParser):
     def __init__(self):
         super().__init__()
-        self.remote_resources=[];self.images=0;self.plot_data=[];self.in_plot_data=False
+        self.remote_resources=[]
+        self.images=0
+        self.plot_data=[]
+        self.in_plot_data=False
     def handle_starttag(self,tag,attrs):
         attrs=dict(attrs)
         if tag=='img':
@@ -181,7 +375,8 @@ class _HTMLAssets(HTMLParser):
 def verify_html(root):
     from .checkpoints import sha256
     root=Path(root)
-    parser=_HTMLAssets();parser.feed((root/'notebook.html').read_text())
+    parser=_HTMLAssets()
+    parser.feed((root/'notebook.html').read_text())
     expected=json.loads((root/'figures/interactive-data.json').read_text())
     checks={'no_external_resource_dependencies':not parser.remote_resources,
             'embedded_notebook_images_present':parser.images>0,
@@ -192,8 +387,8 @@ def verify_html(root):
 
 
 def export_notebook_html(root):
-    from .resources import StageMeasurement
     from .checkpoints import atomic_json
+    from .resources import StageMeasurement
     root=Path(root)
     command=[sys.executable,'-m','nbconvert','--to','html','--template','basic','--embed-images',
         '--output','notebook','--output-dir',str(root),str(root/'notebook.ipynb')]

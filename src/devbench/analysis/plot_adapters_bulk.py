@@ -13,10 +13,16 @@ import hashlib
 import math
 import re
 
+from .plot_palettes import NEUTRAL_LIGHT, NEUTRAL_SLATE, OKABE_ITO, OTHER_COLOR, collapse_categories
 from .scientific_plot_contract import (
     distribution_summary, finite_number, line_mark, matrix_panel, panel,
     point_marks, require_fields, require_unique, row, validate_panel,
 )
+
+_OKABE_BLUE = OKABE_ITO[0]
+_OKABE_ORANGE = OKABE_ITO[1]
+_OKABE_SKY = OKABE_ITO[4]
+_OKABE_VERMILION = OKABE_ITO[5]
 
 
 _SAMPLE_FIELDS = ["population_unit", "biological_unit", "samples"]
@@ -148,10 +154,17 @@ def _row(identity, x=None, y=None, *, kind="gene", group="", details=None, reaso
 
 def _panel(cap, title, rows, *, axes, suffix, **kwargs):
     limitations = list(kwargs.pop("limitations", [])) + _LIMITS
+    epistemic_status = kwargs.pop("epistemic_status", "descriptive")
+    evidence_level = kwargs.pop("evidence_level", "L1")
+    n_failed = kwargs.pop("n_failed", sum(r["status"] == "excluded" for r in rows))
     identity = f"{cap}:{suffix}"
     if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.:-]{0,159}", identity):
         identity = f"{cap}:{hashlib.sha256(suffix.encode()).hexdigest()[:24]}"
-    return panel(cap, title, rows, axes=axes, panel_id=identity, limitations=limitations, **kwargs)
+    return panel(
+        cap, title, rows, axes=axes, panel_id=identity, limitations=limitations,
+        epistemic_status=epistemic_status, evidence_level=evidence_level,
+        clinical_release_allowed=False, n_failed=n_failed, **kwargs,
+    )
 
 
 def _mark(kind, keys=(), group="", **geometry):
@@ -203,7 +216,7 @@ def _label_marks(rows, labels):
     result = []
     for r in sorted(selected, key=lambda r: (r["y"], r["id"])):
         x, y = r["x"]+.025*xspan, max(r["y"]+.025*yspan, previous+gap)
-        result.extend([_mark("line", [r["key"]], r["group"], x1=r["x"], y1=r["y"], x2=x, y2=y, style={"stroke": "#64748b", "opacity": .5}),
+        result.extend([_mark("line", [r["key"]], r["group"], x1=r["x"], y1=r["y"], x2=x, y2=y, style={"stroke": NEUTRAL_SLATE, "opacity": .5}),
                        _mark("text", [r["key"]], r["group"], x=x, y=y, text=labels[r["id"]], anchor="start")])
         previous = y
     return result
@@ -250,11 +263,11 @@ def _effect_marks(rows, uncertainty=False):
         boundary = r["details"]["boundary_warning"]
         marks.append(_mark("point", [r["key"]], r["group"], x=r["x"], y=r["y"], radius=3.5,
                            shape="triangle" if boundary else "circle",
-                           style={"fill": "#b45309" if boundary else "#2563eb"}))
+                           style={"fill": _OKABE_VERMILION if boundary else _OKABE_BLUE}))
         u = r["details"].get("displayed_uncertainty")
         if uncertainty and u is not None:
             marks.append(_mark("line", [r["key"]], r["group"], x1=r["x"], x2=r["x"],
-                               y1=r["y"] - u, y2=r["y"] + u, style={"stroke": "#64748b", "opacity": .6}))
+                               y1=r["y"] - u, y2=r["y"] + u, style={"stroke": NEUTRAL_SLATE, "opacity": .6}))
     return marks
 
 
@@ -300,6 +313,8 @@ def _effects(cap, data):
             refs = [{"axis": "y", "value": x, "label": "effect reference"} for x in [-1., 0., 1.]]
         panels.append(_panel(cap, f"{which.title()} {'volcano' if volcano else 'MA'}", rows, axes=axes,
             suffix=which, marks=_effect_marks(rows, uncertainty=not volcano)+_label_marks(rows, {g: g for g in labels}), reference_lines=refs,
+            tested_universe_size=len(genes),
+            clipping_disclosure="No p-value or q-value flooring applied; zero probabilities remain excluded rows." if volcano else "No coordinate clipping applied; missing or nonfinite estimates remain excluded rows.",
             annotations=[f"Estimator: {estimators[which]['id']}; uncertainty: {estimators[which]['uncertainty_type']} in {estimators[which]['uncertainty_unit']}.",
                          "MA whiskers show ± one saved named uncertainty, not an inferred confidence interval."] if not volcano else
                         [f"Estimator: {estimators[which]['id']}; vertical statistic: saved {mode}.", "Zero p/q is retained without a plotting floor."],
@@ -350,7 +365,7 @@ def _dispersion(cap, data):
     rows += trend_rows
     marks = []
     for r in _finite_rows(rows):
-        color = {"gene_wise": "#64748b", "final": "#2563eb", "trend": "#dc2626"}[r["group"]]
+        color = {"gene_wise": NEUTRAL_SLATE, "final": _OKABE_BLUE, "trend": _OKABE_VERMILION}[r["group"]]
         marks.append(_mark("point", [r["key"]], r["group"], x=r["x"], y=r["y"], radius=3,
                            shape="triangle" if r["warnings"] else "circle", style={"fill": color}))
     segment = []
@@ -359,9 +374,12 @@ def _dispersion(cap, data):
             segment.append(r)
         else:
             if len(segment) > 1:
-                marks.append(line_mark([[r["x"], r["y"]] for r in segment], keys=[r["key"] for r in segment], group="trend", style={"stroke": "#dc2626"}))
+                marks.append(line_mark([[r["x"], r["y"]] for r in segment], keys=[r["key"] for r in segment], group="trend", style={"stroke": _OKABE_VERMILION}))
             segment = []
     return [_panel(cap, "Saved dispersion layers", rows, suffix="layers", marks=marks,
+                   tested_universe_size=len(genes),
+                   n_failed=sum(1 for r in rows if r["entity_kind"] != "trend" and r["status"] == "excluded"),
+                   clipping_disclosure="Zero mean or dispersion has no finite log10 coordinate and is retained without a floor.",
                    axes=_axes("log10(mean normalized count)", "log10_normalized_count", "log10(dispersion alpha)", "log10_dimensionless", "log10", "log10"),
                    annotations=[f"Saved trend: {data['trend_method']}; model: {data['model_id']}.", "Zero quantities have no finite log10 coordinate."],
                    limitations=["A displayed fitted trend is not independent evidence of model adequacy.",
@@ -421,6 +439,10 @@ def _empirical_mean_variance(cap, data):
     prefix = "log10(" if transform == "log10" else ""
     suffix = ")" if transform == "log10" else ""
     return [_panel(cap, "Saved empirical gene mean–variance", rows, suffix="empirical",
+                   biological_unit_count=len({s["biological_unit_id"] for s in samples}),
+                   observation_count=len(samples),
+                   tested_universe_size=len(genes),
+                   clipping_disclosure="No floor applied; nonpositive values have no finite log10 coordinate." if transform == "log10" else "Identity scale; no coordinate clipping applied.",
                    axes=_axes(f"{prefix}saved empirical mean{suffix}", f"log10_{mean_unit}" if transform == "log10" else mean_unit,
                               f"{prefix}saved empirical variance{suffix}", f"log10_{data['variance_unit']}" if transform == "log10" else data["variance_unit"], transform, transform),
                    annotations=[f"Measurement scale: {scale}; empirical variance ddof={ddof}.", f"Mean: {data['mean_definition']}.", f"Variance: {data['variance_definition']}.",
@@ -505,12 +527,13 @@ def _score_panel(cap, title, samples, scores, components, axes, suffix, pairs=()
         a, b = by_id[pair["from_sample"]], by_id[pair["to_sample"]]
         if a["x"] is not None and a["y"] is not None and b["x"] is not None and b["y"] is not None:
             marks.append(_mark("arrow", [a["key"], b["key"]], pair["pair_id"], x1=a["x"], y1=a["y"], x2=b["x"], y2=b["y"],
-                               style={"stroke": "#64748b", "opacity": .7}))
+                               style={"stroke": NEUTRAL_SLATE, "opacity": .7}))
     annotations = ["Arrows use the exact supplied biological-unit pairs and condition direction."] if pairs else ["Pairing was not supplied; no pairing is inferred."]
     annotations.append("Biological-unit shapes: " + "; ".join(f"{unit}={shape_map[unit]}" for unit in units) + ".")
     if len(units) > len(shapes):
         annotations.append("The four-shape cycle repeats; exact biological-unit identities are retained in rows and labels.")
-    return _panel(cap, title, rows, axes=axes, suffix=suffix, marks=marks, annotations=annotations)
+    return _panel(cap, title, rows, axes=axes, suffix=suffix, marks=marks, annotations=annotations,
+                  biological_unit_count=len(units), observation_count=len(samples))
 
 
 def _pca(cap, data):
@@ -529,9 +552,11 @@ def _pca(cap, data):
         p = _score_panel(cap, f"Saved PCA PC{a+1}/PC{b+1}", samples, scores, (a, b), axes, f"pc{a+1}-{b+1}", pairs)
         p["annotations"].append(f"Saved transformation: {data['transformation']}.")
         panels.append(p)
+    n_bio_units = len({s["biological_unit_id"] for s in samples})
     rows = [_row(f"PC{i+1}", float(i+1), 100*value, kind="component", details={"explained_variance_ratio": value}) for i, value in enumerate(ratios)]
     marks = [_mark("rect", [r["key"]], "variance", x=r["x"]-.35, y=0., width=.7, height=r["y"]) for r in rows]
     panels.append(_panel(cap, "Saved PCA explained variance", rows, suffix="scree", marks=marks,
+                         biological_unit_count=n_bio_units, observation_count=len(samples),
                          axes=_axes("Principal component", "component_index", "Explained variance", "percent")))
     if len(ratios) < 4:
         for p in panels:
@@ -564,9 +589,10 @@ def _pca(cap, data):
                  key=f"loading:{l['gene_id']}", reason=l.get("reason"))
         biplot_rows.append(r)
         if r["x"] is not None and r["y"] is not None:
-            biplot_marks.extend([_mark("arrow", [r["key"]], "loading", x1=0., y1=0., x2=r["x"], y2=r["y"], style={"stroke": "#b45309"}),
+            biplot_marks.extend([_mark("arrow", [r["key"]], "loading", x1=0., y1=0., x2=r["x"], y2=r["y"], style={"stroke": _OKABE_VERMILION}),
                                  _mark("text", [r["key"]], "loading", x=r["x"], y=r["y"], text=r["id"], anchor="start")])
     panels.append(_panel(cap, "PCA scores and saved gene loadings", biplot_rows, axes=panels[0]["axes"], suffix="biplot", marks=biplot_marks,
+                         biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(loadings),
                          annotations=[f"Loading arrows = saved {data['loading_definition']} × declared display scale {scale:g}; loading unit {data['loading_unit']}.",
                                       f"Saved sample transformation: {data['transformation']}."]))
     return panels
@@ -685,6 +711,8 @@ def _mds(cap, data):
                      details={"eigenvalue": v, "positive_eigenvalue_fraction": max(v, 0.)/positive_total if positive_total else 0.}) for i, v in enumerate(eigenvalues)]
         marks = [_mark("rect", [r["key"]], r["group"], x=r["x"]-.3, y=min(r["y"], 0.), width=.6, height=abs(r["y"])) for r in rows]
         panels.append(_panel(cap, "MDS eigenvalue spectrum", rows, suffix="spectrum", marks=marks,
+                             biological_unit_count=len({s["biological_unit_id"] for s in samples}),
+                             observation_count=len(samples),
                              axes=_axes("MDS component", "component_index", "Centered squared-distance eigenvalue", f"{unit}_squared"),
                              reference_lines=[{"axis": "y", "value": 0., "label": "zero eigenvalue"}],
                              annotations=[f"Sum of positive eigenvalues: {positive_total:g}; sum of negative eigenvalues: {sum(v for v in eigenvalues if v < 0):g}."]))
@@ -720,9 +748,13 @@ def _heatmap(cap, data):
     ordered_ids = [ids[i] for i in order]
     ordered_values = [[values[i][j] for j in order] for i in order]
     label = "Sample correlation" if correlation else "Sample distance"
+    n_bio_units = len({s["biological_unit_id"] for s in samples})
     p = matrix_panel(cap, label, ordered_values, ordered_ids, ordered_ids, unit=unit, cluster=False, diverging=correlation,
                      details={"definition": definition, "original_sample_order": ids, "display_sample_order": ordered_ids,
-                              "row_entity_kind": "sample", "column_entity_kind": "sample"})
+                              "row_entity_kind": "sample", "column_entity_kind": "sample"},
+                     epistemic_status="descriptive", evidence_level="L1",
+                     biological_unit_count=n_bio_units, observation_count=len(samples),
+                     n_failed=sum(v is None for row_vals in ordered_values for v in row_vals))
     p["id"] = f"{cap}:matrix"
     if correlation:
         p["color_scale"]["domain"] = [-1., 1.]
@@ -751,12 +783,12 @@ def _heatmap(cap, data):
                                    keys=[keys[s] for s in members[a] + members[b]], group="average_linkage"))
             position[node], heights[node], members[node] = (position[a]+position[b])/2., height, members[a]+members[b]
         panels.append(_panel(cap, "Sample dendrogram", rows, suffix="dendrogram", marks=marks,
+                             biological_unit_count=n_bio_units, observation_count=len(samples),
                              axes=_axes("Sample", "sample", "Average-linkage dissimilarity", "1_minus_correlation" if correlation else unit),
                              x_categories=ordered_ids, annotations=["Average linkage on the supplied sample dissimilarities; no Euclidean row-profile substitution."]))
     tracks = data["covariate_tracks"]
     if not isinstance(tracks, dict) or not tracks or len(tracks) > 50:
         raise ValueError("covariate_tracks must be a nonempty bounded map")
-    palette = ["#0072b2", "#e69f00", "#009e73", "#cc79a7", "#d55e00", "#56b4e9"]
     for track_name, mapping in tracks.items():
         _text(track_name, "covariate name")
         if not isinstance(mapping, dict) or set(mapping) != set(ids):
@@ -767,14 +799,17 @@ def _heatmap(cap, data):
             for v in present:
                 _number(v)
             categories = []
+            color_map = {}
         else:
             categories = sorted({_text(v, "categorical covariate") for v in present})
+            collapsed = collapse_categories(present, max_categories=8)
+            color_map = collapsed["color_map"]
         rows = [_row(s, float(i), 0. if mapping[s] is not None else None, kind="sample",
                      group=str(mapping[s]) if mapping[s] is not None else "missing", details={"covariate": track_name, "value": mapping[s]}) for i, s in enumerate(ordered_ids)]
         marks = []
         for r in _finite_rows(rows):
             value = r["details"]["value"]
-            style = {} if numeric else {"fill": palette[categories.index(value) % len(palette)]}
+            style = {} if numeric else {"fill": color_map.get(value, OTHER_COLOR)}
             marks.append(_mark("rect", [r["key"]], r["group"], x=r["x"]-.45, y=-.4, width=.9, height=.8,
                                **({"value": float(value)} if numeric else {}), **({"style": style} if style else {})))
         scale = None
@@ -784,6 +819,7 @@ def _heatmap(cap, data):
                 low, high = low-.5, high+.5
             scale = {"label": track_name, "unit": "saved_covariate", "domain": [low, high], "palette": "viridis", "center": None}
         panels.append(_panel(cap, f"Covariate: {track_name}", rows, suffix=f"covariate:{track_name}", marks=marks,
+                             biological_unit_count=n_bio_units, observation_count=len(samples),
                              axes=_axes("Sample", "sample", track_name, "covariate_track"), x_categories=ordered_ids,
                              y_categories=[track_name], color_scale=scale,
                              annotations=["Covariate values are supplied declarations aligned by exact sample identity."] + ([f"Categories: {', '.join(categories)}"] if categories else [])))
@@ -845,7 +881,7 @@ def _histogram(cap, data):
             if boundary_counts[i]:
                 boundary_keys = [r["key"] for r in rows if r["details"]["bin_index"] == i and r["details"]["boundary_warning"] is True]
                 marks.append(_mark("rect", boundary_keys, "saved_boundary_warning", x=i/bins, y=float(unflagged), width=1/bins,
-                                   height=float(boundary_counts[i]), style={"fill": "#b45309"}))
+                                   height=float(boundary_counts[i]), style={"fill": _OKABE_VERMILION}))
         finite = sum(counts.values())
         p0 = sum(g["p_value"] == 0 for g in selected)
         p1 = sum(g["p_value"] == 1 for g in selected)
@@ -856,6 +892,9 @@ def _histogram(cap, data):
                            f"Saved boundary-associated p=0: {bp0}; p=1: {bp1}; boundary-associated p>={near_one:g}: {near_count}; boundary status unknown: {sum(g['boundary_warning'] is None for g in selected)}."]
                           if evidence is not None else ["Saved boundary assessment unavailable; endpoint counts have no assigned boundary cause."])
         panels.append(_panel(cap, f"Raw p: {group or 'all saved genes'}", rows, suffix=f"histogram-{index}", marks=marks,
+            tested_universe_size=len(selected),
+            n_failed=sum(g["p_value"] is None for g in selected),
+            clipping_disclosure="No p-value flooring or winsorization applied; p=0 and p=1 endpoint counts disclosed.",
             axes=_axes("Saved raw p", "probability", "Genes per equal-width bin", "gene_count"),
             reference_lines=[{"axis": "y", "value": finite/bins, "label": "hypothetical uniform expected count"}],
             annotations=[f"Test: {data['test_id']}; p=0: {p0}; p=1: {p1}; missing p: {len(selected)-finite}.",
@@ -899,6 +938,7 @@ def _filter_curve(cap, data):
                 marks.append(line_mark([[p["x"], p["y"]] for p in segment], keys=[p["key"] for p in segment], group="saved_rejections"))
             segment = []
     return [_panel(cap, "Saved independent-filter rejection curve", rows, suffix="curve", marks=marks,
+        tested_universe_size=n,
         axes=_axes(f"{data['filter_statistic']} filter quantile", "fraction", "Saved rejected genes", "gene_count"),
         reference_lines=[{"axis": "x", "value": selected, "label": "saved selected quantile"}],
         annotations=[f"Saved alpha={alpha:g}; selection ID={data['selection_id']}; rule={data['selection_rule']}.", f"Tested gene count: {n}."],
@@ -936,7 +976,10 @@ def _paired(cap, data):
             differences.append(difference)
             if difference is not None:
                 marks.append(_mark("line", [a["key"], b["key"]], pair["pair_id"], x1=a["x"], y1=a["y"], x2=b["x"], y2=b["y"]))
+        n_bio_units = len({s["biological_unit_id"] for s in samples})
         panels.append(_panel(cap, f"{gene_id}: paired expression", rows, suffix=f"{gene_id}:expression", marks=marks,
+            biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(genes),
+            reference_group=data["pairing"]["from_condition"],
             axes=_axes("Declared condition direction", "condition", f"log2(normalized count + {offset:g})", "log2_normalized_count_plus_pseudocount", yt="log2_plus_declared_pseudocount"),
             x_categories=categories, annotations=[f"Saved normalization: {data['normalization']}; biological unit: {data['biological_unit']}."]))
         complete = all(v is not None for v in differences)
@@ -951,6 +994,8 @@ def _paired(cap, data):
         share_marks = [_mark("rect", [r["key"]], r["group"], x=r["x"]-.35, y=0., width=.7, height=r["y"]) for r in _finite_rows(share_rows)]
         annotation = f"Maximum pair share = {max(r['y'] for r in share_rows):.6g}." if denominator else "All-pair shares are undefined because at least one difference is missing or the total absolute difference is zero."
         panels.append(_panel(cap, f"{gene_id}: pair contribution shares", share_rows, suffix=f"{gene_id}:shares", marks=share_marks,
+            biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(genes),
+            reference_group=data["pairing"]["from_condition"],
             axes=_axes("Declared pair", "pair", "|displayed pair difference| / sum across all pairs", "fraction"),
             x_categories=[p["pair_id"] for p in pairs], annotations=[annotation, "Differences use the displayed log2(normalized count + declared pseudocount) scale."],
             limitations=["These descriptive pair shares are not leave-one-pair-out influence, causal contribution or independent evidence of a fitted treatment effect."]))
@@ -986,16 +1031,20 @@ def _library(cap, data):
                              "saved_size_factor": factors[sample["sample_id"]], "source_gene_count": len(genes),
                              "missing_count_values": sum(v is None for v in column)})
     panels = []
+    n_bio_units = len({s["biological_unit_id"] for s in samples})
     labels = [("depth", "Raw library depth", "raw_count"), ("detected_gt0", "Detected genes (>0 raw count)", "gene_count"),
               ("detected_ge10", "Detected genes (>=10 raw counts)", "gene_count")]
     for name, label, unit in labels:
         rows = [_row(s["sample_id"], float(i), s[name], kind="sample", group=s["condition"], details=s) for i, s in enumerate(measurements)]
         marks = [_mark("rect", [r["key"]], r["group"], x=r["x"]-.35, y=0., width=.7, height=r["y"]) for r in _finite_rows(rows)]
         panels.append(_panel(cap, label, rows, suffix=name, marks=marks, x_categories=[s["sample_id"] for s in samples],
+                             biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(genes),
                              axes=_axes("Sample", "sample", label, unit),
                              annotations=[f"Declared raw-count gene universe: {len(genes)} genes; incomplete sample columns are not totaled."]))
     rows = [_row(s["sample_id"], s["depth"], s["saved_size_factor"], kind="sample", group=s["condition"], details=s) for s in measurements]
-    panels.append(_panel(cap, "Saved size factor versus raw depth", rows, suffix="factor-depth", axes=_axes("Raw library depth", "raw_count", "Saved size factor", "dimensionless"),
+    panels.append(_panel(cap, "Saved size factor versus raw depth", rows, suffix="factor-depth",
+                         biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(genes),
+                         axes=_axes("Raw library depth", "raw_count", "Saved size factor", "dimensionless"),
                          annotations=[f"Saved factor method: {data['size_factor_method']}."], limitations=["No size factors were estimated and this display alone does not validate normalization."]))
     return panels
 
@@ -1035,7 +1084,7 @@ def _cooks(cap, data):
         group = sample["sample_id"]
         box_marks.extend([
             _mark("line", keys, group, x1=si, x2=si, y1=summary["whisker_low"], y2=summary["whisker_high"]),
-            _mark("rect", keys, group, x=si-.25, y=summary["q1"], width=.5, height=summary["q3"]-summary["q1"], style={"fill": "#56b4e9", "opacity": .4}),
+            _mark("rect", keys, group, x=si-.25, y=summary["q1"], width=.5, height=summary["q3"]-summary["q1"], style={"fill": _OKABE_SKY, "opacity": .4}),
             _mark("line", keys, group, x1=si-.25, x2=si+.25, y1=summary["median"], y2=summary["median"]),
         ])
         for whisker in ["whisker_low", "whisker_high"]:
@@ -1044,17 +1093,24 @@ def _cooks(cap, data):
         if density:
             maximum = max(d for _, d in density)
             points = [[si-.4*d/maximum, value] for value, d in density] + [[si+.4*d/maximum, value] for value, d in reversed(density)]
-            violin_marks.append(_mark("polygon", keys, group, points=points, style={"fill": "#56b4e9", "opacity": .5}))
+            violin_marks.append(_mark("polygon", keys, group, points=points, style={"fill": _OKABE_SKY, "opacity": .5}))
         else:
             violin_marks.extend(point_marks(valid))
         annotations.append(f"{group}: positive n={len(valid)}, zero={sum(r['details']['cooks_distance'] == 0 for r in selected)}, missing={sum(r['details']['cooks_distance'] is None for r in selected)}; KDE bandwidth={summary['bandwidth']}; method={summary['bandwidth_method']}.")
         for r in selected:
             r["details"]["sample_distribution_summary"] = summary
     axes = _axes("Sample", "sample", "log10(saved Cook's distance)", "log10_dimensionless", yt="log10")
+    n_bio_units = len({s["biological_unit_id"] for s in samples})
+    n_cooks_failed = sum(r["details"]["cooks_distance"] is None for r in rows)
+    cooks_clip = "Zero Cook's distances have no finite log10 coordinate and are retained without a log floor."
     return [_panel(cap, "Cook's-distance Tukey boxes", rows, suffix="boxes", marks=box_marks, axes=axes,
+                   biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(genes),
+                   n_failed=n_cooks_failed, clipping_disclosure=cooks_clip,
                    x_categories=[s["sample_id"] for s in samples], annotations=annotations,
                    limitations=["Whiskers use observed values inside 1.5 IQR fences; this is a descriptive distribution of saved distances, not a new influence fit."]),
             _panel(cap, "Cook's-distance distributions", deepcopy(rows), suffix="violins", marks=violin_marks, axes=axes,
+                   biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(genes),
+                   n_failed=n_cooks_failed, clipping_disclosure=cooks_clip,
                    x_categories=[s["sample_id"] for s in samples], annotations=annotations,
                    limitations=["Density smoothing is descriptive on log10 positive saved distances; zero/missing values do not acquire artificial density."])]
 
@@ -1104,6 +1160,7 @@ def _influence(cap, data):
         for r in _finite_rows(rows):
             marks.append(_mark("line", [r["key"]], r["group"], x1=r["x"], x2=r["x"], y1=0., y2=r["y"]))
         panels.append(_panel(cap, f"{gene['gene_id']}: saved leave-one-pair-out influence", rows, suffix=gene["gene_id"], marks=marks,
+            biological_unit_count=len(pairs), tested_universe_size=len(genes),
             axes=_axes("Omitted biological pair", "pair", "Omitted-pair effect minus full effect", "log2_fold_change"), x_categories=pair_ids,
             reference_lines=[{"axis": "y", "value": 0., "label": "full-fit effect reference"}],
             annotations=[f"Full fit: {data['full_fit_id']}; exact definition: {data['definition']}.", "Every omission refers to an actual saved fit; failed refits remain missing."] ))
@@ -1159,8 +1216,9 @@ def _concordance(cap, data):
         if finite:
             extent = [v for r in finite for v in [r["x"], r["y"]]]
             marks.append(_mark("line", [], "identity_reference", x1=min(extent), y1=min(extent), x2=max(extent), y2=max(extent),
-                               style={"stroke": "#64748b", "dash": [4, 3]}))
+                               style={"stroke": NEUTRAL_SLATE, "dash": [4, 3]}))
         panels.append(_panel(cap, f"{metric}: concordance", rows, suffix=f"{quantity}:scatter", marks=marks,
+            tested_universe_size=len(left["genes"]), reference_group=labels[0],
             axes=_axes(f"{labels[0]}: {metric}", unit, f"{labels[1]}: {metric}", unit),
             annotations=[f"Declared effect comparability: {comparability}.", "Diagonal is the equality reference."],
             limitations=["Agreement does not identify the best method or validate either test's calibration; Wald and LRT are retained as distinct tests."]))
@@ -1176,6 +1234,7 @@ def _concordance(cap, data):
                 refs.extend({"axis": "y", "value": mean+sign*1.96*spread, "label": "descriptive mean ±1.96 sample SD"} for sign in [-1, 1])
             annotations.append(f"Complete finite comparison genes: {len(differences)}; mean difference: {mean:g}.")
         panels.append(_panel(cap, f"{metric}: Bland–Altman", ba_rows, suffix=f"{quantity}:bland-altman",
+            tested_universe_size=len(left["genes"]), reference_group=labels[0],
             axes=_axes(f"Mean {metric}: {labels[0]} and {labels[1]}", unit, f"{labels[1]} minus {labels[0]}", unit), reference_lines=refs,
             annotations=annotations, limitations=["Descriptive mean/SD reference lines are not inferential agreement limits and do not establish method interchangeability."]))
     return panels
@@ -1217,6 +1276,7 @@ def _upset(cap, data):
     marks = [_mark("rect", [r["key"] for r in rows if r["x"] == i], categories[i], x=i-.35, y=0., width=.7, height=float(counts[membership]))
              for i, membership in enumerate(intersections)]
     panels = [_panel(cap, "Exact saved selection intersections", rows, suffix="intersection-counts", marks=marks,
+                     tested_universe_size=len(genes),
                      axes=_axes("Exact method intersection", "method_intersection", "Genes", "gene_count"), x_categories=categories,
                      annotations=[f"Declared decision universe: {len(genes)} genes; the none-selected intersection is retained."])]
     membership_rows = []
@@ -1233,14 +1293,15 @@ def _upset(cap, data):
             keys = [r["key"] for r in membership_rows if r["x"] == i and r["y"] == mi]
             selected = method in membership
             membership_marks.append(_mark("point", keys, "selected" if selected else "not_selected", x=float(i), y=float(mi), radius=5. if selected else 2.5,
-                                          style={"fill": "#0072b2" if selected else "#d1d5db"}))
+                                          style={"fill": _OKABE_BLUE if selected else NEUTRAL_LIGHT}))
             if selected:
                 active.append(mi)
                 all_active_keys.extend(keys)
         if len(active) > 1:
             membership_marks.append(_mark("line", all_active_keys, "selected", x1=float(i), x2=float(i), y1=float(min(active)), y2=float(max(active)),
-                                          style={"stroke": "#0072b2"}))
+                                          style={"stroke": _OKABE_BLUE}))
     panels.append(_panel(cap, "UpSet exact membership", membership_rows, suffix="membership", marks=membership_marks,
+                         tested_universe_size=len(genes),
                          axes=_axes("Exact method intersection", "method_intersection", "Saved decision method", "method"), x_categories=categories, y_categories=method_ids,
                          annotations=["Filled linked dots encode saved selection in each exact intersection; no pairwise-overlap approximation."]))
     disposition_rows, disposition_marks = [], []
@@ -1259,6 +1320,7 @@ def _upset(cap, data):
                 disposition_marks.append(_mark("rect", keys, disposition, x=mi-.35, y=base, width=.7, height=float(len(selected))))
             base += len(selected)
     panels.append(_panel(cap, "Saved decision dispositions", disposition_rows, suffix="dispositions", marks=disposition_marks,
+                         tested_universe_size=len(genes),
                          axes=_axes("Saved method", "method", "Genes in saved disposition", "gene_count"), x_categories=method_ids,
                          annotations=[f"{m['method_id']}: {m['selection_definition']}" for m in methods],
                          limitations=["No selection or calibration was inferred from q values. A calibrated label is accepted only with supplied saved evidence bound to its method, cohort, contrast and gene."]))
@@ -1316,7 +1378,12 @@ def _residuals(cap, data):
                    f"Grouping field: {group_by}; biological unit: {data['biological_unit']}."]
     limitations = ["Gene/sample residual records within a sample or biological unit are not independent biological replicates.",
                    "Residual geometry is descriptive; it neither establishes model adequacy nor replaces independent scientific review."]
+    n_bio_units = len({s["biological_unit_id"] for s in samples})
+    n_resid_genes = len({r["gene_id"] for r in records})
+    resid_clip = "No residual clipping applied; failed fits remain excluded rows."
     panels = [_panel(cap, "Saved residual versus fitted response", rows, suffix="residual-fitted",
+                     biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=n_resid_genes,
+                     clipping_disclosure=resid_clip,
                      axes=_axes("Saved fitted response", data["fitted_unit"], f"Saved {residual_type} residual", data["residual_unit"]),
                      reference_lines=refs, annotations=annotations, limitations=limitations)]
     categories = list(dict.fromkeys(sample[group_by] for sample in samples))
@@ -1339,7 +1406,7 @@ def _residuals(cap, data):
         keys = [r["key"] for r in valid]
         boxes.extend([
             _mark("line", keys, category, x1=index, x2=index, y1=summary["whisker_low"], y2=summary["whisker_high"]),
-            _mark("rect", keys, category, x=index-.3, y=summary["q1"], width=.6, height=summary["q3"]-summary["q1"], style={"fill": "#56b4e9", "opacity": .4}),
+            _mark("rect", keys, category, x=index-.3, y=summary["q1"], width=.6, height=summary["q3"]-summary["q1"], style={"fill": _OKABE_SKY, "opacity": .4}),
             _mark("line", keys, category, x1=index-.3, x2=index+.3, y1=summary["median"], y2=summary["median"]),
         ])
         for whisker in ["whisker_low", "whisker_high"]:
@@ -1348,12 +1415,14 @@ def _residuals(cap, data):
         if density:
             height = max(d for _, d in density)
             points = [[index-.4*d/height, value] for value, d in density] + [[index+.4*d/height, value] for value, d in reversed(density)]
-            violins.append(_mark("polygon", keys, category, points=points, style={"fill": "#56b4e9", "opacity": .5}))
+            violins.append(_mark("polygon", keys, category, points=points, style={"fill": _OKABE_SKY, "opacity": .5}))
         else:
             violins.extend(point_marks(valid))
         group_notes.append(f"{category}: Tukey 1.5 IQR observed whiskers; descriptive KDE bandwidth={summary['bandwidth']}; {summary['bandwidth_method']}.")
     for name, marks in [("boxes", boxes), ("violins", violins)]:
         panels.append(_panel(cap, f"Saved residuals by {group_by}: {name}", deepcopy(grouped), suffix=f"group-{name}", marks=marks,
+                             biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=n_resid_genes,
+                             clipping_disclosure=resid_clip,
                              axes=_axes(f"Declared {group_by}", group_by, f"Saved {residual_type} residual", data["residual_unit"]),
                              x_categories=categories, reference_lines=refs, annotations=annotations+group_notes, limitations=limitations))
     return panels
@@ -1451,8 +1520,12 @@ def _design(cap, data):
             "Column units: " + "; ".join(f"{c['column_id']}={c['unit']} ({c['role']})" for c in columns) + "."]
     if diagnostics.get("reason"):
         note.append(f"Diagnostic reason: {diagnostics['reason']}.")
+    n_bio_units = len({s["biological_unit_id"] for s in samples})
     heat = matrix_panel(cap, "Actual design matrix", values, sample_ids, column_ids, unit="declared_column_units", cluster=False, diverging=any(v is not None and v < 0 for r in values for v in r),
-                        details={"row_entity_kind": "sample", "column_entity_kind": "design_column", "model_id": data["model_id"], "diagnostics": diagnostics})
+                        details={"row_entity_kind": "sample", "column_entity_kind": "design_column", "model_id": data["model_id"], "diagnostics": diagnostics},
+                        epistemic_status="descriptive", evidence_level="L1",
+                        biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(columns),
+                        n_failed=sum(v is None for row_vals in values for v in row_vals))
     heat["id"] = f"{cap}:matrix"
     for i, r in enumerate(heat["rows"]):
         si, ci = divmod(i, len(columns))
@@ -1468,6 +1541,7 @@ def _design(cap, data):
                  _row("sample_rows", 2., float(len(samples)), kind="diagnostic", details={"sample_ids": sample_ids})]
     rank_marks = [_mark("rect", [r["key"]], r["id"], x=r["x"]-.3, y=0., width=.6, height=r["y"]) for r in _finite_rows(rank_rows)]
     panels.append(_panel(cap, "Design rank and dimensions", rank_rows, suffix="rank", marks=rank_marks,
+                         biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(columns),
                          axes=_axes("Diagnostic quantity", "diagnostic", "Matrix dimension / rank", "dimension"),
                          x_categories=["rank", "design columns", "sample rows"], annotations=note, limitations=limitations,
                          reference_lines=[{"axis": "y", "value": float(len(columns)), "label": "full column rank"}]))
@@ -1475,13 +1549,16 @@ def _design(cap, data):
                           reason=diagnostics.get("reason"), warnings=warnings) for i, v in enumerate(diagnostics["singular_values"])]
     singular_marks = [_mark("rect", [r["key"]], "singular_value", x=r["x"]-.3, y=0., width=.6, height=r["y"]) for r in _finite_rows(singular_rows)]
     panels.append(_panel(cap, "Design singular values", singular_rows, suffix="singular-values", marks=singular_marks,
+                         biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(columns),
                          axes=_axes("Singular-value index", "component_index", "Singular value (supplied design scaling)", "design_coordinate"),
                          annotations=note, limitations=limitations,
                          reference_lines=[{"axis": "y", "value": diagnostics["rank_tolerance"], "label": "declared absolute rank tolerance"}]))
     condition = diagnostics["condition_number"]
     reason = diagnostics.get("reason") or "full_column_rank_condition_number_not_finite" if condition is None else None
     condition_rows = [_row("condition_number", 0., condition, kind="diagnostic", details=diagnostics, reason=reason, warnings=warnings)]
-    panels.append(_panel(cap, "Design condition number", condition_rows, suffix="condition", axes=_axes("Declared diagnostic", "diagnostic", "Full-column-rank 2-norm condition number", "dimensionless"),
+    panels.append(_panel(cap, "Design condition number", condition_rows, suffix="condition",
+                         biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(columns),
+                         axes=_axes("Declared diagnostic", "diagnostic", "Full-column-rank 2-norm condition number", "dimensionless"),
                          x_categories=["condition number"], annotations=note, limitations=limitations))
     if "contrasts" in data:
         contrasts = _records(data["contrasts"], "saved contrast diagnostics", 1000)
@@ -1500,7 +1577,10 @@ def _design(cap, data):
             contrast_values.append([_number(v) for v in contrast["weights"]])
         contrast_heat = matrix_panel(cap, "Saved design contrasts and estimability", contrast_values, [c["contrast_id"] for c in contrasts], column_ids,
                                      unit="contrast_weight_in_declared_column_basis", cluster=False, diverging=True,
-                                     details={"row_entity_kind": "contrast", "column_entity_kind": "design_column"})
+                                     details={"row_entity_kind": "contrast", "column_entity_kind": "design_column"},
+                                     epistemic_status="descriptive", evidence_level="L1",
+                                     biological_unit_count=n_bio_units, observation_count=len(samples), tested_universe_size=len(contrasts),
+                                     n_failed=sum(c["status"] != "estimable" for c in contrasts))
         contrast_heat["id"] = f"{cap}:contrasts"
         for i, r in enumerate(contrast_heat["rows"]):
             ci, column = divmod(i, len(columns))

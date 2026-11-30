@@ -64,3 +64,57 @@ def test_receipt_frame_is_bound_to_current_run_and_chart_digest(monkeypatch):
         receipt_plotly(object(), sid, rid, 0, "d" * 64)
     with pytest.raises(PermissionError):
         receipt_plotly(object(), "e" * 32, rid, 0, identity)
+
+
+def test_t5_round9_receipt_figure_and_paths_custody_guards():
+    base_table = {
+        "caption": "DE Summary",
+        "columns": ["gene_symbol", "log2fc", "q_value"],
+        "rows": [["NANOG", 1.5, 0.01], ["INF2", -0.8, 0.04]],
+        "clinical_release_allowed": False,
+        "data_classification": "synthetic",
+    }
+    assert receipt_figure(base_table) is not None
+    sid, rid, sha = "c" * 32, "a" * 32, "b" * 64
+    base_run = {
+        "status": "completed",
+        "run_id": rid,
+        "replay_bundle_sha256": sha,
+        "clinical_release_allowed": False,
+        "summary_tables": [base_table],
+    }
+    assert "0" in receipt_plot_paths(sid, base_run)
+
+    for bad_patch in (
+        {"clinical_release_allowed": True},
+        {"Clinical_Release_Allowed": False},
+        {"clinical_release_allowed": None},
+        {"clinical_metadata": True},
+        {"data_classification": "private"},
+        {"data_classification": "Controlled_Access"},
+        {"data_classification": "clinical"},
+        {"data_classification": 123},
+        {"data_classification": ["private"]},
+        {"caption": "patient_id=99 summary"},
+        {"columns": ["patient_id", "log2fc", "q_value"]},
+        {"columns": ["cell_id", "log2fc", "q_value"]},
+        {"rows": [["patient_id=99", 1.0, 0.01]]},
+        {"rows": [["ssn=123-45-6789", 1.0, 0.01]]},
+        {"rows": [["barcode=ACGT", 1.0, 0.01]]},
+        {"rows": [["NANOG", 1.0, 0.01]] * 2000 + [["patient_id=99", 1.0, 0.01]]},
+        {"notes": {"nested": "private_data_local_studio_only"}},
+    ):
+        bad_table = {**base_table, **bad_patch}
+        assert receipt_figure(bad_table) is None
+        bad_run = {**base_run, "summary_tables": [bad_table]}
+        assert receipt_plot_paths(sid, bad_run) == {}
+
+    for bad_run_patch in (
+        {"clinical_release_allowed": True},
+        {"Clinical_Release_Allowed": False},
+        {"clinical_metadata": True},
+        {"data_classification": "private"},
+        {"patient_id": "99"},
+    ):
+        assert receipt_plot_paths(sid, {**base_run, **bad_run_patch}) == {}
+

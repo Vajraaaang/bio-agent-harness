@@ -813,11 +813,14 @@
     const scroll=make('div','wa-table-scroll'),table=make('table','wa-artifact-table'),thead=make('thead'),trHead=make('tr');
     for(const col of ['Gene','Stage','log₂FC','p-value','BH q-value','Status'])trHead.append(make('th','',col));
     thead.append(trHead);table.append(thead);const tbody=make('tbody');table.append(tbody);scroll.append(table);
-    const fitted=parsedRows.filter(r=>r.status==='estimated'&&r.fc!==null&&r.qv!==null&&r.qv>=0&&r.qv<=1);
-    const score=q=>-Math.log10(Math.max(q,Number.MIN_VALUE));
+    const plotDisclosure=make('p','muted','');
+    const isEstimatedValid=r=>r.status==='estimated'&&r.fc!==null&&r.qv!==null&&r.qv>=0&&r.qv<=1;
+    const fitted=parsedRows.filter(isEstimatedValid);
+    const score=q=>q!==null&&q>0?-Math.log10(q):null;
+    const plottable=fitted.filter(r=>r.qv>0);
     const maxEffect=Math.max(1,...fitted.map(r=>Math.abs(r.fc)));
-    const maxScore=Math.max(2,...fitted.map(r=>score(r.qv)));
-    const y=score=>140-score*112/maxScore;
+    const maxScore=Math.max(2,...plottable.map(r=>score(r.qv)));
+    const y=value=>140-value*112/maxScore;
     function renderStageFilter(){
       const filter=stageSelect.value;
       const rows=parsedRows.filter(r=>filter==='all'||r.stage===filter);
@@ -834,10 +837,12 @@
       const xLabel=svgEl('text',{x:240,y:170,'font-size':10,fill:'#555555','text-anchor':'middle'});xLabel.textContent='log₂ Fold Change';
       const yLabel=svgEl('text',{x:12,y:82,'font-size':10,fill:'#555555',transform:'rotate(-90 12 82)'});yLabel.textContent='−log₁₀(q)';
       svg.append(xLabel,yLabel);
-      const valid=fitted.filter(r=>filter==='all'||r.stage===filter);
-      valid.sort((a,b)=>a.qv-b.qv);
+      const validPlottable=plottable.filter(r=>filter==='all'||r.stage===filter);
+      const validZeroQ=fitted.filter(r=>(filter==='all'||r.stage===filter)&&r.qv===0);
+      const withheldCount=rows.filter(r=>!isEstimatedValid(r)).length;
+      validPlottable.sort((a,b)=>a.qv-b.qv);
       const labels=[];
-      for(const [idx,r] of valid.slice(0,40).entries()){
+      for(const [idx,r] of validPlottable.entries()){
         const cx=240+r.fc*182/maxEffect;
         const cy=y(score(r.qv));
         const sig=r.qv<=0.05;
@@ -845,7 +850,7 @@
         const tooltip=svgEl('title');tooltip.textContent=r.gene+' ('+r.stage+') · log₂FC '+r.fc.toFixed(2)+' · BH q '+r.qv.toExponential(2);
         circle.append(tooltip);
         svg.append(circle);
-        if(idx<4&&sig){
+        if(labels.length<6&&sig){
           const x=r.fc>0?cx-8:cx+8;
           if(labels.some(label=>Math.abs(label.y-cy)<12&&Math.abs(label.x-x)<105))continue;
           labels.push({x,y:cy});
@@ -853,22 +858,24 @@
           lbl.textContent=r.gene+' ('+r.stage+')';svg.append(lbl);
         }
       }
+      plotDisclosure.textContent=validPlottable.length+' plotted · '+validZeroQ.length+' with BH q = 0 omitted from −log₁₀(q) (no finite coordinate; no floor substituted) · '+withheldCount+' failed/withheld';
       tbody.replaceChildren();
       const sortedRows=rows.slice().sort((a,b)=>(a.qv===null?1:b.qv===null?-1:a.qv-b.qv));
-      for(const r of sortedRows.slice(0,50)){
+      for(const r of sortedRows){
         const tr=make('tr');
-        if(r.status!=='estimated'||r.fc===null||r.qv===null){
+        if(!isEstimatedValid(r)){
+          const invalidQ=r.status==='estimated'&&r.fc!==null&&r.qv!==null&&(r.qv<0||r.qv>1);
           tr.append(make('td','muted',r.gene),make('td','muted',r.stage));
-          const tdUnest=make('td','muted','Estimate unavailable');tdUnest.colSpan=3;
-          const tdStatus=make('td');tdStatus.append(make('span','wc-status-pill','Withheld'));
+          const tdUnest=make('td','muted',invalidQ?'Invalid BH q-value ('+r.qv.toExponential(2)+')':'Estimate unavailable');tdUnest.colSpan=3;
+          const tdStatus=make('td');tdStatus.append(make('span','wc-status-pill',invalidQ?'Invalid q':'Withheld'));
           tr.append(tdUnest,tdStatus);
         }else{
           const tdGene=make('td');tdGene.append(make('strong','',r.gene));
           const tdFc=make('td'),cellWrap=make('div','sparkbar-cell'),track=make('div','sparkbar-track'),fill=make('div','sparkbar-fill'+(r.fc<0?' is-down':''));
           fill.style.width=Math.min(100,Math.max(12,Math.round((Math.abs(r.fc)/maxEffect)*100)))+'%';track.append(fill);
           cellWrap.append(make('strong','',(r.fc>=0?'+':'−')+Math.abs(r.fc).toFixed(2)),track);tdFc.append(cellWrap);
-          const tdP=make('td','',r.pv!==null&&Number.isFinite(r.pv)?r.pv.toExponential(2):'—');
-          const tdQ=make('td'),qStrong=make('strong','',r.qv.toExponential(2));tdQ.append(qStrong);
+          const tdP=make('td','',r.pv!==null&&Number.isFinite(r.pv)?(r.pv===0?'0':r.pv.toExponential(2)):'—');
+          const tdQ=make('td'),qStrong=make('strong','',r.qv===0?'0':r.qv.toExponential(2));tdQ.append(qStrong);
           const tdStatus=make('td');tdStatus.append(make('span','wc-status-pill','Estimated'));
           tr.append(tdGene,make('td','',r.stage),tdFc,tdP,tdQ,tdStatus);
         }
@@ -881,7 +888,7 @@
       const blob=new Blob([serialized],{type:'image/svg+xml;charset=utf-8'});
       const url=URL.createObjectURL(blob),a=make('a');a.href=url;a.download='population_contrast_volcano.svg';document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
     };
-    renderStageFilter();plotBox.replaceChildren(svg);
+    renderStageFilter();plotBox.replaceChildren(svg,plotDisclosure);
     const extraHost=make('div');
     host.replaceChildren(header,plotBox,note,scroll,extraHost);host.hidden=false;el('results-empty').hidden=true;
     return extraHost;
@@ -1780,7 +1787,7 @@
   el('notebook-download').onclick=()=>download('notebook.ipynb');
   function message(id,text,error=false){el(id).textContent=text;el(id).classList.toggle('error',error);}
   async function api(path,body,{signal}={}){
-    const options={headers:{},cache:'no-store',credentials:'omit',signal};
+    const options={headers:{},cache:'no-store',credentials:'same-origin',signal};
     if(activeProjectId)options.headers['X-Workbench-Project']=activeProjectId;
     if(body!==undefined){options.method='POST';options.headers['Content-Type']='application/json';options.body=JSON.stringify(body);}
     const response=await fetch(path,options);
@@ -1835,7 +1842,7 @@
       el('local-analyst-output').textContent=summary?Object.entries(summary.row_status_counts).map(([key,value])=>value.toLocaleString()+' '+key).join(' · ')+(summary.failed_public_p_q_null===true?'. Failed p/q values remain null.':'. Failed-value audit: not_assessed.')+' Biological agreement was not evaluated.':'';
       el('local-analyst-evidence').textContent=job?json({job_id:job.id,outcome:job.status,receipt:job.episode_receipt,verification:job.episode_verification,summary:job.summary,error:job.error}):binding.scope;
       const downloads=el('local-analyst-downloads');downloads.replaceChildren();
-      if(job?.download_names?.includes('result')&&window.BulkScientificFigure){const explore=document.createElement('button');explore.type='button';explore.className='secondary';explore.textContent='Explore bulk plots';explore.onclick=()=>openLocalBulkPlot(job);downloads.append(explore);const more=document.createElement('button');more.type='button';more.className='secondary';more.textContent='More saved diagnostics';more.onclick=()=>openLocalBulkPlot(job,'scientific');downloads.append(more);}
+      if((job?.plots_available||job?.download_names?.includes('result'))&&window.BulkScientificFigure){const explore=document.createElement('button');explore.type='button';explore.className='secondary';explore.textContent='Explore bulk plots';explore.onclick=()=>openLocalBulkPlot(job);downloads.append(explore);const more=document.createElement('button');more.type='button';more.className='secondary';more.textContent='More saved diagnostics';more.onclick=()=>openLocalBulkPlot(job,'scientific');downloads.append(more);}
       for(const kind of job&&job.download_names||[]){const button=document.createElement('button');button.type='button';button.className='secondary';button.textContent={summary:'Download retained summary',synthesis:'Download verified synthesis',result:'Download full gene results'}[kind]||kind;button.onclick=async()=>{try{const response=await api('/api/local-analyst/'+job.id+'/'+kind),url=URL.createObjectURL(await response.blob()),link=document.createElement('a');link.href=url;link.download=kind==='summary'?'airway-summary.md':'airway-'+kind+'.json';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}catch(error){message('local-analyst-status',error.message,true);}};downloads.append(button);}
       if(active)localAnalystTimer=setTimeout(refreshLocalAnalyst,1500);
     }catch(error){message('local-analyst-status',error.message,true);}
@@ -2678,7 +2685,7 @@
     for(const label of figure&&figure.labels||[]){const option=document.createElement('option');option.value=label.label_id;option.textContent=label.text;el('figure-label').append(option);}el('figure-label').value='';
     renderVersions(figureState?figureState.revisions:[],selected);await showOriginal();inspectRecords();
   }
-  const scientificFamilies={G01:'QC Distributions',G02:'QC Bivariate Scatter',G03:'Doublet & Ambient Diagnostics',G04:'Sample PCA & Correlation',G05:'Dispersion Diagnostics',G06:'Design Diagnostics',G07:'PCA Scree & Scores',G08:'UMAP Embedding',G09:'Feature Expression Overlay',G10:'Marker Dot Plot',G11:'Violin Expression Profiles',G12:'Expression Heatmap',G13:'MA Abundance Plot',G14:'Volcano Plot',G15:'Replicate Expression',G16:'Cell Type Proportions',G17:'Pathway Enrichment',G18:'Pseudotime Trajectory'};
+  const scientificFamilies={G01:'QC Distributions',G02:'QC Bivariate Scatter',G03:'Doublet & Ambient Diagnostics',G04:'Sample PCA & Correlation',G05:'Dispersion Diagnostics',G06:'Design Diagnostics',G07:'PCA Scree & Scores',G08:'UMAP Embedding',G09:'Feature Expression Overlay',G10:'Marker Dot Plot',G11:'Violin Expression Profiles',G12:'Expression Heatmap',G13:'MA Abundance Plot',G14:'Volcano Plot',G15:'Replicate Expression',G16:'Cell Type Proportions',G17:'Pathway Enrichment',G18:'Pseudotime Trajectory',G19:'Velocity Fields',G20:'Splice & Isoform Views',G21:'Spatial Maps',G22:'Perturbation & Cross-Species'};
   async function loadFigureControls(id){
     const data=await read('/api/jobs/'+id+'/figures');if(id!==selected)return;
     if(figureState&&figureState.parent_root===data.parent_root){figureState=data;renderVersions(data.revisions,id);if(selectedRevisionId)await showRevision(id,selectedRevisionId);return;}

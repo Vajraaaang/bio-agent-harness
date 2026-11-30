@@ -32,9 +32,24 @@ def fixture_packets():
                      "group": source["group"], "status": source["status"], **({"reason": source["reason"]} if "reason" in source else {}),
                      **({"details": deepcopy(source["details"])} if "details" in source else {})}
                     for source, value in zip(scatter["rows"], values)]
+    donor_forensics = {
+        "donor_ids": ["D1", "D2"],
+        "samples": [
+            {"id": "df-s1", "sample_id": "S1", "declared_donor_id": "D1", "freemix": 0.012, "status": "recorded"},
+            {"id": "df-s2", "sample_id": "S2", "declared_donor_id": "D2", "freemix": 0.065, "status": "recorded"},
+        ],
+        "concordance_matrix": [
+            [0.98, 0.42],
+            [0.39, 0.96],
+        ],
+        "freemix_threshold": 0.05,
+        "metric_definition": "VerifyBamID2 genotype concordance",
+        "source_label": "synthetic donor forensics fixture",
+    }
     return [{"capability": "scatter_marginals", "data": scatter},
             {"capability": "measurement_correlation", "data": {"mode": "observations", "observation_kind": "cell",
-                "measurements": measurements, "observations": observations, "missingness_policy": "pairwise_complete"}}]
+                "measurements": measurements, "observations": observations, "missingness_policy": "pairwise_complete"}},
+            {"capability": "donor_forensics", "data": donor_forensics}]
 
 
 def _adapter():

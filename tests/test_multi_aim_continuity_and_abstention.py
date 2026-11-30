@@ -171,7 +171,7 @@ def test_daemon_descriptive_closure_rechecks_publication(control):  # noqa: F811
             timeout=45,
         )
         receipt = _ok(control, NAMES[8], {"session_id": sid, "run_id": rid})
-        (ref,) = receipt["outputs"].values()
+        ref = receipt["outputs"]["summary"]
         evidence = {
             "step_id": "plugin-" + frozen["plan_id"],
             "receipt_sha256": digest(receipt),

@@ -188,6 +188,18 @@ def fixture_packets():
         "classifier_confidence_histogram": confidence, "embedding_density_centroids": density,
         "saved_embedding": saved_embedding, "embedding_hexbin": hexbin, "embedding_density_contours": contours,
         "ambient_rna_diagnostics": ambient,
+        "scrna_clusterde": {
+            "method": "wilcoxon_post_clustering",
+            "countsplit_applied": False,
+            "clusterde_applied": False,
+            "epistemic_status": "exploratory",
+            "clusters": ["Cluster_0", "Cluster_1"],
+            "markers": [
+                {"gene_id": "MS4A1", "cluster": "Cluster_0", "log2fc": 2.4, "p_value": 1e-12, "q_value": 1e-10},
+                {"gene_id": "CD3D", "cluster": "Cluster_1", "log2fc": 2.1, "p_value": 1e-10, "q_value": 1e-8},
+            ],
+            "source_label": "synthetic clusterde exploratory fixture",
+        },
     }
     return [{"id": f"synthetic-{capability}", "capability": capability, "data": deepcopy(data)}
             for capability, data in datasets.items()]
@@ -455,6 +467,8 @@ def test_missing_numeric_observation_remains_explicit(capability):
         data.pop("summaries", None)
         data["compositions"][0]["numerator"] = None
         data["compositions"][0]["numerator_ids"] = None
+    elif capability == "scrna_clusterde":
+        data["markers"][0]["log2fc"] = None
     else:
         data["cells"][0]["x"] = None
     panels = _adapter().build_panels(capability, data)
@@ -489,6 +503,8 @@ def test_every_capability_refuses_incompatible_scientific_input(capability):
         data["observations"][0]["value"] = 1.5
     elif capability == "ambient_rna_diagnostics":
         data["unit"] = "count"
+    elif capability == "scrna_clusterde":
+        data["markers"][0]["q_value"] = 1.5
     else:
         data["cells"][1]["id"] = data["cells"][0]["id"]
     with pytest.raises(ValueError):

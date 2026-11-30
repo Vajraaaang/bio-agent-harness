@@ -12,6 +12,8 @@ import math
 import numbers
 import re
 
+from .plot_palettes import OKABE_ITO, is_diverging, resolve_palette_name
+
 MAX_ROWS = 200_000
 MAX_MARKS = 1_000_000
 MAX_MATRIX_VALUES = 1_000_000
@@ -20,6 +22,25 @@ MAX_IMAGE_PIXELS = 16_000_000
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,159}")
 _COLOR = re.compile(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})")
 _MARKS = {"point", "line", "arrow", "polyline", "polygon", "rect", "ellipse", "arc", "text", "image"}
+EPISTEMIC_STATUSES = frozenset({"exploratory", "confirmatory", "descriptive"})
+EVIDENCE_LEVELS = frozenset({"L1", "L2", "L3"})
+OPTIONAL_EPISTEMIC_FIELDS = frozenset({
+    "epistemic_status",
+    "evidence_level",
+    "biological_unit_count",
+    "observation_count",
+    "tested_universe_size",
+    "reference_group",
+    "clinical_release_allowed",
+    "clipping_disclosure",
+    "subsampling_disclosure",
+    "n_failed",
+})
+_ALLOWED_PANEL_PALETTES = frozenset({
+    "viridis", "cividis", "batlow", "magma",
+    "vik", "roma", "RdBu_r", "coolwarm",
+    "diverging", "sequential", "OkabeIto", "okabe_ito",
+})
 
 
 def finite_number(value, *, allow_none=False):
@@ -28,6 +49,27 @@ def finite_number(value, *, allow_none=False):
     if isinstance(value, bool) or not isinstance(value, numbers.Real) or not math.isfinite(value):
         raise ValueError("plot_requires_finite_number")
     return float(value)
+
+
+def sanitize_finite(value, *, allow_none=True):
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError("plot_requires_finite_number")
+    if isinstance(value, bool) or not isinstance(value, numbers.Real):
+        raise ValueError("plot_requires_finite_number")
+    number = float(value)
+    if not math.isfinite(number):
+        if allow_none:
+            return None
+        raise ValueError("plot_requires_finite_number")
+    return number
+
+
+def count_nonfinite_or_missing(values):
+    sanitized = [sanitize_finite(v, allow_none=True) for v in values]
+    n_failed = sum(v is None for v in sanitized)
+    return sanitized, n_failed
 
 
 def _text(value):
@@ -98,9 +140,16 @@ def _validate_mark(mark, keys):
         validate_image_mark(mark)
         return
     allowed = {"type", "keys", "group", "style", "x", "y", "x1", "y1", "x2", "y2",
-               "width", "height", "rx", "ry", "radius", "points", "text", "anchor", "shape", "value", "size_value"}
+               "width", "height", "rx", "ry", "radius", "points", "text", "anchor", "shape",
+               "value", "size_value", "clipped", "ci_lower", "ci_upper"}
     if set(mark) - allowed or not isinstance(mark.get("keys"), list) or any(key not in keys for key in mark["keys"]):
         raise ValueError("plot_mark_source_key_invalid")
+    if "clipped" in mark and type(mark["clipped"]) is not bool:
+        raise ValueError("plot_mark_clipped_invalid")
+    ci_lower = finite_number(mark["ci_lower"]) if "ci_lower" in mark else None
+    ci_upper = finite_number(mark["ci_upper"]) if "ci_upper" in mark else None
+    if ci_lower is not None and ci_upper is not None and ci_lower > ci_upper:
+        raise ValueError("plot_mark_ci_bounds_invalid")
     if not isinstance(mark.get("group"), str):
         raise ValueError("plot_mark_group_required")
     kind = mark["type"]
@@ -144,11 +193,58 @@ def _validate_mark(mark, keys):
         raise ValueError("plot_mark_dash_invalid")
 
 
+def _validate_epistemic_fields(value):
+    if "epistemic_status" in value and value["epistemic_status"] not in EPISTEMIC_STATUSES:
+        raise ValueError("plot_epistemic_status_invalid")
+    if "evidence_level" in value and value["evidence_level"] not in EVIDENCE_LEVELS:
+        raise ValueError("plot_evidence_level_invalid")
+    for count_key in ("biological_unit_count", "observation_count", "tested_universe_size", "n_failed"):
+        if count_key in value and value[count_key] is not None:
+            count_val = value[count_key]
+            if type(count_val) is not int or count_val < 0:
+                raise ValueError("plot_epistemic_count_invalid")
+    if "reference_group" in value and value["reference_group"] is not None and not _text(value["reference_group"]):
+        raise ValueError("plot_reference_group_invalid")
+    if "clinical_release_allowed" in value and value["clinical_release_allowed"] is not False:
+        raise ValueError("plot_clinical_release_forbidden")
+    if "clipping_disclosure" in value and value["clipping_disclosure"] is not None:
+        clip = value["clipping_disclosure"]
+        if isinstance(clip, dict):
+            if set(clip) - {"n_clipped", "floor", "ceiling", "note"}:
+                raise ValueError("plot_clipping_disclosure_invalid")
+            if "n_clipped" in clip and (type(clip["n_clipped"]) is not int or clip["n_clipped"] < 0):
+                raise ValueError("plot_clipping_disclosure_invalid")
+            for bound_key in ("floor", "ceiling"):
+                if bound_key in clip:
+                    finite_number(clip[bound_key], allow_none=True)
+            if "note" in clip and not _text(clip["note"]):
+                raise ValueError("plot_clipping_disclosure_invalid")
+        elif not _text(clip):
+            raise ValueError("plot_clipping_disclosure_invalid")
+    if "subsampling_disclosure" in value and value["subsampling_disclosure"] is not None:
+        sub = value["subsampling_disclosure"]
+        if isinstance(sub, dict):
+            if not {"n_shown", "n_total"} <= set(sub) or set(sub) - {"n_shown", "n_total", "seed", "method", "strata"}:
+                raise ValueError("plot_subsampling_disclosure_invalid")
+            if type(sub["n_shown"]) is not int or sub["n_shown"] < 0 or type(sub["n_total"]) is not int or sub["n_total"] < 1 or sub["n_shown"] > sub["n_total"]:
+                raise ValueError("plot_subsampling_disclosure_invalid")
+            if "seed" in sub and sub["seed"] is not None and type(sub["seed"]) is not int:
+                raise ValueError("plot_subsampling_disclosure_invalid")
+            for text_key in ("method", "strata"):
+                if text_key in sub and not _text(sub[text_key]):
+                    raise ValueError("plot_subsampling_disclosure_invalid")
+        elif not _text(sub):
+            raise ValueError("plot_subsampling_disclosure_invalid")
+
+
 def validate_panel(value):
     fields = {"id", "capability", "title", "entity_kind", "axes", "rows", "marks", "x_categories", "y_categories",
               "color_scale", "size_scale", "reference_lines", "annotations", "availability", "coverage", "limitations"}
-    if not isinstance(value, dict) or set(value) != fields or not _ID.fullmatch(value.get("id", "")) or not _ID.fullmatch(value.get("capability", "")):
+    if (not isinstance(value, dict) or not fields <= set(value)
+            or (set(value) - fields - OPTIONAL_EPISTEMIC_FIELDS)
+            or not _ID.fullmatch(value.get("id", "")) or not _ID.fullmatch(value.get("capability", ""))):
         raise ValueError("plot_panel_fields_or_identity_invalid")
+    _validate_epistemic_fields(value)
     if not _text(value["title"]) or not _text(value["entity_kind"]):
         raise ValueError("plot_panel_meaning_required")
     if set(value["axes"]) != {"x", "y"}:
@@ -188,12 +284,16 @@ def validate_panel(value):
     if scale is not None:
         if not isinstance(scale, dict) or set(scale) != {"label", "unit", "palette", "domain", "center"} or not all(_text(scale[k]) for k in ("label", "unit", "palette")):
             raise ValueError("plot_color_scale_invalid")
-        if scale["palette"] not in {"viridis", "magma", "RdBu_r", "coolwarm", "diverging", "OkabeIto", "okabe_ito"}:
+        if scale["palette"] not in _ALLOWED_PANEL_PALETTES:
             raise ValueError("plot_palette_unsupported")
         domain = scale["domain"]
         if not isinstance(domain, list) or len(domain) != 2 or finite_number(domain[0]) > finite_number(domain[1]):
             raise ValueError("plot_color_domain_invalid")
-        if scale["center"] is not None and (scale["center"] != 0 or not math.isclose(-domain[0], domain[1], rel_tol=1e-10, abs_tol=1e-12)):
+        diverging = scale["palette"] not in {"OkabeIto", "okabe_ito"} and is_diverging(scale["palette"])
+        if diverging:
+            if isinstance(scale["center"], bool) or scale["center"] != 0 or not math.isclose(-domain[0], domain[1], rel_tol=1e-10, abs_tol=1e-12):
+                raise ValueError("plot_diverging_scale_must_be_symmetric_at_zero")
+        elif scale["center"] is not None:
             raise ValueError("plot_diverging_scale_must_be_symmetric_at_zero")
         for mark in marks:
             if mark.get("value") is not None and not domain[0] <= mark["value"] <= domain[1]:
@@ -225,7 +325,12 @@ def validate_panel(value):
 
 
 def panel(capability, title, rows, *, axes, marks=None, x_categories=None, y_categories=None,
-          color_scale=None, size_scale=None, reference_lines=(), annotations=(), limitations=(), panel_id=None):
+          color_scale=None, size_scale=None, reference_lines=(), annotations=(), limitations=(), panel_id=None,
+          epistemic_status=None, evidence_level=None, biological_unit_count=None, observation_count=None,
+          tested_universe_size=None, reference_group=None, clinical_release_allowed=False,
+          clipping_disclosure=None, subsampling_disclosure=None, n_failed=None):
+    if clinical_release_allowed is not False:
+        raise ValueError("plot_clinical_release_forbidden")
     rows = list(rows)
     kinds = {r["entity_kind"] for r in rows}
     marks = point_marks(rows) if marks is None else list(marks)
@@ -237,7 +342,22 @@ def panel(capability, title, rows, *, axes, marks=None, x_categories=None, y_cat
             {"status": "unavailable", "reason": "No plottable saved coordinates; retained row reasons explain each missing value."},
         "coverage": {"source_rows": len(rows), "coordinate_rows": sum(r["x"] is not None and r["y"] is not None for r in rows),
                      "missing_rows": sum(r["status"] == "excluded" for r in rows), "mark_count": len(marks), "truncated": False},
-        "limitations": list(limitations)}
+        "limitations": list(limitations),
+        "clinical_release_allowed": False}
+    optional_values = {
+        "epistemic_status": epistemic_status,
+        "evidence_level": evidence_level,
+        "biological_unit_count": biological_unit_count,
+        "observation_count": observation_count,
+        "tested_universe_size": tested_universe_size,
+        "reference_group": reference_group,
+        "clipping_disclosure": deepcopy(clipping_disclosure),
+        "subsampling_disclosure": deepcopy(subsampling_disclosure),
+        "n_failed": n_failed,
+    }
+    for opt_key, opt_val in optional_values.items():
+        if opt_val is not None:
+            value[opt_key] = opt_val
     return validate_panel(value)
 
 
@@ -311,8 +431,20 @@ def distribution_summary(values, *, bandwidth=None, grid_size=64):
 
 
 def matrix_panel(capability, title, values, row_ids, column_ids, *, unit, transform="identity",
-                 row_metadata=None, column_metadata=None, cluster=False, diverging=False, details=None):
+                 row_metadata=None, column_metadata=None, cluster=False, diverging=False, details=None,
+                 palette=None, epistemic_status=None, evidence_level=None, biological_unit_count=None,
+                 observation_count=None, tested_universe_size=None, reference_group=None,
+                 clinical_release_allowed=False, clipping_disclosure=None, subsampling_disclosure=None,
+                 n_failed=None):
     import numpy as np
+    if palette is not None:
+        chosen_palette = resolve_palette_name(palette)
+        if chosen_palette == "OkabeIto":
+            raise ValueError("plot_palette_unsupported")
+        if is_diverging(chosen_palette):
+            diverging = True
+    else:
+        chosen_palette = "RdBu_r" if diverging else "viridis"
     require_unique(row_ids, "matrix_rows"); require_unique(column_ids, "matrix_columns")
     if not row_ids or not column_ids or len(row_ids) * len(column_ids) > MAX_MATRIX_VALUES:
         raise ValueError("matrix_exceeds_declared_plot_budget")
@@ -421,10 +553,179 @@ def matrix_panel(capability, title, values, row_ids, column_ids, *, unit, transf
     if diverging:
         maximum = max(abs(lo), abs(hi)) or 1.
         lo, hi = -maximum, maximum
+    if palette is None:
+        chosen_palette = "RdBu_r" if diverging else "viridis"
     return panel(capability, title, rows,
         axes={"x": {"label": "Samples / groups", "unit": "column", "transform": "categorical"},
               "y": {"label": "Features", "unit": "row", "transform": "categorical"}}, marks=marks,
         x_categories=[column_ids[i] for i in corder], y_categories=[row_ids[i] for i in rorder],
         color_scale={"label": "Displayed " + unit, "unit": "row z-score" if "zscore" in transform else unit,
-                     "palette": "RdBu_r" if diverging else "viridis", "domain": [lo, hi], "center": 0 if diverging else None},
-        annotations=annotations, limitations=["Missing matrix values remain missing; display transforms are not new inference."])
+                     "palette": chosen_palette, "domain": [lo, hi], "center": 0 if diverging else None},
+        annotations=annotations, limitations=["Missing matrix values remain missing; display transforms are not new inference."],
+        epistemic_status=epistemic_status, evidence_level=evidence_level,
+        biological_unit_count=biological_unit_count, observation_count=observation_count,
+        tested_universe_size=tested_universe_size, reference_group=reference_group,
+        clinical_release_allowed=clinical_release_allowed, clipping_disclosure=clipping_disclosure,
+        subsampling_disclosure=subsampling_disclosure, n_failed=n_failed)
+
+
+def interval_marks(x, y, lower, upper, *, keys=(), group="", orientation="vertical",
+                   color=OKABE_ITO[0], cap_half_width=0.12, point_radius=4.0, shape="circle",
+                   stroke_width=1.5, opacity=1.0):
+    """Composable confidence/credible interval marks built strictly from _MARKS primitives."""
+    x_val = finite_number(x)
+    y_val = finite_number(y)
+    lo_val = finite_number(lower)
+    hi_val = finite_number(upper)
+    if lo_val > hi_val:
+        raise ValueError("plot_mark_ci_bounds_invalid")
+    cap = finite_number(cap_half_width)
+    if orientation not in {"vertical", "horizontal"}:
+        raise ValueError("interval_orientation_invalid")
+    key_list = list(keys)
+    line_style = {"stroke": color, "stroke_width": finite_number(stroke_width), "opacity": finite_number(opacity)}
+    marks = []
+    if orientation == "vertical":
+        marks.append({"type": "line", "keys": key_list, "group": group, "x1": x_val, "y1": lo_val, "x2": x_val, "y2": hi_val, "style": dict(line_style)})
+        if cap > 0:
+            marks.append({"type": "line", "keys": key_list, "group": group, "x1": x_val - cap, "y1": lo_val, "x2": x_val + cap, "y2": lo_val, "style": dict(line_style)})
+            marks.append({"type": "line", "keys": key_list, "group": group, "x1": x_val - cap, "y1": hi_val, "x2": x_val + cap, "y2": hi_val, "style": dict(line_style)})
+    else:
+        marks.append({"type": "line", "keys": key_list, "group": group, "x1": lo_val, "y1": y_val, "x2": hi_val, "y2": y_val, "style": dict(line_style)})
+        if cap > 0:
+            marks.append({"type": "line", "keys": key_list, "group": group, "x1": lo_val, "y1": y_val - cap, "x2": lo_val, "y2": y_val + cap, "style": dict(line_style)})
+            marks.append({"type": "line", "keys": key_list, "group": group, "x1": hi_val, "y1": y_val - cap, "x2": hi_val, "y2": y_val + cap, "style": dict(line_style)})
+    if point_radius > 0:
+        marks.append({"type": "point", "keys": key_list, "group": group, "x": x_val, "y": y_val,
+                      "radius": finite_number(point_radius), "shape": shape, "style": {"fill": color, "stroke": color, "opacity": finite_number(opacity)}})
+    return marks
+
+
+def forest_marks(y, estimate, ci_lower, ci_upper, *, keys=(), group="", weight=1.0, max_radius=8.0,
+                 color=OKABE_ITO[0], is_pooled=False, shape="square", half_height=0.28):
+    """Composable forest-plot study square/CI or pooled diamond built from _MARKS primitives."""
+    y_val = finite_number(y)
+    est = finite_number(estimate)
+    lo = finite_number(ci_lower)
+    hi = finite_number(ci_upper)
+    if lo > hi:
+        raise ValueError("plot_mark_ci_bounds_invalid")
+    key_list = list(keys)
+    if is_pooled:
+        hh = finite_number(half_height)
+        return [{
+            "type": "polygon",
+            "keys": key_list,
+            "group": group,
+            "points": [[lo, y_val], [est, y_val + hh], [hi, y_val], [est, y_val - hh]],
+            "style": {"fill": color, "stroke": color, "stroke_width": 1.2, "opacity": 0.9},
+        }]
+    w = max(0.05, min(1.0, finite_number(weight)))
+    radius = max(2.0, finite_number(max_radius) * math.sqrt(w))
+    return interval_marks(est, y_val, lo, hi, keys=key_list, group=group, orientation="horizontal",
+                          color=color, cap_half_width=0.14, point_radius=radius, shape=shape)
+
+
+def beeswarm_marks(items, *, radius=3.0, bin_width=None, max_offset=0.35, color=None):
+    """Deterministic collision-free horizontal offsets around categorical x centers."""
+    if not items:
+        return []
+    prepared = []
+    for idx, item in enumerate(items):
+        x0 = finite_number(item["x"])
+        y0 = finite_number(item["y"])
+        prepared.append((idx, x0, y0, item))
+    y_vals = [p[2] for p in prepared]
+    span = max(y_vals) - min(y_vals) or 1.0
+    bw = finite_number(bin_width) if bin_width is not None else span / 18.0
+    if bw <= 0:
+        bw = span / 18.0 or 0.1
+    by_group_bin = {}
+    for idx, x0, y0, item in sorted(prepared, key=lambda t: (t[1], t[2], t[0])):
+        b = int(math.floor(y0 / bw))
+        by_group_bin.setdefault((round(x0, 9), b), []).append((idx, x0, y0, item))
+    marks = [None] * len(prepared)
+    for (_gx, _b), bucket in by_group_bin.items():
+        n = len(bucket)
+        step = min(0.08, (2.0 * max_offset) / max(1, n))
+        for pos, (idx, x0, y0, item) in enumerate(bucket):
+            rank = (pos + 1) // 2 * (1 if pos % 2 == 1 else -1) if pos > 0 else 0
+            dx = max(-max_offset, min(max_offset, rank * step))
+            mark = {
+                "type": "point",
+                "keys": list(item.get("keys", ())),
+                "group": item.get("group", ""),
+                "x": x0 + dx,
+                "y": y0,
+                "radius": finite_number(item.get("radius", radius)),
+            }
+            if "shape" in item:
+                mark["shape"] = item["shape"]
+            if "value" in item:
+                mark["value"] = item["value"]
+            if "style" in item:
+                mark["style"] = dict(item["style"])
+            elif color is not None:
+                mark["style"] = {"fill": color}
+            marks[idx] = mark
+    return marks
+
+
+def sankey_flow_marks(nodes, flows, *, opacity=0.45, steps=16):
+    """Composable Sankey nodes (rect + text) and Bezier ribbon polygons from _MARKS primitives."""
+    if isinstance(steps, bool) or not isinstance(steps, int):
+        raise ValueError("plot_sankey_steps_must_be_int")
+    node_map = {}
+    marks = []
+    for node in nodes:
+        nid = node["id"]
+        x = finite_number(node["x"])
+        y = finite_number(node["y"])
+        w = finite_number(node["width"])
+        h = finite_number(node["height"])
+        color = node.get("color", OKABE_ITO[0])
+        group = node.get("group", str(nid))
+        keys = list(node.get("keys", ()))
+        node_map[nid] = (x, y, w, h, color)
+        marks.append({
+            "type": "rect", "keys": keys, "group": group,
+            "x": x, "y": y, "width": w, "height": h,
+            "style": {"fill": color, "stroke": color, "stroke_width": 0.5, "opacity": 0.9},
+        })
+        if node.get("label"):
+            marks.append({
+                "type": "text", "keys": keys, "group": group,
+                "x": x + w + 0.05, "y": y + h / 2.0,
+                "text": str(node["label"]), "anchor": "start",
+                "style": {"fill": "#1F2937"},
+            })
+    n_steps = max(4, steps)
+    for flow in flows:
+        sx, sy, sw, _sh, scolor = node_map[flow["source"]]
+        tx, ty, _tw, _th, _tcolor = node_map[flow["target"]]
+        sy0 = finite_number(flow["source_y0"])
+        sy1 = finite_number(flow["source_y1"])
+        ty0 = finite_number(flow["target_y0"])
+        ty1 = finite_number(flow["target_y1"])
+        x0 = sx + sw
+        x1 = tx
+        cx = 0.5 * (x0 + x1)
+        top_curve = []
+        bot_curve = []
+        for i in range(n_steps + 1):
+            t = i / n_steps
+            u = 1.0 - t
+            bx = u**3 * x0 + 3 * u**2 * t * cx + 3 * u * t**2 * cx + t**3 * x1
+            by_top = u**3 * sy1 + 3 * u**2 * t * sy1 + 3 * u * t**2 * ty1 + t**3 * ty1
+            by_bot = u**3 * sy0 + 3 * u**2 * t * sy0 + 3 * u * t**2 * ty0 + t**3 * ty0
+            top_curve.append([bx, by_top])
+            bot_curve.append([bx, by_bot])
+        ribbon_points = top_curve + list(reversed(bot_curve))
+        marks.append({
+            "type": "polygon",
+            "keys": list(flow.get("keys", ())),
+            "group": flow.get("group", f"{flow['source']}->{flow['target']}"),
+            "points": ribbon_points,
+            "style": {"fill": flow.get("color", scolor), "stroke": "none", "opacity": finite_number(opacity)},
+        })
+    return marks

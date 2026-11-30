@@ -14,10 +14,13 @@ from collections import defaultdict
 import hashlib
 import json
 import math
+import random
 from statistics import median
 
+from .plot_palettes import OTHER_COLOR, OTHER_LABEL, collapse_categories
 from .scientific_plot_contract import (
     distribution_summary,
+    finite_number,
     line_mark,
     matrix_panel,
     panel,
@@ -27,8 +30,11 @@ from .scientific_plot_contract import (
 )
 
 
-MAX_ROWS = 100_000
+MAX_ROWS = 200_000
 MAX_MATRIX_CELLS = 100_000
+LARGE_SCALE_POINT_THRESHOLD = 50_000
+LARGE_SCALE_TARGET_POINTS = 25_000
+LARGE_SCALE_SEED = 9445
 CELL_LIMITATION = "Cells are descriptive observations; cell counts do not establish independent biological replication."
 PLOTTING_LIMITATION = "Rendering fidelity and source membership do not establish biological validity."
 _SCALES = {
@@ -75,6 +81,9 @@ CAPABILITIES = {
     "ambient_rna_diagnostics": _spec(("observations", "entity_kind", "group_by", "method", "measurement", "unit", "measurement_definition", "bins"),
                                     ("bandwidth", "grid_size", "cutoffs", "embedding", "ambient_gene_profile", "correction"),
                                     "Saved ambient-RNA estimator score/fraction distributions and sample/batch summaries; optional actual saved depth, embedding, ambient-gene profile and pre/post-correction values. No estimation or decontamination."),
+    "scrna_clusterde": _spec(("method", "countsplit_applied", "clusterde_applied", "clusters", "markers"),
+                             ("epistemic_status", "n_cells", "n_donors", "null_contrast_scores", "target_contrast_scores", "fdr_alpha", "source_label"),
+                             "Post-clustering differential expression with strict anti-circularity gating (suppresses confirmatory significance badges unless ClusterDE or NB-countsplit is applied)."),
 }
 
 
@@ -224,8 +233,49 @@ def _density_options(data):
     return bandwidth, grid_size
 
 
+def _bio_units_from_records(records, *, entity_kind=None):
+    units = set()
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        for key in ("biological_unit_id", "donor_id", "donor"):
+            if rec.get(key):
+                units.add(str(rec[key]))
+                break
+        else:
+            if entity_kind in {"donor", "biological_unit"} and rec.get("id"):
+                units.add(str(rec["id"]))
+    return len(units)
+
+
+def _stratified_subsample(items, key_fn, *, threshold=LARGE_SCALE_POINT_THRESHOLD, target=LARGE_SCALE_TARGET_POINTS, seed=LARGE_SCALE_SEED):
+    n_total = len(items)
+    if n_total <= threshold:
+        return None
+    strata = defaultdict(list)
+    for idx, item in enumerate(items):
+        strata[str(key_fn(item))].append(idx)
+    rng = random.Random(seed)
+    chosen = set()
+    remainders = []
+    for stratum in sorted(strata):
+        members = strata[stratum]
+        exact = target * len(members) / n_total
+        take = min(len(members), max(1, int(math.floor(exact))))
+        picked = rng.sample(members, take)
+        chosen.update(picked)
+        remainders.append((exact - take, stratum, [m for m in members if m not in chosen]))
+    if len(chosen) < target:
+        pool = [m for _, _, rest in sorted(remainders, reverse=True) for m in rest]
+        extra = min(target - len(chosen), len(pool))
+        if extra > 0:
+            chosen.update(rng.sample(pool, extra))
+    return chosen
+
+
 def _distribution(capability, title, observations, *, kind, unit, transform="identity", entity_kind="cell",
-                  bandwidth=None, grid_size=64, references=(), annotations=(), details=None, panel_id=None):
+                  bandwidth=None, grid_size=64, references=(), annotations=(), details=None, panel_id=None,
+                  epistemic_status="descriptive", evidence_level="L1", biological_unit_count=None):
     """observations contain validated id, group, value and optional source/link/reason."""
     categories = list(dict.fromkeys(o["group"] for o in observations))
     groups = {g: i for i, g in enumerate(categories)}
@@ -290,12 +340,19 @@ def _distribution(capability, title, observations, *, kind, unit, transform="ide
     axes = _axes("Saved group", "category", title.split(" — ")[0], unit, "identity", transform)
     if kind == "ridge":
         axes = _axes(title.split(" — ")[0], unit, "Saved group; relative density height", "category", transform)
+    bio_count = biological_unit_count if biological_unit_count is not None else _bio_units_from_records([o.get("source", {}) for o in observations], entity_kind=entity_kind)
     return panel(capability, title, rows, axes=axes, marks=marks,
                  x_categories=categories if kind != "ridge" else None,
                  y_categories=categories if kind == "ridge" else None,
                  reference_lines=list(references), annotations=notes,
                  limitations=[CELL_LIMITATION if entity_kind == "cell" else "Displayed sample labels do not establish biological independence.", PLOTTING_LIMITATION],
-                 panel_id=panel_id)
+                 panel_id=panel_id,
+                 epistemic_status=epistemic_status,
+                 evidence_level=evidence_level,
+                 biological_unit_count=bio_count,
+                 observation_count=len(rows),
+                 n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                 clinical_release_allowed=False)
 
 
 _QC_METRICS = {"total_counts": ("Total counts", "count"), "n_genes_by_counts": ("Detected genes", "gene"),
@@ -356,7 +413,11 @@ def _qc(capability, data):
                                 axes=_axes(*_QC_METRICS[xmetric], *_QC_METRICS[ymetric]), marks=marks,
                                 color_scale=_color([c["pct_counts_mt"] for c in cells], "Saved mitochondrial percentage", "percent"),
                                 reference_lines=references, annotations=[counts, source, "Triangles denote saved excluded cells; retained and excluded cells both remain visible."],
-                                limitations=[CELL_LIMITATION, PLOTTING_LIMITATION], panel_id=f"{capability}-{xmetric}-{ymetric}"))
+                                limitations=[CELL_LIMITATION, PLOTTING_LIMITATION], panel_id=f"{capability}-{xmetric}-{ymetric}",
+                                epistemic_status="descriptive", evidence_level="L1",
+                                biological_unit_count=0, observation_count=len(rows),
+                                n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                                clinical_release_allowed=False))
         return panels
     bandwidth, grid_size = _density_options(data)
     kind = "violin" if capability == "qc_violins" else "ridge"
@@ -447,7 +508,11 @@ def _histogram(capability, title, observations, *, edges, unit, transform="ident
              "Groups use overlaid full-width transparent bars, not narrow side-by-side mini-bars.", *annotations]
     return panel(capability, title, rows, axes=_axes(title, unit, f"Number of {entity_kind} observations", "count", transform),
                  marks=marks, reference_lines=list(references), annotations=notes,
-                 limitations=[CELL_LIMITATION if entity_kind == "cell" else "Sample/donor observation counts alone do not establish independent replication.", PLOTTING_LIMITATION, *limitations], panel_id=panel_id)
+                 limitations=[CELL_LIMITATION if entity_kind == "cell" else "Sample/donor observation counts alone do not establish independent replication.", PLOTTING_LIMITATION, *limitations], panel_id=panel_id,
+                 epistemic_status="descriptive", evidence_level="L1",
+                 biological_unit_count=_bio_units_from_records([o.get("source", {}) for o in observations], entity_kind=entity_kind),
+                 observation_count=len(rows), n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                 clinical_release_allowed=False)
 
 
 def _depth(capability, data):
@@ -490,7 +555,11 @@ def _depth(capability, data):
                   axes=_axes("Library depth", "count", "Fraction at or below depth", "fraction", transform),
                   marks=marks, reference_lines=references,
                   annotations=["Right-continuous ECDF: tied values share count(value <= x) / finite group n; missing values remain rows outside that denominator."],
-                  limitations=[CELL_LIMITATION if entity_kind == "cell" else "Independent biological replication is not inferred from sample IDs.", PLOTTING_LIMITATION])]
+                  limitations=[CELL_LIMITATION if entity_kind == "cell" else "Independent biological replication is not inferred from sample IDs.", PLOTTING_LIMITATION],
+                  epistemic_status="descriptive", evidence_level="L1",
+                  biological_unit_count=_bio_units_from_records([o.get("source", {}) for o in observations], entity_kind=entity_kind),
+                  observation_count=len(rows), n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                  clinical_release_allowed=False)]
 
 
 def _expression_distributions(capability, data):
@@ -550,7 +619,10 @@ def _doublet(capability, data):
     density_marks.extend(_point(r, radius=2) for r in density_rows if r["x"] is not None)
     density = panel(capability, "Saved doublet-score KDE and observation rug", density_rows,
                     axes=_axes("Saved doublet score", data["score_unit"], "Probability density", f"1/{data['score_unit']}"),
-                    marks=density_marks, reference_lines=references, annotations=notes, limitations=[CELL_LIMITATION, PLOTTING_LIMITATION], panel_id=f"{capability}-density")
+                    marks=density_marks, reference_lines=references, annotations=notes, limitations=[CELL_LIMITATION, PLOTTING_LIMITATION], panel_id=f"{capability}-density",
+                    epistemic_status="exploratory", evidence_level="L1",
+                    biological_unit_count=_bio_units_from_records(cells), observation_count=len(density_rows),
+                    n_failed=sum(1 for r in density_rows if r["status"] == "excluded"), clinical_release_allowed=False)
     rows, marks = [], []
     for c, o in zip(cells, observations):
         reason = "Saved score or embedding coordinate is missing." if c["x"] is None or c["y"] is None or c["score"] is None else None
@@ -561,7 +633,10 @@ def _doublet(capability, data):
     embedding = panel(capability, f"{data['embedding_name']} — saved doublet calls", rows,
                       axes=_axes(f"{data['embedding_name']} 1", "embedding_coordinate", f"{data['embedding_name']} 2", "embedding_coordinate"),
                       marks=marks, color_scale=_color(values, "Saved doublet score", data["score_unit"]),
-                      annotations=[*notes, "Triangle = saved predicted_doublet; circle = other cell."], limitations=[CELL_LIMITATION, PLOTTING_LIMITATION], panel_id=f"{capability}-embedding")
+                      annotations=[*notes, "Triangle = saved predicted_doublet; circle = other cell."], limitations=[CELL_LIMITATION, PLOTTING_LIMITATION], panel_id=f"{capability}-embedding",
+                      epistemic_status="exploratory", evidence_level="L1",
+                      biological_unit_count=_bio_units_from_records(cells), observation_count=len(rows),
+                      n_failed=sum(1 for r in rows if r["status"] == "excluded"), clinical_release_allowed=False)
     return [histogram, density, embedding]
 
 
@@ -592,7 +667,11 @@ def _hvg(capability, data):
     return [panel(capability, "Saved HVG mean–variance/dispersion", rows,
                   axes=_axes("Saved mean expression", data["mean_unit"], data["statistic"], data["statistic_unit"], xtransform, ytransform), marks=marks,
                   annotations=[f"Saved method: {data['method']}; layer: {data['layer']}.", "highly_variable flags and variance/dispersion values are saved inputs, not recomputed or invented."],
-                  limitations=[PLOTTING_LIMITATION])]
+                  limitations=[PLOTTING_LIMITATION],
+                  epistemic_status="exploratory", evidence_level="L1",
+                  biological_unit_count=0, observation_count=len(rows),
+                  tested_universe_size=len(genes), n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                  clinical_release_allowed=False)]
 
 
 def _scree(capability, data):
@@ -630,7 +709,10 @@ def _scree(capability, data):
         marks.append(line_mark([[q["x"], q["y"]] for q in contiguous], keys=[q["key"] for q in contiguous], group="Saved PCs"))
     return [panel(capability, "Saved single-cell PCA explained variance", rows,
                   axes=_axes("Principal component", "component_index", "Explained variance", "percent", "identity", "fraction_to_percent" if maximum == 1 else "identity"),
-                  marks=marks, annotations=["Only saved explained-variance contributions are plotted; no elbow threshold or retained-PC choice is inferred."], limitations=[CELL_LIMITATION, PLOTTING_LIMITATION])]
+                  marks=marks, annotations=["Only saved explained-variance contributions are plotted; no elbow threshold or retained-PC choice is inferred."], limitations=[CELL_LIMITATION, PLOTTING_LIMITATION],
+                  epistemic_status="exploratory", evidence_level="L1",
+                  biological_unit_count=0, observation_count=len(rows),
+                  n_failed=sum(1 for r in rows if r["status"] == "excluded"), clinical_release_allowed=False)]
 
 
 def _integration(capability, data):
@@ -672,7 +754,10 @@ def _integration(capability, data):
             panels.append(panel(capability, f"{stage.title()} integration — {grouping}", rows,
                                 axes=_axes(f"{data['embedding_name']} 1", "embedding_coordinate", f"{data['embedding_name']} 2", "embedding_coordinate"), marks=marks,
                                 annotations=[f"Saved method: {data[f'{stage}_method']}.", "Before/after source membership is keyed by the same explicit cell ID; embeddings are not aligned or recomputed."],
-                                limitations=[CELL_LIMITATION, "Visual mixing alone does not establish successful integration or biological conservation.", PLOTTING_LIMITATION], panel_id=f"{capability}-{stage}-{grouping}"))
+                                limitations=[CELL_LIMITATION, "Visual mixing alone does not establish successful integration or biological conservation.", PLOTTING_LIMITATION], panel_id=f"{capability}-{stage}-{grouping}",
+                                epistemic_status="exploratory", evidence_level="L1",
+                                biological_unit_count=_bio_units_from_records(cells), observation_count=len(rows),
+                                n_failed=sum(1 for r in rows if r["status"] == "excluded"), clinical_release_allowed=False))
     for suffix in ("asw", "lisi"):
         xfield, yfield = f"batch_{suffix}", f"cell_type_{suffix}"
         rows = [row(m["id"], m[xfield] if m[yfield] is not None else None, m[yfield] if m[xfield] is not None else None,
@@ -683,7 +768,10 @@ def _integration(capability, data):
                             axes=_axes(xfield, "silhouette" if suffix == "asw" else "inverse_simpson", yfield, "silhouette" if suffix == "asw" else "inverse_simpson"),
                             marks=[_point(r) for r in rows if r["x"] is not None and r["y"] is not None],
                             annotations=[f"{name}: {data['metric_definitions'][name]}" for name in (xfield, yfield)],
-                            limitations=["Metrics are actual saved inputs. No quality direction, rescaling, optimality or comparative benefit is inferred.", PLOTTING_LIMITATION], panel_id=f"{capability}-{suffix}"))
+                            limitations=["Metrics are actual saved inputs. No quality direction, rescaling, optimality or comparative benefit is inferred.", PLOTTING_LIMITATION], panel_id=f"{capability}-{suffix}",
+                            epistemic_status="descriptive", evidence_level="L2",
+                            biological_unit_count=_bio_units_from_records(cells), observation_count=len(rows),
+                            n_failed=sum(1 for r in rows if r["status"] == "excluded"), clinical_release_allowed=False))
     return panels
 
 
@@ -691,26 +779,58 @@ def _feature(capability, data):
     transform = _scale(data)
     _text(data["feature_id"], "feature_id")
     _text(data["embedding_name"], "embedding_name")
-    cells = _records(data, "cells", ("id", "x", "y", "value"), ("group",))
-    rows, marks, colors = [], [], []
-    for c in cells:
+    cells = _records(data, "cells", ("id", "x", "y", "value"), ("group", "sample", "donor", "biological_unit_id"))
+    raw_groups = [_text(c.get("group", "Expression"), "group") for c in cells]
+    collapsed = collapse_categories(raw_groups, max_categories=8) if len(set(raw_groups)) > 8 else None
+    mapped_groups = collapsed["mapped_values"] if collapsed else raw_groups
+    rows, valid_entries, colors = [], [], []
+    for c, disp_group in zip(cells, mapped_groups):
         x, y = _number(c["x"], "embedding x", nullable=True), _number(c["y"], "embedding y", nullable=True)
         value = _raw_expression_value(c["value"], data["source_scale"])
         color, reason = _display(value, transform)
         reason = reason or ("Saved embedding coordinate is missing." if x is None or y is None else None)
-        r = row(c["id"], x if not reason else None, y if not reason else None, entity_kind="cell", group=_text(c.get("group", "Expression"), "group"),
-                details={**c, "source_value": value, "display_value": color, "layer": data["layer"], "source_scale": data["source_scale"],
-                         "display_transform": transform, "feature_id": data["feature_id"]}, reason=reason)
+        details = {**c, "source_value": value, "display_value": color, "layer": data["layer"], "source_scale": data["source_scale"],
+                   "display_transform": transform, "feature_id": data["feature_id"]}
+        if collapsed:
+            details["original_group"] = c.get("group", "Expression")
+        r = row(c["id"], x if not reason else None, y if not reason else None, entity_kind="cell", group=disp_group,
+                details=details, reason=reason)
         rows.append(r)
         if not reason:
-            marks.append(_point(r, value=color))
+            valid_entries.append((r, color))
             colors.append(color)
+    chosen = _stratified_subsample(valid_entries, lambda item: (item[0]["details"].get("sample") or "", item[0]["group"]))
+    subsampling_disclosure = None
+    marks = []
+    for idx, (r, color) in enumerate(valid_entries):
+        if chosen is not None and idx not in chosen:
+            continue
+        marks.append(_point(r, value=color))
+    notes = [
+        f"Saved bounded layer: {data['layer']}; source scale/unit: {data['source_scale']} / {data['unit']}; display transform: {transform}.",
+        "Every source cell is retained; neither expression nor embedding is recomputed.",
+    ]
+    if chosen is not None:
+        subsampling_disclosure = {
+            "n_shown": len(marks),
+            "n_total": len(valid_entries),
+            "seed": LARGE_SCALE_SEED,
+            "method": "deterministic_stratified_subsampling",
+            "strata": "sample_by_group",
+        }
+        notes.append(f"Large-scale display: deterministic stratified subsampling selected {len(marks)} of {len(valid_entries)} finite cells (seed={LARGE_SCALE_SEED}).")
+    if collapsed:
+        notes.append(f"Collapsed {collapsed['collapsed_count']} minor groups into '{OTHER_LABEL}' ({OTHER_COLOR}).")
     color_unit = data["unit"] if transform == "identity" else f"{transform}({data['unit']})"
     return [panel(capability, f"{data['feature_id']} — {data['embedding_name']}", rows,
                   axes=_axes(f"{data['embedding_name']} 1", "embedding_coordinate", f"{data['embedding_name']} 2", "embedding_coordinate"), marks=marks,
                   color_scale=_color(colors, f"{data['feature_id']}; {transform} display", color_unit, diverging=data["source_scale"] == "scaled_expression"),
-                  annotations=[f"Saved bounded layer: {data['layer']}; source scale/unit: {data['source_scale']} / {data['unit']}; display transform: {transform}.", "Every source cell is retained; neither expression nor embedding is recomputed."],
-                  limitations=[CELL_LIMITATION, PLOTTING_LIMITATION])]
+                  annotations=notes,
+                  limitations=[CELL_LIMITATION, PLOTTING_LIMITATION],
+                  epistemic_status="exploratory", evidence_level="L1",
+                  biological_unit_count=_bio_units_from_records(cells), observation_count=len(rows),
+                  n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                  subsampling_disclosure=subsampling_disclosure, clinical_release_allowed=False)]
 
 
 def _ids(values, name):
@@ -776,12 +896,24 @@ def _marker(capability, data):
             mark["size_value"] = fraction
             marks.append(mark)
             means.append(color)
+    marker_notes = [
+        "Dot area is numerator / measured denominator; it is not raw count or percent.",
+        f"Threshold is applied to saved {data['source_scale']} values in layer {data['layer']} before the display transform.",
+        f"Denominator kind: {data['denominator_kind']}; exploratory cell-pooled aggregate without donor replication.",
+    ]
+    if len(groups) > 8:
+        collapsed = collapse_categories(groups, max_categories=8)
+        marker_notes.append(f"More than 8 groups present ({len(groups)} total); top-7 + 'Other' recommended for categorical palettes ({collapsed['collapsed_count']} minor groups).")
     return [panel(capability, "Saved marker expression / fraction dotplot", rows,
                   axes=_axes("Gene", "gene", "Saved group", "category"), marks=marks, x_categories=genes, y_categories=groups,
                   color_scale=_color(means, f"Mean expression ({transform} display)", data["unit"] if transform == "identity" else f"{transform}({data['unit']})", diverging=data["source_scale"] == "scaled_expression"),
                   size_scale={"label": f"Fraction strictly above {threshold:g} ({data['unit']})", "unit": "fraction", "domain": [0, 1], "max_radius": max_radius},
-                  annotations=["Dot area is numerator / measured denominator; it is not raw count or percent.", f"Threshold is applied to saved {data['source_scale']} values in layer {data['layer']} before the display transform."],
-                  limitations=[CELL_LIMITATION, "Aggregate dotplots are descriptive; no expression test is performed.", PLOTTING_LIMITATION])]
+                  annotations=marker_notes,
+                  limitations=[CELL_LIMITATION, "Aggregate dotplots are exploratory and descriptive; no expression test is performed.", PLOTTING_LIMITATION],
+                  epistemic_status="exploratory", evidence_level="L1",
+                  biological_unit_count=0, observation_count=len(rows),
+                  tested_universe_size=len(genes), n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                  clinical_release_allowed=False)]
 
 
 def _heatmap(capability, data):
@@ -803,7 +935,10 @@ def _heatmap(capability, data):
                           unit=data["unit"], transform=transform, row_metadata=data.get("row_metadata"), column_metadata=data.get("column_metadata"),
                           cluster=cluster, diverging=data["source_scale"] in ("scaled_expression", "module_score") or "zscore" in transform,
                           details={"source_scale": data["source_scale"], "layer": data["layer"], "row_entity_kind": "module" if module else "gene",
-                                   "score_definition": data.get("score_definition"), "measurement_kind": "module_score" if module else "expression"})
+                                   "score_definition": data.get("score_definition"), "measurement_kind": "module_score" if module else "expression"},
+                          epistemic_status="descriptive", evidence_level="L1",
+                          biological_unit_count=0, observation_count=len(rows) * len(columns),
+                          tested_universe_size=len(rows), clinical_release_allowed=False)
     result["annotations"].append(f"Source layer: {data['layer']}; source scale: {data['source_scale']}; display transform: {transform}.")
     if module:
         result["annotations"].append(f"Module scores are not expression: {data['score_definition']}")
@@ -991,7 +1126,12 @@ def _donor_composition(capability, data):
                             annotations=[f"Biological unit: {data['biological_unit']}; denominator population: {data['denominator_kind']}.", "Each point retains numerator/denominator cell IDs. Summary boxes/intervals and pairing are shown only if explicitly saved.",
                                          *[f"{condition}: n={sum(c['condition'] == condition and c['numerator'] is not None for c in subset)} finite {data['biological_unit']} compositions." for condition in conditions], *summary_notes],
                             limitations=["No composition significance test or uncertainty estimate is computed; donor count, not cell count, determines biological replication.", PLOTTING_LIMITATION],
-                            panel_id=_panel_id(capability, celltype)))
+                            panel_id=_panel_id(capability, celltype),
+                            epistemic_status="descriptive", evidence_level="L1",
+                            biological_unit_count=len({c[unit_field] for c in subset}),
+                            observation_count=len(subset),
+                            n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                            clinical_release_allowed=False))
     return panels
 
 
@@ -1001,22 +1141,38 @@ def _batch_composition(capability, data):
     records = _composition_records(data)
     _unique_values([(c["batch"], c["cell_type"]) for c in records], "batch/cell-type identities")
     batches = list(dict.fromkeys(c["batch"] for c in records))
+    raw_cell_types = [c["cell_type"] for c in records]
+    collapsed = collapse_categories(raw_cell_types, max_categories=8) if len(set(raw_cell_types)) > 8 else None
+    mapped_lookup = dict(zip(raw_cell_types, collapsed["mapped_values"], strict=True)) if collapsed else {}
     rows, marks, totals = [], [], defaultdict(float)
     for c in records:
         value = None if c["numerator"] is None else (c["numerator"] if data["unit"] == "count" else c["numerator"] / c["denominator"] * (100 if data["unit"] == "percent" else 1))
         x, baseline = batches.index(c["batch"]), totals[c["batch"]]
+        disp_group = mapped_lookup.get(c["cell_type"], c["cell_type"])
+        details = {**c, "display_value": value, "denominator_kind": data["denominator_kind"]}
+        if collapsed:
+            details["original_cell_type"] = c["cell_type"]
         r = row(c["id"], x if value is not None else None, baseline + value / 2 if value is not None else None,
-                entity_kind="cell_type", group=c["cell_type"], details={**c, "display_value": value, "denominator_kind": data["denominator_kind"]},
+                entity_kind="cell_type", group=disp_group, details=details,
                 reason="Saved composition numerator is unavailable; no count/fraction is invented." if value is None else None,
                 link={"kind": "cell_type", "id": c["cell_type"]})
         rows.append(r)
         if value is not None:
-            marks.append({"type": "rect", "x": x - .35, "y": baseline, "width": .7, "height": value, "keys": [r["key"]], "group": c["cell_type"]})
+            mark = {"type": "rect", "x": x - .35, "y": baseline, "width": .7, "height": value, "keys": [r["key"]], "group": disp_group}
+            if collapsed:
+                mark["style"] = {"fill": collapsed["color_map"][disp_group]}
+            marks.append(mark)
             totals[c["batch"]] += value
+    notes = [f"Denominator population: {data['denominator_kind']}; exact membership retained per segment.", "Stacked bars show only saved categories; unassigned/missing categories are not fabricated or renormalized."]
+    if collapsed:
+        notes.append(f"Collapsed {collapsed['collapsed_count']} minor cell types into '{OTHER_LABEL}' ({OTHER_COLOR}).")
     return [panel(capability, "Within-batch descriptive cell-type composition", rows,
                   axes=_axes("Saved batch", "category", f"Cell-type composition ({data['unit']})", data["unit"]), marks=marks, x_categories=batches,
-                  annotations=[f"Denominator population: {data['denominator_kind']}; exact membership retained per segment.", "Stacked bars show only saved categories; unassigned/missing categories are not fabricated or renormalized."],
-                  limitations=[CELL_LIMITATION, "Pooled batch composition is descriptive and cannot establish a donor-level condition effect.", PLOTTING_LIMITATION])]
+                  annotations=notes,
+                  limitations=[CELL_LIMITATION, "Pooled batch composition is descriptive and cannot establish a donor-level condition effect.", PLOTTING_LIMITATION],
+                  epistemic_status="descriptive", evidence_level="L1",
+                  biological_unit_count=0, observation_count=len(rows),
+                  n_failed=sum(1 for r in rows if r["status"] == "excluded"), clinical_release_allowed=False)]
 
 
 def _classifier(capability, data):
@@ -1074,7 +1230,10 @@ def _embedding_density(capability, data):
                   color_scale=_color([len(v) for v in grouped.values()], "Cells per exact rectangular bin", "count"),
                   annotations=[f"Grid: {nx} × {ny}; x range [{xmin:g}, {xmax:g}]; y range [{ymin:g}, {ymax:g}]. All finite source points are binned exactly once; no sampling.",
                                "Labels are arithmetic coordinate centroids of the displayed saved groups (descriptive only). Every bin and centroid retains exact source selection keys."],
-                  limitations=[CELL_LIMITATION, "Embedding-coordinate density and centroids depend on the saved embedding and are not biological distances or inferred cell types.", PLOTTING_LIMITATION])]
+                  limitations=[CELL_LIMITATION, "Embedding-coordinate density and centroids depend on the saved embedding and are not biological distances or inferred cell types.", PLOTTING_LIMITATION],
+                  epistemic_status="exploratory", evidence_level="L1",
+                  biological_unit_count=_bio_units_from_records(cells), observation_count=len(rows),
+                  n_failed=sum(1 for r in rows if r["status"] == "excluded"), clinical_release_allowed=False)]
 
 
 def _embedding_context(data):
@@ -1094,30 +1253,64 @@ def _embedding_context(data):
         raise ValueError("Saved embedding configuration must contain finite JSON metadata") from error
     if len(encoded.encode()) > 3000:
         raise ValueError("Saved embedding configuration exceeds the bounded metadata budget")
-    cells = _records(data, "cells", ("id", "x", "y", "group"), ("sample", "batch", "cell_type"))
+    cells = _records(data, "cells", ("id", "x", "y", "group"), ("sample", "batch", "cell_type", "donor", "biological_unit_id"))
+    raw_groups = [_text(cell["group"], "saved embedding group") for cell in cells]
+    collapsed = collapse_categories(raw_groups, max_categories=8) if len(set(raw_groups)) > 8 else None
+    mapped_groups = collapsed["mapped_values"] if collapsed else raw_groups
     rows = []
-    for index, cell in enumerate(cells):
+    for index, (cell, disp_group) in enumerate(zip(cells, mapped_groups)):
         x = _number(cell["x"], "saved embedding x", nullable=True)
         y = _number(cell["y"], "saved embedding y", nullable=True)
         reason = "Saved embedding coordinate is missing; no coordinate is inferred." if x is None or y is None else None
         details = {**cell, "embedding_method": method, "representation": representation}
+        if collapsed:
+            details["original_group"] = cell["group"]
         if index == 0:
             details["source_configuration"] = configuration
         rows.append(row(cell["id"], x if not reason else None, y if not reason else None,
-                        entity_kind="cell", group=_text(cell["group"], "saved embedding group"), details=details, reason=reason))
+                        entity_kind="cell", group=disp_group, details=details, reason=reason))
     axes = _axes(f"{method} 1", "embedding_coordinate", f"{method} 2", "embedding_coordinate")
     annotations = [f"Saved embedding method: {method}; source representation: {representation}.",
                    f"Saved embedding configuration: {encoded}",
                    "All coordinates and typed cell IDs are retained exactly. No embedding fit, alignment or coordinate rescaling is performed."]
-    limitations = [CELL_LIMITATION, "Embedding distances, densities and separated groups do not by themselves establish biological relationships or cluster validity.", PLOTTING_LIMITATION]
+    if collapsed:
+        annotations.append(f"Collapsed {collapsed['collapsed_count']} minor groups into '{OTHER_LABEL}' ({OTHER_COLOR}).")
+    limitations = [CELL_LIMITATION, "Embedding distances, densities and separated groups do not by themselves establish biological relationships or cluster validity. 2D UMAP/t-SNE layouts distort global distances and relative cluster densities.", PLOTTING_LIMITATION]
     return rows, axes, annotations, limitations
 
 
 def _saved_embedding(capability, data):
     rows, axes, annotations, limitations = _embedding_context(data)
+    finite_rows = [r for r in rows if r["x"] is not None and r["y"] is not None]
+    chosen = _stratified_subsample(
+        finite_rows,
+        lambda r: (r["details"].get("sample") or "", r["group"]),
+    )
+    subsampling_disclosure = None
+    if chosen is not None:
+        marks = [_point(r) for idx, r in enumerate(finite_rows) if idx in chosen]
+        subsampling_disclosure = {
+            "n_shown": len(marks),
+            "n_total": len(finite_rows),
+            "seed": LARGE_SCALE_SEED,
+            "method": "deterministic_stratified_subsampling",
+            "strata": "sample_by_group",
+        }
+        annotations = [
+            *annotations,
+            f"Large-scale embedding display: deterministic stratified subsampling selected {len(marks)} of {len(finite_rows)} finite cells (seed={LARGE_SCALE_SEED}); all {len(rows)} rows are retained.",
+        ]
+    else:
+        marks = [_point(r) for r in finite_rows]
     return [panel(capability, f"Saved {data['method']} embedding", rows, axes=axes,
-                  marks=[_point(r) for r in rows if r["x"] is not None and r["y"] is not None],
-                  annotations=annotations, limitations=limitations)]
+                  marks=marks,
+                  annotations=annotations, limitations=limitations,
+                  epistemic_status="exploratory", evidence_level="L1",
+                  biological_unit_count=_bio_units_from_records(data["cells"]),
+                  observation_count=len(rows),
+                  n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                  subsampling_disclosure=subsampling_disclosure,
+                  clinical_release_allowed=False)]
 
 
 def _axial_bin(x, y, radius, origin):
@@ -1175,7 +1368,10 @@ def _embedding_hexbin(capability, data):
                         "Color is the exact cell count in each equal-area hexagon; empty hexagons are omitted, and no source sampling is performed."])
     return [panel(capability, f"Saved {data['method']} — true hexbin density", rows, axes=axes, marks=marks,
                   color_scale=_color([len(members) for members in grouped.values()], "Cells per equal-area hexagon", "count"),
-                  annotations=annotations, limitations=limitations)]
+                  annotations=annotations, limitations=limitations,
+                  epistemic_status="exploratory", evidence_level="L1",
+                  biological_unit_count=_bio_units_from_records(data["cells"]), observation_count=len(rows),
+                  n_failed=sum(1 for r in rows if r["status"] == "excluded"), clinical_release_allowed=False)]
 
 
 def _contour_parameters(data):
@@ -1248,7 +1444,10 @@ def _embedding_contours(capability, data):
     if unavailable:
         annotations.append(f"Density contours unavailable: {unavailable} Exact saved observation points are retained; no two-dimensional spread is invented.")
         return [panel(capability, f"Saved {data['method']} — density contours unavailable", rows, axes=axes, marks=marks,
-                      annotations=annotations, limitations=limitations)]
+                      annotations=annotations, limitations=limitations,
+                      epistemic_status="exploratory", evidence_level="L1",
+                      biological_unit_count=_bio_units_from_records(data["cells"]), observation_count=len(rows),
+                      n_failed=sum(1 for r in rows if r["status"] == "excluded"), clinical_release_allowed=False)]
     evaluations = len(finite) * grid_size[0] * grid_size[1]
     if evaluations > 20_000_000:
         raise ValueError("Exact KDE exceeds the explicit 20000000 evaluation display budget; use all-point hexbin/rectangular bins or a smaller grid, not sampling")
@@ -1285,7 +1484,10 @@ def _embedding_contours(capability, data):
     rows[0]["details"]["density_grid_evaluations"] = evaluations
     return [panel(capability, f"Saved {data['method']} — actual 2D density contours", rows, axes=axes, marks=marks,
                   color_scale=_color(levels, "KDE contour probability density", "1/embedding_coordinate_squared"),
-                  annotations=annotations, limitations=[*limitations, "These are descriptive density contours, not confidence regions or hypothesis-test boundaries."])]
+                  annotations=annotations, limitations=[*limitations, "These are descriptive density contours, not confidence regions or hypothesis-test boundaries."],
+                  epistemic_status="exploratory", evidence_level="L1",
+                  biological_unit_count=_bio_units_from_records(data["cells"]), observation_count=len(rows),
+                  n_failed=sum(1 for r in rows if r["status"] == "excluded"), clinical_release_allowed=False)]
 
 
 _AMBIENT_LIMITATION = "Saved contamination estimates are estimator outputs, not independently measured contamination truth. These plots do not establish estimator calibration, correction benefit or downstream biological validity."
@@ -1343,7 +1545,11 @@ def _ambient_profile(capability, profile):
                  axes=_axes("Saved profile gene", "gene", profile["quantity_definition"], profile["unit"]), marks=marks,
                  x_categories=[g["id"] for g in genes],
                  annotations=[f"Saved source population: {profile['source_population']}.", "Only actual saved profile quantities are shown. No profile, marker list, background or contamination estimate is inferred."],
-                 limitations=[_AMBIENT_LIMITATION, PLOTTING_LIMITATION], panel_id=f"{capability}-gene-profile")
+                 limitations=[_AMBIENT_LIMITATION, PLOTTING_LIMITATION], panel_id=f"{capability}-gene-profile",
+                 epistemic_status="exploratory", evidence_level="L1",
+                 biological_unit_count=0, observation_count=len(rows),
+                 tested_universe_size=len(genes), n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                 clinical_release_allowed=False)
 
 
 def _ambient_correction(capability, correction, observations, entity_kind):
@@ -1397,7 +1603,10 @@ def _ambient_correction(capability, correction, observations, entity_kind):
                  marks=marks, annotations=[f"Saved correction method: {correction['method']}.",
                                           "Each point joins the same explicit observation and gene. The diagonal denotes numeric equality, not correction accuracy.",
                                           "Observed integer counts and estimated corrected counts retain distinct declared source scales; no decontamination or normalization is run."],
-                 limitations=[_AMBIENT_LIMITATION, PLOTTING_LIMITATION], panel_id=f"{capability}-correction")
+                 limitations=[_AMBIENT_LIMITATION, PLOTTING_LIMITATION], panel_id=f"{capability}-correction",
+                 epistemic_status="exploratory", evidence_level="L1",
+                 biological_unit_count=0, observation_count=len(rows),
+                 n_failed=sum(1 for r in rows if r["status"] == "excluded"), clinical_release_allowed=False)
 
 
 def _ambient_diagnostics(capability, data):
@@ -1473,7 +1682,11 @@ def _ambient_diagnostics(capability, data):
         panels.append(panel(capability, f"{label} versus actual saved library depth", rows,
                             axes=_axes("Saved library depth", "count", label, data["unit"]), marks=marks,
                             reference_lines=[{**r, "axis": "y"} for r in references], annotations=annotations,
-                            limitations=[CELL_LIMITATION, _AMBIENT_LIMITATION], panel_id=f"{capability}-depth"))
+                            limitations=[CELL_LIMITATION, _AMBIENT_LIMITATION], panel_id=f"{capability}-depth",
+                            epistemic_status="exploratory", evidence_level="L1",
+                            biological_unit_count=_bio_units_from_records(source, entity_kind=data["entity_kind"]),
+                            observation_count=len(rows), n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                            clinical_release_allowed=False))
     if "embedding" in data:
         embedding = data["embedding"]
         require_fields(embedding, ("method", "representation", "configuration", "coordinates"))
@@ -1495,12 +1708,155 @@ def _ambient_diagnostics(capability, data):
                 marks.append(_point(r, value=o["value"]))
         panels.append(panel(capability, f"Saved {embedding['method']} — ambient-RNA estimator overlay", rows, axes=axes, marks=marks,
                             color_scale=_color([o["value"] for o in observations], label, data["unit"]),
-                            annotations=[*annotations, *embedding_notes], limitations=[*limitations, _AMBIENT_LIMITATION], panel_id=f"{capability}-embedding"))
+                            annotations=[*annotations, *embedding_notes], limitations=[*limitations, _AMBIENT_LIMITATION], panel_id=f"{capability}-embedding",
+                            epistemic_status="exploratory", evidence_level="L1",
+                            biological_unit_count=_bio_units_from_records(source, entity_kind=data["entity_kind"]),
+                            observation_count=len(rows), n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+                            clinical_release_allowed=False))
     if "ambient_gene_profile" in data:
         panels.append(_ambient_profile(capability, data["ambient_gene_profile"]))
     if "correction" in data:
         panels.append(_ambient_correction(capability, data["correction"], observations, data["entity_kind"]))
     return panels
+
+
+def _scrna_clusterde(capability, data):
+    method = _text(data["method"], "clusterde_method")
+    countsplit = _boolean(data["countsplit_applied"], "countsplit_applied")
+    clusterde = _boolean(data["clusterde_applied"], "clusterde_applied")
+    clusters = data["clusters"]
+    if not isinstance(clusters, list) or not clusters or len(clusters) > 256:
+        raise ValueError("clusters must be a nonempty bounded list")
+    for c in clusters:
+        _text(c, "cluster")
+    require_unique(clusters, "clusterde_clusters")
+    markers = _records(data, "markers", ("gene_id", "cluster", "log2fc"), ("id", "p_value", "q_value", "status", "reason"))
+
+    is_split_calibrated = bool(countsplit or clusterde)
+    n_donors = _integer(data["n_donors"], "n_donors") if data.get("n_donors") is not None else 0
+    n_cells = _integer(data["n_cells"], "n_cells") if data.get("n_cells") is not None else len(markers)
+    fdr_alpha = finite_number(data.get("fdr_alpha", 0.05))
+    if not 0.0 < fdr_alpha <= 1.0:
+        raise ValueError("fdr_alpha must be in (0, 1]")
+
+    if is_split_calibrated:
+        requested_status = data.get("epistemic_status", "exploratory")
+        epistemic_status = "confirmatory" if (requested_status == "confirmatory" and n_donors > 0) else "exploratory"
+        evidence_level = "L2"
+    else:
+        # CRITICAL: unsplit post-clustering DE must never emit confirmatory status or p/q significance badges
+        epistemic_status = "exploratory"
+        evidence_level = "L1"
+
+    rows, marks = [], []
+    for idx, m in enumerate(markers):
+        gid = _text(m["gene_id"], "gene_id")
+        cl = _text(m["cluster"], "cluster")
+        if cl not in clusters:
+            raise ValueError("marker cluster absent from declared clusters")
+        status_raw = m.get("status", "recorded")
+        if status_raw not in {"recorded", "failed", "missing", "excluded"}:
+            raise ValueError("invalid clusterde marker status")
+        reason = _text(m.get("reason"), "marker reason") if status_raw != "recorded" else None
+        lfc = None if reason else _number(m["log2fc"], "log2fc", nullable=True)
+        q_val = _number(m.get("q_value"), "q_value", nullable=True, low=0, high=1) if m.get("q_value") is not None else None
+        p_val = _number(m.get("p_value"), "p_value", nullable=True, low=0, high=1) if m.get("p_value") is not None else None
+
+        if is_split_calibrated:
+            if reason is None and (lfc is None or q_val is None):
+                reason = m.get("reason") or "missing_log2fc_or_q_value"
+            elif reason is None and q_val == 0:
+                reason = "q_value_zero_has_no_finite_negative_log10"
+            x = lfc if reason is None else None
+            y = -math.log10(q_val) if reason is None else None
+            sig = bool(reason is None and q_val <= fdr_alpha)
+            group = f"FDR <= {fdr_alpha:g}" if sig else cl
+        else:
+            # Unsplit post-clustering DE: plot log2fc magnitude by cluster only; suppress p/q coordinates & badges
+            if reason is None and lfc is None:
+                reason = m.get("reason") or "missing_log2fc"
+            x = lfc if reason is None else None
+            y = float(clusters.index(cl)) if reason is None else None
+            group = cl
+
+        marker_id = _text(m["id"], "marker_id") if "id" in m else f"{cl}:{gid}:{idx}"
+        details = {
+            "gene_id": gid,
+            "cluster": cl,
+            "log2fc": lfc,
+            "method": method,
+            "countsplit_applied": countsplit,
+            "clusterde_applied": clusterde,
+        }
+        if is_split_calibrated:
+            details["p_value"] = p_val
+            details["q_value"] = q_val
+        else:
+            details["pq_significance_suppressed"] = True
+        r = row(
+            marker_id,
+            x,
+            y,
+            entity_kind="gene",
+            key=f"clusterde:{marker_id}",
+            group=group,
+            reason=reason,
+            link={"kind": "gene", "id": gid},
+            details=details,
+        )
+        rows.append(r)
+        if reason is None:
+            marks.append(_point(r, radius=4.5, shape="circle"))
+
+    if is_split_calibrated:
+        axes = _axes("Log2 fold change", "log2_fold_change", "-log10(q-value)", "-log10(q)", "identity", "negative_log10")
+        y_cats = None
+        ref_lines = [
+            {"axis": "x", "value": 0.0, "label": "No effect (log2FC=0)"},
+            {"axis": "y", "value": -math.log10(fdr_alpha), "label": f"FDR={fdr_alpha:g}"},
+        ]
+        notes = [
+            f"Method: {method} (countsplit={countsplit}, clusterde={clusterde}); split-calibrated contrast.",
+            f"Evaluated {len(markers)} candidate markers across {len(clusters)} clusters.",
+        ]
+        limits = [CELL_LIMITATION, PLOTTING_LIMITATION]
+        title = f"Split-calibrated post-clustering DE ({method})"
+    else:
+        axes = _axes("Log2 fold change (exploratory)", "log2_fold_change", "Cluster", "cluster")
+        y_cats = list(clusters)
+        ref_lines = [{"axis": "x", "value": 0.0, "label": "Zero fold change"}]
+        notes = [
+            f"EXPLORATORY ONLY — Method: {method}; countsplit_applied=false and clusterde_applied=false.",
+            "Unsplit post-clustering DE suffers from double-dipping circularity; p/q significance badges and thresholds are suppressed.",
+        ]
+        limits = [
+            CELL_LIMITATION,
+            "Unsplit post-clustering marker differences are exploratory only; valid null calibration requires ClusterDE or NB-countsplit.",
+            PLOTTING_LIMITATION,
+        ]
+        title = f"Exploratory unsplit cluster markers ({method})"
+    if data.get("source_label"):
+        limits.append(f"Supplied source label: {_text(data['source_label'], 'source_label')}.")
+
+    return [panel(
+        capability,
+        title,
+        rows,
+        axes=axes,
+        marks=marks,
+        y_categories=y_cats,
+        reference_lines=ref_lines,
+        annotations=notes,
+        limitations=limits,
+        panel_id=f"{capability}:main",
+        epistemic_status=epistemic_status,
+        evidence_level=evidence_level,
+        biological_unit_count=n_donors,
+        observation_count=n_cells,
+        tested_universe_size=len(markers),
+        n_failed=sum(1 for r in rows if r["status"] == "excluded"),
+        clinical_release_allowed=False,
+    )]
 
 
 def build_panels(capability, data):
@@ -1523,5 +1879,5 @@ def build_panels(capability, data):
                 "batch_composition": _batch_composition, "classifier_confidence_histogram": _classifier,
                 "embedding_density_centroids": _embedding_density, "saved_embedding": _saved_embedding,
                 "embedding_hexbin": _embedding_hexbin, "embedding_density_contours": _embedding_contours,
-                "ambient_rna_diagnostics": _ambient_diagnostics}
+                "ambient_rna_diagnostics": _ambient_diagnostics, "scrna_clusterde": _scrna_clusterde}
     return builders[capability](capability, data)

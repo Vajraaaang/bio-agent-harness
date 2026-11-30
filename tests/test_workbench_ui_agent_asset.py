@@ -314,7 +314,7 @@ def test_asset_loads_without_a_token_and_retains_nonce_and_safe_text_rendering()
     assert '<script nonce="__NONCE__">' in page
     assert "X-Workbench-Token" not in page and "location.hash" not in page
     assert 'id="connect"' not in page and 'id="token"' not in page
-    assert "credentials:'omit'" in page
+    assert "credentials:'same-origin'" in page
     assert "innerHTML" not in page and "http://" not in page and "https://" not in page
 
 

@@ -1,0 +1,2187 @@
+{
+  "environment": {
+    "matplotlib": "3.11.1",
+    "numpy": "2.5.3",
+    "python": "3.13.18",
+    "scipy": "1.18.1"
+  },
+  "format": "devbench.plot-verification-ledger/1",
+  "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+  "records": [
+    {
+      "capability": "ambient_rna_diagnostics",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "5d1416670723276e4008b60289fbc2d9ab519955ec746b36cc466572e1f4d5be"
+    },
+    {
+      "capability": "batch_boxplot",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "cdf36ce7de0e11fd85956aca8d5bdabe6b6b006200497f0de1bdf25568882e56"
+    },
+    {
+      "capability": "batch_composition",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "030909b192a8aad82abfcb91963756d0e3ae9bcccf60063788435c60bb17b9ff"
+    },
+    {
+      "capability": "benchmark_pareto",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "0df39b3cd747571422824090576ab0c2967d1049dd1a7ce794ec63a40b4bd9d6"
+    },
+    {
+      "capability": "bulk_concordance",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "7f5a21e5ed4674c848bff6ae6f5babff890212e70687c0724b8d88d57405008d"
+    },
+    {
+      "capability": "bulk_cooks_distance",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "0b1e98ce142090f586d459d74a3fbce11c627b0fb86750b67d6cc9961ea73dbe"
+    },
+    {
+      "capability": "bulk_design_diagnostics",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "4b2dad3eb26ce8549fdbc014e5c559807b58d1a64d6ccac5fbb10a284b4a335a"
+    },
+    {
+      "capability": "bulk_dispersion",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "ccb30fc58f235c9b9d944319f6118db85a0bb1cf111c11357493746662f1d4c4"
+    },
+    {
+      "capability": "bulk_independent_filtering",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "36f92b98a980ed6f27e410b54782a46d7b777f442b02d484288013a0f8d0a83c"
+    },
+    {
+      "capability": "bulk_leave_one_pair_out",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "12e17c5547bb007cf04a135d834394aa8ddcc7ebe3b8bbfa110fa763b2f54c96"
+    },
+    {
+      "capability": "bulk_library_qc",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "0b3e6abc438b3d51d9fa6873172a488c207f6f7daf6d44c1fcf8d5f1c0b4417f"
+    },
+    {
+      "capability": "bulk_ma_comparison",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "e6e11550bfb28c7125742fc32c573dbfb3c339f32b413456624f8a366e2b4653"
+    },
+    {
+      "capability": "bulk_mds",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "75f50913d4580998110a05310615d93e72466a8ed21707616a0d82664f52deec"
+    },
+    {
+      "capability": "bulk_mean_variance",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "4fe45b12df3a4372a9d5769266113e1a0c344781e316fd59221c2a92fff16804"
+    },
+    {
+      "capability": "bulk_paired_expression",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "e0878433ce2c85e02c7761cb6f3ec88012d350b87e98d00ee6c55484b3f6cd78"
+    },
+    {
+      "capability": "bulk_pca",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "4d309a044aa11524ba2a19f8fa0c5a3dfc47b686d7a63d88563fc03b0a882756"
+    },
+    {
+      "capability": "bulk_pvalue_histogram",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "d9d28626db4d5bd00a50203d5b34b8d1527908def5469c1be70adf83d6dfe907"
+    },
+    {
+      "capability": "bulk_residual_diagnostics",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "55aea6f54e2d71399a46b617d549a6396e1e4af5f440f79e02692ccc411b2ee9"
+    },
+    {
+      "capability": "bulk_sample_correlation_heatmap",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "ff49e2798b8acea30fd279849affcc90cfecca60bbedd6f4c0e218fe754ce1a1"
+    },
+    {
+      "capability": "bulk_sample_distance_heatmap",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "253906c835876081219b06ebe89b4b18ee5d96b17fda57af0968e3c35a64fe78"
+    },
+    {
+      "capability": "bulk_upset_dispositions",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "6fff9296442d81225e182435578b7f093624c65c505ec5d41a94a00b1e975867"
+    },
+    {
+      "capability": "bulk_volcano",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_bulk.py",
+          "sha256": "afac791f8bb8ec158abd0f036d76aa39f4a5bd6e84b601fd590d6eb8ae388089"
+        },
+        {
+          "path": "tests/test_plot_adapters_bulk.py",
+          "sha256": "5da04c035bb9fb0e45913f1aca694de6a0163e7cb16803aafcbc38a5dcf01a3b"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "12fc86cfd3e0a54498c6467ec38bc2ad6623bb8912af6f8e8e389175d10b2fec"
+    },
+    {
+      "capability": "ccc_dotplot",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "e4e0d7128c87fb60a859f4a5c3ca044bc62bef4a1227965f51b68b47bc2cb3c5"
+    },
+    {
+      "capability": "ccc_network",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "663cb30fe72b5f8bf234fb4b0561db99d4aa49df17803e76ee2d297c3b6d4903"
+    },
+    {
+      "capability": "classifier_confidence_histogram",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "1c92f817f54c5f32e60781be583fc45aff1a5190292ae42e431718ef78a08439"
+    },
+    {
+      "capability": "deconvolution_diagnostics",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_scrna_population.py",
+          "sha256": "0a2bf7d65315200ce01ac82dc9e5af9cd87915d352ecca878db79756139b8ef1"
+        },
+        {
+          "path": "tests/test_plot_adapters_scrna_population.py",
+          "sha256": "06892b5578d3623482c469530e333ae4cc1a9b70749945e16a658f7ab33df280"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "1358771b0ffd68336612a7668dab09cb358ccbf13718f9926a26f3c8093d9f2b"
+    },
+    {
+      "capability": "depth_ecdf",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "38bed5fe36d2f42ad2bdacd70d52c6d0f262dabf26a46aacb2a08ee6d82458f3"
+    },
+    {
+      "capability": "depth_histogram",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "0e0a0cb7ec89ed7477a7d65de892967c98ae48c852a9c22e058b71bcd01b6c4a"
+    },
+    {
+      "capability": "donor_composition",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "d480f944bdc283ef5f5587e45dbddebff076776b778b13b236d25cd4e6144935"
+    },
+    {
+      "capability": "donor_forensics",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_diagnostics.py",
+          "sha256": "045f236f4b2c23395a7ca5d4910c6eb4316cce9d649ed414fc1555217a7686b1"
+        },
+        {
+          "path": "tests/test_plot_adapters_diagnostics.py",
+          "sha256": "35bed89f97d62ba645fd455d45eb8f7f8472102eeec8b8b1a44629e3d85b4c9d"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "ffa499ab98a86d000ed96ed575810f2bc85b9a374a332849a3d4e418fd8dc15c"
+    },
+    {
+      "capability": "doublet_diagnostics",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "a51f47324c98722400add1fb709180878c78a2042a741d0c546248c711dfdafb"
+    },
+    {
+      "capability": "embedding_density_centroids",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "10ae2cab0dbff90ef0cc564f8077d9b56f67a7a9ab7ed9b6012320133bdba8cc"
+    },
+    {
+      "capability": "embedding_density_contours",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "86810179832ef457b1ee01ce4095b1d292b13e7ac352fde52568e10a43d11e14"
+    },
+    {
+      "capability": "embedding_hexbin",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "5193a157a5bc26315cb5d7e87695845bb03d996f502e49e16e415078558ce28d"
+    },
+    {
+      "capability": "enrichment_dotplot",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "24f5524423e475753a7649b109fda8a681c42ac8aa5ef67015438070f4f4eb1b"
+    },
+    {
+      "capability": "execution_dag",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "8e9eef5f7bb82bf73e07d7990e6f7861914251aeabb02b20bc1ddaf00db6bcf2"
+    },
+    {
+      "capability": "expression_boxplots",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "c343e00759ad0539c1a650a943698bc8474cfeafd10d808705ea348f5046ff26"
+    },
+    {
+      "capability": "expression_heatmap",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "7298d77b77a2f3b4debbfdfcac1f28fbf0c2e22aaea7cbbd85a61ec51de03137"
+    },
+    {
+      "capability": "expression_ridges",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "8a20e13a376ddcaa032f9110c84ed3c2cefb712da8bc0c99182a6f2591193d4d"
+    },
+    {
+      "capability": "expression_violins",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "21152b81e9122c9602912f54eb08b65c44be1465b681f2ef044d143b7842d675"
+    },
+    {
+      "capability": "feature_expression",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "271ea928a2241fcfcd611afde3dc93ff4380a2b00c98f6cc3576b5f33fd9d128"
+    },
+    {
+      "capability": "genomic_effect",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "4364d81ab17927eb5d877336521d22e0611f86ba940cd0a1d47d0ac3fd71398b"
+    },
+    {
+      "capability": "gsea_running",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "168ad6f9ea8f65e18d11a896e9e510f705217e324f593190aca663ffb42be6e2"
+    },
+    {
+      "capability": "hvg_scatter",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "e53f79afc3dddf837e024ed8e586058c8373233e4a8d09e579b771548d63fbca"
+    },
+    {
+      "capability": "integration_diagnostics",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "96fffa3d74d50a5a9c605e61fd315c88648b8863a87b56d459810da1a2c3c401"
+    },
+    {
+      "capability": "lineage_schematic",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "467a10efbf3025fa8126c12b80072c3648c6125d7202f77da97fdb3bc76e63a2"
+    },
+    {
+      "capability": "marker_dotplot",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "76bbe81cdcfc60b07e111faf4398b973f00c3f3122dd8ca7561a956a1e2cf689"
+    },
+    {
+      "capability": "measurement_correlation",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_diagnostics.py",
+          "sha256": "045f236f4b2c23395a7ca5d4910c6eb4316cce9d649ed414fc1555217a7686b1"
+        },
+        {
+          "path": "tests/test_plot_adapters_diagnostics.py",
+          "sha256": "35bed89f97d62ba645fd455d45eb8f7f8472102eeec8b8b1a44629e3d85b4c9d"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "4ed502218cbdbd8c92d9f79da6993a75fb1e0351912b4d7913a8d756dfc5368c"
+    },
+    {
+      "capability": "meta_forest",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "56add99b02016cbd8960e5a1624a66c5426ba3de621c85ba1dfaa5382a1e545b"
+    },
+    {
+      "capability": "meta_funnel",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "969c03fe4395e30c5f5eecc3ba58b3f35810034c61ce4598e1465475160c9f5c"
+    },
+    {
+      "capability": "meta_loso",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "3d8a2991d2ae8665e6d52cad86253063528202f3a53d6f839e3fafe3f9477e27"
+    },
+    {
+      "capability": "milo_beeswarm",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_scrna_population.py",
+          "sha256": "0a2bf7d65315200ce01ac82dc9e5af9cd87915d352ecca878db79756139b8ef1"
+        },
+        {
+          "path": "tests/test_plot_adapters_scrna_population.py",
+          "sha256": "06892b5578d3623482c469530e333ae4cc1a9b70749945e16a658f7ab33df280"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "213ed09229643483318a4837e0ee1946a4cb7be9ef21f52c0a93e7a4471ac943"
+    },
+    {
+      "capability": "milo_neighborhood_graph",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_scrna_population.py",
+          "sha256": "0a2bf7d65315200ce01ac82dc9e5af9cd87915d352ecca878db79756139b8ef1"
+        },
+        {
+          "path": "tests/test_plot_adapters_scrna_population.py",
+          "sha256": "06892b5578d3623482c469530e333ae4cc1a9b70749945e16a658f7ab33df280"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "77a30217428bca723e0f1c7b9b11040fc16a73ef2e11174e3b890875ce95b7fa"
+    },
+    {
+      "capability": "module_heatmap",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "6d5260641a289830feb927545fd6b92fa668acf171c5903056e409a4e5e89b9f"
+    },
+    {
+      "capability": "motif_enrichment",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "69fa554ff5f639b33a11787bab6a2219456146867de7de11d6dabaaa664a8855"
+    },
+    {
+      "capability": "multimodal_features",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "3faf42886cf2ac0381774012d501cb2080b338935fa3ebdc99347d46f445f916"
+    },
+    {
+      "capability": "multimodal_heatmap",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "c223f9dec798654ec504d1c2b8edb48bb435acd916e38c27a9e37927a46dd2b3"
+    },
+    {
+      "capability": "orthology_comparison",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "801a354552e184748997ff5080f397d0b7c01b0521221b7012e25b40d06752ce"
+    },
+    {
+      "capability": "perturbation_control",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "2cdd24b72ecbe6ab9a976aad48840ca5855759f15277d3506e79e3cdeb1b4d45"
+    },
+    {
+      "capability": "prediction_calibration",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "195e8344480a6f5c045a7decca2050d3beeace72580597e0f469ae974ee7bc3d"
+    },
+    {
+      "capability": "prediction_roc_pr",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "bae1769b15bd440d1a033e31c9d11be43183019a9dcdf11e52e93e78d143a507"
+    },
+    {
+      "capability": "pseudotime_monotonicity",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "c210cdd978da854169f9ca59225774b488e6a93ac3db0060e6fce90351504a16"
+    },
+    {
+      "capability": "qc_joint_scatter",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "2e10a17e92d2f1a1825a471e55ebf7a64635842bc288d61793d2788b69c58ce3"
+    },
+    {
+      "capability": "qc_ridges",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "8448cb4f8e31c8397f228251ee2b03944c6af1995816b6b77d4a6597e044ed1c"
+    },
+    {
+      "capability": "qc_violins",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "d5dae09cf530630be1fe2367e3fc5ea8e71786a9e7d7e9b3291f5190e5b8ebc1"
+    },
+    {
+      "capability": "regulatory_network",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "21850311f27170f577074aa59a42e15388566dd929ac617f9a20f553d859193d"
+    },
+    {
+      "capability": "repertoire_abundance",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "6ced808f15c995b12dbf9d694a861f022c924078cd590de9554819e037313d0d"
+    },
+    {
+      "capability": "repertoire_diversity",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "0e493c21f17a4b5fd5a0d55607f4bfd7804ea61f2711cf399325c202ae0ac341"
+    },
+    {
+      "capability": "repertoire_overlap",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "05f6774149e43bb92ae139410e51869a47d3e4993a35640a946ee72fe46f6408"
+    },
+    {
+      "capability": "resource_curve",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "e1892cc12c5f33a67eaed3c0c92e3d355c45b8381249f294f51a7940e28720a3"
+    },
+    {
+      "capability": "rna_velocity",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "2bb82b483ca653ea5ac86a06dcafe2dd174e5738263853d1a28b32409d3fe50e"
+    },
+    {
+      "capability": "saved_embedding",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "74816b3a3b40de69048dfb0f5a185771143840128db49cccd68f9893346696b3"
+    },
+    {
+      "capability": "saved_temporal_curve",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "14096f8f95b29117b72d0a7a4f306ea15057ae659a2de671e41deab19b97b26b"
+    },
+    {
+      "capability": "scatter_marginals",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_diagnostics.py",
+          "sha256": "045f236f4b2c23395a7ca5d4910c6eb4316cce9d649ed414fc1555217a7686b1"
+        },
+        {
+          "path": "tests/test_plot_adapters_diagnostics.py",
+          "sha256": "35bed89f97d62ba645fd455d45eb8f7f8472102eeec8b8b1a44629e3d85b4c9d"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "be0d3dcb29c637e52c704d5f749c6ca965f88e2152fffe0a9405e00aef6f12c4"
+    },
+    {
+      "capability": "sccoda_effects",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_scrna_population.py",
+          "sha256": "0a2bf7d65315200ce01ac82dc9e5af9cd87915d352ecca878db79756139b8ef1"
+        },
+        {
+          "path": "tests/test_plot_adapters_scrna_population.py",
+          "sha256": "06892b5578d3623482c469530e333ae4cc1a9b70749945e16a658f7ab33df280"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "4046bd523f51ff8e884f0ece896faa2f399196cb2c0b10d3e51c11b618f3cc00"
+    },
+    {
+      "capability": "scrna_clusterde",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "67bff33269bd593e75e6127bc9fcd0fe62bbae6ccb35f955994f2623f929f985"
+    },
+    {
+      "capability": "scrna_pca_scree",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_expression.py",
+          "sha256": "1bc273423f9060f617d5b0af11738e47e9a7883ab6469fb72a24674bcd0b11e2"
+        },
+        {
+          "path": "tests/test_plot_adapters_expression.py",
+          "sha256": "bf5c3a7882ecb5b322d4e12c0f0dc9cd71529a812cd07c6ad8c4a52db5ccc83f"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "492bbe0b1dd61bae5aa506e2cd108e11feb9f43792e8e439ce9114764ddc1652"
+    },
+    {
+      "capability": "scrna_population_cell_counts",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_scrna_population.py",
+          "sha256": "0a2bf7d65315200ce01ac82dc9e5af9cd87915d352ecca878db79756139b8ef1"
+        },
+        {
+          "path": "tests/test_plot_adapters_scrna_population.py",
+          "sha256": "06892b5578d3623482c469530e333ae4cc1a9b70749945e16a658f7ab33df280"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "0816dc4dfa4f61bf68ce9210dbf595bed5e75101cbfc05ffb521adbd38c3d271"
+    },
+    {
+      "capability": "scrna_population_contrast_support",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_scrna_population.py",
+          "sha256": "0a2bf7d65315200ce01ac82dc9e5af9cd87915d352ecca878db79756139b8ef1"
+        },
+        {
+          "path": "tests/test_plot_adapters_scrna_population.py",
+          "sha256": "06892b5578d3623482c469530e333ae4cc1a9b70749945e16a658f7ab33df280"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "63736f44cc0a28e6d1d0aad97f73d589747c67bba2d77458fe99df16ec95544a"
+    },
+    {
+      "capability": "spatial_expression",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "5256d80c6e154248f6592e3ace51ce1480e6dd7d24f5bd363a13fafe85defc56"
+    },
+    {
+      "capability": "spatial_segmentation",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_spatial.py",
+          "sha256": "cec9ee889b41d0369252f7208a59801191ec61e7fbfdbf5da9ac623f7e932c4f"
+        },
+        {
+          "path": "tests/test_plot_adapters_spatial.py",
+          "sha256": "09300b905eb57158d8f2bd13df3cf61b6b896c7813f4c73667aa2815c5ffc22a"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "02c5e2b8c7e4d65fb028df37d0d66bdcf1283519b6e9e7a79763201012561ff5"
+    },
+    {
+      "capability": "spatial_tissue_overlay",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_spatial.py",
+          "sha256": "cec9ee889b41d0369252f7208a59801191ec61e7fbfdbf5da9ac623f7e932c4f"
+        },
+        {
+          "path": "tests/test_plot_adapters_spatial.py",
+          "sha256": "09300b905eb57158d8f2bd13df3cf61b6b896c7813f4c73667aa2815c5ffc22a"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "457831235f8fc37549fd1b6170963bbab39c3da245a780a608400c017541b43e"
+    },
+    {
+      "capability": "splice_tracks",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "e5594723c9e0485c17cc558a013a0368df83e0f7bfa006461291225e78bae6f6"
+    },
+    {
+      "capability": "survival_kaplan_meier",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "ef0d0a4a137fae3c153fe766148107c584793b1bf86b7b44a89a674b820a11c4"
+    },
+    {
+      "capability": "sva_association",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "18452f3d6fc1e37ade4a76b88d18db74032dc75f2be77b19f75d1f869d441793"
+    },
+    {
+      "capability": "temporal_model_comparison",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "5b66b2c1425d9b8a0380075debd979db174140b6bbff3c8207182da74a3c2ea2"
+    },
+    {
+      "capability": "temporal_spline",
+      "checks": {
+        "axis_units": "passed",
+        "browser_rendering": "passed",
+        "exports": "passed",
+        "full_range": "passed",
+        "source_binding": "passed"
+      },
+      "evidence_refs": [
+        {
+          "path": "src/devbench/analysis/plot_adapters_advanced.py",
+          "sha256": "8b50ddd1e37cb2cdf848d7b01c472bf266e391306827225b7fb3a5d1d4db8212"
+        },
+        {
+          "path": "tests/test_plot_adapters_advanced.py",
+          "sha256": "38581a69e20de31ca8e32092ad1b0cec65e888a1f9fbc12ecdc6e7f68cdf8f79"
+        }
+      ],
+      "implementation_sha256": "c376c1980e0ac182968d473a22aaca63c22ef7e8a67ed05762e7cd0eae86a312",
+      "scope": "software_rendering",
+      "source_kind": "synthetic",
+      "status": "passed",
+      "tested_workspace_sha256": "113a5ec1fadf3ad832ddbfbbb229dcb80da6d95d50234dee56a9dc23a0970b7f"
+    }
+  ]
+}

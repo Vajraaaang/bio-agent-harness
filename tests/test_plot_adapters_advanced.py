@@ -16,6 +16,9 @@ CAPABILITIES = (
     "multimodal_heatmap", "rna_velocity", "spatial_expression",
     "splice_tracks", "perturbation_control", "orthology_comparison",
     "genomic_effect", "sva_association",
+    "ccc_dotplot", "ccc_network",
+    "prediction_roc_pr", "prediction_calibration", "survival_kaplan_meier",
+    "meta_forest", "meta_funnel", "meta_loso", "benchmark_pareto",
 )
 
 
@@ -1130,6 +1133,127 @@ def fixture_packets() -> list[dict]:
             "association_metric": "pearson_r", "unit": "Pearson r",
             "associations": [{"id": "sv1a", "surrogate": "SV1", "covariate": "batch", "value": -0.8, "method": "saved Pearson association"},
                              {"id": "sv1b", "surrogate": "SV1", "covariate": "condition", "value": 0.4, "method": "saved Pearson association"}],
+        },
+        "ccc_dotplot": {
+            "method": "LIANA+",
+            "n_donors": 4,
+            "epistemic_status": "exploratory",
+            "associative_only": True,
+            "interactions": [
+                {"id": "ccc1", "sender": "Macrophage", "receiver": "Fibroblast", "ligand": "TGFB1", "receptor": "TGFBR1", "magnitude_score": 0.82, "specificity_p": 0.004, "n_donors": 4},
+                {"id": "ccc2", "sender": "Endothelial", "receiver": "Pericyte", "ligand": "PDGFB", "receptor": "PDGFRB", "magnitude_score": 0.67, "specificity_p": 0.012, "n_donors": 4},
+            ],
+        },
+        "ccc_network": {
+            "method": "MultiNicheNet",
+            "n_donors": 4,
+            "epistemic_status": "exploratory",
+            "associative_only": True,
+            "interactions": [
+                {"id": "cccn1", "sender": "Macrophage", "receiver": "Fibroblast", "ligand": "TGFB1", "receptor": "TGFBR1", "magnitude_score": 0.82, "specificity_p": 0.004, "n_donors": 4},
+                {"id": "cccn2", "sender": "Endothelial", "receiver": "Pericyte", "ligand": "PDGFB", "receptor": "PDGFRB", "magnitude_score": 0.67, "specificity_p": 0.012, "n_donors": 4},
+            ],
+        },
+        "prediction_roc_pr": {
+            "model_id": "Nested-Ridge",
+            "n_donors": 40,
+            "n_samples": 40,
+            "positive_prevalence": 0.45,
+            "outer_folds": [
+                {"fold": 0, "auroc": 0.84, "auprc": 0.79, "brier": 0.14, "ece": 0.06},
+                {"fold": 1, "auroc": 0.81, "auprc": 0.75, "brier": 0.16, "ece": 0.08},
+            ],
+            "roc_curve": [{"fpr": 0.0, "tpr": 0.0}, {"fpr": 0.2, "tpr": 0.78}, {"fpr": 1.0, "tpr": 1.0}],
+            "pr_curve": [{"recall": 0.0, "precision": 1.0}, {"recall": 0.8, "precision": 0.76}, {"recall": 1.0, "precision": 0.45}],
+        },
+        "prediction_calibration": {
+            "model_id": "Nested-Ridge",
+            "n_donors": 40,
+            "n_samples": 50,
+            "brier_score": 0.15,
+            "ece": 0.07,
+            "calibration": [
+                {"bin_mean_pred": 0.2, "observed_freq": 0.18, "n": 25, "ci_lower": 0.07, "ci_upper": 0.36},
+                {"bin_mean_pred": 0.8, "observed_freq": 0.79, "n": 25, "ci_lower": 0.60, "ci_upper": 0.91},
+            ],
+        },
+        "survival_kaplan_meier": {
+            "time_unit": "months",
+            "n_donors": 40,
+            "logrank_p": 0.014,
+            "cox_hr": 0.52,
+            "cox_ci": [0.31, 0.88],
+            "c_index": 0.74,
+            "strata": [
+                {
+                    "id": "low_risk",
+                    "label": "Low risk",
+                    "points": [
+                        {"time": 0.0, "survival": 1.0, "n_at_risk": 20, "n_censored": 0, "ci_lower": 1.0, "ci_upper": 1.0},
+                        {"time": 6.0, "survival": 0.85, "n_at_risk": 15, "n_censored": 2, "ci_lower": 0.68, "ci_upper": 0.96},
+                        {"time": 12.0, "survival": 0.75, "n_at_risk": 3, "n_censored": 1, "ci_lower": 0.50, "ci_upper": 0.91},
+                    ],
+                },
+                {
+                    "id": "high_risk",
+                    "label": "High risk",
+                    "points": [
+                        {"time": 0.0, "survival": 1.0, "n_at_risk": 20, "n_censored": 0, "ci_lower": 1.0, "ci_upper": 1.0},
+                        {"time": 6.0, "survival": 0.55, "n_at_risk": 10, "n_censored": 1, "ci_lower": 0.35, "ci_upper": 0.75},
+                        {"time": 12.0, "survival": 0.35, "n_at_risk": 2, "n_censored": 0, "ci_lower": 0.16, "ci_upper": 0.58},
+                    ],
+                },
+            ],
+        },
+        "meta_forest": {
+            "estimator": "REML",
+            "ci_method": "HKSJ",
+            "tau2": 0.031,
+            "i2": 42.0,
+            "q_stat": 18.4,
+            "pooled_effect": 0.48,
+            "pooled_ci": [0.29, 0.67],
+            "prediction_interval": [0.08, 0.88],
+            "studies": [
+                {"study_id": f"Study_{i + 1:02d}", "effect": 0.4 + 0.05 * i, "se": 0.12, "ci_lower": 0.16 + 0.05 * i, "ci_upper": 0.64 + 0.05 * i, "n_donors": 10 + i}
+                for i in range(5)
+            ],
+        },
+        "meta_funnel": {
+            "estimator": "REML",
+            "ci_method": "HKSJ",
+            "tau2": 0.031,
+            "i2": 42.0,
+            "q_stat": 18.4,
+            "pooled_effect": 0.48,
+            "pooled_ci": [0.29, 0.67],
+            "egger_p": 0.41,
+            "studies": [
+                {"study_id": f"Study_{i + 1:02d}", "effect": 0.40 + 0.03 * (i % 5), "se": 0.10 + 0.02 * (i % 4), "n_donors": 12}
+                for i in range(12)
+            ],
+        },
+        "meta_loso": {
+            "estimator": "REML",
+            "ci_method": "HKSJ",
+            "full_i2": 38.5,
+            "full_pooled_effect": 0.48,
+            "full_pooled_ci": [0.29, 0.67],
+            "omissions": [
+                {"omitted_study_id": f"Study_{i + 1:02d}", "pooled_effect": 0.46 + 0.01 * i, "ci_lower": 0.25, "ci_upper": 0.69, "i2": 35.0 + i}
+                for i in range(4)
+            ],
+        },
+        "benchmark_pareto": {
+            "x_metric": {"name": "Runtime", "unit": "seconds"},
+            "y_metric": {"name": "AUROC", "unit": "auroc"},
+            "frozen_criteria": ["Balanced AUROC across outer CV folds", "Wall-clock runtime"],
+            "pareto_direction": {"x": "min", "y": "max"},
+            "methods": [
+                {"id": "MethodA", "label": "MethodA", "x_value": 12.0, "y_value": 0.85},
+                {"id": "MethodB", "label": "MethodB", "x_value": 45.0, "y_value": 0.91},
+                {"id": "MethodC", "label": "MethodC", "x_value": 30.0, "y_value": 0.78},
+            ],
         },
     }
     data["gsea_running"]["universe"].update(unit="gene", member_ids=["G1", "G2", "G3", "G4"], membership_complete=True,

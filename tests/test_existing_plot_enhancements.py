@@ -396,7 +396,7 @@ def test_cell_canvas_svg_use_same_declared_palette_shapes_and_thresholds():
         "source_parameter:'minimum',source_ref:{sha256:'a'.repeat(64)},batch:null}];\n"
         "const c=f.mount(host,{record,payload});flush(0);const svg=c.exportSVG();\n"
         "console.log(JSON.stringify({svg,configuration:c.getConfiguration(),"
-        "bar:all().find(n=>n.className==='sf-colorbar').attributes.style,"
+        "bar:all().find(n=>n.className==='sf-colorbar').style?.background,"
         "thresholdDrawn:calls.some(c=>c.method==='setLineDash'&&"
         "c.args[0].join(',')==='5,3')}));\n"
     )

@@ -115,16 +115,31 @@ def _inputs(ctx, db, sid):
     return inventory, tables, pointers, binaries, external
 
 
+def _fallback_figure_table(receipt, pair=None):
+    from .review_evidence import resolve_figure_table
+
+    return resolve_figure_table(receipt, pair=pair)
+
+
 def _figures(ctx, db, receipts, binaries):
-    from .review_evidence import figures, primary_table
+    from .review_evidence import figures, primary_table, resolve_figure_table
 
     verified, missing = [], []
     for receipt in receipts:
         if not receipt["figure_artifacts"]:
             continue
         try:
-            table, _ = primary_table(ctx, db, receipt)
-            pairs = figures(ctx, db, receipt, table)
+            try:
+                table, _ = primary_table(ctx, db, receipt)
+            except OperationBlocked as exc:
+                if "thesis_aim_primary_evidence_required" not in str(exc):
+                    raise
+                table = None
+            resolved_tables = [
+                resolve_figure_table(receipt, pair=pair, primary=table)
+                for pair in receipt["figure_artifacts"]
+            ]
+            pairs = figures(ctx, db, receipt, resolved_tables)
         except (ValueError, OperationBlocked):
             pairs = [{} for _ in receipt["figure_artifacts"]]
         for pair in pairs:

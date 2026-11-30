@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import json
 import math
+import re
 from pathlib import Path
 from typing import Never
 
@@ -11,16 +11,119 @@ from devbench.core._files import read_bounded_file
 from devbench.core._hashing import decode_receipt_json
 from devbench.engine.workflow_operations import OperationBlocked
 
-from ._sources import clinical
+from ._sources import PRIVATE, clinical
 
 _LIMIT = 4 * 1024**2
+
+
+_EPISTEMIC_STATUSES = frozenset({"exploratory", "confirmatory", "descriptive"})
+_EVIDENCE_LEVELS = frozenset({"L1", "L2", "L3"})
+_PRIVATE_CLASSIFICATIONS = frozenset(
+    {"private", "clinical", "private_clinical", "controlled_access"}
+)
+_FORBIDDEN_COLS = frozenset(
+    {
+        "cell_id",
+        "barcode",
+        "raw_counts",
+        "feature_id",
+        "ensembl_id",
+        "patient_id",
+        "subject_id",
+        "ssn",
+    }
+)
+_FORBIDDEN_ROW_TOKEN_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:cell_id|barcode|patient_id|subject_id|raw_counts|feature_id|ensembl_id)(?:[^a-z0-9]|$)"
+    r"|(?:^|[^a-z])ssn(?:[^a-z]|$)",
+    re.IGNORECASE,
+)
+_NONFINITE_STRINGS = frozenset(
+    {
+        "nan",
+        "+nan",
+        "-nan",
+        "inf",
+        "+inf",
+        "-inf",
+        "infinity",
+        "+infinity",
+        "-infinity",
+    }
+)
 
 
 def _reject() -> Never:
     raise OperationBlocked("scientific_refusal")
 
 
-def _metadata(meta):
+def _check_finite(value) -> None:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                _reject()
+            _check_finite(v)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _check_finite(item)
+    elif type(value) is float and not math.isfinite(value):
+        _reject()
+
+
+def _opt_str(meta, key, max_len, *, allow_none=False, check_clinical=True):
+    if key not in meta:
+        return
+    val = meta[key]
+    if val is None and allow_none:
+        return
+    if not isinstance(val, str) or not 0 < len(val) <= max_len:
+        _reject()
+    if check_clinical and clinical(val):
+        _reject()
+
+
+def _valid_meta_str(val: str) -> bool:
+    norm = val.strip().casefold()
+    if norm in _NONFINITE_STRINGS or norm in _FORBIDDEN_COLS:
+        return False
+    if _FORBIDDEN_ROW_TOKEN_RE.search(val) or clinical(val):
+        return False
+    if PRIVATE.casefold() in norm:
+        return False
+    return True
+
+
+def _scan_metadata(value) -> None:
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                _reject()
+            if k == "clinical_release_allowed":
+                if v is not False:
+                    _reject()
+                continue
+            if not _valid_meta_str(k):
+                _reject()
+            if k.strip().casefold() == "data_classification":
+                if v is not None and (
+                    not isinstance(v, str)
+                    or v.strip().casefold() in _PRIVATE_CLASSIFICATIONS
+                ):
+                    _reject()
+            _scan_metadata(v)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _scan_metadata(item)
+    elif isinstance(value, str):
+        if not _valid_meta_str(value):
+            _reject()
+    elif type(value) is float and not math.isfinite(value):
+        _reject()
+
+
+def _metadata(meta, columns=None):
+    _check_finite(meta)
+    _scan_metadata(meta)
     axes = meta.get("axis_labels")
     if (
         not isinstance(axes, dict)
@@ -35,7 +138,10 @@ def _metadata(meta):
     if (
         not isinstance(transforms, list)
         or len(transforms) > 16
-        or not all(isinstance(t, str) and 0 < len(t) <= 200 for t in transforms)
+        or not all(
+            isinstance(t, str) and 0 < len(t) <= 200 and not clinical(t)
+            for t in transforms
+        )
     ):
         _reject()
     for key in ("sample_count", "donor_count"):
@@ -44,6 +150,50 @@ def _metadata(meta):
             _reject()
     if meta["donor_count"] > meta["sample_count"]:
         _reject()
+    # Optional enriched visualization & epistemic custody fields
+    _opt_str(meta, "plot_kind", 128)
+    _opt_str(meta, "capability_id", 128)
+    _opt_str(meta, "chart_type", 64)
+    _opt_str(meta, "title", 240)
+    _opt_str(meta, "subtitle", 400)
+    _opt_str(meta, "reference_group", 128, allow_none=True)
+    _opt_str(meta, "color_encoding", 128)
+    _opt_str(meta, "layer_or_unit", 128)
+    if "epistemic_status" in meta and meta["epistemic_status"] not in _EPISTEMIC_STATUSES:
+        _reject()
+    if "evidence_level" in meta and meta["evidence_level"] not in _EVIDENCE_LEVELS:
+        _reject()
+    if "tested_universe_size" in meta:
+        universe = meta["tested_universe_size"]
+        if type(universe) is not int or universe < 0:
+            _reject()
+    if "clinical_release_allowed" in meta and meta["clinical_release_allowed"] is not False:
+        _reject()
+    if "uncertainty_columns" in meta:
+        ucols = meta["uncertainty_columns"]
+        if (
+            not isinstance(ucols, list)
+            or len(ucols) > 16
+            or not all(
+                isinstance(c, str) and 0 < len(c) <= 128 and not clinical(c)
+                for c in ucols
+            )
+            or len(set(ucols)) != len(ucols)
+        ):
+            _reject()
+        if columns is not None and not set(ucols) <= set(columns):
+            _reject()
+
+
+def _valid_row_str(val: str) -> bool:
+    norm = val.strip().casefold()
+    if norm in _NONFINITE_STRINGS or norm in _FORBIDDEN_COLS:
+        return False
+    if _FORBIDDEN_ROW_TOKEN_RE.search(val) or clinical(val):
+        return False
+    if PRIVATE.casefold() in norm:
+        return False
+    return True
 
 
 def _rows(columns, rows):
@@ -51,7 +201,14 @@ def _rows(columns, rows):
         not isinstance(columns, list)
         or not 1 <= len(columns) <= 32
         or not all(
-            isinstance(c, str) and 0 < len(c) <= 128 and not clinical(c)
+            isinstance(c, str)
+            and 0 < len(c) <= 128
+            and c.strip()
+            and c.strip().casefold() not in _NONFINITE_STRINGS
+            and c.strip().casefold() not in _FORBIDDEN_COLS
+            and not _FORBIDDEN_ROW_TOKEN_RE.search(c)
+            and not clinical(c)
+            and PRIVATE.casefold() not in c.casefold()
             for c in columns
         )
     ):
@@ -60,11 +217,6 @@ def _rows(columns, rows):
         _reject()
     # Long-form summaries have named quantities. A sample-by-feature array
     # does not become a plot summary by changing its declared artifact kind.
-    if any(
-        c.casefold() in {"cell_id", "barcode", "raw_counts", "feature_id", "ensembl_id"}
-        for c in columns
-    ):
-        _reject()
     quantities = {
         "value",
         "mean",
@@ -105,7 +257,15 @@ def _rows(columns, rows):
             if (v := row[i]) is not None
         ):
             _reject()
-        if not all(v is None or isinstance(v, (str, int, float, bool)) for v in row):
+        if not all(
+            v is None
+            or (
+                isinstance(v, (str, int, float, bool))
+                and not (isinstance(v, float) and not math.isfinite(v))
+                and (not isinstance(v, str) or _valid_row_str(v))
+            )
+            for v in row
+        ):
             _reject()
     if not count:
         _reject()
@@ -116,8 +276,9 @@ def verify_plot_sidecar(path: Path, fmt: str):
         data = decode_receipt_json(read_bounded_file(path, _LIMIT))
         if type(data) is not dict:
             _reject()
-        _metadata(data)
-        _rows(data.get("columns"), data.get("rows") or [])
+        columns = data.get("columns")
+        _rows(columns, data.get("rows") or [])
+        _metadata(data, columns=columns)
         return
     if fmt != "parquet" or path.stat().st_size > _LIMIT:
         _reject()
@@ -127,15 +288,19 @@ def verify_plot_sidecar(path: Path, fmt: str):
     meta = (file.schema_arrow.metadata or {}).get(b"devbench.plot_sidecar")
     if not meta:
         _reject()
-    _metadata(json.loads(meta))
+    parsed = decode_receipt_json(meta)
+    if type(parsed) is not dict:
+        _reject()
+    columns = file.schema_arrow.names
     _rows(
-        file.schema_arrow.names,
+        columns,
         (
             row
             for batch in file.iter_batches(batch_size=256)
             for row in zip(*(col.to_pylist() for col in batch.columns), strict=True)
         ),
     )
+    _metadata(parsed, columns=columns)
 
 
 def plot_sidecar_schema():
@@ -186,5 +351,27 @@ def plot_sidecar_schema():
                     "items": {"type": ["number", "string", "boolean", "null"]},
                 },
             },
+            "plot_kind": {"type": "string", "minLength": 1, "maxLength": 128},
+            "capability_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "chart_type": {"type": "string", "minLength": 1, "maxLength": 64},
+            "title": {"type": "string", "minLength": 1, "maxLength": 240},
+            "subtitle": {"type": "string", "minLength": 1, "maxLength": 400},
+            "epistemic_status": {"enum": ["exploratory", "confirmatory", "descriptive"]},
+            "evidence_level": {"enum": ["L1", "L2", "L3"]},
+            "tested_universe_size": {"type": "integer", "minimum": 0},
+            "reference_group": {
+                "type": ["string", "null"],
+                "minLength": 1,
+                "maxLength": 128,
+            },
+            "uncertainty_columns": {
+                "type": "array",
+                "maxItems": 16,
+                "uniqueItems": True,
+                "items": {"type": "string", "minLength": 1, "maxLength": 128},
+            },
+            "color_encoding": {"type": "string", "minLength": 1, "maxLength": 128},
+            "layer_or_unit": {"type": "string", "minLength": 1, "maxLength": 128},
+            "clinical_release_allowed": {"const": False, "default": False},
         },
     }

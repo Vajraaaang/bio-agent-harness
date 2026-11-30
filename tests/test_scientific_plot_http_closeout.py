@@ -21,15 +21,17 @@ def running(service, **kwargs):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield server.server_port
+        yield server.server_port, server.daemon_token
     finally:
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
 
 
-def call(port, path, *, body=None, origin=None, project=None):
+def call(port, path, *, body=None, origin=None, project=None, token=None):
     headers = {}
+    if token is not None:
+        headers['Authorization'] = f'Bearer {token}'
     if origin is not None:
         headers['Origin'] = origin
     if project is not None:
@@ -60,10 +62,10 @@ def episode_http(module_workspace_tmp_path):
     service.local_analyst._selector = lambda episode: selector
     hub = None
     try:
-        with running(service) as port:
+        with running(service) as (port, token):
             origin = 'http://127.0.0.1:' + str(port)
             status, raw, _ = call(port, '/api/local-analyst',
-                                  body=grant(service.local_analyst), origin=origin)
+                                  body=grant(service.local_analyst), origin=origin, token=token)
             assert status == 202, raw
             identity = json.loads(raw)['id']
             state = wait(service, identity)
@@ -72,7 +74,7 @@ def episode_http(module_workspace_tmp_path):
             assert state['summary']['scientific_correctness'] is None
             assert len(selector.contexts) == 5
             route = '/api/local-analyst/' + identity
-            status, raw, _ = call(port, route + '/scientific-plots')
+            status, raw, _ = call(port, route + '/scientific-plots', token=token)
             assert status == 200, raw
             workspace = json.loads(raw)
             assert workspace['format'] == 'devbench.scientific-plot-workspace/1'
@@ -84,14 +86,15 @@ def episode_http(module_workspace_tmp_path):
             hub = WorkbenchProjectHub(root / 'project-catalog', empty_factory,
                                       existing={'retained': service})
             empty = hub.create({'name': 'No saved results'})
-            with running(service, project_hub=hub, default_project_id=empty['id']) as project_port:
+            with running(service, project_hub=hub, default_project_id=empty['id']) as (project_port, project_token):
                 parent_root = service.workspace / 'jobs' / identity
                 baseline = hashes(parent_root)
                 parent_state = service._job(identity)
-                yield {'root': root, 'service': service, 'port': port, 'origin': origin,
-                       'job': identity, 'route': route, 'workspace': workspace,
+                yield {'root': root, 'service': service, 'port': port, 'token': token,
+                       'origin': origin, 'job': identity, 'route': route, 'workspace': workspace,
                        'parent_root': parent_root, 'baseline': baseline, 'state': parent_state,
-                       'hub': hub, 'empty': empty, 'project_port': project_port}
+                       'hub': hub, 'empty': empty, 'project_port': project_port,
+                       'project_token': project_token}
                 assert hashes(parent_root) == baseline
                 assert service._job(identity) == parent_state
                 assert len(selector.contexts) == 5
@@ -116,7 +119,7 @@ def test_http_bundle_preserves_exact_workspace_request_and_checked_source(episod
     selected = next(panel for panel in workspace['panels'] if panel['marks'])
     request = {'panel_id': selected['id'], 'scope': 'complete',
                'reference_lines': [{'axis': 'x', 'value': 0, 'label': 'Display guide'}]}
-    status, bundle, headers = call(value['port'], value['route'] + '/scientific-bundle', origin=value['origin'], body=request)
+    status, bundle, headers = call(value['port'], value['route'] + '/scientific-bundle', origin=value['origin'], body=request, token=value['token'])
     assert status == 200, bundle[:2000]
     assert headers['Content-Type'] == 'application/zip'
     assert headers['Content-Disposition'] == 'attachment; filename="scientific-presentation.zip"'
@@ -156,7 +159,7 @@ def test_http_catalog_separates_data_from_test_only_software_ledger(episode_http
     monkeypatch.setattr(module, 'LEDGER', ledger)
 
     def catalog(route):
-        status, raw, _ = call(value['port'], route)
+        status, raw, _ = call(value['port'], route, token=value['token'])
         assert status == 200, raw
         return json.loads(raw)
 
@@ -197,36 +200,36 @@ def test_http_refuses_analysis_path_injection_and_keeps_same_origin(episode_http
     request = {'panel_id': value['workspace']['panels'][0]['id'], 'scope': 'complete'}
     for route in ('/api/plot-capabilities', value['route'] + '/scientific-plots',
                   value['route'] + '/plot-capabilities'):
-        assert call(value['port'], route, origin='http://unrelated.invalid')[0] == 403
+        assert call(value['port'], route, origin='http://unrelated.invalid', token=value['token'])[0] == 403
     for origin in (None, 'http://unrelated.invalid'):
-        assert call(value['port'], bundle_route, body=request, origin=origin)[0] == 403
+        assert call(value['port'], bundle_route, body=request, origin=origin, token=value['token'])[0] == 403
     for extra in ({'normalization': 'new'}, {'fit': {}}, {'bandwidth': .2},
                   {'source_path': '/unregistered/source.json'}, {'parameters': {'alpha': .05}}):
-        status, raw, headers = call(value['port'], bundle_route, body={**request, **extra}, origin=value['origin'])
+        status, raw, headers = call(value['port'], bundle_route, body={**request, **extra}, origin=value['origin'], token=value['token'])
         assert status == 400, raw
         assert 'X-Plot-Revision-Root' not in headers
     request = {**request, 'reference_lines': [{'axis': 'x', 'value': 0, 'label': 'p-value 0.000001'}]}
-    status, raw, headers = call(value['port'], bundle_route, body=request, origin=value['origin'])
+    status, raw, headers = call(value['port'], bundle_route, body=request, origin=value['origin'], token=value['token'])
     assert status == 403 and b'0.000001' not in raw and 'X-Plot-Revision-Root' not in headers
-    assert call(value['port'], value['route'] + '/scientific-plots?source_path=/unregistered')[0] == 404
+    assert call(value['port'], value['route'] + '/scientific-plots?source_path=/unregistered', token=value['token'])[0] == 404
     assert hashes(value['parent_root']) == value['baseline']
 
 
 def test_http_selected_project_cannot_read_foreign_or_absent_saved_results(episode_http):
     value = episode_http
-    hub, port = value['hub'], value['project_port']
+    hub, port, token = value['hub'], value['project_port'], value['project_token']
     source_project = value['service'].workspace_state()['project']['id']
     empty_project = value['empty']['id']
-    status, raw, _ = call(port, value['route'] + '/scientific-plots', project=source_project)
+    status, raw, _ = call(port, value['route'] + '/scientific-plots', project=source_project, token=token)
     assert status == 200 and json.loads(raw) == value['workspace']
-    assert call(port, '/api/local-analyst/' + '0' * 32 + '/scientific-plots', project=source_project)[0] == 404
+    assert call(port, '/api/local-analyst/' + '0' * 32 + '/scientific-plots', project=source_project, token=token)[0] == 404
     for route in (value['route'] + '/scientific-plots', value['route'] + '/plot-capabilities',
                   '/api/local-analyst/' + '0' * 32 + '/scientific-plots'):
-        assert call(port, route, project=empty_project)[0] == 404
+        assert call(port, route, project=empty_project, token=token)[0] == 404
     request = {'panel_id': value['workspace']['panels'][0]['id'], 'scope': 'complete'}
     assert call(port, value['route'] + '/scientific-bundle', project=empty_project,
-                body=request, origin='http://127.0.0.1:' + str(port))[0] == 404
-    status, raw, _ = call(port, '/api/plot-capabilities', project=empty_project)
+                body=request, origin='http://127.0.0.1:' + str(port), token=token)[0] == 404
+    status, raw, _ = call(port, '/api/plot-capabilities', project=empty_project, token=token)
     assert status == 200
     assert all(not row['eligibility']['eligible'] for row in json.loads(raw)['capabilities'])
     assert hub.resolve(empty_project).jobs() == []

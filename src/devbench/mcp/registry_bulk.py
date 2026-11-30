@@ -302,17 +302,37 @@ def execute_bulk(jobs, rid, plan, bindings, output_dir, stage, image):
             output_dir / "sensitivity.parquet",
             sensitivity["artifact_sha256"],
         )
+    metrics = {
+        "genes": summary["row_count"],
+        "tested": summary["tested_count"],
+        "design_rank": summary["design_rank"],
+        "residual_df": summary["residual_df"],
+    }
+    limits = [
+        "The fit is conditional on the frozen family, contrast and "
+        "declared biological units."
+    ]
+    from .kernel_figures import (
+        emit_kernel_figure_artifacts,
+        sample_donor_counts_from_csv,
+    )
+
+    sample_count, donor_count = sample_donor_counts_from_csv(
+        stage / "inputs" / "metadata.csv", request["unit_column"]
+    )
+    files, tables = emit_kernel_figure_artifacts(
+        plan["kernel"]["kernel_id"],
+        output_dir,
+        files,
+        run_id=rid,
+        metrics=metrics,
+        plan=plan,
+        extra={"sample_count": sample_count, "donor_count": donor_count},
+        limitations=limits,
+    )
     return {
-        "metrics": {
-            "genes": summary["row_count"],
-            "tested": summary["tested_count"],
-            "design_rank": summary["design_rank"],
-            "residual_df": summary["residual_df"],
-        },
+        "metrics": metrics,
         "files": files,
-        "tables": [],
-        "limitations": [
-            "The fit is conditional on the frozen family, contrast and "
-            "declared biological units."
-        ],
+        "tables": tables,
+        "limitations": limits,
     }

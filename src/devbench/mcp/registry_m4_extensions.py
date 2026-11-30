@@ -350,11 +350,23 @@ def execute_extension(jobs, rid, plan, bound, directory, stage, image):
         for artifact in files.values():
             artifact["exploratory_ceiling"] = True
             artifact["m4_exploratory_only"] = True
+    limits = ["L1 execution in the observed assay and bound inputs."]
+    from .kernel_figures import emit_kernel_figure_artifacts
+
+    files, tables = emit_kernel_figure_artifacts(
+        name,
+        directory,
+        files,
+        run_id=rid,
+        metrics={"output_artifacts": len(files)},
+        plan=plan,
+        limitations=limits,
+    )
     return {
         "files": files,
-        "tables": [],
+        "tables": tables,
         "metrics": {"output_artifacts": len(files)},
-        "limitations": ["L1 execution in the observed assay and bound inputs."],
+        "limitations": limits,
     }
 
 
