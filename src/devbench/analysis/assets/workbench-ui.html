@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>RNA Workbench · local research</title><style nonce="__NONCE__">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>Companion Research Studio · DevHarness</title><style nonce="__NONCE__">
 :root{color-scheme:light;--paper:#f7f7f7;--surface:#ffffff;--ink:#262626;--body:#373737;--muted:#6b6b6b;--line:#e4e4e4;--accent:#6b6b6b;--accent-hover:#626262;--soft:#f0f0f0;--warning:#676767;--bad:#555555}
 *{box-sizing:border-box}body{margin:0;background:var(--paper);color:var(--body);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}button,input,textarea,select{font:inherit}button,input,textarea,select,summary,a{outline-offset:3px}button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid var(--accent)}button{border:1px solid var(--accent);border-radius:7px;padding:9px 13px;background:var(--accent);color:#ffffff;cursor:pointer;font-weight:550}button:hover:not(:disabled){background:var(--accent-hover)}button.secondary{background:#ffffff;color:var(--body);border-color:var(--line)}button.secondary:hover:not(:disabled){background:var(--soft)}button:disabled{opacity:.45;cursor:not-allowed}input,textarea,select{width:100%;border:1px solid #d7d7d7;background:#ffffff;padding:9px 10px;border-radius:6px;color:var(--ink)}textarea{min-height:86px;resize:vertical}input[type=checkbox]{width:auto;flex:none;margin-top:4px}h1,h2,h3,p{margin:0}h1,h2,h3{color:var(--ink)}h2{font-size:20px;line-height:1.3;font-weight:550}h3{font-size:14px;line-height:1.4;font-weight:600;margin:16px 0 8px}p{margin-bottom:12px}a{color:var(--accent)}.shell{padding:8px;min-height:100vh}.layout{display:grid;grid-template-columns:218px minmax(420px,1fr) minmax(350px,32vw);gap:12px;align-items:start;height:calc(100vh - 16px)}.rail,.inspector{height:calc(100vh - 16px);background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 4px #25252503}.rail{display:flex;flex-direction:column;overflow:hidden;padding:19px 12px 12px}.brand{padding:0 5px 23px}.brand h1,#startup h1{font:29px/1.12 Georgia,serif;letter-spacing:-1.15px;color:#222222}.brand .muted{font-size:11px;margin-top:4px}.project-name{padding:10px 12px 15px;font-weight:600;display:flex;justify-content:space-between;align-items:center}.local-label{font-size:10px;text-transform:uppercase;letter-spacing:.8px;color:var(--muted);font-weight:400}.workflow-nav{display:grid;gap:3px;margin:0 0 21px}.nav-button{background:transparent;color:var(--ink);border-color:transparent;font-weight:450;text-align:left;padding:9px 12px;border-radius:6px}.nav-button:hover:not(:disabled){background:var(--soft)}.nav-button[aria-current=page]{background:var(--soft);font-weight:600}.rail-jobs{border-top:1px solid var(--line);padding:15px 3px 10px;flex:1;min-height:80px;overflow:auto}.eyebrow{font-size:10px;letter-spacing:.8px;text-transform:uppercase;color:var(--muted)}.rail-jobs>.eyebrow{padding:0 8px 7px}.jobs{display:grid;gap:4px}.job{font-size:12px;line-height:1.45;text-align:left;background:transparent;color:var(--body);border-color:transparent;padding:9px;width:100%;overflow-wrap:anywhere;font-weight:400}.job:hover:not(:disabled){background:var(--soft)}.job[aria-current=true]{background:var(--soft);border-color:var(--line)}.rail-note{font-size:11px;padding:0 8px;margin:12px 0 0;color:var(--muted)}.rail-footer{padding:12px 6px 0;border-top:1px solid var(--line)}.rail-footer .tag{font-size:10px;padding:3px 7px}.rail-footer .muted{font-size:10px;line-height:1.5;margin:8px 0 0}.workspace{min-width:0;max-height:calc(100vh - 16px);overflow:auto;padding:0 2px 18px}.workspace-header{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 10px 19px;min-height:76px}.workspace-header h2{font-size:15px;font-weight:500;margin-top:5px;max-width:100%;overflow-wrap:anywhere}.workspace-header .eyebrow{font-size:10px}.workspace-header>div{min-width:0}.inspector-toggle{display:none}.panel{padding:22px;background:var(--surface);border:1px solid var(--line);border-radius:12px;margin-bottom:14px;scroll-margin-top:16px}.panel-head{display:flex;align-items:start;justify-content:space-between;gap:20px;margin-bottom:12px}.step{font-size:10px;letter-spacing:.6px;white-space:nowrap;color:var(--muted);padding-top:6px}.muted{color:var(--muted);font-size:12px}.tag,.status{display:inline-block;border:1px solid var(--line);background:var(--soft);padding:4px 8px;border-radius:5px;font-size:11px;color:var(--body);overflow-wrap:anywhere}.note{background:var(--soft);border:1px solid var(--line);border-radius:7px;padding:10px 12px;font-size:12px;margin:12px 0}.fields{display:grid;grid-template-columns:1fr 1fr;gap:15px}.fields .wide{grid-column:1/-1}label{display:block;font-size:12px;font-weight:550;margin:0 0 6px}.check{display:flex;align-items:start;gap:8px;font-weight:400}.check span{flex:1}.field-note{font-size:11px;color:var(--muted);margin:5px 0 0}.actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:15px}.error{color:var(--bad);white-space:pre-wrap}.message{min-height:18px;margin:9px 0 0;font-size:12px;overflow-wrap:anywhere}pre{margin:10px 0 0;padding:13px;background:#f6f6f6;border:1px solid var(--line);border-radius:6px;font:11px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto}details{margin:13px 0}summary{cursor:pointer;font-size:12px;font-weight:550;color:var(--ink)}.empty{color:var(--muted);font-size:12px;padding:12px 0}.metrics{display:flex;gap:15px;flex-wrap:wrap;margin:0;padding:12px 16px;border-bottom:1px solid var(--line)}.metric{font-size:11px;display:flex;gap:5px;align-items:baseline}.metric b{color:var(--ink);font-size:13px;font-weight:600}.metric span{color:var(--muted)}#results{padding:0;border:0;background:transparent}.results-card{background:#ffffff;border:1px solid var(--line);border-radius:12px;overflow:hidden}.figure-toolbar{padding:12px 14px;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:9px;align-items:center}.figure-toolbar label{margin:0;color:var(--muted);font-size:10px}.figure-picker{flex:1;min-width:155px}.figure-picker select{font-size:12px;padding:6px 8px;margin-top:3px}.version-picker{display:flex;gap:5px;align-items:end}.version-picker select{font-size:11px;max-width:170px;padding:6px 5px}.version-picker button{padding:6px 9px;font-size:11px}.figure-heading{padding:14px 16px 9px;display:flex;gap:14px;align-items:start;justify-content:space-between}.figure-heading h3{font-size:13px;font-weight:550;margin:0;overflow-wrap:anywhere}.figure-heading .muted{font:10px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;margin:5px 0 0;overflow-wrap:anywhere}.figure-heading .actions{margin:0;flex-wrap:nowrap}.figure-heading button{font-size:11px;padding:6px 9px;white-space:nowrap}.figure-stage{min-height:365px;padding:10px 12px 4px}.figures{display:grid;gap:14px}.figures figure{margin:0;min-width:0}.figures img{display:block;width:100%;height:auto;max-height:calc(100vh - 330px);min-height:200px;object-fit:contain}.figures figcaption{font-size:10px;color:var(--muted);text-align:center;padding:8px 0 3px;overflow-wrap:anywhere}#presentation-preview{grid-template-columns:repeat(2,minmax(0,1fr))}.figure-foot{padding:10px 16px 14px;border-top:1px solid var(--line);margin-top:8px}.figure-foot .note{padding:0;border:0;background:transparent;margin:0;font-size:11px;color:var(--muted)}.figure-foot .check{font-size:11px;margin:9px 0 0}.result-summary{padding:12px 5px 0}.result-summary>.note{font-size:11px;line-height:1.6;background:transparent;border:0;padding:0 9px;margin:0}.result-summary>.actions{padding:0 8px}.downloads{display:flex;flex-wrap:wrap;gap:6px}.downloads button{font-size:10px;padding:6px 8px;overflow-wrap:anywhere}.report-artifacts{padding:0 8px}.inspector{min-width:0;display:flex;flex-direction:column;overflow:hidden}.inspector-head{display:flex;gap:9px;justify-content:space-between;align-items:center;min-height:57px;padding:14px 15px;border-bottom:1px solid var(--line)}.inspector-head>div{min-width:0}.inspector-head h2{font-size:13px;font-weight:550;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.inspector-head .muted{margin:3px 0 0;font-size:10px}.inspector-tabs{display:flex;gap:1px;padding:0 8px;border-bottom:1px solid var(--line);overflow-x:auto;flex-shrink:0;min-height:43px}.inspector-tabs button{background:transparent;border:0;border-bottom:2px solid transparent;border-radius:0;color:var(--muted);padding:11px 7px 9px;font-size:11px;white-space:nowrap;font-weight:450}.inspector-tabs button:hover:not(:disabled){background:var(--soft)}.inspector-tabs button[aria-selected=true]{color:var(--ink);border-bottom-color:var(--accent);font-weight:600}.inspector-body{flex:1;overflow:auto;min-height:0}.inspector-panel{padding:16px 14px}.inspector-panel>h3:first-child{margin-top:0}.inspector-panel pre{max-height:none;margin-top:10px}.inspector-panel .fields{gap:11px}.inspector-panel label{font-size:11px}.inspector-panel input,.inspector-panel select{font-size:12px;padding:7px 8px}.inspector-panel .actions button{width:100%;font-size:12px}.inspector-panel .note{font-size:11px;line-height:1.6}.inspector-panel .muted{font-size:11px}.inspector-panel #presentation-versions{display:grid}.inspector-panel #presentation-versions button{text-align:left}.code-heading{display:flex;justify-content:space-between;gap:12px;align-items:center}.code-heading h3{margin:0}.code-heading button{font-size:10px;padding:6px 8px}.code-content{background:#f6f6f6!important;font-size:11px!important;line-height:1.8!important;white-space:pre!important;overflow-x:auto!important;overflow-wrap:normal!important;min-height:300px;border-radius:0!important;border-left:0!important;border-right:0!important;margin-left:-14px!important;margin-right:-14px!important;padding:15px!important}.inspector-close{display:none;padding:5px 9px!important;font-size:11px}.inspector-footer{padding:10px 14px;border-top:1px solid var(--line);color:var(--muted);font-size:10px}#startup{max-width:680px;margin:60px auto 22px}.footer{font-size:10px;color:var(--muted);padding:14px 10px 0;line-height:1.6}.advanced-display{padding-top:3px}.advanced-display .fields{margin-top:13px}#app[hidden],[hidden]{display:none!important}
 @media(min-width:1500px){.layout{grid-template-columns:240px minmax(510px,1fr) minmax(450px,38vw);gap:14px}.rail{padding:22px 13px 13px}.brand h1{font-size:31px}.workspace-header{padding-top:18px}.figure-stage{min-height:440px}.inspector-tabs button{font-size:12px;padding-left:10px;padding-right:10px}}
@@ -18,7 +18,7 @@
 /*__WORKBENCH_THEME__*/
 </style></head><body><a id="workspace-skip-link" class="skip-link" href="#question">Skip to research question</a><div class="shell">
 <section id="startup" class="panel">
-  <h1>RNA Workbench</h1>
+  <h1>Companion Research Studio</h1>
   <p id="startup-message" class="message" role="status">Restoring your local workspace…</p>
   <button type="button" class="secondary synthetic-gallery-trigger" data-workbench-demo hidden>Open simulated project</button>
 </section>
@@ -26,7 +26,7 @@
 <button id="toggle-navigation" class="secondary panel-toggle edge-panel-toggle" type="button" aria-controls="workspace-rail" aria-expanded="true" aria-label="Hide navigation" title="Hide navigation"><svg class="panel-toggle-glyph" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path class="panel-edge" d="M4 4v12"/><path class="panel-arrow" d="m12 5-5 5 5 5"/></svg></button>
 <button id="toggle-workbench" class="secondary panel-toggle edge-panel-toggle" type="button" aria-controls="workspace-canvas" aria-expanded="true" aria-label="Hide workbench" title="Hide workbench"><svg class="panel-toggle-glyph" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path class="panel-edge" d="M16 4v12"/><path class="panel-arrow" d="m8 5 5 5-5 5"/></svg></button>
 <aside id="workspace-rail" class="rail" aria-label="Workspace navigation">
-  <div class="brand"><h1>RNA Workbench</h1><span id="studio-mode" class="studio-mode-pill" hidden></span></div>
+  <div class="brand"><h1>Companion Research Studio</h1><span id="studio-mode" class="studio-mode-pill" hidden></span></div>
     <button id="project-switcher" class="secondary project-context-button" type="button" aria-haspopup="dialog" aria-controls="projects-dialog" aria-expanded="false"><span class="project-context-copy"><span class="project-context-label">Project</span><strong id="project-name">RNA research</strong></span><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="m6 8 4 4 4-4"/></svg></button>
   <div class="project-search">
     <button id="open-command-palette-btn" class="command-palette-trigger" type="button" aria-keyshortcuts="Control+K">
@@ -39,7 +39,7 @@
   </nav>
   <div class="rail-jobs"><section class="chat-list-section" aria-label="Investigations"><button id="nav-register" class="secondary nav-new investigation-create" type="button"><svg class="ui-icon" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="M11.5 3.5h-7v13h13v-7M10 10l1.5-4 4-4 2.5 2.5-4 4z"/></svg><span>New investigation</span></button><details id="chat-section" open><summary id="chat-section-title"><svg class="chat-section-chevron" viewBox="0 0 20 20" aria-hidden="true" focusable="false"><path d="m7 5 5 5-5 5"/></svg><span>Investigations</span></summary><div id="investigation-history" class="investigation-history" hidden></div><section id="studio-plugin-sessions" class="studio-plugin-sessions" aria-label="Codex Plugin Sessions" hidden></section></details></section><section id="legacy-history" aria-labelledby="legacy-history-title" hidden><h3 id="legacy-history-title">Analysis history</h3><div id="jobs" class="jobs"></div></section></div>
   <div class="rail-footer">
-<button id="activity-control" type="button" class="secondary activity-control" aria-haspopup="dialog" aria-controls="project-dialog">Project activity</button><span id="planning-mode" class="tag" hidden>Proposal selection</span><p id="model-access" class="muted" hidden>Loading proposal selection…</p><div id="studio-theme-controls" class="theme-controls"><label for="theme-select">Appearance</label><select id="theme-select"><option id="studio-codex-theme" value="codex" hidden>Match Codex</option><option value="system" selected>System</option><option value="light">Light</option><option value="dark">Dark</option></select></div></div>
+<button id="activity-control" type="button" class="secondary activity-control" aria-haspopup="dialog" aria-controls="project-dialog">Project activity</button><span id="planning-mode" class="tag" hidden>Proposal selection</span><p id="model-access" class="muted" hidden>Loading proposal selection…</p><div id="studio-theme-controls" class="theme-controls"><label for="theme-select">Appearance</label><select id="theme-select"><option id="studio-codex-theme" value="codex" selected>Match Codex</option><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div></div>
 </aside>
 <div id="rail-divider" class="panel-divider" role="separator" aria-label="Resize navigation" aria-orientation="vertical" aria-controls="workspace-rail" aria-valuemin="156" aria-valuemax="360" aria-valuenow="196" tabindex="0" title="Drag to resize navigation. Arrow keys adjust; double-click resets."></div>
 <aside id="inspector" class="inspector" aria-label="Chat and recorded evidence">
@@ -428,15 +428,15 @@
       if(previous==='light'||previous==='dark')hostTheme=previous;
     }
     const saved=window.localStorage.getItem(themeStorage);
-    if(['system','light','dark'].includes(saved))el('theme-select').value=saved;
-    else if(saved==='codex'&&hostTheme)el('theme-select').value='codex';
+    if(['codex','system','light','dark'].includes(saved))el('theme-select').value=saved;
+    else el('theme-select').value='codex';
   }catch(_){}
-  el('studio-codex-theme').hidden=!hostTheme;
+  el('studio-codex-theme').hidden=false;
   if(hostLinkTheme)el('theme-select').value='codex';
   const systemTheme=typeof matchMedia==='function'?matchMedia('(prefers-color-scheme: dark)'):null;
   function applyStudioTheme(){
     const choice=el('theme-select').value;
-    const dark=choice==='dark'||(choice==='codex'&&hostTheme==='dark')||(choice==='system'&&systemTheme?.matches);
+    const dark=choice==='dark'||(choice==='codex'&&(hostTheme?hostTheme==='dark':systemTheme?.matches))||(choice==='system'&&systemTheme?.matches);
     const effective=dark?'dark':'light';
     if(document.documentElement)document.documentElement.dataset.theme=effective;
     document.querySelector?.('meta[name="color-scheme"]')?.setAttribute('content',effective);
@@ -1481,7 +1481,7 @@
     }finally{progress.hidden=true;picker.value='';picker.disabled=false;button.disabled=false;}
   };
 
-  function scientificCanvas(){return config?.scientific?.enabled===true||Boolean(investigationWorkflowSession||requestedStudioLink);}
+  function scientificCanvas(){return true;}
   function studioResultsViewer(){
     return Boolean(requestedStudioLink||
       (currentView==='results'&&studioSessionGraph?.plugin_linked));
@@ -1508,24 +1508,19 @@
       : 'Offline Studio (Local Only)';
     badge.dataset.mode=pluginLinked?'plugin':'local';
     badge.hidden=canvasFirst;
-    const layout=canvasFirst?'canvas-first':'split';
+    const layout='canvas-first';
     const inspector=el('inspector');
-    inspector.hidden=canvasFirst;
-    inspector.inert=canvasFirst;
+    inspector.hidden=true;
+    inspector.inert=true;
     syncStudioViewer();
     if(app.dataset.studioLayout===layout)return;
     app.dataset.studioLayout=layout;
-    globalThis.WorkbenchStudio?.setContext(canvasFirst?null:studioContext);
+    globalThis.WorkbenchStudio?.setContext(null);
     const stageBar=el('wc-stage-bar'),evidence=el('scientific-inspector'),skip=el('workspace-skip-link');
-    if(canvasFirst){
-      el('canvas-tabs').before(stageBar);
-      el('scientific').append(evidence);
-    }else{
-      el('evidence-tabs').before(stageBar);
-      el('inspector').append(evidence);
-    }
-    skip.href=canvasFirst?'#workspace-canvas':'#question';
-    skip.textContent=canvasFirst?'Skip to scientific canvas':'Skip to research question';
+    el('canvas-tabs').before(stageBar);
+    el('scientific').append(evidence);
+    skip.href='#workspace-canvas';
+    skip.textContent='Skip to scientific canvas';
     refreshPanelSizes();
   }
 
