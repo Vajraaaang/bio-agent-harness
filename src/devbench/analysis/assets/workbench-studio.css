@@ -90,7 +90,13 @@
 }
 #app[data-studio-layout=canvas-first] #inspector,
 #app[data-studio-layout=canvas-first] #investigation-divider,
-#app[data-studio-layout=canvas-first] #toggle-workbench { display: none !important; }
+#app[data-studio-layout=canvas-first] #toggle-workbench,
+#app[data-studio-layout=canvas-first] #project-switcher,
+#app[data-studio-layout=canvas-first] .project-search,
+#app[data-studio-layout=canvas-first] .project-data-nav,
+#app[data-studio-layout=canvas-first] #nav-register,
+#app[data-studio-layout=canvas-first] #activity-control,
+#app[data-studio-layout=canvas-first] #legacy-history { display: none !important; }
 #app[data-studio-layout=canvas-first][data-studio-chat=open] > #inspector {
   display: flex !important;
   position: fixed; inset: 12px 12px 12px auto; z-index: 12;
