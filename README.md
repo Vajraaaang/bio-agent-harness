@@ -60,7 +60,8 @@ See the [bulk walkthrough](examples/bulk-rnaseq/README.md) for the expected desi
 - **Design, Unit & `COUNT-1` Gates (`A0`–`A2`)** — Audits measurement ancestry back to nonnegative integer counts, distinguishes donors/subjects from repeated cells or technical captures, verifies full-rank estimable contrasts before model fitting, and issues structured `E_ABSTAIN` holds when evidence is missing.
 - **Epistemic Investigation Graph (`E0`–`E6`)** — Tracks aims, branches, and dependencies in a SQLite WAL ledger with atomic transitive invalidation, frozen `E4` method benchmarks, post-fit falsification probes (`FP-LODO`, `FP-DEPTH`, `FP-AMBIENT`, `FP-COMP`, `FP-NULL`), cross-aim joint multiplicity (`BH`, `BY`, `Holm`, `stageR_OFDR`), read-only literature retraction checks, and a 3-layer Non-Author Critic.
 - **Dual-Lane Execution & Custody** — Routes across **59 registered Tier 1 kernels** or a **Tier 2** offline exploratory Python/R sandbox over Docker, rootless Podman, or HPC Apptainer (`--network none`), with out-of-core H5AD/Zarr/`SpatialData`/`TileDB-SOMA` streaming and SHA-256 content-addressed receipts.
-- **Private-Data Isolation** — Keeps `private` and `unclassified` investigations confined to the local offline Workbench/Studio (`--offline-only`) with opaque handles and zero external model disclosure.
+- **Verified Scientific Visualization & Reporting** — Ships **87 ledger-bound RNA-seq plot capabilities** across all domains (`A0`–`A3`, `B1`–`B12`, `C1`–`C2`, `B_OPEN`) with colorblind-safe Okabe–Ito and Crameri v8.0 palettes, strict finite JSON (`allow_nan=False`), epistemic/custody badges (`COUNT-1`, `L1`–`L3`, exploratory vs. confirmatory), paired `plot_sidecar.json` + static figures across all 59 Tier 1 MCP kernels, offline `plotly-strict` v4.3.0 HTML reports, nonce-CSP Companion Studio rendering, and Thesis Package v2 exports.
+- **Private-Data Isolation** — Keeps `private` and `unclassified` investigations confined to the local offline Workbench/Studio (`--offline-only`) with opaque handles, fail-closed MCP plot/sidecar redaction, and zero external model disclosure.
 
 ---
 
@@ -75,6 +76,7 @@ DevHarness exposes **59 registered Tier 1 kernels** across upstream intake, bulk
 | **Single-Cell Core (`B1`–`B3`, `B7`)** | Qualified integration (`scib-metrics`, cross-species), reference annotation, `ClusterDE`/`CADET`/count-splitting, donor pseudobulk (`dreamlet`, `NEBULA`, `lemur`), `miloR` DA, `scCODA`/`propeller` | Accepted QC selection, donor identities, cell-type labels, and compatible representations |
 | **Programs & Perturbations (`B5`, `B6`, `B9`, `B10`)** | Donor trajectories (`CellRank 2`, `Lamian`, `condiments`, `tradeSeq`, `Palantir`), `CAMERA`/`decoupler`/`SCENIC+`, `LIANA`/`MultiNicheNet`, `SCEPTRE`/`Mixscape`/`CINEMA-OT` | Verified upstream fits, mapped gene/ligand–receptor universes, and replicated control groups |
 | **Spatial (`B8`)** | `SpatialData` v0.8+ intake, tissue-mask graphs, depth-conditioned `SPARK-X` / `nnSVG`, `Banksy`, `RCTD`, `Giotto` | Expression matrices with physical coordinates, tissue masks, donor IDs, and section IDs |
+| **Long-Read, Multimodal, Genetics & Meta (`A3`, `B4×A3`, `B11`, `C1`–`C2`)** | `SQANTI3` long-read isoforms, `MuData` multimodal & `Scirpy` immune repertoire, `tensorQTL`/`WASP2` ASE & matched-normal somatic RNA, REML+HKSJ meta-analysis, frozen-criteria method benchmarking | Verified long-read/multimodal/genotype inputs or donor-level cohort summaries with explicit reference universes |
 
 Exact prerequisites, parameter schemas, and review points are documented in [Workflows](docs/capabilities.md) and [MCP Tools](docs/mcp-tools.md).
 
@@ -103,6 +105,7 @@ A workspace-scoped daemon (`devbench daemon`) coordinates SQLite WAL investigati
 ## Evaluation
 
 - **DevBench Harness** — Evaluates AI agents across matched **baseline**, **optional-tool**, and **enforced-tool** conditions against synthetic and public transcriptomics tasks with deterministic biological/mathematical graders (`src/devbench_engine/`). See [Evaluation](docs/evaluation.md).
+- **Visualization Verification** — Binds all 87 plot capabilities to a byte-for-byte reproducible verification ledger (`src/devbench/analysis/assets/scientific-plot-verification.json`) and validates strict-Plotly v4.3.0 compatibility, sidecar numeric parity, privacy redaction, and live nonce-CSP rendering via a 4-tier E2E + headless Chromium Playwright suite (`tests/e2e_plots/`).
 - **Evidence Boundaries (`L1`–`L4`)** — Tier 1 CI verifies `L1` software contracts, custody, and privacy boundaries on macOS and Linux. `L2` calibration applies only to explicitly benchmarked regimes (such as paired bulk DE routing and depth-conditioned `SPARK-X` at 18/1,200 complete-null studies, Clopper–Pearson UCB 0.0262 ≤ 0.075), while bulk DTU engines remain `uncalibrated_L1` and external `L3` evaluation remains pending. **Clinical use is permanently out of scope (`clinical_release_allowed = false`).** See [Evaluation](docs/evaluation.md).
 
 ---
