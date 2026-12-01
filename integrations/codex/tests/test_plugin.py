@@ -672,6 +672,7 @@ def test_core_and_private_skills_enforce_unclassified_gate_and_exploratory_routi
     assert "exploratory_plan_b" in core
     assert "tier2_exploratory_code" in core
     assert "devharness-explore-py" in core
+    assert "runtime_ready: true" in core
     assert "plot_sidecar.json" in core
     assert "include_figure_preview" in core
 

@@ -57,7 +57,7 @@ def _declarations(expected, root):
         if kind is None:
             raise OperationBlocked("invalid_request")
         result[port] = {
-            **item,
+            **{k: v for k, v in item.items() if not str(k).startswith("_")},
             "path": root / name,
             "kind": kind,
             "format": fmt,
@@ -67,14 +67,13 @@ def _declarations(expected, root):
 
 
 def _script(ctx, jobs, rid, plan, bindings, directory):
+    from .approval_preflight import _reserved_report_output
+
     outputs = run_script(ctx, jobs, rid, plan, bindings, directory)
     files = _declarations(plan["exploratory_code"]["expected_outputs"], outputs)
     if {x["path"] for x in files.values()} != set(outputs.iterdir()):
         raise OperationBlocked("scientific_refusal")
-    if any(
-        port in {"render_report", "figure_report"} or port.endswith("_render_report")
-        for port in files
-    ):
+    if any(_reserved_report_output(port, spec["path"]) for port, spec in files.items()):
         raise OperationBlocked("scientific_refusal")
     limits = ["Exploratory script outputs carry execution evidence only."]
     tables = []
@@ -110,7 +109,7 @@ def _script(ctx, jobs, rid, plan, bindings, directory):
             doc = decode_receipt_json(meta) if meta else {}
         if exploratory and (
             doc.get("epistemic_status") == "confirmatory"
-            or doc.get("evidence_level") in {"L2", "L3"}
+            or doc.get("evidence_level") not in (None, "L1")
         ):
             raise OperationBlocked("scientific_refusal")
         if spec["format"] == "json" and port not in paired_sidecars:

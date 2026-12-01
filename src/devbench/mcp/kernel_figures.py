@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 from devbench.analysis.scientific_plot_artifacts import render_scientific_plot
 from devbench.analysis.scientific_plot_contract import (
     interval_marks,
+    line_mark,
     panel,
     point_marks,
     validate_workspace,
@@ -556,48 +557,154 @@ def _workspace_from_sidecar(
                 return lower_cols.index(cand)
         return None
 
-    x_idx = _col_idx("x", "log2fc", "effect", "estimate", "score", "mean", "median")
-    y_idx = _col_idx("y", "q_value", "p_value", "fraction", "percent", "percentage", "frequency", "count", "value", "n", "total")
-    if y_idx is None:
-        y_idx = next((i for i, c in enumerate(lower_cols) if c in _QUANTITIES), 0)
-    if x_idx == y_idx:
-        x_idx = None
-    label_idx = next((i for i, c in enumerate(lower_cols) if c not in _QUANTITIES), None)
-    group_idx = _col_idx(
-        "estimate_status",
-        "status",
-        "condition",
-        "batch",
-        "track",
-        "domain",
-        "cell_type",
-        "direction",
-        "role",
-        "classification",
-        "mode",
-        "timepoint",
-        "stage",
-        "group",
-        "gene",
-        "gene_symbol",
-        "marker",
-        "cluster",
-        "program",
-    )
+    chart_type = str(sidecar.get("chart_type") or "").casefold().strip()
+    is_line = chart_type == "line"
+    x_categories: list[str] = []
+    x_cat_map: dict[str, float] = {}
+
+    if is_line:
+        x_idx = _col_idx("timepoint", "stage", "age", "pseudotime", "step", "x")
+        if x_idx is None:
+            x_idx = next(
+                (i for i, c in enumerate(lower_cols) if c not in _QUANTITIES), None
+            )
+        y_idx = _col_idx(
+            "y",
+            "mean",
+            "median",
+            "value",
+            "score",
+            "estimate",
+            "effect",
+            "log2fc",
+            "fraction",
+            "percent",
+            "percentage",
+            "frequency",
+            "count",
+            "n",
+            "total",
+        )
+        if y_idx is None or y_idx == x_idx:
+            y_idx = next(
+                (
+                    i
+                    for i, c in enumerate(lower_cols)
+                    if c in _QUANTITIES and i != x_idx
+                ),
+                0,
+            )
+        group_idx = next(
+            (
+                i
+                for cand in (
+                    "gene",
+                    "gene_symbol",
+                    "marker",
+                    "cell_type",
+                    "cluster",
+                    "program",
+                    "condition",
+                    "group",
+                    "track",
+                    "domain",
+                    "status",
+                    "batch",
+                    "mode",
+                    "role",
+                )
+                if (i := _col_idx(cand)) is not None and i not in {x_idx, y_idx}
+            ),
+            None,
+        )
+        if group_idx is None:
+            group_idx = next(
+                (
+                    i
+                    for i, c in enumerate(lower_cols)
+                    if c not in _QUANTITIES and i not in {x_idx, y_idx}
+                ),
+                None,
+            )
+        label_idx = group_idx if group_idx is not None else x_idx
+        if x_idx is not None and not all(
+            raw[x_idx] is None or _finite_or_none(raw[x_idx]) is not None
+            for raw in rows_raw
+        ):
+            for raw in rows_raw:
+                cell = str(raw[x_idx]).strip()[:40] if raw[x_idx] is not None else ""
+                cat = cell or "missing"
+                if cat not in x_cat_map:
+                    x_cat_map[cat] = float(len(x_categories))
+                    x_categories.append(cat)
+    else:
+        x_idx = _col_idx("x", "log2fc", "effect", "estimate", "score", "mean", "median")
+        y_idx = _col_idx(
+            "y",
+            "q_value",
+            "p_value",
+            "fraction",
+            "percent",
+            "percentage",
+            "frequency",
+            "count",
+            "value",
+            "n",
+            "total",
+        )
+        if y_idx is None:
+            y_idx = next((i for i, c in enumerate(lower_cols) if c in _QUANTITIES), 0)
+        if x_idx == y_idx:
+            x_idx = None
+        label_idx = next(
+            (i for i, c in enumerate(lower_cols) if c not in _QUANTITIES), None
+        )
+        group_idx = _col_idx(
+            "estimate_status",
+            "status",
+            "condition",
+            "batch",
+            "track",
+            "domain",
+            "cell_type",
+            "direction",
+            "role",
+            "classification",
+            "mode",
+            "timepoint",
+            "stage",
+            "group",
+            "gene",
+            "gene_symbol",
+            "marker",
+            "cluster",
+            "program",
+        )
 
     low_idx = _col_idx("lower", "ci_low")
     high_idx = _col_idx("upper", "ci_high")
 
-    use_neg_log10 = lower_cols[y_idx] in {"q_value", "p_value"} and x_idx is not None
+    use_neg_log10 = (
+        not is_line
+        and lower_cols[y_idx] in {"q_value", "p_value"}
+        and x_idx is not None
+    )
     n_clipped = 0
     plot_rows = []
     intervals = []
+    series_points: dict[str, list[tuple[float, float, str]]] = {}
     for idx, raw in enumerate(rows_raw):
         identity = str(raw[label_idx])[:160] if label_idx is not None and raw[label_idx] is not None else f"row-{idx}"
         if not identity.strip():
             identity = f"row-{idx}"
         group = str(raw[group_idx])[:40] if group_idx is not None and raw[group_idx] is not None else ""
-        x_val = float(idx) if x_idx is None else _finite_or_none(raw[x_idx])
+        if x_idx is None:
+            x_val: int | float | None = float(idx)
+        elif x_cat_map:
+            cell = str(raw[x_idx]).strip()[:40] if raw[x_idx] is not None else ""
+            x_val = x_cat_map[cell or "missing"]
+        else:
+            x_val = _finite_or_none(raw[x_idx])
         y_raw = _finite_or_none(raw[y_idx])
         y_val: int | float | None
         if use_neg_log10 and y_raw is not None:
@@ -612,6 +719,10 @@ def _workspace_from_sidecar(
         reason = None if (x_val is not None and y_val is not None) else "non_estimable_or_missing"
         r_obj = plot_row(identity, x=x_val, y=y_val, entity_kind="feature", group=group, reason=reason, key=key)
         plot_rows.append(r_obj)
+        if is_line and x_val is not None and y_val is not None:
+            series_points.setdefault(group, []).append(
+                (float(x_val), float(y_val), key)
+            )
         if x_val is not None and y_val is not None and low_idx is not None and high_idx is not None:
             lo = _finite_or_none(raw[low_idx])
             hi = _finite_or_none(raw[high_idx])
@@ -619,8 +730,19 @@ def _workspace_from_sidecar(
                 intervals.append((r_obj, lo, hi))
 
     marks = point_marks(plot_rows)
+    if is_line:
+        line_marks = [
+            line_mark(
+                [(px, py) for px, py, _ in ordered],
+                keys=[pk for _, _, pk in ordered],
+                group=grp,
+            )
+            for grp, pts in series_points.items()
+            if len(ordered := sorted(pts, key=lambda item: item[0])) >= 2
+        ]
+        marks = line_marks + marks
     if intervals:
-        orient = "horizontal" if x_idx is not None else "vertical"
+        orient = "vertical" if (is_line or x_idx is None) else "horizontal"
         iv_marks = [
             m
             for r_obj, lo, hi in intervals
@@ -641,14 +763,24 @@ def _workspace_from_sidecar(
     x_text = str(axis_labels.get("x", cols[x_idx] if x_idx is not None else "Index"))[:80]
     y_text = str(axis_labels.get("y", "-log10(q)" if use_neg_log10 else cols[y_idx]))[:80]
     tx = sidecar["transformations"][0][:80] if sidecar["transformations"] else "observed"
+    x_unit = (
+        "category"
+        if x_categories
+        else ("index" if x_idx is None else "model_unit")
+    )
     axes = {
-        "x": {"label": x_text, "unit": "index" if x_idx is None else "model_unit", "transform": "identity" if x_idx is None else tx},
+        "x": {
+            "label": x_text,
+            "unit": x_unit,
+            "transform": "identity" if (x_idx is None or x_categories) else tx,
+        },
         "y": {"label": y_text, "unit": "-log10(q)" if use_neg_log10 else "value", "transform": "-log10" if use_neg_log10 else tx},
     }
     n_failed = sum(1 for r in plot_rows if r["status"] == "excluded")
     panel_kwargs: dict[str, Any] = {
         "axes": axes,
         "marks": marks,
+        "x_categories": x_categories,
         "limitations": [s[:200] for s in (limitations or ["L1 execution evidence only; clinical_release_allowed = false."])[:4]],
         "epistemic_status": sidecar.get("epistemic_status", "descriptive"),
         "evidence_level": sidecar.get("evidence_level", "L1"),
@@ -807,25 +939,6 @@ def emit_kernel_figure_artifacts(
     return updated_files, existing_tables
 
 
-def _exploratory_source_table(files: dict[str, dict], sidecar_port: str) -> Path:
-    """Select the source table port matching review_evidence.resolve_figure_table."""
-    for port in ("statistics", "result", "custody", "summary"):
-        spec = files.get(port)
-        if spec and spec.get("kind") == "table":
-            return Path(spec["path"])
-    reserved = {"render_report", "figure_report", "replay", "probes", "plot_sidecar"}
-    candidates = [
-        Path(spec["path"])
-        for port, spec in files.items()
-        if spec.get("kind") == "table"
-        and port not in reserved
-        and not port.endswith("_render_report")
-    ]
-    if len(candidates) == 1:
-        return candidates[0]
-    return Path(files[sidecar_port]["path"])
-
-
 def _allocate_exploratory_figure_ports(
     directory: Path,
     updated_files: dict[str, dict],
@@ -888,9 +1001,8 @@ def emit_exploratory_figure_artifacts(
         verify_plot_sidecar(side_path, "json")
 
         sidecar = read_bounded_json(side_path, 4 * 1024**2)
-        source_table_path = _exploratory_source_table(updated_files, sport)
-        source_table_sha256 = hash_bounded_file(source_table_path, _MAX_FILE)
         sidecar_sha256 = hash_bounded_file(side_path, _MAX_FILE)
+        source_table_sha256 = sidecar_sha256
 
         cap_id = str(sidecar.get("capability_id") or "tier2_exploratory")
         workspace = _workspace_from_sidecar(
@@ -953,13 +1065,16 @@ def emit_exploratory_figure_artifacts(
             "_host_rendered": True,
         }
         caption = str(sidecar.get("title", "Exploratory Analysis Summary"))[:120]
-        existing_tables.append(
-            {
-                "caption": caption,
-                "columns": list(sidecar["columns"]),
-                "rows": list(sidecar["rows"][:20]),
-            }
-        )
+        summary_entry: dict[str, Any] = {
+            "caption": caption,
+            "columns": list(sidecar["columns"]),
+            "rows": list(sidecar["rows"][:20]),
+            "epistemic_status": sidecar.get("epistemic_status", "exploratory"),
+            "evidence_level": "L1",
+        }
+        if isinstance(sidecar.get("chart_type"), str) and sidecar["chart_type"]:
+            summary_entry["chart_type"] = sidecar["chart_type"]
+        existing_tables.append(summary_entry)
     return updated_files, existing_tables
 
 

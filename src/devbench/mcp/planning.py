@@ -102,7 +102,7 @@ def _steps(request):
 
 def _script_pins(ctx, plan):
     from devbench.engine.exploratory_images import EXPLORATORY_IMAGES
-    from devbench.mcp.registry import tier2_base_images
+    from devbench.mcp.registry import _live_images, tier2_base_images
 
     scripts = [
         step["exploratory_code"]
@@ -115,6 +115,7 @@ def _script_pins(ctx, plan):
         raise OperationBlocked("scientific_refusal")
     images = tier2_base_images()
     allowed = {(image["image_id"], image["language"]) for image in images}
+    live = _live_images(ctx)
     hashes = []
     warnings = []
     gpu = (plan.get("resource_override") or {}).get("gpu")
@@ -129,6 +130,8 @@ def _script_pins(ctx, plan):
             raise OperationBlocked("runtime_prerequisite_missing")
         if (script["base_image_id"], script["language"]) not in allowed:
             raise OperationBlocked("runtime_prerequisite_missing")
+        if script["base_image_id"] not in live:
+            warnings.append("tier2_runtime_prerequisite_missing")
         hashes.append(_snapshot_code(ctx.workspace, script))
         warnings.extend(approval_preflight.check_source(script))
     return (hashes[0] if len(hashes) == 1 else digest(hashes)), warnings

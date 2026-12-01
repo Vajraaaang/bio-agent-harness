@@ -667,7 +667,17 @@ def list_kernels_and_methods(ctx, args):
     result = [row for row in rows if _matches(row, args)]
     if not include_schema:
         result = [{**row, "parameter_schema": None} for row in result]
-    images = [] if args.get("lane") == "tier1_curated" else tier2_base_images()
+    images = (
+        []
+        if args.get("lane") == "tier1_curated"
+        else sorted(
+            (
+                {**row, "runtime_ready": row["image_id"] in live}
+                for row in tier2_base_images()
+            ),
+            key=lambda row: (not row["runtime_ready"],),
+        )
+    )
     offset = args.get("kernel_offset", 0)
     limit = args.get("kernel_limit", len(result))
     page = result[offset : offset + limit]
