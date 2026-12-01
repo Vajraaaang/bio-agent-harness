@@ -53,6 +53,10 @@ M2_WAVE2_IMAGES = _KERNEL.get("m2_wave2_image_ids", {})
 M2_WAVE4_IMAGES = _KERNEL.get("m2_wave4_image_ids", {})
 M2_SCENIC_IMAGES = _KERNEL.get("m2_scenic_image_ids", {})
 M2_WAVE3_IMAGES = _KERNEL.get("m2_wave3_image_ids", {})
+M2_PAIRED_PSEUDOBULK_IMAGES = _KERNEL.get("m2_paired_pseudobulk_image_ids", {})
+M2_PAIRED_PSEUDOBULK_REPLAY_IMAGES = frozenset(
+    _KERNEL.get("m2_paired_pseudobulk_replay_images", ())
+)
 M2_QC_IMAGES = _KERNEL.get("m2_qc_image_ids", {})
 SCRNA_KERNEL_IMAGES = _KERNEL.get("scrna_image_ids", {})
 SCCODA_KERNEL_IMAGES = _KERNEL.get("sccoda_image_ids", {})
@@ -134,6 +138,7 @@ def kernel_test_platform(image_id: str) -> str | None:
         M2_QC_IMAGES,
         M2_WAVE2_IMAGES,
         M2_WAVE3_IMAGES,
+        M2_PAIRED_PSEUDOBULK_IMAGES,
         M2_WAVE4_IMAGES,
         M2_SCENIC_IMAGES,
         M2_WAVE2_CUDA_IMAGES,

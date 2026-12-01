@@ -57,6 +57,22 @@ def _write_kang_twin(path):
         )
 
 
+def test_mounted_backed_reader_opens_legacy_kang_twin(tmp_path):
+    from devbench.core.expression_io import open_h5ad
+
+    path = tmp_path / "synthetic-kang.h5ad"
+    _write_kang_twin(path)
+    with open_h5ad(path) as source:
+        assert source.shape == (24_673, 15_706)
+        assert source.obs.index[0] == "cell-0"
+        assert source.obs["replicate"].iloc[0] == "CATEGORY_VALUE_SENTINEL_0"
+        assert source.var.index[0] == "gene-0"
+        source.validate_sparse_storage()
+        first = next(source.iter_rows(block_rows=32))
+        assert first.shape == (32, 15_706)
+        assert first.X[0, 0] == 4
+
+
 @asynccontextmanager
 async def _session(workspace, inputs, *, errlog=None):
     params = StdioServerParameters(

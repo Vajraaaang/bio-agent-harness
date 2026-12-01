@@ -25,13 +25,24 @@ _FILTERS = {
 }
 
 
-def _type(type_id):
-    if type_id.detect_class(h5py.h5t.REFERENCE):
-        raise ValueError("HDF5 object and region references are outside matrix custody")
-    if type_id.detect_class(h5py.h5t.VLEN):
-        raise ValueError("HDF5 variable-length arrays are outside matrix custody")
-    if type_id.get_size() > 65_536:
+def _type(type_id, depth=0):
+    kind = type_id.get_class()
+    if depth > _MAX_DEPTH or type_id.get_size() > 65_536:
         raise ValueError("HDF5 element type exceeds the metadata budget")
+    if kind == h5py.h5t.REFERENCE:
+        raise ValueError("HDF5 object and region references are outside matrix custody")
+    if kind == h5py.h5t.VLEN:
+        raise ValueError("HDF5 variable-length arrays are outside matrix custody")
+    # HDF5 detect_class(VLEN) also matches compound fields containing variable
+    # length strings. Walk the actual member types to distinguish strings from
+    # variable length arrays and still reject nested references.
+    if kind == h5py.h5t.COMPOUND:
+        for i in range(type_id.get_nmembers()):
+            with closing(type_id.get_member_type(i)) as member:
+                _type(member, depth + 1)
+    elif kind == h5py.h5t.ARRAY:
+        with closing(type_id.get_super()) as member:
+            _type(member, depth + 1)
 
 
 def _child_name(value):

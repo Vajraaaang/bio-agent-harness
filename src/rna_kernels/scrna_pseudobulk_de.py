@@ -15,7 +15,7 @@ from scipy import stats
 from devbench.core.expression_io import open_h5ad
 from rna_kernels.bulk_solver_policy import freeze_bulk_solver
 from rna_kernels.canonical import canonical_json
-from rna_kernels.m2_contract import source_digest
+from rna_kernels.m2_contract import B1_RESULT_MAX_BYTES, source_digest
 from rna_kernels.scrna_primary_pseudobulk import population_profiles
 from rna_kernels.scrna_qc_audit import run_r
 from rna_kernels.scrna_upstream_contract import Column, _FrozenParameters
@@ -431,6 +431,6 @@ def run_m2(op, paths, params, outputs):
         "result": outputs / "result.json",
         "plot_sidecar": outputs / "plot_sidecar.json",
     }
-    for key, payload in (("result", result), ("plot_sidecar", sidecar)):
-        files[key].write_bytes(canonical_json(payload))
+    files["result"].write_bytes(canonical_json(result, max_bytes=B1_RESULT_MAX_BYTES))
+    files["plot_sidecar"].write_bytes(canonical_json(sidecar))
     return files

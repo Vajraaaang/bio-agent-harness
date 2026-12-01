@@ -106,6 +106,12 @@
     "linux/arm64": "sha256:0accdbb16a4f1b4139a64a772ca0f6a7b9cf95840caeb0f1883eea4d868cc8a2",
     "linux/amd64": "sha256:acee1fa68257605371955c58c99cc5a45c6984bbcdd3331fddaa13ba79a0364f"
   },
+  "m2_paired_pseudobulk_image_ids": {
+    "linux/arm64": "sha256:ce6e9896593ad635825c5173da94e5104995caec47414c7a7b61c05b8e678f1b"
+  },
+  "m2_paired_pseudobulk_replay_images": [
+    "sha256:de1ca31b34f104e0684fac66a9ff126451f81c28657794f0a5578d3065d7b10c"
+  ],
   "m2_wave4_image_ids": {
     "linux/arm64": "sha256:91580b57f331b249ad0d0bc20ec861e350f9f657147999e2e469d93c1d930845"
   },

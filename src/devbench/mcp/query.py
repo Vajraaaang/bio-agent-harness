@@ -52,6 +52,40 @@ class Table(NamedTuple):
     row_count: int | None
 
 
+_B1_SIDECAR_COLUMNS = (
+    "gene_id",
+    "effect",
+    "standard_error",
+    "ci_low",
+    "ci_high",
+    "p_value",
+    "q_value",
+)
+
+
+def _published_port(record, port):
+    from devbench.platform.plugin_jobs import digest
+
+    producer = record.get("producer_step_id")
+    ref = record["ref"]
+    return bool(
+        producer
+        and ref["artifact_id"] == "out-" + digest([producer, port, ref["sha256"]])
+    )
+
+
+def _is_raw_matrix(record, names):
+    ref = record["ref"]
+    if (
+        ref.get("kind") == "plot_sidecar"
+        and ref.get("format") == "json"
+        and tuple(names) == _B1_SIDECAR_COLUMNS
+        and _published_port(record, "plot_sidecar")
+    ):
+        return False
+    return _gene_matrix(names)
+
+
 def _h5_values(node, field, length, selection):
     read, dtype = _reader(node, field, length, _validate_h5_dataset)
     encoding = h5py.check_string_dtype(dtype)
@@ -63,10 +97,10 @@ def _h5_values(node, field, length, selection):
     return [_json_scalar(v) for v in values]
 
 
-def _h5_categorical(group, size, selected):
-    codes = _h5_values(group["codes"], None, size, selected)
-    dataset = group["categories"]
+def _h5_category_labels(codes, dataset):
     length = dataset.shape[0]
+    if any(code is not None and type(code) is not int for code in codes):
+        raise ValueError("Invalid categorical annotation")
     ids = sorted({c for c in codes if c is not None and 0 <= c < length})
     if any(c not in ids and c != -1 for c in codes):
         raise ValueError("Invalid categorical annotation")
@@ -75,15 +109,33 @@ def _h5_categorical(group, size, selected):
     return [labels.get(c) for c in codes]
 
 
+def _h5_legacy_categories(axis, name):
+    if axis.dtype[name].kind not in "iu" or "/" in name:
+        return None
+    categories = axis.file.get(f"uns/{name}_categories")
+    if categories is not None and (
+        not isinstance(categories, h5py.Dataset) or categories.ndim != 1
+    ):
+        raise ValueError("Invalid legacy categorical annotation")
+    return categories
+
+
 def _h5_column(axis, name, size, start, stop):
     legacy = isinstance(axis, h5py.Dataset)
     node = axis if legacy else axis[name]
+    categories = _h5_legacy_categories(axis, name) if legacy else None
     for offset in range(start, stop, 256):
         selected = slice(offset, min(offset + 256, stop))
         if not isinstance(node, h5py.Group):
-            yield from _h5_values(node, name if legacy else None, size, selected)
+            values = _h5_values(node, name if legacy else None, size, selected)
+            yield from (
+                _h5_category_labels(values, categories)
+                if categories is not None
+                else values
+            )
         elif set(node) == {"categories", "codes"}:
-            yield from _h5_categorical(node, size, selected)
+            codes = _h5_values(node["codes"], None, size, selected)
+            yield from _h5_category_labels(codes, node["categories"])
         elif set(node) == {"values", "mask"}:
             values = _h5_values(node["values"], None, size, selected)
             mask = _h5_values(node["mask"], None, size, selected)
@@ -259,7 +311,7 @@ def table_source(ctx, record, slot, until, *, local_offline=False):
             raise ValueError("Ambiguous table header")
         if any(map(clinical, names)):
             raise OperationBlocked(PRIVATE)
-        if _gene_matrix(names):
+        if _is_raw_matrix(record, names):
             raise OperationBlocked(SCOPE)
         yield table
 
@@ -294,9 +346,34 @@ def _flat_table(stream, fmt, record, until):
     if fmt == "parquet":
         return _arrow_reader(stream)
     if fmt == "json":
+        ref = record["ref"]
+        if ref["kind"] == "plot_sidecar":
+            from devbench.core._hashing import decode_receipt_json
+
+            from .plot_sidecars import _LIMIT, validate_plot_sidecar_json
+
+            raw = stream.read(_LIMIT + 1)
+            if len(raw) > _LIMIT:
+                raise OperationBlocked(QUOTA)
+            data = decode_receipt_json(raw)
+            names = data.get("columns") if isinstance(data, dict) else None
+            if isinstance(names, list) and all(isinstance(n, str) for n in names):
+                if _is_raw_matrix(record, names):
+                    raise OperationBlocked(SCOPE)
+            columns, values = validate_plot_sidecar_json(data)
+
+            def rows(projected, start=0, limit=None):
+                indices = [columns.index(name) for name in projected]
+                stop = None if limit is None else start + limit
+                for row in values[start:stop]:
+                    yield tuple(row[i] for i in indices)
+
+            return Table(columns, rows, len(values))
         from ._json_tables import reader
 
-        return Table(*reader(stream, until))
+        accepted_result = _published_port(record, "result")
+        metadata = frozenset({"sensitivity"}) if accepted_result else frozenset()
+        return Table(*reader(stream, until, streamed_metadata=metadata))
     if fmt in {"csv", "tsv"}:
         records = table_rows(stream, Path(record["path"]), until)
         return _project(next(records, []), records)

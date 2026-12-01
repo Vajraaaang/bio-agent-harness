@@ -5,7 +5,7 @@ import math
 MAX_JSON_BYTES = 16_000_000
 
 
-def canonical_json(value) -> bytes:
+def canonical_json(value, *, max_bytes=MAX_JSON_BYTES) -> bytes:
     """Encode strict, finite JSON deterministically; this is not RFC 8785 JCS.
 
     The versioned contract uses Python's JSON number representation, sorted string
@@ -35,6 +35,6 @@ def canonical_json(value) -> bytes:
                              ensure_ascii=False, allow_nan=False).encode("utf-8")
     except RecursionError as error:
         raise ValueError("Cyclic or excessively nested JSON") from error
-    if len(encoded) > MAX_JSON_BYTES:
-        raise ValueError("JSON evidence exceeds the 16 MB bound")
+    if len(encoded) > max_bytes:
+        raise ValueError(f"JSON evidence exceeds the {max_bytes / 1_000_000:g} MB bound")
     return encoded

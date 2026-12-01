@@ -9,6 +9,8 @@ from pathlib import Path
 
 from devbench.core._files import hash_bounded_file
 
+B1_RESULT_MAX_BYTES = 32 * 1024**2
+
 
 @dataclass(frozen=True)
 class OutputPort:

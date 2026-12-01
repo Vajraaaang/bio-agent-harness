@@ -20,6 +20,28 @@ from tests.test_research_daemon import _admission, _audit_plan, _daemon, _http
 pytestmark = pytest.mark.wal
 
 
+def test_freeze_contract_exposes_required_fields_at_root():
+    freeze = schemas.INPUTS["freeze_analysis_plan"]
+    assert "oneOf" not in freeze
+    for field in (
+        "session_id",
+        "branch_id",
+        "epistemic_purpose",
+        "objective",
+        "input_bindings",
+    ):
+        assert field in freeze["properties"]
+        assert field in freeze["required"]
+
+
+def test_matrix_audit_accepts_derived_matrix_without_giving_de_admission():
+    from devbench.mcp.registry import catalog
+
+    kernels = catalog()
+    assert "derived_summary" in kernels["matrix_audit"].representations
+    assert "derived_summary" not in kernels["bulk_de"].representations
+
+
 @asynccontextmanager
 async def minimal_client(workspace, inputs):
     parameters = StdioServerParameters(
@@ -130,6 +152,8 @@ async def _exercise(client, path):
     )
     assert runtime["sqlite_wal_patched"]
     reg = _admission(path)
+    reg["representation_class"] = "derived_summary"
+    reg["provenance_declaration"].pop("count_provenance")
     entry = {k: v for k, v in reg["input"].items() if k != "investigation_role"}
     assert (await wire.call("inspect_inputs", {"inputs": [entry]}))["inputs"]
     admitted = await wire.call("register_investigation_input", reg)

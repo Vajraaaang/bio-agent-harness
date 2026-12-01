@@ -198,7 +198,7 @@ def catalog():
         ),
         "matrix_audit": Kernel(
             ("A0", "A1", "A2"),
-            _MATRICES,
+            (*_MATRICES, SUMMARY),
             audit,
             pins.pathway_kernel_images(),
             frozenset(),
@@ -214,7 +214,11 @@ def catalog():
             frozenset(pins.M2_WAVE4_IMAGES.values()),
             frozenset(pins.M2_SCENIC_IMAGES.values()),
         ),
-        **wave3_kernels(_CELL, frozenset(pins.M2_WAVE3_IMAGES.values())),
+        **wave3_kernels(
+            _CELL,
+            frozenset(pins.M2_WAVE3_IMAGES.values()),
+            frozenset(pins.M2_PAIRED_PSEUDOBULK_IMAGES.values()),
+        ),
         "network_regulon_enrichment": enrichment,
         "network_motif_enrichment": enrichment,
     }

@@ -10,6 +10,7 @@ from pathlib import Path
 import anndata as ad
 import h5py
 import numpy as np
+import pandas as pd
 from scipy import sparse
 
 from .expression_inventory import expression_inventory as expression_inventory
@@ -53,12 +54,81 @@ def _indices(selection, size):
     return values.astype(np.int64, copy=False)
 
 
+def _legacy_values(dataset, budget, field=None):
+    dtype = dataset.dtype if field is None else dataset.dtype[field]
+    text = h5py.check_string_dtype(dtype)
+    size = len(dataset) * max(dtype.itemsize, 128)
+    if size > budget or (text is None and dtype.kind not in "biuf"):
+        raise ValueError("Unsupported or oversized legacy HDF5 annotation")
+    if text is None:
+        return dataset[:] if field is None else dataset.fields(field)[:], size
+    # Decode into a fixed-width destination to bound each HDF5 heap string.
+    width = 4097
+    fixed = h5py.string_dtype(text.encoding, length=width)
+    view = dataset.astype(fixed if field is None else np.dtype([(field, fixed)]))
+    values = []
+    for start in range(0, len(dataset), 256):
+        block = view[start : start + 256]
+        for value in block if field is None else block[field]:
+            size += 4 * len(value)
+            if len(value) >= width or size > budget:
+                raise ValueError("Legacy HDF5 annotation text exceeds the read budget")
+            values.append(value.decode(text.encoding))
+    return values, size
+
+
+def _legacy_frame(node, budget):
+    fields = node.dtype.names
+    if node.ndim != 1 or not fields or len(fields) > 4096:
+        raise ValueError("Unsupported legacy HDF5 dataframe")
+    validate_hdf5_tree(node)
+    index_name, *columns = fields
+    index, used = _legacy_values(node, budget, index_name)
+    categories = (
+        _open_element(node.file, "uns")
+        if node.file.get("uns", getlink=True) is not None
+        else None
+    )
+    data = {}
+    for column in columns:
+        values, size = _legacy_values(node, budget - used, column)
+        used += size
+        key = f"{column}_categories"
+        if (
+            isinstance(categories, h5py.Group)
+            and "/" not in column
+            and node.dtype[column].kind in "iu"
+            and categories.get(key, getlink=True) is not None
+        ):
+            levels = _open_element(categories, key)
+            if not isinstance(levels, h5py.Dataset) or levels.ndim != 1:
+                raise ValueError("Unsupported legacy HDF5 categorical levels")
+            validate_hdf5_tree(levels)
+            labels, size = _legacy_values(levels, budget - used)
+            used += size
+            values = pd.Categorical.from_codes(values, labels)
+        data[column] = values
+    return pd.DataFrame(data, index=pd.Index(index)), used
+
+
+def _read_axis(node, budget):
+    if isinstance(node, h5py.Dataset):
+        return _legacy_frame(node, budget)
+    used = (
+        validate_hdf5_tree(node, max_materialized_bytes=budget)
+        if isinstance(node, h5py.Group)
+        else 0
+    )
+    return ad.io.read_elem(node), used
+
+
 class BackedExpression:
     """Read-only context-owned matrix; materialization is explicit and budgeted.
 
     Only obs and var annotations are loaded at open. X or one named layer stays
     on disk through AnnData's public CSR/CSC interface (or an HDF5 dense array).
-    Other layers, raw, uns and embeddings are deliberately not deserialized.
+    Other layers, raw and embeddings are deliberately not deserialized. Legacy
+    H5AD reads only the category dictionaries needed by its annotation tables.
     Allocation estimates are conservative guards, not operating-system caps.
     """
 
@@ -80,10 +150,6 @@ class BackedExpression:
         obs, var = _open_element(handle, "obs"), _open_element(handle, "var")
         if isinstance(handle, h5py.Group):
             validate_hdf5_tree(self._element)
-            remaining = (256 << 20) - validate_hdf5_tree(
-                obs, max_materialized_bytes=256 << 20
-            )
-            validate_hdf5_tree(var, max_materialized_bytes=remaining)
         self.matrix = (
             ad.io.sparse_dataset(self._element)
             if not _dense(self._element)
@@ -92,8 +158,8 @@ class BackedExpression:
         self.shape = tuple(self.matrix.shape)
         if len(self.shape) != 2 or min(self.shape) < 1:
             raise ValueError("Expression must have a nonempty two-dimensional shape")
-        self.obs = ad.io.read_elem(obs)
-        self.var = ad.io.read_elem(var)
+        self.obs, used = _read_axis(obs, 256 << 20)
+        self.var, _ = _read_axis(var, (256 << 20) - used)
         if (len(self.obs), len(self.var)) != self.shape:
             raise ValueError(
                 "Expression shape does not match observation/feature metadata"
@@ -147,6 +213,23 @@ class BackedExpression:
             block = indices[start : start + width]
             if np.any(block < 0) or np.any(block >= minor):
                 raise ValueError("Sparse storage coordinates exceed the declared axis")
+
+    def row_totals(self):
+        """Compute bounded row totals without transposing a backed CSC matrix."""
+        if not _dense(self._element) and self.matrix.format == "csc":
+            self.validate_sparse_storage()
+            totals = np.zeros(self.shape[0], dtype=np.float64)
+            data, indices = self._element["data"], self._element["indices"]
+            for left in range(0, len(data), 262_144):
+                stop = left + 262_144
+                np.add.at(totals, indices[left:stop], data[left:stop])
+            return totals
+        return np.concatenate(
+            [
+                np.asarray(block.X.sum(axis=1, dtype=np.float64)).ravel()
+                for block in self.iter_rows()
+            ]
+        )
 
     def _check_physical_chunks(self, max_bytes):
         arrays = (

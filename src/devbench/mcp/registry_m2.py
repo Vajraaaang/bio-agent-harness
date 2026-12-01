@@ -195,11 +195,13 @@ def execute_m2(ctx, jobs, rid, plan, bindings, directory, stage, image):
             guides_path=stage / "inputs" / filenames["guides"],
         )
     if name in WAVE3_KERNELS and KERNEL_AXES[name] == "B1":
+        from rna_kernels.m2_contract import B1_RESULT_MAX_BYTES
+
         from .registry_m2_b1 import verify_b1_source
 
         verify_b1_source(
             stage / "inputs" / filenames["expression"],
-            read_bounded_json(directory / "result.json", 16 * 1024**2),
+            read_bounded_json(directory / "result.json", B1_RESULT_MAX_BYTES),
         )
 
     if name in {"scrna_clusterde", "scrna_cadet"}:
@@ -308,8 +310,16 @@ def _verify_wave2(name, result, request, files):
 
 
 def _outcome(directory, name, params, request, files):
-    result = read_bounded_json(directory / "result.json", 16 * 1024**2)
+    from rna_kernels.m2_contract import B1_RESULT_MAX_BYTES
+
+    limit = (
+        B1_RESULT_MAX_BYTES
+        if name in WAVE3_KERNELS and KERNEL_AXES[name] == "B1"
+        else 16 * 1024**2
+    )
+    result = read_bounded_json(directory / "result.json", limit)
     limits = []
+    metrics = {"output_artifacts": len(files)}
     if name in WAVE4_KERNELS:
         from .registry_m2_wave4 import verify_wave4_outcome
 
@@ -318,6 +328,35 @@ def _outcome(directory, name, params, request, files):
         from .registry_m2_wave3 import diagnostic_only, verify_wave3
 
         verify_wave3(name, result, request, files)
+        if KERNEL_AXES[name] == "B1":
+            rows = result["rows"]
+            fitted = [row for row in rows if row["estimate_status"] == "estimated"]
+            metrics.update(
+                method=result["method"],
+                design=result["design"],
+                donors=result["donor_count"],
+                genes_in_family=len(rows),
+                genes_estimated=len(fitted),
+                genes_q_at_most_0_05=sum(row["q_value"] <= 0.05 for row in fitted),
+                genes_with_complete_lodo=sum(
+                    row["lodo_refits"] == row["lodo_expected"] for row in fitted
+                ),
+                genes_with_lodo_sign_flips=sum(
+                    bool(row["lodo_sign_flip_donors"]) for row in fitted
+                ),
+                top_genes=[
+                    {
+                        key: row[key]
+                        for key in ("gene_id", "effect", "p_value", "q_value")
+                    }
+                    for row in sorted(
+                        fitted,
+                        key=lambda row: (
+                            row["q_value"], row["p_value"], row["gene_id"]
+                        ),
+                    )[:5]
+                ],
+            )
         if diagnostic_only(name, result):
             limits.append("Model diagnostics failed. No effects are available.")
         limits.append("This method has L1 execution evidence in this regime.")
@@ -338,7 +377,7 @@ def _outcome(directory, name, params, request, files):
             "The adjusted sibling supports exploratory ambient sensitivity only."
         )
     return {
-        "metrics": {"output_artifacts": len(files)},
+        "metrics": metrics,
         "files": files,
         "tables": [],
         "limitations": limits,

@@ -22,7 +22,7 @@ def ports(name):
     return {"expression": (R1, "h5ad")}
 
 
-def wave3_kernels(cell_assays, images):
+def wave3_kernels(cell_assays, images, paired_pseudobulk_images=frozenset()):
     from .registry import Kernel
 
     kernels = {}
@@ -37,7 +37,9 @@ def wave3_kernels(cell_assays, images):
             (WAVE3_AXES[name],),
             tuple(rep for rep, _ in ports(name).values()),
             schema,
-            images,
+            images | paired_pseudobulk_images
+            if name == "scrna_pseudobulk_dreamlet"
+            else images,
             cell_assays,
         )
     return kernels

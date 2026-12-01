@@ -331,6 +331,26 @@ def _answerability_status(problem, missing, axis):
     return status, reason
 
 
+def _missing_spatial_measurements(args, records):
+    if args["assay"] != "spatial_transcriptomics":
+        return
+    measurements = set(args.get("required_measurements", ()))
+    details = [record["detail"] for record in records]
+    if "gene_counts" in measurements and not any(
+        detail.get("count_1_verified")
+        and (detail.get("spatialdata") or {}).get("count_table")
+        for detail in details
+    ):
+        yield "Raw spot-by-gene count matrix keyed by spot_id."
+    if "spatial_coordinates" in measurements and not any(
+        (detail.get("spatialdata") or {}).get("frames")
+        or {"spot_id", "section_id", "x", "y"}
+        <= set((detail.get("axes") or {}).get("obs_columns", ()))
+        for detail in details
+    ):
+        yield "Section-aware spot x/y coordinates keyed by spot_id."
+
+
 def _assess_scope(ctx, args, records, diagnostics, problem, missing):
     from devbench.engine.epistemic_graph import calibrated_abstention
     from devbench.platform.plugin_jobs import digest
@@ -439,7 +459,7 @@ def check_answerability(ctx, args):
     modality = _open_modality(ctx, args, records)
     if modality is not None:
         return modality
-    missing = []
+    missing = list(_missing_spatial_measurements(args, records))
     if args["assay"] not in {*get_args(Assay), "open", "custom"}:
         missing.append("A supported assay or an explicit open/custom assay.")
     if args["entry_point"] not in {*get_args(EntryPoint), "open", "custom"}:

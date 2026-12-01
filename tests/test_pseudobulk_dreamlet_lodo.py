@@ -1,15 +1,142 @@
 import json
 import os
+import subprocess
+from hashlib import sha256
 
 import anndata as ad
+import h5py
 import numpy as np
 import pytest
+from scipy import sparse
 
 from devbench.core.expression_io import open_h5ad
 from devbench.mcp.plot_sidecars import verify_plot_sidecar
 from rna_kernels import scrna_pseudobulk_de as kernel
 from tests.m2_wave3_runtime import available_image
 from tests.pseudobulk_b1_calibration import cohort, run_docker
+
+
+def test_full_b1_evidence_keeps_legacy_default_json_bound():
+    from rna_kernels.canonical import MAX_JSON_BYTES, canonical_json
+    from rna_kernels.m2_contract import B1_RESULT_MAX_BYTES
+
+    payload = {"rows": ["x" * 1050] * 15_706}
+    with pytest.raises(ValueError, match="16 MB"):
+        canonical_json(payload)
+    encoded = canonical_json(payload, max_bytes=B1_RESULT_MAX_BYTES)
+    assert MAX_JSON_BYTES < len(encoded) < B1_RESULT_MAX_BYTES
+
+
+def test_review_counts_csc_library_depth_without_row_transpose(tmp_path, monkeypatch):
+    from devbench.mcp.registry_m2_b1 import _profile_inventory
+
+    path = tmp_path / "paired.h5ad"
+    params = kernel.Parameters(**cohort(path, "S-P"))
+    source = ad.read_h5ad(path)
+    with open_h5ad(path) as opened:
+        expected = _profile_inventory(opened, params)
+    source.X = sparse.csc_matrix(source.X)
+    source.write_h5ad(path)
+    with open_h5ad(path) as opened:
+
+        def no_transpose():
+            pytest.fail("Gate 1 should not transpose CSC for row library totals")
+
+        monkeypatch.setattr(opened, "iter_rows", no_transpose)
+        assert _profile_inventory(opened, params).equals(expected)
+
+
+def test_local_rebuilt_worker_fits_paired_legacy_h5ad(tmp_path):
+    image = os.environ.get("DEVBENCH_KANG_WORKER_TEST_IMAGE")
+    if not image:
+        pytest.skip("Local rebuilt Kang worker is unavailable")
+    from devbench.core.execution_contracts import ResourceProfile
+    from devbench.engine.mounted_worker_registry import BUILTIN_WORKERS
+
+    BUILTIN_WORKERS.admit(
+        "rna_kernels.mounted_m2", ResourceProfile(memory_mb=2048), image
+    )
+    inputs, outputs = tmp_path / "inputs", tmp_path / "outputs"
+    inputs.mkdir()
+    outputs.mkdir()
+    modern = tmp_path / "synthetic.h5ad"
+    params = cohort(modern, "S-P")
+    dataset = ad.read_h5ad(modern)
+    matrix = sparse.csc_matrix(dataset.X)
+    text = h5py.string_dtype("utf-8")
+    obs = np.empty(
+        dataset.n_obs, dtype=[("index", text)] + [(name, "i4") for name in dataset.obs]
+    )
+    obs["index"] = dataset.obs_names
+    genes = np.empty(dataset.n_vars, dtype=[("index", text)])
+    genes["index"] = dataset.var_names
+    source = inputs / "expression.h5ad"
+    with h5py.File(source, "w") as handle:
+        levels = handle.create_group("uns")
+        for name in dataset.obs:
+            codes = dataset.obs[name].astype("category")
+            levels[name + "_categories"] = codes.cat.categories.to_list()
+            obs[name] = codes.cat.codes
+        handle["obs"], handle["var"] = obs, genes
+        x = handle.create_group("X")
+        x.attrs.update(h5sparse_format="csc", h5sparse_shape=matrix.shape)
+        x["data"], x["indices"], x["indptr"] = (
+            matrix.data,
+            matrix.indices,
+            matrix.indptr,
+        )
+    request = json.dumps(
+        {
+            "operation": "scrna_pseudobulk_dreamlet",
+            "parameters": params,
+            "epistemic_purpose": "exploratory",
+            "primary_count_admitted": True,
+            "inputs": {
+                "expression": {
+                    "filename": source.name,
+                    "sha256": sha256(source.read_bytes()).hexdigest(),
+                }
+            },
+        }
+    ).encode()
+    (inputs / "request.json").write_bytes(request)
+    subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--pull=never",
+            "--network",
+            "none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--cpus=2",
+            "--memory=2g",
+            "--tmpfs",
+            "/tmp:rw,size=1g",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "-v",
+            f"{inputs}:/inputs:ro",
+            "-v",
+            f"{outputs}:/outputs",
+            image,
+            sha256(request).hexdigest(),
+        ],
+        check=True,
+        timeout=120,
+    )
+    result = json.loads((outputs / "result.json").read_bytes())
+    assert (result["status"], result["design"], result["method"]) == (
+        "completed",
+        "paired_fixed",
+        "edger_v4",
+    )
+    estimated = [r for r in result["rows"] if r["estimate_status"] == "estimated"]
+    assert estimated and all(r["lodo_refits"] == 6 for r in estimated)
+    from devbench.mcp.registry_m2_b1 import verify_b1_source
+
+    verify_b1_source(source, result)
 
 
 def test_roster_absence_and_zero(tmp_path):

@@ -46,14 +46,10 @@ def _profile_inventory(source, p):
     )
     cells = np.bincount(ix[selected], minlength=len(roster))
     libraries = np.zeros(len(roster), dtype=np.float64)
-    offset = 0
-    for block in source.iter_rows():
-        end = offset + block.n_obs
-        use = selected[offset:end]
-        totals = np.asarray(block.X.sum(axis=1, dtype=np.float64)).ravel()
-        np.add.at(libraries, ix[offset:end][use], totals[use])
-        offset = end
-    _require(offset == len(obs) and (libraries < 2**53).all())
+    totals = source.row_totals()
+    _require(len(totals) == len(obs))
+    np.add.at(libraries, ix[selected], totals[selected])
+    _require((libraries < 2**53).all())
     roster = roster.copy()
     roster["cell_count"], roster["library_size"] = cells, libraries.astype(np.int64)
     roster["profile_status"] = np.select(

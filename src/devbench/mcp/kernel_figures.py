@@ -471,10 +471,17 @@ def build_host_plot_sidecar(
     elif kernel_id == "matrix_audit":
         side = _matrix_audit_sidecar(files, plan)
     else:
+        from rna_kernels.m2_contract import B1_RESULT_MAX_BYTES, WAVE3_AXES
+
         doc: dict[str, Any] = {}
         for port in ("result", "custody", "summary"):
             if port in files and Path(files[port]["path"]).suffix == ".json":
-                loaded = read_bounded_json(Path(files[port]["path"]), 16 * 1024**2)
+                limit = (
+                    B1_RESULT_MAX_BYTES
+                    if port == "result" and WAVE3_AXES.get(kernel_id) == "B1"
+                    else 16 * 1024**2
+                )
+                loaded = read_bounded_json(Path(files[port]["path"]), limit)
                 if isinstance(loaded, dict):
                     doc = loaded
                     break

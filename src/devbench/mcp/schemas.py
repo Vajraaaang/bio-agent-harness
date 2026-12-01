@@ -310,24 +310,19 @@ FREEZE = obj(
         "input_bindings",
     ),
 )
-FREEZE["oneOf"] = [
+FREEZE.update(
     {
-        "properties": {
-            "plan_kind": {"const": "tier1_kernel"},
-            "kernel": KERNEL,
-            "exploratory_code": {"type": "null"},
+        "if": {"properties": {"plan_kind": {"const": "tier1_kernel"}}},
+        "then": {
+            "properties": {"kernel": KERNEL, "exploratory_code": {"type": "null"}},
+            "required": ["kernel"],
         },
-        "required": ["kernel"],
-    },
-    {
-        "properties": {
-            "plan_kind": {"const": "tier2_exploratory_code"},
-            "kernel": {"type": "null"},
-            "exploratory_code": CODE,
+        "else": {
+            "properties": {"kernel": {"type": "null"}, "exploratory_code": CODE},
+            "required": ["exploratory_code"],
         },
-        "required": ["exploratory_code"],
     },
-]
+)
 
 
 def aim_actions():

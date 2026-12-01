@@ -271,14 +271,24 @@ def _rows(columns, rows):
         _reject()
 
 
+def parse_plot_sidecar_json(raw):
+    if len(raw) > _LIMIT:
+        _reject()
+    return validate_plot_sidecar_json(decode_receipt_json(raw))
+
+
+def validate_plot_sidecar_json(data):
+    if type(data) is not dict:
+        _reject()
+    columns, rows = data.get("columns"), data.get("rows") or []
+    _rows(columns, rows)
+    _metadata(data, columns=columns)
+    return columns, rows
+
+
 def verify_plot_sidecar(path: Path, fmt: str):
     if fmt == "json":
-        data = decode_receipt_json(read_bounded_file(path, _LIMIT))
-        if type(data) is not dict:
-            _reject()
-        columns = data.get("columns")
-        _rows(columns, data.get("rows") or [])
-        _metadata(data, columns=columns)
+        parse_plot_sidecar_json(read_bounded_file(path, _LIMIT))
         return
     if fmt != "parquet" or path.stat().st_size > _LIMIT:
         _reject()

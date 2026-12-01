@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from functools import lru_cache
 from itertools import islice
 
 from devbench.engine.workflow_operations import OperationBlocked
@@ -75,10 +76,8 @@ def _columns(tokens):
     return columns
 
 
-def _object(tokens):
+def _object_keys(tokens):
     tokens.take("{")
-    fields = {}
-    tabular = False
     keys = set()
     while tokens.peek() != "}":
         if keys:
@@ -90,6 +89,14 @@ def _object(tokens):
         if len(keys) > 4096:
             raise OperationBlocked(QUOTA)
         tokens.take(":")
+        yield key
+    tokens.take("}")
+
+
+def _object(tokens, streamed_metadata):
+    fields = {}
+    tabular = False
+    for key in _object_keys(tokens):
         if key in {"data", "rows"} and tokens.peek() == "[":
             if tabular:
                 raise ValueError("Ambiguous summary row collection")
@@ -97,18 +104,24 @@ def _object(tokens):
             tabular = True
         elif key == "columns":
             yield "columns", _columns(tokens)
+        elif tabular and key in streamed_metadata and tokens.peek() == "[":
+            yield "metadata", {key: None}
+            for _, item in tokens.rows():
+                yield "metadata", item
         else:
             fields[key] = tokens.value()
             if len(json.dumps(fields, ensure_ascii=False)) > BLOCK:
                 raise OperationBlocked(QUOTA)
-    tokens.take("}")
     if tabular:
+        if streamed_metadata and fields.get("clinical_release_allowed") is False:
+            # Accepted result envelopes use this fixed boolean as custody metadata.
+            del fields["clinical_release_allowed"]
         yield "metadata", fields
     else:
         yield "row", fields
 
 
-def _events(stream, until):
+def _events(stream, until, streamed_metadata=frozenset()):
     stream.seek(0)
     reader = io.TextIOWrapper(stream, encoding="utf-8-sig")
     tokens = _Tokens(reader, until)
@@ -116,11 +129,18 @@ def _events(stream, until):
         if tokens.peek() == "[":
             yield from tokens.rows()
         else:
-            yield from _object(tokens)
+            yield from _object(tokens, streamed_metadata)
         if tokens.peek():
             raise ValueError("Unexpected trailing JSON content")
     finally:
         reader.detach()
+
+
+_cached_clinical = lru_cache(maxsize=1024)(clinical)
+
+
+def _clinical_key(value):
+    return _cached_clinical(value) if len(value) <= 128 else clinical(value)
 
 
 def _private_keys(value, manifest):
@@ -128,20 +148,21 @@ def _private_keys(value, manifest):
         return manifest and clinical(value)
     if isinstance(value, dict):
         return any(
-            clinical(key) or _private_keys(val, manifest) for key, val in value.items()
+            _clinical_key(key) or _private_keys(val, manifest)
+            for key, val in value.items()
         )
     if isinstance(value, list):
         return any(_private_keys(v, manifest) for v in value)
     return False
 
 
-def header(stream, until, *, manifest=False):
+def header(stream, until, *, manifest=False, streamed_metadata=frozenset()):
     count = 0
     declared = None
     names = {}
     hidden = False
     max_width = 0
-    for kind, row in _events(stream, until):
+    for kind, row in _events(stream, until, streamed_metadata):
         if kind == "columns":
             declared = row
             hidden |= any(map(clinical, row))
@@ -165,8 +186,8 @@ def header(stream, until, *, manifest=False):
     return names, count, hidden
 
 
-def reader(stream, until):
-    fields, count, hidden = header(stream, until)
+def reader(stream, until, *, streamed_metadata=frozenset()):
+    fields, count, hidden = header(stream, until, streamed_metadata=streamed_metadata)
     if hidden:
         from ._sources import PRIVATE
 
@@ -174,7 +195,7 @@ def reader(stream, until):
 
     def scan(columns):
         indices = [fields.index(key) for key in columns]
-        for kind, row in _events(stream, until):
+        for kind, row in _events(stream, until, streamed_metadata):
             if kind != "row":
                 continue
             if isinstance(row, dict):

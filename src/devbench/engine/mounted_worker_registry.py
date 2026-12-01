@@ -16,6 +16,8 @@ from devbench.engine.m4_images import (
 )
 from devharness_controlled.native_contracts import (
     M2_CUDA_IMAGES,
+    M2_PAIRED_PSEUDOBULK_IMAGES,
+    M2_PAIRED_PSEUDOBULK_REPLAY_IMAGES,
     M2_QC_IMAGES,
     M2_SCENIC_IMAGES,
     M2_WAVE2_CUDA_IMAGES,
@@ -77,6 +79,8 @@ class MountedWorkerRegistry:
             image_id
             in (
                 *M2_WAVE3_IMAGES.values(),
+                *M2_PAIRED_PSEUDOBULK_IMAGES.values(),
+                *M2_PAIRED_PSEUDOBULK_REPLAY_IMAGES,
                 *M2_WAVE4_IMAGES.values(),
                 *M2_SCENIC_IMAGES.values(),
             )
@@ -163,6 +167,8 @@ BUILTIN_WORKERS = MountedWorkerRegistry(
                     *M2_CUDA_IMAGES.values(),
                     *M2_WAVE2_IMAGES.values(),
                     *M2_WAVE3_IMAGES.values(),
+                    *M2_PAIRED_PSEUDOBULK_IMAGES.values(),
+                    *M2_PAIRED_PSEUDOBULK_REPLAY_IMAGES,
                     *M2_WAVE4_IMAGES.values(),
                     *M2_SCENIC_IMAGES.values(),
                     *M2_WAVE2_CUDA_IMAGES.values(),

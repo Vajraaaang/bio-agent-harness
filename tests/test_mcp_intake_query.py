@@ -130,6 +130,172 @@ def test_clinical_alias_fenced_before_schema_projection(control):
     assert "PRIVATE_SENTINEL" not in json.dumps(grant)
 
 
+def test_legacy_h5ad_compound_obs_admission_and_bounded_query(control):
+    path = control.input_root / "legacy.h5ad"
+    dtype = np.dtype(
+        [("index", h5py.string_dtype()), ("replicate", "i1"), ("label", "i1")]
+    )
+    with h5py.File(path, "w") as handle:
+        handle["X"] = [[2], [3]]
+        handle["obs"] = np.array([("cell-a", 1, 1), ("cell-b", 2, 0)], dtype=dtype)
+        handle["var"] = np.array([("gene-a",)], dtype=[("index", "S8")])
+        handle["uns/label_categories"] = ["ctrl", "stim"]
+    assert inspect(control, path)["axes"]["observations"] == 2
+    admitted = register(control, path, kind="expression", rep="count_1_raw_counts")
+    assert page(
+        control, admitted, table_slot="obs", columns=["replicate", "label"], limit=1
+    )["rows"] == [[1, "stim"]]
+
+
+def test_compound_h5ad_numeric_vlen_stays_outside_custody(control):
+    from devbench.core.hdf5_custody import validate_hdf5_tree
+
+    path = control.input_root / "unsafe_nested.h5ad"
+    dtype = np.dtype([("vector", h5py.vlen_dtype(np.dtype("i4")))])
+    with h5py.File(path, "w") as handle:
+        handle.create_dataset("obs", shape=(2,), dtype=dtype)
+        with pytest.raises(ValueError, match="variable-length arrays"):
+            validate_hdf5_tree(handle)
+
+
+def test_b1_query_streams_large_sensitivity_metadata():
+    from io import BytesIO
+
+    from devbench.mcp._json_tables import reader
+    from devbench.mcp._sources import deadline
+
+    result = {
+        "clinical_release_allowed": False,
+        "rows": [{"gene_id": "g1", "effect": 2.0}],
+        "sensitivity": [{"estimate_status": "estimated", "effect": 1.5}] * 40_000,
+    }
+    stream = BytesIO(json.dumps(result).encode())
+    columns, rows, count = reader(
+        stream, deadline(), streamed_metadata=frozenset({"sensitivity"})
+    )
+    assert columns == ["gene_id", "effect"]
+    assert count == 1 and list(rows(["effect"])) == [(2.0,)]
+    with pytest.raises(OperationBlocked, match="private_data_local_studio_only"):
+        reader(
+            BytesIO(json.dumps({**result, "clinical_release_allowed": True}).encode()),
+            deadline(),
+            streamed_metadata=frozenset({"sensitivity"}),
+        )
+    result["sensitivity"].append({"patient_id": "redacted"})
+    with pytest.raises(OperationBlocked, match="private_data_local_studio_only"):
+        reader(
+            BytesIO(json.dumps(result).encode()),
+            deadline(),
+            streamed_metadata=frozenset({"sensitivity"}),
+        )
+
+
+def test_plot_query_accepts_only_validated_sidecar_metadata():
+    from io import BytesIO
+
+    from devbench.mcp._sources import deadline
+
+    ref = {"kind": "plot_sidecar"}
+    doc = {
+        "axis_labels": {"x": "Gene", "y": "Effect"},
+        "transformations": [],
+        "sample_count": 2,
+        "donor_count": 2,
+        "clinical_release_allowed": False,
+        "columns": ["gene_id", "effect"],
+        "rows": [["g1", 2.0]],
+    }
+    table = query._flat_table(
+        BytesIO(json.dumps(doc).encode()), "json", {"ref": ref}, deadline()
+    )
+    assert list(table.rows(["effect"])) == [(2.0,)]
+    for invalid in (
+        {**doc, "clinical_release_allowed": True},
+        {**doc, "title": "patient identifiers"},
+    ):
+        with pytest.raises(OperationBlocked):
+            query._flat_table(
+                BytesIO(json.dumps(invalid).encode()), "json", {"ref": ref}, deadline()
+            )
+
+
+def test_sealed_b1_sidecar_exposes_confidence_intervals(control):
+    from devbench.mcp.context import store_artifact
+
+    metadata = control.input_root / "metadata.csv"
+    metadata.write_text("sample,group\ns1,A\n")
+    sid = register(control, metadata)["session_id"]
+    output = control.workspace / "runs" / "synthetic-plot" / "data.json"
+    output.parent.mkdir(parents=True)
+    names = [
+        "gene_id",
+        "effect",
+        "standard_error",
+        "ci_low",
+        "ci_high",
+        "p_value",
+        "q_value",
+    ]
+    output.write_text(
+        json.dumps(
+            {
+                "axis_labels": {"x": "Gene", "y": "Effect"},
+                "transformations": [],
+                "sample_count": 8,
+                "donor_count": 4,
+                "clinical_release_allowed": False,
+                "columns": names,
+                "rows": [["g1", 2.0, 0.5, 1.0, 3.0, 0.005, 0.05]],
+            }
+        )
+    )
+    sha = hashlib.sha256(output.read_bytes()).hexdigest()
+    producer = "synthetic-plot"
+    ref = {
+        "artifact_id": "out-" + digest([producer, "plot_sidecar", sha]),
+        "sha256": sha,
+        "format": "json",
+        "kind": "plot_sidecar",
+        "representation_class": "derived_summary",
+        "claim_tier": "L1_execution_verified",
+        "size_bytes": output.stat().st_size,
+    }
+    with control.authority.daemon_transaction() as db:
+        control._enroll_source(db, sid, ref, "synthetic")
+        store_artifact(db, sid, ref, output, "synthetic", {}, producer=producer)
+    result = page(
+        control,
+        {"session_id": sid, "artifact": ref},
+        columns=["gene_id", "ci_low", "ci_high"],
+    )
+    assert result["rows"] == [["g1", 1.0, 3.0]]
+
+
+def test_metadata_only_spatial_answerability_names_missing_measurements(control):
+    path = control.input_root / "sections.csv"
+    path.write_text("donor_id,section_id,zone\nd1,s1,infarct\nd2,s2,remote\n")
+    admitted = register(control, path)
+    result = answerability.check_answerability(
+        control,
+        {
+            "session_id": admitted["session_id"],
+            "artifact_ids": [admitted["artifact"]["artifact_id"]],
+            "assay": "spatial_transcriptomics",
+            "entry_point": "open",
+            "axis_b_class": "B8",
+            "requested_scope": "confirmatory",
+            "question_text": "Compare myocardial zones across donors.",
+            "inventory_complete": True,
+            "required_measurements": ["gene_counts", "spatial_coordinates"],
+        },
+    )
+    assert result["status"] == "awaiting_information"
+    assert {
+        "Raw spot-by-gene count matrix keyed by spot_id.",
+        "Section-aware spot x/y coordinates keyed by spot_id.",
+    } <= set(result["missing_evidence"])
+
+
 def test_descriptor_pin_and_fractional_decimal(control):
     counts = control.input_root / "matrix.tsv"
     counts.write_text("gene\ts\nG\t1.0000000000000000001\n")
