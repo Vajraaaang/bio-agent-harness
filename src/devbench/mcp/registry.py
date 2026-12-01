@@ -6,6 +6,10 @@ import platform
 from dataclasses import dataclass
 from functools import cache
 
+from devbench.engine.exploratory_images import (
+    EXPLORATORY_PINS,
+    exploratory_image_platform,
+)
 from devbench.engine.method_executor import EXPLORATORY_IMAGE_ID
 from devbench.engine.workflow_operations import OperationBlocked
 from devbench.platform.plugin_jobs import JobStore
@@ -225,25 +229,66 @@ def catalog():
 
 
 def tier2_base_images():
-    images = [
-        {
-            "image_id": EXPLORATORY_IMAGE_ID,
-            "language": "python",
-            "packages_summary": "Pinned CPython standard-library image.",
-            "gpu_supported": False,
-        }
-    ]
-    for image in sorted(set(pins.ROUTED_DE_KERNEL_IMAGES.values())):
+    images = []
+    seen = set()
+
+    def add(image_id, language, summary):
+        key = (image_id, language)
+        if key in seen:
+            return
+        seen.add(key)
         images.append(
             {
-                "image_id": image,
-                "language": "r",
-                "packages_summary": (
-                    "R and Bioconductor: edgeR, limma, DESeq2, variancePartition."
-                ),
+                "image_id": image_id,
+                "language": language,
+                "packages_summary": summary,
                 "gpu_supported": False,
             }
         )
+
+    for pin in EXPLORATORY_PINS:
+        summary = (
+            f"Pinned scientific Python ({pin.base_image_id}, {pin.architecture}): "
+            "anndata, h5py, numpy, pandas, scipy, matplotlib, scanpy, pyarrow, "
+            "polars, statsmodels, sklearn, seaborn, plotly."
+            if pin.language == "python"
+            else f"Pinned scientific R/Bioconductor ({pin.base_image_id}, "
+            f"{pin.architecture}): SingleCellExperiment, Seurat, edgeR, limma, "
+            "DESeq2, scran, scuttle, miloR, dreamlet, ggplot2, arrow."
+        )
+        add(pin.image_id, pin.language, summary)
+    for image in sorted(set(pins.ROUTED_DE_KERNEL_IMAGES.values())):
+        add(
+            image,
+            "python",
+            "Pinned scientific Python (routed RNA kernel): anndata, h5py, "
+            "numpy, pandas, scipy, matplotlib, scanpy, pyarrow.",
+        )
+        add(
+            image,
+            "r",
+            "R and Bioconductor: edgeR, limma, DESeq2, variancePartition.",
+        )
+    for image in sorted(
+        set(pins.M2_PAIRED_PSEUDOBULK_IMAGES.values())
+        | set(pins.M2_WAVE3_IMAGES.values())
+    ):
+        add(
+            image,
+            "python",
+            "Pinned scientific Python (single-cell RNA kernel): anndata, "
+            "h5py, numpy, pandas, scipy, pyarrow.",
+        )
+        add(
+            image,
+            "r",
+            "Pinned R/Bioconductor (single-cell RNA kernel): edgeR, limma.",
+        )
+    add(
+        EXPLORATORY_IMAGE_ID,
+        "python",
+        "Pinned CPython standard-library image.",
+    )
     return images
 
 
@@ -283,12 +328,15 @@ def registered_image_ids():
             {
                 "image_id": base["image_id"],
                 "lane": "tier2_exploratory",
-                "architecture": pins.kernel_test_platform(base["image_id"])
+                "architecture": exploratory_image_platform(base["image_id"])
+                or pins.kernel_test_platform(base["image_id"])
                 or "linux/arm64",
                 "capabilities": [],
             },
         )
-        row["capabilities"].append("tier2_" + base["language"])
+        capability = "tier2_" + base["language"]
+        if capability not in row["capabilities"]:
+            row["capabilities"].append(capability)
     return result
 
 

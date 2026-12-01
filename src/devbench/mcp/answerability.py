@@ -351,6 +351,42 @@ def _missing_spatial_measurements(args, records):
         yield "Section-aware spot x/y coordinates keyed by spot_id."
 
 
+def _exploratory_route(records):
+    if not records:
+        return {
+            "epistemic_state": "E2",
+            "scope": "exploratory",
+            "registration_required": True,
+            "inferential_statistics_withheld": True,
+            "p_value": None,
+            "q_value": None,
+            "next_step": (
+                "Register public/synthetic inputs with register_investigation_input "
+                "(E1) using their truthful representation_class (e.g. "
+                "size_factor_normalized or derived_summary when COUNT-1 raw counts "
+                "are absent), then run a governed E2 exploratory plan via "
+                "freeze_analysis_plan(plan_kind='tier2_exploratory_code', "
+                "epistemic_purpose='exploratory') with inferential p_value/q_value "
+                "withheld."
+            ),
+        }
+    return {
+        "epistemic_state": "E2",
+        "scope": "exploratory",
+        "registration_required": False,
+        "inferential_statistics_withheld": True,
+        "p_value": None,
+        "q_value": None,
+        "next_step": (
+            "Proceed on the registered inputs via list_kernels_and_methods("
+            "lane='tier2_exploratory') and freeze_analysis_plan("
+            "plan_kind='tier2_exploratory_code', epistemic_purpose='exploratory'), "
+            "emitting a verified plot_sidecar.json for ledger-bound figures with "
+            "inferential p_value/q_value withheld."
+        ),
+    }
+
+
 def _assess_scope(ctx, args, records, diagnostics, problem, missing):
     from devbench.engine.epistemic_graph import calibrated_abstention
     from devbench.platform.plugin_jobs import digest
@@ -365,10 +401,12 @@ def _assess_scope(ctx, args, records, diagnostics, problem, missing):
         problem = None
     closed = args.get("inventory_complete") is True
     roles = {r["detail"].get("input", {}).get("investigation_role") for r in records}
+    genotypes_missing = False
     if (
         "genotypes" in args.get("required_measurements", ())
         and "genotype_panel" not in roles
     ):
+        genotypes_missing = True
         registered = ctx.authority.daemon_read(
             lambda db: db.execute(
                 "SELECT 1 FROM investigation_inputs WHERE lineage_id=? "
@@ -390,8 +428,6 @@ def _assess_scope(ctx, args, records, diagnostics, problem, missing):
     from .registry_m4_spatial import comparative_design_error
 
     problem = problem or comparative_design_error(args, records)
-    if not records:
-        return problem, None
     count = (diagnostics or {}).get("biological_units_per_group") or {}
     small = bool(
         count
@@ -402,11 +438,28 @@ def _assess_scope(ctx, args, records, diagnostics, problem, missing):
         )
     )
     descriptive = any(r["ref"]["kind"] == "expression_matrix" for r in records)
-    limited = small or args.get("label_origin") == "unsplit_post_clustering"
+    limited = bool(records) and (
+        small or args.get("label_origin") == "unsplit_post_clustering"
+    )
     if limited and not problem:
         problem = "Replicate count or label selection precludes confirmatory inference."
     if not (missing or problem):
         return None, None
+    missing_physical = (
+        genotypes_missing
+        or "missing_splicing_measurements" in missing
+        or bool(list(_missing_spatial_measurements(args, records)))
+    )
+    if records:
+        exploratory_valid = (
+            descriptive
+            and not _conflicted_design(True, None, records)
+            and not missing_physical
+        )
+        allow_provisional = True
+    else:
+        exploratory_valid = not problem and not missing_physical
+        allow_provisional = False
     proof = digest(
         {
             "artifacts": [r["ref"]["sha256"] for r in records],
@@ -431,10 +484,10 @@ def _assess_scope(ctx, args, records, diagnostics, problem, missing):
         requested_scope=scope,
         blockers=[issue],
         inspected=True,
-        exploratory_valid=descriptive
-        and limited
-        and not _conflicted_design(True, None, records),
+        exploratory_valid=exploratory_valid,
         diagnostic_valid=descriptive,
+        exploratory_route=_exploratory_route(records) if exploratory_valid else None,
+        allow_provisional=allow_provisional,
     )
     assessment["evidence_sha256"] = proof
     if problem:
@@ -448,6 +501,29 @@ def _assess_scope(ctx, args, records, diagnostics, problem, missing):
     else:
         assessment.update(missing_fields=list(missing), unblocking_action=missing[0])
     return problem, assessment
+
+
+def _status_with_exploratory_plan_b(problem, missing, axis, assessment):
+    status, reason = _answerability_status(problem, missing, axis)
+    if assessment and assessment["disposition"] == "provisional_exploratory":
+        return (
+            "tier2_exploratory_only",
+            "Descriptive exploration is available; inferential statistics withheld.",
+            "E2",
+        )
+    if assessment and assessment.get("exploratory_status") == "eligible":
+        if status == "awaiting_information":
+            reason = (
+                "Confirmatory inference requires additional evidence; E2 "
+                "descriptive/exploratory analysis (with inferential "
+                "p_value/q_value withheld) is eligible inside DevHarness."
+            )
+        elif status == "refused":
+            reason = (
+                f"{reason} Descriptive E2 exploration (with inferential "
+                "p_value/q_value withheld) remains eligible inside DevHarness."
+            )
+    return status, reason, "E_ABSTAIN" if problem else "E0"
 
 
 def check_answerability(ctx, args):
@@ -487,24 +563,26 @@ def check_answerability(ctx, args):
         missing.append(
             "A compatible kernel, verified input representation and available runtime."
         )
+        if (
+            axis in _DESIGN_AXES
+            and any(r["ref"]["kind"] == "expression_matrix" for r in records)
+            and not any(r["detail"].get("count_1_verified") for r in records)
+        ):
+            missing.append(
+                "Verified COUNT-1 raw-count provenance for count-based "
+                "confirmatory inference."
+            )
     problem, assessment = _assess_scope(
         ctx, args, records, diagnostics, problem, missing
     )
-    status, reason = _answerability_status(problem, missing, axis)
-    if assessment and assessment["disposition"] == "provisional_exploratory":
-        status = "tier2_exploratory_only"
-        reason = (
-            "Descriptive exploration is available with inferential statistics withheld."
-        )
+    status, reason, epistemic_state = _status_with_exploratory_plan_b(
+        problem, missing, axis, assessment
+    )
     ctx.require_public(sid)
     return {
         "status": status,
         "reason": reason,
-        "epistemic_state": "E2"
-        if assessment and assessment["disposition"] == "provisional_exploratory"
-        else "E_ABSTAIN"
-        if problem
-        else "E0",
+        "epistemic_state": epistemic_state,
         "assessment": assessment,
         "axis_b_class": axis,
         "design_diagnostics": diagnostics,

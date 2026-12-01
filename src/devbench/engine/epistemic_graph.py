@@ -454,6 +454,8 @@ def calibrated_abstention(
     inspected,
     exploratory_valid=False,
     diagnostic_valid=False,
+    exploratory_route=None,
+    allow_provisional=True,
 ):
     """Classify verified blockers for the requested action and assess interim value."""
     applicable = [
@@ -478,7 +480,25 @@ def calibrated_abstention(
         if diagnostic_valid
         else [],
     }
-    if exploratory_valid and requested_scope == "exploratory":
+    if exploratory_valid:
+        result["exploratory_plan_b"] = exploratory_route or {
+            "epistemic_state": "E2",
+            "scope": "exploratory",
+            "registration_required": not allow_provisional,
+            "inferential_statistics_withheld": True,
+            "p_value": None,
+            "q_value": None,
+            "next_step": (
+                "Register inputs with register_investigation_input (E1), then run a "
+                "governed E2 exploratory plan inside DevHarness with inferential "
+                "p_value/q_value withheld."
+                if not allow_provisional
+                else "Run a governed E2 exploratory plan inside DevHarness "
+                "(plan_kind='tier2_exploratory_code', epistemic_purpose='exploratory') "
+                "with inferential p_value/q_value withheld."
+            ),
+        }
+    if exploratory_valid and allow_provisional and requested_scope == "exploratory":
         result.update(disposition="provisional_exploratory", p_value=None, q_value=None)
     return result
 

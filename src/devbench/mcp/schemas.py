@@ -925,6 +925,7 @@ SUCCESS["manage_research_aim"]["properties"].update(
 SUCCESS["freeze_analysis_plan"]["properties"]["benchmark_basis"] = obj(
     {"basis_id": ID, "sha256": SHA}
 )
+SUCCESS["register_investigation_input"]["properties"]["remediation"] = string(1000)
 SUCCESS["list_investigation_state"]["properties"]["projection_truncated"] = BOOL
 SUCCESS["get_run_receipt"]["properties"].update(
     joint_release_sha256=SHA,

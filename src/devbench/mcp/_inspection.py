@@ -303,6 +303,22 @@ _STAT_FIELDS = frozenset(
         "condition",
         "group",
         "term",
+        "timepoint",
+        "stage",
+        "fraction",
+        "percent",
+        "percentage",
+        "frequency",
+        "value",
+        "total",
+        "lower",
+        "upper",
+        "ci_low",
+        "ci_high",
+        "standard_error",
+        "cell_type",
+        "marker",
+        "program",
     }
 )
 _GENE_COLUMN = re.compile(r"(?:ENS[A-Z]*G\d+|[Gg]ene[_-]?[A-Za-z0-9]+|G\d+)")

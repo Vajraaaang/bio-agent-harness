@@ -72,12 +72,19 @@ def _image(runtime, image):
 
 
 def _command(stage, identity, limits, platform, language, curated=False):
+    from devbench.engine.exploratory_images import EXPLORATORY_IMAGE_ID
     from devbench.engine.method_executor import _container_ids
 
     uid, gid = _container_ids()
+    scientific_python = (
+        language == "python" and identity["image_id"] != EXPLORATORY_IMAGE_ID
+    )
+    scientific = curated or scientific_python or language == "r"
     timeout = limits.get("timeout_sec", 300)
-    memory = limits.get("memory_mb", 512)
+    memory = limits.get("memory_mb", 2048 if scientific else 512)
     cpus = limits.get("cpus", 1)
+    pids_limit = "128" if scientific else "64"
+    tmpfs_size = "134217728" if scientific else "67108864"
     # These are the same two stage mounts and ownership label checked during
     # orphan reconciliation by recover_mounted_container().
     command = [
@@ -97,7 +104,7 @@ def _command(stage, identity, limits, platform, language, curated=False):
         "--user",
         f"{uid}:{gid}",
         "--pids-limit",
-        "64",
+        pids_limit,
         "--memory",
         f"{memory}m",
         "--memory-swap",
@@ -111,7 +118,23 @@ def _command(stage, identity, limits, platform, language, curated=False):
         "--ipc",
         "private",
         "--tmpfs",
-        "/tmp:rw,nosuid,nodev,noexec,size=67108864,mode=1777",
+        f"/tmp:rw,nosuid,nodev,noexec,size={tmpfs_size},mode=1777",
+        "-e",
+        "HOME=/tmp",
+        "-e",
+        "MPLCONFIGDIR=/tmp/mpl",
+        "-e",
+        "NUMBA_CACHE_DIR=/tmp/numba",
+        "-e",
+        "OMP_NUM_THREADS=1",
+        "-e",
+        "OPENBLAS_NUM_THREADS=1",
+        "-e",
+        "MKL_NUM_THREADS=1",
+        "-e",
+        "VECLIB_MAXIMUM_THREADS=1",
+        "-e",
+        "NUMEXPR_NUM_THREADS=1",
         "--label",
         f"{oci._LABEL}={identity['request_sha256']}",
         "--mount",
@@ -128,7 +151,9 @@ def _command(stage, identity, limits, platform, language, curated=False):
         str(timeout),
     ]
     interpreter = (
-        ["python3", "-I", "-B", "/inputs/script.py"]
+        ["python3.13", "-P", "-s", "-B", "/inputs/script.py"]
+        if (curated or scientific_python)
+        else ["python3", "-I", "-B", "/inputs/script.py"]
         if language == "python"
         else [
             "Rscript",
@@ -138,8 +163,6 @@ def _command(stage, identity, limits, platform, language, curated=False):
             "source('/inputs/script.R', chdir=FALSE)",
         ]
     )
-    if curated:
-        interpreter = ["python3.13", "-P", "-s", "-B", "/inputs/script.py"]
     return [
         *command,
         "python3",

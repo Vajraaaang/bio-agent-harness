@@ -464,6 +464,11 @@ def publish(ctx, db, row, files, result, directory):
                 "exploratory_only": exploratory_only,
                 "clinical_release_allowed": False,
                 "contains_expression_matrix": ref["kind"] == "expression_matrix",
+                **(
+                    {"host_rendered": True}
+                    if spec.get("_host_rendered") is True
+                    else {}
+                ),
             },
             row["run_id"],
         )

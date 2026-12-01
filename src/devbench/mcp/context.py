@@ -211,6 +211,25 @@ def project_input(
     )
 
 
+def _private_remediation(private, classification, floor):
+    if not private:
+        return None
+    if classification == "unclassified" and floor == "unclassified":
+        return (
+            "Input was registered as 'unclassified' (fail-closed and "
+            "sticky-tainted in the ledger). Continue locally in "
+            "offline-only Companion Studio. Never bypass this block by "
+            "reading files with standalone local shell, Python, or "
+            "Matplotlib scripts."
+        )
+    return (
+        "Confirmed private/clinical or tainted input: continue "
+        "locally in offline-only Companion Studio. Never bypass "
+        "this block by reading files with standalone local shell, "
+        "Python, or Matplotlib scripts."
+    )
+
+
 def store_artifact(db, sid, ref, path, classification, detail, producer=None):
     from devbench.engine.scientific_authority import ScientificAuthority
 
@@ -551,6 +570,7 @@ class ControlPlane:
             from .server import check_deadline
 
             check_deadline()
+        remediation = _private_remediation(private, classification, floor)
         return {
             "session_id": sid,
             "revision": revision,
@@ -560,6 +580,7 @@ class ControlPlane:
             else None,
             "private_tainted": private,
             "category": PRIVATE if private else "registered",
+            **({"remediation": remediation} if remediation is not None else {}),
             **self.handoff(sid, private),
         }
 

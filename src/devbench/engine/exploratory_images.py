@@ -69,12 +69,19 @@ _PINS = (
 _LEGACY = ExploratoryImage(
     "legacy-python", EXPLORATORY_IMAGE_ID, "python", "python", "arm64", legacy=True
 )
+EXPLORATORY_PINS = _PINS
 _ARCH = {"aarch64": "arm64", "x86_64": "amd64"}.get(
     platform.machine().lower(), platform.machine().lower()
 )
 EXPLORATORY_IMAGES = MappingProxyType(
     {pin.base_image_id: pin for pin in _PINS if pin.architecture == _ARCH}
 )
+
+
+def exploratory_image_platform(image_id: str) -> str | None:
+    """Return the OCI platform for a pinned exploratory image digest."""
+    pin = next((p for p in (*_PINS, _LEGACY) if p.image_id == image_id), None)
+    return f"linux/{pin.architecture}" if pin is not None else None
 
 
 def exploratory_image(
