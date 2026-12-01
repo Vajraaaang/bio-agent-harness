@@ -30,6 +30,16 @@ _OUTPUT_FIELDS = {
 }
 
 
+def _reserved_report_output(port, path):
+    leaf = Path(path).name
+    return (
+        port in {"render_report", "figure_report"}
+        or port.endswith("_render_report")
+        or leaf in {"render_report.json", "figure_report.json"}
+        or leaf.endswith("_render_report.json")
+    )
+
+
 def _outputs(specs):
     from .execution import _declarations
 
@@ -46,7 +56,8 @@ def _outputs(specs):
     fields = ARTIFACT["properties"]
     for port, item in outputs.items():
         if (
-            item["kind"] not in fields["kind"]["enum"]
+            _reserved_report_output(port, item["path"])
+            or item["kind"] not in fields["kind"]["enum"]
             or item["format"] not in fields["format"]["enum"]
             or item["representation_class"] not in REPRESENTATIONS["enum"]
         ):

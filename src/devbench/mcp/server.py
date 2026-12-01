@@ -61,17 +61,36 @@ _CARDS = {
 }
 _REMEDIATION = {
     "awaiting_review": "Approve the exact frozen plan locally.",
-    "private_data_local_studio_only": "Review locally in offline-only Studio.",
+    "private_data_local_studio_only": (
+        "Confirmed private/clinical or tainted input: stop MCP disclosure and "
+        "continue locally in offline-only Companion Studio. Never bypass this "
+        "block by reading files with standalone local shell, Python, or "
+        "Matplotlib scripts."
+    ),
     "input_scope_violation": "Select an accessible registered input.",
     "resource_quota_exceeded": "Narrow the inspection or request a smaller projection.",
     "plan_identity_mismatch": "Retry with the retained digest.",
     "stale_revision_conflict": "Read the current revision and retry.",
     "missing_raw_droplet_matrix": "This method requires verified unfiltered droplets.",
     "scientific_refusal": "Review the design and retained evidence before proceeding.",
-    "awaiting_information": "Supply the required declarations or verified evidence.",
+    "awaiting_information": (
+        "Supply the required declarations or verified evidence inside "
+        "DevHarness, or run a governed E2 exploratory plan if eligible. Never "
+        "bypass awaiting_information with standalone local shell, Python, or "
+        "Matplotlib scripts."
+    ),
     "runtime_prerequisite_missing": "Check installed runtime capabilities.",
     "invalid_request": "Use the declared tool fields and types.",
 }
+_UNCLASSIFIED_REMEDIATION = (
+    "Input data_classification is currently 'unclassified' and remains "
+    "fail-closed. Ask the user once whether the inputs are public/synthetic "
+    "or private/clinical. Only if explicitly confirmed public or synthetic, "
+    "re-run inspect_inputs with data_classification='public' or 'synthetic'; "
+    "if private, clinical, or uncertain, stop here and continue locally in "
+    "offline-only Companion Studio. Never bypass this block by reading files "
+    "with standalone local shell, Python, or Matplotlib scripts."
+)
 _DESCRIPTIONS = {
     "inspect_runtime_capabilities": (
         "Probe local engines, installed images, packages and worker capacity."
@@ -121,12 +140,12 @@ def _packet(data, error=False):
     )
 
 
-def _error(ctx, category, args=None, diagnostics=None, reason=None):
+def _error(ctx, category, args=None, diagnostics=None, reason=None, remediation=None):
     data = {
         "error": "OperationBlocked",
         "reason": reason or category,
         "category": category,
-        "remediation": _REMEDIATION[category],
+        "remediation": remediation or _REMEDIATION[category],
     }
     sid = (args or {}).get("session_id")
     if category == "private_data_local_studio_only":
@@ -304,7 +323,14 @@ def dispatch(ctx, name, arguments, meta=None):
             }
             else None
         )
-        return _error(ctx, _category(exc), arguments, reason=reason)
+        remediation = (
+            _UNCLASSIFIED_REMEDIATION
+            if getattr(exc, "unclassified_intake", False)
+            else None
+        )
+        return _error(
+            ctx, _category(exc), arguments, reason=reason, remediation=remediation
+        )
 
 
 def _ui_supported(server):

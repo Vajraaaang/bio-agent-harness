@@ -39,11 +39,11 @@ def _capability(name, *, available, isolated, **details):
 def _installed_image_ids(runtime, registry, *, timeout=None):
     from devharness_controlled.native_contracts import kernel_test_platform
 
-    from .exploratory_images import EXPLORATORY_IMAGE_ID, EXPLORATORY_IMAGES
+    from .exploratory_images import EXPLORATORY_IMAGE_ID, EXPLORATORY_PINS
 
     curated = {
         EXPLORATORY_IMAGE_ID,
-        *(image.image_id for image in EXPLORATORY_IMAGES.values()),
+        *(image.image_id for image in EXPLORATORY_PINS),
     }
     for worker in registry.workers.values():
         curated.update(worker.image_ids)

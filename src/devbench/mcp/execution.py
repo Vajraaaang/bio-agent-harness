@@ -48,7 +48,12 @@ def _declarations(expected, root):
         ):
             raise OperationBlocked("invalid_request")
         fmt = item.get("format", Path(name).suffix[1:].lower())
-        kind = item.get("kind", _KINDS.get(fmt))
+        default_kind = (
+            "plot_sidecar"
+            if fmt == "json" and Path(name).name == "plot_sidecar.json"
+            else _KINDS.get(fmt)
+        )
+        kind = item.get("kind", default_kind)
         if kind is None:
             raise OperationBlocked("invalid_request")
         result[port] = {
@@ -66,11 +71,67 @@ def _script(ctx, jobs, rid, plan, bindings, directory):
     files = _declarations(plan["exploratory_code"]["expected_outputs"], outputs)
     if {x["path"] for x in files.values()} != set(outputs.iterdir()):
         raise OperationBlocked("scientific_refusal")
+    if any(
+        port in {"render_report", "figure_report"} or port.endswith("_render_report")
+        for port in files
+    ):
+        raise OperationBlocked("scientific_refusal")
+    limits = ["Exploratory script outputs carry execution evidence only."]
+    tables = []
+    paired_sidecars = {
+        spec.get("sidecar_port", port + "_sidecar")
+        for port, spec in files.items()
+        if spec["kind"] == "figure"
+    }
+    unpaired_sidecars = []
+    exploratory = (
+        plan.get("epistemic_purpose") == "exploratory" or plan.get("exploratory_only")
+    )
+    for port, spec in files.items():
+        if spec["kind"] != "plot_sidecar":
+            continue
+        from devbench.core._hashing import decode_receipt_json
+
+        from .plot_sidecars import verify_plot_sidecar
+
+        path = Path(spec["path"])
+        try:
+            verify_plot_sidecar(path, spec["format"])
+        except ValueError as exc:
+            raise OperationBlocked("scientific_refusal") from exc
+        if spec["format"] == "json":
+            doc = decode_receipt_json(read_bounded_file(path, 4 * 1024**2))
+        else:
+            import pyarrow.parquet as pq
+
+            meta = (pq.ParquetFile(path).schema_arrow.metadata or {}).get(
+                b"devbench.plot_sidecar"
+            )
+            doc = decode_receipt_json(meta) if meta else {}
+        if exploratory and (
+            doc.get("epistemic_status") == "confirmatory"
+            or doc.get("evidence_level") in {"L2", "L3"}
+        ):
+            raise OperationBlocked("scientific_refusal")
+        if spec["format"] == "json" and port not in paired_sidecars:
+            unpaired_sidecars.append(port)
+    if unpaired_sidecars:
+        from .kernel_figures import emit_exploratory_figure_artifacts
+
+        files, tables = emit_exploratory_figure_artifacts(
+            outputs,
+            files,
+            sidecar_ports=unpaired_sidecars,
+            run_id=plan.get("plan_id") or rid,
+            plan=plan,
+            tables=tables,
+            limitations=limits,
+        )
     return {
         "metrics": {},
-        "tables": [],
+        "tables": tables,
         "files": files,
-        "limitations": ["Exploratory script outputs carry execution evidence only."],
+        "limitations": limits,
     }
 
 

@@ -340,6 +340,7 @@ def resolve_figure_table(receipt, pair=None, primary=None):
                 "probes",
                 "plot_sidecar",
             }
+            and not port.endswith("_render_report")
         ]
         if len(candidates) == 1:
             return candidates[0]
@@ -359,6 +360,7 @@ def resolve_figure_table(receipt, pair=None, primary=None):
         and ref.get("kind") == "table"
         and port.rsplit(".", 1)[-1]
         not in {"render_report", "figure_report", "replay", "probes", "plot_sidecar"}
+        and not port.endswith("_render_report")
     ]
     if len(candidates) == 1:
         return candidates[0]
@@ -441,25 +443,54 @@ def _figure_pair(ctx, db, receipt, pair, table_ref):
                         )
                         break
     # Only a rendering report retained with the producer may attest pixel custody.
-    step_prefix = _figure_step_prefix(receipt, pair)
-    report_ports = (
-        {step_prefix + "render_report", step_prefix + "figure_report"}
-        if step_prefix is not None
-        else {"render_report", "figure_report"}
-    )
-    reports = [
-        ref
-        for port, ref in receipt["outputs"].items()
-        if port in report_ports and ref["format"] == "json"
+    fig_ports = [
+        port
+        for port, ref in (receipt.get("outputs") or {}).items()
+        if isinstance(ref, dict)
+        and ref.get("artifact_id") == image.get("artifact_id")
+        and ref.get("sha256") == image.get("sha256")
     ]
-    if len(reports) != 1 or receipt["execution_lane"] != "tier1_curated":
+    specific_report = (
+        receipt["outputs"].get(fig_ports[0] + "_render_report")
+        if len(fig_ports) == 1
+        else None
+    )
+    if isinstance(specific_report, dict) and specific_report.get("format") == "json":
+        reports = [specific_report]
+    else:
+        step_prefix = _figure_step_prefix(receipt, pair)
+        report_ports = (
+            {step_prefix + "render_report", step_prefix + "figure_report"}
+            if step_prefix is not None
+            else {"render_report", "figure_report"}
+        )
+        reports = [
+            ref
+            for port, ref in receipt["outputs"].items()
+            if port in report_ports and ref["format"] == "json"
+        ]
+    lane = receipt["execution_lane"]
+    if len(reports) != 1 or lane not in {"tier1_curated", "tier2_exploratory"}:
         raise ValueError("Figure lacks a current trusted renderer report")
+    if lane == "tier2_exploratory":
+        fig_record = ctx.artifact(sid, image["artifact_id"], image["sha256"], db)
+        rep_record = ctx.artifact(
+            sid, reports[0]["artifact_id"], reports[0]["sha256"], db
+        )
+        if not (
+            fig_record["detail"].get("host_rendered") is True
+            and rep_record["detail"].get("host_rendered") is True
+        ):
+            raise ValueError("Figure lacks a current trusted renderer report")
     report = read_output(ctx, db, sid, reports[0])
-    if (
-        decode_receipt_json(report).get("plot", {}).get("source_table_sha256")
-        != table_ref["sha256"]
-    ):
+    plot_doc = decode_receipt_json(report).get("plot") or {}
+    if plot_doc.get("source_table_sha256") != table_ref["sha256"]:
         raise ValueError("Renderer report belongs to another numerical table")
+    if lane == "tier2_exploratory" and (
+        plot_doc.get("image_sha256") != image["sha256"]
+        or plot_doc.get("data_sha256") != side["sha256"]
+    ):
+        raise ValueError("Renderer report figure or sidecar digest mismatch")
     blobs = {
         image["sha256"]: image_raw,
         side["sha256"]: side_raw,

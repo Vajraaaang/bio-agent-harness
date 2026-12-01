@@ -648,3 +648,36 @@ def test_bundled_quickstart_data_can_be_bound(paths):
     assert (inputs / "counts.csv").is_file() and (inputs / "design.csv").is_file()
     binding = api().configure(Path(sys.executable), inputs, workspace, output)
     assert binding["input_root"] == str(inputs)
+
+
+def test_core_and_private_skills_enforce_unclassified_gate_and_exploratory_routing(
+    paths,
+):
+    inputs, workspace, output = paths
+    core = (CANONICAL / "rna-research-core" / "SKILL.md").read_text()
+    private = (CANONICAL / "private-data-studio" / "SKILL.md").read_text()
+
+    # Fail-closed unclassified intake asks once and forbids standalone script bypasses
+    for text in (core, private):
+        low = text.casefold()
+        assert "unclassified" in low
+        assert "ask the user **once**" in low
+        assert "never bypass" in low
+        assert "private_data_local_studio_only" in text
+        assert "awaiting_information" in text
+        assert "matplotlib" in low
+
+    # E0->E1 catch-22 fix, E2 exploratory Plan B, Tier 2 images, and plot_sidecar
+    assert "register_investigation_input" in core
+    assert "exploratory_plan_b" in core
+    assert "tier2_exploratory_code" in core
+    assert "devharness-explore-py" in core
+    assert "plot_sidecar.json" in core
+    assert "include_figure_preview" in core
+
+    # Packaged plugin copies match the updated canonical skills verbatim
+    api().configure(Path(sys.executable), inputs, workspace, output)
+    for skill in ("rna-research-core", "private-data-studio"):
+        assert (output / "skills" / skill / "SKILL.md").read_bytes() == (
+            CANONICAL / skill / "SKILL.md"
+        ).read_bytes()

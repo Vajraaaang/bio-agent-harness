@@ -81,12 +81,19 @@ _KINDS = {
 }
 
 
-def _known_private(root, entry):
+def _confirmed_private(root, entry):
     terms = (root / entry["path"]).parts
     return (
         entry.get("clinical_metadata", False)
-        or entry.get("data_classification", "unclassified") not in PUBLIC
+        or entry.get("data_classification", "unclassified") in {"private", "clinical"}
         or any(map(clinical, terms))
+    )
+
+
+def _known_private(root, entry):
+    return (
+        _confirmed_private(root, entry)
+        or entry.get("data_classification", "unclassified") not in PUBLIC
     )
 
 
@@ -580,7 +587,11 @@ def _inspect(ctx, entry, layers, until, *, admit, selection=None):
     dimensions, counts, clinical_header, expression = details
     ctx.check_embargo((sha,))
     label = entry.get("data_classification", "unclassified")
-    if (clinical_header or ctx.protected(digests=(sha,))) and label in PUBLIC:
+    if (
+        (not hidden and clinical_header)
+        or _confirmed_private(ctx.input_root, entry)
+        or ctx.protected(digests=(sha,))
+    ) and label in PUBLIC | {"unclassified"}:
         label = "private"
     if label not in PUBLIC and not admit:
         raise OperationBlocked(PRIVATE)
@@ -605,9 +616,24 @@ def _inspect(ctx, entry, layers, until, *, admit, selection=None):
 
 def inspect_inputs(ctx, args):
     until = deadline()
+    entries_in = args["inputs"]
+    for entry in entries_in:
+        if re.match(
+            r"^(?:[A-Za-z][A-Za-z0-9+.-]*://|//|census:)", str(entry["path"]), re.I
+        ):
+            raise OperationBlocked("soma_remote_egress_blocked")
+    if any(_confirmed_private(ctx.input_root, entry) for entry in entries_in):
+        raise OperationBlocked(PRIVATE)
+    if any(
+        entry.get("data_classification", "unclassified") == "unclassified"
+        for entry in entries_in
+    ):
+        error = OperationBlocked(PRIVATE)
+        error.unclassified_intake = True
+        raise error
     inspections = [
         _inspect(ctx, entry, args.get("inspect_layers", True), until, admit=False)
-        for entry in args["inputs"]
+        for entry in entries_in
     ]
     entries = [profile for profile, _, _ in inspections]
     for profile, _, members in inspections:

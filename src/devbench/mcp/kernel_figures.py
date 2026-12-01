@@ -115,18 +115,32 @@ _KERNEL_META: dict[str, tuple[str, str, str, str, str, str, str, str]] = {
     "spatial_pattern": ("spatial_svg_comparison", "spatial_pattern", "scatter", "Spatial Pattern Analysis", "Within-section spatial signal", "exploratory", "track", "spot"),
     "perturbation_response": ("sceptre_qq_discovery", "perturbation_response", "scatter", "Perturbation Response", "Perturbation effect and significance", "exploratory", "target", "cell"),
 }
+_TIER2_EXPLORATORY_META = (
+    "tier2_exploratory",
+    "tier2_exploratory",
+    "scatter",
+    "Exploratory Analysis Summary",
+    "Governed Tier 2 exploratory summary (L1 execution evidence only)",
+    "exploratory",
+    "group",
+    "derived_summary",
+)
 
 
 def _meta_for_kernel(kernel_id: str, plan: dict | None = None) -> dict[str, Any]:
     default = (
-        f"{kernel_id}_summary",
-        kernel_id,
-        "scatter",
-        f"{kernel_id} Summary",
-        "Bounded Tier 1 L1 execution summary",
-        "exploratory",
-        "group",
-        "derived_summary",
+        _TIER2_EXPLORATORY_META
+        if kernel_id == "tier2_exploratory"
+        else (
+            f"{kernel_id}_summary",
+            kernel_id,
+            "scatter",
+            f"{kernel_id} Summary",
+            "Bounded Tier 1 L1 execution summary",
+            "exploratory",
+            "group",
+            "derived_summary",
+        )
     )
     plot_kind, cap_id, chart_type, title, subtitle, epistemic, color_enc, unit = _KERNEL_META.get(
         kernel_id, default
@@ -549,7 +563,27 @@ def _workspace_from_sidecar(
     if x_idx == y_idx:
         x_idx = None
     label_idx = next((i for i, c in enumerate(lower_cols) if c not in _QUANTITIES), None)
-    group_idx = _col_idx("estimate_status", "status", "condition", "batch", "track", "domain", "cell_type", "direction", "role", "classification", "mode")
+    group_idx = _col_idx(
+        "estimate_status",
+        "status",
+        "condition",
+        "batch",
+        "track",
+        "domain",
+        "cell_type",
+        "direction",
+        "role",
+        "classification",
+        "mode",
+        "timepoint",
+        "stage",
+        "group",
+        "gene",
+        "gene_symbol",
+        "marker",
+        "cluster",
+        "program",
+    )
 
     low_idx = _col_idx("lower", "ci_low")
     high_idx = _col_idx("upper", "ci_high")
@@ -751,6 +785,7 @@ def emit_kernel_figure_artifacts(
         "format": "png",
         "representation_class": "derived_summary",
         "sidecar_port": "plot_sidecar",
+        "_host_rendered": True,
         **custody_flags,
     }
     updated_files["render_report"] = {
@@ -758,6 +793,7 @@ def emit_kernel_figure_artifacts(
         "kind": "table",
         "format": "json",
         "representation_class": "derived_summary",
+        "_host_rendered": True,
         **custody_flags,
     }
 
@@ -768,6 +804,162 @@ def emit_kernel_figure_artifacts(
         "rows": list(sidecar["rows"][:20]),
     }
     existing_tables.append(summary_table)
+    return updated_files, existing_tables
+
+
+def _exploratory_source_table(files: dict[str, dict], sidecar_port: str) -> Path:
+    """Select the source table port matching review_evidence.resolve_figure_table."""
+    for port in ("statistics", "result", "custody", "summary"):
+        spec = files.get(port)
+        if spec and spec.get("kind") == "table":
+            return Path(spec["path"])
+    reserved = {"render_report", "figure_report", "replay", "probes", "plot_sidecar"}
+    candidates = [
+        Path(spec["path"])
+        for port, spec in files.items()
+        if spec.get("kind") == "table"
+        and port not in reserved
+        and not port.endswith("_render_report")
+    ]
+    if len(candidates) == 1:
+        return candidates[0]
+    return Path(files[sidecar_port]["path"])
+
+
+def _allocate_exploratory_figure_ports(
+    directory: Path,
+    updated_files: dict[str, dict],
+    sport: str,
+    idx: int,
+    single: bool,
+) -> tuple[str, str, str, str]:
+    if (
+        single
+        and "figure" not in updated_files
+        and "render_report" not in updated_files
+        and not (directory / "figure.png").exists()
+        and not (directory / "render_report.json").exists()
+    ):
+        return "figure", "figure.png", "render_report", "render_report.json"
+    stem = sport.removesuffix("_sidecar") or sport
+    candidates = [f"{stem}_figure", f"host_{sport}_figure"]
+    suffix = idx
+    while True:
+        candidate = (
+            candidates.pop(0) if candidates else f"host_{sport}_{suffix}_figure"
+        )
+        rep = f"{candidate}_render_report"
+        if (
+            candidate not in updated_files
+            and rep not in updated_files
+            and not (directory / f"{candidate}.png").exists()
+            and not (directory / f"{rep}.json").exists()
+        ):
+            return candidate, f"{candidate}.png", rep, f"{rep}.json"
+        if not candidates:
+            suffix += 1
+
+
+def emit_exploratory_figure_artifacts(
+    directory: Path,
+    files: dict[str, dict],
+    *,
+    sidecar_ports: list[str],
+    run_id: str = "exploratory-run",
+    plan: dict | None = None,
+    tables: list[dict] | None = None,
+    limitations: list[str] | None = None,
+) -> tuple[dict[str, dict], list[dict]]:
+    """Enrich verified Tier 2 plot_sidecars and emit host-rendered PNGs."""
+    updated_files = dict(files)
+    existing_tables = list(tables or [])
+    single = len(sidecar_ports) == 1
+    for idx, sport in enumerate(sidecar_ports):
+        side_path = Path(updated_files[sport]["path"])
+        verify_plot_sidecar(side_path, "json")
+        current = read_bounded_json(side_path, 4 * 1024**2)
+        enriched = enrich_sidecar(current, "tier2_exploratory", plan=plan)
+        enriched["evidence_level"] = "L1"
+        enriched["clinical_release_allowed"] = False
+        if enriched.get("epistemic_status") not in {"exploratory", "descriptive"}:
+            enriched["epistemic_status"] = "exploratory"
+        if enriched != current:
+            side_path.write_bytes(contract_json_bytes(enriched))
+        verify_plot_sidecar(side_path, "json")
+
+        sidecar = read_bounded_json(side_path, 4 * 1024**2)
+        source_table_path = _exploratory_source_table(updated_files, sport)
+        source_table_sha256 = hash_bounded_file(source_table_path, _MAX_FILE)
+        sidecar_sha256 = hash_bounded_file(side_path, _MAX_FILE)
+
+        cap_id = str(sidecar.get("capability_id") or "tier2_exploratory")
+        workspace = _workspace_from_sidecar(
+            cap_id,
+            sidecar,
+            source_table_sha256,
+            run_id,
+            plan=plan,
+            limitations=limitations,
+        )
+        panel_id = workspace["panels"][0]["id"]
+        png_bytes = render_scientific_plot(
+            workspace, {"panel_id": panel_id, "scope": "complete"}, format="png"
+        )
+        fig_port, fig_name, rep_port, rep_name = _allocate_exploratory_figure_ports(
+            directory, updated_files, sport, idx, single
+        )
+        figure_path = directory / fig_name
+        figure_path.write_bytes(png_bytes)
+        image_sha256 = hash_bounded_file(figure_path, _MAX_FILE)
+
+        render_report = {
+            "format": "devbench.plot-render/1",
+            "clinical_release_allowed": False,
+            "plot": {
+                "format": "devbench.plot-render/1",
+                "status": "rendered",
+                "source_table_sha256": source_table_sha256,
+                "image_sha256": image_sha256,
+                "data_sha256": sidecar_sha256,
+                "clinical_release_allowed": False,
+                "plot_state": {
+                    "rendered": True,
+                    "render_verified": True,
+                    "image_accessible": False,
+                    "scientific_assessment": "unavailable",
+                    "matched_threats": [],
+                    "reference_or_topology_validity_established_by_rendering": False,
+                },
+            },
+        }
+        report_path = directory / rep_name
+        report_path.write_bytes(contract_json_bytes(render_report))
+
+        updated_files[fig_port] = {
+            "path": figure_path,
+            "kind": "figure",
+            "format": "png",
+            "representation_class": "derived_summary",
+            "sidecar_port": sport,
+            "exploratory_ceiling": True,
+            "_host_rendered": True,
+        }
+        updated_files[rep_port] = {
+            "path": report_path,
+            "kind": "table",
+            "format": "json",
+            "representation_class": "derived_summary",
+            "exploratory_ceiling": True,
+            "_host_rendered": True,
+        }
+        caption = str(sidecar.get("title", "Exploratory Analysis Summary"))[:120]
+        existing_tables.append(
+            {
+                "caption": caption,
+                "columns": list(sidecar["columns"]),
+                "rows": list(sidecar["rows"][:20]),
+            }
+        )
     return updated_files, existing_tables
 
 

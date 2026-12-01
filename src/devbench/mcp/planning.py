@@ -101,6 +101,7 @@ def _steps(request):
 
 
 def _script_pins(ctx, plan):
+    from devbench.engine.exploratory_images import EXPLORATORY_IMAGES
     from devbench.mcp.registry import tier2_base_images
 
     scripts = [
@@ -118,6 +119,9 @@ def _script_pins(ctx, plan):
     warnings = []
     gpu = (plan.get("resource_override") or {}).get("gpu")
     for script in scripts:
+        alias = EXPLORATORY_IMAGES.get(script["base_image_id"])
+        if alias is not None and alias.language == script["language"]:
+            script["base_image_id"] = alias.image_id
         if gpu and not any(
             row["image_id"] == script["base_image_id"] and row["gpu_supported"]
             for row in images
