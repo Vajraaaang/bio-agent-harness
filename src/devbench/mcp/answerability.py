@@ -387,7 +387,9 @@ def _exploratory_route(records):
     }
 
 
-def _assess_scope(ctx, args, records, diagnostics, problem, missing):
+def _assess_scope(
+    ctx, args, records, diagnostics, problem, missing, *, invalid_declaration=False
+):
     from devbench.engine.epistemic_graph import calibrated_abstention
     from devbench.platform.plugin_jobs import digest
 
@@ -453,12 +455,15 @@ def _assess_scope(ctx, args, records, diagnostics, problem, missing):
     if records:
         exploratory_valid = (
             descriptive
+            and not invalid_declaration
             and not _conflicted_design(True, None, records)
             and not missing_physical
         )
         allow_provisional = True
     else:
-        exploratory_valid = not problem and not missing_physical
+        exploratory_valid = (
+            not problem and not invalid_declaration and not missing_physical
+        )
         allow_provisional = False
     proof = digest(
         {
@@ -536,9 +541,12 @@ def check_answerability(ctx, args):
     if modality is not None:
         return modality
     missing = list(_missing_spatial_measurements(args, records))
+    invalid_declaration = False
     if args["assay"] not in {*get_args(Assay), "open", "custom"}:
+        invalid_declaration = True
         missing.append("A supported assay or an explicit open/custom assay.")
     if args["entry_point"] not in {*get_args(EntryPoint), "open", "custom"}:
+        invalid_declaration = True
         missing.append(
             "A supported entry point or an explicit open/custom entry point."
         )
@@ -563,17 +571,25 @@ def check_answerability(ctx, args):
         missing.append(
             "A compatible kernel, verified input representation and available runtime."
         )
-        if (
-            axis in _DESIGN_AXES
-            and any(r["ref"]["kind"] == "expression_matrix" for r in records)
-            and not any(r["detail"].get("count_1_verified") for r in records)
-        ):
+        normalized_pre_e1 = (
+            not records and args["entry_point"] == "normalized_expression"
+        )
+        unverified_counts_post_e1 = any(
+            r["ref"]["kind"] == "expression_matrix" for r in records
+        ) and not any(r["detail"].get("count_1_verified") for r in records)
+        if axis in _DESIGN_AXES and (normalized_pre_e1 or unverified_counts_post_e1):
             missing.append(
                 "Verified COUNT-1 raw-count provenance for count-based "
                 "confirmatory inference."
             )
     problem, assessment = _assess_scope(
-        ctx, args, records, diagnostics, problem, missing
+        ctx,
+        args,
+        records,
+        diagnostics,
+        problem,
+        missing,
+        invalid_declaration=invalid_declaration,
     )
     status, reason, epistemic_state = _status_with_exploratory_plan_b(
         problem, missing, axis, assessment

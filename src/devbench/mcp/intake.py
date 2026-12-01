@@ -547,12 +547,16 @@ def _inspect(ctx, entry, layers, until, *, admit, selection=None):
         raise OperationBlocked(PRIVATE)
     path = _input_path(ctx, entry["path"])
     members = ()
+    member_tainted = False
+    tree_clinical = False
     if path.is_relative_to(ctx.input_root) and path.is_dir():
         tree = DirectoryInventory(path, until)
         sha = merkle = tree.sha256
         size = tree.size
         members = tuple(sorted(tree.member_sha256s))
         tainted = member_custody(ctx, members, until)
+        member_tainted = tainted
+        tree_clinical = bool(tree.clinical)
         hidden = hidden or tainted or ctx.protected(digests=(sha,))
         fmt = _store_format(tree, hidden or tree.clinical)
         details = _directory_profile(tree, fmt, layers, hidden, selection)
@@ -590,6 +594,8 @@ def _inspect(ctx, entry, layers, until, *, admit, selection=None):
     if (
         (not hidden and clinical_header)
         or _confirmed_private(ctx.input_root, entry)
+        or member_tainted
+        or tree_clinical
         or ctx.protected(digests=(sha,))
     ) and label in PUBLIC | {"unclassified"}:
         label = "private"

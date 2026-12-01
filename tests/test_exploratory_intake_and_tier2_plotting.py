@@ -256,6 +256,34 @@ def test_unclassified_intake_remediation_fail_closed_and_sticky_taint(
     )
     assert "never bypass" in server._REMEDIATION["awaiting_information"].casefold()
 
+    # 6. Directory registered as unclassified containing a clinical filename or
+    #    tainted member upgrades classification to confirmed private.
+    clin_dir = control.input_root / "cohort_dir"
+    clin_dir.mkdir(mode=0o700)
+    (clin_dir / "patient_01.csv").write_text("gene,v\nMnx1,1.0\n", encoding="utf-8")
+    dir_reg = server.dispatch(
+        control,
+        "register_investigation_input",
+        {
+            "input": {
+                "path": str(clin_dir),
+                "file_kind": "expression",
+                "investigation_role": "primary_cohort",
+            },
+            "representation_class": "derived_summary",
+            "provenance_declaration": {
+                "origin": "user_declaration",
+                "source": "Unlabeled directory",
+            },
+        },
+    )
+    assert not dir_reg.isError, dir_reg.structuredContent
+    assert dir_reg.structuredContent["private_tainted"] is True
+    assert (
+        "confirmed private/clinical"
+        in dir_reg.structuredContent["remediation"].casefold()
+    )
+
 
 def test_check_answerability_surfaces_e2_exploratory_plan_b_before_and_after_e1(
     control: ControlPlane,
@@ -271,14 +299,15 @@ def test_check_answerability_surfaces_e2_exploratory_plan_b_before_and_after_e1(
             ),
             "requested_scope": "confirmatory",
             "axis_b_class": "B1",
-            "assay": "scrna_seq",
-            "entry_point": "annotated_object",
+            "assay": "single_cell_rna_seq",
+            "entry_point": "normalized_expression",
         },
     )
     assert not pre_e1.isError, pre_e1.structuredContent
     before = pre_e1.structuredContent
     assert before["status"] == "awaiting_information"
     assert before["epistemic_state"] == "E0"
+    assert any("count-1" in m.casefold() for m in before["missing_evidence"])
     assert before["assessment"]["confirmatory_status"] == "refused_or_awaiting_info"
     assert before["assessment"]["exploratory_status"] == "eligible"
     plan_b_pre = before["assessment"]["exploratory_plan_b"]
@@ -287,6 +316,24 @@ def test_check_answerability_surfaces_e2_exploratory_plan_b_before_and_after_e1(
     assert plan_b_pre["inferential_statistics_withheld"] is True
     assert plan_b_pre["p_value"] is None and plan_b_pre["q_value"] is None
     assert "register_investigation_input" in plan_b_pre["next_step"]
+
+    # Unsupported assay must stay exploratory_status=ineligible (fail-closed).
+    bad_assay = server.dispatch(
+        control,
+        "check_answerability",
+        {
+            "question_text": "Unsupported assay check",
+            "requested_scope": "confirmatory",
+            "axis_b_class": "B1",
+            "assay": "unsupported_fake_assay",
+            "entry_point": "annotated_object",
+        },
+    )
+    assert not bad_assay.isError
+    assert bad_assay.structuredContent["status"] == "awaiting_information"
+    assert (
+        bad_assay.structuredContent["assessment"]["exploratory_status"] == "ineligible"
+    )
 
     # B. After E1 registration of normalized multi-timepoint .h5ad matrices lacking
     #    verified embryo/donor IDs and COUNT-1 raw-count provenance:
@@ -311,37 +358,38 @@ def test_check_answerability_surfaces_e2_exploratory_plan_b_before_and_after_e1(
     r11 = _register_normalized(control, p_e11, sid=sid, revision=r10["revision"])
     aids = [r["artifact"]["artifact_id"] for r in (r09, r10, r11)]
 
-    confirmatory = server.dispatch(
-        control,
-        "check_answerability",
-        {
-            "session_id": sid,
-            "artifact_ids": aids,
-            "question_text": (
-                "Compare motor-neuron markers across e09, e10, and e11."
-            ),
-            "requested_scope": "confirmatory",
-            "axis_b_class": "B1",
-            "assay": "scrna_seq",
-            "entry_point": "annotated_object",
-        },
-    )
-    assert not confirmatory.isError, confirmatory.structuredContent
-    post = confirmatory.structuredContent
-    assert post["status"] == "awaiting_information"
-    assert post["epistemic_state"] == "E0"
-    assert post["recommended_kernels"] == []
-    assert any("biological-unit" in m.casefold() for m in post["missing_evidence"])
-    assert any("count-1" in m.casefold() for m in post["missing_evidence"])
-    assert post["assessment"]["disposition"] == "awaiting_information"
-    assert post["assessment"]["confirmatory_status"] == "refused_or_awaiting_info"
-    assert post["assessment"]["exploratory_status"] == "eligible"
-    plan_b = post["assessment"]["exploratory_plan_b"]
-    assert plan_b["epistemic_state"] == "E2"
-    assert plan_b["registration_required"] is False
-    assert plan_b["inferential_statistics_withheld"] is True
-    assert plan_b["p_value"] is None and plan_b["q_value"] is None
-    assert "tier2_exploratory_code" in plan_b["next_step"]
+    for axis in ("B1", "B6"):
+        confirmatory = server.dispatch(
+            control,
+            "check_answerability",
+            {
+                "session_id": sid,
+                "artifact_ids": aids,
+                "question_text": (
+                    "Compare motor-neuron markers across e09, e10, and e11."
+                ),
+                "requested_scope": "confirmatory",
+                "axis_b_class": axis,
+                "assay": "single_cell_rna_seq",
+                "entry_point": "annotated_object",
+            },
+        )
+        assert not confirmatory.isError, confirmatory.structuredContent
+        post = confirmatory.structuredContent
+        assert post["status"] == "awaiting_information"
+        assert post["epistemic_state"] == "E0"
+        assert post["recommended_kernels"] == []
+        assert any("biological-unit" in m.casefold() for m in post["missing_evidence"])
+        assert any("count-1" in m.casefold() for m in post["missing_evidence"])
+        assert post["assessment"]["disposition"] == "awaiting_information"
+        assert post["assessment"]["confirmatory_status"] == "refused_or_awaiting_info"
+        assert post["assessment"]["exploratory_status"] == "eligible"
+        plan_b = post["assessment"]["exploratory_plan_b"]
+        assert plan_b["epistemic_state"] == "E2"
+        assert plan_b["registration_required"] is False
+        assert plan_b["inferential_statistics_withheld"] is True
+        assert plan_b["p_value"] is None and plan_b["q_value"] is None
+        assert "tier2_exploratory_code" in plan_b["next_step"]
 
     # C. Exploratory scope on registered normalized matrices promotes cleanly
     #    to E2 provisional_exploratory with p_value/q_value withheld.
@@ -356,7 +404,7 @@ def test_check_answerability_surfaces_e2_exploratory_plan_b_before_and_after_e1(
             ),
             "requested_scope": "exploratory",
             "axis_b_class": "B1",
-            "assay": "scrna_seq",
+            "assay": "single_cell_rna_seq",
             "entry_point": "annotated_object",
         },
     )
@@ -402,7 +450,7 @@ def test_check_answerability_surfaces_e2_exploratory_plan_b_before_and_after_e1(
             "question_text": "Compare conditions",
             "requested_scope": "confirmatory",
             "axis_b_class": "B1",
-            "assay": "scrna_seq",
+            "assay": "single_cell_rna_seq",
             "entry_point": "annotated_object",
         },
     )
@@ -423,6 +471,10 @@ def test_tier2_scientific_images_catalog_alias_resolution_and_command_isolation(
     )
     assert not listing.isError, listing.structuredContent
     images = listing.structuredContent["tier2_base_images"]
+    assert all(isinstance(row.get("runtime_ready"), bool) for row in images)
+    # Locally available images are prioritized before unavailable ones
+    ready_flags = [row["runtime_ready"] for row in images]
+    assert ready_flags == sorted(ready_flags, reverse=True)
     by_pair = {(row["image_id"], row["language"]): row for row in images}
     for pin in EXPLORATORY_PINS:
         assert (pin.image_id, pin.language) in by_pair
@@ -469,6 +521,12 @@ def test_tier2_scientific_images_catalog_alias_resolution_and_command_isolation(
     assert (
         frozen.structuredContent["runtime_pin"]["oci_image_digest"] == pin_py.image_id
     )
+    live = {item["image_id"] for item in runtime.available_images(control)}
+    if pin_py.image_id not in live:
+        assert (
+            "tier2_runtime_prerequisite_missing"
+            in frozen.structuredContent["static_preflight_warnings"]
+        )
     saved = control.jobs.plan(sid, frozen.structuredContent["plan_id"])
     assert saved["exploratory_code"]["base_image_id"] == pin_py.image_id
 
@@ -489,20 +547,33 @@ def test_tier2_scientific_images_catalog_alias_resolution_and_command_isolation(
         == "runtime_prerequisite_missing"
     )
 
-    # Attempting to forge render_report in expected_outputs is rejected at freeze time
-    forged_report = {
-        **base_plan,
-        "exploratory_code": {
-            **base_plan["exploratory_code"],
-            "expected_outputs": ["plot_sidecar.json", "render_report.json"],
-        },
-    }
-    assert (
-        server.dispatch(
-            control, "freeze_analysis_plan", forged_report
-        ).structuredContent["category"]
-        == "invalid_request"
+    # Attempting to forge render_report/figure_report (any case/suffix) is rejected
+    for forged_out in (
+        "render_report.json",
+        "RENDER_REPORT.JSON",
+        {"port": "Render_Report", "path": "x.json"},
+        {"port": "foo_figure_report", "path": "foo_figure_report.json"},
+        {"port": "step1.render_report", "path": "step1.render_report.json"},
+    ):
+        forged_report = {
+            **base_plan,
+            "exploratory_code": {
+                **base_plan["exploratory_code"],
+                "expected_outputs": ["plot_sidecar.json", forged_out],
+            },
+        }
+        assert (
+            server.dispatch(
+                control, "freeze_analysis_plan", forged_report
+            ).structuredContent["category"]
+            == "invalid_request"
+        )
+    # _declarations strips internal _host_rendered keys
+    stripped = execution._declarations(
+        [{"path": "plot_sidecar.json", "_host_rendered": True}],
+        control.workspace,
     )
+    assert "_host_rendered" not in stripped["plot_sidecar"]
 
     # 3. script_runtime._command uses python3.13 -P -s -B (preserving PYTHONPATH)
     #    + writable /tmp env vars for scientific images, and python3 -I -B for stdlib.
@@ -948,7 +1019,7 @@ def test_e2e_governed_exploratory_h5ad_run_on_real_oci_sandbox(
             ),
             "requested_scope": "confirmatory",
             "axis_b_class": "B1",
-            "assay": "scrna_seq",
+            "assay": "single_cell_rna_seq",
             "entry_point": "annotated_object",
         },
     )
@@ -1104,5 +1175,323 @@ def test_e2e_governed_exploratory_h5ad_run_on_real_oci_sandbox(
         assert replay["mcp_steps"]["run-" + rid]["outputs"] == {
             name: item["sha256"] for name, item in receipt["outputs"].items()
         }
+    finally:
+        _stop_when_idle(control.workspace)
+
+
+def test_tier2_exploratory_auxiliary_tables_and_line_chart_parity(
+    control: ControlPlane, monkeypatch
+) -> None:
+    """Auxiliary tables must not break Tier 2 parity, and line charts stay lines."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    p_e09 = _write_stage_h5ad(
+        control.input_root / "e09.h5ad", "e09", [[1.0, 0.8, 0.4, 0.0]]
+    )
+    reg = _register_normalized(control, p_e09)
+    sid, ref = reg["session_id"], reg["artifact"]
+    pin_py = EXPLORATORY_IMAGES["devharness-explore-py"]
+
+    frozen = server.dispatch(
+        control,
+        "freeze_analysis_plan",
+        {
+            "session_id": sid,
+            "branch_id": "primary",
+            "epistemic_purpose": "exploratory",
+            "objective": "Motor-neuron line profile with auxiliary tables",
+            "plan_kind": "tier2_exploratory_code",
+            "input_bindings": {
+                "e09": {"artifact_id": ref["artifact_id"], "sha256": ref["sha256"]}
+            },
+            "exploratory_code": {
+                "base_image_id": pin_py.image_id,
+                "language": "python",
+                "source_code": "print('sim')\n",
+                "expected_outputs": [
+                    "stage_counts.parquet",
+                    "summary.json",
+                    "plot_sidecar.json",
+                ],
+            },
+        },
+    )
+    assert not frozen.isError, frozen.structuredContent
+    pid, psha = (
+        frozen.structuredContent["plan_id"],
+        frozen.structuredContent["plan_sha256"],
+    )
+    plan = control.jobs.plan(sid, pid)
+
+    line_sidecar = {
+        "title": "Motor-Neuron Stage Trajectory",
+        "chart_type": "line",
+        "epistemic_status": "descriptive",
+        "evidence_level": "L1",
+        "axis_labels": {"x": "Developmental Stage", "y": "Mean Expression"},
+        "transformations": ["log1p size-factor normalized (descriptive only)"],
+        "sample_count": 6,
+        "donor_count": 0,
+        "columns": ["gene", "timepoint", "mean", "fraction"],
+        "rows": [
+            ["Mnx1", "e09", 1.2, 0.8],
+            ["Mnx1", "e10", 2.5, 1.0],
+            ["Mnx1", "e11", 1.7, 0.9],
+            ["Chat", "e09", 0.1, 0.5],
+            ["Chat", "e10", 0.7, 1.0],
+            ["Chat", "e11", 2.2, 1.0],
+        ],
+        "clinical_release_allowed": False,
+    }
+
+    # Verify host workspace uses ordered x_categories + polyline marks per gene
+    ws = kernel_figures._workspace_from_sidecar(
+        "tier2_exploratory", line_sidecar, "0" * 64, "r1"
+    )
+    panel_doc = ws["panels"][0]
+    assert panel_doc["x_categories"] == ["e09", "e10", "e11"]
+    polylines = [m for m in panel_doc["marks"] if m["type"] == "polyline"]
+    assert {m["group"] for m in polylines} == {"Mnx1", "Chat"}
+
+    def _sim_run(ctx_, jobs_, rid_, unit_, bindings_, directory_):
+        out = directory_ / "produced"
+        out.mkdir(mode=0o700, parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table({"stage": ["e09", "e10", "e11"], "n_cells": [2, 2, 2]}),
+            out / "stage_counts.parquet",
+        )
+        (out / "summary.json").write_text(
+            json.dumps(
+                {
+                    "rows": [
+                        {"gene": "Mnx1", "timepoint": "e09", "mean": 1.2},
+                        {"gene": "Isl1", "timepoint": "e09", "mean": 0.9},
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        (out / "plot_sidecar.json").write_text(
+            json.dumps(line_sidecar, sort_keys=True, allow_nan=False),
+            encoding="utf-8",
+        )
+        return out
+
+    monkeypatch.setattr(execution, "run_script", _sim_run)
+    rid = "c" * 32
+    rdir = control.workspace / "runs" / rid / "control-plane"
+    rdir.mkdir(mode=0o700, parents=True)
+    with control.authority.daemon_transaction() as db:
+        db.execute(
+            """INSERT INTO scientific_daemon_runs(run_id,session_id,plan_id,plan_sha256,
+            profile,pool,memory_mb,deadline_sec,status,started_at,updated_at,
+            cleanup_state,pid,create_time)
+            VALUES(?,?,?,?,'tier2','cpu',512,60,'running',1,2,'pending',?,?)""",
+            (rid, sid, pid, psha, os.getpid(), psutil.Process().create_time()),
+        )
+    files, result = execution._execute_graph(control, control.jobs, rid, plan, rdir)
+    row = {
+        "session_id": sid,
+        "run_id": rid,
+        "status": "completed",
+        "plan_id": pid,
+        "plan_sha256": psha,
+        "plan": plan,
+    }
+    with control.authority.daemon_transaction() as db:
+        published = receipts.publish(control, db, row, files, result, rdir)
+        db.execute(
+            "UPDATE scientific_daemon_runs SET status='completed',"
+            "cleanup_state='confirmed',receipt_json=? WHERE run_id=?",
+            (canonical(published).decode("utf-8"), rid),
+        )
+
+    # Studio Plotly builds multi-series line traces from sidecar & summary_table
+    assert published["summary_tables"][0]["chart_type"] == "line"
+    for fig in (
+        workbench_receipt_plots.sidecar_plotly_figure(line_sidecar),
+        workbench_receipt_plots.receipt_figure(published["summary_tables"][0]),
+    ):
+        assert fig is not None
+        assert len(fig["data"]) == 2
+        assert all(
+            t["type"] == "scatter"
+            and t["mode"] == "lines+markers"
+            and t["x"] == ["e09", "e10", "e11"]
+            for t in fig["data"]
+        )
+        assert {t["name"] for t in fig["data"]} == {"Mnx1", "Chat"}
+
+    # review_evidence.figures and build_research_package succeed with extra tables
+    pairs = control.authority.daemon_read(
+        lambda db: review_evidence.figures(control, db, published)
+    )
+    assert len(pairs) == 1 and pairs[0]
+    assert (
+        pairs[0]["expected_numeric_sha256"]
+        == published["outputs"]["plot_sidecar"]["sha256"]
+    )
+    pkg = server.dispatch(
+        control,
+        "manage_research_aim",
+        {
+            "action": "build_research_package",
+            "session_id": sid,
+            "expected_revision": control.session(sid)["revision"],
+            "spec": {"title": "Exploratory Line Profile"},
+        },
+    )
+    assert not pkg.isError, pkg.structuredContent
+    root_sha = pkg.structuredContent["package_root_sha256"]
+    manifest = json.loads(
+        (
+            control.workspace
+            / "research-packages"
+            / sid
+            / root_sha
+            / "provenance_manifest.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert len(manifest["figures"]) == 1
+    assert manifest["unavailable_figures"] == []
+
+
+def test_e2e_governed_exploratory_r_script_on_real_oci_sandbox(
+    control: ControlPlane,
+) -> None:
+    """Live OCI R run emitting a verified multi-series line plot_sidecar + PNG."""
+    listing = server.dispatch(
+        control, "list_kernels_and_methods", {"lane": "tier2_exploratory"}
+    ).structuredContent
+    ready_r = [
+        row["image_id"]
+        for row in listing["tier2_base_images"]
+        if row["language"] == "r" and row["runtime_ready"]
+    ]
+    if not ready_r:
+        pytest.skip("No locally installed Tier 2 R OCI image is available")
+    image_id = ready_r[0]
+
+    csv_path = control.input_root / "motor_markers.csv"
+    csv_path.write_text(
+        "gene,e09,e10,e11\nMnx1,1.2,2.5,1.7\nChat,0.1,0.7,2.2\n", encoding="utf-8"
+    )
+    reg = server.dispatch(
+        control,
+        "register_investigation_input",
+        {
+            "input": {
+                "path": str(csv_path),
+                "file_kind": "expression",
+                "investigation_role": "primary_cohort",
+                "data_classification": "synthetic",
+            },
+            "representation_class": "size_factor_normalized",
+            "provenance_declaration": {
+                "origin": "user_declaration",
+                "source": "Synthetic normalized motor-neuron marker table",
+            },
+        },
+    )
+    assert not reg.isError, reg.structuredContent
+    sid, ref = reg.structuredContent["session_id"], reg.structuredContent["artifact"]
+
+    r_source = """\
+library(jsonlite)
+bindings <- fromJSON("/inputs/bindings.json")
+df <- read.csv(bindings$expr$path, stringsAsFactors = FALSE)
+rows <- list()
+for (i in seq_len(nrow(df))) {
+  for (stage in c("e09", "e10", "e11")) {
+    rows[[length(rows) + 1]] <- list(df$gene[i], stage, as.numeric(df[[stage]][i]))
+  }
+}
+sidecar <- list(
+  title = "R Motor-Neuron Marker Trajectory",
+  chart_type = "line",
+  epistemic_status = "descriptive",
+  evidence_level = "L1",
+  axis_labels = list(x = "Stage", y = "Mean Expression"),
+  transformations = list("log1p normalized (descriptive only, no p/q)"),
+  sample_count = 3L,
+  donor_count = 0L,
+  columns = list("gene", "timepoint", "mean"),
+  rows = rows,
+  clinical_release_allowed = FALSE
+)
+write_json(sidecar, "/outputs/plot_sidecar.json", auto_unbox = TRUE)
+"""
+    try:
+        ipc.start_daemon(
+            control.workspace, input_root=control.input_root, offline_only=True
+        )
+        frozen = server.dispatch(
+            control,
+            "freeze_analysis_plan",
+            {
+                "session_id": sid,
+                "branch_id": "primary",
+                "epistemic_purpose": "exploratory",
+                "objective": "R descriptive e09-e11 marker trajectory",
+                "plan_kind": "tier2_exploratory_code",
+                "input_bindings": {
+                    "expr": {
+                        "artifact_id": ref["artifact_id"],
+                        "sha256": ref["sha256"],
+                    }
+                },
+                "exploratory_code": {
+                    "base_image_id": image_id,
+                    "language": "r",
+                    "source_code": r_source,
+                    "expected_outputs": ["plot_sidecar.json"],
+                },
+            },
+        )
+        assert not frozen.isError, frozen.structuredContent
+        assert (
+            "tier2_runtime_prerequisite_missing"
+            not in frozen.structuredContent["static_preflight_warnings"]
+        )
+        keys = {
+            k: frozen.structuredContent[k]
+            for k in ("session_id", "plan_id", "plan_sha256")
+        }
+        control.jobs.approve(
+            keys["session_id"],
+            keys["plan_id"],
+            keys["plan_sha256"],
+            actor_id="test-operator",
+            surface="cli",
+            auth_method="local_os_user",
+        )
+        rid = ipc.request(control.workspace, "submit", **keys)["run_id"]
+
+        def _done():
+            row = control.jobs.managed_run(rid)
+            if row["cleanup_state"] == "confirmed" and row["status"] in {
+                "completed",
+                "failed",
+                "cancelled",
+            }:
+                return row
+            return None
+
+        final = _until(_done, timeout=60)
+        assert final["status"] == "completed", final["error_text"]
+
+        rec = server.dispatch(
+            control,
+            "get_run_receipt",
+            {"session_id": sid, "run_id": rid, "include_figure_preview": True},
+        )
+        assert not rec.isError, rec.structuredContent
+        receipt = rec.structuredContent
+        assert {"plot_sidecar", "figure", "render_report"} <= set(receipt["outputs"])
+        assert receipt["figure_preview"].startswith("data:image/png;base64,")
+        fig = workbench_receipt_plots.receipt_figure(receipt["summary_tables"][0])
+        assert fig is not None and len(fig["data"]) == 2
+        assert all(t["mode"] == "lines+markers" for t in fig["data"])
     finally:
         _stop_when_idle(control.workspace)

@@ -317,6 +317,12 @@ def _table_matches_step(outputs, step_prefix, table_ref):
 
 
 def resolve_figure_table(receipt, pair=None, primary=None):
+    if (
+        receipt.get("execution_lane") == "tier2_exploratory"
+        and pair is not None
+        and isinstance(pair.get("sidecar"), dict)
+    ):
+        return pair["sidecar"]
     outputs = receipt.get("outputs") or {}
     step_prefix = _figure_step_prefix(receipt, pair) if pair is not None else None
     if step_prefix is not None:

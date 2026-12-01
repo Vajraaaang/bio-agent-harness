@@ -31,12 +31,20 @@ _OUTPUT_FIELDS = {
 
 
 def _reserved_report_output(port, path):
-    leaf = Path(path).name
+    p = str(port).casefold()
+    leaf = Path(path).name.casefold()
+    suffixes = (
+        "_render_report",
+        ".render_report",
+        "_figure_report",
+        ".figure_report",
+    )
+    leaf_suffixes = tuple(suffix + ".json" for suffix in suffixes)
     return (
-        port in {"render_report", "figure_report"}
-        or port.endswith("_render_report")
+        p in {"render_report", "figure_report"}
+        or p.endswith(suffixes)
         or leaf in {"render_report.json", "figure_report.json"}
-        or leaf.endswith("_render_report.json")
+        or leaf.endswith(leaf_suffixes)
     )
 
 

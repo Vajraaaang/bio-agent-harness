@@ -603,6 +603,118 @@ def _sidecar_to_plotly(
         layout["xaxis"] = {"title": {"text": x_col_label}}
         layout["yaxis"] = {"title": {"text": y_col_label}}
 
+    elif effective_kind == "line":
+        x_col = _col_lookup(
+            columns,
+            ("timepoint", "stage", "age", "pseudotime", "step", "x"),
+        )
+        if x_col is None:
+            x_col = col_label
+        y_col = next(
+            (
+                idx
+                for cand in (
+                    "y",
+                    "mean",
+                    "median",
+                    "value",
+                    "score",
+                    "estimate",
+                    "effect",
+                    "log2fc",
+                    "logfc",
+                    "proportion",
+                    "fraction",
+                    "rate",
+                    "count",
+                    "n",
+                    "activity",
+                )
+                if (idx := _col_lookup(columns, (cand,))) is not None and idx != x_col
+            ),
+            None,
+        )
+        if y_col is None:
+            for idx in range(len(columns)):
+                if idx != x_col and any(
+                    len(r) > idx and _number(r[idx]) for r in rows[:_MAX_ROWS]
+                ):
+                    y_col = idx
+                    break
+        if y_col is None:
+            return None
+        series_col = next(
+            (
+                idx
+                for cand in (
+                    "gene",
+                    "gene_symbol",
+                    "gene_id",
+                    "marker",
+                    "feature_label",
+                    "cell_type",
+                    "cluster",
+                    "program",
+                    "condition",
+                    "group",
+                    "pathway_id",
+                    "target",
+                    "domain",
+                    "label",
+                    "name",
+                )
+                if (idx := _col_lookup(columns, (cand,))) is not None
+                and idx not in {x_col, y_col}
+            ),
+            None,
+        )
+        x_col_label = _safe_cell_text(columns[x_col], 200, fallback="x")
+        y_col_label = _safe_cell_text(columns[y_col], 200, fallback="value")
+        if x_col_label is None or y_col_label is None:
+            return None
+        grouped: dict[str, tuple[list[Any], list[float]]] = {}
+        for row in rows[:_MAX_ROWS]:
+            if len(row) <= max(x_col, y_col) or not _number(row[y_col]):
+                n_failed += 1
+                continue
+            raw_x = row[x_col]
+            if _number(raw_x):
+                x_item: Any = float(raw_x)
+            else:
+                safe_x = _safe_cell_text(raw_x, 80, fallback="")
+                if not safe_x:
+                    return None
+                x_item = safe_x
+            if series_col is not None and len(row) > series_col:
+                s_name = _safe_cell_text(row[series_col], 80, fallback=safe_name)
+                if s_name is None:
+                    return None
+            else:
+                s_name = safe_name
+            xs_s, ys_s = grouped.setdefault(s_name, ([], []))
+            xs_s.append(x_item)
+            ys_s.append(float(row[y_col]))
+        if not grouped:
+            return None
+        series_names = list(grouped)
+        if len(series_names) > 12:
+            extra_notes.append(f"showing 12 of {len(series_names)} series")
+            series_names = series_names[:12]
+        for s_idx, s_name in enumerate(series_names):
+            xs_s, ys_s = grouped[s_name]
+            color = OKABE_ITO[s_idx] if s_idx < len(OKABE_ITO) else OTHER_COLOR
+            traces.append({
+                "type": "scatter",
+                "mode": "lines+markers",
+                "name": s_name,
+                "x": xs_s,
+                "y": ys_s,
+                "line": {"color": color, "width": 2},
+                "marker": {"color": color, "size": 6},
+            })
+        layout["xaxis"] = {"title": {"text": x_col_label}, "automargin": True}
+        layout["yaxis"] = {"title": {"text": y_col_label}, "automargin": True}
+
     else:
         # Bar summary fallback (numeric value column or first numeric column != col_label)
         val_col = col_effect
