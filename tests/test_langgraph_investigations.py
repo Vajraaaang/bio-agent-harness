@@ -138,7 +138,7 @@ def independent_setup(tmp_path, allocation=1, *, stage="pre_fit_methods"):
     from tests.test_rna_investigation_budget import _policy
     from devbench.analysis.method_planner import ScientificMethodPlanner
     from devbench.analysis.workflow_actions import WorkflowActions
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     from devbench.analysis.rna_investigation_backend import InvestigationExecutionAuthority
     from devbench.analysis.rna_investigations import retain_investigation_json
     methods, *_ = prepared(tmp_path)

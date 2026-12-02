@@ -14,7 +14,7 @@ def _digest(value):
 
 
 def environment_identity():
-    from .watchdog import THREAD_ENVIRONMENT_KEYS
+    from devharness_core.watchdog import THREAD_ENVIRONMENT_KEYS
 
     keys = (*THREAD_ENVIRONMENT_KEYS, "PATH", "PYTHONHOME", "PYTHONPATH", "PYTHONNOUSERSITE",
             "VIRTUAL_ENV", "CODEX_HOME", "CODEX_PERMISSION_PROFILE")

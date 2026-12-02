@@ -141,7 +141,7 @@ def initial_attempt_records(plan, bundle_paths):
 
 
 def _write_json(path, value, *, replace=False):
-    from .supervision import write_coordinator_json
+    from devbench.engine.supervision import write_coordinator_json
     write_coordinator_json(path, value, replace=replace, allow_data_execution=True)
 
 
@@ -631,7 +631,7 @@ def _run_owned_attempt(plan, attempt, initial, bundle, workspace, output, other_
         raise PermissionError("Study process execution is disabled without explicit authorization")
     from .evidence import _read, decode_json
     from .records import parse_attempt_record
-    from .supervision import supervise_coordinator
+    from devbench.engine.supervision import supervise_coordinator
 
     arguments = (plan, attempt, initial, bundle, workspace, output, other_workspaces,
                  private_roots, source_hash, list(common_environment), executable)

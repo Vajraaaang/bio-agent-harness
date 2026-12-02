@@ -182,7 +182,7 @@ class AuditedInvestigationBackend:
             self.bind_ledger(ledger)
 
     def bind_ledger(self, ledger):
-        from .workflow_operations import WorkflowOperationLedger
+        from devbench.engine.workflow_operations import WorkflowOperationLedger
         if not isinstance(ledger, WorkflowOperationLedger) or not ledger.path.is_relative_to(self.methods.root):
             raise PermissionError("Use the existing same-workspace model ledger")
         if self.ledger is not None and self.ledger.path != ledger.path:
@@ -192,7 +192,7 @@ class AuditedInvestigationBackend:
 
     def model_dispatch_gate(self, reservation):
         """Runtime-only reference to the current shared authority, never a grant."""
-        from .workflow_operations import ModelCallReservation
+        from devbench.engine.workflow_operations import ModelCallReservation
         if self.ledger is None or not isinstance(reservation, ModelCallReservation):
             raise PermissionError("A bound shared ledger reservation is required")
         record = self.ledger.get_model_reservation(reservation)
@@ -208,7 +208,7 @@ class AuditedInvestigationBackend:
             "devbench.platform.adaptive_workflow", "devbench.platform.adaptive_workflow_state",
             "devbench.analysis.literature_adapter",
             "devbench.analysis.rna_trace_receipts", "devbench.analysis.rna_trace_contract", "devbench.analysis.rna_investigation_backend", "devbench.analysis.episode_codex",
-            "devbench.analysis.rna_investigation_contract", "devbench.analysis.workflow_operations",
+            "devbench.analysis.rna_investigation_contract", "devbench.engine.workflow_operations",
             "devbench.analysis.methods", "devbench.analysis.checkpoints",
             "devbench.analysis.langgraph_investigations", "devbench.analysis.rna_investigations",
             "devbench.analysis.workflow_actions", "devbench.analysis.workflow_state",
@@ -491,7 +491,7 @@ class AuditedInvestigationBackend:
 
     def investigate(self, request, *, execution_authority, reservation):
         """Exactly one reserved selector invocation; no repairs or tool loops."""
-        from .workflow_operations import ModelCallReservation
+        from devbench.engine.workflow_operations import ModelCallReservation
         original_request = request
         request = _copy(request)
         if not isinstance(request, dict):

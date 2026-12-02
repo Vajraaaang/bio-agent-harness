@@ -2,10 +2,10 @@
 import sys
 from typing import TYPE_CHECKING
 
-from devharness_core import normalization
+from rna_kernels import normalization
 
 if TYPE_CHECKING:
-    from devharness_core.normalization import (
+    from rna_kernels.normalization import (
         MAX_BLOCK_BYTES as MAX_BLOCK_BYTES,
         MAX_PANEL_BYTES as MAX_PANEL_BYTES,
         MIN_NORMALIZED_MEAN_COUNT as MIN_NORMALIZED_MEAN_COUNT,

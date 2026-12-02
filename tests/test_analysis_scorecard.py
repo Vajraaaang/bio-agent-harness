@@ -108,7 +108,7 @@ def test_metadata_plan_does_not_hash_or_fit_the_dataset(tmp_path,monkeypatch,cap
     from tests.test_analysis_singlecell import counts_fixture
     from devbench.analysis.workbench import main
     import devbench.analysis.checkpoints as checkpoints
-    from devbench.analysis.io import BackedExpression
+    from devbench.core.expression_io import BackedExpression
     path=tmp_path/'data.h5ad';counts_fixture().write_h5ad(path)
     def forbidden(*args,**kwargs):
         raise AssertionError('planning must not hash the full input or materialize counts')

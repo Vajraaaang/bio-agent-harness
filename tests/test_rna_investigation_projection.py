@@ -11,7 +11,7 @@ from devharness_core.provenance import canonical_json
 from devbench.analysis.methods import MethodService, _digest
 from devbench.analysis.rna_investigation_contract import build_investigation_packet
 from devbench.analysis.rna_investigations import retain_investigation_json
-from devbench.analysis.workflow_operations import WorkflowOperationLedger
+from devbench.engine.workflow_operations import WorkflowOperationLedger
 from tests.test_rna_investigation_budget import _policy, _capability
 from tests.test_extensible_methods import custom
 

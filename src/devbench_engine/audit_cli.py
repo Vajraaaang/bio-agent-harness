@@ -14,7 +14,7 @@ import os
 import re
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
-from typing import Optional, Union
+from typing import Union
 
 from devharness_core.provenance import canonical_json, hash_artifact, verify_execution, _open_regular, _stream_digest
 

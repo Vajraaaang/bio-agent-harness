@@ -103,7 +103,7 @@ def test_pinned_process_keeps_checkout_actor_redirection(runtime_root, monkeypat
 
 def test_supervisor_keeps_exact_compatibility_writer_after_move(runtime_root):
     from devbench.study.contracts import RunBudget
-    from devbench.study.supervision import validate_supervision_configuration, write_coordinator_json
+    from devbench.engine.supervision import validate_supervision_configuration, write_coordinator_json
 
     output = runtime_root / "output"
     _, admitted = validate_supervision_configuration(

@@ -5,7 +5,6 @@ import csv
 import gzip
 import hashlib
 import hmac
-import json
 from pathlib import Path
 import secrets
 from typing import Annotated, Literal

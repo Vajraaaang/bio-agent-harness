@@ -337,7 +337,7 @@ def verify_investigation_assignment(methods, packet, plan, *, ledger=None):
         if marker in packet["task"]:
             raise ValueError("Scoped assignment lacks its retained shared campaign")
         return None
-    from .workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     ledger = ledger or WorkflowOperationLedger(retained["ledger_path"], readonly=True)
     campaign = ledger.get_campaign(retained["campaign_id"])
     frozen = campaign["identity"].get("investigation_policy", {})

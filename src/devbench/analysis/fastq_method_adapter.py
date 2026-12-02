@@ -42,7 +42,7 @@ def _runtime_identity():
     owners.update(root / name for name in ("__init__.py", "methods.py", "method_cli.py", "method_planner_cli.py", "method_executor.py",
         "method_validation.py", "method_planner.py", "method_planner_contract.py", "method_planner_recovery.py",
         "rna_design_audit.py", "rna_execution_inputs.py",
-        "workflow_entrypoints.py", "workflow_actions.py", "workflow_state.py", "workflow_operations.py",
+        "workflow_entrypoints.py", "workflow_actions.py", "workflow_state.py",
         "workflow_implementation.py", "workflow_science.py", "workflow_scientific_reviews.py",
         "workflow_discovery.py", "langgraph_workflow.py", "scientific_workspace.py"))
     owners.update(root.parent / name for name in (

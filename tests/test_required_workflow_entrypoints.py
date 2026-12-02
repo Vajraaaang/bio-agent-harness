@@ -72,7 +72,7 @@ def test_rna_cli_creation_preserves_binding_and_science_uses_checkpoint(tmp_path
 def test_trial_generation_retains_graph_declaration_pause_without_execution(protected_workspace):
     tmp_path = protected_workspace
     from tests.test_rna_scientific_trial import generated
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     request, planner, selector = generated(tmp_path)
     ledger = WorkflowOperationLedger(planner.methods.root / "rna-workflow-operations.sqlite")
     identity = request["workflow"]["planner_session_id"]

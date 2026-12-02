@@ -8,9 +8,9 @@ import sys
 
 import pytest
 
-import devbench.runner as runner_module
+import devbench.evaluation.runner as runner_module
 from devbench.adapters.code_action import CodeActionAdapter
-from devbench.runner import CodeActionRunner
+from devbench.evaluation.runner import CodeActionRunner
 from devharness_core.watchdog import HarnessResourceInterrupt
 
 

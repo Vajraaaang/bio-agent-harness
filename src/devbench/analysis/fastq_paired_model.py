@@ -29,7 +29,7 @@ def check_paired_model():
     files.extend(server / name for name in (
         "tools_bulk.py", "normalization.py", "tools_stat.py", "dispatcher.py",
     ))
-    files.extend(core / name for name in ("units.py", "normalization.py"))
+    files.append(core / "units.py")
     files.extend(sorted(kernels.glob("*.py")))
     files.append(server / "_runtime_scope.py")
     source_sha256 = {

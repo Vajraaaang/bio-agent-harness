@@ -64,7 +64,7 @@ def fresh_recovery_objects(planner, ledger, actions):
     from devbench.analysis.method_planner import ScientificMethodPlanner
     from devbench.analysis.methods import MethodService
     from devbench.analysis.workflow_actions import WorkflowActions
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     from tests.test_rna_investigation_parent_integration import CapturedFixtureSelector
     fresh_planner = ScientificMethodPlanner(MethodService(planner.methods.root, initialize=False, reconcile=False))
     fresh_ledger = WorkflowOperationLedger(ledger.path)
@@ -488,7 +488,7 @@ def test_one_completed_one_cancelled_child_retains_partial_capture(tmp_path, mon
 
 @pytest.mark.parametrize("field", ["session_id", "invocation_id", "schema_digest", "context_digest", "request"])
 def test_new_labels_or_request_bytes_cannot_reuse_completed_child_admission(tmp_path, field):
-    from devbench.analysis.workflow_operations import OperationConflict
+    from devbench.engine.workflow_operations import OperationConflict
     planner, plan, backend, ledger, actions, workflow = recovery_setup(tmp_path)
     identity = plan["session_id"]
     try:

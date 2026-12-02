@@ -8,7 +8,7 @@ from devbench.analysis.checkpoints import digest
 from devbench.analysis.method_planner import ScientificMethodPlanner
 from devbench.analysis.methods import MethodService
 from devbench.analysis.workflow_actions import WorkflowActions
-from devbench.analysis.workflow_operations import WorkflowOperationLedger
+from devbench.engine.workflow_operations import WorkflowOperationLedger
 from tests.test_method_planner import Selector, candidate, trial_spec
 from tests.test_scrna_population_analysis import fixture
 
@@ -242,7 +242,7 @@ def test_original_global_inference_policy_still_requires_verified_independence()
 def test_workbench_audit_retains_verified_binary_pseudobulk(workspace_tmp_path):
     import h5py
 
-    from devbench.analysis import scrna_population_admission as admission
+    from devbench.platform import scrna_population_admission as admission
 
     planner, plan, _ = prepared(workspace_tmp_path)
     _, state = audit(planner, plan)
@@ -263,7 +263,7 @@ def test_workbench_audit_retains_verified_binary_pseudobulk(workspace_tmp_path):
 def test_workbench_can_revalidate_a_legacy_preflight_without_redispatch(
     workspace_tmp_path, monkeypatch
 ):
-    from devbench.analysis import scrna_population_admission as admission
+    from devbench.platform import scrna_population_admission as admission
     from devharness_server.method_adapter import dispatcher_contract
 
     planner, plan, _ = prepared(workspace_tmp_path)
@@ -466,7 +466,7 @@ def test_uncertain_preflight_attempt_is_never_dispatched_again(tmp_path, monkeyp
 def test_current_validator_source_change_invalidates_preflight_without_rewriting(
     tmp_path, monkeypatch
 ):
-    from devbench.analysis import scrna_population_admission as admission
+    from devbench.platform import scrna_population_admission as admission
 
     planner, plan, _ = prepared(tmp_path)
     audit(planner, plan)
@@ -529,7 +529,7 @@ def test_planning_permission_is_checked_before_any_preflight_attempt(tmp_path):
 def test_preflight_reader_accepts_bounded_full_feature_outputs_beyond_legacy_16mb(
     tmp_path,
 ):
-    from devbench.analysis import scrna_population_admission as admission
+    from devbench.platform import scrna_population_admission as admission
 
     path = tmp_path.resolve() / "large-synthetic-result.json"
     path.write_text('{"synthetic_padding":"' + "0" * 16_000_001 + '"}')
@@ -616,7 +616,7 @@ def test_native_profile_unknowns_remain_explicit_conditional_assumptions(
 
 
 def test_unknown_or_invalid_count_storage_accounting_cannot_pass_preflight(tmp_path):
-    from devbench.analysis import scrna_population_admission as admission
+    from devbench.platform import scrna_population_admission as admission
 
     planner, plan, _ = prepared(tmp_path)
     audit(planner, plan)

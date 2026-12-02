@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from devbench.analysis.workbench_inputs import InputDiscovery
-from devbench.analysis.workbench_investigations import (
+from devbench.platform.workbench_investigations import (
     InvestigationService,
     classify_question,
 )

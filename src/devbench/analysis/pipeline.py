@@ -103,7 +103,7 @@ from devbench.analysis.pipeline import confined_path, export_outputs, write_json
 parameters = json.loads((bundle_root / "parameters.json").read_text())
 measurements, reports = [], {}
 ''',
-'''from devbench.analysis.io import open_h5ad
+'''from devbench.core.expression_io import open_h5ad
 with StageMeasurement("load_observed_counts") as measured:
     with open_h5ad(confined_path(bundle_root, parameters["data_path"]), layer=parameters.get("counts_layer")) as source:
         data = source.subset(max_bytes=parameters["max_matrix_bytes"])

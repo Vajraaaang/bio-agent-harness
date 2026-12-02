@@ -9,7 +9,7 @@ from devbench.analysis.method_planner import ScientificMethodPlanner
 from devbench.analysis.rna_execution_inputs import prepare_execution_inputs, load_execution_inputs
 from devbench.analysis.workflow_actions import WorkflowActions
 from devbench.analysis.workflow_entrypoints import LEDGER_NAME
-from devbench.analysis.workflow_operations import WorkflowOperationLedger
+from devbench.engine.workflow_operations import WorkflowOperationLedger
 from tests.test_method_planner import Selector, candidate, trial_spec
 from tests.test_rna_execution_inputs import inputs, registered_ports
 

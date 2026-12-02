@@ -12,7 +12,6 @@ import csv
 import hashlib
 import io
 import math
-import os
 from pathlib import Path
 import shutil
 import sys
@@ -68,7 +67,7 @@ def biology_participant_guidance(condition):
 
 
 def _write(path, value, *, replace=False):
-    from .supervision import write_coordinator_json
+    from devbench.engine.supervision import write_coordinator_json
     write_coordinator_json(path, value, replace=replace, allow_data_execution=True)
 
 
@@ -713,7 +712,7 @@ def execute_biology_study(plan, prepared_bundles, output_dir, *, workspace_root,
     require_provider_budget(2 * len(schedule_biology_attempts(plan)), max_provider_sessions)
     if allow_exec_preflight is not True:
         raise PermissionError("Scored execution requires explicit authorization for its additional exec preflight session")
-    from .supervision import supervise_coordinator
+    from devbench.engine.supervision import supervise_coordinator
     destination = require_protected_storage(_safe_path(output_dir))
     workspace_root = require_protected_storage(_safe_path(workspace_root))
     if not workspace_root.is_relative_to(_REPOSITORY / "tmp"):

@@ -199,7 +199,8 @@ if __name__ == "__main__":
 
 def _offline_controls(monkeypatch, executable):
     """Double only external preflight and outer coordinator process supervision."""
-    from devbench.study import exec_preflight, permissions, supervision
+    from devbench.engine import supervision
+    from devbench.study import exec_preflight, permissions
     from devbench.study.cli_identity import read_codex_identity
 
     workers = []

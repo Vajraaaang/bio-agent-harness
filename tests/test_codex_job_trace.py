@@ -360,7 +360,7 @@ def test_actual_offline_selector_child_has_same_workflow_capture_and_readonly_tr
     api = helper()
     from devbench.analysis import codex_signedin, rna_trial_authority
     from devbench.analysis.methods import MethodService
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
 
     monkeypatch.setattr(
         rna_trial_authority, "trial_enforcement_source_digest", lambda: "1" * 64

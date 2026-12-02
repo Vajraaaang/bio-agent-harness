@@ -10,7 +10,7 @@ import uuid
 
 from .rna_trace_contract import trace_digest, validate_trace_event
 from .rna_trace_receipts import LocalTraceObserver, _empty_metrics
-from .workflow_operations import ModelCallReservation, OperationConflict, _digest, _json
+from devbench.engine.workflow_operations import ModelCallReservation, OperationConflict, _digest, _json
 
 SNAPSHOT_FORMAT = "devbench.rna-mediated-trace-snapshot/1"
 _STAGES = {"method_scientific_planning", "method_capability_resolution", "method_trial_design"}
@@ -18,7 +18,7 @@ _STAGES = {"method_scientific_planning", "method_capability_resolution", "method
 
 def _backend(backend):
     from .rna_mediated_backend import MediatedInvestigationBackend
-    from .workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     if type(backend) is not MediatedInvestigationBackend or type(backend.ledger) is not WorkflowOperationLedger:
         raise TypeError("Use the actual mediated backend and protected ledger")
     return backend

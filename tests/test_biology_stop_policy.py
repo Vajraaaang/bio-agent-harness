@@ -61,7 +61,7 @@ def test_cli_admits_stop_flag_but_still_requires_execution_authorization(capsys)
 def test_second_worker_failure_stops_third_dispatch_and_retains_all_slots(monkeypatch, runtime_profile):
     from tests.test_biology_execution import plan, bundle_for
     from devbench.study import biology_execution as module, execution, cli_identity
-    from devbench.study import supervision as supervisor_module
+    from devbench.engine import supervision as supervisor_module
     from devbench.study.contracts import content_sha256
     study = plan(); bundle = bundle_for(study); calls = []
     parent = Path(__file__).resolve().parents[1] / "tmp"; parent.mkdir(exist_ok=True)

@@ -8,7 +8,7 @@ from threading import Barrier
 import pytest
 
 from devbench.analysis.codex_job_policy import validate_job_policy, validate_job_limits
-from devbench.analysis.workflow_operations import (
+from devbench.engine.workflow_operations import (
     OperationBlocked, OperationConflict, WorkflowOperationLedger,
 )
 
@@ -384,7 +384,7 @@ def test_confirmed_backend_bound_violation_blocks_campaign_without_hiding_comple
 
 
 def test_late_terminal_reconciliation_does_not_claim_unobserved_late_execution(tmp_path, monkeypatch):
-    from devbench.analysis import workflow_operations
+    from devbench.engine import workflow_operations
 
     ledger = _open(tmp_path)
     reservation = _reserve(ledger)

@@ -13,7 +13,7 @@ from devbench.analysis.langgraph_investigations import IndependentRNAWorkflow
 from devbench.analysis.method_planner import ScientificMethodPlanner
 from devbench.analysis.methods import MethodService
 from devbench.analysis.workflow_actions import WorkflowActions
-from devbench.analysis.workflow_operations import WorkflowOperationLedger
+from devbench.engine.workflow_operations import WorkflowOperationLedger
 from tests.test_rna_investigation_recovery import RecoveryFixtureBackend, recovery_setup
 
 

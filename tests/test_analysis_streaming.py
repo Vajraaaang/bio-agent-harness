@@ -64,7 +64,7 @@ def test_streaming_qc_hvg_and_normalization_match_public_scanpy(tmp_path, dense)
 
 
 def test_qc_resume_reuses_finished_chunks_after_failure(tmp_path, monkeypatch):
-    from devbench.analysis.io import BackedExpression
+    from devbench.core.expression_io import BackedExpression
     path = tmp_path/"input.h5ad"
     fixture(path)
     store = CheckpointStore(tmp_path/"checkpoints", {"input": sha256(path)})

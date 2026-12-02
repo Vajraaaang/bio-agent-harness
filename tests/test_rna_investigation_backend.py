@@ -244,7 +244,7 @@ def test_changed_request_at_actual_launch_is_rejected_before_selector(workspace,
 def test_current_absolute_campaign_deadline_blocks_actual_launch(workspace, monkeypatch):
     backend,prepared,reservations,authority=protected_fixture(workspace,monkeypatch)
     from devbench.analysis.episode_codex import CodexActionSelector
-    from devbench.analysis import workflow_operations
+    from devbench.engine import workflow_operations
     monkeypatch.setattr(CodexActionSelector,"select",lambda *args,**kwargs:pytest.fail("Expired call launched"))
     deadline=backend.ledger.model_call_deadline(reservations[0])
     monkeypatch.setattr(workflow_operations.time,"time",lambda:deadline+1)
@@ -313,7 +313,7 @@ def protected_fake_cli_backend(workspace, monkeypatch, response_source, *, cache
     """Use the real process, capture and ledger with a synthetic CLI executable."""
     from devbench.analysis.methods import MethodService
     from devbench.analysis.episode_codex import CodexActionSelector
-    from devbench.analysis.workflow_operations import LEDGER_NAME, WorkflowOperationLedger
+    from devbench.engine.workflow_operations import LEDGER_NAME, WorkflowOperationLedger
     from devharness_core.provenance import canonical_json
     Backend, _, _ = backend_api()
     fake = write_fake_cli(workspace, response_source, cached_input_tokens=cached_input_tokens,
@@ -345,7 +345,7 @@ def protected_fixture(workspace, monkeypatch, *, malformed=False, unattributed=F
                       cached_input_tokens=80, login_release=None, parent=False):
     from tests.test_rna_investigation_contract import result, packet, fixture
     from tests.test_rna_investigation_budget import _policy
-    from devbench.analysis.workflow_operations import model_reservation_ref
+    from devbench.engine.workflow_operations import model_reservation_ref
     from devbench.analysis.rna_investigation_contract import build_investigation_packet
     _, _, Authority = backend_api()
     template = result(packet(), transported=False)

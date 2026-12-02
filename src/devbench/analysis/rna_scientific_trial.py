@@ -716,7 +716,7 @@ def _generate_question_workflow(request, *, planner, workspace, selector, branch
         planner.attach_model_campaign(session, backend.ledger, campaign_id, backend,
             expected_plan_hash=digest(state), actor=actor)
     from .workflow_actions import WorkflowActions, create_rna_workflow
-    from .workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     actions = WorkflowActions(planner, WorkflowOperationLedger(planner.methods.root / LEDGER_NAME),
         actor=actor, selector=grounded, version_ids=version_ids, allow_model_execution=live,
         scientific_workflow=scientific_workflow)

@@ -624,7 +624,7 @@ class SignedInCodexActionSelector:
 class SignedInCodexInvestigationBackend:
     """Parent generation only, exact selector identity and one durable job receipt."""
     def __init__(self, methods, selector, *, policy, qualification=None, ledger=None):
-        from .workflow_operations import _policy
+        from devbench.engine.workflow_operations import _policy
         if type(methods) is not MethodService or type(selector) is not SignedInCodexActionSelector or selector.private_root != methods.root:
             raise TypeError("Use the same protected MethodService and exact signed-in selector")
         self.methods, self.selector, self.policy = methods, selector, _policy(policy)
@@ -728,7 +728,7 @@ class SignedInCodexInvestigationBackend:
         return {stage: deepcopy(allocation) for stage in _STAGES}
 
     def parent_call_limits(self, context, campaign, planner_limits):
-        from .workflow_operations import _limits
+        from devbench.engine.workflow_operations import _limits
         limits = campaign.get("identity", {}).get("parent_call_limits", {}).get(context.get("decision_kind"))
         if limits is None:
             raise PermissionError("Parent job lacks its protected stage allocation")

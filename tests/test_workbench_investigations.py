@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from devbench.analysis.workbench_investigations import InvestigationService
+from devbench.platform.workbench_investigations import InvestigationService
 
 DECLARATIONS = {"assay": "scrna", "measurement": "umi_counts", "count_provenance": "Synthetic integer counts",
     "capture_unit_key": "batch", "capture_units_confirmed": True, "annotation_provenance": "Unavailable in this synthetic fixture"}
@@ -705,7 +705,7 @@ def test_scientific_published_result_cannot_cross_thread_sessions(setup):
 
 
 def test_scientific_gate_requires_verified_cursor_and_explicit_exact_trial_operator_review(setup, monkeypatch):
-    from devbench.analysis.workbench_investigations import SCIENTIFIC_CONFIRMATIONS
+    from devbench.platform.workbench_investigations import SCIENTIFIC_CONFIRMATIONS
     app, _, service = setup
     app.scientific = Scientific(app)
     record = service.create({"question": "Which method is best?", "source": str(app.source), "declarations": DECLARATIONS,

@@ -13,7 +13,7 @@ from .permissions import require_protected_storage
 
 
 def _fresh(path, value):
-    from .supervision import write_coordinator_json
+    from devbench.engine.supervision import write_coordinator_json
     payload=canonical_json_bytes(value)+b'\n'
     write_coordinator_json(path,value,allow_data_execution=True)
     return hashlib.sha256(payload).hexdigest()

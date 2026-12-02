@@ -25,7 +25,7 @@ def dataset(tmp_path, layout="csr"):
 
 @pytest.mark.parametrize("layout", ["csr", "csc", "dense"])
 def test_selected_matrix_is_backed_and_subset_matches_source(tmp_path, layout):
-    from devbench.analysis.io import open_h5ad
+    from devbench.core.expression_io import open_h5ad
     path, values = dataset(tmp_path, layout)
     with open_h5ad(path, layer="counts") as source:
         assert source.shape == (12, 5)
@@ -42,7 +42,7 @@ def test_selected_matrix_is_backed_and_subset_matches_source(tmp_path, layout):
 
 
 def test_unused_matrices_are_never_deserialized(tmp_path, monkeypatch):
-    from devbench.analysis.io import open_h5ad
+    from devbench.core.expression_io import open_h5ad
     path, _ = dataset(tmp_path)
     read = ad.io.read_elem
     reads = []
@@ -59,7 +59,7 @@ def test_unused_matrices_are_never_deserialized(tmp_path, monkeypatch):
 
 
 def test_refuses_materialization_over_budget_and_invalid_indices(tmp_path):
-    from devbench.analysis.io import open_h5ad
+    from devbench.core.expression_io import open_h5ad
     path, _ = dataset(tmp_path)
     with open_h5ad(path) as source:
         with pytest.raises(MemoryError, match="budget"):
@@ -72,7 +72,7 @@ def test_refuses_materialization_over_budget_and_invalid_indices(tmp_path):
 
 
 def test_missing_layer_is_an_error_and_does_not_fall_back(tmp_path):
-    from devbench.analysis.io import open_h5ad
+    from devbench.core.expression_io import open_h5ad
     path, _ = dataset(tmp_path)
     with pytest.raises(ValueError, match="layer"):
         with open_h5ad(path, layer="invented"):
@@ -81,7 +81,7 @@ def test_missing_layer_is_an_error_and_does_not_fall_back(tmp_path):
 
 def test_input_is_unchanged(tmp_path):
     import hashlib
-    from devbench.analysis.io import open_h5ad
+    from devbench.core.expression_io import open_h5ad
     path, _ = dataset(tmp_path)
     before = hashlib.sha256(path.read_bytes()).hexdigest()
     with open_h5ad(path) as source:
@@ -91,7 +91,7 @@ def test_input_is_unchanged(tmp_path):
 
 def test_all_features_reuses_the_single_backed_CSR_materialization(tmp_path):
     """A full-feature read needs no second expression-sized allocation."""
-    from devbench.analysis.io import open_h5ad
+    from devbench.core.expression_io import open_h5ad
     path, values = dataset(tmp_path)
     with open_h5ad(path, layer="counts") as source:
         backend = source.matrix
@@ -113,7 +113,7 @@ def test_all_features_reuses_the_single_backed_CSR_materialization(tmp_path):
 
 
 def test_large_CSR_read_bounds_backend_requests_and_preserves_row_order(tmp_path):
-    from devbench.analysis.io import open_h5ad
+    from devbench.core.expression_io import open_h5ad
     values = np.arange(300*9, dtype=np.float32).reshape(300, 9)
     values[values % 3 != 0] = 0
     path = tmp_path/'many-rows.h5ad'

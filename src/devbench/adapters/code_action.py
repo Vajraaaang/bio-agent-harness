@@ -1,6 +1,5 @@
 """Codex writes and executes a script using an explicit staged interpreter."""
 import hashlib
-import json
 import os
 from pathlib import Path
 import shlex

@@ -523,7 +523,7 @@ def test_multi_clarifications_are_per_source_and_never_route_first_file_to_nativ
     tmp_path,
 ):
     from devbench.analysis.workbench_inputs import InputDiscovery
-    from devbench.analysis.workbench_investigations import InvestigationService
+    from devbench.platform.workbench_investigations import InvestigationService
     from tests.test_workbench_investigations import App
 
     app = App(tmp_path)

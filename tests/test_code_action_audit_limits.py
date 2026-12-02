@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from devbench.runner import CodeActionRunner
+from devbench.evaluation.runner import CodeActionRunner
 from devbench.evidence import CodeActionEvidence
 from devharness_core.provenance import ExecutionDAG,verify_execution
 from tests.test_clinical_audit_regressions import task,LocalAdapter
@@ -90,7 +90,7 @@ def test_captured_outcome_bytes_must_equal_the_computed_result(tmp_path,monkeypa
 
 @pytest.mark.parametrize('origin',['adapter','environment'])
 def test_chained_persistence_failure_keeps_the_original_failure_category(task,tmp_path,monkeypatch,origin):
-    import devbench.runner as runner
+    import devbench.evaluation.runner as runner
     from devbench.evidence import ExecutionDAG
     original=Path.write_text
     def fail_observation(path,*args,**kwargs):

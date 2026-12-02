@@ -6,7 +6,7 @@ import pytest
 
 from devbench.analysis.rna_trace_contract import trace_digest
 from devbench.analysis.rna_trace_receipts import LocalTraceObserver, InvocationTraceReceipt
-from devbench.analysis.workflow_operations import WorkflowOperationLedger
+from devbench.engine.workflow_operations import WorkflowOperationLedger
 
 IDENTITIES=dict(source_digest='1'*64,runtime_digest='2'*64,policy_digest='3'*64)
 

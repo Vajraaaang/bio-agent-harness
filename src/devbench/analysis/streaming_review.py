@@ -103,7 +103,7 @@ def review_streaming_bundle(root, source_path, parameters, store, conditions):
     from PIL import Image
     from scipy import sparse
     from .checkpoints import sha256
-    from .io import open_expression
+    from devbench.core.expression_io import open_expression
     from .singlecell import gene_symbols, validate_counts, filter_qc_metrics
     from .streaming import read_table
     from .reporting import compile_report, report_text, render_concordance_figures, METHOD_CITATIONS

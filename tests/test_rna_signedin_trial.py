@@ -187,7 +187,7 @@ def test_three_stage_planner_reuses_job_ledger_and_grounded_final_bytes(
     )
     from devbench.analysis.rna_scientific_trial import GroundedSelector
     from devbench.analysis.rna_trace_receipts import LocalTraceObserver
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     from tests.test_rna_scientific_trial import fixture
 
     request, planner, recorded, _, method, _ = fixture(workspace_tmp_path)
@@ -354,7 +354,7 @@ def test_matching_authenticated_generation_grant_cannot_launch_unqualified_nativ
         AuthenticatedTrialAuthority,
         generate_question_workflow,
     )
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     from tests.test_rna_scientific_trial_v2 import configured_v2
     from tests.test_rna_trial_authority import signed_approval
 

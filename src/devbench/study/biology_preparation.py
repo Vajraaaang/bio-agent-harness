@@ -26,7 +26,7 @@ def _prepare_biology_cohort_worker(recipe, plan_identity, cohort_id, bundle_root
     if allow_data_execution is not True:
         raise PermissionError("Biological data preparation is disabled")
     from .biology_datasets import prepare_biology_dataset
-    from .supervision import write_coordinator_json
+    from devbench.engine.supervision import write_coordinator_json
     bundle = prepare_biology_dataset(recipe, bundle_root, plan_identity=plan_identity,
                                     cohort_id=cohort_id, allow_data_execution=True)
     write_coordinator_json(result_path, bundle.as_dict(), allow_data_execution=True)
@@ -51,7 +51,7 @@ def prepare_biology_study_data(plan, output_dir, *, allow_data_execution=False, 
                                    verify_prepared_biology_bundle)
     from .evidence import _read, decode_json
     from .permissions import require_protected_storage
-    from .supervision import supervise_coordinator, write_coordinator_json
+    from devbench.engine.supervision import supervise_coordinator, write_coordinator_json
     output = Path(output_dir)
     if any(path.is_symlink() for path in (output, *output.parents)):
         raise ValueError("Preparation output must not contain symlinks")

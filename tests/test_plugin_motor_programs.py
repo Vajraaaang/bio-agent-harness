@@ -59,7 +59,7 @@ def _profile(root, filename, day, *, somatic=False, omit=None):
 
 @pytest.fixture
 def comparison(workspace_tmp_path):
-    from devbench.platform.plugin_motor_programs import motor_program_runtime
+    from examples.motor_programs.programs import motor_program_runtime
 
     root = workspace_tmp_path / "inputs"
     root.mkdir()
@@ -86,7 +86,7 @@ def comparison(workspace_tmp_path):
 
 
 def test_motor_program_comparison_publishes_source_bound_observations(comparison):
-    from devbench.platform.plugin_motor_programs import run_motor_program_comparison
+    from examples.motor_programs.programs import run_motor_program_comparison
 
     jobs, plan, stages = comparison
     rid = "a" * 32
@@ -124,7 +124,7 @@ def test_motor_program_comparison_publishes_source_bound_observations(comparison
 
 
 def test_motor_program_comparison_refuses_changed_runtime_before_screening(comparison):
-    from devbench.platform.plugin_motor_programs import run_motor_program_comparison
+    from examples.motor_programs.programs import run_motor_program_comparison
 
     jobs, plan, stages = comparison
     plan["runtime"]["implementation_sha256"] = "0" * 64
@@ -146,7 +146,7 @@ def test_motor_program_comparison_refuses_changed_runtime_before_screening(compa
 def test_motor_program_profiles_require_exact_compatible_sources(
     comparison, issue, reason
 ):
-    from devbench.platform.plugin_motor_programs import validate_motor_program_profiles
+    from examples.motor_programs.programs import validate_motor_program_profiles
 
     _, plan, _ = comparison
     profiles = plan["profiles"]
@@ -163,7 +163,7 @@ def test_motor_program_profiles_require_exact_compatible_sources(
 
 
 def test_missing_marker_panel_does_not_seal_partial_comparison(comparison):
-    from devbench.platform.plugin_motor_programs import run_motor_program_comparison
+    from examples.motor_programs.programs import run_motor_program_comparison
 
     jobs, plan, _ = comparison
     root = Path(plan["input_root"])
@@ -177,7 +177,7 @@ def test_missing_marker_panel_does_not_seal_partial_comparison(comparison):
 
 
 def test_motor_program_comparison_refuses_source_changes_after_planning(comparison):
-    from devbench.platform.plugin_motor_programs import run_motor_program_comparison
+    from examples.motor_programs.programs import run_motor_program_comparison
 
     jobs, plan, _ = comparison
     path = Path(plan["profiles"][0]["source"])
@@ -189,7 +189,7 @@ def test_motor_program_comparison_refuses_source_changes_after_planning(comparis
 
 
 def test_motor_program_comparison_does_not_pool_two_sources_from_one_day(comparison):
-    from devbench.platform.plugin_motor_programs import run_motor_program_comparison
+    from examples.motor_programs.programs import run_motor_program_comparison
 
     jobs, plan, _ = comparison
     root = Path(plan["input_root"])

@@ -22,7 +22,7 @@ def observed_case(tmp_path, monkeypatch, *, failure=None):
     request, planner, selector, backend, authority, case, calls = mediated_generation_fixture(
         tmp_path, monkeypatch, failure=failure)
     identity = backend.runtime_identity()
-    from devbench.analysis.workflow_operations import _digest, _json
+    from devbench.engine.workflow_operations import _digest, _json
     observer = LocalTraceObserver(tmp_path / "mediated-observer.sqlite",
         source_digest=identity["source_digest"], runtime_digest=identity["runtime_digest"],
         policy_digest=_digest(_json(backend.policy)))
@@ -41,7 +41,7 @@ def generate(tmp_path, values, *, allowed=True):
 
 def readonly_backend(backend):
     from devbench.analysis.methods import MethodService
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     from devbench.analysis.rna_mediated_backend import MediatedActionSelector, MediatedInvestigationBackend
     methods = MethodService(backend.methods.root, readonly=True)
     selector = MediatedActionSelector(backend.selector.limits, private_root=methods.root,
@@ -61,7 +61,7 @@ def snapshot(values, *, campaign_id=None, workflow_id=None, backend=None):
 def test_unicode_request_uses_ledger_canonical_binding_without_changing_trace_v1(tmp_path):
     from devbench.analysis.rna_trace_receipts import LocalTraceObserver, InvocationTraceReceipt
     from devbench.analysis.rna_trace_contract import trace_digest
-    from devbench.analysis.workflow_operations import ModelCallReservation, _digest, _json
+    from devbench.engine.workflow_operations import ModelCallReservation, _digest, _json
     identities = dict(source_digest="a" * 64, runtime_digest="b" * 64, policy_digest="c" * 64)
     binding = {"source_digest": identities["source_digest"], "runtime_digest": identities["runtime_digest"],
         "purpose": "method_scientific_planning", "provider_request": {"input": "β cells — fixture canary"}}
@@ -203,7 +203,7 @@ def test_actual_https_worker_observes_post_intent_only_at_submission_boundary(tm
     """The actual worker uses inert HTTPS doubles; no provider or credentials are accessed."""
     from devbench.analysis import rna_mediated_backend as transport_api
     from devbench.analysis.rna_trace_receipts import LocalTraceObserver
-    from devbench.analysis.workflow_operations import ModelCallReservation, _digest, _json
+    from devbench.engine.workflow_operations import ModelCallReservation, _digest, _json
     identities = dict(source_digest="a" * 64, runtime_digest="b" * 64, policy_digest="c" * 64)
     binding = {"source_digest": identities["source_digest"], "runtime_digest": identities["runtime_digest"],
                "purpose": "method_scientific_planning"}
@@ -420,7 +420,7 @@ def test_worker_observer_database_locks_never_hold_received_raw_response(tmp_pat
     import sqlite3
     from devbench.analysis import rna_mediated_backend as transport_api
     from devbench.analysis.rna_trace_receipts import LocalTraceObserver
-    from devbench.analysis.workflow_operations import ModelCallReservation, _digest, _json
+    from devbench.engine.workflow_operations import ModelCallReservation, _digest, _json
     identities = dict(source_digest="a" * 64, runtime_digest="b" * 64, policy_digest="c" * 64)
     binding = dict(source_digest=identities["source_digest"], runtime_digest=identities["runtime_digest"],
                    purpose="method_scientific_planning")

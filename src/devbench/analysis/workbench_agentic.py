@@ -240,7 +240,7 @@ class InvestigationEpisodeController:
         try:
             self._authority(record['scientific_context'])
         except PermissionError as error:
-            from .workbench_investigations import _grant_fields
+            from devbench.platform.workbench_investigations import _grant_fields
             record.update(status='awaiting_information', clarification_fields=_grant_fields(),
                           required_action='authorize_model_planning')
             record['episode_intake']['authority_issue'] = str(error)

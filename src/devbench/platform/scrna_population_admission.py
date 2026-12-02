@@ -198,7 +198,6 @@ def _request(plan, methods):
             "Conditional preflight requires an explicit supplied-population binding"
         )
     owners = (
-        "scrna_population_admission.py",
         "method_planner.py",
         "workflow_actions.py",
         "workflow_entrypoints.py",

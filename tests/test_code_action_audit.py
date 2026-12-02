@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from devbench.runner import CodeActionRunner
+from devbench.evaluation.runner import CodeActionRunner
 from devbench_engine.audit_cli import restore_execution, replay_execution
 from devharness_core.provenance import verify_execution
 from tests.test_clinical_audit_regressions import task, LocalAdapter
@@ -110,7 +110,7 @@ def test_caller_condition_mutation_does_not_relabel_the_execution(task,tmp_path)
 
 
 def test_environment_failure_is_recorded_without_executing(task,tmp_path,monkeypatch):
-    import devbench.runner as runner
+    import devbench.evaluation.runner as runner
     def fail():raise ValueError('ambiguous distribution identity')
     monkeypatch.setattr(runner,'_environment',fail)
     calls=[]

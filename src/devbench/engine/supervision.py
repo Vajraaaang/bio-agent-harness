@@ -209,7 +209,7 @@ def supervise_coordinator(worker, args, output_dir, budget, *, result_name="atte
     if any(os.path.lexists(output / name) for name in names):
         raise FileExistsError("Owned-process evidence filenames must be fresh")
     import multiprocessing
-    from .watchdog import MemoryWatchdog
+    from devharness_core.watchdog import MemoryWatchdog
 
     context = multiprocessing.get_context("spawn")
     completion, release, failed = context.Event(), context.Event(), context.Event()

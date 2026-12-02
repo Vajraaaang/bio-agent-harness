@@ -11,7 +11,6 @@ import html
 import json
 import math
 import re
-from collections import Counter
 from pathlib import Path
 
 from devharness_core.provenance import canonical_json

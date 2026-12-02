@@ -14,7 +14,6 @@ import base64
 import hashlib
 import http.client
 import inspect
-import json
 import math
 from pathlib import Path
 import re
@@ -38,7 +37,7 @@ from .episode_agent import Selection
 from .episode_codex import selection_contract, _canonical
 from .methods import MethodService
 from .rna_investigation_backend import AuditedInvestigationBackend
-from .workflow_operations import WorkflowOperationLedger, _policy, _limits
+from devbench.engine.workflow_operations import WorkflowOperationLedger, _policy, _limits
 
 
 _WIRE_CAPTURE_FORMAT = "devbench.mediated-wire-capture/2"

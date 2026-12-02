@@ -11,7 +11,7 @@ import pytest
 
 
 def _api():
-    from devbench.analysis.workflow_operations import (
+    from devbench.engine.workflow_operations import (
         OperationBlocked, OperationConflict, WorkflowOperationLedger,
     )
     return WorkflowOperationLedger, OperationBlocked, OperationConflict

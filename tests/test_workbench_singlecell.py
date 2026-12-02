@@ -237,7 +237,7 @@ def test_matching_record_reuses_facts_without_grants_or_reasking(tmp_path):
     assert record["analyst_profile"] != "analyst_v1"
     assert "allow_model_execution" not in record["scientific_context"]
     assert record["singlecell_trial"]["request_sha256"] == binding["request_sha256"]
-    from devbench.analysis.workbench_investigations import InvestigationService
+    from devbench.platform.workbench_investigations import InvestigationService
 
     event_binding = InvestigationService.__new__(InvestigationService)._binding(record)
     assert event_binding["population"]["kind"] == "supplied_populations"
@@ -601,7 +601,7 @@ def test_scoped_native_intake_preserves_frozen_facts_and_current_campaign_grants
 
 
 def test_retained_context_does_not_renew_current_scoped_data_or_model_grants():
-    from devbench.analysis.workbench_investigations import InvestigationService
+    from devbench.platform.workbench_investigations import InvestigationService
 
     service = InvestigationService.__new__(InvestigationService)
     service._campaign_grants = {}
@@ -970,7 +970,7 @@ def test_native_graph_runs_registered_tools_through_real_review_adapter(
     workspace, monkeypatch, continuation_mode
 ):
     """Scripted reviewer responses test plumbing, never scientific qualification."""
-    from devbench.analysis.workbench_investigations import SCIENTIFIC_CONFIRMATIONS
+    from devbench.platform.workbench_investigations import SCIENTIFIC_CONFIRMATIONS
     from devbench.analysis.workbench_ui import WorkbenchService
     from tests.test_scrna_population_analysis import fixture
 

@@ -1079,7 +1079,7 @@ class ScientificMethodPlanner:
             AuditedInvestigationBackend,
         )
         from devbench.analysis.rna_mediated_backend import MediatedInvestigationBackend
-        from devbench.analysis.workflow_operations import (
+        from devbench.engine.workflow_operations import (
             WorkflowOperationLedger,
             _limits,
         )
@@ -1955,7 +1955,7 @@ class ScientificMethodPlanner:
         self, state, context, selector, attempt, limits, timeout
     ):
         from devbench.analysis.episode_codex import _METHOD_PLANNER_CONTRACTS
-        from devbench.analysis.workflow_operations import _limits
+        from devbench.engine.workflow_operations import _limits
 
         if context["decision_kind"] not in {
             *_METHOD_PLANNER_CONTRACTS,
@@ -2189,7 +2189,7 @@ class ScientificMethodPlanner:
             )
         # A late completion remains charged and inspectable, but cannot
         # authorize a new scientific decision after campaign invalidation.
-        from devbench.analysis.workflow_operations import OperationBlocked
+        from devbench.engine.workflow_operations import OperationBlocked
 
         current = ledger.get_campaign(reservation.campaign_id)
         if current["status"] != "open":

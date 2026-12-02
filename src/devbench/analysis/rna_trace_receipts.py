@@ -438,7 +438,7 @@ class LocalTraceObserver:
             ):
                 raise ValueError("Observer invocation identity mismatch")
             digest = reservation.request_digest
-            from .workflow_operations import _digest, _json
+            from devbench.engine.workflow_operations import _digest, _json
 
             if (
                 _digest(_json(reservation.request)) != digest

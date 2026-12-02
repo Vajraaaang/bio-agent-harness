@@ -96,13 +96,13 @@ def _sources(cache=None):
         "core/expression_io.py", "core/tenx.py", "core/population_contract.py",
         "core/input_files.py", "core/population_data.py", "core/population_statistics.py",
         "platform/scrna_population_analysis.py",
-        "engine/__init__.py", "engine/provenance.py", "engine/watchdog.py", "engine/permissions.py",
+        "engine/__init__.py", "engine/provenance.py", "engine/permissions.py",
         "engine/workspace.py", "engine/transport.py", "engine/runtime_contracts.py",
         "engine/supervision.py", "engine/execution_snapshot.py"))
     paths.update(PACKAGE_ROOT / "study" / name for name in (
         "biology_broker.py", "broker.py", "biology_tools_bulk.py", "biology_tools_singlecell.py",
         "biology_tool_io.py", "biology_input_limits.py", "zarr_bounds.py", "biology_answers.py", "contracts.py",
-        "permissions.py", "evidence.py", "evidence_keys.py", "execution_ledger.py", "transport.py", "supervision.py"))
+        "permissions.py", "evidence.py", "evidence_keys.py", "execution_ledger.py", "transport.py"))
     paths.add(PACKAGE_ROOT / "_layout.py")
     manifest = {}
     current = {}

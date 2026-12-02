@@ -17,7 +17,7 @@ def advance(planner, plan, selector, method, **options):
 
 
 def test_planning_runs_real_nodes_once_and_stops_at_unacknowledged_review(tmp_path):
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     from devbench.analysis.workflow_state import SERIAL_ROUTE
     from devbench.analysis.workflow_entrypoints import LEDGER_NAME
     planner, plan, _, _, method, _, selector, executor = executable_rna(tmp_path)
@@ -48,7 +48,7 @@ def test_planning_runs_real_nodes_once_and_stops_at_unacknowledged_review(tmp_pa
 
 def test_declaration_and_runtime_gate_are_never_automatically_acknowledged(tmp_path):
     from devbench.analysis.workflow_entrypoints import workflow_action, LEDGER_NAME
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     planner, plan, _, branch, method, specs, selector, executor = executable_rna(tmp_path)
     advance(planner, plan, selector, method)
     workflow_action(planner, plan["session_id"], "declare", actor="operator",
@@ -234,7 +234,7 @@ def test_active_synthesis_uses_only_known_public_continuation_nodes(monkeypatch,
 
 def test_cancellation_and_missing_selector_stop_without_fabricated_stages(tmp_path):
     from devbench.analysis.workflow_entrypoints import LEDGER_NAME
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     planner, plan, _, _, method, _, _, _ = executable_rna(tmp_path)
     result = advance(planner, plan, None, method)
     assert result["required_action"] == "configure_planning_selector"
@@ -250,7 +250,7 @@ def test_cancellation_and_missing_selector_stop_without_fabricated_stages(tmp_pa
 
 def test_campaign_rechecks_current_runtime_before_each_node(tmp_path):
     from devbench.analysis.workflow_entrypoints import LEDGER_NAME
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     planner, plan, _, _, method, _, selector, _ = executable_rna(tmp_path)
     def current_runtime():
         path = planner.methods.root / LEDGER_NAME

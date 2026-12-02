@@ -169,7 +169,7 @@ def test_legacy_plan_has_no_design_audit_claim(tmp_path):
 def test_verified_design_reaches_selector_without_invented_method(tmp_path):
     from tests.test_method_planner import Selector
     from devbench.analysis.workflow_entrypoints import LEDGER_NAME
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     planner, plan, _ = prepared_plan(tmp_path)
     actions = WorkflowActions(planner, WorkflowOperationLedger(planner.methods.root / LEDGER_NAME), actor='fixture', selector=None)
     actions.perform('audit', actions.create_state(plan['session_id']))
@@ -216,7 +216,7 @@ def test_audit_is_independent_of_later_scientific_runtime(tmp_path):
 
 def test_inferential_run_without_execution_bridge_is_refused(tmp_path):
     from devbench.analysis.workflow_entrypoints import LEDGER_NAME
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     planner, plan, _ = prepared_plan(tmp_path)
     actions = WorkflowActions(planner, WorkflowOperationLedger(planner.methods.root / LEDGER_NAME), actor='fixture', selector=None)
     actions.perform('audit', actions.create_state(plan['session_id']))

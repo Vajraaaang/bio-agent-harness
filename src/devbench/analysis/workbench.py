@@ -330,7 +330,7 @@ def execute_bundle(root):
 
 
 def resource_plan(source, parameters):
-    from .io import open_expression
+    from devbench.core.expression_io import open_expression
     with open_expression(source, layer=parameters["counts_layer"], batch_key=parameters["batch_key"]) as data:
         shape = data.shape
         input_info = getattr(data, "input_info", {"format": "anndata_H5AD"})

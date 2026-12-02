@@ -52,7 +52,7 @@ def test_bounded_state_has_only_artifact_references(tmp_path):
 
 
 def ledger(tmp_path):
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     return WorkflowOperationLedger(tmp_path / "operations.sqlite")
 
 
@@ -521,7 +521,7 @@ def test_noop_design_reconciles_only_when_no_eligible_implementation(tmp_path, m
     from tests.test_method_planner import candidate, Selector, recommendation
     from devbench.analysis.workflow_actions import WorkflowActions
     from devbench.analysis.langgraph_workflow import SerialRNAWorkflow
-    from devbench.analysis import workflow_operations
+    from devbench.engine import workflow_operations
     planner, plan, *_ = rna_plan(tmp_path)
     item = candidate("Unimplemented scientific alternative")
     item["assumptions"] = []

@@ -226,7 +226,7 @@ def test_proposal_cannot_publish_different_bytes_after_intake_recheck(workspace,
 
 def test_episode_owner_rejects_ordinary_scientific_dispatch_and_projection():
     from types import SimpleNamespace
-    from devbench.analysis.workbench_investigations import InvestigationService
+    from devbench.platform.workbench_investigations import InvestigationService
     service = InvestigationService.__new__(InvestigationService)
     service.app = SimpleNamespace(scientific=SimpleNamespace(catalog=lambda: pytest.fail('Competing callback ran')))
     record = {'analyst_profile': 'analyst_v1', 'scientific_operations': ['competing'],
@@ -241,7 +241,7 @@ def test_episode_owner_rejects_ordinary_scientific_dispatch_and_projection():
 
 def test_live_query_projection_has_one_action_and_one_outcome_across_polls():
     from types import SimpleNamespace
-    from devbench.analysis.workbench_investigations import InvestigationService
+    from devbench.platform.workbench_investigations import InvestigationService
     state = {'id': 'j', 'investigation_id': 'i', 'thread_id': 't', 'status': 'running',
         'agent_selections': [{'action': {'kind': 'query_evidence'}, 'decision_record': {'concern': 'count support'}}]}
     service = InvestigationService.__new__(InvestigationService)
@@ -259,7 +259,7 @@ def test_live_query_projection_has_one_action_and_one_outcome_across_polls():
 def test_native_sized_selection_capture_stays_in_receipts_not_live_record(workspace):  # noqa: F811
     from devbench.analysis.checkpoints import sha256
     from devbench.analysis.episode_agent import Selection
-    from devbench.analysis.workbench_investigations import MAX_RECORD_BYTES
+    from devbench.platform.workbench_investigations import MAX_RECORD_BYTES
 
     class NativeSizedSelector(ControlledSelector):
         def select(self, context, output, **kwargs):
@@ -345,7 +345,7 @@ def test_native_sized_selection_capture_stays_in_receipts_not_live_record(worksp
 
 
 def test_record_write_checks_actual_indented_bytes_before_replacing(workspace):  # noqa: F811
-    from devbench.analysis.workbench_investigations import MAX_RECORD_BYTES
+    from devbench.platform.workbench_investigations import MAX_RECORD_BYTES
     app, _, request = setup(workspace, declarations=False)
     try:
         initial = app.investigations.create(request)

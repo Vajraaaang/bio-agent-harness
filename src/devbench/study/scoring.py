@@ -9,7 +9,6 @@ evaluation paths remain unvalidated until data execution is authorized.
 from __future__ import annotations
 
 import math
-from typing import Any
 
 from pydantic import ValidationError
 

@@ -18,7 +18,7 @@ from devbench.analysis.workflow_actions import WorkflowActions
 from devbench.analysis.workflow_entrypoints import (
     audit_workflow_design, workflow_action, CHECKPOINT_NAME, LEDGER_NAME,
 )
-from devbench.analysis.workflow_operations import WorkflowOperationLedger
+from devbench.engine.workflow_operations import WorkflowOperationLedger
 from devharness_core.provenance import canonical_json, verify_execution
 from tests.support.workflow_science_fixtures import RecordingScientificRuntime
 

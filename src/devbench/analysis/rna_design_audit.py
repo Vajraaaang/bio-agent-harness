@@ -155,7 +155,7 @@ def require_rna_design_audit(plan, methods):
     """Prevent direct planner APIs bypassing the opt-in declared-design route."""
     if retained_rna_design(plan) is None:
         return
-    from .workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     from .workflow_entrypoints import LEDGER_NAME
     from .workflow_state import planning_binding
     path = methods.root / LEDGER_NAME

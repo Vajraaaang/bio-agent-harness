@@ -54,7 +54,7 @@ def write_tenx(path, data=None, *, antibody=True):
 
 
 def test_tenx_backed_reader_excludes_non_RNA_and_preserves_requested_order(tmp_path):
-    from devbench.analysis.io import open_expression
+    from devbench.core.expression_io import open_expression
     path=tmp_path/'counts.h5'
     original=write_tenx(path)
     before=hashlib.sha256(path.read_bytes()).hexdigest()
@@ -75,7 +75,7 @@ def test_tenx_backed_reader_excludes_non_RNA_and_preserves_requested_order(tmp_p
 
 
 def test_tenx_rejects_bad_structure_and_invented_layer(tmp_path):
-    from devbench.analysis.io import open_expression
+    from devbench.core.expression_io import open_expression
     path=tmp_path/'counts.h5'
     write_tenx(path)
     with pytest.raises(ValueError,match='layer'):
@@ -89,7 +89,7 @@ def test_tenx_rejects_bad_structure_and_invented_layer(tmp_path):
 
 
 def test_tenx_gene_ids_and_barcodes_must_be_unique(tmp_path):
-    from devbench.analysis.io import open_expression
+    from devbench.core.expression_io import open_expression
     path=tmp_path/'counts.h5'
     write_tenx(path)
     with h5py.File(path,'r+') as handle:

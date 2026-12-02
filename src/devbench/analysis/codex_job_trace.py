@@ -6,7 +6,6 @@ are optional post-hoc observations, never preventive allocations or proof of
 complete provider usage. This module has no client, credential or network API.
 """
 from copy import deepcopy
-from pathlib import Path
 import uuid
 
 from .codex_job_policy import JOB_CAPTURE_FORMAT, validate_job_capture
@@ -125,7 +124,7 @@ def read_codex_job_trace_snapshot(*, backend, campaign_id, workflow_id,
     if allow_evidence_read is not True:
         raise PermissionError("Explicit generation job evidence read authorization required")
     from .codex_signedin import SignedInCodexInvestigationBackend
-    from .workflow_operations import WorkflowOperationLedger, _digest, _json
+    from devbench.engine.workflow_operations import WorkflowOperationLedger, _digest, _json
     from .rna_trace_projection import _absolute, _source_identity
     if type(backend) is not SignedInCodexInvestigationBackend or type(backend.ledger) is not WorkflowOperationLedger:
         raise TypeError("Actual signed-in backend and protected ledger required")

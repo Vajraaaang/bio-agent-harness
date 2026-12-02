@@ -352,7 +352,7 @@ def policy():
 
 
 def test_mediated_capability_json_alone_cannot_open_a_campaign(tmp_path):
-    from devbench.analysis.workflow_operations import (
+    from devbench.engine.workflow_operations import (
         OperationBlocked,
         WorkflowOperationLedger,
     )
@@ -571,7 +571,7 @@ def mediated_generation_fixture(
 
     from devbench.analysis.checkpoints import digest
     from devbench.analysis.rna_trial_authority import AuthenticatedTrialAuthority
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     from tests.test_rna_execution_route_qualification import _case
     from tests.test_rna_scientific_trial import NOW
     from tests.test_rna_trial_authority import signed_approval
@@ -1041,7 +1041,7 @@ def test_backend_identity_binds_the_actual_protected_store_and_ledger(
     tmp_path, monkeypatch
 ):
     from devbench.analysis.methods import MethodService
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
 
     installed_fixture_custody(tmp_path, monkeypatch)
     identities = []
@@ -1634,7 +1634,7 @@ def test_valid_json_prefix_cannot_complete_an_incomplete_http_framed_campaign(
     requests, responses = _memory_http_fixture(monkeypatch, payloads, framing=framing)
     from devbench.analysis.rna_trace_contract import trace_digest
     from devbench.analysis.rna_trace_receipts import LocalTraceObserver
-    from devbench.analysis.workflow_operations import _digest, _json
+    from devbench.engine.workflow_operations import _digest, _json
 
     identity = backend.runtime_identity()
     observer = LocalTraceObserver(

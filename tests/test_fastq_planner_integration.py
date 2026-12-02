@@ -156,7 +156,7 @@ def test_fastq_reaches_existing_durable_graph_and_trusted_adapter(workspace, mon
     def engine(*args, **kwargs):
         calls.append((args, kwargs))
         if cancel_during_engine:
-            from devbench.analysis.workflow_operations import WorkflowOperationLedger
+            from devbench.engine.workflow_operations import WorkflowOperationLedger
             from devbench.analysis.workflow_entrypoints import LEDGER_NAME
             WorkflowOperationLedger(methods.root / LEDGER_NAME).cancel(session)
             assert kwargs["cancellation_event"].is_set()

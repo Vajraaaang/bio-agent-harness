@@ -575,7 +575,8 @@ def lease_fixture(staged, monkeypatch, *, answer=None, real_staging=False):
     """Transport trusted state across simulated worker serialization boundaries."""
     import pickle
     from devbench import staging
-    from devbench.engine import watchdog, workspace as runtime_workspace
+    from devbench.engine import workspace as runtime_workspace
+    from devharness_core import watchdog
     from devbench.study import permissions
 
     real_stage, real_roots = staging.stage_python, runtime_workspace.runtime_read_roots
@@ -685,7 +686,7 @@ def test_runtime_lease_driver_closes_after_handoff_with_real_staging(workspace, 
 
 def test_runtime_lease_rejects_concurrent_owner_and_revokes_on_cancel(staged, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
-    from devbench.engine import watchdog
+    from devharness_core import watchdog
 
     selector, output, calls, actions = lease_fixture(staged, monkeypatch)
     context = {"observation": {"allowed_tools": []}, "history": []}

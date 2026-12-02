@@ -381,7 +381,7 @@ class CommunityWorkflowService:
         matches=[e for e in state['experiments'] if e['id']==experiment_id and list(e['step_ids'].values())==[step_id]]
         if not is_rna_plan(state) or len(matches)!=1:
             raise ValueError('Execution must bind the exact frozen RNA trial step')
-        from .workflow_operations import WorkflowOperationLedger,OperationBlocked
+        from devbench.engine.workflow_operations import WorkflowOperationLedger,OperationBlocked
         # Only immutable retained evidence is observed here. A short bounded
         # read retry tolerates a concurrent SQLite commit; no operation is
         # reserved, executed, resumed, or authorized from a cached answer.

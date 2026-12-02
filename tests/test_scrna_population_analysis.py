@@ -297,7 +297,7 @@ def test_registered_tools_are_existing_dispatcher_contracts():
 
 
 def test_metadata_only_tools_never_read_count_values(tmp_path, monkeypatch):
-    from devbench.analysis.io import BackedExpression
+    from devbench.core.expression_io import BackedExpression
 
     path, spec, _, _ = fixture(tmp_path)
 
@@ -328,7 +328,7 @@ def test_repeating_cells_does_not_change_biological_design_degrees_of_freedom(tm
 def test_complete_feature_panel_limit_rejects_before_count_materialization(
     tmp_path, monkeypatch
 ):
-    from devbench.analysis.io import BackedExpression
+    from devbench.core.expression_io import BackedExpression
 
     path, spec, _, _ = fixture(tmp_path)
     spec["limits"] = {"max_panel_bytes": 128}

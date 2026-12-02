@@ -9,7 +9,7 @@ import pytest
 
 from devbench.adapters.code_action import CodeActionAdapter, script_invocation
 from devbench.staging import stage_python, write_task_guidance
-from devbench.runner import CodeActionRunner
+from devbench.evaluation.runner import CodeActionRunner
 from devbench.tasks import curated_tasks
 from devbench.graders import grade_design_matrix_gate, grade_fdr_invariant
 

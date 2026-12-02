@@ -263,7 +263,7 @@ class CapturedFixtureBackend(AuditedInvestigationBackend):
 
 
 def metered_setup(tmp_path, *answers, policy_kind="hard_total_tokens"):
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     from devbench.analysis.rna_investigations import retain_investigation_json
     from tests.test_rna_investigation_contract import fixture
     planner, state, _, analysis, branch, step = setup(tmp_path)
@@ -652,7 +652,7 @@ def test_conflicting_duplicate_bundle_cannot_overwrite_first_evidence(tmp_path):
 
 @pytest.mark.parametrize("phase", ["generation", "recommendation"])
 def test_cancellation_during_parent_call_retains_charge_but_publishes_no_decision(tmp_path, monkeypatch, phase):
-    from devbench.analysis.workflow_operations import OperationBlocked
+    from devbench.engine.workflow_operations import OperationBlocked
     planner, state, selector, _, ledger, _, _, step = metered_setup(tmp_path)
     session = state["session_id"]
     if phase == "recommendation":
@@ -683,7 +683,7 @@ def test_cancellation_during_parent_call_retains_charge_but_publishes_no_decisio
 
 @pytest.mark.parametrize("state_change", ["deadline", "unresolved", "violation"])
 def test_settled_parent_action_is_blocked_by_current_campaign_state(tmp_path, monkeypatch, state_change):
-    from devbench.analysis.workflow_operations import OperationBlocked
+    from devbench.engine.workflow_operations import OperationBlocked
     import time
     planner, state, selector, _, ledger, _, _, _ = metered_setup(tmp_path, {"candidates": [candidate()]})
     original_select, original_campaign = selector.select, ledger.get_campaign
@@ -721,7 +721,7 @@ def test_parent_request_purpose_is_coordinator_owned_even_when_backend_returns_a
 
 
 def test_verified_overrun_retains_actual_usage_artifact_and_no_scientific_choice(tmp_path, monkeypatch):
-    from devbench.analysis.workflow_operations import OperationBlocked
+    from devbench.engine.workflow_operations import OperationBlocked
     planner, state, selector, _, ledger, _, _, _ = metered_setup(tmp_path, {"candidates": [candidate()]})
     original = selector.select
     def overrun_after_capture(context, output, **kwargs):
@@ -807,7 +807,7 @@ def test_unverified_postfit_view_is_rejected_before_a_parent_model_call(tmp_path
 @pytest.mark.parametrize("window", ["validation", "selection_returned"])
 def test_cancellation_after_response_check_blocks_final_scientific_commit(tmp_path, monkeypatch, phase, window):
     from devbench.analysis import method_planner as module
-    from devbench.analysis.workflow_operations import OperationBlocked
+    from devbench.engine.workflow_operations import OperationBlocked
     planner, state, selector, _, ledger, _, _, _ = metered_setup(tmp_path, {"candidates": []})
     session = state["session_id"]
     if phase == "recommendation":
@@ -846,7 +846,7 @@ def test_cancellation_after_response_check_blocks_final_scientific_commit(tmp_pa
     "method_capability_resolution", "method_trial_design", "method_implementation_draft",
     "method_preliminary_explanation", "method_recommendation"])
 def test_every_model_phase_acceptance_requires_current_publication_authority(tmp_path, purpose):
-    from devbench.analysis.workflow_operations import OperationBlocked
+    from devbench.engine.workflow_operations import OperationBlocked
     planner, state, selector, _, ledger, _, _, _ = metered_setup(tmp_path, {"candidates": []})
     _, returned = planner._select(state, selector, {"decision_kind": purpose}, actor="scientist", allow_model_execution=False)
     ledger.cancel_campaign("parent-campaign")
@@ -881,7 +881,7 @@ def test_protected_selector_receives_the_frozen_full_context_bound(tmp_path):
 def test_scientific_cas_serializes_with_cancellation_from_another_ledger_instance(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger, OperationBlocked
+    from devbench.engine.workflow_operations import WorkflowOperationLedger, OperationBlocked
     planner, state, selector, _, ledger, _, _, _ = metered_setup(tmp_path, {"candidates": [candidate()]})
     cancelling = WorkflowOperationLedger(ledger.path)
     publication_entered, cancel_attempted, cancelled, busy = Event(), Event(), Event(), Event()
@@ -918,7 +918,7 @@ def test_scientific_cas_serializes_with_cancellation_from_another_ledger_instanc
 
 
 def test_repeated_accepted_status_cannot_bypass_a_scientific_publication_gate(tmp_path):
-    from devbench.analysis.workflow_operations import OperationBlocked
+    from devbench.engine.workflow_operations import OperationBlocked
     planner, state, selector, _, ledger, _, _, _ = metered_setup(tmp_path, {"candidates": [candidate()]})
     planner.generate_candidates(state["session_id"], selector, actor="scientist")
     current = planner.get(state["session_id"])

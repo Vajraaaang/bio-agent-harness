@@ -72,7 +72,8 @@ def test_waiting_coordinator_rechecks_snapshot_before_continuing(directory):
 
 def test_evaluation_only_preparation_never_dispatches_calibration(directory,monkeypatch):
     plan=helpers().plan
-    from devbench.study import biology_preparation,supervision
+    from devbench.engine import supervision
+    from devbench.study import biology_preparation
     study=plan()
     evaluation=study.recipes[0]
     calibration=evaluation.model_copy(update={'role':'calibration','recipe_id':'reserved-calibration','generation_seed':456})
@@ -91,9 +92,10 @@ def test_evaluation_only_preparation_never_dispatches_calibration(directory,monk
 @pytest.mark.parametrize('decision,expected_workers',[('stop',1),('continue',3),('expired',1),('pin-mismatch',0)])
 def test_real_coordinator_loop_honors_first_worker_checkpoint(directory,monkeypatch,decision,expected_workers):
     plan,bundle_for=helpers().plan,helpers().bundle_for
-    from devbench.study import biology_execution as runner,execution,cli_identity,supervision,checkpoint
+    from devbench.engine import supervision
+    from devbench.study import biology_execution as runner,execution,cli_identity,checkpoint
     from devbench.study.contracts import content_sha256
-    from devbench.study.supervision import write_coordinator_json
+    from devbench.engine.supervision import write_coordinator_json
     study=plan();bundle=bundle_for(study);calls=[];all_workers=[]
     exe=Path('/usr/bin/true')
     digest=hashlib.sha256(exe.read_bytes()).hexdigest()

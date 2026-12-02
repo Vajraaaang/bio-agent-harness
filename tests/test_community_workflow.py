@@ -415,7 +415,7 @@ def test_p2_public_adapter_calls_real_method_service_and_preserves_missing_stati
     assert len(trial_results) == 1
     assert trial_results[0]["experiment_id"] == context["experiment_id"]
     assert trial_results[0]["provenance"]["run_id"] == run["run_id"]
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     operations = WorkflowOperationLedger(methods.root / "rna-workflow-operations.sqlite", readonly=True)
     assert operations.get(context["session_id"], "run", 0)["status"] == "completed"
     result = json.loads(methods.artifact_path(run["outputs"]["result"]).read_bytes())
@@ -1311,7 +1311,7 @@ def test_p2_shared_executor_keeps_two_run_observers_request_scoped(tmp_path,monk
 
 
 def test_p2_readonly_authority_observation_retries_only_transient_ledger_busy(tmp_path,monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     prepared=_prepared(tmp_path);_run(prepared)
     original=operations.WorkflowOperationLedger;calls=[]
     def observing(*args,**kwargs):
@@ -1326,7 +1326,7 @@ def test_p2_readonly_authority_observation_retries_only_transient_ledger_busy(tm
 
 
 def test_p2_persistent_ledger_unavailability_remains_bounded_and_fail_closed(tmp_path,monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     import time
     prepared=_prepared(tmp_path);_run(prepared);calls=[]
     def unavailable(*args,**kwargs):

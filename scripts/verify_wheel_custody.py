@@ -207,7 +207,6 @@ import sys
 
 from devbench.adaptive import models
 from devbench._layout import EVALUATION_PROTOCOL, resolve_analysis_asset
-from devbench.analysis.codex_isolated_boundary import HOST_SENTINEL
 from devbench.analysis.rna_diagnostic_policy import implementation_sha256
 from devbench.analysis.rna_release_evaluation import (
     PROTOCOL_ID,
@@ -248,7 +247,9 @@ protocol["protocol_source"] = {
 }
 validate_release_protocol(protocol)
 assert len(implementation_sha256()) == 64
-assert Path(HOST_SENTINEL).is_relative_to(prefix)
+assert resolve_analysis_asset(
+    "reports/owned-host-sentinel.txt"
+).is_relative_to(prefix)
 bundle = default_source_bundle()
 assert bundle["sha256"] == sys.argv[1]
 assert SOURCE_BUNDLE_MAX_FILES - len(bundle["files"]) >= 40

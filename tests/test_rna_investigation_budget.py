@@ -13,7 +13,7 @@ from threading import Event
 
 import pytest
 
-from devbench.analysis.workflow_operations import (
+from devbench.engine.workflow_operations import (
     OperationBlocked, OperationConflict, WorkflowOperationLedger,
 )
 
@@ -429,7 +429,7 @@ def test_two_distinct_invocations_cannot_reuse_captured_native_session(tmp_path)
 
 
 def test_campaign_total_wall_time_cannot_restart_after_idle_or_reopen(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _open(tmp_path, policy=_policy(max_total_seconds=20))
     monkeypatch.setattr(operations.time, 'time', lambda: 1021)
@@ -590,7 +590,7 @@ def test_unlaunched_receipt_cannot_claim_session_tokens_or_calls(tmp_path, updat
 
 
 def test_new_reservation_duration_must_fit_absolute_campaign_remainder(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _open(tmp_path, policy=_policy(max_total_seconds=20))
     monkeypatch.setattr(operations.time, 'time', lambda: 1015)
@@ -602,7 +602,7 @@ def test_new_reservation_duration_must_fit_absolute_campaign_remainder(tmp_path,
 
 
 def test_launch_deadline_is_readonly_absolute_and_cannot_restart_on_reopen(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _open(tmp_path, policy=_policy(max_total_seconds=20))
     reservation = _reserve(ledger, seconds=10, purpose='parent_reconciliation')
@@ -679,7 +679,7 @@ def test_reopen_blocked_campaign_preserves_its_exact_blocking_reason(tmp_path, k
 
 
 def test_late_first_settlement_preserves_actual_charges_and_marks_policy_violation(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _open(tmp_path)
     reservation = _reserve(ledger, seconds=10, purpose='parent_reconciliation')
@@ -994,7 +994,7 @@ def test_readonly_publication_guard_is_not_an_authority_grant(tmp_path):
 
 
 def test_child_cannot_consume_absolute_wall_window_reserved_for_parent_stages(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _protected_campaign(tmp_path)
     _fork(ledger, ('child-1',))
@@ -1007,7 +1007,7 @@ def test_child_cannot_consume_absolute_wall_window_reserved_for_parent_stages(tm
 
 
 def test_stale_child_slot_cannot_activate_or_launch_through_parent_wall_hold(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _protected_campaign(tmp_path)
     _fork(ledger, ('child-1',))
@@ -1021,7 +1021,7 @@ def test_stale_child_slot_cannot_activate_or_launch_through_parent_wall_hold(tmp
 
 
 def test_protected_stage_consumes_own_wall_share_and_preserves_other_stages(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _protected_campaign(tmp_path)
     monkeypatch.setattr(operations.time, 'time', lambda: 1080)
@@ -1042,7 +1042,7 @@ def test_protected_stage_consumes_own_wall_share_and_preserves_other_stages(tmp_
 
 
 def test_current_stage_unused_wall_allocation_is_not_mistaken_for_future_stage(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     allocation = {'tokens': 20, 'calls': 1, 'seconds': 10, 'context_bytes': 4096, 'memory_mb': 512}
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _open(tmp_path, policy=_policy(max_total_seconds=20),
@@ -1057,7 +1057,7 @@ def test_current_stage_unused_wall_allocation_is_not_mistaken_for_future_stage(t
 
 @pytest.mark.parametrize('bad_state', ['deadline', 'violation'])
 def test_publication_guard_rejects_current_deadline_and_violation_without_mutation(tmp_path, monkeypatch, bad_state):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _open(tmp_path)
     if bad_state == 'deadline':
@@ -1082,7 +1082,7 @@ def _reserve_all_parent_stages(ledger):
 
 
 def test_reserved_unlaunched_parent_leases_still_protect_their_wall_window(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _protected_campaign(tmp_path)
     _fork(ledger, ('child-1',))
@@ -1097,7 +1097,7 @@ def test_reserved_unlaunched_parent_leases_still_protect_their_wall_window(tmp_p
 
 
 def test_legacy_reserved_parent_lease_cannot_be_consumed_by_a_child(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     policy = _policy(max_total_tokens=200,
         reconciliation={'tokens': 80, 'calls': 4, 'seconds': 40, 'context_bytes': 4096})
@@ -1111,7 +1111,7 @@ def test_legacy_reserved_parent_lease_cannot_be_consumed_by_a_child(tmp_path, mo
 
 
 def test_stale_child_cannot_launch_when_parent_time_is_in_concrete_leases(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _protected_campaign(tmp_path)
     _fork(ledger, ('child-1',))
@@ -1124,7 +1124,7 @@ def test_stale_child_cannot_launch_when_parent_time_is_in_concrete_leases(tmp_pa
 
 
 def test_current_parent_excludes_only_own_concrete_lease_and_completed_parent_time(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _protected_campaign(tmp_path)
     parents = _reserve_all_parent_stages(ledger)
@@ -1141,7 +1141,7 @@ def test_current_parent_excludes_only_own_concrete_lease_and_completed_parent_ti
 
 
 def test_parallel_active_parent_bounds_are_not_summed_as_serial_wall_time(tmp_path, monkeypatch):
-    import devbench.analysis.workflow_operations as operations
+    import devbench.engine.workflow_operations as operations
     monkeypatch.setattr(operations.time, 'time', lambda: 1000)
     ledger = _protected_campaign(tmp_path)
     _fork(ledger, ('child-1',))

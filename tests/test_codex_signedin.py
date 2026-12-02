@@ -260,7 +260,7 @@ def test_synthetic_selection_retains_independently_verified_optional_usage(
     from devbench.analysis import rna_trial_authority
     from devbench.analysis.codex_job_policy import validate_job_capture
     from devbench.analysis.methods import MethodService
-    from devbench.analysis.workflow_operations import WorkflowOperationLedger
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
     from tests.test_method_planner_codex import ANSWERS
 
     context = {"decision_kind": stage or "method_trial_design"}

@@ -51,7 +51,6 @@ def _listed_bundle_member(name):
     return name in {
         "pyproject.toml",
         "uv.lock",
-        "requirements-langgraph.lock",
         "README.md",
         "LICENSE",
         "AGENTS.md",
@@ -142,7 +141,6 @@ def _listed_bundle_member(name):
         "tests/test_operated_cli.py",
         "tests/test_native_recovery.py",
         "tests/test_native_effects.py",
-        "tests/test_effect_coverage.py",
         "tests/test_authority_contracts.py",
         "tests/test_authority_store.py",
         "tests/test_authority_cli.py",
@@ -152,7 +150,6 @@ def _listed_bundle_member(name):
         "tests/test_native_authority_launch.py",
         "tests/test_ed25519_key_admission.py",
         "tests/test_sqlite_schema_guards.py",
-        "tests/test_native_coverage_collection.py",
         "tests/test_normalization_reference.py",
         "tests/test_reference_native_contracts.py",
         "tests/test_mcp_protocol.py",
@@ -186,9 +183,7 @@ def _listed_bundle_member(name):
         "scripts/build_controlled_notebook.py",
         "scripts/run_live_benchmark.py",
         "scripts/make_leaderboard.py",
-        "scripts/native_effect_coverage.py",
         "scripts/build_source_resource.py",
-        "scripts/freeze_required_workflow_candidate.py",
         "scripts/run_erql_calibration_diagnostic.py",
     }
 

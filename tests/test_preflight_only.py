@@ -382,7 +382,7 @@ def test_actual_workers_never_cross_preflight_only_boundary(
 
 def synchronous_supervisor(monkeypatch, *, failure_kind=None, interrupted=False):
     """Replace process supervision with a direct worker call and real artifact hash."""
-    from devbench.study import supervision
+    from devbench.engine import supervision
     calls = []
 
     def supervise(worker, arguments, output, budget, *, result_name, allow_data_execution, **kwargs):
@@ -420,7 +420,8 @@ def test_executor_relocates_long_socket_paths(
     track, preflight_only, workspace_tmp_path, monkeypatch
 ):
     from devbench.engine import workspace as runtime
-    from devbench.study import cli_identity, execution, supervision
+    from devbench.engine import supervision
+    from devbench.study import cli_identity, execution
     from devbench.study.preflight_only import finish_probe_worker
 
     root = workspace_tmp_path

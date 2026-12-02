@@ -904,7 +904,7 @@ class IndependentRNAWorkflow(SerialRNAWorkflow):
                        "policy_digest": cursor["policy_digest"]}
             def callback():
                 from .rna_investigation_contract import build_investigation_packet, investigation_prerequisites
-                from .workflow_operations import model_reservation_ref
+                from devbench.engine.workflow_operations import model_reservation_ref
                 evidence = self._verified_evidence(plan)
                 task = "independent_method_investigation" if cursor["stage"] == "pre_fit_methods" else "independent_explanation_investigation"
                 neutral = build_investigation_packet(plan, evidence, stage=cursor["stage"], task=task,

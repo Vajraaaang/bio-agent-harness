@@ -432,7 +432,7 @@ def test_missing_requested_raw_layer_never_falls_back_to_integer_valued_x(tmp_pa
     import numpy as np
     import pandas as pd
 
-    from devbench.analysis.io import open_expression
+    from devbench.core.expression_io import open_expression
 
     source = tmp_path / "no-count-layer.h5ad"
     ad.AnnData(

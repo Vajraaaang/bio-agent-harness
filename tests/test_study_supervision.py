@@ -8,14 +8,14 @@ from devbench.study.contracts import RunBudget
 
 @pytest.mark.parametrize("allowed", [False, None, 0, 1, "true"])
 def test_supervision_rejects_before_arguments_or_filesystem(allowed, monkeypatch):
-    from devbench.study.supervision import supervise_coordinator
+    from devbench.engine.supervision import supervise_coordinator
     monkeypatch.setattr(Path, "resolve", lambda *a, **k: pytest.fail("Guard reached filesystem"))
     with pytest.raises(PermissionError, match="disabled"):
         supervise_coordinator(object(), object(), object(), object(), allow_data_execution=allowed)
 
 
 def test_writer_and_child_entry_are_default_guarded():
-    from devbench.study.supervision import _coordinator_entry, write_coordinator_json
+    from devbench.engine.supervision import _coordinator_entry, write_coordinator_json
     with pytest.raises(PermissionError, match="disabled"):
         write_coordinator_json(None, None)
     with pytest.raises(PermissionError, match="disabled"):
@@ -24,7 +24,7 @@ def test_writer_and_child_entry_are_default_guarded():
 
 def test_existing_top_level_coordinator_worker_is_valid_without_calling_it():
     from devbench.study.execution import _attempt_worker
-    from devbench.study.supervision import validate_supervision_configuration
+    from devbench.engine.supervision import validate_supervision_configuration
     budget, output = validate_supervision_configuration(
         _attempt_worker, (), Path("/opt/devbench/private/one-attempt"), RunBudget(),
         result_name="attempt_result.json", checkpoint_names=("dispatch_checkpoint.json", "staging_checkpoint.json"))
@@ -34,7 +34,7 @@ def test_existing_top_level_coordinator_worker_is_valid_without_calling_it():
 
 @pytest.mark.parametrize("worker", ["devbench.study.execution._attempt_worker", None, str, Path, lambda: None])
 def test_restored_names_and_non_coordinator_callables_are_not_worker_configuration(worker):
-    from devbench.study.supervision import validate_supervision_configuration
+    from devbench.engine.supervision import validate_supervision_configuration
     with pytest.raises((ValueError, TypeError)):
         validate_supervision_configuration(worker, (), Path("/opt/devbench/private/a"), RunBudget())
 
@@ -49,7 +49,7 @@ def test_restored_names_and_non_coordinator_callables_are_not_worker_configurati
 ])
 def test_invalid_supervision_configuration_has_no_execution_side_effects(changes):
     from devbench.study.execution import _attempt_worker
-    from devbench.study.supervision import validate_supervision_configuration
+    from devbench.engine.supervision import validate_supervision_configuration
     arguments = {"worker": _attempt_worker, "args": (), "output_dir": Path("/opt/devbench/private/a"),
                  "budget": RunBudget(), **changes}
     with pytest.raises((ValueError, TypeError)):
@@ -60,7 +60,7 @@ def test_supervisor_source_has_no_scientific_contract_dependency():
     """Inspect only module source, never data or a staged result."""
     import ast
     import inspect
-    from devbench.study import supervision
+    from devbench.engine import supervision
     tree = ast.parse(inspect.getsource(supervision))
     forbidden = {"StudyPlan", "AttemptRecord", "StudyAnswer", "score_answer", "evaluate_workflow"}
     assert not {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)} & forbidden
@@ -70,7 +70,7 @@ def test_supervisor_source_has_no_scientific_contract_dependency():
 
 def test_empty_supervision_result_is_immutable_and_json_safe():
     from dataclasses import FrozenInstanceError
-    from devbench.study.supervision import SupervisionResult
+    from devbench.engine.supervision import SupervisionResult
     result = SupervisionResult(None, None, None, False, False, 0.0, None,
                                "unavailable", False, (), ())
     assert result.as_dict()["artifacts"] == []
@@ -85,7 +85,7 @@ def test_empty_supervision_result_is_immutable_and_json_safe():
     {"artifact_errors": ("x" * 2001,)}, {"failure_kind": "guessed"},
 ])
 def test_supervision_result_rejects_unbounded_or_invented_control_states(changes):
-    from devbench.study.supervision import SupervisionResult
+    from devbench.engine.supervision import SupervisionResult
     values = dict(exitcode=None, failure_kind=None, error=None, interrupted=False,
                   resource_failure=False, elapsed_sec=0.0, RSS_MB=None, rss_coverage="unavailable",
                   result_present=False, artifacts=(), artifact_errors=())
@@ -98,7 +98,7 @@ def test_actual_owned_writer_reports_process_and_raw_artifact_evidence():
     """An actual empty JSON writer, never a model or numerical-result mock."""
     import hashlib
     import tempfile
-    from devbench.study.supervision import supervise_coordinator, write_coordinator_json
+    from devbench.engine.supervision import supervise_coordinator, write_coordinator_json
     repository_tmp = Path(__file__).resolve().parents[1] / "tmp"
     repository_tmp.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="supervision-empty-", dir=repository_tmp) as directory:

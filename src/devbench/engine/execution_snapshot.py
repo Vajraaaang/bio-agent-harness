@@ -82,7 +82,6 @@ _BUILD_FILES = (
     "pyproject.toml",
     "README.md",
     "uv.lock",
-    "requirements-langgraph.lock",
     "LICENSE",
     "AGENTS.md",
     "scripts/__init__.py",

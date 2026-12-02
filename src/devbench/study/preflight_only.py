@@ -42,7 +42,7 @@ def require_provider_budget(sessions, maximum):
 
 
 def _write(path, value):
-    from .supervision import write_coordinator_json
+    from devbench.engine.supervision import write_coordinator_json
     write_coordinator_json(path, value, replace=path.exists(), allow_data_execution=True)
 
 
@@ -135,7 +135,7 @@ def execute_preflight_only(track, plan, bundles, output_dir, workspace_parent, *
     require_provider_budget(len(conditions), max_provider_sessions)
     from .execution import _safe_path, _source_identity, _SOURCE_PACKAGES, _REPOSITORY, _file_digest
     from .permissions import require_protected_storage
-    from .supervision import supervise_coordinator
+    from devbench.engine.supervision import supervise_coordinator
     from .cli_identity import read_codex_identity, verify_codex_identity
     if track == "public":
         from .public_study import schedule_public_attempts

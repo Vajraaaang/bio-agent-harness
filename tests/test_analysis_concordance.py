@@ -76,7 +76,8 @@ def test_real_small_concordance_runs_both_embeddings_without_fitting_to_old_labe
 
 def test_concordance_records_missing_optional_package_in_configuration(tmp_path, monkeypatch):
     from importlib import metadata
-    from devbench.analysis import concordance, io
+    from devbench.analysis import concordance
+    from devbench.core import expression_io as io
 
     def version(package):
         if package == "harmonypy":

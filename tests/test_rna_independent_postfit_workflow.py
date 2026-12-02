@@ -24,7 +24,7 @@ from devbench.analysis.rna_investigation_backend import InvestigationExecutionAu
 from devbench.analysis.rna_investigation_projection import verify_packet_projection
 from devbench.analysis.rna_investigations import retain_investigation_json
 from devbench.analysis.workflow_actions import WorkflowActions, create_rna_workflow
-from devbench.analysis.workflow_operations import WorkflowOperationLedger
+from devbench.engine.workflow_operations import WorkflowOperationLedger
 from tests.test_execution_contract_repair import declaration
 from tests.test_extensible_methods import custom
 from tests.test_langgraph_investigations import WorkflowFixtureBackend

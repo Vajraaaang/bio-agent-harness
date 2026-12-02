@@ -135,7 +135,6 @@ def _runtime_identity(tool_name=None):
         "devbench/__init__.py",
         "devbench/engine/__init__.py",
         "devbench/engine/provenance.py",
-        "devbench/engine/watchdog.py",
     ):
         path = canonical / relative.removeprefix("devbench/")
         if len(sources) >= 256 or path.is_symlink() or path.resolve() != path:
@@ -182,7 +181,6 @@ def _runtime_identity(tool_name=None):
                 "devbench/analysis/scrna_population_analysis.py",
                 "devbench/platform/__init__.py",
                 "devbench/platform/scrna_population_analysis.py",
-                "devbench/analysis/io.py",
                 "devbench/analysis/workbench_inputs.py",
                 "devbench/analysis/bulk_plot_data.py",
                 "devbench/core/input_files.py",

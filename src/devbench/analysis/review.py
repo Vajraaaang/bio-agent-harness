@@ -13,7 +13,7 @@ def review_bundle(root):
     import pandas as pd
     from PIL import Image
     from scipy import sparse
-    from .io import open_h5ad
+    from devbench.core.expression_io import open_h5ad
     from .pipeline import CITATIONS, confined_path, summary_text
     from .plotting import render_figures
     from .singlecell import marker_annotation, annotate_celltypist

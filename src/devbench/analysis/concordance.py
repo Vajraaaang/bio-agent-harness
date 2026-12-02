@@ -119,7 +119,7 @@ def run_concordance(input_path, output, *, counts_layer="counts", batch_key="bat
                     max_matrix_bytes=4*1024**3):
     import numpy as np
     import pandas as pd
-    from .io import open_h5ad
+    from devbench.core.expression_io import open_h5ad
     from .pipeline import write_json
     from .resources import StageMeasurement
     from .singlecell import quality_control, detect_doublets, normalize_and_embed, annotate_celltypist, validate_counts
@@ -136,8 +136,11 @@ def run_concordance(input_path, output, *, counts_layer="counts", batch_key="bat
               "model_path": str(model_path) if model_path else None, "model_sha256": model_sha256,
               "max_matrix_bytes": max_matrix_bytes, "prior_predictions_used_for_fitting": False}
     package = Path(__file__).resolve().parent
-    config["implementation_sha256"] = {name: _sha(package / name) for name in
-        ("concordance.py", "singlecell.py", "io.py", "resources.py", "pipeline.py")}
+    config["implementation_sha256"] = {
+        **{name: _sha(package / name) for name in
+           ("concordance.py", "singlecell.py", "resources.py", "pipeline.py")},
+        "core/expression_io.py": _sha(package.parent / "core" / "expression_io.py"),
+    }
     config["runtime_versions"] = _runtime_versions()
     write_json(output / "configuration.json", config)
     stages, analyses = [], {}

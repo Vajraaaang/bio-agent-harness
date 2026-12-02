@@ -179,7 +179,7 @@ def _bound_policy(methods, plan, policy, *, packet=None):
             raise ValueError("Use an explicit coordinator projection policy")
         return deepcopy(policy), None
     else:
-        from .workflow_operations import WorkflowOperationLedger
+        from devbench.engine.workflow_operations import WorkflowOperationLedger
         campaign = WorkflowOperationLedger(retained["ledger_path"], readonly=True).get_campaign(retained["campaign_id"])
         if (campaign is None or campaign["session_id"] != plan["session_id"]
                 or any(campaign[key] != retained[key] for key in

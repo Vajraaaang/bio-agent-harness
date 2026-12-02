@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from devbench.engine.workflow_operations import OperationBlocked
-from devbench.platform import plugin_motor_code as code_backend
+from examples.motor_programs import code as code_backend
 from devbench.platform import plugin_motor_umap as motor
 from devbench.platform.plugin_jobs import digest
 

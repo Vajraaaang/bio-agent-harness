@@ -13,7 +13,6 @@ from pathlib import Path
 import shutil
 from typing import Annotated, Literal
 
-import pandas as pd
 from pydantic import Field, model_validator
 
 from devbench.study.contracts import FrozenContract, Identifier, Sha256, content_sha256

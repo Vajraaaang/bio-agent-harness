@@ -3016,7 +3016,7 @@ class Plugin:
 
     def _plan_motor_programs(self, args) -> dict[str, Any]:
         from .plugin_graph import registered_plugin_runtime
-        from .plugin_motor_programs import (
+        from examples.motor_programs.programs import (
             motor_program_runtime,
             validate_motor_program_profiles,
         )
@@ -4379,7 +4379,7 @@ def run_frozen_plan(jobs: JobStore, rid: str, plan: dict[str, Any]) -> dict[str,
         *LOCAL_OPERATIONS,
     }:
         from .plugin_graph import run_registered_plugin_step
-        from .plugin_motor_programs import run_motor_program_comparison
+        from examples.motor_programs.programs import run_motor_program_comparison
 
         lineage = _lineage(plan["session_id"], plan)
         ledger = _ledger(jobs.workspace)

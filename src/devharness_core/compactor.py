@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 from sklearn.decomposition import TruncatedSVD
 
-from devharness_core.normalization import count_like, log1p_counts_per_10k
+from rna_kernels.normalization import count_like, log1p_counts_per_10k
 from devharness_core.stages import parse_stages
 from devharness_core.storage import ChunkedExpressionStore
 from devharness_core.watchdog import HarnessResourceInterrupt, run_sandboxed

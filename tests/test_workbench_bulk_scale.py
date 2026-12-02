@@ -15,7 +15,7 @@ def test_full_bulk_family_is_reviewed_exactly_with_bounded_live_metadata(workspa
     from devbench.analysis.checkpoints import atomic_json, digest, sha256
     from devbench.analysis.episode_proposals import _load, _current_proposal
     from devbench.analysis.workbench_ui import WorkbenchService
-    from devbench.analysis.workbench_investigations import MAX_RECORD_BYTES
+    from devbench.platform.workbench_investigations import MAX_RECORD_BYTES
     app, selector, request = setup(workspace)
     genes = ['ENSG' + f'{number:014d}' for number in range(64_000)]
     expression, metadata = map(Path, request['sources'])
