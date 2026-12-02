@@ -1619,11 +1619,12 @@ class Supervisor:
                 if isinstance(stage, dict) and "failure_diagnostics" not in stage:
                     from devbench.mcp.failure_diagnostics import make_diagnostics
 
+                    deadline_sec = max(1, int(current.get("deadline_sec") or 1))
                     stage["failure_diagnostics"] = make_diagnostics(
                         error_code="plugin_worker_deadline_exceeded",
                         failure_kind="timeout",
                         summary=(
-                            f"Run exceeded its {int(current['deadline_sec'])}s "
+                            f"Run exceeded its {deadline_sec}s "
                             "supervisor deadline and was terminated."
                         ),
                         remediation=(
@@ -1631,7 +1632,7 @@ class Supervisor:
                             "with a higher resource_override.timeout_sec."
                         ),
                         timed_out=True,
-                        timeout_sec=max(1, int(current["deadline_sec"])),
+                        timeout_sec=deadline_sec,
                         memory_limit_mb=current.get("memory_mb"),
                     )
                     stage_json = canonical(stage).decode()

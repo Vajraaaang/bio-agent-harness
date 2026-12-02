@@ -912,9 +912,17 @@ button.lineage-node {
   padding: 8px 10px;
   border-inline-start: 2px solid var(--ink);
   background: var(--raised);
+  overflow-wrap: anywhere;
+}
+.studio-cp-diagnostic {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 .studio-cp-source {
+  max-width: 100%;
   max-block-size: 24rem;
+  box-sizing: border-box;
   overflow: auto;
   padding: 12px;
   border: 1px solid var(--line);

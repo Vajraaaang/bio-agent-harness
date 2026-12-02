@@ -5,6 +5,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import time
 from collections.abc import Mapping
@@ -772,6 +773,20 @@ def _run_oci(backend, stage, request_sha, image_id, attempt_id, worker_module, p
         return outcome
 
 
+def _parse_start_error(exc):
+    msg = str(exc)
+    for prefix in ("Docker start failed: ", "Podman start failed: "):
+        if msg.startswith(prefix):
+            return msg[len(prefix) :], False
+    if (
+        isinstance(exc.__cause__, subprocess.TimeoutExpired)
+        or "TimeoutExpired" in msg
+    ):
+        _, _, detail = msg.partition(": ")
+        return detail, True
+    return msg, False
+
+
 def _start_container(
     runtime, stage, intent, container, profile, command, *, failure_info=None
 ):
@@ -800,13 +815,7 @@ def _start_container(
         runtime._call(["start", "--attach", container], timeout=profile.timeout_sec + 5)
     except NativeRuntimeError as exc:
         start_error = exc
-        msg = str(exc)
-        if msg.startswith("Docker start failed: "):
-            stderr_text = msg[len("Docker start failed: ") :]
-        elif "TimeoutExpired" in msg:
-            timed_out_by_host = True
-        else:
-            stderr_text = msg
+        stderr_text, timed_out_by_host = _parse_start_error(exc)
     elapsed_sec = time.monotonic() - started_mono
     final = None
     try:
@@ -815,7 +824,15 @@ def _start_container(
         if start_error is not None:
             raise start_error from None
         raise
-    if start_error is not None or final["ExitCode"] != 0 or final["Running"]:
+    failed = (
+        start_error is not None
+        or final["ExitCode"] != 0
+        or final["Running"]
+        or final.get("Status") == "created"
+        or bool(final.get("OOMKilled"))
+        or bool(final.get("Error"))
+    )
+    if failed:
         if failure_info is not None:
             failure_info.update(
                 {

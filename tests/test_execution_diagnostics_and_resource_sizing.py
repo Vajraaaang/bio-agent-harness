@@ -1306,3 +1306,560 @@ def test_real_docker_missing_expected_output_reports_output_contract_diagnostics
     assert diag["expected_outputs"] == ["plot_sidecar.json", "summary.json"]
     assert diag["observed_outputs"] == ["summary.json"]
     assert "missing plot_sidecar.json" in diag["summary"]
+
+
+# ---------------------------------------------------------------------------
+# 9. Hardening: start-failure, payload-budget truncation, Podman/Apptainer,
+#    and live multi-step graph_steps / sweep_spec attribution & checkpoints
+# ---------------------------------------------------------------------------
+
+
+def test_start_bounded_rejects_created_zero_exit_when_attach_fails(
+    workspace_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from contextlib import nullcontext
+
+    from devbench.mcp import script_runtime
+
+    stage = workspace_tmp_path / "stage"
+    (stage / "outputs").mkdir(parents=True)
+
+    class FailingAttachProc:
+        returncode = 125
+
+        def __init__(self):
+            self.stderr = io.BytesIO(
+                b"Error response from daemon: OCI runtime create failed: cgroup error\n"
+            )
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            return self.returncode
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    class FakeRuntime:
+        env = {"PATH": "/usr/bin"}
+
+        def command(self, args):
+            return ["docker", *args]
+
+        def _call(self, args, **_kw):
+            if args[:2] == ["container", "inspect"]:
+                return {
+                    "Status": "created",
+                    "Running": False,
+                    "OOMKilled": False,
+                    "ExitCode": 0,
+                    "Error": "",
+                    "StartedAt": "0001-01-01T00:00:00Z",
+                }
+            raise AssertionError(f"Unexpected call: {args}")
+
+    monkeypatch.setattr(
+        script_runtime.subprocess, "Popen", lambda *a, **kw: FailingAttachProc()
+    )
+    fake_jobs = SimpleNamespace(
+        workspace=workspace_tmp_path,
+        worker_admission=lambda _rid: nullcontext(),
+    )
+
+    with pytest.raises(OperationBlocked) as exc_info:
+        script_runtime._start_bounded(
+            fake_jobs,
+            "a" * 32,
+            FakeRuntime(),
+            "c" * 64,
+            stage,
+            timeout=30,
+            memory_limit_mb=2048,
+            language="python",
+            lane="tier2_exploratory",
+        )
+    assert exc_info.value.state == "runtime_prerequisite_missing"
+    diag = exc_info.value.diagnostics
+    assert diag is not None
+    assert diag["failure_kind"] == "runtime_error"
+    assert diag["exit_code"] == 125
+    assert "failed to start" in diag["summary"].lower()
+    assert "cgroup error" in diag["stderr_tail"]
+    assert schemas.StrictValidator(schemas.FAILURE_DIAGNOSTICS).is_valid(diag)
+
+
+def test_start_bounded_waits_when_container_slow_to_leave_created(
+    workspace_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from contextlib import nullcontext
+
+    from devbench.mcp import script_runtime
+
+    stage = workspace_tmp_path / "stage"
+    (stage / "outputs").mkdir(parents=True)
+
+    states = iter(
+        [
+            # Still created after _launch_attached exits its short accept window
+            {
+                "Status": "created",
+                "Running": False,
+                "OOMKilled": False,
+                "ExitCode": 0,
+                "Error": "",
+                "StartedAt": "0001-01-01T00:00:00Z",
+            },
+            {
+                "Status": "running",
+                "Running": True,
+                "OOMKilled": False,
+                "ExitCode": 0,
+                "Error": "",
+                "StartedAt": "2026-12-01T00:00:00Z",
+            },
+            {
+                "Status": "exited",
+                "Running": False,
+                "OOMKilled": False,
+                "ExitCode": 0,
+                "Error": "",
+                "StartedAt": "2026-12-01T00:00:00Z",
+            },
+        ]
+    )
+
+    class SlowAttachProc:
+        def __init__(self):
+            self.stderr = io.BytesIO(b"")
+            self.done = False
+
+        def poll(self):
+            return 0 if self.done else None
+
+        def wait(self, timeout=None):
+            self.done = True
+            return 0
+
+        def terminate(self):
+            self.done = True
+
+        def kill(self):
+            self.done = True
+
+    proc = SlowAttachProc()
+
+    class FakeRuntime:
+        env = {"PATH": "/usr/bin"}
+
+        def command(self, args):
+            return ["docker", *args]
+
+        def _call(self, args, **_kw):
+            if args[:2] == ["container", "inspect"]:
+                st = next(states)
+                if st["Status"] == "exited":
+                    proc.done = True
+                return st
+            raise AssertionError(f"Unexpected call: {args}")
+
+    monkeypatch.setattr(
+        script_runtime,
+        "_launch_attached",
+        lambda _rt, _cid: (proc, BoundedStreamCapture(proc.stderr)),
+    )
+    fake_jobs = SimpleNamespace(
+        workspace=workspace_tmp_path,
+        worker_admission=lambda _rid: nullcontext(),
+    )
+
+    # Must NOT fail or prematurely kill attach_proc while container transitions
+    script_runtime._start_bounded(
+        fake_jobs,
+        "a" * 32,
+        FakeRuntime(),
+        "c" * 64,
+        stage,
+        timeout=30,
+        memory_limit_mb=2048,
+        language="python",
+        lane="tier2_exploratory",
+    )
+    assert proc.done is True
+
+
+def test_receipt_and_status_truncate_oversized_failure_diagnostics_within_budget(
+    workspace_tmp_path: Path,
+):
+    ctx, workspace, inputs = _new_control(workspace_tmp_path)
+    admitted = _admit_public_csv(ctx, inputs)
+    sid = admitted["session_id"]
+    art = admitted["artifact"]
+
+    frozen = server.dispatch(
+        ctx,
+        "freeze_analysis_plan",
+        {
+            "session_id": sid,
+            "branch_id": "primary",
+            "epistemic_purpose": "exploratory",
+            "objective": "Verify payload truncation for oversized failure_diagnostics",
+            "plan_kind": "tier2_exploratory_code",
+            "input_bindings": {
+                "data": {"artifact_id": art["artifact_id"], "sha256": art["sha256"]}
+            },
+            "exploratory_code": {
+                "base_image_id": EXPLORATORY_IMAGE_ID,
+                "language": "python",
+                "source_code": "print(1)\n",
+                "expected_outputs": ["summary.json"],
+            },
+        },
+    )
+    assert not frozen.isError
+    pid = frozen.structuredContent["plan_id"]
+    psha = frozen.structuredContent["plan_sha256"]
+
+    # Construct maximum-size schema-valid failure_diagnostics using multibyte UTF-8
+    # and quote-heavy stderr_tail so double-serialization in _packet exceeds 64 KiB!
+    long_expected = [f"expected_{i:02d}_" + ("α" * 140) + ".json" for i in range(64)]
+    long_observed = [f"observed_{i:02d}_" + ("β" * 140) + ".json" for i in range(64)]
+    heavy_stderr = ('"\\n' + ("λ" * 60) + '"\n') * 32 + 'ValueError: final_marker\n'
+    diag = make_diagnostics(
+        error_code="scientific_refusal",
+        failure_kind="output_contract_violation",
+        summary="Output contract failed with many missing and unexpected files.",
+        remediation="Write only the declared expected_outputs.",
+        expected_outputs=long_expected,
+        observed_outputs=long_observed,
+        stderr_tail=heavy_stderr,
+        elapsed_sec=float("inf"),  # Must be ignored, never serialize Infinity
+    )
+    assert "elapsed_sec" not in diag
+    assert schemas.StrictValidator(schemas.FAILURE_DIAGNOSTICS).is_valid(diag)
+    # Confirm raw packet genuinely exceeds PAYLOAD_BYTES - 128 before truncation!
+    raw_size = len(
+        server._packet({"failure_diagnostics": diag})
+        .model_dump_json(by_alias=True, exclude_none=True)
+        .encode()
+    )
+    assert raw_size > schemas.PAYLOAD_BYTES - 128
+
+    rid = "4" * 32
+    now = time.time()
+    with ctx.authority.daemon_transaction() as db:
+        db.execute(
+            "INSERT INTO scientific_daemon_runs(run_id,session_id,plan_id,plan_sha256,"
+            "profile,pool,memory_mb,deadline_sec,status,started_at,updated_at,finished_at,"
+            "stage_json,receipt_json,error_text,cleanup_state,generation) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                rid,
+                sid,
+                pid,
+                psha,
+                "standard",
+                "cpu",
+                512,
+                300.0,
+                "failed",
+                now - 1,
+                now,
+                now,
+                canonical({"failure_diagnostics": diag}).decode(),
+                None,
+                "scientific_refusal",
+                "confirmed",
+                "g" * 32,
+            ),
+        )
+        row = dict(
+            db.execute(
+                "SELECT * FROM scientific_daemon_runs WHERE run_id=?", (rid,)
+            ).fetchone()
+        )
+        receipts.seal_terminal(ctx.authority, db, row)
+
+    # Both get_run_receipt and get_run_status must succeed within 64 KiB budget!
+    got_receipt = server.dispatch(
+        ctx, "get_run_receipt", {"session_id": sid, "run_id": rid}
+    )
+    assert not got_receipt.isError, got_receipt.structuredContent
+    rbody = got_receipt.structuredContent
+    assert rbody["projection_truncated"] is True
+    assert "execution_receipt_sha256" in rbody
+    assert rbody["failure_diagnostics"]["error_code"] == "scientific_refusal"
+    assert rbody["failure_diagnostics"]["failure_kind"] == "output_contract_violation"
+    assert schemas.validator("get_run_receipt", output=True).is_valid(rbody)
+    assert (
+        len(got_receipt.model_dump_json(by_alias=True, exclude_none=True).encode())
+        <= schemas.PAYLOAD_BYTES - 128
+    )
+
+    got_status = server.dispatch(
+        ctx, "get_run_status", {"session_id": sid, "run_id": rid}
+    )
+    assert not got_status.isError, got_status.structuredContent
+    sbody = got_status.structuredContent
+    assert sbody["failure_diagnostics"]["error_code"] == "scientific_refusal"
+    assert schemas.validator("get_run_status", output=True).is_valid(sbody)
+    assert (
+        len(got_status.model_dump_json(by_alias=True, exclude_none=True).encode())
+        <= schemas.PAYLOAD_BYTES - 128
+    )
+
+
+def test_podman_and_apptainer_capture_bounded_stderr_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from devbench.engine import container_backend as cb
+
+    # 1. _podman_start_attach captures bounded stderr on nonzero exit
+    class FailingPodmanProc:
+        def __init__(self):
+            self.stderr = io.BytesIO(b"RuntimeError: podman_kernel_boom\n")
+
+        def wait(self, timeout=None):
+            return 1
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(cb.subprocess, "Popen", lambda *a, **kw: FailingPodmanProc())
+    with pytest.raises(NativeRuntimeError) as pod_err:
+        cb._podman_start_attach(
+            ["podman", "--remote=false", "start", "--attach", "cid"],
+            env={},
+            timeout=10,
+        )
+    assert str(pod_err.value).startswith("Podman start failed: ")
+    assert "podman_kernel_boom" in str(pod_err.value)
+    parsed_err, parsed_to = oci._parse_start_error(pod_err.value)
+    assert parsed_to is False
+    assert "podman_kernel_boom" in parsed_err
+
+    # 2. _podman_start_attach marks timeout cleanly with cause preserved
+    class HangingPodmanProc:
+        def __init__(self):
+            self.stderr = io.BytesIO(b"partial progress before hang\n")
+            self.killed = False
+
+        def wait(self, timeout=None):
+            if not self.killed:
+                raise subprocess.TimeoutExpired(["podman"], timeout or 1)
+            return -9
+
+        def kill(self):
+            self.killed = True
+
+    monkeypatch.setattr(cb.subprocess, "Popen", lambda *a, **kw: HangingPodmanProc())
+    with pytest.raises(NativeRuntimeError) as pod_to:
+        cb._podman_start_attach(
+            ["podman", "--remote=false", "start", "--attach", "cid"],
+            env={},
+            timeout=1,
+        )
+    parsed_to_err, is_timeout = oci._parse_start_error(pod_to.value)
+    assert is_timeout is True
+    assert "partial progress before hang" in parsed_to_err
+
+    # 3. _build_local_failure_info classifies OOM, signal, and exit codes cleanly
+    profile = cb.ResourceProfile(memory_mb=1024, timeout_sec=30)
+    oom_info = cb._build_local_failure_info(
+        1,
+        {"oom_killed": True, "error": "Local worker exceeded memory limit"},
+        "",
+        profile,
+        2.5,
+    )
+    code, diag = classify_container_failure(
+        state=oom_info["state"],
+        stderr_text=oom_info["stderr_tail"],
+        memory_limit_mb=oom_info["memory_limit_mb"],
+        timeout_sec=oom_info["timeout_sec"],
+        elapsed_sec=oom_info["elapsed_sec"],
+        lane="tier1_curated",
+        timed_out_by_host=oom_info["timed_out_by_host"],
+    )
+    assert code == "container_oom_killed"
+    assert diag["oom_killed"] is True
+
+    # 4. Apptainer isolation preflight failure maps to runtime_prerequisite_missing
+    code_iso, diag_iso = classify_container_failure(
+        state={
+            "Status": "created",
+            "Running": False,
+            "OOMKilled": False,
+            "ExitCode": 0,
+            "Error": "Apptainer isolation preflight failed",
+        },
+        lane="tier1_curated",
+    )
+    assert code_iso == "runtime_prerequisite_missing"
+    assert diag_iso["failure_kind"] == "runtime_error"
+    assert "Apptainer isolation preflight failed" in diag_iso["summary"]
+
+
+def _run_plan_e2e(tmp_path: Path, plan_req_builder) -> tuple[dict, dict, dict]:
+    ctx, workspace, inputs = _new_control(tmp_path)
+    admitted = _admit_public_csv(ctx, inputs)
+    sid = admitted["session_id"]
+    art = admitted["artifact"]
+    sup = Supervisor(
+        workspace,
+        offline_only=True,
+        allow_external_input_files=True,
+    )
+    ctx.supervisor = sup
+    sup.start()
+    try:
+        req = plan_req_builder(sid, art)
+        frozen = server.dispatch(ctx, "freeze_analysis_plan", req)
+        assert not frozen.isError, frozen.structuredContent
+        pid = frozen.structuredContent["plan_id"]
+        psha = frozen.structuredContent["plan_sha256"]
+        plan = ctx.jobs.plan(sid, pid)
+        ctx.authority.record_plan_approval(
+            session_id=sid,
+            plan_id=pid,
+            plan_sha256=psha,
+            frozen_plan=plan,
+            public_plan_policy=ctx.jobs.frozen_policy(sid, pid, psha),
+            actor_id="tester",
+            surface="studio",
+            auth_method="session_cookie",
+            rationale="Approve multi-unit E2E failure diagnostics test",
+            offline_approval=True,
+        )
+        sub = server.dispatch(
+            ctx,
+            "submit_reviewed_run",
+            {"session_id": sid, "plan_id": pid, "plan_sha256": psha},
+        )
+        assert not sub.isError, sub.structuredContent
+        rid = sub.structuredContent["run_id"]
+        deadline = time.monotonic() + 60.0
+        status_doc = sub.structuredContent
+        while time.monotonic() < deadline and status_doc["status"] in {
+            "queued",
+            "running",
+        }:
+            time.sleep(0.25)
+            status_doc = server.dispatch(
+                ctx, "get_run_status", {"session_id": sid, "run_id": rid}
+            ).structuredContent
+        assert status_doc["status"] in {"completed", "failed"}, status_doc
+        receipt_reply = server.dispatch(
+            ctx, "get_run_receipt", {"session_id": sid, "run_id": rid}
+        )
+        assert not receipt_reply.isError, receipt_reply.structuredContent
+        managed = ctx.jobs.managed_run(rid)
+        return status_doc, receipt_reply.structuredContent, managed
+    finally:
+        sup.close()
+
+
+def test_real_docker_graph_steps_failure_attributes_unit_key_and_preserves_checkpoint(
+    workspace_tmp_path: Path,
+):
+    image_id = _pick_installed_tier2_image("python")
+    if image_id is None:
+        pytest.skip("No installed Tier 2 Python image available")
+    step0_code = (
+        "from pathlib import Path\n"
+        "Path('/outputs/step0.json').write_text('{\"ok\": true}', encoding='utf-8')\n"
+    )
+    step1_code = 'raise RuntimeError("graph_step2_marker_boom")\n'
+
+    def _build(sid, art):
+        binding = {"data": {"artifact_id": art["artifact_id"], "sha256": art["sha256"]}}
+        return {
+            "session_id": sid,
+            "branch_id": "primary",
+            "epistemic_purpose": "exploratory",
+            "objective": "Verify multi-step graph_steps unit_key and checkpoint",
+            "plan_kind": "tier2_exploratory_code",
+            "input_bindings": binding,
+            "exploratory_code": {
+                "base_image_id": image_id,
+                "language": "python",
+                "source_code": step0_code,
+                "expected_outputs": ["step0.json"],
+            },
+            "graph_steps": [
+                {
+                    "step_key": "step2",
+                    "plan_kind": "tier2_exploratory_code",
+                    "input_bindings": binding,
+                    "exploratory_code": {
+                        "base_image_id": image_id,
+                        "language": "python",
+                        "source_code": step1_code,
+                        "expected_outputs": ["step2.json"],
+                    },
+                }
+            ],
+        }
+
+    status_doc, receipt_doc, managed = _run_plan_e2e(workspace_tmp_path, _build)
+    assert status_doc["status"] == "failed"
+    assert status_doc["checkpoint_available"] is True
+    assert managed["checkpoint_sha256"] is not None
+    assert managed["error_text"] == "script_execution_failed"
+    for doc in (status_doc, receipt_doc):
+        diag = doc["failure_diagnostics"]
+        assert diag["unit_key"] == "0-step2"
+        assert diag["exception_type"] == "RuntimeError"
+        assert "graph_step2_marker_boom" in diag["stderr_tail"]
+
+
+def test_real_docker_sweep_spec_failure_attributes_variant_unit_key_and_checkpoint(
+    workspace_tmp_path: Path,
+):
+    image_id = _pick_installed_tier2_image("python")
+    if image_id is None:
+        pytest.skip("No installed Tier 2 Python image available")
+    sweep_code = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "params = json.loads(Path('/inputs/parameters.json').read_text())\n"
+        "if params.get('fail'):\n"
+        "    raise KeyError('sweep_variant_1_failed')\n"
+        "Path('/outputs/summary.json').write_text('{\"ok\": true}', encoding='utf-8')\n"
+    )
+
+    def _build(sid, art):
+        return {
+            "session_id": sid,
+            "branch_id": "primary",
+            "epistemic_purpose": "exploratory",
+            "objective": "Verify sweep_spec unit_key attribution and checkpoint",
+            "plan_kind": "tier2_exploratory_code",
+            "input_bindings": {
+                "data": {"artifact_id": art["artifact_id"], "sha256": art["sha256"]}
+            },
+            "exploratory_code": {
+                "base_image_id": image_id,
+                "language": "python",
+                "source_code": sweep_code,
+                "expected_outputs": ["summary.json"],
+            },
+            "sweep_spec": {
+                "kind": "parameter_grid",
+                "parameter_sets": [{"fail": False}, {"fail": True}],
+            },
+        }
+
+    status_doc, receipt_doc, managed = _run_plan_e2e(workspace_tmp_path, _build)
+    assert status_doc["status"] == "failed"
+    assert status_doc["checkpoint_available"] is True
+    assert managed["checkpoint_sha256"] is not None
+    assert managed["error_text"] == "script_execution_failed"
+    for doc in (status_doc, receipt_doc):
+        diag = doc["failure_diagnostics"]
+        assert diag["unit_key"] == "1-root"
+        assert diag["exception_type"] == "KeyError"
+        assert "sweep_variant_1_failed" in diag["stderr_tail"]

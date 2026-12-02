@@ -212,6 +212,10 @@ function renderRun(data) {
 function renderFailureDiagnostics(diag) {
   if (!diag || typeof diag !== "object") return;
   if (diag.summary) text("p", diag.summary).className = "warning";
+  const exp = Array.isArray(diag.expected_outputs)
+    ? (diag.expected_outputs.join(", ") || "none") : null;
+  const obs = Array.isArray(diag.observed_outputs)
+    ? (diag.observed_outputs.join(", ") || "none") : null;
   facts([
     ["Error code", diag.error_code],
     ["Failure kind", diag.failure_kind],
@@ -220,8 +224,11 @@ function renderFailureDiagnostics(diag) {
     ["Timed out", diag.timed_out === true ? "true" : null],
     ["Signal", diag.signal],
     ["Memory limit", diag.memory_limit_mb ? diag.memory_limit_mb + " MiB" : null],
+    ["Timeout", diag.timeout_sec ? diag.timeout_sec + "s" : null],
     ["Exception", diag.exception_type],
     ["Step", diag.unit_key],
+    ["Expected outputs", exp],
+    ["Observed outputs", obs],
   ]);
   if (diag.remediation) text("p", "Remediation: " + diag.remediation);
   if (typeof diag.stderr_tail === "string" && diag.stderr_tail) {
@@ -394,7 +401,8 @@ th,td{padding:.35rem;text-align:left;border-bottom:1px solid GrayText;
 overflow-wrap:anywhere}
 progress{width:100%;accent-color:GrayText}
 .warning{border-inline-start:.2rem solid #b66e43;
-padding:.55rem}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(8rem,1fr));
+padding:.55rem;overflow-wrap:anywhere}pre{overflow:auto;max-height:18rem;
+margin:.5rem 0 0;font-size:.82rem;line-height:1.45}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(8rem,1fr));
 gap:.55rem}.metrics strong{display:block;margin-top:.3rem}figure{background:Canvas}
 img{max-width:100%;display:block;margin:auto}
 """

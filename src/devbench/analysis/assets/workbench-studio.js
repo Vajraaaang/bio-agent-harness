@@ -880,8 +880,10 @@
       }
       if (plan.failure_diagnostics && typeof plan.failure_diagnostics === 'object') {
         const diag = plan.failure_diagnostics;
+        const diagBlock = node('div');
+        diagBlock.className = 'studio-cp-diagnostic';
         if (typeof diag.summary === 'string' && diag.summary) {
-          panel.append(node('p', diag.summary));
+          diagBlock.append(node('p', diag.summary));
         }
         const metaParts = [
           diag.failure_kind && 'Kind: ' + humanize(diag.failure_kind),
@@ -895,26 +897,29 @@
           typeof diag.unit_key === 'string' && diag.unit_key && 'Step: ' + diag.unit_key,
         ].filter(Boolean);
         if (metaParts.length) {
-          const metaLine = node('p', metaParts.join(' · '));
+          const metaLine = node('div');
           metaLine.className = 'studio-cp-meta';
-          panel.append(metaLine);
+          metaParts.forEach((part, index) => {
+            if (index > 0) metaLine.append(node('span', '·'));
+            metaLine.append(node('span', part));
+          });
+          diagBlock.append(metaLine);
         }
         if (typeof diag.remediation === 'string' && diag.remediation) {
-          panel.append(node('p', 'Next step: ' + diag.remediation));
+          diagBlock.append(node('p', 'Next step: ' + diag.remediation));
         }
         if (Array.isArray(diag.expected_outputs) && Array.isArray(diag.observed_outputs)) {
-          panel.append(node('p',
+          diagBlock.append(node('p',
             'Expected outputs: ' + (diag.expected_outputs.join(', ') || 'none')
             + ' · Observed outputs: ' + (diag.observed_outputs.join(', ') || 'none')));
         }
         if (typeof diag.stderr_tail === 'string' && diag.stderr_tail) {
-          const traceDetails = document.createElement('details');
-          traceDetails.append(node('summary', 'Container stderr excerpt'));
-          const pre = document.createElement('pre');
-          pre.textContent = diag.stderr_tail;
-          traceDetails.append(pre);
-          panel.append(traceDetails);
+          diagBlock.append(disclosure(
+            'Container stderr excerpt',
+            controlPlaneCodeBlock(diag.stderr_tail, 'Container stderr excerpt'),
+          ));
         }
+        panel.append(diagBlock);
       }
       if (plan.approval && typeof plan.approval === 'object') {
         panel.append(node('p', 'Approved via ' + humanize(plan.approval.surface || 'studio') +
@@ -1424,7 +1429,9 @@
     const failures = ['failed', 'interrupted', 'cancelled', 'rejected'];
     const diagnostics = [...attempts, ...steps, ...runs].filter(row => failures.includes(row.status));
     const failureRows = diagnostics.map(row => [row.step_id || humanize(row.operation),
-      humanize(row.status), humanize(row.reason || row.warnings?.[0]), row.generation ?? row.run_id]);
+      humanize(row.status),
+      row.failure_diagnostics?.summary || humanize(row.reason || row.warnings?.[0]),
+      row.generation ?? row.run_id]);
     const completed = runs.filter(run => run.status === 'completed');
     const local = asList(options.localTables).filter(verifiedTable);
     const aims = asList(options.thesis?.aims).length

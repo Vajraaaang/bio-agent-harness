@@ -303,7 +303,17 @@ def _matrix(ctx, jobs, rid, plan, bindings, directory):
     if set(metrics) != {"genes", "observations"} or not all(
         type(n) is int and n >= 0 for n in metrics.values()
     ):
-        raise OperationBlocked("scientific_refusal")
+        raise OperationBlocked(
+            "scientific_refusal",
+            diagnostics=make_diagnostics(
+                error_code="scientific_refusal",
+                failure_kind="output_contract_violation",
+                summary="Matrix audit summary.json had unexpected keys or values.",
+                remediation=(
+                    "Verify the bound expression matrix format and retry matrix_audit."
+                ),
+            ),
+        )
     limits = [
         "Biological replication requires evidence beyond matrix dimensions."
     ]
@@ -380,7 +390,20 @@ def _collect(directory, files, prefix):
             or info.st_nlink != 1
             or info.st_size > _MAX_FILE
         ):
-            raise OperationBlocked("resource_quota_exceeded")
+            raise OperationBlocked(
+                "resource_quota_exceeded",
+                diagnostics=make_diagnostics(
+                    error_code="resource_quota_exceeded",
+                    failure_kind="resource_quota_exceeded",
+                    summary=(
+                        f"Output '{port}' is non-regular, hardlinked, or exceeds "
+                        "the 64 MiB per-file limit."
+                    ),
+                    remediation=(
+                        "Write regular output files under 64 MiB per file."
+                    ),
+                ),
+            )
         sha = hash_bounded_file(path, _MAX_FILE)
         ref = {
             "artifact_id": "a-" + sha,
@@ -401,7 +424,22 @@ def _collect(directory, files, prefix):
         if spec["kind"] == "figure":
             side = spec.get("sidecar_port", port + "_sidecar")
             if side not in files or files[side]["kind"] != "plot_sidecar":
-                raise OperationBlocked("scientific_refusal")
+                raise OperationBlocked(
+                    "scientific_refusal",
+                    diagnostics=make_diagnostics(
+                        error_code="scientific_refusal",
+                        failure_kind="output_contract_violation",
+                        summary=(
+                            f"Figure output '{port}' is missing its paired "
+                            f"plot_sidecar ('{side}')."
+                        ),
+                        remediation=(
+                            "Emit a verified plot_sidecar.json paired with the "
+                            "figure, or emit plot_sidecar.json alone for host "
+                            "rendering."
+                        ),
+                    ),
+                )
             spec = {**spec, "sidecar_port": prefix + side}
         result[prefix + port] = ref, path, spec
     return result
@@ -432,7 +470,21 @@ def _bind(ctx, plan):
             for r in records.values()
         )
     ):
-        raise OperationBlocked("scientific_refusal")
+        raise OperationBlocked(
+            "scientific_refusal",
+            diagnostics=make_diagnostics(
+                error_code="scientific_refusal",
+                failure_kind="scientific_refusal",
+                summary=(
+                    "Count-model step requires verified COUNT-1 raw counts, "
+                    "but a bound expression matrix lacks COUNT-1 provenance."
+                ),
+                remediation=(
+                    "Bind a COUNT-1 verified raw count matrix or use a method "
+                    "appropriate for the matrix's documented representation scale."
+                ),
+            ),
+        )
     return records
 
 
@@ -501,20 +553,22 @@ def _execute_graph(ctx, jobs, rid, plan, root):
     for index, (name, unit) in enumerate(variants):
         directory = root / name
         directory.mkdir(mode=0o700)
-        bindings = _bind(ctx, unit)
-        jobs.stage(rid, step="executing", completed=index, total=len(variants))
-        if index < len(prior):
-            source = root.parents[1] / checkpoint["run_id"] / "control-plane" / name
-            current = _resume_unit(ctx, bindings, source, directory, unit, prior[index])
-        else:
-            try:
+        try:
+            bindings = _bind(ctx, unit)
+            jobs.stage(rid, step="executing", completed=index, total=len(variants))
+            if index < len(prior):
+                source = root.parents[1] / checkpoint["run_id"] / "control-plane" / name
+                current = _resume_unit(
+                    ctx, bindings, source, directory, unit, prior[index]
+                )
+            else:
                 current = _execute_unit(ctx, jobs, rid, unit, bindings, directory)
-            except OperationBlocked as exc:
-                if exc.diagnostics is not None and "unit_key" not in exc.diagnostics:
-                    exc.diagnostics = {**exc.diagnostics, "unit_key": name}
-                raise
-        prefix = "" if len(variants) == 1 else name + "."
-        files.update(_collect(directory, current["files"], prefix))
+            prefix = "" if len(variants) == 1 else name + "."
+            files.update(_collect(directory, current["files"], prefix))
+        except OperationBlocked as exc:
+            if exc.diagnostics is not None and "unit_key" not in exc.diagnostics:
+                exc.diagnostics = {**exc.diagnostics, "unit_key": name[:128]}
+            raise
         result["metrics"].update({prefix + k: v for k, v in current["metrics"].items()})
         result["tables"].extend(
             {**t, "rows": t["rows"][:20]} for t in current["tables"]

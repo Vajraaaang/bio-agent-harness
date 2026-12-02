@@ -671,6 +671,49 @@ def _encode_figure_preview(ctx, db, sid, figure_artifacts, *, max_bytes=20_000):
     return None
 
 
+def _fit_receipt_payload(ctx, sid, data, size_fn, max_bytes):
+    if size_fn(data) > max_bytes and "figure_preview" in data:
+        base_doc = {k: v for k, v in data.items() if k != "figure_preview"}
+        budget = ((max_bytes - size_fn(base_doc) - 128) * 3) // 8
+        smaller = (
+            ctx.authority.daemon_read(
+                lambda db: _encode_figure_preview(
+                    ctx,
+                    db,
+                    sid,
+                    data.get("figure_artifacts", ()),
+                    max_bytes=min(20_000, budget),
+                )
+            )
+            if budget >= 512
+            else None
+        )
+        if smaller is not None:
+            data["figure_preview"] = smaller
+        else:
+            data.pop("figure_preview", None)
+        if size_fn(data) > max_bytes:
+            data.pop("figure_preview", None)
+    if size_fn(data) > max_bytes:
+        data.setdefault("execution_receipt_sha256", digest(data))
+        data.update(metrics={}, summary_tables=[], projection_truncated=True)
+        data["limitations"] = [
+            "Full previews are retained under the execution receipt digest."
+        ]
+        for ref in data["outputs"].values():
+            ref.pop("schema_preview", None)
+        for pair in data["figure_artifacts"]:
+            for key in ("artifact", "sidecar"):
+                pair[key].pop("schema_preview", None)
+        if size_fn(data) > max_bytes and isinstance(
+            data.get("failure_diagnostics"), dict
+        ):
+            from .failure_diagnostics import fit_failure_diagnostics
+
+            fit_failure_diagnostics(data, lambda: size_fn(data) <= max_bytes)
+    return data
+
+
 def get_run_receipt(ctx, args):
     sid = args["session_id"]
     include_preview = bool(args.get("include_figure_preview"))
@@ -762,38 +805,4 @@ def get_run_receipt(ctx, args):
             _packet(doc).model_dump_json(by_alias=True, exclude_none=True).encode()
         )
 
-    if _size(data) > PAYLOAD_BYTES - 128:
-        if "figure_preview" in data:
-            base_doc = {k: v for k, v in data.items() if k != "figure_preview"}
-            budget = ((PAYLOAD_BYTES - 128 - _size(base_doc) - 128) * 3) // 8
-            smaller = (
-                ctx.authority.daemon_read(
-                    lambda db: _encode_figure_preview(
-                        ctx,
-                        db,
-                        sid,
-                        data.get("figure_artifacts", ()),
-                        max_bytes=min(20_000, budget),
-                    )
-                )
-                if budget >= 512
-                else None
-            )
-            if smaller is not None:
-                data["figure_preview"] = smaller
-            else:
-                data.pop("figure_preview", None)
-            if _size(data) > PAYLOAD_BYTES - 128:
-                data.pop("figure_preview", None)
-    if _size(data) > PAYLOAD_BYTES - 128:
-        data.setdefault("execution_receipt_sha256", digest(data))
-        data.update(metrics={}, summary_tables=[], projection_truncated=True)
-        data["limitations"] = [
-            "Full previews are retained under the execution receipt digest."
-        ]
-        for ref in data["outputs"].values():
-            ref.pop("schema_preview", None)
-        for pair in data["figure_artifacts"]:
-            for key in ("artifact", "sidecar"):
-                pair[key].pop("schema_preview", None)
-    return data
+    return _fit_receipt_payload(ctx, sid, data, _size, PAYLOAD_BYTES - 128)

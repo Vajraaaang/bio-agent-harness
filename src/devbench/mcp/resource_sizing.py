@@ -112,18 +112,23 @@ def worker_memory_ceiling_mb(
     return AUTO_MEMORY_CEILING_MB
 
 
-def _is_scientific_plan(plan: dict[str, Any]) -> bool:
-    if plan.get("_curated_diagnostic"):
+def _is_scientific_step(step: dict[str, Any]) -> bool:
+    if step.get("_curated_diagnostic"):
         return True
-    if plan.get("plan_kind") != "tier2_exploratory_code":
+    if step.get("plan_kind") != "tier2_exploratory_code":
         return True
-    code = plan.get("exploratory_code") or {}
+    code = step.get("exploratory_code") or {}
     language = code.get("language", "python")
     if language == "r":
         return True
     from devbench.engine.exploratory_images import EXPLORATORY_IMAGE_ID
 
     return language == "python" and code.get("base_image_id") != EXPLORATORY_IMAGE_ID
+
+
+def _is_scientific_plan(plan: dict[str, Any]) -> bool:
+    steps = (plan, *list(plan.get("graph_steps") or ()))
+    return any(_is_scientific_step(step) for step in steps if isinstance(step, dict))
 
 
 def _plan_binding_refs(plan: dict[str, Any]) -> list[tuple[str, str]]:

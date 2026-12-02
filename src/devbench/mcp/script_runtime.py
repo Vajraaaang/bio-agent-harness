@@ -240,34 +240,51 @@ def _launch_attached(runtime, container):
         stderr=subprocess.PIPE,
     )
     stderr_capture = BoundedStreamCapture(attach_proc.stderr)
-    # Confirm the daemon accepted start before releasing the admission fence.
-    accept_end = time.monotonic() + 3.0
-    while time.monotonic() < accept_end and attach_proc.poll() is None:
-        probe = runtime._call(
-            ["container", "inspect", container, "--format", "{{json .State}}"],
-            json_result=True,
-            timeout=2,
-        )
-        started_at = probe.get("StartedAt")
-        if probe.get("Running") or (
-            isinstance(started_at, str)
-            and started_at
-            and not started_at.startswith("0001-")
-        ):
-            break
-        time.sleep(0.02)
+    try:
+        # Confirm the daemon accepted start before releasing the admission fence.
+        accept_end = time.monotonic() + 3.0
+        while time.monotonic() < accept_end and attach_proc.poll() is None:
+            probe = runtime._call(
+                ["container", "inspect", container, "--format", "{{json .State}}"],
+                json_result=True,
+                timeout=2,
+            )
+            started_at = probe.get("StartedAt")
+            if probe.get("Running") or (
+                isinstance(started_at, str)
+                and started_at
+                and not started_at.startswith("0001-")
+            ):
+                break
+            time.sleep(0.02)
+    except BaseException:
+        _stop_attach(attach_proc)
+        stderr_capture.finish(timeout=1.0)
+        raise
     return attach_proc, stderr_capture
 
 
 def _collect_stderr(attach_proc, stderr_capture, *, wait_sec):
+    attach_rc = None
     if attach_proc is not None:
         if wait_sec > 0:
             with suppress(subprocess.TimeoutExpired, OSError):
                 attach_proc.wait(timeout=wait_sec)
+        attach_rc = attach_proc.poll()
         _stop_attach(attach_proc)
     if stderr_capture is None:
-        return ""
-    return stderr_capture.finish(timeout=max(1.0, wait_sec))
+        return attach_rc, ""
+    return attach_rc, stderr_capture.finish(timeout=max(1.0, wait_sec))
+
+
+def _state_never_started(observed):
+    status_str = observed.get("Status")
+    started_at = observed.get("StartedAt")
+    return status_str == "created" or (
+        isinstance(started_at, str)
+        and started_at.startswith("0001-")
+        and status_str != "exited"
+    )
 
 
 def _start_bounded(
@@ -302,12 +319,25 @@ def _start_bounded(
                 json_result=True,
                 timeout=2,
             )
-            if not observed["Running"]:
-                stderr_text = _collect_stderr(
+            never_started = (not observed["Running"]) and _state_never_started(observed)
+            waiting_for_start = (
+                never_started
+                and attach_proc is not None
+                and attach_proc.poll() is None
+            )
+            if not observed["Running"] and not waiting_for_start:
+                attach_rc, stderr_text = _collect_stderr(
                     attach_proc, stderr_capture, wait_sec=2.0
                 )
                 _output_budget(stage / "outputs")
-                if observed["ExitCode"] != 0:
+                failed = (
+                    observed["ExitCode"] != 0
+                    or never_started
+                    or (attach_rc is not None and attach_rc != 0)
+                    or bool(observed.get("Error"))
+                    or bool(observed.get("OOMKilled"))
+                )
+                if failed:
                     error_code, diag = classify_container_failure(
                         state=observed,
                         stderr_text=stderr_text,
@@ -316,12 +346,13 @@ def _start_bounded(
                         elapsed_sec=time.monotonic() - started_mono,
                         lane=lane,
                         language=language,
+                        attach_exit_code=attach_rc,
                         workspace=getattr(jobs, "workspace", None),
                     )
                     raise OperationBlocked(error_code, diagnostics=diag)
                 return
             if time.monotonic() >= end:
-                stderr_text = _collect_stderr(
+                attach_rc, stderr_text = _collect_stderr(
                     attach_proc, stderr_capture, wait_sec=0.0
                 )
                 error_code, diag = classify_container_failure(
@@ -333,6 +364,7 @@ def _start_bounded(
                     lane=lane,
                     language=language,
                     timed_out_by_host=True,
+                    attach_exit_code=attach_rc,
                     workspace=getattr(jobs, "workspace", None),
                 )
                 raise OperationBlocked(error_code, diagnostics=diag)
@@ -365,13 +397,17 @@ def isolated(jobs, plan, stage, *, rid=None):
                 "attempt_id": attempt,
             },
         )
-    limits = dict(plan.get("resource_override") or {})
+    limits = {
+        k: v
+        for k, v in (plan.get("resource_override") or {}).items()
+        if v is not None
+    }
     curated = plan.get("_curated_diagnostic", False)
     scientific = (
         curated or lang == "r" or (lang == "python" and image != EXPLORATORY_IMAGE_ID)
     )
     base_memory_mb = 2048 if scientific else 512
-    if rid is not None and "memory_mb" not in limits:
+    if rid is not None and limits.get("memory_mb") is None:
         from .resource_sizing import (
             docker_engine_memory_mb,
             resolve_plan_memory_mb,

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import threading
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -177,7 +179,12 @@ def _set_optional_scalar_fields(
         doc["memory_limit_mb"] = memory_limit_mb
     if type(timeout_sec) is int and timeout_sec >= 1:
         doc["timeout_sec"] = timeout_sec
-    if isinstance(elapsed_sec, (int, float)) and elapsed_sec >= 0:
+    if (
+        isinstance(elapsed_sec, (int, float))
+        and not isinstance(elapsed_sec, bool)
+        and math.isfinite(elapsed_sec)
+        and elapsed_sec >= 0
+    ):
         doc["elapsed_sec"] = round(float(elapsed_sec), 3)
     if isinstance(exception_type, str) and exception_type.strip():
         doc["exception_type"] = exception_type.strip()[:MAX_EXCEPTION_CHARS]
@@ -207,7 +214,7 @@ def make_diagnostics(
 ) -> dict[str, Any]:
     """Construct a schema-valid, strictly bounded failure_diagnostics document."""
     kind = failure_kind if failure_kind in FAILURE_KINDS else "runtime_error"
-    code = str(error_code or "runtime_error")[:128]
+    code = str(error_code or "").strip()[:128] or "runtime_error"
     clean_summary = (
         sanitize_text(
             summary,
@@ -254,12 +261,16 @@ def make_diagnostics(
             doc["stderr_tail"] = clean_err
     if expected_outputs is not None:
         doc["expected_outputs"] = [
-            Path(str(x)).name[:160] for x in sorted(expected_outputs)[:64]
-        ]
+            leaf
+            for x in sorted(str(item) for item in expected_outputs)
+            if (leaf := Path(x).name[:160])
+        ][:64]
     if observed_outputs is not None:
         doc["observed_outputs"] = [
-            Path(str(x)).name[:160] for x in sorted(observed_outputs)[:64]
-        ]
+            leaf
+            for x in sorted(str(item) for item in observed_outputs)
+            if (leaf := Path(x).name[:160])
+        ][:64]
     return doc
 
 
@@ -379,6 +390,64 @@ def _classify_nonzero_exit(
     )
 
 
+def _classify_start_failure(
+    *,
+    attach_exit_code: int | None,
+    clean_stderr: str,
+    common: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    _exc_type, detail_line = extract_exception_summary(clean_stderr)
+    code = "runtime_prerequisite_missing"
+    summary = (
+        f"Container failed to start before execution: {detail_line}"
+        if detail_line
+        else "Container failed to start before execution."
+    )
+    ec = (
+        attach_exit_code
+        if type(attach_exit_code) is int
+        and -255 <= attach_exit_code <= 255
+        and attach_exit_code != 0
+        else None
+    )
+    return code, make_diagnostics(
+        error_code=code,
+        failure_kind="runtime_error",
+        summary=summary,
+        remediation=(
+            "Inspect failure_diagnostics.stderr_tail, container engine status, "
+            "image availability, and resource/mount limits."
+        ),
+        exit_code=ec,
+        oom_killed=False,
+        timed_out=False,
+        **common,
+    )
+
+
+def _container_never_started(
+    info: dict[str, Any],
+    *,
+    exit_code: int | None,
+    docker_error: str,
+    attach_exit_code: int | None,
+) -> bool:
+    status_str = info.get("Status")
+    started_at = info.get("StartedAt")
+    if status_str == "created":
+        return True
+    if (
+        isinstance(started_at, str)
+        and started_at.startswith("0001-")
+        and status_str != "exited"
+    ):
+        return True
+    return exit_code == 0 and (
+        bool(docker_error)
+        or (type(attach_exit_code) is int and attach_exit_code != 0)
+    )
+
+
 def classify_container_failure(
     *,
     state: dict[str, Any] | None,
@@ -389,6 +458,7 @@ def classify_container_failure(
     lane: str = "tier2_exploratory",
     language: str | None = None,
     timed_out_by_host: bool = False,
+    attach_exit_code: int | None = None,
     unit_key: str | None = None,
     workspace: Path | None = None,
 ) -> tuple[str, dict[str, Any]]:
@@ -418,7 +488,7 @@ def classify_container_failure(
     )
     is_tier2 = lane == "tier2_exploratory"
     mem_label = f"{memory_limit_mb} MiB" if memory_limit_mb else "configured"
-    common = {
+    common: dict[str, Any] = {
         "memory_limit_mb": memory_limit_mb,
         "timeout_sec": timeout_sec,
         "elapsed_sec": elapsed_sec,
@@ -466,6 +536,18 @@ def classify_container_failure(
             timed_out=True,
             signal="SIGKILL" if exit_code == 137 else None,
             **common,
+        )
+
+    if _container_never_started(
+        info,
+        exit_code=exit_code,
+        docker_error=docker_error,
+        attach_exit_code=attach_exit_code,
+    ):
+        return _classify_start_failure(
+            attach_exit_code=attach_exit_code,
+            clean_stderr=clean_stderr,
+            common=common,
         )
 
     if exit_code is not None and exit_code > 128:
@@ -550,3 +632,55 @@ def extract_diagnostics_from_stage(stage: Any) -> dict[str, Any] | None:
     ):
         return None
     return diag
+
+
+def _trim_output_lists(diag: dict[str, Any], within_budget: Callable[[], bool]) -> None:
+    for field in ("observed_outputs", "expected_outputs"):
+        items = diag.get(field)
+        if not isinstance(items, list):
+            continue
+        while items and not within_budget():
+            items = items[: len(items) // 2]
+            diag[field] = items
+        if not within_budget():
+            diag.pop(field, None)
+
+
+def _trim_stderr_tail(diag: dict[str, Any], within_budget: Callable[[], bool]) -> None:
+    stderr = diag.get("stderr_tail")
+    if not isinstance(stderr, str) or not stderr:
+        return
+    for limit in (1024, 512, 256, 128):
+        if within_budget():
+            return
+        if len(stderr) > limit:
+            stderr = "...\n" + stderr[-(limit - 4) :].lstrip("\n")
+            diag["stderr_tail"] = stderr
+    if not within_budget():
+        diag.pop("stderr_tail", None)
+
+
+def fit_failure_diagnostics(
+    data: dict[str, Any], within_budget: Callable[[], bool]
+) -> bool:
+    """Progressively trim non-essential failure_diagnostics fields to fit payload."""
+    if within_budget():
+        return True
+    raw_diag = data.get("failure_diagnostics")
+    if not isinstance(raw_diag, dict):
+        return False
+    diag = dict(raw_diag)
+    data["failure_diagnostics"] = diag
+    _trim_output_lists(diag, within_budget)
+    _trim_stderr_tail(diag, within_budget)
+    if not within_budget() and "remediation" in diag:
+        diag.pop("remediation", None)
+    summary = diag.get("summary")
+    if isinstance(summary, str):
+        for limit in (256, 128, 64):
+            if within_budget():
+                break
+            if len(summary) > limit:
+                summary = summary[: limit - 3].rstrip() + "..."
+                diag["summary"] = summary
+    return within_budget()

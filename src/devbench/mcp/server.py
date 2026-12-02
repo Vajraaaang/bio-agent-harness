@@ -262,6 +262,10 @@ def _fit_result(name, data):
             data["epistemic_aim_states"].pop()
             data["next_aim_offset"] = data.get("_offset", 0) + len(data["aims"])
         data.pop("_offset", None)
+    if name in {"get_run_status", "get_run_receipt"} and not within_budget():
+        from .failure_diagnostics import fit_failure_diagnostics
+
+        fit_failure_diagnostics(data, within_budget)
     if not within_budget():
         raise OperationBlocked("resource_quota_exceeded")
     if not validator(name, output=True).is_valid(data):
