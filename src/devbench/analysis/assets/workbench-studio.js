@@ -445,7 +445,8 @@
   function handoffView(tab, view) {
     if (tab !== 'workflows' || !view.plugin_linked) return tab;
     if (asList(view.control_plane?.plans).some(plan =>
-        ['awaiting_review', 'approved', 'blocked', 'queued', 'running'].includes(plan.status))) return tab;
+        ['awaiting_review', 'awaiting_approval', 'awaiting_offline', 'approved',
+          'blocked', 'queued', 'running'].includes(plan.status))) return tab;
     if (privatePlans(view).some(plan =>
         ['awaiting_review', 'blocked', 'queued', 'running'].includes(plan.status))) return tab;
     return retainedFigures(view).length || (
@@ -529,7 +530,8 @@
   }
 
   const workflowStatus = {
-    awaiting_review: 'Awaiting local approval', approved: 'Approved',
+    awaiting_review: 'Awaiting local approval', awaiting_approval: 'Awaiting approval',
+    awaiting_offline: 'Awaiting offline Studio', approved: 'Approved',
     queued: 'Queued', running: 'Running',
     completed: 'Completed', failed: 'Failed', interrupted: 'Interrupted',
     cancelled: 'Cancelled', blocked: 'Blocked', unavailable: 'Unavailable',
@@ -838,14 +840,18 @@
       )));
     }
     for (const hold of asList(view.open_review_holds)) {
-      summary.append(node('p', 'Open review hold: ' + asList(hold.scope).join(' · ')));
+      const prefix = hold?.status === 'flagged' ? 'Flagged review hold: ' : 'Open review hold: ';
+      summary.append(node('p', prefix + asList(hold.scope).join(' · ')));
     }
     const plans = asList(cp.plans);
     if (!plans.length) {
       section(host, 'Frozen plans').append(node('p', 'No frozen analysis plans have been recorded for this session yet.'));
       return true;
     }
-    const activeStates = new Set(['awaiting_review', 'approved', 'queued', 'running', 'blocked']);
+    const activeStates = new Set([
+      'awaiting_review', 'awaiting_approval', 'awaiting_offline',
+      'approved', 'queued', 'running', 'blocked',
+    ]);
     const ordered = [
       ...plans.filter(plan => activeStates.has(plan?.status)),
       ...plans.filter(plan => !activeStates.has(plan?.status)),
@@ -868,7 +874,7 @@
       if (typeof plan.objective === 'string' && plan.objective)
         panel.append(node('p', plan.objective));
       if (plan.blocker || plan.error) {
-        const notice = node('p', 'Blocked: ' + humanize(plan.blocker || plan.error));
+        const notice = node('p', (plan.blocker ? 'Blocked: ' : 'Error: ') + humanize(plan.blocker || plan.error));
         notice.className = 'studio-cp-blocker';
         panel.append(notice);
       }
@@ -876,7 +882,7 @@
         panel.append(node('p', 'Approved via ' + humanize(plan.approval.surface || 'studio') +
           (plan.approval.actor_id ? ' by ' + plan.approval.actor_id : '') + '.'));
       }
-      if (['awaiting_review', 'approved'].includes(plan.status)) {
+      if (['awaiting_review', 'awaiting_approval', 'approved'].includes(plan.status)) {
         const actions = node('div');
         actions.className = 'studio-result-actions';
         const feedback = node('p');
@@ -894,7 +900,7 @@
         };
         if (readOnly) {
           panel.append(node('p', 'This workspace is read-only; approval and execution are unavailable.'));
-        } else if (plan.status === 'awaiting_review') {
+        } else if (['awaiting_review', 'awaiting_approval'].includes(plan.status)) {
           if (plan.can_run === true && launch) {
             const approveRun = button('Approve and run', () => runAction(
               'Approving and starting run…', () => launch(plan), 'Studio could not approve and start the plan.',
@@ -1496,9 +1502,11 @@
   function overview(host, data, options, animate) {
     const {packages, completed, failureRows, aims, tables} = data;
     const pendingControlPlans = asList(data.controlPlaneData?.plans).filter(plan =>
-      ['awaiting_review', 'approved', 'queued', 'running'].includes(plan?.status));
+      ['awaiting_review', 'awaiting_approval', 'awaiting_offline', 'approved',
+        'queued', 'running'].includes(plan?.status));
     if (pendingControlPlans.length) {
-      const pending = section(host, pendingControlPlans.some(p => p.status === 'awaiting_review')
+      const pending = section(host, pendingControlPlans.some(p =>
+        ['awaiting_review', 'awaiting_approval'].includes(p.status))
         ? 'Plan awaiting approval' : 'Active workflow');
       const first = pendingControlPlans[0];
       const opLabel = humanize(first.operation || 'Frozen plan');
@@ -1776,16 +1784,22 @@
     for (const run of data.completed) {
       for (const fig of asList(run.figures)) {
         const pngUrl = controlPlaneFigurePath(data, run, fig);
-        if (!pngUrl) continue;
-        const title = typeof fig.title === 'string' && fig.title ? fig.title : humanize(run.operation || 'Figure');
         const plotlyUrl = controlPlanePlotlyPath(data, run, fig.plotly_path);
+        if (!pngUrl && !plotlyUrl && !fig.png_oversized) continue;
+        const title = typeof fig.title === 'string' && fig.title ? fig.title : humanize(run.operation || 'Figure');
         const frameSource = plotlySource(options, plotlyUrl);
         const card = section(host, title, 'studio-session-card studio-table-card');
         if (typeof fig.subtitle === 'string' && fig.subtitle) card.append(node('p', fig.subtitle));
         const plotHost = node('div');
         card.append(plotHost);
-        showFigure(host, plotHost, title, frameSource, () => mountControlPlanePng(host, plotHost, title, pngUrl, options));
-        if (frameSource) {
+        const showFallback = () => {
+          if (pngUrl) mountControlPlanePng(host, plotHost, title, pngUrl, options);
+          else plotHost.replaceChildren(node('p', fig.png_oversized
+            ? 'Host-rendered PNG exceeds the 8 MiB inline preview limit; inspect the numeric sidecar below.'
+            : 'Verified raster figure unavailable; inspect the numeric sidecar below.'));
+        };
+        showFigure(host, plotHost, title, frameSource, showFallback);
+        if (frameSource && pngUrl) {
           const rasterHost = node('div');
           const rasterPanel = disclosure('Host-rendered figure (PNG)', rasterHost);
           rasterPanel.ontoggle = () => {
@@ -1797,22 +1811,26 @@
         }
         const actions = node('div');
         actions.className = 'studio-result-actions';
-        actions.append(button('Download PNG', async () => {
-          const filename = (title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'figure') + '.png';
-          if (!options?.artifact) {
-            const link = node('a');
-            link.href = pngUrl;
-            link.download = filename;
-            link.click();
-            return;
-          }
-          try { downloadStudioBlob(await options.artifact(pngUrl, 'image/png'), filename); }
-          catch (error) { options.message?.(error.message || 'Figure download unavailable.', true); }
-        }));
-        actions.append(digestButton('Figure SHA-256', fig.sha256, {
-          artifact_sha256: fig.sha256, step_id: run.operation, delivery_status: 'verified',
-        }));
-        card.append(actions);
+        if (pngUrl) {
+          actions.append(button('Download PNG', async () => {
+            const filename = (title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'figure') + '.png';
+            if (!options?.artifact) {
+              const link = node('a');
+              link.href = pngUrl;
+              link.download = filename;
+              link.click();
+              return;
+            }
+            try { downloadStudioBlob(await options.artifact(pngUrl, 'image/png'), filename); }
+            catch (error) { options.message?.(error.message || 'Figure download unavailable.', true); }
+          }));
+        }
+        if (digest(fig.sha256)) {
+          actions.append(digestButton('Figure SHA-256', fig.sha256, {
+            artifact_sha256: fig.sha256, step_id: run.operation, delivery_status: 'verified',
+          }));
+        }
+        if (actions.children.length) card.append(actions);
         if (verifiedTable(fig.table)) {
           card.append(disclosure('Numeric sidecar', tableView(fig.table.columns, fig.table.rows, fig.table.caption)));
         }

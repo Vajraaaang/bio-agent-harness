@@ -985,5 +985,358 @@ const evText = joinedText(container);
 assert.ok(evText.includes('Verified Research Packages'));
 assert.ok(evText.includes('Tool execution receipts'));
 assert.ok(evText.includes('Verified output artifacts'));
+
+// 10. Same-session re-select with fresh initialView updates Workflows panel,
+// failed runs say "Error:" (not "Blocked:"), flagged holds say "Flagged review hold:",
+// and oversized PNGs still render interactive Plotly + limit notice.
+const updatedView = makeView();
+updatedView.open_review_holds = [{hold_id: 'h1', status: 'flagged', scope: ['scientific_review', 'aim-1']}];
+updatedView.control_plane.plans = [{
+  ...planState, status: 'failed', blocker: null, error: 'worker_failed_ValueError',
+  can_approve: false, can_run: false, receipt: null,
+}];
+await controller.select(sessionId, {initialView: updatedView, readOnly: true, projectReadOnly: false});
+const failText = joinedText(container);
+assert.ok(failText.includes('Flagged review hold: scientific_review'));
+assert.ok(failText.includes('Error: worker failed ValueError'));
+assert.ok(!failText.includes('Blocked: worker failed ValueError'));
+
+const oversizedView = makeView();
+oversizedView.plugin_session.runs[0].figures = [{
+  ...oversizedView.plugin_session.runs[0].figures[0],
+  download_path: null,
+  png_oversized: true,
+}];
+WorkbenchStudio.renderSession(container, 'figures', oversizedView, {
+  allowPlotly: false,
+});
+const overText = joinedText(container);
+assert.ok(overText.includes('8 MiB inline preview limit'));
+assert.ok(overText.includes('Figure SHA-256'));
 """
     )
+
+
+def test_confirmatory_gate1_and_blocked_basis_and_held_runs(workspace_tmp_path):
+    from devbench.daemon.auth import local_actor
+    from devbench.mcp import approval
+
+    ctx, workspace, inputs = _new_control(workspace_tmp_path)
+    admitted = _admit_csv(ctx, inputs, filename="confirmatory.csv")
+    sid = admitted["session_id"]
+
+    # 1. Confirmatory plan without Gate 1 critic review -> blocked from running, approvable.
+    req = _audit_plan(admitted)
+    req["epistemic_purpose"] = "confirmatory"
+    frozen = _ok(ctx, "freeze_analysis_plan", req)
+    pid, psha = frozen["plan_id"], frozen["plan_sha256"]
+
+    # 2. Second plan with unmet depends_on -> blocked (awaiting_information).
+    req_dep = _audit_plan(admitted)
+    req_dep["depends_on"] = [{"plan_id": pid, "plan_sha256": psha}]
+    dep_frozen = _ok(ctx, "freeze_analysis_plan", req_dep)
+    dep_pid = dep_frozen["plan_id"]
+
+    # 3. Record a flagged review hold on the session + corrupt extra row in mcp_frozen_plans.
+    with ctx.authority.daemon_transaction() as db:
+        db.execute(
+            "INSERT INTO mcp_holds (session_id, hold_id, status, body) VALUES (?,?,?,?)",
+            (
+                sid,
+                "hold-" + "f" * 32,
+                "flagged",
+                json.dumps({"kind": "scientific_review", "plan_id": pid}),
+            ),
+        )
+        db.execute(
+            "INSERT INTO mcp_frozen_plans (session_id, plan_id, plan_sha256, plan_json, execution_lane) "
+            "VALUES (?,?,?,?,?)",
+            (sid, "9" * 32, "9" * 64, "{not-valid-json", "tier1_curated"),
+        )
+
+    app = WorkbenchService(
+        workspace,
+        [inputs],
+        enable_scientific=True,
+        offline_only=True,
+        allow_data_execution=True,
+    )
+    try:
+        with _serve(app) as port:
+            status, body, _ = call(port, f"/api/scientific/adaptive/{sid}")
+            assert status == 200, body
+            view = json.loads(body)
+            # Corrupt plan row skipped cleanly; flagged hold surfaced.
+            assert any(
+                h["hold_id"] == "hold-" + "f" * 32 and h["status"] == "flagged"
+                for h in view["open_review_holds"]
+            )
+            plans_by_id = {p["plan_id"]: p for p in view["control_plane"]["plans"]}
+            assert "9" * 32 not in plans_by_id
+            assert plans_by_id[dep_pid]["status"] == "blocked"
+            assert plans_by_id[dep_pid]["blocker"] == "awaiting_information"
+            assert plans_by_id[dep_pid]["can_approve"] is False
+            assert plans_by_id[dep_pid]["can_run"] is False
+
+            # Confirmatory plan missing Gate 1: blocker set, can_run False, can_approve True.
+            cp = plans_by_id[pid]
+            assert cp["status"] == "awaiting_review"
+            assert cp["blocker"] == "outcome_blind_critic_required"
+            assert cp["can_run"] is False
+            assert cp["can_approve"] is True
+
+            # Record Gate 1 by SAME actor as local_actor -> STILL blocked from running as local_actor!
+            jobs = JobStore(workspace)
+            plan_obj = jobs.plan(sid, pid)
+            subj_sha = digest(approval.gate1_subject(plan_obj))
+            approval.record_gate1(
+                jobs,
+                {"session_id": sid, "plan_id": pid, "plan_sha256": psha},
+                reviewer=local_actor(),
+                subject_sha256=subj_sha,
+                status="passed",
+                rationale="Same actor review",
+                offline=True,
+            )
+            # Clear the unrelated flagged hold so only Gate 1 actor separation applies.
+            with ctx.authority.daemon_transaction() as db:
+                db.execute("UPDATE mcp_holds SET status='passed' WHERE session_id=?", (sid,))
+            status, body, _ = call(port, f"/api/scientific/adaptive/{sid}")
+            cp_same = {p["plan_id"]: p for p in json.loads(body)["control_plane"]["plans"]}[pid]
+            assert cp_same["blocker"] == "outcome_blind_critic_required"
+            assert cp_same["can_run"] is False
+
+            # Record Gate 1 PASSED by an independent reviewer -> unblocked BEFORE approval!
+            approval.record_gate1(
+                jobs,
+                {"session_id": sid, "plan_id": pid, "plan_sha256": psha},
+                reviewer="independent-critic-reviewer",
+                subject_sha256=subj_sha,
+                status="passed",
+                rationale="Independent outcome-blind verification passed",
+                offline=True,
+            )
+            status, body, _ = call(port, f"/api/scientific/adaptive/{sid}")
+            cp_ok = {p["plan_id"]: p for p in json.loads(body)["control_plane"]["plans"]}[pid]
+            assert cp_ok["status"] == "awaiting_review"
+            assert cp_ok["blocker"] is None
+            assert cp_ok["can_approve"] is True
+            assert cp_ok["can_run"] is True
+
+            # Policy-held run (awaiting_approval) remains approvable in Studio.
+            with ctx.authority.daemon_transaction() as db:
+                now = time.time()
+                db.execute(
+                    """INSERT INTO scientific_daemon_runs (
+                        run_id, session_id, plan_id, plan_sha256, profile, pool,
+                        memory_mb, deadline_sec, status, cleanup_state,
+                        started_at, updated_at, error_text, stage_json
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        "7" * 32,
+                        sid,
+                        pid,
+                        psha,
+                        "standard",
+                        "cpu",
+                        1024,
+                        300,
+                        "awaiting_approval",
+                        "confirmed",
+                        now,
+                        now,
+                        "explicit_plan_approval_required",
+                        "{}",
+                    ),
+                )
+            status, body, _ = call(port, f"/api/scientific/adaptive/{sid}")
+            cp_held = {p["plan_id"]: p for p in json.loads(body)["control_plane"]["plans"]}[pid]
+            assert cp_held["status"] == "awaiting_approval"
+            assert cp_held["can_approve"] is True
+            assert cp_held["can_run"] is True
+    finally:
+        app.close()
+
+
+def test_v2_package_blocks_symlink_escape_cross_session_and_embargoed_inputs(
+    workspace_tmp_path,
+):
+    import shutil
+
+    ctx_a, ws_a, inputs_a = _new_control(workspace_tmp_path / "a")
+    admitted_a = _admit_csv(ctx_a, inputs_a, filename="cohort_a.csv")
+    sid_a = admitted_a["session_id"]
+    input_sha = admitted_a["artifact"]["sha256"]
+    frozen_a = _ok(ctx_a, "freeze_analysis_plan", _audit_plan(admitted_a))
+    _insert_completed_run(ctx_a, ws_a, sid_a, frozen_a["plan_id"], frozen_a["plan_sha256"])
+    root_sha = _create_verified_v2_package(ctx_a, sid_a)
+
+    # First verify valid v2 package exposes non-empty original_inputs and adaptive_root_sha256.
+    app_a = WorkbenchService(
+        ws_a, [inputs_a], enable_scientific=True, offline_only=True, allow_data_execution=False
+    )
+    try:
+        with _serve(app_a) as port:
+            status, body, _ = call(port, f"/api/scientific/adaptive/{sid_a}")
+            assert status == 200
+            pkgs = json.loads(body)["packages"]
+            assert len(pkgs) == 1
+            prov = pkgs[0]["provenance_summary"]
+            assert len(prov["original_inputs"]) >= 1
+            assert prov["adaptive_root_sha256"] is not None
+
+            # Embargo the admitted input -> v2 package disappears and zip route returns 403!
+            with ctx_a.authority.daemon_transaction() as db:
+                state = {"sha256": input_sha}
+                ctx_a.authority._append_execution_record(
+                    db,
+                    sid_a,
+                    {
+                        "kind": "execution_event",
+                        "record_id": f"embargo-{input_sha}",
+                        "event": "protected_artifact",
+                        "state": state,
+                        "state_sha256": digest(state),
+                    },
+                )
+            status, body, _ = call(port, f"/api/scientific/adaptive/{sid_a}")
+            assert status == 200
+            assert json.loads(body)["packages"] == []
+            assert call(port, f"/api/scientific/adaptive/{sid_a}/package/{root_sha}/zip")[0] == 403
+    finally:
+        app_a.close()
+
+    # Session B: test (1) symlink escape on research-packages root -> 403,
+    # and (2) cross-session package copy (wrong lineage_id) -> hidden & 404.
+    ctx_b, ws_b, inputs_b = _new_control(workspace_tmp_path / "b")
+    admitted_b = _admit_csv(ctx_b, inputs_b, filename="cohort_b.csv")
+    sid_b = admitted_b["session_id"]
+    outside = workspace_tmp_path / "outside_packages"
+    (outside / sid_b).mkdir(parents=True)
+    shutil.copytree(ws_a / "research-packages" / sid_a / root_sha, outside / sid_b / root_sha)
+
+    app_b = WorkbenchService(
+        ws_b, [inputs_b], enable_scientific=True, offline_only=True, allow_data_execution=False
+    )
+    try:
+        os.symlink(outside, ws_b / "research-packages")
+        with _serve(app_b) as port:
+            assert call(port, f"/api/scientific/adaptive/{sid_b}/package/{root_sha}/zip")[0] == 403
+            status, body, _ = call(port, f"/api/scientific/adaptive/{sid_b}")
+            assert status == 200
+            assert json.loads(body)["packages"] == []
+
+            # Replace symlink with real directory holding session A's package under session B.
+            os.unlink(ws_b / "research-packages")
+            (ws_b / "research-packages" / sid_b).mkdir(parents=True)
+            shutil.copytree(
+                ws_a / "research-packages" / sid_a / root_sha,
+                ws_b / "research-packages" / sid_b / root_sha,
+            )
+            assert call(port, f"/api/scientific/adaptive/{sid_b}/package/{root_sha}/zip")[0] == 404
+            status, body, _ = call(port, f"/api/scientific/adaptive/{sid_b}")
+            assert status == 200
+            assert json.loads(body)["packages"] == []
+    finally:
+        app_b.close()
+
+
+def test_mismatched_figure_caption_and_missing_run_files_and_real_supervisor_submit(
+    workspace_tmp_path, monkeypatch
+):
+    from devbench.daemon.supervisor import Supervisor
+    from devbench.platform.control_plane_studio import (
+        _match_sidecar_to_tables,
+        _run_plot_figures,
+    )
+
+    # 1. Mismatched figure title vs summary table does NOT hijack PNG or drop table.
+    tables = [
+        {
+            "caption": "QC retention by group",
+            "columns": ["Group", "Input", "Retained"],
+            "rows": [["ctrl", 100, 92], ["stim", 100, 88]],
+        }
+    ]
+    figs = [
+        {
+            "artifact": {"artifact_id": "f1", "format": "png", "sha256": "a" * 64, "size_bytes": 100},
+            "sidecar": {"artifact_id": "s1", "format": "json", "sha256": "b" * 64, "size_bytes": 100},
+            "sidecar_doc": {"title": "Custom Tier 2 UMAP"},
+        }
+    ]
+    fig_to_table, _ = _match_sidecar_to_tables(tables, figs)
+    assert fig_to_table == {}
+    slots, fig_to_slot, _ = _run_plot_figures(
+        {"summary_tables": tables, "replay_bundle_sha256": "c" * 64}, figs
+    )
+    assert len(slots) == 2
+    assert slots[0][0] is not None  # Summary table keeps its own chart.
+    assert fig_to_slot == {0: 1}
+    assert slots[1][0] is None  # Custom PNG falls back to host-rendered PNG.
+
+    # 2. Missing run directory on disk returns 409 (OperationBlocked), not 400.
+    ctx, workspace, inputs = _new_control(workspace_tmp_path / "live")
+    admitted = _admit_csv(ctx, inputs, filename="live.csv")
+    sid = admitted["session_id"]
+    frozen1 = _freeze_tier2(ctx, admitted, objective="Completed then deleted")
+    run_info = _insert_completed_run(
+        ctx, workspace, sid, frozen1["plan_id"], frozen1["plan_sha256"], run_id="8" * 32
+    )
+    run_info["png_path"].unlink()
+
+    # 3. Second pending Tier 2 plan launched through REAL Supervisor.submit (no worker spawn).
+    frozen2 = _freeze_tier2(ctx, admitted, objective="Launch via real Supervisor")
+    pid2, psha2 = frozen2["plan_id"], frozen2["plan_sha256"]
+
+    monkeypatch.setattr("devbench.mcp.planning.require_runtime_pins", lambda *a, **kw: None)
+    sup = Supervisor(workspace, offline_only=True, allow_external_input_files=False)
+    # Register supervisor locally without running background worker loop so queued row stays inspectable.
+    from devbench.daemon import supervisor as sup_mod
+
+    with sup_mod._LOCAL_LOCK:
+        sup_mod._LOCAL[workspace] = sup
+    app = WorkbenchService(
+        workspace,
+        [inputs],
+        enable_scientific=True,
+        offline_only=True,
+        allow_data_execution=True,
+    )
+    try:
+        with _serve(app) as port:
+            origin = f"http://127.0.0.1:{port}"
+            fig_url = (
+                f"/api/scientific/adaptive/{sid}/control-plane/figure/"
+                f"{run_info['run_id']}/{run_info['png_sha256']}.png"
+            )
+            assert call(port, fig_url)[0] == 409
+
+            status, body, _ = call(
+                port,
+                f"/api/scientific/adaptive/{sid}/plugin-execute",
+                body={
+                    "plan_id": pid2,
+                    "plan_sha256": psha2,
+                    "allow_data_execution": True,
+                },
+                origin=origin,
+            )
+            assert status == 202, body
+            launched = json.loads(body)
+            assert launched["plan_id"] == pid2
+            assert launched["status"] == "queued"
+
+            # Adaptive view now projects the queued run from scientific_daemon_runs!
+            status, body, _ = call(port, f"/api/scientific/adaptive/{sid}")
+            assert status == 200
+            plans = {p["plan_id"]: p for p in json.loads(body)["control_plane"]["plans"]}
+            assert plans[pid2]["status"] == "queued"
+            assert plans[pid2]["run_id"] == launched["run_id"]
+            assert plans[pid2]["approved"] is True
+    finally:
+        app.close()
+        with sup_mod._LOCAL_LOCK:
+            if sup_mod._LOCAL.get(workspace) is sup:
+                sup_mod._LOCAL.pop(workspace, None)
+

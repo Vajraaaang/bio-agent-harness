@@ -304,7 +304,7 @@ function render(data) {
       || data.status === "awaiting_review" || data.status === "planned")) {
     text("code", data.launch_hint, footer);
   }
-  if (kind === "plan-card" && !localPlan) {
+  if (kind === "plan-card" && !localPlan && !data.error) {
     const legacyPlan = Boolean(
       data.runtime && !data.execution_lane && !data.runtime_pin);
     text("p", legacyPlan

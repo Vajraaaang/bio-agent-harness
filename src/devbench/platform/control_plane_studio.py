@@ -209,35 +209,48 @@ def _check_broker_source(
             raise PermissionError("publication_source_withheld") from error
 
 
+def _relative_run_path(
+    candidate: Path, run_root: Path, runs_base: Path
+) -> tuple[Path, Path]:
+    for base in (run_root, runs_base):
+        try:
+            rel = candidate.relative_to(base)
+        except ValueError:
+            continue
+        if any(part in ("", ".", "..") for part in rel.parts):
+            raise OperationBlocked("input_scope_violation")
+        return base, rel
+    raise OperationBlocked("input_scope_violation")
+
+
 def _safe_run_file(workspace: Path, run_id: str, raw_path: str) -> Path:
     runs_base = workspace / "runs" / run_id
-    run_root = runs_base.resolve(strict=True)
-    workspace_resolved = workspace.resolve(strict=True)
+    try:
+        run_root = runs_base.resolve(strict=True)
+        workspace_resolved = workspace.resolve(strict=True)
+    except FileNotFoundError as error:
+        raise OperationBlocked("verified_receipt_unavailable") from error
     if not run_root.is_relative_to(workspace_resolved):
         raise OperationBlocked("input_scope_violation")
     candidate = Path(raw_path)
     if candidate.is_symlink():
         raise OperationBlocked("input_scope_violation")
-    rel: Path | None = None
-    for base in (run_root, runs_base):
-        try:
-            rel = candidate.relative_to(base)
-            walk_base = base
-            break
-        except ValueError:
-            continue
-    if rel is None or any(part in ("", ".", "..") for part in rel.parts):
-        raise OperationBlocked("input_scope_violation")
-    cur = walk_base
+    cur, rel = _relative_run_path(candidate, run_root, runs_base)
     for part in rel.parts:
         cur = cur / part
         if cur.is_symlink():
             raise OperationBlocked("input_scope_violation")
-    resolved = candidate.resolve(strict=True)
-    if not resolved.is_relative_to(run_root) or resolved != run_root / rel:
-        raise OperationBlocked("input_scope_violation")
-    info = resolved.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+    try:
+        resolved = candidate.resolve(strict=True)
+        info = resolved.lstat()
+    except FileNotFoundError as error:
+        raise OperationBlocked("verified_receipt_unavailable") from error
+    if (
+        not resolved.is_relative_to(run_root)
+        or resolved != run_root / rel
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_nlink != 1
+    ):
         raise OperationBlocked("input_scope_violation")
     return resolved
 
@@ -426,22 +439,21 @@ def _match_sidecar_to_tables(
     tables: list[dict[str, Any]],
     verified_figures: list[dict[str, Any]],
 ) -> tuple[dict[int, int], dict[int, int]]:
-    """Pair verified figure_artifacts to receipt summary_tables deterministically."""
+    """Pair verified figure_artifacts to receipt summary_tables by exact title."""
     fig_to_table: dict[int, int] = {}
     table_to_fig: dict[int, int] = {}
     for f_idx, item in enumerate(verified_figures):
         doc = item.get("sidecar_doc")
         title = _figure_title(doc, "")
+        if not title:
+            continue
         for t_idx, table in enumerate(tables):
             if t_idx in table_to_fig or not isinstance(table, dict):
                 continue
-            if title and table.get("caption") == title:
+            if table.get("caption") == title:
                 fig_to_table[f_idx] = t_idx
                 table_to_fig[t_idx] = f_idx
                 break
-    if len(verified_figures) == 1 and len(tables) == 1 and 0 not in fig_to_table:
-        fig_to_table[0] = 0
-        table_to_fig[0] = 0
     return fig_to_table, table_to_fig
 
 
@@ -526,6 +538,8 @@ def _build_figure_cards(
         plotly_url = (
             plotly_paths.get(str(mapped_slot)) if mapped_slot is not None else None
         )
+        raw_size = fig_ref.get("size_bytes")
+        png_within_limit = isinstance(raw_size, int) and 0 < raw_size <= _PNG_LIMIT
         card: dict[str, Any] = {
             "title": title,
             "sha256": fig_ref["sha256"],
@@ -533,7 +547,10 @@ def _build_figure_cards(
             "download_path": (
                 f"/api/scientific/adaptive/{sid}/control-plane/figure/"
                 f"{rid}/{fig_ref['sha256']}.png"
+                if png_within_limit
+                else None
             ),
+            "png_oversized": not png_within_limit,
             "plotly_path": plotly_url,
             "table_index": table_idx,
             "epistemic_status": str(doc.get("epistemic_status") or "exploratory"),
@@ -682,8 +699,88 @@ def _latest_approval(
     return None
 
 
+def _standalone_gate1_blocker(
+    db: sqlite3.Connection,
+    plan: dict[str, Any],
+    plan_sha: str,
+    grants: set[str],
+    *,
+    approved: bool,
+) -> str | None:
+    from devbench.daemon.auth import local_actor
+    from devbench.mcp import approval
+
+    row = db.execute(
+        "SELECT * FROM scientific_records WHERE lineage_id=? AND record_id LIKE "
+        "'gate1-%' AND json_extract(payload,'$.state.plan_sha256')=? "
+        "ORDER BY revision DESC LIMIT 1",
+        (plan["session_id"], plan_sha),
+    ).fetchone()
+    if row is None:
+        return "outcome_blind_critic_required"
+    record = _row(row)["record"]
+    state = record["state"]
+    reviewer = state.get("actor_id")
+    valid = (
+        record.get("event") == "control_plan_gate1"
+        and state.get("status") == "passed"
+        and state.get("outcome_blind") is True
+        and state.get("plan_id") == plan["plan_id"]
+        and state.get("subject_sha256") == digest(approval.gate1_subject(plan))
+        and isinstance(reviewer, str)
+        and reviewer.casefold() != plan.get("author_id", "mcp-scientist").casefold()
+    )
+    if not valid:
+        return "outcome_blind_critic_required"
+    assert isinstance(reviewer, str)
+    actors = grants if approved else {local_actor()}
+    if not any(actor.casefold() != reviewer.casefold() for actor in actors):
+        return "outcome_blind_critic_required"
+    return None
+
+
+def _gate1_blocker(
+    app: Any,
+    ledger: WorkflowOperationLedger,
+    db: sqlite3.Connection,
+    plan: dict[str, Any],
+    plan_sha: str,
+    grants: set[str],
+    *,
+    approved: bool,
+) -> str | None:
+    from devbench.mcp import approval
+
+    if any(
+        status in {"pending", "flagged"}
+        for _, status in approval._review_holds(db, plan)
+    ):
+        return "outcome_blind_critic_required"
+    if not plan.get("aim_id"):
+        return _standalone_gate1_blocker(db, plan, plan_sha, grants, approved=approved)
+    from devbench.mcp.critic import DESIGN, current_review
+    from devbench.mcp.epistemic_guards import require_current_design
+
+    bound = current_review(db, plan, DESIGN)
+    if not bound or bound["review"]["status"] != "passed":
+        return "outcome_blind_critic_required"
+    try:
+        require_current_design(
+            ledger.scientific,
+            db,
+            plan,
+            getattr(app, "offline_only", False) is True,
+        )
+    except OperationBlocked as error:
+        return _error_code(error.state, "outcome_blind_critic_required")
+    except PermissionError:
+        return "outcome_blind_critic_required"
+    return None
+
+
 def _evaluate_pending_plan(
     app: Any,
+    ledger: WorkflowOperationLedger,
     db: sqlite3.Connection,
     sid: str,
     plan: dict[str, Any],
@@ -706,7 +803,19 @@ def _evaluate_pending_plan(
     grant = _latest_approval(db, sid, plan, plan_sha, is_private=is_private)
     approved = grant is not None
 
+    if plan.get("governance_action") in {"record_waiver", "promote_kernel"}:
+        return {
+            "status": "blocked",
+            "blocker": "input_scope_violation",
+            "approved": approved,
+            "approval": grant,
+            "approval_required": needs_approval and not approved,
+            "can_approve": False,
+            "can_run": False,
+        }
+
     try:
+        approval.protected_scope(db, plan)
         approval._current_basis(db, plan)
     except OperationBlocked as error:
         return {
@@ -720,17 +829,18 @@ def _evaluate_pending_plan(
         }
 
     gate1_required = plan.get("epistemic_purpose") == "confirmatory"
-    gate1_missing = False
+    gate1_blocker: str | None = None
     if gate1_required:
         grants = approval._manual_grants(db, plan, plan_sha, private=is_private)
-        if not approval._gate1(db, plan, plan_sha, grants):
-            gate1_missing = True
+        gate1_blocker = _gate1_blocker(
+            app, ledger, db, plan, plan_sha, grants, approved=approved
+        )
 
     if approved:
-        if gate1_missing:
+        if gate1_blocker is not None:
             return {
                 "status": "blocked",
-                "blocker": "outcome_blind_critic_required",
+                "blocker": gate1_blocker,
                 "approved": True,
                 "approval": grant,
                 "approval_required": False,
@@ -749,12 +859,12 @@ def _evaluate_pending_plan(
 
     return {
         "status": "awaiting_review",
-        "blocker": "outcome_blind_critic_required" if gate1_missing else None,
+        "blocker": gate1_blocker,
         "approved": False,
         "approval": None,
         "approval_required": needs_approval,
         "can_approve": can_approve_surface,
-        "can_run": can_execute and not gate1_missing,
+        "can_run": can_execute and gate1_blocker is None,
     }
 
 
@@ -770,39 +880,148 @@ def _package_preview_member(
     return data[:_DOCUMENT_LIMIT].decode("utf-8", errors="ignore")
 
 
-def _verify_single_v2_package(
-    app: Any, db: sqlite3.Connection, sid: str, root_sha: str, pkg_root: Path
+def _package_inventory_doc(
+    root: Path, manifest: dict[str, Any], files: dict[str, Any]
 ) -> dict[str, Any] | None:
-    from devbench.analysis.thesis_synthesis import THESIS_RECEIPT, verify_thesis_package
-    from devbench.mcp.context import check_embargo
+    inv_rel = manifest.get("data_inventory_path")
+    if (
+        not isinstance(inv_rel, str)
+        or Path(inv_rel).is_absolute()
+        or inv_rel not in files
+    ):
+        return None
+    inv_path = (root / inv_rel).resolve(strict=True)
+    if not inv_path.is_relative_to(root):
+        raise PermissionError("Research package paths must stay inside the workspace")
+    raw_inv = read_bounded_file(inv_path, _PACKAGE_METADATA_LIMIT)
+    if hashlib.sha256(raw_inv).hexdigest() != files[inv_rel]:
+        raise ValueError("Research package data inventory changed")
+    parsed_inv = json.loads(raw_inv)
+    return parsed_inv if isinstance(parsed_inv, dict) else None
 
-    resolved = pkg_root.resolve(strict=True)
-    if not resolved.is_relative_to(app.workspace.resolve(strict=True)):
-        return None
-    verified = verify_thesis_package(resolved, root_sha)
+
+def _resolve_package_dir(workspace: Path, sid: str, root_sha: str) -> Path:
+    packages_root = workspace / "research-packages"
+    base_dir = packages_root / sid
+    candidate = base_dir / root_sha
+    if packages_root.is_symlink() or base_dir.is_symlink() or candidate.is_symlink():
+        raise PermissionError("Research package paths must stay inside the workspace")
+    ws_resolved = workspace.resolve(strict=True)
+    base_resolved = base_dir.resolve(strict=True)
+    root = candidate.resolve(strict=True)
+    if not (
+        base_resolved.is_relative_to(ws_resolved)
+        and root.is_relative_to(base_resolved)
+        and root.is_relative_to(ws_resolved)
+    ):
+        raise PermissionError("Research package paths must stay inside the workspace")
+    return root
+
+
+def _verify_v2_package_root(
+    app: Any, db: sqlite3.Connection, sid: str, root_sha: str
+) -> tuple[Path, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+    from devbench.analysis.thesis_synthesis import THESIS_RECEIPT, verify_thesis_package
+    from devbench.mcp.context import check_embargo, roots_query
+    from devbench.mcp.joint_multiplicity import seal_denied
+
+    from .plugin_mcp import studio_evidence_digests
+
+    root = _resolve_package_dir(app.workspace, sid, root_sha)
+    verified = verify_thesis_package(root, root_sha)
     if not (verified.get("valid") and verified.get("evidence_verified")):
-        return None
-    raw_receipt = read_bounded_file(
-        resolved / THESIS_RECEIPT, _PACKAGE_METADATA_LIMIT
-    )
+        raise OperationBlocked("thesis_package_integrity_unverified")
+    raw_receipt = read_bounded_file(root / THESIS_RECEIPT, _PACKAGE_METADATA_LIMIT)
     if hashlib.sha256(raw_receipt).hexdigest() != root_sha:
-        return None
+        raise ValueError("Research package differs from its retained root")
     files = json.loads(raw_receipt).get("files", {})
     raw_manifest = read_bounded_file(
-        resolved / "provenance_manifest.json", _PACKAGE_METADATA_LIMIT
+        root / "provenance_manifest.json", _PACKAGE_METADATA_LIMIT
     )
-    expected_manifest = files.get("provenance_manifest.json")
-    if hashlib.sha256(raw_manifest).hexdigest() != expected_manifest:
-        return None
+    if hashlib.sha256(raw_manifest).hexdigest() != files.get(
+        "provenance_manifest.json"
+    ):
+        raise ValueError("Research package manifest changed")
     manifest = json.loads(raw_manifest)
-    identities = {
+    manifest_lineage = manifest.get("lineage_id") or (
+        manifest.get("execution_dag") or {}
+    ).get("lineage_id")
+    if manifest_lineage != sid:
+        raise KeyError("Research package belongs to another session")
+    pkg_privacy = manifest.get("privacy_floor")
+    if pkg_privacy is not None and pkg_privacy not in _PUBLIC:
+        _require_studio_access(app, is_private=True)
+    inventory_doc = _package_inventory_doc(root, manifest, files)
+    direct_digests = {
         root_sha,
-        *(v for v in files.values() if isinstance(v, str) and _SHA.fullmatch(v)),
+        *studio_evidence_digests((manifest, files, inventory_doc)),
     }
-    if any(embargoed(db, sha) for sha in identities):
-        return None
+    ancestor_hashes = {
+        item[0]
+        for item in roots_query(
+            db, None, tuple(sorted(direct_digests)), "SELECT sha256 FROM ancestry"
+        )
+        if isinstance(item[0], str) and _SHA.fullmatch(item[0])
+    }
+    identities = direct_digests | ancestor_hashes
+    if any(embargoed(db, sha) or seal_denied(db, sha) for sha in identities):
+        raise PermissionError("Research package references protected evidence")
     check_embargo(db, identities)
     _check_foreign_embargo(app, identities)
+    return root, verified, manifest, files, inventory_doc
+
+
+def _package_original_inputs(
+    manifest: dict[str, Any], inventory_doc: dict[str, Any] | None
+) -> list[Any]:
+    if isinstance(inventory_doc, dict):
+        registered = inventory_doc.get("registered_inputs")
+        if isinstance(registered, list) and registered:
+            result: list[dict[str, Any]] = []
+            for row in registered[:32]:
+                if not isinstance(row, dict):
+                    continue
+                name = ""
+                meta_raw = row.get("metadata_json")
+                if isinstance(meta_raw, str):
+                    try:
+                        meta = json.loads(meta_raw)
+                        name = _basename((meta.get("input") or {}).get("path"))
+                    except ValueError:
+                        name = ""
+                result.append(
+                    {
+                        "input_id": row.get("input_id"),
+                        "name": name or row.get("input_id"),
+                        "sha256": row.get("sha256"),
+                        "file_kind": row.get("file_kind"),
+                        "classification": row.get("data_classification"),
+                    }
+                )
+            return result
+    external = manifest.get("external_large_artifacts")
+    if isinstance(external, list) and external:
+        return [
+            {
+                "version_id": item.get("version_id"),
+                "sha256": item.get("sha256"),
+                "representation_class": item.get("representation_class"),
+            }
+            for item in external[:32]
+            if isinstance(item, dict)
+        ]
+    return (manifest.get("data_inventory") or {}).get("observed_inputs", [])[:32]
+
+
+def _verify_single_v2_package(
+    app: Any, db: sqlite3.Connection, sid: str, root_sha: str
+) -> dict[str, Any] | None:
+    resolved, verified, manifest, files, inventory_doc = _verify_v2_package_root(
+        app, db, sid, root_sha
+    )
+    adaptive_root = manifest.get("adaptive_root_sha256") or (
+        manifest.get("execution_dag") or {}
+    ).get("adaptive_root_sha256")
     return {
         "package_id": root_sha,
         "root_sha256": root_sha,
@@ -814,18 +1033,14 @@ def _verify_single_v2_package(
             resolved, files, "replay_bundle/replay.py"
         ),
         "provenance_summary": {
-            "original_inputs": (manifest.get("data_inventory") or {}).get(
-                "observed_inputs", []
-            )[:32],
+            "original_inputs": _package_original_inputs(manifest, inventory_doc),
             "runtime": (manifest.get("runtime") or {}).get(
                 "container_image_digests", []
             )[:16],
             "derived_artifacts": [
                 name for name in files if name.startswith("figures/")
             ][:32],
-            "adaptive_root_sha256": (manifest.get("execution_dag") or {}).get(
-                "adaptive_root_sha256"
-            ),
+            "adaptive_root_sha256": adaptive_root,
             "answer_status": verified.get("answer_status"),
         },
         "download_path": f"/api/scientific/adaptive/{sid}/package/{root_sha}/zip",
@@ -837,10 +1052,15 @@ def _verified_v2_packages(
 ) -> list[dict[str, Any]]:
     from devbench.analysis.thesis_synthesis import THESIS_RECEIPT
 
-    root_dir = app.workspace / "research-packages" / sid
-    if not root_dir.is_dir() or root_dir.is_symlink():
+    packages_root = app.workspace / "research-packages"
+    root_dir = packages_root / sid
+    if (
+        packages_root.is_symlink()
+        or not root_dir.is_dir()
+        or root_dir.is_symlink()
+    ):
         return []
-    candidates: list[tuple[int, str, Path]] = []
+    candidates: list[tuple[int, str]] = []
     with os.scandir(root_dir) as entries:
         for entry in islice(entries, 64):
             if (
@@ -849,11 +1069,11 @@ def _verified_v2_packages(
                 and (root_dir / entry.name / THESIS_RECEIPT).is_file()
             ):
                 mtime = entry.stat(follow_symlinks=False).st_mtime_ns
-                candidates.append((mtime, entry.name, root_dir / entry.name))
+                candidates.append((mtime, entry.name))
     packages: list[dict[str, Any]] = []
-    for _, root_sha, pkg_root in sorted(candidates, reverse=True):
+    for _, root_sha in sorted(candidates, reverse=True):
         try:
-            item = _verify_single_v2_package(app, db, sid, root_sha, pkg_root)
+            item = _verify_single_v2_package(app, db, sid, root_sha)
         except (
             OperationBlocked,
             OSError,
@@ -973,17 +1193,27 @@ def _load_open_holds(db: sqlite3.Connection, session_id: str) -> list[dict[str, 
         return []
     holds: list[dict[str, Any]] = []
     for row in db.execute(
-        "SELECT hold_id, body FROM mcp_holds "
-        "WHERE session_id=? AND status='pending' ORDER BY rowid DESC LIMIT 32",
+        "SELECT hold_id, status, body FROM mcp_holds "
+        "WHERE session_id=? AND status IN ('pending', 'flagged') "
+        "ORDER BY rowid DESC LIMIT 32",
         (session_id,),
     ):
-        body = json.loads(row["body"])
+        try:
+            body = json.loads(row["body"])
+        except ValueError:
+            body = {}
         scope = [
             str(value)
             for value in (body.get("kind"), body.get("aim_id"), body.get("plan_id"))
             if value
         ]
-        holds.append({"hold_id": row["hold_id"], "scope": scope or ["review_hold"]})
+        holds.append(
+            {
+                "hold_id": row["hold_id"],
+                "status": row["status"],
+                "scope": scope or ["review_hold"],
+            }
+        )
     return holds
 
 
@@ -1077,6 +1307,24 @@ def _project_plan_run(
         progress=_plan_progress(run_row),
         receipt=None,
     )
+    if status == "awaiting_approval":
+        pending = _evaluate_pending_plan(
+            app, ledger, db, session_id, plan, plan_sha, is_private=is_private
+        )
+        plan_card.update(
+            blocker=pending["blocker"] or err_code,
+            error=None,
+            approved=pending["approved"],
+            approval=pending["approval"],
+            approval_required=pending["approval_required"],
+            can_approve=pending["can_approve"],
+            can_run=pending["can_run"],
+        )
+    elif status == "awaiting_offline":
+        plan_card.update(
+            blocker=err_code or "private_data_local_studio_only",
+            error=None,
+        )
     run_projection: dict[str, Any] = {
         "run_id": rid,
         "plan_id": plan_id,
@@ -1146,9 +1394,9 @@ def _project_plan_row(
 ):
     from .workbench_adaptive import _plan_parameters
 
-    plan = json.loads(p_row["plan_json"])
     plan_id, plan_sha = p_row["plan_id"], p_row["plan_sha256"]
     try:
+        plan = json.loads(p_row["plan_json"])
         verify_frozen_plan(plan, session_id, plan_id, plan_sha)
     except (OperationBlocked, ValueError, KeyError, TypeError):
         return None
@@ -1220,7 +1468,7 @@ def _project_plan_row(
     run_projection: dict[str, Any] | None = None
     if run_row is None:
         pending = _evaluate_pending_plan(
-            app, db, session_id, plan, plan_sha, is_private=is_private
+            app, ledger, db, session_id, plan, plan_sha, is_private=is_private
         )
         plan_card.update(pending)
         plan_card.update(run_id=None, error=None, progress=None, receipt=None)
@@ -1532,14 +1780,20 @@ def _build_catalog_entry(
         has_aims=tables["aims"],
         has_artifacts=tables["artifacts"],
     )
-    pkg_dir = app.workspace / "research-packages" / sid
+    packages_root = app.workspace / "research-packages"
+    pkg_dir = packages_root / sid
     pkg_count = (
         sum(
             1
             for item in islice(pkg_dir.iterdir(), 16)
-            if _SHA.fullmatch(item.name) and item.is_dir()
+            if _SHA.fullmatch(item.name)
+            and not item.is_symlink()
+            and item.is_dir()
         )
-        if display and pkg_dir.is_dir() and not pkg_dir.is_symlink()
+        if display
+        and not packages_root.is_symlink()
+        and pkg_dir.is_dir()
+        and not pkg_dir.is_symlink()
         else 0
     )
     return {
@@ -1715,8 +1969,6 @@ def control_plane_package_archive(
     app: Any, session_id: str, root_sha256: str
 ) -> bytes:
     """Verify and zip a v2 research package built for a 13-tool MCP session."""
-    from devbench.analysis.thesis_synthesis import THESIS_RECEIPT, verify_thesis_package
-
     from .workbench_thesis_export import _archive
 
     if (
@@ -1729,36 +1981,14 @@ def control_plane_package_archive(
         raise KeyError("Unknown research package")
 
     def verify(db: sqlite3.Connection) -> Path:
-        from devbench.mcp.context import check_embargo
-
         _, is_private = _session_privacy(db, app.workspace, session_id)
         _require_studio_access(app, is_private=is_private)
-        base_dir = app.workspace / "research-packages" / session_id
-        candidate = base_dir / root_sha256
-        if base_dir.is_symlink() or candidate.is_symlink():
-            raise PermissionError(
-                "Research package paths must stay inside the workspace"
+        try:
+            root, _, _, _, _ = _verify_v2_package_root(
+                app, db, session_id, root_sha256
             )
-        root = candidate.resolve(strict=True)
-        if not root.is_relative_to(base_dir.resolve(strict=True)):
-            raise PermissionError(
-                "Research package paths must stay inside the workspace"
-            )
-        verified = verify_thesis_package(root, root_sha256)
-        if not (verified.get("valid") and verified.get("evidence_verified")):
-            raise OperationBlocked("thesis_package_integrity_unverified")
-        raw_receipt = read_bounded_file(root / THESIS_RECEIPT, _PACKAGE_METADATA_LIMIT)
-        if hashlib.sha256(raw_receipt).hexdigest() != root_sha256:
-            raise ValueError("Research package differs from its retained root")
-        files = json.loads(raw_receipt).get("files", {})
-        identities = {
-            root_sha256,
-            *(v for v in files.values() if isinstance(v, str) and _SHA.fullmatch(v)),
-        }
-        if any(embargoed(db, sha) for sha in identities):
-            raise PermissionError("Research package references protected evidence")
-        check_embargo(db, identities)
-        _check_foreign_embargo(app, identities)
+        except FileNotFoundError as error:
+            raise KeyError("Unknown research package") from error
         return root
 
     pkg_root = ledger._read(verify)
