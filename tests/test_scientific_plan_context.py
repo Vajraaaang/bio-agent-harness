@@ -2,7 +2,7 @@
 from copy import deepcopy
 from types import SimpleNamespace
 
-from devbench.analysis.scientific_workspace import ScientificWorkspace
+from devbench.platform.scientific_workspace import ScientificWorkspace
 
 
 def workspace_context():

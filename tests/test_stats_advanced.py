@@ -284,7 +284,7 @@ def test_nonfinite_input_and_confounding_fail_explicitly(tmp_path):
 def _continuous_without_count_backend_worker(counts, metadata):
     import sys
 
-    import devharness_server.normalization as normalization
+    import rna_kernels.normalization as normalization
     from devharness_server.tools_stat import _fit_worker
 
     def forbidden(*args, **kwargs):
@@ -305,7 +305,7 @@ def test_continuous_worker_never_imports_or_calls_pydeseq2(tmp_path):
 def _dispersion_retry_worker():
     from pydeseq2.utils import grid_fit_alpha
 
-    from devharness_server.normalization import _retry_dispersion
+    from rna_kernels.normalization import _retry_dispersion
 
     rng = np.random.default_rng(567)
     counts = rng.negative_binomial(1.25, 1 / 81, size=40)
@@ -453,8 +453,8 @@ def test_batch_numerical_overflow_never_returns_nonfinite_success(tmp_path):
 
 
 def _pseudoreplication_guard_worker(counts, metadata, strict):
-    import devharness_server.normalization as normalization
     import devharness_server.tools_stat as stats
+    import rna_kernels.normalization as normalization
 
     def forbidden(*args, **kwargs):
         raise AssertionError("Model fitting began before the biological-unit guard")

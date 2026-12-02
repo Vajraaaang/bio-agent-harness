@@ -17,7 +17,7 @@ from devbench.study.biology_tool_io import ObservedData
 
 
 def test_ordinary_normalization_matches_hand_derived_log_medians():
-    from devharness_server.normalization import median_ratio_factors
+    from rna_kernels.normalization import median_ratio_factors
 
     # Every eligible row has geometric mean 4. The sample log2-ratio
     # medians are (-1, 1, 1/2), including an even-size middle pair.
@@ -39,7 +39,7 @@ def test_ordinary_normalization_matches_hand_derived_log_medians():
 
 
 def test_positive_count_normalization_matches_full_sample_root_reference():
-    from devharness_server.normalization import median_ratio_factors
+    from rna_kernels.normalization import median_ratio_factors
 
     # No row is all-positive. Positive products are (64, 8, 8), and the
     # disclosed full-n=3 roots are (4, 2, 2), not positive-entry-count roots.
@@ -58,7 +58,7 @@ def test_positive_count_normalization_matches_full_sample_root_reference():
     ([[4, 0], [0, 0]], "no_sample_normalization_reference"),
 ])
 def test_normalization_without_usable_references_fails(counts, reason):
-    from devharness_server.normalization import median_ratio_factors
+    from rna_kernels.normalization import median_ratio_factors
 
     with pytest.raises(ValueError, match=reason):
         median_ratio_factors(np.asarray(counts), ("a", "b"))
@@ -79,7 +79,7 @@ def test_fixed_dispersion_nb_matches_closed_form_likelihood_and_contrast(fit_pat
     expected_mu = np.array([10, 10, 40, 40, 20, 20, 80, 80], dtype=float)
     expected_beta = np.log([20, 2])
     if fit_path == "bulk_family":
-        from devharness_server import normalization
+        from rna_kernels import normalization
         # Isolate the conditional GLM component; this deliberately does not
         # claim to test an empirical dispersion or normalization estimate.
         monkeypatch.setattr(normalization, "calibrate_counts", lambda *args, **kwargs:
@@ -373,7 +373,7 @@ def test_bh_ties_and_missing_estimates_keep_the_complete_attempted_family(revers
 
 @pytest.mark.parametrize("use_prior", [False, True])
 def test_dispersion_retry_retains_independent_likelihood_and_penalties(use_prior):
-    from devharness_server.normalization import _retry_dispersion
+    from rna_kernels.normalization import _retry_dispersion
 
     counts = np.array([1, 2, 4, 8, 16, 32, 4, 8])
     mu = np.full(8, counts.mean())

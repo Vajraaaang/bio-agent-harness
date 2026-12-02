@@ -180,7 +180,7 @@ def _plotly_options(query: str) -> tuple[str, str | None]:
 
 
 def _motor_figure_artifact(app, session_id, kind, checksum):
-    motor = import_module(".plugin_motor_umap", __package__)
+    motor = import_module("examples.motor_programs.umap")
     graph_reader = getattr(motor, "studio_graph_artifact", None)
     if graph_reader is not None:
         verified = graph_reader(app, session_id, kind, checksum)
@@ -1566,7 +1566,7 @@ class _WorkbenchHandler:
             request.target.path,
         )
         if code is not None and not request.mutation and not request.target.query:
-            from .plugin_motor_umap import studio_code_artifact
+            from examples.motor_programs.umap import studio_code_artifact
 
             content, media, filename = studio_code_artifact(request.app, *code.groups())
             return self._publication_bytes(
@@ -1619,7 +1619,7 @@ class _WorkbenchHandler:
             and self._project_hub.read_only(request.project_id)
         ):
             raise PermissionError("Local execution is disabled for this workspace")
-        from .plugin_motor_umap import studio_launch
+        from examples.motor_programs.umap import studio_launch
 
         with self._private_execution_approval(request, session_id):
             assert request.body is not None

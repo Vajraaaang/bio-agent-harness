@@ -345,7 +345,7 @@ def test_only_verified_offline_graph_display_can_serve_graph_artifacts(
     monkeypatch.setattr(workbench_ui, "_publication_hashes", lambda _app: hashes)
     monkeypatch.setitem(
         sys.modules,
-        "devbench.platform.plugin_motor_umap",
+        "examples.motor_programs.umap",
         SimpleNamespace(
             studio_graph_artifact=graph_artifact,
             studio_artifact=lambda *_args: (png, "image/png", None),

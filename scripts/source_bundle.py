@@ -114,8 +114,6 @@ def _listed_bundle_member(name):
         "devbench/analysis/assets/plotly-strict.min.js.gz",
         "devbench/analysis/assets/plotly-strict.LICENSE.txt",
         "devbench/analysis/assets/agentic-rna-v24-evaluation-protocol.md",
-        "devbench/analysis/assets/2026-11-04-workbench-compute-contracts.schema.json",
-        "devbench/analysis/assets/official-client-pins.json",
         "devbench/analysis/assets/owned-host-sentinel.txt",
         "devbench/analysis/assets/community-workflow/Dockerfile",
         "devbench/analysis/assets/community-workflow/README.md",

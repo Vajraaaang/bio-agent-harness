@@ -509,7 +509,7 @@ def _check_matrix_reader(path, matrix, reader):
                 offset += 1
         interpretation = reader["measurement_interpretation"]
         if interpretation is not None and interpretation["mode"] == "auto":
-            from devharness_server.normalization import expression_summary
+            from rna_kernels.normalization import expression_summary
 
             if expression_summary(store)["data_type"] != interpretation["data_type"]:
                 raise ValueError(

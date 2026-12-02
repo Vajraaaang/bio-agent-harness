@@ -394,7 +394,7 @@ def _material_hashes(workspace, rid, plan, result):
     run_root = workspace / "runs" / rid
     operation = plan["operation"]
     if operation == "shared_motor_umap":
-        from .plugin_motor_umap import _ARTIFACTS
+        from examples.motor_programs.umap import _ARTIFACTS
 
         claims = result["artifacts"]
         if set(claims) != set(_ARTIFACTS):

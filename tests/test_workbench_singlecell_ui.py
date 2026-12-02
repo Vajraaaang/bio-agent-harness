@@ -38,7 +38,6 @@ def trial_helpers(monkeypatch):
     ns = SimpleNamespace(
         validate_singlecell_trial_request=validate, load_singlecell_trial_request=load,
         bind_singlecell_trial=bind)
-    monkeypatch.setitem(sys.modules, 'devbench.analysis.workbench_singlecell', ns)
     monkeypatch.setitem(sys.modules, 'devbench.platform.workbench_singlecell', ns)
     monkeypatch.setattr(workbench_ui.WorkbenchService, '_runtime_identity', staticmethod(lambda: {'synthetic_test': True}))
     return calls
@@ -192,7 +191,8 @@ def test_bound_trial_can_configure_its_registered_runtime_without_starting_work(
         configured.append((binding, options))
         return runtime
 
-    sys.modules['devbench.analysis.workbench_singlecell'].make_singlecell_scientific_runtime = factory
+    sc_mod = sys.modules["devbench.platform.workbench_singlecell"]
+    sc_mod.make_singlecell_scientific_runtime = factory
     app = workbench_ui.WorkbenchService(root / 'workspace', [inputs], enable_scientific=True,
         singlecell_trial_binding={'question': 'Exact'}, method_selector=selector)
     try:

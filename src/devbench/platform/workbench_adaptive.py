@@ -1523,8 +1523,9 @@ def _studio_readback(app, binding, flow, plan, revision) -> dict[str, Any]:
 
 
 def _offline_plugin_results(app, session_id):
+    from examples.motor_programs.umap import studio_view
+
     from .plugin_graph_studio import studio_view as private_workflow_view
-    from .plugin_motor_umap import studio_view
     from .workbench_local_analysis import local_analysis_view
     from .workbench_retained_comparison import local_comparison_view
 

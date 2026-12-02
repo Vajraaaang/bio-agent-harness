@@ -1819,7 +1819,7 @@ def _normalized(data, diagnostics):
             "count_conversion": False,
         }
         return data.expression
-    from devharness_server.normalization import median_ratio_factors
+    from rna_kernels.normalization import median_ratio_factors
 
     factors, normalization = median_ratio_factors(data.expression, data.gene_ids)
     diagnostics["normalization"] = normalization
@@ -2870,7 +2870,7 @@ def _observation_robustness(data, targets, settings, diagnostics):
             view, targets, "temporal", settings, diagnostics
         )
     else:
-        from devharness_server.normalization import median_ratio_factors
+        from rna_kernels.normalization import median_ratio_factors
 
         corrected_factors, factor_details = median_ratio_factors(
             view.expression * np.exp2(corrections), view.gene_ids

@@ -176,9 +176,7 @@ def _runtime_identity(tool_name=None):
         if tool_name != "bulk_condition_contrast":
             owners += (
                 "devbench/analysis/__init__.py",
-                "devbench/analysis/scrna_population_contract.py",
                 "devbench/core/population_contract.py",
-                "devbench/analysis/scrna_population_analysis.py",
                 "devbench/platform/__init__.py",
                 "devbench/platform/scrna_population_analysis.py",
                 "devbench/analysis/workbench_inputs.py",

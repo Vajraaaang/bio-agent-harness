@@ -111,7 +111,7 @@ def test_constant_genes_do_not_claim_simulated_reference_or_informative_test(tmp
 
 
 def test_mc_counts_refusal_precedes_dispersion_calibration(tmp_path, monkeypatch):
-    from devharness_server import normalization
+    from rna_kernels import normalization
     paths = case(tmp_path, counts=True)
     def forbidden(*args, **kwargs):
         raise AssertionError("Count calibration must not run in Gaussian MC mode")

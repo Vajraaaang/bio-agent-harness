@@ -11,11 +11,11 @@ from devharness_server._runtime_scope import require_coordinator_runtime
 
 def _run(anndata_path, specification, stage):
     require_coordinator_runtime()
-    from devbench.analysis.scrna_population_analysis import (
+    from devbench.core.population_contract import validate_population_spec
+    from devbench.platform.scrna_population_analysis import (
         bounded_result,
         run_population_analysis,
     )
-    from devbench.analysis.scrna_population_contract import validate_population_spec
 
     validated = validate_population_spec(specification)
     result, diagnostics = _supervise(

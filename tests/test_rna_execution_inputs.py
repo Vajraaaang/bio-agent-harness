@@ -350,7 +350,7 @@ def test_actual_auto_reader_refuses_conflicting_declared_hdf5_representation(tmp
     import numpy as np
 
     from devharness_core.storage import ChunkedExpressionStore
-    from devharness_server.normalization import expression_summary
+    from rna_kernels.normalization import expression_summary
     matrix = {"gene_ids": ["g1", "g2"], "sample_ids": ["s1", "s2", "s3", "s4"],
               "matrix": [[numeric_type(value) for value in row] for row in ([1, 2, 3, 4], [4, 3, 2, 1])]}
     consumer_input = tmp_path / "actual-auto-reader.h5"

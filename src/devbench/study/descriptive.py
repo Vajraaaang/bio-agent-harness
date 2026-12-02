@@ -343,7 +343,7 @@ def _normalization(store, rows, family, measurement_type, np):
         "transformation": "none",
     }
     if measurement_type == "raw_counts":
-        from devharness_server.normalization import median_ratio_factors
+        from rna_kernels.normalization import median_ratio_factors
 
         panel = np.empty(store.shape, dtype=float)
         offset = 0

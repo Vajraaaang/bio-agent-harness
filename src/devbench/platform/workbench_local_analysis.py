@@ -13,8 +13,9 @@ from devbench.analysis.checkpoints import atomic_json
 from devbench.core._files import read_bounded_file
 from devbench.core._hashing import decode_receipt_json
 
+from examples.motor_programs.umap import _studio_receipt, _studio_record
+
 from .plugin_jobs import digest
-from .plugin_motor_umap import _studio_receipt, _studio_record
 from .workbench_ui_projection import _publication_hashes
 
 _ID = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{32}$")]

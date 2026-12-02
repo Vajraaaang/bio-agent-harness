@@ -10,7 +10,7 @@ def test_required_workflow_controllers_are_in_enforcement_custody():
         "devbench/analysis/workflow_state.py",
         "devbench/analysis/langgraph_workflow.py",
         "devbench/analysis/langgraph_investigations.py",
-        "devbench/analysis/scientific_workspace.py",
+        "devbench/platform/scientific_workspace.py",
         "devbench/analysis/method_planner_cli.py",
         "devbench/analysis/workflow_science.py",
         "devbench/analysis/workflow_discovery.py",

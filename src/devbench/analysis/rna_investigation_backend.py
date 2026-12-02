@@ -264,9 +264,7 @@ class AuditedInvestigationBackend:
         source_root = _canonical(PROJECT_ROOT)
         if any(not Path(path).is_relative_to(source_root) for path in origins.values()):
             raise ValueError("Backend source module origin is outside the assigned workspace")
-        assets = ("agentic-rna-v24-evaluation-protocol.md",
-                  "2026-11-04-workbench-compute-contracts.schema.json",
-                  "official-client-pins.json", "owned-host-sentinel.txt")
+        assets = ("agentic-rna-v24-evaluation-protocol.md", "owned-host-sentinel.txt")
         resources = [ANALYSIS_ASSETS / name for name in assets]
         drivers = package_root(PROJECT_ROOT, "devharness_server") / "r"
         resources.extend(drivers / driver for driver in ("erql_1_2.R", "erql_1_3.R"))

@@ -9,7 +9,7 @@ import pytest
 
 from devbench.engine.workflow_operations import OperationBlocked
 from examples.motor_programs import code as code_backend
-from devbench.platform import plugin_motor_umap as motor
+from examples.motor_programs import umap as motor
 from devbench.platform.plugin_jobs import digest
 
 

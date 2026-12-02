@@ -29,7 +29,7 @@ def test_shared_umap_routes_require_offline_studio(workspace_tmp_path, monkeypat
         return img_bytes, "image/png", "shared_motor_umap.png"
 
     monkeypatch.setitem(
-        sys.modules, "devbench.platform.plugin_motor_umap",
+        sys.modules, "examples.motor_programs.umap",
         SimpleNamespace(studio_launch=launch, studio_artifact=artifact),
     )
     route = f"/api/scientific/adaptive/{sid}/motor-umap"
@@ -77,7 +77,7 @@ def test_plotly_frame_scope(workspace_tmp_path, monkeypatch):
         return theme.encode(), "chart-test-nonce"
 
     monkeypatch.setitem(
-        sys.modules, "devbench.platform.plugin_motor_umap",
+        sys.modules, "examples.motor_programs.umap",
         SimpleNamespace(studio_artifact=artifact),
     )
     monkeypatch.setitem(

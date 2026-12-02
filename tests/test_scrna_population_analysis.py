@@ -76,7 +76,7 @@ def fixture(tmp_path, *, layout="csr", absent=False, bad=None, cells_per_profile
 
 def engine():
     try:
-        return importlib.import_module("devbench.analysis.scrna_population_analysis")
+        return importlib.import_module("devbench.platform.scrna_population_analysis")
     except ModuleNotFoundError:
         pytest.fail("The supplied-population analysis engine is not implemented")
 

@@ -27,7 +27,7 @@ def check_paired_model():
     kernels = package_root(PROJECT_ROOT, "rna_kernels")
     files = [PACKAGE_ROOT / name for name in devbench_files]
     files.extend(server / name for name in (
-        "tools_bulk.py", "normalization.py", "tools_stat.py", "dispatcher.py",
+        "tools_bulk.py", "tools_stat.py", "dispatcher.py",
     ))
     files.append(core / "units.py")
     files.extend(sorted(kernels.glob("*.py")))

@@ -70,7 +70,7 @@ def request_fixture(tmp_path):
 
 
 def api():
-    from devbench.analysis import workbench_singlecell
+    from devbench.platform import workbench_singlecell
 
     return workbench_singlecell
 
@@ -696,7 +696,7 @@ def test_compact_singlecell_projection_keeps_full_family_ref_and_bounded_preview
 def test_prefit_review_projection_contains_verified_material_without_count_matrix(
     tmp_path,
 ):
-    from devbench.analysis.scrna_population_analysis import run_population_analysis
+    from devbench.platform.scrna_population_analysis import run_population_analysis
     from tests.test_scrna_population_analysis import fixture
 
     path, spec, _, _ = fixture(tmp_path)
@@ -1062,8 +1062,8 @@ def test_native_graph_runs_registered_tools_through_real_review_adapter(
         assert availability["source"]["artifact_id"] == descriptor["artifact_id"]
         assert availability["source"]["sha256"] == descriptor["sha256"]
         assert app.scientific.store().list("result_version") == []
-        from devbench.analysis import scrna_population_analysis
         from devbench.analysis.bulk_plot_service import scientific_bulk_workspace
+        from devbench.platform import scrna_population_analysis
 
         with monkeypatch.context() as context:
             context.setattr(

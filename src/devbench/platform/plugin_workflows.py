@@ -2948,7 +2948,7 @@ class Plugin:
         )
 
         if isinstance(args, _SharedMotorUMAPPlan):
-            from .plugin_motor_umap import plan_shared_motor_umap
+            from examples.motor_programs.umap import plan_shared_motor_umap
 
             return plan_shared_motor_umap(self, args)
         if isinstance(args, _MotorProgramComparisonPlan):
@@ -4362,8 +4362,12 @@ def run_frozen_plan(jobs: JobStore, rid: str, plan: dict[str, Any]) -> dict[str,
         # A legacy approval never authorized the registered graph implementation.
         raise OperationBlocked("plugin_graph_replan_required")
     if plan["operation"] == "shared_motor_umap":
+        from examples.motor_programs.umap import (
+            _check_scope,
+            run_shared_motor_umap_plan,
+        )
+
         from .plugin_graph import run_registered_plugin_step
-        from .plugin_motor_umap import _check_scope, run_shared_motor_umap_plan
 
         result = run_registered_plugin_step(
             jobs,

@@ -418,7 +418,7 @@ def _fit_options(
 
 
 def _fit_gene_page(store, genes, genome_wide, gene_offset, gene_limit):
-    from devharness_server.normalization import MAX_BLOCK_BYTES
+    from rna_kernels.normalization import MAX_BLOCK_BYTES
 
     if not genome_wide:
         return genes, None
@@ -618,7 +618,7 @@ def _temporal_expression(
     dict[str, str],
     np.ndarray | None,
 ]:
-    from devharness_server.normalization import (
+    from rna_kernels.normalization import (
         MAX_BLOCK_BYTES,
         calibrate_count_family,
         calibrate_counts,
@@ -1286,7 +1286,7 @@ def _fit_worker(
     gene_limit=100,
     selection_provenance=None,
 ) -> dict:
-    from devharness_server.normalization import (
+    from rna_kernels.normalization import (
         MIN_NORMALIZED_MEAN_COUNT,
         expression_summary,
     )
@@ -1591,7 +1591,7 @@ def _batch_metadata(path, time_col, batch_col, condition_col):
 
 
 def _batch_design(metadata, temporal, batch_col, condition_col):
-    from devharness_server.normalization import MAX_PANEL_BYTES
+    from rna_kernels.normalization import MAX_PANEL_BYTES
 
     batch_term = _batch_factor(metadata, batch_col, "batch")
     base_formula = "1"
@@ -1678,7 +1678,7 @@ def _batch_effects_worker(
     data_type="auto",
     layer=None,
 ):
-    from devharness_server.normalization import (
+    from rna_kernels.normalization import (
         calibration_panel,
         expression_summary,
         median_ratio_factors,

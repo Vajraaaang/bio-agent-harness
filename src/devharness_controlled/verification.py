@@ -173,7 +173,7 @@ def _check_environment(plan, evidence):
         "devharness_core/watchdog.py",
         "devharness_core/stages.py",
         "devharness_server/tools_stat.py",
-        "devharness_server/normalization.py",
+        "rna_kernels/normalization.py",
     }
     _require(
         type(source) is dict and required <= set(source) and len(source) <= 512,

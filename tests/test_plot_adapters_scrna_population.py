@@ -5,9 +5,9 @@ import json
 
 import pytest
 
-from devbench.analysis.scrna_population_contract import content_sha256, validate_population_spec
 from devbench.analysis.scientific_plot_sources import prepare_plot_input_from_saved
 from devbench.analysis.scientific_plot_suite import prepare_scientific_plot_workspace
+from devbench.core.population_contract import content_sha256, validate_population_spec
 
 
 SOURCE = {"sha256": "a" * 64, "run_id": "synthetic-prefit-run", "kind": "synthetic",

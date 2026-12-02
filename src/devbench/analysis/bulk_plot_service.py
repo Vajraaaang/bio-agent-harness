@@ -673,13 +673,14 @@ def audit_public_scientific_workspace(
 
 
 def _verify_population_producer(result, source_details):
+    from devbench.core.population_contract import TOOL_NAMES
+
     from .plot_adapters_scrna_population import (
         CAPABILITIES as POPULATION_CAPABILITIES,
     )
     from .plot_adapters_scrna_population import (
         FORMATS as POPULATION_FORMATS,
     )
-    from .scrna_population_contract import TOOL_NAMES
 
     format_name = result.get("format") if isinstance(result, dict) else None
     requests = (
@@ -871,9 +872,8 @@ def _bulk_publication_guard(scientific):
 
 
 def _population_run_receipt(scientific, methods, run_id, run, versions):
+    from devbench.core.population_contract import TOOL_NAMES, specification_sha256
     from devbench.platform.scrna_population_admission import CONTRAST, PARQUET_CONTRAST
-
-    from .scrna_population_contract import TOOL_NAMES, specification_sha256
 
     method = (
         methods.method(run["method_version_id"]) if run.get("method_version_id") else {}

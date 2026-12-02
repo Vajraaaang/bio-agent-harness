@@ -38,7 +38,7 @@ def main(argv=None):
     os.environ["NUMBA_THREADING_LAYER"] = "workqueue"
 
     from devbench.core._files import hash_bounded_file
-    from devbench.platform.plugin_motor_umap import _require_runtime
+    from examples.motor_programs.umap import _require_runtime
 
     _require_runtime(RECORD["runtime"])
     sources = []
