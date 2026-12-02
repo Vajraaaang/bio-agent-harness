@@ -807,6 +807,8 @@ class WorkbenchService:
                         ".service.lock",
                         ".devbench-daemon",
                         "runs",
+                        "research-packages",
+                        "joint-releases",
                     }
                     or path.is_symlink()
                     for path in self.workspace.iterdir()

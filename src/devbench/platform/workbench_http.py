@@ -1658,8 +1658,28 @@ class _WorkbenchHandler:
             return self._publication_bytes(
                 content, "image/png", None, source_sha256=sha256
             )
+        cp_figure = re.fullmatch(
+            r"/api/scientific/adaptive/([0-9a-f]{32})/control-plane/figure/"
+            r"([0-9a-f]{32})/([0-9a-f]{64})\.png",
+            path,
+        )
+        if cp_figure is not None:
+            from .control_plane_studio import control_plane_figure_png
+
+            session_id, run_id, sha256 = cp_figure.groups()
+            content, local_graph = control_plane_figure_png(
+                request.app, session_id, run_id, sha256
+            )
+            if local_graph:
+                return self._local_graph_presentation_bytes(
+                    content, "image/png", None, source_sha256=sha256
+                )
+            return self._publication_bytes(
+                content, "image/png", None, source_sha256=sha256
+            )
         package = re.fullmatch(
-            r"/api/scientific/adaptive/([0-9a-f]{32})/package/([0-9a-f]{32})/zip",
+            r"/api/scientific/adaptive/([0-9a-f]{32})/package/"
+            r"([0-9a-f]{32}(?:[0-9a-f]{32})?)/zip",
             path,
         )
         if package is None:
@@ -1684,16 +1704,27 @@ class _WorkbenchHandler:
         theme, _ = _plotly_options(request.target.query)
         local_graph = False
         if receipt is not None:
+            from .control_plane_studio import control_plane_receipt_plotly
             from .workbench_receipt_plots import receipt_plotly
 
             session_id, run_id, index, identity = receipt.groups()
-            figure, checksum = receipt_plotly(
+            cp_plot = control_plane_receipt_plotly(
                 request.app,
                 session_id,
                 run_id,
                 int(index),
                 identity,
             )
+            if cp_plot is not None:
+                figure, checksum, local_graph = cp_plot
+            else:
+                figure, checksum = receipt_plotly(
+                    request.app,
+                    session_id,
+                    run_id,
+                    int(index),
+                    identity,
+                )
         elif frame is not None and frame[2] == "motor-umap":
             session_id, _, checksum = frame.groups()
             (coordinates, _, _), local_graph = _motor_figure_artifact(
@@ -1739,12 +1770,17 @@ class _WorkbenchHandler:
                 "shared_motor_umap",
                 "private_workflow",
                 "local_analysis",
+                "control_plane",
             )
             if key in view
         }
         if app.offline_only is not True:
             studio.pop("private_workflow", None)
             studio.pop("local_analysis", None)
+            if isinstance(studio.get("control_plane"), dict) and studio[
+                "control_plane"
+            ].get("private"):
+                studio.pop("control_plane", None)
         projected = project_subject_metadata(
             app,
             view,

@@ -748,9 +748,9 @@
   }
   function mountAdaptivePanel({host, request, document = root.document, onModeChange,
     requestFigure, download, taskCentered = false, onActivity, onSettled, onView, onResearch,
-    onMotorFigures}) {
+    onMotorFigures, onNavigate}) {
     let session = null, generation = 0, view = null, readOnly = false, submitting = false, scope = null;
-    let allowOfflineApproval = false;
+    let allowOfflineApproval = false, projectReadOnly = false;
     let cancelling = false, cancelNotice = null, liveStatus = null, imageURL = null;
     let ledgerOpen = false, activityNotice = null, aimId = null, pluginTimer = null;
     const lineageState = {};
@@ -792,8 +792,12 @@
       const plans = view?.private_workflow?.plans;
       return Array.isArray(plans) ? plans : [];
     }
+    function controlPlanePlans() {
+      const plans = view?.control_plane?.plans;
+      return Array.isArray(plans) ? plans : [];
+    }
     function pluginWorkflowActive() {
-      return [view?.shared_motor_umap, ...offlinePlans()].some(plan =>
+      return [view?.shared_motor_umap, ...offlinePlans(), ...controlPlanePlans()].some(plan =>
         ['queued', 'running'].includes(plan?.status));
     }
     function pollPluginWorkflows() {
@@ -861,6 +865,34 @@
       if (view !== displayedView || (readOnly && !allowOfflineApproval) || submitting ||
           plan?.status !== 'awaiting_review' || plan.can_run !== true)
         throw new Error('Refresh Workflows to review the current plan.');
+      return launchReviewedPlan('/plugin-execute', plan);
+    }
+    async function approveControlPlan(reviewed, displayedView) {
+      const plan = controlPlanePlans().find(item => item?.plan_id === reviewed.plan_id &&
+        item.plan_sha256 === reviewed.plan_sha256);
+      if (view !== displayedView || projectReadOnly || submitting ||
+          plan?.status !== 'awaiting_review' || plan.can_approve !== true)
+        throw new Error('Refresh Plan & run to review the current plan.');
+      const expected = session, requestScope = scope;
+      submitting = true;
+      try {
+        await request('/api/approve', {
+          session_id: expected,
+          plan_id: plan.plan_id,
+          plan_sha256: plan.plan_sha256,
+          rationale: 'Approved frozen plan in Companion Studio',
+        });
+        if (session === expected && scope === requestScope) await load();
+      } finally {
+        if (session === expected && scope === requestScope) submitting = false;
+      }
+    }
+    async function launchControlPlan(reviewed, displayedView) {
+      const plan = controlPlanePlans().find(item => item?.plan_id === reviewed.plan_id &&
+        item.plan_sha256 === reviewed.plan_sha256);
+      if (view !== displayedView || projectReadOnly || submitting ||
+          !['awaiting_review', 'approved'].includes(plan?.status) || plan.can_run !== true)
+        throw new Error('Refresh Plan & run to review the current plan.');
       return launchReviewedPlan('/plugin-execute', plan);
     }
     async function act(name, data, model, openModel = false, operator = null) {
@@ -1030,6 +1062,20 @@
       host.hidden = session === null || view?.mode === 'serial';
       if (host.hidden) return;
       const displayedView = view;
+      if (displayedView?.control_plane && root.WorkbenchStudio?.controlPlaneWorkflow) {
+        const rendered = root.WorkbenchStudio.controlPlaneWorkflow(host, displayedView, {
+          readOnly: projectReadOnly,
+          approve: plan => approveControlPlan(plan, displayedView),
+          launch: plan => launchControlPlan(plan, displayedView),
+          navigate: onNavigate || onMotorFigures,
+        });
+        if (rendered) {
+          liveStatus = make('p', '', 'message');
+          liveStatus.setAttribute('role', 'status');
+          host.append(liveStatus);
+          return;
+        }
+      }
       const localWorkflow = root.WorkbenchStudio?.privateWorkflow?.(host, displayedView, {
         readOnly: readOnly && !allowOfflineApproval,
         launch: plan => launchPrivatePlan(plan, displayedView),
@@ -1264,12 +1310,16 @@
     }
     async function select(identity, options = {}) {
       const next = /^[0-9a-f]{32}$/.test(text(identity)) ? identity : null;
+      const nextProjectReadOnly = options.projectReadOnly === undefined
+        ? options.readOnly === true : options.projectReadOnly === true;
       if (session === next && readOnly === (options.readOnly === true) &&
           allowOfflineApproval === (options.allowOfflineApproval === true) &&
+          projectReadOnly === nextProjectReadOnly &&
           scope === (options.scope || null) && aimId === (options.aimId || null)) return;
       session = next;
       readOnly = options.readOnly === true;
       allowOfflineApproval = options.allowOfflineApproval === true;
+      projectReadOnly = nextProjectReadOnly;
       scope = options.scope || null;
       aimId = options.aimId || null;
       research?.select(null, {scope, readOnly, revision: null});

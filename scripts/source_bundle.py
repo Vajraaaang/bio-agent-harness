@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 
 # Room for separately packaged kernel and validation modules. Byte limits still apply.
 SOURCE_BUNDLE_MAX_FILES = 864
-SOURCE_BUNDLE_MAX_BYTES = 18_000_000
+SOURCE_BUNDLE_MAX_BYTES = 19_000_000
 _SRC_PACKAGES = (
     "devbench",
     "devbench_engine",
