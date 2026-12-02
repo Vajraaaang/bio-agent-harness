@@ -899,3 +899,31 @@ button.lineage-node {
   border-radius: 5px;
   font-size: 11px;
 }
+.studio-cp-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-block: 6px 10px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.studio-cp-blocker {
+  padding: 8px 10px;
+  border-inline-start: 2px solid var(--ink);
+  background: var(--raised);
+}
+.studio-cp-source {
+  max-block-size: 24rem;
+  overflow: auto;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--raised);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.studio-cp-source:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}

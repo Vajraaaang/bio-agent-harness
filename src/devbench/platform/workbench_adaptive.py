@@ -450,6 +450,8 @@ def _catalog_plugin_plans(workspace: Path) -> dict[str, dict[str, Any]]:
                 plan = JobStore._plan(row)
             except (OperationBlocked, KeyError, ValueError):
                 continue
+            if plan.get("format") == "devbench.control-plan/1":
+                continue
             statuses = db.execute(
                 "SELECT status, count(*), max(updated_at) FROM plugin_runs "
                 "WHERE session_id=? GROUP BY status",
@@ -562,37 +564,43 @@ def _catalog_entry(
 
 def adaptive_session_catalog(app) -> dict[str, Any]:
     """List bounded local sessions that have an authoritative adaptive lineage."""
+    from .control_plane_studio import control_plane_session_catalog
+
+    control_entries = control_plane_session_catalog(app)
+    by_id: dict[str, dict[str, Any]] = {
+        entry["session_id"]: entry for entry in control_entries
+    }
     ledger = app.scientific.open_workflow_ledger()
-    if ledger is None or not app.scientific.initialized():
-        return {"sessions": []}
-    try:
-        _ = ledger.scientific
-    except OperationBlocked as error:
-        if error.state != "scientific_authority_unavailable":
-            raise
-        return {"sessions": []}
-    try:
-        plugins = _catalog_plugin_plans(app.workspace)
-    except (PermissionError, sqlite3.DatabaseError):
-        plugins = {}
-    studios = ledger._read(
-        lambda db: db.execute(
-            "SELECT lineage_id FROM scientific_records WHERE kind='adaptive_event' "
-            "GROUP BY lineage_id ORDER BY max(rowid) DESC LIMIT ?",
-            (_SESSION_LIMIT,),
-        ).fetchall()
-    )
-    package_ids = _package_ids(app.workspace) if plugins else []
-    sessions = []
-    for sid in dict.fromkeys([*plugins, *(row[0] for row in studios)]):
-        if _SESSION_ID.fullmatch(sid) is None:
-            continue
+    if ledger is not None and app.scientific.initialized():
         try:
-            sessions.append(
-                _catalog_entry(app, ledger, sid, plugins.get(sid), package_ids)
+            _ = ledger.scientific
+        except OperationBlocked as error:
+            if error.state != "scientific_authority_unavailable":
+                raise
+        else:
+            try:
+                plugins = _catalog_plugin_plans(app.workspace)
+            except (PermissionError, sqlite3.DatabaseError):
+                plugins = {}
+            studios = ledger._read(
+                lambda db: db.execute(
+                    "SELECT lineage_id FROM scientific_records "
+                    "WHERE kind='adaptive_event' "
+                    "GROUP BY lineage_id ORDER BY max(rowid) DESC LIMIT ?",
+                    (_SESSION_LIMIT,),
+                ).fetchall()
             )
-        except (KeyError, OperationBlocked, PermissionError, ValueError):
-            continue
+            package_ids = _package_ids(app.workspace) if plugins else []
+            for sid in dict.fromkeys([*plugins, *(row[0] for row in studios)]):
+                if _SESSION_ID.fullmatch(sid) is None or sid in by_id:
+                    continue
+                try:
+                    by_id[sid] = _catalog_entry(
+                        app, ledger, sid, plugins.get(sid), package_ids
+                    )
+                except (KeyError, OperationBlocked, PermissionError, ValueError):
+                    continue
+    sessions = list(by_id.values())
     sessions.sort(key=lambda row: row["updated_at"], reverse=True)
     return {"sessions": sessions[:_SESSION_LIMIT]}
 
@@ -607,6 +615,14 @@ def _require_package_disclosure(binding: WorkbenchAdaptiveBinding, ledger) -> No
 
 def adaptive_package_archive(app, session_id: str, package_id: str) -> bytes:
     """Recheck current lineage, disclosure and package members before sending bytes."""
+    from .control_plane_studio import (
+        control_plane_package_archive,
+        is_control_plane_session,
+    )
+
+    if len(package_id) == 64 and is_control_plane_session(app, session_id):
+        return control_plane_package_archive(app, session_id, package_id)
+
     from devbench.engine.partition_authority import embargoed
 
     from .plugin_jobs import JobStore
@@ -1358,6 +1374,18 @@ def adaptive_view(app, session_id, *, cursor=None):
 
 def _adaptive_view_once(app, session_id, *, cursor):
     from devbench.analysis.rna_investigation_projection import project_adaptive_dag
+
+    from .control_plane_studio import (
+        control_plane_adaptive_view,
+        is_control_plane_session,
+    )
+
+    if is_control_plane_session(app, session_id):
+        if cursor is not None:
+            raise ValueError(
+                "Adaptive cursor is unsupported for control-plane sessions"
+            )
+        return control_plane_adaptive_view(app, session_id)
 
     scientific = app.scientific
     scientific._plan(session_id)

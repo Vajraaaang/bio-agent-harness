@@ -444,6 +444,8 @@
 
   function handoffView(tab, view) {
     if (tab !== 'workflows' || !view.plugin_linked) return tab;
+    if (asList(view.control_plane?.plans).some(plan =>
+        ['awaiting_review', 'approved', 'blocked', 'queued', 'running'].includes(plan.status))) return tab;
     if (privatePlans(view).some(plan =>
         ['awaiting_review', 'blocked', 'queued', 'running'].includes(plan.status))) return tab;
     return retainedFigures(view).length || (
@@ -527,9 +529,10 @@
   }
 
   const workflowStatus = {
-    awaiting_review: 'Awaiting local approval', queued: 'Queued', running: 'Running',
+    awaiting_review: 'Awaiting local approval', approved: 'Approved',
+    queued: 'Queued', running: 'Running',
     completed: 'Completed', failed: 'Failed', interrupted: 'Interrupted',
-    blocked: 'Blocked', unavailable: 'Unavailable',
+    cancelled: 'Cancelled', blocked: 'Blocked', unavailable: 'Unavailable',
   };
   const motorProgress = {
     verifying_inputs: 'Verifying the three frozen input files.',
@@ -787,6 +790,260 @@
       localApproval(panel, 'Approve and run', () => launch(plan), 'Studio could not start the plan.');
     }
     return plans.length > 0 || Boolean(inputs.length && !readOnly && freeze);
+  }
+
+  function controlPlaneCodeBlock(source, ariaLabel) {
+    const pre = node('pre');
+    pre.className = 'studio-cp-source';
+    pre.setAttribute('role', 'region');
+    pre.setAttribute('aria-label', ariaLabel);
+    pre.tabIndex = 0;
+    pre.append(node('code', source));
+    return pre;
+  }
+
+  function controlPlaneWorkflow(host, view, {readOnly, approve, launch, navigate} = {}) {
+    const cp = view?.control_plane;
+    if (!cp || typeof cp !== 'object') return false;
+    const summary = section(host, 'Governed MCP session');
+    const meta = node('div');
+    meta.className = 'studio-cp-meta';
+    meta.append(pill(cp.private ? 'private' : 'public', humanize(cp.classification || 'public')));
+    if (typeof cp.epistemic_state === 'string' && cp.epistemic_state)
+      meta.append(pill('recorded', 'State ' + cp.epistemic_state));
+    if (Number.isInteger(view.revision))
+      meta.append(pill('recorded', 'Revision ' + view.revision));
+    meta.append(pill('recorded', 'Clinical release disabled'));
+    summary.append(meta);
+    const admittedInputs = asList(cp.inputs);
+    if (admittedInputs.length) {
+      const rows = admittedInputs.map(item => [
+        item.name || item.artifact_id || 'Input',
+        item.format || '—',
+        humanize(item.kind || ''),
+        Number.isSafeInteger(item.observations) ? item.observations : '—',
+        Number.isSafeInteger(item.features) ? item.features : '—',
+        item.sha256 || '—',
+      ]);
+      summary.append(disclosure(`Admitted inputs (${admittedInputs.length})`,
+        tableView(['Input', 'Format', 'Kind', 'Observations', 'Features', 'SHA-256'], rows, 'Admitted inputs')));
+    }
+    const aims = asList(cp.aims);
+    if (aims.length) {
+      summary.append(disclosure(`Research aims (${aims.length})`, tableView(
+        ['Aim', 'Status', 'Epistemic state', 'Claim tier'],
+        aims.map(aim => [aim.question || aim.aim_id, humanize(aim.status || ''),
+          aim.epistemic_state || '—', humanize(aim.claim_tier || '—')]),
+        'Research aims',
+      )));
+    }
+    for (const hold of asList(view.open_review_holds)) {
+      summary.append(node('p', 'Open review hold: ' + asList(hold.scope).join(' · ')));
+    }
+    const plans = asList(cp.plans);
+    if (!plans.length) {
+      section(host, 'Frozen plans').append(node('p', 'No frozen analysis plans have been recorded for this session yet.'));
+      return true;
+    }
+    const activeStates = new Set(['awaiting_review', 'approved', 'queued', 'running', 'blocked']);
+    const ordered = [
+      ...plans.filter(plan => activeStates.has(plan?.status)),
+      ...plans.filter(plan => !activeStates.has(plan?.status)),
+    ];
+    for (const plan of ordered) {
+      const opLabel = humanize(plan.operation || 'Frozen plan');
+      const heading = opLabel.charAt(0).toUpperCase() + opLabel.slice(1) +
+        (plan.plan_id ? ' · ' + String(plan.plan_id).slice(0, 8) : '');
+      const panel = section(host, heading);
+      const stateRow = node('div');
+      stateRow.className = 'studio-cp-meta';
+      stateRow.append(pill(plan.status, workflowStatus[plan.status] || humanize(plan.status)));
+      const subtitleParts = [
+        plan.execution_lane && humanize(plan.execution_lane),
+        plan.epistemic_purpose && humanize(plan.epistemic_purpose),
+        plan.branch_id && 'branch ' + plan.branch_id,
+      ].filter(Boolean);
+      if (subtitleParts.length) stateRow.append(node('span', subtitleParts.join(' · ')));
+      panel.append(stateRow);
+      if (typeof plan.objective === 'string' && plan.objective)
+        panel.append(node('p', plan.objective));
+      if (plan.blocker || plan.error) {
+        const notice = node('p', 'Blocked: ' + humanize(plan.blocker || plan.error));
+        notice.className = 'studio-cp-blocker';
+        panel.append(notice);
+      }
+      if (plan.approval && typeof plan.approval === 'object') {
+        panel.append(node('p', 'Approved via ' + humanize(plan.approval.surface || 'studio') +
+          (plan.approval.actor_id ? ' by ' + plan.approval.actor_id : '') + '.'));
+      }
+      if (['awaiting_review', 'approved'].includes(plan.status)) {
+        const actions = node('div');
+        actions.className = 'studio-result-actions';
+        const feedback = node('p');
+        feedback.setAttribute('role', 'status');
+        const controls = [];
+        const runAction = async (pendingText, action, fallbackError) => {
+          for (const control of controls) control.disabled = true;
+          feedback.textContent = pendingText;
+          try {
+            await action();
+          } catch (error) {
+            feedback.textContent = error?.message || fallbackError;
+            for (const control of controls) control.disabled = false;
+          }
+        };
+        if (readOnly) {
+          panel.append(node('p', 'This workspace is read-only; approval and execution are unavailable.'));
+        } else if (plan.status === 'awaiting_review') {
+          if (plan.can_run === true && launch) {
+            const approveRun = button('Approve and run', () => runAction(
+              'Approving and starting run…', () => launch(plan), 'Studio could not approve and start the plan.',
+            ));
+            approveRun.className = '';
+            approveRun.dataset.primary = 'true';
+            approveRun.dataset.planId = plan.plan_id;
+            controls.push(approveRun);
+            actions.append(approveRun);
+          }
+          if (plan.can_approve === true && approve) {
+            const approveOnly = button(plan.can_run === true && launch ? 'Approve only' : 'Approve plan', () => runAction(
+              'Recording approval…', () => approve(plan), 'Studio could not record approval for the plan.',
+            ));
+            approveOnly.dataset.planId = plan.plan_id;
+            controls.push(approveOnly);
+            actions.append(approveOnly);
+          }
+          if (actions.children.length) {
+            panel.append(actions, feedback);
+          } else {
+            panel.append(node('p', plan.blocker
+              ? 'Resolve ' + humanize(plan.blocker) + ' before running.'
+              : 'Approval or local execution is unavailable in this Studio session.'));
+          }
+        } else if (plan.status === 'approved') {
+          if (plan.can_run === true && launch) {
+            const start = button('Run approved plan', () => runAction(
+              'Starting approved plan…', () => launch(plan), 'Studio could not start the approved plan.',
+            ));
+            start.className = '';
+            start.dataset.primary = 'true';
+            start.dataset.planId = plan.plan_id;
+            controls.push(start);
+            actions.append(start);
+            panel.append(actions, feedback);
+          } else {
+            panel.append(node('p', 'Approved. Submit via submit_reviewed_run in Codex or enable local execution in Studio.'));
+          }
+        }
+      } else if (['queued', 'running'].includes(plan.status)) {
+        panel.append(node('p', plan.status === 'queued'
+          ? 'Queued for local worker execution. Studio refreshes automatically…'
+          : 'Running locally. Studio refreshes automatically…'));
+        if (plan.progress?.total > 0) {
+          const bar = node('progress');
+          bar.max = plan.progress.total;
+          bar.value = plan.progress.completed;
+          bar.setAttribute('aria-label', 'Run progress');
+          panel.append(bar);
+        }
+      }
+      const code = plan.exploratory_code;
+      if (code && typeof code.source_code === 'string' && code.source_code) {
+        const pre = controlPlaneCodeBlock(code.source_code, 'Frozen script source');
+        const toolbar = node('div');
+        toolbar.className = 'studio-result-actions';
+        toolbar.append(copyCode('Copy script', code.source_code, pre));
+        if (digest(code.script_sha256)) {
+          toolbar.append(digestButton('Script SHA-256', code.script_sha256, {
+            artifact_sha256: code.script_sha256, step_id: plan.operation, delivery_status: 'verified',
+          }));
+        }
+        const scriptPanel = disclosure(
+          `Frozen script source (${code.language || 'python'})`, toolbar, pre,
+        );
+        scriptPanel.open = ['awaiting_review', 'approved'].includes(plan.status);
+        panel.append(scriptPanel);
+      }
+      const details = disclosure('Frozen plan details');
+      const identityRows = [
+        ['Plan ID', plan.plan_id],
+        ['Plan SHA-256', plan.plan_sha256],
+      ];
+      if (plan.runtime_pin?.oci_image_digest)
+        identityRows.push(['Pinned OCI image', plan.runtime_pin.oci_image_digest]);
+      details.append(tableView(['Field', 'Value'], identityRows, 'Frozen plan identity'));
+      const planInputs = asList(plan.inputs);
+      if (planInputs.length) {
+        details.append(tableView(['Port', 'Input', 'Format', 'SHA-256'],
+          planInputs.map(item => [item.port || item.role, item.name, item.format || item.file_type || '—', item.sha256 || '—']),
+          'Frozen plan inputs'));
+      }
+      const expectedOutputs = asList(code?.expected_outputs);
+      if (expectedOutputs.length) {
+        details.append(tableView(['Port', 'Path', 'Kind'],
+          expectedOutputs.map(item => [item.port || '—', item.path || '—', item.kind || '—']),
+          'Expected outputs'));
+      }
+      const params = plan.kernel?.parameters || code?.parameters;
+      const paramEntries = Object.entries(params || {});
+      if (paramEntries.length) {
+        details.append(tableView(['Parameter', 'Value'],
+          paramEntries.map(([key, value]) => [humanize(key), typeof value === 'object' ? JSON.stringify(value) : value]),
+          'Frozen parameters'));
+      }
+      const deps = asList(plan.depends_on);
+      if (deps.length) {
+        details.append(tableView(['Prerequisite plan', 'Plan SHA-256'],
+          deps.map(item => [item.plan_id, item.plan_sha256]), 'Prerequisite plans'));
+      }
+      panel.append(details);
+      if (plan.status === 'completed' && plan.receipt) {
+        const receipt = plan.receipt;
+        const receiptFacts = [
+          ['Run ID', receipt.run_id],
+          ['Claim tier', humanize(receipt.claim_tier || 'L1_execution_verified')],
+          ['0 ≤ p ≤ q ≤ 1 check', humanize(receipt.probability_bounds_status || 'not_evaluated')],
+        ];
+        panel.append(tableView(['Receipt field', 'Verified value'], receiptFacts, 'Run receipt summary'));
+        const metricEntries = Object.entries(receipt.metrics || {})
+          .filter(([, value]) => Number.isFinite(value)).slice(0, 6);
+        if (metricEntries.length) {
+          panel.append(metricsView(metricEntries.map(([key, value]) => [humanize(key), value]), false));
+        }
+        const receiptActions = node('div');
+        receiptActions.className = 'studio-result-actions';
+        if (digest(receipt.receipt_sha256)) {
+          receiptActions.append(digestButton('Receipt SHA-256', receipt.receipt_sha256, {
+            receipt_sha256: receipt.receipt_sha256, step_id: plan.operation, delivery_status: 'verified',
+          }));
+        }
+        if (digest(receipt.replay_bundle_sha256)) {
+          receiptActions.append(digestButton('Replay bundle SHA-256', receipt.replay_bundle_sha256, {
+            artifact_sha256: receipt.replay_bundle_sha256, step_id: 'Replay bundle', delivery_status: 'verified',
+          }));
+        }
+        if (navigate && asList(receipt.figures).length) {
+          receiptActions.append(button('View figures', () => navigate('figures')));
+        }
+        if (navigate && asList(receipt.summary_tables).length) {
+          receiptActions.append(button('View findings', () => navigate('findings')));
+        }
+        if (receiptActions.children.length) panel.append(receiptActions);
+        const outputEntries = Object.entries(receipt.outputs || {});
+        if (outputEntries.length) {
+          panel.append(disclosure(`Verified outputs (${outputEntries.length})`, tableView(
+            ['Port', 'Kind', 'Format', 'Size (bytes)', 'SHA-256'],
+            outputEntries.map(([port, ref]) => [port, humanize(ref.kind || ''), ref.format || '—', ref.size_bytes, ref.sha256]),
+            'Verified run outputs',
+          )));
+        }
+        const limits = asList(receipt.limitations);
+        if (limits.length) {
+          panel.append(disclosure('Limitations', ...limits.map(note => node('p', note))));
+        }
+      }
+    }
+    return true;
   }
 
   function motorCompletedMethod(panel, workflow) {
@@ -1126,9 +1383,13 @@
       humanize(row.status), humanize(row.reason || row.warnings?.[0]), row.generation ?? row.run_id]);
     const completed = runs.filter(run => run.status === 'completed');
     const local = asList(options.localTables).filter(verifiedTable);
+    const aims = asList(options.thesis?.aims).length
+      ? asList(options.thesis?.aims) : asList(view.control_plane?.aims);
     return {plugin, runs, completed, steps, failureRows, sessionId: view.session_id,
       pluginLinked: view.plugin_linked === true,
-      packages: asList(view.packages), aims: asList(options.thesis?.aims),
+      controlPlane: view.control_plane_session === true,
+      controlPlaneData: view.control_plane || null,
+      packages: asList(view.packages), aims,
       tables: [...runTables(completed),
         ...local.map(table => ({table}))]};
   }
@@ -1234,6 +1495,24 @@
 
   function overview(host, data, options, animate) {
     const {packages, completed, failureRows, aims, tables} = data;
+    const pendingControlPlans = asList(data.controlPlaneData?.plans).filter(plan =>
+      ['awaiting_review', 'approved', 'queued', 'running'].includes(plan?.status));
+    if (pendingControlPlans.length) {
+      const pending = section(host, pendingControlPlans.some(p => p.status === 'awaiting_review')
+        ? 'Plan awaiting approval' : 'Active workflow');
+      const first = pendingControlPlans[0];
+      const opLabel = humanize(first.operation || 'Frozen plan');
+      pending.append(pill(first.status, workflowStatus[first.status] || humanize(first.status)));
+      pending.append(node('p', opLabel.charAt(0).toUpperCase() + opLabel.slice(1) +
+        (first.objective ? ' — ' + first.objective : '')));
+      const actions = node('div');
+      actions.className = 'studio-result-actions';
+      const openWorkflows = button('Open Plan & run', () => options.navigate?.('workflows'));
+      openWorkflows.className = '';
+      openWorkflows.dataset.primary = 'true';
+      actions.append(openWorkflows);
+      pending.append(actions);
+    }
     const report = pluginRunReport(host, data, options, animate);
     const qcRows = tables.find(({table}) => table.caption === 'Single-cell QC')?.table.rows;
     const metrics = Object.fromEntries(asList(qcRows).filter(Array.isArray));
@@ -1453,10 +1732,103 @@
       match[2] === run.run_id && match[3] === String(index) ? route : null;
   }
 
+  function controlPlaneFigurePath(data, run, fig) {
+    if (typeof fig?.download_path !== 'string' || !digest(fig?.sha256)) return null;
+    const match = /^\/api\/scientific\/adaptive\/([a-f0-9]{32})\/control-plane\/figure\/([a-f0-9]{32})\/([a-f0-9]{64})\.png$/.exec(fig.download_path);
+    return match?.[0] === fig.download_path && match[1] === data.sessionId &&
+      match[2] === run.run_id && match[3] === fig.sha256 ? fig.download_path : null;
+  }
+
+  function controlPlanePlotlyPath(data, run, route) {
+    if (typeof route !== 'string') return null;
+    const match = /^\/api\/scientific\/adaptive\/([a-f0-9]{32})\/receipt-plot\/([a-f0-9]{32})\/(\d{1,3})\/[a-f0-9]{64}\/plotly$/.exec(route);
+    return match?.[0] === route && match[1] === data.sessionId &&
+      match[2] === run.run_id ? route : null;
+  }
+
+  function mountControlPlanePng(host, target, title, url, options) {
+    const image = node('img');
+    image.className = 'studio-retained-figure';
+    image.alt = title;
+    if (!options?.artifact) {
+      image.src = url;
+      target.replaceChildren(image);
+      return;
+    }
+    const {abort, urls} = figureGallery(host);
+    const status = node('p', 'Loading the verified figure…');
+    status.setAttribute('role', 'status');
+    target.replaceChildren(status);
+    options.artifact(url, 'image/png', abort.signal).then(blob => {
+      if (abort.signal.aborted) return;
+      image.src = root.URL.createObjectURL(blob);
+      urls.push(image.src);
+      target.replaceChildren(image);
+    }).catch(error => {
+      if (!abort.signal.aborted)
+        status.textContent = error.message || 'The verified figure is unavailable.';
+    });
+  }
+
   function figures(host, data, options) {
     let shown = 0;
-    for (const {table, run, index} of data.tables)
+    const coveredTables = new Set();
+    for (const run of data.completed) {
+      for (const fig of asList(run.figures)) {
+        const pngUrl = controlPlaneFigurePath(data, run, fig);
+        if (!pngUrl) continue;
+        const title = typeof fig.title === 'string' && fig.title ? fig.title : humanize(run.operation || 'Figure');
+        const plotlyUrl = controlPlanePlotlyPath(data, run, fig.plotly_path);
+        const frameSource = plotlySource(options, plotlyUrl);
+        const card = section(host, title, 'studio-session-card studio-table-card');
+        if (typeof fig.subtitle === 'string' && fig.subtitle) card.append(node('p', fig.subtitle));
+        const plotHost = node('div');
+        card.append(plotHost);
+        showFigure(host, plotHost, title, frameSource, () => mountControlPlanePng(host, plotHost, title, pngUrl, options));
+        if (frameSource) {
+          const rasterHost = node('div');
+          const rasterPanel = disclosure('Host-rendered figure (PNG)', rasterHost);
+          rasterPanel.ontoggle = () => {
+            if (!rasterPanel.open || rasterPanel.dataset.loaded) return;
+            rasterPanel.dataset.loaded = 'true';
+            mountControlPlanePng(host, rasterHost, title, pngUrl, options);
+          };
+          card.append(rasterPanel);
+        }
+        const actions = node('div');
+        actions.className = 'studio-result-actions';
+        actions.append(button('Download PNG', async () => {
+          const filename = (title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'figure') + '.png';
+          if (!options?.artifact) {
+            const link = node('a');
+            link.href = pngUrl;
+            link.download = filename;
+            link.click();
+            return;
+          }
+          try { downloadStudioBlob(await options.artifact(pngUrl, 'image/png'), filename); }
+          catch (error) { options.message?.(error.message || 'Figure download unavailable.', true); }
+        }));
+        actions.append(digestButton('Figure SHA-256', fig.sha256, {
+          artifact_sha256: fig.sha256, step_id: run.operation, delivery_status: 'verified',
+        }));
+        card.append(actions);
+        if (verifiedTable(fig.table)) {
+          card.append(disclosure('Numeric sidecar', tableView(fig.table.columns, fig.table.rows, fig.table.caption)));
+        }
+        card.append(node('p', [
+          humanize(fig.epistemic_status || 'exploratory'),
+          fig.evidence_level || 'L1',
+          'clinical_release_allowed = false',
+        ].join(' · ')));
+        if (Number.isInteger(fig.table_index)) coveredTables.add(`${run.run_id}:${fig.table_index}`);
+        shown++;
+      }
+    }
+    for (const {table, run, index} of data.tables) {
+      if (run?.run_id && coveredTables.has(`${run.run_id}:${index}`)) continue;
       if (receiptChart(host, table, options, receiptPlotPath(data, run, index))) shown++;
+    }
     for (const run of data.completed) {
       if (typeof run.figure_preview !== 'string' || run.figure_preview.length > 524288
           || !/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/i.test(run.figure_preview)) continue;
@@ -1493,7 +1865,7 @@
     for (const run of data.runs) {
       const plan = plans.find(candidate => candidate.plan_id === run.plan_id);
       const request = digest(plan?.plan_sha256) && plan.plan_id
-        ? {tool: 'execute_reviewed_plan', arguments: {
+        ? {tool: data.controlPlane ? 'submit_reviewed_run' : 'execute_reviewed_plan', arguments: {
           session_id: data.sessionId, plan_id: plan.plan_id, plan_sha256: plan.plan_sha256,
         }} : undefined;
       const record = {
@@ -1533,6 +1905,35 @@
 
   function codeView(host, data, options) {
     recordedRunCode(host, data);
+    const cpScripts = asList(data.controlPlaneData?.plans).filter(plan =>
+      typeof plan?.exploratory_code?.source_code === 'string' && plan.exploratory_code.source_code);
+    if (cpScripts.length) {
+      const panel = section(host, 'Frozen exploratory scripts');
+      cpScripts.forEach((plan, index) => {
+        const code = plan.exploratory_code;
+        const lang = code.language || 'python';
+        const ext = lang.toLowerCase() === 'r' ? '.R' : '.py';
+        const pre = controlPlaneCodeBlock(code.source_code, 'Frozen exploratory script');
+        const toolbar = node('div');
+        toolbar.className = 'studio-result-actions';
+        toolbar.append(
+          copyCode('Copy script', code.source_code, pre),
+          button('Download script', () => downloadStudioBlob(
+            new Blob([code.source_code], {type: 'text/plain'}),
+            `plan-${String(plan.plan_id || 'script').slice(0, 8)}${ext}`,
+          )),
+        );
+        if (digest(code.script_sha256)) {
+          toolbar.append(digestButton('Script SHA-256', code.script_sha256, {
+            artifact_sha256: code.script_sha256, step_id: plan.operation, delivery_status: 'verified',
+          }));
+        }
+        const entry = disclosure(`${humanize(plan.operation || 'Exploratory script')} · ${String(plan.plan_id || '').slice(0, 8)} (${lang})`,
+          toolbar, pre);
+        entry.open = index === 0;
+        panel.append(entry);
+      });
+    }
     const recorded = asList(data.plugin.plans);
     const plans = recorded.length ? section(host, 'Frozen plans') : null;
     for (const plan of recorded) {
@@ -1685,11 +2086,22 @@
     };
     for (const run of data.completed) {
       appendReceipt(run.graph_execution, run.graph_execution?.step_id, run);
+      if (digest(run.receipt_sha256)) appendReceipt({receipt_sha256: run.receipt_sha256}, run.operation, run);
       for (const [step, ref] of Object.entries(run.tool_receipts || {})) appendReceipt(ref, ref?.step || ref?.tool || step, run);
       if (digest(run.replay_bundle_sha256)) appendReceipt({receipt_sha256: run.replay_bundle_sha256}, 'Replay bundle', run);
     }
     for (const ref of asList(options.localReceipts)) appendReceipt(ref, ref.step_id);
     if (receipts.length) section(host, 'Tool execution receipts').append(...receipts);
+    const verifiedOutputs = [];
+    for (const run of data.completed) {
+      for (const [port, ref] of Object.entries(run.outputs || {})) {
+        if (!digest(ref?.sha256)) continue;
+        verifiedOutputs.push(digestButton(`${humanize(run.operation || 'Run')} · ${port}`, ref.sha256, {
+          artifact_sha256: ref.sha256, step_id: run.operation, delivery_status: 'verified',
+        }));
+      }
+    }
+    if (verifiedOutputs.length) host.append(disclosure(`Verified output artifacts (${verifiedOutputs.length})`, ...verifiedOutputs));
     const provenance = [];
     if (data.plugin.mounted_image_id)
       provenance.push(node('p', 'Pinned OCI image'), node('code', data.plugin.mounted_image_id));
@@ -1754,6 +2166,7 @@
     get addContext() { return contextController ? addContext : undefined; },
     motorWorkflow,
     privateWorkflow,
+    controlPlaneWorkflow,
     pluginWorkflow,
     renderSession,
     renderSessionRail,

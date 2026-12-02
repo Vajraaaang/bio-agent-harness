@@ -1,0 +1,1765 @@
+"""Read-only Companion Studio projection and verification for 13-tool MCP sessions."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import stat
+from collections import Counter
+from datetime import UTC, datetime
+from itertools import islice
+from pathlib import Path
+from typing import Any
+
+from devbench.core._files import hash_bounded_file, read_bounded_file, read_bounded_json
+from devbench.engine.partition_authority import embargoed
+from devbench.engine.scientific_authority import _row, verify_frozen_plan
+from devbench.engine.workflow_operations import (
+    LEDGER_NAME,
+    OperationBlocked,
+    WorkflowOperationLedger,
+)
+
+from .plugin_jobs import JobStore, _orphaned_worker, canonical, digest
+
+_SESSION_ID = re.compile(r"[0-9a-f]{32}\Z")
+_SHA = re.compile(r"[0-9a-f]{64}\Z")
+_ERROR_CODE = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
+_PUBLIC = frozenset({"public", "synthetic"})
+_ACTIVE_STATUS = frozenset({"queued", "starting", "running", "finishing", "cancelling"})
+_SESSION_LIMIT = 32
+_PLAN_LIMIT = 24
+_PACKAGE_LIMIT = 4
+_DOCUMENT_LIMIT = 64 * 1024
+_PACKAGE_METADATA_LIMIT = 512 * 1024
+_MANIFEST_LIMIT = 1024 * 1024
+_SIDECAR_LIMIT = 4 * 1024 * 1024
+_PNG_LIMIT = 8 * 1024 * 1024
+_SCRIPT_LIMIT = 512 * 1024
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
+def _basename(value: Any) -> str:
+    if not isinstance(value, str) or not value:
+        return ""
+    return Path(value.replace("\\", "/")).name[:180]
+
+
+def _error_code(value: Any, default: str = "control_plane_worker_failed") -> str:
+    if isinstance(value, str) and _ERROR_CODE.fullmatch(value):
+        return value
+    return default
+
+
+def _ledger_path(app: Any) -> Path | None:
+    scientific = getattr(app, "scientific", None)
+    root = getattr(scientific, "root", None)
+    if isinstance(root, Path):
+        path = root / LEDGER_NAME
+    else:
+        workspace = getattr(app, "workspace", None)
+        if not isinstance(workspace, Path):
+            return None
+        path = workspace / "methods" / LEDGER_NAME
+    if path.is_symlink():
+        raise ValueError("Scientific workflow ledger cannot be a symlink")
+    return path if path.exists() else None
+
+
+def _open_readonly_ledger(app: Any) -> WorkflowOperationLedger | None:
+    path = _ledger_path(app)
+    if path is None:
+        return None
+    return WorkflowOperationLedger(path, readonly=True)
+
+
+def _has_table(db: sqlite3.Connection, name: str) -> bool:
+    return (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
+def is_control_plane_session(app: Any, session_id: str) -> bool:
+    """Return True when session_id belongs to the 13-tool MCP control plane."""
+    if not isinstance(session_id, str) or _SESSION_ID.fullmatch(session_id) is None:
+        return False
+    try:
+        ledger = _open_readonly_ledger(app)
+    except ValueError:
+        return False
+    if ledger is None:
+        return False
+    try:
+        return bool(
+            ledger._read(
+                lambda db: _has_table(db, "mcp_sessions")
+                and db.execute(
+                    "SELECT 1 FROM mcp_sessions WHERE session_id=?", (session_id,)
+                ).fetchone()
+                is not None
+            )
+        )
+    except sqlite3.DatabaseError:
+        return False
+
+
+def _session_privacy(
+    db: sqlite3.Connection,
+    workspace: Path,
+    sid: str,
+    digests: tuple[str, ...] = (),
+) -> tuple[str, bool]:
+    from devbench.mcp.context import guarded_digest, roots_query
+
+    from .plugin_workflows import studio_job_readback
+
+    row = db.execute(
+        "SELECT classification FROM mcp_sessions WHERE session_id=?", (sid,)
+    ).fetchone()
+    if row is None:
+        raise KeyError("Unknown control-plane session")
+    classification = str(row["classification"])
+    if classification not in _PUBLIC or guarded_digest(db, sid, digests):
+        return (
+            "private" if classification in _PUBLIC else classification,
+            True,
+        )
+    roots = {
+        item[0]
+        for item in roots_query(db, sid, digests, "SELECT sha256 FROM ancestry")
+        if isinstance(item[0], str)
+    }
+    if roots:
+        try:
+            with studio_job_readback(workspace) as plugin_db:
+                if plugin_db is not None and JobStore._has_private_input(
+                    plugin_db, roots, session_id=sid
+                ):
+                    return "private", True
+        except (PermissionError, sqlite3.DatabaseError):
+            # Fail closed if the companion job store is unreadable.
+            return "private", True
+    return classification, False
+
+
+def _require_studio_access(app: Any, *, is_private: bool) -> None:
+    if is_private and (
+        getattr(app, "offline_only", False) is not True
+        or getattr(app, "evidence_delivery", None) is not None
+    ):
+        raise PermissionError("Private session requires offline Studio")
+
+
+def _check_foreign_embargo(app: Any, hashes: set[str]) -> None:
+    if not hashes:
+        return
+    from devbench.analysis.scientific_publication import _visible_publication_ledgers
+    from devbench.engine.scientific_authority import check_schema
+
+    owned = _ledger_path(app)
+    owned_resolved = owned.resolve() if owned is not None else None
+    owner = getattr(app, "scientific", None) or app
+    for path in _visible_publication_ledgers(owner):
+        if owned_resolved is not None and path == owned_resolved:
+            continue
+        other = WorkflowOperationLedger(path, readonly=True)
+        with other._database() as db:
+            db.execute("BEGIN")
+            if check_schema(db) and any(embargoed(db, sha) for sha in hashes):
+                raise PermissionError("publication_source_withheld")
+
+
+def _check_broker_source(
+    ledger: WorkflowOperationLedger, db: sqlite3.Connection, sid: str, sha: str
+) -> None:
+    from devbench.analysis.evidence_access import AccessDenied, EvidenceBroker
+    from devbench.engine.scientific_authority import check_schema
+    from devbench.mcp.joint_multiplicity import seal_denied
+
+    if seal_denied(db, sha):
+        raise OperationBlocked("thesis_joint_bh_member_unpublished")
+    if embargoed(db, sha):
+        raise PermissionError("publication_source_withheld")
+    if not _has_table(db, "mcp_broker_sources"):
+        return
+    rows = db.execute(
+        "SELECT source_id, context_id FROM mcp_broker_sources "
+        "WHERE session_id=? AND sha256=?",
+        (sid, sha),
+    ).fetchall()
+    if not rows:
+        raise OperationBlocked("input_scope_violation")
+    if not check_schema(db) or not _has_table(db, "scientific_disclosure_schema"):
+        raise PermissionError("publication_source_withheld")
+    # Re-use broker's read-only delivery check against the already-open snapshot.
+    broker = EvidenceBroker.__new__(EvidenceBroker)
+    broker.authority = ledger.scientific
+    for row in rows:
+        try:
+            broker._check_delivery(
+                db, row["context_id"], row["source_id"], sid, "scientist"
+            )
+        except AccessDenied as error:
+            raise PermissionError("publication_source_withheld") from error
+
+
+def _safe_run_file(workspace: Path, run_id: str, raw_path: str) -> Path:
+    runs_base = workspace / "runs" / run_id
+    run_root = runs_base.resolve(strict=True)
+    workspace_resolved = workspace.resolve(strict=True)
+    if not run_root.is_relative_to(workspace_resolved):
+        raise OperationBlocked("input_scope_violation")
+    candidate = Path(raw_path)
+    if candidate.is_symlink():
+        raise OperationBlocked("input_scope_violation")
+    rel: Path | None = None
+    for base in (run_root, runs_base):
+        try:
+            rel = candidate.relative_to(base)
+            walk_base = base
+            break
+        except ValueError:
+            continue
+    if rel is None or any(part in ("", ".", "..") for part in rel.parts):
+        raise OperationBlocked("input_scope_violation")
+    cur = walk_base
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise OperationBlocked("input_scope_violation")
+    resolved = candidate.resolve(strict=True)
+    if not resolved.is_relative_to(run_root) or resolved != run_root / rel:
+        raise OperationBlocked("input_scope_violation")
+    info = resolved.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OperationBlocked("input_scope_violation")
+    return resolved
+
+
+def _sealed_record_id(run_id: str, status: str) -> str:
+    return f"mcp-receipt-{run_id}-{status}"
+
+
+def _load_sealed_receipt(
+    workspace: Path, db: sqlite3.Connection, sid: str, run_row: sqlite3.Row
+) -> tuple[dict[str, Any], str]:
+    rid = run_row["run_id"]
+    if _SESSION_ID.fullmatch(rid or "") is None:
+        raise OperationBlocked("plan_identity_mismatch")
+    if not run_row["receipt_json"]:
+        raise OperationBlocked("verified_receipt_unavailable")
+    retained = db.execute(
+        "SELECT * FROM scientific_records WHERE lineage_id=? AND record_id=?",
+        (sid, _sealed_record_id(rid, "completed")),
+    ).fetchone()
+    if retained is None:
+        raise OperationBlocked("verified_receipt_unavailable")
+    record = _row(retained)["record"]["state"]
+    receipt = json.loads(run_row["receipt_json"])
+    receipt_sha = digest(receipt)
+    mismatched = (
+        not isinstance(receipt, dict)
+        or receipt_sha != record.get("receipt_sha256")
+        or receipt.get("replay_bundle_sha256") != record.get("replay_bundle_sha256")
+        or receipt.get("clinical_release_allowed") is not False
+        or any(
+            receipt.get(key) != run_row[key]
+            for key in ("session_id", "run_id", "plan_id", "plan_sha256", "status")
+        )
+    )
+    if mismatched:
+        raise OperationBlocked("verified_receipt_unavailable")
+    manifest_path = workspace / "runs" / rid / "control-plane" / "manifest.json"
+    _safe_run_file(workspace, rid, str(manifest_path))
+    manifest_bytes = read_bounded_file(manifest_path, _MANIFEST_LIMIT)
+    if hashlib.sha256(manifest_bytes).hexdigest() != record["replay_bundle_sha256"]:
+        raise OperationBlocked("verified_receipt_unavailable")
+    return receipt, receipt_sha
+
+
+def _verify_receipt_outputs(
+    ledger: WorkflowOperationLedger,
+    db: sqlite3.Connection,
+    workspace: Path,
+    sid: str,
+    rid: str,
+    receipt: dict[str, Any],
+    *,
+    is_private: bool,
+) -> tuple[dict[str, Path], set[str]]:
+    from devbench.mcp.joint_multiplicity import seal_denied
+
+    verified_paths: dict[str, Path] = {}
+    output_hashes: set[str] = set()
+    for ref in (receipt.get("outputs") or {}).values():
+        if not isinstance(ref, dict):
+            raise OperationBlocked("verified_receipt_unavailable")
+        aid = ref.get("artifact_id")
+        sha = ref.get("sha256")
+        size_bytes = ref.get("size_bytes")
+        if (
+            not isinstance(aid, str)
+            or not isinstance(sha, str)
+            or type(size_bytes) is not int
+        ):
+            raise OperationBlocked("verified_receipt_unavailable")
+        art = db.execute(
+            "SELECT path, sha256, status FROM mcp_artifacts "
+            "WHERE session_id=? AND artifact_id=?",
+            (sid, aid),
+        ).fetchone()
+        if (
+            art is None
+            or art["sha256"] != sha
+            or art["status"] not in {"current", "stale"}
+        ):
+            raise OperationBlocked("verified_receipt_unavailable")
+        if embargoed(db, sha) or seal_denied(db, sha):
+            raise PermissionError("publication_source_withheld")
+        if not is_private:
+            _check_broker_source(ledger, db, sid, sha)
+        resolved = _safe_run_file(workspace, rid, art["path"])
+        if hash_bounded_file(resolved, size_bytes) != sha:
+            raise OperationBlocked("verified_receipt_unavailable")
+        verified_paths[aid] = resolved
+        output_hashes.add(sha)
+    return verified_paths, output_hashes
+
+
+def _extract_verified_figures(
+    receipt: dict[str, Any], verified_paths: dict[str, Path]
+) -> list[dict[str, Any]]:
+    verified_figures: list[dict[str, Any]] = []
+    for pair in receipt.get("figure_artifacts") or ():
+        if not isinstance(pair, dict):
+            continue
+        fig_ref = pair.get("artifact")
+        side_ref = pair.get("sidecar")
+        if not isinstance(fig_ref, dict) or not isinstance(side_ref, dict):
+            continue
+        fig_aid = fig_ref.get("artifact_id")
+        side_aid = side_ref.get("artifact_id")
+        if fig_aid not in verified_paths or side_aid not in verified_paths:
+            continue
+        sidecar_doc: dict[str, Any] | None = None
+        if side_ref.get("format") == "json":
+            try:
+                loaded = read_bounded_json(verified_paths[side_aid], _SIDECAR_LIMIT)
+                if isinstance(loaded, dict):
+                    sidecar_doc = loaded
+            except (OSError, ValueError):
+                sidecar_doc = None
+        verified_figures.append(
+            {
+                "artifact": fig_ref,
+                "sidecar": side_ref,
+                "figure_path": verified_paths[fig_aid],
+                "sidecar_path": verified_paths[side_aid],
+                "sidecar_doc": sidecar_doc,
+                "verification_state": pair.get("verification_state", "verified"),
+            }
+        )
+    return verified_figures
+
+
+def _verify_completed_receipt(
+    app: Any,
+    ledger: WorkflowOperationLedger,
+    db: sqlite3.Connection,
+    sid: str,
+    plan: dict[str, Any],
+    run_row: sqlite3.Row,
+    *,
+    is_private: bool,
+) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+    """Verify sealed terminal receipt, manifest, outputs, and figure sidecars."""
+    from devbench.mcp.context import check_embargo
+
+    workspace: Path = app.workspace
+    receipt, receipt_sha = _load_sealed_receipt(workspace, db, sid, run_row)
+
+    roots = set(plan.get("session_roots") or ())
+    if any(embargoed(db, sha) for sha in roots):
+        raise PermissionError("publication_source_withheld")
+    check_embargo(db, roots)
+
+    if plan.get("joint_family_id"):
+        _check_foreign_embargo(app, roots)
+        projected = {
+            **receipt,
+            "metrics": {},
+            "summary_tables": [],
+            "outputs": {},
+            "figure_artifacts": [],
+            "limitations": [
+                "Member outputs are sealed for the atomic joint release."
+            ],
+            "execution_receipt_sha256": receipt_sha,
+        }
+        return projected, receipt_sha, []
+
+    verified_paths, output_hashes = _verify_receipt_outputs(
+        ledger, db, workspace, sid, run_row["run_id"], receipt, is_private=is_private
+    )
+    check_embargo(db, output_hashes)
+    _check_foreign_embargo(app, roots | output_hashes)
+    verified_figures = _extract_verified_figures(receipt, verified_paths)
+    return receipt, receipt_sha, verified_figures
+
+
+def _figure_title(sidecar: dict[str, Any] | None, fallback: str) -> str:
+    if isinstance(sidecar, dict):
+        for key in ("title", "plot_kind", "capability_id"):
+            value = sidecar.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()[:160]
+    return fallback
+
+
+def _match_sidecar_to_tables(
+    tables: list[dict[str, Any]],
+    verified_figures: list[dict[str, Any]],
+) -> tuple[dict[int, int], dict[int, int]]:
+    """Pair verified figure_artifacts to receipt summary_tables deterministically."""
+    fig_to_table: dict[int, int] = {}
+    table_to_fig: dict[int, int] = {}
+    for f_idx, item in enumerate(verified_figures):
+        doc = item.get("sidecar_doc")
+        title = _figure_title(doc, "")
+        for t_idx, table in enumerate(tables):
+            if t_idx in table_to_fig or not isinstance(table, dict):
+                continue
+            if title and table.get("caption") == title:
+                fig_to_table[f_idx] = t_idx
+                table_to_fig[t_idx] = f_idx
+                break
+    if len(verified_figures) == 1 and len(tables) == 1 and 0 not in fig_to_table:
+        fig_to_table[0] = 0
+        table_to_fig[0] = 0
+    return fig_to_table, table_to_fig
+
+
+def _run_plot_figures(
+    receipt: dict[str, Any],
+    verified_figures: list[dict[str, Any]],
+) -> tuple[list[tuple[dict[str, Any] | None, str]], dict[int, int], dict[int, int]]:
+    """Build deterministic (plotly_figure, source_sha256) slots for a verified run."""
+    from .workbench_receipt_plots import receipt_figure, sidecar_plotly_figure
+
+    tables = [
+        table
+        for table in (receipt.get("summary_tables") or ())
+        if isinstance(table, dict)
+    ]
+    fig_to_table, table_to_fig = _match_sidecar_to_tables(tables, verified_figures)
+    replay_sha = str(receipt.get("replay_bundle_sha256") or "")
+    slots: list[tuple[dict[str, Any] | None, str]] = []
+
+    for t_idx, table in enumerate(tables):
+        figure = None
+        source_sha = replay_sha
+        if t_idx in table_to_fig:
+            item = verified_figures[table_to_fig[t_idx]]
+            if item.get("sidecar_doc") is not None:
+                figure = sidecar_plotly_figure(item["sidecar_doc"])
+                if figure is not None:
+                    source_sha = item["sidecar"]["sha256"]
+        if figure is None:
+            figure = receipt_figure(table)
+        slots.append((figure, source_sha))
+
+    extra_fig_to_slot: dict[int, int] = {}
+    for f_idx, item in enumerate(verified_figures):
+        if f_idx in fig_to_table:
+            continue
+        doc = item.get("sidecar_doc")
+        figure = sidecar_plotly_figure(doc) if doc is not None else None
+        extra_fig_to_slot[f_idx] = len(slots)
+        sha = item["sidecar"]["sha256"] if figure is not None else replay_sha
+        slots.append((figure, sha))
+
+    fig_to_slot = {**fig_to_table, **extra_fig_to_slot}
+    return slots, fig_to_slot, fig_to_table
+
+
+def _build_figure_cards(
+    app: Any,
+    sid: str,
+    rid: str,
+    receipt: dict[str, Any],
+    verified_figures: list[dict[str, Any]],
+) -> tuple[dict[str, str], list[dict[str, Any]]]:
+    slots, fig_to_slot, fig_to_table = _run_plot_figures(receipt, verified_figures)
+    allow_plotly = getattr(app, "offline_only", False) is True
+    plotly_paths: dict[str, str] = {}
+    if allow_plotly:
+        for s_idx, (figure, _) in enumerate(slots):
+            if figure is not None:
+                plotly_paths[str(s_idx)] = (
+                    f"/api/scientific/adaptive/{sid}/receipt-plot/{rid}/"
+                    f"{s_idx}/{digest(figure)}/plotly"
+                )
+    cards: list[dict[str, Any]] = []
+    for f_idx, item in enumerate(verified_figures):
+        fig_ref = item["artifact"]
+        side_ref = item["sidecar"]
+        doc = item.get("sidecar_doc") or {}
+        fig_sha = fig_ref.get("sha256") or ""
+        if fig_ref.get("format") != "png" or _SHA.fullmatch(fig_sha) is None:
+            continue
+        title = _figure_title(doc, f"Figure {f_idx + 1}")
+        mapped_slot = fig_to_slot.get(f_idx)
+        table_idx = fig_to_table.get(f_idx)
+        table_preview = None
+        if isinstance(doc.get("columns"), list) and isinstance(doc.get("rows"), list):
+            table_preview = {
+                "caption": title,
+                "columns": [str(col) for col in doc["columns"][:64]],
+                "rows": [row for row in doc["rows"][:20] if isinstance(row, list)],
+            }
+        plotly_url = (
+            plotly_paths.get(str(mapped_slot)) if mapped_slot is not None else None
+        )
+        card: dict[str, Any] = {
+            "title": title,
+            "sha256": fig_ref["sha256"],
+            "sidecar_sha256": side_ref["sha256"],
+            "download_path": (
+                f"/api/scientific/adaptive/{sid}/control-plane/figure/"
+                f"{rid}/{fig_ref['sha256']}.png"
+            ),
+            "plotly_path": plotly_url,
+            "table_index": table_idx,
+            "epistemic_status": str(doc.get("epistemic_status") or "exploratory"),
+            "evidence_level": str(doc.get("evidence_level") or "L1"),
+        }
+        if isinstance(doc.get("subtitle"), str) and doc["subtitle"].strip():
+            card["subtitle"] = doc["subtitle"].strip()[:240]
+        if isinstance(doc.get("chart_type"), str) and doc["chart_type"].strip():
+            card["chart_type"] = doc["chart_type"].strip()[:40]
+        if table_preview and table_preview["columns"] and table_preview["rows"]:
+            card["table"] = table_preview
+        cards.append(card)
+    return plotly_paths, cards
+
+
+def _plan_operation_label(plan: dict[str, Any]) -> str:
+    if plan.get("plan_kind") == "tier1_kernel":
+        kernel_id = (plan.get("kernel") or {}).get("kernel_id")
+        if isinstance(kernel_id, str) and kernel_id:
+            return kernel_id
+    if plan.get("plan_kind") == "tier2_exploratory_code":
+        return "tier2_exploratory_code"
+    return str(plan.get("operation") or "control_plane")
+
+
+def _plan_inputs(
+    plan: dict[str, Any], artifact_map: dict[str, dict[str, Any]]
+) -> list[dict[str, Any]]:
+    rows = []
+    for port, binding in (plan.get("input_bindings") or {}).items():
+        if not isinstance(binding, dict):
+            continue
+        aid = binding.get("artifact_id")
+        sha = binding.get("sha256")
+        art = artifact_map.get(aid) if isinstance(aid, str) else None
+        name = (
+            _basename(art["path"])
+            if art is not None
+            else _basename(binding.get("path"))
+            or (aid or port)
+        )
+        fmt = (
+            art["ref"].get("format") if art is not None else None
+        ) or binding.get("format")
+        rows.append(
+            {
+                "port": str(port),
+                "role": str(port),
+                "name": name,
+                "artifact_id": aid,
+                "file_type": fmt,
+                "format": fmt,
+                "sha256": sha,
+            }
+        )
+    return rows
+
+
+def _plan_expected_outputs(code: dict[str, Any]) -> list[dict[str, Any]]:
+    outputs: list[dict[str, Any]] = []
+    for entry in code.get("expected_outputs") or ():
+        if isinstance(entry, str):
+            outputs.append({"path": _basename(entry), "port": Path(entry).stem})
+        elif isinstance(entry, dict):
+            raw = entry.get("path") or entry.get("filename") or entry.get("name") or ""
+            outputs.append(
+                {
+                    "path": _basename(raw),
+                    "port": str(entry.get("port") or Path(str(raw)).stem),
+                    "kind": entry.get("kind"),
+                }
+            )
+    return outputs
+
+
+def _plan_progress(run_row: sqlite3.Row) -> dict[str, Any] | None:
+    try:
+        stage = json.loads(run_row["stage_json"] or "{}")
+    except ValueError:
+        stage = {}
+    status = run_row["status"]
+    if status not in _ACTIVE_STATUS:
+        return None
+    total = stage.get("total")
+    completed = stage.get("completed")
+    if (
+        type(total) is int
+        and type(completed) is int
+        and 0 <= completed <= total
+        and total > 0
+    ):
+        return {
+            "completed": completed,
+            "total": total,
+            "unit": "steps",
+            "stage": status,
+        }
+    percent = stage.get("percent")
+    if isinstance(percent, (int, float)) and 0 <= percent <= 100:
+        return {"completed": percent, "total": 100, "unit": "percent", "stage": status}
+    return {"completed": 0, "total": 0, "unit": "steps", "stage": status}
+
+
+def _active_run_status(workspace: Path, run_row: sqlite3.Row) -> tuple[str, str | None]:
+    status = str(run_row["status"])
+    if status == "finishing":
+        return "running", None
+    if status in {"starting", "running", "cancelling"}:
+        if _orphaned_worker(workspace, run_row["pid"], run_row["create_time"]):
+            return "interrupted", "worker_not_running"
+        return "running", None
+    if status == "queued":
+        return "queued", None
+    error_text = run_row["error_text"] if "error_text" in run_row.keys() else None
+    return status, (_error_code(error_text) if error_text else None)
+
+
+def _latest_approval(
+    db: sqlite3.Connection,
+    sid: str,
+    plan: dict[str, Any],
+    plan_sha: str,
+    *,
+    is_private: bool,
+) -> dict[str, Any] | None:
+    if not _has_table(db, "scientific_plan_approvals"):
+        return None
+    rows = db.execute(
+        "SELECT actor_id, surface, auth_method, granted_at_utc, offline_approval "
+        "FROM scientific_plan_approvals "
+        "WHERE session_id=? AND plan_id=? AND plan_sha256=? AND script_sha256 IS ? "
+        "AND surface IN ('cli', 'studio', 'codex_native') "
+        "ORDER BY rowid DESC",
+        (sid, plan["plan_id"], plan_sha, plan.get("script_sha256")),
+    ).fetchall()
+    for row in rows:
+        is_offline_grant = (
+            row["surface"] in {"cli", "studio"} and row["offline_approval"]
+        )
+        if not is_private or is_offline_grant:
+            return {
+                "actor_id": row["actor_id"],
+                "surface": row["surface"],
+                "granted_at_utc": row["granted_at_utc"],
+            }
+    return None
+
+
+def _evaluate_pending_plan(
+    app: Any,
+    db: sqlite3.Connection,
+    sid: str,
+    plan: dict[str, Any],
+    plan_sha: str,
+    *,
+    is_private: bool,
+) -> dict[str, Any]:
+    from devbench.mcp import approval
+
+    can_execute = (
+        getattr(app, "offline_only", False) is True
+        and getattr(app, "allow_data_execution", False) is True
+    )
+    can_approve_surface = getattr(app, "offline_only", False) is True or not is_private
+    needs_approval = bool(
+        is_private
+        or approval.tier2(plan)
+        or plan.get("epistemic_purpose") == "confirmatory"
+    )
+    grant = _latest_approval(db, sid, plan, plan_sha, is_private=is_private)
+    approved = grant is not None
+
+    try:
+        approval._current_basis(db, plan)
+    except OperationBlocked as error:
+        return {
+            "status": "blocked",
+            "blocker": _error_code(error.state, "plan_blocked"),
+            "approved": approved,
+            "approval": grant,
+            "approval_required": needs_approval and not approved,
+            "can_approve": False,
+            "can_run": False,
+        }
+
+    gate1_required = plan.get("epistemic_purpose") == "confirmatory"
+    gate1_missing = False
+    if gate1_required:
+        grants = approval._manual_grants(db, plan, plan_sha, private=is_private)
+        if not approval._gate1(db, plan, plan_sha, grants):
+            gate1_missing = True
+
+    if approved:
+        if gate1_missing:
+            return {
+                "status": "blocked",
+                "blocker": "outcome_blind_critic_required",
+                "approved": True,
+                "approval": grant,
+                "approval_required": False,
+                "can_approve": False,
+                "can_run": False,
+            }
+        return {
+            "status": "approved",
+            "blocker": None,
+            "approved": True,
+            "approval": grant,
+            "approval_required": False,
+            "can_approve": False,
+            "can_run": can_execute,
+        }
+
+    return {
+        "status": "awaiting_review",
+        "blocker": "outcome_blind_critic_required" if gate1_missing else None,
+        "approved": False,
+        "approval": None,
+        "approval_required": needs_approval,
+        "can_approve": can_approve_surface,
+        "can_run": can_execute and not gate1_missing,
+    }
+
+
+def _package_preview_member(
+    resolved: Path, files: dict[str, Any], name: str
+) -> str:
+    expected = files.get(name)
+    if not expected or not (resolved / name).is_file():
+        return ""
+    data = read_bounded_file(resolved / name, _PACKAGE_METADATA_LIMIT)
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("Package member changed")
+    return data[:_DOCUMENT_LIMIT].decode("utf-8", errors="ignore")
+
+
+def _verify_single_v2_package(
+    app: Any, db: sqlite3.Connection, sid: str, root_sha: str, pkg_root: Path
+) -> dict[str, Any] | None:
+    from devbench.analysis.thesis_synthesis import THESIS_RECEIPT, verify_thesis_package
+    from devbench.mcp.context import check_embargo
+
+    resolved = pkg_root.resolve(strict=True)
+    if not resolved.is_relative_to(app.workspace.resolve(strict=True)):
+        return None
+    verified = verify_thesis_package(resolved, root_sha)
+    if not (verified.get("valid") and verified.get("evidence_verified")):
+        return None
+    raw_receipt = read_bounded_file(
+        resolved / THESIS_RECEIPT, _PACKAGE_METADATA_LIMIT
+    )
+    if hashlib.sha256(raw_receipt).hexdigest() != root_sha:
+        return None
+    files = json.loads(raw_receipt).get("files", {})
+    raw_manifest = read_bounded_file(
+        resolved / "provenance_manifest.json", _PACKAGE_METADATA_LIMIT
+    )
+    expected_manifest = files.get("provenance_manifest.json")
+    if hashlib.sha256(raw_manifest).hexdigest() != expected_manifest:
+        return None
+    manifest = json.loads(raw_manifest)
+    identities = {
+        root_sha,
+        *(v for v in files.values() if isinstance(v, str) and _SHA.fullmatch(v)),
+    }
+    if any(embargoed(db, sha) for sha in identities):
+        return None
+    check_embargo(db, identities)
+    _check_foreign_embargo(app, identities)
+    return {
+        "package_id": root_sha,
+        "root_sha256": root_sha,
+        "outcome": manifest.get("outcome", "partial"),
+        "created_at": datetime.fromtimestamp(resolved.stat().st_mtime, UTC).isoformat(),
+        "summary_md": _package_preview_member(resolved, files, "summary.md"),
+        "methods_md": _package_preview_member(resolved, files, "methods.md"),
+        "replay_script": _package_preview_member(
+            resolved, files, "replay_bundle/replay.py"
+        ),
+        "provenance_summary": {
+            "original_inputs": (manifest.get("data_inventory") or {}).get(
+                "observed_inputs", []
+            )[:32],
+            "runtime": (manifest.get("runtime") or {}).get(
+                "container_image_digests", []
+            )[:16],
+            "derived_artifacts": [
+                name for name in files if name.startswith("figures/")
+            ][:32],
+            "adaptive_root_sha256": (manifest.get("execution_dag") or {}).get(
+                "adaptive_root_sha256"
+            ),
+            "answer_status": verified.get("answer_status"),
+        },
+        "download_path": f"/api/scientific/adaptive/{sid}/package/{root_sha}/zip",
+    }
+
+
+def _verified_v2_packages(
+    app: Any, db: sqlite3.Connection, sid: str
+) -> list[dict[str, Any]]:
+    from devbench.analysis.thesis_synthesis import THESIS_RECEIPT
+
+    root_dir = app.workspace / "research-packages" / sid
+    if not root_dir.is_dir() or root_dir.is_symlink():
+        return []
+    candidates: list[tuple[int, str, Path]] = []
+    with os.scandir(root_dir) as entries:
+        for entry in islice(entries, 64):
+            if (
+                _SHA.fullmatch(entry.name)
+                and entry.is_dir(follow_symlinks=False)
+                and (root_dir / entry.name / THESIS_RECEIPT).is_file()
+            ):
+                mtime = entry.stat(follow_symlinks=False).st_mtime_ns
+                candidates.append((mtime, entry.name, root_dir / entry.name))
+    packages: list[dict[str, Any]] = []
+    for _, root_sha, pkg_root in sorted(candidates, reverse=True):
+        try:
+            item = _verify_single_v2_package(app, db, sid, root_sha, pkg_root)
+        except (
+            OperationBlocked,
+            OSError,
+            PermissionError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ):
+            continue
+        if item is not None:
+            packages.append(item)
+        if len(packages) >= _PACKAGE_LIMIT:
+            break
+    return packages
+
+
+def _plan_created_at_map(workspace: Path, sid: str) -> dict[str, float]:
+    from .plugin_workflows import studio_job_readback
+
+    result: dict[str, float] = {}
+    try:
+        with studio_job_readback(workspace) as plugin_db:
+            if plugin_db is None:
+                return result
+            for row in plugin_db.execute(
+                "SELECT plan_id, created_at FROM plugin_plans WHERE session_id=?",
+                (sid,),
+            ):
+                if isinstance(row["created_at"], (int, float)):
+                    result[row["plan_id"]] = float(row["created_at"])
+    except (PermissionError, sqlite3.DatabaseError):
+        pass
+    return result
+
+
+def _load_session_artifacts(
+    db: sqlite3.Connection, session_id: str
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    artifact_map: dict[str, dict[str, Any]] = {}
+    admitted_inputs: list[dict[str, Any]] = []
+    if not _has_table(db, "mcp_artifacts"):
+        return artifact_map, admitted_inputs
+    for row in db.execute(
+        "SELECT * FROM mcp_artifacts WHERE session_id=? ORDER BY rowid ASC",
+        (session_id,),
+    ):
+        ref = json.loads(row["ref_json"])
+        detail = json.loads(row["detail_json"])
+        artifact_map[row["artifact_id"]] = {
+            "ref": ref,
+            "path": row["path"],
+            "detail": detail,
+            "status": row["status"],
+            "producer_step_id": row["producer_step_id"],
+        }
+        if row["producer_step_id"] is None:
+            axes = detail.get("axes") if isinstance(detail, dict) else {}
+            admitted_inputs.append(
+                {
+                    "artifact_id": row["artifact_id"],
+                    "name": _basename(row["path"]),
+                    "kind": ref.get("kind"),
+                    "format": ref.get("format"),
+                    "representation_class": ref.get("representation_class"),
+                    "sha256": ref.get("sha256"),
+                    "status": row["status"],
+                    "observations": (
+                        axes.get("observations") if isinstance(axes, dict) else None
+                    ),
+                    "features": (
+                        axes.get("features") if isinstance(axes, dict) else None
+                    ),
+                }
+            )
+    return artifact_map, admitted_inputs
+
+
+def _load_session_aims(db: sqlite3.Connection, session_id: str) -> list[dict[str, Any]]:
+    if not _has_table(db, "mcp_aims"):
+        return []
+    has_epistemic = _has_table(db, "aim_epistemic_state")
+    aims: list[dict[str, Any]] = []
+    for row in db.execute(
+        "SELECT aim_id, version, status, body FROM mcp_aims "
+        "WHERE session_id=? ORDER BY rowid DESC LIMIT 32",
+        (session_id,),
+    ):
+        body = json.loads(row["body"])
+        epistemic = (
+            db.execute(
+                "SELECT epistemic_state, claim_tier FROM aim_epistemic_state "
+                "WHERE lineage_id=? AND aim_id=?",
+                (session_id, row["aim_id"]),
+            ).fetchone()
+            if has_epistemic
+            else None
+        )
+        aims.append(
+            {
+                "aim_id": row["aim_id"],
+                "version": row["version"],
+                "status": row["status"],
+                "kind": body.get("kind"),
+                "question": body.get("question"),
+                "estimand": body.get("estimand"),
+                "epistemic_state": (
+                    epistemic["epistemic_state"] if epistemic else None
+                ),
+                "claim_tier": epistemic["claim_tier"] if epistemic else None,
+            }
+        )
+    return aims
+
+
+def _load_open_holds(db: sqlite3.Connection, session_id: str) -> list[dict[str, Any]]:
+    if not _has_table(db, "mcp_holds"):
+        return []
+    holds: list[dict[str, Any]] = []
+    for row in db.execute(
+        "SELECT hold_id, body FROM mcp_holds "
+        "WHERE session_id=? AND status='pending' ORDER BY rowid DESC LIMIT 32",
+        (session_id,),
+    ):
+        body = json.loads(row["body"])
+        scope = [
+            str(value)
+            for value in (body.get("kind"), body.get("aim_id"), body.get("plan_id"))
+            if value
+        ]
+        holds.append({"hold_id": row["hold_id"], "scope": scope or ["review_hold"]})
+    return holds
+
+
+def _project_completed_receipt(
+    app: Any,
+    session_id: str,
+    rid: str,
+    operation: str,
+    receipt: dict[str, Any],
+    receipt_sha: str,
+    verified_figs: list[dict[str, Any]],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    plotly_paths, figure_cards = _build_figure_cards(
+        app, session_id, rid, receipt, verified_figs
+    )
+    outputs_view = {
+        port: {
+            "artifact_id": ref["artifact_id"],
+            "kind": ref["kind"],
+            "format": ref["format"],
+            "sha256": ref["sha256"],
+            "size_bytes": ref["size_bytes"],
+        }
+        for port, ref in (receipt.get("outputs") or {}).items()
+        if isinstance(ref, dict)
+    }
+    receipt_view: dict[str, Any] = {
+        "run_id": rid,
+        "status": "completed",
+        "receipt_sha256": receipt_sha,
+        "replay_bundle_sha256": receipt.get("replay_bundle_sha256"),
+        "claim_tier": receipt.get("claim_tier", "L1_execution_verified"),
+        "probability_bounds_status": receipt.get(
+            "probability_bounds_status", "not_evaluated"
+        ),
+        "critic_audit": receipt.get("critic_audit"),
+        "metrics": receipt.get("metrics") or {},
+        "summary_tables": receipt.get("summary_tables") or [],
+        "limitations": receipt.get("limitations") or [],
+        "outputs": outputs_view,
+        "figures": figure_cards,
+        "clinical_release_allowed": False,
+    }
+    if isinstance(receipt.get("worker_execution"), dict):
+        receipt_view["worker_execution"] = receipt["worker_execution"]
+    if plotly_paths:
+        receipt_view["plotly_paths"] = plotly_paths
+    run_extra: dict[str, Any] = {
+        "receipt_sha256": receipt_sha,
+        "replay_bundle_sha256": receipt_view["replay_bundle_sha256"],
+        "claim_tier": receipt_view["claim_tier"],
+        "probability_bounds_status": receipt_view["probability_bounds_status"],
+        "metrics": receipt_view["metrics"],
+        "summary_tables": receipt_view["summary_tables"],
+        "limitations": receipt_view["limitations"],
+        "outputs": outputs_view,
+        "figures": figure_cards,
+        "tool_receipts": [{"step": operation, "receipt_sha256": receipt_sha}],
+    }
+    if plotly_paths:
+        run_extra["plotly_paths"] = plotly_paths
+    return receipt_view, run_extra
+
+
+def _project_plan_run(
+    app: Any,
+    ledger: WorkflowOperationLedger,
+    db: sqlite3.Connection,
+    session_id: str,
+    plan: dict[str, Any],
+    plan_card: dict[str, Any],
+    run_row: sqlite3.Row,
+    *,
+    is_private: bool,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    rid = run_row["run_id"]
+    plan_id, plan_sha = plan_card["plan_id"], plan_card["plan_sha256"]
+    operation = plan_card["operation"]
+    grant = _latest_approval(db, session_id, plan, plan_sha, is_private=is_private)
+    status, err_code = _active_run_status(app.workspace, run_row)
+    plan_card.update(
+        run_id=rid,
+        status=status,
+        error=err_code,
+        blocker=None,
+        approved=grant is not None,
+        approval=grant,
+        approval_required=False,
+        can_approve=False,
+        can_run=False,
+        progress=_plan_progress(run_row),
+        receipt=None,
+    )
+    run_projection: dict[str, Any] = {
+        "run_id": rid,
+        "plan_id": plan_id,
+        "plan_sha256": plan_sha,
+        "status": status,
+        "operation": operation,
+        "execution_lane": plan_card["execution_lane"],
+    }
+    if err_code:
+        run_projection["warnings"] = [err_code]
+        run_projection["reason"] = err_code
+    if status == "completed":
+        try:
+            receipt, receipt_sha, verified_figs = _verify_completed_receipt(
+                app, ledger, db, session_id, plan, run_row, is_private=is_private
+            )
+        except (
+            OperationBlocked,
+            PermissionError,
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ):
+            plan_card["status"] = "unavailable"
+            plan_card["error"] = "verified_receipt_unavailable"
+            run_projection["status"] = "unavailable"
+            run_projection["warnings"] = ["verified_receipt_unavailable"]
+        else:
+            receipt_view, run_extra = _project_completed_receipt(
+                app, session_id, rid, operation, receipt, receipt_sha, verified_figs
+            )
+            plan_card["receipt"] = receipt_view
+            run_projection.update(run_extra)
+    graph_entry = {
+        "entry_kind": "step",
+        "step_id": operation,
+        "status": (
+            "succeeded" if plan_card["status"] == "completed" else plan_card["status"]
+        ),
+        "reason": plan_card["error"],
+        "run_id": rid,
+    }
+    return run_projection, graph_entry
+
+
+def _project_plan_row(
+    app: Any,
+    ledger: WorkflowOperationLedger,
+    db: sqlite3.Connection,
+    session_id: str,
+    p_row: sqlite3.Row,
+    artifact_map: dict[str, dict[str, Any]],
+    created_map: dict[str, float],
+    *,
+    is_private: bool,
+    has_runs: bool,
+) -> (
+    tuple[
+        dict[str, Any],
+        dict[str, Any],
+        dict[str, Any] | None,
+        dict[str, Any],
+        str | None,
+    ]
+    | None
+):
+    from .workbench_adaptive import _plan_parameters
+
+    plan = json.loads(p_row["plan_json"])
+    plan_id, plan_sha = p_row["plan_id"], p_row["plan_sha256"]
+    try:
+        verify_frozen_plan(plan, session_id, plan_id, plan_sha)
+    except (OperationBlocked, ValueError, KeyError, TypeError):
+        return None
+
+    operation = _plan_operation_label(plan)
+    plan_inputs = _plan_inputs(plan, artifact_map)
+    oci_digest = (plan.get("runtime_pin") or {}).get("oci_image_digest")
+    created_ts = created_map.get(plan_id)
+    created_iso = (
+        datetime.fromtimestamp(created_ts, UTC).isoformat()
+        if created_ts is not None
+        else None
+    )
+    kernel_view = None
+    if isinstance(plan.get("kernel"), dict):
+        k = plan["kernel"]
+        kernel_view = {
+            "kernel_id": k.get("kernel_id"),
+            "version": k.get("version"),
+            "parameters": _plan_parameters(k.get("parameters") or {}),
+        }
+    code_view = None
+    if isinstance(plan.get("exploratory_code"), dict):
+        code = plan["exploratory_code"]
+        raw_source = code.get("source_code")
+        code_view = {
+            "language": code.get("language", "python"),
+            "base_image_id": code.get("base_image_id"),
+            "script_sha256": plan.get("script_sha256"),
+            "expected_outputs": _plan_expected_outputs(code),
+            "parameters": _plan_parameters(code.get("parameters") or {}),
+            "source_code": (
+                raw_source[:_SCRIPT_LIMIT] if isinstance(raw_source, str) else ""
+            ),
+        }
+    plan_card: dict[str, Any] = {
+        "plan_id": plan_id,
+        "plan_sha256": plan_sha,
+        "plan_kind": plan.get("plan_kind"),
+        "execution_lane": plan.get("execution_lane", p_row["execution_lane"]),
+        "operation": operation,
+        "objective": str(plan.get("objective") or "")[:600],
+        "epistemic_purpose": plan.get("epistemic_purpose"),
+        "branch_id": plan.get("branch_id"),
+        "aim_id": plan.get("aim_id"),
+        "created_at": created_iso,
+        "inputs": plan_inputs,
+        "kernel": kernel_view,
+        "exploratory_code": code_view,
+        "runtime_pin": {"oci_image_digest": oci_digest} if oci_digest else {},
+        "depends_on": [
+            {"plan_id": d["plan_id"], "plan_sha256": d["plan_sha256"]}
+            for d in (plan.get("depends_on") or ())
+            if isinstance(d, dict)
+            and isinstance(d.get("plan_id"), str)
+            and isinstance(d.get("plan_sha256"), str)
+        ],
+    }
+    run_row = (
+        db.execute(
+            "SELECT * FROM scientific_daemon_runs "
+            "WHERE session_id=? AND plan_id=? AND plan_sha256=? "
+            "ORDER BY started_at DESC, rowid DESC LIMIT 1",
+            (session_id, plan_id, plan_sha),
+        ).fetchone()
+        if has_runs
+        else None
+    )
+    run_projection: dict[str, Any] | None = None
+    if run_row is None:
+        pending = _evaluate_pending_plan(
+            app, db, session_id, plan, plan_sha, is_private=is_private
+        )
+        plan_card.update(pending)
+        plan_card.update(run_id=None, error=None, progress=None, receipt=None)
+        graph_entry = {
+            "entry_kind": "step",
+            "step_id": operation,
+            "status": pending["status"],
+            "reason": pending["blocker"],
+        }
+    else:
+        run_projection, graph_entry = _project_plan_run(
+            app, ledger, db, session_id, plan, plan_card, run_row, is_private=is_private
+        )
+    design_summary: dict[str, Any] = {
+        "execution_lane": plan_card["execution_lane"],
+        "epistemic_purpose": plan_card["epistemic_purpose"],
+        "branch_id": plan_card["branch_id"],
+    }
+    if kernel_view is not None:
+        design_summary.update(
+            kernel=kernel_view["kernel_id"],
+            version=kernel_view["version"],
+            parameters=kernel_view["parameters"],
+        )
+    elif code_view is not None:
+        design_summary.update(
+            language=code_view["language"],
+            script_sha256=code_view["script_sha256"],
+            parameters=code_view["parameters"],
+        )
+    plugin_plan = {
+        "plan_id": plan_id,
+        "plan_sha256": plan_sha,
+        "operation": operation,
+        "plan_kind": plan_card["plan_kind"],
+        "execution_lane": plan_card["execution_lane"],
+        "created_at": created_iso,
+        "design_summary": (
+            design_summary if len(canonical(design_summary)) <= 8192 else {}
+        ),
+        "runtime": {"oci_image_digest": oci_digest} if oci_digest else {},
+        "inputs": plan_inputs,
+        "mounted_image_id": oci_digest,
+    }
+    return plan_card, plugin_plan, run_projection, graph_entry, oci_digest
+
+
+def control_plane_adaptive_view(app: Any, session_id: str) -> dict[str, Any]:
+    """Build a read-only Companion Studio adaptive view for a 13-tool MCP session."""
+    ledger = _open_readonly_ledger(app)
+    if ledger is None:
+        raise KeyError("Unknown control-plane session")
+
+    def read_snapshot(db: sqlite3.Connection) -> dict[str, Any]:
+        if not _has_table(db, "mcp_sessions"):
+            raise KeyError("Unknown control-plane session")
+        session = db.execute(
+            "SELECT * FROM mcp_sessions WHERE session_id=?", (session_id,)
+        ).fetchone()
+        if session is None:
+            raise KeyError("Unknown control-plane session")
+        classification, is_private = _session_privacy(db, app.workspace, session_id)
+        _require_studio_access(app, is_private=is_private)
+
+        revision_row = db.execute(
+            "SELECT coalesce(max(revision), 0) FROM scientific_records "
+            "WHERE lineage_id=?",
+            (session_id,),
+        ).fetchone()
+        revision = int(revision_row[0]) if revision_row else int(session["revision"])
+
+        artifact_map, admitted_inputs = _load_session_artifacts(db, session_id)
+        aims = _load_session_aims(db, session_id)
+        open_holds = _load_open_holds(db, session_id)
+        created_map = _plan_created_at_map(app.workspace, session_id)
+        has_runs = _has_table(db, "scientific_daemon_runs")
+        plan_rows = (
+            db.execute(
+                "SELECT plan_id, plan_sha256, plan_json, execution_lane "
+                "FROM mcp_frozen_plans WHERE session_id=? ORDER BY rowid DESC LIMIT ?",
+                (session_id, _PLAN_LIMIT),
+            ).fetchall()
+            if _has_table(db, "mcp_frozen_plans")
+            else []
+        )
+        control_plans: list[dict[str, Any]] = []
+        plugin_plans: list[dict[str, Any]] = []
+        plugin_runs: list[dict[str, Any]] = []
+        graph_entries: list[dict[str, Any]] = []
+        latest_image_id: str | None = None
+        for p_row in plan_rows:
+            projected = _project_plan_row(
+                app,
+                ledger,
+                db,
+                session_id,
+                p_row,
+                artifact_map,
+                created_map,
+                is_private=is_private,
+                has_runs=has_runs,
+            )
+            if projected is None:
+                continue
+            plan_card, plugin_plan, run_proj, graph_entry, oci_digest = projected
+            if oci_digest and latest_image_id is None:
+                latest_image_id = oci_digest
+            control_plans.append(plan_card)
+            plugin_plans.append(plugin_plan)
+            if run_proj is not None:
+                plugin_runs.append(run_proj)
+            graph_entries.append(graph_entry)
+
+        objective = (
+            next((p["objective"] for p in control_plans if p["objective"]), None)
+            or next((a["question"] for a in aims if a.get("question")), None)
+            or "Governed RNA investigation"
+        )
+        dataset_names = [item["name"] for item in admitted_inputs if item.get("name")]
+        dataset_label = " · ".join(dataset_names[:3])
+        if len(dataset_names) > 3:
+            dataset_label += f" (+{len(dataset_names) - 3})"
+
+        offline = getattr(app, "offline_only", False) is True
+        can_execute = offline and getattr(app, "allow_data_execution", False) is True
+        return {
+            "session_id": session_id,
+            "mode": "adaptive/1",
+            "status": "available",
+            "graph_status": "available",
+            "plugin_linked": True,
+            "control_plane_session": True,
+            "revision": revision,
+            "classification": classification,
+            "epistemic_state": session["epistemic_state"],
+            "qualification": "not_established",
+            "raw_matrix_rows": 0,
+            "replay_available": False,
+            "open_review_holds": open_holds,
+            "graph": {
+                "entries": graph_entries,
+                "total_entries": len(graph_entries),
+                "offset": 0,
+                "next_cursor": None,
+                "execution_block": None,
+                "controller_outcome": None,
+            },
+            "actions": {
+                "advance": False,
+                "resume": False,
+                "cancel": False,
+                "model_required": False,
+                "model_available": False,
+                "run_checked_step": None,
+                "run_operator_steps": [],
+            },
+            "plugin_session": {
+                "objective": objective[:500],
+                "dataset_label": dataset_label[:240],
+                "mounted_image_id": latest_image_id,
+                "plans": plugin_plans,
+                "runs": plugin_runs,
+            },
+            "control_plane": {
+                "session_id": session_id,
+                "classification": classification,
+                "epistemic_state": session["epistemic_state"],
+                "private": is_private,
+                "can_execute": can_execute,
+                "can_approve": offline or not is_private,
+                "inputs": admitted_inputs,
+                "aims": aims,
+                "plans": control_plans,
+            },
+            "packages": _verified_v2_packages(app, db, session_id),
+        }
+
+    return ledger._read(read_snapshot)
+
+
+def _catalog_status_label(run_counts: Counter[str], pending_plans: int) -> str:
+    if run_counts["queued"] or run_counts["running"]:
+        return "running"
+    if pending_plans > 0:
+        return "awaiting_review"
+    if run_counts["completed"]:
+        return "completed"
+    if run_counts["failed"] or run_counts["interrupted"] or run_counts["cancelled"]:
+        return "failed"
+    return "planned"
+
+
+def _catalog_session_labels(
+    db: sqlite3.Connection,
+    sid: str,
+    plan_rows: list[sqlite3.Row],
+    *,
+    display: bool,
+    has_aims: bool,
+    has_artifacts: bool,
+) -> tuple[str, str, int]:
+    latest_objective = ""
+    for p_row in plan_rows:
+        try:
+            obj = json.loads(p_row["plan_json"]).get("objective")
+        except ValueError:
+            obj = None
+        if isinstance(obj, str) and obj.strip():
+            latest_objective = obj.strip()[:500]
+            break
+    aim_count = (
+        int(
+            db.execute(
+                "SELECT count(*) FROM mcp_aims WHERE session_id=?", (sid,)
+            ).fetchone()[0]
+        )
+        if has_aims
+        else 0
+    )
+    if not latest_objective and has_aims and aim_count:
+        aim_row = db.execute(
+            "SELECT body FROM mcp_aims WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
+            (sid,),
+        ).fetchone()
+        if aim_row:
+            try:
+                q = json.loads(aim_row["body"]).get("question")
+                if isinstance(q, str) and q.strip():
+                    latest_objective = q.strip()[:500]
+            except ValueError:
+                pass
+    dataset_label = ""
+    if display and has_artifacts:
+        names = [
+            _basename(row[0])
+            for row in db.execute(
+                "SELECT path FROM mcp_artifacts "
+                "WHERE session_id=? AND producer_step_id IS NULL "
+                "ORDER BY rowid ASC LIMIT 4",
+                (sid,),
+            )
+            if row[0]
+        ]
+        dataset_label = " · ".join(names[:3])
+        if len(names) > 3:
+            dataset_label += " (+more)"
+    return latest_objective, dataset_label, aim_count
+
+
+def _build_catalog_entry(
+    app: Any,
+    db: sqlite3.Connection,
+    sid: str,
+    *,
+    offline: bool,
+    tables: dict[str, bool],
+) -> dict[str, Any] | None:
+    try:
+        classification, is_private = _session_privacy(db, app.workspace, sid)
+    except (KeyError, OperationBlocked, PermissionError, ValueError):
+        return None
+    display = (not is_private) or (
+        offline and getattr(app, "evidence_delivery", None) is None
+    )
+    plan_rows = (
+        db.execute(
+            "SELECT plan_id, plan_sha256, plan_json FROM mcp_frozen_plans "
+            "WHERE session_id=? ORDER BY rowid DESC LIMIT ?",
+            (sid, _PLAN_LIMIT),
+        ).fetchall()
+        if tables["plans"]
+        else []
+    )
+    run_rows = (
+        db.execute(
+            "SELECT run_id, plan_id, status, pid, create_time, updated_at, error_text "
+            "FROM scientific_daemon_runs WHERE session_id=? "
+            "ORDER BY started_at DESC, rowid DESC",
+            (sid,),
+        ).fetchall()
+        if tables["runs"]
+        else []
+    )
+    latest_run_by_plan: dict[str, sqlite3.Row] = {}
+    run_counts: Counter[str] = Counter()
+    latest_ts = 0.0
+    for r_row in run_rows:
+        if isinstance(r_row["updated_at"], (int, float)):
+            latest_ts = max(latest_ts, float(r_row["updated_at"]))
+        latest_run_by_plan.setdefault(r_row["plan_id"], r_row)
+        status, _ = _active_run_status(app.workspace, r_row)
+        run_counts[status] += 1
+
+    pending_plans = sum(
+        1 for p_row in plan_rows if p_row["plan_id"] not in latest_run_by_plan
+    )
+    created_map = _plan_created_at_map(app.workspace, sid)
+    if created_map:
+        latest_ts = max(latest_ts, max(created_map.values()))
+    if latest_ts == 0.0:
+        ledger_path = _ledger_path(app)
+        latest_ts = ledger_path.stat().st_mtime if ledger_path else 0.0
+
+    latest_objective, dataset_label, aim_count = _catalog_session_labels(
+        db,
+        sid,
+        plan_rows,
+        display=display,
+        has_aims=tables["aims"],
+        has_artifacts=tables["artifacts"],
+    )
+    pkg_dir = app.workspace / "research-packages" / sid
+    pkg_count = (
+        sum(
+            1
+            for item in islice(pkg_dir.iterdir(), 16)
+            if _SHA.fullmatch(item.name) and item.is_dir()
+        )
+        if display and pkg_dir.is_dir() and not pkg_dir.is_symlink()
+        else 0
+    )
+    return {
+        "session_id": sid,
+        "origin": "plugin",
+        "control_plane_session": True,
+        "objective": (
+            (latest_objective or "Governed RNA investigation")
+            if display
+            else "Local-only investigation"
+        ),
+        "dataset_label": dataset_label if display else "",
+        "status": _catalog_status_label(run_counts, pending_plans),
+        "step_count": max(len(plan_rows), sum(run_counts.values())),
+        "failed_step_count": run_counts["failed"] + run_counts["interrupted"],
+        "aim_count": aim_count,
+        "package_count": pkg_count,
+        "data_classification": classification,
+        "updated_at": datetime.fromtimestamp(latest_ts, UTC).isoformat(),
+    }
+
+
+def control_plane_session_catalog(app: Any) -> list[dict[str, Any]]:
+    """List bounded 13-tool MCP sessions for the Studio sidebar rail."""
+    ledger = _open_readonly_ledger(app)
+    if ledger is None:
+        return []
+
+    def read_catalog(db: sqlite3.Connection) -> list[dict[str, Any]]:
+        if not _has_table(db, "mcp_sessions"):
+            return []
+        session_rows = db.execute(
+            "SELECT session_id FROM mcp_sessions ORDER BY rowid DESC LIMIT ?",
+            (_SESSION_LIMIT,),
+        ).fetchall()
+        offline = getattr(app, "offline_only", False) is True
+        tables = {
+            "plans": _has_table(db, "mcp_frozen_plans"),
+            "runs": _has_table(db, "scientific_daemon_runs"),
+            "aims": _has_table(db, "mcp_aims"),
+            "artifacts": _has_table(db, "mcp_artifacts"),
+        }
+        entries: list[dict[str, Any]] = []
+        for s_row in session_rows:
+            sid = s_row["session_id"]
+            if not isinstance(sid, str) or _SESSION_ID.fullmatch(sid) is None:
+                continue
+            entry = _build_catalog_entry(
+                app, db, sid, offline=offline, tables=tables
+            )
+            if entry is not None:
+                entries.append(entry)
+        return entries
+
+    try:
+        return ledger._read(read_catalog)
+    except sqlite3.DatabaseError:
+        return []
+
+
+def control_plane_figure_png(
+    app: Any, session_id: str, run_id: str, sha256: str
+) -> tuple[bytes, bool]:
+    """Read and hash-verify a host-rendered PNG figure for a control-plane run."""
+    if (
+        _SESSION_ID.fullmatch(session_id or "") is None
+        or _SESSION_ID.fullmatch(run_id or "") is None
+        or _SHA.fullmatch(sha256 or "") is None
+    ):
+        raise KeyError("Unknown verified control-plane figure")
+    ledger = _open_readonly_ledger(app)
+    if ledger is None:
+        raise KeyError("Unknown verified control-plane figure")
+
+    def load(db: sqlite3.Connection) -> tuple[bytes, bool]:
+        if not (
+            _has_table(db, "mcp_sessions")
+            and _has_table(db, "scientific_daemon_runs")
+        ):
+            raise KeyError("Unknown verified control-plane figure")
+        _, is_private = _session_privacy(db, app.workspace, session_id)
+        _require_studio_access(app, is_private=is_private)
+        run_row = db.execute(
+            "SELECT * FROM scientific_daemon_runs "
+            "WHERE session_id=? AND run_id=? AND status='completed'",
+            (session_id, run_id),
+        ).fetchone()
+        if run_row is None:
+            raise KeyError("Unknown verified control-plane figure")
+        plan_row = db.execute(
+            "SELECT plan_json, plan_sha256 FROM mcp_frozen_plans "
+            "WHERE session_id=? AND plan_id=?",
+            (session_id, run_row["plan_id"]),
+        ).fetchone()
+        if plan_row is None or plan_row["plan_sha256"] != run_row["plan_sha256"]:
+            raise OperationBlocked("plan_identity_mismatch")
+        plan = json.loads(plan_row["plan_json"])
+        verify_frozen_plan(plan, session_id, run_row["plan_id"], run_row["plan_sha256"])
+        _, _, verified_figs = _verify_completed_receipt(
+            app, ledger, db, session_id, plan, run_row, is_private=is_private
+        )
+        match = next(
+            (
+                item
+                for item in verified_figs
+                if item["artifact"].get("format") == "png"
+                and item["artifact"].get("sha256") == sha256
+            ),
+            None,
+        )
+        if match is None:
+            raise KeyError("Unknown verified control-plane figure")
+        raw = read_bounded_file(match["figure_path"], _PNG_LIMIT)
+        if hashlib.sha256(raw).hexdigest() != sha256 or not raw.startswith(_PNG_MAGIC):
+            raise OperationBlocked("verified_receipt_unavailable")
+        return raw, is_private
+
+    return ledger._read(load)
+
+
+def control_plane_receipt_plotly(
+    app: Any, session_id: str, run_id: str, index: int, identity: str
+) -> tuple[dict[str, Any], str, bool] | None:
+    """Resolve a verified Plotly figure for a 13-tool MCP run, or None if not MCP."""
+    if not is_control_plane_session(app, session_id):
+        return None
+    if getattr(app, "offline_only", False) is not True:
+        raise PermissionError("Interactive figures require offline Studio")
+    if (
+        _SESSION_ID.fullmatch(run_id or "") is None
+        or _SHA.fullmatch(identity or "") is None
+        or index < 0
+    ):
+        raise KeyError("Unknown verified receipt plot")
+    ledger = _open_readonly_ledger(app)
+    if ledger is None:
+        raise KeyError("Unknown verified receipt plot")
+
+    def load(db: sqlite3.Connection) -> tuple[dict[str, Any], str, bool]:
+        _, is_private = _session_privacy(db, app.workspace, session_id)
+        _require_studio_access(app, is_private=is_private)
+        run_row = db.execute(
+            "SELECT * FROM scientific_daemon_runs "
+            "WHERE session_id=? AND run_id=? AND status='completed'",
+            (session_id, run_id),
+        ).fetchone()
+        if run_row is None:
+            raise KeyError("Unknown verified receipt plot")
+        plan_row = db.execute(
+            "SELECT plan_json, plan_sha256 FROM mcp_frozen_plans "
+            "WHERE session_id=? AND plan_id=?",
+            (session_id, run_row["plan_id"]),
+        ).fetchone()
+        if plan_row is None or plan_row["plan_sha256"] != run_row["plan_sha256"]:
+            raise OperationBlocked("plan_identity_mismatch")
+        plan = json.loads(plan_row["plan_json"])
+        verify_frozen_plan(plan, session_id, run_row["plan_id"], run_row["plan_sha256"])
+        receipt, _, verified_figs = _verify_completed_receipt(
+            app, ledger, db, session_id, plan, run_row, is_private=is_private
+        )
+        slots, _, _ = _run_plot_figures(receipt, verified_figs)
+        if index >= len(slots):
+            raise KeyError("Unknown verified receipt plot")
+        figure, source_sha = slots[index]
+        if figure is None or digest(figure) != identity:
+            raise KeyError("Unknown verified receipt plot")
+        return figure, source_sha, is_private
+
+    return ledger._read(load)
+
+
+def control_plane_package_archive(
+    app: Any, session_id: str, root_sha256: str
+) -> bytes:
+    """Verify and zip a v2 research package built for a 13-tool MCP session."""
+    from devbench.analysis.thesis_synthesis import THESIS_RECEIPT, verify_thesis_package
+
+    from .workbench_thesis_export import _archive
+
+    if (
+        _SESSION_ID.fullmatch(session_id or "") is None
+        or _SHA.fullmatch(root_sha256 or "") is None
+    ):
+        raise KeyError("Unknown research package")
+    ledger = _open_readonly_ledger(app)
+    if ledger is None:
+        raise KeyError("Unknown research package")
+
+    def verify(db: sqlite3.Connection) -> Path:
+        from devbench.mcp.context import check_embargo
+
+        _, is_private = _session_privacy(db, app.workspace, session_id)
+        _require_studio_access(app, is_private=is_private)
+        base_dir = app.workspace / "research-packages" / session_id
+        candidate = base_dir / root_sha256
+        if base_dir.is_symlink() or candidate.is_symlink():
+            raise PermissionError(
+                "Research package paths must stay inside the workspace"
+            )
+        root = candidate.resolve(strict=True)
+        if not root.is_relative_to(base_dir.resolve(strict=True)):
+            raise PermissionError(
+                "Research package paths must stay inside the workspace"
+            )
+        verified = verify_thesis_package(root, root_sha256)
+        if not (verified.get("valid") and verified.get("evidence_verified")):
+            raise OperationBlocked("thesis_package_integrity_unverified")
+        raw_receipt = read_bounded_file(root / THESIS_RECEIPT, _PACKAGE_METADATA_LIMIT)
+        if hashlib.sha256(raw_receipt).hexdigest() != root_sha256:
+            raise ValueError("Research package differs from its retained root")
+        files = json.loads(raw_receipt).get("files", {})
+        identities = {
+            root_sha256,
+            *(v for v in files.values() if isinstance(v, str) and _SHA.fullmatch(v)),
+        }
+        if any(embargoed(db, sha) for sha in identities):
+            raise PermissionError("Research package references protected evidence")
+        check_embargo(db, identities)
+        _check_foreign_embargo(app, identities)
+        return root
+
+    pkg_root = ledger._read(verify)
+    return _archive(pkg_root, root_sha256)

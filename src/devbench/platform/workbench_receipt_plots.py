@@ -1036,8 +1036,14 @@ def receipt_plot_paths(session_id, run):
 
 
 def receipt_plotly(app, session_id, run_id, index, identity):
+    from .control_plane_studio import control_plane_receipt_plotly
     from .workbench_adaptive import _plugin_projection
     from .workbench_interactive import ensure_adaptive_binding
+
+    cp_plot = control_plane_receipt_plotly(app, session_id, run_id, index, identity)
+    if cp_plot is not None:
+        figure, checksum, _ = cp_plot
+        return figure, checksum
 
     binding = ensure_adaptive_binding(app, session_id)
     if (

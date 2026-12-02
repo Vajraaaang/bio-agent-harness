@@ -109,3 +109,59 @@ assert.match(byTag(body,'p').textContent,/review and approve the local run/i);
 plan(address);
 assert.doesNotMatch(byTag(body,'p').textContent,/approve the local run/i);
 """)
+
+
+def test_plan_card_uses_control_plane_copy_and_renders_metadata():
+    assert "submit_reviewed_run" not in card_html("plan-card")
+    assert "submit_reviewed_run" not in card_html("receipt-card")
+    run_card(r"""
+deliver({id:1, result:{}});
+deliver({method:'ui/notifications/tool-result', params:{structuredContent:{
+  session_id:'a'.repeat(32), plan_id:'b'.repeat(32), plan_sha256:'c'.repeat(64),
+  status:'planned', execution_lane:'tier2_exploratory_code',
+  claim_tier_ceiling:'L1_execution_verified', approval_required:'local_studio_or_cli',
+  runtime_pin:{oci_image_digest:'sha256:'+'d'.repeat(64)},
+  static_preflight_warnings:['dynamic_import_detected'],
+  studio_url:address,
+  launch_hint:'devbench approve --session-id ' + 'a'.repeat(32),
+}}});
+const allText = node => [node.textContent || '', ...node.children.map(allText)].join(' ');
+const mainText = allText(body);
+const footText = allText(footer);
+assert.ok(mainText.includes('tier2_exploratory_code'));
+assert.ok(mainText.includes('L1_execution_verified'));
+assert.ok(mainText.includes('sha256:' + 'd'.repeat(64)));
+assert.ok(mainText.includes('dynamic_import_detected'));
+assert.ok(footText.includes('Companion Studio'));
+assert.ok(footText.includes('devbench approve'));
+assert.ok(!footText.includes('execute_reviewed_plan'));
+
+// Legacy 7-tool payload retains legacy copy.
+deliver({method:'ui/notifications/tool-result', params:{structuredContent:{
+  plan_id:'b'.repeat(32), plan_sha256:'c'.repeat(64),
+  runtime:{oci_digest:'sha256:'+'e'.repeat(64)},
+}}});
+assert.ok(allText(footer).includes('execute_reviewed_plan'));
+""")
+
+
+def test_receipt_card_renders_nested_control_plane_figure_artifacts():
+    resource = card_html("receipt-card")
+    javascript = resource.split("<script>", 1)[1].split("</script>", 1)[0]
+    host = HOST.replace("card:'plan-card'", "card:'receipt-card'")
+    run_js(host + javascript + r"""
+deliver({id:1, result:{}});
+deliver({method:'ui/notifications/tool-result', params:{structuredContent:{
+  run_id:'1'.repeat(32), operation:'scrna_pseudobulk_dreamlet', status:'completed',
+  clinical_release_allowed:false,
+  figure_artifacts:[{
+    artifact:{kind:'figure', format:'png', sha256:'f'.repeat(64)},
+    sidecar:{kind:'plot_sidecar', format:'json', sha256:'e'.repeat(64)},
+    verification_state:'verified',
+  }],
+}}});
+const allText = node => [node.textContent || '', ...node.children.map(allText)].join(' ');
+const mainText = allText(body);
+assert.ok(mainText.includes('f'.repeat(64)));
+assert.ok(mainText.includes('verified'));
+""")

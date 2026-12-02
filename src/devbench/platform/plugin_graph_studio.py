@@ -255,22 +255,31 @@ def studio_launch(app, session_id: str, body: dict[str, Any]) -> dict[str, Any]:
     ):
         raise PermissionError("Review and authorize the exact private graph plan")
     plan_id, plan_sha = body["plan_id"], body["plan_sha256"]
-    with studio_job_readback(app.workspace) as db:
-        row = (
-            None
-            if db is None
-            else db.execute(
-                "SELECT * FROM plugin_plans WHERE session_id=? AND plan_id=?",
-                (session_id, plan_id),
-            ).fetchone()
-        )
-        plan = JobStore._plan(row, plan_id, plan_sha)
+    jobs = JobStore(app.workspace)
+    control_plan = jobs.control_plan(session_id, plan_id)
+    if control_plan is not None:
+        from .plugin_jobs import digest
+
+        if digest(control_plan) != plan_sha:
+            raise OperationBlocked("plan_identity_mismatch")
+        plan = control_plan
+    else:
+        with studio_job_readback(app.workspace) as db:
+            row = (
+                None
+                if db is None
+                else db.execute(
+                    "SELECT * FROM plugin_plans WHERE session_id=? AND plan_id=?",
+                    (session_id, plan_id),
+                ).fetchone()
+            )
+            plan = JobStore._plan(row, plan_id, plan_sha)
     if plan.get("format") == "devbench.control-plan/1":
-        run = JobStore(app.workspace).launch(session_id, plan_id, plan_sha)
+        run = jobs.launch(session_id, plan_id, plan_sha)
         return {k: run[k] for k in ("session_id", "plan_id", "run_id", "status")}
     if not _supports(plan):
         raise OperationBlocked("private_graph_plan_unavailable")
     _check_scope(app.workspace, plan)
     _require_ready(app.workspace, plan)
-    run = JobStore(app.workspace).launch(session_id, plan_id, plan_sha)
+    run = jobs.launch(session_id, plan_id, plan_sha)
     return _plan_view(app, plan, plan_sha, run)

@@ -135,11 +135,16 @@ function studioHandoff(url) {
 }
 function renderPlan(data) {
   const runtime = data.runtime || {};
+  const pin = data.runtime_pin || {};
   const answer = data.answerability || {};
   const design = answer.local_design || {};
   facts([
     ["Plan ID", data.plan_id], ["SHA-256", data.plan_sha256],
-    ["Pinned OCI digest", runtime.oci_digest], ["Architecture", runtime.architecture],
+    ["Execution lane", data.execution_lane],
+    ["Claim tier ceiling", data.claim_tier_ceiling],
+    ["Approval required", data.approval_required],
+    ["Pinned OCI digest", pin.oci_image_digest || runtime.oci_digest],
+    ["Architecture", runtime.architecture],
     ["Runtime verification", runtime.oci_runtime_verification],
     ["Runtime lock SHA-256", runtime.lockfile_sha256],
     ["Network policy", runtime.network_policy],
@@ -153,6 +158,9 @@ function renderPlan(data) {
     ["Caller design evidence", answer.design_evidence_status],
     ["Reason", design.reason || answer.reason],
   ]);
+  for (const warning of data.static_preflight_warnings || []) {
+    text("p", warning).className = "warning";
+  }
   detail("Inputs", data.inputs);
   detail("Steps", data.steps);
   detail("Supplied references", data.references);
@@ -245,9 +253,11 @@ function renderReceipt(data) {
   numericTables(data.summary_tables);
   if (Array.isArray(data.figure_artifacts) && data.figure_artifacts.length) {
     detail("Figure artifacts", data.figure_artifacts.map(item => ({
-      capability: item.capability_id || item.plot_kind || item.kind || "figure",
-      status: item.status || (item.verified === true ? "verified" : "recorded"),
-      sha256: item.sha256 || item.image_sha256 || null,
+      capability: item.capability_id || item.plot_kind || item.artifact?.kind
+        || item.kind || "figure",
+      status: item.verification_state || item.status
+        || (item.verified === true ? "verified" : "recorded"),
+      sha256: item.artifact?.sha256 || item.sha256 || item.image_sha256 || null,
     })));
   }
   if (data.aims) {
@@ -290,13 +300,22 @@ function render(data) {
   else if (kind === "run-card") renderRun(data);
   else renderReceipt(data);
   if (studioUrl) studioHandoff(studioUrl);
-  if (data.launch_hint && (!studioUrl || data.status === "awaiting_review")) {
+  if (data.launch_hint && (!studioUrl
+      || data.status === "awaiting_review" || data.status === "planned")) {
     text("code", data.launch_hint, footer);
   }
-  if (kind === "plan-card" && !localPlan) text("p",
-    "Read-only · This view cannot authorize or start execution. Next, the agent calls "
-    + "execute_reviewed_plan with this Plan ID and SHA-256; Codex presents one native "
-    + "approval.", footer);
+  if (kind === "plan-card" && !localPlan) {
+    const legacyPlan = Boolean(
+      data.runtime && !data.execution_lane && !data.runtime_pin);
+    text("p", legacyPlan
+      ? "Read-only · This view cannot authorize or start execution. Next, "
+        + "the agent calls execute_reviewed_plan with this Plan ID and "
+        + "SHA-256; Codex presents one native approval."
+      : "Read-only · This view cannot authorize or start execution. Review "
+        + "and approve this frozen Plan ID and SHA-256 in Companion Studio "
+        + "(or via devbench approve) before running it.",
+      footer);
+  }
   if (kind === "receipt-card") text("p", "Clinical release disabled", footer);
 }
 window.addEventListener("message", event => {

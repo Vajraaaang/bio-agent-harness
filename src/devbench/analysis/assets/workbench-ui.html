@@ -673,9 +673,10 @@
     if(!mode.hidden){mode.dataset.mode='plugin';mode.textContent='DevHarness plugin';}
     revision.hidden=!graph||canvasView!=='evidence';
     if(!revision.hidden)revision.textContent='Revision '+graph.revision;
-    el('studio-refresh').hidden=!graph||studioResultsViewer();
+    el('studio-refresh').hidden=!graph||(studioResultsViewer()&&!graph?.control_plane);
+    const cpRun=graph?.control_plane?.plans?.find(item=>['queued','running'].includes(item.status));
     const nativeRun=graph?.private_workflow?.plans?.find(item=>['queued','running'].includes(item.status));
-    const run=nativeRun?.status||motor?.status||graph?.plugin_session?.runs?.find(item=>['queued','running'].includes(item.status))?.status;
+    const run=cpRun?.status||nativeRun?.status||motor?.status||graph?.plugin_session?.runs?.find(item=>['queued','running'].includes(item.status))?.status;
     const active=run==='queued'||run==='running';
     const live=el('studio-live-status');
     live.textContent=run==='queued'?'Queued':'Running';live.hidden=!active;
@@ -1643,7 +1644,7 @@
     });
   }
   async function downloadThesisPackage(path){
-    if(!/^\/api\/scientific\/(?:thesis\/[a-f0-9]{32}\/package\/[a-f0-9]{32}|adaptive\/[a-f0-9]{32}\/package\/[a-f0-9]{32}\/zip)$/.test(path))throw Error('Invalid research package link.');
+    if(!/^\/api\/scientific\/(?:thesis\/[a-f0-9]{32}\/package\/[a-f0-9]{32}|adaptive\/[a-f0-9]{32}\/package\/[a-f0-9]{32}(?:[a-f0-9]{32})?\/zip)$/.test(path))throw Error('Invalid research package link.');
     const response=await api(path);
     if((response.headers.get('content-type')||'').split(';')[0]!=='application/zip')throw Error('The thesis export is unavailable.');
     const parts=await scientificArtifactBytes(response,16*1024*1024);
@@ -2167,6 +2168,7 @@
     if(!adaptivePanels.has(id))adaptivePanels.set(id,window.WorkbenchInvestigations.mountAdaptivePanel({host:el(id),
       taskCentered:investigation,
       onMotorFigures:investigation?()=>showCanvas('figures'):null,
+      onNavigate:investigation?showCanvas:null,
       onActivity:investigation?(identity,activity)=>investigationController?.setAdaptiveActivity?.(identity,activity):null,
       onSettled:investigation?identity=>investigationController?.refresh().then(record=>{
         if(record?.adaptive_research?.activity?.last)investigationController?.setAdaptiveActivity?.(identity,null);
@@ -2178,7 +2180,8 @@
         if(studioSessionGraph?.revision!==view.revision)globalThis.WorkbenchStudio?.closeReceipt();
         const workflowStates=graph=>JSON.stringify([
           graph?.shared_motor_umap?.status,
-          (graph?.private_workflow?.plans||[]).map(plan=>[plan.plan_id,plan.status])]);
+          (graph?.private_workflow?.plans||[]).map(plan=>[plan.plan_id,plan.status]),
+          (graph?.control_plane?.plans||[]).map(plan=>[plan.plan_id,plan.status,plan.approved])]);
         const workflowChanged=studioSessionGraph&&workflowStates(studioSessionGraph)!==workflowStates(view);
         studioSessionGraph=view.status==='available'?view:null;
         renderWorkspaceHeader();renderStudioSession();
@@ -2192,13 +2195,14 @@
         return new Blob(await scientificArtifactBytes(response,8*1024*1024),{type});
       },
       request:async(path,body)=>body===undefined?read(path):(await api(path,body)).json()}));
-    const localApproval=initialView?.shared_motor_umap?.status==='awaiting_review'&&
-      initialView.shared_motor_umap.can_run===true;
+    const localApproval=(initialView?.shared_motor_umap?.status==='awaiting_review'&&
+      initialView.shared_motor_umap.can_run===true)||
+      Boolean(initialView?.control_plane?.plans?.some(plan=>plan.can_approve||plan.can_run));
     const projectReadOnly=config.project_catalog?.read_only===true;
     const readOnly=projectReadOnly||
       (investigation&&studioResultsViewer()&&!localApproval);
     return adaptivePanels.get(id).select(session,{aimId:investigation?workflowAim:null,
-      initialView,readOnly,
+      initialView,readOnly,projectReadOnly,
       allowOfflineApproval:investigation&&!projectReadOnly&&config.offline_only===true,
       scope:config.project_catalog?.current_project_id});
   }
