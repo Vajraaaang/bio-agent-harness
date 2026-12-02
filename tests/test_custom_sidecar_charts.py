@@ -556,3 +556,41 @@ def test_host_volcano_result_keeps_named_fit_and_failure_rows(tmp_path):
     assert doc["axis_labels"] == {"x": "log2FoldChange", "y": "-log10(padj)"}
     trace = sidecar_plotly_figure(doc)["data"][0]
     assert trace["x"] == [-2] and trace["y"] == [2]
+
+
+@pytest.mark.parametrize(
+    ("kind", "columns", "rows"),
+    [
+        (
+            "interval",
+            ["cell_type", "coefficient", "ci_lower", "ci_upper"],
+            [["T", 0.4, 0.1, 0.8], ["B", -0.2, -0.5, 0.1]],
+        ),
+        (
+            "interval",
+            [
+                "cell_type",
+                "estimate",
+                "credible interval lower",
+                "credible interval upper",
+            ],
+            [["T", 0.4, 0.1, 0.8]],
+        ),
+        (
+            "scatter",
+            ["gene", "logfc", "fdr"],
+            [["Mnx1", 1.8, 0.001], ["Isl1", -1.2, 0.04]],
+        ),
+        (
+            "box",
+            ["stage", "min", "q1", "median", "q3", "max"],
+            [["e09", 0.0, 0.5, 1.0, 2.0, 3.0]],
+        ),
+    ],
+)
+def test_sidecar_validation_accepts_canonical_quantity_aliases(kind, columns, rows):
+    from devbench.analysis.sidecar_charts import chart_from_sidecar
+
+    doc = sidecar(kind, columns, rows)
+    validate_plot_sidecar_json(doc)
+    assert chart_from_sidecar(doc).kind == kind

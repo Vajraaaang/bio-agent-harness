@@ -854,6 +854,8 @@ def _default_receipt_projection(ctx, db, data, include_preview, receipt_sha, lim
                 from .failure_diagnostics import fit_failure_diagnostics
 
                 fit_failure_diagnostics(data, lambda: _receipt_bytes(data) <= limit)
+            if _receipt_bytes(data) <= limit:
+                return data
             return _output_page(data, 0, 16, limit)
         data = _one_pair_projection(data, png_index if want_png else 0)
     if want_png:

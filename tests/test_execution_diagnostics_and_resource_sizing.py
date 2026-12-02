@@ -2643,3 +2643,41 @@ def test_real_docker_supervisor_budget_enforcement_and_interrupted_resume(
         assert pcard["failure_diagnostics"] is None
     finally:
         sup2.close()
+
+
+def test_default_receipt_projection_keeps_fitted_diagnostics_under_tight_limit(
+    workspace_tmp_path: Path,
+):
+    ctx, _, _ = _new_control(workspace_tmp_path)
+    diag = make_diagnostics(
+        error_code="script_execution_failed",
+        failure_kind="script_exception",
+        summary="KeyError: 'missing_marker'",
+        remediation="Inspect obs/var keys before running.",
+        stderr_tail="x" * 16_000,
+    )
+    limitation = "Script failed with KeyError: 'missing_marker'"
+    payload = {
+        "session_id": "a" * 32,
+        "run_id": "b" * 32,
+        "plan_id": "c" * 32,
+        "status": "failed",
+        "cleanup_state": "confirmed",
+        "outputs": {},
+        "figure_artifacts": [],
+        "failure_diagnostics": diag,
+        "limitations": [limitation],
+    }
+    payload["failure_diagnostics"]["stderr_tail"] = "x" * 16_000
+    full_bytes = receipts._receipt_bytes(payload)
+    limit = 6_000
+    assert full_bytes > limit
+    projected = receipts._default_receipt_projection(
+        ctx, None, payload, False, "d" * 64, limit
+    )
+    assert receipts._receipt_bytes(projected) <= limit
+    assert projected["failure_diagnostics"]["error_code"] == "script_execution_failed"
+    assert "next_output_offset" not in projected
+    assert projected["limitations"] == [
+        "Full previews are retained under the execution receipt digest."
+    ]

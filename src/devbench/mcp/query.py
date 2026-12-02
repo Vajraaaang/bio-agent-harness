@@ -87,24 +87,75 @@ def _is_raw_matrix(record, names, *, chart_type=None):
     if (
         record.get("producer_step_id")
         and isinstance(chart_type, str)
-        and chart_type.strip().casefold() in {"dot", "dotplot"}
     ):
         from devbench.analysis.sidecar_charts import (
+            _ABUNDANCE,
+            _ADJUSTED_P,
+            _EFFECT,
             _EXPR,
             _FRACTION,
             _GENES,
             _GROUPS,
+            _HIGH,
+            _LABELS,
+            _LOW,
+            _MEASURES,
             _PERCENT,
+            _QUANTILES,
+            _RAW_P,
             _STAGES,
+            CHART_TYPES,
         )
+
+        if chart_type.strip().casefold() not in CHART_TYPES:
+            return _gene_matrix(names)
 
         # Check every column, irrespective of where the feature key appears or
         # which columns the caller projects. The sidecar validator checks its rows.
+        quantile_roles = {col for group in _QUANTILES for col in group}
         roles = {
-            *_STAT_FIELDS, *_GENES, *_GROUPS, *_STAGES, *_EXPR, *_FRACTION, *_PERCENT,
-            "x", "y", "z", "label", "metric",
+            *_STAT_FIELDS,
+            *_ABUNDANCE,
+            *_ADJUSTED_P,
+            *_EFFECT,
+            *_EXPR,
+            *_FRACTION,
+            *_GENES,
+            *_GROUPS,
+            *_HIGH,
+            *_LABELS,
+            *_LOW,
+            *_MEASURES,
+            *_PERCENT,
+            *_RAW_P,
+            *_STAGES,
+            *quantile_roles,
+            "x",
+            "y",
+            "z",
+            "label",
+            "metric",
+            "series",
+            "color",
+            "color_value",
+            "gene_expression",
+            "umap_1",
+            "umap_2",
+            "umap1",
+            "umap2",
+            "pc1",
+            "pc2",
+            "track",
+            "domain",
+            "status",
+            "mode",
+            "role",
         }
-        return any(name.casefold().replace("-", "_") not in roles for name in names)
+        return any(
+            norm not in roles and norm.replace("-", "_") not in roles
+            for name in names
+            for norm in (name.casefold(),)
+        )
     return _gene_matrix(names)
 
 

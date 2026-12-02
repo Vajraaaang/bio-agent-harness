@@ -259,3 +259,131 @@ def test_mixed_graph_checks_each_producers_lane(tmp_path, script_first):
     assert from_review[forged] == {} and from_review[1 - forged]
     verified, missing = research_package._figures(ctx, None, [receipt], {})
     assert len(verified) == len(missing) == 1
+
+
+def test_same_lane_sweep_verifies_deduplicated_pngs_and_blocks_cross_lane_alias(
+    tmp_path,
+):
+    from devbench.mcp import review_evidence
+    from devbench.platform.plugin_jobs import canonical
+
+    run = "f" * 32
+    rid = tmp_path / "runs" / run / "control-plane"
+    plan = {
+        "plan_kind": "tier2_exploratory_code",
+        "sweep_spec": {"parameter_sets": [{"gene": "Mnx1"}, {"gene": "Isl1"}]},
+    }
+    lanes = review_evidence.figure_producer_lanes(plan)
+    assert lanes == {"0-root": "tier2_exploratory", "1-root": "tier2_exploratory"}
+
+    buf = io.BytesIO()
+    Image.new("RGB", (3, 3), "green").save(buf, format="PNG")
+    shared_png = buf.getvalue()
+    shared_sha = hashlib.sha256(shared_png).hexdigest()
+    shared_fig_ref = {
+        "kind": "figure",
+        "format": "png",
+        "artifact_id": "shared-sweep-png",
+        "size_bytes": len(shared_png),
+        "sha256": shared_sha,
+    }
+
+    records, outputs, pairs, verified_paths, host_outputs = {}, {}, [], {}, set()
+    for idx, unit in enumerate(("0-root", "1-root")):
+        (rid / unit).mkdir(parents=True)
+        fig_path = rid / unit / "figure.png"
+        fig_path.write_bytes(shared_png)
+        if idx == 0:
+            records[shared_fig_ref["artifact_id"]] = {
+                "path": fig_path,
+                "detail": {"host_rendered": True},
+            }
+            verified_paths[shared_fig_ref["artifact_id"]] = fig_path
+            host_outputs.add(shared_fig_ref["artifact_id"])
+        outputs[f"{unit}.figure"] = shared_fig_ref
+
+        side_raw = canonical(
+            {
+                "columns": ["group", "value"],
+                "rows": [[unit, idx + 1]],
+                "title": f"Unit {unit}",
+                "axis_labels": {"x": "Group", "y": "Value"},
+                "transformations": [],
+                "sample_count": 2,
+                "donor_count": 0,
+            }
+        )
+        side_path = rid / unit / "plot_sidecar.json"
+        side_path.write_bytes(side_raw)
+        side_ref = {
+            "kind": "plot_sidecar",
+            "format": "json",
+            "artifact_id": f"{unit}.plot_sidecar",
+            "size_bytes": len(side_raw),
+            "sha256": hashlib.sha256(side_raw).hexdigest(),
+        }
+        records[side_ref["artifact_id"]] = {
+            "path": side_path,
+            "detail": {"host_rendered": False},
+        }
+        verified_paths[side_ref["artifact_id"]] = side_path
+        outputs[f"{unit}.plot_sidecar"] = side_ref
+
+        report = {
+            "status": "rendered",
+            "source_table_sha256": side_ref["sha256"],
+            "image_sha256": shared_sha,
+            "data_sha256": side_ref["sha256"],
+            "clinical_release_allowed": False,
+            "plot_state": {"render_verified": True},
+        }
+        rep_raw = canonical({"plot": report})
+        rep_path = rid / unit / "render_report.json"
+        rep_path.write_bytes(rep_raw)
+        rep_ref = {
+            "kind": "table",
+            "format": "json",
+            "artifact_id": f"{unit}.render_report",
+            "size_bytes": len(rep_raw),
+            "sha256": hashlib.sha256(rep_raw).hexdigest(),
+        }
+        records[rep_ref["artifact_id"]] = {
+            "path": rep_path,
+            "detail": {"host_rendered": True},
+        }
+        verified_paths[rep_ref["artifact_id"]] = rep_path
+        host_outputs.add(rep_ref["artifact_id"])
+        outputs[f"{unit}.render_report"] = rep_ref
+        pairs.append({"artifact": shared_fig_ref, "sidecar": side_ref})
+
+    receipt = {
+        "session_id": "a" * 32,
+        "run_id": run,
+        "plan_id": "b" * 32,
+        "execution_lane": "tier2_exploratory",
+        "outputs": outputs,
+        "figure_artifacts": pairs,
+    }
+    ctx = SimpleNamespace(
+        jobs=SimpleNamespace(plan=lambda *_: plan),
+        workspace=tmp_path,
+        artifact=lambda sid, aid, sha, db: records[aid],
+    )
+    valid = review_evidence.figures(ctx, None, receipt)
+    assert [item["expected_numeric_sha256"] for item in valid] == [
+        pair["sidecar"]["sha256"] for pair in pairs
+    ]
+    extracted = studio._extract_verified_figures(
+        receipt, verified_paths, host_outputs, lanes, rid
+    )
+    assert len(extracted) == 2 and all(item["host_rendered"] for item in extracted)
+
+    with pytest.raises(ValueError, match="different execution lanes"):
+        review_evidence.figure_receipt_scope(
+            receipt,
+            {"0-root": "tier2_exploratory", "1-root": "tier1_curated"},
+            rid,
+            rid / "0-root" / "figure.png",
+            sidecar_path=rid / "1-root" / "plot_sidecar.json",
+            pair=pairs[1],
+        )

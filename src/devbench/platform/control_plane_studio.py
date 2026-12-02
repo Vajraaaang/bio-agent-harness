@@ -408,7 +408,12 @@ def _extract_verified_figures(
         host_rendered = fig_aid in host_outputs
         if host_rendered:
             scope = figure_receipt_scope(
-                receipt, unit_lanes, run_root, verified_paths[fig_aid]
+                receipt,
+                unit_lanes,
+                run_root,
+                verified_paths[fig_aid],
+                sidecar_path=verified_paths[side_aid],
+                pair=pair,
             )
             _check_host_figure_report(scope, pair, verified_paths, host_outputs)
         verified_figures.append(

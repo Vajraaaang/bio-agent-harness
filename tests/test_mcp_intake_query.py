@@ -775,6 +775,75 @@ def test_registered_marker_dotplot_table_readback(
         assert result["rows"] == [row]
 
 
+@pytest.mark.parametrize(
+    ("chart_type", "columns", "row", "is_bad"),
+    [
+        ("heatmap", ["gene", "stage", "mean_expression"], ["Isl1", "e09", 2.5], False),
+        ("scatter", ["gene", "logfc", "fdr"], ["Isl1", 1.5, 0.01], False),
+        (
+            "interval",
+            ["gene", "coefficient", "ci_lower", "ci_upper"],
+            ["Isl1", 0.4, 0.1, 0.7],
+            False,
+        ),
+        (
+            "box",
+            ["gene", "group", "min", "q1", "median", "q3", "max"],
+            ["Isl1", "early", 0.1, 0.5, 1.0, 2.0, 3.0],
+            False,
+        ),
+        (
+            "heatmap",
+            ["gene", "stage", "mean_expression", "sample_17"],
+            ["Isl1", "e09", 2.5, 17],
+            True,
+        ),
+    ],
+)
+def test_registered_custom_sidecar_charts_allow_chart_roles(
+    control, chart_type, columns, row, is_bad
+):
+    from devbench.mcp.context import store_artifact
+
+    source = control.input_root / "metadata.csv"
+    source.write_text("sample,group\ns1,early\n")
+    sid = register(control, source)["session_id"]
+    data = {
+        "chart_type": chart_type,
+        "columns": columns,
+        "rows": [row],
+        "axis_labels": {"x": "X", "y": "Y"},
+        "transformations": [],
+        "sample_count": 4,
+        "donor_count": 0,
+    }
+    run_id = "synthetic-custom-chart"
+    path = control.workspace / "runs" / run_id / f"{chart_type}.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(data))
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    ref = {
+        "artifact_id": "out-" + digest([run_id, chart_type, sha]),
+        "sha256": sha,
+        "size_bytes": path.stat().st_size,
+        "kind": "plot_sidecar",
+        "format": "json",
+        "representation_class": "derived_summary",
+        "claim_tier": "L1_execution_verified",
+    }
+    with control.authority.daemon_transaction() as db:
+        control._enroll_source(db, sid, ref, "synthetic")
+        store_artifact(db, sid, ref, path, "synthetic", {}, producer=run_id)
+    admission = {"session_id": sid, "artifact": ref}
+    if is_bad:
+        with pytest.raises(OperationBlocked, match="input_scope_violation"):
+            page(control, admission, table_slot="plot_sidecar", columns=[columns[2]])
+    else:
+        result = page(control, admission, table_slot="plot_sidecar")
+        assert result["columns"] == columns
+        assert result["rows"] == [row]
+
+
 def test_historical_exploratory_h5ad_masks_statistics_before_queries(control):
     from devbench.mcp.context import store_artifact
 

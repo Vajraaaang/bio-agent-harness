@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import math
+import numbers
 from pathlib import Path
 from typing import Any
 
@@ -47,12 +48,23 @@ def probability_field(name: str) -> bool:
     return name.strip().casefold() in _PROBABILITIES
 
 
+def _populated_value(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, numbers.Real) and not isinstance(value, bool):
+        return not math.isnan(float(value))
+    return True
+
+
 def _reported(value: Any) -> bool:
     if isinstance(value, list):
         return any(_reported(item) for item in value)
     if not isinstance(value, dict):
         return False
-    if any(probability_field(key) and item is not None for key, item in value.items()):
+    if any(
+        probability_field(key) and _populated_value(item)
+        for key, item in value.items()
+    ):
         return True
     columns = value.get("columns")
     if isinstance(columns, list):
@@ -67,7 +79,7 @@ def _reported(value: Any) -> bool:
                 indices
                 and isinstance(rows, list)
                 and any(
-                    row[i] is not None
+                    _populated_value(row[i])
                     for row in rows
                     if isinstance(row, list)
                     for i in indices
@@ -86,7 +98,12 @@ def _has_probability_field(field: pa.Field) -> bool:
 
 
 def _parquet_reports(stream) -> bool:
-    table = pq.ParquetFile(stream)
+    table = pq.ParquetFile(
+        stream,
+        thrift_string_size_limit=65536,
+        thrift_container_size_limit=16384,
+        arrow_extensions_enabled=False,
+    )
     columns = [
         field.name for field in table.schema_arrow if _has_probability_field(field)
     ]
@@ -172,14 +189,41 @@ def verify_withheld_statistics(path: Path, fmt: str) -> None:
     if fmt not in {"json", "parquet", "csv", "tsv", "h5ad"}:
         return
     with _open_bounded(path, 64 * 1024**2) as (stream, info):
-        if fmt == "json":
-            populated = _reported(decode_receipt_json(stream.read(info.st_size + 1)))
-        elif fmt == "h5ad":
-            populated = _h5ad_reports(stream)
-        elif fmt == "parquet":
-            populated = _parquet_reports(stream)
-        else:
-            populated = _delimited_reports(stream, fmt)
+        try:
+            if fmt == "json":
+                payload = decode_receipt_json(stream.read(info.st_size + 1))
+                populated = _reported(payload)
+            elif fmt == "h5ad":
+                populated = _h5ad_reports(stream)
+            elif fmt == "parquet":
+                populated = _parquet_reports(stream)
+            else:
+                populated = _delimited_reports(stream, fmt)
+        except OperationBlocked:
+            raise
+        except (
+            ValueError,
+            UnicodeDecodeError,
+            csv.Error,
+            pa.ArrowException,
+            OSError,
+            KeyError,
+        ) as exc:
+            raise OperationBlocked(
+                "scientific_refusal",
+                diagnostics=make_diagnostics(
+                    error_code="scientific_refusal",
+                    failure_kind="output_contract_violation",
+                    summary=(
+                        f"Exploratory {fmt} output could not be parsed for "
+                        "inferential statistics checks."
+                    ),
+                    remediation=(
+                        "Emit a valid UTF-8, JSON, CSV/TSV, Parquet, or "
+                        "H5AD artifact."
+                    ),
+                ),
+            ) from exc
     if populated:
         raise OperationBlocked(
             "scientific_refusal",

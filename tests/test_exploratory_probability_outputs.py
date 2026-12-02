@@ -109,3 +109,53 @@ def test_new_h5ad_statistics_are_missing_or_withheld(tmp_path, slot):
                 verify_withheld_statistics(path, "h5ad")
         else:
             verify_withheld_statistics(path, "h5ad")
+
+
+def test_parquet_allows_nan_probability_and_rejects_inf_or_finite(tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from devbench.engine.workflow_operations import OperationBlocked
+    from devbench.mcp.exploratory_statistics import verify_withheld_statistics
+
+    root = tmp_path.resolve()
+    nan_parquet = root / "nan_probs.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "gene": ["G1", "G2"],
+                "p_value": pa.array([float("nan"), float("nan")], type=pa.float64()),
+            }
+        ),
+        nan_parquet,
+    )
+    verify_withheld_statistics(nan_parquet, "parquet")
+
+    inf_parquet = root / "inf_probs.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "gene": ["G1"],
+                "p_value": pa.array([float("inf")], type=pa.float64()),
+            }
+        ),
+        inf_parquet,
+    )
+    with pytest.raises(OperationBlocked, match="scientific_refusal"):
+        verify_withheld_statistics(inf_parquet, "parquet")
+
+
+@pytest.mark.parametrize("fmt", ["json", "parquet", "h5ad"])
+def test_malformed_exploratory_outputs_fail_with_structured_contract_refusal(
+    tmp_path, fmt
+):
+    from devbench.engine.workflow_operations import OperationBlocked
+    from devbench.mcp.exploratory_statistics import verify_withheld_statistics
+
+    root = tmp_path.resolve()
+    bad_path = root / f"corrupt.{fmt}"
+    bad_path.write_bytes(b"not a valid exploratory file \xff\xfe")
+    with pytest.raises(OperationBlocked) as exc_info:
+        verify_withheld_statistics(bad_path, fmt)
+    assert exc_info.value.state == "scientific_refusal"
+    assert exc_info.value.diagnostics["failure_kind"] == "output_contract_violation"

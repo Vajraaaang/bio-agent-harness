@@ -413,30 +413,53 @@ def host_render_matches(plot, pair):
 def figure_producer_lanes(plan):
     """Frozen graph unit directories disambiguate dotted step and port names."""
     steps = (plan, *(plan.get("graph_steps") or ()))
-    if len({step["plan_kind"] for step in steps}) <= 1:
+    variants = (plan.get("sweep_spec") or {}).get("parameter_sets") or [{}]
+    if len(steps) * len(variants) <= 1:
         return {}
-    variants = (plan.get("sweep_spec") or {}).get("parameter_sets", [{}])
     return {
         f"{i}-{step.get('step_key', 'root')}": (
             "tier2_exploratory" if step["plan_kind"] == "tier2_exploratory_code"
             else "tier1_curated"
         )
-        for i in range(len(variants)) for step in steps
+        for i in range(len(variants))
+        for step in steps
     }
 
 
-def figure_receipt_scope(receipt, unit_lanes, run_root, image_path):
+def figure_receipt_scope(
+    receipt,
+    unit_lanes,
+    run_root,
+    image_path,
+    *,
+    sidecar_path=None,
+    pair=None,
+):
     if not unit_lanes:
         return receipt
     unit = Path(image_path).relative_to(run_root).parts[0]
     if unit not in unit_lanes:
         raise ValueError("Figure belongs to an unknown graph unit")
+    if sidecar_path is not None:
+        sidecar_unit = Path(sidecar_path).relative_to(run_root).parts[0]
+        if sidecar_unit not in unit_lanes:
+            raise ValueError("Sidecar belongs to an unknown graph unit")
+        if unit_lanes[sidecar_unit] != unit_lanes[unit]:
+            raise ValueError("Figure and sidecar belong to different execution lanes")
+        if sidecar_unit != unit and isinstance(pair, dict):
+            sidecar_prefix = sidecar_unit + "."
+            if any(
+                port.startswith(sidecar_prefix) and ref == pair.get("artifact")
+                for port, ref in receipt["outputs"].items()
+            ):
+                unit = sidecar_unit
     prefix = unit + "."
     return {
         **receipt,
         "execution_lane": unit_lanes[unit],
         "outputs": {
-            port[len(prefix):]: ref for port, ref in receipt["outputs"].items()
+            port[len(prefix) :]: ref
+            for port, ref in receipt["outputs"].items()
             if port.startswith(prefix)
         },
     }
@@ -610,7 +633,22 @@ def figures(ctx, db, receipt, table_ref=None):
             if lanes:
                 image = pair["artifact"]
                 art = ctx.artifact(sid, image["artifact_id"], image["sha256"], db)
-                scope = figure_receipt_scope(receipt, lanes, run_root, art["path"])
+                sidecar = pair.get("sidecar")
+                sidecar_path = (
+                    ctx.artifact(
+                        sid, sidecar["artifact_id"], sidecar["sha256"], db
+                    )["path"]
+                    if isinstance(sidecar, dict) and "artifact_id" in sidecar
+                    else None
+                )
+                scope = figure_receipt_scope(
+                    receipt,
+                    lanes,
+                    run_root,
+                    art["path"],
+                    sidecar_path=sidecar_path,
+                    pair=pair,
+                )
             pairs.append(_figure_pair(ctx, db, scope, pair, resolved))
         except (KeyError, ValueError, TypeError, StopIteration, OSError, pa.ArrowException):
             pairs.append({})  # Unverifiable rendering is itself a veto.
