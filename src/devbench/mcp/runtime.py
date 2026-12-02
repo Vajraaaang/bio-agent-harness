@@ -74,6 +74,7 @@ def _normalize_probe(observed):
         "rootless",
         "clinical_release_allowed",
         "local_image_ids",
+        "memory_mb",
     }
     return [
         {k: v for k, v in row.items() if k in fields}
@@ -93,6 +94,16 @@ def _docker_probe():
             ids = runtime._call(
                 ["image", "ls", "--no-trunc", "--quiet"], timeout=1
             ).splitlines()
+            memory_mb = None
+            try:
+                raw_mem = runtime._call(
+                    ["info", "--format", "{{.MemTotal}}"], timeout=1
+                )
+                total_bytes = int(str(raw_mem).strip())
+                if total_bytes > 0:
+                    memory_mb = total_bytes // (1024 * 1024)
+            except (ValueError, OSError):
+                memory_mb = None
         return {
             "name": "docker",
             "available": bool(version),
@@ -100,6 +111,7 @@ def _docker_probe():
             "isolation_backend": "docker",
             "oci_isolated": bool(version),
             "local_image_ids": ids,
+            **({"memory_mb": memory_mb} if memory_mb is not None else {}),
         }
     except (ValueError, OSError):
         return {

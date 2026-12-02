@@ -1294,10 +1294,20 @@ def _project_plan_run(
     operation = plan_card["operation"]
     grant = _latest_approval(db, session_id, plan, plan_sha, is_private=is_private)
     status, err_code = _active_run_status(app.workspace, run_row)
+    from devbench.mcp.failure_diagnostics import extract_diagnostics_from_stage
+
+    try:
+        raw_stage = json.loads(run_row["stage_json"]) if run_row["stage_json"] else {}
+    except ValueError:
+        raw_stage = {}
+    failure_diag = (
+        extract_diagnostics_from_stage(raw_stage) if status == "failed" else None
+    )
     plan_card.update(
         run_id=rid,
         status=status,
         error=err_code,
+        failure_diagnostics=failure_diag,
         blocker=None,
         approved=grant is not None,
         approval=grant,
@@ -1336,6 +1346,8 @@ def _project_plan_run(
     if err_code:
         run_projection["warnings"] = [err_code]
         run_projection["reason"] = err_code
+    if failure_diag is not None:
+        run_projection["failure_diagnostics"] = failure_diag
     if status == "completed":
         try:
             receipt, receipt_sha, verified_figs = _verify_completed_receipt(

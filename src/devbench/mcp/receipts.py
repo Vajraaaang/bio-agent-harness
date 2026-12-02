@@ -63,12 +63,32 @@ def _seal(authority, db, receipt):
 
 
 def _terminal_receipt(row, lane):
-    receipt = _base(row, lane)
-    receipt["limitations"] = ["The run produced no accepted scientific output."]
+    from .failure_diagnostics import extract_diagnostics_from_stage
     from .schemas import MULTIMODAL_DEFERRALS
 
+    receipt = _base(row, lane)
+    receipt["limitations"] = ["The run produced no accepted scientific output."]
     if "error_text" in row.keys() and row["error_text"] in MULTIMODAL_DEFERRALS:
         receipt["deferred_reason"] = row["error_text"]
+    stage_raw = row["stage_json"] if "stage_json" in row.keys() else None
+    if isinstance(stage_raw, str) and stage_raw:
+        try:
+            stage = json.loads(stage_raw)
+        except ValueError:
+            stage = None
+        diag = extract_diagnostics_from_stage(stage)
+        if diag is not None:
+            receipt["failure_diagnostics"] = diag
+            summary = diag.get("summary")
+            if isinstance(summary, str) and summary:
+                receipt["limitations"].append(summary)
+            remediation = diag.get("remediation")
+            if (
+                isinstance(remediation, str)
+                and remediation
+                and remediation != summary
+            ):
+                receipt["limitations"].append(remediation)
     receipt["replay_bundle_sha256"] = digest(
         {
             k: row[k]

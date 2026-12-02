@@ -433,7 +433,7 @@ def _bind_inputs(ctx, db, plan, pins):
 
             verify_trajectory_evidence(ctx, db, plan["session_id"], bound)
         if code := step.get("exploratory_code"):
-            warnings.extend(approval_preflight.input_warnings(code, records))
+            warnings.extend(approval_preflight.input_warnings(code, records, plan=plan))
         roots.update(record["ref"]["sha256"] for record in records)
         roots.update(
             record["detail"]["source_sha256"]
@@ -751,7 +751,7 @@ def _run(ctx, args):
             return None
         return db.execute(
             "SELECT r.run_id,r.plan_id,r.session_id,r.status,r.pool,r.stage_json,"
-            "r.started_at,r.updated_at,r.finished_at,r.dispatched_at,"
+            "r.error_text,r.started_at,r.updated_at,r.finished_at,r.dispatched_at,"
             "r.cleanup_state,r.checkpoint_sha256,r.pid,r.generation,r.create_time,"
             "p.execution_lane FROM scientific_daemon_runs r JOIN mcp_frozen_plans p "
             "ON r.session_id=p.session_id AND r.plan_id=p.plan_id "
@@ -808,6 +808,16 @@ def get_run_status(ctx, args):
         if heartbeat
         else None
     )
+    from .failure_diagnostics import extract_diagnostics_from_stage
+
+    failure_extra = {}
+    if not private and status == "failed":
+        err_text = row.get("error_text")
+        if isinstance(err_text, str) and err_text:
+            failure_extra["error_code"] = err_text[:128]
+        diag = extract_diagnostics_from_stage(stage)
+        if diag is not None:
+            failure_extra["failure_diagnostics"] = diag
     return {
         **args,
         "plan_id": row["plan_id"],
@@ -822,6 +832,7 @@ def get_run_status(ctx, args):
         "warnings": ["worker_heartbeat_stale"]
         if pulse["worker_heartbeat_stale"]
         else [],
+        **failure_extra,
         **ctx.handoff(sid, private=private),
     }
 

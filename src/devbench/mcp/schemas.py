@@ -988,6 +988,41 @@ SUCCESS["get_run_receipt"]["properties"]["deferred_reason"] = enum(
     *MULTIMODAL_DEFERRALS
 )
 
+FAILURE_DIAGNOSTICS = obj(
+    {
+        "error_code": string(128),
+        "failure_kind": enum(
+            "oom_killed",
+            "timeout",
+            "resource_quota_exceeded",
+            "signal_killed",
+            "script_exception",
+            "kernel_execution_failed",
+            "output_contract_violation",
+            "scientific_refusal",
+            "runtime_error",
+        ),
+        "summary": string(512),
+        "remediation": nullable(string(512)),
+        "exit_code": nullable(integer(-255, 255)),
+        "oom_killed": BOOL,
+        "timed_out": BOOL,
+        "signal": nullable(string(32)),
+        "memory_limit_mb": nullable(integer(1)),
+        "timeout_sec": nullable(integer(1)),
+        "elapsed_sec": nullable(NUMBER),
+        "exception_type": nullable(string(128)),
+        "unit_key": nullable(ID),
+        "stderr_tail": nullable(string(2200)),
+        "expected_outputs": array(string(160), 64),
+        "observed_outputs": array(string(160), 64),
+    },
+    ("error_code", "failure_kind", "summary"),
+)
+SUCCESS["get_run_receipt"]["properties"]["failure_diagnostics"] = FAILURE_DIAGNOSTICS
+STATUS["properties"]["error_code"] = nullable(string(128))
+STATUS["properties"]["failure_diagnostics"] = FAILURE_DIAGNOSTICS
+
 INPUTS["list_kernels_and_methods"]["properties"].update(
     kernel_offset=integer(), kernel_limit=integer(1, 128)
 )

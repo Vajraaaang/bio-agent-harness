@@ -15,6 +15,7 @@ from devbench.engine.workflow_operations import OperationBlocked
 from devbench.platform.plugin_jobs import digest
 
 from .context import ControlPlane
+from .failure_diagnostics import make_diagnostics
 from .receipts import publish
 from .script_runtime import inspect_isolation as inspect_isolation
 from .script_runtime import run_script
@@ -66,15 +67,185 @@ def _declarations(expected, root):
     return result
 
 
-def _script(ctx, jobs, rid, plan, bindings, directory):
+def _check_expected_outputs(files, outputs):
     from .approval_preflight import _reserved_report_output
 
+    expected_paths = {x["path"] for x in files.values()}
+    observed_paths = set(outputs.iterdir())
+    if expected_paths != observed_paths:
+        expected_names = sorted(p.name for p in expected_paths)
+        observed_names = sorted(p.name for p in observed_paths)
+        missing = sorted(set(expected_names) - set(observed_names))
+        unexpected = sorted(set(observed_names) - set(expected_names))
+        parts = []
+        if missing:
+            parts.append("missing " + ", ".join(missing))
+        if unexpected:
+            parts.append("unexpected " + ", ".join(unexpected))
+        detail = f" ({'; '.join(parts)})." if parts else "."
+        raise OperationBlocked(
+            "scientific_refusal",
+            diagnostics=make_diagnostics(
+                error_code="scientific_refusal",
+                failure_kind="output_contract_violation",
+                summary=(
+                    "Script completed but /outputs did not match declared "
+                    f"expected_outputs{detail}"
+                ),
+                remediation=(
+                    "Ensure the script writes every filename declared in "
+                    "exploratory_code.expected_outputs and no undeclared extra files."
+                ),
+                expected_outputs=expected_names,
+                observed_outputs=observed_names,
+            ),
+        )
+    if any(_reserved_report_output(port, spec["path"]) for port, spec in files.items()):
+        raise OperationBlocked(
+            "scientific_refusal",
+            diagnostics=make_diagnostics(
+                error_code="scientific_refusal",
+                failure_kind="output_contract_violation",
+                summary=(
+                    "Script attempted to write a reserved host figure/render "
+                    "report output name."
+                ),
+                remediation=(
+                    "Remove reserved *_render_report.json or *_figure_report.json "
+                    "outputs from the script."
+                ),
+            ),
+        )
+
+
+def _verify_script_sidecar(port, spec, *, exploratory):
+    from devbench.core._hashing import decode_receipt_json
+
+    from .plot_sidecars import verify_plot_sidecar
+
+    path = Path(spec["path"])
+    try:
+        verify_plot_sidecar(path, spec["format"])
+    except OperationBlocked as exc:
+        if exc.diagnostics is None:
+            raise OperationBlocked(
+                exc.state,
+                diagnostics=make_diagnostics(
+                    error_code=exc.state,
+                    failure_kind="output_contract_violation",
+                    summary=(
+                        f"Plot sidecar '{port}' failed schema or policy verification."
+                    ),
+                    remediation=(
+                        "Check plot_sidecar.json schema requirements (columns with "
+                        "a named quantity, axis_labels, transformations, finite "
+                        "numeric rows, sample_count >= donor_count, no forbidden "
+                        "or clinical tokens, clinical_release_allowed=false)."
+                    ),
+                ),
+            ) from exc
+        raise
+    except ValueError as exc:
+        raise OperationBlocked(
+            "scientific_refusal",
+            diagnostics=make_diagnostics(
+                error_code="scientific_refusal",
+                failure_kind="output_contract_violation",
+                summary=f"Plot sidecar '{port}' failed validation: {exc}",
+                remediation=(
+                    "Check plot_sidecar.json schema requirements (title, "
+                    "axis_labels, transformations, finite numeric rows, "
+                    "sample_count >= donor_count, no forbidden columns, "
+                    "clinical_release_allowed=false)."
+                ),
+                exception_type=type(exc).__name__,
+            ),
+        ) from exc
+    if spec["format"] == "json":
+        doc = decode_receipt_json(read_bounded_file(path, 4 * 1024**2))
+    else:
+        import pyarrow.parquet as pq
+
+        meta = (pq.ParquetFile(path).schema_arrow.metadata or {}).get(
+            b"devbench.plot_sidecar"
+        )
+        doc = decode_receipt_json(meta) if meta else {}
+    if exploratory and (
+        doc.get("epistemic_status") == "confirmatory"
+        or doc.get("evidence_level") not in (None, "L1")
+    ):
+        raise OperationBlocked(
+            "scientific_refusal",
+            diagnostics=make_diagnostics(
+                error_code="scientific_refusal",
+                failure_kind="scientific_refusal",
+                summary=(
+                    f"Exploratory plot sidecar '{port}' declared disallowed claim "
+                    f"(epistemic_status={doc.get('epistemic_status')!r}, "
+                    f"evidence_level={doc.get('evidence_level')!r})."
+                ),
+                remediation=(
+                    "Exploratory scripts must use descriptive/exploratory status "
+                    "and evidence_level 'L1'."
+                ),
+            ),
+        )
+
+
+def _render_exploratory_figures(outputs, files, sidecar_ports, rid, plan, tables, lims):
+    from .kernel_figures import emit_exploratory_figure_artifacts
+
+    try:
+        return emit_exploratory_figure_artifacts(
+            outputs,
+            files,
+            sidecar_ports=sidecar_ports,
+            run_id=plan.get("plan_id") or rid,
+            plan=plan,
+            tables=tables,
+            limitations=lims,
+        )
+    except OperationBlocked as exc:
+        if exc.diagnostics is None:
+            raise OperationBlocked(
+                exc.state,
+                diagnostics=make_diagnostics(
+                    error_code=exc.state,
+                    failure_kind="output_contract_violation",
+                    summary=(
+                        "Host figure rendering rejected exploratory plot sidecar "
+                        f"({exc.state})."
+                    ),
+                    remediation=(
+                        "Verify plot_sidecar.json columns, chart_type, and finite "
+                        "aggregate values."
+                    ),
+                ),
+            ) from exc
+        raise
+    except ValueError as exc:
+        raise OperationBlocked(
+            "scientific_refusal",
+            diagnostics=make_diagnostics(
+                error_code="scientific_refusal",
+                failure_kind="output_contract_violation",
+                summary=(
+                    "Host figure rendering failed for exploratory plot sidecar: "
+                    f"{exc}"
+                ),
+                remediation=(
+                    "Verify plot_sidecar.json columns, chart_type, and finite "
+                    "aggregate values."
+                ),
+                exception_type=type(exc).__name__,
+            ),
+        ) from exc
+
+
+def _script(ctx, jobs, rid, plan, bindings, directory):
     outputs = run_script(ctx, jobs, rid, plan, bindings, directory)
     files = _declarations(plan["exploratory_code"]["expected_outputs"], outputs)
-    if {x["path"] for x in files.values()} != set(outputs.iterdir()):
-        raise OperationBlocked("scientific_refusal")
-    if any(_reserved_report_output(port, spec["path"]) for port, spec in files.items()):
-        raise OperationBlocked("scientific_refusal")
+    _check_expected_outputs(files, outputs)
     limits = ["Exploratory script outputs carry execution evidence only."]
     tables = []
     paired_sidecars = {
@@ -89,42 +260,12 @@ def _script(ctx, jobs, rid, plan, bindings, directory):
     for port, spec in files.items():
         if spec["kind"] != "plot_sidecar":
             continue
-        from devbench.core._hashing import decode_receipt_json
-
-        from .plot_sidecars import verify_plot_sidecar
-
-        path = Path(spec["path"])
-        try:
-            verify_plot_sidecar(path, spec["format"])
-        except ValueError as exc:
-            raise OperationBlocked("scientific_refusal") from exc
-        if spec["format"] == "json":
-            doc = decode_receipt_json(read_bounded_file(path, 4 * 1024**2))
-        else:
-            import pyarrow.parquet as pq
-
-            meta = (pq.ParquetFile(path).schema_arrow.metadata or {}).get(
-                b"devbench.plot_sidecar"
-            )
-            doc = decode_receipt_json(meta) if meta else {}
-        if exploratory and (
-            doc.get("epistemic_status") == "confirmatory"
-            or doc.get("evidence_level") not in (None, "L1")
-        ):
-            raise OperationBlocked("scientific_refusal")
+        _verify_script_sidecar(port, spec, exploratory=exploratory)
         if spec["format"] == "json" and port not in paired_sidecars:
             unpaired_sidecars.append(port)
     if unpaired_sidecars:
-        from .kernel_figures import emit_exploratory_figure_artifacts
-
-        files, tables = emit_exploratory_figure_artifacts(
-            outputs,
-            files,
-            sidecar_ports=unpaired_sidecars,
-            run_id=plan.get("plan_id") or rid,
-            plan=plan,
-            tables=tables,
-            limitations=limits,
+        files, tables = _render_exploratory_figures(
+            outputs, files, unpaired_sidecars, rid, plan, tables, limits
         )
     return {
         "metrics": {},
@@ -366,7 +507,12 @@ def _execute_graph(ctx, jobs, rid, plan, root):
             source = root.parents[1] / checkpoint["run_id"] / "control-plane" / name
             current = _resume_unit(ctx, bindings, source, directory, unit, prior[index])
         else:
-            current = _execute_unit(ctx, jobs, rid, unit, bindings, directory)
+            try:
+                current = _execute_unit(ctx, jobs, rid, unit, bindings, directory)
+            except OperationBlocked as exc:
+                if exc.diagnostics is not None and "unit_key" not in exc.diagnostics:
+                    exc.diagnostics = {**exc.diagnostics, "unit_key": name}
+                raise
         prefix = "" if len(variants) == 1 else name + "."
         files.update(_collect(directory, current["files"], prefix))
         result["metrics"].update({prefix + k: v for k, v in current["metrics"].items()})

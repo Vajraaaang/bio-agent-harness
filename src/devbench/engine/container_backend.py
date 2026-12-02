@@ -86,12 +86,26 @@ class DockerBackend:
             with self.session() as runtime:
                 self.identity(runtime, timeout=2)
                 images = _installed_image_ids(runtime, self.registry, timeout=2)
+                memory_mb = None
+                try:
+                    raw_mem = runtime._call(
+                        ["info", "--format", "{{.MemTotal}}"], timeout=2
+                    )
+                    total_bytes = int(str(raw_mem).strip())
+                    if total_bytes > 0:
+                        memory_mb = total_bytes // (1024 * 1024)
+                except (OSError, ValueError, RuntimeError):
+                    memory_mb = None
         except (OSError, ValueError, RuntimeError):
             return _capability(
                 self.name, available=False, isolated=False, local_image_ids=[]
             )
         return _capability(
-            self.name, available=True, isolated=True, local_image_ids=images
+            self.name,
+            available=True,
+            isolated=True,
+            local_image_ids=images,
+            **({"memory_mb": memory_mb} if memory_mb is not None else {}),
         )
 
     def image_platform(self, runtime, image_id):

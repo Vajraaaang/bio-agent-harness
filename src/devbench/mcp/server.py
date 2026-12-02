@@ -199,7 +199,10 @@ def _invalid(error):
 def _category(error):
     if isinstance(error, OperationBlocked):
         reason = error.state
-        if reason == "ledger_busy" or reason.endswith("_budget_extension_required"):
+        if (
+            reason in {"ledger_busy", "container_oom_killed", "container_timeout"}
+            or reason.endswith("_budget_extension_required")
+        ):
             return "resource_quota_exceeded"
         if reason in CATEGORIES["enum"]:
             return reason

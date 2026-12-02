@@ -202,8 +202,34 @@ function renderRun(data) {
     body.append(table);
   }
   for (const warning of data.warnings || []) text("p", warning).className = "warning";
+  if (data.error_code && !data.failure_diagnostics) {
+    text("p", "Failure code: " + data.error_code).className = "warning";
+  }
+  renderFailureDiagnostics(data.failure_diagnostics);
   if (run) button("Refresh", () => send("tools/call",
     {name:"get_run_status", arguments:run}, response => toolResult(response.result)));
+}
+function renderFailureDiagnostics(diag) {
+  if (!diag || typeof diag !== "object") return;
+  if (diag.summary) text("p", diag.summary).className = "warning";
+  facts([
+    ["Error code", diag.error_code],
+    ["Failure kind", diag.failure_kind],
+    ["Exit code", diag.exit_code != null ? String(diag.exit_code) : null],
+    ["OOM killed", diag.oom_killed === true ? "true" : null],
+    ["Timed out", diag.timed_out === true ? "true" : null],
+    ["Signal", diag.signal],
+    ["Memory limit", diag.memory_limit_mb ? diag.memory_limit_mb + " MiB" : null],
+    ["Exception", diag.exception_type],
+    ["Step", diag.unit_key],
+  ]);
+  if (diag.remediation) text("p", "Remediation: " + diag.remediation);
+  if (typeof diag.stderr_tail === "string" && diag.stderr_tail) {
+    const panel = document.createElement("details");
+    text("summary", "Container stderr excerpt", panel);
+    text("pre", diag.stderr_tail, panel);
+    body.append(panel);
+  }
 }
 function numericTables(tables) {
   for (const entry of (tables || []).slice(0, 64)) {
@@ -275,6 +301,7 @@ function renderReceipt(data) {
     text("figcaption", "Verified RNA analysis preview · clinical_release_allowed = false", figure);
     body.append(figure);
   }
+  renderFailureDiagnostics(data.failure_diagnostics);
   for (const limitation of data.limitations || []) text("p", limitation);
   detail("Tool receipts", data.tool_receipts);
 }

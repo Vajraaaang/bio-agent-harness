@@ -878,6 +878,44 @@
         notice.className = 'studio-cp-blocker';
         panel.append(notice);
       }
+      if (plan.failure_diagnostics && typeof plan.failure_diagnostics === 'object') {
+        const diag = plan.failure_diagnostics;
+        if (typeof diag.summary === 'string' && diag.summary) {
+          panel.append(node('p', diag.summary));
+        }
+        const metaParts = [
+          diag.failure_kind && 'Kind: ' + humanize(diag.failure_kind),
+          typeof diag.exit_code === 'number' && 'Exit code: ' + diag.exit_code,
+          diag.oom_killed === true && 'OOMKilled: true',
+          diag.timed_out === true && 'Timed out: true',
+          typeof diag.signal === 'string' && diag.signal && 'Signal: ' + diag.signal,
+          typeof diag.memory_limit_mb === 'number' && 'Memory limit: ' + diag.memory_limit_mb + ' MiB',
+          typeof diag.timeout_sec === 'number' && 'Timeout: ' + diag.timeout_sec + 's',
+          typeof diag.exception_type === 'string' && diag.exception_type && 'Exception: ' + diag.exception_type,
+          typeof diag.unit_key === 'string' && diag.unit_key && 'Step: ' + diag.unit_key,
+        ].filter(Boolean);
+        if (metaParts.length) {
+          const metaLine = node('p', metaParts.join(' · '));
+          metaLine.className = 'studio-cp-meta';
+          panel.append(metaLine);
+        }
+        if (typeof diag.remediation === 'string' && diag.remediation) {
+          panel.append(node('p', 'Next step: ' + diag.remediation));
+        }
+        if (Array.isArray(diag.expected_outputs) && Array.isArray(diag.observed_outputs)) {
+          panel.append(node('p',
+            'Expected outputs: ' + (diag.expected_outputs.join(', ') || 'none')
+            + ' · Observed outputs: ' + (diag.observed_outputs.join(', ') || 'none')));
+        }
+        if (typeof diag.stderr_tail === 'string' && diag.stderr_tail) {
+          const traceDetails = document.createElement('details');
+          traceDetails.append(node('summary', 'Container stderr excerpt'));
+          const pre = document.createElement('pre');
+          pre.textContent = diag.stderr_tail;
+          traceDetails.append(pre);
+          panel.append(traceDetails);
+        }
+      }
       if (plan.approval && typeof plan.approval === 'object') {
         panel.append(node('p', 'Approved via ' + humanize(plan.approval.surface || 'studio') +
           (plan.approval.actor_id ? ' by ' + plan.approval.actor_id : '') + '.'));
