@@ -7,8 +7,9 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -18,6 +19,11 @@ from devbench.engine.workflow_operations import OperationBlocked
 from devbench.platform.plugin_jobs import canonical, digest
 
 from .approval import verified_isolation
+from .failure_diagnostics import (
+    BoundedStreamCapture,
+    classify_container_failure,
+    make_diagnostics,
+)
 from .registry import tier2_base_images
 
 _PORT = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,95}\Z")
@@ -180,38 +186,198 @@ def _output_budget(outputs):
         for count, entry in enumerate(entries, start=1):
             info = entry.stat(follow_symlinks=False)
             total += info.st_size
-            if (
-                count > 64
-                or total > 256 * 1024**2
-                or info.st_size > 64 * 1024**2
-                or not stat.S_ISREG(info.st_mode)
-                or info.st_nlink != 1
+            reason = None
+            if count > 64:
+                reason = "Container wrote more than 64 output files."
+            elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                reason = (
+                    "Container wrote a non-regular file or hardlink in /outputs "
+                    f"({entry.name})."
+                )
+            elif info.st_size > 64 * 1024**2:
+                reason = (
+                    f"Output file '{entry.name}' exceeded the 64 MiB per-file "
+                    "output limit."
+                )
+            elif total > 256 * 1024**2:
+                reason = "Container outputs exceeded the 256 MiB total output budget."
+            if reason is not None:
+                raise OperationBlocked(
+                    "resource_quota_exceeded",
+                    diagnostics=make_diagnostics(
+                        error_code="resource_quota_exceeded",
+                        failure_kind="resource_quota_exceeded",
+                        summary=reason,
+                        remediation=(
+                            "Write compact regular output files within the 64 MiB "
+                            "per-file and 256 MiB total limits."
+                        ),
+                    ),
+                )
+
+
+def _stop_attach(process):
+    if process is None:
+        return
+    if process.poll() is None:
+        with suppress(OSError):
+            process.terminate()
+        try:
+            process.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            with suppress(OSError):
+                process.kill()
+            with suppress(subprocess.TimeoutExpired, OSError):
+                process.wait(timeout=1.5)
+
+
+def _launch_attached(runtime, container):
+    attach_proc = subprocess.Popen(
+        runtime.command(["start", "--attach", container]),
+        env=runtime.env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+    stderr_capture = BoundedStreamCapture(attach_proc.stderr)
+    try:
+        # Confirm the daemon accepted start before releasing the admission fence.
+        accept_end = time.monotonic() + 3.0
+        while time.monotonic() < accept_end and attach_proc.poll() is None:
+            probe = runtime._call(
+                ["container", "inspect", container, "--format", "{{json .State}}"],
+                json_result=True,
+                timeout=2,
+            )
+            started_at = probe.get("StartedAt")
+            if probe.get("Running") or (
+                isinstance(started_at, str)
+                and started_at
+                and not started_at.startswith("0001-")
             ):
-                raise OperationBlocked("resource_quota_exceeded")
+                break
+            time.sleep(0.02)
+    except BaseException:
+        _stop_attach(attach_proc)
+        stderr_capture.finish(timeout=1.0)
+        raise
+    return attach_proc, stderr_capture
 
 
-def _start_bounded(jobs, rid, runtime, container, stage, timeout):
-    end = time.monotonic() + timeout + 2
-    with jobs.worker_admission(rid):
-        runtime._call(["start", container], timeout=3)
-    while True:
-        _output_budget(stage / "outputs")
-        observed = runtime._call(
-            ["container", "inspect", container, "--format", "{{json .State}}"],
-            json_result=True,
-            timeout=2,
-        )
-        if not observed["Running"]:
+def _collect_stderr(attach_proc, stderr_capture, *, wait_sec):
+    attach_rc = None
+    if attach_proc is not None:
+        if wait_sec > 0:
+            with suppress(subprocess.TimeoutExpired, OSError):
+                attach_proc.wait(timeout=wait_sec)
+        attach_rc = attach_proc.poll()
+        _stop_attach(attach_proc)
+    if stderr_capture is None:
+        return attach_rc, ""
+    return attach_rc, stderr_capture.finish(timeout=max(1.0, wait_sec))
+
+
+def _state_never_started(observed):
+    status_str = observed.get("Status")
+    started_at = observed.get("StartedAt")
+    return status_str == "created" or (
+        isinstance(started_at, str)
+        and started_at.startswith("0001-")
+        and status_str != "exited"
+    )
+
+
+def _start_bounded(
+    jobs,
+    rid,
+    runtime,
+    container,
+    stage,
+    timeout,
+    *,
+    memory_limit_mb=None,
+    language=None,
+    lane="tier2_exploratory",
+):
+    can_attach = callable(getattr(runtime, "command", None)) and isinstance(
+        getattr(runtime, "env", None), dict
+    )
+    attach_proc = None
+    stderr_capture = None
+    try:
+        with jobs.worker_admission(rid):
+            if can_attach:
+                attach_proc, stderr_capture = _launch_attached(runtime, container)
+            else:
+                runtime._call(["start", container], timeout=3)
+        started_mono = time.monotonic()
+        end = started_mono + timeout + 2
+        while True:
             _output_budget(stage / "outputs")
-            if observed["ExitCode"] != 0:
-                raise OperationBlocked("scientific_refusal")
-            return
-        if time.monotonic() >= end:
-            raise OperationBlocked("resource_quota_exceeded")
-        time.sleep(0.05)
+            observed = runtime._call(
+                ["container", "inspect", container, "--format", "{{json .State}}"],
+                json_result=True,
+                timeout=2,
+            )
+            never_started = (not observed["Running"]) and _state_never_started(observed)
+            waiting_for_start = (
+                never_started
+                and attach_proc is not None
+                and attach_proc.poll() is None
+            )
+            if not observed["Running"] and not waiting_for_start:
+                attach_rc, stderr_text = _collect_stderr(
+                    attach_proc, stderr_capture, wait_sec=2.0
+                )
+                _output_budget(stage / "outputs")
+                failed = (
+                    observed["ExitCode"] != 0
+                    or never_started
+                    or (attach_rc is not None and attach_rc != 0)
+                    or bool(observed.get("Error"))
+                    or bool(observed.get("OOMKilled"))
+                )
+                if failed:
+                    error_code, diag = classify_container_failure(
+                        state=observed,
+                        stderr_text=stderr_text,
+                        memory_limit_mb=memory_limit_mb,
+                        timeout_sec=timeout,
+                        elapsed_sec=time.monotonic() - started_mono,
+                        lane=lane,
+                        language=language,
+                        attach_exit_code=attach_rc,
+                        workspace=getattr(jobs, "workspace", None),
+                    )
+                    raise OperationBlocked(error_code, diagnostics=diag)
+                return
+            if time.monotonic() >= end:
+                attach_rc, stderr_text = _collect_stderr(
+                    attach_proc, stderr_capture, wait_sec=0.0
+                )
+                error_code, diag = classify_container_failure(
+                    state=observed,
+                    stderr_text=stderr_text,
+                    memory_limit_mb=memory_limit_mb,
+                    timeout_sec=timeout,
+                    elapsed_sec=time.monotonic() - started_mono,
+                    lane=lane,
+                    language=language,
+                    timed_out_by_host=True,
+                    attach_exit_code=attach_rc,
+                    workspace=getattr(jobs, "workspace", None),
+                )
+                raise OperationBlocked(error_code, diagnostics=diag)
+            time.sleep(0.05)
+    finally:
+        _stop_attach(attach_proc)
+        if stderr_capture is not None:
+            stderr_capture.finish(timeout=1.0)
 
 
 def isolated(jobs, plan, stage, *, rid=None):
+    from devbench.engine.exploratory_images import EXPLORATORY_IMAGE_ID
+
     image = plan["exploratory_code"]["base_image_id"]
     lang = plan["exploratory_code"]["language"]
     if not plan.get("_curated_diagnostic") and not any(
@@ -231,7 +397,48 @@ def isolated(jobs, plan, stage, *, rid=None):
                 "attempt_id": attempt,
             },
         )
-    limits = plan.get("resource_override") or {}
+    limits = {
+        k: v
+        for k, v in (plan.get("resource_override") or {}).items()
+        if v is not None
+    }
+    curated = plan.get("_curated_diagnostic", False)
+    scientific = (
+        curated or lang == "r" or (lang == "python" and image != EXPLORATORY_IMAGE_ID)
+    )
+    base_memory_mb = 2048 if scientific else 512
+    if rid is not None and limits.get("memory_mb") is None:
+        from .resource_sizing import (
+            docker_engine_memory_mb,
+            resolve_plan_memory_mb,
+            stage_input_sizes_bytes,
+        )
+
+        managed_fn = getattr(jobs, "managed_run", None)
+        managed = managed_fn(rid) if callable(managed_fn) else None
+        allocated_mb = (
+            managed["memory_mb"]
+            if managed and type(managed.get("memory_mb")) is int
+            else None
+        )
+        engine_mb = docker_engine_memory_mb()
+        estimated_mb = resolve_plan_memory_mb(
+            plan,
+            input_sizes_bytes=stage_input_sizes_bytes(stage / "inputs"),
+            engine_memory_mb=engine_mb,
+        )
+        effective_mb = max(base_memory_mb, estimated_mb)
+        if allocated_mb is not None and allocated_mb >= 256:
+            effective_mb = max(effective_mb, allocated_mb)
+        if isinstance(engine_mb, int) and engine_mb > 0:
+            usable = max(512, (int(engine_mb * 0.80) // 256) * 256)
+            effective_mb = min(effective_mb, usable)
+        limits["memory_mb"] = effective_mb
+    memory_limit_mb = limits.get("memory_mb", base_memory_mb)
+    timeout_sec = limits.get("timeout_sec", 300)
+    lane = (
+        "tier1_curated" if curated else plan.get("execution_lane", "tier2_exploratory")
+    )
     with oci._oci_lock(stage.parent), oci._private_runtime(stage) as runtime:
         command = _command(
             stage,
@@ -239,7 +446,7 @@ def isolated(jobs, plan, stage, *, rid=None):
             limits,
             _image(runtime, image),
             lang,
-            plan.get("_curated_diagnostic", False),
+            curated,
         )
         intent = {**identity, **oci._daemon(runtime)}
         _write_record(stage.parent / oci._INTENT, intent)
@@ -254,7 +461,15 @@ def isolated(jobs, plan, stage, *, rid=None):
                 raise OperationBlocked("runtime_prerequisite_missing")
             if rid:
                 _start_bounded(
-                    jobs, rid, runtime, container, stage, limits.get("timeout_sec", 300)
+                    jobs,
+                    rid,
+                    runtime,
+                    container,
+                    stage,
+                    timeout_sec,
+                    memory_limit_mb=memory_limit_mb,
+                    language=lang,
+                    lane=lane,
                 )
             return proof
         finally:

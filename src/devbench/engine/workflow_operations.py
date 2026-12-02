@@ -48,8 +48,9 @@ _ReadResult = TypeVar("_ReadResult")
 
 
 class OperationBlocked(RuntimeError):
-    def __init__(self, state: str):
+    def __init__(self, state: str, *, diagnostics: dict[str, Any] | None = None):
         self.state = state
+        self.diagnostics = diagnostics
         super().__init__(f"Workflow operation blocked: {state}")
 
 

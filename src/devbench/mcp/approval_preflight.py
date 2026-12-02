@@ -111,7 +111,7 @@ def check_source(code):
     return []
 
 
-def input_warnings(code, records):
+def input_warnings(code, records, *, plan=None):
     source = code["source_code"]
     warnings = []
     if _COUNT_MODEL.search(source) and not all(
@@ -127,5 +127,29 @@ def input_warnings(code, records):
     ):
         warnings.append(
             "The script refers to both training and evaluation identifiers."
+        )
+    sizes = [
+        ref["ref"].get("size_bytes", 0)
+        for ref in records
+        if isinstance(ref.get("ref"), dict)
+        and isinstance(ref["ref"].get("size_bytes"), int)
+    ]
+    max_mb = max(sizes, default=0) / (1024 * 1024)
+    override_mb = ((plan or {}).get("resource_override") or {}).get("memory_mb")
+    if (
+        isinstance(override_mb, int)
+        and max_mb >= 512
+        and override_mb < int(max_mb * 1.5)
+    ):
+        warnings.append(
+            f"Explicit resource_override.memory_mb ({override_mb} MiB) is small "
+            f"relative to the largest bound input ({int(max_mb)} MiB) and may "
+            "trigger OOMKilled."
+        )
+    elif max_mb >= 1024 and re.search(r"\bread_h5ad\s*\(", source):
+        warnings.append(
+            "Large H5AD inputs (>1 GiB) with read_h5ad may eagerly load layers/obsm "
+            "even in backed mode; container memory auto-scales within engine limits, "
+            "or stream target datasets directly via h5py to minimize peak RAM."
         )
     return warnings

@@ -53,7 +53,24 @@ _NONFINITE_STRINGS = frozenset(
 )
 
 
-def _reject() -> Never:
+def _reject(reason: str | None = None) -> Never:
+    if reason:
+        from .failure_diagnostics import make_diagnostics
+
+        raise OperationBlocked(
+            "scientific_refusal",
+            diagnostics=make_diagnostics(
+                error_code="scientific_refusal",
+                failure_kind="output_contract_violation",
+                summary=f"Plot sidecar rejected: {reason}",
+                remediation=(
+                    "Fix plot_sidecar.json to satisfy required schema fields "
+                    "(columns with a named quantity, non-empty finite rows <= 4096, "
+                    "axis_labels, transformations, sample_count >= donor_count, "
+                    "no forbidden/clinical tokens, clinical_release_allowed=false)."
+                ),
+            ),
+        )
     raise OperationBlocked("scientific_refusal")
 
 
@@ -133,7 +150,7 @@ def _metadata(meta, columns=None):
             for label in axes.values()
         )
     ):
-        _reject()
+        _reject("axis_labels must be a 1-4 entry dict of short non-clinical strings")
     transforms = meta.get("transformations")
     if (
         not isinstance(transforms, list)
@@ -143,13 +160,13 @@ def _metadata(meta, columns=None):
             for t in transforms
         )
     ):
-        _reject()
+        _reject("transformations must be a list of <= 16 non-clinical strings")
     for key in ("sample_count", "donor_count"):
         count = meta.get(key)
         if type(count) is not int or count < 0:
-            _reject()
+            _reject(f"{key} must be a non-negative integer")
     if meta["donor_count"] > meta["sample_count"]:
-        _reject()
+        _reject("donor_count cannot exceed sample_count")
     # Optional enriched visualization & epistemic custody fields
     _opt_str(meta, "plot_kind", 128)
     _opt_str(meta, "capability_id", 128)
@@ -212,9 +229,9 @@ def _rows(columns, rows):
             for c in columns
         )
     ):
-        _reject()
+        _reject("columns must be 1-32 valid non-forbidden column names")
     if len(set(columns)) != len(columns):
-        _reject()
+        _reject("columns contain duplicate names")
     # Long-form summaries have named quantities. A sample-by-feature array
     # does not become a plot summary by changing its declared artifact kind.
     quantities = {
@@ -241,7 +258,7 @@ def _rows(columns, rows):
     }
     measures = [i for i, c in enumerate(columns) if c.casefold() in quantities]
     if not measures:
-        _reject()
+        _reject("columns must include at least one recognized numeric quantity column")
     count = 0
     for row in rows:
         count += 1
@@ -250,13 +267,13 @@ def _rows(columns, rows):
             or not isinstance(row, (tuple, list))
             or len(row) != len(columns)
         ):
-            _reject()
+            _reject("rows must be <= 4096 lists matching len(columns)")
         if not all(
             type(v) in (int, float) and math.isfinite(v)
             for i in measures
             if (v := row[i]) is not None
         ):
-            _reject()
+            _reject("quantity columns must contain finite numeric values")
         if not all(
             v is None
             or (
@@ -266,9 +283,9 @@ def _rows(columns, rows):
             )
             for v in row
         ):
-            _reject()
+            _reject("row values contain non-finite or forbidden/clinical tokens")
     if not count:
-        _reject()
+        _reject("rows must be non-empty")
 
 
 def parse_plot_sidecar_json(raw):

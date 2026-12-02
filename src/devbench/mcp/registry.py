@@ -446,6 +446,11 @@ def _repository_row(ctx, name, kernel, live, include_schema):
     )
 
     profile = _profile(bool(kernel.images))
+    from .resource_sizing import worker_memory_ceiling_mb
+
+    profile["max_memory_mb"] = worker_memory_ceiling_mb(
+        plan={"plan_kind": "tier1_kernel", "kernel": {"kernel_id": name}}
+    )
     if name == "scrna_cross_species_integrate":
         profile["gpu_supported"] = (
             _image(ctx, kernel, live & set(pins.M2_WAVE2_CUDA_IMAGES.values()))

@@ -1043,6 +1043,7 @@ class JobStore:
         *,
         receipt: dict[str, Any] | None = None,
         error: str | None = None,
+        diagnostics: dict[str, Any] | None = None,
     ) -> None:
         from devbench.daemon.supervisor import write_progress
 
@@ -1058,6 +1059,8 @@ class JobStore:
             row = self._owned(db, rid)
             stage = json.loads(row["stage_json"])
             stage["_worker_terminal_status"] = status
+            if diagnostics is not None and status == "failed":
+                stage["failure_diagnostics"] = diagnostics
             stage_json = canonical(stage).decode()
             row.update(
                 status="finishing",
@@ -1352,10 +1355,28 @@ def worker_main() -> None:
         plan = jobs.start(rid)
         receipt = _compute_or_restore(jobs, rid, plan)
     except OperationBlocked as error:
-        jobs.finish(rid, error=error.state)
+        jobs.finish(rid, error=error.state, diagnostics=error.diagnostics)
     except TimeoutError:
-        jobs.finish(rid, error="plugin_worker_deadline_exceeded")
+        from devbench.mcp.failure_diagnostics import make_diagnostics
+
+        jobs.finish(
+            rid,
+            error="plugin_worker_deadline_exceeded",
+            diagnostics=make_diagnostics(
+                error_code="plugin_worker_deadline_exceeded",
+                failure_kind="timeout",
+                summary="Worker exceeded the configured run deadline before finishing.",
+                remediation=(
+                    "Optimize the workload or freeze a revised plan with a higher "
+                    "resource_override.timeout_sec."
+                ),
+                timed_out=True,
+                workspace=workspace,
+            ),
+        )
     except Exception as error:
+        from devbench.mcp.failure_diagnostics import make_diagnostics
+
         diagnostics = workspace / "runs" / rid
         diagnostics.mkdir(mode=0o700, parents=True, exist_ok=True)
         descriptor = os.open(
@@ -1365,6 +1386,28 @@ def worker_main() -> None:
         )
         with os.fdopen(descriptor, "w") as stream:
             traceback.print_exc(file=stream)
-        jobs.finish(rid, error=f"worker_failed_{type(error).__name__}")
+        exc_name = type(error).__name__
+        error_code = f"worker_failed_{exc_name}"
+        detail = str(error).strip()
+        summary = (
+            f"Worker raised unexpected {exc_name}: {detail}"
+            if detail
+            else f"Worker raised unexpected {exc_name}."
+        )
+        jobs.finish(
+            rid,
+            error=error_code,
+            diagnostics=make_diagnostics(
+                error_code=error_code,
+                failure_kind="runtime_error",
+                summary=summary,
+                remediation=(
+                    "Inspect failure diagnostics and local worker-error.log for the "
+                    "host worker exception."
+                ),
+                exception_type=exc_name,
+                workspace=workspace,
+            ),
+        )
     else:
         jobs.finish(rid, receipt=receipt)

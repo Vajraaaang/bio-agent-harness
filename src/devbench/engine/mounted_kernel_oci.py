@@ -5,7 +5,9 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
+import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, replace
@@ -743,6 +745,7 @@ def _run_oci(backend, stage, request_sha, image_id, attempt_id, worker_module, p
             }
             _write_record(directory / _INTENT, intent)
             error = None
+            failure_info = {}
             try:
                 container = runtime._call(arguments)
                 if not re.fullmatch(r"[a-f0-9]{64}", container):
@@ -756,6 +759,7 @@ def _run_oci(backend, stage, request_sha, image_id, attempt_id, worker_module, p
                     container,
                     profile,
                     arguments[arguments.index("--entrypoint") + 3 :],
+                    failure_info=failure_info,
                 )
             except NativeRuntimeError as rejected:
                 error = type(rejected).__name__
@@ -763,10 +767,29 @@ def _run_oci(backend, stage, request_sha, image_id, attempt_id, worker_module, p
             proof = _clean(runtime, stage, intent)
             _check_retained_backend(backend, runtime, binding, intent)
             _write_record(directory / _RECOVERED, proof)
-        return {**proof, "platform": platform, "error_type": error}
+        outcome = {**proof, "platform": platform, "error_type": error}
+        if failure_info:
+            outcome["container_failure"] = failure_info
+        return outcome
 
 
-def _start_container(runtime, stage, intent, container, profile, command):
+def _parse_start_error(exc):
+    msg = str(exc)
+    for prefix in ("Docker start failed: ", "Podman start failed: "):
+        if msg.startswith(prefix):
+            return msg[len(prefix) :], False
+    if (
+        isinstance(exc.__cause__, subprocess.TimeoutExpired)
+        or "TimeoutExpired" in msg
+    ):
+        _, _, detail = msg.partition(": ")
+        return detail, True
+    return msg, False
+
+
+def _start_container(
+    runtime, stage, intent, container, profile, command, *, failure_info=None
+):
     from .tier_a_executor import _write_record
 
     def inspect():
@@ -784,7 +807,43 @@ def _start_container(runtime, stage, intent, container, profile, command):
         observed, profile, command, intent.get("isolation_backend", "docker")
     )
     _write_record(stage.parent / _CREATED, {**intent, "container_id": container})
-    runtime._call(["start", "--attach", container], timeout=profile.timeout_sec + 5)
-    final = inspect()["State"]
-    if final["ExitCode"] != 0 or final["Running"]:
+    started_mono = time.monotonic()
+    stderr_text = ""
+    timed_out_by_host = False
+    start_error = None
+    try:
+        runtime._call(["start", "--attach", container], timeout=profile.timeout_sec + 5)
+    except NativeRuntimeError as exc:
+        start_error = exc
+        stderr_text, timed_out_by_host = _parse_start_error(exc)
+    elapsed_sec = time.monotonic() - started_mono
+    final = None
+    try:
+        final = inspect()["State"]
+    except NativeRuntimeError:
+        if start_error is not None:
+            raise start_error from None
+        raise
+    failed = (
+        start_error is not None
+        or final["ExitCode"] != 0
+        or final["Running"]
+        or final.get("Status") == "created"
+        or bool(final.get("OOMKilled"))
+        or bool(final.get("Error"))
+    )
+    if failed:
+        if failure_info is not None:
+            failure_info.update(
+                {
+                    "state": final,
+                    "stderr_tail": stderr_text,
+                    "memory_limit_mb": profile.memory_mb,
+                    "timeout_sec": profile.timeout_sec,
+                    "elapsed_sec": elapsed_sec,
+                    "timed_out_by_host": timed_out_by_host,
+                }
+            )
+        if start_error is not None:
+            raise start_error
         raise NativeRuntimeError("Mounted kernel process failed")

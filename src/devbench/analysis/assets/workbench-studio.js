@@ -878,6 +878,49 @@
         notice.className = 'studio-cp-blocker';
         panel.append(notice);
       }
+      if (plan.failure_diagnostics && typeof plan.failure_diagnostics === 'object') {
+        const diag = plan.failure_diagnostics;
+        const diagBlock = node('div');
+        diagBlock.className = 'studio-cp-diagnostic';
+        if (typeof diag.summary === 'string' && diag.summary) {
+          diagBlock.append(node('p', diag.summary));
+        }
+        const metaParts = [
+          diag.failure_kind && 'Kind: ' + humanize(diag.failure_kind),
+          typeof diag.exit_code === 'number' && 'Exit code: ' + diag.exit_code,
+          diag.oom_killed === true && 'OOMKilled: true',
+          diag.timed_out === true && 'Timed out: true',
+          typeof diag.signal === 'string' && diag.signal && 'Signal: ' + diag.signal,
+          typeof diag.memory_limit_mb === 'number' && 'Memory limit: ' + diag.memory_limit_mb + ' MiB',
+          typeof diag.timeout_sec === 'number' && 'Timeout: ' + diag.timeout_sec + 's',
+          typeof diag.exception_type === 'string' && diag.exception_type && 'Exception: ' + diag.exception_type,
+          typeof diag.unit_key === 'string' && diag.unit_key && 'Step: ' + diag.unit_key,
+        ].filter(Boolean);
+        if (metaParts.length) {
+          const metaLine = node('div');
+          metaLine.className = 'studio-cp-meta';
+          metaParts.forEach((part, index) => {
+            if (index > 0) metaLine.append(node('span', '·'));
+            metaLine.append(node('span', part));
+          });
+          diagBlock.append(metaLine);
+        }
+        if (typeof diag.remediation === 'string' && diag.remediation) {
+          diagBlock.append(node('p', 'Next step: ' + diag.remediation));
+        }
+        if (Array.isArray(diag.expected_outputs) && Array.isArray(diag.observed_outputs)) {
+          diagBlock.append(node('p',
+            'Expected outputs: ' + (diag.expected_outputs.join(', ') || 'none')
+            + ' · Observed outputs: ' + (diag.observed_outputs.join(', ') || 'none')));
+        }
+        if (typeof diag.stderr_tail === 'string' && diag.stderr_tail) {
+          diagBlock.append(disclosure(
+            'Container stderr excerpt',
+            controlPlaneCodeBlock(diag.stderr_tail, 'Container stderr excerpt'),
+          ));
+        }
+        panel.append(diagBlock);
+      }
       if (plan.approval && typeof plan.approval === 'object') {
         panel.append(node('p', 'Approved via ' + humanize(plan.approval.surface || 'studio') +
           (plan.approval.actor_id ? ' by ' + plan.approval.actor_id : '') + '.'));
@@ -1386,7 +1429,9 @@
     const failures = ['failed', 'interrupted', 'cancelled', 'rejected'];
     const diagnostics = [...attempts, ...steps, ...runs].filter(row => failures.includes(row.status));
     const failureRows = diagnostics.map(row => [row.step_id || humanize(row.operation),
-      humanize(row.status), humanize(row.reason || row.warnings?.[0]), row.generation ?? row.run_id]);
+      humanize(row.status),
+      row.failure_diagnostics?.summary || humanize(row.reason || row.warnings?.[0]),
+      row.generation ?? row.run_id]);
     const completed = runs.filter(run => run.status === 'completed');
     const local = asList(options.localTables).filter(verifiedTable);
     const aims = asList(options.thesis?.aims).length

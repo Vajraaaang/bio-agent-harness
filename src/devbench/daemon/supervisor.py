@@ -885,7 +885,24 @@ class Supervisor:
         slots = fastq_cpu_slots(plan) if native else resources.get("cpus", 1)
         if pool == "gpu":
             slots = 1
-        preferred = 6 * 1024 if native else 1024
+        if memory_mb is None and plan.get("format") == "devbench.control-plan/1":
+            from devbench.mcp.resource_sizing import (
+                docker_engine_memory_mb,
+                plan_artifact_sizes_bytes,
+                resolve_plan_memory_mb,
+            )
+
+            sizes = self.authority.daemon_read(
+                lambda db: plan_artifact_sizes_bytes(db, plan)
+            )
+            preferred = resolve_plan_memory_mb(
+                plan,
+                input_sizes_bytes=sizes,
+                supervisor_budget_mb=self.memory_budget_mb,
+                engine_memory_mb=docker_engine_memory_mb(),
+            )
+        else:
+            preferred = 6 * 1024 if native else 1024
         memory = (
             min(preferred, self.memory_budget_mb) if memory_mb is None else memory_mb
         )
@@ -1593,15 +1610,42 @@ class Supervisor:
                 )
             now = time.time()
             finished = current["finished_at"] or now
+            stage_json = current["stage_json"]
+            if status == "failed" and error == "plugin_worker_deadline_exceeded":
+                try:
+                    stage = json.loads(stage_json)
+                except ValueError:
+                    stage = {}
+                if isinstance(stage, dict) and "failure_diagnostics" not in stage:
+                    from devbench.mcp.failure_diagnostics import make_diagnostics
+
+                    deadline_sec = max(1, int(current.get("deadline_sec") or 1))
+                    stage["failure_diagnostics"] = make_diagnostics(
+                        error_code="plugin_worker_deadline_exceeded",
+                        failure_kind="timeout",
+                        summary=(
+                            f"Run exceeded its {deadline_sec}s "
+                            "supervisor deadline and was terminated."
+                        ),
+                        remediation=(
+                            "Optimize the computation or freeze a revised plan "
+                            "with a higher resource_override.timeout_sec."
+                        ),
+                        timed_out=True,
+                        timeout_sec=deadline_sec,
+                        memory_limit_mb=current.get("memory_mb"),
+                    )
+                    stage_json = canonical(stage).decode()
             db.execute(
                 "UPDATE scientific_daemon_runs SET status=?,error_text=?,"
-                "cleanup_state='confirmed',"
+                "stage_json=?,cleanup_state='confirmed',"
                 "finished_at=?,updated_at=? WHERE run_id=?",
-                (status, error, finished, now, row["run_id"]),
+                (status, error, stage_json, finished, now, row["run_id"]),
             )
             current.update(
                 status=status,
                 error_text=error,
+                stage_json=stage_json,
                 cleanup_state="confirmed",
                 finished_at=finished,
                 updated_at=now,

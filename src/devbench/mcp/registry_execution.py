@@ -26,7 +26,14 @@ from devbench.engine.workflow_operations import OperationBlocked
 from rna_kernels.pathways import MAX_MATRIX_BYTES, MAX_RESULT_BYTES
 
 from ._sources import pinned_file, text_input
+from .failure_diagnostics import classify_container_failure, make_diagnostics
 from .registry import catalog
+from .resource_sizing import (
+    docker_engine_memory_mb,
+    resolve_plan_memory_mb,
+    stage_input_sizes_bytes,
+    worker_memory_ceiling_mb,
+)
 
 _PATHWAY_WORKER = "devharness_server.tools_rna_pathways"
 
@@ -326,23 +333,46 @@ def _dispatch(
     from rna_kernels.m2_contract import WAVE3_KERNELS, WAVE4_KERNELS
 
     wave3 = plan["kernel"]["kernel_id"] in WAVE3_KERNELS | WAVE4_KERNELS
-    profile = profile or {
-        "memory_mb": override.get("memory_mb", 2048),
-        "timeout_sec": override.get("timeout_sec", 14_400),
-        **(
-            {"scratch_mb": 1024}
-            if wave3
-            or module
-            in {
-                "rna_kernels.mounted_m4_bulk",
-                "rna_kernels.mounted_m4_spatial",
-                "rna_kernels.mounted_m4_extensions",
-            }
-            else {}
-        ),
-        "gpu": override.get("gpu", False),
-        "cpus": override.get("cpus", 2),
-    }
+    default_memory_mb = override.get("memory_mb")
+    if default_memory_mb is None and module != "devbench.analysis.nfcore_upstream":
+        engine_mb = docker_engine_memory_mb()
+        ceiling = worker_memory_ceiling_mb(plan=plan, module=module, image_id=image)
+        estimated = resolve_plan_memory_mb(
+            plan,
+            input_sizes_bytes=stage_input_sizes_bytes(stage / "inputs"),
+            engine_memory_mb=engine_mb,
+            module=module,
+            image_id=image,
+        )
+        default_memory_mb = min(ceiling, max(2048, estimated))
+        if isinstance(engine_mb, int) and engine_mb > 0:
+            usable = max(512, (int(engine_mb * 0.80) // 256) * 256)
+            default_memory_mb = min(default_memory_mb, usable)
+    if profile is None:
+        profile = {
+            "memory_mb": default_memory_mb or 2048,
+            "timeout_sec": override.get("timeout_sec", 14_400),
+            **(
+                {"scratch_mb": 1024}
+                if wave3
+                or module
+                in {
+                    "rna_kernels.mounted_m4_bulk",
+                    "rna_kernels.mounted_m4_spatial",
+                    "rna_kernels.mounted_m4_extensions",
+                }
+                else {}
+            ),
+            "gpu": override.get("gpu", False),
+            "cpus": override.get("cpus", 2),
+        }
+    elif (
+        override.get("memory_mb") is None
+        and default_memory_mb is not None
+        and module != "devbench.analysis.nfcore_upstream"
+        and profile.get("memory_mb", 2048) < default_memory_mb
+    ):
+        profile = {**profile, "memory_mb": default_memory_mb}
     result = run_mounted_container(
         stage,
         request_sha=request_sha,
@@ -355,11 +385,53 @@ def _dispatch(
         data_classification=plan.get("data_classification", "unclassified"),
         epistemic_purpose=plan.get("epistemic_purpose", "exploratory"),
     )
-    if (
-        result.get("cleanup_confirmed") is not True
-        or result.get("error_type") is not None
-    ):
-        raise OperationBlocked("runtime_prerequisite_missing")
+    if result.get("cleanup_confirmed") is not True:
+        raise OperationBlocked(
+            "runtime_prerequisite_missing",
+            diagnostics=make_diagnostics(
+                error_code="runtime_prerequisite_missing",
+                failure_kind="runtime_error",
+                summary="Mounted kernel container cleanup could not be verified.",
+                remediation=(
+                    "Inspect container engine status and retry once container "
+                    "cleanup succeeds."
+                ),
+                memory_limit_mb=profile.get("memory_mb"),
+                timeout_sec=profile.get("timeout_sec"),
+            ),
+        )
+    failure = result.get("container_failure")
+    if isinstance(failure, dict):
+        error_code, diag = classify_container_failure(
+            state=failure.get("state"),
+            stderr_text=failure.get("stderr_tail", ""),
+            memory_limit_mb=failure.get("memory_limit_mb", profile.get("memory_mb")),
+            timeout_sec=failure.get("timeout_sec", profile.get("timeout_sec")),
+            elapsed_sec=failure.get("elapsed_sec"),
+            lane="tier1_curated",
+            timed_out_by_host=bool(failure.get("timed_out_by_host")),
+            workspace=getattr(jobs, "workspace", None),
+        )
+        raise OperationBlocked(error_code, diagnostics=diag)
+    if result.get("error_type") is not None:
+        raise OperationBlocked(
+            "runtime_prerequisite_missing",
+            diagnostics=make_diagnostics(
+                error_code="runtime_prerequisite_missing",
+                failure_kind="runtime_error",
+                summary=(
+                    f"Mounted kernel failed before container start "
+                    f"({result.get('error_type')})."
+                ),
+                remediation=(
+                    "Check installed runtime capabilities and pinned container "
+                    "image availability."
+                ),
+                memory_limit_mb=profile.get("memory_mb"),
+                timeout_sec=profile.get("timeout_sec"),
+                exception_type=str(result.get("error_type")),
+            ),
+        )
     if observed is not None:
         observed.update(platform=result["platform"], image_id=image)
     return request_sha
@@ -378,7 +450,19 @@ def _read_output(stage, request_sha, name, limit):
     ):
         raise OperationBlocked("plan_identity_mismatch")
     if summary.get("status") != "completed":
-        raise OperationBlocked("scientific_refusal")
+        reason = summary.get("reason") or summary.get("status") or "scientific_refusal"
+        raise OperationBlocked(
+            "scientific_refusal",
+            diagnostics=make_diagnostics(
+                error_code="scientific_refusal",
+                failure_kind="scientific_refusal",
+                summary=f"Curated kernel returned non-completed status ({reason}).",
+                remediation=(
+                    "Review input eligibility, experimental design, and biological "
+                    "replication requirements."
+                ),
+            ),
+        )
     return raw, actual
 
 

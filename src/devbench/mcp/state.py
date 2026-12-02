@@ -276,18 +276,24 @@ def list_investigation_state(ctx, args):
             branches.append(item)
         runs = []
         for row in db.execute(
-            "SELECT run_id,plan_id,status FROM scientific_daemon_runs "
+            "SELECT run_id,plan_id,status,error_text FROM scientific_daemon_runs "
             "WHERE session_id=? "
             "ORDER BY started_at DESC LIMIT ?",
             (sid, args.get("run_limit", 20)),
         ):
-            item = dict(row)
+            item = {
+                "run_id": row["run_id"],
+                "plan_id": row["plan_id"],
+                "status": row["status"],
+            }
             if not private:
                 plan = ctx.jobs.plan(sid, item["plan_id"])
                 item["lane"] = plan.get("execution_lane", "tier1_curated")
                 item["claim_tier"] = (
                     "L1_execution_verified" if item["status"] == "completed" else "none"
                 )
+                if item["status"] == "failed" and row["error_text"]:
+                    item["error_code"] = str(row["error_text"])[:128]
             runs.append(item)
         holds = [
             dict(row)

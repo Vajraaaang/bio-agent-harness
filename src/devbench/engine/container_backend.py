@@ -11,8 +11,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 from devbench.core.execution_contracts import (
@@ -86,12 +87,26 @@ class DockerBackend:
             with self.session() as runtime:
                 self.identity(runtime, timeout=2)
                 images = _installed_image_ids(runtime, self.registry, timeout=2)
+                memory_mb = None
+                try:
+                    raw_mem = runtime._call(
+                        ["info", "--format", "{{.MemTotal}}"], timeout=2
+                    )
+                    total_bytes = int(str(raw_mem).strip())
+                    if total_bytes > 0:
+                        memory_mb = total_bytes // (1024 * 1024)
+                except (OSError, ValueError, RuntimeError):
+                    memory_mb = None
         except (OSError, ValueError, RuntimeError):
             return _capability(
                 self.name, available=False, isolated=False, local_image_ids=[]
             )
         return _capability(
-            self.name, available=True, isolated=True, local_image_ids=images
+            self.name,
+            available=True,
+            isolated=True,
+            local_image_ids=images,
+            **({"memory_mb": memory_mb} if memory_mb is not None else {}),
         )
 
     def image_platform(self, runtime, image_id):
@@ -162,6 +177,43 @@ def _kernel_platform(facts, image_id):
     return "linux/" + facts["arch"]
 
 
+def _podman_start_attach(command, *, env, timeout):
+    from devbench.mcp.failure_diagnostics import BoundedStreamCapture
+
+    try:
+        proc = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=env,
+        )
+    except OSError as error:
+        raise NativeRuntimeError("Local Podman operation failed") from error
+    capture = BoundedStreamCapture(proc.stderr)
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        with suppress(OSError):
+            proc.kill()
+        with suppress(subprocess.TimeoutExpired, OSError):
+            proc.wait(timeout=2)
+        stderr_tail = capture.finish(timeout=1.0).strip()
+        suffix = ": " + stderr_tail[:1500] if stderr_tail else ""
+        raise NativeRuntimeError(
+            "Podman start timed out (TimeoutExpired)" + suffix
+        ) from error
+    except OSError as error:
+        with suppress(OSError):
+            proc.kill()
+        capture.finish(timeout=1.0)
+        raise NativeRuntimeError("Local Podman operation failed") from error
+    stderr_tail = capture.finish(timeout=1.0).strip()
+    if returncode != 0:
+        raise NativeRuntimeError("Podman start failed: " + stderr_tail[:3000])
+    return ""
+
+
 class _PodmanCLI:
     def __init__(self, authfile):
         command = shutil.which("podman")
@@ -187,15 +239,17 @@ class _PodmanCLI:
         ]
         if args[:2] == ["container", "ls"] and args[-1].startswith("name=^/"):
             args[-1] = args[-1].replace("name=^/", "name=^", 1)
-        # Arbitrary worker output belongs to the sealed files, not the control plane.
-        output = (
-            subprocess.DEVNULL if args[:2] == ["start", "--attach"] else subprocess.PIPE
-        )
+        if args[:2] == ["start", "--attach"]:
+            return _podman_start_attach(
+                [self.executable, "--remote=false", *args],
+                env=self.env,
+                timeout=timeout,
+            )
         try:
             result = subprocess.run(
                 [self.executable, "--remote=false", *args],
                 stdin=subprocess.DEVNULL,
-                stdout=output,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 env=self.env,
                 timeout=timeout,
@@ -203,8 +257,6 @@ class _PodmanCLI:
             )
         except (OSError, subprocess.SubprocessError) as error:
             raise NativeRuntimeError("Local Podman operation failed") from error
-        if output == subprocess.DEVNULL:
-            return ""
         if len(result.stdout) > 4 * 1024**2:
             raise NativeRuntimeError("Podman response exceeds bound")
         return (
@@ -343,12 +395,19 @@ class PodmanBackend(DockerBackend):
                 cgroups_v2_delegated=False,
                 local_image_ids=[],
             )
+        raw_mem = facts["host"].get("memTotal")
+        memory_mb = (
+            raw_mem // (1024 * 1024)
+            if type(raw_mem) is int and raw_mem > 0
+            else None
+        )
         return _capability(
             self.name,
             available=True,
             isolated=delegated,
             cgroups_v2_delegated=delegated,
             local_image_ids=images,
+            **({"memory_mb": memory_mb} if memory_mb is not None else {}),
         )
 
     def image_platform(self, runtime, image_id):
@@ -637,9 +696,9 @@ def _scratch_size(scratch, limit):
     return total
 
 
-def _local_process_exit(process, scratch, profile, *, exit_record=None):
-    import time
-
+def _local_process_exit(
+    process, scratch, profile, *, exit_record=None, failure_details=None
+):
     import psutil
 
     root = psutil.Process(process.pid)
@@ -648,6 +707,12 @@ def _local_process_exit(process, scratch, profile, *, exit_record=None):
         if exit_record is not None and exit_record.exists():
             return int(exit_record.read_text())
         if time.monotonic() >= deadline:
+            if failure_details is not None:
+                failure_details.update(
+                    timed_out=True,
+                    oom_killed=False,
+                    error="Local worker exceeded timeout limit",
+                )
             raise NativeRuntimeError("Local worker resource ceiling exceeded")
         try:
             tree = [root, *root.children(recursive=True)]
@@ -657,14 +722,49 @@ def _local_process_exit(process, scratch, profile, *, exit_record=None):
             continue
         scratch_limit = profile.scratch_mb * 1024**2
         scratch_size = _scratch_size(scratch, scratch_limit)
-        if (
-            rss > profile.memory_mb * 1024**2
-            or tasks > profile.pids_limit
-            or scratch_size > scratch_limit
-        ):
+        if rss > profile.memory_mb * 1024**2:
+            if failure_details is not None:
+                failure_details.update(
+                    timed_out=False,
+                    oom_killed=True,
+                    error="Local worker exceeded memory limit",
+                )
+            raise NativeRuntimeError("Local worker resource ceiling exceeded")
+        if tasks > profile.pids_limit or scratch_size > scratch_limit:
+            if failure_details is not None:
+                failure_details.update(
+                    timed_out=False,
+                    oom_killed=False,
+                    error="Local worker exceeded resource ceiling",
+                )
             raise NativeRuntimeError("Local worker resource ceiling exceeded")
         time.sleep(0.05)
     return process.returncode
+
+
+def _build_local_failure_info(code, details, stderr_tail, profile, elapsed_sec):
+    oom_killed = bool(details.get("oom_killed"))
+    timed_out = bool(details.get("timed_out"))
+    if oom_killed:
+        exit_code = 137
+    elif isinstance(code, int) and code < 0:
+        exit_code = 128 + abs(code)
+    else:
+        exit_code = code if isinstance(code, int) else 1
+    return {
+        "state": {
+            "Status": "exited",
+            "Running": False,
+            "OOMKilled": oom_killed,
+            "ExitCode": exit_code,
+            "Error": str(details.get("error") or ""),
+        },
+        "stderr_tail": stderr_tail,
+        "memory_limit_mb": profile.memory_mb,
+        "timeout_sec": profile.timeout_sec,
+        "elapsed_sec": elapsed_sec,
+        "timed_out_by_host": timed_out,
+    }
 
 
 def _stop_local(created):
@@ -806,10 +906,12 @@ class NonOciPublicFallbackBackend:
             )
         return sys.platform + "/" + os.uname().machine
 
-    def _launch(self, stage, intent, profile, worker):
+    def _launch(self, stage, intent, profile, worker, *, failure_info=None):
         from dataclasses import asdict
 
         import psutil
+
+        from devbench.mcp.failure_diagnostics import BoundedStreamCapture
 
         from .mounted_kernel_oci import _CREATED
         from .tier_a_executor import _write_record
@@ -836,16 +938,19 @@ class NonOciPublicFallbackBackend:
                     json.dumps(dict(worker.local_options)),
                 ]
             )
+            started_mono = time.monotonic()
+            details = {}
             with subprocess.Popen(
                 args,
                 cwd=scratch,
                 env=_local_environment(scratch),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
                 start_new_session=True,
                 close_fds=True,
             ) as process:
+                capture = BoundedStreamCapture(process.stderr)
                 created = {
                     **intent,
                     "pid": process.pid,
@@ -855,11 +960,24 @@ class NonOciPublicFallbackBackend:
                     _write_record(stage.parent / _CREATED, created)
                     process.stdin.write(b"1")
                     process.stdin.close()
-                    code = _local_process_exit(process, scratch, profile)
+                    code = _local_process_exit(
+                        process, scratch, profile, failure_details=details
+                    )
                 except (BrokenPipeError, NativeRuntimeError):
                     code = 1
                 finally:
                     _stop_local(created)
+                    stderr_tail = capture.finish(timeout=1.0)
+                if code != 0 and failure_info is not None:
+                    failure_info.update(
+                        _build_local_failure_info(
+                            code,
+                            details,
+                            stderr_tail,
+                            profile,
+                            time.monotonic() - started_mono,
+                        )
+                    )
                 return created, code
 
     def run_isolated(
@@ -913,7 +1031,10 @@ class NonOciPublicFallbackBackend:
                 resource_profile=asdict(resource_profile),
             )
             _write_record(stage.parent / _INTENT, intent)
-            created, code = self._launch(stage, intent, resource_profile, worker)
+            failure_info = {}
+            created, code = self._launch(
+                stage, intent, resource_profile, worker, failure_info=failure_info
+            )
             self.verify_image(image_id)
             proof = {
                 **created,
@@ -922,11 +1043,14 @@ class NonOciPublicFallbackBackend:
                 "cleanup_confirmed": True,
             }
             _write_record(stage.parent / _RECOVERED, proof)
-        return {
+        outcome = {
             **proof,
             "platform": platform,
             "error_type": "LocalWorkerError" if code else None,
         }
+        if code and failure_info:
+            outcome["container_failure"] = failure_info
+        return outcome
 
     def cleanup(self, stage, *, request_sha, image_id, attempt_id):
         return _cleanup_local(stage, request_sha, image_id, attempt_id, self.stamps)
@@ -1271,8 +1395,12 @@ def _apptainer_probe(executable, sif, area):
             return False
 
 
-def _apptainer_launch(command, directory, intent, scratch, profile):
+def _apptainer_launch(
+    command, directory, intent, scratch, profile, *, failure_info=None
+):
     import psutil
+
+    from devbench.mcp.failure_diagnostics import BoundedStreamCapture
 
     from .mounted_kernel_oci import _CREATED
     from .tier_a_executor import _write_record
@@ -1295,6 +1423,8 @@ os.read(0, 1)
 os.killpg(0, signal.SIGKILL)
 """
     exit_record = scratch.parent / "worker-exit"
+    started_mono = time.monotonic()
+    details = {}
     with subprocess.Popen(
         [sys.executable, "-I", "-S", "-c", gate, str(exit_record), *command],
         cwd="/",
@@ -1302,8 +1432,9 @@ os.killpg(0, signal.SIGKILL)
         start_new_session=True,
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
     ) as process:
+        capture = BoundedStreamCapture(process.stderr)
         created = {
             **intent,
             "pid": process.pid,
@@ -1314,12 +1445,27 @@ os.killpg(0, signal.SIGKILL)
             process.stdin.write(b"1")
             process.stdin.flush()
             code = _local_process_exit(
-                process, scratch, profile, exit_record=exit_record
+                process,
+                scratch,
+                profile,
+                exit_record=exit_record,
+                failure_details=details,
             )
         except (NativeRuntimeError, BrokenPipeError):
             code = 1
         finally:
             _stop_local(created)
+            stderr_tail = capture.finish(timeout=1.0)
+        if code != 0 and failure_info is not None:
+            failure_info.update(
+                _build_local_failure_info(
+                    code,
+                    details,
+                    stderr_tail,
+                    profile,
+                    time.monotonic() - started_mono,
+                )
+            )
         return created, code
 
 
@@ -1471,8 +1617,14 @@ class ApptainerBackend:
                     sif_sha256=binding[1],
                 )
                 _write_record(stage.parent / _INTENT, intent)
+                failure_info = {}
                 created, code = _apptainer_launch(
-                    command, stage.parent, intent, scratch, resource_profile
+                    command,
+                    stage.parent,
+                    intent,
+                    scratch,
+                    resource_profile,
+                    failure_info=failure_info,
                 )
                 try:
                     verified = (
@@ -1483,6 +1635,19 @@ class ApptainerBackend:
                     verified = False
                 if not verified:
                     code = 1
+                    failure_info["state"] = {
+                        "Status": "created",
+                        "Running": False,
+                        "OOMKilled": False,
+                        "ExitCode": 0,
+                        "Error": "Apptainer isolation preflight failed",
+                    }
+                    failure_info.setdefault("stderr_tail", "")
+                    failure_info.setdefault(
+                        "memory_limit_mb", resource_profile.memory_mb
+                    )
+                    failure_info.setdefault("timeout_sec", resource_profile.timeout_sec)
+                    failure_info.setdefault("timed_out_by_host", False)
                 proof = {
                     **created,
                     "oci_isolated": verified,
@@ -1496,11 +1661,14 @@ class ApptainerBackend:
                 _write_record(stage.parent / _RECOVERED, proof)
             finally:
                 shutil.rmtree(area)
-        return {
+        outcome = {
             **proof,
             "platform": platform,
             "error_type": "ApptainerError" if code else None,
         }
+        if code and failure_info:
+            outcome["container_failure"] = failure_info
+        return outcome
 
     def cleanup(self, stage, *, request_sha, image_id, attempt_id):
         proof = _cleanup_local(

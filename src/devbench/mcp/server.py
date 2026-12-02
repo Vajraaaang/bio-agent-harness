@@ -199,7 +199,10 @@ def _invalid(error):
 def _category(error):
     if isinstance(error, OperationBlocked):
         reason = error.state
-        if reason == "ledger_busy" or reason.endswith("_budget_extension_required"):
+        if (
+            reason in {"ledger_busy", "container_oom_killed", "container_timeout"}
+            or reason.endswith("_budget_extension_required")
+        ):
             return "resource_quota_exceeded"
         if reason in CATEGORIES["enum"]:
             return reason
@@ -259,6 +262,10 @@ def _fit_result(name, data):
             data["epistemic_aim_states"].pop()
             data["next_aim_offset"] = data.get("_offset", 0) + len(data["aims"])
         data.pop("_offset", None)
+    if name in {"get_run_status", "get_run_receipt"} and not within_budget():
+        from .failure_diagnostics import fit_failure_diagnostics
+
+        fit_failure_diagnostics(data, within_budget)
     if not within_budget():
         raise OperationBlocked("resource_quota_exceeded")
     if not validator(name, output=True).is_valid(data):
