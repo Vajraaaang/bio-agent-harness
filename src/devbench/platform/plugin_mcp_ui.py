@@ -402,7 +402,8 @@ overflow-wrap:anywhere}
 progress{width:100%;accent-color:GrayText}
 .warning{border-inline-start:.2rem solid #b66e43;
 padding:.55rem;overflow-wrap:anywhere}pre{overflow:auto;max-height:18rem;
-margin:.5rem 0 0;font-size:.82rem;line-height:1.45}.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(8rem,1fr));
+margin:.5rem 0 0;font-size:.82rem;line-height:1.45}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(8rem,1fr));
 gap:.55rem}.metrics strong{display:block;margin-top:.3rem}figure{background:Canvas}
 img{max-width:100%;display:block;margin:auto}
 """

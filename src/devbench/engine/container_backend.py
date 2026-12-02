@@ -199,7 +199,7 @@ def _podman_start_attach(command, *, env, timeout):
         with suppress(subprocess.TimeoutExpired, OSError):
             proc.wait(timeout=2)
         stderr_tail = capture.finish(timeout=1.0).strip()
-        suffix = ": " + stderr_tail[:1500] if stderr_tail else ""
+        suffix = ": " + stderr_tail[-1500:] if stderr_tail else ""
         raise NativeRuntimeError(
             "Podman start timed out (TimeoutExpired)" + suffix
         ) from error
@@ -210,7 +210,7 @@ def _podman_start_attach(command, *, env, timeout):
         raise NativeRuntimeError("Local Podman operation failed") from error
     stderr_tail = capture.finish(timeout=1.0).strip()
     if returncode != 0:
-        raise NativeRuntimeError("Podman start failed: " + stderr_tail[:3000])
+        raise NativeRuntimeError("Podman start failed: " + stderr_tail[-3000:])
     return ""
 
 
@@ -731,11 +731,17 @@ def _local_process_exit(
                 )
             raise NativeRuntimeError("Local worker resource ceiling exceeded")
         if tasks > profile.pids_limit or scratch_size > scratch_limit:
+            reason = (
+                f"Local worker exceeded process limit ({profile.pids_limit} PIDs)"
+                if tasks > profile.pids_limit
+                else f"Local worker exceeded scratch quota ({profile.scratch_mb} MiB)"
+            )
             if failure_details is not None:
                 failure_details.update(
                     timed_out=False,
                     oom_killed=False,
-                    error="Local worker exceeded resource ceiling",
+                    quota_exceeded=True,
+                    error=reason,
                 )
             raise NativeRuntimeError("Local worker resource ceiling exceeded")
         time.sleep(0.05)
@@ -745,6 +751,7 @@ def _local_process_exit(
 def _build_local_failure_info(code, details, stderr_tail, profile, elapsed_sec):
     oom_killed = bool(details.get("oom_killed"))
     timed_out = bool(details.get("timed_out"))
+    quota_exceeded = bool(details.get("quota_exceeded"))
     if oom_killed:
         exit_code = 137
     elif isinstance(code, int) and code < 0:
@@ -756,6 +763,7 @@ def _build_local_failure_info(code, details, stderr_tail, profile, elapsed_sec):
             "Status": "exited",
             "Running": False,
             "OOMKilled": oom_killed,
+            "QuotaExceeded": quota_exceeded,
             "ExitCode": exit_code,
             "Error": str(details.get("error") or ""),
         },

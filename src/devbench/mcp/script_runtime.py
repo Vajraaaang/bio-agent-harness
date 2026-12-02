@@ -305,13 +305,13 @@ def _start_bounded(
     attach_proc = None
     stderr_capture = None
     try:
+        started_mono = time.monotonic()
         with jobs.worker_admission(rid):
             if can_attach:
                 attach_proc, stderr_capture = _launch_attached(runtime, container)
             else:
                 runtime._call(["start", container], timeout=3)
-        started_mono = time.monotonic()
-        end = started_mono + timeout + 2
+        end = time.monotonic() + timeout + 2
         while True:
             _output_budget(stage / "outputs")
             observed = runtime._call(
@@ -329,9 +329,28 @@ def _start_bounded(
                 attach_rc, stderr_text = _collect_stderr(
                     attach_proc, stderr_capture, wait_sec=2.0
                 )
+                if never_started and attach_proc is not None:
+                    # Re-inspect once after attach exits to eliminate TOCTOU races
+                    # where the container started and exited right after inspect.
+                    with suppress(RuntimeError, ValueError, OSError):
+                        observed = runtime._call(
+                            [
+                                "container",
+                                "inspect",
+                                container,
+                                "--format",
+                                "{{json .State}}",
+                            ],
+                            json_result=True,
+                            timeout=2,
+                        )
+                    never_started = (not observed["Running"]) and _state_never_started(
+                        observed
+                    )
                 _output_budget(stage / "outputs")
                 failed = (
                     observed["ExitCode"] != 0
+                    or observed["Running"]
                     or never_started
                     or (attach_rc is not None and attach_rc != 0)
                     or bool(observed.get("Error"))
@@ -422,17 +441,29 @@ def isolated(jobs, plan, stage, *, rid=None):
             else None
         )
         engine_mb = docker_engine_memory_mb()
+        is_control_plan = plan.get("format") == "devbench.control-plan/1"
+        supervisor_cap = (
+            allocated_mb
+            if is_control_plan and allocated_mb is not None and allocated_mb >= 256
+            else None
+        )
         estimated_mb = resolve_plan_memory_mb(
             plan,
             input_sizes_bytes=stage_input_sizes_bytes(stage / "inputs"),
+            supervisor_budget_mb=supervisor_cap,
             engine_memory_mb=engine_mb,
         )
-        effective_mb = max(base_memory_mb, estimated_mb)
-        if allocated_mb is not None and allocated_mb >= 256:
-            effective_mb = max(effective_mb, allocated_mb)
-        if isinstance(engine_mb, int) and engine_mb > 0:
-            usable = max(512, (int(engine_mb * 0.80) // 256) * 256)
-            effective_mb = min(effective_mb, usable)
+        if supervisor_cap is not None:
+            effective_mb = min(estimated_mb, supervisor_cap)
+        else:
+            effective_mb = max(base_memory_mb, estimated_mb)
+            if allocated_mb is not None and allocated_mb >= 256:
+                effective_mb = max(effective_mb, allocated_mb)
+            if isinstance(engine_mb, int) and engine_mb > 0:
+                usable = min(
+                    engine_mb, max(512, (int(engine_mb * 0.80) // 256) * 256)
+                )
+                effective_mb = min(effective_mb, usable)
         limits["memory_mb"] = effective_mb
     memory_limit_mb = limits.get("memory_mb", base_memory_mb)
     timeout_sec = limits.get("timeout_sec", 300)

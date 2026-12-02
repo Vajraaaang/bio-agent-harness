@@ -318,7 +318,11 @@ def execute_extension(jobs, rid, plan, bound, directory, stage, image):
         "bindings": bindings,
         "parameters": params,
     }
-    override = plan.get("resource_override") or {}
+    override = {
+        k: v
+        for k, v in (plan.get("resource_override") or {}).items()
+        if v is not None
+    }
     profile = {
         "cpus": override.get("cpus", 2),
         "memory_mb": override.get("memory_mb", 2048),

@@ -245,7 +245,9 @@ def resolve_plan_memory_mb(
     cap = worker_memory_ceiling_mb(plan=plan, module=module, image_id=image_id)
     if type(engine_memory_mb) is int and engine_memory_mb > 0:
         # Leave 20% headroom for the container VM kernel & daemon.
-        usable = max(512, (int(engine_memory_mb * 0.80) // 256) * 256)
+        usable = min(
+            engine_memory_mb, max(512, (int(engine_memory_mb * 0.80) // 256) * 256)
+        )
         cap = min(cap, usable)
     if type(supervisor_budget_mb) is int and supervisor_budget_mb > 0:
         cap = min(cap, supervisor_budget_mb)

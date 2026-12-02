@@ -908,10 +908,14 @@
         if (typeof diag.remediation === 'string' && diag.remediation) {
           diagBlock.append(node('p', 'Next step: ' + diag.remediation));
         }
-        if (Array.isArray(diag.expected_outputs) && Array.isArray(diag.observed_outputs)) {
-          diagBlock.append(node('p',
-            'Expected outputs: ' + (diag.expected_outputs.join(', ') || 'none')
-            + ' · Observed outputs: ' + (diag.observed_outputs.join(', ') || 'none')));
+        const outputParts = [
+          Array.isArray(diag.expected_outputs)
+            && 'Expected outputs: ' + (diag.expected_outputs.join(', ') || 'none'),
+          Array.isArray(diag.observed_outputs)
+            && 'Observed outputs: ' + (diag.observed_outputs.join(', ') || 'none'),
+        ].filter(Boolean);
+        if (outputParts.length) {
+          diagBlock.append(node('p', outputParts.join(' · ')));
         }
         if (typeof diag.stderr_tail === 'string' && diag.stderr_tail) {
           diagBlock.append(disclosure(
@@ -1427,7 +1431,17 @@
     const steps = asList(view.graph?.entries).filter(row => row.entry_kind === 'step');
     const attempts = asList(view.graph?.entries).filter(row => row.entry_kind === 'attempt');
     const failures = ['failed', 'interrupted', 'cancelled', 'rejected'];
-    const diagnostics = [...attempts, ...steps, ...runs].filter(row => failures.includes(row.status));
+    const failedRunIds = new Set(
+      runs.filter(row => failures.includes(row.status) && row.run_id).map(row => row.run_id),
+    );
+    const stepFailures = view.control_plane_session === true
+      ? steps.filter(row => failures.includes(row.status) && !failedRunIds.has(row.run_id))
+      : steps.filter(row => failures.includes(row.status));
+    const diagnostics = [
+      ...attempts.filter(row => failures.includes(row.status)),
+      ...stepFailures,
+      ...runs.filter(row => failures.includes(row.status)),
+    ];
     const failureRows = diagnostics.map(row => [row.step_id || humanize(row.operation),
       humanize(row.status),
       row.failure_diagnostics?.summary || humanize(row.reason || row.warnings?.[0]),

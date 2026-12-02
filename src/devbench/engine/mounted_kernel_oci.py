@@ -783,7 +783,7 @@ def _parse_start_error(exc):
         or "TimeoutExpired" in msg
     ):
         _, _, detail = msg.partition(": ")
-        return detail, True
+        return ("" if detail.strip() == "TimeoutExpired" else detail), True
     return msg, False
 
 
@@ -842,6 +842,7 @@ def _start_container(
                     "timeout_sec": profile.timeout_sec,
                     "elapsed_sec": elapsed_sec,
                     "timed_out_by_host": timed_out_by_host,
+                    "attach_exit_code": 1 if start_error is not None else None,
                 }
             )
         if start_error is not None:

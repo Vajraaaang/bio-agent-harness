@@ -1863,3 +1863,774 @@ def test_real_docker_sweep_spec_failure_attributes_variant_unit_key_and_checkpoi
         assert diag["unit_key"] == "1-root"
         assert diag["exception_type"] == "KeyError"
         assert "sweep_variant_1_failed" in diag["stderr_tail"]
+
+
+# ---------------------------------------------------------------------------
+# 10. Review hardening: read1 pipe capture, warning/ANSI/URL sanitization,
+#     Podman tail slicing, local quota classification, TOCTOU & timestamp
+#     timeout accuracy, Supervisor budget sync, fallback diagnostics, Studio
+#     Findings dedup, and live interrupted-graph resume
+# ---------------------------------------------------------------------------
+
+
+def test_failure_diagnostics_edge_cases_read1_warnings_ansi_urls_quota_and_trimming(
+    workspace_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    import os
+
+    from devbench.engine import container_backend as cb
+    from devbench.mcp.failure_diagnostics import (
+        extract_exception_summary,
+        fit_failure_diagnostics,
+    )
+
+    # 1. Live os.pipe() BufferedReader captures <4096 bytes even before EOF (read1)
+    r_fd, w_fd = os.pipe()
+    try:
+        r_file = os.fdopen(r_fd, "rb")
+        cap = BoundedStreamCapture(r_file, max_bytes=4096)
+        os.write(w_fd, b"ValueError: immediate_read1_payload\n")
+        time.sleep(0.1)
+        got = cap.finish(timeout=0.2)
+    finally:
+        os.close(w_fd)
+    assert "immediate_read1_payload" in got
+
+    # 2. Routine warnings do not hijack extract_exception_summary; -Werror still matches
+    warn_stderr = (
+        "/opt/lib/anndata.py:120: ImplicitModificationWarning: Transforming index.\n"
+        "ImplicitModificationWarning: Transforming index.\n"
+        "ERROR: missing required donor column embryo_id\n"
+    )
+    exc_t, detail = extract_exception_summary(warn_stderr, language="python")
+    assert exc_t is None
+    assert detail is not None and "embryo_id" in detail
+
+    werror_stderr = (
+        "Traceback (most recent call last):\n"
+        '  File "/inputs/script.py", line 2, in <module>\n'
+        "    warnings.warn('strict')\n"
+        "UserWarning: strict\n"
+    )
+    assert extract_exception_summary(werror_stderr, language="python") == (
+        "UserWarning",
+        "UserWarning: strict",
+    )
+
+    # 3. ANSI CSI escapes stripped before control-char scrub & exception parsing
+    clean_ansi = sanitize_text("\x1b[31mValueError: colored_boom\x1b[0m\n")
+    assert clean_ansi == "ValueError: colored_boom"
+    assert extract_exception_summary(clean_ansi, language="python") == (
+        "ValueError",
+        "ValueError: colored_boom",
+    )
+
+    # 4. URLs preserved intact while host paths and PATH entries remain redacted
+    s_url = sanitize_text(
+        "Docs https://scanpy.readthedocs.io/en/stable/api.html "
+        "path /Users/alice/private.h5ad PATH=/Users/bob/bin:/Users/carol/bin"
+    )
+    assert "https://scanpy.readthedocs.io/en/stable/api.html" in s_url
+    assert "/Users/alice" not in s_url
+    assert "/Users/bob" not in s_url
+    assert "/Users/carol" not in s_url
+
+    # 5. _podman_start_attach retains TAIL (not head) of >8 KiB stderr
+    big_err = (b"WARNING: benign noise line\n" * 300) + b"ValueError: PODMAN_TAIL_ERR\n"
+
+    class BigPodmanProc:
+        def __init__(self):
+            self.stderr = io.BytesIO(big_err)
+
+        def wait(self, timeout=None):
+            return 1
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(cb.subprocess, "Popen", lambda *a, **kw: BigPodmanProc())
+    with pytest.raises(NativeRuntimeError) as pod_tail_err:
+        cb._podman_start_attach(
+            ["podman", "--remote=false", "start", "--attach", "cid"],
+            env={},
+            timeout=10,
+        )
+    assert "PODMAN_TAIL_ERR" in str(pod_tail_err.value)
+
+    # 6. Local/Apptainer worker PIDs/scratch ceiling -> resource_quota_exceeded
+    #    with both stderr and ceiling reason retained
+    profile = cb.ResourceProfile(memory_mb=1024, timeout_sec=30)
+    quota_info = cb._build_local_failure_info(
+        1,
+        {
+            "error": "Local worker exceeded scratch quota (1024 MiB)",
+            "oom_killed": False,
+            "timed_out": False,
+            "quota_exceeded": True,
+        },
+        "INFO: worker started\n",
+        profile,
+        1.5,
+    )
+    q_code, q_diag = classify_container_failure(
+        state=quota_info["state"],
+        stderr_text=quota_info["stderr_tail"],
+        lane="tier1_curated",
+    )
+    assert q_code == "resource_quota_exceeded"
+    assert q_diag["failure_kind"] == "resource_quota_exceeded"
+    assert "scratch quota" in q_diag["summary"]
+    assert "INFO: worker started" in q_diag["stderr_tail"]
+    assert "scratch quota" in q_diag["stderr_tail"]
+
+    # 7. _parse_start_error omits bare 'TimeoutExpired' token from stderr_tail
+    assert oci._parse_start_error(
+        NativeRuntimeError("Docker infrastructure call failed: TimeoutExpired")
+    ) == ("", True)
+
+    # 8. Tier 1 start_error alongside ExitCode=0 classifies as runtime_error
+    stage = workspace_tmp_path / "runs" / ("a" * 32) / "k_start" / "stage"
+    (stage / "inputs").mkdir(parents=True)
+    (stage / "outputs").mkdir(parents=True)
+    seen_profiles: list[dict] = []
+
+    def _capture_mounted(*_a, **kw):
+        seen_profiles.append(dict(kw["resource_profile"]))
+        return {
+            "cleanup_confirmed": True,
+            "platform": "linux/arm64",
+            "error_type": "NativeRuntimeError",
+            "container_failure": {
+                "state": {
+                    "Status": "exited",
+                    "Running": False,
+                    "OOMKilled": False,
+                    "ExitCode": 0,
+                    "Error": "",
+                },
+                "stderr_tail": "Docker response exceeds bound",
+                "memory_limit_mb": kw["memory_mb"],
+                "timeout_sec": kw["timeout"],
+                "elapsed_sec": 1.0,
+                "timed_out_by_host": False,
+                "attach_exit_code": 1,
+            },
+        }
+
+    monkeypatch.setattr(
+        registry_execution, "run_mounted_container", _capture_mounted
+    )
+    fake_jobs = SimpleNamespace(
+        workspace=workspace_tmp_path,
+        stage=lambda *a, **kw: None,
+        managed_run=lambda _rid: {"memory_mb": 1024},
+    )
+    t1_plan = {
+        "format": "devbench.control-plan/1",
+        "plan_kind": "tier1_kernel",
+        "kernel": {"kernel_id": "snrna_droplet_qc", "version": "1", "parameters": {}},
+        "data_classification": "public",
+        "epistemic_purpose": "qc_diagnostic",
+        "resource_override": {"memory_mb": None, "timeout_sec": None, "cpus": None},
+    }
+    with pytest.raises(OperationBlocked) as t1_exc:
+        registry_execution._dispatch(
+            fake_jobs,
+            "a" * 32,
+            t1_plan,
+            stage,
+            b"{}",
+            "rna_kernels.mounted_m2",
+            "sha256:" + "9" * 64,
+        )
+    assert t1_exc.value.state == "runtime_prerequisite_missing"
+    assert t1_exc.value.diagnostics["failure_kind"] == "runtime_error"
+    assert "exited with code 0" not in t1_exc.value.diagnostics["summary"]
+    assert seen_profiles[-1]["memory_mb"] == 1024
+    assert seen_profiles[-1]["timeout_sec"] == 14_400
+    assert seen_profiles[-1]["cpus"] == 2
+
+    # 9. fit_failure_diagnostics pops 1-item output list instead of leaving []
+    d_doc = {
+        "failure_diagnostics": make_diagnostics(
+            error_code="scientific_refusal",
+            failure_kind="output_contract_violation",
+            summary="Missing file.",
+            expected_outputs=["only_one.json"],
+        )
+    }
+    tight_limit = len(json.dumps(d_doc)) - 5
+    fit_failure_diagnostics(d_doc, lambda: len(json.dumps(d_doc)) <= tight_limit)
+    assert "expected_outputs" not in d_doc["failure_diagnostics"]
+
+    # 10. Tiny engine_memory_mb < 512 never returns memory above engine_memory_mb
+    tiny_mem = resolve_plan_memory_mb(
+        {"plan_kind": "tier2_exploratory_code", "exploratory_code": {"language": "r"}},
+        engine_memory_mb=384,
+    )
+    assert tiny_mem <= 384
+
+
+class _StubAttachProc:
+    def __init__(self, rc: int, stderr_bytes: bytes = b"") -> None:
+        self._rc = rc
+        self.stderr = io.BytesIO(stderr_bytes)
+
+    def poll(self) -> int:
+        return self._rc
+
+    def wait(self, timeout=None) -> int:
+        return self._rc
+
+    def terminate(self) -> None:
+        pass
+
+    def kill(self) -> None:
+        pass
+
+
+class _StubInspectRuntime:
+    env = {"PATH": "/usr/bin"}
+
+    def __init__(self, states: list[dict]) -> None:
+        self._iter = iter(states)
+
+    def command(self, args: list[str]) -> list[str]:
+        return ["docker", *args]
+
+    def _call(self, args: list[str], **_kw):
+        return next(self._iter)
+
+
+def test_start_bounded_handles_toctou_race_and_container_timestamp_timeout(
+    workspace_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from contextlib import nullcontext
+
+    from devbench.mcp import script_runtime
+
+    stage = workspace_tmp_path / "stage"
+    (stage / "outputs").mkdir(parents=True)
+    fake_jobs = SimpleNamespace(
+        workspace=workspace_tmp_path,
+        worker_admission=lambda _rid: nullcontext(),
+    )
+    created_state = {
+        "Status": "created",
+        "Running": False,
+        "OOMKilled": False,
+        "ExitCode": 0,
+        "Error": "",
+        "StartedAt": "0001-01-01T00:00:00Z",
+    }
+
+    # 1. TOCTOU race: container transitions created -> exited(0) between inspect & poll
+    proc_ok = _StubAttachProc(0)
+    monkeypatch.setattr(
+        script_runtime,
+        "_launch_attached",
+        lambda _rt, _cid: (proc_ok, BoundedStreamCapture(proc_ok.stderr)),
+    )
+    script_runtime._start_bounded(
+        fake_jobs,
+        "a" * 32,
+        _StubInspectRuntime(
+            [
+                created_state,
+                {
+                    "Status": "exited",
+                    "Running": False,
+                    "OOMKilled": False,
+                    "ExitCode": 0,
+                    "Error": "",
+                    "StartedAt": "2026-12-01T00:00:00Z",
+                },
+            ]
+        ),
+        "c" * 64,
+        stage,
+        timeout=30,
+    )
+
+    # 2. TOCTOU race: container transitions created -> exited(1) with ValueError
+    proc_fail = _StubAttachProc(1, b"ValueError: fast_race_exception\n")
+    monkeypatch.setattr(
+        script_runtime,
+        "_launch_attached",
+        lambda _rt, _cid: (proc_fail, BoundedStreamCapture(proc_fail.stderr)),
+    )
+    with pytest.raises(OperationBlocked) as race_exc:
+        script_runtime._start_bounded(
+            fake_jobs,
+            "a" * 32,
+            _StubInspectRuntime(
+                [
+                    created_state,
+                    {
+                        "Status": "exited",
+                        "Running": False,
+                        "OOMKilled": False,
+                        "ExitCode": 1,
+                        "Error": "",
+                        "StartedAt": "2026-12-01T00:00:00Z",
+                    },
+                ]
+            ),
+            "c" * 64,
+            stage,
+            timeout=30,
+            language="python",
+        )
+    assert race_exc.value.state == "script_execution_failed"
+    assert race_exc.value.diagnostics["exception_type"] == "ValueError"
+
+    # 3. Internal timeout (exit 137) uses Docker StartedAt/FinishedAt even if host
+    #    measurement is short
+    proc_to = _StubAttachProc(137)
+    monkeypatch.setattr(
+        script_runtime,
+        "_launch_attached",
+        lambda _rt, _cid: (proc_to, BoundedStreamCapture(proc_to.stderr)),
+    )
+    with pytest.raises(OperationBlocked) as to_exc:
+        script_runtime._start_bounded(
+            fake_jobs,
+            "a" * 32,
+            _StubInspectRuntime(
+                [
+                    {
+                        "Status": "exited",
+                        "Running": False,
+                        "OOMKilled": False,
+                        "ExitCode": 137,
+                        "Error": "",
+                        "StartedAt": "2026-12-01T00:00:00.000000000Z",
+                        "FinishedAt": "2026-12-01T00:00:05.050123456Z",
+                    }
+                ]
+            ),
+            "c" * 64,
+            stage,
+            timeout=5,
+            memory_limit_mb=2048,
+            language="python",
+        )
+    assert to_exc.value.state == "container_timeout"
+    assert to_exc.value.diagnostics["timed_out"] is True
+    assert to_exc.value.diagnostics["elapsed_sec"] >= 5.0
+
+
+def test_worker_and_graph_fallback_diagnostics_and_studio_findings_dedup(
+    workspace_tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from devbench.mcp.failure_diagnostics import fallback_blocked_diagnostics
+
+    for code in (
+        "scientific_refusal",
+        "resource_quota_exceeded",
+        "runtime_prerequisite_missing",
+        "plan_identity_mismatch",
+        "input_scope_violation",
+        "awaiting_information",
+        "custom_unknown_code",
+    ):
+        fb = fallback_blocked_diagnostics(code, unit_key="0-step2")
+        assert schemas.StrictValidator(schemas.FAILURE_DIAGNOSTICS).is_valid(fb)
+        assert fb["unit_key"] == "0-step2"
+
+    # Unannotated OperationBlocked inside _execute_graph still preserves unit_key
+    ctx, workspace, _ = _new_control(workspace_tmp_path)
+    root = workspace / "runs" / ("f" * 32) / "control-plane"
+    root.mkdir(parents=True)
+    fake_jobs = SimpleNamespace(
+        workspace=workspace,
+        resume_checkpoint=lambda _rid: None,
+        stage=lambda *a, **kw: None,
+    )
+    plan = {
+        "session_id": "a" * 32,
+        "plan_id": "b" * 32,
+        "plan_kind": "tier2_exploratory_code",
+        "input_bindings": {},
+        "exploratory_code": {
+            "base_image_id": EXPLORATORY_IMAGE_ID,
+            "language": "python",
+            "source_code": "pass\n",
+            "expected_outputs": ["summary.json"],
+        },
+    }
+    monkeypatch.setattr(execution, "_bind", lambda *_a: {})
+
+    def _unannotated_boom(*_a):
+        raise OperationBlocked("scientific_refusal")
+
+    monkeypatch.setattr(execution, "_execute_unit", _unannotated_boom)
+    with pytest.raises(OperationBlocked) as g_exc:
+        execution._execute_graph(ctx, fake_jobs, "f" * 32, plan, root)
+    assert g_exc.value.diagnostics is not None
+    assert g_exc.value.diagnostics["unit_key"] == "0-root"
+    assert g_exc.value.diagnostics["failure_kind"] == "scientific_refusal"
+
+    # Studio renders one-sided expected_outputs AND deduplicates Findings rows
+    studio_js = (
+        Path(__file__).resolve().parents[1]
+        / "src/devbench/analysis/assets/workbench-studio.js"
+    ).read_text(encoding="utf-8")
+    script = r"""
+const assert = require('node:assert/strict');
+class Node {
+  constructor(tag) {
+    this.tagName = tag.toUpperCase();
+    this.children = [];
+    this.attrs = {};
+    this.dataset = {};
+    this.className = '';
+    this._text = '';
+  }
+  set textContent(v) { this._text = String(v); this.children = []; }
+  get textContent() {
+    return this._text + this.children.map(c => c.textContent).join(' ');
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      if (n != null) {
+        this.children.push(
+          typeof n === 'string'
+            ? {textContent: n, children: [], tagName: '#TEXT'}
+            : n
+        );
+      }
+    }
+  }
+  replaceChildren(...nodes) { this.children = []; this.append(...nodes); }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener() {}
+}
+global.document = {
+  createElement: tag => new Node(tag),
+  createDocumentFragment: () => new Node('fragment'),
+};
+global.window = {
+  document: global.document,
+  location: {origin: 'http://127.0.0.1:1234', search: '', hash: ''},
+  matchMedia: () => ({matches: false, addEventListener: () => {}}),
+  addEventListener: () => {},
+};
+global.URL = URL;
+""" + studio_js + r"""
+const diag = {
+  error_code: 'scientific_refusal',
+  failure_kind: 'output_contract_violation',
+  summary: 'Missing plot_sidecar.json',
+  expected_outputs: ['plot_sidecar.json', 'summary.json'],
+};
+const host = document.createElement('div');
+const view = {
+  session_id: 'a'.repeat(32),
+  control_plane_session: true,
+  control_plane: {
+    session_id: 'a'.repeat(32),
+    classification: 'public',
+    epistemic_state: 'E1',
+    revision: 2,
+    inputs: [],
+    plans: [{
+      plan_id: 'b'.repeat(32),
+      plan_sha256: 'c'.repeat(64),
+      operation: 'tier2_exploratory_code',
+      execution_lane: 'tier2_exploratory',
+      epistemic_purpose: 'exploratory',
+      branch_id: 'primary',
+      status: 'failed',
+      error: 'scientific_refusal',
+      failure_diagnostics: diag,
+    }],
+  },
+  plugin_session: {
+    runs: [{
+      run_id: 'd'.repeat(32),
+      operation: 'tier2_exploratory_code',
+      status: 'failed',
+      reason: 'scientific_refusal',
+      failure_diagnostics: diag,
+    }],
+  },
+  graph: {
+    entries: [{
+      entry_kind: 'step',
+      step_id: 'tier2_exploratory_code',
+      status: 'failed',
+      reason: 'scientific_refusal',
+      run_id: 'd'.repeat(32),
+      failure_diagnostics: diag,
+    }],
+  },
+  open_review_holds: [],
+};
+window.WorkbenchStudio.controlPlaneWorkflow(host, view, {});
+const expLine = 'Expected outputs: plot_sidecar.json, summary.json';
+assert.ok(host.textContent.includes(expLine));
+const findingsHost = document.createElement('div');
+window.WorkbenchStudio.renderSession(findingsHost, 'findings', view, {});
+function walk(n) { return [n, ...(n.children || []).flatMap(walk)]; }
+const tbody = walk(findingsHost).find(n => n.tagName === 'TBODY');
+assert.ok(tbody);
+const bodyRows = tbody.children.filter(n => n.tagName === 'TR');
+assert.equal(bodyRows.length, 1);
+assert.ok(bodyRows[0].textContent.includes('Missing plot_sidecar.json'));
+"""
+    res = subprocess.run(
+        ["node", "-e", script], capture_output=True, text=True, check=False
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_real_docker_supervisor_budget_enforcement_and_interrupted_resume(
+    workspace_tmp_path: Path,
+):
+    from devbench.mcp.registry import tier2_base_images
+
+    live = _docker_available_images()
+    sci_img = next(
+        (
+            r["image_id"]
+            for r in tier2_base_images()
+            if r["language"] == "python"
+            and r["image_id"] != EXPLORATORY_IMAGE_ID
+            and r["image_id"] in live
+        ),
+        None,
+    )
+    py_img = sci_img or _pick_installed_tier2_image("python")
+    if py_img is None:
+        pytest.skip("No installed Tier 2 Python image available")
+
+    # 1. Supervisor memory_budget_mb=1024 strictly caps container memory even when
+    #    scientific base default would otherwise be 2048 MiB.
+    if sci_img is not None:
+        ctx1, ws1, inp1 = _new_control(workspace_tmp_path / "budget")
+        admitted1 = _admit_public_csv(ctx1, inp1)
+        sid1, art1 = admitted1["session_id"], admitted1["artifact"]
+        sup1 = Supervisor(
+            ws1,
+            memory_budget_mb=1024,
+            offline_only=True,
+            allow_external_input_files=True,
+        )
+        ctx1.supervisor = sup1
+        sup1.start()
+        try:
+            alloc_code = (
+                "from pathlib import Path\n"
+                "blocks = [bytearray(1024 * 1024) for _ in range(1400)]\n"
+                "for b in blocks:\n"
+                "    b[0] = 1\n"
+                "Path('/outputs/summary.json').write_text('{}', encoding='utf-8')\n"
+            )
+            fr1 = server.dispatch(
+                ctx1,
+                "freeze_analysis_plan",
+                {
+                    "session_id": sid1,
+                    "branch_id": "primary",
+                    "epistemic_purpose": "exploratory",
+                    "objective": "Enforce Supervisor 1024 MiB budget in container",
+                    "plan_kind": "tier2_exploratory_code",
+                    "input_bindings": {
+                        "data": {
+                            "artifact_id": art1["artifact_id"],
+                            "sha256": art1["sha256"],
+                        }
+                    },
+                    "exploratory_code": {
+                        "base_image_id": sci_img,
+                        "language": "python",
+                        "source_code": alloc_code,
+                        "expected_outputs": ["summary.json"],
+                    },
+                },
+            )
+            assert not fr1.isError, fr1.structuredContent
+            pid1 = fr1.structuredContent["plan_id"]
+            psha1 = fr1.structuredContent["plan_sha256"]
+            plan1 = ctx1.jobs.plan(sid1, pid1)
+            ctx1.authority.record_plan_approval(
+                session_id=sid1,
+                plan_id=pid1,
+                plan_sha256=psha1,
+                frozen_plan=plan1,
+                public_plan_policy=ctx1.jobs.frozen_policy(sid1, pid1, psha1),
+                actor_id="tester",
+                surface="studio",
+                auth_method="session_cookie",
+                rationale="Approve tight budget test",
+                offline_approval=True,
+            )
+            sub1 = server.dispatch(
+                ctx1,
+                "submit_reviewed_run",
+                {"session_id": sid1, "plan_id": pid1, "plan_sha256": psha1},
+            )
+            assert not sub1.isError, sub1.structuredContent
+            rid1 = sub1.structuredContent["run_id"]
+            deadline = time.monotonic() + 45.0
+            st1 = sub1.structuredContent
+            while time.monotonic() < deadline and st1["status"] in {
+                "queued",
+                "running",
+            }:
+                time.sleep(0.25)
+                st1 = server.dispatch(
+                    ctx1, "get_run_status", {"session_id": sid1, "run_id": rid1}
+                ).structuredContent
+            assert st1["status"] == "failed", st1
+            assert st1["error_code"] == "container_oom_killed"
+            assert st1["failure_diagnostics"]["memory_limit_mb"] == 1024
+            assert st1["failure_diagnostics"]["oom_killed"] is True
+        finally:
+            sup1.close()
+
+    # 2. Interrupted multi-step graph_steps run resumes cleanly from checkpoint_sha256
+    #    without leaking stale failure_diagnostics into the resumed run or Studio.
+    import psutil
+
+    ctx2, ws2, inp2 = _new_control(workspace_tmp_path / "resume")
+    admitted2 = _admit_public_csv(ctx2, inp2)
+    sid2, art2 = admitted2["session_id"], admitted2["artifact"]
+    sup2 = Supervisor(ws2, offline_only=True, allow_external_input_files=True)
+    ctx2.supervisor = sup2
+    sup2.start()
+    try:
+        step0 = (
+            "from pathlib import Path\n"
+            "Path('/outputs/step0.json').write_text('{\"step\": 0}')\n"
+        )
+        step1 = (
+            "import time\n"
+            "from pathlib import Path\n"
+            "time.sleep(2.5)\n"
+            "Path('/outputs/step2.json').write_text('{\"step\": 2}')\n"
+        )
+        binding2 = {
+            "data": {"artifact_id": art2["artifact_id"], "sha256": art2["sha256"]}
+        }
+        fr2 = server.dispatch(
+            ctx2,
+            "freeze_analysis_plan",
+            {
+                "session_id": sid2,
+                "branch_id": "primary",
+                "epistemic_purpose": "exploratory",
+                "objective": "Verify interrupted multi-step resume clears diagnostics",
+                "plan_kind": "tier2_exploratory_code",
+                "input_bindings": binding2,
+                "exploratory_code": {
+                    "base_image_id": py_img,
+                    "language": "python",
+                    "source_code": step0,
+                    "expected_outputs": ["step0.json"],
+                },
+                "graph_steps": [
+                    {
+                        "step_key": "step2",
+                        "plan_kind": "tier2_exploratory_code",
+                        "input_bindings": binding2,
+                        "exploratory_code": {
+                            "base_image_id": py_img,
+                            "language": "python",
+                            "source_code": step1,
+                            "expected_outputs": ["step2.json"],
+                        },
+                    }
+                ],
+            },
+        )
+        assert not fr2.isError, fr2.structuredContent
+        pid2 = fr2.structuredContent["plan_id"]
+        psha2 = fr2.structuredContent["plan_sha256"]
+        plan2 = ctx2.jobs.plan(sid2, pid2)
+        ctx2.authority.record_plan_approval(
+            session_id=sid2,
+            plan_id=pid2,
+            plan_sha256=psha2,
+            frozen_plan=plan2,
+            public_plan_policy=ctx2.jobs.frozen_policy(sid2, pid2, psha2),
+            actor_id="tester",
+            surface="studio",
+            auth_method="session_cookie",
+            rationale="Approve interrupted resume test",
+            offline_approval=True,
+        )
+        sub_orig = server.dispatch(
+            ctx2,
+            "submit_reviewed_run",
+            {"session_id": sid2, "plan_id": pid2, "plan_sha256": psha2},
+        )
+        assert not sub_orig.isError, sub_orig.structuredContent
+        rid_orig = sub_orig.structuredContent["run_id"]
+        # Wait until unit 0 has checkpointed, then kill worker during unit 1 sleep
+        wait_ckpt = time.monotonic() + 30.0
+        row_orig = None
+        while time.monotonic() < wait_ckpt:
+            row_orig = ctx2.jobs.managed_run(rid_orig)
+            if row_orig and row_orig["checkpoint_sha256"] and row_orig["pid"]:
+                break
+            time.sleep(0.1)
+        assert row_orig is not None and row_orig["checkpoint_sha256"]
+        if row_orig["status"] == "running" and row_orig["pid"]:
+            psutil.Process(row_orig["pid"]).kill()
+        wait_int = time.monotonic() + 30.0
+        while time.monotonic() < wait_int:
+            row_orig = ctx2.jobs.managed_run(rid_orig)
+            if (
+                row_orig["status"] == "interrupted"
+                and row_orig["cleanup_state"] == "confirmed"
+            ):
+                break
+            time.sleep(0.2)
+        assert row_orig["status"] == "interrupted"
+
+        sub_res = server.dispatch(
+            ctx2,
+            "submit_reviewed_run",
+            {
+                "session_id": sid2,
+                "plan_id": pid2,
+                "plan_sha256": psha2,
+                "resume_from_run_id": rid_orig,
+            },
+        )
+        assert not sub_res.isError, sub_res.structuredContent
+        rid_res = sub_res.structuredContent["run_id"]
+        wait_done = time.monotonic() + 45.0
+        st_res = sub_res.structuredContent
+        while time.monotonic() < wait_done and st_res["status"] in {
+            "queued",
+            "running",
+        }:
+            time.sleep(0.25)
+            st_res = server.dispatch(
+                ctx2, "get_run_status", {"session_id": sid2, "run_id": rid_res}
+            ).structuredContent
+        assert st_res["status"] == "completed", st_res
+        assert "failure_diagnostics" not in st_res
+        rec_res = server.dispatch(
+            ctx2, "get_run_receipt", {"session_id": sid2, "run_id": rid_res}
+        )
+        assert not rec_res.isError, rec_res.structuredContent
+        assert "failure_diagnostics" not in rec_res.structuredContent
+        # Confirm unit 0 was restored from checkpoint (verified-step0)
+        resumed_unit0 = ws2 / "runs" / rid_res / "control-plane" / "0-root"
+        assert (resumed_unit0 / "verified-step0").is_file()
+        # Confirm Companion Studio shows completed latest run with no stale diagnostics
+        app2 = SimpleNamespace(
+            workspace=ws2, scientific=SimpleNamespace(root=ws2 / "methods")
+        )
+        view2 = control_plane_adaptive_view(app2, sid2)
+        pcard = next(
+            p for p in view2["control_plane"]["plans"] if p["plan_id"] == pid2
+        )
+        assert pcard["status"] == "completed"
+        assert pcard["failure_diagnostics"] is None
+    finally:
+        sup2.close()

@@ -1371,7 +1371,7 @@ def _project_plan_run(
             )
             plan_card["receipt"] = receipt_view
             run_projection.update(run_extra)
-    graph_entry = {
+    graph_entry: dict[str, Any] = {
         "entry_kind": "step",
         "step_id": operation,
         "status": (
@@ -1380,6 +1380,8 @@ def _project_plan_run(
         "reason": plan_card["error"],
         "run_id": rid,
     }
+    if failure_diag is not None:
+        graph_entry["failure_diagnostics"] = failure_diag
     return run_projection, graph_entry
 
 

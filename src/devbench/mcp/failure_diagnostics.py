@@ -8,6 +8,7 @@ import re
 import threading
 from collections import deque
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,15 +31,23 @@ _ALLOWED_CONTAINER_ROOTS = (
     "/bin",
     "/etc",
 )
-_ABS_PATH_RE = re.compile(
+_ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])"
+)
+_URL_OR_ABS_PATH_RE = re.compile(
+    r"https?://[^\s'\"<>]+|"
     r"(?<![A-Za-z0-9_>])/(?:[A-Za-z0-9._+@~-]+/)+[A-Za-z0-9._+@~-]+"
 )
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _PY_EXC_RE = re.compile(
-    r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Exit|Interrupt|Warning))"
+    r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Exit|Interrupt))"
     r"(?::\s*(.*))?$"
 )
+_PY_WARN_RE = re.compile(
+    r"^([A-Za-z_][A-Za-z0-9_.]*Warning)(?::\s*(.*))?$"
+)
 _R_ERR_RE = re.compile(r"^Error(?:\s+in\s+([^:]+))?:\s*(.*)$")
+_ISO_FRAC_RE = re.compile(r"(\.\d{6})\d+")
 
 _SIGNAL_NAMES = {
     129: "SIGHUP",
@@ -81,12 +90,15 @@ def sanitize_text(
     """Remove control characters, redact host paths, and enforce a strict char bound."""
     if not text:
         return ""
-    cleaned = _CTRL_RE.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    no_ansi = _ANSI_RE.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+    cleaned = _CTRL_RE.sub("", no_ansi)
     ws = str(workspace).rstrip("/") if workspace is not None else ""
     home = (os.environ.get("HOME") or "").rstrip("/")
 
     def _redact_path(match: re.Match[str]) -> str:
         value = match.group(0)
+        if value.startswith(("http://", "https://")):
+            return value
         if ws and (value == ws or value.startswith(ws + "/")):
             rel = value[len(ws) :].lstrip("/")
             return f"<workspace>/{Path(rel).name}" if rel else "<workspace>"
@@ -98,7 +110,7 @@ def sanitize_text(
             return f"<host>/{leaf}" if leaf else "<host>"
         return f"<host>/{leaf}" if leaf else "<host>"
 
-    cleaned = _ABS_PATH_RE.sub(_redact_path, cleaned).strip()
+    cleaned = _URL_OR_ABS_PATH_RE.sub(_redact_path, cleaned).strip()
     if len(cleaned) <= max_chars:
         return cleaned
     if keep_tail:
@@ -108,12 +120,25 @@ def sanitize_text(
 
 
 def _parse_python_exception(lines: list[str]) -> tuple[str | None, str | None]:
-    for line in reversed(lines[-40:]):
+    window = lines[-40:]
+    for line in reversed(window):
         match = _PY_EXC_RE.match(line)
         if match:
             exc_type = match.group(1)[:MAX_EXCEPTION_CHARS]
             msg = (match.group(2) or "").strip()
             return exc_type, (f"{exc_type}: {msg}" if msg else exc_type)
+    # Match a Warning only when raised as a fatal traceback exception (e.g. -Werror)
+    # on the final line, so routine library warnings never mask real errors.
+    if (
+        window
+        and any(
+            line.startswith("Traceback (most recent call last):") for line in window
+        )
+        and (warn_match := _PY_WARN_RE.match(window[-1]))
+    ):
+        exc_type = warn_match.group(1)[:MAX_EXCEPTION_CHARS]
+        msg = (warn_match.group(2) or "").strip()
+        return exc_type, (f"{exc_type}: {msg}" if msg else exc_type)
     return None, None
 
 
@@ -448,6 +473,65 @@ def _container_never_started(
     )
 
 
+def _parse_iso_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw or raw.startswith("0001-"):
+        return None
+    normalized = _ISO_FRAC_RE.sub(r"\1", raw)
+    if normalized.endswith("Z"):
+        normalized = normalized[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+
+
+def _state_elapsed_sec(info: dict[str, Any]) -> float | None:
+    started = _parse_iso_timestamp(info.get("StartedAt"))
+    finished = _parse_iso_timestamp(info.get("FinishedAt"))
+    if started is None or finished is None:
+        return None
+    delta = (finished - started).total_seconds()
+    return delta if math.isfinite(delta) and delta >= 0.0 else None
+
+
+def _combine_stderr_and_error(stderr_text: str, docker_error: str) -> str:
+    err = stderr_text.strip()
+    d_err = docker_error.strip()
+    if err and d_err and d_err not in err:
+        return f"{err}\n{d_err}"
+    return err or d_err
+
+
+def _classify_quota_kill(
+    *,
+    exit_code: int | None,
+    docker_error: str,
+    common: dict[str, Any],
+) -> tuple[str, dict[str, Any]]:
+    code = "resource_quota_exceeded"
+    summary = (
+        docker_error
+        if docker_error
+        else "Container process exceeded a configured resource quota."
+    )
+    return code, make_diagnostics(
+        error_code=code,
+        failure_kind="resource_quota_exceeded",
+        summary=summary,
+        remediation=(
+            "Reduce scratch disk usage, thread/process count, or output size "
+            "to stay within the container resource ceiling."
+        ),
+        exit_code=exit_code,
+        oom_killed=False,
+        timed_out=False,
+        **common,
+    )
+
+
 def classify_container_failure(
     *,
     state: dict[str, Any] | None,
@@ -467,13 +551,28 @@ def classify_container_failure(
     raw_exit = info.get("ExitCode")
     exit_code = raw_exit if type(raw_exit) is int else None
     oom_killed = bool(info.get("OOMKilled"))
+    quota_exceeded = bool(info.get("QuotaExceeded"))
     docker_error = str(info.get("Error") or "").strip()
 
     clean_stderr = sanitize_text(
-        stderr_text or docker_error,
+        _combine_stderr_and_error(stderr_text, docker_error),
         workspace=workspace,
         max_chars=MAX_STDERR_TAIL_CHARS,
         keep_tail=True,
+    )
+    state_elapsed = _state_elapsed_sec(info)
+    valid_host_elapsed = (
+        float(elapsed_sec)
+        if isinstance(elapsed_sec, (int, float))
+        and not isinstance(elapsed_sec, bool)
+        and math.isfinite(elapsed_sec)
+        and elapsed_sec >= 0.0
+        else None
+    )
+    effective_elapsed = (
+        max(valid_host_elapsed, state_elapsed)
+        if valid_host_elapsed is not None and state_elapsed is not None
+        else (valid_host_elapsed if valid_host_elapsed is not None else state_elapsed)
     )
     timed_out = bool(
         timed_out_by_host
@@ -482,8 +581,8 @@ def classify_container_failure(
             exit_code == 137
             and not oom_killed
             and timeout_sec is not None
-            and elapsed_sec is not None
-            and elapsed_sec >= max(0.0, float(timeout_sec) - 1.5)
+            and effective_elapsed is not None
+            and effective_elapsed >= max(0.0, float(timeout_sec) - 1.5)
         )
     )
     is_tier2 = lane == "tier2_exploratory"
@@ -491,7 +590,7 @@ def classify_container_failure(
     common: dict[str, Any] = {
         "memory_limit_mb": memory_limit_mb,
         "timeout_sec": timeout_sec,
-        "elapsed_sec": elapsed_sec,
+        "elapsed_sec": effective_elapsed,
         "unit_key": unit_key,
         "stderr_tail": clean_stderr or None,
     }
@@ -536,6 +635,13 @@ def classify_container_failure(
             timed_out=True,
             signal="SIGKILL" if exit_code == 137 else None,
             **common,
+        )
+
+    if quota_exceeded:
+        return _classify_quota_kill(
+            exit_code=exit_code,
+            docker_error=docker_error,
+            common=common,
         )
 
     if _container_never_started(
@@ -597,9 +703,12 @@ class BoundedStreamCapture:
                     break
 
     def _drain(self) -> None:
+        read_chunk = getattr(self._stream, "read1", None)
+        if not callable(read_chunk):
+            read_chunk = self._stream.read
         try:
             while True:
-                chunk = self._stream.read(4096)
+                chunk = read_chunk(4096)
                 if not chunk:
                     break
                 self._append_bounded(chunk)
@@ -639,7 +748,7 @@ def _trim_output_lists(diag: dict[str, Any], within_budget: Callable[[], bool]) 
         items = diag.get(field)
         if not isinstance(items, list):
             continue
-        while items and not within_budget():
+        while len(items) > 1 and not within_budget():
             items = items[: len(items) // 2]
             diag[field] = items
         if not within_budget():
@@ -684,3 +793,63 @@ def fit_failure_diagnostics(
                 summary = summary[: limit - 3].rstrip() + "..."
                 diag["summary"] = summary
     return within_budget()
+
+
+_FALLBACK_BLOCKED_MAP: dict[str, tuple[str, str, str]] = {
+    "scientific_refusal": (
+        "scientific_refusal",
+        "Run refused by scientific eligibility, design, or output contract checks.",
+        "Review input eligibility, experimental design, and required output formats.",
+    ),
+    "resource_quota_exceeded": (
+        "resource_quota_exceeded",
+        "Run exceeded a configured file size, memory, or output resource quota.",
+        "Reduce input/output sizes or adjust resource_override within engine limits.",
+    ),
+    "runtime_prerequisite_missing": (
+        "runtime_error",
+        "Required container runtime, pinned image, or isolation prerequisite failed.",
+        "Verify local container engine status and pinned image availability.",
+    ),
+    "plan_identity_mismatch": (
+        "runtime_error",
+        "Verified plan, input, or output identity did not match the frozen digest.",
+        "Confirm inputs were not modified after registration and re-freeze the plan.",
+    ),
+    "input_scope_violation": (
+        "runtime_error",
+        "Run input or output path violated workspace isolation or scope rules.",
+        "Use registered workspace-scoped inputs and regular output files only.",
+    ),
+    "awaiting_information": (
+        "scientific_refusal",
+        "Required input bindings or metadata columns were missing for execution.",
+        "Provide the required input bindings and metadata columns, then re-freeze.",
+    ),
+}
+
+
+def fallback_blocked_diagnostics(
+    error_code: str,
+    *,
+    unit_key: str | None = None,
+    workspace: Path | None = None,
+) -> dict[str, Any]:
+    """Construct bounded diagnostics for an unannotated OperationBlocked failure."""
+    code = str(error_code or "").strip()[:128] or "runtime_error"
+    kind, summary, remediation = _FALLBACK_BLOCKED_MAP.get(
+        code,
+        (
+            "runtime_error",
+            f"Run blocked with {code}.",
+            "Inspect run status and input/plan requirements before retrying.",
+        ),
+    )
+    return make_diagnostics(
+        error_code=code,
+        failure_kind=kind,
+        summary=summary,
+        remediation=remediation,
+        unit_key=unit_key,
+        workspace=workspace,
+    )

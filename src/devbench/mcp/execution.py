@@ -15,7 +15,7 @@ from devbench.engine.workflow_operations import OperationBlocked
 from devbench.platform.plugin_jobs import digest
 
 from .context import ControlPlane
-from .failure_diagnostics import make_diagnostics
+from .failure_diagnostics import fallback_blocked_diagnostics, make_diagnostics
 from .receipts import publish
 from .script_runtime import inspect_isolation as inspect_isolation
 from .script_runtime import run_script
@@ -566,7 +566,13 @@ def _execute_graph(ctx, jobs, rid, plan, root):
             prefix = "" if len(variants) == 1 else name + "."
             files.update(_collect(directory, current["files"], prefix))
         except OperationBlocked as exc:
-            if exc.diagnostics is not None and "unit_key" not in exc.diagnostics:
+            if exc.diagnostics is None:
+                exc.diagnostics = fallback_blocked_diagnostics(
+                    exc.state,
+                    unit_key=name[:128],
+                    workspace=getattr(jobs, "workspace", None),
+                )
+            elif "unit_key" not in exc.diagnostics:
                 exc.diagnostics = {**exc.diagnostics, "unit_key": name[:128]}
             raise
         result["metrics"].update({prefix + k: v for k, v in current["metrics"].items()})

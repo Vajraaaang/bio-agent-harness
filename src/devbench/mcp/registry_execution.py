@@ -317,6 +317,75 @@ def _network(jobs, plan, bindings, stage, ctx):
     )
 
 
+def _supervisor_memory_cap(jobs, rid, plan):
+    if plan.get("format") != "devbench.control-plan/1" or rid is None:
+        return None
+    managed_fn = getattr(jobs, "managed_run", None)
+    managed = managed_fn(rid) if callable(managed_fn) else None
+    allocated = (
+        managed["memory_mb"]
+        if managed and type(managed.get("memory_mb")) is int
+        else None
+    )
+    return allocated if allocated is not None and allocated >= 256 else None
+
+
+def _resolve_dispatch_profile(jobs, rid, plan, stage, module, image, profile):
+    from rna_kernels.m2_contract import WAVE3_KERNELS, WAVE4_KERNELS
+
+    override = {
+        k: v
+        for k, v in (plan.get("resource_override") or {}).items()
+        if v is not None
+    }
+    wave3 = plan["kernel"]["kernel_id"] in WAVE3_KERNELS | WAVE4_KERNELS
+    default_memory_mb = override.get("memory_mb")
+    supervisor_cap = _supervisor_memory_cap(jobs, rid, plan)
+    if default_memory_mb is None and module != "devbench.analysis.nfcore_upstream":
+        engine_mb = docker_engine_memory_mb()
+        ceiling = worker_memory_ceiling_mb(plan=plan, module=module, image_id=image)
+        estimated = resolve_plan_memory_mb(
+            plan,
+            input_sizes_bytes=stage_input_sizes_bytes(stage / "inputs"),
+            supervisor_budget_mb=supervisor_cap,
+            engine_memory_mb=engine_mb,
+            module=module,
+            image_id=image,
+        )
+        default_memory_mb = min(ceiling, estimated)
+        if supervisor_cap is not None:
+            default_memory_mb = min(default_memory_mb, supervisor_cap)
+        if isinstance(engine_mb, int) and engine_mb > 0:
+            usable = min(engine_mb, max(512, (int(engine_mb * 0.80) // 256) * 256))
+            default_memory_mb = min(default_memory_mb, usable)
+    if profile is None:
+        scratch_modules = {
+            "rna_kernels.mounted_m4_bulk",
+            "rna_kernels.mounted_m4_spatial",
+            "rna_kernels.mounted_m4_extensions",
+        }
+        return {
+            "memory_mb": default_memory_mb or 2048,
+            "timeout_sec": override.get("timeout_sec", 14_400),
+            **({"scratch_mb": 1024} if wave3 or module in scratch_modules else {}),
+            "gpu": override.get("gpu", False),
+            "cpus": override.get("cpus", 2),
+        }
+    if (
+        override.get("memory_mb") is None
+        and default_memory_mb is not None
+        and module != "devbench.analysis.nfcore_upstream"
+    ):
+        profile_mem = profile.get("memory_mb")
+        if (
+            type(profile_mem) is not int
+            or (supervisor_cap is not None and profile_mem > supervisor_cap)
+            or profile_mem < default_memory_mb
+        ):
+            return {**profile, "memory_mb": default_memory_mb}
+    return profile
+
+
 def _dispatch(
     jobs, rid, plan, stage, request, module, image, *, observed=None, profile=None
 ):
@@ -329,50 +398,7 @@ def _dispatch(
         "attempt_id": attempt,
     }
     jobs.stage(rid, step="curated_kernel", mounted_container=binding)
-    override = plan.get("resource_override") or {}
-    from rna_kernels.m2_contract import WAVE3_KERNELS, WAVE4_KERNELS
-
-    wave3 = plan["kernel"]["kernel_id"] in WAVE3_KERNELS | WAVE4_KERNELS
-    default_memory_mb = override.get("memory_mb")
-    if default_memory_mb is None and module != "devbench.analysis.nfcore_upstream":
-        engine_mb = docker_engine_memory_mb()
-        ceiling = worker_memory_ceiling_mb(plan=plan, module=module, image_id=image)
-        estimated = resolve_plan_memory_mb(
-            plan,
-            input_sizes_bytes=stage_input_sizes_bytes(stage / "inputs"),
-            engine_memory_mb=engine_mb,
-            module=module,
-            image_id=image,
-        )
-        default_memory_mb = min(ceiling, max(2048, estimated))
-        if isinstance(engine_mb, int) and engine_mb > 0:
-            usable = max(512, (int(engine_mb * 0.80) // 256) * 256)
-            default_memory_mb = min(default_memory_mb, usable)
-    if profile is None:
-        profile = {
-            "memory_mb": default_memory_mb or 2048,
-            "timeout_sec": override.get("timeout_sec", 14_400),
-            **(
-                {"scratch_mb": 1024}
-                if wave3
-                or module
-                in {
-                    "rna_kernels.mounted_m4_bulk",
-                    "rna_kernels.mounted_m4_spatial",
-                    "rna_kernels.mounted_m4_extensions",
-                }
-                else {}
-            ),
-            "gpu": override.get("gpu", False),
-            "cpus": override.get("cpus", 2),
-        }
-    elif (
-        override.get("memory_mb") is None
-        and default_memory_mb is not None
-        and module != "devbench.analysis.nfcore_upstream"
-        and profile.get("memory_mb", 2048) < default_memory_mb
-    ):
-        profile = {**profile, "memory_mb": default_memory_mb}
+    profile = _resolve_dispatch_profile(jobs, rid, plan, stage, module, image, profile)
     result = run_mounted_container(
         stage,
         request_sha=request_sha,
@@ -410,6 +436,7 @@ def _dispatch(
             elapsed_sec=failure.get("elapsed_sec"),
             lane="tier1_curated",
             timed_out_by_host=bool(failure.get("timed_out_by_host")),
+            attach_exit_code=failure.get("attach_exit_code"),
             workspace=getattr(jobs, "workspace", None),
         )
         raise OperationBlocked(error_code, diagnostics=diag)

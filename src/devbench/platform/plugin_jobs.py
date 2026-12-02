@@ -1061,6 +1061,8 @@ class JobStore:
             stage["_worker_terminal_status"] = status
             if diagnostics is not None and status == "failed":
                 stage["failure_diagnostics"] = diagnostics
+            elif status != "failed":
+                stage.pop("failure_diagnostics", None)
             stage_json = canonical(stage).decode()
             row.update(
                 status="finishing",
@@ -1355,7 +1357,12 @@ def worker_main() -> None:
         plan = jobs.start(rid)
         receipt = _compute_or_restore(jobs, rid, plan)
     except OperationBlocked as error:
-        jobs.finish(rid, error=error.state, diagnostics=error.diagnostics)
+        diag = error.diagnostics
+        if diag is None:
+            from devbench.mcp.failure_diagnostics import fallback_blocked_diagnostics
+
+            diag = fallback_blocked_diagnostics(error.state, workspace=workspace)
+        jobs.finish(rid, error=error.state, diagnostics=diag)
     except TimeoutError:
         from devbench.mcp.failure_diagnostics import make_diagnostics
 
