@@ -204,7 +204,10 @@ def catalog():
             ("A0", "A1", "A2"),
             (*_MATRICES, SUMMARY),
             audit,
-            pins.pathway_kernel_images(),
+            pins.pathway_kernel_images() | frozenset(
+                (*pins.M2_PAIRED_PSEUDOBULK_IMAGES.values(),
+                 *pins.M2_WAVE3_IMAGES.values())
+            ),
             frozenset(),
         ),
         "rna_pathway_camera": Kernel(

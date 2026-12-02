@@ -52,6 +52,7 @@ def enter_confirmatory(authority, db, plan, sha, *, offline_only=False):
     if plan["epistemic_purpose"] != "confirmatory" or not (row := _bound_aim(db, plan)):
         return
     from .approval import require_explicit_gate1
+    from .context import unverified_count_ancestry
     from .critic import DESIGN, blocking_holds
 
     require_explicit_gate1(db, plan, sha)
@@ -76,6 +77,23 @@ def enter_confirmatory(authority, db, plan, sha, *, offline_only=False):
         ):
             return
         raise OperationBlocked("plan_identity_mismatch")
+    pre_fit = {}
+    if row["epistemic_state"] == "E3":
+        from types import SimpleNamespace
+
+        from .aim_evidence import offline_review_scope
+        from .probes import _postfit, current_probes
+
+        if _postfit(db, sid, aid, version):
+            raise OperationBlocked("epistemic_transition_guard_failed")
+        with offline_review_scope(SimpleNamespace(offline_only=offline_only), sid):
+            probes = current_probes(db, sid, aid, version, "pre_fit")
+        pre_fit = {
+            "verified_pre_fit_probes": bool(probes),
+            "pre_fit_probe_receipt_sha256s": sorted(
+                probe["receipt_sha256"] for probe in probes.values()
+            ),
+        }
     inputs = list(_inputs(db, plan))
     matrices = [
         (ref, detail) for ref, detail in inputs if ref["kind"] == "expression_matrix"
@@ -99,6 +117,7 @@ def enter_confirmatory(authority, db, plan, sha, *, offline_only=False):
         "E5",
         {
             "plan_sha256": sha,
+            **pre_fit,
             "actor_approved": True,
             "private_approval_satisfied": True,
             "gate1_passed": True,
@@ -111,7 +130,11 @@ def enter_confirmatory(authority, db, plan, sha, *, offline_only=False):
                 for _, d in matrices
             ),
             "count1_valid": bool(matrices)
-            and all(d.get("count_1_verified") for _, d in matrices),
+            and all(
+                d.get("count_1_verified")
+                and not unverified_count_ancestry(db, r["sha256"])
+                for r, d in matrices
+            ),
             "qc_outcome_blind": decision["review"]["status"] == "passed",
             "probes_declared": bool(definition["competing_explanations"]),
             "no_open_holds": not blocking_holds(

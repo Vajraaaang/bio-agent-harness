@@ -1,6 +1,6 @@
 # DevHarness RNA Research
 
-Use the DevHarness 0.3.0 plugin to inspect local RNA inputs, test whether a study
+Use the DevHarness 0.4.0 plugin to inspect local RNA inputs, test whether a study
 design supports a question, freeze a plan, and follow reviewed execution through
 its receipts. The 13 tools run through the workspace-scoped `devbench mcp` STDIO
 shim. Studio links are passive by default. Open an investigation link explicitly
@@ -26,6 +26,8 @@ Run `scripts/configure.py` with these bindings.
 - `--expect-version` optionally checks the installed backend version.
 - `--mounted-image-id` optionally binds a local mounted kernel image by full SHA-256 ID. Automatic discovery checks local images for native architecture.
 - `--allow-external-input-files` opts into explicitly named external file bindings under the daemon's intake policy.
+- `--catalog-images` selects a registered image per frozen kernel.
+- `--auto-approve-tier2-public` opts the workspace daemon into ADR-19 for eligible public or synthetic L1 probes. Each execution requires verified offline container isolation. Private work needs local offline review, and confirmatory fits need Gate 1 and an operator grant. Restart an existing daemon with matching options before attaching.
 - `--write-marketplace` creates a local marketplace containing the configured copy.
 
 The portable root manifest follows the published
@@ -53,6 +55,12 @@ The package includes `rna-research-core`, `scrna-snrna-qc-integration`,
 `spatial-and-ccc`, `method-benchmarking-and-critic` and `private-data-studio`.
 Use `$rna-research-core` for intake and evidence reporting. Each other skill
 covers the corresponding assay, method or local-private workflow.
+
+The core skill includes the custom chart column layouts and a worked dotplot
+sidecar. Chain runs with receipt output IDs and digests, inspect each figure
+with `get_run_receipt` and its `figure_index` or `figure_port`, and read its
+numeric sidecar with `query_artifact_table`. Package the reviewed figures and
+sensitivity results with the `build_research_package` aim action.
 
 Pure Codex setup requires no client mirrors. From the repository root, run
 the following to populate or verify an explicitly selected project.

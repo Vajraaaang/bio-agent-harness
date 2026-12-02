@@ -715,3 +715,94 @@ def test_raw_matrix_cannot_be_disclosed_as_a_plot_sidecar(control):
                 "table_slot": "plot_sidecar",
             },
         )
+
+
+@pytest.mark.parametrize(
+    ("chart_type", "fraction", "expression", "extra"),
+    [
+        ("dotplot", "fraction_expressing", "mean_expression", []),
+        ("dot", "pct_expressing", "median_expression", []),
+        ("dotplot", "fraction_expressing", "mean_expression", ["sample_17"]),
+    ],
+)
+def test_registered_marker_dotplot_table_readback(
+    control, chart_type, fraction, expression, extra
+):
+    from devbench.mcp.context import store_artifact
+
+    source = control.input_root / "metadata.csv"
+    source.write_text("sample,group\ns1,early\n")
+    sid = register(control, source)["session_id"]
+    columns = ["gene", "group", fraction, expression, *extra]
+    row = ["Isl1", "early", 25 if fraction == "pct_expressing" else 0.25, 2.5]
+    if extra:
+        columns[:2] = ["group", "gene"]
+        row[:2] = ["early", "Isl1"]
+        row.append(17)
+    data = {
+        "chart_type": chart_type,
+        "columns": columns,
+        "rows": [row],
+        "axis_labels": {"x": "Group", "y": "Gene"},
+        "transformations": [],
+        "sample_count": 4,
+        "donor_count": 0,
+    }
+    run_id = "synthetic-markers"
+    path = control.workspace / "runs" / run_id / "markers.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(data))
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    ref = {
+        "artifact_id": "out-" + digest([run_id, "markers_sidecar", sha]),
+        "sha256": sha,
+        "size_bytes": path.stat().st_size,
+        "kind": "plot_sidecar",
+        "format": "json",
+        "representation_class": "derived_summary",
+        "claim_tier": "L1_execution_verified",
+    }
+    with control.authority.daemon_transaction() as db:
+        control._enroll_source(db, sid, ref, "synthetic")
+        store_artifact(db, sid, ref, path, "synthetic", {}, producer=run_id)
+    admission = {"session_id": sid, "artifact": ref}
+    if extra:
+        with pytest.raises(OperationBlocked, match="input_scope_violation"):
+            page(control, admission, table_slot="plot_sidecar", columns=[expression])
+    else:
+        result = page(control, admission, table_slot="plot_sidecar")
+        assert result["columns"] == columns
+        assert result["rows"] == [row]
+
+
+def test_historical_exploratory_h5ad_masks_statistics_before_queries(control):
+    from devbench.mcp.context import store_artifact
+
+    source = control.input_root / "units.csv"
+    source.write_text("sample,stage\ns1,early\n")
+    sid = register(control, source)["session_id"]
+    path = control.workspace / "filtered.h5ad"
+    data = ad.AnnData(np.ones((2, 2), dtype=np.float32))
+    data.var["qval"] = [0.01, 0.8]
+    data.obs["p_adj"] = [0.2, np.nan]
+    data.write_h5ad(path)
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    producer = "synthetic-old-run"
+    ref = {
+        "artifact_id": "out-" + digest([producer, "filtered", sha]),
+        "sha256": sha, "size_bytes": path.stat().st_size,
+        "kind": "expression_matrix", "format": "h5ad",
+        "representation_class": "derived_summary",
+        "claim_tier": "L1_execution_verified",
+    }
+    with control.authority.daemon_transaction() as db:
+        control._enroll_source(db, sid, ref, "synthetic")
+        store_artifact(db, sid, ref, path, "synthetic",
+                       {"execution_lane": "tier2_exploratory"}, producer=producer)
+    admission = {"session_id": sid, "artifact": ref}
+    assert page(control, admission, table_slot="obs", columns=["p_adj"])["rows"] == [
+        [None], [None]
+    ]
+    filtered = page(control, admission, table_slot="var", columns=["qval"],
+                    filters=[{"column": "qval", "op": "lt", "value": 0.05}])
+    assert filtered["total_matching_rows"] == 0

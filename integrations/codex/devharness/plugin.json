@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "devharness",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Governed local single-cell, single-nucleus, and general RNA-seq research engine.",
   "author": {
     "name": "DevHarness contributors"
@@ -18,7 +18,7 @@
       "interface": {
         "displayName": "DevHarness RNA Research",
         "shortDescription": "Inspect RNA datasets, check design identifiability, and run governed scRNA/bulk workflows.",
-        "longDescription": "Plan and run local RNA-seq research with reviewed execution and evidence receipts. Continue visual and private-data work in Companion Studio.",
+        "longDescription": "Chain local RNA-seq analyses, inspect each receipt-bound chart and compare sensitivity runs in Companion Studio. Package the figures, tables and conclusions together.",
         "developerName": "DevHarness contributors",
         "category": "Education & Research",
         "capabilities": [
@@ -28,7 +28,7 @@
         "defaultPrompt": [
           "Inspect my single-cell H5AD input and donor metadata.",
           "Check whether my study design supports donor-level differential state testing.",
-          "Check available local Python, R, and container runtimes."
+          "Follow a QC finding through a marker analysis and a sensitivity check, then assemble the figures and evidence."
         ]
       }
     }

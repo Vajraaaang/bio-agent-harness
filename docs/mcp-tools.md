@@ -15,7 +15,7 @@
 | `submit_reviewed_run` | Submit an eligible frozen plan with its session ID, plan ID and exact digest. Use the returned handoff when review is required. |
 | `get_run_status` | Poll a run using its session and run IDs. A disconnected client can resume polling with the same identifiers. |
 | `cancel_run` | Request cancellation with the session, run ID and reason. Check the reported cleanup state. |
-| `get_run_receipt` | Retrieve terminal evidence, limitations and verified output identities. |
+| `get_run_receipt` | Retrieve terminal evidence and verified output identities. Set `include_figure_preview` with a zero-based `figure_index` or exact `figure_port` for one PNG image block. Use `output_offset` and `output_limit` to page a large output map. |
 | `query_artifact_table` | Project selected columns or aggregates using the session, artifact ID and SHA-256. Follow `next_offset` for another page. |
 
 ## Inspect a public synthetic counts file

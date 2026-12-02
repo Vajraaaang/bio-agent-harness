@@ -32,7 +32,7 @@ _COUNT_MODELS = re.compile(
 )
 _FIGURES = frozenset({"png", "svg", "plotly_json", "figure"})
 _PRIVATE_CLASSIFICATIONS = frozenset(
-    {"private", "clinical", "private_clinical", "controlled_access"}
+    {"private", "clinical", "private_clinical", "controlled_access", "unclassified"}
 )
 _FORBIDDEN_SIDECAR_KEYS = frozenset(
     {
@@ -335,10 +335,14 @@ def _check_sidecar(data):
         )
     if has_table:
         from devbench.engine.workflow_operations import OperationBlocked
-        from devbench.mcp.plot_sidecars import _rows
+        from devbench.mcp.plot_sidecars import _rows, _validate_chart_table
 
         try:
-            _rows(data.get("columns"), data.get("rows") or [])
+            _rows(
+                data.get("columns"), data.get("rows") or [],
+                chart_type=data.get("chart_type"),
+            )
+            _validate_chart_table(data)
         except OperationBlocked as exc:
             raise ValueError("Invalid plot_sidecar columns or rows") from exc
     skip_keys = {"clinical_release_allowed"}

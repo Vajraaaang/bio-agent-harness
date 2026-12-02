@@ -305,11 +305,12 @@ def _verify_receipt_outputs(
     receipt: dict[str, Any],
     *,
     is_private: bool,
-) -> tuple[dict[str, Path], set[str]]:
+) -> tuple[dict[str, Path], set[str], set[str]]:
     from devbench.mcp.joint_multiplicity import seal_denied
 
     verified_paths: dict[str, Path] = {}
     output_hashes: set[str] = set()
+    host_outputs: set[str] = set()
     for ref in (receipt.get("outputs") or {}).values():
         if not isinstance(ref, dict):
             raise OperationBlocked("verified_receipt_unavailable")
@@ -323,7 +324,7 @@ def _verify_receipt_outputs(
         ):
             raise OperationBlocked("verified_receipt_unavailable")
         art = db.execute(
-            "SELECT path, sha256, status FROM mcp_artifacts "
+            "SELECT path,sha256,status,detail_json,producer_step_id FROM mcp_artifacts "
             "WHERE session_id=? AND artifact_id=?",
             (sid, aid),
         ).fetchone()
@@ -342,14 +343,56 @@ def _verify_receipt_outputs(
             raise OperationBlocked("verified_receipt_unavailable")
         verified_paths[aid] = resolved
         output_hashes.add(sha)
-    return verified_paths, output_hashes
+        if (
+            art["producer_step_id"] == rid
+            and json.loads(art["detail_json"]).get("host_rendered") is True
+        ):
+            host_outputs.add(aid)
+    return verified_paths, output_hashes, host_outputs
+
+
+def _check_host_figure_report(receipt, pair, verified_paths, host_outputs):
+    from devbench.mcp.review_evidence import (
+        figure_render_report,
+        host_render_matches,
+        rendered_source_table,
+    )
+
+    report = figure_render_report(receipt, pair)
+    if report is None or report["artifact_id"] not in host_outputs:
+        raise OperationBlocked("verified_receipt_unavailable")
+    raw = read_bounded_json(verified_paths[report["artifact_id"]], _DOCUMENT_LIMIT)
+    plot = raw.get("plot") if isinstance(raw, dict) else None
+    if not host_render_matches(plot, pair) or rendered_source_table(
+        receipt, pair, plot.get("source_table_sha256")
+    ) is None:
+        raise OperationBlocked("verified_receipt_unavailable")
+
+
+def _figure_sidecar(ref: dict[str, Any], path: Path) -> dict[str, Any] | None:
+    if ref.get("format") != "json":
+        return None
+    try:
+        doc = read_bounded_json(path, _SIDECAR_LIMIT)
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
 
 
 def _extract_verified_figures(
-    receipt: dict[str, Any], verified_paths: dict[str, Path]
+    receipt: dict[str, Any], verified_paths: dict[str, Path], host_outputs: set[str],
+    unit_lanes: dict[str, str], run_root: Path,
 ) -> list[dict[str, Any]]:
+    from devbench.mcp.review_evidence import figure_receipt_scope
+
     verified_figures: list[dict[str, Any]] = []
-    for pair in receipt.get("figure_artifacts") or ():
+    outputs = receipt["outputs"]
+    refs = {ref["artifact_id"]: ref for ref in outputs.values()}
+    ports: dict[str, str | None] = {}
+    for port, ref in outputs.items():
+        aid = ref["artifact_id"]
+        ports[aid] = None if aid in ports else port
+    for index, pair in enumerate(receipt.get("figure_artifacts") or ()):
         if not isinstance(pair, dict):
             continue
         fig_ref = pair.get("artifact")
@@ -360,21 +403,24 @@ def _extract_verified_figures(
         side_aid = side_ref.get("artifact_id")
         if fig_aid not in verified_paths or side_aid not in verified_paths:
             continue
-        sidecar_doc: dict[str, Any] | None = None
-        if side_ref.get("format") == "json":
-            try:
-                loaded = read_bounded_json(verified_paths[side_aid], _SIDECAR_LIMIT)
-                if isinstance(loaded, dict):
-                    sidecar_doc = loaded
-            except (OSError, ValueError):
-                sidecar_doc = None
+        if refs[fig_aid] != fig_ref or refs[side_aid] != side_ref:
+            raise OperationBlocked("verified_receipt_unavailable")
+        host_rendered = fig_aid in host_outputs
+        if host_rendered:
+            scope = figure_receipt_scope(
+                receipt, unit_lanes, run_root, verified_paths[fig_aid]
+            )
+            _check_host_figure_report(scope, pair, verified_paths, host_outputs)
         verified_figures.append(
             {
+                "figure_index": index,
+                "figure_port": ports[fig_aid],
+                "host_rendered": host_rendered,
                 "artifact": fig_ref,
                 "sidecar": side_ref,
                 "figure_path": verified_paths[fig_aid],
                 "sidecar_path": verified_paths[side_aid],
-                "sidecar_doc": sidecar_doc,
+                "sidecar_doc": _figure_sidecar(side_ref, verified_paths[side_aid]),
                 "verification_state": pair.get("verification_state", "verified"),
             }
         )
@@ -393,6 +439,7 @@ def _verify_completed_receipt(
 ) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
     """Verify sealed terminal receipt, manifest, outputs, and figure sidecars."""
     from devbench.mcp.context import check_embargo
+    from devbench.mcp.review_evidence import figure_producer_lanes
 
     workspace: Path = app.workspace
     receipt, receipt_sha = _load_sealed_receipt(workspace, db, sid, run_row)
@@ -417,12 +464,15 @@ def _verify_completed_receipt(
         }
         return projected, receipt_sha, []
 
-    verified_paths, output_hashes = _verify_receipt_outputs(
+    verified_paths, output_hashes, host_outputs = _verify_receipt_outputs(
         ledger, db, workspace, sid, run_row["run_id"], receipt, is_private=is_private
     )
     check_embargo(db, output_hashes)
     _check_foreign_embargo(app, roots | output_hashes)
-    verified_figures = _extract_verified_figures(receipt, verified_paths)
+    verified_figures = _extract_verified_figures(
+        receipt, verified_paths, host_outputs, figure_producer_lanes(plan),
+        workspace / "runs" / run_row["run_id"] / "control-plane",
+    )
     return receipt, receipt_sha, verified_figures
 
 
@@ -439,65 +489,67 @@ def _match_sidecar_to_tables(
     tables: list[dict[str, Any]],
     verified_figures: list[dict[str, Any]],
 ) -> tuple[dict[int, int], dict[int, int]]:
-    """Pair verified figure_artifacts to receipt summary_tables by exact title."""
+    """Deduplicate only the actual bounded numeric preview of each sidecar."""
     fig_to_table: dict[int, int] = {}
     table_to_fig: dict[int, int] = {}
     for f_idx, item in enumerate(verified_figures):
         doc = item.get("sidecar_doc")
         title = _figure_title(doc, "")
-        if not title:
+        if not title or not isinstance(doc, dict):
             continue
         for t_idx, table in enumerate(tables):
             if t_idx in table_to_fig or not isinstance(table, dict):
                 continue
-            if table.get("caption") == title:
+            rows = table.get("rows")
+            if (
+                table.get("caption") in (title, title[:120])
+                and table.get("columns") == doc.get("columns")
+                and isinstance(rows, list) and bool(rows)
+                and isinstance(doc.get("rows"), list)
+                and canonical(rows) == canonical(doc["rows"][:len(rows)])
+                and (
+                    "chart_type" not in table
+                    or table["chart_type"] == doc.get("chart_type")
+                )
+            ):
                 fig_to_table[f_idx] = t_idx
                 table_to_fig[t_idx] = f_idx
                 break
     return fig_to_table, table_to_fig
 
 
-def _run_plot_figures(
-    receipt: dict[str, Any],
-    verified_figures: list[dict[str, Any]],
-) -> tuple[list[tuple[dict[str, Any] | None, str]], dict[int, int], dict[int, int]]:
-    """Build deterministic (plotly_figure, source_sha256) slots for a verified run."""
+_PlotSource = tuple[dict[str, Any] | None, str, bool]
+
+
+def _run_plot_sources(receipt, verified_figures):
+    """Index retained numeric sources without materializing all the chart traces."""
+    tables = [t for t in receipt.get("summary_tables", ()) if isinstance(t, dict)]
+    fig_to_table, _ = _match_sidecar_to_tables(tables, verified_figures)
+    replay_sha = str(receipt.get("replay_bundle_sha256") or "")
+    slots: list[_PlotSource] = [(table, replay_sha, False) for table in tables]
+    fig_to_slot = dict(fig_to_table)
+    for i, item in enumerate(verified_figures):
+        source = (item.get("sidecar_doc"), item["sidecar"]["sha256"], True)
+        if i in fig_to_table:
+            slots[fig_to_table[i]] = source
+        else:
+            fig_to_slot[i] = len(slots)
+            slots.append(source)
+    return slots, fig_to_slot, fig_to_table
+
+
+def _plot_for_source(source: _PlotSource) -> tuple[dict[str, Any] | None, str]:
     from .workbench_receipt_plots import receipt_figure, sidecar_plotly_figure
 
-    tables = [
-        table
-        for table in (receipt.get("summary_tables") or ())
-        if isinstance(table, dict)
-    ]
-    fig_to_table, table_to_fig = _match_sidecar_to_tables(tables, verified_figures)
-    replay_sha = str(receipt.get("replay_bundle_sha256") or "")
-    slots: list[tuple[dict[str, Any] | None, str]] = []
+    doc, sha, is_sidecar = source
+    if doc is None:
+        return None, sha
+    return (sidecar_plotly_figure(doc) if is_sidecar else receipt_figure(doc)), sha
 
-    for t_idx, table in enumerate(tables):
-        figure = None
-        source_sha = replay_sha
-        if t_idx in table_to_fig:
-            item = verified_figures[table_to_fig[t_idx]]
-            if item.get("sidecar_doc") is not None:
-                figure = sidecar_plotly_figure(item["sidecar_doc"])
-                if figure is not None:
-                    source_sha = item["sidecar"]["sha256"]
-        if figure is None:
-            figure = receipt_figure(table)
-        slots.append((figure, source_sha))
 
-    extra_fig_to_slot: dict[int, int] = {}
-    for f_idx, item in enumerate(verified_figures):
-        if f_idx in fig_to_table:
-            continue
-        doc = item.get("sidecar_doc")
-        figure = sidecar_plotly_figure(doc) if doc is not None else None
-        extra_fig_to_slot[f_idx] = len(slots)
-        sha = item["sidecar"]["sha256"] if figure is not None else replay_sha
-        slots.append((figure, sha))
-
-    fig_to_slot = {**fig_to_table, **extra_fig_to_slot}
-    return slots, fig_to_slot, fig_to_table
+def _run_plot_figures(receipt, verified_figures):
+    sources, fig_to_slot, fig_to_table = _run_plot_sources(receipt, verified_figures)
+    return [_plot_for_source(s) for s in sources], fig_to_slot, fig_to_table
 
 
 def _build_figure_cards(
@@ -507,11 +559,12 @@ def _build_figure_cards(
     receipt: dict[str, Any],
     verified_figures: list[dict[str, Any]],
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
-    slots, fig_to_slot, fig_to_table = _run_plot_figures(receipt, verified_figures)
+    sources, fig_to_slot, fig_to_table = _run_plot_sources(receipt, verified_figures)
     allow_plotly = getattr(app, "offline_only", False) is True
     plotly_paths: dict[str, str] = {}
     if allow_plotly:
-        for s_idx, (figure, _) in enumerate(slots):
+        for s_idx, source in enumerate(sources):
+            figure, _ = _plot_for_source(source)
             if figure is not None:
                 plotly_paths[str(s_idx)] = (
                     f"/api/scientific/adaptive/{sid}/receipt-plot/{rid}/"
@@ -541,6 +594,9 @@ def _build_figure_cards(
         raw_size = fig_ref.get("size_bytes")
         png_within_limit = isinstance(raw_size, int) and 0 < raw_size <= _PNG_LIMIT
         card: dict[str, Any] = {
+            "figure_index": item["figure_index"],
+            "figure_port": item["figure_port"],
+            "host_rendered": item["host_rendered"],
             "title": title,
             "sha256": fig_ref["sha256"],
             "sidecar_sha256": side_ref["sha256"],
@@ -1968,10 +2024,10 @@ def control_plane_receipt_plotly(
         receipt, _, verified_figs = _verify_completed_receipt(
             app, ledger, db, session_id, plan, run_row, is_private=is_private
         )
-        slots, _, _ = _run_plot_figures(receipt, verified_figs)
-        if index >= len(slots):
+        sources, _, _ = _run_plot_sources(receipt, verified_figs)
+        if index >= len(sources):
             raise KeyError("Unknown verified receipt plot")
-        figure, source_sha = slots[index]
+        figure, source_sha = _plot_for_source(sources[index])
         if figure is None or digest(figure) != identity:
             raise KeyError("Unknown verified receipt plot")
         return figure, source_sha, is_private

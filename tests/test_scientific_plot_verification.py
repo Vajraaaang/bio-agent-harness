@@ -1,6 +1,21 @@
 """The production reader never infers verification from implementation alone."""
 import json
 
+import pytest
+
+
+def test_generation_preserves_ledger_on_drift(tmp_path, monkeypatch):
+    from devbench.analysis import scientific_plot_verification as plots
+
+    target = tmp_path / "ledger.json"
+    target.write_bytes(b"previous")
+    revisions = iter([{"sha256": "a" * 64, "environment": {}}, {"sha256": "b" * 64}])
+    monkeypatch.setattr(plots, "LEDGER", target)
+    monkeypatch.setattr(plots, "implementation_identity", lambda: next(revisions))
+    with pytest.raises(ValueError, match="changed during verification"):
+        plots.build_verification_ledger(packets=[], write=True)
+    assert target.read_bytes() == b"previous"
+
 
 def test_missing_or_stale_ledger_cannot_promote_capabilities(tmp_path, monkeypatch):
     from devbench.analysis import scientific_plot_verification as module

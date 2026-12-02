@@ -892,7 +892,8 @@ def _check_tables(manifest, records, root, files, sources, answer):
 
 
 def verify_snapshot_package(
-    root: Path, expected_root: str, *, input_root: Path | None = None
+    root: Path, expected_root: str, *, input_root: Path | None = None,
+    regenerated: Mapping[str, Path] | None = None,
 ):
     files = _inventory(root, expected_root)
     manifest = read_bounded_json(root / MANIFEST, MAX_INVENTORY_BYTES)
@@ -904,7 +905,7 @@ def verify_snapshot_package(
         None
         if input_root is None
         else {
-            e["sha256"]: input_root / e["sha256"]
+            e["sha256"]: (regenerated or {}).get(e["sha256"], input_root / e["sha256"])
             for e in manifest["external_large_artifacts"]
         }
     )

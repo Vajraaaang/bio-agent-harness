@@ -574,7 +574,7 @@ def validate_transition(current: str, target: str, evidence: dict) -> str:
         required = ("blocker_verified", "alternatives_assessed")
     elif current in {"E2", "E3"} and target == "E4":
         required = ("protocol_frozen", "classical_baseline", "outcome_blind")
-    elif current in {"E1", "E2", "E4"} and target == "E5":
+    elif current in {"E1", "E2", "E3", "E4"} and target == "E5":
         required = (
             "forensics_passed",
             "count1_valid",
@@ -587,6 +587,8 @@ def validate_transition(current: str, target: str, evidence: dict) -> str:
             "actor_approved",
             "private_approval_satisfied",
         )
+        if current == "E3":
+            required += ("verified_pre_fit_probes",)
     elif (
         current in {"E2", "E3"}
         and target == "E6"

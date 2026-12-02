@@ -23,6 +23,7 @@ from devbench.platform.plugin_workflows import _validate_h5_dataset
 
 from . import schemas
 from ._inspection import (
+    _STAT_FIELDS,
     _arrow_sensitive,
     _gene_matrix,
     parquet_fragment,
@@ -74,7 +75,7 @@ def _published_port(record, port):
     )
 
 
-def _is_raw_matrix(record, names):
+def _is_raw_matrix(record, names, *, chart_type=None):
     ref = record["ref"]
     if (
         ref.get("kind") == "plot_sidecar"
@@ -83,6 +84,27 @@ def _is_raw_matrix(record, names):
         and _published_port(record, "plot_sidecar")
     ):
         return False
+    if (
+        record.get("producer_step_id")
+        and isinstance(chart_type, str)
+        and chart_type.strip().casefold() in {"dot", "dotplot"}
+    ):
+        from devbench.analysis.sidecar_charts import (
+            _EXPR,
+            _FRACTION,
+            _GENES,
+            _GROUPS,
+            _PERCENT,
+            _STAGES,
+        )
+
+        # Check every column, irrespective of where the feature key appears or
+        # which columns the caller projects. The sidecar validator checks its rows.
+        roles = {
+            *_STAT_FIELDS, *_GENES, *_GROUPS, *_STAGES, *_EXPR, *_FRACTION, *_PERCENT,
+            "x", "y", "z", "label", "metric",
+        }
+        return any(name.casefold().replace("-", "_") not in roles for name in names)
     return _gene_matrix(names)
 
 
@@ -293,7 +315,7 @@ def _spatial_zarr_reader(ctx, record, slot, until, local_offline):
 
 
 @contextmanager
-def table_source(ctx, record, slot, until, *, local_offline=False):
+def _stored_table(ctx, record, slot, until, *, local_offline=False):
     _check_slot(record, slot)
     fmt = record["ref"]["format"]
     if fmt == "spatialdata_zarr":
@@ -311,9 +333,36 @@ def table_source(ctx, record, slot, until, *, local_offline=False):
             raise ValueError("Ambiguous table header")
         if any(map(clinical, names)):
             raise OperationBlocked(PRIVATE)
-        if _is_raw_matrix(record, names):
+        # JSON sidecars check their full header against their verified chart roles
+        # inside _flat_table. Other tables use the generic matrix check here.
+        json_sidecar = fmt == "json" and record["ref"]["kind"] == "plot_sidecar"
+        if not json_sidecar and _is_raw_matrix(record, names):
             raise OperationBlocked(SCOPE)
         yield table
+
+
+@contextmanager
+def table_source(ctx, record, slot, until, *, local_offline=False):
+    from .exploratory_statistics import probability_field
+
+    detail = record.get("detail") or {}
+    withheld = record.get("producer_step_id") and (
+        detail.get("execution_lane") == "tier2_exploratory"
+        or detail.get("exploratory_only") is True
+    )
+    with _stored_table(ctx, record, slot, until, local_offline=local_offline) as table:
+        if not withheld or not any(map(probability_field, table.fields)):
+            yield table
+            return
+
+        # Old receipts keep their original bytes. Mask before pagination, joins,
+        # predicates and aggregates so a summary query cannot reveal old estimates.
+        def descriptive_rows(columns, *window):
+            hide = [probability_field(name) for name in columns]
+            for row in table.rows(columns, *window):
+                yield tuple(None if h else v for h, v in zip(hide, row, strict=True))
+
+        yield Table(table.fields, descriptive_rows, table.row_count)
 
 
 def _check_slot(record, slot):
@@ -358,7 +407,7 @@ def _flat_table(stream, fmt, record, until):
             data = decode_receipt_json(raw)
             names = data.get("columns") if isinstance(data, dict) else None
             if isinstance(names, list) and all(isinstance(n, str) for n in names):
-                if _is_raw_matrix(record, names):
+                if _is_raw_matrix(record, names, chart_type=data.get("chart_type")):
                     raise OperationBlocked(SCOPE)
             columns, values = validate_plot_sidecar_json(data)
 

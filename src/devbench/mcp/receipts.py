@@ -656,9 +656,12 @@ def _encode_figure_preview(ctx, db, sid, figure_artifacts, *, max_bytes=20_000):
                     resized = base.copy()
                     resized.thumbnail(box, Image.Resampling.LANCZOS)
                     for quantize in (False, True):
-                        candidate = resized.quantize(colors=256) if quantize else resized
+                        candidate = (
+                            resized.quantize(colors=256) if quantize else resized
+                        )
                         buf = io.BytesIO()
-                        candidate.save(buf, format="PNG", optimize=True, compress_level=9)
+                        candidate.save(buf, format="PNG", optimize=True,
+                                       compress_level=9)
                         encoded = buf.getvalue()
                         if len(encoded) <= max_bytes:
                             png_bytes = encoded
@@ -671,52 +674,199 @@ def _encode_figure_preview(ctx, db, sid, figure_artifacts, *, max_bytes=20_000):
     return None
 
 
-def _fit_receipt_payload(ctx, sid, data, size_fn, max_bytes):
-    if size_fn(data) > max_bytes and "figure_preview" in data:
-        base_doc = {k: v for k, v in data.items() if k != "figure_preview"}
-        budget = ((max_bytes - size_fn(base_doc) - 128) * 3) // 8
-        smaller = (
-            ctx.authority.daemon_read(
-                lambda db: _encode_figure_preview(
-                    ctx,
-                    db,
-                    sid,
-                    data.get("figure_artifacts", ()),
-                    max_bytes=min(20_000, budget),
-                )
-            )
-            if budget >= 512
-            else None
-        )
-        if smaller is not None:
-            data["figure_preview"] = smaller
-        else:
-            data.pop("figure_preview", None)
-        if size_fn(data) > max_bytes:
-            data.pop("figure_preview", None)
-    if size_fn(data) > max_bytes:
-        data.setdefault("execution_receipt_sha256", digest(data))
-        data.update(metrics={}, summary_tables=[], projection_truncated=True)
-        data["limitations"] = [
-            "Full previews are retained under the execution receipt digest."
-        ]
-        for ref in data["outputs"].values():
-            ref.pop("schema_preview", None)
-        for pair in data["figure_artifacts"]:
-            for key in ("artifact", "sidecar"):
-                pair[key].pop("schema_preview", None)
-        if size_fn(data) > max_bytes and isinstance(
-            data.get("failure_diagnostics"), dict
-        ):
-            from .failure_diagnostics import fit_failure_diagnostics
+def _preview_index(receipt, args):
+    index, port = args.get("figure_index"), args.get("figure_port")
+    if index is None and port is None:
+        return None
+    if args.get("include_figure_preview") is not True or (
+        index is not None and port is not None
+    ):
+        raise OperationBlocked("invalid_request")
+    pairs = receipt["figure_artifacts"]
+    if port is not None:
+        ref = receipt["outputs"].get(port)
+        indices = [i for i, pair in enumerate(pairs) if pair["artifact"] == ref]
+        if len(indices) != 1:
+            raise OperationBlocked("invalid_request")
+        index = indices[0]
+    if type(index) is not int or not 0 <= index < len(pairs):
+        raise OperationBlocked("invalid_request")
+    if pairs[index]["artifact"]["format"] != "png":
+        raise OperationBlocked("invalid_request")
+    return index
 
-            fit_failure_diagnostics(data, lambda: size_fn(data) <= max_bytes)
+
+def _receipt_bytes(doc):
+    from .server import _packet
+
+    packet = _packet(doc).model_dump_json(by_alias=True, exclude_none=True)
+    return len(packet.encode())
+
+
+def _with_figure_preview(ctx, db, doc, pairs, limit):
+    # Base64 appears in the compatibility text, structured result and native image.
+    budget = min(20_000, (limit - _receipt_bytes(doc) - 256) // 4)
+    if budget < 512:
+        return None
+    preview = _encode_figure_preview(
+        ctx, db, doc["session_id"], pairs, max_bytes=budget
+    )
+    if preview is None:
+        return None
+    result = {**doc, "figure_preview": preview}
+    return result if _receipt_bytes(result) <= limit else None
+
+
+def _compact_receipt(data, receipt_sha):
+    def compact(ref):
+        return {key: val for key, val in ref.items() if key != "schema_preview"}
+
+    return {
+        **data,
+        "execution_receipt_sha256": receipt_sha,
+        "metrics": {},
+        "summary_tables": [],
+        "projection_truncated": True,
+        "limitations": [
+            "Full previews are retained under the execution receipt digest."
+        ],
+        "outputs": {port: compact(ref) for port, ref in data["outputs"].items()},
+        "figure_artifacts": [
+            {
+                **pair,
+                "artifact": compact(pair["artifact"]),
+                "sidecar": compact(pair["sidecar"]),
+            }
+            for pair in data["figure_artifacts"]
+        ],
+    }
+
+
+def _one_pair_projection(data, index):
+    # Long sweeps can exceed a packet on artifact identities alone. Preserve the
+    # original count so a client can request each figure and its bound sidecar.
+    pairs = data["figure_artifacts"]
+    pair = pairs[index]
+    ids = {pair["artifact"]["artifact_id"], pair["sidecar"]["artifact_id"]}
+    return {
+        **data,
+        "figure_count": len(pairs),
+        "output_count": len(data["outputs"]),
+        "next_output_offset": 0,
+        "outputs": {
+            p: ref for p, ref in data["outputs"].items() if ref["artifact_id"] in ids
+        },
+        "figure_artifacts": [pair],
+        "limitations": [
+            "Request each zero-based figure_index with include_figure_preview "
+            "for its bound image and sidecar. Page all output ports with output_offset."
+        ],
+    }
+
+
+def _selected_figure_preview(ctx, db, data, args, receipt_sha, index, limit):
+    pairs = data["figure_artifacts"]
+    selected = pairs[index]
+    # Ports distinguish outputs even when the rendered PNGs have equal digests.
+    ports = [p for p, ref in data["outputs"].items() if ref == selected["artifact"]]
+    if not ports:
+        raise OperationBlocked("plan_identity_mismatch")
+    if len(ports) > 1 and args.get("figure_port") is not None:
+        raise OperationBlocked("invalid_request")
+    data = {
+        **data,
+        "figure_preview_index": index,
+        **({"figure_preview_port": ports[0]} if len(ports) == 1 else {}),
+        "figure_count": len(pairs),
+        "execution_receipt_sha256": receipt_sha,
+    }
+    # Give a requested image the available pixel budget before unrelated metadata.
+    compact = _one_pair_projection(_compact_receipt(data, receipt_sha), index)
+    preview = _with_figure_preview(ctx, db, compact, [selected], limit)
+    if preview is None:
+        raise OperationBlocked("resource_quota_exceeded")
+    full = {**data, "figure_preview": preview["figure_preview"]}
+    return full if _receipt_bytes(full) <= limit else preview
+
+
+
+def _output_page(data, offset, page_size, limit):
+    outputs = sorted(data["outputs"].items())
+    if type(offset) is not int or not 0 <= offset <= len(outputs):
+        raise OperationBlocked("invalid_request")
+    if type(page_size) is not int or not 1 <= page_size <= 32:
+        raise OperationBlocked("invalid_request")
+    page = outputs[offset : offset + page_size]
+    data = {
+        **data,
+        "figure_count": len(data["figure_artifacts"]),
+        "figure_artifacts": [],
+        "output_count": len(outputs),
+        "limitations": ["Page output ports with next_output_offset."],
+    }
+    while True:
+        end = offset + len(page)
+        data["outputs"] = dict(page)
+        data["next_output_offset"] = end if end < len(outputs) else None
+        if _receipt_bytes(data) <= limit:
+            return data
+        if len(page) < 2:
+            raise OperationBlocked("resource_quota_exceeded")
+        page = page[:max(1, len(page) // 2)]
+
+
+def _fit_receipt_payload(ctx, db, data, args, receipt_sha):
+    from .schemas import PAYLOAD_BYTES
+
+    limit = PAYLOAD_BYTES - 128
+    index = _preview_index(data, args)
+    if "output_offset" in args or "output_limit" in args:
+        if args.get("include_figure_preview"):
+            raise OperationBlocked("invalid_request")
+        return _output_page(
+            _compact_receipt(data, receipt_sha), args.get("output_offset", 0),
+            args.get("output_limit", 16), limit,
+        )
+    if index is not None:
+        return _selected_figure_preview(ctx, db, data, args, receipt_sha, index, limit)
+
+    return _default_receipt_projection(
+        ctx, db, data, args.get("include_figure_preview"), receipt_sha, limit
+    )
+
+
+def _default_receipt_projection(ctx, db, data, include_preview, receipt_sha, limit):
+    pairs = data["figure_artifacts"]
+    png_index = next(
+        (i for i, pair in enumerate(pairs) if pair["artifact"]["format"] == "png"), None
+    )
+    want_png = include_preview and png_index is not None
+    if _receipt_bytes(data) <= limit:
+        if not want_png:
+            return data
+        preview = _with_figure_preview(ctx, db, data, pairs, limit)
+        if preview is not None:
+            return preview
+    data = _compact_receipt(data, receipt_sha)
+    if _receipt_bytes(data) > limit:
+        if not pairs:
+            if isinstance(data.get("failure_diagnostics"), dict):
+                from .failure_diagnostics import fit_failure_diagnostics
+
+                fit_failure_diagnostics(data, lambda: _receipt_bytes(data) <= limit)
+            return _output_page(data, 0, 16, limit)
+        data = _one_pair_projection(data, png_index if want_png else 0)
+    if want_png:
+        preview = _with_figure_preview(ctx, db, data, pairs, limit)
+        if preview is None and len(data["outputs"]) > 2:
+            data = _one_pair_projection(data, png_index)
+            preview = _with_figure_preview(ctx, db, data, pairs, limit)
+        return preview or data
     return data
 
 
 def get_run_receipt(ctx, args):
     sid = args["session_id"]
-    include_preview = bool(args.get("include_figure_preview"))
 
     # A client can reuse the digest of this exact document in post-evidence
     # literature bindings, even after the daemon's loopback port has changed.
@@ -767,7 +917,9 @@ def get_run_receipt(ctx, args):
                     **receipt,
                     "execution_receipt_sha256": digest(receipt),
                     "critic_audit": {
-                        "status": "passed" if review["status"] == "passed" else "flagged",
+                        "status": (
+                            "passed" if review["status"] == "passed" else "flagged"
+                        ),
                         "critic_origin": review["critic_origin"],
                         "findings": review["veto_codes"],
                     },
@@ -788,21 +940,6 @@ def get_run_receipt(ctx, args):
                         else {}
                     ),
                 }
-        if include_preview and result.get("figure_artifacts"):
-            preview = _encode_figure_preview(
-                ctx, db, sid, result["figure_artifacts"]
-            )
-            if preview is not None:
-                result = {**result, "figure_preview": preview}
-        return result
+        return _fit_receipt_payload(ctx, db, result, args, digest(receipt))
 
-    data = ctx.authority.daemon_read(read)
-    from .schemas import PAYLOAD_BYTES
-    from .server import _packet
-
-    def _size(doc):
-        return len(
-            _packet(doc).model_dump_json(by_alias=True, exclude_none=True).encode()
-        )
-
-    return _fit_receipt_payload(ctx, sid, data, _size, PAYLOAD_BYTES - 128)
+    return ctx.authority.daemon_read(read)

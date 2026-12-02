@@ -115,38 +115,31 @@ def _inputs(ctx, db, sid):
     return inventory, tables, pointers, binaries, external
 
 
-def _fallback_figure_table(receipt, pair=None):
-    from .review_evidence import resolve_figure_table
-
-    return resolve_figure_table(receipt, pair=pair)
+def _read_package_figure(pair):
+    if not pair or pair.get("expected_numeric_sha256") != pair["numeric"].sha256:
+        raise ValueError("Unverified numeric sidecar")
+    ref = FigureRef.model_validate(pair["reference"])
+    image, data, state = read_figure_pair(
+        ref, **{k: pair[k] for k in ("figure", "numeric", "report", "opener")}
+    )
+    return ref, image, data, state
 
 
 def _figures(ctx, db, receipts, binaries):
-    from .review_evidence import figures, primary_table, resolve_figure_table
+    from .review_evidence import figures
 
     verified, missing = [], []
     for receipt in receipts:
         if not receipt["figure_artifacts"]:
             continue
         try:
-            try:
-                table, _ = primary_table(ctx, db, receipt)
-            except OperationBlocked as exc:
-                if "thesis_aim_primary_evidence_required" not in str(exc):
-                    raise
-                table = None
-            resolved_tables = [
-                resolve_figure_table(receipt, pair=pair, primary=table)
-                for pair in receipt["figure_artifacts"]
-            ]
-            pairs = figures(ctx, db, receipt, resolved_tables)
+            pairs = figures(ctx, db, receipt)
         except (ValueError, OperationBlocked):
             pairs = [{} for _ in receipt["figure_artifacts"]]
         for pair in pairs:
-            if (
-                not pair
-                or pair.get("expected_numeric_sha256") != pair["numeric"].sha256
-            ):
+            try:
+                ref, image, data, state = _read_package_figure(pair)
+            except (ValueError, OSError):
                 missing.append(
                     {
                         "run_id": receipt["run_id"],
@@ -154,10 +147,6 @@ def _figures(ctx, db, receipts, binaries):
                     }
                 )
                 continue
-            ref = FigureRef.model_validate(pair["reference"])
-            image, data, state = read_figure_pair(
-                ref, **{k: pair[k] for k in ("figure", "numeric", "report", "opener")}
-            )
             stem = f"figures/figure-{len(verified) + 1:02d}"
             image_path, side_path = stem + ref.figure_suffix, stem + ref.numeric_suffix
             binaries.update({image_path: image, side_path: data})
@@ -217,11 +206,30 @@ def _negative(aims, receipts, tables, binaries, external, releases):
     return result
 
 
+def _chained_plans(plans, receipts):
+    """The native statistics-only shortcut cannot rebuild a plan's other ports."""
+    completed = [r for r in receipts if r["status"] == "completed"]
+    producers = {
+        ref["artifact_id"]: r["plan_id"]
+        for r in completed for ref in r["outputs"].values()
+    }
+    chained = set()
+    for receipt in completed:
+        plan = plans[receipt["plan_id"]]
+        for unit in (plan, *(plan.get("graph_steps") or ())):
+            for ref in unit.get("input_bindings", {}).values():
+                if parent := producers.get(ref["artifact_id"]):
+                    chained.update((parent, receipt["plan_id"]))
+    return chained
+
+
 def _retained_recipes(ctx, plans, receipts, binaries):
     recipes, mounted = [], []
+    chained = _chained_plans(plans, receipts)
     for plan in plans.values():
         plan_sha = digest(plan)
         binaries[f"replay_bundle/plans/{plan_sha}.json"] = canonical(plan)
+        script_hashes = []
         for unit in (plan, *(plan.get("graph_steps") or [])):
             code = unit.get("exploratory_code")
             if code:
@@ -229,9 +237,12 @@ def _retained_recipes(ctx, plans, receipts, binaries):
 
                 source = code["source_code"].encode()
                 sha = hashlib.sha256(source).hexdigest()
-                if sha != unit["script_sha256"]:
-                    raise OperationBlocked("plan_identity_mismatch")
+                script_hashes.append(sha)
                 binaries[f"replay_bundle/tier2_scripts/{sha}"] = source
+        if script_hashes and plan["script_sha256"] != (
+            script_hashes[0] if len(script_hashes) == 1 else digest(script_hashes)
+        ):
+            raise OperationBlocked("plan_identity_mismatch")
     for receipt in receipts:
         if receipt["status"] != "completed":
             continue
@@ -246,6 +257,7 @@ def _retained_recipes(ctx, plans, receipts, binaries):
         plan = plans[receipt["plan_id"]]
         if (
             set(native) == {"statistics"}
+            and plan["plan_id"] not in chained
             and not plan.get("joint_family_id")
             and not plan.get("graph_steps")
             and not plan.get("sweep_spec")

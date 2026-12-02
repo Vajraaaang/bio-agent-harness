@@ -160,7 +160,7 @@ _PLOTLY_FRAME = re.compile(
 )
 _RECEIPT_PLOTLY_FRAME = re.compile(
     r"/api/scientific/adaptive/([0-9a-f]{32})/receipt-plot/"
-    r"([0-9a-f]{32})/(0|[1-9][0-9]{0,2})/([0-9a-f]{64})/plotly"
+    r"([0-9a-f]{32})/(0|[1-9][0-9]{0,4})/([0-9a-f]{64})/plotly"
 )
 
 
@@ -1704,27 +1704,16 @@ class _WorkbenchHandler:
         theme, _ = _plotly_options(request.target.query)
         local_graph = False
         if receipt is not None:
-            from .control_plane_studio import control_plane_receipt_plotly
-            from .workbench_receipt_plots import receipt_plotly
+            from .workbench_receipt_plots import receipt_plotly_response
 
             session_id, run_id, index, identity = receipt.groups()
-            cp_plot = control_plane_receipt_plotly(
+            figure, checksum, local_graph = receipt_plotly_response(
                 request.app,
                 session_id,
                 run_id,
                 int(index),
                 identity,
             )
-            if cp_plot is not None:
-                figure, checksum, local_graph = cp_plot
-            else:
-                figure, checksum = receipt_plotly(
-                    request.app,
-                    session_id,
-                    run_id,
-                    int(index),
-                    identity,
-                )
         elif frame is not None and frame[2] == "motor-umap":
             session_id, _, checksum = frame.groups()
             (coordinates, _, _), local_graph = _motor_figure_artifact(

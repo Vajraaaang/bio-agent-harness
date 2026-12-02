@@ -1794,7 +1794,7 @@
   function receiptPlotPath(data, run, index) {
     const route = run?.plotly_paths?.[String(index)];
     if (typeof route !== 'string') return null;
-    const match = /^\/api\/scientific\/adaptive\/([a-f0-9]{32})\/receipt-plot\/([a-f0-9]{32})\/(\d{1,3})\/[a-f0-9]{64}\/plotly$/.exec(route);
+    const match = /^\/api\/scientific\/adaptive\/([a-f0-9]{32})\/receipt-plot\/([a-f0-9]{32})\/(0|[1-9]\d{0,4})\/[a-f0-9]{64}\/plotly$/.exec(route);
     return match?.[0] === route && match[1] === data.sessionId &&
       match[2] === run.run_id && match[3] === String(index) ? route : null;
   }
@@ -1808,7 +1808,7 @@
 
   function controlPlanePlotlyPath(data, run, route) {
     if (typeof route !== 'string') return null;
-    const match = /^\/api\/scientific\/adaptive\/([a-f0-9]{32})\/receipt-plot\/([a-f0-9]{32})\/(\d{1,3})\/[a-f0-9]{64}\/plotly$/.exec(route);
+    const match = /^\/api\/scientific\/adaptive\/([a-f0-9]{32})\/receipt-plot\/([a-f0-9]{32})\/(0|[1-9]\d{0,4})\/[a-f0-9]{64}\/plotly$/.exec(route);
     return match?.[0] === route && match[1] === data.sessionId &&
       match[2] === run.run_id ? route : null;
   }
@@ -1848,6 +1848,8 @@
         const title = typeof fig.title === 'string' && fig.title ? fig.title : humanize(run.operation || 'Figure');
         const frameSource = plotlySource(options, plotlyUrl);
         const card = section(host, title, 'studio-session-card studio-table-card');
+        if (typeof fig.figure_port === 'string') card.dataset.figurePort = fig.figure_port;
+        if (Number.isInteger(fig.figure_index)) card.dataset.figureIndex = String(fig.figure_index);
         if (typeof fig.subtitle === 'string' && fig.subtitle) card.append(node('p', fig.subtitle));
         const plotHost = node('div');
         card.append(plotHost);
@@ -1860,7 +1862,8 @@
         showFigure(host, plotHost, title, frameSource, showFallback);
         if (frameSource && pngUrl) {
           const rasterHost = node('div');
-          const rasterPanel = disclosure('Host-rendered figure (PNG)', rasterHost);
+          const rasterPanel = disclosure(
+            fig.host_rendered === true ? 'Host-rendered figure (PNG)' : 'Retained figure (PNG)', rasterHost);
           rasterPanel.ontoggle = () => {
             if (!rasterPanel.open || rasterPanel.dataset.loaded) return;
             rasterPanel.dataset.loaded = 'true';

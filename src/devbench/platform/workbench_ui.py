@@ -2520,16 +2520,14 @@ def _attach_workbench_daemon(args, argv):
         **policy,
     )
     url = record["http_url"].rstrip("/") + "/"
-    token_path = args.workspace / ".devbench-daemon" / "daemon.token"
-    launch_url = url
-    try:
-        token = token_path.read_text(encoding="ascii").strip()
-        if len(token) == 64:
-            launch_url = f"{url}#token={token}"
-    except OSError:
-        pass
-    print("Open " + launch_url, flush=True)
+    print("Open " + url, flush=True)
     if args.open_browser:
+        from devbench.daemon.auth import read_token
+
+        try:
+            launch_url = f"{url}#token={read_token(args.workspace)}"
+        except (OSError, ValueError):
+            launch_url = url
         _open_browser_async(launch_url)
     return True
 
@@ -2987,18 +2985,17 @@ def _serve_workbench(app, args, parser, service_options):
             },
         )
         liveness_inode = liveness_path.stat().st_ino
-        launch_url = f"{origin}/#token={server.daemon_token}"
         if args.open_browser:
             print(
-                "Opening Workbench at " + launch_url + " in your default browser.",
+                f"Opening Workbench at {origin}/ in your default browser.",
                 flush=True,
             )
             try:
-                _open_browser_async(launch_url)
+                _open_browser_async(f"{origin}/#token={server.daemon_token}")
             except Exception:
                 print(_BROWSER_OPEN_FAILURE, file=sys.stderr, flush=True)
         else:
-            print("Open " + launch_url, flush=True)
+            print(f"Open {origin}/", flush=True)
         print(
             "Local scRNA research interface; "
             + current_app.configuration()["proposal_selection"]["label"]

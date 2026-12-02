@@ -9,9 +9,11 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from devbench.core._files import hash_bounded_file, read_bounded_json
+from devbench.daemon import ipc
 from devbench.engine.workflow_operations import OperationBlocked
 from devbench.platform.plugin_jobs import JobStore, digest, require_execution_policy
 
+from .approval import active_policy_digest
 from .context import ControlPlane
 from .execution import _bind, _collect, _execute_unit, _units
 from .intake import verify_artifact_identity
@@ -29,6 +31,12 @@ class _ReplayJob:
 
     @contextmanager
     def worker_admission(self, rid):
+        # A launch flag belongs to the live daemon generation. Its old grant or
+        # launch-policy file alone cannot authorize a later replay.
+        owner = ipc.daemon_status(self.ctx.workspace)
+        policy = active_policy_digest(
+            self.ctx.workspace, owner.get("approval_policy_sha256")
+        )
         with self.authority.daemon_transaction() as db:
             if self.ctx.protected(self.plan["session_id"], db=db):
                 raise OperationBlocked("private_data_local_studio_only")
@@ -38,6 +46,7 @@ class _ReplayJob:
                 digest(self.plan),
                 False,
                 offline_only=True,
+                policy_sha=policy,
                 db=db,
             )
             yield
@@ -49,9 +58,13 @@ class _ReplayJob:
             log.write(canonical_json({"run_id": rid, **fields}) + b"\n")
 
 
-def _execute_recipe(source, folder, jobs, plan, receipt):
+def _execute_recipe(source, folder, jobs, plan, receipt, rebuilt, replayable):
     plugin = SimpleNamespace(jobs=jobs, input_root=Path(plan["input_root"]))
     ctx = ControlPlane(plugin, config={"offline_only": True})
+    hydration = ControlPlane(
+        SimpleNamespace(jobs=jobs, input_root=source), config={"offline_only": True}
+    )
+    hydration.replay_output_root = folder.parent
     jobs_for_replay = _ReplayJob(ctx, folder, plan)
     rid = uuid4().hex
     actual, files = {}, {}
@@ -62,13 +75,26 @@ def _execute_recipe(source, folder, jobs, plan, receipt):
         directory = folder / unit_key
         directory.mkdir(mode=0o700)
         records = _bind(ctx, unit)
-        hydration = ControlPlane(
-            SimpleNamespace(jobs=jobs, input_root=source), config={"offline_only": True}
-        )
         bindings = {}
         for port, record in records.items():
             identity = record["detail"].get("source_sha256") or record["ref"]["sha256"]
-            binding = {**record, "path": str(source / identity)}
+            path = source / identity
+            producer = record.get("producer_step_id")
+            if producer in replayable:
+                if producer not in rebuilt:
+                    raise ValueError("Daemon replay requires its producing run first")
+                _, upstream, produced = rebuilt[producer]
+                name = next(
+                    (k for k, ref in upstream["outputs"].items()
+                     if ref == record["ref"]),
+                    None,
+                )
+                if name not in produced:
+                    raise ValueError(
+                        "Daemon replay input differs from its producing receipt"
+                    )
+                path, _ = produced[name]
+            binding = {**record, "path": str(path)}
             verify_artifact_identity(hydration, binding, until=float("inf"))
             bindings[port] = binding
         result = _execute_unit(
@@ -86,11 +112,12 @@ def _execute_recipe(source, folder, jobs, plan, receipt):
     return {"mode": "exact_match_same_arch", "outputs": actual}, files
 
 
-def replay_mcp_steps(root, source, destination, steps, owner):
+def replay_mcp_steps(root, source, destination, steps, owner, *, recovered=None):
     if owner is None or not (Path(owner) / "plugin-jobs.sqlite3").is_file():
         raise PermissionError("Daemon replay requires its retained workspace owner")
     jobs = JobStore(Path(owner))
     results, rebuilt = {}, {}
+    replayable = {recipe["run_id"] for recipe in steps}
     for index, recipe in enumerate(steps):
         if recipe.get("source_architecture") != platform.machine():
             raise ValueError("Daemon recipe requires its recorded architecture")
@@ -119,9 +146,14 @@ def replay_mcp_steps(root, source, destination, steps, owner):
         folder = destination / f"daemon-{index + 1:03d}"
         folder.mkdir(mode=0o700)
         results[recipe["step_id"]], files = _execute_recipe(
-            source, folder, jobs, plan, receipt
+            source, folder, jobs, plan, receipt, rebuilt, replayable
         )
         rebuilt[rid] = (plan, receipt, files)
+        if recovered is not None:
+            recovered.update(
+                {ref["sha256"]: files[port][0]
+                 for port, ref in receipt["outputs"].items()}
+            )
     return results, _replay_pools(root, destination, rebuilt)
 
 

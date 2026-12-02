@@ -23,7 +23,7 @@ from devbench.platform.plugin_jobs import canonical, digest
 from devbench.platform.thesis_aims import AimOutcome, ThesisAimLifecycle
 
 from . import approval
-from .context import roots_query
+from .context import roots_query, unverified_count_ancestry
 from .epistemic_guards import _inputs
 from .probes import current_probes, persist_hold
 from .review_evidence import (
@@ -89,13 +89,11 @@ def _verified_matrices(db, sid, inputs):
         d.get("count_1_verified") is True for _, d in matrices
     )
     for ref, _ in matrices:
+        if unverified_count_ancestry(db, ref["sha256"]):
+            provenance = False
         for row in roots_query(
             db, None, [ref["sha256"]], "SELECT sha256 FROM ancestry"
         ):
-            if db.execute(
-                "SELECT 1 FROM mcp_noncount_roots WHERE sha256=?", (row[0],)
-            ).fetchone():
-                provenance = False
             parents = db.execute(
                 "SELECT ref_json,detail_json FROM mcp_artifacts WHERE "
                 "session_id=? AND sha256=?",

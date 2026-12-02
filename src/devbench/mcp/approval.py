@@ -9,6 +9,7 @@ import re
 import secrets
 import stat
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from devbench.core._hashing import decode_receipt_json, utf8_sha256, workflow_json
@@ -182,7 +183,7 @@ def tier2(plan):
     return plan.get("execution_lane") == "tier2_exploratory"
 
 
-def _auto_candidate(plan):
+def auto_candidate(plan):
     return (
         plan.get("format") == FORMAT
         and plan.get("data_classification") in PUBLIC
@@ -191,7 +192,11 @@ def _auto_candidate(plan):
         and plan.get("claim_tier") == "L1_execution_verified"
         and plan.get("exploratory_only") is True
         and plan.get("clinical_release_allowed") is False
-        and not plan.get("graph_steps")
+        and all(
+            step["plan_kind"] == "tier2_exploratory_code"
+            and step.get("exploratory_code")
+            for step in plan.get("graph_steps") or ()
+        )
         and isinstance(plan.get("script_sha256"), str)
         and bool(SHA.fullmatch(plan["script_sha256"]))
     )
@@ -199,7 +204,7 @@ def _auto_candidate(plan):
 
 def auto_grant(jobs, plan, sha, policy_sha, inspect):
     """Persist a grant only after independently observing all five ADR-19 gates."""
-    if not policy_sha or not _auto_candidate(plan):
+    if not policy_sha or not auto_candidate(plan):
         return False
     args = (plan["session_id"], plan["plan_id"], sha)
     with jobs.frozen_policy(*args) as (_, restricted):
@@ -207,8 +212,13 @@ def auto_grant(jobs, plan, sha, policy_sha, inspect):
             return False
     if jobs.authority.daemon_read(lambda db: protected_scope(db, plan)):
         return False
-    if not verified_isolation(jobs.workspace, plan, inspect(jobs, plan)):
-        return False
+    # A compound grant covers the frozen script digest and every unit. Inspect
+    # each script's exact image and isolation; every data-bearing launch is
+    # independently checked again, including each parameter sweep variant.
+    for step in (plan, *(plan.get("graph_steps") or ())):
+        unit = plan if step is plan else {**plan, **step}
+        if not verified_isolation(jobs.workspace, unit, inspect(jobs, unit)):
+            return False
 
     def check(db):
         from devbench.engine.dispatch_deadline import check_deadline
@@ -235,7 +245,7 @@ def auto_grant(jobs, plan, sha, policy_sha, inspect):
 
 def prepare_auto_grant(jobs, plan, sha, policy_sha):
     """Probe a new exact grant once; publication still checks the live isolation."""
-    if not policy_sha or not _auto_candidate(plan):
+    if not policy_sha or not auto_candidate(plan):
         return False
     if active_policy_digest(jobs.workspace, policy_sha) is None:
         return False
@@ -255,7 +265,11 @@ def prepare_auto_grant(jobs, plan, sha, policy_sha):
         return True
     from devbench.mcp.execution import inspect_isolation
 
-    return auto_grant(jobs, plan, sha, policy_sha, inspect_isolation)
+    with ExitStack() as probes:
+        return auto_grant(
+            jobs, plan, sha, policy_sha,
+            lambda store, unit: probes.enter_context(inspect_isolation(store, unit)),
+        )
 
 
 def _manual_grants(db, plan, sha, *, private):
@@ -462,7 +476,7 @@ def _admit(db, plan, sha, protected, *, offline_only, policy_sha, gate1):
         not private
         and not gate1
         and policy_sha
-        and _auto_candidate(plan)
+        and auto_candidate(plan)
         and db.execute(
             "SELECT 1 FROM scientific_plan_approvals WHERE session_id=? AND "
             "plan_id=? AND plan_sha256=? AND auth_method=? AND surface='daemon_policy' "

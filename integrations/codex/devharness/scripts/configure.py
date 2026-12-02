@@ -625,6 +625,7 @@ def configure(
     catalog_images=False,
     write_marketplace=None,
     allow_external_input_files=False,
+    auto_approve_tier2_public=False,
     legacy_codex_manifest=True,
 ):
     python, input_root, workspace, output = _configuration_paths(
@@ -683,6 +684,8 @@ def configure(
         arguments += ["--mounted-image-id", image]
     if allow_external_input_files:
         arguments.append("--allow-external-input-files")
+    if auto_approve_tier2_public:
+        arguments.append("--auto-approve-tier2-public")
     payloads.update(_server_payloads(python, workspace, arguments, server_env))
     result = {
         "format": "devharness.local-plugin-binding/1",
@@ -692,6 +695,7 @@ def configure(
         "python": str(python),
         "runtime": info,
         "mounted_image_id": image,
+        "auto_approve_tier2_public": auto_approve_tier2_public,
         "installed_into_codex": False,
         "scientific_execution_performed": False,
         "scope": "local_configuration",
@@ -734,6 +738,10 @@ def main():
     )
     parser.add_argument("--write-marketplace", type=Path)
     parser.add_argument("--allow-external-input-files", action="store_true")
+    parser.add_argument(
+        "--auto-approve-tier2-public", action="store_true",
+        help="Opt in to verified offline OCI runs of public or synthetic scripts.",
+    )
     parser.add_argument("--no-legacy-codex-manifest", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--mirror-clients", metavar="claude,cursor,all")
@@ -765,6 +773,7 @@ def main():
                     catalog_images=args.catalog_images,
                     write_marketplace=args.write_marketplace,
                     allow_external_input_files=args.allow_external_input_files,
+                    auto_approve_tier2_public=args.auto_approve_tier2_public,
                     legacy_codex_manifest=not args.no_legacy_codex_manifest,
                 )
             )

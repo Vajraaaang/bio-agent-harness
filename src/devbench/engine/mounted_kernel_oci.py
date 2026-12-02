@@ -22,6 +22,7 @@ from .container_backend import (
     PodmanBackend,
     ResourceProfile,
     configured_apptainer_ids,
+    start_attached,
 )
 
 _LABEL = "io.devbench.mounted-request-sha256"
@@ -812,7 +813,14 @@ def _start_container(
     timed_out_by_host = False
     start_error = None
     try:
-        runtime._call(["start", "--attach", container], timeout=profile.timeout_sec + 5)
+        args = ["start", "--attach", container]
+        if isinstance(runtime, LocalDocker):
+            start_attached(
+                runtime.command(args), env=runtime.env,
+                timeout=profile.timeout_sec + 5, engine="Docker",
+            )
+        else:
+            runtime._call(args, timeout=profile.timeout_sec + 5)
     except NativeRuntimeError as exc:
         start_error = exc
         stderr_text, timed_out_by_host = _parse_start_error(exc)

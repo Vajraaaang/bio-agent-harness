@@ -558,13 +558,17 @@ def _primary(
     *,
     approved=None,
     joint_specification=None,
+    fixed_kernel=None,
 ):
     from devbench.analysis.falsification_probes import applicable_probes
 
     _kernel_pins(monkeypatch)
     reg, args, diag, pre = _study(control, axis, external_sid, approved=approved)
     sid = reg["session_id"]
-    branch, selected = _comparison(control, reg, args, axis)
+    branch, selected = (
+        _comparison(control, reg, args, axis) if fixed_kernel is None
+        else ("primary", fixed_kernel)
+    )
     primary = _freeze(
         control,
         {
@@ -580,6 +584,8 @@ def _primary(
             "review_design": diag["review_design"],
             "review_assay": "bulk",
             "marker_policy": marker,
+            **({"depends_on": [{"plan_id": pre["plan_id"], "plan_sha256": digest(pre)}]}
+               if fixed_kernel is not None else {}),
             "probe_policy": {
                 k: {
                     "executable_sha256": bp.executable_digest(pre),
@@ -792,6 +798,54 @@ def test_gate1_blocks_unsplit_and_persists_hold(control, monkeypatch):
         pytest.raises(Exception, match="outcome_blind_critic_required"),
     ):
         enter_confirmatory(control.authority, db, plan, digest(plan))
+
+
+def test_fixed_primary_fit_after_prefit_sensitivity_and_two_review_gates(
+    control, monkeypatch
+):
+    from devbench.engine.workflow_operations import OperationBlocked
+
+    fixed = {
+        "kernel_id": "synthetic-calibrated-fit",
+        "version": "1",
+        "parameters": {
+            "biological_unit_column": "donor_id",
+            "condition_column": "arm",
+            "numerator": "B",
+            "denominator": "A",
+        },
+    }
+    sid, diagnostic, primary, review = _primary(
+        control, monkeypatch, fixed_kernel=fixed
+    )
+    assert review["status"] == "passed"
+    _, outcome = _fit(control, sid, primary)
+    # After the accepted fit, E3 evaluates falsification; it cannot refit on the
+    # observed results using the same approval and still claim outcome blindness.
+    with (
+        control.authority.daemon_transaction() as db,
+        pytest.raises(OperationBlocked),
+    ):
+        enter_confirmatory(control.authority, db, primary, digest(primary))
+    _assess_null(control, sid, diagnostic, primary)
+    released = _call(
+        control, sid, "request_critic_review", aim_id="aim", gate=2, outcome=outcome
+    )
+    assert released["status"] == "passed"
+    _call(control, sid, "record_outcome", aim_id="aim", outcome=outcome)
+    transitions = control.authority.daemon_read(
+        lambda db: [
+            row[0]
+            for row in db.execute(
+                """SELECT json_extract(payload,'$.state.to') FROM scientific_records
+            WHERE lineage_id=?
+            AND json_extract(payload,'$.event')='epistemic_transition'
+            AND json_extract(payload,'$.state.aim_id')='aim' ORDER BY revision""",
+                (sid,),
+            )
+        ]
+    )
+    assert transitions[-6:] == ["E1", "E2", "E3", "E5", "E3", "E6"]
 
 
 @pytest.mark.parametrize("axis", ["B5", "B6", "B9"])

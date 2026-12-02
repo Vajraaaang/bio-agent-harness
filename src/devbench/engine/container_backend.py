@@ -178,6 +178,11 @@ def _kernel_platform(facts, image_id):
 
 
 def _podman_start_attach(command, *, env, timeout):
+    return start_attached(command, env=env, timeout=timeout, engine="Podman")
+
+
+def start_attached(command, *, env, timeout, engine):
+    """Drain worker stderr continuously and retain its bounded exception tail."""
     from devbench.mcp.failure_diagnostics import BoundedStreamCapture
 
     try:
@@ -189,7 +194,7 @@ def _podman_start_attach(command, *, env, timeout):
             env=env,
         )
     except OSError as error:
-        raise NativeRuntimeError("Local Podman operation failed") from error
+        raise NativeRuntimeError(f"Local {engine} operation failed") from error
     capture = BoundedStreamCapture(proc.stderr)
     try:
         returncode = proc.wait(timeout=timeout)
@@ -201,16 +206,16 @@ def _podman_start_attach(command, *, env, timeout):
         stderr_tail = capture.finish(timeout=1.0).strip()
         suffix = ": " + stderr_tail[-1500:] if stderr_tail else ""
         raise NativeRuntimeError(
-            "Podman start timed out (TimeoutExpired)" + suffix
+            f"{engine} start timed out (TimeoutExpired)" + suffix
         ) from error
     except OSError as error:
         with suppress(OSError):
             proc.kill()
         capture.finish(timeout=1.0)
-        raise NativeRuntimeError("Local Podman operation failed") from error
+        raise NativeRuntimeError(f"Local {engine} operation failed") from error
     stderr_tail = capture.finish(timeout=1.0).strip()
     if returncode != 0:
-        raise NativeRuntimeError("Podman start failed: " + stderr_tail[-3000:])
+        raise NativeRuntimeError(f"{engine} start failed: " + stderr_tail[-3000:])
     return ""
 
 

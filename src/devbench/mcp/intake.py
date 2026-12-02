@@ -767,6 +767,11 @@ def _artifact_path(ctx, record):
         return _input_path(ctx, path)
     if path.is_relative_to(ctx.input_root):
         return scoped_path(ctx.input_root, path)
+    # Numerical replay binds a produced file from the independently regenerated
+    # parent receipt. Normal daemon contexts have no replay output root.
+    replay_root = getattr(ctx, "replay_output_root", None)
+    if replay_root is not None and path.is_relative_to(replay_root):
+        return scoped_path(replay_root, path)
     if record.get("producer_step_id") and path.is_relative_to(ctx.workspace):
         return scoped_path(ctx.workspace, path)
     raise OperationBlocked(SCOPE)

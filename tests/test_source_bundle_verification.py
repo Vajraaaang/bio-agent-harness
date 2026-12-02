@@ -16,6 +16,23 @@ import pytest
 from scripts.source_bundle import build_source_bundle, extract_source_bundle
 
 
+def test_portable_bundle_retains_the_verified_plot_implementation(tmp_path):
+    from devbench.analysis import scientific_plot_verification as plots
+
+    root = Path(__file__).resolve().parents[1]
+    bundle = build_source_bundle(root)
+    restored = extract_source_bundle(bundle["base64"], tmp_path / "source",
+                                     bundle["sha256"])
+    root_pkg = restored / "src" / "devbench"
+    for name, expected in plots.implementation_identity()["files"].items():
+        path = root_pkg / name if name.startswith(("platform/", "mcp/")) else (
+            root_pkg / "analysis" / name
+        )
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == expected, name
+    restored_ledger = root_pkg / "analysis" / "assets" / plots.LEDGER.name
+    assert restored_ledger.read_bytes() == plots.LEDGER.read_bytes()
+
+
 def _fixture(tmp_path):
     source = tmp_path / "original"
     (source / "scripts").mkdir(parents=True)

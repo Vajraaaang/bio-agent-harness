@@ -240,6 +240,10 @@ def main(argv=None):
     )
     parser.add_argument("--mounted-image-id")
     parser.add_argument("--allow-external-input-files", action="store_true")
+    parser.add_argument(
+        "--auto-approve-tier2-public", action="store_true",
+        help="Require the operator's public Tier 2 policy when starting or attaching.",
+    )
     args = parser.parse_args(argv)
     try:
         return stdio_shim(
@@ -250,6 +254,10 @@ def main(argv=None):
             ),
             mounted_image_id=args.mounted_image_id,
             allow_external_input_files=args.allow_external_input_files,
+            **(
+                {"auto_approve_tier2_public": True}
+                if args.auto_approve_tier2_public else {}
+            ),
         )
     except (OSError, ValueError, RuntimeError):
         print("devbench mcp: workspace daemon connection failed", file=sys.stderr)

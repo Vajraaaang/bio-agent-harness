@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+from contextlib import nullcontext
 from copy import deepcopy
 from types import SimpleNamespace
 
@@ -75,6 +76,61 @@ def _args(ctx, *, script=True):
     else:
         base["kernel"] = {"kernel_id": "matrix_audit", "version": "1", "parameters": {}}
     return base
+
+
+def test_chained_curated_fits_replay_all_registered_ports(tmp_path):
+    from devbench.mcp.research_package import _retained_recipes
+    from devbench.platform.plugin_jobs import canonical
+
+    plans, receipts = {}, []
+    prev = None
+    for key in ("fit", "follow-up"):
+        rows = {"artifact_id": key + "-stats", "sha256": digest(key)}
+        request = {"method": key}
+        summary = {"request_sha256": digest(request), "genes_sha256": rows["sha256"]}
+        pin = "sha256:" + "b" * 64
+        plan = {
+            "plan_id": key,
+            "branch_id": "primary",
+            "kernel": {"parameters": {}},
+            "runtime_pin": {"oci_image_digest": pin},
+            "input_bindings": {"prior": prev} if prev else {},
+        }
+        native = {
+            "request": request,
+            "request_sha256": digest(request),
+            "summary": summary,
+            "image_id": pin,
+            "inputs": {},
+            "platform": "linux/arm64",
+            "package_versions": {},
+        }
+        archive = {
+            "mounted_replay": {"statistics": native},
+            "coordinator_architecture": "arm64",
+        }
+        directory = tmp_path / "runs" / key / "control-plane"
+        directory.mkdir(parents=True)
+        (directory / "manifest.json").write_bytes(canonical(archive))
+        plans[key] = plan
+        receipts.append(
+            {
+                "status": "completed",
+                "run_id": key,
+                "plan_id": key,
+                "session_id": "study",
+                "outputs": {"statistics": rows},
+                "plan_sha256": digest(plan),
+                "replay_bundle_sha256": digest(archive),
+            }
+        )
+        prev = rows
+    ctx = SimpleNamespace(workspace=tmp_path)
+    short, mounted = _retained_recipes(ctx, {"fit": plans["fit"]}, receipts[:1], {})
+    assert not short and len(mounted) == 1
+    all_ports, mounted = _retained_recipes(ctx, plans, receipts, {})
+    assert not mounted
+    assert [r["plan_id"] for r in all_ports] == ["fit", "follow-up"]
 
 
 def _frozen(ctx, args):
@@ -318,6 +374,271 @@ def test_partition_embargo_prevents_even_manual_public_disclosure(control):
         approval.auto_grant(
             ctx.jobs, plan, ident["plan_sha256"], "a" * 64, lambda *_: None
         )
+
+
+def test_compound_public_policy_requires_each_frozen_script_isolation(
+    control, monkeypatch
+):
+    from devbench.mcp import execution
+    from devbench.mcp.research_package import _retained_recipes
+
+    ctx = control
+    # This is a startup policy selected by the local operator.
+    with auth.state_directory(ctx.workspace, create=True):
+        pass
+    ctx.supervisor.policy_sha256 = approval.load_policy(ctx.workspace, cli_enabled=True)
+    args = _args(ctx)
+    second = {**args["exploratory_code"], "source_code": "print(456)"}
+    args.update(
+        graph_steps=[
+            {
+                "step_key": "probe",
+                "depends_on": ["root"],
+                "input_bindings": {"matrix": ctx.binding},
+                "plan_kind": "tier2_exploratory_code",
+                "exploratory_code": second,
+            }
+        ],
+        sweep_spec={"kind": "parameter_grid", "parameter_sets": [{"n": 1}, {"n": 2}]},
+    )
+    summary, ident, plan = _frozen(ctx, args)
+    assert summary["approval_required"] == "policy_check_at_submission"
+    assert ctx.authority.plan_approval(**ident) is None
+    artifacts = {}
+    _retained_recipes(ctx, {ident["plan_id"]: plan}, [], artifacts)
+    for code in (args["exploratory_code"], second):
+        source = code["source_code"].encode()
+        sha = hashlib.sha256(source).hexdigest()
+        assert artifacts["replay_bundle/tier2_scripts/" + sha] == source
+    valid = _observed(ctx)
+    invalid = deepcopy(valid)
+    invalid["document"]["HostConfig"]["NetworkMode"] = "bridge"
+    seen = []
+
+    def observe(jobs, unit):
+        source = unit["exploratory_code"]["source_code"]
+        seen.append(source)
+        return nullcontext(invalid if source == second["source_code"] else valid)
+
+    monkeypatch.setattr(execution, "inspect_isolation", observe)
+    policy = ctx.supervisor.policy_sha256
+    assert not approval.prepare_auto_grant(ctx.jobs, plan, ident["plan_sha256"], policy)
+    assert seen == ["print(123)", "print(456)"]
+    assert ctx.authority.plan_approval(**ident) is None
+    monkeypatch.setattr(execution, "inspect_isolation", lambda *_: nullcontext(valid))
+    assert approval.prepare_auto_grant(ctx.jobs, plan, ident["plan_sha256"], policy)
+    grant = ctx.authority.plan_approval(**ident)
+    assert grant["auth_method"] == approval.AUTO_METHOD
+    assert grant["script_sha256"] == digest(
+        [hashlib.sha256(code.encode()).hexdigest() for code in seen]
+    )
+    _admit(ctx, plan, ident["plan_sha256"], policy_sha=policy)
+    os.unlink(ctx.workspace / auth.STATE_DIR / "launch-policy.json")
+    revoked, *_ = _frozen(ctx, args)
+    assert revoked["approval_required"] == "codex_native"
+
+
+def test_replay_uses_current_daemon_policy_and_regenerated_producer_bytes(
+    control, monkeypatch
+):
+    import json
+    from pathlib import Path
+
+    import h5py
+    import numpy as np
+
+    from devbench.analysis.thesis_replay import replay_thesis_package
+    from devbench.daemon import ipc
+    from devbench.mcp import package_replay
+    from devbench.mcp.intake import verify_artifact_file
+    from tests.test_m3_2_e2e import _output
+    from tests.test_mcp_13_tool_control_plane import _ok
+
+    ctx = control
+    with auth.state_directory(ctx.workspace, create=True):
+        pass
+    policy = approval.load_policy(ctx.workspace, cli_enabled=True)
+    args = _args(ctx)
+    _, ident, plan = _frozen(ctx, args)
+    observed = _observed(ctx)
+    assert approval.auto_grant(
+        ctx.jobs, plan, ident["plan_sha256"], policy, lambda *_: observed
+    )
+
+    def write_matrix(path):
+        with h5py.File(path, "w", track_times=False) as handle:
+            handle.create_group("obs")
+            handle.create_group("var")
+            handle.create_dataset("X", data=np.zeros((4001, 1000), dtype="float32"))
+
+    matrix = ctx.workspace / "filtered.h5ad"
+    write_matrix(matrix)
+    receipt, _ = _output(ctx, plan, {"genes": 2}, split_files={"filtered": matrix})
+    product = receipt["outputs"]["result"]
+    downstream = {
+        **args,
+        "input_bindings": {
+            "summary": {k: product[k] for k in ("artifact_id", "sha256")},
+            "matrix": {
+                k: receipt["outputs"]["filtered"][k] for k in ("artifact_id", "sha256")
+            },
+        },
+        "depends_on": [{k: ident[k] for k in ("plan_id", "plan_sha256")}],
+    }
+    _, child_id, child = _frozen(ctx, downstream)
+    assert approval.auto_grant(
+        ctx.jobs, child, child_id["plan_sha256"], policy, lambda *_: observed
+    )
+    child_receipt, _ = _output(ctx, child, {"total": 4})
+    source = ctx.workspace.parent / "hydration"
+    source.mkdir(mode=0o700)
+    (source / ctx.binding["sha256"]).write_bytes(
+        Path(ctx.artifact(ctx.sid, ctx.binding["artifact_id"])["path"]).read_bytes()
+    )
+    destination = ctx.workspace.parent / "replay"
+    package = _ok(
+        ctx,
+        "manage_research_aim",
+        {
+            "session_id": ctx.sid,
+            "action": "build_research_package",
+            "spec": {"title": "Synthetic downstream bindings"},
+            "expected_revision": ctx.session(ctx.sid)["revision"],
+        },
+    )
+    root_sha = package["package_root_sha256"]
+    root = ctx.workspace / "research-packages" / ctx.sid / root_sha
+
+    monkeypatch.setattr(
+        ipc,
+        "daemon_status",
+        lambda _: {"status": "running", "approval_policy_sha256": policy},
+    )
+
+    def run(hydration, job, rid, unit, bindings, directory):
+        files = {}
+        port = "expression" if "expression" in bindings else "summary"
+        record = bindings[port]
+        with verify_artifact_file(hydration, record) as stream:
+            if port == "expression":
+                assert Path(record["path"]).parent == source
+                data = {"genes": len(stream.read().splitlines())}
+                path = directory / "filtered.h5ad"
+                write_matrix(path)
+                files["filtered"] = {
+                    "path": path,
+                    "format": "h5ad",
+                    "kind": "expression_matrix",
+                }
+            else:
+                assert Path(record["path"]).is_relative_to(destination)
+                with (
+                    verify_artifact_file(hydration, bindings["matrix"]) as h5,
+                    h5py.File(h5) as handle,
+                ):
+                    assert handle["X"].shape == (4001, 1000)
+                data = {"total": json.load(stream)["genes"] * 2}
+        path = directory / "result.json"
+        from devbench.platform.plugin_jobs import canonical
+
+        path.write_bytes(canonical(data))
+        files["result"] = {"path": path, "format": "json", "kind": "table"}
+        return {"files": files}
+
+    monkeypatch.setattr(package_replay, "_execute_unit", run)
+
+    def replay(output):
+        return replay_thesis_package(
+            root,
+            root_sha,
+            output=output,
+            input_root=source,
+            allow_data_execution=True,
+            exploratory_owner=ctx.workspace,
+        )
+
+    replayed = replay(destination)
+    assert replayed["external_artifacts_verified"]
+    results = replayed["mcp_steps"]
+    assert (
+        results["run-" + child_receipt["run_id"]]["outputs"]["result"]
+        == child_receipt["outputs"]["result"]["sha256"]
+    )
+
+    # Revoking the startup grant forbids another replay of the same exact recipe.
+    os.unlink(ctx.workspace / auth.STATE_DIR / "launch-policy.json")
+    again = ctx.workspace.parent / "again"
+    with pytest.raises(OperationBlocked, match="explicit_plan_approval_required"):
+        replay(again)
+
+
+@pytest.mark.parametrize("cleaned", [True, False], ids=["confirmed", "uncertain"])
+def test_policy_probe_releases_only_confirmed_workspaces(control, monkeypatch, cleaned):
+    from devbench.mcp import script_runtime
+
+    def no_start(jobs, plan, stage):
+        (stage.parent / script_runtime.oci._INTENT).write_text("{}")
+        if not cleaned:
+            raise RuntimeError("OCI cleanup unavailable")
+        (stage.parent / script_runtime.oci._RECOVERED).write_text(
+            '{"cleanup_confirmed":true}'
+        )
+        return {"stage": str(stage)}
+
+    monkeypatch.setattr(script_runtime, "isolated", no_start)
+    directory = control.workspace / auth.STATE_DIR / "policy-probes"
+    with script_runtime.inspect_isolation(control.jobs, {}) as observation:
+        assert bool(observation) is cleaned
+        assert len(list(directory.iterdir())) == 1
+    assert len(list(directory.iterdir())) == (0 if cleaned else 1)
+
+
+def test_tier2_h5ad_contract_checks_structure_and_withholds_count_ancestry(control):
+    from pathlib import Path
+
+    import anndata as ad
+    import numpy as np
+
+    from devbench.mcp.execution import _collect, _declarations
+    from tests.test_m3_2_e2e import _output
+
+    ctx = control
+    directory = ctx.workspace / "matrix-output"
+    directory.mkdir(mode=0o700)
+    bad = directory / "missing.h5ad"
+    bad.write_text("not a matrix")
+    with pytest.raises(OperationBlocked, match="scientific_refusal"):
+        _collect(directory, _declarations([bad.name], directory), "")
+    path = directory / "subset.h5ad"
+    ad.AnnData(np.array([[1, 0], [0, 2]], dtype="int32")).write_h5ad(path)
+    ref, _, _ = _collect(directory, _declarations([path.name], directory), "")["subset"]
+    assert ref["kind"] == "expression_matrix"
+    # An arbitrary script does not establish COUNT-1 even if its derivative
+    # contains integers and an operator later registers the bytes as raw counts.
+    _, _, plan = _frozen(ctx, _args(ctx))
+    receipt, _ = _output(ctx, plan, {"n": 2}, split_files={"subset": path})
+    subset = receipt["outputs"]["subset"]
+    alias = {
+        **subset,
+        "artifact_id": "matrix-alias",
+        "representation_class": "count_1_raw_counts",
+    }
+    registered_path = ctx.input_root / path.name
+    registered_path.write_bytes(
+        Path(ctx.artifact(ctx.sid, subset["artifact_id"])["path"]).read_bytes()
+    )
+    ctx.admit(
+        ctx.sid,
+        ctx.session(ctx.sid)["revision"],
+        alias,
+        registered_path,
+        "synthetic",
+        {"count_1_verified": True},
+    )
+    assert (
+        ctx.artifact(ctx.sid, alias["artifact_id"])["detail"]["count_1_verified"]
+        is False
+    )
 
 
 def test_public_diagnostic_and_independent_confirmatory_gate(control):
@@ -641,18 +962,18 @@ def test_real_stdio_accepts_exact_512kib_utf8_and_snapshots_multiple_steps(
 @pytest.mark.parametrize(
     "private", [False, True], ids=["policy-public", "offline-private"]
 )
-def test_real_isolated_script_uses_only_the_authorized_local_surface(control, private):
+def test_real_isolated_script_uses_only_the_authorized_local_surface(
+    control, private, local_tier2_python
+):
     import json
     import time
+    from pathlib import Path
 
     from devbench.daemon import ipc
     from devbench.mcp.receipts import get_run_receipt
-    from devbench.mcp.runtime import available_images
     from tests.test_research_daemon import _cli, _stop_when_idle
 
     ctx = control
-    if EXPLORATORY_IMAGE_ID not in {i["image_id"] for i in available_images(ctx)}:
-        pytest.skip("Pinned local exploratory OCI image is unavailable")
     if private:
         current = ctx.artifact(ctx.sid, ctx.binding["artifact_id"])
         ctx.admit(
@@ -665,12 +986,31 @@ def test_real_isolated_script_uses_only_the_authorized_local_surface(control, pr
         )
     args = _args(ctx)
     args["exploratory_code"].update(
+        base_image_id=local_tier2_python,
         source_code=(
             "from pathlib import Path\n"
             "Path('/outputs/info.json').write_text('{\"n\":1}')"
         ),
         expected_outputs=["info.json"],
     )
+    if not private:
+        args["graph_steps"] = [{
+            "step_key": "check",
+            "plan_kind": "tier2_exploratory_code",
+            "depends_on": ["root"],
+            "exploratory_code": {
+                **args["exploratory_code"],
+                "source_code": (
+                    "from pathlib import Path\n"
+                    "params=Path('/inputs/parameters.json').read_bytes()\n"
+                    "Path('/outputs/info.json').write_bytes(params)"
+                ),
+            },
+        }]
+        args["sweep_spec"] = {
+            "kind": "seed_grid",
+            "parameter_sets": [{"seed": 3}, {"seed": 7}],
+        }
     try:
         ipc.start_daemon(
             ctx.workspace,
@@ -722,7 +1062,14 @@ def test_real_isolated_script_uses_only_the_authorized_local_surface(control, pr
             result = get_run_receipt(ctx, key)
             assert result["claim_tier"] == "L1_execution_verified"
             assert result["clinical_release_allowed"] is False
-            assert result["outputs"]["info"]["kind"] == "table"
+            assert set(result["outputs"]) == {
+                f"{i}-{step}.info" for i in range(2) for step in ("root", "check")
+            }
+            for i, seed in enumerate((3, 7)):
+                ref = result["outputs"][f"{i}-check.info"]
+                assert ref["kind"] == "table"
+                path = ctx.artifact(ctx.sid, ref["artifact_id"], ref["sha256"])["path"]
+                assert json.loads(Path(path).read_bytes()) == {"seed": seed}
     finally:
         _stop_when_idle(ctx.workspace)
 

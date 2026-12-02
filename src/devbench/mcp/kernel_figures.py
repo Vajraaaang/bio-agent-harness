@@ -20,6 +20,12 @@ from devbench.analysis.scientific_plot_contract import (
 from devbench.analysis.scientific_plot_contract import (
     row as plot_row,
 )
+from devbench.analysis.sidecar_chart_marks import panel_geometry
+from devbench.analysis.sidecar_charts import (
+    chart_from_sidecar,
+    volcano_axis_labels,
+    volcano_result_fields,
+)
 from devbench.core._files import hash_bounded_file, read_bounded_json
 from devbench.core._hashing import contract_json_bytes
 
@@ -299,26 +305,47 @@ def _matrix_audit_sidecar(files: dict, plan: dict | None) -> dict[str, Any]:
     )
 
 
+def _result_columns(
+    records: list[dict], preferred: tuple[str, ...], volcano: bool
+) -> tuple[list[str], set[str]]:
+    quantities = _QUANTITIES
+    keys = list(records[0])
+    if volcano:
+        # A failed first fit can omit fields present on later fitted genes.
+        keys = list(dict.fromkeys(k for record in records for k in record))
+        roles = volcano_result_fields(keys)
+        preferred = tuple(dict.fromkeys((*roles.values(), *preferred)))
+        quantities = quantities | {
+            name.casefold()
+            for role, name in roles.items()
+            if role in {"effect", "p", "q"}
+        }
+    cols = [
+        k for k in preferred
+        if k in keys and k.casefold() not in _FORBIDDEN_COLS and not clinical(k)
+    ]
+    if not any(c.casefold() in quantities for c in cols):
+        extra = next(
+            (k for k in keys if k.casefold() in quantities and not clinical(k)), None
+        )
+        if extra:
+            cols.append(extra)
+    return cols, quantities
+
+
 def _extract_dict_rows(
-    records: list[dict], preferred: tuple[str, ...], limit: int = _MAX_SIDECAR_ROWS
+    records: list[dict], preferred: tuple[str, ...], limit: int = _MAX_SIDECAR_ROWS,
+    *, volcano: bool = False,
 ) -> tuple[list[str], list[list[Any]]] | None:
-    if not records or not all(isinstance(r, dict) for r in records[:20]):
+    records = records[:limit]
+    if not records or not all(isinstance(r, dict) for r in records):
         return None
-    sample_keys = list(records[0].keys())
-    cols: list[str] = []
-    for k in preferred:
-        if k in sample_keys and k.casefold() not in _FORBIDDEN_COLS and not clinical(k):
-            cols.append(k)
-    if not any(c.casefold() in _QUANTITIES for c in cols):
-        for k in sample_keys:
-            if k not in cols and k.casefold() in _QUANTITIES and not clinical(k):
-                cols.append(k)
-                break
-    if not cols or not any(c.casefold() in _QUANTITIES for c in cols):
+    cols, quantities = _result_columns(records, preferred, volcano)
+    if not cols or not any(c.casefold() in quantities for c in cols):
         return None
     rows: list[list[Any]] = []
-    measure_idx = [i for i, c in enumerate(cols) if c.casefold() in _QUANTITIES]
-    for rec in records[:limit]:
+    measure_idx = [i for i, c in enumerate(cols) if c.casefold() in quantities]
+    for rec in records:
         row: list[Any] = []
         valid = True
         for i, c in enumerate(cols):
@@ -338,7 +365,9 @@ def _extract_dict_rows(
     return (cols, rows) if rows else None
 
 
-def _generic_json_rows(doc: dict[str, Any], *, extra_metrics: dict | None = None) -> tuple[list[str], list[list[Any]]]:
+def _generic_json_rows(
+    doc: dict[str, Any], *, extra_metrics: dict | None = None, volcano: bool = False
+) -> tuple[list[str], list[list[Any]]]:
     # Try common tabular containers first
     for key, preferred in (
         ("rows", ("gene_id", "feature_label", "set_id", "study_id", "category", "cell_type", "domain", "metric", "effect", "score", "estimate", "mean", "median", "value", "fraction", "count", "p_value", "q_value", "lower", "upper", "se")),
@@ -374,7 +403,7 @@ def _generic_json_rows(doc: dict[str, Any], *, extra_metrics: dict | None = None
                         mapped["cell_type"] = str(first_k)
                         mapped["fraction"] = mapped["proportions"][first_k]
                 normalized.append(mapped)
-            extracted = _extract_dict_rows(normalized, preferred)
+            extracted = _extract_dict_rows(normalized, preferred, volcano=volcano)
             if extracted:
                 return extracted
     # Spatial SVG sections
@@ -500,14 +529,22 @@ def build_host_plot_sidecar(
                 if isinstance(loaded, dict):
                     doc = loaded
                     break
-        cols, rows = _generic_json_rows(doc, extra_metrics=metrics)
-        sample_count, donor_count = _counts_from_doc(doc, files, extra)
         meta = _meta_for_kernel(kernel_id, plan=plan)
+        volcano = meta["plot_kind"].endswith("volcano")
+        cols, rows = _generic_json_rows(doc, extra_metrics=metrics, volcano=volcano)
+        sample_count, donor_count = _counts_from_doc(doc, files, extra)
         x_label = _safe_col_name(cols[0], "feature")
         y_label = _safe_col_name(
             next((c for c in cols if c.casefold() in _QUANTITIES), cols[-1]),
             "value",
         )
+        if volcano:
+            roles = volcano_result_fields(cols)
+            probability = roles.get("q") or roles.get("p")
+            if roles.get("effect") and probability:
+                x_label, y_label = volcano_axis_labels(
+                    kernel_id, roles["effect"], probability
+                )
         side = enrich_sidecar(
             {
                 "axis_labels": {"x": x_label, "y": y_label},
@@ -538,15 +575,7 @@ def _primary_source_table(files: dict[str, dict]) -> tuple[str, Path]:
     return "plot_sidecar", Path(files["plot_sidecar"]["path"])
 
 
-def _workspace_from_sidecar(
-    kernel_id: str,
-    sidecar: dict[str, Any],
-    source_sha256: str,
-    run_id: str,
-    *,
-    plan: dict | None = None,
-    limitations: list[str] | None = None,
-) -> dict[str, Any]:
+def _legacy_sidecar_geometry(sidecar: dict[str, Any]) -> tuple[list[dict], dict]:
     cols = sidecar["columns"]
     rows_raw = sidecar["rows"]
     lower_cols = [c.casefold() for c in cols]
@@ -781,14 +810,6 @@ def _workspace_from_sidecar(
         "axes": axes,
         "marks": marks,
         "x_categories": x_categories,
-        "limitations": [s[:200] for s in (limitations or ["L1 execution evidence only; clinical_release_allowed = false."])[:4]],
-        "epistemic_status": sidecar.get("epistemic_status", "descriptive"),
-        "evidence_level": sidecar.get("evidence_level", "L1"),
-        "biological_unit_count": sidecar.get("donor_count"),
-        "observation_count": sidecar.get("sample_count"),
-        "tested_universe_size": sidecar.get("tested_universe_size"),
-        "reference_group": sidecar.get("reference_group"),
-        "clinical_release_allowed": False,
         "n_failed": n_failed,
     }
     if n_clipped:
@@ -797,6 +818,37 @@ def _workspace_from_sidecar(
             "floor": 1e-300,
             "note": f"{n_clipped} zero probability values floored at 1e-300 for -log10 display",
         }
+    return plot_rows, panel_kwargs
+
+
+def _workspace_from_sidecar(
+    kernel_id: str,
+    sidecar: dict[str, Any],
+    source_sha256: str,
+    run_id: str,
+    *,
+    plan: dict | None = None,
+    limitations: list[str] | None = None,
+) -> dict[str, Any]:
+    chart = chart_from_sidecar(sidecar)
+    if chart is None:
+        plot_rows, panel_kwargs = _legacy_sidecar_geometry(sidecar)
+    else:
+        transformations = sidecar.get("transformations") or []
+        transform = str(transformations[0])[:80] if transformations else "observed"
+        plot_rows, panel_kwargs = panel_geometry(chart, transform)
+    panel_kwargs.update({
+        "limitations": [str(note)[:200] for note in (limitations or [
+            "L1 execution evidence only; clinical_release_allowed = false."
+        ])[:4]],
+        "epistemic_status": sidecar.get("epistemic_status", "descriptive"),
+        "evidence_level": sidecar.get("evidence_level", "L1"),
+        "biological_unit_count": sidecar.get("donor_count"),
+        "observation_count": sidecar.get("sample_count"),
+        "tested_universe_size": sidecar.get("tested_universe_size"),
+        "reference_group": sidecar.get("reference_group"),
+        "clinical_release_allowed": False,
+    })
     panel_id = f"{kernel_id}_panel"
     built_panel = panel(
         kernel_id,
@@ -930,13 +982,20 @@ def emit_kernel_figure_artifacts(
     }
 
     existing_tables = list(tables or [])
-    summary_table = {
-        "caption": str(sidecar.get("title", f"{kernel_id} Summary"))[:120],
-        "columns": list(sidecar["columns"]),
-        "rows": list(sidecar["rows"][:20]),
-    }
-    existing_tables.append(summary_table)
+    existing_tables.append(_summary_table(sidecar))
     return updated_files, existing_tables
+
+
+def _summary_table(sidecar: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "caption": sidecar["title"][:120],
+        "columns": sidecar["columns"],
+        "rows": sidecar["rows"][:20],
+        **{key: sidecar[key] for key in (
+            "chart_type", "plot_kind", "capability_id", "axis_labels", "color_encoding",
+            "epistemic_status", "evidence_level",
+        ) if key in sidecar},
+    }
 
 
 def _allocate_exploratory_figure_ports(
@@ -1064,17 +1123,7 @@ def emit_exploratory_figure_artifacts(
             "exploratory_ceiling": True,
             "_host_rendered": True,
         }
-        caption = str(sidecar.get("title", "Exploratory Analysis Summary"))[:120]
-        summary_entry: dict[str, Any] = {
-            "caption": caption,
-            "columns": list(sidecar["columns"]),
-            "rows": list(sidecar["rows"][:20]),
-            "epistemic_status": sidecar.get("epistemic_status", "exploratory"),
-            "evidence_level": "L1",
-        }
-        if isinstance(sidecar.get("chart_type"), str) and sidecar["chart_type"]:
-            summary_entry["chart_type"] = sidecar["chart_type"]
-        existing_tables.append(summary_entry)
+        existing_tables.append(_summary_table(sidecar))
     return updated_files, existing_tables
 
 

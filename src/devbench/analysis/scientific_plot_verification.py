@@ -25,6 +25,14 @@ _SOURCES = (
     'assets/scientific-palettes.js', 'assets/scientific-plot-panels.js',
     'assets/scientific-plot-workbench.js', 'assets/bulk-scientific-figure.js',
     'assets/workbench-ui.html', 'assets/workbench-artifacts.js',
+    'assets/workbench-studio.js', 'sidecar_charts.py',
+    'sidecar_chart_marks.py', 'sidecar_chart_plotly.py',
+)
+_RECEIPT_PLOT_OWNERS = (
+    'mcp/kernel_figures.py', 'mcp/plot_sidecars.py', 'mcp/review_evidence.py',
+    'platform/control_plane_studio.py', 'platform/workbench_plotly.py',
+    'platform/workbench_receipt_plots.py', 'platform/workbench_ui.py',
+    'platform/workbench_http.py', 'platform/workbench_ui_projection.py',
 )
 LEDGER = _DIRECTORY / 'assets/scientific-plot-verification.json'
 
@@ -52,7 +60,7 @@ def diagnostic_plot_state(*, rendered, render_verified, image_accessible,
 
 def implementation_identity():
     files = {name: hashlib.sha256((_DIRECTORY / name).read_bytes()).hexdigest() for name in _SOURCES}
-    for owner in ('platform/workbench_ui.py', 'platform/workbench_http.py', 'platform/workbench_ui_projection.py'):
+    for owner in _RECEIPT_PLOT_OWNERS:
         files[owner] = hashlib.sha256((_DIRECTORY.parent / owner).read_bytes()).hexdigest()
     environment = {'python': platform.python_version(),
                    **{name: metadata.version(name) for name in ('numpy', 'scipy', 'matplotlib')}}
@@ -323,6 +331,8 @@ def build_verification_ledger(
         'records': records,
     }
     if write:
+        if implementation_identity()['sha256'] != identity['sha256']:
+            raise ValueError('Plot implementation changed during verification')
         LEDGER.parent.mkdir(parents=True, exist_ok=True)
         tmp = LEDGER.with_suffix(f'.tmp.{os.getpid()}.json')
         tmp.write_text(json.dumps(ledger, sort_keys=True, indent=2, allow_nan=False) + '\n', encoding='utf-8')
@@ -343,7 +353,8 @@ def main(argv=None):
             'record_count': len(ledger['records']),
             'ledger_path': str(LEDGER),
         }, indent=2))
-        return 0
+        verified = catalog['verification_status'] == 'local_software_evidence_bound'
+        return 0 if verified else 1
     catalog = verified_capability_catalog()
     print(json.dumps({
         'verification_status': catalog['verification_status'],

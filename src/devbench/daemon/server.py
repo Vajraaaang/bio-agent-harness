@@ -244,7 +244,10 @@ class _Daemon:
 
     def _publish(self):
         self.metadata = ipc.publish_daemon(
-            self.workspace, self.socket_path, self.url + "/", self.config
+            self.workspace,
+            self.socket_path,
+            self.url + "/",
+            {**self.config, "approval_policy_sha256": self.supervisor.policy_sha256},
         )
 
     def _active_jobs(self):

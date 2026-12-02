@@ -576,7 +576,23 @@ INPUTS = {
     ),
     "get_run_status": obj(RUN_ID),
     "get_run_receipt": obj(
-        {**RUN_ID, "include_figure_preview": default(BOOL, False)}, RUN_ID
+        {
+            **RUN_ID,
+            "include_figure_preview": default(BOOL, False),
+            "figure_index": {
+                **integer(),
+                "description": "Zero-based index in figure_artifacts.",
+            },
+            "figure_port": {
+                **string(264),
+                "description": "Exact figure output port, including a graph prefix.",
+            },
+            "output_offset": {
+                **integer(), "description": "Page the complete, sorted output map."
+            },
+            "output_limit": integer(1, 32),
+        },
+        RUN_ID,
     ),
     "manage_research_aim": aim_actions(),
     "freeze_analysis_plan": FREEZE,
@@ -893,7 +909,10 @@ SUCCESS = {
             "status": enum("planned", "local_studio_only"),
             "execution_lane": LANE,
             "claim_tier_ceiling": CLAIM,
-            "approval_required": enum("none", "codex_native", "local_studio_or_cli"),
+            "approval_required": enum(
+                "none", "codex_native", "local_studio_or_cli",
+                "policy_check_at_submission",
+            ),
             "runtime_pin": OBJECT,
             "static_preflight_warnings": array(TEXT),
             **HANDOFF,
@@ -937,6 +956,11 @@ SUCCESS["get_run_receipt"]["properties"].update(
     selection_receipt_sha256=SHA,
     selection_conditional=BOOL,
     figure_preview=nullable(TEXT),
+    figure_preview_index=integer(),
+    figure_preview_port=string(264),
+    figure_count=integer(),
+    output_count=integer(),
+    next_output_offset=nullable(integer()),
 )
 
 

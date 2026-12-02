@@ -659,6 +659,23 @@ def _replay_mounted_fit(stage: Path, recipe: dict[str, Any]) -> None:
         )
 
 
+def _validated_replay_index(root, v2):
+    index = read_bounded_json(root / _INDEX, 1_000_000)
+    groups = ("steps", "single_cell_steps", "exploratory_steps")
+    if v2:
+        groups += ("mcp_steps",)
+    identities = [
+        recipe["step_id"] for group in groups for recipe in index.get(group, ())
+    ]
+    if not identities or index["format"] != (
+        "devbench.thesis-mounted-replay/2" if v2 else _FORM
+    ):
+        raise ValueError("No mounted numerical replay was captured")
+    if len(set(identities)) != len(identities):
+        raise ValueError("Thesis replay contains duplicate steps")
+    return index
+
+
 def replay_thesis_package(
     root: Path,
     expected_root: str,
@@ -677,24 +694,14 @@ def replay_thesis_package(
         raise PermissionError(
             "Numerical replay requires explicit data execution authority"
         )
-    verified = verify_thesis_package(root, expected_root, input_root=input_root)
-    index = read_bounded_json(root / _INDEX, 1_000_000)
+    verified = verify_thesis_package(root, expected_root)
+    v2 = verified.get("format") == "devbench.adaptive-thesis/2"
+    index = _validated_replay_index(root, v2)
     single_cell = index.get("single_cell_steps", [])
     exploratory = index.get("exploratory_steps", [])
     qc_derivations = index.get("qc_derivations", [])
-    v2 = verified.get("format") == "devbench.adaptive-thesis/2"
     mcp_steps = index.get("mcp_steps", []) if v2 else []
-    if index["format"] != ("devbench.thesis-mounted-replay/2" if v2 else _FORM) or not (
-        index["steps"] or single_cell or exploratory or mcp_steps
-    ):
-        raise ValueError("No mounted numerical replay was captured")
     recipes = {recipe["step_id"]: recipe for recipe in index["steps"]}
-    identities = [
-        recipe["step_id"]
-        for recipe in (*index["steps"], *single_cell, *exploratory, *mcp_steps)
-    ]
-    if len(set(identities)) != len(identities):
-        raise ValueError("Thesis replay contains duplicate steps")
     manifest = read_bounded_json(root / "provenance_manifest.json", _MAX_METADATA)
     releases = bind_mounted_releases(manifest.get("cross_aim_bh", {}), recipes)
     if list(releases) != index.get("cross_aim_bh", []):
@@ -713,6 +720,9 @@ def replay_thesis_package(
     source = require_protected_storage(_canonical_path(input_root))
     if not source.is_dir():
         raise ValueError("Replay inputs must be a local digest-keyed directory")
+    verified = _verify_external_inputs(
+        root, expected_root, source, manifest, mcp_steps, verified
+    )
     exploratory_plans = _prepare_exploratory_steps(
         exploratory_owner, manifest, exploratory
     )
@@ -771,8 +781,14 @@ def replay_thesis_package(
     )
     custom = _replay_exploratory_steps(destination, exploratory_plans)
     mcp, daemon_pools = _replay_mcp(
-        root, source, destination, mcp_steps, exploratory_owner
+        root, source, destination, mcp_steps, exploratory_owner, recovered
     )
+    if not verified.get("external_artifacts_verified", True):
+        from .thesis_package_v2 import verify_snapshot_package
+
+        verified = verify_snapshot_package(
+            root, expected_root, input_root=source, regenerated=recovered
+        )
     all_pooled = _require_pooled_inventory(manifest, pooled, daemon_pools, v2)
     exact = bool(digests) and all(
         digest == recipes[step]["genes_sha256"] for step, digest in digests.items()
@@ -820,12 +836,39 @@ def _require_pooled_inventory(manifest, pooled, daemon_pools, v2):
     return all_pooled
 
 
-def _replay_mcp(root, source, destination, steps, owner):
+def _verify_external_inputs(root, expected_root, source, manifest, steps, verified):
+    """Require all original large inputs before launch; check rebuilt products last."""
+    from .thesis_package_v2 import _check_external, verify_snapshot_package
+
+    if verified.get("external_artifacts_verified", True):
+        return verified
+    products = set()
+    for step in steps:
+        request = read_bounded_json(root / step["request_path"], 1 << 20)
+        products.update(
+            (ref["artifact_id"], ref["sha256"]) for ref in request["outputs"].values()
+        )
+    inputs = [
+        pointer for pointer in manifest["external_large_artifacts"]
+        if (pointer["version_id"], pointer["sha256"]) not in products
+    ]
+    if len(inputs) == len(manifest["external_large_artifacts"]):
+        return verify_snapshot_package(root, expected_root, input_root=source)
+    _check_external(
+        {"external_large_artifacts": inputs},
+        {pointer["sha256"]: source / pointer["sha256"] for pointer in inputs},
+    )
+    return verified
+
+
+def _replay_mcp(root, source, destination, steps, owner, recovered):
     if not steps:
         return {}, {}
     from devbench.mcp.package_replay import replay_mcp_steps
 
-    return replay_mcp_steps(root, source, destination, steps, owner)
+    return replay_mcp_steps(
+        root, source, destination, steps, owner, recovered=recovered
+    )
 
 
 def _prepare_exploratory_steps(owner, manifest, recipes):

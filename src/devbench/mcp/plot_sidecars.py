@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from pathlib import Path
 from typing import Never
 
@@ -19,7 +20,7 @@ _LIMIT = 4 * 1024**2
 _EPISTEMIC_STATUSES = frozenset({"exploratory", "confirmatory", "descriptive"})
 _EVIDENCE_LEVELS = frozenset({"L1", "L2", "L3"})
 _PRIVATE_CLASSIFICATIONS = frozenset(
-    {"private", "clinical", "private_clinical", "controlled_access"}
+    {"private", "clinical", "private_clinical", "controlled_access", "unclassified"}
 )
 _FORBIDDEN_COLS = frozenset(
     {
@@ -213,25 +214,9 @@ def _valid_row_str(val: str) -> bool:
     return True
 
 
-def _rows(columns, rows):
-    if (
-        not isinstance(columns, list)
-        or not 1 <= len(columns) <= 32
-        or not all(
-            isinstance(c, str)
-            and 0 < len(c) <= 128
-            and c.strip()
-            and c.strip().casefold() not in _NONFINITE_STRINGS
-            and c.strip().casefold() not in _FORBIDDEN_COLS
-            and not _FORBIDDEN_ROW_TOKEN_RE.search(c)
-            and not clinical(c)
-            and PRIVATE.casefold() not in c.casefold()
-            for c in columns
-        )
-    ):
-        _reject("columns must be 1-32 valid non-forbidden column names")
-    if len(set(columns)) != len(columns):
-        _reject("columns contain duplicate names")
+def _quantity_indices(columns, chart_type):
+    from devbench.analysis.sidecar_charts import CHART_TYPES
+
     # Long-form summaries have named quantities. A sample-by-feature array
     # does not become a plot summary by changing its declared artifact kind.
     quantities = {
@@ -256,9 +241,48 @@ def _rows(columns, rows):
         "n",
         "total",
     }
+    kind = str(chart_type or "").strip().casefold()
+    if kind in CHART_TYPES:
+        quantities.update({
+            "expression", "mean_expression", "median_expression", "mean_expr",
+            "fraction_expressing", "fraction_expressed", "proportion", "rate",
+            "pct_expressing", "percent_expressing", "umap_1", "umap_2", "umap1",
+            "umap2", "pc1", "pc2", "base_mean", "basemean", "z", "q1", "q3",
+            "p25", "p75", "q25", "q50", "q75", "log2foldchange", "logcpm",
+            "aveexpr", "padj", "pvalue", "qvalue", "adj.p.val",
+        })
+    has_other_quantity = any(c.casefold() in quantities - {"x"} for c in columns)
+    category_x = CHART_TYPES - {"scatter", "scattergl", "interval"}
+    if has_other_quantity and kind in category_x:
+        quantities.discard("x")  # This role may be a categorical stage or group.
+    if kind in {"dot", "dotplot", "heatmap"}:
+        quantities.discard("y")  # Feature category. A separate value is still required.
     measures = [i for i, c in enumerate(columns) if c.casefold() in quantities]
     if not measures:
         _reject("columns must include at least one recognized numeric quantity column")
+    return measures
+
+
+def _rows(columns, rows, *, chart_type=None):
+    if (
+        not isinstance(columns, list)
+        or not 1 <= len(columns) <= 32
+        or not all(
+            isinstance(c, str)
+            and 0 < len(c) <= 128
+            and c.strip()
+            and c.strip().casefold() not in _NONFINITE_STRINGS
+            and c.strip().casefold() not in _FORBIDDEN_COLS
+            and not _FORBIDDEN_ROW_TOKEN_RE.search(c)
+            and not clinical(c)
+            and PRIVATE.casefold() not in c.casefold()
+            for c in columns
+        )
+    ):
+        _reject("columns must be 1-32 valid non-forbidden column names")
+    if len(set(columns)) != len(columns):
+        _reject("columns contain duplicate names")
+    measures = _quantity_indices(columns, chart_type)
     count = 0
     for row in rows:
         count += 1
@@ -269,7 +293,7 @@ def _rows(columns, rows):
         ):
             _reject("rows must be <= 4096 lists matching len(columns)")
         if not all(
-            type(v) in (int, float) and math.isfinite(v)
+            type(v) in (int, float) and abs(v) <= sys.float_info.max
             for i in measures
             if (v := row[i]) is not None
         ):
@@ -298,9 +322,19 @@ def validate_plot_sidecar_json(data):
     if type(data) is not dict:
         _reject()
     columns, rows = data.get("columns"), data.get("rows") or []
-    _rows(columns, rows)
+    _rows(columns, rows, chart_type=data.get("chart_type"))
     _metadata(data, columns=columns)
+    _validate_chart_table(data)
     return columns, rows
+
+
+def _validate_chart_table(data):
+    from devbench.analysis.sidecar_charts import chart_from_sidecar
+
+    try:
+        chart_from_sidecar(data)
+    except ValueError as exc:
+        _reject(str(exc))
 
 
 def verify_plot_sidecar(path: Path, fmt: str):
@@ -319,15 +353,18 @@ def verify_plot_sidecar(path: Path, fmt: str):
     if type(parsed) is not dict:
         _reject()
     columns = file.schema_arrow.names
-    _rows(
-        columns,
-        (
-            row
-            for batch in file.iter_batches(batch_size=256)
-            for row in zip(*(col.to_pylist() for col in batch.columns), strict=True)
-        ),
-    )
+    if file.metadata.num_rows > 4096:
+        _reject("rows must be <= 4096 lists matching len(columns)")
+    rows: list[tuple] = []
+    uncompressed_bytes = 0
+    for batch in file.iter_batches(batch_size=32):
+        uncompressed_bytes += batch.nbytes
+        if uncompressed_bytes > _LIMIT:
+            _reject("expanded plot sidecar exceeds the 4 MiB budget")
+        rows.extend(zip(*(col.to_pylist() for col in batch.columns), strict=True))
+    _rows(columns, rows, chart_type=parsed.get("chart_type"))
     _metadata(parsed, columns=columns)
+    _validate_chart_table({**parsed, "columns": columns, "rows": rows})
 
 
 def plot_sidecar_schema():
@@ -380,7 +417,14 @@ def plot_sidecar_schema():
             },
             "plot_kind": {"type": "string", "minLength": 1, "maxLength": 128},
             "capability_id": {"type": "string", "minLength": 1, "maxLength": 128},
-            "chart_type": {"type": "string", "minLength": 1, "maxLength": 64},
+            "chart_type": {
+                "type": "string", "minLength": 1, "maxLength": 64,
+                "description": (
+                    "Supported custom RNA charts: dot/dotplot, bar, grouped_bar, "
+                    "stacked_bar, heatmap, box/violin (five-number summaries), "
+                    "scatter/scattergl, line and interval."
+                ),
+            },
             "title": {"type": "string", "minLength": 1, "maxLength": 240},
             "subtitle": {"type": "string", "minLength": 1, "maxLength": 400},
             "epistemic_status": {"enum": ["exploratory", "confirmatory", "descriptive"]},

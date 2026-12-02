@@ -67,10 +67,10 @@ def _stop_when_idle(workspace):
 
 
 def _has_matrix_audit_image() -> bool:
+    from devbench.mcp.registry import catalog
     from devbench.mcp.runtime import _probe_engines
-    from devharness_controlled import native_contracts as pins
 
-    pinned = pins.pathway_kernel_images()
+    pinned = catalog()["matrix_audit"].images
     for row in _probe_engines():
         if row.get("name") == "docker" and row.get("available"):
             return bool(pinned & set(row.get("local_image_ids", ())))
@@ -787,7 +787,7 @@ def test_legacy_http_client_preserves_explicit_authorization(
 
 
 def test_loopback_boundaries_session_exchange_and_studio_approval(
-    workspace_tmp_path, monkeypatch
+    workspace_tmp_path, monkeypatch, capsys
 ):
     from devbench.daemon.auth import read_token
     from devbench.platform import workbench_ui
@@ -810,8 +810,13 @@ def test_loopback_boundaries_session_exchange_and_studio_approval(
         workbench_ui.main(
             [*flags, "--open-browser"], pin_execution=True, interactive_adaptive=True
         )
-        opener.assert_called_once_with(url)
         token = read_token(workspace)
+        opener.assert_called_once()
+        launched = urlsplit(opener.call_args.args[0])
+        assert launched._replace(fragment="").geturl() == url
+        correct_fragment = launched.fragment == f"token={token}"
+        assert correct_fragment, "Studio browser launch needs the local operator token"
+        assert capsys.readouterr().out.splitlines() == [f"Open {url}"] * 2
         bearer = {"Authorization": f"Bearer {token}"}
         code, landing_headers, landing = _http(url, "/")
         assert code == 401 and token.encode() not in landing
@@ -1071,13 +1076,18 @@ async def _stdio_session(
                 "raise SystemExit(main())",
             )
         command = ["-c", entry, *([] if example else ["plugin-mcp"])]
+    argv = [sys.executable, *command, "--workspace", str(workspace),
+            "--input-root", str(inputs)]
+    async with _stdio_transport(argv, errors, capabilities=capabilities) as process:
+        yield process
+
+
+@asynccontextmanager
+async def _stdio_transport(command, errors, *, capabilities=None, cwd=None, env=None):
     process = await asyncio.create_subprocess_exec(
-        sys.executable,
         *command,
-        "--workspace",
-        str(workspace),
-        "--input-root",
-        str(inputs),
+        cwd=cwd,
+        env=env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=errors,

@@ -244,19 +244,17 @@ def test_freeze_and_state_read_have_distinct_ledger_effects(control):
     assert frozen["plan_sha256"] == digest(control.jobs.plan(sid, frozen["plan_id"]))
 
 
-def test_figure_sidecar_package_and_read_only_receipt_on_real_oci(control):
+def test_figure_sidecar_package_and_read_only_receipt_on_real_oci(
+    control, local_tier2_python
+):
     import hashlib
     import time
 
     from devbench.daemon import ipc
-    from devbench.engine.method_executor import EXPLORATORY_IMAGE_ID
     from devbench.mcp.planning import get_run_status
-    from devbench.mcp.runtime import available_images
     from tests.test_research_daemon import _stop_when_idle
 
     ctx = control
-    if EXPLORATORY_IMAGE_ID not in {item["image_id"] for item in available_images(ctx)}:
-        pytest.skip("Pinned exploratory image unavailable")
     matrix = ctx.input_root / "counts.csv"
     matrix.write_text("gene,one,two\na,1,2\n")
     reg = _ok(ctx, NAMES[2], _admission(matrix))
@@ -282,7 +280,7 @@ def test_figure_sidecar_package_and_read_only_receipt_on_real_oci(control):
         objective="Synthetic α plot",
         exploratory_code={
             "language": "python",
-            "base_image_id": EXPLORATORY_IMAGE_ID,
+            "base_image_id": local_tier2_python,
             "source_code": code,
             "expected_outputs": [
                 {
@@ -413,17 +411,13 @@ def test_figure_sidecar_package_and_read_only_receipt_on_real_oci(control):
         _stop_when_idle(ctx.workspace)
 
 
-def test_verified_sweep_resumes_only_unfinished_units(control):
+def test_verified_sweep_resumes_only_unfinished_units(control, local_tier2_python):
     import psutil
 
     from devbench.daemon import ipc
-    from devbench.engine.method_executor import EXPLORATORY_IMAGE_ID
-    from devbench.mcp.runtime import available_images
     from tests.test_research_daemon import _stop_when_idle, _until
 
     ctx = control
-    if EXPLORATORY_IMAGE_ID not in {x["image_id"] for x in available_images(ctx)}:
-        pytest.skip("Pinned exploratory image unavailable")
     path = ctx.input_root / "matrix.csv"
     path.write_text("gene,a,b\nx,1,2\n")
     admitted = _ok(ctx, NAMES[2], _admission(path))
@@ -440,7 +434,7 @@ def test_verified_sweep_resumes_only_unfinished_units(control):
         plan_kind="tier2_exploratory_code",
         epistemic_purpose="exploratory",
         exploratory_code={
-            "base_image_id": EXPLORATORY_IMAGE_ID,
+            "base_image_id": local_tier2_python,
             "language": "python",
             "source_code": code,
             "parameters": {"seconds": 0},

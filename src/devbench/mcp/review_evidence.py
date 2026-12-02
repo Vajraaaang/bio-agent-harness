@@ -379,6 +379,114 @@ def resolve_figure_table(receipt, pair=None, primary=None):
     return None
 
 
+def figure_render_report(receipt, pair):
+    """Resolve the sole host report scoped to this figure's output port or step."""
+    outputs = receipt["outputs"]
+    image = pair["artifact"]
+    ports = [port for port, ref in outputs.items() if ref == image]
+    if len(ports) != 1:
+        return None
+    specific = outputs.get(ports[0] + "_render_report")
+    if specific is not None:
+        return specific if specific.get("format") == "json" else None
+    prefix = _figure_step_prefix(receipt, pair) or ""
+    reports = [
+        outputs[prefix + name]
+        for name in ("render_report", "figure_report")
+        if prefix + name in outputs and outputs[prefix + name].get("format") == "json"
+    ]
+    return reports[0] if len(reports) == 1 else None
+
+
+def host_render_matches(plot, pair):
+    if not isinstance(plot, dict) or not isinstance(plot.get("plot_state"), dict):
+        return False
+    return (
+        plot.get("status") == "rendered"
+        and plot.get("clinical_release_allowed") is False
+        and plot["plot_state"].get("render_verified") is True
+        and plot.get("image_sha256") == pair["artifact"]["sha256"]
+        and plot.get("data_sha256") == pair["sidecar"]["sha256"]
+    )
+
+
+def figure_producer_lanes(plan):
+    """Frozen graph unit directories disambiguate dotted step and port names."""
+    steps = (plan, *(plan.get("graph_steps") or ()))
+    if len({step["plan_kind"] for step in steps}) <= 1:
+        return {}
+    variants = (plan.get("sweep_spec") or {}).get("parameter_sets", [{}])
+    return {
+        f"{i}-{step.get('step_key', 'root')}": (
+            "tier2_exploratory" if step["plan_kind"] == "tier2_exploratory_code"
+            else "tier1_curated"
+        )
+        for i in range(len(variants)) for step in steps
+    }
+
+
+def figure_receipt_scope(receipt, unit_lanes, run_root, image_path):
+    if not unit_lanes:
+        return receipt
+    unit = Path(image_path).relative_to(run_root).parts[0]
+    if unit not in unit_lanes:
+        raise ValueError("Figure belongs to an unknown graph unit")
+    prefix = unit + "."
+    return {
+        **receipt,
+        "execution_lane": unit_lanes[unit],
+        "outputs": {
+            port[len(prefix):]: ref for port, ref in receipt["outputs"].items()
+            if port.startswith(prefix)
+        },
+    }
+
+
+def rendered_source_table(receipt, pair, source_sha):
+    side = pair["sidecar"]
+    if source_sha == side["sha256"]:
+        return side
+    if receipt["execution_lane"] == "tier2_exploratory":
+        return None
+    preferred = resolve_figure_table(receipt, pair)
+    if preferred is not None and preferred["sha256"] == source_sha:
+        return preferred
+    prefix = _figure_step_prefix(receipt, pair) or ""
+    matches = [
+        ref for port, ref in receipt["outputs"].items()
+        if port.startswith(prefix) and ref["kind"] == "table"
+        and ref["sha256"] == source_sha
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _render_report(ctx, db, receipt, pair):
+    sid = receipt["session_id"]
+    image = pair["artifact"]
+    report_ref = figure_render_report(receipt, pair)
+    lane = receipt["execution_lane"]
+    if report_ref is None or lane not in {"tier1_curated", "tier2_exploratory"}:
+        raise ValueError("Figure lacks a current trusted renderer report")
+    if lane == "tier2_exploratory":
+        fig_record = ctx.artifact(sid, image["artifact_id"], image["sha256"], db)
+        rep_record = ctx.artifact(
+            sid, report_ref["artifact_id"], report_ref["sha256"], db
+        )
+        if not (
+            fig_record["detail"].get("host_rendered") is True
+            and rep_record["detail"].get("host_rendered") is True
+        ):
+            raise ValueError("Figure lacks a current trusted renderer report")
+    report = read_output(ctx, db, sid, report_ref)
+    plot_doc = decode_receipt_json(report).get("plot") or {}
+    if lane == "tier2_exploratory" and (
+        not host_render_matches(plot_doc, pair)
+        or plot_doc.get("source_table_sha256") != pair["sidecar"]["sha256"]
+    ):
+        raise ValueError("Renderer report does not verify this figure and sidecar")
+    return report, plot_doc
+
+
 def _figure_pair(ctx, db, receipt, pair, table_ref):
     import io
 
@@ -392,8 +500,13 @@ def _figure_pair(ctx, db, receipt, pair, table_ref):
     columns = data["columns"]
     if not columns or len(columns) > 32 or len(set(columns)) != len(columns):
         raise ValueError("Unverified figure dimensions")
+    report, plot = _render_report(ctx, db, receipt, pair)
     if table_ref is None:
-        raise ValueError("Figure lacks a numerical source table")
+        table_ref = rendered_source_table(
+            receipt, pair, plot.get("source_table_sha256")
+        )
+    if table_ref is None or table_ref["sha256"] != plot.get("source_table_sha256"):
+        raise ValueError("Figure lacks its attested numerical source table")
     if table_ref["format"] == "parquet":
         # Replay the sidecar's declared columns against the actual retained result table.
         record = ctx.artifact(sid, table_ref["artifact_id"], table_ref["sha256"], db)
@@ -423,11 +536,10 @@ def _figure_pair(ctx, db, receipt, pair, table_ref):
             else:
                 equal = False
     else:
-        from .plot_sidecars import _metadata, _rows
+        from .plot_sidecars import validate_plot_sidecar_json
 
         try:
-            _rows(columns, data.get("rows") or [])
-            _metadata(data, columns=columns)
+            validate_plot_sidecar_json(data)
         except OperationBlocked as exc:
             raise ValueError("Invalid plot_sidecar payload") from exc
         table_raw = read_output(ctx, db, sid, table_ref)
@@ -448,55 +560,6 @@ def _figure_pair(ctx, db, receipt, pair, table_ref):
                             data["rows"]
                         )
                         break
-    # Only a rendering report retained with the producer may attest pixel custody.
-    fig_ports = [
-        port
-        for port, ref in (receipt.get("outputs") or {}).items()
-        if isinstance(ref, dict)
-        and ref.get("artifact_id") == image.get("artifact_id")
-        and ref.get("sha256") == image.get("sha256")
-    ]
-    specific_report = (
-        receipt["outputs"].get(fig_ports[0] + "_render_report")
-        if len(fig_ports) == 1
-        else None
-    )
-    if isinstance(specific_report, dict) and specific_report.get("format") == "json":
-        reports = [specific_report]
-    else:
-        step_prefix = _figure_step_prefix(receipt, pair)
-        report_ports = (
-            {step_prefix + "render_report", step_prefix + "figure_report"}
-            if step_prefix is not None
-            else {"render_report", "figure_report"}
-        )
-        reports = [
-            ref
-            for port, ref in receipt["outputs"].items()
-            if port in report_ports and ref["format"] == "json"
-        ]
-    lane = receipt["execution_lane"]
-    if len(reports) != 1 or lane not in {"tier1_curated", "tier2_exploratory"}:
-        raise ValueError("Figure lacks a current trusted renderer report")
-    if lane == "tier2_exploratory":
-        fig_record = ctx.artifact(sid, image["artifact_id"], image["sha256"], db)
-        rep_record = ctx.artifact(
-            sid, reports[0]["artifact_id"], reports[0]["sha256"], db
-        )
-        if not (
-            fig_record["detail"].get("host_rendered") is True
-            and rep_record["detail"].get("host_rendered") is True
-        ):
-            raise ValueError("Figure lacks a current trusted renderer report")
-    report = read_output(ctx, db, sid, reports[0])
-    plot_doc = decode_receipt_json(report).get("plot") or {}
-    if plot_doc.get("source_table_sha256") != table_ref["sha256"]:
-        raise ValueError("Renderer report belongs to another numerical table")
-    if lane == "tier2_exploratory" and (
-        plot_doc.get("image_sha256") != image["sha256"]
-        or plot_doc.get("data_sha256") != side["sha256"]
-    ):
-        raise ValueError("Renderer report figure or sidecar digest mismatch")
     blobs = {
         image["sha256"]: image_raw,
         side["sha256"]: side_raw,
@@ -532,17 +595,23 @@ def _figure_pair(ctx, db, receipt, pair, table_ref):
 
 def figures(ctx, db, receipt, table_ref=None):
     pairs = []
+    sid = receipt["session_id"]
+    lanes = figure_producer_lanes(ctx.jobs.plan(sid, receipt["plan_id"]))
+    run_root = ctx.workspace / "runs" / receipt["run_id"] / "control-plane"
     for idx, pair in enumerate(receipt["figure_artifacts"]):
         try:
             if callable(table_ref):
                 resolved = table_ref(pair)
             elif isinstance(table_ref, (list, tuple)):
                 resolved = table_ref[idx]
-            elif table_ref is None:
-                resolved = resolve_figure_table(receipt, pair)
             else:
                 resolved = table_ref
-            pairs.append(_figure_pair(ctx, db, receipt, pair, resolved))
+            scope = receipt
+            if lanes:
+                image = pair["artifact"]
+                art = ctx.artifact(sid, image["artifact_id"], image["sha256"], db)
+                scope = figure_receipt_scope(receipt, lanes, run_root, art["path"])
+            pairs.append(_figure_pair(ctx, db, scope, pair, resolved))
         except (KeyError, ValueError, TypeError, StopIteration, OSError, pa.ArrowException):
             pairs.append({})  # Unverifiable rendering is itself a veto.
     return pairs

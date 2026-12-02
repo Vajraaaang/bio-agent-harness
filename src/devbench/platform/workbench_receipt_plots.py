@@ -13,6 +13,7 @@ from devbench.analysis.plot_palettes import (
     diverging_bounds,
     plotly_colorscale,
 )
+from devbench.analysis.sidecar_charts import sidecar_plotly
 
 from .plugin_jobs import canonical, digest
 from .plugin_workflows import _clinical_name
@@ -22,6 +23,7 @@ _SHA = re.compile(r"[a-f0-9]{64}")
 _ID = re.compile(r"[a-f0-9]{32}")
 _MAX_ROWS = 2000
 _PRIVATE_CLASSIFICATIONS = frozenset({
+    "unclassified",
     "private",
     "clinical",
     "private_clinical",
@@ -234,16 +236,35 @@ def _expression(rows):
     return names, values
 
 
-def _col_lookup(columns: list[str], candidates: tuple[str, ...]) -> int | None:
+def _col_lookup(
+    columns: list[str], candidates: tuple[str, ...], exclude: tuple[int, ...] = ()
+) -> int | None:
     lowered = {str(col).strip().lower(): idx for idx, col in enumerate(columns)}
-    for candidate in candidates:
-        if candidate.lower() in lowered:
-            return lowered[candidate.lower()]
+    for name in candidates:
+        index = lowered.get(name.lower())
+        if index is not None and index not in exclude:
+            return index
     return None
+
+
+def _line_value_column(columns, rows, x_col):
+    value = _col_lookup(
+        columns, ("y", "mean", "median", "value", "score", "estimate", "effect",
+                  "log2fc", "logfc", "proportion", "fraction", "rate", "count",
+                  "n", "activity"), (x_col,),
+    )
+    if value is not None:
+        return value
+    return next(
+        (i for i in range(len(columns)) if i != x_col and
+         any(len(row) > i and _number(row[i]) for row in rows[:_MAX_ROWS])),
+        None,
+    )
 
 
 def _sidecar_to_plotly(
     *,
+    sidecar: dict[str, Any],
     title: str,
     columns: list[str],
     rows: list[list[Any]],
@@ -314,6 +335,8 @@ def _sidecar_to_plotly(
     col_x = _col_lookup(columns, ("x", "umap_1", "pc1", "mean_expr", "base_mean"))
     col_y = _col_lookup(columns, ("y", "umap_2", "pc2"))
 
+    if chart_type is not None and not isinstance(chart_type, str):
+        return None
     effective_kind = (chart_type or "").lower().strip()
     if not effective_kind:
         if col_lo is not None and col_hi is not None and col_effect is not None:
@@ -355,7 +378,15 @@ def _sidecar_to_plotly(
         "margin": {"l": 70, "r": 30, "t": 74, "b": 60},
     }
 
-    if effective_kind == "interval" and col_effect is not None:
+    try:
+        native = sidecar_plotly({**sidecar, "rows": rows})
+    except (TypeError, ValueError):
+        return None
+    if native is not None:
+        traces, axes, notes = native
+        layout.update(axes)
+        extra_notes.extend(notes)
+    elif effective_kind == "interval" and col_effect is not None:
         eff_col_label = _safe_cell_text(columns[col_effect], 200, fallback="Effect")
         if eff_col_label is None:
             return None
@@ -610,63 +641,15 @@ def _sidecar_to_plotly(
         )
         if x_col is None:
             x_col = col_label
-        y_col = next(
-            (
-                idx
-                for cand in (
-                    "y",
-                    "mean",
-                    "median",
-                    "value",
-                    "score",
-                    "estimate",
-                    "effect",
-                    "log2fc",
-                    "logfc",
-                    "proportion",
-                    "fraction",
-                    "rate",
-                    "count",
-                    "n",
-                    "activity",
-                )
-                if (idx := _col_lookup(columns, (cand,))) is not None and idx != x_col
-            ),
-            None,
-        )
-        if y_col is None:
-            for idx in range(len(columns)):
-                if idx != x_col and any(
-                    len(r) > idx and _number(r[idx]) for r in rows[:_MAX_ROWS]
-                ):
-                    y_col = idx
-                    break
+        y_col = _line_value_column(columns, rows, x_col)
         if y_col is None:
             return None
-        series_col = next(
-            (
-                idx
-                for cand in (
-                    "gene",
-                    "gene_symbol",
-                    "gene_id",
-                    "marker",
-                    "feature_label",
-                    "cell_type",
-                    "cluster",
-                    "program",
-                    "condition",
-                    "group",
-                    "pathway_id",
-                    "target",
-                    "domain",
-                    "label",
-                    "name",
-                )
-                if (idx := _col_lookup(columns, (cand,))) is not None
-                and idx not in {x_col, y_col}
-            ),
-            None,
+        series_col = _col_lookup(
+            columns,
+            ("gene", "gene_symbol", "gene_id", "marker", "feature_label", "cell_type",
+             "cluster", "program", "condition", "group", "pathway_id", "target",
+             "domain", "label", "name"),
+            (x_col, y_col),
         )
         x_col_label = _safe_cell_text(columns[x_col], 200, fallback="x")
         y_col_label = _safe_cell_text(columns[y_col], 200, fallback="value")
@@ -893,6 +876,7 @@ def sidecar_plotly_figure(sidecar: dict[str, Any]) -> dict[str, Any] | None:
     tested_universe = sidecar.get("tested_universe_size")
     ref_group = sidecar.get("reference_group")
     return _sidecar_to_plotly(
+        sidecar=sidecar,
         title=title,
         columns=[str(c) for c in columns],
         rows=list_rows,
@@ -947,16 +931,7 @@ def receipt_figure(table):
             "Composition effects",
         }:
             return None
-        return _sidecar_to_plotly(
-            title=str(caption or "Receipt summary"),
-            columns=[str(c) for c in columns],
-            rows=rows,
-            chart_type=table.get("chart_type") if isinstance(table.get("chart_type"), str) else None,
-            epistemic_status=str(table.get("epistemic_status") or "exploratory"),
-            evidence_level=str(table.get("evidence_level") or "L1"),
-            tested_universe_size=table.get("tested_universe_size") if type(table.get("tested_universe_size")) is int else None,
-            reference_group=table.get("reference_group") if isinstance(table.get("reference_group"), str) else None,
-        )
+        return sidecar_plotly_figure({**table, "title": caption or "Receipt summary"})
 
     if recipe["kind"] == "composition":
         trace: dict[str, Any] = {
@@ -1036,14 +1011,20 @@ def receipt_plot_paths(session_id, run):
 
 
 def receipt_plotly(app, session_id, run_id, index, identity):
+    figure, checksum, _ = receipt_plotly_response(
+        app, session_id, run_id, index, identity
+    )
+    return figure, checksum
+
+
+def receipt_plotly_response(app, session_id, run_id, index, identity):
     from .control_plane_studio import control_plane_receipt_plotly
     from .workbench_adaptive import _plugin_projection
     from .workbench_interactive import ensure_adaptive_binding
 
     cp_plot = control_plane_receipt_plotly(app, session_id, run_id, index, identity)
     if cp_plot is not None:
-        figure, checksum, _ = cp_plot
-        return figure, checksum
+        return cp_plot
 
     binding = ensure_adaptive_binding(app, session_id)
     if (
@@ -1062,4 +1043,4 @@ def receipt_plotly(app, session_id, run_id, index, identity):
     if run is None or run.get("plotly_paths", {}).get(str(index)) != expected:
         raise KeyError("Unknown verified receipt plot")
     figure = receipt_figure(run["summary_tables"][index])
-    return figure, run["replay_bundle_sha256"]
+    return figure, run["replay_bundle_sha256"], False

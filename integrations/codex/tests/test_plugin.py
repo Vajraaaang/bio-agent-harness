@@ -84,7 +84,7 @@ def test_manifest_and_inactive_template():
     manifest = _validate(SOURCE, "plugin")
     assert _validate(SOURCE, "mcp")["mcpServers"] == {}
     assert _read(SOURCE / ".mcp.json") == {"mcpServers": {}}
-    assert manifest["name"] == "devharness" and manifest["version"] == "0.3.0"
+    assert manifest["name"] == "devharness" and manifest["version"] == "0.4.0"
     compat = _read(SOURCE / ".codex-plugin" / "plugin.json")
     assert (compat["name"], compat["version"]) == (
         manifest["name"],
@@ -154,6 +154,22 @@ def test_pathway_and_spatial_payload_contracts():
     assert "`spot_id,donor_id,section_id,x,y`" in spatial
     assert "`cell_type` column is optional" in spatial
     assert "cell-type colocalization" in spatial
+
+
+def test_core_skill_chart_example_matches_the_live_contract():
+    from devbench.analysis.sidecar_charts import chart_from_sidecar
+    from devbench.mcp.plot_sidecars import validate_plot_sidecar_json
+
+    guide = (CANONICAL / "rna-research-core" / "SKILL.md").read_text()
+    (example,) = re.findall(r"```json\n(.*?)\n```", guide, re.DOTALL)
+    sidecar = json.loads(example)
+    columns, rows = validate_plot_sidecar_json(sidecar)
+    chart = chart_from_sidecar(sidecar)
+    assert chart is not None and chart.kind == "dotplot"
+    first = dict(zip(columns, rows[0], strict=True))
+    dot = chart.points[0]
+    assert (dot.x, dot.y) == (first["group"], first["gene"])
+    assert (dot.fraction, dot.color) == (first["fraction"], first["mean"])
 
 
 def test_retired_codex_package_is_absent():
@@ -331,7 +347,7 @@ def test_manifest_opt_out_and_local_marketplace(paths):
         "--no-legacy-codex-manifest",
     )
     assert not (output / ".codex-plugin").exists()
-    assert _validate(output, "plugin")["version"] == "0.3.0"
+    assert _validate(output, "plugin")["version"] == "0.4.0"
     market = _read(output.parent / ".agents/plugins/marketplace.json")
     assert market["name"] == "devharness-local"
     (entry,) = market["plugins"]
@@ -408,9 +424,17 @@ def test_configured_server_round_trips_over_real_stdio(paths, portable):
     from mcp.client.stdio import stdio_client
 
     inputs, workspace, output = paths
-    api().configure(Path(sys.executable), inputs, workspace, output)
+    options = ["--auto-approve-tier2-public"] if portable else []
+    _cli(
+        "--python", sys.executable,
+        "--input-root", inputs,
+        "--workspace", workspace,
+        "--output", output,
+        *options,
+    )
     manifest = "mcp.json" if portable else ".mcp.json"
     server = _read(output / manifest)["mcpServers"]["devharness"]
+    assert ("--auto-approve-tier2-public" in server["args"]) is portable
     if portable:
         server = {
             **server,
@@ -427,6 +451,11 @@ def test_configured_server_round_trips_over_real_stdio(paths, portable):
         ):
             await session.initialize()
             await _exercise(session, counts)
+            from devbench.daemon import ipc
+
+            owner = ipc.daemon_status(workspace)
+            assert owner["offline_only"]
+            assert owner.get("auto_approve_tier2_public", False) is portable
 
     try:
         asyncio.run(exercise())

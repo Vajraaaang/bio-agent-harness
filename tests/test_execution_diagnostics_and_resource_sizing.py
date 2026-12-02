@@ -38,7 +38,7 @@ from devbench.mcp.resource_sizing import (
 from devbench.platform.control_plane_studio import control_plane_adaptive_view
 from devbench.platform.plugin_jobs import JobStore, canonical
 from devbench.platform.plugin_mcp_ui import card_html
-from devharness_controlled.native_runtime import NativeRuntimeError
+from devharness_controlled.native_runtime import LocalDocker, NativeRuntimeError
 
 
 def _new_control(tmp_path: Path) -> tuple[ControlPlane, Path, Path]:
@@ -838,14 +838,22 @@ def test_mounted_oci_start_container_captures_state_and_stderr_on_nonzero_exit(
     }
     inspect_calls = {"n": 0}
 
-    class FakeRuntime:
-        def _call(self, args, **_kw):
-            if args[:2] == ["start", "--attach"]:
-                raise NativeRuntimeError(
-                    "Docker start failed: Traceback (most recent call last):\n"
-                    "ValueError: missing required count layer\n"
-                )
-            raise AssertionError(f"Unexpected call: {args}")
+    docker = object.__new__(LocalDocker)
+    docker.executable = "docker"
+    docker.endpoint = "unix:///test-daemon"
+    docker.client_config = None
+    docker.env = {}
+
+    def attach(command, **kwargs):
+        assert command[-3:] == ["start", "--attach", cid]
+        stderr = b"old startup banner\n" + b"warning: fallback used\n" * 70_000
+        stderr += (
+            b"Traceback (most recent call last):\n"
+            b"ValueError: missing required count layer\n"
+        )
+        return SimpleNamespace(stderr=io.BytesIO(stderr), wait=lambda **kwargs: 1)
+
+    monkeypatch.setattr(subprocess, "Popen", attach)
 
     def fake_owned(_runtime, _name, _image, _sha, _cid):
         inspect_calls["n"] += 1
@@ -866,7 +874,7 @@ def test_mounted_oci_start_container_captures_state_and_stderr_on_nonzero_exit(
     failure_info: dict = {}
     with pytest.raises(NativeRuntimeError):
         oci._start_container(
-            FakeRuntime(),
+            docker,
             stage,
             intent,
             cid,
@@ -877,6 +885,7 @@ def test_mounted_oci_start_container_captures_state_and_stderr_on_nonzero_exit(
     assert failure_info["state"]["ExitCode"] == 1
     assert failure_info["state"]["OOMKilled"] is False
     assert "ValueError: missing required count layer" in failure_info["stderr_tail"]
+    assert "old startup banner" not in failure_info["stderr_tail"]
     assert failure_info["memory_limit_mb"] == 2048
 
 

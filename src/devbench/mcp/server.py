@@ -117,7 +117,9 @@ _DESCRIPTIONS = {
         "Read queue state, progress and checkpoint availability for one run."
     ),
     "get_run_receipt": (
-        "Verify the terminal receipt, evidence limits and figure-to- sidecar bindings."
+        "Verify a terminal receipt and figure bindings. Request one PNG with "
+        "include_figure_preview and an optional figure_index or figure_port. "
+        "Page the complete output map with output_offset and output_limit."
     ),
     "manage_research_aim": (
         "Read or revise an aim, branch, review, literature binding or research package."
@@ -133,11 +135,17 @@ _DESCRIPTIONS = {
 
 
 def _packet(data, error=False):
-    return mt.CallToolResult(
-        isError=error,
-        structuredContent=data,
-        content=[mt.TextContent(type="text", text=canonical(data).decode())],
-    )
+    content: list[mt.ContentBlock] = [
+        mt.TextContent(type="text", text=canonical(data).decode())
+    ]
+    preview = data.get("figure_preview")
+    prefix = "data:image/png;base64,"
+    if not error and isinstance(preview, str) and preview.startswith(prefix):
+        content.append(
+            mt.ImageContent(type="image", mimeType="image/png",
+                            data=preview[len(prefix):])
+        )
+    return mt.CallToolResult(isError=error, structuredContent=data, content=content)
 
 
 def _error(ctx, category, args=None, diagnostics=None, reason=None, remediation=None):

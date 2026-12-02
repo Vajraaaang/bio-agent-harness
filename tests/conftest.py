@@ -65,6 +65,17 @@ def workspace_tmp_path(pytestconfig):
         yield path
 
 
+@pytest.fixture
+def local_tier2_python(control):
+    """Select an installed, registered Python image for real stdlib-only scripts."""
+    from devbench.mcp.runtime import available_images
+
+    for image in available_images(control, backend="docker"):
+        if "tier2_python" in image["capabilities"]:
+            return image["image_id"]
+    pytest.skip("No registered Tier 2 Python Docker image available")
+
+
 @pytest.fixture(scope="module")
 def module_workspace_tmp_path(pytestconfig):
     with _workspace(pytestconfig) as path:

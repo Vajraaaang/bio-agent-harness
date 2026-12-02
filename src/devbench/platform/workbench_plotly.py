@@ -19,6 +19,7 @@ _MAX_CUSTOM_BYTES = 4_000_000
 _MAX_ANNOTATIONS = 64
 _MAX_SHAPES = 64
 _MAX_COLORSCALE_STOPS = 256
+_BOX_QUANTILES = ("lowerfence", "q1", "median", "q3", "upperfence")
 _STAGES = ("e09", "e10", "e11")
 _COLORS = {"Neuroblast": "#147f8e", "Neuron": "#ac3f2d"}
 _BUNDLE_BYTES = 5_185_335
@@ -825,6 +826,21 @@ def _validate_shared_trace_fields(trace: dict[str, Any], kind: str) -> None:
         raise ValueError("Unsupported Plotly trace mode")
 
 
+def _validate_box_quantiles(trace: dict, count: int) -> None:
+    if not any(key in trace for key in _BOX_QUANTILES):
+        return
+    if trace.get("y") is not None or trace.get("orientation", "v") != "v":
+        raise ValueError("Precomputed Plotly boxes require a categorical x axis")
+    arrays = [trace.get(key) for key in _BOX_QUANTILES]
+    if not all(
+        isinstance(a, list) and len(a) == count and all(map(_number, a))
+        for a in arrays
+    ):
+        raise ValueError("Invalid precomputed Plotly box quantiles")
+    if any(list(q) != sorted(q) for q in zip(*arrays, strict=True)):
+        raise ValueError("Precomputed Plotly box quantiles must be ordered")
+
+
 def _trace_points(trace: Any) -> int:
     if type(trace) is not dict:
         raise ValueError("Plotly trace must be an object")
@@ -941,6 +957,7 @@ def _trace_points(trace: Any) -> int:
             "spanmode",
             "width",
         }
+        allowed = allowed.union({"box": _BOX_QUANTILES}.get(kind, ()))
         if not trace.keys() <= allowed:
             raise ValueError(f"Unsupported Plotly {kind} trace field")
         x, y = trace.get("x"), trace.get("y")
@@ -960,6 +977,7 @@ def _trace_points(trace: Any) -> int:
         else:
             assert isinstance(x, list)
             n = len(x)
+        _validate_box_quantiles(trace, n)
         if "orientation" in trace and trace["orientation"] not in ("v", "h"):
             raise ValueError("Invalid Plotly orientation")
         if "marker" in trace and not _valid_marker(trace["marker"], expected_len=n):

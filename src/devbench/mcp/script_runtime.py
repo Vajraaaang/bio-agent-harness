@@ -9,7 +9,7 @@ import shutil
 import stat
 import subprocess
 import time
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from uuid import uuid4
 
@@ -512,16 +512,33 @@ def isolated(jobs, plan, stage, *, rid=None):
             _write_record(stage.parent / oci._RECOVERED, cleanup)
 
 
+@contextmanager
 def inspect_isolation(jobs, plan):
     # A no-start probe observes actual daemon configuration before auto-approval.
     # The worker independently checks its data-bearing container before start.
     stage = _stage(
         jobs.workspace / ".devbench-daemon" / "policy-probes" / uuid4().hex / "stage"
     )
-    try:
-        return isolated(jobs, plan, stage)
-    except (ValueError, RuntimeError, OSError):
-        return None
+    attempt = stage.parent
+    with ExitStack() as cleanup:
+        fd = os.open(attempt.parent, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+        cleanup.callback(os.close, fd)
+        identity = os.stat(attempt.name, dir_fd=fd, follow_symlinks=False)
+        try:
+            try:
+                observation = isolated(jobs, plan, stage)
+            except (ValueError, RuntimeError, OSError):
+                observation = None
+            yield observation
+        finally:
+            # Preserve evidence of uncertain removal and delete only our attempt.
+            if not os.path.samestat(identity, attempt.lstat()):
+                raise OperationBlocked("input_scope_violation")
+            proof = oci._optional_record(attempt, oci._RECOVERED)
+            if not (attempt / oci._INTENT).exists() or (
+                proof is not None and proof.get("cleanup_confirmed") is True
+            ):
+                shutil.rmtree(attempt.name, dir_fd=fd)
 
 
 def _stage_inputs(ctx, bindings, directory):

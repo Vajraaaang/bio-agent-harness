@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from uuid import uuid4
 
 from devbench.analysis.evidence_access import AccessPolicy, EvidenceBroker
@@ -79,6 +80,23 @@ def m4_exploratory_ancestry(db, roots):
             "USING(sha256) LIMIT 1",
         ).fetchone()
     )
+
+
+def unverified_count_ancestry(db, sha):
+    """An arbitrary script's new matrix needs an independent count-preserving record."""
+    return roots_query(
+        db, None, [sha],
+        """SELECT 1 FROM ancestry JOIN mcp_noncount_roots USING(sha256)
+        UNION ALL SELECT 1 FROM ancestry JOIN mcp_artifacts a USING(sha256)
+        WHERE a.producer_step_id IS NOT NULL
+        AND json_extract(a.detail_json,'$.execution_lane')='tier2_exploratory'
+        AND (json_extract(a.ref_json,'$.kind') IN ('expression_matrix','embedding')
+             OR json_extract(a.ref_json,'$.format')='h5ad')
+        AND json_extract(a.detail_json,'$.count_1_verified') IS NOT 1
+        AND NOT EXISTS (SELECT 1 FROM json_each(a.detail_json,'$.parent_sha256s') p
+                        WHERE p.value=a.sha256)
+        LIMIT 1""",
+    ).fetchone() is not None
 
 
 def guarded_digest(db, sid, digests):
@@ -257,6 +275,7 @@ class ControlPlane:
         self.jobs = plugin.jobs
         self.workspace = self.jobs.workspace
         self.input_root = plugin.input_root
+        self.replay_output_root: Path | None = None
         self.supervisor = supervisor
         self.config = config or {}
         self.offline_only = self.config.get("offline_only", False)
@@ -313,14 +332,8 @@ class ControlPlane:
             ],
             db=db,
         )
-        if (
-            record["detail"].get("count_1_verified")
-            and roots_query(
-                db,
-                None,
-                [record["ref"]["sha256"]],
-                "SELECT 1 FROM ancestry JOIN mcp_noncount_roots USING(sha256) LIMIT 1",
-            ).fetchone()
+        if record["detail"].get("count_1_verified") and unverified_count_ancestry(
+            db, record["ref"]["sha256"]
         ):
             record["detail"]["count_1_verified"] = False
         if roots_query(

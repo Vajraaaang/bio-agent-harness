@@ -704,12 +704,20 @@ def freeze_analysis_plan(ctx, args):
         if script or plan["epistemic_purpose"] == "confirmatory"
         else "none"
     )
-    if script and not private and getattr(ctx.supervisor, "policy_sha256", None):
+    if (
+        script
+        and not private
+        and approval.auto_candidate(plan)
+        and approval.active_policy_digest(
+            ctx.workspace, getattr(ctx.supervisor, "policy_sha256", None)
+        )
+    ):
+        required = "policy_check_at_submission"
         warnings.append(
             "Automatic approval requires verified OCI isolation at submission."
         )
     handoff = ctx.handoff(plan["session_id"], private=private)
-    if not private and required != "none":
+    if not private and required == "codex_native":
         handoff["launch_hint"] = shlex.join(
             [
                 "devbench",

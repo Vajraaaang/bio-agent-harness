@@ -482,6 +482,7 @@ def test_completed_control_plane_run_serves_receipt_png_plotly_package_and_fails
             fig = rcpt["figures"][0]
             assert fig["title"] == "Expression Summary Plot"
             assert fig["sha256"] == run_info["png_sha256"]
+            assert (fig["figure_index"], fig["figure_port"]) == (0, "figure")
             assert fig["plotly_path"] is not None
             assert fig["table_index"] == 0
 
@@ -589,6 +590,24 @@ def test_private_control_plane_session_fails_closed_online_and_works_offline(
                 f"{run_info['run_id']}/{run_info['png_sha256']}.png"
             )
             assert call(port, fig_url)[0] == 403
+            from devbench.platform.workbench_receipt_plots import sidecar_plotly_figure
+
+            sidecar = json.loads(run_info["sidecar_path"].read_bytes())
+            plot = sidecar_plotly_figure(sidecar)
+            plot_url = (
+                f"/api/scientific/adaptive/{sid}/receipt-plot/"
+                f"{run_info['run_id']}/0/{digest(plot)}/plotly"
+            )
+            assert call(port, plot_url)[0] == 403
+            protected = dispatch(ctx, "get_run_receipt", {
+                "session_id": sid, "run_id": run_info["run_id"],
+                "include_figure_preview": True, "figure_port": "figure",
+            })
+            assert protected.isError
+            assert protected.structuredContent["category"] == (
+                "private_data_local_studio_only"
+            )
+            assert "figure_preview" not in protected.structuredContent
             # Private approval via online /api/approve is blocked.
             status, body, _ = call(
                 port,
@@ -621,11 +640,21 @@ def test_private_control_plane_session_fails_closed_online_and_works_offline(
             # With an external evidence_delivery attached, private session STILL fails closed!
             from devbench.platform.control_plane_studio import (
                 control_plane_adaptive_view,
+                control_plane_figure_png,
+                control_plane_receipt_plotly,
             )
 
             offline_app.evidence_delivery = SimpleNamespace(context_id="external")
             with pytest.raises(PermissionError):
                 control_plane_adaptive_view(offline_app, sid)
+            with pytest.raises(PermissionError):
+                control_plane_figure_png(
+                    offline_app, sid, run_info["run_id"], fig["sha256"]
+                )
+            with pytest.raises(PermissionError):
+                control_plane_receipt_plotly(
+                    offline_app, sid, run_info["run_id"], 0, digest(plot)
+                )
     finally:
         offline_app.close()
 
@@ -929,6 +958,7 @@ planState.receipt = {
   outputs: {figure: {artifact_id: '2'.repeat(32), kind: 'figure', format: 'png', sha256: figSha, size_bytes: 120}},
   figures: [{
     title: 'Expression Summary Plot',
+    host_rendered: true,
     sha256: figSha,
     sidecar_sha256: '9'.repeat(64),
     download_path: figUrl,

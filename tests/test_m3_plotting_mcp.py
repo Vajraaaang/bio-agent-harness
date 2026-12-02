@@ -1092,7 +1092,7 @@ def test_get_run_receipt_high_entropy_png_preview_fits_packet_budget(
     )
     assert packet_bytes <= PAYLOAD_BYTES - 128
 
-    # Huge summary_tables leaving insufficient room must drop figure_preview cleanly
+    # Refit the selected PNG once oversized summary tables have been compacted.
     rid_big = "d" * 32
     plan_obj_big = {**plan_obj, "plan_id": "q" * 32, "objective": "big summary"}
     plan_id_big, plan_sha_big = ctx.jobs.freeze(plan_obj_big)
@@ -1154,7 +1154,8 @@ def test_get_run_receipt_high_entropy_png_preview_fits_packet_budget(
     got_big = receipts.get_run_receipt(
         ctx, {"session_id": sid, "run_id": rid_big, "include_figure_preview": True}
     )
-    assert "figure_preview" not in got_big or got_big["figure_preview"] is None
+    assert got_big["projection_truncated"]
+    assert got_big["figure_preview"].startswith("data:image/png;base64,")
     assert (
         len(_packet(got_big).model_dump_json(by_alias=True, exclude_none=True).encode())
         <= PAYLOAD_BYTES - 128

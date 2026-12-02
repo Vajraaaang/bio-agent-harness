@@ -1,6 +1,6 @@
 # DevHarness agent plugin
 
-DevHarness 0.3.0 connects a local client to the workspace daemon through the
+DevHarness 0.4.0 connects a local client to the workspace daemon through the
 `devbench mcp` STDIO shim. The configured plugin contains eight research skills
 and exposes 13 control-plane tools.
 

@@ -521,7 +521,7 @@ class LocalDocker:
             "Docker "
             + arguments[0]
             + " failed: "
-            + result.stderr.decode("utf-8", "replace")[:3000],
+            + result.stderr[-3000:].decode("utf-8", "replace"),
         )
         return (
             json.loads(result.stdout)

@@ -13,3 +13,5 @@ Identify capture, donor, chemistry, sequencing reference and assay. Preserve raw
 - Compare an unintegrated baseline and candidate integrations under the same feature and cell selection. Use scib-metrics to assess both batch mixing and biological conservation within comparable cell types. Inspect donor-level effects, rare type retention and stability. When batch and condition coincide, integrated proximity cannot establish an adjusted condition effect.
 
 Discover available implementations with `list_kernels_and_methods`. Bind the selected cell set, parameters, diagnostic plots and alternatives to a receipt. Keep inference on an eligible measurement layer.
+
+Use the governed loop in `rna-research-core` to test whether differential retention could explain a cell-state pattern. In E2, save a filtered H5AD, a stacked bar of retained composition and a box or quantile violin of complexity. Read the receipt images and query retention numerators and denominators. Bind the filtered artifact to the embedding or marker step. Fork an E3 branch with an alternative exclusion threshold and report which captures and rare populations change in the final package.

@@ -243,6 +243,8 @@ def _render_exploratory_figures(outputs, files, sidecar_ports, rid, plan, tables
 
 
 def _script(ctx, jobs, rid, plan, bindings, directory):
+    from .exploratory_statistics import verify_withheld_statistics
+
     outputs = run_script(ctx, jobs, rid, plan, bindings, directory)
     files = _declarations(plan["exploratory_code"]["expected_outputs"], outputs)
     _check_expected_outputs(files, outputs)
@@ -258,6 +260,7 @@ def _script(ctx, jobs, rid, plan, bindings, directory):
         plan.get("epistemic_purpose") == "exploratory" or plan.get("exploratory_only")
     )
     for port, spec in files.items():
+        verify_withheld_statistics(spec["path"], spec["format"])
         if spec["kind"] != "plot_sidecar":
             continue
         _verify_script_sidecar(port, spec, exploratory=exploratory)
@@ -374,6 +377,23 @@ def _units(plan):
             yield f"{i}-{key}", unit
 
 
+def _verify_h5ad_output(path, sha, port):
+    from devbench.core.hdf5_custody import validate_h5ad_custody
+
+    try:
+        validate_h5ad_custody(path, expected_sha256=sha)
+    except (OSError, ValueError) as exc:
+        raise OperationBlocked(
+            "scientific_refusal",
+            diagnostics=make_diagnostics(
+                error_code="scientific_refusal",
+                failure_kind="output_contract_violation",
+                summary=f"H5AD output '{port}' failed structural validation.",
+                remediation="Write a self-contained H5AD with local X, obs and var.",
+            ),
+        ) from exc
+
+
 def _collect(directory, files, prefix):
     from .schemas import ARTIFACT, StrictValidator
 
@@ -405,6 +425,8 @@ def _collect(directory, files, prefix):
                 ),
             )
         sha = hash_bounded_file(path, _MAX_FILE)
+        if spec["format"] == "h5ad":
+            _verify_h5ad_output(path, sha, port)
         ref = {
             "artifact_id": "a-" + sha,
             "sha256": sha,

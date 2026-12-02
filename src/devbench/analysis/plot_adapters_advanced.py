@@ -192,18 +192,25 @@ def _enrichment_context(data: dict, retained: int) -> tuple[dict, dict, dict, di
                 "membership_complete": None, "membership_source_id": None, **deepcopy(data["universe"])}
     supplied = {} if data.get("provenance") is None else data["provenance"]
     require_fields(supplied, [], _PROVENANCE_FIELDS)
-    provenance = {field: None for field in _PROVENANCE_FIELDS}
+    provenance: dict[str, object] = dict.fromkeys(_PROVENANCE_FIELDS)
     provenance.update(deepcopy(supplied))
-    database = {} if provenance["database"] is None else provenance["database"]
-    require_fields(database, [], ["name", "version"])
-    provenance["database"] = {"name": None, "version": None, **database}
-    for field in ("name", "version"):
-        if provenance["database"][field] is not None:
-            _text(provenance["database"][field], f"database {field}")
+    database = require_fields(
+        {} if provenance["database"] is None else provenance["database"],
+        [], ["name", "version"],
+    )
+    db = {
+        field: _text(database[field], f"database {field}")
+        if database.get(field) is not None else None
+        for field in ("name", "version")
+    }
+    provenance["database"] = db
     for field in set(_PROVENANCE_FIELDS) - {"database", "reference_validation", "excluded_reference_genes"}:
         if provenance[field] is not None:
             _text(provenance[field], f"provenance {field}")
-    if provenance["reference_sha256"] is not None and not re.fullmatch(r"[0-9a-fA-F]{64}", provenance["reference_sha256"]):
+    reference_sha = provenance["reference_sha256"]
+    if isinstance(reference_sha, str) and not re.fullmatch(
+        r"[0-9a-fA-F]{64}", reference_sha
+    ):
         raise ValueError("saved reference_sha256 must be a SHA-256 hex digest")
     excluded = provenance["excluded_reference_genes"]
     if isinstance(excluded, list):
@@ -239,7 +246,6 @@ def _enrichment_context(data: dict, retained: int) -> tuple[dict, dict, dict, di
     summary = {k: v for k, v in universe.items() if k != "member_ids"}
     summary.update(member_ids_source_key=context["key"], member_ids_retained=len(universe["member_ids"]) if universe["member_ids"] is not None else None)
     membership = "unassessed" if universe["member_ids"] is None else ("complete" if universe["membership_complete"] else ("partial" if universe["membership_complete"] is False else "completeness unassessed"))
-    db = provenance["database"]
     annotations = [f"Tested universe {identity}: {size} {universe['unit'] or '(unit unassessed)'}; membership {membership}; source {universe['membership_source_id'] or 'unassessed'}.",
                    f"Species: {provenance['species'] or 'unassessed'}; database: {db['name'] or 'unassessed'}; version: {db['version'] or 'unassessed'}.",
                    f"Background definition: {provenance['background_definition'] or 'unassessed'}; evidence scope: {provenance['evidence_type'] or 'unassessed'}.",
@@ -357,7 +363,7 @@ def _infer_biological_unit_count(cap: str, data: dict, rows: list[dict]) -> int:
         return 0
     if isinstance(data.get("n_donors"), int):
         return data["n_donors"]
-    units = set()
+    units: set[str] = set()
     if isinstance(data.get("biological_units"), dict):
         units.update(str(v) for v in data["biological_units"].values() if v)
     for r in rows:
@@ -575,7 +581,9 @@ def _temporal(cap: str, data: dict) -> list[dict]:
     elif data["input_scale"] not in {"continuous", "normalized"}:
         raise ValueError("Gaussian spline requires continuous/normalized input without count conversion")
     interval = data.get("interval")
-    interval_metadata = {"method": None, "scope": None, "selection_conditional": None}
+    interval_metadata: dict[str, str | bool | None] = {
+        "method": None, "scope": None, "selection_conditional": None,
+    }
     if interval is not None:
         require_fields(interval, ["kind", "level"], interval_metadata)
         if interval["kind"] not in {"confidence", "credible"}:
@@ -621,7 +629,7 @@ def _temporal(cap: str, data: dict) -> list[dict]:
         if not interval_reason:
             low = _num(record["lower"], "interval lower", 0 if family == "negative_binomial" else None)
             high = _num(record["upper"], "interval upper", 0 if family == "negative_binomial" else None)
-            if not low <= y <= high:
+            if y is None or not low <= y <= high:
                 raise ValueError("saved interval does not contain fitted value")
         group = record.get("group", "saved fit")
         r = _r(record, None if reason else x, y, kind="gene", group=group, prefix="fit", reason=reason,
@@ -811,7 +819,8 @@ def _graph(cap: str, data: dict) -> list[dict]:
     supplied = ["x" in n or "y" in n for n in nodes]
     if any(supplied) and not all(supplied):
         raise ValueError("supply positions for every node or use the declared schematic layout")
-    slots, rows, lookup = defaultdict(int), [], {}
+    slots: defaultdict[int, int] = defaultdict(int)
+    rows, lookup = [], {}
     for node in nodes:
         if "sample_count" in node:
             _int(node["sample_count"], "lineage sample count")
@@ -936,14 +945,21 @@ def _regulatory(cap: str, data: dict) -> list[dict]:
         rows.append(r)
         if not reason:
             prepared.append((r, a, b, association, value, curated, motif_hit))
-    ridge_max = max((abs(v) for _, _, _, kind, v, _, _ in prepared if kind == "ridge_association"), default=0) or 1
+    ridge_max = max(
+        (abs(v) for _, _, _, kind, v, _, _ in prepared
+         if kind == "ridge_association" and v is not None),
+        default=0,
+    ) or 1
+    width: float
     for r, a, b, association, value, curated, motif_hit in prepared:
-        if association == "ridge_association":
-            stroke, width, group = (OKABE_ITO[2] if value >= 0 else OKABE_ITO[3]), 1 + 3 * abs(value) / ridge_max, "ridge association"
-        elif association == "correlation":
-            stroke, width, group = (OKABE_ITO[0] if value >= 0 else OKABE_ITO[5]), 1 + 3 * abs(value), "correlation association"
-        else:
+        if value is None:
             stroke, width, group = NEUTRAL_SLATE, 1, "curated/motif evidence"
+        elif association == "ridge_association":
+            stroke = OKABE_ITO[2] if value >= 0 else OKABE_ITO[3]
+            width, group = 1 + 3 * abs(value) / ridge_max, "ridge association"
+        else:
+            stroke = OKABE_ITO[0] if value >= 0 else OKABE_ITO[5]
+            width, group = 1 + 3 * abs(value), "correlation association"
         style = {"stroke": stroke, "stroke_width": width, "dash": [] if curated is True else ([5, 3] if curated is False else [1, 3])}
         marks.append(_line(a, b, group=group,
                            keys=[r["key"], a["key"], b["key"]], style=style))
@@ -980,7 +996,12 @@ def _motif(cap: str, data: dict) -> list[dict]:
         score, reason = _q(record)
         reason = reason or _missing(record, ["fold_enrichment"])
         value = None if reason else _num(record["fold_enrichment"], "fold enrichment", 0)
-        if not reason and (bh == 0 or not math.isclose(value, (fh / fg) / (bh / bg), rel_tol=1e-6, abs_tol=1e-10)):
+        if value is not None and (
+            bh == 0
+            or not math.isclose(
+                value, (fh / fg) / (bh / bg), rel_tol=1e-6, abs_tol=1e-10
+            )
+        ):
             raise ValueError("saved motif fold enrichment must agree with explicit foreground/background fractions")
         r = _r(record, value, None if reason else float(i), kind="motif", reason=reason,
                details={**record, "universe_id": universe["id"], "universe_size": total,
@@ -1286,7 +1307,8 @@ def _sparkx_depth_panel(cap: str, data: dict) -> dict:
     records = data["sparkx_depth_diagnostic"]
     if not isinstance(records, list) or not records:
         raise ValueError("sparkx_depth_diagnostic must be a nonempty list")
-    rows, marks = [], []
+    rows = []
+    marks: list[dict[str, object]] = []
     confounded = 0
     for idx, rec in enumerate(records):
         require_fields(rec, ["gene_id", "unadjusted_q", "depth_conditioned_q"], ["id", "unadjusted_p", "depth_conditioned_p", "total_counts_correlation", "status", "reason"])
@@ -1391,7 +1413,7 @@ def _spatial(cap: str, data: dict) -> list[dict]:
                    kind="spot", group=section, reason=reason,
                    details={**record, "feature_id": data["feature_id"], "registration": registration, "coordinate_unit": data["coordinate_unit"]})
             rows.append(r)
-            if not reason:
+            if value is not None:
                 values.append(value)
                 valid_items.append((r, value))
         chosen = _stratified_subsample_indices(valid_items, lambda item: item[0]["group"])
@@ -1506,12 +1528,13 @@ def _splice(cap: str, data: dict) -> list[dict]:
         reason = _missing(record, ["count"])
         count = None if reason else _int(record["count"], "junction count")
         context = _track_context(record, metadata.get(record["track"], {}))
-        r = _r(record, None if reason else (start + end) / 2, None if reason else float(count),
+        r = _r(record, None if reason else (start + end) / 2,
+               None if count is None else float(count),
                kind="junction", group=record["track"], reason=reason,
                link={"kind": "sample", "id": context["sample_id"]} if context["sample_id"] is not None else None,
                details={**record, "track_metadata": context, "coordinate_unit": "bp"})
         rows.append(r)
-        if not reason:
+        if count is not None:
             span = end - start
             marks.append({"type": "arc", "points": [[start, 0], [start + span / 3, count * 4 / 3],
                           [end - span / 3, count * 4 / 3], [end, 0]], "keys": [r["key"]], "group": r["group"]})
@@ -1565,7 +1588,8 @@ def _perturbation(cap: str, data: dict) -> list[dict]:
     records = _records(data["observations"], "perturbation observations", "id biological_unit_id condition value")
     pairs = [(r["biological_unit_id"], r["condition"]) for r in records]
     _unique_values(pairs, "biological unit/condition must be unique; aggregate technical replicates upstream explicitly")
-    rows, marks, groups = [], [], defaultdict(dict)
+    rows, marks = [], []
+    groups: defaultdict[str, dict[str, dict[str, object]]] = defaultdict(dict)
     for record in records:
         unit = _text(record["biological_unit_id"], "biological unit")
         if record["condition"] not in conditions:
@@ -1602,7 +1626,7 @@ def _orthology(cap: str, data: dict) -> list[dict]:
     provenance_fields = ["source_id", "mapping_version", "source_namespace", "target_namespace", "method", "source_genome_build", "target_genome_build"]
     supplied_provenance = {} if data.get("mapping_provenance") is None else data["mapping_provenance"]
     require_fields(supplied_provenance, [], provenance_fields)
-    mapping_provenance = {field: None for field in provenance_fields}
+    mapping_provenance: dict[str, str | None] = dict.fromkeys(provenance_fields)
     for field, value in supplied_provenance.items():
         mapping_provenance[field] = None if value is None else _text(value, f"orthology {field}")
     mappings = _records(data["mappings"], "orthology mappings", "id source_gene target_gene relationship evidence")
@@ -1614,7 +1638,8 @@ def _orthology(cap: str, data: dict) -> list[dict]:
     _unique_values([(r["source_gene"], r["target_gene"]) for r in mappings], "orthology pairs must be unique")
     source_degree = Counter(m["source_gene"] for m in mappings)
     target_degree = Counter(m["target_gene"] for m in mappings)
-    rows, used = [], set()
+    rows = []
+    used: set[tuple[str, str]] = set()
     for mapping in mappings:
         _text(mapping["evidence"], "orthology mapping evidence")
         if mapping["relationship"] not in {"one_to_one", "one_to_many", "many_to_one", "many_to_many"}:
