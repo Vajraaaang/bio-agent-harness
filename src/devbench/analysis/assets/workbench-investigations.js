@@ -871,7 +871,7 @@
       const plan = controlPlanePlans().find(item => item?.plan_id === reviewed.plan_id &&
         item.plan_sha256 === reviewed.plan_sha256);
       if (view !== displayedView || projectReadOnly || submitting ||
-          plan?.status !== 'awaiting_review' || plan.can_approve !== true)
+          !['awaiting_review', 'awaiting_approval'].includes(plan?.status) || plan.can_approve !== true)
         throw new Error('Refresh Plan & run to review the current plan.');
       const expected = session, requestScope = scope;
       submitting = true;
@@ -891,7 +891,7 @@
       const plan = controlPlanePlans().find(item => item?.plan_id === reviewed.plan_id &&
         item.plan_sha256 === reviewed.plan_sha256);
       if (view !== displayedView || projectReadOnly || submitting ||
-          !['awaiting_review', 'approved'].includes(plan?.status) || plan.can_run !== true)
+          !['awaiting_review', 'awaiting_approval', 'approved'].includes(plan?.status) || plan.can_run !== true)
         throw new Error('Refresh Plan & run to review the current plan.');
       return launchReviewedPlan('/plugin-execute', plan);
     }
@@ -1315,7 +1315,15 @@
       if (session === next && readOnly === (options.readOnly === true) &&
           allowOfflineApproval === (options.allowOfflineApproval === true) &&
           projectReadOnly === nextProjectReadOnly &&
-          scope === (options.scope || null) && aimId === (options.aimId || null)) return;
+          scope === (options.scope || null) && aimId === (options.aimId || null)) {
+        if (options.initialView?.session_id === next && options.initialView !== view) {
+          generation++;
+          view = options.initialView;
+          render();
+          pollPluginWorkflows();
+        }
+        return;
+      }
       session = next;
       readOnly = options.readOnly === true;
       allowOfflineApproval = options.allowOfflineApproval === true;

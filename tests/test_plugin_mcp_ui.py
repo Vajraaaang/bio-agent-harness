@@ -142,6 +142,13 @@ deliver({method:'ui/notifications/tool-result', params:{structuredContent:{
   runtime:{oci_digest:'sha256:'+'e'.repeat(64)},
 }}});
 assert.ok(allText(footer).includes('execute_reviewed_plan'));
+
+// Error payload does not append approval instructions for a non-existent plan.
+deliver({method:'ui/notifications/tool-result', params:{structuredContent:{
+  error:'OperationBlocked', reason:'input_scope_violation',
+}}});
+assert.ok(!allText(footer).includes('Companion Studio'));
+assert.ok(!allText(footer).includes('execute_reviewed_plan'));
 """)
 
 
