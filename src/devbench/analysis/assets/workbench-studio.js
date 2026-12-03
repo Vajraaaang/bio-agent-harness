@@ -1652,10 +1652,10 @@
     if (typeof ref?.url !== 'string' || /\s/.test(ref.url)) return null;
     try {
       const url = new URL(ref.url);
-      if (url.username || url.password || url.search || url.hash) return null;
-      if (url.origin === 'https://doi.org' && citationDoi.test(ref.doi) &&
+      if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
+      if (url.host === 'doi.org' && citationDoi.test(ref.doi) &&
           decodeURIComponent(url.pathname.slice(1)) === ref.doi) return url.href;
-      if (citationPmid.test(ref.pmid) && url.href === `https://pubmed.ncbi.nlm.nih.gov/${ref.pmid}/`)
+      if (url.host === 'pubmed.ncbi.nlm.nih.gov' && citationPmid.test(ref.pmid) && url.pathname === '/' + ref.pmid + '/')
         return url.href;
     } catch (_) { /* A malformed identifier has no outgoing link. */ }
     return null;
