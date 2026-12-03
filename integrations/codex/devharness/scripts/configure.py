@@ -30,6 +30,7 @@ SKILL_NAMES = (
     "method-benchmarking-and-critic",
     "private-data-studio",
 )
+LITERATURE_PROVIDERS = ("europe_pmc", "pubmed", "crossref", "biorxiv", "medrxiv")
 # A configured copy contains its own snapshot and can be used independently.
 SKILL_ROOT = (
     PLUGIN_ROOT.parents[2] / ".agents" / "skills"
@@ -614,6 +615,43 @@ def _server_payloads(python, workspace, arguments, server_env):
     }
 
 
+def _mcp_arguments(
+    input_root,
+    workspace,
+    *,
+    image=None,
+    allow_external_input_files=False,
+    auto_approve_tier2_public=False,
+    literature_provider=None,
+):
+    if (
+        literature_provider is not None
+        and literature_provider not in LITERATURE_PROVIDERS
+    ):
+        raise ValueError(f"Unknown literature provider: {literature_provider}")
+    arguments = [
+        "-I",
+        "-B",
+        "-m",
+        "devbench.platform.cli",
+        "mcp",
+        "--input-root",
+        str(input_root),
+        "--workspace",
+        str(workspace),
+        "--no-auto-browser",
+    ]
+    if image:
+        arguments += ["--mounted-image-id", image]
+    if allow_external_input_files:
+        arguments.append("--allow-external-input-files")
+    if auto_approve_tier2_public:
+        arguments.append("--auto-approve-tier2-public")
+    if literature_provider is not None:
+        arguments += ["--literature-provider", literature_provider]
+    return arguments
+
+
 def configure(
     python,
     input_root,
@@ -626,6 +664,7 @@ def configure(
     write_marketplace=None,
     allow_external_input_files=False,
     auto_approve_tier2_public=False,
+    literature_provider=None,
     legacy_codex_manifest=True,
 ):
     python, input_root, workspace, output = _configuration_paths(
@@ -668,24 +707,14 @@ def configure(
             [input_root, workspace, PLUGIN_ROOT, SKILL_ROOT, *backend_paths],
         )
     payloads = _source_package(legacy=legacy_codex_manifest)
-    arguments = [
-        "-I",
-        "-B",
-        "-m",
-        "devbench.platform.cli",
-        "mcp",
-        "--input-root",
-        str(input_root),
-        "--workspace",
-        str(workspace),
-        "--no-auto-browser",
-    ]
-    if image:
-        arguments += ["--mounted-image-id", image]
-    if allow_external_input_files:
-        arguments.append("--allow-external-input-files")
-    if auto_approve_tier2_public:
-        arguments.append("--auto-approve-tier2-public")
+    arguments = _mcp_arguments(
+        input_root,
+        workspace,
+        image=image,
+        allow_external_input_files=allow_external_input_files,
+        auto_approve_tier2_public=auto_approve_tier2_public,
+        literature_provider=literature_provider,
+    )
     payloads.update(_server_payloads(python, workspace, arguments, server_env))
     result = {
         "format": "devharness.local-plugin-binding/1",
@@ -696,6 +725,7 @@ def configure(
         "runtime": info,
         "mounted_image_id": image,
         "auto_approve_tier2_public": auto_approve_tier2_public,
+        "literature_provider": literature_provider,
         "installed_into_codex": False,
         "scientific_execution_performed": False,
         "scope": "local_configuration",
@@ -748,6 +778,11 @@ def main():
             "offline Studio review. E5 fits require Gate 1 and explicit plan approval."
         ),
     )
+    parser.add_argument(
+        "--literature-provider",
+        choices=LITERATURE_PROVIDERS,
+        help="Allow public literature queries through this fixed host broker.",
+    )
     parser.add_argument("--no-legacy-codex-manifest", action="store_true")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--mirror-clients", metavar="claude,cursor,all")
@@ -780,6 +815,7 @@ def main():
                     write_marketplace=args.write_marketplace,
                     allow_external_input_files=args.allow_external_input_files,
                     auto_approve_tier2_public=args.auto_approve_tier2_public,
+                    literature_provider=args.literature_provider,
                     legacy_codex_manifest=not args.no_legacy_codex_manifest,
                 )
             )

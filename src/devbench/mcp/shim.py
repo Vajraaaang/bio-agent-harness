@@ -17,6 +17,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.shared.message import SessionMessage
 
 from devbench.daemon.ipc import MAX_FRAME, stdio_shim
+from devbench.mcp import LITERATURE_PROVIDERS
 
 from .elicitation import interactive_shim
 
@@ -244,6 +245,11 @@ def main(argv=None):
         "--auto-approve-tier2-public", action="store_true",
         help="Require the operator's public Tier 2 policy when starting or attaching.",
     )
+    parser.add_argument(
+        "--literature-provider",
+        choices=LITERATURE_PROVIDERS,
+        help="Allow public literature queries through this fixed host broker.",
+    )
     args = parser.parse_args(argv)
     try:
         return stdio_shim(
@@ -257,6 +263,10 @@ def main(argv=None):
             **(
                 {"auto_approve_tier2_public": True}
                 if args.auto_approve_tier2_public else {}
+            ),
+            **(
+                {"literature_provider": args.literature_provider}
+                if args.literature_provider else {}
             ),
         )
     except (OSError, ValueError, RuntimeError):

@@ -742,12 +742,14 @@ def test_partial_package_does_not_transition_e6_to_done_and_exploratory_complete
     assert partial_state["epistemic_aim_states"][0]["aim"]["epistemic_state"] == "E6"
     assert partial_state["epistemic_state"] != "DONE"
 
-    _call(control, sid, "build_research_package", spec={"outcome": "completed"})
+    # Omitting outcome auto-resolves to completed when every aim and gate is closed.
+    _call(control, sid, "build_research_package", spec={})
     done_state = dispatch(
         control, "list_investigation_state", {"session_id": sid}
     ).structuredContent
     assert done_state["epistemic_aim_states"][0]["aim"]["epistemic_state"] == "DONE"
     assert done_state["epistemic_state"] == "DONE"
+    _call(control, sid, "build_research_package", spec={"outcome": "completed"})
     assert run_info["run_id"]
 
 

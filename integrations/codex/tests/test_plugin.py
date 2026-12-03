@@ -711,3 +711,49 @@ def test_core_and_private_skills_enforce_unclassified_gate_and_exploratory_routi
         assert (output / "skills" / skill / "SKILL.md").read_bytes() == (
             CANONICAL / skill / "SKILL.md"
         ).read_bytes()
+
+
+def test_configured_server_propagates_literature_provider_over_stdio(paths):
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+
+    inputs, workspace, output = paths
+    binding = api().configure(
+        Path(sys.executable),
+        inputs,
+        workspace,
+        output,
+        auto_approve_tier2_public=True,
+        literature_provider="europe_pmc",
+    )
+    assert binding["literature_provider"] == "europe_pmc"
+    for manifest in ("mcp.json", ".mcp.json"):
+        args = _read(output / manifest)["mcpServers"]["devharness"]["args"]
+        assert "--auto-approve-tier2-public" in args
+        idx = args.index("--literature-provider")
+        assert args[idx + 1] == "europe_pmc"
+
+    server = _read(output / "mcp.json")["mcpServers"]["devharness"]
+    server = {
+        **server,
+        "command": str(output / server["command"]),
+        "cwd": str(output),
+    }
+
+    async def exercise():
+        async with (
+            stdio_client(StdioServerParameters(**server)) as (read, write),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            from devbench.daemon import ipc
+
+            owner = ipc.daemon_status(workspace)
+            assert owner["literature_provider"] == "europe_pmc"
+            assert owner["auto_approve_tier2_public"] is True
+            assert owner["offline_only"] is False
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        _stop_when_idle(workspace)

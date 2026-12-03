@@ -20,10 +20,11 @@ mkdir -p "$workspace"
 The plugin adds eight research skills and carries the configured server entry.
 For repeated public or synthetic exploratory analyses, we recommend the
 operator opt-in shown below. `--auto-approve-tier2-public` allows eligible L1
-Tier 2 probes to run in verified OCI containers with `--network none`.
-Omit the flag for per-plan approval, the default. Private and clinical work
-requires offline Studio review. E5 confirmatory fits require outcome-blind
-Gate 1 review and explicit operator approval for the exact plan.
+Tier 2 probes to run in verified OCI containers with `--network none`, and
+`--literature-provider europe_pmc` enables audited public citation lookup.
+Omit `--auto-approve-tier2-public` for per-plan approval, the default. Private
+and clinical work requires offline Studio review. E5 confirmatory fits require
+outcome-blind Gate 1 review and explicit operator approval for the exact plan.
 
 ```sh
 marketplace="$repo/results/mcp-local-marketplace"
@@ -32,6 +33,7 @@ mkdir -p "$marketplace"
   --python "$repo/.venv/bin/python" \
   --input-root "$input_root" --workspace "$workspace" \
   --auto-approve-tier2-public \
+  --literature-provider europe_pmc \
   --output "$marketplace/devharness" --write-marketplace "$marketplace"
 codex plugin marketplace add "$marketplace" --json
 codex plugin add devharness@devharness-local

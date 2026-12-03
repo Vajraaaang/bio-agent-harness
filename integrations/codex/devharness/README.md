@@ -28,6 +28,7 @@ Run `scripts/configure.py` with these bindings.
 - `--allow-external-input-files` opts into explicitly named external file bindings under the daemon's intake policy.
 - `--catalog-images` selects a registered image per frozen kernel.
 - We recommend `--auto-approve-tier2-public` for repeated public or synthetic Tier 2 exploration. This explicit workspace opt-in admits eligible L1 diagnostic and sensitivity runs after verified OCI isolation with `--network none`. Per-plan approval is the default. Private or clinical work requires local offline Studio review. E5 confirmatory fits require outcome-blind Gate 1 review and explicit operator approval of the exact plan. Restart an existing daemon with matching options before attaching.
+- `--literature-provider` optionally enables audited public literature queries through one fixed host broker (`europe_pmc`, `pubmed`, `crossref`, `biorxiv`, or `medrxiv`). Omit it for strictly offline workspaces.
 - `--write-marketplace` creates a local marketplace containing the configured copy.
 
 For a one-time batch in Studio, review the eligible frozen public or synthetic

@@ -478,12 +478,10 @@ def _adaptive_replay(db, life, releases, binaries, mounted_image):
     return index
 
 
-def _complete_sealed_aims(ctx, db, sid, flow, state, root, manifest):
-    """Transition closed E6 aims to DONE once a completed package is sealed."""
-    if manifest.get("outcome") != "completed" or not _has_table(
-        db, "aim_epistemic_state"
-    ):
-        return False
+def _completable_aim_rows(ctx, db, sid, flow, state):
+    """Return aim rows when every aim and review gate is closed for completion."""
+    if not _has_table(db, "aim_epistemic_state"):
+        return None
     rows = db.execute(
         "SELECT aim_id,aim_version,epistemic_state,claim_tier,disposition,"
         "ai_critic_verified,l3_corroboration_basis,invalidated_by_basis "
@@ -496,26 +494,48 @@ def _complete_sealed_aims(ctx, db, sid, flow, state, root, manifest):
         or row["disposition"] not in _CLOSED_DISPOSITIONS
         for row in rows
     ):
-        return False
+        return None
     review = ReviewHoldLifecycle(ctx.authority, sid).state(connection=db)
     if state.holds or any(
         hold.get("status") == "open" for hold in review["holds"].values()
     ):
-        return False
+        return None
     if _has_table(db, "mcp_holds") and db.execute(
         "SELECT 1 FROM mcp_holds WHERE session_id=? "
         "AND status IN ('pending','flagged') LIMIT 1",
         (sid,),
     ).fetchone():
-        return False
+        return None
     placeholders = ",".join("?" for _ in _ACTIVE_RUN_STATES)
     if _has_table(db, "scientific_daemon_runs") and db.execute(
         f"SELECT 1 FROM scientific_daemon_runs WHERE session_id=? "
         f"AND status IN ({placeholders}) LIMIT 1",
         (sid, *_ACTIVE_RUN_STATES),
     ).fetchone():
-        return False
+        return None
     if flow._pending(db, state):
+        return None
+    return rows
+
+
+def _resolve_outcome(ctx, db, sid, flow, state, spec, records):
+    if "outcome" in spec:
+        return spec["outcome"]
+    if _completable_aim_rows(ctx, db, sid, flow, state) is None:
+        return "partial"
+    try:
+        v2._closed({"outcome": "completed"}, records)
+    except OperationBlocked:
+        return "partial"
+    return "completed"
+
+
+def _complete_sealed_aims(ctx, db, sid, flow, state, root, manifest):
+    """Transition closed E6 aims to DONE once a completed package is sealed."""
+    if manifest.get("outcome") != "completed":
+        return False
+    rows = _completable_aim_rows(ctx, db, sid, flow, state)
+    if rows is None:
         return False
     e6_rows = [row for row in rows if row["epistemic_state"] == "E6"]
     for row in e6_rows:
@@ -691,7 +711,7 @@ def build(ctx, args, db):
             (a["question"] for a in aims["research_aims"]),
             "What did the retained investigation establish?",
         ),
-        "outcome": spec.get("outcome", "partial"),
+        "outcome": _resolve_outcome(ctx, db, sid, flow, state, spec, records),
         "external_large_artifacts": pointers,
         "negative_aim_families": _negative(
             aims["research_aims"], receipts, tables, binaries, external, releases

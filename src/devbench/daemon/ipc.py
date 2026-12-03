@@ -682,7 +682,11 @@ def start_daemon(
     # including after a concurrent operator start, checks the original request.
     launch_config = config
     if _mcp_bootstrap:
-        launch_offline = True if offline_only is None else offline_only
+        launch_offline = (
+            (not options.get("literature_provider"))
+            if offline_only is None
+            else offline_only
+        )
         launch_config = {
             **config,
             "offline_only": launch_offline,
