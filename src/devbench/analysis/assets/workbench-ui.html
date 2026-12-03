@@ -1568,7 +1568,7 @@
         const type=(response.headers.get('content-type')||'').split(';')[0];
         if(type!==media){await response.body.cancel();throw Error('The verified artifact has an unexpected type.');}
         const limit=(media==='text/csv'?32:8)*1024*1024;
-        const figure=/^\/api\/scientific\/adaptive\/[a-f0-9]{32}\/control-plane\/figure\/[a-f0-9]{32}\/[a-f0-9]{64}\.png$/.test(path);
+        const figure=/^\/api\/scientific\/adaptive\/[a-f0-9]{32}\/(?:control-plane\/figure\/[a-f0-9]{32}|package\/[a-f0-9]{64}\/figure\/[a-f0-9]{64})\/[a-f0-9]{64}\.png$/.test(path);
         if(figure && type==='image/png' && !response.headers.get('Content-Encoding')){
           // The verified local route caps the response and sends its exact length.
           // Chromium can report fully consumed manual PNG streams as canceled.

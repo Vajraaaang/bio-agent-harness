@@ -155,6 +155,7 @@ def _figures(ctx, db, receipts, binaries):
                     "image": image_path,
                     "numeric_sidecar": side_path,
                     "plot_state": state,
+                    "run_id": receipt["run_id"],
                     "image_sha256": pair["figure"].sha256,
                     "data_sha256": pair["numeric"].sha256,
                 }
@@ -457,6 +458,7 @@ def build(ctx, args, db):
         "package_mode",
         "benchmark_binding",
         "follow_up",
+        "report_sections",
     }:
         raise OperationBlocked("invalid_request")
     life = ThesisAimLifecycle(ctx.authority.ledger, sid)

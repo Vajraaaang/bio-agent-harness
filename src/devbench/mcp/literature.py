@@ -321,6 +321,7 @@ def _pubmed_record(raw, pmid):
         "pmid": pmid,
         "doi": doi,
         "title": raw.get("title"),
+        "pubdate": raw.get("pubdate"),
         "pubType": raw.get("pubtype"),
         "commentscorrections": raw.get("commentscorrections", []),
     }
@@ -400,6 +401,7 @@ def _crossref_record(row, *, exact=False):
     return {
         "doi": doi,
         "title": titles[0] if titles else "",
+        "published": row.get("published"),
         "notices": notices,
         "retraction_status": "retracted"
         if retracted
@@ -498,6 +500,24 @@ def _text(value):
         return ""
     cleaned = " ".join(value.split())[:512]
     return cleaned.replace(_BEGIN, "[delimiter]").replace(_END, "[delimiter]")
+
+
+def publication_year(row):
+    """Read only a source publication date, never an acquisition timestamp."""
+    keys = ("year", "pubYear", "pubdate", "firstPublicationDate", "publication_date")
+    if row.get("provider") in {"biorxiv", "medrxiv"}:
+        keys += ("date",)
+    for key in keys:
+        match = re.fullmatch(r"([1-9][0-9]{3})(?:[-/ ].*)?", str(row.get(key, "")))
+        if match:
+            return int(match[1])
+    published = row.get("published")
+    parts = published.get("date-parts") if isinstance(published, dict) else None
+    if isinstance(parts, list) and parts and isinstance(parts[0], list) and parts[0]:
+        year = parts[0][0]
+        if type(year) is int and 1000 <= year <= 9999:
+            return year
+    return None
 
 
 def _status(row):
@@ -610,10 +630,12 @@ def _normalize(row, now, *, replay):
     if not (pmid or doi):
         return None
     title = _text(row.get("title", ""))
+    year = publication_year(row)
     if not title and isinstance(row.get("untrusted_literature_data"), list):
         wrapped = row["untrusted_literature_data"]
         if len(wrapped) == 3 and isinstance(wrapped[1], dict):
             title = _text(wrapped[1].get("title", ""))
+            year = year or publication_year(wrapped[1])
     timestamp = (row.get("retrieved_at_utc") or now) if replay else now
     stamp = datetime.fromisoformat(timestamp)
     if stamp.tzinfo is None:
@@ -634,7 +656,9 @@ def _normalize(row, now, *, replay):
         else "daemon_provider_retrieval",
         "retraction_status": _status(row),
         "notices": _record_notices(row, doi, pmid),
-        "untrusted_literature_data": [_BEGIN, {"title": title}, _END],
+        "untrusted_literature_data": [
+            _BEGIN, {"title": title, **({"year": year} if year else {})}, _END
+        ],
     }
 
 
@@ -977,6 +1001,8 @@ def _crosscheck_dois(ctx, db, raw, captures):
                 raise OperationBlocked("runtime_prerequisite_missing") from None
             captures.append(body)
         audited = checks[doi]
+        if not publication_year(row) and audited.get("published"):
+            row["published"] = audited["published"]
         if _status(row) != "retracted":
             row["retraction_status"] = audited["retraction_status"]
         row["notices"] = [*row.get("notices", []), *audited["notices"]]
@@ -1177,7 +1203,7 @@ def _publications(db, sid, corpus, doc, frozen, groups, notices):
     return publications, blockers, statuses
 
 
-def literature_audit(db, sid, *, run_id=None, statuses_only=False):
+def literature_audit(db, sid, *, run_id=None, statuses_only=False, package=False):
     """Verify frozen comparisons against all subsequently observed notices."""
 
     audit = {
@@ -1234,6 +1260,7 @@ def literature_audit(db, sid, *, run_id=None, statuses_only=False):
             audit["snapshots"].append(
                 {
                     "snapshot_sha256": corpus,
+                    **({"source_snapshot": doc} if package else {}),
                     "phase": doc["phase"],
                     "basis_id": _basis_id(doc["phase"], corpus),
                     "evidence_binding": doc["evidence_binding"],

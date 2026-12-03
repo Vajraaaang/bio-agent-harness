@@ -372,6 +372,12 @@
 .studio-chart-negative { fill: var(--trend-2); }
 .studio-figure-preview { max-width: min(100%,700px); height: auto; border-radius: 8px; }
 .studio-retained-figure { display: block; width: 100%; height: auto; }
+.studio-report-figures { display: grid; gap: 14px; align-items: start; }
+.studio-report-figures.paired { grid-template-columns: repeat(auto-fit, minmax(min(100%, 22rem), 1fr)); }
+.studio-report-figures figure { min-width: 0; margin: 0; }
+.studio-report-figures figcaption { margin-block-start: 6px; overflow-wrap: anywhere; }
+.studio-report-references { margin: 0; padding-inline-start: 1.5rem; overflow-wrap: anywhere; }
+.studio-report-references li + li { margin-block-start: .4em; }
 @media (min-width: 861px) and (max-width: 1180px) {
   .inspector-close { display: none; }
 }

@@ -21,6 +21,12 @@ from devbench.engine.workflow_operations import OperationBlocked
 from devharness_core.provenance import hash_artifact
 from rna_kernels.canonical import canonical_json
 
+from .thesis_report import (
+    CITATION_NOTE,
+    audited_references,
+    bind_report_sections,
+    reference_lines,
+)
 from .thesis_synthesis_evidence import (
     MAX_ARTIFACT_BYTES,
     _probabilities,
@@ -185,6 +191,7 @@ MANIFEST_SCHEMA = {
         "negative_aim_families": {"type": "object"},
         "failed_attempts_preserved": {"type": "integer", "minimum": 0},
         "figures": {"type": "array"},
+        "report_sections": {"type": "array"},
         "unavailable_figures": {"type": "array"},
         "external_large_artifacts": {
             "type": "array",
@@ -380,14 +387,28 @@ def _show_findings(findings, aims, failed):
         )
 
 
+def _figure_link(figure):
+    state = _text(figure["plot_state"]["scientific_assessment"])
+    return (
+        f"- [Verified figure]({figure['image']}) and "
+        f"[numeric sidecar]({figure['numeric_sidecar']}). "
+        f"Scientific assessment is {state}."
+    )
+
+
 def _show_figures(manifest):
-    for figure in manifest["figures"]:
-        state = _text(figure["plot_state"]["scientific_assessment"])
-        yield (
-            f"- [Verified figure]({figure['image']}) and "
-            f"[numeric sidecar]({figure['numeric_sidecar']}). "
-            f"Scientific assessment is {state}."
-        )
+    by_path = {figure["image"]: figure for figure in manifest["figures"]}
+    sections = manifest.get("report_sections", [])
+    grouped = {ref["image"] for section in sections for ref in section["figures"]}
+    for path, figure in by_path.items():
+        if path not in grouped:
+            yield _figure_link(figure)
+    for section in sections:
+        yield ""
+        yield "### " + _text(section["title"])
+        yield ""
+        for ref in section["figures"]:
+            yield _figure_link(by_path[ref["image"]])
     if not manifest["figures"]:
         yield "No verified plot and numeric sidecar were recorded."
     for item in manifest["unavailable_figures"]:
@@ -405,7 +426,11 @@ def _show_conclusions(manifest, findings, literature):
     for item in findings.get("limitations", []):
         yield "- " + _text(item)
     if isinstance(literature, dict):
-        if literature.get("semantic_entailment_verified") is False:
+        if (
+            "report_sections" not in manifest
+            and literature.get("semantic_entailment_verified") is False
+        ):
+            # Pre-section v2 summaries are replayed byte for byte.
             yield (
                 "The literature audit records citation custody. "
                 "Semantic entailment remains unverified."
@@ -510,6 +535,9 @@ def _render(manifest, records):
             ),
         ]
     )
+    if "report_sections" in manifest:
+        references = audited_references(records[PATHS["literature_comparison_path"]])
+        lines.extend(reference_lines(references))
     return {
         name: ("\n".join(content) + "\n").encode()
         for name, content in (
@@ -763,6 +791,14 @@ def _validate(manifest, records, root, files, sources):
     ) or (summary["l3_corroboration_basis"] != "none") != (tier == 3):
         raise ValueError("Inconsistent thesis evidence tiers")
     _check_figures(manifest, root, files)
+    if "report_sections" in manifest:
+        sections = bind_report_sections(
+            records[PARAMETERS],
+            manifest["figures"],
+            records[PATHS["execution_dag_path"]],
+        )
+        if manifest["report_sections"] != sections:
+            raise ValueError("Report sections differ from the verified figure bindings")
     answer, status = _check_answer(manifest, root, files)
     _check_external(manifest, sources)
     _check_tables(manifest, records, root, files, sources, answer)
@@ -925,6 +961,23 @@ def verify_snapshot_package(
     }
 
 
+def package_readout(root, manifest, files, *, snapshot_lookup=None):
+    """Read the full, receipt-bound audit after verifying the package identity."""
+    if manifest.get("format") != FORMAT:
+        return {}, {}
+    name = PATHS["literature_comparison_path"]
+    raw = read_bounded_file(root / name, MAX_ARTIFACT_BYTES)
+    if _sha(raw) != files[name]:
+        raise ValueError("Research package literature audit changed")
+    literature = decode_receipt_json(raw)
+    references = audited_references(literature, snapshot_lookup)
+    return {
+        "report_sections": manifest.get("report_sections", []),
+        "references": references,
+        "citation_note": CITATION_NOTE if references else "",
+    }, literature
+
+
 def _store(stage, files, name, raw):
     if not _SAFE_PATH.fullmatch(name) or name == RECEIPT or len(files) >= MAX_FILES:
         raise ValueError("Invalid thesis package member")
@@ -1071,6 +1124,9 @@ def write_snapshot_package(
         "runtime": runtime,
         "failed_attempts_preserved": len(_failed(records)),
     }
+    manifest["report_sections"] = bind_report_sections(
+        records[PARAMETERS], manifest["figures"], records[PATHS["execution_dag_path"]]
+    )
     if records.keys() & artifacts.keys() or (
         {MANIFEST, RECEIPT, "summary.md", "methods.md"}
         & (records.keys() | artifacts.keys())

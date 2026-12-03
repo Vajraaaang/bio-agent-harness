@@ -182,6 +182,11 @@ def _publication_view(
                 "coverage",
             )
         },
+        **(
+            {"publication_date": snapshot["extraction"]["publication_date"]}
+            if (snapshot.get("extraction") or {}).get("publication_date")
+            else {}
+        ),
         "observed_notices": status.get("notices", []),
         "notice_receipt_basis": notices,
     }

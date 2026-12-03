@@ -932,10 +932,13 @@ def _evaluate_pending_plan(
 def _package_preview_member(
     resolved: Path, files: dict[str, Any], name: str
 ) -> str:
+    from devbench.analysis.thesis_package_v2 import MAX_INVENTORY_BYTES
+
     expected = files.get(name)
     if not expected or not (resolved / name).is_file():
         return ""
-    data = read_bounded_file(resolved / name, _PACKAGE_METADATA_LIMIT)
+    limit = MAX_INVENTORY_BYTES if name == "summary.md" else _PACKAGE_METADATA_LIMIT
+    data = read_bounded_file(resolved / name, limit)
     if hashlib.sha256(data).hexdigest() != expected:
         raise ValueError("Package member changed")
     return data[:_DOCUMENT_LIMIT].decode("utf-8", errors="ignore")
@@ -979,6 +982,39 @@ def _resolve_package_dir(workspace: Path, sid: str, root_sha: str) -> Path:
     return root
 
 
+def _package_report(db, sid, root_sha, root, manifest, files):
+    from devbench.analysis.thesis_package_v2 import package_readout
+    from devbench.mcp.literature import _workspace_private
+
+    def retained_snapshot(identity):
+        if not _has_table(db, "mcp_literature_snapshots"):
+            return None
+        row = db.execute(
+            "SELECT payload FROM mcp_literature_snapshots WHERE session_id=? AND "
+            "sha256=? AND length(CAST(payload AS BLOB))<=?",
+            (sid, identity, _MANIFEST_LIMIT),
+        ).fetchone()
+        return json.loads(row[0]) if row else None
+
+    readout, literature = package_readout(
+        root, manifest, files, snapshot_lookup=retained_snapshot
+    )
+    if literature.get("snapshots") and _workspace_private(db):
+        raise PermissionError("Literature metadata is withheld for this workspace")
+    if readout.get("report_sections") or readout.get("references"):
+        seal = db.execute(
+            "SELECT * FROM scientific_records WHERE lineage_id=? AND record_id=?",
+            (sid, "thesis-package-" + root_sha),
+        ).fetchone()
+        record = _row(seal)["record"] if seal is not None else {}
+        state = record.get("state", {})
+        if record.get("event") != "thesis_package_sealed" or (
+            state.get("root_sha256"), state.get("ledger_revision")
+        ) != (root_sha, manifest.get("ledger_revision")):
+            raise OperationBlocked("thesis_package_integrity_unverified")
+    return readout, literature
+
+
 def _verify_v2_package_root(
     app: Any, db: sqlite3.Connection, sid: str, root_sha: str
 ) -> tuple[Path, dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any] | None]:
@@ -1013,9 +1049,10 @@ def _verify_v2_package_root(
     if pkg_privacy is not None and pkg_privacy not in _PUBLIC:
         _require_studio_access(app, is_private=True)
     inventory_doc = _package_inventory_doc(root, manifest, files)
+    readout, literature = _package_report(db, sid, root_sha, root, manifest, files)
     direct_digests = {
         root_sha,
-        *studio_evidence_digests((manifest, files, inventory_doc)),
+        *studio_evidence_digests((manifest, files, inventory_doc, literature)),
     }
     ancestor_hashes = {
         item[0]
@@ -1029,7 +1066,7 @@ def _verify_v2_package_root(
         raise PermissionError("Research package references protected evidence")
     check_embargo(db, identities)
     _check_foreign_embargo(app, identities)
-    return root, verified, manifest, files, inventory_doc
+    return root, {**verified, "report": readout}, manifest, files, inventory_doc
 
 
 def _package_original_inputs(
@@ -1083,12 +1120,39 @@ def _verify_single_v2_package(
     adaptive_root = manifest.get("adaptive_root_sha256") or (
         manifest.get("execution_dag") or {}
     ).get("adaptive_root_sha256")
+    report = verified["report"]
+    if report.get("references") or report.get("report_sections"):
+        from devbench.engine.epistemic_graph import invalidation_record
+
+        if invalidation_record(db, sid, "artifact", "thesis-package-" + root_sha):
+            report.update(
+                references=[], citation_note="",
+                report_status_note=(
+                    "A later evidence update invalidated a claim in this package. "
+                    "The download preserves the report as it was sealed."
+                ),
+            )
+    if report.get("report_sections"):
+        def present(figure):
+            path = resolved / figure["image"]
+            if path.suffix != ".png" or path.stat().st_size > _PNG_LIMIT:
+                return figure
+            return {**figure, "download_path": (
+                f"/api/scientific/adaptive/{sid}/package/{root_sha}/figure/"
+                f"{figure['image_sha256']}/{figure['data_sha256']}.png"
+            )}
+
+        report["report_sections"] = [
+            {**section, "figures": [present(f) for f in section["figures"]]}
+            for section in report["report_sections"]
+        ]
     return {
         "package_id": root_sha,
         "root_sha256": root_sha,
         "outcome": manifest.get("outcome", "partial"),
         "created_at": datetime.fromtimestamp(resolved.stat().st_mtime, UTC).isoformat(),
         "summary_md": _package_preview_member(resolved, files, "summary.md"),
+        **report,
         "methods_md": _package_preview_member(resolved, files, "methods.md"),
         "replay_script": _package_preview_member(
             resolved, files, "replay_bundle/replay.py"
@@ -2078,3 +2142,45 @@ def control_plane_package_archive(
 
     pkg_root = ledger._read(verify)
     return _archive(pkg_root, root_sha256)
+
+
+def control_plane_package_figure(
+    app: Any, sid: str, root_sha: str, image_sha: str, data_sha: str
+) -> tuple[bytes, bool]:
+    """Serve a section's exact PNG without depending on the current run-list page."""
+    if not _SESSION_ID.fullmatch(sid) or not all(
+        _SHA.fullmatch(value) for value in (root_sha, image_sha, data_sha)
+    ):
+        raise KeyError("Unknown package figure")
+    ledger = _open_readonly_ledger(app)
+    if ledger is None:
+        raise KeyError("Unknown package figure")
+
+    def load(db):
+        _, is_private = _session_privacy(db, app.workspace, sid, (image_sha, data_sha))
+        _require_studio_access(app, is_private=is_private)
+        try:
+            root, _, manifest, _, _ = _verify_v2_package_root(app, db, sid, root_sha)
+        except FileNotFoundError as error:
+            raise KeyError("Unknown package figure") from error
+        local = is_private or manifest.get("privacy_floor") not in _PUBLIC
+        for section in manifest.get("report_sections", []):
+            for figure in section["figures"]:
+                if (
+                    figure["image_sha256"] == image_sha
+                    and figure["data_sha256"] == data_sha
+                    and figure["image"].endswith(".png")
+                ):
+                    if not local:
+                        _check_broker_source(ledger, db, sid, image_sha)
+                        _check_broker_source(ledger, db, sid, data_sha)
+                    raw = read_bounded_file(root / figure["image"], _PNG_LIMIT)
+                    if (
+                        hashlib.sha256(raw).hexdigest() != image_sha
+                        or not raw.startswith(_PNG_MAGIC)
+                    ):
+                        raise OperationBlocked("verified_receipt_unavailable")
+                    return raw, local
+        raise KeyError("Unknown package figure")
+
+    return ledger._read(load)

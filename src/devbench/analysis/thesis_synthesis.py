@@ -1123,7 +1123,7 @@ def _v2_snapshot(db, workflow, state, aims):
         "benchmarks": events,
         "tables": tables,
         "forensic_fields": list(forensic.values()),
-        "literature_audit": literature_audit(db, sid),
+        "literature_audit": literature_audit(db, sid, package=True),
         "basis": state.basis,
     }
 

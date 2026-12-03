@@ -66,6 +66,23 @@ def default(schema, value):
     return {**schema, "default": value}
 
 
+REPORT_SECTIONS = array(
+    obj(
+        {
+            "title": string(240),
+            "figure_refs": {
+                **array(
+                    obj({"run_id": SESSION, "image_sha256": SHA, "data_sha256": SHA}),
+                    20, 1,
+                ),
+                "uniqueItems": True,
+            },
+        }
+    ),
+    32,
+)
+
+
 REPRESENTATIONS = enum(
     "raw_reads_or_droplets",
     "count_1_raw_counts",
@@ -409,7 +426,13 @@ def aim_actions():
             },
             ("phase", "query"),
         ),
-        "build_research_package": ({"spec": OBJECT, **rationale}, ()),
+        "build_research_package": (
+            {
+                "spec": {**OBJECT, "properties": {"report_sections": REPORT_SECTIONS}},
+                **rationale,
+            },
+            (),
+        ),
     }
     variants = []
     fields = {}

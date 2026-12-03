@@ -1588,6 +1588,103 @@
     return true;
   }
 
+  function reportSummary(host, pkg, data, options) {
+    const entries = asList(pkg?.report_sections);
+    if (!pkg?.summary_md && !pkg?.report_status_note && !entries.length) return;
+    const panel = section(host, 'Research summary');
+    if (pkg.report_status_note) panel.append(node('p', pkg.report_status_note));
+    const legacyNote = 'The literature audit records citation custody. Semantic entailment remains unverified.';
+    const lines = (pkg.summary_md || '').slice(0, 65536).split(/\r?\n/)
+      .filter(line => !Array.isArray(pkg.references) || line !== legacyNote);
+    const referencesAt = asList(pkg.references).length || pkg.report_status_note
+      ? lines.lastIndexOf('## References') : -1;
+    if (referencesAt >= 0) lines.splice(referencesAt);
+    let cursor = 0;
+    const narrativeThrough = end => {
+      const text = lines.slice(cursor, end).join('\n');
+      if (text.trim()) panel.append(markdown(text));
+      cursor = end;
+    };
+    for (const entry of entries) {
+      const figures = asList(entry?.figures);
+      if (!figures.length || typeof entry.title !== 'string' || !entry.title) continue;
+      // The sealed Markdown escapes the section title and lists its exact file pairs in order.
+      const title = entry.title.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+        .replace(/[\\`*_{}[\]()#+|~]/g, '\\$&');
+      const heading = lines.indexOf('### ' + title, cursor);
+      narrativeThrough(heading < 0 ? lines.length : heading);
+      if (heading >= 0) {
+        cursor++;
+        if (lines[cursor] === '') cursor++;
+      }
+      const grid = node('div');
+      grid.className = figures.length === 2 ? 'studio-report-figures paired' : 'studio-report-figures';
+      panel.append(node('h5', entry.title), grid);
+      for (const [index, ref] of figures.entries()) {
+        const bound = /^[a-f0-9]{32}$/.test(ref.run_id) && digest(ref.image_sha256) && digest(ref.data_sha256);
+        const marker = `- [Verified figure](${ref.image}) and [numeric sidecar](${ref.numeric_sidecar}). `;
+        const assessment = bound && heading >= 0 && lines[cursor]?.startsWith(marker + 'Scientific assessment is ')
+          ? lines[cursor++].slice(marker.length) : '';
+        const run = data.completed.find(item => item.run_id === ref.run_id);
+        const match = bound && asList(run?.figures).find(item => item.sha256 === ref.image_sha256 &&
+          item.sidecar_sha256 === ref.data_sha256);
+        const title = ref.title || match?.title || `Figure ${index + 1}`;
+        const figure = node('figure'), plot = node('div');
+        figure.append(plot, node('figcaption', [title, assessment].filter(Boolean).join(' · ')));
+        grid.append(figure);
+        const path = `/api/scientific/adaptive/${data.sessionId}/package/${pkg.root_sha256}/figure/${ref.image_sha256}/${ref.data_sha256}.png`;
+        const sealed = bound && /^[a-f0-9]{32}$/.test(data.sessionId) && digest(pkg.root_sha256) &&
+          ref.download_path === path;
+        const png = sealed ? path : controlPlaneFigurePath(data, run, match);
+        if (png) mountControlPlanePng(host, plot, title, png, options);
+        else {
+          const source = match && plotlySource(options, controlPlanePlotlyPath(data, run, match.plotly_path));
+          showFigure(host, plot, title, source, () => plot.replaceChildren(node('p', 'Figure preview unavailable.')));
+        }
+      }
+    }
+    narrativeThrough(lines.length);
+  }
+
+  const citationDoi = /^10\.\d{4,9}\/[-._;()/:a-z0-9]+$/i;
+  const citationPmid = /^[1-9]\d{0,9}$/;
+  function citationUrl(ref) {
+    if (typeof ref?.url !== 'string' || /\s/.test(ref.url)) return null;
+    try {
+      const url = new URL(ref.url);
+      if (url.username || url.password || url.search || url.hash) return null;
+      if (url.origin === 'https://doi.org' && citationDoi.test(ref.doi) &&
+          decodeURIComponent(url.pathname.slice(1)) === ref.doi) return url.href;
+      if (citationPmid.test(ref.pmid) && url.href === `https://pubmed.ncbi.nlm.nih.gov/${ref.pmid}/`)
+        return url.href;
+    } catch (_) { /* A malformed identifier has no outgoing link. */ }
+    return null;
+  }
+
+  function reportReferences(host, pkg) {
+    const list = node('ol');
+    list.className = 'studio-report-references';
+    for (const ref of asList(pkg?.references)) {
+      const href = citationUrl(ref);
+      if (!href) continue;
+      const identifiers = [citationDoi.test(ref.doi) && `DOI ${ref.doi}`,
+        citationPmid.test(ref.pmid) && `PMID ${ref.pmid}`].filter(Boolean).join(', ');
+      const link = node('a', ref.title || identifiers);
+      link.href = href;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      const item = node('li');
+      item.append(link);
+      if (ref.year) item.append(node('span', ` (${ref.year})`));
+      if (ref.title) item.append(node('span', ' · ' + identifiers));
+      list.append(item);
+    }
+    if (list.children.length) {
+      const panel = section(host, 'References');
+      panel.append(list, node('p', pkg.citation_note));
+    }
+  }
+
   function overview(host, data, options, animate) {
     const {packages, completed, failureRows, aims, tables} = data;
     const pendingControlPlans = asList(data.controlPlaneData?.plans).filter(plan =>
@@ -1643,9 +1740,8 @@
       composition?.length && ['Biological units by condition', composition.map(([group, count]) => `${group} ${cellText(count)}`).join(' · ')],
     ].filter(Boolean);
     if (figures.length && !report) host.append(metricsView(figures, animate));
-    if (packages[0]?.summary_md) {
-      section(host, 'Research summary').append(markdown(packages[0].summary_md));
-    }
+    const pkg = packages[0];
+    reportSummary(host, pkg, data, options);
     if (failureRows.length) {
       section(host, 'Workflow diagnostics')
         .append(button('View failed attempts', () => options.navigate?.('findings')));
@@ -1667,6 +1763,7 @@
         tables.length ? button('View findings', () => options.navigate?.('findings')) :
           button('Open Workflows', () => options.navigate?.('workflows')));
     }
+    reportReferences(host, pkg);
   }
 
   function findingTables(host, tables) {

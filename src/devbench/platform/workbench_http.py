@@ -1686,6 +1686,23 @@ class _WorkbenchHandler:
             return self._publication_bytes(
                 content, "image/png", None, source_sha256=sha256
             )
+        section_figure = re.fullmatch(
+            r"/api/scientific/adaptive/([0-9a-f]{32})/package/([0-9a-f]{64})/figure/"
+            r"([0-9a-f]{64})/([0-9a-f]{64})\.png",
+            path,
+        )
+        if section_figure is not None:
+            from .control_plane_studio import control_plane_package_figure
+
+            sid, root_sha, image_sha, data_sha = section_figure.groups()
+            content, local_graph = control_plane_package_figure(
+                request.app, sid, root_sha, image_sha, data_sha
+            )
+            deliver = (
+                self._local_graph_presentation_bytes
+                if local_graph else self._publication_bytes
+            )
+            return deliver(content, "image/png", None, source_sha256=image_sha)
         package = re.fullmatch(
             r"/api/scientific/adaptive/([0-9a-f]{32})/package/"
             r"([0-9a-f]{32}(?:[0-9a-f]{32})?)/zip",
