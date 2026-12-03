@@ -1,5 +1,6 @@
 """Reading views derived from sealed figure pairs and audited publication metadata."""
 
+import json
 from urllib.parse import quote
 
 from jsonschema import Draft202012Validator
@@ -125,8 +126,10 @@ def _adaptive_publications(audit):
     if comparison.get("status") != "supported_in_retrieved_corpus":
         return
     try:
-        plan = LiteratureComparisonPlan.model_validate(comparison.get("plan"))
-    except ValueError:
+        plan = LiteratureComparisonPlan.model_validate_json(
+            json.dumps(comparison.get("plan"))
+        )
+    except (TypeError, ValueError):
         return
     if plan.sha256() != comparison.get("plan_sha256"):
         return
@@ -137,7 +140,8 @@ def _adaptive_publications(audit):
         publication = source.get("publication")
         receipt = source.get("query_receipt")
         if (
-            publication
+            isinstance(publication, dict)
+            and isinstance(publication.get("identifiers"), dict)
             and receipt
             and receipt == corpus.get(source.get("operation_id"))
         ):

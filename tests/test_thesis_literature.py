@@ -119,6 +119,36 @@ def test_retained_paper_and_assessment_support_only_the_frozen_corpus(
     assert "limited publication notice coverage" in summary
 
 
+def test_v2_summary_includes_audited_adaptive_reference(
+    workspace_tmp_path, monkeypatch
+):
+    from devbench.analysis.thesis_report import audited_references
+    from devbench.analysis.thesis_synthesis import (
+        ThesisSynthesisSpec,
+        write_thesis_package,
+    )
+
+    _, _, _, flow, comparison, _ = _comparison(workspace_tmp_path, monkeypatch)
+    root = workspace_tmp_path / "package"
+    write_thesis_package(
+        root,
+        flow,
+        ThesisSynthesisSpec(
+            question="Does the retained publication support the contrast?",
+            outcome="partial",
+            expected_revision=flow.status()["revision"],
+            literature=comparison,
+            package_mode="general_research",
+        ),
+        open_artifact=_unexpected_artifact,
+    )
+    audit = json.loads((root / "literature/literature_comparison.json").read_bytes())
+    (ref,) = audited_references(audit)
+    assert (ref["pmid"], ref["doi"]) == ("123", "10.1000/test")
+    references = (root / "summary.md").read_text().split("## References\n")[1]
+    assert f"[{ref['title']}](https://doi.org/10.1000/test)" in references
+
+
 @pytest.mark.parametrize(
     ("change", "reason"),
     [
