@@ -27,8 +27,13 @@ Run `scripts/configure.py` with these bindings.
 - `--mounted-image-id` optionally binds a local mounted kernel image by full SHA-256 ID. Automatic discovery checks local images for native architecture.
 - `--allow-external-input-files` opts into explicitly named external file bindings under the daemon's intake policy.
 - `--catalog-images` selects a registered image per frozen kernel.
-- `--auto-approve-tier2-public` opts the workspace daemon into ADR-19 for eligible public or synthetic L1 probes. Each execution requires verified offline container isolation. Private work needs local offline review, and confirmatory fits need Gate 1 and an operator grant. Restart an existing daemon with matching options before attaching.
+- We recommend `--auto-approve-tier2-public` for repeated public or synthetic Tier 2 exploration. This explicit workspace opt-in admits eligible L1 diagnostic and sensitivity runs after verified OCI isolation with `--network none`. Per-plan approval is the default. Private or clinical work requires local offline Studio review. E5 confirmatory fits require outcome-blind Gate 1 review and explicit operator approval of the exact plan. Restart an existing daemon with matching options before attaching.
 - `--write-marketplace` creates a local marketplace containing the configured copy.
+
+For a one-time batch in Studio, review the eligible frozen public or synthetic
+Tier 2 plans shown in the investigation. **Approve & Run All Pending**
+applies to the displayed eligible plans. The operator chooses the standing
+workspace policy separately at setup.
 
 The portable root manifest follows the published
 [Agent Plugins 1.0.0 schema](https://agent-plugins.org/schemas/1.0.0/plugin.schema.json).
@@ -56,11 +61,21 @@ The package includes `rna-research-core`, `scrna-snrna-qc-integration`,
 Use `$rna-research-core` for intake and evidence reporting. Each other skill
 covers the corresponding assay, method or local-private workflow.
 
-The core skill includes the custom chart column layouts and a worked dotplot
-sidecar. Chain runs with receipt output IDs and digests, inspect each figure
-with `get_run_receipt` and its `figure_index` or `figure_port`, and read its
-numeric sidecar with `query_artifact_table`. Package the reviewed figures and
-sensitivity results with the `build_research_package` aim action.
+Use `freeze_analysis_plan.graph_steps` for planned checks on registered
+inputs. When a result changes the next question, bind its output ID and
+digest into a new plan. The core skill shows how to compare pooled and
+within-state effects, genome-wide patterns and independent sensitivity checks.
+Inspect each figure with `get_run_receipt` and its `figure_index` or
+`figure_port`, then check the numeric sidecar with `query_artifact_table`.
+Use shared-axis facets for strata and `diverging_bar` for signed effects.
+
+For interpretation, use `manage_research_aim(action="query_literature")`
+with `phase="post_evidence"` and the completed run's receipt binding.
+Use a pinned offline snapshot, or a public workspace whose operator explicitly
+enabled the daemon's `--literature-provider`. When neither is available,
+record the gap and proceed with local findings. A verified citation binding
+establishes source identity. Semantic entailment remains unverified.
+Package related figures together with the `build_research_package` aim action.
 
 Pure Codex setup requires no client mirrors. From the repository root, run
 the following to populate or verify an explicitly selected project.

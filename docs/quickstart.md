@@ -17,8 +17,13 @@ mkdir -p "$workspace"
 
 ## Install the Codex plugin
 
-The plugin adds eight modular research skills and carries the configured server
-entry. Set up a local marketplace using the directories from the first block.
+The plugin adds eight research skills and carries the configured server entry.
+For repeated public or synthetic exploratory analyses, we recommend the
+operator opt-in shown below. `--auto-approve-tier2-public` allows eligible L1
+Tier 2 probes to run in verified OCI containers with `--network none`.
+Omit the flag for per-plan approval, the default. Private and clinical work
+requires offline Studio review. E5 confirmatory fits require outcome-blind
+Gate 1 review and explicit operator approval for the exact plan.
 
 ```sh
 marketplace="$repo/results/mcp-local-marketplace"
@@ -26,6 +31,7 @@ mkdir -p "$marketplace"
 "$repo/.venv/bin/python" "$repo/integrations/codex/devharness/scripts/configure.py" \
   --python "$repo/.venv/bin/python" \
   --input-root "$input_root" --workspace "$workspace" \
+  --auto-approve-tier2-public \
   --output "$marketplace/devharness" --write-marketplace "$marketplace"
 codex plugin marketplace add "$marketplace" --json
 codex plugin add devharness@devharness-local
@@ -37,6 +43,10 @@ the plugin or the direct server registration below for this workspace.
 [Plugin configuration reference](../integrations/codex/devharness/README.md)
 
 ## Register the server directly in Codex
+
+The same opt-in is available on the `devbench mcp` command for direct clients.
+The examples below use its per-plan default. If a workspace daemon is already
+running, its startup policy must match the requested setting.
 
 ```sh
 codex mcp add devharness -- "$repo/.venv/bin/devbench" mcp \
@@ -82,9 +92,18 @@ The configured plugin binds the verified Python runtime automatically. [Cursor M
 
 ## First investigation
 
-Give the client the absolute paths of `counts.csv` and `design.csv` from the
-configured input directory. Supply the objective, contrast, and the source for
-the donor IDs. Ask it to inspect the data and check answerability before making
-a plan. An eligible design can proceed to plan review in the same session.
-The diagnostic audit in the example can run as soon as its exact plan is
-frozen. [Bulk example](../examples/bulk-rnaseq/README.md) · [Tool reference](mcp-tools.md)
+Give the client the absolute paths of the synthetic `counts.csv` and
+`design.csv`, their classification, the objective, contrast and source of the
+donor IDs. Ask whether the treated–control difference can be separated from
+batch. In this example each group occupies a different batch, so the matrix
+audit can describe the measurements and the adjusted contrast remains
+unresolved. [Bulk example](../examples/bulk-rnaseq/README.md) · [Tool reference](mcp-tools.md)
+
+For an open-ended investigation, ask which units support each comparison,
+what changes across the measured gene universe, and which effects persist
+within shared strata or after dropping one unit. Inspect the figures and
+sidecars that support the answer. For a literature comparison, the
+`query_literature` aim action can bind a pinned offline snapshot to a
+completed run. Online lookup requires an explicitly enabled daemon literature
+provider. If no source is available, report the local findings and the missing
+comparison.

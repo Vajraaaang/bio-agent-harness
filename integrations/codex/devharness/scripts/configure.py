@@ -739,8 +739,14 @@ def main():
     parser.add_argument("--write-marketplace", type=Path)
     parser.add_argument("--allow-external-input-files", action="store_true")
     parser.add_argument(
-        "--auto-approve-tier2-public", action="store_true",
-        help="Opt in to verified offline OCI runs of public or synthetic scripts.",
+        "--auto-approve-tier2-public",
+        action="store_true",
+        help=(
+            "Recommended opt-in for repeated public or synthetic Tier 2 exploration. "
+            "Eligible L1 probes require verified OCI isolation with --network none. "
+            "Per-plan approval is the default. Private or clinical work requires "
+            "offline Studio review. E5 fits require Gate 1 and explicit plan approval."
+        ),
     )
     parser.add_argument("--no-legacy-codex-manifest", action="store_true")
     mode = parser.add_mutually_exclusive_group()
