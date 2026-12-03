@@ -297,19 +297,19 @@ def _domain(index: int, count: int, padding: float) -> list[float]:
 
 
 def _facet_axis(
-    axis: dict, domain: list[float], anchor: str, limits: list[float], match: str
+    axis: dict, domain: list[float], anchor: str, limits: list[float], match: str,
+    raw_labels: list[str],
 ) -> dict:
     axis.update(domain=domain, anchor=anchor, range=limits)
     if match:
         axis["matches"] = match
-    labels = axis.get("categoryarray", [])
-    if labels:
+    if axis.get("categoryarray") and raw_labels:
         horizontal = anchor.startswith("y")
-        stride = max(1, math.ceil(len(labels) / (6 if horizontal else 10)))
-        ticks = labels[::stride]
+        stride = max(1, math.ceil(len(raw_labels) / (6 if horizontal else 10)))
+        ticks = raw_labels[::stride]
         axis.update(
-            tickvals=ticks,
-            ticktext=[v if len(v) <= 20 else v[:19] + "…" for v in ticks],
+            tickvals=[_text(v) for v in ticks],
+            ticktext=[_text(v if len(v) <= 20 else v[:19] + "…") for v in ticks],
             tickangle=-35 if horizontal else 0,
         )
     return axis
@@ -378,7 +378,8 @@ def plotly_parts(chart: Chart) -> tuple[list[dict], dict, list[str]]:
         suffix = str(i + 1) if i else ""
         xr, yr = "x" + suffix, "y" + suffix
         layout["xaxis" + suffix] = _facet_axis(
-            axes.pop("xaxis"), xdom, yr, bounds[:2], "x" if i else ""
+            axes.pop("xaxis"), xdom, yr, bounds[:2], "x" if i else "",
+            list(view.categories("x")),
         )
         layout["yaxis" + suffix] = _facet_axis(
             axes.pop("yaxis"),
@@ -386,6 +387,7 @@ def plotly_parts(chart: Chart) -> tuple[list[dict], dict, list[str]]:
             xr,
             bounds[2:],
             "y" if i and chart.facet_scales == "shared" else "",
+            list(view.categories("y")),
         )
         layout.update(axes)
         if label:
@@ -419,7 +421,7 @@ def plotly_parts(chart: Chart) -> tuple[list[dict], dict, list[str]]:
             legends.add(name)
         traces.extend(local)
     notes.extend(
-        f"{_text(g['label'])} ({g['axis']} = {g['value']:g})"
+        f"{g['label']} ({g['axis']} = {g['value']:g})"
         for g in chart.reference_lines
     )
     return traces, layout, list(dict.fromkeys(notes))

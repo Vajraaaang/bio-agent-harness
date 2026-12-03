@@ -275,7 +275,10 @@ def _add_sidecar_footer(layout, epistemic_status, evidence_level, notes):
         return
     # A subplot layout already has panel titles. Place the common footer
     # below all their axes, leaving the titles attached to their panels.
-    lines = [custody["text"], *textwrap.wrap(detail, width=76)]
+    lines = [custody["text"], *(
+        line.replace("<", "&lt;").replace(">", "&gt;")
+        for line in textwrap.wrap(detail, width=76)
+    )]
     layout["annotations"].extend(
         {**custody, "text": line, "y": 0, "yanchor": "top", "yshift": -76 - i * 16}
         for i, line in enumerate(lines)

@@ -54,6 +54,40 @@ def test_faceted_effects_preserve_order_values_and_baselines():
     assert figure["layout"]["yaxis2"]["matches"] == "y"
 
 
+def test_diverging_bar_ticks_truncate_before_escaping():
+    labels = ["Category A value <2 ppm", "Category B value >2 ppm"]
+    doc = sidecar(
+        "diverging_bar", ["category", "effect"], [[labels[0], 1], [labels[1], -1]]
+    )
+    axis = sidecar_plotly_figure(doc)["layout"]["xaxis"]
+    assert axis["tickvals"] == [
+        "Category A value &lt;2 ppm", "Category B value &gt;2 ppm"
+    ]
+    assert axis["ticktext"] == ["Category A value &lt;2…", "Category B value &gt;2…"]
+
+
+def test_reference_label_wraps_before_escaping():
+    label = "A" * 48 + "<2" * 8
+    doc = sidecar(
+        "bar", ["category", "value"], [["A", 1]],
+        reference_lines=[{"axis": "y", "value": 123456, "label": label}],
+    )
+    notes = [a["text"] for a in sidecar_plotly_figure(doc)["layout"]["annotations"]]
+    assert "A" * 48 + "&lt;2" * 8 in " ".join(notes)
+
+
+def test_violin_reference_line_keeps_numeric_ticks():
+    doc = sidecar(
+        "violin", ["group", "min", "q1", "median", "q3", "max"],
+        [["A", 0, 1, 2, 3, 4], ["B", 1, 2, 3, 4, 5]],
+        reference_lines=[{"axis": "y", "value": 2, "label": "Threshold"}],
+    )
+    axis = sidecar_plotly_figure(doc)["layout"]["xaxis"]
+    assert axis["type"] == "linear"
+    assert axis["tickvals"] == [0, 1]
+    assert axis["ticktext"] == ["A", "B"]
+
+
 def test_facet_and_reference_metadata_fail_closed():
     doc = sidecar(
         "diverging_bar",
