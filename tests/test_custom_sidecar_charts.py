@@ -667,3 +667,13 @@ def test_sidecar_validation_accepts_canonical_quantity_aliases(kind, columns, ro
     doc = sidecar(kind, columns, rows)
     validate_plot_sidecar_json(doc)
     assert chart_from_sidecar(doc).kind == kind
+
+
+def test_single_panel_sidecar_footer_escapes_angle_brackets():
+    from devbench.platform.workbench_receipt_plots import _add_sidecar_footer
+
+    layout = {}
+    _add_sidecar_footer(layout, "exploratory", "L1", ["FDR < 0.05", "FC > 1"])
+    text = layout["annotations"][0]["text"]
+    assert "FDR &lt; 0.05 · FC &gt; 1" in text
+    assert "<" not in text and ">" not in text

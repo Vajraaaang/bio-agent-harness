@@ -122,8 +122,11 @@ def _broker_publications(audit, lookup):
 def _adaptive_publications(audit):
     from .thesis_literature import LiteratureComparisonPlan
 
-    comparison = audit.get("adaptive_comparison") or {}
-    if comparison.get("status") != "supported_in_retrieved_corpus":
+    comparison = audit.get("adaptive_comparison")
+    if (
+        not isinstance(comparison, dict)
+        or comparison.get("status") != "supported_in_retrieved_corpus"
+    ):
         return
     try:
         plan = LiteratureComparisonPlan.model_validate_json(
@@ -136,7 +139,12 @@ def _adaptive_publications(audit):
     corpus = {
         ref.operation_id: ref.receipt.model_dump(mode="json") for ref in plan.corpus
     }
-    for source in comparison.get("sources", []):
+    sources = comparison.get("sources")
+    if not isinstance(sources, list):
+        return
+    for source in sources:
+        if not isinstance(source, dict):
+            continue
         publication = source.get("publication")
         receipt = source.get("query_receipt")
         if (

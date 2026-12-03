@@ -265,10 +265,11 @@ def _line_value_column(columns, rows, x_col):
 
 def _add_sidecar_footer(layout, epistemic_status, evidence_level, notes):
     detail = " · ".join(notes)
+    escaped_detail = detail.replace("<", "&lt;").replace(">", "&gt;")
     custody = _custody_annotation(
         epistemic_status=epistemic_status,
         evidence_level=evidence_level,
-        extra=None if "shapes" in layout else detail or None,
+        extra=None if "shapes" in layout else escaped_detail or None,
     )
     if "shapes" not in layout:
         layout["annotations"] = [custody]

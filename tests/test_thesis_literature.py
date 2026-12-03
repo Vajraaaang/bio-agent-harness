@@ -223,3 +223,24 @@ def test_a_frozen_subset_cannot_replace_the_complete_assessed_corpus(
     record, _ = _package(root, flow, comparison)
     assert record["status"] == "withheld"
     assert record["reason"] == "literature_corpus_differs_from_assessed_dependencies"
+
+
+def test_audited_references_ignores_malformed_adaptive_comparison_fields(
+    workspace_tmp_path,
+    monkeypatch,
+):
+    from devbench.analysis.thesis_report import audited_references
+
+    assert audited_references({"adaptive_comparison": "not-a-dict"}) == []
+    root = workspace_tmp_path
+    _, _, _, _, comparison, _ = _comparison(root, monkeypatch)
+    plan = comparison.plan.model_dump(mode="json")
+    base = {
+        "status": "supported_in_retrieved_corpus",
+        "plan": plan,
+        "plan_sha256": comparison.plan.sha256(),
+    }
+    assert audited_references({"adaptive_comparison": {**base, "sources": None}}) == []
+    assert audited_references(
+        {"adaptive_comparison": {**base, "sources": [None, "bad"]}}
+    ) == []
