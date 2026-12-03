@@ -1385,7 +1385,8 @@ class _WorkbenchHandler:
         target = request.target
         app = request.app
         private_run = re.fullmatch(
-            r"/api/scientific/adaptive/([0-9a-f]{32})/(plugin-execute|tier2-freeze|tier2-review|tier2-output)",
+            r"/api/scientific/adaptive/([0-9a-f]{32})/"
+            r"(plugin-execute|public-exploration-batch|tier2-freeze|tier2-review|tier2-output)",
             target.path,
         )
         if not private_run or not request.mutation or target.query:
@@ -1393,7 +1394,7 @@ class _WorkbenchHandler:
         if (
             app.offline_only is not True
             or (
-                private_run[2] == "plugin-execute"
+                private_run[2] in {"plugin-execute", "public-exploration-batch"}
                 and app.allow_data_execution is not True
             )
             or (
@@ -1404,6 +1405,14 @@ class _WorkbenchHandler:
             raise PermissionError(
                 "Private graph steps require offline Studio execution"
             )
+        if private_run[2] == "public-exploration-batch":
+            from .public_exploration_batch import launch_batch
+
+            result = launch_batch(
+                app, private_run[1], request.body,
+                actor_id=local_actor(), auth_method=self._auth_method,
+            )
+            return self._json(result, 202, admitted=True)
         if private_run[2].startswith("tier2-") and self._delivery() is not None:
             raise PermissionError(
                 "Private scripts and outputs require local operator access"

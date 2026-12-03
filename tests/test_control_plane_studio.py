@@ -19,9 +19,12 @@ import pytest
 
 from devbench.analysis import workbench_ui
 from devbench.analysis.workbench_ui import make_server
+from devbench.engine.workflow_operations import OperationBlocked
 from devbench.mcp.context import ControlPlane
 from devbench.mcp.server import dispatch
+from devbench.platform.control_plane_studio import control_plane_adaptive_view
 from devbench.platform.plugin_jobs import JobStore, canonical, digest
+from devbench.platform.public_exploration_batch import launch_batch
 from devbench.platform.workbench_ui import WorkbenchService
 from tests.test_research_daemon import _admission, _audit_plan
 from tests.test_scientific_workspace_http import _TEST_STUDIO, call
@@ -446,6 +449,43 @@ def test_public_tier2_control_plane_session_view_approve_and_launch_http(
             assert submitted == [(sid, pid, psha)]
     finally:
         app.close()
+
+
+@pytest.mark.parametrize("restriction", ["private", "confirmatory"])
+def test_public_batch_excludes_private_and_confirmatory(
+    workspace_tmp_path, restriction
+):
+    ctx, workspace, inputs = _new_control(workspace_tmp_path)
+    admitted = _admit_csv(ctx, inputs)
+    sid = admitted["session_id"]
+    keys = ("session_id", "plan_id", "plan_sha256")
+    frozen = [_freeze_tier2(ctx, admitted) for _ in range(2)]
+    plans = [{k: p[k] for k in keys} for p in frozen]
+    request = {**_audit_plan(admitted), "epistemic_purpose": "confirmatory"}
+    confirm = _ok(ctx, "freeze_analysis_plan", request)
+    with ctx.authority.daemon_transaction() as db:
+        db.execute(
+            "UPDATE mcp_sessions SET epistemic_state='E5' WHERE session_id=?", (sid,)
+        )
+    app = SimpleNamespace(
+        workspace=workspace, offline_only=True, allow_data_execution=True
+    )
+    view = control_plane_adaptive_view(app, sid)["control_plane"]
+    assert view["public_exploration_batch"] == plans
+    selected = [plans[0], {k: confirm[k] for k in keys}]
+    if restriction == "private":
+        with ctx.authority.daemon_transaction() as db:
+            db.execute(
+                "UPDATE mcp_sessions SET classification='private' WHERE session_id=?",
+                (sid,),
+            )
+        selected = plans
+    with pytest.raises(OperationBlocked):
+        launch_batch(
+            app, sid, {"plans": selected, "allow_data_execution": True},
+            actor_id="operator", auth_method="local_os_user",
+        )
+    assert all(ctx.authority.plan_approval(**p) is None for p in selected)
 
 
 def test_completed_control_plane_run_serves_receipt_png_plotly_package_and_fails_on_tamper(

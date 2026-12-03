@@ -1669,6 +1669,9 @@ def control_plane_adaptive_view(app: Any, session_id: str) -> dict[str, Any]:
 
         offline = getattr(app, "offline_only", False) is True
         can_execute = offline and getattr(app, "allow_data_execution", False) is True
+        from .public_exploration_batch import batch_projection, policy_status
+
+        approval_mode = policy_status(app.workspace)
         return {
             "session_id": session_id,
             "mode": "adaptive/1",
@@ -1714,6 +1717,13 @@ def control_plane_adaptive_view(app: Any, session_id: str) -> dict[str, Any]:
                 "private": is_private,
                 "can_execute": can_execute,
                 "can_approve": offline or not is_private,
+                "auto_approve_tier2_public": approval_mode == "automatic",
+                "approval_policy_status": approval_mode,
+                "public_exploration_batch": (
+                    batch_projection(app, db, session_id, control_plans)
+                    if can_execute and not is_private and approval_mode == "manual"
+                    else []
+                ),
                 "inputs": admitted_inputs,
                 "aims": aims,
                 "plans": control_plans,

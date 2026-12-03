@@ -1553,6 +1553,9 @@
     content.setAttribute('aria-labelledby','canvas-'+canvasView);
     window.WorkbenchStudio?.renderSession(content,canvasView,graph,{
       counts,thesis:readback.thesis,navigate:showCanvas,download:downloadStudioPackage,
+      approveBatch:graph?.control_plane && config?.project_catalog?.read_only!==true &&
+        adaptivePanels.get('investigation-adaptive-panel') ?
+          ()=>adaptivePanels.get('investigation-adaptive-panel').approvePublicBatch(graph):null,
       localTables:readback.tables,localReceipts:readback.receipts,
       message:(text,error)=>message('workspace-message',text,error),
       plotlyFrame:path=>{

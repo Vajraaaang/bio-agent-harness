@@ -804,7 +804,26 @@
     return pre;
   }
 
-  function controlPlaneWorkflow(host, view, {readOnly, approve, launch, navigate} = {}) {
+  function showApprovalPolicy(host, cp) {
+    if (typeof cp?.auto_approve_tier2_public !== 'boolean') return;
+    const mode = cp.approval_policy_status === 'unavailable' ? 'Approval policy unavailable' :
+      cp.auto_approve_tier2_public ? 'Public exploratory auto-run: Active (offline container verified)' :
+        'Manual per-plan approval';
+    const note = node('p');
+    note.className = 'field-note';
+    note.append(node('strong', mode), node('span',
+      '. Private and clinical data require manual approval. E5 confirmatory fits require Gate 1 review and explicit approval.'));
+    host.append(note);
+  }
+
+  function publicBatch(cp) {
+    if (cp?.approval_policy_status !== 'manual' || cp.auto_approve_tier2_public !== false ||
+        cp.private !== false || cp.can_execute !== true) return [];
+    const batch = asList(cp.public_exploration_batch);
+    return batch.length >= 2 ? batch : [];
+  }
+
+  function controlPlaneWorkflow(host, view, {readOnly, approve, launch, approveBatch, navigate} = {}) {
     const cp = view?.control_plane;
     if (!cp || typeof cp !== 'object') return false;
     const summary = section(host, 'Governed MCP session');
@@ -817,6 +836,7 @@
       meta.append(pill('recorded', 'Revision ' + view.revision));
     meta.append(pill('recorded', 'Clinical release disabled'));
     summary.append(meta);
+    showApprovalPolicy(summary, cp);
     const admittedInputs = asList(cp.inputs);
     if (admittedInputs.length) {
       const rows = admittedInputs.map(item => [
@@ -856,6 +876,9 @@
       ...plans.filter(plan => activeStates.has(plan?.status)),
       ...plans.filter(plan => !activeStates.has(plan?.status)),
     ];
+    const batch = readOnly || !approveBatch ? [] : publicBatch(cp);
+    const batchCard = ordered.find(plan => batch.some(ref =>
+      ref.session_id === view.session_id && ref.plan_id === plan.plan_id && ref.plan_sha256 === plan.plan_sha256));
     for (const plan of ordered) {
       const opLabel = humanize(plan.operation || 'Frozen plan');
       const heading = opLabel.charAt(0).toUpperCase() + opLabel.slice(1) +
@@ -965,6 +988,13 @@
             approveOnly.dataset.planId = plan.plan_id;
             controls.push(approveOnly);
             actions.append(approveOnly);
+          }
+          if (plan === batchCard) {
+            const all = button(`Approve & Run All Pending (${batch.length})`, () => runAction(
+              'Approving and starting the reviewed plans…', approveBatch, 'The batch could not be started.',
+            ));
+            controls.push(all);
+            actions.append(all);
           }
           if (actions.children.length) {
             panel.append(actions, feedback);
@@ -1578,6 +1608,25 @@
       openWorkflows.className = '';
       openWorkflows.dataset.primary = 'true';
       actions.append(openWorkflows);
+      const cp = data.controlPlaneData, batch = publicBatch(cp);
+      if (batch.length && options.approveBatch) {
+        const rows = batch.map(ref => {
+          const plan = cp.plans.find(item => item.plan_id === ref.plan_id && item.plan_sha256 === ref.plan_sha256);
+          return [plan?.objective || ref.plan_id, ref.plan_sha256];
+        });
+        pending.append(disclosure('Review pending public plans',
+          tableView(['Plan', 'Frozen SHA-256'], rows, 'Pending public plans in execution order')));
+        const all = button(`Approve & Run All Pending (${batch.length})`, async () => {
+          all.disabled = true;
+          try {
+            const message = await options.approveBatch();
+            options.message?.(message, false);
+          }
+          catch (error) { options.message?.(error.message || 'The batch could not be started.', true); }
+          finally { all.disabled = false; }
+        });
+        actions.append(all);
+      }
       pending.append(actions);
     }
     const report = pluginRunReport(host, data, options, animate);
@@ -2192,6 +2241,7 @@
     }
     if (provenance.length) host.append(disclosure('Provenance manifest', ...provenance));
     if (!host.children.length) section(host, 'Evidence').append(node('p', 'No verified receipts or research packages are available.'));
+    showApprovalPolicy(host, data.controlPlaneData);
     const limitations = Array.from(new Set(data.runs.flatMap(run => asList(run.limitations))), note => node('p', note));
     host.append(disclosure('Research limits', node('p', 'Clinical release is disabled pending independent scientific review and clinical validation.'),
       ...limitations));

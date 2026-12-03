@@ -26,27 +26,32 @@ FORMAT = "devbench.control-plan/1"
 SHA = re.compile(r"[0-9a-f]{64}\Z")
 
 
+def read_configured_policy(directory):
+    """Read the owner-only startup setting without changing daemon state."""
+    try:
+        raw = auth.read_file(directory, "policy.json", 4096)
+    except FileNotFoundError:
+        raw = b"{}"
+    flags = decode_receipt_json(raw)
+    if not isinstance(flags, dict) or set(flags) - {"auto_approve_tier2_public"}:
+        raise ValueError("Invalid daemon approval policy")
+    enabled = flags.get("auto_approve_tier2_public", False)
+    if type(enabled) is not bool:
+        raise ValueError("Invalid daemon approval policy")
+    return raw, enabled
+
+
 def load_policy(workspace, *, cli_enabled=False):
     """Read only from the protected daemon directory at process startup."""
     try:
         with auth.state_directory(workspace) as directory:
-            try:
-                raw = auth.read_file(directory, "policy.json", 4096)
-            except FileNotFoundError:
-                raw = b"{}"
-            flags = decode_receipt_json(raw)
-            if not isinstance(flags, dict) or set(flags) - {
-                "auto_approve_tier2_public"
-            }:
-                return None
-            if type(flags.get("auto_approve_tier2_public", False)) is not bool:
-                return None
+            raw, enabled = read_configured_policy(directory)
             if cli_enabled is True:
                 raw = canonical(
                     {"auto_approve_tier2_public": True, "origin": "daemon_cli"}
                 )
                 auth.write_file(directory, "launch-policy.json", raw)
-            elif flags.get("auto_approve_tier2_public") is not True:
+            elif not enabled:
                 return None
             return hashlib.sha256(raw).hexdigest()
     except (OSError, ValueError, TypeError):
@@ -59,15 +64,20 @@ def active_policy_digest(workspace, expected):
         return None
     try:
         with auth.state_directory(workspace) as directory:
-            for name in ("policy.json", "launch-policy.json"):
-                try:
-                    raw = auth.read_file(directory, name, 4096)
-                except FileNotFoundError:
-                    continue
-                if hmac.compare_digest(expected, hashlib.sha256(raw).hexdigest()):
-                    return expected
+            return matching_policy_digest(directory, expected)
     except (OSError, ValueError):
         pass
+    return None
+
+
+def matching_policy_digest(directory, expected):
+    for name in ("policy.json", "launch-policy.json"):
+        try:
+            raw = auth.read_file(directory, name, 4096)
+        except FileNotFoundError:
+            continue
+        if hmac.compare_digest(expected, hashlib.sha256(raw).hexdigest()):
+            return expected
     return None
 
 

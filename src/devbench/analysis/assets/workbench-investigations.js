@@ -895,6 +895,40 @@
         throw new Error('Refresh Plan & run to review the current plan.');
       return launchReviewedPlan('/plugin-execute', plan);
     }
+    async function approvePublicBatch(displayedView) {
+      const cp = displayedView?.control_plane;
+      const plans = cp?.public_exploration_batch;
+      if (view !== displayedView || projectReadOnly || submitting ||
+          cp?.approval_policy_status !== 'manual' || cp.auto_approve_tier2_public !== false ||
+          cp.private !== false || cp.can_execute !== true || !Array.isArray(plans) || plans.length < 2)
+        throw new Error('Refresh Workflows to review the pending plans.');
+      const expected = session, requestScope = scope;
+      const current = () => session === expected && scope === requestScope;
+      submitting = true;
+      let message = '';
+      try {
+        const result = await request(endpoint() + '/public-exploration-batch', {
+          plans: plans.map(({session_id, plan_id, plan_sha256}) => ({session_id, plan_id, plan_sha256})),
+          allow_data_execution: true,
+        });
+        message = `Submitted ${result.runs.length} of ${plans.length} plans. Recorded ${result.approved.length} approvals.`;
+        if (result.stopped) {
+          message += ' Stopped at ' + result.stopped.plan_id.slice(0, 8) + ' (' + label(result.stopped.reason) + ').';
+          throw new Error(message);
+        }
+        return message;
+      } catch (error) {
+        message = error.message || 'The batch could not be started.';
+        throw error;
+      } finally {
+        if (current()) {
+          try { await load(); }
+          finally {
+            if (current()) { submitting = false; status(message); }
+          }
+        }
+      }
+    }
     async function act(name, data, model, openModel = false, operator = null) {
       const checked = name === 'run_checked_step' ? view?.actions?.run_checked_step : operator;
       const allowed = ['run_checked_step', 'run_operator_step'].includes(name) ? Boolean(checked) :
@@ -1067,6 +1101,7 @@
           readOnly: projectReadOnly,
           approve: plan => approveControlPlan(plan, displayedView),
           launch: plan => launchControlPlan(plan, displayedView),
+          approveBatch: () => approvePublicBatch(displayedView),
           navigate: onNavigate || onMotorFigures,
         });
         if (rendered) {
@@ -1343,7 +1378,7 @@
       if (session !== null && !view) await load();
       else pollPluginWorkflows();
     }
-    return {select, refresh: () => load(), mode: () => view?.mode};
+    return {select, refresh: () => load(), mode: () => view?.mode, approvePublicBatch};
   }
   root.WorkbenchInvestigations = Object.freeze({mount, mountAdaptivePanel, normalizeSelection});
 })(typeof window !== 'undefined' ? window : globalThis);
