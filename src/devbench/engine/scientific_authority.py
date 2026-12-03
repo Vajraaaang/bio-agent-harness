@@ -196,6 +196,12 @@ EPISTEMIC_SCHEMA = {
 )""",
 }
 
+_LEGACY_AIM_STATE_SQL = EPISTEMIC_SCHEMA["aim_epistemic_state"]
+EPISTEMIC_SCHEMA["aim_epistemic_state"] = _LEGACY_AIM_STATE_SQL.replace(
+    "'E0','E1','E2','E3','E4','E5','E6','E_ABSTAIN'",
+    "'E0','E1','E2','E3','E4','E5','E6','DONE','E_ABSTAIN'",
+)
+
 _V1_VERSION_DDL = SCHEMA["scientific_schema"]
 SCHEMA["scientific_schema"] = _V1_VERSION_DDL.replace("version=1", "version=2")
 
@@ -356,9 +362,26 @@ def _projection_schema(connection):
             tuple(EPISTEMIC_SCHEMA),
         )
     )
-    if projections and projections != EPISTEMIC_SCHEMA:
-        raise OperationConflict("Incomplete or unsupported epistemic graph schema")
+    if projections:
+        expected = dict(EPISTEMIC_SCHEMA)
+        if projections.get("aim_epistemic_state") == _LEGACY_AIM_STATE_SQL:
+            expected["aim_epistemic_state"] = _LEGACY_AIM_STATE_SQL
+        if projections != expected:
+            raise OperationConflict("Incomplete or unsupported epistemic graph schema")
     return projections
+
+
+def _upgrade_aim_epistemic_state(connection):
+    row = connection.execute(
+        "SELECT sql FROM sqlite_master WHERE name='aim_epistemic_state'"
+    ).fetchone()
+    if row is not None and row[0] == _LEGACY_AIM_STATE_SQL:
+        connection.execute("ALTER TABLE aim_epistemic_state RENAME TO v2_aim_states")
+        connection.execute(EPISTEMIC_SCHEMA["aim_epistemic_state"])
+        connection.execute(
+            "INSERT INTO aim_epistemic_state SELECT * FROM v2_aim_states"
+        )
+        connection.execute("DROP TABLE v2_aim_states")
 
 
 def check_schema(connection):
@@ -492,6 +515,7 @@ def install_schema(connection):
             connection.execute(statement)
         connection.execute("INSERT INTO scientific_schema VALUES (2)")
         _backfill_epistemic_projections(connection)
+    _upgrade_aim_epistemic_state(connection)
     connection.execute(_RECORD_LOOKUP_SQL)
 
 
@@ -919,6 +943,7 @@ class ScientificAuthority:
                     "SELECT * FROM v1_grants"
                 )
                 db.execute("DROP TABLE v1_grants")
+            _upgrade_aim_epistemic_state(db)
             yield db
 
     def initialize_daemon(self):
@@ -1149,6 +1174,7 @@ class ScientificAuthority:
             db.execute("BEGIN IMMEDIATE")
             if not check_schema(db):
                 raise OperationConflict("Scientific authority schema unavailable")
+            _upgrade_aim_epistemic_state(db)
             db.execute(_RECORD_LOOKUP_SQL)
             if not db.execute(
                 "SELECT 1 FROM sqlite_master WHERE name='scientific_execution_schema'"

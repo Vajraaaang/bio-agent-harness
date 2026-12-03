@@ -256,6 +256,12 @@ def _revert_aim(db, lineage_id, identity, forensic, cause, use, revision):
             "UPDATE mcp_aims SET status='invalidated' WHERE session_id=? AND aim_id=?",
             (lineage_id, identity),
         )
+    if _has_table(db, "mcp_sessions"):
+        db.execute(
+            "UPDATE mcp_sessions SET epistemic_state=? "
+            "WHERE session_id=? AND epistemic_state='DONE'",
+            (revert, lineage_id),
+        )
 
 
 def _invalidate_probes(db, lineage_id, impact):
@@ -527,14 +533,14 @@ def _check_tier(current, target, evidence):
     }:
         raise OperationBlocked("epistemic_claim_tier_unverified")
     if tier.startswith("L3") and (
-        target != "E6"
+        target not in {"E6", "DONE"}
         or evidence.get("disposition")
         not in {"negative_finding", "supported_confirmatory"}
         or evidence.get("l3_corroboration_basis")
         not in {"external_replication", "orthogonal_validation", "human_expert_panel"}
     ):
         raise OperationBlocked("epistemic_claim_tier_unverified")
-    if tier.startswith("L2") and target not in {"E4", "E5", "E3", "E6"}:
+    if tier.startswith("L2") and target not in {"E4", "E5", "E3", "E6", "DONE"}:
         raise OperationBlocked("epistemic_claim_tier_unverified")
     if tier.startswith("L2") and (
         evidence.get("disposition") == "provisional_exploratory"

@@ -596,3 +596,187 @@ def test_native_fit_cannot_be_reused_for_late_family(control, monkeypatch, swept
         pytest.raises(OperationConflict, match="before a member fit"),
     ):
         _require_prospective_daemon(db, reg["session_id"], prospective)
+
+
+def test_completed_package_transitions_e6_aims_to_done_and_preserves_tiers(
+    control, monkeypatch
+):
+    from tests.test_m3_2_e2e import _adjudicated_study
+
+    def check(ctx, sid, released):
+        seal = _call(ctx, sid, "build_research_package", spec={"outcome": "completed"})
+        assert seal["status"] == "built"
+        state = dispatch(
+            ctx, "list_investigation_state", {"session_id": sid}
+        ).structuredContent
+        assert state["epistemic_state"] == "DONE"
+        aim_states = {
+            row["aim"]["aim_id"]: row["aim"] for row in state["epistemic_aim_states"]
+        }
+        assert aim_states["aim"]["epistemic_state"] == "DONE"
+        assert aim_states["aim"]["claim_tier"] == released["claim_tier"]
+        row = ctx.authority.daemon_read(
+            lambda db: db.execute(
+                "SELECT epistemic_state,claim_tier,ai_critic_verified,"
+                "l3_corroboration_basis FROM aim_epistemic_state "
+                "WHERE lineage_id=? AND aim_id='aim'",
+                (sid,),
+            ).fetchone()
+        )
+        assert row["epistemic_state"] == "DONE"
+        assert row["claim_tier"] == released["claim_tier"]
+        from devbench.platform.adaptive_workflow import AdaptiveWorkflow
+
+        assert AdaptiveWorkflow(ctx.authority.ledger, sid).stopping_condition() == {
+            "condition": "S1",
+            "status": "completed",
+        }
+
+    _adjudicated_study(control, monkeypatch, "panel_with_replication", check)
+
+
+def test_legacy_aim_epistemic_state_schema_reads_inertly_and_upgrades_on_write(
+    workspace_tmp_path,
+):
+    from devbench.engine.scientific_authority import (
+        _LEGACY_AIM_STATE_SQL,
+        EPISTEMIC_SCHEMA,
+        ScientificAuthority,
+        check_schema,
+    )
+    from devbench.engine.workflow_operations import WorkflowOperationLedger
+
+    path = workspace_tmp_path / "legacy-epistemic.sqlite3"
+    ledger = WorkflowOperationLedger(path, scientific=True)
+    with ledger._database() as db:
+        db.execute("DROP TABLE aim_epistemic_state")
+        db.execute(_LEGACY_AIM_STATE_SQL)
+        db.execute(
+            """INSERT INTO aim_epistemic_state(
+                lineage_id,aim_id,aim_version,inference_class,epistemic_state,
+                claim_tier,updated_revision
+            ) VALUES ('study','aim-1',1,'B1','E6','L1_execution_verified',1)"""
+        )
+
+    readonly = WorkflowOperationLedger(path, readonly=True)
+    assert readonly._read(check_schema) is True
+    assert (
+        readonly._read(
+            lambda db: db.execute(
+                "SELECT sql FROM sqlite_master WHERE name='aim_epistemic_state'"
+            ).fetchone()[0]
+        )
+        == _LEGACY_AIM_STATE_SQL
+    )
+
+    authority = ScientificAuthority(WorkflowOperationLedger(path))
+    with authority.daemon_transaction() as db:
+        assert (
+            db.execute(
+                "SELECT sql FROM sqlite_master WHERE name='aim_epistemic_state'"
+            ).fetchone()[0]
+            == EPISTEMIC_SCHEMA["aim_epistemic_state"]
+        )
+        db.execute(
+            "UPDATE aim_epistemic_state SET epistemic_state='DONE' "
+            "WHERE lineage_id='study' AND aim_id='aim-1'"
+        )
+        assert (
+            db.execute(
+                "SELECT epistemic_state FROM aim_epistemic_state "
+                "WHERE lineage_id='study' AND aim_id='aim-1'"
+            ).fetchone()[0]
+            == "DONE"
+        )
+
+
+def test_partial_package_does_not_transition_e6_to_done_and_exploratory_completed_does(
+    control,
+):
+    from tests.test_control_plane_studio import (
+        _admit_csv,
+        _freeze_tier2,
+        _insert_completed_run,
+    )
+
+    admitted = _admit_csv(control, control.input_root, filename="explore_done.csv")
+    sid = admitted["session_id"]
+    proposed = _call(
+        control,
+        sid,
+        "propose_aim",
+        definition={
+            "aim_id": "exp-aim",
+            "kind": "exploratory",
+            "question": "Describe marker profiles",
+            "estimand": "Mean expression",
+        },
+    )
+    assert proposed["status"] == "recorded"
+    frozen = _freeze_tier2(control, admitted, objective="Exploratory marker summary")
+    with control.authority.daemon_transaction() as db:
+        db.execute(
+            "UPDATE aim_epistemic_state SET epistemic_state='E2' "
+            "WHERE lineage_id=? AND aim_id='exp-aim'",
+            (sid,),
+        )
+    run_info = _insert_completed_run(
+        control,
+        control.workspace,
+        sid,
+        frozen["plan_id"],
+        frozen["plan_sha256"],
+        run_id="7" * 32,
+    )
+    with control.authority.daemon_transaction() as db:
+        db.execute(
+            "UPDATE aim_epistemic_state SET epistemic_state='E6',"
+            "disposition='provisional_exploratory',claim_tier='L1_execution_verified' "
+            "WHERE lineage_id=? AND aim_id='exp-aim'",
+            (sid,),
+        )
+    _call(control, sid, "build_research_package", spec={"outcome": "partial"})
+    partial_state = dispatch(
+        control, "list_investigation_state", {"session_id": sid}
+    ).structuredContent
+    assert partial_state["epistemic_aim_states"][0]["aim"]["epistemic_state"] == "E6"
+    assert partial_state["epistemic_state"] != "DONE"
+
+    _call(control, sid, "build_research_package", spec={"outcome": "completed"})
+    done_state = dispatch(
+        control, "list_investigation_state", {"session_id": sid}
+    ).structuredContent
+    assert done_state["epistemic_aim_states"][0]["aim"]["epistemic_state"] == "DONE"
+    assert done_state["epistemic_state"] == "DONE"
+    assert run_info["run_id"]
+
+
+def test_packaging_call_budget_exceeds_default_4_65s_and_sources_deadline_inherits():
+    import math
+    from time import monotonic
+
+    from devbench.engine.dispatch_deadline import deadline as dispatch_deadline
+    from devbench.mcp._sources import deadline as source_deadline
+    from devbench.mcp.server import _call_budget
+
+    pkg_inner, pkg_outer = _call_budget(
+        "manage_research_aim", {"action": "build_research_package"}
+    )
+    default_inner, default_outer = _call_budget(
+        "manage_research_aim", {"action": "list"}
+    )
+    other_inner, other_outer = _call_budget("list_investigation_state", {})
+    assert pkg_inner == 55.0 and pkg_outer == 58.0
+    assert (default_inner, default_outer) == (4.65, 4.85)
+    assert (other_inner, other_outer) == (4.65, 4.85)
+
+    # Outside call_tool, source_deadline defaults to ~4.25s; inside it inherits.
+    outside = source_deadline() - monotonic()
+    assert 3.5 <= outside <= 4.5
+    token = dispatch_deadline.set(monotonic() + 55.0)
+    try:
+        inherited = source_deadline()
+        assert math.isfinite(inherited)
+        assert 50.0 <= inherited - monotonic() <= 55.5
+    finally:
+        dispatch_deadline.reset(token)

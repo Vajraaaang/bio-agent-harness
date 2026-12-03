@@ -660,10 +660,12 @@ def _closed(manifest, records):
         closed = aim.get("status") in {
             "supported",
             "no_significant_finding",
+            "provisional_exploratory",
             "refused",
         } or aim.get("disposition") in {
             "negative_finding",
             "supported_confirmatory",
+            "provisional_exploratory",
             "scientific_refusal",
         }
         if not closed and (

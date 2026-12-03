@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import stat
 import time
@@ -30,7 +31,10 @@ def clinical(name):
 
 
 def deadline():
-    return time.monotonic() + 4.25
+    from devbench.engine.dispatch_deadline import deadline as active_deadline
+
+    active = active_deadline.get()
+    return active if math.isfinite(active) else time.monotonic() + 4.25
 
 
 def check_time(until):

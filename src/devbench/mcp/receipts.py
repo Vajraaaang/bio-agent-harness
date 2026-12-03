@@ -912,7 +912,7 @@ def get_run_receipt(ctx, args):
                 released = db.execute(
                     "SELECT claim_tier,ai_critic_verified FROM aim_epistemic_state "
                     "WHERE lineage_id=? AND aim_id=? AND aim_version=? AND "
-                    "epistemic_state='E6' AND invalidated_by_basis IS NULL",
+                    "epistemic_state IN ('E6','DONE') AND invalidated_by_basis IS NULL",
                     (sid, plan["aim_id"], plan["aim_version"]),
                 ).fetchone()
                 result = {

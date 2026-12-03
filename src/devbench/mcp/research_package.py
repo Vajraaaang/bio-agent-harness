@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import tempfile
+import time
 from pathlib import Path
 
 from devbench.analysis import thesis_package_v2 as v2
+from devbench.analysis.scientific_review_holds import ReviewHoldLifecycle
 from devbench.analysis.thesis_synthesis import (
     FollowUp,
     _aims_in_snapshot,
@@ -15,6 +18,8 @@ from devbench.analysis.thesis_synthesis import (
 )
 from devbench.analysis.thesis_synthesis_evidence import FigureRef, read_figure_pair
 from devbench.core._files import read_bounded_file
+from devbench.engine.dispatch_deadline import deadline as _dispatch_deadline
+from devbench.engine.epistemic_graph import transition_aim
 from devbench.engine.permissions import require_protected_storage
 from devbench.engine.scientific_authority import verify_frozen_plan
 from devbench.engine.workflow_operations import OperationBlocked
@@ -22,6 +27,29 @@ from devbench.platform.plugin_jobs import canonical, digest
 from devbench.platform.thesis_aims import ThesisAimLifecycle
 
 from .receipts import verified_receipt
+
+_CLOSED_DISPOSITIONS = frozenset(
+    {
+        "supported_confirmatory",
+        "negative_finding",
+        "provisional_exploratory",
+        "scientific_refusal",
+        "awaiting_information",
+    }
+)
+_ACTIVE_RUN_STATES = (
+    "queued",
+    "starting",
+    "running",
+    "finishing",
+    "cancelling",
+    "awaiting_approval",
+)
+
+
+def _packaging_deadline() -> float:
+    active = _dispatch_deadline.get()
+    return active if math.isfinite(active) else time.monotonic() + 55.0
 
 
 def _has_table(db, name):
@@ -44,9 +72,10 @@ def _plans(db, sid):
     return plans
 
 
-def _inputs(ctx, db, sid):
+def _inputs(ctx, db, sid, *, until=None):
     from .intake import verify_artifact_identity
 
+    until = _packaging_deadline() if until is None else until
     inventory, tables, pointers, binaries, external = [], [], [], {}, {}
     for aid, sealed in db.execute(
         "SELECT artifact_id,json_extract(detail_json,'$.sealed_representation') "
@@ -65,7 +94,7 @@ def _inputs(ctx, db, sid):
             continue
         entry = ctx.artifact(sid, aid, db=db, allow_stale=True)
         ref = entry["ref"]
-        verify_artifact_identity(ctx, entry)
+        verify_artifact_identity(ctx, entry, until=until)
         path = Path(entry["path"])
         sha = entry["detail"].get("source_sha256") or ref["sha256"]
         size = path.stat().st_size if path.is_file() else ref["size_bytes"]
@@ -320,12 +349,13 @@ def _retained_recipes(ctx, plans, receipts, binaries):
     return recipes, mounted
 
 
-def _benchmark(ctx, db, sid, options, receipts, binaries):
+def _benchmark(ctx, db, sid, options, receipts, binaries, *, until=None):
     """Only registered benchmark schema and accepted JSON result bytes may be bound."""
     from devbench.core._hashing import decode_receipt_json
 
     from .intake import verify_artifact_file
 
+    until = _packaging_deadline() if until is None else until
     ids = options.get("benchmark_binding") or {}
     if set(ids) != {"schema_artifact_id", "result_artifact_id"}:
         raise OperationBlocked("awaiting_information")
@@ -342,7 +372,7 @@ def _benchmark(ctx, db, sid, options, receipts, binaries):
     for name, record in [(v2.SCHEMA_PATH, schema), (v2.ANSWER_PATH, result)]:
         if record["ref"]["format"] != "json":
             raise OperationBlocked("invalid_request")
-        with verify_artifact_file(ctx, record) as stream:
+        with verify_artifact_file(ctx, record, until=until) as stream:
             binaries[name] = stream.read(v2.MAX_ARTIFACT_BYTES + 1)
     v2.validate_answer(
         *(decode_receipt_json(binaries[p]) for p in (v2.SCHEMA_PATH, v2.ANSWER_PATH))
@@ -448,6 +478,90 @@ def _adaptive_replay(db, life, releases, binaries, mounted_image):
     return index
 
 
+def _complete_sealed_aims(ctx, db, sid, flow, state, root, manifest):
+    """Transition closed E6 aims to DONE once a completed package is sealed."""
+    if manifest.get("outcome") != "completed" or not _has_table(
+        db, "aim_epistemic_state"
+    ):
+        return False
+    rows = db.execute(
+        "SELECT aim_id,aim_version,epistemic_state,claim_tier,disposition,"
+        "ai_critic_verified,l3_corroboration_basis,invalidated_by_basis "
+        "FROM aim_epistemic_state WHERE lineage_id=? ORDER BY aim_id",
+        (sid,),
+    ).fetchall()
+    if not rows or any(
+        row["invalidated_by_basis"] is not None
+        or row["epistemic_state"] not in {"E6", "DONE", "E_ABSTAIN"}
+        or row["disposition"] not in _CLOSED_DISPOSITIONS
+        for row in rows
+    ):
+        return False
+    review = ReviewHoldLifecycle(ctx.authority, sid).state(connection=db)
+    if state.holds or any(
+        hold.get("status") == "open" for hold in review["holds"].values()
+    ):
+        return False
+    if _has_table(db, "mcp_holds") and db.execute(
+        "SELECT 1 FROM mcp_holds WHERE session_id=? "
+        "AND status IN ('pending','flagged') LIMIT 1",
+        (sid,),
+    ).fetchone():
+        return False
+    placeholders = ",".join("?" for _ in _ACTIVE_RUN_STATES)
+    if _has_table(db, "scientific_daemon_runs") and db.execute(
+        f"SELECT 1 FROM scientific_daemon_runs WHERE session_id=? "
+        f"AND status IN ({placeholders}) LIMIT 1",
+        (sid, *_ACTIVE_RUN_STATES),
+    ).fetchone():
+        return False
+    if flow._pending(db, state):
+        return False
+    e6_rows = [row for row in rows if row["epistemic_state"] == "E6"]
+    for row in e6_rows:
+        transition_aim(
+            db,
+            sid,
+            row["aim_id"],
+            row["aim_version"],
+            "DONE",
+            {
+                "all_dispositioned": True,
+                "reviews_current": True,
+                "no_pending_decisions": True,
+                "package_sealed": True,
+                "package_root_sha256": root,
+                "claim_tier": row["claim_tier"],
+                "disposition": row["disposition"],
+                "ai_critic_verified": bool(row["ai_critic_verified"]),
+                "l3_corroboration_basis": row["l3_corroboration_basis"],
+                "clinical_release_allowed": False,
+            },
+        )
+    if e6_rows or any(row["epistemic_state"] == "DONE" for row in rows):
+        db.execute(
+            "UPDATE mcp_sessions SET epistemic_state='DONE' WHERE session_id=?",
+            (sid,),
+        )
+    aims_revision = db.execute(
+        "SELECT coalesce(max(updated_revision),0) FROM aim_epistemic_state "
+        "WHERE lineage_id=?",
+        (sid,),
+    ).fetchone()[0]
+    ctx.authority._event(
+        db,
+        sid,
+        "research_package_sealed",
+        {
+            "package_root_sha256": root,
+            "aims_revision": aims_revision,
+            "clinical_release_allowed": False,
+            "outcome": "completed",
+        },
+    )
+    return bool(e6_rows or any(row["epistemic_state"] == "DONE" for row in rows))
+
+
 def build(ctx, args, db):
     sid = args["session_id"]
     spec = args.get("spec", {})
@@ -478,7 +592,8 @@ def build(ctx, args, db):
     ]
     if not receipts:
         raise OperationBlocked("awaiting_information")
-    inventory, tables, pointers, binaries, external = _inputs(ctx, db, sid)
+    until = _packaging_deadline()
+    inventory, tables, pointers, binaries, external = _inputs(ctx, db, sid, until=until)
     recipes, mounted = _retained_recipes(ctx, plans, receipts, binaries)
     figures, missing = _figures(ctx, db, receipts, binaries)
     dag = flow.projection_snapshot(connection=db)
@@ -603,7 +718,9 @@ def build(ctx, args, db):
     }
     mode = spec.get("package_mode", "general_research")
     if mode == "benchmark_schema_bound":
-        manifest["answer_binding"] = _benchmark(ctx, db, sid, spec, receipts, binaries)
+        manifest["answer_binding"] = _benchmark(
+            ctx, db, sid, spec, receipts, binaries, until=until
+        )
     elif mode != "general_research" or "benchmark_binding" in spec:
         raise OperationBlocked("invalid_request")
     parent = ctx.workspace / "research-packages" / sid
@@ -630,4 +747,5 @@ def build(ctx, args, db):
             stage.rename(final)
         verify_thesis_package(final, root)
     v2.index_seal(db, sid, args["expected_revision"], root, joined["literature_audit"])
+    _complete_sealed_aims(ctx, db, sid, flow, state, root, manifest)
     return {"package_root_sha256": root, "status": "built"}

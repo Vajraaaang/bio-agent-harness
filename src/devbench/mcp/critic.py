@@ -561,7 +561,8 @@ def _corroboration(ctx, db, plan, rid, receipt):
     }
     state = db.execute(
         """SELECT claim_tier,invalidated_by_basis FROM aim_epistemic_state
-        WHERE lineage_id=? AND aim_id=? AND aim_version=? AND epistemic_state='E6'""",
+        WHERE lineage_id=? AND aim_id=? AND aim_version=?
+        AND epistemic_state IN ('E6','DONE')""",
         (sid, other["aim_id"], other["aim_version"]),
     ).fetchone()
     if (

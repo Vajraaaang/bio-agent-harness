@@ -520,7 +520,9 @@ def _advance_plan(db, plan, roots):
         return
     args = (db, plan["session_id"], aim, plan["aim_version"])
     purpose = plan["epistemic_purpose"]
-    if row[0] == "E6" or (row[0] == "E_ABSTAIN" and not _interim_diagnostic(db, plan)):
+    if row[0] in {"E6", "DONE"} or (
+        row[0] == "E_ABSTAIN" and not _interim_diagnostic(db, plan)
+    ):
         raise OperationBlocked("epistemic_transition_guard_failed")
     if purpose == "method_benchmark" and row[0] != "E4":
         transition_aim(

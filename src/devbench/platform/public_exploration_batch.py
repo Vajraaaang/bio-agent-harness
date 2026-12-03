@@ -79,7 +79,7 @@ def _require_session(app, db, sid):
     # The session summarizes its most recently updated aim, which can be an
     # unrelated confirmatory fit. The member's own frozen purpose and bound
     # aim decide whether it is exploratory.
-    if not state or state[0] not in _EXPLORATION_STATES | {"E5", "E6"}:
+    if not state or state[0] not in _EXPLORATION_STATES | {"E5", "E6", "DONE"}:
         raise OperationBlocked("public_exploration_batch_unavailable")
 
 

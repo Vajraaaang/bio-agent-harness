@@ -398,6 +398,20 @@ async def offer_handoff(request, result, live_origin, codes, timeout: float) -> 
             codes.revoke(code)
 
 
+_DEFAULT_CALL_BUDGET = (4.65, 4.85)
+_PACKAGE_CALL_BUDGET = (55.0, 58.0)
+
+
+def _call_budget(name, args):
+    if (
+        name == "manage_research_aim"
+        and isinstance(args, dict)
+        and args.get("action") == "build_research_package"
+    ):
+        return _PACKAGE_CALL_BUDGET
+    return _DEFAULT_CALL_BUDGET
+
+
 def build_server(ctx, *, live_origin=None, codes=None):
     server = Server("devharness-rna")
 
@@ -454,9 +468,10 @@ def build_server(ctx, *, live_origin=None, codes=None):
         name = request.params.name
         meta = request.params.meta
         started = monotonic()
-        deadline = _DEADLINE.set(started + 4.65)
+        inner_budget, outer_budget = _call_budget(name, args)
+        deadline = _DEADLINE.set(started + inner_budget)
         try:
-            with anyio.fail_after(4.85):
+            with anyio.fail_after(outer_budget):
                 reply = await anyio.to_thread.run_sync(
                     dispatch,
                     ctx,
@@ -474,7 +489,7 @@ def build_server(ctx, *, live_origin=None, codes=None):
             reply,
             live_origin,
             codes,
-            started + 4.85 - monotonic(),
+            started + outer_budget - monotonic(),
         )
         return mt.ServerResult(reply)
 
