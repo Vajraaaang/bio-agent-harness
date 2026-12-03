@@ -7,7 +7,16 @@ from typing import Any
 
 from .plot_palettes import OKABE_ITO
 from .scientific_plot_contract import interval_marks, line_mark, row
-from .sidecar_charts import Chart, ChartPoint, Coordinate, group_colors, violin_geometry
+from .sidecar_charts import (
+    Chart,
+    ChartPoint,
+    Coordinate,
+    effect_color,
+    group_colors,
+    signed_effect,
+    violin_geometry,
+    visible_effect_labels,
+)
 
 
 def _coordinate(value: Coordinate, categories: dict[str, int]) -> float | None:
@@ -126,7 +135,9 @@ def _stack_bases(chart: Chart) -> dict[int, float]:
     bases: dict[int, float] = {}
     totals: dict[Coordinate, float] = defaultdict(float)
     if chart.kind == "stacked_bar":
-        for points in chart.grouped().values():
+        groups = chart.grouped()
+        for name in group_colors(chart):
+            points = groups.get(name, [])
             for index, point in points:
                 if isinstance(point.y, float):
                     bases[index] = totals[point.x]
@@ -149,7 +160,8 @@ def _bar_mark(
         width /= len(group_order)
         center += (group_order[p.group] + 0.5) * width - 0.4
     mark = _rect(key, p.group, center - width / 2, min(base, base + y), width, abs(y))
-    mark["style"] = {"fill": colors[p.group], "stroke": colors[p.group]}
+    color = effect_color(y) if kind == "diverging_bar" else colors[p.group]
+    mark["style"] = {"fill": color, "stroke": color}
     return mark
 
 
@@ -163,7 +175,7 @@ def _datum_marks(
     group_order: dict[str, int],
     base: float,
 ) -> list[dict]:
-    if chart.kind in {"bar", "grouped_bar", "stacked_bar"}:
+    if chart.kind in {"bar", "grouped_bar", "stacked_bar", "diverging_bar"}:
         return [_bar_mark(chart.kind, x, y, p, key, colors, group_order, base)]
     if chart.kind == "heatmap":
         mark = _rect(key, "", x - 0.5, y - 0.5, 1, 1)
@@ -209,8 +221,14 @@ def panel_geometry(chart: Chart, transform: str) -> tuple[list[dict], dict]:
     stack_bases = _stack_bases(chart)
     rows = []
     marks = _line_segments(chart, colors) if chart.kind == "line" else []
+    labeled = visible_effect_labels(chart) if chart.kind == "diverging_bar" else set()
+    scale = chart.source if chart.facet_scales == "shared" and chart.source else chart
+    effects = [p.y for p in scale.points if isinstance(p.y, float)] if labeled else []
+    span = max(effects, default=0.0) - min(effects, default=0.0)
+    label_offset = max(span, max(map(abs, effects), default=0.0)) or 1.0
     for i, p in enumerate(chart.points):
-        key = f"r-{i}"
+        index = p.source_index if p.source_index >= 0 else i
+        key = f"r-{index}"
         x, y = _coordinate(p.x, xs), _coordinate(p.y, ys)
         observed = chart.visible(p)
         plottable = (
@@ -235,9 +253,29 @@ def panel_geometry(chart: Chart, transform: str) -> tuple[list[dict], dict]:
             assert x is not None and y is not None
             marks.extend(
                 _datum_marks(
-                    chart, p, key, x, y, colors, group_order, stack_bases.get(i, 0.0)
+                    chart,
+                    p,
+                    key,
+                    x,
+                    y,
+                    colors,
+                    group_order,
+                    stack_bases.get(index, 0.0),
                 )
             )
+            if isinstance(p.x, str) and p.x in labeled:
+                marks.append(
+                    {
+                        "type": "text",
+                        "keys": [key],
+                        "group": "",
+                        "anchor": "middle",
+                        "x": x,
+                        "y": y + label_offset * (0.025 if y >= 0 else -0.055),
+                        "text": signed_effect(y),
+                        "style": {"fill": "#334155"},
+                    }
+                )
     axes = {
         axis: {
             "label": label,
@@ -267,6 +305,7 @@ def panel_geometry(chart: Chart, transform: str) -> tuple[list[dict], dict]:
         "x_categories": list(xs),
         "y_categories": list(ys),
         "annotations": chart.notes,
+        "reference_lines": chart.reference_lines,
         "color_scale": chart.color_scale(),
         "size_scale": size,
         "n_failed": sum(r["status"] == "excluded" for r in rows),

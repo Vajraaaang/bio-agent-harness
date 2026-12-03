@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .plot_palettes import OKABE_ITO
@@ -91,6 +92,7 @@ CHART_TYPES = frozenset(
         "box",
         "violin",
         "bar",
+        "diverging_bar",
         "grouped_bar",
         "stacked_bar",
         "scatter",
@@ -99,12 +101,23 @@ CHART_TYPES = frozenset(
         "interval",
     }
 )
+FACET_CHART_TYPES = CHART_TYPES - {"heatmap", "box", "violin"}
+MAX_FACETS = 12
+MAX_REFERENCE_LINES = 4
 
 # The same inert text grammar as Studio. Angle brackets in numeric comparisons
 # are escaped only on the HTML-facing Plotly output.
 _UNSAFE = re.compile(
     r"<[a-zA-Z/!?]|[\x00-\x1f]|://|(?:javascript|data|blob):|^\s*//", re.I
 )
+_CONTACT_IDENTIFIER = re.compile(
+    r"(?<=[^\s@])@(?=[^\s@])|\b\d{3}[- ]\d{2}[- ]\d{4}\b|"
+    r"(?<!\d)(?:\+?1[-. ]?)?\(?\d{3}\)?[-. ]\d{3}[-. ]\d{4}(?!\d)"
+)
+
+
+def has_contact_identifier(text: str) -> bool:
+    return bool(_CONTACT_IDENTIFIER.search(unicodedata.normalize("NFKC", text)))
 
 
 def _label(value: Any) -> str:
@@ -112,8 +125,33 @@ def _label(value: Any) -> str:
         raise ValueError("Chart category or axis label is missing")
     text = str(value).strip()
     escaped_length = len(text) + 3 * (text.count("<") + text.count(">"))
-    if not text or len(text) > 240 or escaped_length > 250 or _UNSAFE.search(text):
+    if (
+        not text
+        or len(text) > 240
+        or escaped_length > 250
+        or _UNSAFE.search(text)
+        or has_contact_identifier(text)
+    ):
         raise ValueError("Invalid chart category or axis label")
+    return text
+
+
+def _public_label(value: Any) -> str:
+    # These annotations are shown verbatim in public figure titles and keys.
+    # Receipt intake independently checks regulated field names in every cell.
+    text = _label(value)
+    normalized = unicodedata.normalize("NFKC", text)
+    if type(value) in (int, float):
+        _number(value)
+    if (
+        len(text) > 64
+        or re.search(r"@|[\\]|(?:^|\s)/", normalized)
+        or re.fullmatch(r"[+-]?(?:nan|inf(?:inity)?)", normalized, flags=re.I)
+        or any(unicodedata.category(c).startswith("C") for c in normalized)
+    ):
+        raise ValueError(
+            "Facet and reference labels require short public aggregate names"
+        )
     return text
 
 
@@ -156,6 +194,8 @@ class ChartPoint:
     bounds: Bounds | None = None
     quantiles: Quantiles | None = None
     label: str = ""
+    facet: str = ""
+    source_index: int = -1
 
 
 @dataclass
@@ -168,16 +208,33 @@ class Chart:
     size_label: str = ""
     notes: list[str] = field(default_factory=list)
     display_transforms: tuple[str, str] | None = None
+    facet_scales: str = "shared"
+    reference_lines: list[dict] = field(default_factory=list)
+    source: Chart | None = field(default=None, repr=False)
+
+    def panels(self) -> list[tuple[str, Chart]]:
+        if not self.points or not self.points[0].facet:
+            return [("", self)]
+        facets: dict[str, list[ChartPoint]] = {}
+        for point in self.points:
+            facets.setdefault(point.facet, []).append(point)
+        return [
+            (label, replace(self, points=points, source=self))
+            for label, points in facets.items()
+        ]
 
     def categories(self, axis: str) -> dict[str, int]:
-        values = (getattr(point, axis) for point in self.points)
+        shared = self.source if axis == "x" or self.facet_scales == "shared" else None
+        values = (getattr(point, axis) for point in (shared or self).points)
         ordered = dict.fromkeys(v for v in values if isinstance(v, str))
         return {label: i for i, label in enumerate(ordered)}
 
     def grouped(self) -> dict[str, list[tuple[int, ChartPoint]]]:
         groups: dict[str, list[tuple[int, ChartPoint]]] = defaultdict(list)
         for i, point in enumerate(self.points):
-            groups[point.group].append((i, point))
+            groups[point.group].append(
+                (i if point.source_index < 0 else point.source_index, point)
+            )
         return groups
 
     def visible(self, point: ChartPoint) -> bool:
@@ -191,8 +248,9 @@ class Chart:
     def color_scale(self) -> dict[str, Any] | None:
         if not self.color_label:
             return None
+        source = self.source or self
         values = [
-            p.color for p in self.points if self.visible(p) and p.color is not None
+            p.color for p in source.points if source.visible(p) and p.color is not None
         ]
         lo, hi = (min(values), max(values)) if values else (0.0, 1.0)
         diverging = lo < 0 < hi
@@ -203,7 +261,9 @@ class Chart:
             "label": self.color_label,
             "unit": "recorded scale",
             "domain": [lo, hi],
-            "palette": "RdBu_r" if diverging else "viridis",
+            "palette": ("vik" if diverging else "batlow")
+            if self.source
+            else ("RdBu_r" if diverging else "viridis"),
             "center": 0 if diverging else None,
         }
 
@@ -230,6 +290,11 @@ class _Table:
         if len(self.names) != len(columns):
             raise ValueError("Ambiguous chart column names")
         self.rows = [dict(zip(self.names, r, strict=True)) for r in rows]
+        self.facet_column = _facet_column(data, self.names)
+        if self.facet_column:
+            self.names.pop(
+                self.facet_column
+            )  # A stratum cannot double as a measured axis.
         axes = data.get("axis_labels")
         self.axes = (
             {k: _label(v) for k, v in axes.items()} if isinstance(axes, dict) else {}
@@ -299,6 +364,11 @@ def _grid(table: _Table, kind: str) -> Chart | None:
 def _bar_line(table: _Table, kind: str) -> Chart | None:
     x = table.find((*_STAGES, "x", "category", *_GROUPS, *_LABELS))
     y = table.find(_MEASURES, exclude=x)
+    if kind == "diverging_bar":
+        x = table.find(("category", "component", "contrast", "term", x))
+        y = table.find(
+            ("effect", "delta", "change", "signed_effect", "estimate", *_EFFECT, y)
+        )
     series = table.find(
         (
             "series",
@@ -318,9 +388,11 @@ def _bar_line(table: _Table, kind: str) -> Chart | None:
     )
     if kind in {"stacked_bar", "grouped_bar"} and not (x and y and series):
         raise ValueError("Grouped and stacked bars need category, series and value")
+    if kind == "diverging_bar" and not (x and y):
+        raise ValueError("Diverging bars need a category and a signed numeric effect")
     if not (x and y):
         return None
-    if kind == "bar":
+    if kind in {"bar", "diverging_bar"}:
         series = ""
     chart = table.chart(kind, x, y)
     low, high = (table.find(_LOW), table.find(_HIGH)) if kind == "line" else ("", "")
@@ -440,7 +512,11 @@ def _volcano(table: _Table, kind: str, x: str, prob: str) -> Chart:
                 label=_label(row[label]) if label and row[label] is not None else "",
             )
         )
-    if zeros and not any(chart.visible(p) for p in chart.points):
+    if (
+        zeros
+        and not table.facet_column
+        and not any(chart.visible(p) for p in chart.points)
+    ):
         chart = Chart(
             "bar",
             "Probability",
@@ -595,12 +671,46 @@ def _scatter(table: _Table, kind: str) -> Chart | None:
     return chart
 
 
-def chart_from_sidecar(data: dict) -> Chart | None:
-    """Decode RNA charts, returning None for historical receipt layouts."""
-    kind = str(data.get("chart_type") or "").strip().casefold()
-    if kind not in CHART_TYPES:
-        return None
-    table = _Table(data)
+def _facet_column(data: dict, names: dict) -> str:
+    declared = [data[k] for k in ("facet", "panel") if k in data]
+    literal = [k for k in ("facet", "panel") if k in names]
+    if len(declared) > 1 or len(literal) > 1:
+        raise ValueError("Declare exactly one facet grouping column")
+    if declared:
+        value = declared[0]
+        if not isinstance(value, str) or value.casefold() not in names:
+            raise ValueError("Facet grouping column is absent")
+        if literal and literal[0] != value.casefold():
+            raise ValueError("Ambiguous facet grouping column")
+        return value.casefold()
+    return literal[0] if literal else ""
+
+
+def _reference_lines(data: dict, chart: Chart) -> list[dict]:
+    raw = data.get("reference_lines", [])
+    if not isinstance(raw, list) or len(raw) > MAX_REFERENCE_LINES:
+        raise ValueError("A chart supports at most four finite reference lines")
+    lines = []
+    for item in raw:
+        if not isinstance(item, dict) or set(item) != {"axis", "value", "label"}:
+            raise ValueError("Reference lines require axis, value and label")
+        axis = item["axis"]
+        if axis not in ("x", "y") or chart.categories(axis):
+            raise ValueError("Reference lines require a numeric x or y axis")
+        value = _number(item["value"])
+        if value is None or not isinstance(item["label"], str):
+            raise ValueError("Reference lines require a finite value and public label")
+        lines.append(
+            {"axis": axis, "value": value, "label": _public_label(item["label"])}
+        )
+    if chart.kind == "diverging_bar" and not any(
+        g["axis"] == "y" and g["value"] == 0 for g in lines
+    ):
+        lines.insert(0, {"axis": "y", "value": 0.0, "label": "No change"})
+    return lines
+
+
+def _decode_chart(table: _Table, kind: str) -> Chart | None:
     if kind in {"dot", "dotplot", "heatmap"}:
         chart = _grid(table, "heatmap" if kind == "heatmap" else "dotplot")
     elif kind in {"box", "violin"}:
@@ -611,8 +721,49 @@ def chart_from_sidecar(data: dict) -> Chart | None:
         chart = _interval(table)
     else:
         chart = _bar_line(table, kind)
-    if chart is not None:
-        _check_chart_dimensions(chart)
+    return chart
+
+
+def chart_from_sidecar(data: dict) -> Chart | None:
+    """Decode the receipt once before either renderer projects the data."""
+    kind = str(data.get("chart_type") or "").strip().casefold()
+    new_fields = any(
+        k in data for k in ("facet", "panel", "facet_scales", "reference_lines")
+    )
+    if kind not in CHART_TYPES:
+        if new_fields or any(
+            str(c).casefold() in ("facet", "panel") for c in data.get("columns", [])
+        ):
+            raise ValueError(
+                "Specify a supported chart type for facet or reference encodings"
+            )
+        return None
+    table = _Table(data)
+    if table.facet_column and kind not in FACET_CHART_TYPES:
+        raise ValueError("Faceting is unsupported for this chart type")
+    scales = data.get("facet_scales", "shared")
+    if scales not in ("shared", "free_y") or (
+        "facet_scales" in data and not table.facet_column
+    ):
+        raise ValueError("Facet scales require a grouping column and shared or free_y")
+    chart = _decode_chart(table, kind)
+    if chart is None:
+        if new_fields or table.facet_column:
+            raise ValueError("Declared chart encodings require a complete chart table")
+        return None
+    if table.facet_column:
+        labels = [_public_label(r[table.facet_column]) for r in table.rows]
+        if not 2 <= len(set(labels)) <= MAX_FACETS:
+            raise ValueError("Provide 2–12 distinct facet labels in appearance order")
+        chart.facet_scales = scales
+        if scales == "free_y":
+            chart.notes.append("Each panel uses its own y-axis scale.")
+        chart.points = [
+            replace(point, facet=label, source_index=i)
+            for i, (point, label) in enumerate(zip(chart.points, labels, strict=True))
+        ]
+    chart.reference_lines = _reference_lines(data, chart)
+    _check_chart_dimensions(chart)
     return chart
 
 
@@ -625,9 +776,10 @@ def _check_chart_dimensions(chart: Chart) -> None:
         "stacked_bar",
         "grouped_bar",
         "line",
+        "diverging_bar",
     }:
         cells = {
-            (p.x, p.y if chart.kind in {"dotplot", "heatmap"} else p.group)
+            (p.facet, p.x, p.y if chart.kind in {"dotplot", "heatmap"} else p.group)
             for p in chart.points
         }
         if len(cells) != len(chart.points):
@@ -637,8 +789,10 @@ def _check_chart_dimensions(chart: Chart) -> None:
         and len(chart.categories("x")) * len(chart.categories("y")) > 100_000
     ):
         raise ValueError("Heatmap exceeds the bounded Plotly grid")
-    if len(chart.grouped()) > 24:
-        raise ValueError("Chart exceeds the 24-series Plotly trace budget")
+    if len({(p.facet, p.group) for p in chart.points}) > 24:
+        raise ValueError(
+            "Chart exceeds the 24-series Plotly trace budget across panels"
+        )
     missing = sum(not chart.visible(p) for p in chart.points)
     if missing:
         note = (
@@ -650,7 +804,32 @@ def _check_chart_dimensions(chart: Chart) -> None:
 
 
 def group_colors(chart: Chart) -> dict[str, str]:
-    return {g: OKABE_ITO[i % len(OKABE_ITO)] for i, g in enumerate(chart.grouped())}
+    groups = (chart.source or chart).grouped()
+    return {g: OKABE_ITO[i % len(OKABE_ITO)] for i, g in enumerate(groups)}
+
+
+def effect_color(value: float) -> str:
+    return OKABE_ITO[0] if value >= 0 else OKABE_ITO[5]
+
+
+def signed_effect(value: float) -> str:
+    if value == 0:
+        return "0"
+    precision = ".2f" if 0.005 <= abs(value) < 1000 else ".2g"
+    return ("+" if value > 0 else "−") + format(abs(value), precision)
+
+
+def visible_effect_labels(chart: Chart) -> set[str]:
+    # Thin dense annotations only; the full precision of every estimate stays
+    # in the receipt, the export metadata and the interactive hover.
+    categories = list(chart.categories("x"))
+    stride = max(1, math.ceil(len(categories) / (8 if chart.source else 16)))
+    return set(categories[::stride])
+
+
+def facet_grid(count: int) -> tuple[int, int]:
+    columns = min(3, math.ceil(math.sqrt(count)))
+    return math.ceil(count / columns), columns
 
 
 def violin_geometry(

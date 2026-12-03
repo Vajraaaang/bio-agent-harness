@@ -82,6 +82,16 @@ def _full_bounds(panel):
     return _bounds([x0 - dx * .06, x1 + dx * .06, y0 - dy * .08, y1 + dy * .08])
 
 
+def facet_bounds(panels, scales):
+    """The PNG and interactive subplots share saved geometry, limits and guides."""
+    bounds = [_full_bounds(p) for p in panels]
+    xmin, xmax = min(b[0] for b in bounds), max(b[1] for b in bounds)
+    ymin, ymax = min(b[2] for b in bounds), max(b[3] for b in bounds)
+    return [
+        [xmin, xmax, *(b[2:] if scales == "free_y" else (ymin, ymax))] for b in bounds
+    ]
+
+
 def _prepare(workspace, request):
     validate_workspace(workspace)
     if sum(len(p["rows"]) for p in workspace["panels"]) > MAX_ROWS or sum(
@@ -704,10 +714,7 @@ def _tick_labels(ax, panel, bounds, info):
                                                   "labeled_indices": indices, "tick_thinning_only": stride > 1}
 
 
-def _fit_decoration(fig, canvas, ax, sidebar, info):
-    """Keep publication labels readable without altering the saved plot limits."""
-    canvas.draw()
-    renderer = canvas.get_renderer()
+def _thin_overlapping_ticks(ax, renderer, info):
     for name, tick_info in info["categorical_tick_coverage"].items():
         labels = getattr(ax, "get_" + name + "ticklabels")()
         retained, boxes, values = [], [], []
@@ -721,6 +728,12 @@ def _fit_decoration(fig, canvas, ax, sidebar, info):
             getattr(ax, "set_" + name + "ticklabels")(values, fontsize=8,
                 **({"rotation": 55, "ha": "right", "rotation_mode": "anchor"} if name == "x" else {}))
             tick_info.update(labeled_indices=retained, tick_thinning_only=True)
+
+
+def _fit_decoration(fig, canvas, ax, sidebar, info):
+    """Keep publication labels readable without altering the saved plot limits."""
+    canvas.draw()
+    _thin_overlapping_ticks(ax, canvas.get_renderer(), info)
     canvas.draw()
     decorations = [*fig.texts, ax.xaxis.label, ax.yaxis.label, *ax.get_xticklabels(), *ax.get_yticklabels()]
     if sidebar is not None:
@@ -767,6 +780,202 @@ def _fit_decoration(fig, canvas, ax, sidebar, info):
 def render_scientific_plot(workspace, request, *, format="pdf"):
     """Return a vector PDF/SVG or 300-dpi PNG without changing the source."""
     return _render_scientific_plots(workspace, request, formats=(format,))[format]
+
+
+def _facet_caption(workspace, infos, width):
+    source, first = workspace["source"], infos[0]
+    evidence = first["epistemic"]
+    parts = [
+        f"{evidence['epistemic_status'].capitalize()} {evidence['evidence_level']}",
+        f"{source['kind'].capitalize()} source",
+        f"run {source['run_id']}",
+    ]
+    for key, label in (
+        ("biological_unit_count", "biological units"),
+        ("observation_count", "observations"),
+        ("tested_universe_size", "tested universe"),
+        ("reference_group", "reference group"),
+    ):
+        if evidence[key] is not None:
+            parts.append(f"{label} = {evidence[key]}")
+    counts = [
+        sum(info["coverage"][key] for info in infos)
+        for key in ("source_rows", "missing_rows")
+    ]
+    parts.extend(
+        [
+            f"{counts[0]} source rows ({counts[1]} missing or excluded)",
+            "clinical_release_allowed = false",
+        ]
+    )
+    guides = [
+        f"{g['label']} ({g['axis']} = {_number(g['value'])})"
+        for g in first["reference_guides"]
+    ]
+    lines = [" · ".join(parts), "Source SHA-256: " + source["sha256"]]
+    if guides:
+        lines.append("Reference lines: " + " · ".join(guides))
+    lines.extend(
+        dict.fromkeys(
+            text
+            for info in infos
+            for text in (*info["annotations"], *info["limitations"])
+        )
+    )
+    return "\n".join(_wrap_points(line, width, 8) for line in lines)
+
+
+def _draw_facet(ax, panel, info, bounds):
+    categories = _categories(panel)
+    ax.set(
+        xlim=bounds[:2],
+        ylim=bounds[2:],
+        xlabel=_wrap_points(panel["axes"]["x"]["label"], 230, 9),
+        ylabel=_wrap_points(panel["axes"]["y"]["label"], 190, 9),
+    )
+    ax.set_title(
+        _wrap_points(panel["title"], 210, 10, bold=True),
+        fontsize=10,
+        weight="bold",
+        pad=8,
+    )
+    ax.spines[["top", "right"]].set_visible(False)
+    _tick_labels(ax, panel, bounds, info)
+    if info["equal_aspect"]:
+        ax.set_aspect("equal", adjustable="box")
+    for index in info["submitted_mark_indices"]:
+        mark = panel["marks"][index]
+        _draw_mark(ax, panel, mark, _style(panel, mark, categories), index)
+    for guide in info["reference_guides"]:
+        draw = ax.axvline if guide["axis"] == "x" else ax.axhline
+        draw(guide["value"], color="#64748B", linestyle="--", linewidth=0.8)
+    if panel["availability"]["status"] != "available":
+        ax.text(
+            0.5,
+            0.5,
+            "No estimable values",
+            transform=ax.transAxes,
+            ha="center",
+            color="#475569",
+        )
+    ax.set(xlim=bounds[:2], ylim=bounds[2:])
+
+
+def render_facet_grid(workspace, scales):
+    """Render every retained panel on one 300-dpi Agg figure with one custody footer."""
+    from .sidecar_charts import MAX_FACETS, facet_grid
+
+    panels = workspace["panels"]
+    if not 2 <= len(panels) <= MAX_FACETS or scales not in ("shared", "free_y"):
+        raise ValueError("Invalid bounded facet grid")
+    infos = [
+        export_coverage(workspace, {"panel_id": p["id"], "scope": "complete"})
+        for p in panels
+    ]
+    bounds = facet_bounds(panels, scales)
+    nrows, ncols = facet_grid(len(panels))
+    entries = {
+        entry["label"]: entry
+        for p in panels
+        for entry in _legend_entries(p, _categories(p))
+    }
+    side_width = 145
+    items, side_height = _side_layout(
+        panels[0], infos[0], list(entries.values()), side_width
+    )
+    width = 4.0 * ncols + (2.2 if items else 0)
+    footer = _facet_caption(workspace, infos, width * 72 - 40)
+    footer_height = (footer.count("\n") + 1) * 0.16 + 0.26
+    main_height = max(3.25 * nrows, side_height / 72 + 0.35)
+    height = main_height + footer_height + 0.65
+    if height > 48:
+        raise ValueError("Facet grid exceeds the publication layout budget")
+    import matplotlib
+
+    matplotlib.use("Agg")
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
+    with (
+        _LOCK,
+        matplotlib.rc_context(
+            {
+                "font.family": "DejaVu Sans",
+                "font.size": 9,
+                "text.usetex": False,
+                "text.parse_math": False,
+                "path.simplify": False,
+            }
+        ),
+    ):
+        fig = Figure(
+            figsize=(width, height), dpi=96, layout="constrained", facecolor="white"
+        )
+        canvas = FigureCanvasAgg(fig)
+        try:
+            grid = fig.add_gridspec(
+                nrows + 1,
+                ncols + bool(items),
+                width_ratios=[4] * ncols + ([2] if items else []),
+                height_ratios=[main_height / nrows] * nrows + [footer_height],
+            )
+            axes = []
+            for index, (p, info, limits) in enumerate(
+                zip(panels, infos, bounds, strict=True)
+            ):
+                row, col = divmod(index, ncols)
+                ax = fig.add_subplot(grid[row, col])
+                _draw_facet(ax, p, info, limits)
+                axes.append(ax)
+                info["render_parameters"]["bounds"] = limits
+                info["render_parameters"].pop("pixel_padding", None)
+                info.pop("publication_plot_box", None)
+            if items:
+                side = fig.add_subplot(grid[:-1, -1])
+                side.set(xlim=(0, side_width), ylim=(main_height * 72, 0))
+                side.set_axis_off()
+                _draw_sidebar(side, panels[0], items, side_width)
+            foot = fig.add_subplot(grid[-1, :])
+            foot.set_axis_off()
+            foot.text(
+                0,
+                1,
+                footer,
+                ha="left",
+                va="top",
+                fontsize=8,
+                color="#475569",
+                transform=foot.transAxes,
+            )
+            fig.suptitle(
+                _wrap_points(workspace["title"], width * 72 - 40, 13, bold=True),
+                weight="bold",
+            )
+            canvas.draw()
+            for ax, info in zip(axes, infos, strict=True):
+                _thin_overlapping_ticks(ax, canvas.get_renderer(), info)
+            metadata = {
+                "format": "devbench.scientific-plot-grid/1",
+                "source": workspace["source"],
+                "facet_scales": scales,
+                "panels": infos,
+                "clinical_release_allowed": False,
+            }
+            output = io.BytesIO()
+            fig.savefig(
+                output,
+                format="png",
+                dpi=300,
+                metadata={
+                    "Title": workspace["title"],
+                    "Description": json.dumps(
+                        metadata, allow_nan=False, sort_keys=True, separators=(",", ":")
+                    ),
+                },
+            )
+            return output.getvalue()
+        finally:
+            fig.clear()
 
 
 def _render_scientific_plots(workspace, request, *, formats):

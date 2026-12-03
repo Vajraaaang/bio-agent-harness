@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from typing import Never
 
+from devbench.analysis.sidecar_charts import has_contact_identifier
 from devbench.core._files import read_bounded_file
 from devbench.core._hashing import decode_receipt_json
 from devbench.engine.workflow_operations import OperationBlocked
@@ -104,7 +105,11 @@ def _valid_meta_str(val: str) -> bool:
     norm = val.strip().casefold()
     if norm in _NONFINITE_STRINGS or norm in _FORBIDDEN_COLS:
         return False
-    if _FORBIDDEN_ROW_TOKEN_RE.search(val) or clinical(val):
+    if (
+        _FORBIDDEN_ROW_TOKEN_RE.search(val)
+        or clinical(val)
+        or has_contact_identifier(val)
+    ):
         return False
     if PRIVATE.casefold() in norm:
         return False
@@ -203,17 +208,6 @@ def _metadata(meta, columns=None):
             _reject()
 
 
-def _valid_row_str(val: str) -> bool:
-    norm = val.strip().casefold()
-    if norm in _NONFINITE_STRINGS or norm in _FORBIDDEN_COLS:
-        return False
-    if _FORBIDDEN_ROW_TOKEN_RE.search(val) or clinical(val):
-        return False
-    if PRIVATE.casefold() in norm:
-        return False
-    return True
-
-
 def _quantity_indices(columns, chart_type):
     from devbench.analysis.sidecar_charts import CHART_TYPES
 
@@ -242,6 +236,8 @@ def _quantity_indices(columns, chart_type):
         "total",
     }
     kind = str(chart_type or "").strip().casefold()
+    if kind == "diverging_bar":
+        quantities.update({"delta", "change", "signed_effect"})
     if kind in CHART_TYPES:
         quantities.update({
             "expression",
@@ -353,7 +349,7 @@ def _rows(columns, rows, *, chart_type=None):
             or (
                 isinstance(v, (str, int, float, bool))
                 and not (isinstance(v, float) and not math.isfinite(v))
-                and (not isinstance(v, str) or _valid_row_str(v))
+                and (not isinstance(v, str) or _valid_meta_str(v))
             )
             for v in row
         ):
@@ -419,6 +415,8 @@ def verify_plot_sidecar(path: Path, fmt: str):
 
 def plot_sidecar_schema():
     """JSON companion consumed by verify_plot_sidecar, including its size bounds."""
+    from devbench.analysis.sidecar_charts import MAX_FACETS, MAX_REFERENCE_LINES
+
     return {
         "type": "object",
         "required": [
@@ -468,16 +466,52 @@ def plot_sidecar_schema():
             "plot_kind": {"type": "string", "minLength": 1, "maxLength": 128},
             "capability_id": {"type": "string", "minLength": 1, "maxLength": 128},
             "chart_type": {
-                "type": "string", "minLength": 1, "maxLength": 64,
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
                 "description": (
                     "Supported custom RNA charts: dot/dotplot, bar, grouped_bar, "
-                    "stacked_bar, heatmap, box/violin (five-number summaries), "
+                    "stacked_bar, diverging_bar (signed effects), heatmap, "
+                    "box/violin (five-number summaries), "
                     "scatter/scattergl, line and interval."
                 ),
             },
+            "facet": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": (
+                    f"Grouping column with 2–{MAX_FACETS} public aggregate labels. "
+                    "A column named facet or panel is recognized automatically. "
+                    "First appearance sets panel order."
+                ),
+            },
+            "panel": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "description": "Alias for facet.",
+            },
+            "facet_scales": {"enum": ["shared", "free_y"], "default": "shared"},
+            "reference_lines": {
+                "type": "array",
+                "maxItems": MAX_REFERENCE_LINES,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["axis", "value", "label"],
+                    "properties": {
+                        "axis": {"enum": ["x", "y"]},
+                        "value": {"type": "number"},
+                        "label": {"type": "string", "minLength": 1, "maxLength": 64},
+                    },
+                },
+            },
             "title": {"type": "string", "minLength": 1, "maxLength": 240},
             "subtitle": {"type": "string", "minLength": 1, "maxLength": 400},
-            "epistemic_status": {"enum": ["exploratory", "confirmatory", "descriptive"]},
+            "epistemic_status": {
+                "enum": ["exploratory", "confirmatory", "descriptive"]
+            },
             "evidence_level": {"enum": ["L1", "L2", "L3"]},
             "tested_universe_size": {"type": "integer", "minimum": 0},
             "reference_group": {

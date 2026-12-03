@@ -3,10 +3,23 @@
 from __future__ import annotations
 
 import math
+import textwrap
 from typing import Any
 
 from .plot_palettes import OKABE_ITO, plotly_colorscale
-from .sidecar_charts import Chart, ChartPoint, Coordinate, group_colors, violin_geometry
+from .scientific_plot_artifacts import facet_bounds
+from .sidecar_chart_marks import panel_geometry
+from .sidecar_charts import (
+    Chart,
+    ChartPoint,
+    Coordinate,
+    effect_color,
+    facet_grid,
+    group_colors,
+    signed_effect,
+    violin_geometry,
+    visible_effect_labels,
+)
 
 
 def _text(text: str) -> str:
@@ -171,7 +184,20 @@ def _series(chart: Chart, group: str, points: list[ChartPoint], color: str) -> d
         "x": [_value(p.x) for p in points],
         "y": [_value(p.y) for p in points],
     }
-    if chart.kind in {"bar", "stacked_bar", "grouped_bar"}:
+    if chart.kind == "diverging_bar":
+        values = [p.y for p in points if isinstance(p.y, float)]
+        labels = visible_effect_labels(chart)
+        trace.update(
+            type="bar",
+            marker={"color": [effect_color(v) for v in values]},
+            text=[
+                signed_effect(v) if p.x in labels else ""
+                for p, v in zip(points, values, strict=True)
+            ],
+            textposition="outside",
+            hovertemplate="%{x}: %{y}<extra></extra>",
+        )
+    elif chart.kind in {"bar", "stacked_bar", "grouped_bar"}:
         trace.update(type="bar", marker={"color": color})
     elif chart.kind == "line":
         trace.update(
@@ -198,7 +224,7 @@ def _series(chart: Chart, group: str, points: list[ChartPoint], color: str) -> d
     return trace
 
 
-def plotly_parts(chart: Chart) -> tuple[list[dict], dict, list[str]]:
+def _panel_parts(chart: Chart) -> tuple[list[dict], dict, list[str]]:
     layout: dict[str, Any] = {
         "xaxis": _axis(chart.x_label, chart.categories("x")),
         "yaxis": _axis(chart.y_label, chart.categories("y")),
@@ -207,6 +233,21 @@ def plotly_parts(chart: Chart) -> tuple[list[dict], dict, list[str]]:
     if chart.kind == "heatmap":
         return [_heatmap(chart)], layout, chart.notes
     if not points:
+        if chart.source:
+            return (
+                [
+                    {
+                        "type": "scatter",
+                        "x": [None],
+                        "y": [None],
+                        "mode": "markers",
+                        "showlegend": False,
+                        "hoverinfo": "skip",
+                    }
+                ],
+                layout,
+                chart.notes,
+            )
         raise ValueError("No observed chart values")
     if chart.kind == "dotplot":
         return (
@@ -225,14 +266,160 @@ def plotly_parts(chart: Chart) -> tuple[list[dict], dict, list[str]]:
     barmode = {"stacked_bar": "stack", "grouped_bar": "group"}.get(chart.kind)
     if barmode:
         layout["barmode"] = barmode
+    return _series_traces(chart), layout, chart.notes
+
+
+def _series_traces(chart: Chart) -> list[dict]:
     traces = []
     colors = group_colors(chart)
-    for group, indexed in chart.grouped().items():
+    groups = chart.grouped()
+    for i, (group, color) in enumerate(colors.items()):
+        indexed = groups.get(group, [])
         if chart.kind == "line":
             # Keep null y values in chronological order to show gaps.
             pts = [p for _, p in chart.ordered(indexed) if p.x is not None]
         else:
             pts = [p for _, p in indexed if chart.visible(p)]
         if pts:
-            traces.append(_series(chart, group, pts, colors[group]))
-    return traces, layout, chart.notes
+            trace = _series(chart, group, pts, color)
+            if chart.kind == "grouped_bar" and chart.source:
+                width = 0.8 / len(colors)
+                trace.update(width=width, offset=-0.4 + i * width)
+            traces.append(trace)
+    return traces
+
+
+def _domain(index: int, count: int, padding: float) -> list[float]:
+    gap = padding / count
+    width = (1 - (count - 1) * gap) / count
+    start = index * (width + gap)
+    return [max(0.0, start), min(1.0, start + width)]
+
+
+def _facet_axis(
+    axis: dict, domain: list[float], anchor: str, limits: list[float], match: str
+) -> dict:
+    axis.update(domain=domain, anchor=anchor, range=limits)
+    if match:
+        axis["matches"] = match
+    labels = axis.get("categoryarray", [])
+    if labels:
+        horizontal = anchor.startswith("y")
+        stride = max(1, math.ceil(len(labels) / (6 if horizontal else 10)))
+        ticks = labels[::stride]
+        axis.update(
+            tickvals=ticks,
+            ticktext=[v if len(v) <= 20 else v[:19] + "…" for v in ticks],
+            tickangle=-35 if horizontal else 0,
+        )
+    return axis
+
+
+def _reference_shapes(lines, xref, yref, xdomain, ydomain):
+    shapes = []
+    for guide in lines:
+        value = guide["value"]
+        if guide["axis"] == "y":
+            geometry = dict(
+                xref="paper",
+                x0=xdomain[0],
+                x1=xdomain[1],
+                yref=yref,
+                y0=value,
+                y1=value,
+            )
+        else:
+            geometry = dict(
+                xref=xref,
+                x0=value,
+                x1=value,
+                yref="paper",
+                y0=ydomain[0],
+                y1=ydomain[1],
+            )
+        shapes.append(
+            {
+                **geometry,
+                "type": "line",
+                "layer": "above",
+                "line": {"color": "#64748B", "width": 1, "dash": "dash"},
+            }
+        )
+    return shapes
+
+
+def plotly_parts(chart: Chart) -> tuple[list[dict], dict, list[str]]:
+    panels = chart.panels()
+    if len(panels) == 1 and not chart.reference_lines:
+        return _panel_parts(chart)
+    geometries = []
+    for _, view in panels:
+        rows, geometry = panel_geometry(view, "observed")
+        geometries.append({"rows": rows, **geometry})
+    limits = facet_bounds(geometries, chart.facet_scales)
+    nrows, ncols = facet_grid(len(panels))
+    layout: dict[str, Any] = {
+        "annotations": [],
+        "shapes": [],
+        "legend": {"orientation": "v", "x": 1.03, "y": 1},
+        "margin": {"l": 72, "r": 54, "t": 92, "b": 114},
+    }
+    if len(panels) > 1:
+        layout["height"] = 195 + 295 * nrows
+    traces, notes = [], []
+    legends: set[str] = set()
+    group_names = {_text(group) for group in group_colors(chart) if group}
+    colorbar_shown = False
+    for i, ((label, view), bounds) in enumerate(zip(panels, limits, strict=True)):
+        local, axes, info = _panel_parts(view)
+        notes.extend(info)
+        row, col = divmod(i, ncols)
+        xdom, ydom = _domain(col, ncols, 0.28), _domain(nrows - row - 1, nrows, 0.44)
+        suffix = str(i + 1) if i else ""
+        xr, yr = "x" + suffix, "y" + suffix
+        layout["xaxis" + suffix] = _facet_axis(
+            axes.pop("xaxis"), xdom, yr, bounds[:2], "x" if i else ""
+        )
+        layout["yaxis" + suffix] = _facet_axis(
+            axes.pop("yaxis"),
+            ydom,
+            xr,
+            bounds[2:],
+            "y" if i and chart.facet_scales == "shared" else "",
+        )
+        layout.update(axes)
+        if label:
+            layout["annotations"].append(
+                {
+                    "x": sum(xdom) / 2,
+                    "y": ydom[1],
+                    "xref": "paper",
+                    "yref": "paper",
+                    "xanchor": "center",
+                    "yanchor": "bottom",
+                    "showarrow": False,
+                    "text": "<br>".join(_text(s) for s in textwrap.wrap(label, 23)),
+                }
+            )
+        layout["shapes"].extend(
+            _reference_shapes(chart.reference_lines, xr, yr, xdom, ydom)
+        )
+        for trace in local:
+            name = trace.get("name", "")
+            marker = trace.get("marker", {})
+            if marker.get("showscale"):
+                marker["showscale"] = not colorbar_shown
+                colorbar_shown = True
+            trace.update(
+                xaxis=xr,
+                yaxis=yr,
+                legendgroup=name,
+                showlegend=name in group_names and name not in legends,
+            )
+            legends.add(name)
+        traces.extend(local)
+    notes.extend(
+        f"{_text(g['label'])} ({g['axis']} = {g['value']:g})"
+        for g in chart.reference_lines
+    )
+    return traces, layout, list(dict.fromkeys(notes))

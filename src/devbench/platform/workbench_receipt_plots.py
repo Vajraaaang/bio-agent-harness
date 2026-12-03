@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import textwrap
 from typing import Any
 
 from devbench.analysis.plot_palettes import (
@@ -13,7 +14,7 @@ from devbench.analysis.plot_palettes import (
     diverging_bounds,
     plotly_colorscale,
 )
-from devbench.analysis.sidecar_charts import sidecar_plotly
+from devbench.analysis.sidecar_charts import has_contact_identifier, sidecar_plotly
 
 from .plugin_jobs import canonical, digest
 from .plugin_workflows import _clinical_name
@@ -260,6 +261,26 @@ def _line_value_column(columns, rows, x_col):
          any(len(row) > i and _number(row[i]) for row in rows[:_MAX_ROWS])),
         None,
     )
+
+
+def _add_sidecar_footer(layout, epistemic_status, evidence_level, notes):
+    detail = " · ".join(notes)
+    custody = _custody_annotation(
+        epistemic_status=epistemic_status,
+        evidence_level=evidence_level,
+        extra=None if "shapes" in layout else detail or None,
+    )
+    if "shapes" not in layout:
+        layout["annotations"] = [custody]
+        return
+    # A subplot layout already has panel titles. Place the common footer
+    # below all their axes, leaving the titles attached to their panels.
+    lines = [custody["text"], *textwrap.wrap(detail, width=76)]
+    layout["annotations"].extend(
+        {**custody, "text": line, "y": 0, "yanchor": "top", "yshift": -76 - i * 16}
+        for i, line in enumerate(lines)
+    )
+    layout["margin"]["b"] = 104 + 16 * len(lines)
 
 
 def _sidecar_to_plotly(
@@ -743,13 +764,7 @@ def _sidecar_to_plotly(
 
     if n_failed:
         extra_notes.append(f"{n_failed} non-finite/failed omitted")
-    layout["annotations"] = [
-        _custody_annotation(
-            epistemic_status=epistemic_status,
-            evidence_level=evidence_level,
-            extra=" · ".join(extra_notes) if extra_notes else None,
-        )
-    ]
+    _add_sidecar_footer(layout, epistemic_status, evidence_level, extra_notes)
     try:
         return validated_plotly_figure(canonical({"data": traces, "layout": layout}))
     except (TypeError, ValueError):
@@ -764,6 +779,7 @@ def _is_forbidden_sidecar_text(text: str) -> bool:
     norm = text.strip().casefold()
     return (
         _is_clinical_or_private(text)
+        or has_contact_identifier(text)
         or norm in _FORBIDDEN_SIDECAR_COLS
         or bool(_FORBIDDEN_TOKEN_RE.search(text))
     )
@@ -866,6 +882,14 @@ def sidecar_plotly_figure(sidecar: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(columns, list) or not isinstance(rows, list):
         return None
     list_rows = [r for r in rows if isinstance(r, list)]
+    if len(list_rows) != len(rows) and (
+        sidecar.get("chart_type") == "diverging_bar"
+        or any(
+            k in sidecar for k in ("facet", "panel", "facet_scales", "reference_lines")
+        )
+        or any(str(c).casefold() in ("facet", "panel") for c in columns)
+    ):
+        return None
     title = str(sidecar.get("title") or sidecar.get("plot_kind") or sidecar.get("capability_id") or "Analysis summary")
     epistemic = str(sidecar.get("epistemic_status") or "exploratory")
     if epistemic not in {"exploratory", "confirmatory", "descriptive"}:

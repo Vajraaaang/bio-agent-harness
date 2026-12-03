@@ -9,7 +9,10 @@ from typing import Any, TypeGuard
 
 import pyarrow.parquet as pq
 
-from devbench.analysis.scientific_plot_artifacts import render_scientific_plot
+from devbench.analysis.scientific_plot_artifacts import (
+    render_facet_grid,
+    render_scientific_plot,
+)
 from devbench.analysis.scientific_plot_contract import (
     interval_marks,
     line_mark,
@@ -831,16 +834,25 @@ def _workspace_from_sidecar(
     limitations: list[str] | None = None,
 ) -> dict[str, Any]:
     chart = chart_from_sidecar(sidecar)
+    title = str(sidecar.get("title", f"{kernel_id} Summary"))[:120]
     if chart is None:
         plot_rows, panel_kwargs = _legacy_sidecar_geometry(sidecar)
+        geometry = [(title, plot_rows, panel_kwargs)]
     else:
         transformations = sidecar.get("transformations") or []
         transform = str(transformations[0])[:80] if transformations else "observed"
-        plot_rows, panel_kwargs = panel_geometry(chart, transform)
-    panel_kwargs.update({
-        "limitations": [str(note)[:200] for note in (limitations or [
-            "L1 execution evidence only; clinical_release_allowed = false."
-        ])[:4]],
+        geometry = [
+            (label or title, *panel_geometry(view, transform))
+            for label, view in chart.panels()
+        ]
+    custody = {
+        "limitations": [
+            str(note)[:200]
+            for note in (
+                limitations
+                or ["L1 execution evidence only; clinical_release_allowed = false."]
+            )[:4]
+        ],
         "epistemic_status": sidecar.get("epistemic_status", "descriptive"),
         "evidence_level": sidecar.get("evidence_level", "L1"),
         "biological_unit_count": sidecar.get("donor_count"),
@@ -848,26 +860,44 @@ def _workspace_from_sidecar(
         "tested_universe_size": sidecar.get("tested_universe_size"),
         "reference_group": sidecar.get("reference_group"),
         "clinical_release_allowed": False,
-    })
-    panel_id = f"{kernel_id}_panel"
-    built_panel = panel(
-        kernel_id,
-        str(sidecar.get("title", f"{kernel_id} Summary"))[:120],
-        plot_rows,
-        panel_id=panel_id,
-        **panel_kwargs,
-    )
+    }
+    panels = [
+        panel(
+            kernel_id,
+            label,
+            rows,
+            panel_id=f"{kernel_id}_panel" + (f"_{i + 1}" if len(geometry) > 1 else ""),
+            **options,
+            **custody,
+        )
+        for i, (label, rows, options) in enumerate(geometry)
+    ]
     source_kind = "synthetic" if (plan or {}).get("data_classification") == "synthetic" else "retained"
     workspace = {
         "format": "devbench.scientific-plot-workspace/1",
-        "source": {"sha256": source_sha256, "run_id": str(run_id or "kernel-run"), "kind": source_kind},
-        "title": str(sidecar.get("title", f"{kernel_id} Summary"))[:120],
-        "panels": [built_panel],
+        "source": {
+            "sha256": source_sha256,
+            "run_id": str(run_id or "kernel-run"),
+            "kind": source_kind,
+        },
+        "title": title,
+        "panels": panels,
         "entities": [],
-        "limitations": ["L1 execution evidence only; clinical_release_allowed = false."],
+        "limitations": [
+            "L1 execution evidence only; clinical_release_allowed = false."
+        ],
     }
     validate_workspace(workspace)
     return workspace
+
+
+def _sidecar_png(workspace: dict, sidecar: dict) -> bytes:
+    panels = workspace["panels"]
+    if len(panels) > 1:
+        return render_facet_grid(workspace, sidecar.get("facet_scales", "shared"))
+    return render_scientific_plot(
+        workspace, {"panel_id": panels[0]["id"], "scope": "complete"}, format="png"
+    )
 
 
 def emit_kernel_figure_artifacts(
@@ -921,10 +951,7 @@ def emit_kernel_figure_artifacts(
         plan=plan,
         limitations=limitations,
     )
-    panel_id = workspace["panels"][0]["id"]
-    png_bytes = render_scientific_plot(
-        workspace, {"panel_id": panel_id, "scope": "complete"}, format="png"
-    )
+    png_bytes = _sidecar_png(workspace, sidecar)
     figure_path = directory / "figure.png"
     figure_path.write_bytes(png_bytes)
     image_sha256 = hash_bounded_file(figure_path, _MAX_FILE)
@@ -991,10 +1018,23 @@ def _summary_table(sidecar: dict[str, Any]) -> dict[str, Any]:
         "caption": sidecar["title"][:120],
         "columns": sidecar["columns"],
         "rows": sidecar["rows"][:20],
-        **{key: sidecar[key] for key in (
-            "chart_type", "plot_kind", "capability_id", "axis_labels", "color_encoding",
-            "epistemic_status", "evidence_level",
-        ) if key in sidecar},
+        **{
+            key: sidecar[key]
+            for key in (
+                "chart_type",
+                "plot_kind",
+                "capability_id",
+                "axis_labels",
+                "color_encoding",
+                "facet",
+                "panel",
+                "facet_scales",
+                "reference_lines",
+                "epistemic_status",
+                "evidence_level",
+            )
+            if key in sidecar
+        },
     }
 
 
@@ -1072,10 +1112,7 @@ def emit_exploratory_figure_artifacts(
             plan=plan,
             limitations=limitations,
         )
-        panel_id = workspace["panels"][0]["id"]
-        png_bytes = render_scientific_plot(
-            workspace, {"panel_id": panel_id, "scope": "complete"}, format="png"
-        )
+        png_bytes = _sidecar_png(workspace, sidecar)
         fig_port, fig_name, rep_port, rep_name = _allocate_exploratory_figure_ports(
             directory, updated_files, sport, idx, single
         )

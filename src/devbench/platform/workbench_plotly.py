@@ -87,8 +87,11 @@ _RGB_RE = re.compile(
     r"rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})"
     r"(?:\s*,\s*(0|1|0?\.\d+|1\.0+))?\s*\)"
 )
-_AXIS_REF_RE = re.compile(r"^[xy][1-6]?$")
+_AXIS_REF_RE = re.compile(r"^[xy](?:[1-9]|1[0-2])?$")
 _SUBPLOT_REF_RE = re.compile(r"^x[2-6]?y[2-6]?$")
+_AXIS_NAMES = tuple(
+    f"{axis}axis{suffix}" for axis in "xy" for suffix in ("", *range(2, 13))
+)
 _SAFE_TEMPLATE_TAGS_RE = re.compile(r"</?(?:br\s*/?|extra|b|i|sup|sub)>", re.I)
 _SHARED_TRACE_KEYS = frozenset({
     "type",
@@ -137,18 +140,7 @@ _AXIS_KEYS = frozenset({
 })
 _LAYOUT_KEYS = frozenset({
     "title",
-    "xaxis",
-    "yaxis",
-    "xaxis2",
-    "yaxis2",
-    "xaxis3",
-    "yaxis3",
-    "xaxis4",
-    "yaxis4",
-    "xaxis5",
-    "yaxis5",
-    "xaxis6",
-    "yaxis6",
+    *_AXIS_NAMES,
     "barmode",
     "boxmode",
     "violinmode",
@@ -1428,6 +1420,18 @@ def _trace_points(trace: Any) -> int:
     raise ValueError("Unsupported Plotly trace type")
 
 
+def _coordinate_refs(value: dict) -> bool:
+    for axis in "xy":
+        ref = value.get(axis + "ref", "paper")
+        if ref != "paper" and not (
+            isinstance(ref, str)
+            and ref.startswith(axis)
+            and _AXIS_REF_RE.fullmatch(ref)
+        ):
+            return False
+    return True
+
+
 def _valid_annotation(value: Any) -> bool:
     allowed = {
         "x",
@@ -1446,15 +1450,19 @@ def _valid_annotation(value: Any) -> bool:
         "bordercolor",
         "borderwidth",
         "textangle",
+        "yshift",
     }
     if not _keys(value, allowed) or not _hovertemplate(value.get("text")):
         return False
     for coord in ("x", "y"):
         if coord in value and not _point(value[coord]):
             return False
-    for ref in ("xref", "yref"):
-        if ref in value and value[ref] not in ("paper", "x", "y", "x2", "y2", "x3", "y3", "x4", "y4", "x5", "y5", "x6", "y6"):
-            return False
+    if not _coordinate_refs(value):
+        return False
+    if "yshift" in value and not (
+        _number(value["yshift"]) and abs(value["yshift"]) <= 500
+    ):
+        return False
     if "showarrow" in value and type(value["showarrow"]) is not bool:
         return False
     for num_key in ("ax", "ay", "borderwidth", "textangle"):
@@ -1483,9 +1491,8 @@ def _valid_shape(value: Any) -> bool:
     for coord in ("x0", "x1", "y0", "y1"):
         if coord in value and not _point(value[coord]):
             return False
-    for ref in ("xref", "yref"):
-        if ref in value and value[ref] not in ("paper", "x", "y", "x2", "y2", "x3", "y3", "x4", "y4", "x5", "y5", "x6", "y6"):
-            return False
+    if not _coordinate_refs(value):
+        return False
     if "line" in value and not _valid_line(value["line"], allow_dash=True):
         return False
     if "fillcolor" in value and not _color(value["fillcolor"]):
@@ -1572,14 +1579,9 @@ def validated_plotly_figure(content: bytes) -> dict[str, Any]:
     layout = value.get("layout", {})
     if not _keys(layout, _LAYOUT_KEYS):
         raise ValueError("Unsupported Plotly layout fields")
-    axis_keys = tuple(
-        name
-        for axis in ("x", "y")
-        for name in (f"{axis}axis", *(f"{axis}axis{i}" for i in range(2, 7)))
-    )
     if (
         ("title" in layout and not _title(layout["title"]))
-        or any(axis in layout and not _axis(layout[axis]) for axis in axis_keys)
+        or any(axis in layout and not _axis(layout[axis]) for axis in _AXIS_NAMES)
         or ("showlegend" in layout and type(layout["showlegend"]) is not bool)
         or ("autosize" in layout and type(layout["autosize"]) is not bool)
         or (
@@ -1653,12 +1655,22 @@ const layout = Object.assign({
 }, figLayout, {
   margin: Object.assign({}, defaultMargin, figLayout.margin || {}),
 });
-for (const axis of ['xaxis','yaxis','xaxis2','yaxis2','xaxis3','yaxis3','xaxis4','yaxis4','xaxis5','yaxis5','xaxis6','yaxis6']) {
-  if (axis === 'xaxis' || axis === 'yaxis' || layout[axis]) {
+for (const prefix of ['xaxis', 'yaxis']) {
+  for (let panel = 1; panel <= 12; panel++) {
+    const axis = panel === 1 ? prefix : prefix + panel;
+    if (panel > 1 && !layout[axis]) continue;
     layout[axis] = Object.assign({
       gridcolor: grid, zerolinecolor: grid, automargin: true,
     }, layout[axis] || {});
   }
+}
+const panelColumns = new Set(
+  Object.entries(layout).filter(([key, axis]) =>
+    /^xaxis(?:[2-9]|1[0-2])?$/.test(key) && Array.isArray(axis.domain)
+  ).map(([, axis]) => axis.domain[0])
+);
+if (panelColumns.size > 1) {
+  chart.style.minWidth = (250 * panelColumns.size + 110) + 'px';
 }
 function webglAvailable() {
   try {

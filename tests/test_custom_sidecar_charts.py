@@ -38,6 +38,45 @@ def render(document, axes=("Horizontal", "Vertical")):
     return panel, figure["data"]
 
 
+def test_faceted_effects_preserve_order_values_and_baselines():
+    doc = sidecar(
+        "diverging_bar",
+        ["panel", "category", "effect"],
+        [["Second", "Mix", 0.38], ["First", "Mix", -0.24]],
+    )
+    validate_plot_sidecar_json(doc)
+    panels = _workspace_from_sidecar("custom", doc, "a" * 64, "run")["panels"]
+    figure = sidecar_plotly_figure(doc)
+    assert [p["title"] for p in panels] == ["Second", "First"]
+    assert [p["rows"][0]["y"] for p in panels] == [t["y"][0] for t in figure["data"]]
+    assert [t["text"] for t in figure["data"]] == [["+0.38"], ["−0.24"]]
+    assert all(s["y0"] == s["y1"] == 0 for s in figure["layout"]["shapes"])
+    assert figure["layout"]["yaxis2"]["matches"] == "y"
+
+
+def test_facet_and_reference_metadata_fail_closed():
+    doc = sidecar(
+        "diverging_bar",
+        ["facet", "label", "effect"],
+        [["A", "Mix", 1], ["B", "Mix", -1]],
+    )
+    for patch in (
+        {"rows": [["A", "Mix", 1]]},
+        {"rows": [[str(i), "Mix", i] for i in range(13)]},
+        {"rows": [["patient_id=7", "Mix", 1], ["B", "Mix", -1]]},
+        {"facet_scales": "free"},
+        {
+            "reference_lines": [
+                {"axis": "y", "value": float("inf"), "label": "Threshold"}
+            ]
+        },
+        {"reference_lines": [{"axis": "y", "value": 0, "label": "x@example.org"}]},
+    ):
+        with pytest.raises(OperationBlocked):
+            validate_plot_sidecar_json({**doc, **patch})
+        assert sidecar_plotly_figure({**doc, **patch}) is None
+
+
 @pytest.mark.parametrize("kind", ["dot", "dotplot"])
 def test_dot_area_and_expression_color(kind):
     panel, (dots,) = render(
