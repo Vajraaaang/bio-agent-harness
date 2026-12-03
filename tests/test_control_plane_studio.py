@@ -133,6 +133,7 @@ def _insert_completed_run(
     run_id: str = "1" * 32,
     classification: str = "public",
     joint_family_id: str | None = None,
+    host_rendered: bool = False,
 ) -> dict:
     """Create a cryptographically verified completed run + figure + sidecar."""
     from devbench.mcp.context import store_artifact
@@ -155,9 +156,19 @@ def _insert_completed_run(
         "chart_type": "bar",
         "epistemic_status": "exploratory",
         "evidence_level": "L1",
-        "columns": ["Gene", "Mean expression"],
+        "columns": ["Gene", "mean_expression" if host_rendered else "Mean expression"],
         "rows": [["Mnx1", 4.2], ["Isl1", 3.1], ["Chat", 2.7]],
     }
+    if host_rendered:
+        sidecar.update(
+            {
+                "axis_labels": {"x": "Gene", "y": "Mean expression"},
+                "transformations": ["log1p"],
+                "sample_count": 3,
+                "donor_count": 3,
+                "clinical_release_allowed": False,
+            }
+        )
     sidecar_bytes = json.dumps(sidecar).encode("utf-8")
     sidecar_path = out_dir / "plot_sidecar.json"
     sidecar_path.write_bytes(sidecar_bytes)
@@ -198,10 +209,55 @@ def _insert_completed_run(
             "sha256": sidecar_sha,
             "size_bytes": len(sidecar_bytes),
         }
-        store_artifact(db, sid, fig_ref, png_path, classification, {"kind": "figure"}, producer=run_id)
+        fig_detail = (
+            {"kind": "figure", "host_rendered": True}
+            if host_rendered
+            else {"kind": "figure"}
+        )
+        store_artifact(db, sid, fig_ref, png_path, classification, fig_detail, producer=run_id)
         store_artifact(db, sid, side_ref, sidecar_path, classification, {"kind": "plot_sidecar"}, producer=run_id)
         ctx._enroll_source(db, sid, fig_ref, classification, parents=parent_shas)
         ctx._enroll_source(db, sid, side_ref, classification, parents=parent_shas)
+
+        outputs = {
+            "figure": fig_ref,
+            "plot_sidecar": side_ref,
+        }
+        if host_rendered:
+            report_doc = {
+                "plot": {
+                    "status": "rendered",
+                    "clinical_release_allowed": False,
+                    "plot_state": {"render_verified": True},
+                    "image_sha256": png_sha,
+                    "data_sha256": sidecar_sha,
+                    "source_table_sha256": sidecar_sha,
+                }
+            }
+            report_bytes = json.dumps(report_doc).encode("utf-8")
+            report_path = out_dir / "figure_render_report.json"
+            report_path.write_bytes(report_bytes)
+            report_sha = hashlib.sha256(report_bytes).hexdigest()
+            report_ref = {
+                "artifact_id": "4" * 32,
+                "kind": "table",
+                "format": "json",
+                "representation_class": "derived_summary",
+                "claim_tier": "L1_execution_verified",
+                "sha256": report_sha,
+                "size_bytes": len(report_bytes),
+            }
+            store_artifact(
+                db,
+                sid,
+                report_ref,
+                report_path,
+                classification,
+                {"kind": "table", "host_rendered": True},
+                producer=run_id,
+            )
+            ctx._enroll_source(db, sid, report_ref, classification, parents=parent_shas)
+            outputs["figure_render_report"] = report_ref
 
         manifest_bytes = canonical({"run_id": run_id, "plan_sha256": plan_sha})
         manifest_path = cp_dir / "manifest.json"
@@ -231,10 +287,7 @@ def _insert_completed_run(
                     "rows": [["e09", 100, 92], ["e10", 120, 114]],
                 },
             ],
-            "outputs": {
-                "figure": fig_ref,
-                "plot_sidecar": side_ref,
-            },
+            "outputs": outputs,
             "figure_artifacts": [
                 {
                     "artifact": fig_ref,
@@ -1409,4 +1462,286 @@ def test_mismatched_figure_caption_and_missing_run_files_and_real_supervisor_sub
         with sup_mod._LOCAL_LOCK:
             if sup_mod._LOCAL.get(workspace) is sup:
                 sup_mod._LOCAL.pop(workspace, None)
+
+
+def test_package_report_sections_figure_route_and_sidecar_title(workspace_tmp_path):
+    ctx, workspace, inputs = _new_control(workspace_tmp_path)
+    admitted = _admit_csv(ctx, inputs)
+    sid = admitted["session_id"]
+    frozen = _freeze_tier2(ctx, admitted, objective="Compare motor markers across stages")
+    run_info = _insert_completed_run(
+        ctx,
+        workspace,
+        sid,
+        frozen["plan_id"],
+        frozen["plan_sha256"],
+        run_id="6" * 32,
+        host_rendered=True,
+    )
+    proposed = _ok(
+        ctx,
+        "manage_research_aim",
+        {
+            "action": "propose_aim",
+            "session_id": sid,
+            "expected_revision": ctx.session(sid)["revision"],
+            "definition": {
+                "aim_id": "motor-markers",
+                "kind": "exploratory",
+                "question": "How do motor markers vary across stages?",
+                "estimand": "Stage marker profile",
+            },
+        },
+    )
+    bad = dispatch(
+        ctx,
+        "manage_research_aim",
+        {
+            "action": "build_research_package",
+            "session_id": sid,
+            "expected_revision": proposed["revision"],
+            "spec": {
+                "question": "How do motor markers vary across stages?",
+                "outcome": "partial",
+                "report_sections": [
+                    {
+                        "title": "Unverified ref",
+                        "figure_refs": [
+                            {
+                                "run_id": run_info["run_id"],
+                                "image_sha256": "0" * 64,
+                                "data_sha256": run_info["sidecar_sha256"],
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+    )
+    assert bad.isError
+    pkg = _ok(
+        ctx,
+        "manage_research_aim",
+        {
+            "action": "build_research_package",
+            "session_id": sid,
+            "expected_revision": proposed["revision"],
+            "spec": {
+                "question": "How do motor markers vary across stages?",
+                "outcome": "partial",
+                "report_sections": [
+                    {
+                        "title": "Marker summary & <2 ppm checks",
+                        "figure_refs": [
+                            {
+                                "run_id": run_info["run_id"],
+                                "image_sha256": run_info["png_sha256"],
+                                "data_sha256": run_info["sidecar_sha256"],
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+    )
+    root_sha = pkg["package_root_sha256"]
+    app = WorkbenchService(
+        workspace,
+        [inputs],
+        enable_scientific=True,
+        offline_only=True,
+        allow_data_execution=False,
+    )
+    try:
+        with _serve(app) as port:
+            status, body, _ = call(port, f"/api/scientific/adaptive/{sid}")
+            assert status == 200, body
+            packages = json.loads(body)["packages"]
+            assert len(packages) == 1
+            sections = packages[0]["report_sections"]
+            assert len(sections) == 1
+            assert sections[0]["title"] == "Marker summary & <2 ppm checks"
+            fig = sections[0]["figures"][0]
+            assert fig["title"] == "Expression Summary Plot"
+            expected_path = (
+                f"/api/scientific/adaptive/{sid}/package/{root_sha}/figure/"
+                f"{run_info['png_sha256']}/{run_info['sidecar_sha256']}.png"
+            )
+            assert fig["download_path"] == expected_path
+            status, png_bytes, content_type = call(port, expected_path)
+            assert status == 200
+            assert content_type.startswith("image/png")
+            assert hashlib.sha256(png_bytes).hexdigest() == run_info["png_sha256"]
+    finally:
+        app.close()
+
+
+def test_frontend_report_first_overview_markdown_citations_and_quiet_custody():
+    _run(
+        r"""
+const sessionId = 'a'.repeat(32);
+const runId = 'b'.repeat(32);
+const planId = 'c'.repeat(32);
+const planSha = 'd'.repeat(64);
+const imgSha = 'e'.repeat(64);
+const sideSha = 'f'.repeat(64);
+const pkgSha = '1'.repeat(64);
+const rcptSha = '2'.repeat(64);
+const aidOne = `a-${'1'.repeat(64)}`;
+const aidTwo = `a-${'2'.repeat(64)}`;
+const figRoute = `/api/scientific/adaptive/${sessionId}/package/${pkgSha}/figure/${imgSha}/${sideSha}.png`;
+const makeView = () => ({
+  session_id: sessionId,
+  mode: 'adaptive/1',
+  status: 'available',
+  plugin_linked: true,
+  control_plane_session: true,
+  revision: 9,
+  classification: 'public',
+  epistemic_state: 'DONE',
+  open_review_holds: [],
+  graph: {entries: []},
+  plugin_session: {
+    objective: 'Characterize motor-neuron maturation',
+    dataset_label: 'e09.h5ad',
+    plans: [{plan_id: planId, plan_sha256: planSha, operation: 'tier2_exploratory_code', inputs: [{name: 'e09.h5ad'}]}],
+    runs: [{
+      run_id: runId, plan_id: planId, plan_sha256: planSha, status: 'completed',
+      operation: 'tier2_exploratory_code', receipt_sha256: rcptSha,
+      metrics: {cells_retained: 4200},
+      summary_tables: [{caption: 'Subtype breakdown', columns: ['Subtype', 'Cells'], rows: [['MN1', 1200]]}],
+      figures: [{title: 'Subtype panel', sha256: imgSha, sidecar_sha256: sideSha, download_path: `/api/scientific/adaptive/${sessionId}/control-plane/figure/${runId}/${imgSha}.png`}],
+    }],
+  },
+  control_plane: {
+    session_id: sessionId,
+    classification: 'public',
+    epistemic_state: 'DONE',
+    private: false,
+    can_execute: true,
+    can_approve: true,
+    inputs: [],
+    aims: [],
+    plans: [{
+      plan_id: planId, plan_sha256: planSha, status: 'completed',
+      operation: 'tier2_exploratory_code',
+      objective: 'Decompose motor-neuron subtypes across E9.5-E11.5',
+      execution_lane: 'tier2_exploratory', epistemic_purpose: 'exploratory',
+      branch_id: 'main',
+      receipt: {
+        run_id: runId, status: 'completed', receipt_sha256: rcptSha,
+        claim_tier: 'L1_execution_verified',
+        probability_bounds_status: 'not_evaluated',
+        metrics: {cells_retained: 4200},
+        summary_tables: [{caption: 'Subtype breakdown', columns: ['Subtype', 'Cells'], rows: [['MN1', 1200]]}],
+        figures: [{title: 'Subtype panel', sha256: imgSha, sidecar_sha256: sideSha}],
+        outputs: {}, limitations: ['Exploratory only'],
+      },
+    }],
+  },
+  packages: [{
+    package_id: pkgSha, root_sha256: pkgSha, outcome: 'completed',
+    summary_md: [
+      '# RNA-seq thesis research package',
+      '',
+      '## What data do I have?',
+      '',
+      `- Observed. table ${aidOne} in csv format, 128 bytes (current).`,
+      `- Observed. table ${aidTwo} in h5ad format, 4096 bytes (current).`,
+      '',
+      '## What happened?',
+      '',
+      'The [versioned methods](methods.md) describe **Mnx1** and *Isl1* (`L1_execution_verified`).',
+      'Escaped text: L1\\_execution\\_verified, A &amp; B &lt; 2, literal \\*not italic\\*.',
+      '',
+      '| Subtype | Count |',
+      '| --- | --- |',
+      '| MN1 | 1200 |',
+      '',
+      '1. First finding',
+      '2. Second finding',
+      '',
+      '### Subtype &amp; maturation',
+      '',
+      '- [Verified figure](figures/figure-01.png) and [numeric sidecar](figures/figure-01.json). Scientific assessment is preliminary\\_exploratory.',
+      '',
+      '## References',
+      '- Legacy markdown reference',
+    ].join('\n'),
+    report_sections: [{
+      title: 'Subtype & maturation',
+      figures: [{
+        run_id: runId,
+        image: 'figures/figure-01.png',
+        numeric_sidecar: 'figures/figure-01.json',
+        image_sha256: imgSha,
+        data_sha256: sideSha,
+        title: 'Subtype composition panel',
+        download_path: figRoute,
+      }],
+    }],
+    citation_note: 'Citation custody is recorded. Semantic entailment remains unverified.',
+    references: [
+      {title: 'Valid DOI study', year: 2022, doi: '10.1000/a(b)', pmid: '12345', url: 'https://doi.org/10.1000/a%28b%29'},
+      {title: 'Valid PMID study', year: 2021, doi: null, pmid: '67890', url: 'https://pubmed.ncbi.nlm.nih.gov/67890/'},
+      {title: 'Bad scheme', doi: '10.1000/x', url: 'http://doi.org/10.1000/x'},
+      {title: 'Bad host', doi: '10.1000/x', url: 'https://evil.example/10.1000/x'},
+      {title: 'Bad port', doi: '10.1000/x', url: 'https://doi.org:8443/10.1000/x'},
+      {title: 'Bad query', doi: '10.1000/x', url: 'https://doi.org/10.1000/x?a=1'},
+      {title: 'Bad traversal', doi: '10.1000/../evil', url: 'https://doi.org/10.1000/%2e%2e/evil'},
+      {title: 'Bad mismatch', doi: '10.1000/other', url: 'https://doi.org/10.1000/x'},
+      {title: 'Bad pmid', pmid: '67890', url: 'https://pubmed.ncbi.nlm.nih.gov/99999/'},
+    ],
+  }],
+});
+
+// 1. Report-first Overview ordering + Markdown rendering + paired figure + strict citations.
+const fetched = [];
+WorkbenchStudio.renderSession(container, 'overview', makeView(), {
+  artifact: async route => { fetched.push(route); return new Blob(['png']); },
+});
+await flush();
+const topTags = container.children.map(n => n.tagName);
+const topHeadings = container.children.map(n => textIn(n)[0] || '');
+assert.equal(topHeadings[0], 'Research summary');
+assert.equal(topHeadings[1], 'References');
+assert.equal(topTags[2], 'details');
+assert.ok(textIn(container.children[2]).includes('Latest run summary'));
+const overviewText = textIn(container).join(' ');
+assert.ok(overviewText.includes('L1_execution_verified'));
+assert.ok(!overviewText.includes('L1\\_execution\\_verified'));
+assert.ok(overviewText.includes('A & B < 2'));
+assert.ok(overviewText.includes('literal *not italic*'));
+assert.ok(!overviewText.includes('[versioned methods](methods.md)'));
+assert.ok(overviewText.includes('preliminary_exploratory'));
+assert.ok(!overviewText.includes('preliminary\\_exploratory'));
+assert.ok(overviewText.includes('Subtype composition panel'));
+assert.ok(walk(container).some(n => n.tagName === 'strong' && textIn(n).join('') === 'Mnx1'));
+assert.ok(walk(container).some(n => n.tagName === 'em' && textIn(n).join('') === 'Isl1'));
+assert.ok(walk(container).some(n => n.tagName === 'ol' && textIn(n).join(' ').includes('First finding')));
+assert.ok(walk(container).some(n => n.tagName === 'table' && textIn(n).join(' ').includes('MN1')));
+const idDisclosure = walk(container).find(
+  n => n.tagName === 'details' && textIn(n).join(' ').includes('Data inventory & artifact IDs (2)')
+);
+assert.ok(idDisclosure && !idDisclosure.open);
+const topLevelMarkdown = container.children[0].children.filter(n => n.className === 'studio-markdown');
+assert.ok(!topLevelMarkdown.some(n => textIn(n).join(' ').includes(aidOne)));
+assert.deepEqual(fetched, [figRoute]);
+const links = walk(container).filter(n => n.tagName === 'a');
+assert.equal(links.length, 2);
+assert.equal(links[0].href, 'https://doi.org/10.1000/a%28b%29');
+assert.equal(links[1].href, 'https://pubmed.ncbi.nlm.nih.gov/67890/');
+
+// 2. Quiet custody on Plan & Run workflow cards.
+container.replaceChildren();
+WorkbenchStudio.controlPlaneWorkflow(container, makeView(), {});
+const h3s = walk(container).filter(n => n.tagName === 'h3').map(n => textIn(n).join(''));
+assert.ok(h3s.includes('Decompose motor-neuron subtypes across E9.5-E11.5'));
+assert.ok(!h3s.some(t => t.includes('Tier2 exploratory code')));
+const wfText = textIn(container).join(' ');
+assert.ok(wfText.includes('Completed'));
+assert.ok(wfText.includes('Verification & receipt custody'));
+assert.ok(!wfText.includes('not evaluated'));
+"""
+    )
 

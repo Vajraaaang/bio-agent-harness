@@ -83,13 +83,27 @@ def test_replay_keeps_top_level_title_and_recovers_wrapped_year():
 def test_crossref_bibliographic_search_selects_publication_date(monkeypatch):
     def fetch(provider, params):
         assert provider == "crossref"
-        assert "published" in params["select"].split(",")
+        selected = params["select"].split(",")
+        assert "published" in selected and "issued" in selected
         work = {"DOI": "10.1234/paper", "published": {"date-parts": [[2021, 4]]}}
         return {"status": "ok", "message": {"items": [work]}}, {}
 
     monkeypatch.setattr(literature, "_get_json", fetch)
     (paper,), _ = literature._crossref("Muscle development", 1)
     assert literature.publication_year(paper) == 2021
+
+
+def test_crossref_bibliographic_search_falls_back_to_issued_year(monkeypatch):
+    def fetch(provider, params):
+        assert provider == "crossref"
+        work = {"DOI": "10.1234/legacy", "issued": {"date-parts": [[2019, 6]]}}
+        return {"status": "ok", "message": {"items": [work]}}, {}
+
+    monkeypatch.setattr(literature, "_get_json", fetch)
+    (paper,), _ = literature._crossref("Legacy motor study", 1)
+    assert literature.publication_year(paper) == 2019
+    assert literature.publication_year({"pubdate": " 2018 Apr "}) == 2018
+    assert literature.publication_year({"year": True}) is None
 
 
 @pytest.mark.parametrize(

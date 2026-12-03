@@ -677,3 +677,37 @@ def test_single_panel_sidecar_footer_escapes_angle_brackets():
     text = layout["annotations"][0]["text"]
     assert "FDR &lt; 0.05 · FC &gt; 1" in text
     assert "<" not in text and ">" not in text
+
+
+def test_reference_group_with_angle_brackets_wraps_without_splitting_entities():
+    ref_group = "B" * 70 + "<2"
+    doc = sidecar(
+        "bar",
+        ["category", "value"],
+        [["A", 1]],
+        reference_group=ref_group,
+        reference_lines=[{"axis": "y", "value": 1, "label": "Threshold > 0"}],
+    )
+    figure = sidecar_plotly_figure(doc)
+    assert figure is not None
+    joined = " ".join(a["text"] for a in figure["layout"]["annotations"])
+    assert "ref=" + "B" * 70 + "&lt;2" in joined
+    assert "Threshold &gt; 0" in joined
+    assert "&l " not in joined and " t;" not in joined
+
+
+def test_single_panel_long_footer_stays_within_plotly_budget_and_escapes():
+    doc = sidecar(
+        "dotplot",
+        ["gene", "stage", "mean", "fraction"],
+        [["Mnx1", "e09", 2.0, 0.5]],
+        reference_group="Ref < 1 " + "R" * 115,
+        layer_or_unit="Unit > 0 " + "U" * 115,
+        tested_universe_size=12345,
+    )
+    figure = sidecar_plotly_figure(doc)
+    assert figure is not None
+    text = figure["layout"]["annotations"][0]["text"]
+    assert len(text) <= 500
+    assert "<" not in text and ">" not in text
+    assert "&lt;" in text and "&gt;" in text

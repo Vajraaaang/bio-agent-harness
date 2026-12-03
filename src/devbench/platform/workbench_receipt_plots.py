@@ -53,7 +53,7 @@ _QUANTILES = {
 }
 
 
-def _safe_title_text(raw: Any, max_len: int = 240) -> str | None:
+def _safe_raw_text(raw: Any, max_len: int = 240) -> str | None:
     text = str(raw).strip()
     if not text:
         return None
@@ -66,12 +66,35 @@ def _safe_title_text(raw: Any, max_len: int = 240) -> str | None:
     out: list[str] = []
     length = 0
     for ch in text:
+        part_len = 4 if ch in "<>" else 1
+        if length + part_len > max_len:
+            break
+        out.append(ch)
+        length += part_len
+    return "".join(out) or None
+
+
+def _escape_html_bounded(text: str, max_len: int) -> str:
+    out: list[str] = []
+    length = 0
+    for ch in text:
         part = "&lt;" if ch == "<" else ("&gt;" if ch == ">" else ch)
         if length + len(part) > max_len:
+            if out and length + 1 <= max_len:
+                out.append("…")
+            elif out:
+                out[-1] = "…"
             break
         out.append(part)
         length += len(part)
-    return "".join(out) or None
+    return "".join(out)
+
+
+def _safe_title_text(raw: Any, max_len: int = 240) -> str | None:
+    safe = _safe_raw_text(raw, max_len)
+    if safe is None:
+        return None
+    return safe.replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _safe_cell_text(raw: Any, max_len: int = 80, *, fallback: str) -> str | None:
@@ -265,23 +288,33 @@ def _line_value_column(columns, rows, x_col):
 
 def _add_sidecar_footer(layout, epistemic_status, evidence_level, notes):
     detail = " · ".join(notes)
-    escaped_detail = detail.replace("<", "&lt;").replace(">", "&gt;")
-    custody = _custody_annotation(
+    base = _custody_annotation(
         epistemic_status=epistemic_status,
         evidence_level=evidence_level,
-        extra=None if "shapes" in layout else escaped_detail or None,
     )
     if "shapes" not in layout:
-        layout["annotations"] = [custody]
+        budget = max(0, 500 - len(base["text"]) - len(" · "))
+        extra = _escape_html_bounded(detail, budget) if detail and budget else None
+        layout["annotations"] = [
+            _custody_annotation(
+                epistemic_status=epistemic_status,
+                evidence_level=evidence_level,
+                extra=extra or None,
+            )
+        ]
         return
     # A subplot layout already has panel titles. Place the common footer
     # below all their axes, leaving the titles attached to their panels.
-    lines = [custody["text"], *(
-        line.replace("<", "&lt;").replace(">", "&gt;")
-        for line in textwrap.wrap(detail, width=76)
-    )]
+    wrapped = textwrap.wrap(detail, width=76)
+    max_detail_lines = 23
+    if len(wrapped) > max_detail_lines:
+        wrapped = [
+            *wrapped[: max_detail_lines - 1],
+            wrapped[max_detail_lines - 1] + "…",
+        ]
+    lines = [base["text"], *(_escape_html_bounded(line, 500) for line in wrapped)]
     layout["annotations"].extend(
-        {**custody, "text": line, "y": 0, "yanchor": "top", "yshift": -76 - i * 16}
+        {**base, "text": line, "y": 0, "yanchor": "top", "yshift": -76 - i * 16}
         for i, line in enumerate(lines)
     )
     layout["margin"]["b"] = 104 + 16 * len(lines)
@@ -377,12 +410,12 @@ def _sidecar_to_plotly(
     if tested_universe_size is not None:
         extra_notes.append(f"universe={tested_universe_size}")
     if reference_group:
-        safe_ref = _safe_title_text(reference_group, 128)
+        safe_ref = _safe_raw_text(reference_group, 128)
         if safe_ref is None:
             return None
         extra_notes.append(f"ref={safe_ref}")
     if layer_or_unit:
-        safe_unit = _safe_title_text(layer_or_unit, 128)
+        safe_unit = _safe_raw_text(layer_or_unit, 128)
         if safe_unit is None:
             return None
         extra_notes.append(f"unit={safe_unit}")
@@ -552,6 +585,8 @@ def _sidecar_to_plotly(
     elif effective_kind in ("scatter", "scattergl") and col_effect is not None and (col_q is not None or col_p is not None):
         prob_col = col_q if col_q is not None else col_p
         assert prob_col is not None
+        eff_col_raw = _safe_raw_text(columns[col_effect], 80) or "effect"
+        prob_col_raw = _safe_raw_text(columns[prob_col], 80) or "q_value"
         eff_col_label = _safe_cell_text(columns[col_effect], 80, fallback="effect")
         prob_col_label = _safe_cell_text(columns[prob_col], 80, fallback="q_value")
         if eff_col_label is None or prob_col_label is None:
@@ -579,18 +614,29 @@ def _sidecar_to_plotly(
             eff = float(eff_raw)
             neg_log10 = -math.log10(p_val)
             raw_lbl = row[col_label] if len(row) > col_label else None
-            lbl = _safe_cell_text(raw_lbl, 80, fallback="")
+            lbl = (
+                _safe_raw_text(raw_lbl, 80)
+                if raw_lbl is not None and str(raw_lbl).strip()
+                else ""
+            )
             if lbl is None:
                 return None
             xs.append(eff)
             ys.append(neg_log10)
-            texts_s.append(f"{lbl}: {eff_col_label}={eff:.3f}, {prob_col_label}={p_val:.2e}"[:240])
+            texts_s.append(
+                _escape_html_bounded(
+                    f"{lbl}: {eff_col_raw}={eff:.3f}, {prob_col_raw}={p_val:.2e}",
+                    240,
+                )
+            )
             if p_val <= 0.05:
                 colors_s.append(OKABE_ITO[5] if eff > 0 else OKABE_ITO[0])
             else:
                 colors_s.append(OTHER_COLOR)
         if n_zero_p:
-            extra_notes.append(f"{n_zero_p} with {prob_col_label}=0 omitted from -log10 (no floor)")
+            extra_notes.append(
+                f"{n_zero_p} with {prob_col_raw}=0 omitted from -log10 (no floor)"
+            )
         if not xs:
             if n_zero_p == 0:
                 return None

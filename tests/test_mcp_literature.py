@@ -352,7 +352,7 @@ def test_crossref_uses_metadata_projection_and_preserves_provider(study, transpo
             {
                 "query.bibliographic": ["Skeletal muscle"],
                 "rows": ["1"],
-                "select": ["DOI,title,relation,updated-by,update-to"],
+                "select": ["DOI,title,published,issued,relation,updated-by,update-to"],
             },
         )
     ]

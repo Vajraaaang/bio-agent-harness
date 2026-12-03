@@ -64,9 +64,11 @@ def _snapshot_members(snapshot, lookup):
 
     from .thesis_literature import LiteratureQueryReceipt
 
+    if not isinstance(snapshot, dict):
+        return {}
     try:
         receipt = LiteratureQueryReceipt.model_validate(snapshot.get("query_receipt"))
-    except ValueError:
+    except (TypeError, ValueError):
         return {}
     if snapshot.get("snapshot_sha256") != receipt.snapshot_id:
         return {}
@@ -82,19 +84,32 @@ def _snapshot_members(snapshot, lookup):
         and responses
         and source.get("responses") == responses
         and digest(responses) == receipt.content_identity_sha256
+        and isinstance(source.get("records"), list)
     ):
         return {}
     return {
-        (row.get("doi"), row.get("pmid")): row for row in source["records"]
+        (row.get("doi"), row.get("pmid")): row
+        for row in source["records"]
+        if isinstance(row, dict)
     }
 
 
 def _broker_publications(audit, lookup):
     from devbench.mcp.literature import _BEGIN, _END
 
-    for snapshot in audit.get("snapshots", []):
+    snapshots = audit.get("snapshots")
+    if not isinstance(snapshots, list):
+        return
+    for snapshot in snapshots:
+        if not isinstance(snapshot, dict):
+            continue
         members = _snapshot_members(snapshot, lookup)
-        for publication in snapshot.get("publications", []):
+        publications = snapshot.get("publications")
+        if not isinstance(publications, list):
+            continue
+        for publication in publications:
+            if not isinstance(publication, dict):
+                continue
             member = members.get((publication.get("doi"), publication.get("pmid")))
             wrapped = publication.get("untrusted_literature_data")
             if not (

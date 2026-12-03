@@ -244,3 +244,127 @@ def test_audited_references_ignores_malformed_adaptive_comparison_fields(
     assert audited_references(
         {"adaptive_comparison": {**base, "sources": [None, "bad"]}}
     ) == []
+    assert audited_references({"snapshots": None}) == []
+    assert (
+        audited_references({"snapshots": [None, "bad", {"publications": None}]}) == []
+    )
+    assert audited_references(
+        {"snapshots": [{"query_receipt": None, "publications": [None, "bad"]}]}
+    ) == []
+
+
+def test_broker_literature_snapshots_emit_audited_markdown_references():
+    from devbench.analysis.checkpoints import digest as checkpoint_digest
+    from devbench.analysis.thesis_literature import LiteratureQueryReceipt
+    from devbench.analysis.thesis_report import (
+        CITATION_NOTE,
+        audited_references,
+        reference_lines,
+    )
+    from devbench.mcp.literature import _BEGIN, _END, _SNAPSHOT
+    from devbench.platform.plugin_jobs import digest as snapshot_digest
+
+    responses = [{"provider": "crossref", "body_sha256": "a" * 64}]
+    query_sha = snapshot_digest({"query": "spinal motor neuron maturation"})
+    active_wrap = [
+        _BEGIN,
+        {
+            "title": "Motor neuron subtype transcriptional programs",
+            "year": 2024,
+        },
+        _END,
+    ]
+    retracted_wrap = [
+        _BEGIN,
+        {
+            "title": "Retracted motor neuron paper",
+            "year": 2022,
+        },
+        _END,
+    ]
+    records = [
+        {
+            "doi": "10.1234/mn.2024",
+            "pmid": "39123456",
+            "retraction_status": "none",
+            "untrusted_literature_data": active_wrap,
+        },
+        {
+            "doi": "10.1234/retracted.2022",
+            "pmid": None,
+            "retraction_status": "retracted",
+            "untrusted_literature_data": retracted_wrap,
+        },
+    ]
+    source_snapshot = {
+        "format": _SNAPSHOT,
+        "query_sha256": query_sha,
+        "responses": responses,
+        "records": records,
+    }
+    snap_id = snapshot_digest(source_snapshot)
+    receipt = LiteratureQueryReceipt(
+        format="devbench.literature-query-receipt/1",
+        disclosure_reservation_id="res-1",
+        query_sha256=query_sha,
+        snapshot_id=snap_id,
+        policy_sha256="b" * 64,
+        claim_binding_sha256="c" * 64,
+        content_identity_sha256=checkpoint_digest(responses),
+    )
+    audit = {
+        "snapshots": [
+            {
+                "snapshot_sha256": snap_id,
+                "query_receipt": receipt.model_dump(mode="json"),
+                "source_snapshot": source_snapshot,
+                "responses": responses,
+                "publications": [
+                    {
+                        "doi": "10.1234/mn.2024",
+                        "pmid": "39123456",
+                        "status": "current",
+                        "untrusted_literature_data": active_wrap,
+                    },
+                    {
+                        "doi": "10.1234/retracted.2022",
+                        "pmid": None,
+                        "status": "current",
+                        "untrusted_literature_data": retracted_wrap,
+                    },
+                ],
+            }
+        ]
+    }
+    refs = audited_references(audit)
+    assert len(refs) == 1
+    assert refs[0]["doi"] == "10.1234/mn.2024"
+    assert refs[0]["pmid"] == "39123456"
+    assert refs[0]["year"] == 2024
+    rendered = "\n".join(reference_lines(refs))
+    assert "## References" in rendered
+    assert "Motor neuron subtype transcriptional programs" in rendered
+    assert "DOI 10.1234/mn.2024" in rendered
+    assert "PMID 39123456" in rendered
+    assert "retracted.2022" not in rendered
+    assert CITATION_NOTE in rendered
+
+    # Tampered metadata wrapper must not survive auditing.
+    tampered = {
+        "snapshots": [
+            {
+                **audit["snapshots"][0],
+                "publications": [
+                    {
+                        **audit["snapshots"][0]["publications"][0],
+                        "untrusted_literature_data": [
+                            _BEGIN,
+                            {"title": "Injected title", "year": 2024},
+                            _END,
+                        ],
+                    }
+                ],
+            }
+        ]
+    }
+    assert audited_references(tampered) == []

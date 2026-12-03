@@ -1134,13 +1134,29 @@ def _verify_single_v2_package(
             )
     if report.get("report_sections"):
         def present(figure):
+            updated = dict(figure)
+            sidecar_rel = figure.get("numeric_sidecar")
+            if isinstance(sidecar_rel, str) and sidecar_rel.endswith(".json"):
+                side_path = resolved / sidecar_rel
+                try:
+                    raw_sidecar = read_bounded_file(side_path, _SIDECAR_LIMIT)
+                    if hashlib.sha256(raw_sidecar).hexdigest() == figure.get(
+                        "data_sha256"
+                    ):
+                        side_doc = json.loads(raw_sidecar)
+                        title = _figure_title(side_doc, "")
+                        if title:
+                            updated["title"] = title
+                except (OSError, ValueError):
+                    pass
             path = resolved / figure["image"]
             if path.suffix != ".png" or path.stat().st_size > _PNG_LIMIT:
-                return figure
-            return {**figure, "download_path": (
+                return updated
+            updated["download_path"] = (
                 f"/api/scientific/adaptive/{sid}/package/{root_sha}/figure/"
                 f"{figure['image_sha256']}/{figure['data_sha256']}.png"
-            )}
+            )
+            return updated
 
         report["report_sections"] = [
             {**section, "figures": [present(f) for f in section["figures"]]}

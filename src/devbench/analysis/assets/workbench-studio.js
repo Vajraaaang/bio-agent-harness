@@ -341,38 +341,90 @@
     }
   }
 
+  function unescapeMarkdown(value) {
+    return String(value || '')
+      .replace(/\\([\\`*_{}[\]()#+|>~])/g, '$1')
+      .replaceAll('&lt;', '<')
+      .replaceAll('&gt;', '>')
+      .replaceAll('&amp;', '&');
+  }
+
   function markdown(text) {
     const body = node('div');
     body.className = 'studio-markdown';
+    const textNode = value => typeof root.document.createTextNode === 'function'
+      ? root.document.createTextNode(value)
+      : node('span', value);
     const inline = (target, value) => {
-      for (const [index, part] of value.split(/`([^`\n]+)`/).entries()) {
-        if (part) target.append(index % 2 ? node('code', part) : root.document.createTextNode(part));
+      const pattern = /\\([\\`*_{}[\]()#+|>~])|`([^`\n]+)`|\*\*([^*\n]+)\*\*|\[([^\]\n]+)\]\(([^)\s]+)\)|\*([^*\s][^*\n]*?)\*/g;
+      let last = 0, plain = '', match;
+      const flushPlain = () => {
+        if (plain) { target.append(textNode(plain)); plain = ''; }
+      };
+      while ((match = pattern.exec(value)) !== null) {
+        if (match.index > last)
+          plain += unescapeMarkdown(value.slice(last, match.index));
+        if (match[1] !== undefined) plain += match[1];
+        else if (match[4] !== undefined) plain += unescapeMarkdown(match[4]);
+        else {
+          flushPlain();
+          if (match[2] !== undefined) target.append(node('code', match[2]));
+          else if (match[3] !== undefined) target.append(node('strong', unescapeMarkdown(match[3])));
+          else if (match[6] !== undefined) target.append(node('em', unescapeMarkdown(match[6])));
+        }
+        last = pattern.lastIndex;
       }
+      if (last < value.length)
+        plain += unescapeMarkdown(value.slice(last));
+      flushPlain();
       return target;
     };
-    let paragraph = [], list = null, code = null;
+    const splitRow = line => line.trim().replace(/^\|/, '').replace(/\|$/, '')
+      .replaceAll('\\|', '\u0000').split('|')
+      .map(cell => unescapeMarkdown(cell.replaceAll('\u0000', '\\|').trim()));
+    const dividerRow = /^\s*\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?\s*$/;
+    const lines = String(text || '').slice(0, 65536).split(/\r?\n/);
+    let paragraph = [], list = null, listTag = null, code = null;
     const flush = () => {
       if (paragraph.length) body.append(inline(node('p'), paragraph.join(' ')));
       paragraph = [];
     };
-    for (const line of String(text || '').slice(0, 65536).split(/\r?\n/)) {
+    const closeList = () => { list = null; listTag = null; };
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
       if (/^```/.test(line)) {
-        flush(); list = null;
+        flush(); closeList();
         if (code !== null) body.append(node('pre', code.join('\n')));
         code = code === null ? [] : null;
       } else if (code !== null) code.push(line);
       else if (/^#{1,6}\s/.test(line)) {
-        flush(); list = null;
-        const [marks, title] = line.match(/^#+\s*(.*)$/);
-        body.append(inline(node(marks.startsWith('###') ? 'h5' : 'h4'), title));
+        flush(); closeList();
+        const [marks, title] = line.match(/^(#+)\s*(.*)$/).slice(1);
+        const tag = marks.length >= 4 ? 'h6' : marks.length === 3 ? 'h5' : 'h4';
+        body.append(inline(node(tag), title));
+      } else if (line.includes('|') && i + 1 < lines.length && dividerRow.test(lines[i + 1])) {
+        flush(); closeList();
+        const headers = splitRow(line);
+        const rows = [];
+        i += 2;
+        while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+          rows.push(splitRow(lines[i]));
+          i++;
+        }
+        i--;
+        if (headers.length && rows.length) body.append(tableView(headers, rows, 'Summary table'));
       } else if (/^\s*[-*]\s/.test(line)) {
         flush();
-        if (!list) { list = node('ul'); body.append(list); }
+        if (!list || listTag !== 'ul') { list = node('ul'); listTag = 'ul'; body.append(list); }
         list.append(inline(node('li'), line.replace(/^\s*[-*]\s+/, '')));
+      } else if (/^\s*\d+\.\s/.test(line)) {
+        flush();
+        if (!list || listTag !== 'ol') { list = node('ol'); listTag = 'ol'; body.append(list); }
+        list.append(inline(node('li'), line.replace(/^\s*\d+\.\s+/, '')));
       } else if (!line.trim()) {
-        flush(); list = null;
+        flush(); closeList();
       } else {
-        list = null;
+        closeList();
         paragraph.push(line.trim());
       }
     }
@@ -823,20 +875,40 @@
     return batch.length >= 2 ? batch : [];
   }
 
+  const epistemicLabels = {
+    E0: 'Aim defined', E1: 'Inputs verified', E2: 'Exploration',
+    E3: 'Sensitivity checks', E4: 'Benchmarking', E5: 'Confirmatory fit',
+    E6: 'Results ready', DONE: 'Completed', E_ABSTAIN: 'Abstained',
+  };
+
+  function operationLabel(operation) {
+    if (operation === 'tier2_exploratory_code') return 'Exploratory script';
+    const text = humanize(operation || 'Frozen plan');
+    return text.charAt(0).toUpperCase() + text.slice(1);
+  }
+
   function controlPlaneWorkflow(host, view, {readOnly, approve, launch, approveBatch, navigate} = {}) {
     const cp = view?.control_plane;
     if (!cp || typeof cp !== 'object') return false;
-    const summary = section(host, 'Governed MCP session');
+    const summary = section(host, 'Governed investigation');
     const meta = node('div');
     meta.className = 'studio-cp-meta';
     meta.append(pill(cp.private ? 'private' : 'public', humanize(cp.classification || 'public')));
-    if (typeof cp.epistemic_state === 'string' && cp.epistemic_state)
-      meta.append(pill('recorded', 'State ' + cp.epistemic_state));
-    if (Number.isInteger(view.revision))
-      meta.append(pill('recorded', 'Revision ' + view.revision));
-    meta.append(pill('recorded', 'Clinical release disabled'));
+    if (typeof cp.epistemic_state === 'string' && cp.epistemic_state) {
+      const stagePill = pill('recorded', epistemicLabels[cp.epistemic_state] || cp.epistemic_state);
+      stagePill.title = 'State ' + cp.epistemic_state;
+      meta.append(stagePill);
+    }
     summary.append(meta);
     showApprovalPolicy(summary, cp);
+    const custodyLine = [
+      typeof cp.epistemic_state === 'string' && cp.epistemic_state && 'State ' + cp.epistemic_state,
+      Number.isInteger(view.revision) && 'Revision ' + view.revision,
+      'Clinical release disabled',
+    ].filter(Boolean).join(' · ');
+    const custodyNote = node('p', custodyLine);
+    custodyNote.className = 'field-note';
+    summary.append(custodyNote);
     const admittedInputs = asList(cp.inputs);
     if (admittedInputs.length) {
       const rows = admittedInputs.map(item => [
@@ -880,22 +952,26 @@
     const batchCard = ordered.find(plan => batch.some(ref =>
       ref.session_id === view.session_id && ref.plan_id === plan.plan_id && ref.plan_sha256 === plan.plan_sha256));
     for (const plan of ordered) {
-      const opLabel = humanize(plan.operation || 'Frozen plan');
-      const heading = opLabel.charAt(0).toUpperCase() + opLabel.slice(1) +
-        (plan.plan_id ? ' · ' + String(plan.plan_id).slice(0, 8) : '');
+      const opLabel = operationLabel(plan.operation);
+      const shortId = plan.plan_id ? String(plan.plan_id).slice(0, 8) : '';
+      const rawObjective = typeof plan.objective === 'string' ? plan.objective.trim() : '';
+      const heading = rawObjective
+        ? (rawObjective.length > 140 ? rawObjective.slice(0, 139) + '…' : rawObjective)
+        : opLabel + (shortId ? ' · ' + shortId : '');
       const panel = section(host, heading);
       const stateRow = node('div');
       stateRow.className = 'studio-cp-meta';
       stateRow.append(pill(plan.status, workflowStatus[plan.status] || humanize(plan.status)));
       const subtitleParts = [
-        plan.execution_lane && humanize(plan.execution_lane),
+        rawObjective && opLabel,
         plan.epistemic_purpose && humanize(plan.epistemic_purpose),
         plan.branch_id && 'branch ' + plan.branch_id,
+        rawObjective && shortId,
       ].filter(Boolean);
       if (subtitleParts.length) stateRow.append(node('span', subtitleParts.join(' · ')));
       panel.append(stateRow);
-      if (typeof plan.objective === 'string' && plan.objective)
-        panel.append(node('p', plan.objective));
+      if (rawObjective.length > 140)
+        panel.append(node('p', rawObjective));
       if (plan.blocker || plan.error) {
         const notice = node('p', (plan.blocker ? 'Blocked: ' : 'Error: ') + humanize(plan.blocker || plan.error));
         notice.className = 'studio-cp-blocker';
@@ -1082,39 +1158,45 @@
       panel.append(details);
       if (plan.status === 'completed' && plan.receipt) {
         const receipt = plan.receipt;
-        const receiptFacts = [
-          ['Run ID', receipt.run_id],
-          ['Claim tier', humanize(receipt.claim_tier || 'L1_execution_verified')],
-          ['0 ≤ p ≤ q ≤ 1 check', humanize(receipt.probability_bounds_status || 'not_evaluated')],
-        ];
-        panel.append(tableView(['Receipt field', 'Verified value'], receiptFacts, 'Run receipt summary'));
         const metricEntries = Object.entries(receipt.metrics || {})
           .filter(([, value]) => Number.isFinite(value)).slice(0, 6);
         if (metricEntries.length) {
           panel.append(metricsView(metricEntries.map(([key, value]) => [humanize(key), value]), false));
         }
-        const receiptActions = node('div');
-        receiptActions.className = 'studio-result-actions';
+        const navActions = node('div');
+        navActions.className = 'studio-result-actions';
+        if (navigate && asList(receipt.figures).length) {
+          navActions.append(button('View figures', () => navigate('figures')));
+        }
+        if (navigate && asList(receipt.summary_tables).length) {
+          navActions.append(button('View findings', () => navigate('findings')));
+        }
+        if (navActions.children.length) panel.append(navActions);
+        const custody = disclosure('Verification & receipt custody');
+        const receiptFacts = [
+          ['Run ID', receipt.run_id],
+          ['Claim tier', humanize(receipt.claim_tier || 'L1_execution_verified')],
+        ];
+        if (receipt.probability_bounds_status && receipt.probability_bounds_status !== 'not_evaluated') {
+          receiptFacts.push(['0 ≤ p ≤ q ≤ 1 check', humanize(receipt.probability_bounds_status)]);
+        }
+        custody.append(tableView(['Receipt field', 'Verified value'], receiptFacts, 'Run receipt summary'));
+        const custodyActions = node('div');
+        custodyActions.className = 'studio-result-actions';
         if (digest(receipt.receipt_sha256)) {
-          receiptActions.append(digestButton('Receipt SHA-256', receipt.receipt_sha256, {
+          custodyActions.append(digestButton('Receipt SHA-256', receipt.receipt_sha256, {
             receipt_sha256: receipt.receipt_sha256, step_id: plan.operation, delivery_status: 'verified',
           }));
         }
         if (digest(receipt.replay_bundle_sha256)) {
-          receiptActions.append(digestButton('Replay bundle SHA-256', receipt.replay_bundle_sha256, {
+          custodyActions.append(digestButton('Replay bundle SHA-256', receipt.replay_bundle_sha256, {
             artifact_sha256: receipt.replay_bundle_sha256, step_id: 'Replay bundle', delivery_status: 'verified',
           }));
         }
-        if (navigate && asList(receipt.figures).length) {
-          receiptActions.append(button('View figures', () => navigate('figures')));
-        }
-        if (navigate && asList(receipt.summary_tables).length) {
-          receiptActions.append(button('View findings', () => navigate('findings')));
-        }
-        if (receiptActions.children.length) panel.append(receiptActions);
+        if (custodyActions.children.length) custody.append(custodyActions);
         const outputEntries = Object.entries(receipt.outputs || {});
         if (outputEntries.length) {
-          panel.append(disclosure(`Verified outputs (${outputEntries.length})`, tableView(
+          custody.append(disclosure(`Verified outputs (${outputEntries.length})`, tableView(
             ['Port', 'Kind', 'Format', 'Size (bytes)', 'SHA-256'],
             outputEntries.map(([port, ref]) => [port, humanize(ref.kind || ''), ref.format || '—', ref.size_bytes, ref.sha256]),
             'Verified run outputs',
@@ -1122,8 +1204,9 @@
         }
         const limits = asList(receipt.limitations);
         if (limits.length) {
-          panel.append(disclosure('Limitations', ...limits.map(note => node('p', note))));
+          custody.append(disclosure('Limitations', ...limits.map(note => node('p', note))));
         }
+        panel.append(custody);
       }
     }
     return true;
@@ -1590,7 +1673,7 @@
 
   function reportSummary(host, pkg, data, options) {
     const entries = asList(pkg?.report_sections);
-    if (!pkg?.summary_md && !pkg?.report_status_note && !entries.length) return;
+    if (!pkg?.summary_md && !pkg?.report_status_note && !entries.length) return false;
     const panel = section(host, 'Research summary');
     if (pkg.report_status_note) panel.append(node('p', pkg.report_status_note));
     const legacyNote = 'The literature audit records citation custody. Semantic entailment remains unverified.';
@@ -1600,9 +1683,38 @@
       ? lines.lastIndexOf('## References') : -1;
     if (referencesAt >= 0) lines.splice(referencesAt);
     let cursor = 0;
+    const isArtifactIdLine = line =>
+      /^-\s+(?:Observed|Declared|Inferred|Unknowns)\.\s+.*\b(?:a-)?[0-9a-f]{32,64}\b/i.test(line);
+    const renderNarrativeBlock = text => {
+      const blockLines = text.split('\n');
+      const dataHeading = blockLines.findIndex(line => line.trim() === '## What data do I have?');
+      if (dataHeading < 0) {
+        if (text.trim()) panel.append(markdown(text));
+        return;
+      }
+      const before = blockLines.slice(0, dataHeading).join('\n');
+      if (before.trim()) panel.append(markdown(before));
+      let nextSection = blockLines.findIndex((line, idx) => idx > dataHeading && /^##\s/.test(line));
+      if (nextSection < 0) nextSection = blockLines.length;
+      const bodyLines = blockLines.slice(dataHeading + 1, nextSection);
+      const idLines = bodyLines.filter(isArtifactIdLine);
+      if (!idLines.length) {
+        const sectionText = blockLines.slice(dataHeading, nextSection).join('\n');
+        if (sectionText.trim()) panel.append(markdown(sectionText));
+      } else {
+        const proseLines = bodyLines.filter(line => !isArtifactIdLine(line));
+        if (proseLines.some(line => line.trim())) {
+          panel.append(markdown([blockLines[dataHeading], ...proseLines].join('\n')));
+        }
+        panel.append(disclosure(`Data inventory & artifact IDs (${idLines.length})`,
+          markdown(idLines.join('\n'))));
+      }
+      const after = blockLines.slice(nextSection).join('\n');
+      if (after.trim()) panel.append(markdown(after));
+    };
     const narrativeThrough = end => {
       const text = lines.slice(cursor, end).join('\n');
-      if (text.trim()) panel.append(markdown(text));
+      if (text.trim()) renderNarrativeBlock(text);
       cursor = end;
     };
     for (const entry of entries) {
@@ -1623,8 +1735,9 @@
       for (const [index, ref] of figures.entries()) {
         const bound = /^[a-f0-9]{32}$/.test(ref.run_id) && digest(ref.image_sha256) && digest(ref.data_sha256);
         const marker = `- [Verified figure](${ref.image}) and [numeric sidecar](${ref.numeric_sidecar}). `;
-        const assessment = bound && heading >= 0 && lines[cursor]?.startsWith(marker + 'Scientific assessment is ')
+        const rawAssessment = bound && heading >= 0 && lines[cursor]?.startsWith(marker + 'Scientific assessment is ')
           ? lines[cursor++].slice(marker.length) : '';
+        const assessment = rawAssessment ? unescapeMarkdown(rawAssessment) : '';
         const run = data.completed.find(item => item.run_id === ref.run_id);
         const match = bound && asList(run?.figures).find(item => item.sha256 === ref.image_sha256 &&
           item.sidecar_sha256 === ref.data_sha256);
@@ -1644,18 +1757,22 @@
       }
     }
     narrativeThrough(lines.length);
+    return true;
   }
 
   const citationDoi = /^10\.\d{4,9}\/[-._;()/:a-z0-9]+$/i;
   const citationPmid = /^[1-9]\d{0,9}$/;
+  const safeDoi = value => typeof value === 'string' && citationDoi.test(value) &&
+    !value.split('/').some(part => !part || part === '.' || part === '..');
   function citationUrl(ref) {
     if (typeof ref?.url !== 'string' || /\s/.test(ref.url)) return null;
     try {
       const url = new URL(ref.url);
       if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) return null;
-      if (url.host === 'doi.org' && citationDoi.test(ref.doi) &&
+      if (url.host === 'doi.org' && safeDoi(ref.doi) &&
           decodeURIComponent(url.pathname.slice(1)) === ref.doi) return url.href;
-      if (url.host === 'pubmed.ncbi.nlm.nih.gov' && citationPmid.test(ref.pmid) && url.pathname === '/' + ref.pmid + '/')
+      if (url.host === 'pubmed.ncbi.nlm.nih.gov' && typeof ref.pmid === 'string' &&
+          citationPmid.test(ref.pmid) && url.pathname === '/' + ref.pmid + '/')
         return url.href;
     } catch (_) { /* A malformed identifier has no outgoing link. */ }
     return null;
@@ -1667,8 +1784,9 @@
     for (const ref of asList(pkg?.references)) {
       const href = citationUrl(ref);
       if (!href) continue;
-      const identifiers = [citationDoi.test(ref.doi) && `DOI ${ref.doi}`,
-        citationPmid.test(ref.pmid) && `PMID ${ref.pmid}`].filter(Boolean).join(', ');
+      const identifiers = [safeDoi(ref.doi) && `DOI ${ref.doi}`,
+        typeof ref.pmid === 'string' && citationPmid.test(ref.pmid) && `PMID ${ref.pmid}`]
+        .filter(Boolean).join(', ');
       const link = node('a', ref.title || identifiers);
       link.href = href;
       link.target = '_blank';
@@ -1681,7 +1799,9 @@
     }
     if (list.children.length) {
       const panel = section(host, 'References');
-      panel.append(list, node('p', pkg.citation_note));
+      panel.append(list);
+      if (typeof pkg.citation_note === 'string' && pkg.citation_note)
+        panel.append(node('p', pkg.citation_note));
     }
   }
 
@@ -1695,10 +1815,9 @@
         ['awaiting_review', 'awaiting_approval'].includes(p.status))
         ? 'Plan awaiting approval' : 'Active workflow');
       const first = pendingControlPlans[0];
-      const opLabel = humanize(first.operation || 'Frozen plan');
+      const opLabel = operationLabel(first.operation);
       pending.append(pill(first.status, workflowStatus[first.status] || humanize(first.status)));
-      pending.append(node('p', opLabel.charAt(0).toUpperCase() + opLabel.slice(1) +
-        (first.objective ? ' — ' + first.objective : '')));
+      pending.append(node('p', first.objective || opLabel));
       const actions = node('div');
       actions.className = 'studio-result-actions';
       const openWorkflows = button('Open Plan & run', () => options.navigate?.('workflows'));
@@ -1726,7 +1845,19 @@
       }
       pending.append(actions);
     }
-    const report = pluginRunReport(host, data, options, animate);
+    const pkg = packages[0];
+    const hasReport = reportSummary(host, pkg, data, options);
+    if (hasReport) reportReferences(host, pkg);
+    let report = false;
+    if (hasReport) {
+      const runHost = node('div');
+      if (pluginRunReport(runHost, data, options, animate)) {
+        host.append(disclosure('Latest run summary', runHost));
+        report = true;
+      }
+    } else {
+      report = pluginRunReport(host, data, options, animate);
+    }
     const qcRows = tables.find(({table}) => table.caption === 'Single-cell QC')?.table.rows;
     const metrics = Object.fromEntries(asList(qcRows).filter(Array.isArray));
     const composition = tables.find(({table}) => table.caption === 'Composition')?.table.rows;
@@ -1739,9 +1870,7 @@
       Number.isFinite(inventory?.profiles) && ['Profiles', inventory.profiles],
       composition?.length && ['Biological units by condition', composition.map(([group, count]) => `${group} ${cellText(count)}`).join(' · ')],
     ].filter(Boolean);
-    if (figures.length && !report) host.append(metricsView(figures, animate));
-    const pkg = packages[0];
-    reportSummary(host, pkg, data, options);
+    if (figures.length && !report && !hasReport) host.append(metricsView(figures, animate));
     if (failureRows.length) {
       section(host, 'Workflow diagnostics')
         .append(button('View failed attempts', () => options.navigate?.('findings')));
@@ -1757,13 +1886,13 @@
       content.append(button('Review aims in Workflows', () => options.navigate?.('workflows')));
       host.append(disclosure('Aims and competing explanations', content));
     }
+    if (!hasReport) reportReferences(host, pkg);
     if (!host.children.length) {
       const next = section(host, 'Investigation');
       next.append(node('p', tables.length ? 'Numerical results are available.' : 'Review the workflow to see what is ready to run.'),
         tables.length ? button('View findings', () => options.navigate?.('findings')) :
           button('Open Workflows', () => options.navigate?.('workflows')));
     }
-    reportReferences(host, pkg);
   }
 
   function findingTables(host, tables) {

@@ -398,10 +398,18 @@ def _crossref_record(row, *, exact=False):
     retracted = any(
         n["status"] == "retracted" and n["target"] == "doi:" + doi for n in notices
     )
+    published = next(
+        (
+            row[key]
+            for key in ("published", "published-print", "published-online", "issued")
+            if isinstance(row.get(key), dict)
+        ),
+        row.get("published"),
+    )
     return {
         "doi": doi,
         "title": titles[0] if titles else "",
-        "published": row.get("published"),
+        "published": published,
         "notices": notices,
         "retraction_status": "retracted"
         if retracted
@@ -428,7 +436,7 @@ def _crossref(query, limit):
         {
             "query.bibliographic": query,
             "rows": limit,
-            "select": "DOI,title,published,relation,updated-by,update-to",
+            "select": "DOI,title,published,issued,relation,updated-by,update-to",
         },
     )
     if data.get("status") != "ok":
@@ -504,19 +512,30 @@ def _text(value):
 
 def publication_year(row):
     """Read only a source publication date, never an acquisition timestamp."""
+    if not isinstance(row, dict):
+        return None
     keys = ("year", "pubYear", "pubdate", "firstPublicationDate", "publication_date")
     if row.get("provider") in {"biorxiv", "medrxiv"}:
         keys += ("date",)
     for key in keys:
-        match = re.fullmatch(r"([1-9][0-9]{3})(?:[-/ ].*)?", str(row.get(key, "")))
+        value = row.get(key)
+        if isinstance(value, bool) or value is None:
+            continue
+        match = re.fullmatch(r"([1-9][0-9]{3})(?:[-/ ].*)?", str(value).strip())
         if match:
             return int(match[1])
-    published = row.get("published")
-    parts = published.get("date-parts") if isinstance(published, dict) else None
-    if isinstance(parts, list) and parts and isinstance(parts[0], list) and parts[0]:
-        year = parts[0][0]
-        if type(year) is int and 1000 <= year <= 9999:
-            return year
+    for key in ("published", "published-print", "published-online", "issued"):
+        published = row.get(key)
+        parts = published.get("date-parts") if isinstance(published, dict) else None
+        if (
+            isinstance(parts, list)
+            and parts
+            and isinstance(parts[0], list)
+            and parts[0]
+        ):
+            year = parts[0][0]
+            if type(year) is int and 1000 <= year <= 9999:
+                return year
     return None
 
 
