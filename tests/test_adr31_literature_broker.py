@@ -52,6 +52,46 @@ def crossref(doi, **fields):
     return {"status": "ok", "message": {"DOI": doi, **fields}}
 
 
+def test_duplicate_paper_retains_title_and_year():
+    now = "2025-01-01T00:00:00+00:00"
+    paper = {"doi": "10.1234/paper", "title": "Muscle development", "year": 2021}
+    rows = [
+        literature._normalize(r, now, replay=False)
+        for r in (paper, {"doi": paper["doi"], "pmid": "12"})
+    ]
+    (merged,) = literature._merge_records(rows)
+    assert merged["pmid"] == "12"
+    assert merged["untrusted_literature_data"][1] == {
+        "title": "Muscle development", "year": 2021,
+    }
+
+
+def test_replay_keeps_top_level_title_and_recovers_wrapped_year():
+    paper = {
+        "pmid": "12",
+        "title": "Retained title",
+        "untrusted_literature_data": [
+            literature._BEGIN, {"title": "Other title", "year": 2020}, literature._END
+        ],
+    }
+    row = literature._normalize(paper, "2025-01-01T00:00:00+00:00", replay=True)
+    assert row["untrusted_literature_data"][1] == {
+        "title": "Retained title", "year": 2020,
+    }
+
+
+def test_crossref_bibliographic_search_selects_publication_date(monkeypatch):
+    def fetch(provider, params):
+        assert provider == "crossref"
+        assert "published" in params["select"].split(",")
+        work = {"DOI": "10.1234/paper", "published": {"date-parts": [[2021, 4]]}}
+        return {"status": "ok", "message": {"items": [work]}}, {}
+
+    monkeypatch.setattr(literature, "_get_json", fetch)
+    (paper,), _ = literature._crossref("Muscle development", 1)
+    assert literature.publication_year(paper) == 2021
+
+
 @pytest.mark.parametrize(
     ("kind", "status", "blocker"),
     [

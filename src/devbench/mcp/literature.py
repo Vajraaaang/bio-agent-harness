@@ -428,7 +428,7 @@ def _crossref(query, limit):
         {
             "query.bibliographic": query,
             "rows": limit,
-            "select": "DOI,title,relation,updated-by,update-to",
+            "select": "DOI,title,published,relation,updated-by,update-to",
         },
     )
     if data.get("status") != "ok":
@@ -631,10 +631,10 @@ def _normalize(row, now, *, replay):
         return None
     title = _text(row.get("title", ""))
     year = publication_year(row)
-    if not title and isinstance(row.get("untrusted_literature_data"), list):
-        wrapped = row["untrusted_literature_data"]
+    wrapped = row.get("untrusted_literature_data")
+    if (not title or not year) and isinstance(wrapped, list):
         if len(wrapped) == 3 and isinstance(wrapped[1], dict):
-            title = _text(wrapped[1].get("title", ""))
+            title = title or _text(wrapped[1].get("title", ""))
             year = year or publication_year(wrapped[1])
     timestamp = (row.get("retrieved_at_utc") or now) if replay else now
     stamp = datetime.fromisoformat(timestamp)
@@ -980,6 +980,11 @@ def _merge_records(rows):
                 (old["retraction_status"], row["retraction_status"]),
                 key=rank.__getitem__,
             )
+            begin, meta, end = row["untrusted_literature_data"]
+            prior = old["untrusted_literature_data"][1]
+            row["untrusted_literature_data"] = [
+                begin, {**prior, **{k: v for k, v in meta.items() if v}}, end
+            ]
             merged.remove(old)
         merged.append(row)
     return merged
