@@ -618,6 +618,8 @@ def build(ctx, args, db):
     figures, missing = _figures(ctx, db, receipts, binaries)
     dag = flow.projection_snapshot(connection=db)
     releases = _package_releases(db, life, binaries, tables, pointers, external)
+    completed_receipts = [r for r in receipts if r.get("status") == "completed"]
+    completed_plan_ids = {r["plan_id"] for r in completed_receipts}
     methods = [
         {
             "plan_id": key,
@@ -627,7 +629,11 @@ def build(ctx, args, db):
             ),
             "version": (p.get("kernel") or {}).get("version") or p.get("script_sha256"),
             "runtime_pin": p.get("runtime_pin"),
-            "rationale": p.get("rationale", ""),
+            "rationale": (
+                (p.get("rationale") or p.get("objective") or "")
+                if key in completed_plan_ids
+                else ""
+            ),
         }
         for key, p in plans.items()
     ]
@@ -635,6 +641,36 @@ def build(ctx, args, db):
     reviews = joined["reviews"]
     adaptive_index = _adaptive_replay(
         db, life, releases, binaries, ctx.plugin.mounted_image_id
+    )
+    aim_uncertainties = [
+        a["outcome"]["uncertainty"]
+        for a in aims["research_aims"]
+        if isinstance(a.get("outcome"), dict)
+        and not a.get("invalidated_by_basis")
+        and isinstance(a["outcome"].get("uncertainty"), str)
+        and a["outcome"]["uncertainty"].strip()
+    ]
+    scientific_limitations = list(
+        dict.fromkeys(
+            [
+                x
+                for r in completed_receipts
+                for x in r["limitations"]
+                if isinstance(x, str)
+                and x.strip()
+                and not any(
+                    tok in x.casefold()
+                    for tok in (
+                        "no accepted scientific output",
+                        "failure_diagnostics",
+                        "inspect failure_diagnostics",
+                        "python script exited with code",
+                        "exited with non-zero",
+                    )
+                )
+            ]
+            + aim_uncertainties
+        )
     )
     records = {
         v2.INDEX: {
@@ -694,9 +730,7 @@ def build(ctx, args, db):
                 for a in aims["research_aims"]
                 if a.get("outcome") and not a.get("invalidated_by_basis")
             ],
-            "limitations": list(
-                dict.fromkeys(x for r in receipts for x in r["limitations"])
-            ),
+            "limitations": scientific_limitations,
         },
     }
     manifest = {

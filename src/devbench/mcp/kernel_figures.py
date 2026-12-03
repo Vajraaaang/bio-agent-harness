@@ -130,7 +130,7 @@ _TIER2_EXPLORATORY_META = (
     "tier2_exploratory",
     "scatter",
     "Exploratory Analysis Summary",
-    "Governed Tier 2 exploratory summary (L1 execution evidence only)",
+    "",
     "exploratory",
     "group",
     "derived_summary",
@@ -203,7 +203,7 @@ def enrich_sidecar(
     enriched = dict(sidecar)
     meta = _meta_for_kernel(kernel_id, plan=plan)
     for key, val in meta.items():
-        if key not in enriched:
+        if key not in enriched and not (key == "subtitle" and val == ""):
             enriched[key] = val
     enriched["clinical_release_allowed"] = False
     cols = enriched.get("columns") or []
@@ -970,7 +970,7 @@ def emit_kernel_figure_artifacts(
                 "rendered": True,
                 "render_verified": True,
                 "image_accessible": False,
-                "scientific_assessment": "unavailable",
+                "scientific_assessment": "pending",
                 "matched_threats": [],
                 "reference_or_topology_validity_established_by_rendering": False,
             },
@@ -1134,7 +1134,7 @@ def emit_exploratory_figure_artifacts(
                     "rendered": True,
                     "render_verified": True,
                     "image_accessible": False,
-                    "scientific_assessment": "unavailable",
+                    "scientific_assessment": "pending",
                     "matched_threats": [],
                     "reference_or_topology_validity_established_by_rendering": False,
                 },

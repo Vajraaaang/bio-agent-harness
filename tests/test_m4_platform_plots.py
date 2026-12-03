@@ -129,7 +129,7 @@ def test_sccoda_receipt_plots_intervals_and_incomplete_guard():
     assert len(fig["data"][0]["y"]) == 24
     assert "error_x" in fig["data"][0]
     assert "Type_00" in json.dumps(fig["layout"]["annotations"])
-    assert "clinical_release_allowed = false" in json.dumps(fig["layout"]["annotations"])
+    assert "clinical_release_allowed = false" not in json.dumps(fig["layout"].get("annotations", []))
 
 
 def test_sidecar_plotly_figure_across_kernel_families():
@@ -175,7 +175,7 @@ def test_sidecar_plotly_figure_across_kernel_families():
     for sc in sidecars:
         fig = workbench_receipt_plots.sidecar_plotly_figure(sc)
         assert fig is not None
-        assert "clinical_release_allowed = false" in json.dumps(fig["layout"]["annotations"])
+        assert "clinical_release_allowed = false" not in json.dumps(fig["layout"].get("annotations", []))
     # Verify honest q=0 disclosure on bulk volcano sidecar
     volc = workbench_receipt_plots.sidecar_plotly_figure(sidecars[0])
     assert volc is not None
@@ -729,11 +729,11 @@ def test_sidecar_all_zero_q_volcano_emits_disclosed_summary_figure():
     assert fig is not None
     assert fig["data"][0]["type"] == "bar"
     assert fig["data"][0]["y"] == [2]
-    ann_text = json.dumps(fig["layout"]["annotations"])
+    ann_text = json.dumps(fig["layout"].get("annotations", []))
     assert "All 2 genes have BH q = 0" in ann_text
     assert "no floor substituted" in ann_text
-    assert "Exploratory L1" in ann_text
-    assert "clinical_release_allowed = false" in ann_text
+    assert "Exploratory L1" not in ann_text
+    assert "clinical_release_allowed = false" not in ann_text
 
 
 def test_sidecar_privacy_redaction_and_comparison_title_sanitization():

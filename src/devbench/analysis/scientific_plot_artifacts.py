@@ -782,46 +782,45 @@ def render_scientific_plot(workspace, request, *, format="pdf"):
     return _render_scientific_plots(workspace, request, formats=(format,))[format]
 
 
+def _is_custody_boilerplate(text: object) -> bool:
+    if not isinstance(text, str):
+        return False
+    low = text.casefold()
+    return any(
+        token in low
+        for token in (
+            "clinical_release_allowed = false",
+            "l1 execution evidence only",
+            "exploratory script outputs carry execution evidence only",
+            "descriptive l1",
+            "exploratory l1",
+        )
+    )
+
+
 def _facet_caption(workspace, infos, width):
     source, first = workspace["source"], infos[0]
-    evidence = first["epistemic"]
-    parts = [
-        f"{evidence['epistemic_status'].capitalize()} {evidence['evidence_level']}",
-        f"{source['kind'].capitalize()} source",
-        f"run {source['run_id']}",
-    ]
-    for key, label in (
-        ("biological_unit_count", "biological units"),
-        ("observation_count", "observations"),
-        ("tested_universe_size", "tested universe"),
-        ("reference_group", "reference group"),
-    ):
-        if evidence[key] is not None:
-            parts.append(f"{label} = {evidence[key]}")
-    counts = [
-        sum(info["coverage"][key] for info in infos)
-        for key in ("source_rows", "missing_rows")
-    ]
-    parts.extend(
-        [
-            f"{counts[0]} source rows ({counts[1]} missing or excluded)",
-            "clinical_release_allowed = false",
-        ]
-    )
+    lines = []
     guides = [
         f"{g['label']} ({g['axis']} = {_number(g['value'])})"
         for g in first["reference_guides"]
     ]
-    lines = [" · ".join(parts), "Source SHA-256: " + source["sha256"]]
     if guides:
         lines.append("Reference lines: " + " · ".join(guides))
+    if source.get("kind") == "synthetic":
+        lines.append(
+            "Synthetic source: these graphics verify rendering and do not establish empirical scientific findings."
+        )
     lines.extend(
         dict.fromkeys(
             text
             for info in infos
             for text in (*info["annotations"], *info["limitations"])
+            if not _is_custody_boilerplate(text)
         )
     )
+    if not lines:
+        return ""
     return "\n".join(_wrap_points(line, width, 8) for line in lines)
 
 
@@ -885,9 +884,10 @@ def render_facet_grid(workspace, scales):
     )
     width = 4.0 * ncols + (2.2 if items else 0)
     footer = _facet_caption(workspace, infos, width * 72 - 40)
-    footer_height = (footer.count("\n") + 1) * 0.16 + 0.26
+    has_footer = bool(footer.strip())
+    footer_height = (footer.count("\n") + 1) * 0.16 + 0.22 if has_footer else 0.0
     main_height = max(3.25 * nrows, side_height / 72 + 0.35)
-    height = main_height + footer_height + 0.65
+    height = main_height + footer_height + (0.65 if has_footer else 0.55)
     if height > 48:
         raise ValueError("Facet grid exceeds the publication layout budget")
     import matplotlib
@@ -913,11 +913,14 @@ def render_facet_grid(workspace, scales):
         )
         canvas = FigureCanvasAgg(fig)
         try:
+            row_ratios = [main_height / nrows] * nrows + (
+                [footer_height] if has_footer else []
+            )
             grid = fig.add_gridspec(
-                nrows + 1,
+                nrows + int(has_footer),
                 ncols + bool(items),
                 width_ratios=[4] * ncols + ([2] if items else []),
-                height_ratios=[main_height / nrows] * nrows + [footer_height],
+                height_ratios=row_ratios,
             )
             axes = []
             for index, (p, info, limits) in enumerate(
@@ -931,22 +934,23 @@ def render_facet_grid(workspace, scales):
                 info["render_parameters"].pop("pixel_padding", None)
                 info.pop("publication_plot_box", None)
             if items:
-                side = fig.add_subplot(grid[:-1, -1])
+                side = fig.add_subplot(grid[:-1, -1] if has_footer else grid[:, -1])
                 side.set(xlim=(0, side_width), ylim=(main_height * 72, 0))
                 side.set_axis_off()
                 _draw_sidebar(side, panels[0], items, side_width)
-            foot = fig.add_subplot(grid[-1, :])
-            foot.set_axis_off()
-            foot.text(
-                0,
-                1,
-                footer,
-                ha="left",
-                va="top",
-                fontsize=8,
-                color="#475569",
-                transform=foot.transAxes,
-            )
+            if has_footer:
+                foot = fig.add_subplot(grid[-1, :])
+                foot.set_axis_off()
+                foot.text(
+                    0,
+                    1,
+                    footer,
+                    ha="left",
+                    va="top",
+                    fontsize=8,
+                    color="#475569",
+                    transform=foot.transAxes,
+                )
             fig.suptitle(
                 _wrap_points(workspace["title"], width * 72 - 40, 13, bold=True),
                 weight="bold",
@@ -995,16 +999,13 @@ def _render_scientific_plots(workspace, request, *, formats):
     sidebar_width = max(216, 2 * panel["size_scale"]["max_radius"] * _PX + 90 if panel["size_scale"] else 216)
     side_items, side_height = _side_layout(panel, info, entries, sidebar_width)
     title = _wrap(panel["title"], 90)
-    captions = [f"{info['source']['kind'].upper()} source · {info['source']['run_id']} · {info['render_parameters']['scope'].capitalize()} export.",
-                "Source SHA-256: " + info["source"]["sha256"],
-                f"Rows: source {coverage['source_rows']}; displayed {coverage['display_rows']}; filtered {coverage['filtered_rows']}; cropped {coverage['cropped_rows']}; missing/excluded {coverage['missing_rows']}; aggregate/path contributors {coverage['contributing_rows']}.",
-                f"Marks: {coverage['submitted_marks']}/{coverage['source_marks']} submitted to axes clipping; {coverage['omitted_marks']} omitted by display filters. Missing status may overlap the other row counts.",
-                "Axes use saved coordinates without another transform: x = " + _axis_label(panel["axes"]["x"]) + "; y = " + _axis_label(panel["axes"]["y"]) + ".",
-                "Availability: " + panel["availability"]["status"] + (" · " + panel["availability"]["reason"] if panel["availability"]["reason"] else ".")]
-    if info["render_parameters"]["scope"] == "complete":
-        captions.append("Complete scope ignores display filters and viewport; any manual selection or guides remain display annotations.")
-    else:
-        captions.append("Current scope: exact requested bounds " + json.dumps(bounds) + "; filters " + json.dumps(info["render_parameters"]["filters"]) + ". Crossing geometry is axes-clipped; aggregate membership is never recomputed.")
+    captions = []
+    if panel["availability"]["status"] != "available":
+        captions.append(
+            "Availability: " + panel["availability"]["status"] + (
+                " · " + panel["availability"]["reason"] if panel["availability"]["reason"] else "."
+            )
+        )
     if info["source"]["kind"] == "synthetic":
         captions.append("Synthetic source: these graphics verify rendering and do not establish empirical scientific findings.")
     if info["equal_aspect"]:
@@ -1014,33 +1015,14 @@ def _render_scientific_plots(workspace, request, *, formats):
     if (selection is not None or selected_key is not None) and not info["selected_annotations"]:
         identity = selection["kind"] + ": " + selection["id"] if selection is not None else "row key: " + selected_key
         captions.append("Manual selection " + identity + ": no matching saved row in this panel; no annotation position was invented.")
-    captions.extend("Saved annotation: " + s for s in info["annotations"])
-    captions.extend("Limitation: " + s for s in info["limitations"])
+    captions.extend("Saved annotation: " + s for s in info["annotations"] if not _is_custody_boilerplate(s))
+    captions.extend("Limitation: " + s for s in info["limitations"] if not _is_custody_boilerplate(s))
     for context in info["context_images"]:
         captions.append(f"Registered image context: {context['source']['id']} · intrinsic {context['width']}×{context['height']} PNG · SHA-256 {context['sha256']} · "
             f"registration {context['registration_id']} · coordinates {context['coordinate_system_id']} ({context['coordinate_unit']}). Image pixels are not biological rows; scientific overlays remain vector marks.")
     captions.extend(("Saved source reference" if g["origin"] == "saved_source_reference" else "Manual display guide; not an inferential threshold")
                     + f": {g['label']} · {g['axis']}={_number(g['value'])} in saved axis coordinates." for g in info["reference_guides"])
-    if panel["x_categories"] or panel["y_categories"]:
-        captions.append("Dense category ticks may be thinned for legibility; every saved category and source row remains in the export metadata.")
     epistemic = info["epistemic"]
-    badge_parts = [
-        str(epistemic["epistemic_status"]).capitalize(),
-        str(epistemic["evidence_level"]),
-    ]
-    if epistemic.get("biological_unit_count") is not None:
-        badge_parts.append(f"biological units n={epistemic['biological_unit_count']}")
-    if epistemic.get("observation_count") is not None:
-        badge_parts.append(f"observations m={epistemic['observation_count']}")
-    if epistemic.get("tested_universe_size") is not None:
-        badge_parts.append(f"universe M={epistemic['tested_universe_size']}")
-    if epistemic.get("reference_group") is not None:
-        badge_parts.append(f"ref={epistemic['reference_group']}")
-    if epistemic.get("n_failed"):
-        badge_parts.append(f"failed/excluded={epistemic['n_failed']}")
-    badge_parts.append("clinical_release_allowed = false")
-    badge_raw = " · ".join(badge_parts)
-    captions.append(f"Epistemic custody: {badge_raw}.")
     if epistemic.get("clipping_disclosure"):
         clip = epistemic["clipping_disclosure"]
         clip_text = clip.get("note") or f"{clip.get('n_clipped', 0)} clipped" if isinstance(clip, dict) else str(clip)
@@ -1054,16 +1036,14 @@ def _render_scientific_plots(workspace, request, *, formats):
     left = max(76, y_length * 4.5 + 25)
     plot_width = info.get("publication_plot_box", {}).get("width_points", 510)
     width = left + plot_width + 38 + sidebar_width + 26
-    badge_wrapped = _wrap_points(badge_raw, width - 52, 8.5)
-    badge_height = (badge_wrapped.count("\n") + 1) * 12 + 4
-    caption_text = "\n".join(_wrap_points(value, width - 52, 8) for value in captions)
-    caption_height = (caption_text.count("\n") + 1) * 11.2
-    top = 32 + (title.count("\n") + 1) * 16 + badge_height
+    caption_text = "\n".join(_wrap_points(value, width - 52, 8) for value in captions) if captions else ""
+    caption_height = (caption_text.count("\n") + 1) * 11.2 if caption_text else 0
+    top = 28 + (title.count("\n") + 1) * 16
     xlabel_wrapped = _wrap_points(_axis_label(panel["axes"]["x"]), plot_width, 9)
     xlabel_extra = max(0, xlabel_wrapped.count("\n")) * 12
     bottom = (110 + 10 * x_length if panel["x_categories"] else 62) + xlabel_extra
     main_height = info.get("publication_plot_box", {}).get("height_points", max(360, side_height + 12, 15 * min(25, len(panel["y_categories"]))))
-    height = top + main_height + bottom + caption_height + 32
+    height = max(365, top + main_height + bottom + caption_height + 24)
     if width > 1728 or height > 3456:
         raise ValueError("scientific_export_readable_layout_exceeds_24_by_48_inch_budget; choose_a_smaller_current_view")
     info["publication_layout"] = {"width_inches": width / 72, "height_inches": height / 72, "glyph_css_pixel_to_point": _PX}
@@ -1104,8 +1084,8 @@ def _render_scientific_plots(workspace, request, *, formats):
                 side.set(xlim=(0, sidebar_width), ylim=(main_height, 0)); side.set_axis_off()
                 _draw_sidebar(side, panel, side_items, sidebar_width)
             fig.text(26 / width, 1 - 20 / height, title, ha="left", va="top", fontsize=12, weight="bold")
-            fig.text(26 / width, 1 - (20 + (title.count("\n") + 1) * 16 + 4) / height, badge_wrapped, ha="left", va="top", fontsize=8.5, color="#374151")
-            fig.text(26 / width, (caption_height + 18) / height, caption_text, ha="left", va="top", fontsize=8, linespacing=1.4)
+            if caption_text:
+                fig.text(26 / width, (caption_height + 18) / height, caption_text, ha="left", va="top", fontsize=8, linespacing=1.4, color="#475569")
             # Keep limits exact even if future Matplotlib tick/reference APIs autoscale.
             ax.set(xlim=bounds[:2], ylim=bounds[2:])
             _fit_decoration(fig, canvas, ax, side, info)

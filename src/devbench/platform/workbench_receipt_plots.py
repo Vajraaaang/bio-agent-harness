@@ -286,38 +286,65 @@ def _line_value_column(columns, rows, x_col):
     )
 
 
-def _add_sidecar_footer(layout, epistemic_status, evidence_level, notes):
-    detail = " · ".join(notes)
-    base = _custody_annotation(
-        epistemic_status=epistemic_status,
-        evidence_level=evidence_level,
+def _is_custody_boilerplate(text: str) -> bool:
+    low = text.casefold()
+    return any(
+        token in low
+        for token in (
+            "clinical_release_allowed",
+            "l1 execution evidence only",
+            "exploratory script outputs carry execution evidence only",
+            "descriptive l1",
+            "exploratory l1",
+        )
     )
+
+
+def _add_sidecar_footer(layout, epistemic_status, evidence_level, notes):
+    clean_notes = [n for n in notes if isinstance(n, str) and n.strip() and not _is_custody_boilerplate(n)]
+    if not clean_notes:
+        if "shapes" in layout:
+            layout["margin"]["b"] = 64
+        else:
+            layout["margin"]["b"] = 56
+        return
+    detail = " · ".join(clean_notes)
+    base_style = {
+        "xref": "paper",
+        "yref": "paper",
+        "x": 0.0,
+        "xanchor": "left",
+        "showarrow": False,
+        "font": {"size": 11, "color": "#475569"},
+    }
     if "shapes" not in layout:
-        budget = max(0, 500 - len(base["text"]) - len(" · "))
-        extra = _escape_html_bounded(detail, budget) if detail and budget else None
         layout["annotations"] = [
-            _custody_annotation(
-                epistemic_status=epistemic_status,
-                evidence_level=evidence_level,
-                extra=extra or None,
-            )
+            {
+                **base_style,
+                "text": _escape_html_bounded(detail, 500),
+                "y": 1.03,
+                "yanchor": "bottom",
+            }
         ]
         return
-    # A subplot layout already has panel titles. Place the common footer
-    # below all their axes, leaving the titles attached to their panels.
     wrapped = textwrap.wrap(detail, width=76)
-    max_detail_lines = 23
+    max_detail_lines = 16
     if len(wrapped) > max_detail_lines:
         wrapped = [
             *wrapped[: max_detail_lines - 1],
             wrapped[max_detail_lines - 1] + "…",
         ]
-    lines = [base["text"], *(_escape_html_bounded(line, 500) for line in wrapped)]
     layout["annotations"].extend(
-        {**base, "text": line, "y": 0, "yanchor": "top", "yshift": -76 - i * 16}
-        for i, line in enumerate(lines)
+        {
+            **base_style,
+            "text": _escape_html_bounded(line, 500),
+            "y": 0,
+            "yanchor": "top",
+            "yshift": -88 - i * 16,
+        }
+        for i, line in enumerate(wrapped)
     )
-    layout["margin"]["b"] = 104 + 16 * len(lines)
+    layout["margin"]["b"] = 104 + 16 * len(wrapped)
 
 
 def _sidecar_to_plotly(
@@ -433,6 +460,7 @@ def _sidecar_to_plotly(
     traces: list[dict[str, Any]] = []
     layout: dict[str, Any] = {
         "title": {"text": safe_title},
+        "hovermode": "closest",
         "margin": {"l": 70, "r": 30, "t": 74, "b": 60},
     }
 
@@ -572,6 +600,7 @@ def _sidecar_to_plotly(
                 "zmid": 0,
                 "zmin": bounds["zmin"],
                 "zmax": bounds["zmax"],
+                "hovertemplate": "<b>%{y}</b> · %{x}<br>Value: %{z:.4g}<extra></extra>",
             })
         else:
             traces.append({
@@ -580,6 +609,7 @@ def _sidecar_to_plotly(
                 "y": y_labels,
                 "z": z_rows,
                 "colorscale": plotly_colorscale("viridis"),
+                "hovertemplate": "<b>%{y}</b> · %{x}<br>Value: %{z:.4g}<extra></extra>",
             })
 
     elif effective_kind in ("scatter", "scattergl") and col_effect is not None and (col_q is not None or col_p is not None):
@@ -701,6 +731,7 @@ def _sidecar_to_plotly(
             "y": ys,
             "text": texts_xy,
             "marker": {"color": OKABE_ITO[0], "size": 6, "opacity": 0.8},
+            "hovertemplate": "<b>%{text}</b><br>(%{x:.4g}, %{y:.4g})<extra></extra>",
         })
         layout["xaxis"] = {"title": {"text": x_col_label}}
         layout["yaxis"] = {"title": {"text": y_col_label}}
@@ -765,6 +796,7 @@ def _sidecar_to_plotly(
                 "y": ys_s,
                 "line": {"color": color, "width": 2},
                 "marker": {"color": color, "size": 6},
+                "hovertemplate": f"<b>{s_name}</b><br>{x_col_label}: %{{x}}<br>{y_col_label}: %{{y:.4g}}<extra></extra>",
             })
         layout["xaxis"] = {"title": {"text": x_col_label}, "automargin": True}
         layout["yaxis"] = {"title": {"text": y_col_label}, "automargin": True}
@@ -808,6 +840,7 @@ def _sidecar_to_plotly(
             "x": cats,
             "y": vals,
             "marker": {"color": bar_colors},
+            "hovertemplate": f"<b>%{{x}}</b><br>{val_col_title}: %{{y:.4g}}<extra></extra>",
         })
         layout["xaxis"] = {"automargin": True}
         layout["yaxis"] = {"title": {"text": val_col_title}, "automargin": True}
@@ -1016,6 +1049,7 @@ def receipt_figure(table):
         }
         layout: dict[str, Any] = {
             "title": {"text": recipe["title"]},
+            "hovermode": "closest",
             "xaxis": {"title": {"text": "Relative log coefficient"}, "zeroline": True},
         }
         if recipe["has_intervals"]:
@@ -1033,19 +1067,23 @@ def receipt_figure(table):
                 "thickness": 1.5,
             }
             layout["yaxis"] = {"automargin": True}
-            ref_txt = (
-                f"Reference cell type: {', '.join(recipe['references'])}"
-                if recipe["references"]
-                else None
-            )
             layout["margin"] = {"l": 160, "r": 30, "t": 74, "b": 54}
-            layout["annotations"] = [
-                _custody_annotation(
-                    epistemic_status="exploratory",
-                    evidence_level="L1",
-                    extra=ref_txt,
-                )
-            ]
+            if recipe["references"]:
+                layout["annotations"] = [
+                    {
+                        "text": _escape_html_bounded(
+                            f"Reference cell type: {', '.join(recipe['references'])}", 500
+                        ),
+                        "xref": "paper",
+                        "yref": "paper",
+                        "x": 0.0,
+                        "y": 1.03,
+                        "xanchor": "left",
+                        "yanchor": "bottom",
+                        "showarrow": False,
+                        "font": {"size": 11, "color": "#475569"},
+                    }
+                ]
         try:
             return validated_plotly_figure(canonical({"data": [trace], "layout": layout}))
         except (TypeError, ValueError):
@@ -1054,8 +1092,13 @@ def receipt_figure(table):
     names, values, axis = recipe["names"], recipe["values"], recipe["axis"]
     if not names:
         return None
-    trace = {"type": "bar", "x": names, "y": values}
-    layout = {"title": {"text": recipe["title"]}}
+    trace = {
+        "type": "bar",
+        "x": names,
+        "y": values,
+        "hovertemplate": f"<b>%{{x}}</b><br>{_escape_html_bounded(recipe['title'], 80)}: %{{y:.4g}}<extra></extra>",
+    }
+    layout = {"title": {"text": recipe["title"]}, "hovermode": "closest"}
     if axis:
         layout["yaxis"] = {"title": {"text": recipe["title"]}, "range": axis}
     try:
@@ -1099,6 +1142,8 @@ def receipt_plotly_response(app, session_id, run_id, index, identity):
     cp_plot = control_plane_receipt_plotly(app, session_id, run_id, index, identity)
     if cp_plot is not None:
         return cp_plot
+    if getattr(app, "offline_only", False) is not True:
+        raise PermissionError("Interactive figures require offline Studio")
 
     binding = ensure_adaptive_binding(app, session_id)
     if (

@@ -339,7 +339,7 @@ def test_static_renderer_crameri_cividis_and_sidebar_cap_and_epistemic_footer(pa
     info = export_coverage(ws, {"panel_id": p["id"], "scope": "complete"})
     assert info["epistemic"]["biological_unit_count"] == 8
     text = " ".join(e.text or "" for e in root.iter())
-    assert "clinical_release_allowed = false" in text
+    assert "clinical_release_allowed = false" not in text
     assert "+9 more categories" in text
 
 

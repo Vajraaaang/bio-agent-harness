@@ -563,9 +563,11 @@ def _build_figure_cards(
     rid: str,
     receipt: dict[str, Any],
     verified_figures: list[dict[str, Any]],
+    *,
+    is_private: bool = False,
 ) -> tuple[dict[str, str], list[dict[str, Any]]]:
     sources, fig_to_slot, fig_to_table = _run_plot_sources(receipt, verified_figures)
-    allow_plotly = getattr(app, "offline_only", False) is True
+    allow_plotly = (not is_private) or (getattr(app, "offline_only", False) is True)
     plotly_paths: dict[str, str] = {}
     if allow_plotly:
         for s_idx, source in enumerate(sources):
@@ -588,10 +590,12 @@ def _build_figure_cards(
         table_idx = fig_to_table.get(f_idx)
         table_preview = None
         if isinstance(doc.get("columns"), list) and isinstance(doc.get("rows"), list):
+            valid_rows = [row for row in doc["rows"] if isinstance(row, list)]
             table_preview = {
                 "caption": title,
                 "columns": [str(col) for col in doc["columns"][:64]],
-                "rows": [row for row in doc["rows"][:20] if isinstance(row, list)],
+                "rows": valid_rows[:200],
+                "total_rows": len(valid_rows),
             }
         plotly_url = (
             plotly_paths.get(str(mapped_slot)) if mapped_slot is not None else None
@@ -617,8 +621,17 @@ def _build_figure_cards(
             "epistemic_status": str(doc.get("epistemic_status") or "exploratory"),
             "evidence_level": str(doc.get("evidence_level") or "L1"),
         }
-        if isinstance(doc.get("subtitle"), str) and doc["subtitle"].strip():
-            card["subtitle"] = doc["subtitle"].strip()[:240]
+        subtitle_raw = doc.get("subtitle")
+        if (
+            isinstance(subtitle_raw, str)
+            and subtitle_raw.strip()
+            and subtitle_raw.strip()
+            not in {
+                "Governed Tier 2 exploratory summary (L1 execution evidence only)",
+                "Bounded Tier 1 L1 execution summary",
+            }
+        ):
+            card["subtitle"] = subtitle_raw.strip()[:240]
         if isinstance(doc.get("chart_type"), str) and doc["chart_type"].strip():
             card["chart_type"] = doc["chart_type"].strip()[:40]
         if table_preview and table_preview["columns"] and table_preview["rows"]:
@@ -1133,6 +1146,11 @@ def _verify_single_v2_package(
                 ),
             )
     if report.get("report_sections"):
+        from .workbench_receipt_plots import sidecar_plotly_figure
+
+        local = manifest.get("privacy_floor") not in _PUBLIC
+        allow_plotly = (not local) or (getattr(app, "offline_only", False) is True)
+
         def present(figure):
             updated = dict(figure)
             sidecar_rel = figure.get("numeric_sidecar")
@@ -1147,6 +1165,22 @@ def _verify_single_v2_package(
                         title = _figure_title(side_doc, "")
                         if title:
                             updated["title"] = title
+                        if allow_plotly and sidecar_plotly_figure(side_doc) is not None:
+                            updated["plotly_path"] = (
+                                f"/api/scientific/adaptive/{sid}/package/{root_sha}/figure/"
+                                f"{figure['image_sha256']}/{figure['data_sha256']}/plotly"
+                            )
+                        cols = side_doc.get("columns")
+                        rows = side_doc.get("rows")
+                        if isinstance(cols, list) and isinstance(rows, list) and cols:
+                            valid_rows = [r for r in rows if isinstance(r, list)]
+                            if valid_rows:
+                                updated["table"] = {
+                                    "caption": updated.get("title") or "Figure data",
+                                    "columns": [str(c) for c in cols[:64]],
+                                    "rows": valid_rows[:200],
+                                    "total_rows": len(valid_rows),
+                                }
                 except (OSError, ValueError):
                     pass
             path = resolved / figure["image"]
@@ -1162,6 +1196,33 @@ def _verify_single_v2_package(
             {**section, "figures": [present(f) for f in section["figures"]]}
             for section in report["report_sections"]
         ]
+    aim_outcomes: list[dict[str, Any]] = []
+    aims_rel = "aims/aim_lifecycle.json"
+    if aims_rel in files:
+        try:
+            raw_aims = read_bounded_file(resolved / aims_rel, _MANIFEST_LIMIT)
+            if hashlib.sha256(raw_aims).hexdigest() == files[aims_rel]:
+                aims_doc = json.loads(raw_aims)
+                for a in aims_doc.get("research_aims") or ():
+                    if not isinstance(a, dict) or a.get("invalidated_by_basis"):
+                        continue
+                    raw_out = a.get("outcome")
+                    out: dict[str, Any] = raw_out if isinstance(raw_out, dict) else {}
+                    aim_outcomes.append(
+                        {
+                            "aim_id": a.get("aim_id"),
+                            "question": a.get("question"),
+                            "estimand": a.get("estimand") or a.get("target_estimand"),
+                            "status": a.get("status"),
+                            "epistemic_state": a.get("epistemic_state"),
+                            "claim_tier": a.get("claim_tier"),
+                            "rationale": out.get("rationale"),
+                            "uncertainty": out.get("uncertainty"),
+                            "competing_explanations": a.get("competing_explanations") or [],
+                        }
+                    )
+        except (OSError, ValueError):
+            pass
     return {
         "package_id": root_sha,
         "root_sha256": root_sha,
@@ -1169,6 +1230,7 @@ def _verify_single_v2_package(
         "created_at": datetime.fromtimestamp(resolved.stat().st_mtime, UTC).isoformat(),
         "summary_md": _package_preview_member(resolved, files, "summary.md"),
         **report,
+        "aim_outcomes": aim_outcomes,
         "methods_md": _package_preview_member(resolved, files, "methods.md"),
         "replay_script": _package_preview_member(
             resolved, files, "replay_bundle/replay.py"
@@ -1280,6 +1342,7 @@ def _load_session_artifacts(
                     "format": ref.get("format"),
                     "representation_class": ref.get("representation_class"),
                     "sha256": ref.get("sha256"),
+                    "size_bytes": ref.get("size_bytes"),
                     "status": row["status"],
                     "observations": (
                         axes.get("observations") if isinstance(axes, dict) else None
@@ -1295,6 +1358,14 @@ def _load_session_artifacts(
 def _load_session_aims(db: sqlite3.Connection, session_id: str) -> list[dict[str, Any]]:
     if not _has_table(db, "mcp_aims"):
         return []
+    projected_aims: dict[str, Any] = {}
+    try:
+        from devbench.platform.thesis_aims import _load_aims
+
+        aim_state, _ = _load_aims(db, session_id)
+        projected_aims = dict(aim_state.aims)
+    except (sqlite3.DatabaseError, ValueError, KeyError, TypeError):
+        projected_aims = {}
     has_epistemic = _has_table(db, "aim_epistemic_state")
     aims: list[dict[str, Any]] = []
     for row in db.execute(
@@ -1312,6 +1383,24 @@ def _load_session_aims(db: sqlite3.Connection, session_id: str) -> list[dict[str
             if has_epistemic
             else None
         )
+        proj = projected_aims.get(row["aim_id"])
+        outcome_payload = None
+        competing: list[dict[str, Any]] = []
+        if proj is not None:
+            if proj.outcome is not None and proj.invalidated_by is None:
+                outcome_payload = {
+                    "status": proj.outcome.status,
+                    "rationale": proj.outcome.rationale,
+                    "uncertainty": proj.outcome.uncertainty,
+                }
+            competing = [
+                {
+                    "explanation_id": c.explanation_id,
+                    "explanation": c.explanation,
+                    "discriminating_check": c.discriminating_check,
+                }
+                for c in (proj.definition.competing_explanations or ())
+            ]
         aims.append(
             {
                 "aim_id": row["aim_id"],
@@ -1324,6 +1413,8 @@ def _load_session_aims(db: sqlite3.Connection, session_id: str) -> list[dict[str
                     epistemic["epistemic_state"] if epistemic else None
                 ),
                 "claim_tier": epistemic["claim_tier"] if epistemic else None,
+                "outcome": outcome_payload,
+                "competing_explanations": competing,
             }
         )
     return aims
@@ -1366,10 +1457,30 @@ def _project_completed_receipt(
     receipt: dict[str, Any],
     receipt_sha: str,
     verified_figs: list[dict[str, Any]],
+    *,
+    is_private: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     plotly_paths, figure_cards = _build_figure_cards(
-        app, session_id, rid, receipt, verified_figs
+        app, session_id, rid, receipt, verified_figs, is_private=is_private
     )
+    summary_tables = [
+        dict(table)
+        for table in (receipt.get("summary_tables") or ())
+        if isinstance(table, dict)
+    ]
+    for card in figure_cards:
+        table_idx = card.get("table_index")
+        card_table = card.get("table")
+        if (
+            isinstance(table_idx, int)
+            and isinstance(card_table, dict)
+            and 0 <= table_idx < len(summary_tables)
+        ):
+            existing_rows = summary_tables[table_idx].get("rows") or []
+            if len(card_table.get("rows") or []) >= len(existing_rows):
+                summary_tables[table_idx]["rows"] = card_table["rows"]
+            if "total_rows" in card_table:
+                summary_tables[table_idx]["total_rows"] = card_table["total_rows"]
     outputs_view = {
         port: {
             "artifact_id": ref["artifact_id"],
@@ -1392,7 +1503,7 @@ def _project_completed_receipt(
         ),
         "critic_audit": receipt.get("critic_audit"),
         "metrics": receipt.get("metrics") or {},
-        "summary_tables": receipt.get("summary_tables") or [],
+        "summary_tables": summary_tables,
         "limitations": receipt.get("limitations") or [],
         "outputs": outputs_view,
         "figures": figure_cards,
@@ -1508,7 +1619,14 @@ def _project_plan_run(
             run_projection["warnings"] = ["verified_receipt_unavailable"]
         else:
             receipt_view, run_extra = _project_completed_receipt(
-                app, session_id, rid, operation, receipt, receipt_sha, verified_figs
+                app,
+                session_id,
+                rid,
+                operation,
+                receipt,
+                receipt_sha,
+                verified_figs,
+                is_private=is_private,
             )
             plan_card["receipt"] = receipt_view
             run_projection.update(run_extra)
@@ -1738,8 +1856,8 @@ def control_plane_adaptive_view(app: Any, session_id: str) -> dict[str, Any]:
             graph_entries.append(graph_entry)
 
         objective = (
-            next((p["objective"] for p in control_plans if p["objective"]), None)
-            or next((a["question"] for a in aims if a.get("question")), None)
+            next((a["question"] for a in aims if a.get("question")), None)
+            or next((p["objective"] for p in control_plans if p["objective"]), None)
             or "Governed RNA investigation"
         )
         dataset_names = [item["name"] for item in admitted_inputs if item.get("name")]
@@ -1836,14 +1954,6 @@ def _catalog_session_labels(
     has_artifacts: bool,
 ) -> tuple[str, str, int]:
     latest_objective = ""
-    for p_row in plan_rows:
-        try:
-            obj = json.loads(p_row["plan_json"]).get("objective")
-        except ValueError:
-            obj = None
-        if isinstance(obj, str) and obj.strip():
-            latest_objective = obj.strip()[:500]
-            break
     aim_count = (
         int(
             db.execute(
@@ -1853,7 +1963,7 @@ def _catalog_session_labels(
         if has_aims
         else 0
     )
-    if not latest_objective and has_aims and aim_count:
+    if display and has_aims and aim_count:
         aim_row = db.execute(
             "SELECT body FROM mcp_aims WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
             (sid,),
@@ -1865,6 +1975,15 @@ def _catalog_session_labels(
                     latest_objective = q.strip()[:500]
             except ValueError:
                 pass
+    if not latest_objective:
+        for p_row in plan_rows:
+            try:
+                obj = json.loads(p_row["plan_json"]).get("objective")
+            except ValueError:
+                obj = None
+            if isinstance(obj, str) and obj.strip():
+                latest_objective = obj.strip()[:500]
+                break
     dataset_label = ""
     if display and has_artifacts:
         names = [
@@ -2085,8 +2204,6 @@ def control_plane_receipt_plotly(
     """Resolve a verified Plotly figure for a 13-tool MCP run, or None if not MCP."""
     if not is_control_plane_session(app, session_id):
         return None
-    if getattr(app, "offline_only", False) is not True:
-        raise PermissionError("Interactive figures require offline Studio")
     if (
         _SESSION_ID.fullmatch(run_id or "") is None
         or _SHA.fullmatch(identity or "") is None
@@ -2100,6 +2217,8 @@ def control_plane_receipt_plotly(
     def load(db: sqlite3.Connection) -> tuple[dict[str, Any], str, bool]:
         _, is_private = _session_privacy(db, app.workspace, session_id)
         _require_studio_access(app, is_private=is_private)
+        if is_private and getattr(app, "offline_only", False) is not True:
+            raise PermissionError("Interactive figures require offline Studio")
         run_row = db.execute(
             "SELECT * FROM scientific_daemon_runs "
             "WHERE session_id=? AND run_id=? AND status='completed'",
@@ -2197,6 +2316,58 @@ def control_plane_package_figure(
                     ):
                         raise OperationBlocked("verified_receipt_unavailable")
                     return raw, local
+        raise KeyError("Unknown package figure")
+
+    return ledger._read(load)
+
+
+def control_plane_package_figure_plotly(
+    app: Any, sid: str, root_sha: str, image_sha: str, data_sha: str
+) -> tuple[dict[str, Any], str, bool]:
+    """Serve an interactive Plotly projection for a sealed package figure."""
+    from .workbench_receipt_plots import sidecar_plotly_figure
+
+    if not _SESSION_ID.fullmatch(sid) or not all(
+        _SHA.fullmatch(value) for value in (root_sha, image_sha, data_sha)
+    ):
+        raise KeyError("Unknown package figure")
+    ledger = _open_readonly_ledger(app)
+    if ledger is None:
+        raise KeyError("Unknown package figure")
+
+    def load(db: sqlite3.Connection) -> tuple[dict[str, Any], str, bool]:
+        _, is_private = _session_privacy(db, app.workspace, sid, (image_sha, data_sha))
+        _require_studio_access(app, is_private=is_private)
+        try:
+            root, _, manifest, _, _ = _verify_v2_package_root(app, db, sid, root_sha)
+        except FileNotFoundError as error:
+            raise KeyError("Unknown package figure") from error
+        local = is_private or manifest.get("privacy_floor") not in _PUBLIC
+        if local and getattr(app, "offline_only", False) is not True:
+            raise PermissionError("Interactive figures require offline Studio")
+        for section in manifest.get("report_sections", []):
+            for figure in section["figures"]:
+                sidecar_rel = figure.get("numeric_sidecar")
+                if (
+                    figure["image_sha256"] == image_sha
+                    and figure["data_sha256"] == data_sha
+                    and isinstance(sidecar_rel, str)
+                    and sidecar_rel.endswith(".json")
+                ):
+                    if not local:
+                        _check_broker_source(ledger, db, sid, image_sha)
+                        _check_broker_source(ledger, db, sid, data_sha)
+                    raw_sidecar = read_bounded_file(root / sidecar_rel, _SIDECAR_LIMIT)
+                    if hashlib.sha256(raw_sidecar).hexdigest() != data_sha:
+                        raise OperationBlocked("verified_receipt_unavailable")
+                    try:
+                        side_doc = json.loads(raw_sidecar)
+                    except ValueError as error:
+                        raise KeyError("Unknown package figure") from error
+                    plotly_fig = sidecar_plotly_figure(side_doc)
+                    if plotly_fig is None:
+                        raise KeyError("Unknown package figure")
+                    return plotly_fig, data_sha, local
         raise KeyError("Unknown package figure")
 
     return ledger._read(load)

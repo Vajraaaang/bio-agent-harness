@@ -69,6 +69,7 @@ def _heatmap(chart: Chart) -> dict:
         "x": [_text(x) for x in xs],
         "y": [_text(y) for y in ys],
         "z": values,
+        "hovertemplate": f"<b>%{{y}}</b> · %{{x}}<br>{_text(chart.color_label)}: %{{z:.4g}}<extra></extra>",
         **_colorscale(chart, "z"),
     }
 
@@ -80,9 +81,9 @@ def _dot(chart: Chart, points: list[ChartPoint]) -> dict:
         "name": "Expression",
         "x": [_value(p.x) for p in points],
         "y": [_value(p.y) for p in points],
-        "customdata": [p.fraction for p in points],
-        "hovertemplate": "%{y} · %{x}<br>Fraction expressing: %{customdata}"
-        "<br>Color: %{marker.color:.4g}<extra></extra>",
+        "customdata": [[p.fraction, f"{100.0 * (p.fraction or 0.0):.1f}%"] for p in points],
+        "hovertemplate": f"<b>%{{y}}</b> · %{{x}}<br>Fraction expressing: %{{customdata[1]}}"
+        f"<br>{_text(chart.color_label)}: %{{marker.color:.4g}}<extra></extra>",
         "marker": {
             "color": [p.color for p in points],
             "size": [22 * math.sqrt(p.fraction or 0.0) for p in points],
@@ -119,6 +120,7 @@ def _violins(chart: Chart, layout: dict, points: list[ChartPoint]) -> list[dict]
     polygon_y: list[float | None] = []
     line_x: list[float | None] = []
     line_y: list[float | None] = []
+    line_texts: list[str] = []
     for p in points:
         assert isinstance(p.x, str) and p.quantiles is not None
         x = categories[p.x]
@@ -126,9 +128,15 @@ def _violins(chart: Chart, layout: dict, points: list[ChartPoint]) -> list[dict]
         if outline:
             polygon_x.extend([*(a for a, _ in outline), outline[0][0], None])
             polygon_y.extend([*(b for _, b in outline), outline[0][1], None])
+        q = p.quantiles
+        summary = (
+            f"{_text(p.x)} — Min: {q[0]:.4g} · Q1: {q[1]:.4g} · "
+            f"Median: {q[2]:.4g} · Q3: {q[3]:.4g} · Max: {q[4]:.4g}"
+        )
         for value in lines:
             line_x.extend([x - 0.36, x + 0.36, None])
             line_y.extend([value, value, None])
+            line_texts.extend([summary, summary, ""])
     traces = []
     if polygon_x:
         traces.append(
@@ -151,6 +159,8 @@ def _violins(chart: Chart, layout: dict, points: list[ChartPoint]) -> list[dict]
             "name": "Medians and ties",
             "x": line_x,
             "y": line_y,
+            "text": line_texts,
+            "hovertemplate": "%{text}<extra></extra>",
             "line": {"color": OKABE_ITO[0], "width": 2},
         }
     )
@@ -195,32 +205,76 @@ def _series(chart: Chart, group: str, points: list[ChartPoint], color: str) -> d
                 for p, v in zip(points, values, strict=True)
             ],
             textposition="outside",
-            hovertemplate="%{x}: %{y}<extra></extra>",
+            hovertemplate=f"<b>%{{x}}</b><br>{_text(chart.y_label)}: %{{y:+.4g}}<extra></extra>",
         )
     elif chart.kind in {"bar", "stacked_bar", "grouped_bar"}:
-        trace.update(type="bar", marker={"color": color})
+        series_lbl = _text(group) if group else _text(chart.y_label)
+        trace.update(
+            type="bar",
+            marker={"color": color},
+            hovertemplate=f"<b>%{{x}}</b><br>{series_lbl}: %{{y:.4g}}<extra></extra>",
+        )
     elif chart.kind == "line":
+        series_lbl = _text(group or chart.y_label)
+        has_all_bounds = all(p.bounds is not None for p in points)
+        extra_hover: dict[str, Any] = {}
+        if has_all_bounds:
+            extra_hover["customdata"] = [[p.bounds[0], p.bounds[1]] for p in points if p.bounds is not None]
+            extra_hover["hovertemplate"] = (
+                f"<b>{series_lbl}</b><br>{_text(chart.x_label)}: %{{x}}"
+                f"<br>{_text(chart.y_label)}: %{{y:.4g}} [%{{customdata[0]:.4g}}, %{{customdata[1]:.4g}}]<extra></extra>"
+            )
+        else:
+            extra_hover["hovertemplate"] = (
+                f"<b>{series_lbl}</b><br>{_text(chart.x_label)}: %{{x}}"
+                f"<br>{_text(chart.y_label)}: %{{y:.4g}}<extra></extra>"
+            )
         trace.update(
             type="scatter",
             mode="lines+markers",
             line={"color": color},
             marker={"color": color},
             **_interval_errors(points, "y"),
+            **extra_hover,
         )
     elif chart.kind == "interval":
+        has_all_bounds = all(p.bounds is not None for p in points)
+        extra_hover = {}
+        if has_all_bounds:
+            extra_hover["customdata"] = [[p.bounds[0], p.bounds[1]] for p in points if p.bounds is not None]
+            extra_hover["hovertemplate"] = (
+                f"<b>%{{y}}</b><br>{_text(chart.x_label)}: %{{x:.4g}} "
+                "[%{customdata[0]:.4g}, %{customdata[1]:.4g}]<extra></extra>"
+            )
+        else:
+            extra_hover["hovertemplate"] = (
+                f"<b>%{{y}}</b><br>{_text(chart.x_label)}: %{{x:.4g}}<extra></extra>"
+            )
         trace.update(
             type="scatter",
             mode="markers",
             marker={"color": color, "size": 8},
             **_interval_errors(points, "x"),
+            **extra_hover,
         )
     else:
         marker: dict[str, Any] = {"size": 6, "color": color}
         if chart.color_label:
             marker.update(color=[p.color for p in points], **_colorscale(chart, "c"))
         trace.update(type=chart.kind, mode="markers", marker=marker)
-        if any(p.label for p in points):
-            trace["text"] = [_text(p.label) for p in points]
+        has_labels = any(p.label for p in points)
+        if has_labels:
+            trace["text"] = [_text(p.label or "") for p in points]
+        prefix = "<b>%{text}</b><br>" if has_labels else (f"<b>{_text(group)}</b><br>" if group else "")
+        color_line = (
+            f"<br>{_text(chart.color_label)}: %{{marker.color:.4g}}"
+            if chart.color_label
+            else ""
+        )
+        trace["hovertemplate"] = (
+            f"{prefix}{_text(chart.x_label)}: %{{x:.4g}}"
+            f"<br>{_text(chart.y_label)}: %{{y:.4g}}{color_line}<extra></extra>"
+        )
     return trace
 
 
@@ -412,6 +466,10 @@ def plotly_parts(chart: Chart) -> tuple[list[dict], dict, list[str]]:
             if marker.get("showscale"):
                 marker["showscale"] = not colorbar_shown
                 colorbar_shown = True
+            if label and isinstance(trace.get("hovertemplate"), str):
+                prefixed = f"<b>{_text(label)}</b><br>{trace['hovertemplate']}"
+                if len(prefixed) <= 480:
+                    trace["hovertemplate"] = prefixed
             trace.update(
                 xaxis=xr,
                 yaxis=yr,

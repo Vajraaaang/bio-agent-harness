@@ -162,6 +162,10 @@ _RECEIPT_PLOTLY_FRAME = re.compile(
     r"/api/scientific/adaptive/([0-9a-f]{32})/receipt-plot/"
     r"([0-9a-f]{32})/(0|[1-9][0-9]{0,4})/([0-9a-f]{64})/plotly"
 )
+_PACKAGE_PLOTLY_FRAME = re.compile(
+    r"/api/scientific/adaptive/([0-9a-f]{32})/package/([0-9a-f]{64})/figure/"
+    r"([0-9a-f]{64})/([0-9a-f]{64})/plotly"
+)
 
 
 def _plotly_options(query: str) -> tuple[str, str | None]:
@@ -636,6 +640,7 @@ class _WorkbenchHandler:
             and (
                 _PLOTLY_FRAME.fullmatch(target.path)
                 or _RECEIPT_PLOTLY_FRAME.fullmatch(target.path)
+                or _PACKAGE_PLOTLY_FRAME.fullmatch(target.path)
             )
             and self.headers.get_all("Sec-Fetch-Site") == ["same-origin"]
             and self.headers.get_all("Sec-Fetch-Dest") == ["iframe"]
@@ -1721,10 +1726,9 @@ class _WorkbenchHandler:
     def _studio_plotly_route(self, request: _Request):
         frame = _PLOTLY_FRAME.fullmatch(request.target.path)
         receipt = _RECEIPT_PLOTLY_FRAME.fullmatch(request.target.path)
-        if request.mutation or (frame is None and receipt is None):
+        pkg_fig = _PACKAGE_PLOTLY_FRAME.fullmatch(request.target.path)
+        if request.mutation or (frame is None and receipt is None and pkg_fig is None):
             return _UNHANDLED_ROUTE
-        if request.app.offline_only is not True:
-            raise PermissionError("Interactive figures require offline Studio")
         from .workbench_plotly import motor_umap_figure, render_plotly_frame
 
         theme, _ = _plotly_options(request.target.query)
@@ -1740,7 +1744,20 @@ class _WorkbenchHandler:
                 int(index),
                 identity,
             )
+            if local_graph and request.app.offline_only is not True:
+                raise PermissionError("Interactive figures require offline Studio")
+        elif pkg_fig is not None:
+            from .control_plane_studio import control_plane_package_figure_plotly
+
+            sid, root_sha, image_sha, data_sha = pkg_fig.groups()
+            figure, checksum, local_graph = control_plane_package_figure_plotly(
+                request.app, sid, root_sha, image_sha, data_sha
+            )
+            if local_graph and request.app.offline_only is not True:
+                raise PermissionError("Interactive figures require offline Studio")
         elif frame is not None and frame[2] == "motor-umap":
+            if request.app.offline_only is not True:
+                raise PermissionError("Interactive figures require offline Studio")
             session_id, _, checksum = frame.groups()
             (coordinates, _, _), local_graph = _motor_figure_artifact(
                 request.app,
@@ -1752,6 +1769,8 @@ class _WorkbenchHandler:
         else:
             from .workbench_retained_comparison import local_comparison_plotly
 
+            if request.app.offline_only is not True:
+                raise PermissionError("Interactive figures require offline Studio")
             assert frame is not None
             session_id, _, checksum = frame.groups()
             figure = local_comparison_plotly(request.app, session_id, checksum)
@@ -2175,6 +2194,7 @@ class _WorkbenchHandler:
         if not mutation and (
             _PLOTLY_FRAME.fullmatch(target.path)
             or _RECEIPT_PLOTLY_FRAME.fullmatch(target.path)
+            or _PACKAGE_PLOTLY_FRAME.fullmatch(target.path)
         ):
             _, frame_project = _plotly_options(target.query)
         app, project_id = self._bind_project(frame_project)

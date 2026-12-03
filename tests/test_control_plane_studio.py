@@ -1085,7 +1085,7 @@ const iframes = walk(container).filter(n => n.tagName === 'iframe');
 assert.equal(iframes.length, 1);
 assert.equal(iframes[0].src, plotlyUrl + '?theme=light');
 assert.ok(joinedText(container).includes('Host-rendered figure (PNG)'));
-assert.ok(joinedText(container).includes('clinical_release_allowed = false'));
+assert.ok(!joinedText(container).includes('clinical_release_allowed = false'));
 // Fallback when allowPlotly is false renders verified PNG directly.
 WorkbenchStudio.renderSession(container, 'figures', completedView, {
   allowPlotly: false,
@@ -1742,6 +1742,410 @@ const wfText = textIn(container).join(' ');
 assert.ok(wfText.includes('Completed'));
 assert.ok(wfText.includes('Verification & receipt custody'));
 assert.ok(!wfText.includes('not evaluated'));
+"""
+    )
+
+
+def test_public_plotly_routes_work_when_online_while_private_stays_blocked(
+    workspace_tmp_path,
+):
+    from devbench.platform.workbench_receipt_plots import sidecar_plotly_figure
+
+    ctx, workspace, inputs = _new_control(workspace_tmp_path)
+    admitted = _admit_csv(ctx, inputs)
+    sid = admitted["session_id"]
+    frozen = _freeze_tier2(
+        ctx, admitted, objective="Compare motor markers across stages"
+    )
+    run_info = _insert_completed_run(
+        ctx,
+        workspace,
+        sid,
+        frozen["plan_id"],
+        frozen["plan_sha256"],
+        run_id="7" * 32,
+        host_rendered=True,
+    )
+    frozen_fail = _freeze_tier2(
+        ctx,
+        admitted,
+        objective="Failed preliminary probe",
+        source_code="print('failed probe')\n",
+    )
+    with ctx.authority.daemon_transaction() as db:
+        now = time.time()
+        db.execute(
+            """INSERT INTO scientific_daemon_runs (
+                run_id, session_id, plan_id, plan_sha256, profile, pool, memory_mb,
+                deadline_sec, status, pid, create_time, generation, cleanup_state,
+                stage_json, receipt_json, error_text, started_at, updated_at, finished_at
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                "9" * 32,
+                sid,
+                frozen_fail["plan_id"],
+                frozen_fail["plan_sha256"],
+                "exploratory",
+                "cpu",
+                1024,
+                300.0,
+                "failed",
+                None,
+                None,
+                "daemon-1",
+                "confirmed",
+                json.dumps(
+                    {
+                        "failure_diagnostics": {
+                            "error_code": "script_execution_failed",
+                            "summary": "Python script exited with code 1: ValueError: Out of range float values are not JSON compliant: nan",
+                            "remediation": "Inspect failure_diagnostics.stderr_tail, fix assumptions.",
+                        }
+                    }
+                ),
+                None,
+                "worker_failed",
+                now - 2.0,
+                now,
+                now,
+            ),
+        )
+        from devbench.mcp.receipts import _seal, _terminal_receipt
+
+        fail_row = db.execute(
+            "SELECT * FROM scientific_daemon_runs WHERE run_id=? AND session_id=?",
+            ("9" * 32, sid),
+        ).fetchone()
+        _seal(ctx.authority, db, _terminal_receipt(fail_row, "tier2_exploratory"))
+    proposed = _ok(
+        ctx,
+        "manage_research_aim",
+        {
+            "action": "propose_aim",
+            "session_id": sid,
+            "expected_revision": ctx.session(sid)["revision"],
+            "definition": {
+                "aim_id": "motor-markers",
+                "kind": "exploratory",
+                "question": "How do motor markers vary across E9.5-E11.5?",
+                "estimand": "Stage marker profile",
+            },
+        },
+    )
+    pkg = _ok(
+        ctx,
+        "manage_research_aim",
+        {
+            "action": "build_research_package",
+            "session_id": sid,
+            "expected_revision": proposed["revision"],
+            "spec": {
+                "question": "How do motor markers vary across E9.5-E11.5?",
+                "outcome": "partial",
+                "report_sections": [
+                    {
+                        "title": "Marker summary",
+                        "figure_refs": [
+                            {
+                                "run_id": run_info["run_id"],
+                                "image_sha256": run_info["png_sha256"],
+                                "data_sha256": run_info["sidecar_sha256"],
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+    )
+    pkg_dir = (
+        workspace / "research-packages" / sid / pkg["package_root_sha256"]
+    )
+    findings = json.loads((pkg_dir / "results/research_findings.json").read_text())
+    assert "The run produced no accepted scientific output." not in findings["limitations"]
+    assert not any("Out of range float values" in item for item in findings["limitations"])
+    assert any(m["rationale"] for m in findings["methods"])
+
+    # Serve public workspace with offline_only=False (e.g., public workspace + literature provider enabled)
+    app = WorkbenchService(
+        workspace,
+        [inputs],
+        enable_scientific=True,
+        offline_only=False,
+        allow_data_execution=False,
+    )
+    try:
+        with _serve(app) as port:
+            status, body, _ = call(port, f"/api/scientific/adaptive/{sid}")
+            assert status == 200
+            view = json.loads(body)
+            assert view["plugin_session"]["objective"] == "How do motor markers vary across E9.5-E11.5?"
+            assert view["packages"][0]["aim_outcomes"][0]["question"] == "How do motor markers vary across E9.5-E11.5?"
+            ok_run = next(
+                r for r in view["plugin_session"]["runs"] if r["run_id"] == run_info["run_id"]
+            )
+            run_fig = ok_run["figures"][0]
+            assert run_fig["plotly_path"]
+            pkg_fig = view["packages"][0]["report_sections"][0]["figures"][0]
+            assert pkg_fig["plotly_path"]
+            assert pkg_fig["table"]["rows"]
+
+            st_run, html_run, _ = call(port, run_fig["plotly_path"])
+            assert st_run == 200
+            assert b"Plotly" in html_run and b"toImage" in html_run
+
+            st_pkg, html_pkg, _ = call(port, pkg_fig["plotly_path"])
+            assert st_pkg == 200
+            assert b"Plotly" in html_pkg
+    finally:
+        app.close()
+
+    # Private session remains strictly blocked when offline_only=False.
+    priv_root = workspace_tmp_path / "private"
+    priv_root.mkdir(parents=True, exist_ok=True)
+    priv_ctx, priv_workspace, priv_inputs = _new_control(priv_root)
+    priv_path = priv_inputs / "patient_private_panel.csv"
+    priv_path.write_text("gene_id,p1,p2,p3\nG_PRIV,101,102,103\n", encoding="utf-8")
+    priv_admitted = _ok(
+        priv_ctx, "register_investigation_input", _admission(priv_path, "private")
+    )
+    priv_sid = priv_admitted["session_id"]
+    priv_frozen = _freeze_tier2(
+        priv_ctx, priv_admitted, objective="PRIVATE_PLOTLY_GUARD"
+    )
+    priv_run = _insert_completed_run(
+        priv_ctx,
+        priv_workspace,
+        priv_sid,
+        priv_frozen["plan_id"],
+        priv_frozen["plan_sha256"],
+        run_id="8" * 32,
+        classification="private",
+        host_rendered=True,
+    )
+    priv_plot = sidecar_plotly_figure(json.loads(priv_run["sidecar_path"].read_bytes()))
+    priv_plot_url = (
+        f"/api/scientific/adaptive/{priv_sid}/receipt-plot/"
+        f"{priv_run['run_id']}/0/{digest(priv_plot)}/plotly"
+    )
+    priv_app = WorkbenchService(
+        priv_workspace,
+        [priv_inputs],
+        enable_scientific=True,
+        offline_only=False,
+        allow_data_execution=False,
+    )
+    try:
+        with _serve(priv_app) as port:
+            assert call(port, f"/api/scientific/adaptive/{priv_sid}")[0] == 403
+            assert call(port, priv_plot_url)[0] == 403
+    finally:
+        priv_app.close()
+
+
+def test_host_rendered_figure_reports_pending_not_unavailable(workspace_tmp_path):
+    from devbench.mcp.kernel_figures import emit_kernel_figure_artifacts
+
+    result_path = workspace_tmp_path / "result.json"
+    result_path.write_bytes(
+        json.dumps({"rows": [{"group": "E9.5", "value": 1.2}, {"group": "E11.5", "value": 4.5}]}).encode("utf-8")
+    )
+    sidecar_path = workspace_tmp_path / "plot_sidecar.json"
+    sidecar_path.write_bytes(
+        json.dumps(
+            {
+                "schema_version": "devbench.plot-sidecar/1",
+                "title": "Marker panel",
+                "chart_type": "bar",
+                "epistemic_status": "exploratory",
+                "evidence_level": "L1",
+                "columns": ["group", "value"],
+                "rows": [["E9.5", 1.2], ["E11.5", 4.5]],
+                "axis_labels": {"x": "Stage", "y": "Value"},
+                "transformations": ["identity"],
+                "sample_count": 2,
+                "donor_count": 2,
+                "clinical_release_allowed": False,
+            }
+        ).encode("utf-8")
+    )
+    updated, _ = emit_kernel_figure_artifacts(
+        "tier2_exploratory",
+        workspace_tmp_path,
+        {
+            "result": {
+                "path": result_path,
+                "kind": "table",
+                "format": "json",
+                "representation_class": "derived_summary",
+            },
+            "plot_sidecar": {
+                "path": sidecar_path,
+                "kind": "plot_sidecar",
+                "format": "json",
+                "representation_class": "derived_summary",
+            },
+        },
+        run_id="r" * 32,
+    )
+    report = json.loads(Path(updated["render_report"]["path"]).read_text())
+    assert report["plot"]["plot_state"]["render_verified"] is True
+    assert report["plot"]["plot_state"]["scientific_assessment"] == "pending"
+
+
+def test_frontend_cleans_legacy_package_slop_and_renders_interactive_tables():
+    _run(
+        r"""
+globalThis.setTimeout = () => 1;
+globalThis.clearTimeout = () => {};
+const sessionId = 'a'.repeat(32);
+const runOk = 'b'.repeat(32);
+const runFail = 'c'.repeat(32);
+const pkgSha = '1'.repeat(64);
+const imgSha = 'e'.repeat(64);
+const sideSha = 'f'.repeat(64);
+const plotlyPkgRoute = `/api/scientific/adaptive/${sessionId}/package/${pkgSha}/figure/${imgSha}/${sideSha}/plotly`;
+const aid = `a-${'9'.repeat(64)}`;
+const rows24 = Array.from({length: 24}, (_, i) => [`Panel ${i < 12 ? 1 : 2}`, `G${i}`, i * 0.123456]);
+const view = {
+  session_id: sessionId,
+  mode: 'adaptive/1',
+  status: 'available',
+  plugin_linked: true,
+  control_plane_session: true,
+  revision: 12,
+  classification: 'public',
+  epistemic_state: 'DONE',
+  plugin_session: {
+    objective: 'Main question',
+    dataset_label: 'e09.h5ad',
+    plans: [
+      {plan_id: '1'.repeat(32), plan_sha256: '2'.repeat(64), operation: 'tier2_exploratory_code', design_summary: {parameters: {seed: 20261202}}},
+      {plan_id: '3'.repeat(32), plan_sha256: '4'.repeat(64), operation: 'tier2_exploratory_code', design_summary: {parameters: {seed: 20261202}}},
+    ],
+    runs: [
+      {
+        run_id: runOk, plan_id: '1'.repeat(32), plan_sha256: '2'.repeat(64), status: 'completed',
+        operation: 'tier2_exploratory_code', receipt_sha256: '5'.repeat(64),
+        summary_tables: [{caption: 'Leading patterns', columns: ['facet', 'gene', 'value'], rows: rows24, total_rows: 24}],
+        figures: [{title: 'Leading patterns', sha256: imgSha, sidecar_sha256: sideSha, plotly_path: `/api/scientific/adaptive/${sessionId}/receipt-plot/${runOk}/0/${'6'.repeat(64)}/plotly`}],
+      },
+      {
+        run_id: runFail, plan_id: '3'.repeat(32), plan_sha256: '4'.repeat(64), status: 'failed',
+        operation: 'tier2_exploratory_code',
+        failure_diagnostics: {summary: 'Python script exited with code 1: ValueError: Out of range float values are not JSON compliant: nan'},
+        limitations: ['The run produced no accepted scientific output.'],
+      },
+    ],
+  },
+  control_plane: {
+    session_id: sessionId,
+    classification: 'public',
+    epistemic_state: 'DONE',
+    private: false,
+    inputs: [{name: 'e09.h5ad', format: 'h5ad', kind: 'input', observations: 5000, features: 20000, sha256: '7'.repeat(64)}],
+    aims: [{aim_id: 'aim-main', status: 'outcome_recorded', question: 'Main question', epistemic_state: 'DONE', claim_tier: 'L1_execution_verified'}],
+    plans: [
+      {
+        plan_id: '1'.repeat(32), plan_sha256: '2'.repeat(64), status: 'completed', operation: 'tier2_exploratory_code',
+        objective: 'Decompose subtypes across stages', execution_lane: 'tier2_exploratory',
+        kernel: {parameters: {seed: 20261202}},
+        receipt: {run_id: runOk, status: 'completed', receipt_sha256: '5'.repeat(64), outputs: {}},
+      },
+      {
+        plan_id: '3'.repeat(32), plan_sha256: '4'.repeat(64), status: 'failed', operation: 'tier2_exploratory_code',
+        objective: 'Initial failed probe', error: 'script_execution_failed',
+        failure_diagnostics: {summary: 'ValueError: nan'},
+      },
+    ],
+  },
+  packages: [{
+    package_id: pkgSha, root_sha256: pkgSha, outcome: 'completed',
+    methods_md: '# Versioned methods\nUse `--tier-b-owner` for approval replay.',
+    aim_outcomes: [{
+      aim_id: 'aim-main',
+      question: 'Main question',
+      estimand: 'Stage-stratified marker positivity across E9.5-E11.5',
+      status: 'provisional_exploratory',
+      claim_tier: 'L1_execution_verified',
+      rationale: 'Cholinergic markers rose strongly between E9.5 and E11.5 across comparable states.',
+      uncertainty: 'Captures are nested within embryonic stage and embryos are unrecorded.',
+      competing_explanations: [{explanation: 'Stage composition shift', discriminating_check: 'Within-state comparison'}],
+    }],
+    summary_md: [
+      '# RNA-seq thesis research package',
+      '## What data do I have?',
+      `- Observed. expression_matrix ${aid} in h5ad format, 2232964761 bytes (current).`,
+      '## What question am I investigating?',
+      'Main question',
+      '- aim-main. Main question',
+      '## What happened?',
+      '- Cholinergic markers rose strongly between E9.5 and E11.5 across comparable states.',
+      '- Aim aim-main recorded provisional\\_exploratory.',
+      '  Cholinergic markers rose strongly between E9.5 and E11.5 across comparable states.',
+      `- plugin-${runFail} recorded failed. daemon\\_run\\_failed`,
+      '### Leading patterns',
+      `- [Verified figure](figures/figure-01.png) and [numeric sidecar](figures/figure-01.json). Scientific assessment is unavailable.`,
+      '## What can I conclude, and what remains uncertain?',
+      'The investigation recorded completed. Its highest supported evidence tier is L1\\_execution\\_verified.',
+      '- The run produced no accepted scientific output.',
+      '- Python script exited with code 1: ValueError: Out of range float values are not JSON compliant: nan',
+      '- Inspect failure_diagnostics.stderr_tail, fix assumptions.',
+      'Clinical release is held.',
+    ].join('\n'),
+    report_sections: [{
+      title: 'Leading patterns',
+      figures: [{
+        run_id: runOk, image: 'figures/figure-01.png', numeric_sidecar: 'figures/figure-01.json',
+        image_sha256: imgSha, data_sha256: sideSha, title: 'Leading patterns',
+        download_path: `/api/scientific/adaptive/${sessionId}/package/${pkgSha}/figure/${imgSha}/${sideSha}.png`,
+        plotly_path: plotlyPkgRoute,
+        table: {caption: 'Leading patterns', columns: ['facet', 'gene', 'value'], rows: rows24, total_rows: 24},
+      }],
+    }],
+  }],
+};
+
+WorkbenchStudio.renderSession(container, 'overview', view, {allowPlotly: true, plotlyFrame: p => p + '?theme=dark'});
+const iframes = walk(container).filter(n => n.tagName === 'iframe');
+assert.equal(iframes.length, 1);
+assert.equal(iframes[0].src, plotlyPkgRoute + '?theme=dark');
+const ovText = textIn(container).join(' ');
+assert.ok(!ovText.includes('Scientific assessment is unavailable'));
+assert.ok(!ovText.includes('Out of range float values'));
+assert.ok(!ovText.includes('The run produced no accepted scientific output'));
+assert.ok(!ovText.includes('daemon_run_failed'));
+assert.ok(!ovText.includes('provisional_exploratory'));
+assert.ok(ovText.includes('2.08 GB') || ovText.includes('2.23 GB'));
+assert.ok(ovText.includes('Data & Design'));
+assert.ok(ovText.includes('Print / Save PDF'));
+assert.ok(ovText.includes('Expand'));
+assert.ok(ovText.includes('Key biological conclusions'));
+assert.ok(ovText.includes('Captures are nested within embryonic stage'));
+assert.ok(ovText.includes('Gate 1 confirmatory testing'));
+// Duplicated finding paragraph appears only once
+assert.equal(ovText.split('Cholinergic markers rose strongly between E9.5 and E11.5').length - 1, 1);
+
+// Findings: 24 rows, searchable/sortable + Download CSV & Download TSV, NO failed attempts disclosure
+WorkbenchStudio.renderSession(container, 'findings', view, {});
+const fText = textIn(container).join(' ');
+assert.ok(fText.includes('24 rows'));
+assert.ok(fText.includes('Download CSV'));
+assert.ok(fText.includes('Download TSV'));
+assert.ok(!fText.includes('Failed attempts and diagnostics'));
+assert.ok(!fText.includes('ValueError'));
+
+// Workflows: completed visible, exact seed without 20,261,200 rounding, failed collapsed by default
+WorkbenchStudio.controlPlaneWorkflow(container, view, {});
+const wText = textIn(container).join(' ');
+assert.ok(wText.includes('20261202'));
+assert.ok(!wText.includes('20,261,200'));
+const failDisclosure = walk(container).find(n => n.tagName === 'details' && textIn(n).join(' ').includes('Failed attempts & diagnostics (1)'));
+assert.ok(failDisclosure && !failDisclosure.open);
+
+// Evidence: structured Recorded methods & runtime with --tier-b-owner inside collapsed nested disclosure
+WorkbenchStudio.renderSession(container, 'evidence', view, {});
+const replayDisclosure = walk(container).find(n => n.tagName === 'details' && textIn(n).join(' ').includes('Replay CLI & raw methods.md'));
+assert.ok(replayDisclosure && !replayDisclosure.open);
 """
     )
 

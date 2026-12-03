@@ -711,3 +711,44 @@ def test_single_panel_long_footer_stays_within_plotly_budget_and_escapes():
     assert len(text) <= 500
     assert "<" not in text and ">" not in text
     assert "&lt;" in text and "&gt;" in text
+
+
+def test_hovertemplates_and_no_canvas_custody_footer(tmp_path):
+    from PIL import Image
+    import io
+    from devbench.analysis.scientific_plot_artifacts import render_facet_grid
+
+    cases = [
+        sidecar("bar", ["stage", "count"], [["e09", 10], ["e10", 20]]),
+        sidecar("grouped_bar", ["stage", "series", "count"], [["e09", "A", 10], ["e10", "B", 20]]),
+        sidecar("diverging_bar", ["facet", "category", "effect"], [["Panel 1", "Score", 0.5], ["Panel 2", "Score", -0.2]]),
+        sidecar("heatmap", ["gene", "stage", "value"], [["Mnx1", "e09", 1.2], ["Isl1", "e10", -0.8]]),
+        sidecar("line", ["stage", "series", "value", "lower", "upper"], [["e09", "A", 1.0, 0.8, 1.2], ["e10", "A", 1.5, 1.2, 1.8]]),
+        sidecar("interval", ["label", "estimate", "lower", "upper"], [["EffectA", 0.3, 0.1, 0.5]]),
+        sidecar("scatter", ["x", "y", "expression"], [[0.1, 0.2, 1.4], [0.5, 0.6, 2.8]], color_encoding="expression"),
+        sidecar("dotplot", ["gene", "stage", "fraction", "mean"], [["Mnx1", "e09", 0.5, 2.1]]),
+        sidecar("violin", ["group", "min", "q1", "median", "q3", "max"], [["A", 0.0, 1.0, 2.0, 3.0, 4.0]]),
+    ]
+    for doc in cases:
+        fig = sidecar_plotly_figure(doc)
+        assert fig is not None
+        assert any(isinstance(t.get("hovertemplate"), str) and "<extra>" in t["hovertemplate"] for t in fig["data"])
+        assert "Descriptive L1" not in json.dumps(fig["layout"].get("annotations", []))
+        assert "clinical_release_allowed = false" not in json.dumps(fig["layout"].get("annotations", []))
+
+    # Faceted PNG omits visual custody wall while keeping metadata clinical_release_allowed == False
+    facet_ws = _workspace_from_sidecar(
+        "custom",
+        sidecar(
+            "diverging_bar",
+            ["facet", "category", "effect"],
+            [["Panel 1", "Score", 0.5], ["Panel 2", "Score", -0.2]],
+        ),
+        "b" * 64,
+        "run-1",
+    )
+    png_bytes = render_facet_grid(facet_ws, "shared")
+    with Image.open(io.BytesIO(png_bytes)) as img:
+        desc = json.loads(img.info["Description"])
+        assert desc["clinical_release_allowed"] is False
+        assert desc["source"]["sha256"] == "b" * 64

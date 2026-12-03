@@ -182,16 +182,25 @@
         details.append(code, copy);
         facts.append(node('dt', name), details);
       }
+      const deliveryText = record.embargoed === true ? 'Withheld'
+        : record.delivery_status === 'verified' ? 'Verified' : record.delivery_status;
+      const producerText = scientificTermLabel(record.step_id);
+      const representationText = scientificTermLabel(record.representation);
+      const epistemicText = record.epistemic_status && record.evidence_level
+        ? `${humanize(record.epistemic_status).replace(/^./, c => c.toUpperCase())} · ${record.evidence_level}`
+        : null;
       const fields = [
-        ['Producer', record.step_id],
+        ['Producer', producerText],
         ['Generation', Number.isSafeInteger(record.generation) ? record.generation : null],
-        ['Representation', record.representation],
+        ['Representation', representationText],
+        ['Evidence level', epistemicText],
         ['Evidence scope', record.claim_scope],
-        ['Delivery', record.embargoed === true ? 'Withheld' : record.delivery_status],
+        ['Delivery', deliveryText],
+        ['Clinical release', record.clinical_release_allowed !== true ? 'Disabled (research use only)' : 'Enabled'],
       ];
       for (const [name, value] of fields) {
-        if (typeof value === 'string' || Number.isSafeInteger(value)) {
-          facts.append(node('dt', name), node('dd', label(value)));
+        if (typeof value === 'string' ? value.trim() !== '' : Number.isSafeInteger(value)) {
+          facts.append(node('dt', name), node('dd', typeof value === 'number' ? String(value) : label(value)));
         }
       }
       content.append(facts);
@@ -229,13 +238,34 @@
       dismiss.focus();
     }
 
+    dialog.setAttribute?.('role', 'dialog');
     dismiss.addEventListener('click', () => close());
+    dialog.addEventListener('click', event => {
+      if (event.target === dialog) close();
+    });
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault();
+      close();
+    });
     dialog.addEventListener('keydown', event => {
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
         close();
       }
+    });
+    root.document?.addEventListener?.('keydown', event => {
+      if (event.key === 'Escape' && !dialog.hidden) {
+        event.preventDefault();
+        close();
+      }
+    }, true);
+    root.document?.addEventListener?.('click', event => {
+      if (dialog.hidden || dialog.hasAttribute?.('data-closing')) return;
+      const target = event.target;
+      if (target && typeof dialog.contains === 'function' && dialog.contains(target)) return;
+      if (target?.closest?.('[data-studio-receipt-trigger]')) return;
+      close();
     });
     drawerController = {inspect, close};
     return drawerController;
@@ -434,10 +464,90 @@
   }
 
   const asList = value => Array.isArray(value) ? value : [];
-  const cellText = value => typeof value === 'boolean' ? (value ? 'Yes' : 'No') :
-    typeof value === 'number' ? new Intl.NumberFormat(undefined, {maximumSignificantDigits: 7}).format(value) :
-    typeof value === 'string' ? value : '—';
+  function formatBytes(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 0) return '—';
+    if (bytes < 1024) return `${Math.round(bytes)} B`;
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let val = bytes / 1024, idx = 0;
+    while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx++; }
+    return `${val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+  }
+  const cellText = (value, rawInteger = false) => {
+    if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      if (Number.isSafeInteger(value)) {
+        return rawInteger ? String(value) : new Intl.NumberFormat().format(value);
+      }
+      if (value !== 0 && Math.abs(value) < 0.001) return value.toExponential(2);
+      return new Intl.NumberFormat(undefined, {maximumFractionDigits: 3}).format(value);
+    }
+    return typeof value === 'string' ? value : '—';
+  };
   const humanize = value => label(value || '').replaceAll('-', ' ');
+  const sentenceCase = value => {
+    const text = humanize(value).trim();
+    return text ? text.charAt(0).toUpperCase() + text.slice(1) : '';
+  };
+  const headerOverrides = {
+    'Posterior inclusion probability': 'PIP',
+    facet: 'Panel', panel: 'Panel', group: 'Group', stage: 'Stage',
+    series: 'Series', category: 'Category', value: 'Value', effect: 'Effect',
+    estimate: 'Estimate', count: 'Count', fraction: 'Fraction', proportion: 'Proportion',
+    mean: 'Mean', median: 'Median', min: 'Min', q1: 'Q1', q3: 'Q3', max: 'Max',
+    gene: 'Gene', gene_symbol: 'Gene', gene_id: 'Gene ID',
+    log2fc: 'Log2 FC', logfc: 'Log2 FC', log2foldchange: 'Log2 FC',
+    p_value: 'p-value', pvalue: 'p-value', q_value: 'BH q-value',
+    padj: 'BH q-value', bh_q: 'BH q-value', fdr: 'FDR',
+    ci_lower: 'CI lower', lower: 'Lower', ci_upper: 'CI upper', upper: 'Upper',
+  };
+  const columnLabel = item => {
+    const key = String(item || '');
+    if (Object.hasOwn(headerOverrides, key)) return headerOverrides[key];
+    const low = key.toLowerCase();
+    if (Object.hasOwn(headerOverrides, low)) return headerOverrides[low];
+    return /^[a-z0-9_ -]+$/.test(key) ? sentenceCase(key) : key;
+  };
+  const scientificTermMap = {
+    count_1_raw_counts: 'Raw counts (COUNT-1)',
+    expression_matrix: 'Expression matrix',
+    derived_summary: 'Derived summary',
+    plot_sidecar: 'Numeric plot sidecar',
+    tier2_exploratory_code: 'Exploratory script',
+    exploratory_code: 'Exploratory script',
+    provisional_exploratory: 'Provisional (exploratory)',
+    outcome_recorded: 'Outcome recorded',
+    supported_confirmatory: 'Supported (confiratory)',
+    no_significant_finding: 'No significant finding',
+    scientific_refusal: 'Refused (design/data limit)',
+    awaiting_information: 'Awaiting information',
+    primary_cohort: 'Primary cohort',
+    exploratory: 'Exploratory',
+    confirmatory: 'Confirmatory',
+  };
+  function scientificTermLabel(value) {
+    if (typeof value !== 'string' || !value.trim()) return value || '';
+    const trimmed = value.trim();
+    if (Object.hasOwn(scientificTermMap, trimmed)) return scientificTermMap[trimmed];
+    return sentenceCase(trimmed);
+  }
+  function evidenceTierLabel(tier) {
+    if (tier === 'L1_execution_verified' || tier === 'L1') return 'L1 · Execution verified';
+    if (tier === 'L2_statistically_calibrated' || tier === 'L2') return 'L2 · Calibrated';
+    if (tier === 'L3_scientifically_supported' || tier === 'L3') return 'L3 · Independently supported';
+    return sentenceCase(tier || 'Not evaluated');
+  }
+  function evidenceTierScope(tier) {
+    if (tier === 'L1_execution_verified' || tier === 'L1') {
+      return 'Descriptive & exploratory execution verified (L1): scripts, figures, and tables are cryptographically verified against the input files; confirmatory population or causal claims require biological replication and Gate 1 confirmatory testing (L2/L3).';
+    }
+    if (tier === 'L2_statistically_calibrated' || tier === 'L2') {
+      return 'Statistically calibrated within the tested design (L2): quantitative calibration checks passed for the tested regime; independent biological replication (L3) is still required for external generalization.';
+    }
+    if (tier === 'L3_scientifically_supported' || tier === 'L3') {
+      return 'Independently corroborated (L3): supported by independent scientific assessment and biological replication; clinical release remains disabled pending clinical validation.';
+    }
+    return 'Execution evidence recorded; independent biological replication and confirmatory validation are required before confirmatory or clinical claims.';
+  }
   const verifiedTable = table => table && typeof table.caption === 'string' &&
     asList(table.columns).length && asList(table.rows).some(Array.isArray);
   const metricView = new WeakMap();
@@ -506,7 +616,108 @@
     ) ? 'figures' : tab;
   }
 
+  const rawIntColRe = /^(?:seed|plan[_ ]?id|run[_ ]?id|exit[_ ]?code|year|revision|port)$/i;
+  const rawIntRowRe = /^(?:seed|year|revision|port|exit[_ ]?code)$/i;
+
+  function renderTableCell(column, value, index, row) {
+    const rowHeader = index === 0 && typeof value === 'string' &&
+      !/^(?:value|rate|count|cells|p-value|q-value|coefficient|percentage|fraction|%|#)\b/i.test(column);
+    const cell = node(rowHeader ? 'th' : 'td');
+    if (rowHeader) cell.scope = 'row';
+    const genomic = /^(?:gene(?:[ _-](?:id|symbol))?|geneid|symbol|ensembl(?:[ _-]id)?)$/i.test(column);
+    if (typeof value === 'string' && (genomic || digest(value))) {
+      const badge = node('code', value);
+      badge.className = 'studio-mono';
+      cell.append(badge);
+    } else if (value != null && typeof value === 'object' && typeof value.tagName === 'string') {
+      cell.append(value);
+    } else {
+      const keepRawInt = rawIntColRe.test(String(column || '')) ||
+        (index > 0 && rawIntRowRe.test(String(row?.[0] || '').trim()));
+      cell.textContent = cellText(value, keepRawInt);
+      if (typeof value === 'number') {
+        cell.className = 'studio-number';
+        cell.title = String(value);
+      }
+    }
+    return cell;
+  }
+
   function tableView(columns, rows, title) {
+    const wrap = node('div');
+    const kvFirst = new Set([
+      'Field', 'Alternative explanation', 'Receipt field', 'Setting',
+      'Analysis step', 'Input', 'Dataset',
+    ]);
+    wrap.className = columns.length >= 2 && kvFirst.has(String(columns[0]))
+      ? 'studio-table-scroll is-kv' : 'studio-table-scroll';
+    wrap.tabIndex = 0;
+    wrap.setAttribute('role', 'region');
+    wrap.setAttribute('aria-label', title);
+    const table = node('table'), head = node('thead'), body = node('tbody'), header = node('tr');
+    table.setAttribute('aria-label', title);
+    for (const item of columns) {
+      const cell = node('th', columnLabel(item));
+      cell.scope = 'col';
+      header.append(cell);
+    }
+    head.append(header);
+    for (const row of rows.filter(Array.isArray)) {
+      const tr = node('tr');
+      columns.forEach((column, index) => tr.append(renderTableCell(column, row[index], index, row)));
+      body.append(tr);
+    }
+    table.append(head, body);
+    wrap.append(table);
+    return wrap;
+  }
+
+  function csvSafeCell(value) {
+    if (value == null) return '';
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    let str = String(value);
+    if (/^[=+\-@\t\r]/.test(str)) str = "'" + str;
+    return /[",\r\n]/.test(str) ? '"' + str.replaceAll('"', '""') + '"' : str;
+  }
+
+  function tsvSafeCell(value) {
+    if (value == null) return '';
+    if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+    let str = String(value).replace(/[\t\r\n]+/g, ' ');
+    if (/^[=+\-@]/.test(str)) str = "'" + str;
+    return str;
+  }
+
+  function interactiveTableView(columns, rows, title, {totalRows} = {}) {
+    const cleanRows = rows.filter(Array.isArray);
+    if (!cleanRows.length) return tableView(columns, cleanRows, title);
+    const container = node('div');
+    const toolbar = node('div');
+    toolbar.className = 'studio-table-toolbar';
+    const search = node('input');
+    search.type = 'search';
+    search.className = 'studio-table-search';
+    search.placeholder = 'Filter rows…';
+    search.setAttribute('aria-label', 'Filter ' + (title || 'table'));
+    const countLabel = node('span');
+    countLabel.className = 'studio-table-count';
+    const slugBase = String(title || 'table').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'table';
+    const exportBtn = button('Download CSV', () => {
+      const csvLines = [
+        columns.map(c => csvSafeCell(columnLabel(c))).join(','),
+        ...currentRows().map(row => columns.map((_, i) => csvSafeCell(row[i])).join(',')),
+      ];
+      downloadStudioBlob(new Blob([csvLines.join('\n') + '\n'], {type: 'text/csv;charset=utf-8'}), slugBase + '.csv');
+    });
+    const exportTsvBtn = button('Download TSV', () => {
+      const tsvLines = [
+        columns.map(c => tsvSafeCell(columnLabel(c))).join('\t'),
+        ...currentRows().map(row => columns.map((_, i) => tsvSafeCell(row[i])).join('\t')),
+      ];
+      downloadStudioBlob(new Blob([tsvLines.join('\n') + '\n'], {type: 'text/tab-separated-values;charset=utf-8'}), slugBase + '.tsv');
+    });
+    toolbar.append(search, countLabel, exportBtn, exportTsvBtn);
+
     const wrap = node('div');
     wrap.className = 'studio-table-scroll';
     wrap.tabIndex = 0;
@@ -514,36 +725,85 @@
     wrap.setAttribute('aria-label', title);
     const table = node('table'), head = node('thead'), body = node('tbody'), header = node('tr');
     table.setAttribute('aria-label', title);
-    for (const item of columns) {
-      const cell = node('th', item === 'Posterior inclusion probability' ? 'PIP' : item);
-      cell.scope = 'col';
-      header.append(cell);
-    }
-    head.append(header);
-    for (const row of rows.filter(Array.isArray)) {
-      const tr = node('tr');
-      columns.forEach((column, index) => {
-        const value = row[index];
-        const rowHeader = index === 0 && typeof value === 'string' &&
-          !/^(?:value|rate|count|cells|p-value|q-value|coefficient|percentage|fraction|%|#)\b/i.test(column);
-        const cell = node(rowHeader ? 'th' : 'td');
-        if (rowHeader) cell.scope = 'row';
-        const genomic = /^(?:gene(?:[ _-](?:id|symbol))?|geneid|symbol|ensembl(?:[ _-]id)?)$/i.test(column);
-        if (typeof value === 'string' && (genomic || digest(value))) {
-          const badge = node('code', value);
-          badge.className = 'studio-mono';
-          cell.append(badge);
+
+    let filterQuery = '';
+    let sortCol = -1;
+    let sortDir = 0;
+
+    const currentRows = () => {
+      const q = filterQuery.trim().toLowerCase();
+      let filtered = q
+        ? cleanRows.filter(row => row.some(cell => String(cell ?? '').toLowerCase().includes(q)))
+        : cleanRows.slice();
+      if (sortCol >= 0 && sortDir !== 0) {
+        filtered.sort((a, b) => {
+          const av = a[sortCol], bv = b[sortCol];
+          const aNull = av == null || av === '';
+          const bNull = bv == null || bv === '';
+          if (aNull && bNull) return 0;
+          if (aNull) return 1;
+          if (bNull) return -1;
+          let cmp = 0;
+          if (typeof av === 'number' && typeof bv === 'number') cmp = av - bv;
+          else cmp = String(av).localeCompare(String(bv), undefined, {numeric: true, sensitivity: 'base'});
+          return sortDir * cmp;
+        });
+      }
+      return filtered;
+    };
+
+    const headerButtons = columns.map((item, idx) => {
+      const th = node('th');
+      th.scope = 'col';
+      const btn = node('button', columnLabel(item));
+      btn.type = 'button';
+      btn.className = 'studio-sort-btn';
+      btn.onclick = () => {
+        if (sortCol === idx) {
+          sortDir = sortDir === 1 ? -1 : sortDir === -1 ? 0 : 1;
+          if (sortDir === 0) sortCol = -1;
         } else {
-          cell.textContent = cellText(value);
-          if (typeof value === 'number') cell.className = 'studio-number';
+          sortCol = idx;
+          sortDir = 1;
         }
-        tr.append(cell);
+        renderRows();
+      };
+      th.append(btn);
+      header.append(th);
+      return {th, btn, label: columnLabel(item)};
+    });
+
+    function renderRows() {
+      const shown = currentRows();
+      headerButtons.forEach(({th, btn, label: lbl}, idx) => {
+        const dir = sortCol === idx ? sortDir : 0;
+        th.setAttribute('aria-sort', dir === 1 ? 'ascending' : dir === -1 ? 'descending' : 'none');
+        btn.textContent = lbl + (dir === 1 ? ' ↑' : dir === -1 ? ' ↓' : '');
       });
-      body.append(tr);
+      const trs = shown.map(row => {
+        const tr = node('tr');
+        columns.forEach((column, index) => tr.append(renderTableCell(column, row[index], index, row)));
+        return tr;
+      });
+      body.replaceChildren(...trs);
+      const total = Number.isSafeInteger(totalRows) && totalRows > cleanRows.length ? totalRows : cleanRows.length;
+      countLabel.textContent = shown.length === cleanRows.length && total === cleanRows.length
+        ? `${cleanRows.length} rows`
+        : total > cleanRows.length
+          ? `Showing ${shown.length} of ${cleanRows.length} (${total} total rows)`
+          : `Showing ${shown.length} of ${cleanRows.length} rows`;
     }
+
+    search.oninput = () => {
+      filterQuery = search.value || '';
+      renderRows();
+    };
+    head.append(header);
     table.append(head, body);
     wrap.append(table);
-    return wrap;
+    container.append(toolbar, wrap);
+    renderRows();
+    return container;
   }
 
   function retainedComparison(host, tab, view, options) {
@@ -863,8 +1123,8 @@
         'Manual per-plan approval';
     const note = node('p');
     note.className = 'field-note';
-    note.append(node('strong', mode), node('span',
-      '. Private and clinical data require manual approval. E5 confirmatory fits require Gate 1 review and explicit approval.'));
+    note.append(node('strong', mode + '.'), node('span',
+      ' Private and clinical data require manual approval; E5 confirmatory fits require Gate 1 review and explicit approval.'));
     host.append(note);
   }
 
@@ -902,9 +1162,9 @@
     summary.append(meta);
     showApprovalPolicy(summary, cp);
     const custodyLine = [
-      typeof cp.epistemic_state === 'string' && cp.epistemic_state && 'State ' + cp.epistemic_state,
+      typeof cp.epistemic_state === 'string' && cp.epistemic_state && `Stage: ${epistemicLabels[cp.epistemic_state] || cp.epistemic_state} (${cp.epistemic_state})`,
       Number.isInteger(view.revision) && 'Revision ' + view.revision,
-      'Clinical release disabled',
+      'Clinical release: Disabled',
     ].filter(Boolean).join(' · ');
     const custodyNote = node('p', custodyLine);
     custodyNote.className = 'field-note';
@@ -913,21 +1173,26 @@
     if (admittedInputs.length) {
       const rows = admittedInputs.map(item => [
         item.name || item.artifact_id || 'Input',
-        item.format || '—',
-        humanize(item.kind || ''),
+        item.format ? String(item.format).toUpperCase() : '—',
+        scientificTermLabel(item.kind || ''),
         Number.isSafeInteger(item.observations) ? item.observations : '—',
         Number.isSafeInteger(item.features) ? item.features : '—',
-        item.sha256 || '—',
+        digest(item.sha256)
+          ? digestButton('SHA-256', item.sha256, {
+            artifact_sha256: item.sha256, step_id: item.name || 'Admitted input', delivery_status: 'verified',
+          })
+          : '—',
       ]);
       summary.append(disclosure(`Admitted inputs (${admittedInputs.length})`,
-        tableView(['Input', 'Format', 'Kind', 'Observations', 'Features', 'SHA-256'], rows, 'Admitted inputs')));
+        tableView(['Input', 'Format', 'Kind', 'Observations', 'Features', 'Digest'], rows, 'Admitted inputs')));
     }
     const aims = asList(cp.aims);
     if (aims.length) {
       summary.append(disclosure(`Research aims (${aims.length})`, tableView(
-        ['Aim', 'Status', 'Epistemic state', 'Claim tier'],
-        aims.map(aim => [aim.question || aim.aim_id, humanize(aim.status || ''),
-          aim.epistemic_state || '—', humanize(aim.claim_tier || '—')]),
+        ['Aim', 'Status', 'Stage', 'Evidence level'],
+        aims.map(aim => [aim.question || aim.aim_id, scientificTermLabel(aim.status || ''),
+          epistemicLabels[aim.epistemic_state] || aim.epistemic_state || '—',
+          evidenceTierLabel(aim.claim_tier)]),
         'Research aims',
       )));
     }
@@ -944,34 +1209,37 @@
       'awaiting_review', 'awaiting_approval', 'awaiting_offline',
       'approved', 'queued', 'running', 'blocked',
     ]);
-    const ordered = [
-      ...plans.filter(plan => activeStates.has(plan?.status)),
-      ...plans.filter(plan => !activeStates.has(plan?.status)),
-    ];
+    const failedStates = new Set(['failed', 'cancelled', 'interrupted', 'aborted']);
+    const activePlans = plans.filter(plan => activeStates.has(plan?.status));
+    const completedPlans = plans.filter(plan => !activeStates.has(plan?.status) && !failedStates.has(plan?.status));
+    const failedPlans = plans.filter(plan => failedStates.has(plan?.status));
+    const ordered = [...activePlans, ...completedPlans, ...failedPlans];
     const batch = readOnly || !approveBatch ? [] : publicBatch(cp);
     const batchCard = ordered.find(plan => batch.some(ref =>
       ref.session_id === view.session_id && ref.plan_id === plan.plan_id && ref.plan_sha256 === plan.plan_sha256));
+    let failedPanel = null;
+    if (failedPlans.length) {
+      failedPanel = disclosure(`Failed attempts & diagnostics (${failedPlans.length})`);
+      failedPanel.open = !activePlans.length && !completedPlans.length;
+    }
     for (const plan of ordered) {
       const opLabel = operationLabel(plan.operation);
       const shortId = plan.plan_id ? String(plan.plan_id).slice(0, 8) : '';
       const rawObjective = typeof plan.objective === 'string' ? plan.objective.trim() : '';
-      const heading = rawObjective
-        ? (rawObjective.length > 140 ? rawObjective.slice(0, 139) + '…' : rawObjective)
-        : opLabel + (shortId ? ' · ' + shortId : '');
-      const panel = section(host, heading);
+      const heading = rawObjective || (opLabel + (shortId ? ' · ' + shortId : ''));
+      const targetHost = failedStates.has(plan?.status) && failedPanel ? failedPanel : host;
+      const panel = section(targetHost, heading);
       const stateRow = node('div');
       stateRow.className = 'studio-cp-meta';
       stateRow.append(pill(plan.status, workflowStatus[plan.status] || humanize(plan.status)));
       const subtitleParts = [
         rawObjective && opLabel,
-        plan.epistemic_purpose && humanize(plan.epistemic_purpose),
+        plan.epistemic_purpose && scientificTermLabel(plan.epistemic_purpose),
         plan.branch_id && 'branch ' + plan.branch_id,
         rawObjective && shortId,
       ].filter(Boolean);
       if (subtitleParts.length) stateRow.append(node('span', subtitleParts.join(' · ')));
       panel.append(stateRow);
-      if (rawObjective.length > 140)
-        panel.append(node('p', rawObjective));
       if (plan.blocker || plan.error) {
         const notice = node('p', (plan.blocker ? 'Blocked: ' : 'Error: ') + humanize(plan.blocker || plan.error));
         notice.className = 'studio-cp-blocker';
@@ -1140,14 +1408,14 @@
       const expectedOutputs = asList(code?.expected_outputs);
       if (expectedOutputs.length) {
         details.append(tableView(['Port', 'Path', 'Kind'],
-          expectedOutputs.map(item => [item.port || '—', item.path || '—', item.kind || '—']),
+          expectedOutputs.map(item => [scientificTermLabel(item.port) || '—', item.path || '—', scientificTermLabel(item.kind) || '—']),
           'Expected outputs'));
       }
       const params = plan.kernel?.parameters || code?.parameters;
       const paramEntries = Object.entries(params || {});
       if (paramEntries.length) {
         details.append(tableView(['Parameter', 'Value'],
-          paramEntries.map(([key, value]) => [humanize(key), typeof value === 'object' ? JSON.stringify(value) : value]),
+          paramEntries.map(([key, value]) => [columnLabel(key), typeof value === 'object' ? JSON.stringify(value) : value]),
           'Frozen parameters'));
       }
       const deps = asList(plan.depends_on);
@@ -1161,7 +1429,7 @@
         const metricEntries = Object.entries(receipt.metrics || {})
           .filter(([, value]) => Number.isFinite(value)).slice(0, 6);
         if (metricEntries.length) {
-          panel.append(metricsView(metricEntries.map(([key, value]) => [humanize(key), value]), false));
+          panel.append(metricsView(metricEntries.map(([key, value]) => [columnLabel(key), value]), false));
         }
         const navActions = node('div');
         navActions.className = 'studio-result-actions';
@@ -1175,10 +1443,10 @@
         const custody = disclosure('Verification & receipt custody');
         const receiptFacts = [
           ['Run ID', receipt.run_id],
-          ['Claim tier', humanize(receipt.claim_tier || 'L1_execution_verified')],
+          ['Claim tier', evidenceTierLabel(receipt.claim_tier || 'L1_execution_verified')],
         ];
         if (receipt.probability_bounds_status && receipt.probability_bounds_status !== 'not_evaluated') {
-          receiptFacts.push(['0 ≤ p ≤ q ≤ 1 check', humanize(receipt.probability_bounds_status)]);
+          receiptFacts.push(['0 ≤ p ≤ q ≤ 1 check', sentenceCase(receipt.probability_bounds_status)]);
         }
         custody.append(tableView(['Receipt field', 'Verified value'], receiptFacts, 'Run receipt summary'));
         const custodyActions = node('div');
@@ -1197,8 +1465,18 @@
         const outputEntries = Object.entries(receipt.outputs || {});
         if (outputEntries.length) {
           custody.append(disclosure(`Verified outputs (${outputEntries.length})`, tableView(
-            ['Port', 'Kind', 'Format', 'Size (bytes)', 'SHA-256'],
-            outputEntries.map(([port, ref]) => [port, humanize(ref.kind || ''), ref.format || '—', ref.size_bytes, ref.sha256]),
+            ['Output', 'Kind', 'Format', 'Size', 'Digest'],
+            outputEntries.map(([port, ref]) => [
+              scientificTermLabel(port),
+              scientificTermLabel(ref.kind || ''),
+              ref.format ? String(ref.format).toUpperCase() : '—',
+              formatBytes(ref.size_bytes),
+              digest(ref.sha256)
+                ? digestButton('SHA-256', ref.sha256, {
+                  artifact_sha256: ref.sha256, step_id: plan.operation, delivery_status: 'verified',
+                })
+                : '—',
+            ]),
             'Verified run outputs',
           )));
         }
@@ -1209,6 +1487,7 @@
         panel.append(custody);
       }
     }
+    if (failedPanel) host.append(failedPanel);
     return true;
   }
 
@@ -1304,6 +1583,65 @@
     });
   }
 
+  function openFullscreenFigure({title, frameSource, pngUrl, options}) {
+    const doc = root.document;
+    if (!doc?.body) return;
+    let dlg = doc.getElementById?.('studio-fullscreen-figure');
+    let body;
+    if (!dlg) {
+      dlg = node('dialog');
+      dlg.id = 'studio-fullscreen-figure';
+      dlg.className = 'studio-fullscreen-dialog';
+      const header = node('div');
+      header.className = 'studio-fullscreen-header';
+      const heading = node('h3');
+      heading.id = 'studio-fullscreen-title';
+      const closeBtn = button('Close', () => {
+        if (typeof dlg.close === 'function' && dlg.open) dlg.close();
+        else dlg.hidden = true;
+      });
+      header.append(heading, closeBtn);
+      body = node('div');
+      body.className = 'studio-fullscreen-body';
+      dlg.setAttribute('aria-labelledby', 'studio-fullscreen-title');
+      dlg.append(header, body);
+      dlg.addEventListener?.('click', event => {
+        if (event.target === dlg) closeBtn.onclick();
+      });
+      dlg.addEventListener?.('close', () => body.replaceChildren());
+      doc.body.append(dlg);
+    } else {
+      body = dlg.querySelector?.('.studio-fullscreen-body') || dlg.children?.[1];
+      const heading = dlg.querySelector?.('#studio-fullscreen-title');
+      if (heading) heading.textContent = title || 'Interactive figure';
+    }
+    const headingEl = dlg.querySelector?.('#studio-fullscreen-title');
+    if (headingEl) headingEl.textContent = title || 'Interactive figure';
+    body?.replaceChildren?.();
+    if (frameSource) {
+      let resolvedSource = frameSource;
+      const curTheme = root.document?.documentElement?.dataset?.theme;
+      if (curTheme === 'dark' || curTheme === 'light') {
+        resolvedSource = frameSource.replace(/([?&]theme=)(?:light|dark)\b/, '$1' + curTheme);
+      }
+      const frame = node('iframe');
+      frame.className = 'studio-fullscreen-frame';
+      frame.setAttribute('sandbox', 'allow-scripts');
+      frame.setAttribute('referrerpolicy', 'no-referrer');
+      frame.title = 'Fullscreen ' + (title || 'figure');
+      frame.src = resolvedSource;
+      body?.append(frame);
+    } else if (pngUrl && body) {
+      mountControlPlanePng(dlg, body, title || 'Figure', pngUrl, options);
+    }
+    dlg.hidden = false;
+    if (typeof dlg.showModal === 'function') {
+      if (!dlg.open) dlg.showModal();
+    } else if (typeof dlg.show === 'function' && !dlg.open) {
+      dlg.show();
+    }
+  }
+
   function showFigure(panel, card, caption, source, showFallback) {
     if (!source) {
       showFallback();
@@ -1319,8 +1657,8 @@
     frame.setAttribute('referrerpolicy', 'no-referrer');
     frame.title = 'Interactive ' + caption;
     const finish = ready => {
-      root.clearTimeout(timer);
-      root.removeEventListener('message', receive);
+      if (timer != null) root.clearTimeout?.(timer);
+      root.removeEventListener?.('message', receive);
       status.remove();
       if (ready) frame.dataset.state = 'ready';
       else {
@@ -1330,12 +1668,20 @@
     };
     const receive = event => {
       if (event.source !== frame.contentWindow) return;
-      if (event.data?.type === 'studio-plotly-ready') finish(true);
+      if (event.data?.type === 'studio-plotly-ready') {
+        if (Number.isFinite(event.data.height) && event.data.height > 420) {
+          frame.style.height = Math.min(960, Math.max(440, Math.ceil(event.data.height) + 28)) + 'px';
+        }
+        finish(true);
+      }
       else if (event.data?.type === 'studio-plotly-error') finish(false);
     };
-    const timer = root.setTimeout(() => finish(false), 20000);
-    root.addEventListener('message', receive, {signal});
-    signal.addEventListener('abort', () => root.clearTimeout(timer), {once: true});
+    const timer = root.setTimeout ? root.setTimeout(() => finish(false), 8000) : null;
+    frame.onerror = () => finish(false);
+    root.addEventListener?.('message', receive, {signal});
+    signal.addEventListener?.('abort', () => {
+      if (timer != null) root.clearTimeout?.(timer);
+    }, {once: true});
     frame.src = source;
     card.append(status, frame);
   }
@@ -1583,16 +1929,24 @@
     if (!run && !steps.length) return false;
     const report = section(host, 'Run summary');
     if (run) {
+      const admitted = asList(data.controlPlaneData?.inputs).map(item => item.name).filter(Boolean);
       const plan = asList(data.plugin.plans).find(item => item.plan_id === run.plan_id);
-      const files = asList(plan?.inputs).map(input => input.name).filter(Boolean);
+      const files = admitted.length ? admitted
+        : asList(plan?.inputs).map(input => input.name).filter(Boolean);
       const subjects = files.length ? files : [data.plugin.dataset_label].filter(Boolean);
-      const operation = humanize(run.operation) || 'Analysis';
-      report.append(node('p', operation.charAt(0).toUpperCase() + operation.slice(1) +
-        ' completed' + (subjects.length ? ' for ' + new Intl.ListFormat().format(subjects) : '') + '.'));
+      const opTitle = operationLabel(run.operation);
+      report.append(node('p', `${opTitle} completed (${data.completed.length} verified ${data.completed.length === 1 ? 'run' : 'runs'}` +
+        (subjects.length && subjects.length <= 4 ? ' on ' + new Intl.ListFormat().format(subjects) : '') + ').'));
       const metrics = Object.entries(run.metrics || {}).filter(([, value]) => Number.isFinite(value));
       if (metrics.length) report.append(metricsView(metrics.slice(0, 5)
-        .map(([key, value]) => [humanize(key), value]), animate));
-      const tables = asList(run.summary_tables).filter(verifiedTable);
+        .map(([key, value]) => [sentenceCase(key), value]), animate));
+      const seenCaptions = new Set();
+      const tables = data.completed.flatMap(item => asList(item.summary_tables).filter(verifiedTable))
+        .filter(table => {
+          if (seenCaptions.has(table.caption)) return false;
+          seenCaptions.add(table.caption);
+          return true;
+        });
       if (tables.length) {
         const list = node('ul');
         for (const table of tables) {
@@ -1671,51 +2025,351 @@
     return true;
   }
 
+  function parseInventoryLines(idLines) {
+    const parsedRows = [];
+    const rawFallback = [];
+    const sizeBySha = new Map();
+    const re = /^-\s+(Observed|Declared|Inferred|Unknowns)\.\s+(\S+)\s+((?:a-|out-)?([0-9a-f]{32,64}))\s+in\s+(\S+)\s+format,\s+(\d+)\s+bytes\b(.*)$/i;
+    for (const line of idLines) {
+      const m = re.exec(line.trim());
+      if (m) {
+        const [, kind, role, id, hexDigest, fmt, sizeStr] = m;
+        const size = Number(sizeStr);
+        if (hexDigest && Number.isFinite(size)) sizeBySha.set(hexDigest.toLowerCase(), size);
+        parsedRows.push([
+          sentenceCase(kind),
+          scientificTermLabel(role),
+          fmt.toUpperCase(),
+          Number.isFinite(size) ? formatBytes(size) : sizeStr,
+          id,
+        ]);
+      } else rawFallback.push(line);
+    }
+    return {parsedRows, rawFallback, sizeBySha};
+  }
+
+  function renderInventoryDisclosure(idLines, parsed) {
+    const {parsedRows, rawFallback} = parsed || parseInventoryLines(idLines);
+    if (parsedRows.length && !rawFallback.length) {
+      return disclosure(`Data inventory & artifact IDs (${idLines.length})`,
+        tableView(['Record', 'Artifact type', 'Format', 'Size', 'Identifier'], parsedRows, 'Data inventory'));
+    }
+    if (parsedRows.length) {
+      return disclosure(`Data inventory & artifact IDs (${idLines.length})`,
+        tableView(['Record', 'Artifact type', 'Format', 'Size', 'Identifier'], parsedRows, 'Data inventory'),
+        markdown(rawFallback.join('\n')));
+    }
+    return disclosure(`Data inventory & artifact IDs (${idLines.length})`, markdown(idLines.join('\n')));
+  }
+
+  function normalizeAimOutcomes(pkg, data) {
+    const pkgOutcomes = asList(pkg?.aim_outcomes).filter(a => a && typeof a === 'object');
+    if (pkgOutcomes.length) return pkgOutcomes;
+    return asList(data?.aims)
+      .filter(a => a && typeof a === 'object' && a.outcome && typeof a.outcome === 'object')
+      .map(a => ({
+        aim_id: a.aim_id,
+        question: a.question,
+        estimand: a.estimand,
+        status: a.outcome.status || a.status,
+        epistemic_state: a.epistemic_state,
+        claim_tier: a.claim_tier,
+        rationale: a.outcome.rationale,
+        uncertainty: a.outcome.uncertainty,
+        competing_explanations: asList(a.competing_explanations),
+      }));
+  }
+
   function reportSummary(host, pkg, data, options) {
     const entries = asList(pkg?.report_sections);
     if (!pkg?.summary_md && !pkg?.report_status_note && !entries.length) return false;
     const panel = section(host, 'Research summary');
     if (pkg.report_status_note) panel.append(node('p', pkg.report_status_note));
+    const figureCount = entries.reduce((sum, entry) => sum + asList(entry?.figures).length, 0);
+    const refCount = asList(pkg.references).filter(ref => citationUrl(ref)).length;
+    const aimOutcomes = normalizeAimOutcomes(pkg, data);
+    const topTier = aimOutcomes.map(a => a.claim_tier).find(Boolean)
+      || asList(data.aims).map(a => a.claim_tier).find(Boolean)
+      || asList(data.completed).map(r => r.claim_tier).find(Boolean) || 'L1_execution_verified';
+    const cpInputs = asList(data.controlPlaneData?.inputs);
+    const inputCount = cpInputs.length;
+    const kpiTiles = [
+      ['Outcome', sentenceCase(pkg.outcome || data.controlPlaneData?.epistemic_state || 'completed')],
+      ['Evidence level', evidenceTierLabel(topTier)],
+      inputCount ? ['Datasets', cellText(inputCount)] : null,
+      data.completed.length ? ['Completed analyses', cellText(data.completed.length)] : null,
+      figureCount ? ['Figures', cellText(figureCount)] : null,
+      refCount ? ['Verified citations', cellText(refCount)] : null,
+    ].filter(Boolean);
+    if (kpiTiles.length >= 2) {
+      const strip = node('div');
+      strip.className = 'studio-kpi-strip';
+      for (const [k, v] of kpiTiles) {
+        const tile = node('div');
+        tile.className = 'studio-kpi-tile';
+        tile.append(node('span', k), node('strong', v));
+        strip.append(tile);
+      }
+      panel.append(strip);
+    }
+
     const legacyNote = 'The literature audit records citation custody. Semantic entailment remains unverified.';
     const lines = (pkg.summary_md || '').slice(0, 65536).split(/\r?\n/)
       .filter(line => !Array.isArray(pkg.references) || line !== legacyNote);
     const referencesAt = asList(pkg.references).length || pkg.report_status_note
       ? lines.lastIndexOf('## References') : -1;
     if (referencesAt >= 0) lines.splice(referencesAt);
+
+    const hasSec = h => lines.some(line => line.trim() === h);
+    const hasFindingsSec = entries.length > 0 || hasSec('## What happened?');
+    const navBar = node('nav');
+    navBar.className = 'studio-report-nav';
+    navBar.setAttribute('aria-label', 'Report sections');
+    const navLinks = node('div');
+    navLinks.className = 'studio-report-nav-links';
+    const navSpec = [
+      hasSec('## What data do I have?') || inputCount ? ['studio-sec-data', 'Data & Design'] : null,
+      hasSec('## Which methods are appropriate, and why?') ? ['studio-sec-methods', 'Methods'] : null,
+      hasFindingsSec ? ['studio-sec-findings', 'Findings & Figures'] : null,
+      hasSec('## What can I conclude, and what remains uncertain?') || aimOutcomes.length ? ['studio-sec-conclusions', 'Conclusions & Uncertainty'] : null,
+      refCount ? ['studio-sec-references', 'References'] : null,
+    ].filter(Boolean);
+    for (const [targetId, labelText] of navSpec) {
+      const jump = button(labelText, () => {
+        const elTarget = root.document?.getElementById?.(targetId) || host.querySelector?.('#' + targetId);
+        elTarget?.scrollIntoView?.({behavior: 'smooth', block: 'start'});
+      });
+      navLinks.append(jump);
+    }
+    const printBtn = button('Print / Save PDF', () => root.print?.());
+    printBtn.className += ' studio-report-print';
+    navBar.append(navLinks, printBtn);
+    panel.append(navBar);
+
     let cursor = 0;
     const isArtifactIdLine = line =>
-      /^-\s+(?:Observed|Declared|Inferred|Unknowns)\.\s+.*\b(?:a-)?[0-9a-f]{32,64}\b/i.test(line);
-    const renderNarrativeBlock = text => {
-      const blockLines = text.split('\n');
-      const dataHeading = blockLines.findIndex(line => line.trim() === '## What data do I have?');
-      if (dataHeading < 0) {
-        if (text.trim()) panel.append(markdown(text));
-        return;
-      }
-      const before = blockLines.slice(0, dataHeading).join('\n');
-      if (before.trim()) panel.append(markdown(before));
-      let nextSection = blockLines.findIndex((line, idx) => idx > dataHeading && /^##\s/.test(line));
-      if (nextSection < 0) nextSection = blockLines.length;
-      const bodyLines = blockLines.slice(dataHeading + 1, nextSection);
-      const idLines = bodyLines.filter(isArtifactIdLine);
-      if (!idLines.length) {
-        const sectionText = blockLines.slice(dataHeading, nextSection).join('\n');
-        if (sectionText.trim()) panel.append(markdown(sectionText));
-      } else {
-        const proseLines = bodyLines.filter(line => !isArtifactIdLine(line));
-        if (proseLines.some(line => line.trim())) {
-          panel.append(markdown([blockLines[dataHeading], ...proseLines].join('\n')));
+      /^-\s+(?:Observed|Declared|Inferred|Unknowns)\.\s+.*\b(?:a-|out-)?[0-9a-f]{32,64}\b/i.test(line);
+    const isOperationalSlopLine = line => {
+      const s = unescapeMarkdown(String(line || '').trim());
+      return /^-\s+plugin-[a-f0-9]{32}\s+recorded\s+(?:failed|cancelled|interrupted|aborted)\b/i.test(s)
+        || /^(?:-\s+)?The run produced no accepted scientific output\.?$/i.test(s)
+        || /^(?:-\s+)?Python script exited with code \d+:/i.test(s)
+        || /^(?:-\s+)?Inspect failure_diagnostics\.stderr_tail/i.test(s)
+        || /^(?:-\s+)?Exploratory script outputs carry execution evidence only\.?$/i.test(s)
+        || /^Clinical release is held\.?$/i.test(s);
+    };
+    const normPara = text => text.replace(/^[-*]\s+/, '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const conclusionRationales = new Set(
+      hasSec('## What can I conclude, and what remains uncertain?')
+        ? aimOutcomes.map(a => normPara(String(a.rationale || ''))).filter(s => s.length > 20)
+        : [],
+    );
+    const seenParagraphs = new Set();
+    let lastQuestion = '';
+    const cleanNarrativeLines = blockLines => {
+      const out = [];
+      let sectionHeading = '';
+      for (let idx = 0; idx < blockLines.length; idx++) {
+        const raw = blockLines[idx];
+        const trimmed = raw.trim();
+        if (trimmed === '# RNA-seq thesis research package') continue;
+        if (/^##\s+/.test(trimmed)) {
+          sectionHeading = trimmed;
+          out.push(raw);
+          continue;
         }
-        panel.append(disclosure(`Data inventory & artifact IDs (${idLines.length})`,
-          markdown(idLines.join('\n'))));
+        if (isOperationalSlopLine(raw)) continue;
+        if (sectionHeading === '## What question am I investigating?') {
+          if (trimmed && !trimmed.startsWith('-')) lastQuestion = trimmed;
+          const aimLine = /^-\s+[a-z0-9_-]+\.\s+(.+)$/i.exec(trimmed);
+          if (aimLine) {
+            const aimText = aimLine[1].trim();
+            if (lastQuestion && aimText === lastQuestion) continue;
+            out.push(aimText);
+            continue;
+          }
+        }
+        if (sectionHeading === '## Which methods are appropriate, and why?' &&
+            trimmed === 'The [versioned methods](methods.md) describe the recorded procedures.') {
+          const nextNonEmpty = blockLines.slice(idx + 1).find(line => line.trim());
+          if (!nextNonEmpty || /^##\s+/.test(nextNonEmpty.trim())) {
+            const methodObjectives = asList(data.controlPlaneData?.plans)
+              .filter(p => p.status === 'completed' && typeof p.objective === 'string' && p.objective.trim())
+              .map(p => '- ' + p.objective.trim());
+            if (methodObjectives.length) {
+              out.push(...methodObjectives);
+              continue;
+            }
+          }
+        }
+        if (sectionHeading === '## What happened?' && /^-\s+Aim\s+[a-z0-9_-]+\s+recorded\s+[a-z0-9_\\-]+\.?$/i.test(trimmed)) {
+          continue;
+        }
+        if (sectionHeading === '## What happened?' && trimmed && conclusionRationales.has(normPara(trimmed))) {
+          continue;
+        }
+        const conclMatch = /^The investigation recorded ([^.]+)\.\s*Its highest supported evidence tier is ([A-Za-z0-9_\\]+)\.?$/.exec(trimmed);
+        if (conclMatch) {
+          const outcomeText = sentenceCase(unescapeMarkdown(conclMatch[1]));
+          const tierText = evidenceTierLabel(unescapeMarkdown(conclMatch[2]));
+          out.push(`Outcome: ${outcomeText} · Highest evidence level: ${tierText}.`);
+          continue;
+        }
+        if (trimmed && !/^\|/.test(trimmed) && !/^#/.test(trimmed) && !/^\d+\./.test(trimmed) && !/^```/.test(trimmed)) {
+          const key = normPara(trimmed);
+          if (key.length > 40 && seenParagraphs.has(key)) continue;
+          seenParagraphs.add(key);
+        }
+        out.push(raw);
       }
-      const after = blockLines.slice(nextSection).join('\n');
-      if (after.trim()) panel.append(markdown(after));
+      return out;
+    };
+
+    const appendSectionAnchor = (id, parent) => {
+      if (!id) return;
+      const anchor = node('div');
+      anchor.id = id;
+      anchor.className = 'studio-section-anchor';
+      parent.append(anchor);
+    };
+
+    const renderDataSection = (sectionLines) => {
+      const wrap = node('div');
+      wrap.id = 'studio-sec-data';
+      wrap.className = 'studio-section-anchor';
+      const idLines = sectionLines.slice(1).filter(isArtifactIdLine);
+      const parsed = parseInventoryLines(idLines);
+      const proseLines = sectionLines.slice(1).filter(line => !isArtifactIdLine(line));
+      wrap.append(markdown(sectionLines[0]));
+      if (cpInputs.length) {
+        const inputRows = cpInputs.map(item => {
+          const sha = String(item.sha256 || '').toLowerCase();
+          const size = Number.isFinite(item.size_bytes) ? item.size_bytes : parsed.sizeBySha.get(sha);
+          return [
+            item.name || item.artifact_id || 'Dataset',
+            item.format ? String(item.format).toUpperCase() : '—',
+            Number.isSafeInteger(item.observations) ? item.observations : '—',
+            Number.isSafeInteger(item.features) ? item.features : '—',
+            scientificTermLabel(item.representation_class || item.kind || 'Observed input'),
+            Number.isFinite(size) ? formatBytes(size) : '—',
+          ];
+        });
+        wrap.append(tableView(
+          ['Dataset', 'Format', 'Cells / Observations', 'Features', 'Representation', 'Size'],
+          inputRows,
+          'Data & experimental design',
+        ));
+      }
+      const estimand = aimOutcomes.map(a => a.estimand).find(Boolean)
+        || asList(data.aims).map(a => a.estimand).find(Boolean);
+      if (typeof estimand === 'string' && estimand.trim()) {
+        const designNote = node('p', 'Design & estimand: ' + estimand.trim());
+        designNote.className = 'studio-design-note';
+        wrap.append(designNote);
+      }
+      if (proseLines.some(line => line.trim())) {
+        wrap.append(markdown(proseLines.join('\n')));
+      }
+      if (idLines.length) wrap.append(renderInventoryDisclosure(idLines, parsed));
+      panel.append(wrap);
+    };
+
+    const renderConclusionsSection = (sectionLines) => {
+      const wrap = node('div');
+      wrap.id = 'studio-sec-conclusions';
+      wrap.className = 'studio-section-anchor';
+      wrap.append(markdown(sectionLines[0]));
+      const bodyLines = sectionLines.slice(1).filter(line => line.trim());
+      const outcomeLine = bodyLines.find(line => line.trim().startsWith('Outcome:'));
+      const extraBullets = bodyLines
+        .filter(line => line !== outcomeLine)
+        .map(line => unescapeMarkdown(line.trim().replace(/^[-*]\s+/, '')))
+        .filter(text => Boolean(text) && !isOperationalSlopLine(text));
+
+      const rationales = Array.from(new Set(
+        aimOutcomes.map(a => String(a.rationale || '').trim()).filter(Boolean),
+      ));
+      const uncertainties = Array.from(new Set([
+        ...aimOutcomes.map(a => String(a.uncertainty || '').trim()).filter(Boolean),
+        ...extraBullets,
+      ]));
+      const alternatives = aimOutcomes.flatMap(a => asList(a.competing_explanations))
+        .filter(c => c && typeof c === 'object' && (c.explanation || c.discriminating_check));
+
+      const card = node('div');
+      card.className = 'studio-conclusions-card';
+      if (outcomeLine) card.append(node('p', outcomeLine));
+      if (rationales.length) {
+        card.append(node('h4', 'Key biological conclusions'));
+        if (rationales.length === 1) card.append(node('p', rationales[0]));
+        else {
+          const ul = node('ul');
+          rationales.forEach(text => ul.append(node('li', text)));
+          card.append(ul);
+        }
+      } else if (bodyLines.length && !outcomeLine) {
+        card.append(markdown(bodyLines.join('\n')));
+      }
+      if (uncertainties.length) {
+        card.append(node('h4', 'Recorded uncertainties & study limits'));
+        const ul = node('ul');
+        uncertainties.forEach(text => ul.append(node('li', text)));
+        card.append(ul);
+      }
+      const scope = node('p', evidenceTierScope(topTier));
+      scope.className = 'studio-conclusions-scope';
+      card.append(scope);
+      if (alternatives.length) {
+        card.append(node('h4', 'Alternative explanations evaluated'));
+        card.append(tableView(
+          ['Alternative explanation', 'Discriminating check'],
+          alternatives.map(c => [c.explanation || c.explanation_id || '—', c.discriminating_check || '—']),
+          'Alternative explanations evaluated',
+        ));
+      }
+      wrap.append(card);
+      panel.append(wrap);
+    };
+
+    const renderNarrativeBlock = text => {
+      const blockLines = cleanNarrativeLines(text.split('\n'));
+      const chunks = [];
+      let current = [];
+      for (const line of blockLines) {
+        if (/^##\s+/.test(line.trim()) && current.length) {
+          chunks.push(current);
+          current = [];
+        }
+        current.push(line);
+      }
+      if (current.length) chunks.push(current);
+      for (const chunk of chunks) {
+        const heading = chunk[0]?.trim() || '';
+        if (heading === '## What data do I have?') {
+          renderDataSection(chunk);
+        } else if (heading === '## Which methods are appropriate, and why?') {
+          appendSectionAnchor('studio-sec-methods', panel);
+          panel.append(markdown(chunk.join('\n')));
+        } else if (heading === '## What happened?') {
+          appendSectionAnchor('studio-sec-findings', panel);
+          if (chunk.some(l => l.trim())) panel.append(markdown(chunk.join('\n')));
+        } else if (heading === '## What can I conclude, and what remains uncertain?') {
+          renderConclusionsSection(chunk);
+        } else if (chunk.some(l => l.trim())) {
+          panel.append(markdown(chunk.join('\n')));
+        }
+      }
     };
     const narrativeThrough = end => {
       const text = lines.slice(cursor, end).join('\n');
       if (text.trim()) renderNarrativeBlock(text);
       cursor = end;
+    };
+    const isFacetedSidecar = tbl => {
+      const cols = asList(tbl?.columns);
+      const rows = asList(tbl?.rows);
+      if (!cols.length || !/^(?:facet|panel)$/i.test(String(cols[0] || ''))) return false;
+      return new Set(rows.map(r => (Array.isArray(r) ? r[0] : null)).filter(v => v != null)).size > 1;
     };
     for (const entry of entries) {
       const figures = asList(entry?.figures);
@@ -1729,31 +2383,83 @@
         cursor++;
         if (lines[cursor] === '') cursor++;
       }
-      const grid = node('div');
-      grid.className = figures.length === 2 ? 'studio-report-figures paired' : 'studio-report-figures';
-      panel.append(node('h5', entry.title), grid);
-      for (const [index, ref] of figures.entries()) {
+      const figureMeta = figures.map((ref, index) => {
         const bound = /^[a-f0-9]{32}$/.test(ref.run_id) && digest(ref.image_sha256) && digest(ref.data_sha256);
         const marker = `- [Verified figure](${ref.image}) and [numeric sidecar](${ref.numeric_sidecar}). `;
         const rawAssessment = bound && heading >= 0 && lines[cursor]?.startsWith(marker + 'Scientific assessment is ')
           ? lines[cursor++].slice(marker.length) : '';
-        const assessment = rawAssessment ? unescapeMarkdown(rawAssessment) : '';
+        const parsedAssessment = rawAssessment ? unescapeMarkdown(rawAssessment) : '';
+        const assessment = /^Scientific assessment is (?:unavailable|pending)\.?$/i.test(parsedAssessment.trim())
+          ? '' : parsedAssessment;
         const run = data.completed.find(item => item.run_id === ref.run_id);
         const match = bound && asList(run?.figures).find(item => item.sha256 === ref.image_sha256 &&
           item.sidecar_sha256 === ref.data_sha256);
-        const title = ref.title || match?.title || `Figure ${index + 1}`;
-        const figure = node('figure'), plot = node('div');
-        figure.append(plot, node('figcaption', [title, assessment].filter(Boolean).join(' · ')));
-        grid.append(figure);
+        const sidecarTable = verifiedTable(ref.table) ? ref.table
+          : verifiedTable(match?.table) ? match.table : null;
+        return {ref, index, bound, assessment, run, match, sidecarTable};
+      });
+      const anyFaceted = figureMeta.some(item => isFacetedSidecar(item.sidecarTable));
+      const grid = node('div');
+      grid.className = figures.length === 2 && !anyFaceted ? 'studio-report-figures paired' : 'studio-report-figures';
+      panel.append(node('h5', entry.title), grid);
+      for (const {ref, index, bound, assessment, run, match, sidecarTable} of figureMeta) {
+        const figTitle = ref.title || match?.title || `Figure ${index + 1}`;
+        const figure = node('figure'), plot = node('div'), footer = node('div');
+        plot.className = 'studio-plot-stage';
+        footer.className = 'studio-figure-footer';
+        const footerTop = node('div');
+        footerTop.className = 'studio-figure-footer-top';
+        footerTop.append(node('figcaption', [figTitle, assessment].filter(Boolean).join(' · ')));
+        const figActions = node('div');
+        figActions.className = 'studio-result-actions';
         const path = `/api/scientific/adaptive/${data.sessionId}/package/${pkg.root_sha256}/figure/${ref.image_sha256}/${ref.data_sha256}.png`;
         const sealed = bound && /^[a-f0-9]{32}$/.test(data.sessionId) && digest(pkg.root_sha256) &&
           ref.download_path === path;
         const png = sealed ? path : controlPlaneFigurePath(data, run, match);
-        if (png) mountControlPlanePng(host, plot, title, png, options);
-        else {
-          const source = match && plotlySource(options, controlPlanePlotlyPath(data, run, match.plotly_path));
-          showFigure(host, plot, title, source, () => plot.replaceChildren(node('p', 'Figure preview unavailable.')));
+        const expectedPkgPlotly = `/api/scientific/adaptive/${data.sessionId}/package/${pkg.root_sha256}/figure/${ref.image_sha256}/${ref.data_sha256}/plotly`;
+        const pkgPlotly = bound && /^[a-f0-9]{32}$/.test(data.sessionId) && digest(pkg.root_sha256) &&
+          ref.plotly_path === expectedPkgPlotly ? expectedPkgPlotly : null;
+        const matchPlotly = match && controlPlanePlotlyPath(data, run, match.plotly_path);
+        const frameSource = plotlySource(options, pkgPlotly || matchPlotly);
+        if (png || frameSource) {
+          figActions.append(button('Expand', () => openFullscreenFigure({
+            title: figTitle, frameSource, pngUrl: png, options,
+          })));
         }
+        if (png) {
+          figActions.append(button('Download PNG', async () => {
+            const filename = (figTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'figure') + '.png';
+            if (!options?.artifact) {
+              const link = node('a');
+              link.href = png;
+              link.download = filename;
+              link.click();
+              return;
+            }
+            try { downloadStudioBlob(await options.artifact(png, 'image/png'), filename); }
+            catch (error) { options.message?.(error.message || 'Figure download unavailable.', true); }
+          }));
+        }
+        if (digest(ref.image_sha256)) {
+          figActions.append(digestButton('Receipt', ref.image_sha256, {
+            artifact_sha256: ref.image_sha256, step_id: run?.operation || 'tier2_exploratory_code',
+            delivery_status: 'verified', clinical_release_allowed: false,
+          }));
+        }
+        if (figActions.children.length) footerTop.append(figActions);
+        footer.append(footerTop);
+        if (sidecarTable) {
+          footer.append(disclosure('Data table',
+            interactiveTableView(sidecarTable.columns, sidecarTable.rows, figTitle, {totalRows: sidecarTable.total_rows})));
+        }
+        figure.append(plot, footer);
+        grid.append(figure);
+
+        const showPngFallback = () => {
+          if (png) mountControlPlanePng(host, plot, figTitle, png, options);
+          else plot.replaceChildren(node('p', 'Figure preview unavailable.'));
+        };
+        showFigure(host, plot, figTitle, frameSource, showPngFallback);
       }
     }
     narrativeThrough(lines.length);
@@ -1799,6 +2505,7 @@
     }
     if (list.children.length) {
       const panel = section(host, 'References');
+      panel.id = 'studio-sec-references';
       panel.append(list);
       if (typeof pkg.citation_note === 'string' && pkg.citation_note)
         panel.append(node('p', pkg.citation_note));
@@ -1872,18 +2579,36 @@
     ].filter(Boolean);
     if (figures.length && !report && !hasReport) host.append(metricsView(figures, animate));
     if (failureRows.length) {
-      section(host, 'Workflow diagnostics')
-        .append(button('View failed attempts', () => options.navigate?.('findings')));
+      const diag = disclosure(`Execution diagnostics (${failureRows.length} failed ${failureRows.length === 1 ? 'attempt' : 'attempts'})`,
+        button('Inspect in Workflows', () => options.navigate?.('workflows')));
+      host.append(diag);
     }
     if (aims.length) {
       const content = node('div');
       for (const aim of aims) {
-        content.append(node('h4', aim.question || aim.aim_id), pill(aim.status));
-        for (const explanation of asList(aim.competing_explanations)) {
-          content.append(node('p', explanation.hypothesis || explanation.explanation || explanation.description || explanation.explanation_id));
+        const row = node('div');
+        row.className = 'studio-cp-meta';
+        row.append(node('h4', aim.question || aim.aim_id), pill(aim.status, scientificTermLabel(aim.status || 'recorded')));
+        content.append(row);
+        if (typeof aim.estimand === 'string' && aim.estimand.trim()) {
+          content.append(node('p', 'Estimand: ' + aim.estimand.trim()));
+        }
+        const exps = asList(aim.competing_explanations);
+        if (exps.length) {
+          content.append(tableView(
+            ['Alternative explanation', 'Discriminating check'],
+            exps.map(explanation => [
+              explanation.hypothesis || explanation.explanation || explanation.description || explanation.explanation_id || '—',
+              explanation.discriminating_check || '—',
+            ]),
+            'Competing explanations',
+          ));
         }
       }
-      content.append(button('Review aims in Workflows', () => options.navigate?.('workflows')));
+      const actions = node('div');
+      actions.className = 'studio-result-actions';
+      actions.append(button('Review aims in Workflows', () => options.navigate?.('workflows')));
+      content.append(actions);
       host.append(disclosure('Aims and competing explanations', content));
     }
     if (!hasReport) reportReferences(host, pkg);
@@ -1900,21 +2625,20 @@
       const card = section(host, table.caption);
       const duplicates = tables.some(item => item.table !== table && item.table.caption === table.caption);
       if (duplicates && run?.run_id) card.append(node('p', 'Run ' + run.run_id.slice(0, 8)));
-      card.append(tableView(table.columns, table.rows, table.caption));
+      card.append(interactiveTableView(table.columns, table.rows, table.caption, {totalRows: table.total_rows}));
       if (run?.probability_bounds_status === 'verified')
         card.append(disclosure('Probability check', node('p', 'Verified 0 ≤ p ≤ q ≤ 1.')));
     }
   }
 
-  function findings(host, data) {
+  function findings(host, data, options) {
     findingTables(host, data.tables);
-    if (!data.tables.length)
-      section(host, 'Findings').append(node('p', 'No numerical results are available.'));
-    if (data.failureRows.length) {
-      const failures = disclosure('Failed attempts and diagnostics',
-        tableView(['Attempt', 'Status', 'Diagnostic', 'Reference'], data.failureRows, 'Failed attempts and diagnostics'));
-      failures.open = !data.tables.length;
-      host.append(failures);
+    if (!data.tables.length) {
+      const panel = section(host, 'Findings');
+      panel.append(node('p', 'No numerical results are available yet.'));
+      if (data.failureRows.length && data.controlPlane) {
+        panel.append(button('Inspect diagnostics in Workflows', () => options?.navigate?.('workflows')));
+      }
     }
   }
 
@@ -2115,6 +2839,7 @@
   function figures(host, data, options) {
     let shown = 0;
     const coveredTables = new Set();
+    const cards = [];
     for (const run of data.completed) {
       for (const fig of asList(run.figures)) {
         const pngUrl = controlPlaneFigurePath(data, run, fig);
@@ -2125,7 +2850,11 @@
         const card = section(host, title, 'studio-session-card studio-table-card');
         if (typeof fig.figure_port === 'string') card.dataset.figurePort = fig.figure_port;
         if (Number.isInteger(fig.figure_index)) card.dataset.figureIndex = String(fig.figure_index);
-        if (typeof fig.subtitle === 'string' && fig.subtitle) card.append(node('p', fig.subtitle));
+        if (typeof fig.subtitle === 'string' && fig.subtitle &&
+            fig.subtitle !== 'Governed Tier 2 exploratory summary (L1 execution evidence only)' &&
+            fig.subtitle !== 'Bounded Tier 1 L1 execution summary') {
+          card.append(node('p', fig.subtitle));
+        }
         const plotHost = node('div');
         card.append(plotHost);
         const showFallback = () => {
@@ -2148,6 +2877,11 @@
         }
         const actions = node('div');
         actions.className = 'studio-result-actions';
+        if (pngUrl || frameSource) {
+          actions.append(button('Expand', () => openFullscreenFigure({
+            title, frameSource, pngUrl, options,
+          })));
+        }
         if (pngUrl) {
           actions.append(button('Download PNG', async () => {
             const filename = (title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'figure') + '.png';
@@ -2165,20 +2899,43 @@
         if (digest(fig.sha256)) {
           actions.append(digestButton('Figure SHA-256', fig.sha256, {
             artifact_sha256: fig.sha256, step_id: run.operation, delivery_status: 'verified',
+            epistemic_status: fig.epistemic_status || 'exploratory',
+            evidence_level: fig.evidence_level || 'L1',
+            clinical_release_allowed: false,
           }));
         }
         if (actions.children.length) card.append(actions);
         if (verifiedTable(fig.table)) {
-          card.append(disclosure('Numeric sidecar', tableView(fig.table.columns, fig.table.rows, fig.table.caption)));
+          card.append(disclosure('Numeric sidecar',
+            interactiveTableView(fig.table.columns, fig.table.rows, title, {totalRows: fig.table.total_rows})));
         }
-        card.append(node('p', [
-          humanize(fig.epistemic_status || 'exploratory'),
-          fig.evidence_level || 'L1',
-          'clinical_release_allowed = false',
-        ].join(' · ')));
+        cards.push({card, title});
         if (Number.isInteger(fig.table_index)) coveredTables.add(`${run.run_id}:${fig.table_index}`);
         shown++;
       }
+    }
+    if (cards.length >= 4 && typeof host.prepend === 'function') {
+      const bar = node('div');
+      bar.className = 'studio-figure-filter-bar';
+      const filterInput = node('input');
+      filterInput.type = 'search';
+      filterInput.className = 'studio-figure-filter';
+      filterInput.placeholder = `Filter ${cards.length} figures…`;
+      filterInput.setAttribute('aria-label', 'Filter figures');
+      const count = node('span', `${cards.length} figures`);
+      count.className = 'studio-table-count';
+      filterInput.oninput = () => {
+        const q = (filterInput.value || '').trim().toLowerCase();
+        let visible = 0;
+        for (const item of cards) {
+          const match = !q || item.title.toLowerCase().includes(q);
+          item.card.hidden = !match;
+          if (match) visible++;
+        }
+        count.textContent = q ? `Showing ${visible} of ${cards.length} figures` : `${cards.length} figures`;
+      };
+      bar.append(filterInput, count);
+      host.prepend(bar);
     }
     for (const {table, run, index} of data.tables) {
       if (run?.run_id && coveredTables.has(`${run.run_id}:${index}`)) continue;
@@ -2217,8 +2974,10 @@
     if (!data.runs.length) return;
     const panel = section(host, 'Recorded executions');
     const plans = asList(data.plugin.plans);
+    const cpPlans = asList(data.controlPlaneData?.plans);
     for (const run of data.runs) {
       const plan = plans.find(candidate => candidate.plan_id === run.plan_id);
+      const cpPlan = cpPlans.find(candidate => candidate.plan_id === run.plan_id);
       const request = digest(plan?.plan_sha256) && plan.plan_id
         ? {tool: data.controlPlane ? 'submit_reviewed_run' : 'execute_reviewed_plan', arguments: {
           session_id: data.sessionId, plan_id: plan.plan_id, plan_sha256: plan.plan_sha256,
@@ -2238,11 +2997,17 @@
         execution_steps: run.tool_receipts,
       };
       const facts = [
-        ['Operation', record.operation], ['Run ID', record.run_id], ['Status', record.status],
-      ];
-      if (request) facts.push(['DevHarness tool', request.tool]);
-      const outline = disclosure(humanize(run.operation || 'Analysis') +
-        (run.run_id ? ' · ' + run.run_id.slice(0, 8) : ''));
+        cpPlan?.objective ? ['Objective', cpPlan.objective] : null,
+        ['Operation', operationLabel(record.operation)],
+        ['Run ID', record.run_id],
+        ['Status', sentenceCase(record.status)],
+      ].filter(Boolean);
+      if (request && !data.controlPlane) facts.push(['DevHarness tool', request.tool]);
+      else if (request) facts.push(['Execution method', 'Reviewed sandboxed run']);
+      const headingText = cpPlan?.objective || operationLabel(run.operation || 'Analysis');
+      const outline = disclosure(headingText +
+        (run.run_id ? ' · ' + run.run_id.slice(0, 8) : '') +
+        (run.status ? ' (' + sentenceCase(run.status) + ')' : ''));
       outline.open = run === data.runs[0];
       outline.append(tableView(['Field', 'Recorded value'], facts, 'Execution identity'));
       if (digest(record.plan_sha256)) outline.append(digestButton('Frozen plan', record.plan_sha256,
@@ -2283,20 +3048,49 @@
             artifact_sha256: code.script_sha256, step_id: plan.operation, delivery_status: 'verified',
           }));
         }
-        const entry = disclosure(`${humanize(plan.operation || 'Exploratory script')} · ${String(plan.plan_id || '').slice(0, 8)} (${lang})`,
+        const titleText = (typeof plan.objective === 'string' && plan.objective.trim())
+          ? plan.objective.trim() : operationLabel(plan.operation || 'Exploratory script');
+        const entry = disclosure(`${titleText} · ${String(plan.plan_id || '').slice(0, 8)} (${sentenceCase(lang)})`,
           toolbar, pre);
         entry.open = index === 0;
         panel.append(entry);
       });
     }
     const recorded = asList(data.plugin.plans);
+    const cpPlansList = asList(data.controlPlaneData?.plans);
     const plans = recorded.length ? section(host, 'Frozen plans') : null;
     for (const plan of recorded) {
+      const cpPlan = cpPlansList.find(candidate => candidate.plan_id === plan.plan_id);
+      const runtimeText = !plan.runtime ? null
+        : typeof plan.runtime === 'string' ? plan.runtime
+        : typeof plan.runtime === 'object'
+          ? (plan.runtime.oci_image_digest
+            || [plan.runtime.pool && sentenceCase(plan.runtime.pool),
+              Number.isFinite(plan.runtime.memory_mb) && `${plan.runtime.memory_mb} MiB`,
+              Number.isFinite(plan.runtime.deadline_sec) && `${plan.runtime.deadline_sec}s timeout`].filter(Boolean).join(' · ')
+            || JSON.stringify(plan.runtime))
+          : String(plan.runtime);
+      const summaryRows = [
+        cpPlan?.objective ? ['Objective', cpPlan.objective] : null,
+        ['Operation', operationLabel(plan.operation || 'Plan')],
+        ['Plan ID', plan.plan_id || '—'],
+        asList(plan.inputs).length
+          ? ['Inputs', asList(plan.inputs).map(i => i.name || i.port || i.role).filter(Boolean).join(', ')]
+          : null,
+        runtimeText ? ['Runtime', runtimeText] : null,
+      ].filter(Boolean);
       const text = JSON.stringify(plan, null, 2);
       const pre = node('pre', text);
-      plans.append(disclosure(`${humanize(plan.operation || 'Plan')} · ${String(plan.plan_id || '').slice(0, 8)}`,
-        node('code', plan.plan_sha256),
-        copyCode('Copy plan JSON', text, pre), pre));
+      const headingText = cpPlan?.objective || operationLabel(plan.operation || 'Plan');
+      const card = disclosure(`${headingText} · ${String(plan.plan_id || '').slice(0, 8)}`,
+        tableView(['Field', 'Recorded value'], summaryRows, 'Frozen plan summary'));
+      if (digest(plan.plan_sha256)) {
+        card.append(digestButton('Plan SHA-256', plan.plan_sha256, {
+          plan_sha256: plan.plan_sha256, step_id: plan.operation,
+        }));
+      }
+      card.append(disclosure('Raw plan JSON', copyCode('Copy plan JSON', text, pre), pre));
+      plans.append(card);
     }
     const images = new Set([data.plugin.mounted_image_id,
       ...data.packages.flatMap(pkg => asList(pkg.provenance_summary?.runtime))].filter(Boolean));
@@ -2321,6 +3115,7 @@
 
   function digestButton(title, checksum, record) {
     const control = button(title + ' · ', () => drawerController?.inspect(record));
+    control.dataset.studioReceiptTrigger = 'true';
     const token = node('code', checksum.slice(0, 12));
     token.className = 'studio-mono';
     control.title = checksum;
@@ -2424,10 +3219,27 @@
     const packages = data.packages.length || local.length
       ? section(host, data.packages.length ? 'Verified Research Packages' : 'Research packages') : null;
     for (const pkg of data.packages) {
-      if (digest(pkg.root_sha256)) packages.append(digestButton(humanize(pkg.outcome || 'Package'),
-        pkg.root_sha256, {package_sha256: pkg.root_sha256, step_id: 'Research package', delivery_status: 'verified'}));
+      if (digest(pkg.root_sha256)) packages.append(digestButton(sentenceCase(pkg.outcome || 'Package'),
+        pkg.root_sha256, {package_sha256: pkg.root_sha256, step_id: 'Research package', delivery_status: 'verified', clinical_release_allowed: false}));
       if (pkg.download_path) packages.append(button('Download .zip', () => options.download?.(pkg.download_path)));
-      if (pkg.methods_md) packages.append(disclosure('Methods', markdown(pkg.methods_md)));
+      if (pkg.methods_md) {
+        const completedPlans = asList(data.controlPlaneData?.plans).filter(p => p.status === 'completed');
+        const methodChildren = [];
+        if (completedPlans.length) {
+          methodChildren.push(tableView(
+            ['Analysis step', 'Method', 'Inputs', 'Language'],
+            completedPlans.map(p => [
+              p.objective || operationLabel(p.operation),
+              operationLabel(p.operation),
+              asList(p.inputs).map(i => i.name || i.port || i.role).filter(Boolean).join(', ') || '—',
+              sentenceCase(p.exploratory_code?.language || 'python'),
+            ]),
+            'Recorded methods',
+          ));
+        }
+        methodChildren.push(disclosure('Replay CLI & raw methods.md', markdown(pkg.methods_md)));
+        packages.append(disclosure('Recorded methods & runtime', ...methodChildren));
+      }
     }
     if (local.length) root.WorkbenchThesisStudio?.packageTable(packages, local, options.thesis.session_id, {download: options.download, message: options.message});
     const receipts = [];
@@ -2436,8 +3248,9 @@
       const checksum = ref?.receipt_sha256 || ref?.event_sha256 || ref?.sha256;
       if (!digest(checksum) || emitted.has(checksum)) return;
       emitted.add(checksum);
-      receipts.push(digestButton(humanize(step || run?.operation || 'Receipt'), checksum,
-        {...ref, receipt_sha256: checksum, step_id: step, delivery_status: 'verified'}));
+      const labelText = step === 'tier2_exploratory_code' ? operationLabel(step) : sentenceCase(step || run?.operation || 'Receipt');
+      receipts.push(digestButton(labelText, checksum,
+        {...ref, receipt_sha256: checksum, step_id: step, delivery_status: 'verified', clinical_release_allowed: false}));
     };
     for (const run of data.completed) {
       appendReceipt(run.graph_execution, run.graph_execution?.step_id, run);
@@ -2447,28 +3260,63 @@
     }
     for (const ref of asList(options.localReceipts)) appendReceipt(ref, ref.step_id);
     if (receipts.length) section(host, 'Tool execution receipts').append(...receipts);
-    const verifiedOutputs = [];
+    const verifiedOutputRows = [];
     for (const run of data.completed) {
       for (const [port, ref] of Object.entries(run.outputs || {})) {
         if (!digest(ref?.sha256)) continue;
-        verifiedOutputs.push(digestButton(`${humanize(run.operation || 'Run')} · ${port}`, ref.sha256, {
-          artifact_sha256: ref.sha256, step_id: run.operation, delivery_status: 'verified',
-        }));
+        verifiedOutputRows.push([
+          scientificTermLabel(port),
+          ref.format ? String(ref.format).toUpperCase() : scientificTermLabel(ref.kind || 'Artifact'),
+          run.run_id ? run.run_id.slice(0, 8) : operationLabel(run.operation),
+          digestButton('SHA-256', ref.sha256, {
+            artifact_sha256: ref.sha256, step_id: run.operation, representation: ref.representation_class || ref.kind,
+            delivery_status: 'verified', clinical_release_allowed: false,
+          }),
+        ]);
       }
     }
-    if (verifiedOutputs.length) host.append(disclosure(`Verified output artifacts (${verifiedOutputs.length})`, ...verifiedOutputs));
+    if (verifiedOutputRows.length) {
+      host.append(disclosure(`Verified output artifacts (${verifiedOutputRows.length})`,
+        interactiveTableView(['Output', 'Format', 'Run', 'Verification'], verifiedOutputRows, 'Verified output artifacts')));
+    }
     const provenance = [];
     if (data.plugin.mounted_image_id)
       provenance.push(node('p', 'Pinned OCI image'), node('code', data.plugin.mounted_image_id));
     for (const pkg of data.packages) {
       const source = pkg.provenance_summary || {};
-      provenance.push(node('h4', 'Original inputs'), node('pre', JSON.stringify(source.original_inputs || [], null, 2)),
-        node('h4', 'Derived artifacts'), node('pre', JSON.stringify(source.derived_artifacts || [], null, 2)));
+      const origInputs = asList(source.original_inputs);
+      if (origInputs.length) {
+        provenance.push(node('h4', 'Original inputs'), tableView(
+          ['Input', 'Type', 'Access', 'SHA-256'],
+          origInputs.map(item => [
+            item.version_id || item.name || item.artifact_id || 'Input',
+            scientificTermLabel(item.file_kind || item.representation_class || ''),
+            sentenceCase(item.classification || 'public'),
+            digest(item.sha256)
+              ? digestButton('SHA-256', item.sha256, {
+                artifact_sha256: item.sha256, step_id: 'Input', representation: item.file_kind || item.representation_class,
+                delivery_status: 'verified', clinical_release_allowed: false,
+              })
+              : '—',
+          ]),
+          'Original inputs',
+        ));
+      }
+      const derived = asList(source.derived_artifacts);
+      if (derived.length) {
+        provenance.push(node('h4', 'Packaged artifacts'), tableView(
+          ['File path'],
+          derived.map(name => [String(name)]),
+          'Packaged artifacts',
+        ));
+      }
+      provenance.push(disclosure('Raw provenance JSON',
+        node('pre', JSON.stringify({original_inputs: origInputs, derived_artifacts: derived}, null, 2))));
     }
     if (provenance.length) host.append(disclosure('Provenance manifest', ...provenance));
     if (!host.children.length) section(host, 'Evidence').append(node('p', 'No verified receipts or research packages are available.'));
     showApprovalPolicy(host, data.controlPlaneData);
-    const limitations = Array.from(new Set(data.runs.flatMap(run => asList(run.limitations))), note => node('p', note));
+    const limitations = Array.from(new Set(data.completed.flatMap(run => asList(run.limitations))), note => node('p', note));
     host.append(disclosure('Research limits', node('p', 'Clinical release is disabled pending independent scientific review and clinical validation.'),
       ...limitations));
   }
@@ -2507,6 +3355,7 @@
     if (tab === 'overview') overview(host, data, options, animate);
     else if (tab === 'code') codeView(host, data, options);
     else if (tab === 'evidence') evidence(host, data, options);
+    else if (tab === 'findings') findings(host, data, options);
     else views[tab](host, data, options);
   }
 
