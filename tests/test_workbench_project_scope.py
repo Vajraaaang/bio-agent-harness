@@ -26,7 +26,7 @@ await elements['nav-'+DESTINATION].onclick();
 assert.equal(elements['project-dialog'].open,true);
 assert.equal(elements['project-dialog-title'].textContent,'RNA research / '+TITLE);
 assert.equal(
-  elements['project-dialog-scope'].textContent,'Across chats in this project'
+  elements['project-dialog-scope'].textContent,'Across investigations in this project'
 );
 assert.equal(elements['canvas-detail'].hidden,false);
 assert.equal(elements['inspector-title'].textContent,before);
@@ -61,7 +61,7 @@ await elements['nav-analyses'].onclick();
 const plans=elements['analysis-list'].children;
 assert.equal(plans.length,2);
 const ownedRow=plans.find(row=>row.textContent.includes('Second saved plan'));
-assert.ok(ownedRow.textContent.includes('Source chat: Second source chat'));
+assert.ok(ownedRow.textContent.includes('Source investigation: Second source chat'));
 await ownedRow.onclick();
 assert.deepEqual(opened,['second-chat']);
 assert.equal(elements['project-dialog'].open,false);
@@ -79,7 +79,7 @@ await elements['refresh-project'].onclick();hooks.onHistory([]);
 await elements['nav-analyses'].onclick();
 const row=elements['analysis-list'].children[0];
 assert.ok(row.textContent.includes('Source analysis: fixture-'));
-assert.ok(!row.textContent.includes('Source chat:'));
+assert.ok(!row.textContent.includes('Source investigation:') && !row.textContent.includes('Source chat:'));
 await row.onclick();assert.deepEqual(opened,[]);
 assert.equal(elements['project-dialog'].open,false);
 assert.equal(posts().length,0);

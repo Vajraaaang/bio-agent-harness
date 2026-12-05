@@ -73,7 +73,8 @@ REPORT_SECTIONS = array(
             "figure_refs": {
                 **array(
                     obj({"run_id": SESSION, "image_sha256": SHA, "data_sha256": SHA}),
-                    20, 1,
+                    20,
+                    1,
                 ),
                 "uniqueItems": True,
             },
@@ -611,7 +612,8 @@ INPUTS = {
                 "description": "Exact figure output port, including a graph prefix.",
             },
             "output_offset": {
-                **integer(), "description": "Page the complete, sorted output map."
+                **integer(),
+                "description": "Page the complete, sorted output map.",
             },
             "output_limit": integer(1, 32),
         },
@@ -933,7 +935,9 @@ SUCCESS = {
             "execution_lane": LANE,
             "claim_tier_ceiling": CLAIM,
             "approval_required": enum(
-                "none", "codex_native", "local_studio_or_cli",
+                "none",
+                "codex_native",
+                "local_studio_or_cli",
                 "policy_check_at_submission",
             ),
             "runtime_pin": OBJECT,
@@ -1075,6 +1079,7 @@ INPUTS["list_kernels_and_methods"]["properties"].update(
 )
 SUCCESS["list_kernels_and_methods"]["properties"].update(
     resource_profiles=mapping(OBJECT),
+    plot_sidecar_schema=OBJECT,
     total_kernels=integer(),
     next_kernel_offset=nullable(integer()),
 )

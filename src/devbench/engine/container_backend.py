@@ -402,9 +402,7 @@ class PodmanBackend(DockerBackend):
             )
         raw_mem = facts["host"].get("memTotal")
         memory_mb = (
-            raw_mem // (1024 * 1024)
-            if type(raw_mem) is int and raw_mem > 0
-            else None
+            raw_mem // (1024 * 1024) if type(raw_mem) is int and raw_mem > 0 else None
         )
         return _capability(
             self.name,

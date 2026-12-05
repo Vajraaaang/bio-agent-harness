@@ -84,9 +84,12 @@ def m4_exploratory_ancestry(db, roots):
 
 def unverified_count_ancestry(db, sha):
     """An arbitrary script's new matrix needs an independent count-preserving record."""
-    return roots_query(
-        db, None, [sha],
-        """SELECT 1 FROM ancestry JOIN mcp_noncount_roots USING(sha256)
+    return (
+        roots_query(
+            db,
+            None,
+            [sha],
+            """SELECT 1 FROM ancestry JOIN mcp_noncount_roots USING(sha256)
         UNION ALL SELECT 1 FROM ancestry JOIN mcp_artifacts a USING(sha256)
         WHERE a.producer_step_id IS NOT NULL
         AND json_extract(a.detail_json,'$.execution_lane')='tier2_exploratory'
@@ -96,7 +99,9 @@ def unverified_count_ancestry(db, sha):
         AND NOT EXISTS (SELECT 1 FROM json_each(a.detail_json,'$.parent_sha256s') p
                         WHERE p.value=a.sha256)
         LIMIT 1""",
-    ).fetchone() is not None
+        ).fetchone()
+        is not None
+    )
 
 
 def guarded_digest(db, sid, digests):

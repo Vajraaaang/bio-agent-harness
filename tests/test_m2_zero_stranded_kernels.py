@@ -53,13 +53,17 @@ def test_inventory_resolves_every_solver_and_companion(plane):
 
     assert set(SUCCESS) == set(NAMES) and len(NAMES) == 13
     entries = {}
+    sidecar_schemas = {}
     for names in (*MOUNTED.values(), sorted(PATHWAYS)):
         found = _ok(
             plane,
             "list_kernels_and_methods",
             {"include_parameter_schema": True, "kernel_ids": list(names)},
         )
-        entries.update({r["kernel_id"]: r for r in found["kernels"]})
+        for row in found["kernels"]:
+            entries[row["kernel_id"]] = row
+            if "plot_sidecar_schema" in found:
+                sidecar_schemas[row["kernel_id"]] = found["plot_sidecar_schema"]
     expected = {n: axis for axis, names in MOUNTED.items() for n in names}
     assert KERNEL_AXES == expected
     worker = BUILTIN_WORKERS.worker("rna_kernels.mounted_m2")
@@ -67,11 +71,14 @@ def test_inventory_resolves_every_solver_and_companion(plane):
         row = entries[name]
         assert axis in row["capability_axes"] and row["lane"] == "tier1_curated"
         assert row["required_representations"] and row["parameter_schema"]
+        sidecar_schema = row["plot_sidecar_schema"]
+        if sidecar_schema == {"$ref": "#/plot_sidecar_schema"}:
+            sidecar_schema = sidecar_schemas[name]
         assert (
             row["supports_plot_sidecar"]
-            and "rows" in row["plot_sidecar_schema"]["required"]
+            and "rows" in sidecar_schema["required"]
         )
-        Draft202012Validator.check_schema(row["plot_sidecar_schema"])
+        Draft202012Validator.check_schema(sidecar_schema)
         assert catalog()[name].images, name
         if name in expected:
             assert catalog()[name].images <= worker.image_ids

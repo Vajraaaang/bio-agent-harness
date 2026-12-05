@@ -43,9 +43,7 @@ _PY_EXC_RE = re.compile(
     r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Exit|Interrupt))"
     r"(?::\s*(.*))?$"
 )
-_PY_WARN_RE = re.compile(
-    r"^([A-Za-z_][A-Za-z0-9_.]*Warning)(?::\s*(.*))?$"
-)
+_PY_WARN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*Warning)(?::\s*(.*))?$")
 _R_ERR_RE = re.compile(r"^Error(?:\s+in\s+([^:]+))?:\s*(.*)$")
 _ISO_FRAC_RE = re.compile(r"(\.\d{6})\d+")
 
@@ -364,11 +362,7 @@ def _classify_nonzero_exit(
     exc_type, detail_line = extract_exception_summary(clean_stderr, language=language)
     code = "script_execution_failed" if is_tier2 else "kernel_execution_failed"
     kind = "script_exception" if is_tier2 else "kernel_execution_failed"
-    lang_label = (
-        "R"
-        if language == "r"
-        else (language or "Exploratory").capitalize()
-    )
+    lang_label = "R" if language == "r" else (language or "Exploratory").capitalize()
     label = f"{lang_label} script" if is_tier2 else "Mounted kernel"
     if detail_line:
         summary = f"{label} exited with code {exit_code}: {detail_line}"
@@ -468,8 +462,7 @@ def _container_never_started(
     ):
         return True
     return exit_code == 0 and (
-        bool(docker_error)
-        or (type(attach_exit_code) is int and attach_exit_code != 0)
+        bool(docker_error) or (type(attach_exit_code) is int and attach_exit_code != 0)
     )
 
 

@@ -676,7 +676,9 @@ def _normalize(row, now, *, replay):
         "retraction_status": _status(row),
         "notices": _record_notices(row, doi, pmid),
         "untrusted_literature_data": [
-            _BEGIN, {"title": title, **({"year": year} if year else {})}, _END
+            _BEGIN,
+            {"title": title, **({"year": year} if year else {})},
+            _END,
         ],
     }
 
@@ -1002,7 +1004,9 @@ def _merge_records(rows):
             begin, meta, end = row["untrusted_literature_data"]
             prior = old["untrusted_literature_data"][1]
             row["untrusted_literature_data"] = [
-                begin, {**prior, **{k: v for k, v in meta.items() if v}}, end
+                begin,
+                {**prior, **{k: v for k, v in meta.items() if v}},
+                end,
             ]
             merged.remove(old)
         merged.append(row)

@@ -1076,8 +1076,14 @@ async def _stdio_session(
                 "raise SystemExit(main())",
             )
         command = ["-c", entry, *([] if example else ["plugin-mcp"])]
-    argv = [sys.executable, *command, "--workspace", str(workspace),
-            "--input-root", str(inputs)]
+    argv = [
+        sys.executable,
+        *command,
+        "--workspace",
+        str(workspace),
+        "--input-root",
+        str(inputs),
+    ]
     async with _stdio_transport(argv, errors, capabilities=capabilities) as process:
         yield process
 

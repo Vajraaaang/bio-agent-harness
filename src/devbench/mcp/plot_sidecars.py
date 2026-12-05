@@ -116,24 +116,32 @@ def _valid_meta_str(val: str) -> bool:
     return True
 
 
+def _is_private_classification(value) -> bool:
+    return value is not None and (
+        not isinstance(value, str)
+        or value.strip().casefold() in _PRIVATE_CLASSIFICATIONS
+    )
+
+
+def _scan_metadata_dict(mapping: dict) -> None:
+    for k, v in mapping.items():
+        if not isinstance(k, str):
+            _reject()
+        if k == "clinical_release_allowed":
+            if v is not False:
+                _reject()
+            continue
+        if not _valid_meta_str(k):
+            _reject()
+        if k.strip().casefold() == "data_classification":
+            if _is_private_classification(v):
+                _reject()
+        _scan_metadata(v)
+
+
 def _scan_metadata(value) -> None:
     if isinstance(value, dict):
-        for k, v in value.items():
-            if not isinstance(k, str):
-                _reject()
-            if k == "clinical_release_allowed":
-                if v is not False:
-                    _reject()
-                continue
-            if not _valid_meta_str(k):
-                _reject()
-            if k.strip().casefold() == "data_classification":
-                if v is not None and (
-                    not isinstance(v, str)
-                    or v.strip().casefold() in _PRIVATE_CLASSIFICATIONS
-                ):
-                    _reject()
-            _scan_metadata(v)
+        _scan_metadata_dict(value)
     elif isinstance(value, (list, tuple)):
         for item in value:
             _scan_metadata(item)
@@ -141,6 +149,50 @@ def _scan_metadata(value) -> None:
         if not _valid_meta_str(value):
             _reject()
     elif type(value) is float and not math.isfinite(value):
+        _reject()
+
+
+def _validate_enriched_metadata(meta, columns=None) -> None:
+    for key, max_len in (
+        ("plot_kind", 128),
+        ("capability_id", 128),
+        ("chart_type", 64),
+        ("title", 240),
+        ("subtitle", 400),
+        ("color_encoding", 128),
+        ("layer_or_unit", 128),
+    ):
+        _opt_str(meta, key, max_len)
+    _opt_str(meta, "reference_group", 128, allow_none=True)
+    if (
+        "epistemic_status" in meta
+        and meta["epistemic_status"] not in _EPISTEMIC_STATUSES
+    ):
+        _reject()
+    if "evidence_level" in meta and meta["evidence_level"] not in _EVIDENCE_LEVELS:
+        _reject()
+    if "tested_universe_size" in meta:
+        universe = meta["tested_universe_size"]
+        if type(universe) is not int or universe < 0:
+            _reject()
+    if (
+        "clinical_release_allowed" in meta
+        and meta["clinical_release_allowed"] is not False
+    ):
+        _reject()
+    if "uncertainty_columns" not in meta:
+        return
+    ucols = meta["uncertainty_columns"]
+    if (
+        not isinstance(ucols, list)
+        or len(ucols) > 16
+        or not all(
+            isinstance(c, str) and 0 < len(c) <= 128 and not clinical(c) for c in ucols
+        )
+        or len(set(ucols)) != len(ucols)
+    ):
+        _reject()
+    if columns is not None and not set(ucols) <= set(columns):
         _reject()
 
 
@@ -174,38 +226,7 @@ def _metadata(meta, columns=None):
     if meta["donor_count"] > meta["sample_count"]:
         _reject("donor_count cannot exceed sample_count")
     # Optional enriched visualization & epistemic custody fields
-    _opt_str(meta, "plot_kind", 128)
-    _opt_str(meta, "capability_id", 128)
-    _opt_str(meta, "chart_type", 64)
-    _opt_str(meta, "title", 240)
-    _opt_str(meta, "subtitle", 400)
-    _opt_str(meta, "reference_group", 128, allow_none=True)
-    _opt_str(meta, "color_encoding", 128)
-    _opt_str(meta, "layer_or_unit", 128)
-    if "epistemic_status" in meta and meta["epistemic_status"] not in _EPISTEMIC_STATUSES:
-        _reject()
-    if "evidence_level" in meta and meta["evidence_level"] not in _EVIDENCE_LEVELS:
-        _reject()
-    if "tested_universe_size" in meta:
-        universe = meta["tested_universe_size"]
-        if type(universe) is not int or universe < 0:
-            _reject()
-    if "clinical_release_allowed" in meta and meta["clinical_release_allowed"] is not False:
-        _reject()
-    if "uncertainty_columns" in meta:
-        ucols = meta["uncertainty_columns"]
-        if (
-            not isinstance(ucols, list)
-            or len(ucols) > 16
-            or not all(
-                isinstance(c, str) and 0 < len(c) <= 128 and not clinical(c)
-                for c in ucols
-            )
-            or len(set(ucols)) != len(ucols)
-        ):
-            _reject()
-        if columns is not None and not set(ucols) <= set(columns):
-            _reject()
+    _validate_enriched_metadata(meta, columns=columns)
 
 
 def _quantity_indices(columns, chart_type):
@@ -239,64 +260,66 @@ def _quantity_indices(columns, chart_type):
     if kind == "diverging_bar":
         quantities.update({"delta", "change", "signed_effect"})
     if kind in CHART_TYPES:
-        quantities.update({
-            "expression",
-            "mean_expression",
-            "median_expression",
-            "mean_expr",
-            "fraction_expressing",
-            "fraction_expressed",
-            "proportion",
-            "rate",
-            "pct_expressing",
-            "percent_expressing",
-            "umap_1",
-            "umap_2",
-            "umap1",
-            "umap2",
-            "pc1",
-            "pc2",
-            "base_mean",
-            "basemean",
-            "z",
-            "q1",
-            "q3",
-            "p25",
-            "p75",
-            "q25",
-            "q50",
-            "q75",
-            "log2foldchange",
-            "logcpm",
-            "aveexpr",
-            "padj",
-            "pvalue",
-            "qvalue",
-            "adj.p.val",
-            "coefficient",
-            "logfc",
-            "fdr",
-            "pval",
-            "adj_p_val",
-            "bh_q",
-            "spatial_fdr",
-            "ci_lower",
-            "ci_upper",
-            "credible interval lower",
-            "credible interval upper",
-            "gene_expression",
-            "color_value",
-            "min",
-            "minimum",
-            "p0",
-            "whisker_low",
-            "q2",
-            "p50",
-            "max",
-            "maximum",
-            "p100",
-            "whisker_high",
-        })
+        quantities.update(
+            {
+                "expression",
+                "mean_expression",
+                "median_expression",
+                "mean_expr",
+                "fraction_expressing",
+                "fraction_expressed",
+                "proportion",
+                "rate",
+                "pct_expressing",
+                "percent_expressing",
+                "umap_1",
+                "umap_2",
+                "umap1",
+                "umap2",
+                "pc1",
+                "pc2",
+                "base_mean",
+                "basemean",
+                "z",
+                "q1",
+                "q3",
+                "p25",
+                "p75",
+                "q25",
+                "q50",
+                "q75",
+                "log2foldchange",
+                "logcpm",
+                "aveexpr",
+                "padj",
+                "pvalue",
+                "qvalue",
+                "adj.p.val",
+                "coefficient",
+                "logfc",
+                "fdr",
+                "pval",
+                "adj_p_val",
+                "bh_q",
+                "spatial_fdr",
+                "ci_lower",
+                "ci_upper",
+                "credible interval lower",
+                "credible interval upper",
+                "gene_expression",
+                "color_value",
+                "min",
+                "minimum",
+                "p0",
+                "whisker_low",
+                "q2",
+                "p50",
+                "max",
+                "maximum",
+                "p100",
+                "whisker_high",
+            }
+        )
     has_other_quantity = any(c.casefold() in quantities - {"x"} for c in columns)
     category_x = CHART_TYPES - {"scatter", "scattergl", "interval"}
     if has_other_quantity and kind in category_x:

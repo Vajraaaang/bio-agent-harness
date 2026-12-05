@@ -85,8 +85,11 @@ def _execute_recipe(source, folder, jobs, plan, receipt, rebuilt, replayable):
                     raise ValueError("Daemon replay requires its producing run first")
                 _, upstream, produced = rebuilt[producer]
                 name = next(
-                    (k for k, ref in upstream["outputs"].items()
-                     if ref == record["ref"]),
+                    (
+                        k
+                        for k, ref in upstream["outputs"].items()
+                        if ref == record["ref"]
+                    ),
                     None,
                 )
                 if name not in produced:
@@ -151,8 +154,10 @@ def replay_mcp_steps(root, source, destination, steps, owner, *, recovered=None)
         rebuilt[rid] = (plan, receipt, files)
         if recovered is not None:
             recovered.update(
-                {ref["sha256"]: files[port][0]
-                 for port, ref in receipt["outputs"].items()}
+                {
+                    ref["sha256"]: files[port][0]
+                    for port, ref in receipt["outputs"].items()
+                }
             )
     return results, _replay_pools(root, destination, rebuilt)
 

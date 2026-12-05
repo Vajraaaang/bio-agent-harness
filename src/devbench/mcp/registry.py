@@ -204,9 +204,12 @@ def catalog():
             ("A0", "A1", "A2"),
             (*_MATRICES, SUMMARY),
             audit,
-            pins.pathway_kernel_images() | frozenset(
-                (*pins.M2_PAIRED_PSEUDOBULK_IMAGES.values(),
-                 *pins.M2_WAVE3_IMAGES.values())
+            pins.pathway_kernel_images()
+            | frozenset(
+                (
+                    *pins.M2_PAIRED_PSEUDOBULK_IMAGES.values(),
+                    *pins.M2_WAVE3_IMAGES.values(),
+                )
             ),
             frozenset(),
         ),
@@ -767,20 +770,49 @@ def execute_kernel(jobs, rid, plan, bindings, output_dir, *, ctx=None):
     return execute_mounted_kernel(jobs, rid, plan, bindings, output_dir, ctx=ctx)
 
 
+def _dedup_resource_profiles(data):
+    bases = {"m4": _profile(True), "default": _profile(False)}
+    m4_cpus = bases["m4"]["default_cpus"]
+    profiles = data.setdefault("resource_profiles", {})
+    for row in data["kernels"]:
+        profile = row["resource_profile"]
+        ref_key = "m4" if profile.get("default_cpus") == m4_cpus else "default"
+        base = bases[ref_key]
+        if base.keys() <= profile.keys():
+            profiles[ref_key] = base
+            row["resource_profile"] = {
+                "$ref": ref_key,
+                **{k: v for k, v in profile.items() if base.get(k) != v},
+            }
+
+
+def _dedup_plot_sidecar_schemas(data):
+    shared = next(
+        (
+            row["plot_sidecar_schema"]
+            for row in data["kernels"]
+            if isinstance(row.get("plot_sidecar_schema"), dict)
+            and "$ref" not in row["plot_sidecar_schema"]
+        ),
+        None,
+    )
+    if shared is None:
+        return
+    data["plot_sidecar_schema"] = shared
+    for row in data["kernels"]:
+        if row.get("plot_sidecar_schema") == shared:
+            row["plot_sidecar_schema"] = {"$ref": "#/plot_sidecar_schema"}
+
+
 def fit_discovery_page(data, within_budget):
     """Share repeated M4 defaults and page any remaining large catalogue."""
     offset = data.pop("_kernel_offset", 0)
     if within_budget():
         return
-    defaults = _profile(True)
-    for row in data["kernels"]:
-        profile = row["resource_profile"]
-        if defaults.items() <= profile.items():
-            data.setdefault("resource_profiles", {})["m4"] = defaults
-            row["resource_profile"] = {
-                "$ref": "m4",
-                **{k: v for k, v in profile.items() if k not in defaults},
-            }
+    _dedup_resource_profiles(data)
+    if within_budget():
+        return
+    _dedup_plot_sidecar_schemas(data)
     if within_budget():
         return
     kernels = data["kernels"]

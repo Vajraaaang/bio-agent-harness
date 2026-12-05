@@ -62,8 +62,7 @@ def _reported(value: Any) -> bool:
     if not isinstance(value, dict):
         return False
     if any(
-        probability_field(key) and _populated_value(item)
-        for key, item in value.items()
+        probability_field(key) and _populated_value(item) for key, item in value.items()
     ):
         return True
     columns = value.get("columns")
@@ -219,8 +218,7 @@ def verify_withheld_statistics(path: Path, fmt: str) -> None:
                         "inferential statistics checks."
                     ),
                     remediation=(
-                        "Emit a valid UTF-8, JSON, CSV/TSV, Parquet, or "
-                        "H5AD artifact."
+                        "Emit a valid UTF-8, JSON, CSV/TSV, Parquet, or H5AD artifact."
                     ),
                 ),
             ) from exc

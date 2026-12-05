@@ -334,9 +334,7 @@ def _resolve_dispatch_profile(jobs, rid, plan, stage, module, image, profile):
     from rna_kernels.m2_contract import WAVE3_KERNELS, WAVE4_KERNELS
 
     override = {
-        k: v
-        for k, v in (plan.get("resource_override") or {}).items()
-        if v is not None
+        k: v for k, v in (plan.get("resource_override") or {}).items() if v is not None
     }
     wave3 = plan["kernel"]["kernel_id"] in WAVE3_KERNELS | WAVE4_KERNELS
     default_memory_mb = override.get("memory_mb")

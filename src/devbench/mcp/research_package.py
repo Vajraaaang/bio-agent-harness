@@ -241,7 +241,8 @@ def _chained_plans(plans, receipts):
     completed = [r for r in receipts if r["status"] == "completed"]
     producers = {
         ref["artifact_id"]: r["plan_id"]
-        for r in completed for ref in r["outputs"].values()
+        for r in completed
+        for ref in r["outputs"].values()
     }
     chained = set()
     for receipt in completed:
@@ -500,18 +501,24 @@ def _completable_aim_rows(ctx, db, sid, flow, state):
         hold.get("status") == "open" for hold in review["holds"].values()
     ):
         return None
-    if _has_table(db, "mcp_holds") and db.execute(
-        "SELECT 1 FROM mcp_holds WHERE session_id=? "
-        "AND status IN ('pending','flagged') LIMIT 1",
-        (sid,),
-    ).fetchone():
+    if (
+        _has_table(db, "mcp_holds")
+        and db.execute(
+            "SELECT 1 FROM mcp_holds WHERE session_id=? "
+            "AND status IN ('pending','flagged') LIMIT 1",
+            (sid,),
+        ).fetchone()
+    ):
         return None
     placeholders = ",".join("?" for _ in _ACTIVE_RUN_STATES)
-    if _has_table(db, "scientific_daemon_runs") and db.execute(
-        f"SELECT 1 FROM scientific_daemon_runs WHERE session_id=? "
-        f"AND status IN ({placeholders}) LIMIT 1",
-        (sid, *_ACTIVE_RUN_STATES),
-    ).fetchone():
+    if (
+        _has_table(db, "scientific_daemon_runs")
+        and db.execute(
+            f"SELECT 1 FROM scientific_daemon_runs WHERE session_id=? "
+            f"AND status IN ({placeholders}) LIMIT 1",
+            (sid, *_ACTIVE_RUN_STATES),
+        ).fetchone()
+    ):
         return None
     if flow._pending(db, state):
         return None

@@ -84,10 +84,7 @@ def _is_raw_matrix(record, names, *, chart_type=None):
         and _published_port(record, "plot_sidecar")
     ):
         return False
-    if (
-        record.get("producer_step_id")
-        and isinstance(chart_type, str)
-    ):
+    if record.get("producer_step_id") and isinstance(chart_type, str):
         from devbench.analysis.sidecar_charts import (
             _ABUNDANCE,
             _ADJUSTED_P,

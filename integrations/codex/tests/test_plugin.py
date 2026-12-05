@@ -426,10 +426,14 @@ def test_configured_server_round_trips_over_real_stdio(paths, portable):
     inputs, workspace, output = paths
     options = ["--auto-approve-tier2-public"] if portable else []
     _cli(
-        "--python", sys.executable,
-        "--input-root", inputs,
-        "--workspace", workspace,
-        "--output", output,
+        "--python",
+        sys.executable,
+        "--input-root",
+        inputs,
+        "--workspace",
+        workspace,
+        "--output",
+        output,
         *options,
     )
     manifest = "mcp.json" if portable else ".mcp.json"

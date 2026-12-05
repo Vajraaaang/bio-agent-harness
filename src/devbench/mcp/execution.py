@@ -230,8 +230,7 @@ def _render_exploratory_figures(outputs, files, sidecar_ports, rid, plan, tables
                 error_code="scientific_refusal",
                 failure_kind="output_contract_violation",
                 summary=(
-                    "Host figure rendering failed for exploratory plot sidecar: "
-                    f"{exc}"
+                    f"Host figure rendering failed for exploratory plot sidecar: {exc}"
                 ),
                 remediation=(
                     "Verify plot_sidecar.json columns, chart_type, and finite "
@@ -256,8 +255,8 @@ def _script(ctx, jobs, rid, plan, bindings, directory):
         if spec["kind"] == "figure"
     }
     unpaired_sidecars = []
-    exploratory = (
-        plan.get("epistemic_purpose") == "exploratory" or plan.get("exploratory_only")
+    exploratory = plan.get("epistemic_purpose") == "exploratory" or plan.get(
+        "exploratory_only"
     )
     for port, spec in files.items():
         verify_withheld_statistics(spec["path"], spec["format"])
@@ -317,9 +316,7 @@ def _matrix(ctx, jobs, rid, plan, bindings, directory):
                 ),
             ),
         )
-    limits = [
-        "Biological replication requires evidence beyond matrix dimensions."
-    ]
+    limits = ["Biological replication requires evidence beyond matrix dimensions."]
     from .kernel_figures import emit_kernel_figure_artifacts
 
     files, tables = emit_kernel_figure_artifacts(
@@ -419,9 +416,7 @@ def _collect(directory, files, prefix):
                         f"Output '{port}' is non-regular, hardlinked, or exceeds "
                         "the 64 MiB per-file limit."
                     ),
-                    remediation=(
-                        "Write regular output files under 64 MiB per file."
-                    ),
+                    remediation=("Write regular output files under 64 MiB per file."),
                 ),
             )
         sha = hash_bounded_file(path, _MAX_FILE)

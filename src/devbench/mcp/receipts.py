@@ -83,11 +83,7 @@ def _terminal_receipt(row, lane):
             if isinstance(summary, str) and summary:
                 receipt["limitations"].append(summary)
             remediation = diag.get("remediation")
-            if (
-                isinstance(remediation, str)
-                and remediation
-                and remediation != summary
-            ):
+            if isinstance(remediation, str) and remediation and remediation != summary:
                 receipt["limitations"].append(remediation)
     receipt["replay_bundle_sha256"] = digest(
         {
@@ -660,8 +656,9 @@ def _encode_figure_preview(ctx, db, sid, figure_artifacts, *, max_bytes=20_000):
                             resized.quantize(colors=256) if quantize else resized
                         )
                         buf = io.BytesIO()
-                        candidate.save(buf, format="PNG", optimize=True,
-                                       compress_level=9)
+                        candidate.save(
+                            buf, format="PNG", optimize=True, compress_level=9
+                        )
                         encoded = buf.getvalue()
                         if len(encoded) <= max_bytes:
                             png_bytes = encoded
@@ -789,7 +786,6 @@ def _selected_figure_preview(ctx, db, data, args, receipt_sha, index, limit):
     return full if _receipt_bytes(full) <= limit else preview
 
 
-
 def _output_page(data, offset, page_size, limit):
     outputs = sorted(data["outputs"].items())
     if type(offset) is not int or not 0 <= offset <= len(outputs):
@@ -812,7 +808,7 @@ def _output_page(data, offset, page_size, limit):
             return data
         if len(page) < 2:
             raise OperationBlocked("resource_quota_exceeded")
-        page = page[:max(1, len(page) // 2)]
+        page = page[: max(1, len(page) // 2)]
 
 
 def _fit_receipt_payload(ctx, db, data, args, receipt_sha):
@@ -824,8 +820,10 @@ def _fit_receipt_payload(ctx, db, data, args, receipt_sha):
         if args.get("include_figure_preview"):
             raise OperationBlocked("invalid_request")
         return _output_page(
-            _compact_receipt(data, receipt_sha), args.get("output_offset", 0),
-            args.get("output_limit", 16), limit,
+            _compact_receipt(data, receipt_sha),
+            args.get("output_offset", 0),
+            args.get("output_limit", 16),
+            limit,
         )
     if index is not None:
         return _selected_figure_preview(ctx, db, data, args, receipt_sha, index, limit)

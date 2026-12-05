@@ -297,8 +297,7 @@ def _figure_step_prefix(receipt, pair):
     if len(fig_ports) == 1 and "." in fig_ports[0]:
         step_prefix = fig_ports[0].rsplit(".", 1)[0] + "."
         if any(
-            port.startswith(step_prefix) and port != fig_ports[0]
-            for port in outputs
+            port.startswith(step_prefix) and port != fig_ports[0] for port in outputs
         ):
             return step_prefix
     return None
@@ -316,60 +315,30 @@ def _table_matches_step(outputs, step_prefix, table_ref):
     )
 
 
-def resolve_figure_table(receipt, pair=None, primary=None):
-    if (
-        receipt.get("execution_lane") == "tier2_exploratory"
-        and pair is not None
-        and isinstance(pair.get("sidecar"), dict)
-    ):
-        return pair["sidecar"]
-    outputs = receipt.get("outputs") or {}
-    step_prefix = _figure_step_prefix(receipt, pair) if pair is not None else None
-    if step_prefix is not None:
-        if primary is not None and _table_matches_step(outputs, step_prefix, primary):
-            return primary
-        for name in ("statistics", "result", "custody", "summary"):
-            ref = outputs.get(step_prefix + name)
-            if isinstance(ref, dict) and ref.get("kind") == "table":
-                return ref
-        candidates = [
-            ref
-            for port, ref in outputs.items()
-            if port.startswith(step_prefix)
-            and isinstance(ref, dict)
-            and ref.get("kind") == "table"
-            and port[len(step_prefix) :]
-            not in {
-                "render_report",
-                "figure_report",
-                "replay",
-                "probes",
-                "plot_sidecar",
-            }
-            and not port.endswith("_render_report")
-        ]
-        if len(candidates) == 1:
-            return candidates[0]
-        if pair is not None and isinstance(pair.get("sidecar"), dict):
-            return pair["sidecar"]
-        return None
-    if primary is not None:
-        return primary
-    for port in ("statistics", "result", "custody", "summary"):
-        ref = outputs.get(port)
+_EXCLUDED_TABLE_PORTS = frozenset(
+    {"render_report", "figure_report", "replay", "probes", "plot_sidecar"}
+)
+
+
+def _resolve_scoped_table(outputs, *, step_prefix: str = ""):
+    for name in ("statistics", "result", "custody", "summary"):
+        ref = outputs.get(step_prefix + name)
         if isinstance(ref, dict) and ref.get("kind") == "table":
             return ref
-    candidates = [
-        ref
-        for port, ref in outputs.items()
-        if isinstance(ref, dict)
-        and ref.get("kind") == "table"
-        and port.rsplit(".", 1)[-1]
-        not in {"render_report", "figure_report", "replay", "probes", "plot_sidecar"}
-        and not port.endswith("_render_report")
-    ]
-    if len(candidates) == 1:
-        return candidates[0]
+    candidates = []
+    for port, ref in outputs.items():
+        if step_prefix and not port.startswith(step_prefix):
+            continue
+        if not (isinstance(ref, dict) and ref.get("kind") == "table"):
+            continue
+        tail = port[len(step_prefix) :] if step_prefix else port.rsplit(".", 1)[-1]
+        if tail in _EXCLUDED_TABLE_PORTS or port.endswith("_render_report"):
+            continue
+        candidates.append(ref)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _pair_sidecar(receipt, pair):
     if pair is not None and isinstance(pair.get("sidecar"), dict):
         return pair["sidecar"]
     for item in receipt.get("figure_artifacts") or ():
@@ -377,6 +346,27 @@ def resolve_figure_table(receipt, pair=None, primary=None):
         if isinstance(sidecar, dict):
             return sidecar
     return None
+
+
+def resolve_figure_table(receipt, pair=None, primary=None):
+    pair_sidecar = pair.get("sidecar") if isinstance(pair, dict) else None
+    if receipt.get("execution_lane") == "tier2_exploratory" and isinstance(
+        pair_sidecar, dict
+    ):
+        return pair_sidecar
+    outputs = receipt.get("outputs") or {}
+    step_prefix = _figure_step_prefix(receipt, pair) if pair is not None else None
+    if step_prefix is not None:
+        if primary is not None and _table_matches_step(outputs, step_prefix, primary):
+            return primary
+        resolved = _resolve_scoped_table(outputs, step_prefix=step_prefix)
+        if resolved is not None:
+            return resolved
+        return pair_sidecar if isinstance(pair_sidecar, dict) else None
+    if primary is not None:
+        return primary
+    resolved = _resolve_scoped_table(outputs)
+    return resolved if resolved is not None else _pair_sidecar(receipt, pair)
 
 
 def figure_render_report(receipt, pair):
@@ -418,7 +408,8 @@ def figure_producer_lanes(plan):
         return {}
     return {
         f"{i}-{step.get('step_key', 'root')}": (
-            "tier2_exploratory" if step["plan_kind"] == "tier2_exploratory_code"
+            "tier2_exploratory"
+            if step["plan_kind"] == "tier2_exploratory_code"
             else "tier1_curated"
         )
         for i in range(len(variants))
@@ -476,8 +467,10 @@ def rendered_source_table(receipt, pair, source_sha):
         return preferred
     prefix = _figure_step_prefix(receipt, pair) or ""
     matches = [
-        ref for port, ref in receipt["outputs"].items()
-        if port.startswith(prefix) and ref["kind"] == "table"
+        ref
+        for port, ref in receipt["outputs"].items()
+        if port.startswith(prefix)
+        and ref["kind"] == "table"
         and ref["sha256"] == source_sha
     ]
     return matches[0] if len(matches) == 1 else None
@@ -510,11 +503,75 @@ def _render_report(ctx, db, receipt, pair):
     return report, plot_doc
 
 
+def _parquet_sidecar_matches(ctx, db, sid, table_ref, columns, sidecar_rows) -> bool:
+    from devbench.platform.plugin_jobs import canonical
+
+    from .intake import verify_artifact_file
+
+    # Replay the sidecar's declared columns against the actual retained result table.
+    record = ctx.artifact(sid, table_ref["artifact_id"], table_ref["sha256"], db)
+    with verify_artifact_file(ctx, record, allow_private=ctx.offline_only) as stream:
+        pf = pq.ParquetFile(
+            stream,
+            thrift_string_size_limit=65536,
+            thrift_container_size_limit=16384,
+            arrow_extensions_enabled=False,
+        )
+        if not set(columns) <= set(pf.schema_arrow.names):
+            return False
+        batch = next(pf.iter_batches(batch_size=4096, columns=columns), None)
+        expected = (
+            [
+                [
+                    None if isinstance(v, float) and not math.isfinite(v) else v
+                    for v in (r[c] for c in columns)
+                ]
+                for r in batch.to_pylist()
+            ]
+            if batch
+            else []
+        )
+        return bool(expected) and canonical(expected) == canonical(sidecar_rows)
+
+
+def _json_sidecar_matches(ctx, db, sid, table_ref, columns, data) -> bool:
+    from devbench.platform.plugin_jobs import canonical
+
+    from .plot_sidecars import validate_plot_sidecar_json
+
+    try:
+        validate_plot_sidecar_json(data)
+    except OperationBlocked as exc:
+        raise ValueError("Invalid plot_sidecar payload") from exc
+    table_raw = read_output(ctx, db, sid, table_ref)
+    if table_ref["format"] != "json":
+        return True
+    doc = decode_receipt_json(table_raw)
+    if not isinstance(doc, dict):
+        return True
+    for key in ("rows", "results", "effects"):
+        items = doc.get(key)
+        if (
+            isinstance(items, list)
+            and items
+            and isinstance(items[0], dict)
+            and set(columns) <= set(items[0])
+        ):
+            expected = [[r.get(c) for c in columns] for r in items[:4096]]
+            return bool(expected) and canonical(expected) == canonical(data["rows"])
+    return True
+
+
+def _sidecar_matches_source(ctx, db, sid, table_ref, columns, data) -> bool:
+    if table_ref["format"] == "parquet":
+        return _parquet_sidecar_matches(ctx, db, sid, table_ref, columns, data["rows"])
+    return _json_sidecar_matches(ctx, db, sid, table_ref, columns, data)
+
+
 def _figure_pair(ctx, db, receipt, pair, table_ref):
     import io
 
     from devbench.platform.adaptive_workflow_state import ArtifactVersion
-    from devbench.platform.plugin_jobs import canonical
 
     sid = receipt["session_id"]
     image, side = pair["artifact"], pair["sidecar"]
@@ -530,59 +587,7 @@ def _figure_pair(ctx, db, receipt, pair, table_ref):
         )
     if table_ref is None or table_ref["sha256"] != plot.get("source_table_sha256"):
         raise ValueError("Figure lacks its attested numerical source table")
-    if table_ref["format"] == "parquet":
-        # Replay the sidecar's declared columns against the actual retained result table.
-        record = ctx.artifact(sid, table_ref["artifact_id"], table_ref["sha256"], db)
-        from .intake import verify_artifact_file
-
-        with verify_artifact_file(ctx, record, allow_private=ctx.offline_only) as stream:
-            pf = pq.ParquetFile(
-                stream,
-                thrift_string_size_limit=65536,
-                thrift_container_size_limit=16384,
-                arrow_extensions_enabled=False,
-            )
-            if set(columns) <= set(pf.schema_arrow.names):
-                batch = next(pf.iter_batches(batch_size=4096, columns=columns), None)
-                expected = (
-                    [
-                        [
-                            None if isinstance(v, float) and not math.isfinite(v) else v
-                            for v in (r[c] for c in columns)
-                        ]
-                        for r in batch.to_pylist()
-                    ]
-                    if batch
-                    else []
-                )
-                equal = bool(expected) and canonical(expected) == canonical(data["rows"])
-            else:
-                equal = False
-    else:
-        from .plot_sidecars import validate_plot_sidecar_json
-
-        try:
-            validate_plot_sidecar_json(data)
-        except OperationBlocked as exc:
-            raise ValueError("Invalid plot_sidecar payload") from exc
-        table_raw = read_output(ctx, db, sid, table_ref)
-        equal = True
-        if table_ref["format"] == "json":
-            doc = decode_receipt_json(table_raw)
-            if isinstance(doc, dict):
-                for key in ("rows", "results", "effects"):
-                    items = doc.get(key)
-                    if (
-                        isinstance(items, list)
-                        and items
-                        and isinstance(items[0], dict)
-                        and set(columns) <= set(items[0])
-                    ):
-                        expected = [[r.get(c) for c in columns] for r in items[:4096]]
-                        equal = bool(expected) and canonical(expected) == canonical(
-                            data["rows"]
-                        )
-                        break
+    equal = _sidecar_matches_source(ctx, db, sid, table_ref, columns, data)
     blobs = {
         image["sha256"]: image_raw,
         side["sha256"]: side_raw,
@@ -635,9 +640,9 @@ def figures(ctx, db, receipt, table_ref=None):
                 art = ctx.artifact(sid, image["artifact_id"], image["sha256"], db)
                 sidecar = pair.get("sidecar")
                 sidecar_path = (
-                    ctx.artifact(
-                        sid, sidecar["artifact_id"], sidecar["sha256"], db
-                    )["path"]
+                    ctx.artifact(sid, sidecar["artifact_id"], sidecar["sha256"], db)[
+                        "path"
+                    ]
                     if isinstance(sidecar, dict) and "artifact_id" in sidecar
                     else None
                 )
@@ -650,7 +655,14 @@ def figures(ctx, db, receipt, table_ref=None):
                     pair=pair,
                 )
             pairs.append(_figure_pair(ctx, db, scope, pair, resolved))
-        except (KeyError, ValueError, TypeError, StopIteration, OSError, pa.ArrowException):
+        except (
+            KeyError,
+            ValueError,
+            TypeError,
+            StopIteration,
+            OSError,
+            pa.ArrowException,
+        ):
             pairs.append({})  # Unverifiable rendering is itself a veto.
     return pairs
 

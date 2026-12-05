@@ -242,7 +242,8 @@ def main(argv=None):
     parser.add_argument("--mounted-image-id")
     parser.add_argument("--allow-external-input-files", action="store_true")
     parser.add_argument(
-        "--auto-approve-tier2-public", action="store_true",
+        "--auto-approve-tier2-public",
+        action="store_true",
         help="Require the operator's public Tier 2 policy when starting or attaching.",
     )
     parser.add_argument(
@@ -262,11 +263,13 @@ def main(argv=None):
             allow_external_input_files=args.allow_external_input_files,
             **(
                 {"auto_approve_tier2_public": True}
-                if args.auto_approve_tier2_public else {}
+                if args.auto_approve_tier2_public
+                else {}
             ),
             **(
                 {"literature_provider": args.literature_provider}
-                if args.literature_provider else {}
+                if args.literature_provider
+                else {}
             ),
         )
     except (OSError, ValueError, RuntimeError):

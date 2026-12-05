@@ -321,9 +321,7 @@ def _start_bounded(
             )
             never_started = (not observed["Running"]) and _state_never_started(observed)
             waiting_for_start = (
-                never_started
-                and attach_proc is not None
-                and attach_proc.poll() is None
+                never_started and attach_proc is not None and attach_proc.poll() is None
             )
             if not observed["Running"] and not waiting_for_start:
                 attach_rc, stderr_text = _collect_stderr(
@@ -417,9 +415,7 @@ def isolated(jobs, plan, stage, *, rid=None):
             },
         )
     limits = {
-        k: v
-        for k, v in (plan.get("resource_override") or {}).items()
-        if v is not None
+        k: v for k, v in (plan.get("resource_override") or {}).items() if v is not None
     }
     curated = plan.get("_curated_diagnostic", False)
     scientific = (
@@ -460,9 +456,7 @@ def isolated(jobs, plan, stage, *, rid=None):
             if allocated_mb is not None and allocated_mb >= 256:
                 effective_mb = max(effective_mb, allocated_mb)
             if isinstance(engine_mb, int) and engine_mb > 0:
-                usable = min(
-                    engine_mb, max(512, (int(engine_mb * 0.80) // 256) * 256)
-                )
+                usable = min(engine_mb, max(512, (int(engine_mb * 0.80) // 256) * 256))
                 effective_mb = min(effective_mb, usable)
         limits["memory_mb"] = effective_mb
     memory_limit_mb = limits.get("memory_mb", base_memory_mb)

@@ -352,7 +352,9 @@ def _outcome(directory, name, params, request, files):
                     for row in sorted(
                         fitted,
                         key=lambda row: (
-                            row["q_value"], row["p_value"], row["gene_id"]
+                            row["q_value"],
+                            row["p_value"],
+                            row["gene_id"],
                         ),
                     )[:5]
                 ],

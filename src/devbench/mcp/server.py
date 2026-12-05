@@ -142,8 +142,9 @@ def _packet(data, error=False):
     prefix = "data:image/png;base64,"
     if not error and isinstance(preview, str) and preview.startswith(prefix):
         content.append(
-            mt.ImageContent(type="image", mimeType="image/png",
-                            data=preview[len(prefix):])
+            mt.ImageContent(
+                type="image", mimeType="image/png", data=preview[len(prefix) :]
+            )
         )
     return mt.CallToolResult(isError=error, structuredContent=data, content=content)
 
@@ -207,10 +208,11 @@ def _invalid(error):
 def _category(error):
     if isinstance(error, OperationBlocked):
         reason = error.state
-        if (
-            reason in {"ledger_busy", "container_oom_killed", "container_timeout"}
-            or reason.endswith("_budget_extension_required")
-        ):
+        if reason in {
+            "ledger_busy",
+            "container_oom_killed",
+            "container_timeout",
+        } or reason.endswith("_budget_extension_required"):
             return "resource_quota_exceeded"
         if reason in CATEGORIES["enum"]:
             return reason

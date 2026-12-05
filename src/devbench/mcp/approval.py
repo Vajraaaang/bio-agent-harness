@@ -277,7 +277,10 @@ def prepare_auto_grant(jobs, plan, sha, policy_sha):
 
     with ExitStack() as probes:
         return auto_grant(
-            jobs, plan, sha, policy_sha,
+            jobs,
+            plan,
+            sha,
+            policy_sha,
             lambda store, unit: probes.enter_context(inspect_isolation(store, unit)),
         )
 
