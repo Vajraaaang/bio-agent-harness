@@ -2325,6 +2325,70 @@ def test_fastq_prelaunch_interrupt_requires_affirmative_custody(
                 probe.wait(timeout=5)
 
 
+def test_stop_group_handles_zombie_and_reaped_leader_without_signaling_reused_pid(
+    monkeypatch,
+):
+    from devbench.daemon import supervisor
+
+    row = {"pid": 4242, "create_time": 1234.5, "stage_json": "{}"}
+    signals = []
+    monkeypatch.setattr(supervisor.os, "getpgid", lambda pid: pid)
+    monkeypatch.setattr(supervisor.os, "getsid", lambda pid: pid)
+    monkeypatch.setattr(
+        supervisor.os, "killpg", lambda pid, sig: signals.append((pid, sig))
+    )
+
+    class _Proc:
+        def __init__(self, pid, created, status):
+            self.pid = pid
+            self._created = created
+            self._status = status
+
+        def create_time(self):
+            return self._created
+
+        def status(self):
+            return self._status
+
+    # 1. Birth-time-matched STATUS_ZOMBIE leader whose PGID clears once reaped -> True.
+    zombie_exists = iter([True, False, False])
+    monkeypatch.setattr(
+        supervisor.psutil,
+        "Process",
+        lambda pid: _Proc(pid, 1234.5, supervisor.psutil.STATUS_ZOMBIE),
+    )
+    monkeypatch.setattr(
+        supervisor, "_group_exists", lambda _pid: next(zombie_exists, False)
+    )
+    assert supervisor._stop_group(row, 0.2) is True
+    assert signals == [(4242, supervisor.signal.SIGTERM)]
+
+    # 2. Leader reaped between first _group_exists and _group_bound -> True when gone.
+    signals.clear()
+    reaped_exists = iter([True, False])
+
+    def missing(_pid):
+        raise psutil.NoSuchProcess(4242)
+
+    monkeypatch.setattr(supervisor.psutil, "Process", missing)
+    monkeypatch.setattr(
+        supervisor, "_group_exists", lambda _pid: next(reaped_exists, False)
+    )
+    assert supervisor._stop_group(row, 0.2) is True
+    assert signals == []
+
+    # 3. Reused PID (create_time mismatch) with live PGID -> False, never signaled.
+    signals.clear()
+    monkeypatch.setattr(
+        supervisor.psutil,
+        "Process",
+        lambda pid: _Proc(pid, 9999.0, supervisor.psutil.STATUS_RUNNING),
+    )
+    monkeypatch.setattr(supervisor, "_group_exists", lambda _pid: True)
+    assert supervisor._stop_group(row, 0.2) is False
+    assert signals == []
+
+
 @pytest.mark.parametrize(("quant_only", "cpus"), [(True, 1), (False, 2)])
 def test_multiday_profile_reaches_reviewed_fastq_resource_admission(
     workspace_tmp_path,

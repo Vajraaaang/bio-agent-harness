@@ -265,14 +265,17 @@ def _group_exists(pid):
     return True
 
 
-def _group_bound(row):
-    process = _process(row)
+def _group_bound(row, *, allow_zombie=False):
+    if row["pid"] is None or row["create_time"] is None:
+        return False
     try:
-        return (
-            process is not None
-            and os.getpgid(process.pid) == os.getsid(process.pid) == process.pid
-        )
-    except ProcessLookupError:
+        process = psutil.Process(row["pid"])
+        if process.create_time() != row["create_time"]:
+            return False
+        if not allow_zombie and process.status() == psutil.STATUS_ZOMBIE:
+            return False
+        return os.getpgid(process.pid) == os.getsid(process.pid) == process.pid
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ProcessLookupError):
         return False
 
 
@@ -348,8 +351,8 @@ def _stop_group(row, grace):
         return False
     if not _group_exists(pid):
         return True
-    if not (_group_bound(row) or _owned_group_member(row)):
-        return False
+    if not (_group_bound(row, allow_zombie=True) or _owned_group_member(row)):
+        return not _group_exists(pid)
     with suppress(ProcessLookupError):
         os.killpg(pid, signal.SIGTERM)
     for sig, seconds in ((None, grace), (signal.SIGKILL, 5)):
