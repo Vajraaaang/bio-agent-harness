@@ -1701,8 +1701,8 @@ for (const stage of stages) {
 }
 const config = {
   responsive: true, displaylogo: false, displayModeBar: true, scrollZoom: false,
-  modeBarButtonsToRemove: ['lasso2d', 'select2d'],
-  toImageButtonOptions: {format: 'png', scale: 2},
+  showSendToCloud: false,
+  modeBarButtonsToRemove: ['lasso2d', 'select2d', 'toImage', 'sendChartToCloud'],
 };
 function report(type, extra) { window.parent.postMessage(Object.assign({type}, extra || {}), '*'); }
 function failure() {
@@ -1747,7 +1747,7 @@ def render_plotly_frame(figure: dict[str, Any], theme: str) -> tuple[bytes, str]
 <style nonce="{nonce}">
 :root{{--ink:#1c1c1e;--paper:#fff;--grid:#ddd;color-scheme:light}}
 :root[data-theme=dark]{{--ink:#ececf0;--paper:#1e1e1e;--grid:#444;color-scheme:dark}}
-body{{margin:0;background:var(--paper);color:var(--ink);font:13px/1.4 system-ui,-apple-system,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:hidden}}
+body{{margin:0;background:var(--paper);color:var(--ink);font:13px/1.4 system-ui,-apple-system,sans-serif;height:100vh;display:flex;flex-direction:column;overflow:auto}}
 #stage-control{{padding:6px 12px;background:var(--paper);border-bottom:1px solid var(--grid);flex:none}}
 #stage-control[hidden]{{display:none}}
 select{{font:inherit;margin-inline-start:6px}}

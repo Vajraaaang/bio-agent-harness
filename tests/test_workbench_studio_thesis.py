@@ -365,6 +365,35 @@ def test_composed_studio_uses_no_html_assignment_or_external_style_urls():
     assert styles and all("https://" not in style for style in styles)
 
 
+def test_tab_switching_caches_panes_and_avoids_full_canvas_view_transitions():
+    page = workbench_ui.render_page("studio-verification")
+    script, = re.findall(r"<script\b[^>]*>(.*?)</script>", page, re.S)
+    styles = "\n".join(re.findall(r"<style\b[^>]*>(.*?)</style>", page, re.S))
+    assert "studioTabCache" in script
+    assert "clearStudioTabCache" in script
+    assert "el('canvas-'+name).onclick=()=>showCanvas(name);" in script
+    assert "withViewTransition(()=>showCanvas(name)" not in script
+    assert ".studio-tab-pane[data-tab-inactive=true]" in styles
+    assert "content-visibility: hidden" in styles
+    assert "@supports not (content-visibility: hidden)" in styles
+    assert "#canvas-tabs button.secondary[aria-selected=true] {\n  background: transparent; color: var(--studio-active); font-weight: 500;" in styles
+    assert "#canvas-tabs button.secondary[aria-selected=true] {\n  color: var(--ink);\n  font-weight: 500;" in styles
+    assert "anchor(self-start)" in styles
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is not None:
+        check = subprocess.run(
+            [node, "-e", "new Function(require('fs').readFileSync(0, 'utf8'));"],
+            input=script,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert check.returncode == 0, check.stderr
+
+
 def test_studio_presents_retained_comparison_on_its_session_tabs():
     _run(r"""
 const title = 'Matched developmental stages';

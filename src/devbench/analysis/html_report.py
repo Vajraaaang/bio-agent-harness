@@ -342,7 +342,8 @@ def write_interactive_figures(store,conditions,output,*,batch_key,include_kde=Tr
         '<div id="devbench-embedding"></div><div id="devbench-QC"></div><div id="devbench-confidence"></div><div id="devbench-qc_distributions"></div>'
         '<script>(function(){const figures=JSON.parse(document.getElementById("devbench-plot-data").textContent);'
         'for(const [key,fig] of Object.entries(figures)){Plotly.newPlot("devbench-"+key,fig.data,fig.layout,'
-        '{responsive:true,displaylogo:false});}})();</script></section>')
+        '{responsive:true,displaylogo:false,showSendToCloud:false,'
+        'modeBarButtonsToRemove:["toImage","sendChartToCloud"]});}})();</script></section>')
     (output/'interactive.html').write_text(fragment)
     return {'plots':list(figures),'input_cells':len(qc),'embedding_cells':{k:len(v) for k,v in tables.items()},
             'subsampling':False,'plotly_javascript':'embedded_inline'}

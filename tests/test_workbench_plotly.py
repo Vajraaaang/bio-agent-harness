@@ -24,9 +24,16 @@ def test_motor_umap_preserves_coordinates_and_stage_labels():
     assert all(figure["layout"][axis]["constrain"] == "domain"
                for axis in ("xaxis", "yaxis"))
     html, nonce = render_plotly_frame(figure, "dark")
+    style_block = html.split(b"<style", 1)[1].split(b"</style>", 1)[0]
     assert b'<select id="stage-filter"' in html
     assert b"studio-plotly-ready" in html
     assert b"studio-plotly-error" in html
+    assert b"overflow:auto" in style_block
+    assert b"overflow:hidden" not in style_block
+    frame_script = html.rsplit(b"<script ", 1)[1]
+    assert b"showSendToCloud: false" in frame_script
+    assert b"modeBarButtonsToRemove: ['lasso2d', 'select2d', 'toImage', 'sendChartToCloud']" in frame_script
+    assert b"toImageButtonOptions" not in frame_script
     assert f'nonce="{nonce}"'.encode() in html
     assert b'src="http' not in html
 

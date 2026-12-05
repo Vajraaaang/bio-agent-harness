@@ -741,6 +741,8 @@ def test_standalone_html_report_runs_offline_without_plotly_pkg(tmp_path: Path) 
 
     html_text = (out_dir / "interactive.html").read_text(encoding="utf-8")
     assert "Plotly.newPlot" in html_text
+    assert "showSendToCloud:false" in html_text
+    assert 'modeBarButtonsToRemove:["toImage","sendChartToCloud"]' in html_text
     assert "devbench-plot-data" in html_text
     parser = _RemoteAssetParser()
     parser.feed(html_text)

@@ -1085,6 +1085,7 @@ def _verify_v2_package_root(
 def _package_original_inputs(
     manifest: dict[str, Any], inventory_doc: dict[str, Any] | None
 ) -> list[Any]:
+    observed_names_by_sha: dict[str, str] = {}
     if isinstance(inventory_doc, dict):
         registered = inventory_doc.get("registered_inputs")
         if isinstance(registered, list) and registered:
@@ -1110,11 +1111,41 @@ def _package_original_inputs(
                     }
                 )
             return result
+        observed = inventory_doc.get("observed")
+        if isinstance(observed, list) and observed:
+            obs_result: list[dict[str, Any]] = []
+            for row in observed[:64]:
+                if not isinstance(row, dict) or row.get("run_id") is not None:
+                    continue
+                art = row.get("artifact") if isinstance(row.get("artifact"), dict) else {}
+                prov = row.get("provenance") if isinstance(row.get("provenance"), dict) else {}
+                prov_in = prov.get("input") if isinstance(prov.get("input"), dict) else {}
+                sha = art.get("sha256") or row.get("source_sha256")
+                basename = _basename(prov_in.get("path"))
+                if isinstance(sha, str) and basename:
+                    observed_names_by_sha[sha] = basename
+                aid = row.get("artifact_id") or art.get("artifact_id")
+                obs_result.append(
+                    {
+                        "artifact_id": aid,
+                        "name": basename or aid,
+                        "sha256": sha,
+                        "file_kind": prov_in.get("file_kind") or art.get("kind"),
+                        "representation_class": art.get("representation_class"),
+                        "classification": prov_in.get("data_classification") or "public",
+                        "size_bytes": art.get("size_bytes"),
+                    }
+                )
+                if len(obs_result) >= 32:
+                    break
+            if obs_result:
+                return obs_result
     external = manifest.get("external_large_artifacts")
     if isinstance(external, list) and external:
         return [
             {
                 "version_id": item.get("version_id"),
+                "name": observed_names_by_sha.get(item.get("sha256"), "") or None,
                 "sha256": item.get("sha256"),
                 "representation_class": item.get("representation_class"),
             }
@@ -1165,6 +1196,12 @@ def _verify_single_v2_package(
                         title = _figure_title(side_doc, "")
                         if title:
                             updated["title"] = title
+                        updated["epistemic_status"] = str(
+                            side_doc.get("epistemic_status") or "exploratory"
+                        )
+                        updated["evidence_level"] = str(
+                            side_doc.get("evidence_level") or "L1"
+                        )
                         if allow_plotly and sidecar_plotly_figure(side_doc) is not None:
                             updated["plotly_path"] = (
                                 f"/api/scientific/adaptive/{sid}/package/{root_sha}/figure/"
@@ -1227,6 +1264,7 @@ def _verify_single_v2_package(
         "package_id": root_sha,
         "root_sha256": root_sha,
         "outcome": manifest.get("outcome", "partial"),
+        "claim_tier": (manifest.get("claim_summary") or {}).get("highest_claim_tier"),
         "created_at": datetime.fromtimestamp(resolved.stat().st_mtime, UTC).isoformat(),
         "summary_md": _package_preview_member(resolved, files, "summary.md"),
         **report,

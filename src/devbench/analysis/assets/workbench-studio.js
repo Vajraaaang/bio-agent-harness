@@ -186,9 +186,19 @@
         : record.delivery_status === 'verified' ? 'Verified' : record.delivery_status;
       const producerText = scientificTermLabel(record.step_id);
       const representationText = scientificTermLabel(record.representation);
-      const epistemicText = record.epistemic_status && record.evidence_level
-        ? `${humanize(record.epistemic_status).replace(/^./, c => c.toUpperCase())} · ${record.evidence_level}`
-        : null;
+      let epistemicText = null;
+      if (record.evidence_level) {
+        const tierText = evidenceTierLabel(record.evidence_level);
+        const statusKey = typeof record.epistemic_status === 'string'
+          ? record.epistemic_status.trim().toLowerCase() : '';
+        if (statusKey && statusKey !== 'exploratory' && statusKey !== 'exploratory_only') {
+          epistemicText = `${sentenceCase(statusKey)} · ${tierText}`;
+        } else {
+          epistemicText = tierText;
+        }
+      } else if (record.epistemic_status) {
+        epistemicText = sentenceCase(record.epistemic_status);
+      }
       const fields = [
         ['Producer', producerText],
         ['Generation', Number.isSafeInteger(record.generation) ? record.generation : null],
@@ -273,6 +283,8 @@
 
   function mountTabIndicator(tabs) {
     if (!root.ResizeObserver || !root.MutationObserver) return;
+    if (root.CSS?.supports?.('position-anchor: --studio-active-tab') &&
+        root.CSS?.supports?.('inset-inline-start: anchor(self-start)')) return;
     const controls = tabs.querySelectorAll('[role=tab]');
     function position() {
       const active = tabs.querySelector('[aria-selected=true]:not([hidden])');
@@ -295,10 +307,11 @@
   }
 
   function revealCanvas(panels) {
-    panels.forEach(panel => panel.classList.remove('studio-canvas-reveal'));
+    const list = (panels || []).filter(Boolean);
+    list.forEach(panel => panel.classList.remove('studio-canvas-reveal'));
     if (root.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
-    for (const panel of panels) {
-      if (panel.hidden) continue;
+    for (const panel of list) {
+      if (panel.hidden || panel.dataset?.tabInactive === 'true') continue;
       // Findings and Evidence can reuse the same panel between selections.
       void panel.offsetWidth;
       panel.classList.add('studio-canvas-reveal');
@@ -530,23 +543,55 @@
     if (Object.hasOwn(scientificTermMap, trimmed)) return scientificTermMap[trimmed];
     return sentenceCase(trimmed);
   }
+  function evidenceTierCode(tier) {
+    if (tier === 'L1_execution_verified' || tier === 'L1') return 'L1';
+    if (tier === 'L2_statistically_calibrated' || tier === 'L2') return 'L2';
+    if (tier === 'L3_scientifically_supported' || tier === 'L3') return 'L3';
+    if (tier === 'L4') return 'L4';
+    return null;
+  }
   function evidenceTierLabel(tier) {
-    if (tier === 'L1_execution_verified' || tier === 'L1') return 'L1 · Execution verified';
-    if (tier === 'L2_statistically_calibrated' || tier === 'L2') return 'L2 · Calibrated';
-    if (tier === 'L3_scientifically_supported' || tier === 'L3') return 'L3 · Independently supported';
+    const code = evidenceTierCode(tier);
+    if (code === 'L1') return 'Exploratory (L1 of 4)';
+    if (code === 'L2') return 'Statistically calibrated (L2 of 4)';
+    if (code === 'L3') return 'Independently replicated (L3 of 4)';
+    if (tier === 'none') return 'Not yet evaluated';
     return sentenceCase(tier || 'Not evaluated');
   }
   function evidenceTierScope(tier) {
-    if (tier === 'L1_execution_verified' || tier === 'L1') {
-      return 'Descriptive & exploratory execution verified (L1): scripts, figures, and tables are cryptographically verified against the input files; confirmatory population or causal claims require biological replication and Gate 1 confirmatory testing (L2/L3).';
+    const code = evidenceTierCode(tier);
+    if (code === 'L1') {
+      return 'Exploratory evidence (L1 of 4): scripts, tables, and figures are verified against the input files. Population-level or causal claims still require independent biological replicates and a prespecified confirmatory analysis (L2/L3).';
     }
-    if (tier === 'L2_statistically_calibrated' || tier === 'L2') {
-      return 'Statistically calibrated within the tested design (L2): quantitative calibration checks passed for the tested regime; independent biological replication (L3) is still required for external generalization.';
+    if (code === 'L2') {
+      return 'Statistically calibrated (L2 of 4): quantitative calibration checks passed for the tested design. External generalization still requires independent biological replication (L3).';
     }
-    if (tier === 'L3_scientifically_supported' || tier === 'L3') {
-      return 'Independently corroborated (L3): supported by independent scientific assessment and biological replication; clinical release remains disabled pending clinical validation.';
+    if (code === 'L3') {
+      return 'Independently replicated (L3 of 4): supported by independent scientific assessment and biological replication. Clinical use remains disabled pending clinical validation (L4).';
     }
-    return 'Execution evidence recorded; independent biological replication and confirmatory validation are required before confirmatory or clinical claims.';
+    return 'Execution evidence recorded; independent biological replication and a prespecified confirmatory analysis are required before confirmatory or clinical claims.';
+  }
+  function evidenceTierLadder(activeTier) {
+    const activeCode = evidenceTierCode(activeTier);
+    const levels = [
+      ['L1', 'L1 · Exploratory (reproducible run)', 'Scripts, tables, and figures ran cleanly and match the verified input files. Supports descriptive and exploratory findings.'],
+      ['L2', 'L2 · Statistically calibrated', 'Prespecified inferential analysis passed statistical calibration and independent design review within the tested cohort.'],
+      ['L3', 'L3 · Independently replicated', 'Findings corroborated by independent biological replication or orthogonal validation.'],
+      ['L4', 'L4 · Clinically validated', 'Qualified clinical validation and approval (permanently disabled in this research studio).'],
+    ];
+    const list = node('ol');
+    list.className = 'studio-tier-list';
+    for (const [code, heading, detail] of levels) {
+      const item = node('li');
+      if (code === activeCode) item.dataset.current = 'true';
+      const title = node('strong', heading + (code === activeCode ? ' (current)' : ''));
+      const desc = node('span', detail);
+      item.append(title, desc);
+      list.append(item);
+    }
+    const ladder = disclosure('About evidence levels (L1–L4)', list);
+    ladder.className += ' studio-tier-legend';
+    return ladder;
   }
   const verifiedTable = table => table && typeof table.caption === 'string' &&
     asList(table.columns).length && asList(table.rows).some(Array.isArray);
@@ -1443,7 +1488,7 @@
         const custody = disclosure('Verification & receipt custody');
         const receiptFacts = [
           ['Run ID', receipt.run_id],
-          ['Claim tier', evidenceTierLabel(receipt.claim_tier || 'L1_execution_verified')],
+          ['Evidence level', evidenceTierLabel(receipt.claim_tier || 'L1_execution_verified')],
         ];
         if (receipt.probability_bounds_status && receipt.probability_bounds_status !== 'not_evaluated') {
           receiptFacts.push(['0 ≤ p ≤ q ≤ 1 check', sentenceCase(receipt.probability_bounds_status)]);
@@ -2031,7 +2076,7 @@
     const sizeBySha = new Map();
     const re = /^-\s+(Observed|Declared|Inferred|Unknowns)\.\s+(\S+)\s+((?:a-|out-)?([0-9a-f]{32,64}))\s+in\s+(\S+)\s+format,\s+(\d+)\s+bytes\b(.*)$/i;
     for (const line of idLines) {
-      const m = re.exec(line.trim());
+      const m = re.exec(unescapeMarkdown(line).trim());
       if (m) {
         const [, kind, role, id, hexDigest, fmt, sizeStr] = m;
         const size = Number(sizeStr);
@@ -2046,20 +2091,6 @@
       } else rawFallback.push(line);
     }
     return {parsedRows, rawFallback, sizeBySha};
-  }
-
-  function renderInventoryDisclosure(idLines, parsed) {
-    const {parsedRows, rawFallback} = parsed || parseInventoryLines(idLines);
-    if (parsedRows.length && !rawFallback.length) {
-      return disclosure(`Data inventory & artifact IDs (${idLines.length})`,
-        tableView(['Record', 'Artifact type', 'Format', 'Size', 'Identifier'], parsedRows, 'Data inventory'));
-    }
-    if (parsedRows.length) {
-      return disclosure(`Data inventory & artifact IDs (${idLines.length})`,
-        tableView(['Record', 'Artifact type', 'Format', 'Size', 'Identifier'], parsedRows, 'Data inventory'),
-        markdown(rawFallback.join('\n')));
-    }
-    return disclosure(`Data inventory & artifact IDs (${idLines.length})`, markdown(idLines.join('\n')));
   }
 
   function normalizeAimOutcomes(pkg, data) {
@@ -2088,7 +2119,8 @@
     const figureCount = entries.reduce((sum, entry) => sum + asList(entry?.figures).length, 0);
     const refCount = asList(pkg.references).filter(ref => citationUrl(ref)).length;
     const aimOutcomes = normalizeAimOutcomes(pkg, data);
-    const topTier = aimOutcomes.map(a => a.claim_tier).find(Boolean)
+    const topTier = (pkg.claim_tier && pkg.claim_tier !== 'none' ? pkg.claim_tier : null)
+      || aimOutcomes.map(a => a.claim_tier).find(Boolean)
       || asList(data.aims).map(a => a.claim_tier).find(Boolean)
       || asList(data.completed).map(r => r.claim_tier).find(Boolean) || 'L1_execution_verified';
     const cpInputs = asList(data.controlPlaneData?.inputs);
@@ -2107,6 +2139,7 @@
       for (const [k, v] of kpiTiles) {
         const tile = node('div');
         tile.className = 'studio-kpi-tile';
+        if (k === 'Evidence level') tile.title = evidenceTierScope(topTier);
         tile.append(node('span', k), node('strong', v));
         strip.append(tile);
       }
@@ -2192,15 +2225,18 @@
         if (sectionHeading === '## Which methods are appropriate, and why?' &&
             trimmed === 'The [versioned methods](methods.md) describe the recorded procedures.') {
           const nextNonEmpty = blockLines.slice(idx + 1).find(line => line.trim());
-          if (!nextNonEmpty || /^##\s+/.test(nextNonEmpty.trim())) {
-            const methodObjectives = asList(data.controlPlaneData?.plans)
-              .filter(p => p.status === 'completed' && typeof p.objective === 'string' && p.objective.trim())
-              .map(p => '- ' + p.objective.trim());
-            if (methodObjectives.length) {
-              out.push(...methodObjectives);
-              continue;
-            }
+          if (nextNonEmpty && !/^##\s+/.test(nextNonEmpty.trim())) {
+            continue;
           }
+          const methodObjectives = asList(data.controlPlaneData?.plans)
+            .filter(p => p.status === 'completed' && typeof p.objective === 'string' && p.objective.trim())
+            .map(p => '- ' + p.objective.trim());
+          if (methodObjectives.length) {
+            out.push(...methodObjectives);
+            continue;
+          }
+          out.push('Recorded analysis procedures are listed under Code and Evidence.');
+          continue;
         }
         if (sectionHeading === '## What happened?' && /^-\s+Aim\s+[a-z0-9_-]+\s+recorded\s+[a-z0-9_\\-]+\.?$/i.test(trimmed)) {
           continue;
@@ -2212,7 +2248,7 @@
         if (conclMatch) {
           const outcomeText = sentenceCase(unescapeMarkdown(conclMatch[1]));
           const tierText = evidenceTierLabel(unescapeMarkdown(conclMatch[2]));
-          out.push(`Outcome: ${outcomeText} · Highest evidence level: ${tierText}.`);
+          out.push(`Outcome: ${outcomeText} — Evidence level: ${tierText}.`);
           continue;
         }
         if (trimmed && !/^\|/.test(trimmed) && !/^#/.test(trimmed) && !/^\d+\./.test(trimmed) && !/^```/.test(trimmed)) {
@@ -2270,7 +2306,17 @@
       if (proseLines.some(line => line.trim())) {
         wrap.append(markdown(proseLines.join('\n')));
       }
-      if (idLines.length) wrap.append(renderInventoryDisclosure(idLines, parsed));
+      if (!cpInputs.length && idLines.length) {
+        const note = node('p', 'Input provenance digests are available in the Evidence tab.');
+        note.className = 'field-note';
+        wrap.append(note);
+        if (options?.navigate) {
+          const actions = node('div');
+          actions.className = 'studio-result-actions';
+          actions.append(button('Inspect in Evidence', () => options.navigate('evidence')));
+          wrap.append(actions);
+        }
+      }
       panel.append(wrap);
     };
 
@@ -2318,7 +2364,7 @@
       }
       const scope = node('p', evidenceTierScope(topTier));
       scope.className = 'studio-conclusions-scope';
-      card.append(scope);
+      card.append(scope, evidenceTierLadder(topTier));
       if (alternatives.length) {
         card.append(node('h4', 'Alternative explanations evaluated'));
         card.append(tableView(
@@ -2438,12 +2484,6 @@
             }
             try { downloadStudioBlob(await options.artifact(png, 'image/png'), filename); }
             catch (error) { options.message?.(error.message || 'Figure download unavailable.', true); }
-          }));
-        }
-        if (digest(ref.image_sha256)) {
-          figActions.append(digestButton('Receipt', ref.image_sha256, {
-            artifact_sha256: ref.image_sha256, step_id: run?.operation || 'tier2_exploratory_code',
-            delivery_status: 'verified', clinical_release_allowed: false,
           }));
         }
         if (figActions.children.length) footerTop.append(figActions);
@@ -2583,7 +2623,7 @@
         button('Inspect in Workflows', () => options.navigate?.('workflows')));
       host.append(diag);
     }
-    if (aims.length) {
+    if (!hasReport && aims.length) {
       const content = node('div');
       for (const aim of aims) {
         const row = node('div');
@@ -2896,14 +2936,6 @@
             catch (error) { options.message?.(error.message || 'Figure download unavailable.', true); }
           }));
         }
-        if (digest(fig.sha256)) {
-          actions.append(digestButton('Figure SHA-256', fig.sha256, {
-            artifact_sha256: fig.sha256, step_id: run.operation, delivery_status: 'verified',
-            epistemic_status: fig.epistemic_status || 'exploratory',
-            evidence_level: fig.evidence_level || 'L1',
-            clinical_release_allowed: false,
-          }));
-        }
         if (actions.children.length) card.append(actions);
         if (verifiedTable(fig.table)) {
           card.append(disclosure('Numeric sidecar',
@@ -3023,7 +3055,226 @@
     }
   }
 
+  function formatRuntimeLabel(runtime) {
+    if (!runtime) return null;
+    if (typeof runtime === 'string') return runtime;
+    if (typeof runtime === 'object') {
+      return runtime.oci_image_digest
+        || [runtime.pool && sentenceCase(runtime.pool),
+          Number.isFinite(runtime.memory_mb) && `${runtime.memory_mb} MiB`,
+          Number.isFinite(runtime.deadline_sec) && `${runtime.deadline_sec}s timeout`].filter(Boolean).join(' · ')
+        || JSON.stringify(runtime);
+    }
+    return String(runtime);
+  }
+
+  function controlPlaneCodeView(host, data, options) {
+    const cpPlansChrono = asList(data.controlPlaneData?.plans).slice().reverse();
+    const pluginPlans = asList(data.plugin.plans);
+    const failedStates = new Set(['failed', 'cancelled', 'interrupted', 'aborted']);
+    const primaryPlans = cpPlansChrono.filter(plan => !failedStates.has(plan?.status));
+    const failedPlans = cpPlansChrono.filter(plan => failedStates.has(plan?.status));
+
+    const renderCodeStep = (plan, stepNumber, openByDefault) => {
+      const pluginPlan = pluginPlans.find(candidate => candidate.plan_id === plan.plan_id);
+      const run = data.runs.find(candidate => candidate.plan_id === plan.plan_id);
+      const titleText = (typeof plan.objective === 'string' && plan.objective.trim())
+        ? plan.objective.trim() : operationLabel(plan.operation || 'Analysis');
+      const code = plan.exploratory_code;
+      const hasScript = Boolean(code && typeof code.source_code === 'string' && code.source_code);
+      const lang = code?.language || 'python';
+      const ext = lang.toLowerCase() === 'r' ? '.R' : '.py';
+      const slug = titleText.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 32) || 'script';
+
+      const entry = disclosure(`Step ${stepNumber}: ${titleText}`);
+      entry.className += ' studio-code-step';
+      entry.open = openByDefault;
+
+      const meta = node('div');
+      meta.className = 'studio-cp-meta';
+      meta.append(pill(plan.status, workflowStatus[plan.status] || sentenceCase(plan.status)));
+      if (hasScript) {
+        meta.append(node('span', sentenceCase(lang)));
+      } else if (plan.kernel?.kernel_id) {
+        meta.append(node('span', 'Curated kernel · ' + sentenceCase(plan.kernel.kernel_id)));
+      }
+      if (plan.status === 'completed' && plan.receipt) {
+        const figCount = asList(plan.receipt.figures).length;
+        const tblCount = asList(plan.receipt.summary_tables).length;
+        const outCount = Object.keys(plan.receipt.outputs || {}).length;
+        const produced = [
+          figCount ? `${figCount} ${figCount === 1 ? 'figure' : 'figures'}` : null,
+          tblCount ? `${tblCount} ${tblCount === 1 ? 'table' : 'tables'}` : null,
+          !figCount && !tblCount && outCount ? `${outCount} verified ${outCount === 1 ? 'output' : 'outputs'}` : null,
+        ].filter(Boolean).join(' · ');
+        if (produced) meta.append(node('span', produced));
+      }
+      entry.append(meta);
+
+      if (failedStates.has(plan.status) && (plan.failure_diagnostics?.summary || plan.error || plan.blocker)) {
+        const err = node('p', plan.failure_diagnostics?.summary || humanize(plan.error || plan.blocker));
+        err.className = 'studio-cp-blocker';
+        entry.append(err);
+      }
+
+      if (hasScript) {
+        const pre = controlPlaneCodeBlock(code.source_code, `Step ${stepNumber} script source`);
+        const toolbar = node('div');
+        toolbar.className = 'studio-result-actions';
+        toolbar.append(
+          copyCode('Copy script', code.source_code, pre),
+          button('Download script', () => downloadStudioBlob(
+            new Blob([code.source_code], {type: 'text/plain'}),
+            `step-${stepNumber}-${slug}${ext}`,
+          )),
+        );
+        entry.append(toolbar, pre);
+      } else if (plan.kernel) {
+        const paramRows = Object.entries(plan.kernel.parameters || {}).map(([k, v]) => [
+          columnLabel(k),
+          typeof v === 'object' ? JSON.stringify(v) : String(v),
+        ]);
+        const kernelRows = [
+          ['Kernel', sentenceCase(plan.kernel.kernel_id || plan.operation || 'Kernel')],
+          plan.kernel.version ? ['Version', String(plan.kernel.version)] : null,
+          ...paramRows,
+        ].filter(Boolean);
+        entry.append(tableView(['Setting', 'Value'], kernelRows, 'Kernel & parameters'));
+      }
+
+      const planSha = plan.plan_sha256 || pluginPlan?.plan_sha256;
+      const runtimeText = formatRuntimeLabel(pluginPlan?.runtime) || plan.runtime_pin?.oci_image_digest;
+      const inputNames = asList(plan.inputs).length
+        ? asList(plan.inputs).map(i => i.name || i.port || i.role).filter(Boolean).join(', ')
+        : asList(pluginPlan?.inputs).map(i => i.name || i.port || i.role).filter(Boolean).join(', ');
+      const outputLabels = plan.receipt
+        ? [
+          ...asList(plan.receipt.figures).map(f => f.title).filter(Boolean),
+          ...Object.keys(plan.receipt.outputs || {}).map(scientificTermLabel),
+        ].filter(Boolean)
+        : [];
+      const uniqueOutputs = Array.from(new Set(outputLabels)).slice(0, 6).join(', ');
+
+      const metaRows = [
+        ['Operation', operationLabel(plan.operation || 'Analysis')],
+        run?.run_id || plan.run_id ? ['Run ID', run?.run_id || plan.run_id] : null,
+        ['Plan ID', plan.plan_id || '—'],
+        inputNames ? ['Inputs', inputNames] : null,
+        uniqueOutputs ? ['Outputs', uniqueOutputs] : null,
+        runtimeText ? ['Runtime', runtimeText] : null,
+      ].filter(Boolean);
+
+      const metadata = disclosure('Execution metadata & hashes',
+        tableView(['Field', 'Recorded value'], metaRows, 'Execution metadata'));
+
+      const hashActions = node('div');
+      hashActions.className = 'studio-result-actions';
+      if (hasScript && digest(code.script_sha256)) {
+        hashActions.append(digestButton('Script SHA-256', code.script_sha256, {
+          artifact_sha256: code.script_sha256, step_id: plan.operation, delivery_status: 'verified',
+        }));
+      }
+      if (digest(planSha)) {
+        hashActions.append(digestButton('Plan SHA-256', planSha, {
+          plan_sha256: planSha, step_id: plan.operation,
+        }));
+      }
+      const replaySha = run?.replay_bundle_sha256 || plan.receipt?.replay_bundle_sha256;
+      if (digest(replaySha)) {
+        hashActions.append(digestButton('Replay bundle SHA-256', replaySha, {
+          artifact_sha256: replaySha, step_id: 'Replay bundle',
+        }));
+      }
+      if (hashActions.children.length) metadata.append(hashActions);
+
+      const request = digest(planSha) && plan.plan_id
+        ? {tool: 'submit_reviewed_run', arguments: {
+          session_id: data.sessionId, plan_id: plan.plan_id, plan_sha256: planSha,
+        }} : undefined;
+      const record = {
+        format: 'devbench.studio-code-record/1',
+        operation: plan.operation,
+        status: run?.status || plan.status,
+        run_id: run?.run_id || plan.run_id,
+        plan_id: plan.plan_id,
+        plan_sha256: planSha,
+        inputs: pluginPlan?.inputs || plan.inputs,
+        settings: pluginPlan?.design_summary,
+        runtime: pluginPlan?.runtime || plan.runtime_pin,
+        execution_request: request,
+        replay_bundle_sha256: replaySha,
+        execution_steps: run?.tool_receipts,
+      };
+      const recordText = JSON.stringify(record, null, 2);
+      const recordPre = node('pre', recordText);
+      const recordActions = node('div');
+      recordActions.className = 'studio-result-actions';
+      recordActions.append(
+        copyCode('Copy run record', recordText, recordPre),
+        button('Download run record', () => downloadStudioBlob(
+          new Blob([recordText + '\n'], {type: 'application/json'}),
+          `step-${stepNumber}-run-record.json`,
+        )),
+      );
+      metadata.append(disclosure('Run record JSON', recordActions, recordPre));
+      entry.append(metadata);
+      return entry;
+    };
+
+    if (primaryPlans.length) {
+      const panel = section(host, 'Analysis scripts');
+      const intro = node('p', 'Exact scripts executed in the local sandbox for this investigation, in execution order.');
+      intro.className = 'field-note';
+      panel.append(intro);
+      primaryPlans.forEach((plan, index) => {
+        panel.append(renderCodeStep(plan, index + 1, index === 0));
+      });
+    }
+    if (failedPlans.length) {
+      const failedPanel = disclosure(`Failed script attempts (${failedPlans.length})`);
+      failedPanel.open = primaryPlans.length === 0;
+      failedPlans.forEach((plan, index) => {
+        failedPanel.append(renderCodeStep(plan, primaryPlans.length + index + 1, false));
+      });
+      host.append(failedPanel);
+    }
+
+    const images = new Set([data.plugin.mounted_image_id,
+      ...data.packages.flatMap(pkg => asList(pkg.provenance_summary?.runtime))].filter(Boolean));
+    const pkgWithReplay = data.packages.find(pkg => typeof pkg?.replay_script === 'string' && pkg.replay_script);
+    if (images.size || pkgWithReplay) {
+      const envChildren = [];
+      if (images.size) {
+        envChildren.push(node('p', 'All scripts ran offline inside this pinned container image:'));
+        for (const image of images) envChildren.push(node('code', image));
+      }
+      if (pkgWithReplay) {
+        const expectedRoot = digest(pkgWithReplay.root_sha256) ? pkgWithReplay.root_sha256 : '<sha256>';
+        const cmd = `python replay_bundle/replay.py --expected-root ${expectedRoot}`;
+        const cmdPre = node('pre', cmd);
+        envChildren.push(
+          node('p', 'To verify or replay the complete package locally, export the Research Package (.zip) from the header, extract it, and run:'),
+          cmdPre,
+          copyCode('Copy replay command', cmd, cmdPre),
+          disclosure('View replay_bundle/replay.py', node('pre', pkgWithReplay.replay_script)),
+        );
+      }
+      host.append(disclosure('Package replay & runtime environment', ...envChildren));
+    }
+
+    for (const run of data.runs) {
+      if (run.nextflow_trace) host.append(disclosure('nextflow-trace.tsv', node('pre', run.nextflow_trace)));
+    }
+    if (data.completed.length && options.navigate)
+      host.append(button('View evidence', () => options.navigate('evidence')));
+    if (!host.children.length) section(host, 'Code').append(node('p', 'No recorded code is available.'));
+  }
+
   function codeView(host, data, options) {
+    if (data.controlPlane && asList(data.controlPlaneData?.plans).length) {
+      controlPlaneCodeView(host, data, options);
+      return;
+    }
     recordedRunCode(host, data);
     const cpScripts = asList(data.controlPlaneData?.plans).filter(plan =>
       typeof plan?.exploratory_code?.source_code === 'string' && plan.exploratory_code.source_code);
@@ -3061,15 +3312,7 @@
     const plans = recorded.length ? section(host, 'Frozen plans') : null;
     for (const plan of recorded) {
       const cpPlan = cpPlansList.find(candidate => candidate.plan_id === plan.plan_id);
-      const runtimeText = !plan.runtime ? null
-        : typeof plan.runtime === 'string' ? plan.runtime
-        : typeof plan.runtime === 'object'
-          ? (plan.runtime.oci_image_digest
-            || [plan.runtime.pool && sentenceCase(plan.runtime.pool),
-              Number.isFinite(plan.runtime.memory_mb) && `${plan.runtime.memory_mb} MiB`,
-              Number.isFinite(plan.runtime.deadline_sec) && `${plan.runtime.deadline_sec}s timeout`].filter(Boolean).join(' · ')
-            || JSON.stringify(plan.runtime))
-          : String(plan.runtime);
+      const runtimeText = formatRuntimeLabel(plan.runtime);
       const summaryRows = [
         cpPlan?.objective ? ['Objective', cpPlan.objective] : null,
         ['Operation', operationLabel(plan.operation || 'Plan')],
@@ -3289,7 +3532,7 @@
         provenance.push(node('h4', 'Original inputs'), tableView(
           ['Input', 'Type', 'Access', 'SHA-256'],
           origInputs.map(item => [
-            item.version_id || item.name || item.artifact_id || 'Input',
+            item.name || item.version_id || item.artifact_id || 'Input',
             scientificTermLabel(item.file_kind || item.representation_class || ''),
             sentenceCase(item.classification || 'public'),
             digest(item.sha256)
@@ -3314,7 +3557,14 @@
         node('pre', JSON.stringify({original_inputs: origInputs, derived_artifacts: derived}, null, 2))));
     }
     if (provenance.length) host.append(disclosure('Provenance manifest', ...provenance));
-    if (!host.children.length) section(host, 'Evidence').append(node('p', 'No verified receipts or research packages are available.'));
+    if (!host.children.length) {
+      section(host, 'Evidence').append(node('p', 'No verified receipts or research packages are available.'));
+    } else if (typeof host.prepend === 'function') {
+      const intro = node('p',
+        'Every input file, script, table, and figure is fingerprinted with a SHA-256 digest so you can verify exact file bytes and reproduce results without tampering.');
+      intro.className = 'field-note';
+      host.prepend(intro);
+    }
     showApprovalPolicy(host, data.controlPlaneData);
     const limitations = Array.from(new Set(data.completed.flatMap(run => asList(run.limitations))), note => node('p', note));
     host.append(disclosure('Research limits', node('p', 'Clinical release is disabled pending independent scientific review and clinical validation.'),

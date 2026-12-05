@@ -434,14 +434,19 @@
   el('studio-codex-theme').hidden=false;
   if(hostLinkTheme)el('theme-select').value='codex';
   const systemTheme=typeof matchMedia==='function'?matchMedia('(prefers-color-scheme: dark)'):null;
+  const studioTabCache={key:'',panes:new Map(),scrolls:new Map()};
+  const studioCachedTabs=new Set(['overview','findings','figures','code','evidence']);
+  let currentEffectiveTheme=document.documentElement?.dataset?.theme||'';
   function applyStudioTheme(){
     const choice=el('theme-select').value;
     const dark=choice==='dark'||(choice==='codex'&&(hostTheme?hostTheme==='dark':systemTheme?.matches))||(choice==='system'&&systemTheme?.matches);
     const effective=dark?'dark':'light';
+    const changed=effective!==currentEffectiveTheme;
+    currentEffectiveTheme=effective;
     if(document.documentElement)document.documentElement.dataset.theme=effective;
     document.querySelector?.('meta[name="color-scheme"]')?.setAttribute('content',effective);
     if(interactiveFigure)interactiveFigure.redraw();
-    if(currentView==='results'&&['overview','figures'].includes(canvasView))renderStudioSession();
+    if(changed&&currentView==='results'&&studioSessionGraph){clearStudioTabCache();renderStudioSession();}
   }
   el('theme-select').onchange=()=>{
     try{window.localStorage.setItem(themeStorage,el('theme-select').value);}catch(_){}
@@ -1143,9 +1148,17 @@
   function showCanvas(name){
     if(!['overview','findings','figures','code','evidence','display','workflows'].includes(name)||
         (['overview','workflows'].includes(name)&&!investigationWorkflowSession)||(name==='display'&&!currentFigure()))name='figures';
-    const switched=canvasView!==name;
+    const prevTab=canvasView;
+    const switched=prevTab!==name;
+    const scroller=el('workspace-canvas');
+    if(switched&&investigationWorkflowSession&&scroller){
+      studioTabCache.scrolls.set(prevTab,scroller.scrollTop||0);
+    }
     canvasView=name;
-    restoreCanvasPanels();showView('results',true);
+    if(!linkedWorkflowSession||prevTab==='workflows'||name==='workflows'||name==='display'){
+      restoreCanvasPanels();
+    }
+    showView('results',true);
     if(name==='findings'){
       showDatasetStructure=false;
       el('canvas-detail').before(el('results'));
@@ -1177,9 +1190,14 @@
       el('results').hidden=true;
       persistStudioLink(linkedWorkflowSession,name);
     }
-    if(name==='code')loadNotebook();
+    if(name==='code'&&!linkedWorkflowSession)loadNotebook();
     if(switched&&!el('canvas-tabs').hidden){
-      window.WorkbenchStudio?.revealCanvas(['studio-session-content','investigation-research','results','canvas-detail'].map(el));
+      const activePane=studioCachedTabs.has(name)&&studioTabCache.panes.get(name);
+      const revealTargets=activePane?[activePane]:['investigation-research','results','canvas-detail'].map(el);
+      window.WorkbenchStudio?.revealCanvas(revealTargets);
+    }
+    if(switched&&investigationWorkflowSession&&scroller){
+      scroller.scrollTop=studioTabCache.scrolls.get(name)||0;
     }
     rememberWorkspace();
   }
@@ -1379,11 +1397,7 @@
     el('investigation-inputs-toggle').onclick=()=>openInputDrawer();
     el('close-investigation-inputs').onclick=()=>closeProjectDialog();
     const studioTabOrder=['overview','findings','workflows','figures','code','evidence'];
-    for(const name of studioTabOrder)el('canvas-'+name).onclick=()=>{
-      const order=studioTabOrder.indexOf(name)-studioTabOrder.indexOf(canvasView);
-      if(order&&scientificCanvas())withViewTransition(()=>showCanvas(name),Math.sign(order));
-      else showCanvas(name);
-    };
+    for(const name of studioTabOrder)el('canvas-'+name).onclick=()=>showCanvas(name);
     el('canvas-display').onclick=()=>withViewTransition(()=>showCanvas('display'));
     window.WorkbenchStudio?.mountTabIndicator(el('canvas-tabs'));
     el('canvas-tabs').onkeydown=event=>{
@@ -1546,49 +1560,114 @@
     try{studioSessions=(await read('/api/scientific/sessions')).sessions||[];renderStudioRail();}
     catch(error){message('workspace-message',error.message,true);}
   }
+  function clearStudioTabCache(){
+    for(const pane of studioTabCache.panes.values()){
+      window.WorkbenchStudio?.renderSession(pane,null,null,{});
+    }
+    studioTabCache.panes.clear();
+    studioTabCache.scrolls.clear();
+    studioTabCache.key='';
+    el('studio-session-content').replaceChildren();
+  }
+  function studioCacheKey(graph,readback){
+    const plans=(graph.control_plane?.plans||[]).map(p=>p.plan_id+':'+p.status).join(',');
+    return [
+      graph.session_id,
+      graph.revision,
+      document.documentElement?.dataset?.theme||'light',
+      Boolean(readback.thesis),
+      (readback.tables||[]).length,
+      (readback.receipts||[]).length,
+      graph.packages?.length||0,
+      graph.shared_motor_umap?.status||'',
+      plans,
+    ].join('|');
+  }
   function renderStudioSession(){
     const graph=currentView==='results'&&studioSessionGraph?.session_id===investigationWorkflowSession?studioSessionGraph:null;
     const counts=graph&&studioSessions.find(item=>item.session_id===graph.session_id);
     const readback=graph?.revision===studioReadback.revision?studioReadback:{};
     const content=el('studio-session-content');
+    if(!graph){
+      clearStudioTabCache();
+      content.hidden=true;
+      return;
+    }
+    const key=studioCacheKey(graph,readback);
+    if(studioTabCache.key!==key){
+      clearStudioTabCache();
+      studioTabCache.key=key;
+    }
+    if(!studioCachedTabs.has(canvasView)){
+      content.hidden=true;
+      for(const pane of studioTabCache.panes.values()){
+        pane.dataset.tabInactive='true';
+        pane.setAttribute('aria-hidden','true');
+        pane.inert=true;
+      }
+      return;
+    }
+    content.hidden=false;
     content.setAttribute('role',linkedWorkflowSession?'tabpanel':'region');
     content.setAttribute('aria-labelledby','canvas-'+canvasView);
-    window.WorkbenchStudio?.renderSession(content,canvasView,graph,{
-      counts,thesis:readback.thesis,navigate:showCanvas,download:downloadStudioPackage,
-      approveBatch:graph?.control_plane && config?.project_catalog?.read_only!==true &&
-        adaptivePanels.get('investigation-adaptive-panel') ?
-          ()=>adaptivePanels.get('investigation-adaptive-panel').approvePublicBatch(graph):null,
-      localTables:readback.tables,localReceipts:readback.receipts,
-      message:(text,error)=>message('workspace-message',text,error),
-      plotlyFrame:path=>{
-        const query=new URLSearchParams({theme:document.documentElement.dataset.theme==='dark'?'dark':'light'});
-        if(activeProjectId)query.set('project_id',activeProjectId);
-        return path+'?'+query.toString();
-      },
-      artifact:async(path,media,signal)=>{
-        const response=await api(path,undefined,{signal});
-        const type=(response.headers.get('content-type')||'').split(';')[0];
-        if(type!==media){await response.body.cancel();throw Error('The verified artifact has an unexpected type.');}
-        const limit=(media==='text/csv'?32:8)*1024*1024;
-        const figure=/^\/api\/scientific\/adaptive\/[a-f0-9]{32}\/(?:control-plane\/figure\/[a-f0-9]{32}|package\/[a-f0-9]{64}\/figure\/[a-f0-9]{64})\/[a-f0-9]{64}\.png$/.test(path);
-        if(figure && type==='image/png' && !response.headers.get('Content-Encoding')){
-          // The verified local route caps the response and sends its exact length.
-          // Chromium can report fully consumed manual PNG streams as canceled.
-          const length=Number(response.headers.get('Content-Length'));
-          if(!Number.isSafeInteger(length)||length<1||length>limit){
-            await response.body.cancel();throw Error('The verified figure has an invalid byte length.');
+    let pane=studioTabCache.panes.get(canvasView);
+    if(!pane){
+      pane=document.createElement('div');
+      pane.className='studio-tab-pane';
+      pane.dataset.studioTab=canvasView;
+      content.append(pane);
+      studioTabCache.panes.set(canvasView,pane);
+      window.WorkbenchStudio?.renderSession(pane,canvasView,graph,{
+        counts,thesis:readback.thesis,navigate:showCanvas,download:downloadStudioPackage,
+        approveBatch:graph?.control_plane && config?.project_catalog?.read_only!==true &&
+          adaptivePanels.get('investigation-adaptive-panel') ?
+            ()=>adaptivePanels.get('investigation-adaptive-panel').approvePublicBatch(graph):null,
+        localTables:readback.tables,localReceipts:readback.receipts,
+        message:(text,error)=>message('workspace-message',text,error),
+        plotlyFrame:path=>{
+          const query=new URLSearchParams({theme:document.documentElement.dataset.theme==='dark'?'dark':'light'});
+          if(activeProjectId)query.set('project_id',activeProjectId);
+          return path+'?'+query.toString();
+        },
+        artifact:async(path,media,signal)=>{
+          const response=await api(path,undefined,{signal});
+          const type=(response.headers.get('content-type')||'').split(';')[0];
+          if(type!==media){await response.body.cancel();throw Error('The verified artifact has an unexpected type.');}
+          const limit=(media==='text/csv'?32:8)*1024*1024;
+          const figure=/^\/api\/scientific\/adaptive\/[a-f0-9]{32}\/(?:control-plane\/figure\/[a-f0-9]{32}|package\/[a-f0-9]{64}\/figure\/[a-f0-9]{64})\/[a-f0-9]{64}\.png$/.test(path);
+          if(figure && type==='image/png' && !response.headers.get('Content-Encoding')){
+            // The verified local route caps the response and sends its exact length.
+            // Chromium can report fully consumed manual PNG streams as canceled.
+            const length=Number(response.headers.get('Content-Length'));
+            if(!Number.isSafeInteger(length)||length<1||length>limit){
+              await response.body.cancel();throw Error('The verified figure has an invalid byte length.');
+            }
+            const blob=await response.blob();
+            if(blob.size!==length)throw Error('The verified figure is incomplete.');
+            return blob;
           }
-          const blob=await response.blob();
-          if(blob.size!==length)throw Error('The verified figure is incomplete.');
-          return blob;
-        }
-        return new Blob(await scientificArtifactBytes(response,limit),{type});
-      },
-    });
+          return new Blob(await scientificArtifactBytes(response,limit),{type});
+        },
+      });
+    }
+    for(const [tabName,item] of studioTabCache.panes){
+      const active=tabName===canvasView;
+      if(active){
+        delete item.dataset.tabInactive;
+        item.removeAttribute('aria-hidden');
+        item.inert=false;
+        item.hidden=false;
+      }else{
+        item.dataset.tabInactive='true';
+        item.setAttribute('aria-hidden','true');
+        item.inert=true;
+        item.hidden=false;
+      }
+    }
   }
   function leaveStudioSession(){
     studioNavigation++;linkedWorkflowSession=null;investigationWorkflowSession=null;workflowAim=null;
-    requestedStudioLink=null;studioSessionGraph=null;studioReadback={};updateStudioMode();
+    requestedStudioLink=null;studioSessionGraph=null;studioReadback={};clearStudioTabCache();updateStudioMode();
     persistStudioLink(null);renderStudioRail();globalThis.WorkbenchStudio?.closeReceipt();
   }
   async function downloadStudioPackage(path){
@@ -1596,6 +1675,7 @@
     catch(error){message('workspace-message',error.message,true);}
   }
   el('studio-refresh').onclick=async()=>{
+    clearStudioTabCache();
     await Promise.all([refreshStudioRail(),adaptivePanels.get('investigation-adaptive-panel')?.refresh?.()]);
     renderWorkspaceHeader();
   };
@@ -1682,7 +1762,7 @@
     if(name!=='results'){el('investigation-research').hidden=true;el('studio-session-content').hidden=true;}
     updateProjectNavigation();
     const scientific=name==='scientific';el('scientific-inspector').hidden=!scientific;const retainedStages=scientificCanvas()&&name==='results'&&investigationMode&&Boolean(displayedInvestigation)&&!investigationWorkflowSession;
-    el('studio-investigation-stage').hidden=!retainedStages;el('wc-stage-bar').hidden=scientificCanvas()?!retainedStages:scientific;el('legacy-inspector-body').hidden=scientific;el('evidence-tabs').hidden=scientific;el('evidence-toggle').hidden=scientific||investigationMode;el('analyst-composer').hidden=scientific||inspectorTab!=='analyst';inspectRecords();if(name==='results'&&figureState&&!selectedRevisionRecord&&(!investigationMode||canvasView==='figures'))showInteractive();if(investigationMode&&name==='results'&&!['figures','findings'].includes(canvasView))el('results').hidden=true;
+    el('studio-investigation-stage').hidden=!retainedStages;el('wc-stage-bar').hidden=scientificCanvas()?!retainedStages:scientific;el('legacy-inspector-body').hidden=scientific;el('evidence-tabs').hidden=scientific;el('evidence-toggle').hidden=scientific||investigationMode;el('analyst-composer').hidden=scientific||inspectorTab!=='analyst';if(!(studioResultsViewer()&&name==='results'))inspectRecords();if(name==='results'&&figureState&&!selectedRevisionRecord&&(!investigationMode||canvasView==='figures'))showInteractive();if(investigationMode&&name==='results'&&!['figures','findings'].includes(canvasView))el('results').hidden=true;
   }
   function viewForStatus(status){
     if(status.startsWith('completed_review_'))return 'results';

@@ -1135,7 +1135,7 @@ WorkbenchStudio.renderSession(container, 'figures', oversizedView, {
 });
 const overText = joinedText(container);
 assert.ok(overText.includes('8 MiB inline preview limit'));
-assert.ok(overText.includes('Figure SHA-256'));
+assert.ok(!overText.includes('Figure SHA-256'));
 """
     )
 
@@ -1558,6 +1558,9 @@ def test_package_report_sections_figure_route_and_sidecar_title(workspace_tmp_pa
             assert status == 200, body
             packages = json.loads(body)["packages"]
             assert len(packages) == 1
+            assert packages[0]["claim_tier"] == "L1_execution_verified"
+            orig_inputs = packages[0]["provenance_summary"]["original_inputs"]
+            assert orig_inputs and orig_inputs[0]["name"] == "counts.csv"
             sections = packages[0]["report_sections"]
             assert len(sections) == 1
             assert sections[0]["title"] == "Marker summary & <2 ppm checks"
@@ -1720,12 +1723,12 @@ assert.ok(walk(container).some(n => n.tagName === 'strong' && textIn(n).join('')
 assert.ok(walk(container).some(n => n.tagName === 'em' && textIn(n).join('') === 'Isl1'));
 assert.ok(walk(container).some(n => n.tagName === 'ol' && textIn(n).join(' ').includes('First finding')));
 assert.ok(walk(container).some(n => n.tagName === 'table' && textIn(n).join(' ').includes('MN1')));
-const idDisclosure = walk(container).find(
-  n => n.tagName === 'details' && textIn(n).join(' ').includes('Data inventory & artifact IDs (2)')
-);
-assert.ok(idDisclosure && !idDisclosure.open);
 const topLevelMarkdown = container.children[0].children.filter(n => n.className === 'studio-markdown');
 assert.ok(!topLevelMarkdown.some(n => textIn(n).join(' ').includes(aidOne)));
+assert.ok(!overviewText.includes('Data inventory & artifact IDs'));
+assert.ok(!overviewText.includes(aidOne));
+assert.ok(!overviewText.includes(aidTwo));
+assert.ok(overviewText.includes('Input provenance digests are available in the Evidence tab.'));
 assert.deepEqual(fetched, [figRoute]);
 const links = walk(container).filter(n => n.tagName === 'a');
 assert.equal(links.length, 2);
@@ -2004,7 +2007,7 @@ const pkgSha = '1'.repeat(64);
 const imgSha = 'e'.repeat(64);
 const sideSha = 'f'.repeat(64);
 const plotlyPkgRoute = `/api/scientific/adaptive/${sessionId}/package/${pkgSha}/figure/${imgSha}/${sideSha}/plotly`;
-const aid = `a-${'9'.repeat(64)}`;
+const aid = `a-${'7'.repeat(64)}`;
 const rows24 = Array.from({length: 24}, (_, i) => [`Panel ${i < 12 ? 1 : 2}`, `G${i}`, i * 0.123456]);
 const view = {
   session_id: sessionId,
@@ -2046,21 +2049,36 @@ const view = {
     aims: [{aim_id: 'aim-main', status: 'outcome_recorded', question: 'Main question', epistemic_state: 'DONE', claim_tier: 'L1_execution_verified'}],
     plans: [
       {
-        plan_id: '1'.repeat(32), plan_sha256: '2'.repeat(64), status: 'completed', operation: 'tier2_exploratory_code',
-        objective: 'Decompose subtypes across stages', execution_lane: 'tier2_exploratory',
-        kernel: {parameters: {seed: 20261202}},
-        receipt: {run_id: runOk, status: 'completed', receipt_sha256: '5'.repeat(64), outputs: {}},
-      },
-      {
         plan_id: '3'.repeat(32), plan_sha256: '4'.repeat(64), status: 'failed', operation: 'tier2_exploratory_code',
         objective: 'Initial failed probe', error: 'script_execution_failed',
         failure_diagnostics: {summary: 'ValueError: nan'},
+        exploratory_code: {language: 'python', script_sha256: 'a'.repeat(64), source_code: 'raise ValueError("nan")\n'},
+      },
+      {
+        plan_id: '8'.repeat(32), plan_sha256: '9'.repeat(64), status: 'completed', operation: 'tier2_exploratory_code',
+        objective: 'Compute downstream sensitivity checks', execution_lane: 'tier2_exploratory',
+        exploratory_code: {language: 'python', script_sha256: 'b'.repeat(64), source_code: 'print("step 2 sensitivity")\n'},
+        receipt: {run_id: 'd'.repeat(32), status: 'completed', receipt_sha256: 'c'.repeat(64), outputs: {}},
+      },
+      {
+        plan_id: '1'.repeat(32), plan_sha256: '2'.repeat(64), status: 'completed', operation: 'tier2_exploratory_code',
+        objective: 'Decompose subtypes across stages', execution_lane: 'tier2_exploratory',
+        kernel: {parameters: {seed: 20261202}},
+        exploratory_code: {language: 'python', script_sha256: 'e'.repeat(64), source_code: 'print("step 1 decompose")\n'},
+        receipt: {run_id: runOk, status: 'completed', receipt_sha256: '5'.repeat(64), outputs: {}},
       },
     ],
   },
   packages: [{
     package_id: pkgSha, root_sha256: pkgSha, outcome: 'completed',
+    claim_tier: 'L1_execution_verified',
     methods_md: '# Versioned methods\nUse `--tier-b-owner` for approval replay.',
+    replay_script: 'from devbench.analysis.thesis_replay import main\nmain()\n',
+    provenance_summary: {
+      original_inputs: [{artifact_id: aid, name: 'e09.h5ad', file_kind: 'expression', classification: 'public', sha256: '7'.repeat(64)}],
+      runtime: ['sha256:' + '6'.repeat(64)],
+      derived_artifacts: ['figures/figure-01.png'],
+    },
     aim_outcomes: [{
       aim_id: 'aim-main',
       question: 'Main question',
@@ -2074,10 +2092,13 @@ const view = {
     summary_md: [
       '# RNA-seq thesis research package',
       '## What data do I have?',
-      `- Observed. expression_matrix ${aid} in h5ad format, 2232964761 bytes (current).`,
+      `- Observed. expression\\_matrix ${aid} in h5ad format, 2232964761 bytes (current).`,
       '## What question am I investigating?',
       'Main question',
       '- aim-main. Main question',
+      '## Which methods are appropriate, and why?',
+      'The [versioned methods](methods.md) describe the recorded procedures.',
+      '- Compare matched technical strata.',
       '## What happened?',
       '- Cholinergic markers rose strongly between E9.5 and E11.5 across comparable states.',
       '- Aim aim-main recorded provisional\\_exploratory.',
@@ -2115,13 +2136,23 @@ assert.ok(!ovText.includes('Out of range float values'));
 assert.ok(!ovText.includes('The run produced no accepted scientific output'));
 assert.ok(!ovText.includes('daemon_run_failed'));
 assert.ok(!ovText.includes('provisional_exploratory'));
+assert.ok(!ovText.includes('Data inventory & artifact IDs'));
+assert.ok(!ovText.includes(aid));
+assert.ok(!ovText.includes('describe the recorded procedures.'));
+assert.ok(!ovText.includes('Aims and competing explanations'));
+assert.ok(!ovText.includes('Gate 1'));
 assert.ok(ovText.includes('2.08 GB') || ovText.includes('2.23 GB'));
 assert.ok(ovText.includes('Data & Design'));
 assert.ok(ovText.includes('Print / Save PDF'));
 assert.ok(ovText.includes('Expand'));
+assert.ok(ovText.includes('Download PNG'));
+assert.ok(!walk(container).some(n => n.tagName === 'button' && textIn(n).join('').startsWith('Receipt ·')));
 assert.ok(ovText.includes('Key biological conclusions'));
 assert.ok(ovText.includes('Captures are nested within embryonic stage'));
-assert.ok(ovText.includes('Gate 1 confirmatory testing'));
+assert.ok(ovText.includes('Exploratory (L1 of 4)'));
+assert.ok(ovText.includes('prespecified confirmatory analysis'));
+const tierLegend = walk(container).find(n => n.tagName === 'details' && textIn(n).join(' ').includes('About evidence levels (L1–L4)'));
+assert.ok(tierLegend && !tierLegend.open);
 // Duplicated finding paragraph appears only once
 assert.equal(ovText.split('Cholinergic markers rose strongly between E9.5 and E11.5').length - 1, 1);
 
@@ -2142,8 +2173,44 @@ assert.ok(!wText.includes('20,261,200'));
 const failDisclosure = walk(container).find(n => n.tagName === 'details' && textIn(n).join(' ').includes('Failed attempts & diagnostics (1)'));
 assert.ok(failDisclosure && !failDisclosure.open);
 
-// Evidence: structured Recorded methods & runtime with --tier-b-owner inside collapsed nested disclosure
+// Figures: no Figure SHA-256 button on figure cards
+WorkbenchStudio.renderSession(container, 'figures', view, {allowPlotly: true, plotlyFrame: p => p + '?theme=dark'});
+const figTabText = textIn(container).join(' ');
+assert.ok(!figTabText.includes('Figure SHA-256'));
+assert.ok(figTabText.includes('Expand'));
+
+// Code: chronological Analysis scripts, Script SHA-256 moved into collapsed Execution metadata & hashes
+WorkbenchStudio.renderSession(container, 'code', view, {});
+const cText = textIn(container).join(' ');
+assert.ok(cText.includes('Analysis scripts'));
+assert.ok(!cText.includes('Recorded executions'));
+assert.ok(!cText.includes('Frozen plans'));
+assert.ok(!cText.includes('Download replay script'));
+const step1Card = walk(container).find(n => n.tagName === 'details' && textIn(n).join(' ').includes('Step 1: Decompose subtypes across stages'));
+assert.ok(step1Card);
+const step1Toolbars = walk(step1Card).filter(n => n.className === 'studio-result-actions');
+const mainScriptToolbar = step1Toolbars[0];
+assert.ok(mainScriptToolbar);
+assert.ok(textIn(mainScriptToolbar).join(' ').includes('Copy script'));
+assert.ok(textIn(mainScriptToolbar).join(' ').includes('Download script'));
+assert.ok(!textIn(mainScriptToolbar).join(' ').includes('Script SHA-256'));
+const step1MetaDisclosure = walk(step1Card).find(n => n !== step1Card && n.tagName === 'details' && textIn(n).join(' ').includes('Execution metadata & hashes'));
+assert.ok(step1MetaDisclosure && !step1MetaDisclosure.open);
+assert.ok(textIn(step1MetaDisclosure).join(' ').includes('Script SHA-256'));
+const step1Pos = cText.indexOf('Step 1: Decompose subtypes across stages');
+const step2Pos = cText.indexOf('Step 2: Compute downstream sensitivity checks');
+assert.ok(step1Pos >= 0 && step2Pos > step1Pos);
+assert.ok(cText.includes('submit_reviewed_run'));
+assert.ok(cText.includes('--expected-root ' + pkgSha));
+const failedCodeDisclosure = walk(container).find(n => n.tagName === 'details' && textIn(n).join(' ').includes('Failed script attempts (1)'));
+assert.ok(failedCodeDisclosure && !failedCodeDisclosure.open);
+const replayEnvDisclosure = walk(container).find(n => n.tagName === 'details' && textIn(n).join(' ').includes('Package replay & runtime environment'));
+assert.ok(replayEnvDisclosure && !replayEnvDisclosure.open);
+
+// Evidence: real input filename (not a-<hash>), SHA-256 explanation note, collapsed replay CLI
 WorkbenchStudio.renderSession(container, 'evidence', view, {});
+const origTable = walk(container).find(n => n.tagName === 'table' && n.attrs['aria-label'] === 'Original inputs');
+assert.ok(origTable && textIn(origTable).includes('e09.h5ad') && !textIn(origTable).includes(aid));
 const replayDisclosure = walk(container).find(n => n.tagName === 'details' && textIn(n).join(' ').includes('Replay CLI & raw methods.md'));
 assert.ok(replayDisclosure && !replayDisclosure.open);
 """

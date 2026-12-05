@@ -184,27 +184,27 @@
 #app[data-studio-layout=canvas-first] #canvas-tabs button.secondary {
   flex: 0 0 auto; justify-content: start;
   min-height: 40px; padding: 8px 12px 10px;
-  border-radius: 8px 8px 0 0; font-size: 13px; white-space: nowrap; box-shadow: none;
+  border-radius: 8px 8px 0 0; font-size: 13px; font-weight: 500; white-space: nowrap; box-shadow: none;
 }
 #app[data-studio-layout=canvas-first] #canvas-tabs button.secondary:hover:not(:disabled) { background: var(--soft); }
 #app[data-studio-layout=canvas-first] #canvas-tabs button.secondary[aria-selected=true] {
-  background: transparent; color: var(--studio-active); font-weight: 650;
+  background: transparent; color: var(--studio-active); font-weight: 500;
 }
 #app[data-studio-layout=canvas-first] #canvas-tabs button:focus-visible { outline-offset: -3px; }
 #canvas-tabs[data-indicator]::before {
   content: ""; pointer-events: none; position: absolute; z-index: 1;
   left: 0; top: 0; width: var(--studio-tab-width);
   border-block-end: 2px solid var(--studio-active,var(--ink));
-  transform: translate(var(--studio-tab-x),var(--studio-tab-y));
+  transform: translate3d(var(--studio-tab-x),var(--studio-tab-y),0);
 }
-@supports (position-anchor: --studio-active-tab) and (inset-inline-start: anchor(start)) {
+@supports (position-anchor: --studio-active-tab) and (inset-inline-start: anchor(self-start)) {
   #app[data-studio-layout=canvas-first] #canvas-tabs [aria-selected=true]:not([hidden]) {
     anchor-name: --studio-active-tab;
   }
   #app[data-studio-layout=canvas-first] #canvas-tabs:has([aria-selected=true]:not([hidden]))::before {
     content: ""; position: absolute; z-index: 1; pointer-events: none;
     position-anchor: --studio-active-tab;
-    inset-block: auto 0; inset-inline: calc(anchor(start) + 8px) calc(anchor(end) + 8px);
+    inset-block: auto 0; inset-inline: calc(anchor(self-start) + 8px) calc(anchor(self-end) + 8px);
     width: auto; transform: none;
     border-block-end: 2px solid var(--studio-active);
   }
@@ -218,10 +218,10 @@
   display: none !important;
 }
 @media (prefers-reduced-motion: no-preference) {
-  #canvas-tabs[data-indicator]::before { transition: transform 220ms var(--studio-ease), width 220ms; }
-  @supports (position-anchor: --studio-active-tab) and (inset-inline-start: anchor(start)) {
+  #canvas-tabs[data-indicator]::before { transition: transform 180ms var(--studio-ease), width 180ms var(--studio-ease); }
+  @supports (position-anchor: --studio-active-tab) and (inset-inline-start: anchor(self-start)) {
     #app[data-studio-layout=canvas-first] #canvas-tabs:has([aria-selected=true]:not([hidden]))::before {
-      transition: inset-inline 220ms var(--studio-ease);
+      transition: inset-inline 180ms var(--studio-ease);
     }
   }
   @supports (animation-timeline: scroll()) {
@@ -236,13 +236,10 @@
     to { box-shadow: var(--studio-card-hover); }
   }
   :root:not([data-studio-transition]) .studio-canvas-reveal {
-    animation: studioFadeSlide 210ms var(--studio-ease) backwards;
-  }
-  :root:not([data-studio-transition]) .studio-canvas-reveal > .studio-session-card:nth-child(2) {
-    animation: studioFadeSlide 220ms 45ms var(--studio-ease) backwards;
+    animation: studioFadeSlide 140ms var(--studio-ease) backwards;
   }
   @keyframes studioFadeSlide {
-    from { opacity: 0; transform: translateY(5px); }
+    from { opacity: 0; transform: translateY(3px); }
     to { opacity: 1; transform: translateY(0); }
   }
   :root[data-studio-transition] #app[data-studio-layout=canvas-first] #workspace-canvas {
@@ -281,10 +278,18 @@
   white-space: normal; overflow-wrap: anywhere;
 }
 .studio-session-entry > span:not(.studio-status),.studio-session-entry small { color: var(--muted); font-size: 11px; }
-.studio-session-content { display: grid; gap: 12px; padding-block: 4px 18px; min-width: 0; }
+.studio-session-content { position: relative; display: grid; gap: 12px; padding-block: 4px 18px; min-width: 0; }
+.studio-tab-pane { display: grid; gap: inherit; min-width: 0; }
+.studio-tab-pane[data-tab-inactive=true] {
+  content-visibility: hidden; position: absolute; inset-block-start: 0; inset-inline: 0;
+  block-size: 0; overflow: hidden; pointer-events: none;
+}
+@supports not (content-visibility: hidden) {
+  .studio-tab-pane[data-tab-inactive=true] { display: none; }
+}
 .studio-session-card { display: grid; gap: 10px; padding: clamp(12px,2.1cqi,21px); border: 1px solid var(--border); border-radius: 12px; background: var(--surface); min-width: 0; }
 .studio-session-card > :is(h3,h4,p),.studio-chart > h3,.studio-table-card > :is(h3,p) { margin: 0; }
-.studio-session-card > :is(button,.studio-status),.studio-session-content > .studio-status,
+.studio-session-card > :is(button,.studio-status),:is(.studio-session-content,.studio-tab-pane) > .studio-status,
 .studio-chart > .studio-status { justify-self: start; }
 .studio-session-card > code,.studio-session-card details > code { overflow-wrap: anywhere; }
 .studio-session-card pre,.studio-markdown pre { margin: 6px 0; padding: 10px; overflow: auto; max-block-size: 38rem; white-space: pre; background: var(--soft); border-radius: 6px; }
@@ -303,7 +308,7 @@
 .studio-markdown p,.studio-markdown ul { margin: 6px 0; }
 .studio-table-card,.studio-chart { display: grid; gap: 8px; min-width: 0; }
 .studio-table-card + .studio-table-card,.studio-chart + .studio-chart { border-top: 1px solid var(--line); padding-top: 14px; }
-.studio-session-content > .studio-table-card {
+:is(.studio-session-content,.studio-tab-pane) > .studio-table-card {
   padding: clamp(12px,2.1cqi,21px);
   border: 1px solid var(--border); border-radius: 12px; background: var(--surface);
 }
@@ -877,15 +882,16 @@ button.lineage-node {
   padding: 6px 10px 8px;
   border-radius: 5px 5px 0 0;
   color: var(--muted);
+  font-weight: 500;
 }
 #app[data-studio-layout=canvas-first][data-studio-viewer=results] #canvas-tabs button.secondary[aria-selected=true] {
   color: var(--ink);
-  font-weight: 600;
+  font-weight: 500;
 }
 #app[data-studio-viewer=results] .studio-session-content {
   gap: 16px;
 }
-#app[data-studio-viewer=results] :is(.studio-session-card, .studio-session-content > .studio-table-card) {
+#app[data-studio-viewer=results] :is(.studio-session-card, :is(.studio-session-content, .studio-tab-pane) > .studio-table-card) {
   padding: 2px 0 14px;
   border: 0;
   border-radius: 0;
@@ -1057,6 +1063,40 @@ button.lineage-node {
   font-size: 12px;
   color: var(--muted);
 }
+.studio-tier-legend {
+  margin-top: 4px;
+}
+.studio-tier-list {
+  margin: 0;
+  padding-inline-start: 1.25rem;
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+.studio-tier-list li {
+  display: grid;
+  gap: 2px;
+  padding: 4px 8px;
+  border-radius: 6px;
+}
+.studio-tier-list li[data-current=true] {
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.studio-tier-list li strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.studio-tier-list li span {
+  color: var(--muted);
+  line-height: 1.45;
+}
+.studio-code-step {
+  margin-block: 6px;
+}
+.studio-code-step .studio-cp-source {
+  max-block-size: 32rem;
+}
 .studio-fullscreen-dialog {
   width: min(96vw, 1500px);
   height: 90dvh;
@@ -1139,7 +1179,8 @@ button.lineage-node {
   .studio-figure-filter-bar,
   .studio-result-actions,
   #receipt-drawer,
-  .studio-fullscreen-dialog {
+  .studio-fullscreen-dialog,
+  .studio-tab-pane[data-tab-inactive=true] {
     display: none !important;
   }
   #workspace-canvas,
