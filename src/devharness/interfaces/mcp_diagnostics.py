@@ -15,8 +15,10 @@ _ABS_PATH_RE = re.compile(
     r"(?:/[^\s,;\"'<>|]+(?:\s+[A-Za-z0-9._-]+)*)|(?:/[A-Za-z0-9._-]+){2,})"
 )
 _QUOTED_SENSITIVE_RE = re.compile(
-    r"\b(?:donor_id|patient_id|subject_id|specimen_id|sample_id|"
-    r"donor|patient|subject|specimen|sample|mrn)(?:[\"']?\s*[:=\s_-]+[\"']?)([A-Za-z0-9_.-]{2,})",
+    r"\b(?:donor_id|patient_id|subject_id|specimen_id|sample_id|mrn_id)"
+    r"\s*[:=\s_-]\s*['\"]?[A-Za-z0-9_.-]{2,}['\"]?"
+    r"|\b(?:donor|patient|subject|specimen|sample|mrn)"
+    r"(?:['\"]?\s*[:=]\s*['\"]?|[-_])[A-Za-z0-9_.-]{2,}['\"]?",
     re.IGNORECASE,
 )
 _TOKEN_SECRET_RE = re.compile(
@@ -44,10 +46,16 @@ def scrub_sensitive_text(
     private_identifiers: Sequence[str] = (),
 ) -> str:
     """Scrub PII, private sample/donor identifiers, and host filesystem prefixes."""
-    cleaned = redact_pii_preserve_genes(text, private_identifiers=private_identifiers)
+    cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", text)
+    cleaned = redact_pii_preserve_genes(cleaned, private_identifiers=private_identifiers)
     if workspace is not None:
-        ws_str = str(workspace.resolve())
-        cleaned = cleaned.replace(ws_str, "<WORKSPACE>")
+        for ws_cand in sorted({str(workspace.resolve()), str(workspace)}, key=len, reverse=True):
+            if ws_cand:
+                cleaned = re.sub(
+                    rf"{re.escape(ws_cand)}(?:/[^\s,;\"'<>|]*)?",
+                    "<WORKSPACE>",
+                    cleaned,
+                )
     cleaned = _TOKEN_SECRET_RE.sub("[REDACTED_SECRET]", cleaned)
     cleaned = _SSN_RE.sub("[REDACTED_PII]", cleaned)
     cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", cleaned)

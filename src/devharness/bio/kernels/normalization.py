@@ -187,7 +187,10 @@ def calibrate_dispersions(
             refit_cooks=False,
             quiet=True,
         )
-        dds.obsm["size_factors"] = factors
+        dds.obs["size_factors"] = factors
+        normed = arr.T / factors[:, None]
+        dds.layers["normed_counts"] = normed
+        dds.var["_normed_means"] = normed.mean(axis=0)
         dds.fit_genewise_dispersions()
         dds.fit_dispersion_trend()
         dds.fit_dispersion_prior()

@@ -131,7 +131,6 @@ def test_oci_live_harvests_outputs_tempfile_threads_and_r_execution() -> None:
     engine = _require_live_oci_engine()
     lock = load_images_lock()
     py_img = lock.images["python-science"]
-    r_img = lock.images["r-bioconductor"]
     with tempfile.TemporaryDirectory(prefix="dh_oci_harvest_") as tmpdir:
         base = Path(tmpdir).resolve()
         # 1) Verify /tmp tempfile + Python threading (clone3 -> ENOSYS fallback) under --read-only
@@ -164,6 +163,7 @@ def test_oci_live_harvests_outputs_tempfile_threads_and_r_execution() -> None:
         assert (out_dir / "result.csv").read_text(encoding="utf-8") == "gene,val\nTP53,1.5\n"
 
         # 2) Verify RuntimeExecutor registers harvested Tier 2 outputs as count_1=False, tainted
+        #    and fails closed for unsupported R exploratory execution
         ws = base / "ws"
         init_workspace_policy(ws, "public_only")
         cfg = parse_stdin_startup_config(
@@ -193,23 +193,17 @@ def test_oci_live_harvests_outputs_tempfile_threads_and_r_execution() -> None:
                 anc = daemon.ledger.ancestry_status(conn, aid)
             assert anc["count_1_verified"] is False
             assert anc["tainted_noncount"] is True
+
+            r_fail = exe.execute_tier2_oci(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    execution_lane="tier2_exploratory",
+                    kernel_id="exploratory_r",
+                    inline_code="cat('hi')\n",
+                    language="r",
+                )
+            )
+            assert r_fail.status == "failed" and r_fail.evidence_tier == "none"
         finally:
             daemon.close()
-
-        # 3) Verify live r-bioconductor Rscript + R_TempDir + syntax check under --read-only
-        syn = engine.check_r_syntax_in_container(
-            image_ref=r_img.pinned_ref,
-            r_code="df <- data.frame(x = 1:3)\n",
-            allow_local_tag=not r_img.is_digest_pinned,
-        )
-        assert syn["valid"] is True
-        r_res = engine.run(
-            OciExecutionSpec(
-                image_ref=r_img.pinned_ref,
-                command=("Rscript", "--vanilla", "-e", "cat(tempdir(), '\\n')"),
-                output_quota_mb=16,
-                allow_local_tag=not r_img.is_digest_pinned,
-            )
-        )
-        assert r_res.returncode == 0
-        assert "/tmp" in r_res.stdout

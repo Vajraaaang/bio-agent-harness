@@ -286,7 +286,7 @@ class CustodyLedger:
     def __init__(self, db_path: Path, *, workspace_mode: str | None = None) -> None:
         require_patched_sqlite()
         resolved = canonical_workspace_path(db_path.parent) / db_path.name
-        if resolved.exists() and resolved.is_symlink():
+        if resolved.is_symlink():
             raise PermissionError("Ledger database path must not be a symlink")
         self.db_path = resolved
         self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -295,9 +295,9 @@ class CustodyLedger:
     def _enforce_private_db_perms(self) -> None:
         for suffix in ("", "-wal", "-shm"):
             p = Path(f"{self.db_path}{suffix}")
+            if p.is_symlink():
+                raise PermissionError("Ledger SQLite file must not be a symlink")
             if p.exists():
-                if p.is_symlink():
-                    raise PermissionError("Ledger SQLite file must not be a symlink")
                 info = os.stat(p, follow_symlinks=False)
                 if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
                     raise PermissionError("Ledger file must be an owner regular file")
@@ -305,6 +305,8 @@ class CustodyLedger:
                     os.chmod(p, 0o600)
 
     def _connect(self) -> sqlite3.Connection:
+        if self.db_path.is_symlink():
+            raise PermissionError("Ledger database path must not be a symlink")
         if self.db_path.exists():
             info = os.stat(self.db_path, follow_symlinks=False)
             if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -511,6 +513,12 @@ class CustodyLedger:
                 raise ValueError(
                     f"Critic review clinical_release_allowed violated: {cr['review_id']}"
                 )
+            if str(parsed_rep.get("verdict")) != str(cr["verdict"]) or str(
+                parsed_rep.get("claim_tier")
+            ) != str(cr["claim_tier"]):
+                raise ValueError(
+                    f"Critic review columns disagree with signed report: {cr['review_id']}"
+                )
             if sha256_json(parsed_rep) != str(cr["report_sha256"]):
                 raise ValueError(f"Critic review tamper detected for review_id={cr['review_id']}")
         for rr in run_rows:
@@ -520,6 +528,13 @@ class CustodyLedger:
                 if rr["receipt_json"] is None or rr["receipt_sha256"] is None:
                     raise ValueError(f"Incomplete run receipt fields for run_id={rr['run_id']}")
                 parsed_rec = parse_strict_json(str(rr["receipt_json"]))
+                if (
+                    not isinstance(parsed_rec, dict)
+                    or parsed_rec.get("clinical_release_allowed") is not False
+                ):
+                    raise ValueError(
+                        f"Run receipt clinical_release_allowed violated: {rr['run_id']}"
+                    )
                 if sha256_json(parsed_rec) != str(rr["receipt_sha256"]):
                     raise ValueError(f"Run receipt tamper detected for run_id={rr['run_id']}")
 
@@ -540,7 +555,8 @@ class CustodyLedger:
                 "SELECT approval_id, plan_id, plan_sha256 FROM approvals"
             ).fetchall()
             review_rows = conn.execute(
-                "SELECT review_id, report_json, report_sha256 FROM critic_reviews"
+                "SELECT review_id, verdict, claim_tier, report_json, report_sha256 "
+                "FROM critic_reviews"
             ).fetchall()
             run_rows = conn.execute(
                 "SELECT run_id, receipt_json, receipt_sha256, clinical_release_allowed FROM runs"

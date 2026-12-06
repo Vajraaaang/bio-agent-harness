@@ -619,6 +619,8 @@ class DevHarnessMcpController:
             ).fetchone()
         if row is None:
             raise KeyError(f"Unknown run_id {run_id!r} in session {sid!r}")
+        if bool(row["receipt_json"]) != bool(row["receipt_sha256"]):
+            raise PermissionError("Incomplete stored run receipt or digest")
         receipt_obj = parse_strict_json(str(row["receipt_json"])) if row["receipt_json"] else {}
         if not isinstance(receipt_obj, dict):
             raise ValueError("Corrupt stored run receipt JSON")
@@ -648,7 +650,7 @@ class DevHarnessMcpController:
     def _tool_session_open(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = str(args["session_id"])
+        sid = self.ops.validate_identifier(str(args["session_id"]), label="session_id")
         title = str(args.get("title") or sid)
         with self.ledger.transaction() as conn:
             row = conn.execute(
@@ -768,8 +770,11 @@ class DevHarnessMcpController:
                 else ("tsv" if low.endswith(".tsv") else "csv")
             )
         )
+        is_de_like = {"feature_id", "effect", "p_value"}.issubset(set(df.columns))
         mclass: Literal["metadata_only", "derived_result"] = (
-            "metadata_only" if low.endswith((".csv", ".tsv")) else "derived_result"
+            "derived_result"
+            if (is_de_like or not low.endswith((".csv", ".tsv")))
+            else "metadata_only"
         )
         digest = sha256_file(resolved)
         reasons = [f"Registered {mclass} tabular artifact (not an integer count matrix)"]
@@ -1056,7 +1061,17 @@ class DevHarnessMcpController:
         group_field = str(args["group_field"]) if args.get("group_field") else None
         kde_profiles: tuple[KdeViolinProfile, ...] = ()
         if chart_type == "violin_kde" and group_field:
-            val_col = str(y_field or x_field or "effect")
+            if y_field or x_field:
+                val_col = str(y_field or x_field)
+            else:
+                num_cols = [
+                    str(c) for c in df.select_dtypes(include=["number"]).columns if c != group_field
+                ]
+                preferred = ("effect", "value", "expression", "log2fc")
+                val_col = next(
+                    (p for p in preferred if p in num_cols),
+                    num_cols[0] if num_cols else "effect",
+                )
             kde_profiles = compute_kde_violin_profiles(df, group_col=group_field, value_col=val_col)
         plot_id = f"plt_{uuid.uuid4().hex[:10]}"
         header = self.ops.derive_plot_epistemic_header(
@@ -1159,11 +1174,16 @@ class DevHarnessMcpController:
     def _tool_literature_search(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
+        raw_query = str(args["query"])
+        if not raw_query.strip():
+            raise ValueError("Literature query must be non-empty")
         safe_query = scrub_sensitive_text(
-            str(args["query"]),
+            raw_query,
             workspace=self.workspace,
             private_identifiers=self._all_private_identifiers(),
         )
+        if safe_query == "diagnostic_recorded" and raw_query.strip() != "diagnostic_recorded":
+            raise ValueError("Literature query must be non-empty after PII scrubbing")
         res = search_public_literature(
             query=safe_query,
             workspace_mode=self.policy.workspace_mode,

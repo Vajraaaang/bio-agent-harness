@@ -8,7 +8,7 @@ import hashlib
 import os
 import secrets
 import stat
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
@@ -51,7 +51,7 @@ TRUST_DIRNAME = ".devharness-trust"
 TRUST_FILENAME = "signers.json"
 
 SignerRole = Literal["author", "reviewer", "operator", "calibrator"]
-ACCEPTABLE_ROLE_PAIRS: tuple[frozenset[str], ...] = (
+ACCEPTABLE_ROLE_PAIRS: tuple[frozenset[SignerRole], ...] = (
     frozenset({"author", "reviewer"}),
     frozenset({"author", "operator"}),
     frozenset({"operator", "reviewer"}),
@@ -341,7 +341,7 @@ def verify_dual_approvals(
     approvals: Sequence[SignedApproval | Mapping[str, Any]],
     signers: Sequence[TrustedSigner | Mapping[str, Any]] | Mapping[str, Any],
     required_roles: tuple[SignerRole, SignerRole] = ("author", "reviewer"),
-    acceptable_role_pairs: tuple[tuple[SignerRole, SignerRole], ...] | None = None,
+    acceptable_role_pairs: Sequence[Collection[SignerRole]] | None = None,
     expected_revision: int | None = None,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:

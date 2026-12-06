@@ -196,24 +196,25 @@ class JobSupervisor:
                     ),
                     cancel_event=slot.cancel_event,
                 )
-            if slot.cancel_event.is_set():
-                with self._lock:
+            with self._lock:
+                if slot.cancel_event.is_set() or str(slot.status) == "cancelled":
                     slot.status = "cancelled"
                     slot.error = "Job cancelled"
                     slot.tasks = [{"step": request.kernel_id, "status": "cancelled"}]
                     slot.done_event.set()
-                return res
-            with self._lock:
+                    return res
                 slot.result = res
                 slot.status = res.status
                 slot.error = res.error
                 slot.tasks = [{"step": request.kernel_id, "status": slot.status}]
+                final_status = slot.status
+                receipt_sha = res.execution_receipt_sha256
+                slot.done_event.set()
             self._emit(
                 slot=slot,
-                step=slot.status,
-                receipt_sha256=res.execution_receipt_sha256,
+                step=final_status,
+                receipt_sha256=receipt_sha,
             )
-            slot.done_event.set()
             return res
 
         def _on_done(fut: Future[ExecutionResult]) -> None:
@@ -266,12 +267,15 @@ class JobSupervisor:
             self._kill_container_safe(binary, cid)
         for pgid in pgids:
             self._kill_pgid_safe(pgid)
+        did_cancel = False
         with self._lock:
             if slot.status in {"queued", "running"}:
                 slot.status = "cancelled"
                 slot.tasks = [{"step": slot.kernel_id, "status": "cancelled"}]
                 slot.done_event.set()
-        self._emit(slot=slot, step="cancelled")
+                did_cancel = True
+        if did_cancel:
+            self._emit(slot=slot, step="cancelled")
         return self.status(job_id)
 
     def _snapshot_locked(self, slot: _JobSlot) -> JobRecord:

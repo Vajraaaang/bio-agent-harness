@@ -51,7 +51,9 @@ def run_eval_suite(bounds: EvalBounds | None = None) -> EvalScorecard:
         if (inputs_dir / "e09_integrated.h5ad").exists() and (
             inputs_dir / "e10_integrated.h5ad"
         ).exists():
-            cases.append(grade_real_public_scrna_e09_e10(inputs_dir, tmp_path / "scrna_real"))
+            cases.append(
+                grade_real_public_scrna_e09_e10(inputs_dir, tmp_path / "scrna_real", active_bounds)
+            )
             real_evaluated.append("real_scrna_e09_e10")
 
     passed_count = sum(1 for c in cases if c.passed)

@@ -22,27 +22,6 @@
       "interpreter": "python3",
       "non_root_uid": 65534,
       "non_root_gid": 65534
-    },
-    "r-bioconductor": {
-      "image_name": "r-bioconductor",
-      "repository": "ghcr.io/vajraaaang/devharness-r-bioconductor",
-      "tag": "2.0.0",
-      "digest": null,
-      "digest_status": "local_build_required",
-      "dockerfile": "containers/exploratory-science/Dockerfile.r",
-      "platforms": {
-        "linux/amd64": {
-          "lockfile": "containers/exploratory-science/r-science-amd64.lock.json",
-          "lockfile_sha256": "53dc30c46ebbb726ad1153a77a7037aa11702de525101a5cae32fd8af1c52bc3"
-        },
-        "linux/arm64": {
-          "lockfile": "containers/exploratory-science/r-science-arm64.lock.json",
-          "lockfile_sha256": "aa318a23ced77057970f725bea472e65a16caea99a24b9644299bdbf74bf8c2c"
-        }
-      },
-      "interpreter": "Rscript",
-      "non_root_uid": 65534,
-      "non_root_gid": 65534
     }
   }
 }

@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from devharness.custody.canonical import canonical_json_str
+from devharness.custody.epistemic import propose_aim
 from devharness.custody.policy import init_workspace_policy
 from devharness.custody.trust import (
     TrustedSigner,
@@ -93,7 +94,7 @@ def test_seccomp_profile_and_oci_command_hardening() -> None:
 
     lock = load_images_lock()
     assert lock.clinical_release_allowed is False
-    assert "python-science" in lock.images and "r-bioconductor" in lock.images
+    assert "python-science" in lock.images and "r-bioconductor" not in lock.images
     probes = probe_engines()
     assert {p.engine for p in probes} == {"docker", "podman", "apptainer"}
 
@@ -108,12 +109,16 @@ def test_post_create_pre_start_live_inspect_fail_closed() -> None:
                 "Privileged": False,
                 "Memory": 2147483648,
                 "PidsLimit": 256,
+                "NanoCpus": 2_000_000_000,
                 "CapDrop": ["ALL"],
                 "SecurityOpt": [
                     "no-new-privileges:true",
                     f"seccomp={DEFAULT_SECCOMP_PROFILE}",
                 ],
-                "Tmpfs": {"/outputs": "rw,noexec,nosuid,nodev,size=128m"},
+                "Tmpfs": {
+                    "/outputs": "rw,noexec,nosuid,nodev,size=128m",
+                    "/tmp": "rw,noexec,nosuid,nodev,size=64m",
+                },
             },
             "Mounts": [{"Destination": "/inputs", "RW": False}],
         }
@@ -192,9 +197,13 @@ def test_r_syntax_in_container_contract_and_no_non_oci_fallback() -> None:
                 "Privileged": False,
                 "Memory": 2147483648,
                 "PidsLimit": 256,
+                "NanoCpus": 2_000_000_000,
                 "CapDrop": ["ALL"],
                 "SecurityOpt": ["no-new-privileges:true", "seccomp=/tmp/p.json"],
-                "Tmpfs": {"/outputs": "rw,noexec,nosuid,nodev,size=16m"},
+                "Tmpfs": {
+                    "/outputs": "rw,noexec,nosuid,nodev,size=16m",
+                    "/tmp": "rw,noexec,nosuid,nodev,size=64m",
+                },
             },
             "Mounts": [{"Destination": "/inputs", "RW": False}],
         }
@@ -294,9 +303,20 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
         daemon.ledger.create_session(
             session_id="s1", title="Priv", workspace_mode="private_offline"
         )
+        propose_aim(
+            daemon.ledger,
+            session_id="s1",
+            aim_id="a1",
+            kind="bulk_de",
+            question="Q",
+            estimand="log2FC",
+            claim_type="differential_expression",
+            definition={},
+        )
         plan_req = ExecutionRequest(
             session_id="s1",
             branch_id="s1:main",
+            aim_id="a1",
             execution_lane="tier1_curated",
             kernel_id="bulk_de",
             purpose="confirmatory",
@@ -312,7 +332,7 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
                 "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
                 "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
                 "clinical_release_allowed, created_at) VALUES "
-                "('p1', 's1', NULL, 's1:main', 'confirmatory', 'tier1_curated', 'bulk_de', "
+                "('p1', 's1', 'a1', 's1:main', 'confirmatory', 'tier1_curated', 'bulk_de', "
                 "'calibrated_L2', ?, ?, 0, 'now')",
                 (canonical_json_str(plan_body), plan_sha),
             )

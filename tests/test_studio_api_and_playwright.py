@@ -504,10 +504,50 @@ def test_studio_api_mode_lock_integrity_and_private_workflow() -> None:
 
 @pytest.mark.browser
 def test_studio_playwright_live_e2e_zero_console_errors() -> None:
+    import json
+
     from playwright.sync_api import sync_playwright
 
     with tempfile.TemporaryDirectory(prefix="dh_st_pw_") as tmpdir:
-        rt, _ = _seed_studio_workspace(Path(tmpdir), max_upload_bytes=512)
+        tmp = Path(tmpdir).resolve()
+        rt, ws_str = _seed_studio_workspace(tmp, max_upload_bytes=64 * 1024)
+        ws = Path(ws_str)
+
+        # Seed small count/design CSVs + dual trusted signers for full browser UI workflow
+        rng = np.random.default_rng(123)
+        n_genes, n_donors = 20, 8
+        counts = rng.negative_binomial(8.0, 8.0 / 68.0, size=(n_genes, n_donors))
+        counts[:4, 4:] = rng.negative_binomial(12.0, 12.0 / 412.0, size=(4, 4))
+        df_c = pd.DataFrame(counts, columns=[f"S{i}" for i in range(n_donors)])
+        df_c.insert(0, "feature_id", [f"G{i}" for i in range(n_genes)])
+        df_c.to_csv(ws / "data" / "pw_counts.csv", index=False)
+        pd.DataFrame(
+            {
+                "donor_id": [f"PW_DONOR_{i}" for i in range(n_donors)],
+                "arm": ["ctrl"] * 4 + ["stim"] * 4,
+                "batch": ["B1", "B2"] * 4,
+            }
+        ).to_csv(ws / "data" / "pw_meta.csv", index=False)
+
+        priv_a, pub_a = generate_ed25519_keypair()
+        priv_r, pub_r = generate_ed25519_keypair()
+        signer_a = TrustedSigner(
+            key_id="k-pw-a", subject_id="pw-author", role="author", public_key_pem=pub_a
+        )
+        signer_r = TrustedSigner(
+            key_id="k-pw-r", subject_id="pw-rev", role="reviewer", public_key_pem=pub_r
+        )
+        add_trusted_signer(ws, signer_a)
+        add_trusted_signer(ws, signer_r)
+
+        h5_up = tmp / "pw_cells.h5ad"
+        ad.AnnData(
+            X=sp.csr_matrix(np.ones((4, 2), dtype=np.float32)),
+            obs=pd.DataFrame({"cell_type": ["T", "B", "T", "B"]}, index=["c0", "c1", "c2", "c3"]),
+            var=pd.DataFrame(index=["g0", "g1"]),
+            obsm={"X_umap": np.array([[0.1, 0.2], [1.1, 1.2], [0.2, 0.3], [1.2, 1.1]])},
+        ).write_h5ad(h5_up)
+
         app = create_studio_app(rt)
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -563,6 +603,96 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 )
                 page.get_by_text("aim_1").wait_for(timeout=10_000)
 
+                # Exercise UI file upload in s_studio
+                page.get_by_label("Upload artifact").set_input_files(str(h5_up))
+                page.get_by_text("Uploaded art_").wait_for(timeout=10_000)
+
+                # Full confirmatory browser workflow on aim_1: E1->E2->Freeze->E5->Run->L2->E6
+                page.locator("#trans-aim-id").fill("aim_1")
+                page.locator("#trans-state").select_option("E1")
+                page.get_by_role("button", name="Transition Aim").click()
+                page.get_by_text("E1 / none").wait_for(timeout=10_000)
+
+                page.locator("#trans-state").select_option("E2")
+                page.get_by_role("button", name="Transition Aim").click()
+                page.get_by_text("E2 / L1").wait_for(timeout=10_000)
+
+                page.locator("#plan-aim-id").fill("aim_1")
+                page.locator("#plan-kernel-id").select_option("bulk_de")
+                page.locator("#plan-purpose").select_option("confirmatory")
+                page.locator("#plan-params-json").fill(
+                    json.dumps(
+                        {
+                            "expression": "data/pw_counts.csv",
+                            "metadata": "data/pw_meta.csv",
+                            "formula": "~ arm + batch",
+                            "target_term": "arm",
+                        }
+                    )
+                )
+                page.get_by_role("button", name="Freeze Plan").click()
+                page.get_by_text("Frozen plan plan-").wait_for(timeout=10_000)
+                frozen_plan_id = page.locator("#plan-id-input").input_value()
+                assert frozen_plan_id.startswith("plan-")
+
+                with rt.ledger.transaction() as conn:
+                    prow = conn.execute(
+                        "SELECT plan_sha256 FROM plans WHERE plan_id = ?", (frozen_plan_id,)
+                    ).fetchone()
+                    srow = conn.execute(
+                        "SELECT revision FROM sessions WHERE session_id = 's_studio'"
+                    ).fetchone()
+                assert prow is not None and srow is not None
+                s_rev = int(srow["revision"])
+                plan_sha = str(prow["plan_sha256"])
+                apps_json = json.dumps(
+                    [
+                        sign_approval(
+                            build_approval_payload(
+                                plan_sha256=plan_sha,
+                                plan_id=frozen_plan_id,
+                                session_id="s_studio",
+                                revision=s_rev,
+                                signer=signer_a,
+                            ),
+                            priv_a,
+                        ).model_dump(mode="json"),
+                        sign_approval(
+                            build_approval_payload(
+                                plan_sha256=plan_sha,
+                                plan_id=frozen_plan_id,
+                                session_id="s_studio",
+                                revision=s_rev,
+                                signer=signer_r,
+                            ),
+                            priv_r,
+                        ).model_dump(mode="json"),
+                    ]
+                )
+                page.locator("#approvals-json").fill(apps_json)
+                page.locator("#trans-state").select_option("E5")
+                page.get_by_role("button", name="Transition Aim").click()
+                page.get_by_text("E5 / L2").wait_for(timeout=10_000)
+
+                page.get_by_role("button", name="Submit Kernel Run").click()
+                page.get_by_text("status: completed").wait_for(timeout=15_000)
+
+                page.get_by_role("button", name="Inspect Receipt").first.click()
+                page.get_by_test_id("run-receipt-viewer").wait_for(timeout=10_000)
+                assert "receipt_sha256" in page.get_by_test_id("run-receipt-viewer").inner_text()
+
+                page.locator("#rev-aim-id").fill("aim_1")
+                page.locator("#rev-tier").select_option("L2")
+                page.get_by_role("button", name="Run Critic Review").click()
+                page.get_by_text("Critic review complete:").wait_for(timeout=10_000)
+                review_id_val = page.locator("#trans-review-id").input_value()
+                assert review_id_val.startswith("rev-")
+
+                page.locator("#trans-state").select_option("E6")
+                page.locator("#trans-tier").select_option("L2")
+                page.get_by_role("button", name="Transition Aim").click()
+                page.get_by_text("E6 / L2").wait_for(timeout=10_000)
+
                 # Exercise Create Session + Propose Aim + Switch Back cleanly via UI controls
                 page.get_by_label("New Session ID").fill("s_pw_ui")
                 page.get_by_label("Title").fill("PW UI Session")
@@ -573,7 +703,7 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 page.get_by_role("button", name="Propose Aim").click()
                 page.get_by_text("Proposed aim aim_pw in E0").wait_for(timeout=10_000)
                 page.get_by_label("Active Session").select_option("s_studio")
-                page.get_by_text("aim_1").wait_for(timeout=10_000)
+                page.get_by_text("aim_1", exact=True).wait_for(timeout=10_000)
 
                 # Switch to Volcano & Results tab: 30k-gene volcano <-> table linking + SVG/PDF/PNG
                 page.get_by_role("tab", name="Volcano & Results").click()
@@ -608,7 +738,7 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 # Verify live HTTP 413 oversized upload check on authenticated Studio API
                 up_413 = page.request.post(
                     f"{url}/api/sessions/s_studio/upload",
-                    data=b"X" * 1024,
+                    data=b"X" * 96 * 1024,
                     headers={"x-filename": "too_big.csv", "Origin": url},
                 )
                 assert up_413.status == 413

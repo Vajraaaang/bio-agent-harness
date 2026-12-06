@@ -129,27 +129,16 @@ export interface RunReceiptDetail {
   run: {
     run_id: string;
     session_id: string;
-    branch_id: string;
     plan_id: string;
-    execution_lane: string;
-    calibration_status: string;
+    plan_sha256: string;
+    backend: string;
     evidence_tier: string;
     status: string;
-    exit_code: number | null;
     receipt_sha256: string | null;
     receipt: Record<string, unknown>;
-    started_at: string;
-    finished_at: string | null;
+    created_at: string;
+    updated_at: string;
   };
-  tasks: Array<{
-    task_id: string;
-    kind: string;
-    status: string;
-    exit_code: number | null;
-    artifact_id: string | null;
-    diagnostic: string;
-    started_at: string;
-    finished_at: string | null;
-  }>;
+  tasks: Array<Record<string, unknown>>;
   clinical_release_allowed: false;
 }

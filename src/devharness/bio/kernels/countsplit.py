@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 from scipy import sparse
 
 _MAX_COUNT = 2**31 - 1
+_ClusterMoment = tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 
 
 def _fold_block(template: sparse.csr_matrix, values: np.ndarray) -> sparse.csr_matrix:
@@ -28,8 +30,7 @@ def split_count_block(
     rng: np.random.Generator,
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix]:
     """Split raw counts into two folds via Beta-Binomial thinning."""
-    if not sparse.isspmatrix_csr(matrix):
-        matrix = matrix.tocsr()
+    matrix = matrix.tocsr().copy()
     matrix.sort_indices()
     matrix.sum_duplicates()
     source = matrix.data
@@ -81,6 +82,7 @@ class FoldDiagnostics:
         self._g_sq1: np.ndarray | None = None
         self._g_sq2: np.ndarray | None = None
         self._g_prod: np.ndarray | None = None
+        self._cluster_stats: dict[str, _ClusterMoment] = {}
 
     def _ensure_gene_accumulators(self, n_vars: int) -> None:
         if self._n_vars is None:
@@ -99,6 +101,8 @@ class FoldDiagnostics:
         fold1: sparse.csr_matrix,
         fold2: sparse.csr_matrix,
         theta: np.ndarray,
+        *,
+        cluster_labels: Sequence[str] | None = None,
     ) -> None:
         """Accumulate block-wise exact conservation and conditional thinning statistics."""
         diff = (fold1 + fold2 - original).data
@@ -107,13 +111,31 @@ class FoldDiagnostics:
         for f in (fold1, fold2):
             if np.any(f.data < 0) or np.any(f.data != np.floor(f.data)):
                 raise ValueError("Count-split fold contains negative or non-integer entries")
-        orig_csr = original.tocsr()
+        orig_csr = original.tocsr().copy()
         orig_csr.sum_duplicates()
         orig_csr.eliminate_zeros()
         orig_csr.sort_indices()
-        self._ensure_gene_accumulators(orig_csr.shape[1])
-        self._n_cells += int(orig_csr.shape[0])
+        n_vars = int(orig_csr.shape[1])
+        self._ensure_gene_accumulators(n_vars)
+        n_block_cells = int(orig_csr.shape[0])
+        self._n_cells += n_block_cells
+        if cluster_labels is not None and len(cluster_labels) != n_block_cells:
+            raise ValueError("cluster_labels length must match block row count")
         if orig_csr.nnz == 0:
+            if cluster_labels is not None:
+                for lbl in cluster_labels:
+                    key = str(lbl)
+                    if key not in self._cluster_stats:
+                        self._cluster_stats[key] = (
+                            0,
+                            np.zeros(n_vars, dtype=np.float64),
+                            np.zeros(n_vars, dtype=np.float64),
+                            np.zeros(n_vars, dtype=np.float64),
+                            np.zeros(n_vars, dtype=np.float64),
+                            np.zeros(n_vars, dtype=np.float64),
+                        )
+                    cnt, s1, s2, q1, q2, pr = self._cluster_stats[key]
+                    self._cluster_stats[key] = (cnt + 1, s1, s2, q1, q2, pr)
             return
         # Extract fold1 values aligned to original nonzero coordinates.
         f1_aligned = np.asarray(fold1[orig_csr.nonzero()]).reshape(-1).astype(float)
@@ -131,13 +153,41 @@ class FoldDiagnostics:
         self.conditional_expected_var_sum += float(np.sum(cond_var))
         self.observed_pairs += int(x_vals.size)
 
-        # Accumulate per-gene sufficient statistics for depth-normalized residuals across all cells.
-        row_depths = np.maximum(np.asarray(orig_csr.sum(axis=1)).reshape(-1), 1.0)
+        # Accumulate per-gene sufficient statistics using leave-one-gene-out library depth.
+        row_depths = np.asarray(orig_csr.sum(axis=1)).reshape(-1)
         coo = orig_csr.tocoo()
-        r1 = f1_aligned / (eps * row_depths[coo.row])
-        r2 = f2_aligned / ((1.0 - eps) * row_depths[coo.row])
+        if n_vars >= 2:
+            lo_depth = np.maximum(row_depths[coo.row] - x_vals, 1.0)
+        else:
+            lo_depth = np.ones_like(x_vals)
+        r1 = f1_aligned / (eps * lo_depth)
+        r2 = f2_aligned / ((1.0 - eps) * lo_depth)
         col_ids = coo.col.astype(np.intp, copy=False)
-        n_vars = int(orig_csr.shape[1])
+        if cluster_labels is not None:
+            labels_arr = np.asarray([str(lbl) for lbl in cluster_labels])
+            row_labels = labels_arr[coo.row]
+            for key in np.unique(labels_arr):
+                if key not in self._cluster_stats:
+                    self._cluster_stats[key] = (
+                        0,
+                        np.zeros(n_vars, dtype=np.float64),
+                        np.zeros(n_vars, dtype=np.float64),
+                        np.zeros(n_vars, dtype=np.float64),
+                        np.zeros(n_vars, dtype=np.float64),
+                        np.zeros(n_vars, dtype=np.float64),
+                    )
+                cnt, s1, s2, q1, q2, pr = self._cluster_stats[key]
+                cnt_k = cnt + int(np.count_nonzero(labels_arr == key))
+                emask = row_labels == key
+                if np.any(emask):
+                    ecols = col_ids[emask]
+                    s1 += np.bincount(ecols, weights=r1[emask], minlength=n_vars)
+                    s2 += np.bincount(ecols, weights=r2[emask], minlength=n_vars)
+                    q1 += np.bincount(ecols, weights=r1[emask] * r1[emask], minlength=n_vars)
+                    q2 += np.bincount(ecols, weights=r2[emask] * r2[emask], minlength=n_vars)
+                    pr += np.bincount(ecols, weights=r1[emask] * r2[emask], minlength=n_vars)
+                self._cluster_stats[key] = (cnt_k, s1, s2, q1, q2, pr)
+            return
         assert self._g_sum1 is not None and self._g_sum2 is not None
         assert self._g_sq1 is not None and self._g_sq2 is not None and self._g_prod is not None
         self._g_sum1 += np.bincount(col_ids, weights=r1, minlength=n_vars)
@@ -145,6 +195,28 @@ class FoldDiagnostics:
         self._g_sq1 += np.bincount(col_ids, weights=r1 * r1, minlength=n_vars)
         self._g_sq2 += np.bincount(col_ids, weights=r2 * r2, minlength=n_vars)
         self._g_prod += np.bincount(col_ids, weights=r1 * r2, minlength=n_vars)
+
+    @staticmethod
+    def _corrs_from_moments(
+        n_obs: int,
+        sum1: np.ndarray,
+        sum2: np.ndarray,
+        sq1: np.ndarray,
+        sq2: np.ndarray,
+        prod: np.ndarray,
+    ) -> np.ndarray:
+        if n_obs < 4:
+            return np.empty(0, dtype=np.float64)
+        n = float(n_obs)
+        m1 = sum1 / n
+        m2 = sum2 / n
+        v1 = np.maximum(0.0, sq1 / n - m1 * m1)
+        v2 = np.maximum(0.0, sq2 / n - m2 * m2)
+        cov = prod / n - m1 * m2
+        valid = (v1 > 1e-12) & (v2 > 1e-12)
+        if not np.any(valid):
+            return np.empty(0, dtype=np.float64)
+        return np.clip(cov[valid] / np.sqrt(v1[valid] * v2[valid]), -1.0, 1.0)
 
     def verify(
         self,
@@ -156,7 +228,11 @@ class FoldDiagnostics:
         if self.total_sum <= 0 or self.observed_pairs == 0:
             raise ValueError("No nonzero counts observed in count-split folds")
         empirical_fraction = self.fold1_sum / self.total_sum
-        se = math.sqrt(self.expected_fraction * (1.0 - self.expected_fraction) / self.total_sum)
+        se = (
+            math.sqrt(self.conditional_expected_var_sum) / self.total_sum
+            if self.conditional_expected_var_sum > 0
+            else math.sqrt(self.expected_fraction * (1.0 - self.expected_fraction) / self.total_sum)
+        )
         allowed = max(fraction_tol, 6.0 * se)
         if abs(empirical_fraction - self.expected_fraction) > allowed:
             raise ValueError(
@@ -173,8 +249,18 @@ class FoldDiagnostics:
                 f"Conditional Beta-Binomial variance ratio {dispersion_ratio:.3f} not in [0.5, 2.0]"
             )
         cross_corr = 0.0
+        mean_abs_corr = 0.0
         n_genes_used = 0
-        if (
+        corr_parts: list[np.ndarray] = []
+        min_group_n = self._n_cells
+        if self._cluster_stats:
+            for cnt, s1, s2, q1, q2, pr in self._cluster_stats.values():
+                if cnt >= 4:
+                    c_arr = self._corrs_from_moments(cnt, s1, s2, q1, q2, pr)
+                    if c_arr.size:
+                        corr_parts.append(c_arr)
+                        min_group_n = min(min_group_n, cnt)
+        elif (
             self._n_cells >= 2
             and self._g_sum1 is not None
             and self._g_sum2 is not None
@@ -182,25 +268,34 @@ class FoldDiagnostics:
             and self._g_sq2 is not None
             and self._g_prod is not None
         ):
-            n = float(self._n_cells)
-            m1 = self._g_sum1 / n
-            m2 = self._g_sum2 / n
-            v1 = np.maximum(0.0, self._g_sq1 / n - m1 * m1)
-            v2 = np.maximum(0.0, self._g_sq2 / n - m2 * m2)
-            cov = self._g_prod / n - m1 * m2
-            valid = (v1 > 1e-12) & (v2 > 1e-12)
-            if np.any(valid):
-                corrs = np.clip(cov[valid] / np.sqrt(v1[valid] * v2[valid]), -1.0, 1.0)
-                cross_corr = float(np.mean(corrs))
-                n_genes_used = int(np.count_nonzero(valid))
+            c_arr = self._corrs_from_moments(
+                self._n_cells,
+                self._g_sum1,
+                self._g_sum2,
+                self._g_sq1,
+                self._g_sq2,
+                self._g_prod,
+            )
+            if c_arr.size:
+                corr_parts.append(c_arr)
+        if corr_parts:
+            corrs = np.concatenate(corr_parts)
+            cross_corr = float(np.mean(corrs))
+            mean_abs_corr = float(np.mean(np.abs(corrs)))
+            n_genes_used = int(corrs.size)
+        abs_noise_floor = 3.0 / math.sqrt(max(min_group_n - 1, 1))
         if (
             max_abs_cross_fold_corr is not None
             and self._n_cells >= 10
-            and abs(cross_corr) > max_abs_cross_fold_corr
+            and (
+                abs(cross_corr) > max_abs_cross_fold_corr
+                or mean_abs_corr > max(max_abs_cross_fold_corr, abs_noise_floor)
+            )
         ):
             raise ValueError(
-                f"Misspecified count-split theta: cross-fold residual correlation "
-                f"{cross_corr:.3f} exceeds +/-{max_abs_cross_fold_corr:.3f}"
+                "Misspecified count-split theta: cross-fold residual correlation "
+                f"{cross_corr:.3f} (mean|r|={mean_abs_corr:.3f}) exceeds "
+                f"+/-{max_abs_cross_fold_corr:.3f}"
             )
         return {
             "conservation_verified": True,
@@ -208,6 +303,7 @@ class FoldDiagnostics:
             "empirical_fraction": empirical_fraction,
             "conditional_variance_ratio": dispersion_ratio,
             "cross_fold_residual_correlation": cross_corr,
+            "mean_abs_cross_fold_correlation": mean_abs_corr,
             "per_gene_residual_corr_genes": n_genes_used,
             "total_counts": self.total_sum,
             "observed_entries": self.observed_pairs,
@@ -221,16 +317,23 @@ def run_nb_countsplit(
     fraction: float = 0.5,
     seed: int = 42,
     max_abs_cross_fold_corr: float | None = 0.25,
+    cluster_labels: Sequence[str] | None = None,
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix, dict[str, Any]]:
     """Split a streaming sparse CSR count matrix into two verified independent folds."""
     rng = np.random.default_rng(seed)
     diag = FoldDiagnostics(fraction)
     f1_parts: list[sparse.csr_matrix] = []
     f2_parts: list[sparse.csr_matrix] = []
+    offset = 0
     for block in store_blocks:
         csr = block.tocsr() if not sparse.isspmatrix_csr(block) else block
         b1, b2 = split_count_block(csr, theta, fraction, rng)
-        diag.observe_block(csr, b1, b2, theta)
+        n_rows = int(csr.shape[0])
+        block_clusters = (
+            cluster_labels[offset : offset + n_rows] if cluster_labels is not None else None
+        )
+        offset += n_rows
+        diag.observe_block(csr, b1, b2, theta, cluster_labels=block_clusters)
         f1_parts.append(b1)
         f2_parts.append(b2)
     summary = diag.verify(max_abs_cross_fold_corr=max_abs_cross_fold_corr)

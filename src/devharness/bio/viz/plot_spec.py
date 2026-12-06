@@ -84,7 +84,7 @@ class SpatialImageRegistration(FrozenContract):
         a, b, c, d, e, f = self.pixel_to_data
         if any(not math.isfinite(v) for v in (a, b, c, d, e, f)):
             raise ValueError("Affine transform must be finite")
-        if a * d - b * c == 0.0:
+        if a * e - b * d == 0.0:
             raise ValueError("Affine matrix must be nonsingular")
         return self
 

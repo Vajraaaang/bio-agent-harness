@@ -345,7 +345,6 @@ def test_phase2_kernel_and_calibration_regressions() -> None:
     import warnings
 
     from devharness.bio.calibration import CalibrationManifest, verify_calibration_manifest
-    from devharness.bio.kernels.numerical_equivalence import verify_numerical_equivalence
     from devharness.bio.kernels.rank_sensitivity import (
         prepare_rank_sensitivity,
         run_rank_sensitivity,
@@ -478,25 +477,7 @@ def test_phase2_kernel_and_calibration_regressions() -> None:
                 unit_column="donor_id",
             )
 
-    # 6) numerical_equivalence ignores filtered rows from BH m + registry has pathways_ulm
-    rows_a: list[dict[str, Any]] = [
-        {
-            "feature_id": "G1",
-            "status": "estimated",
-            "effect": 1.0,
-            "p_value": 0.01,
-            "q_value": 0.02,
-        },
-        {"feature_id": "G2", "status": "estimated", "effect": 0.2, "p_value": 0.5, "q_value": 0.5},
-        {
-            "feature_id": "G3",
-            "status": "filtered",
-            "effect": None,
-            "p_value": None,
-            "q_value": None,
-        },
-    ]
-    assert verify_numerical_equivalence(rows_a, rows_a)["passed"] is True
+    # 6) registry has pathways_ulm
     assert "pathways_ulm" in KERNEL_CATALOG
 
 

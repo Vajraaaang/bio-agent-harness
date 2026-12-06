@@ -17,7 +17,7 @@ import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from urllib.parse import urlparse
 
 import anndata as ad
@@ -33,6 +33,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+from devharness.bio.critic import ClaimType
 from devharness.bio.measurement import inspect_expression_artifact
 from devharness.bio.viz.exporter import ExportFormat, export_publication_figure
 from devharness.bio.viz.plot_spec import ChartType, PlotSpecV2
@@ -61,6 +62,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "studio_static"
 COOKIE_NAME = "dh_studio_session"
 DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_VALID_CLAIM_TYPES = frozenset(get_args(ClaimType))
 
 
 class _PayloadTooLargeError(Exception):
@@ -68,10 +70,16 @@ class _PayloadTooLargeError(Exception):
 
 
 def _parse_host_header(host_header: str) -> tuple[str, str]:
-    raw = host_header.strip().lower()
-    if not raw or "@" in raw or any(ch.isspace() for ch in raw):
+    if not host_header or host_header != host_header.strip():
+        return "", ""
+    raw = host_header.lower()
+    if any(ch in raw for ch in ("@", "/", "?", "#")) or any(ch.isspace() for ch in raw):
         return "", ""
     parsed = urlparse(f"http://{raw}")
+    try:
+        _ = parsed.port
+    except ValueError:
+        return "", ""
     return (parsed.hostname or "").lower(), (parsed.netloc or raw).lower()
 
 
@@ -173,6 +181,7 @@ class StudioRuntime:
             dag=self.dag,
             outputs_dir=state_root / "outputs",
             allowed_managed_dirs=(self.uploads_dir, self.exports_dir),
+            allowed_input_managed_dirs=(self.uploads_dir,),
             privacy_class="private",
         )
         self.executor = RuntimeExecutor(
@@ -655,6 +664,11 @@ class _StudioHandlers:
             return self._err(400, "MISSING_FIELDS", "aim_id and question required")
         try:
             aim_id = self.rt.ops.validate_identifier(str(data["aim_id"]), label="aim_id")
+            claim_type_raw = str(data.get("claim_type") or "differential_expression")
+            if claim_type_raw not in _VALID_CLAIM_TYPES:
+                return self._err(
+                    400, "INVALID_CLAIM_TYPE", f"Unsupported claim_type: {claim_type_raw!r}"
+                )
             defn = dict(data.get("definition") or {})
             if data.get("parent_artifact_ids"):
                 defn["parent_artifact_ids"] = [str(x) for x in data["parent_artifact_ids"]]
@@ -665,7 +679,7 @@ class _StudioHandlers:
                 kind=str(data.get("kind") or "bulk_de"),
                 question=str(data["question"]),
                 estimand=str(data.get("estimand") or "log2FC"),
-                claim_type=str(data.get("claim_type") or "differential_expression"),
+                claim_type=claim_type_raw,
                 definition=defn,
             )
         except Exception as exc:
@@ -794,6 +808,7 @@ class _StudioHandlers:
             ),
             "clinical_release_allowed": False,
         }
+        priv = self.rt.ledger.list_private_identifiers()
         if res is not None:
             out.update(
                 {
@@ -802,7 +817,7 @@ class _StudioHandlers:
                     "calibration_status": res.calibration_status,
                     "evidence_tier": res.evidence_tier,
                     "execution_receipt_sha256": res.execution_receipt_sha256,
-                    "payload": sanitize_finite_value(res.payload),
+                    "payload": self._scrub_value(res.payload, priv=priv),
                 }
             )
         return Response(
@@ -810,6 +825,15 @@ class _StudioHandlers:
             status_code=200 if job.status in {"completed", "queued", "running"} else 400,
             media_type="application/json",
         )
+
+    def _scrub_value(self, obj: Any, *, priv: list[str]) -> Any:
+        if isinstance(obj, str):
+            return scrub_sensitive_text(obj, workspace=self.rt.workspace, private_identifiers=priv)
+        if isinstance(obj, list):
+            return [self._scrub_value(x, priv=priv) for x in obj]
+        if isinstance(obj, dict):
+            return {str(k): self._scrub_value(v, priv=priv) for k, v in obj.items()}
+        return sanitize_finite_value(obj)
 
     async def run_detail(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -831,8 +855,15 @@ class _StudioHandlers:
         if rrow is None:
             return self._err(404, "RUN_NOT_FOUND", f"Unknown run_id {rid!r}")
         receipt: Any = {}
+        if bool(rrow["receipt_json"]) != bool(rrow["receipt_sha256"]):
+            return self._err(
+                403, "RECEIPT_TAMPERED", f"Incomplete run receipt or digest for {rid!r}"
+            )
         if rrow["receipt_json"]:
-            receipt = parse_strict_json(str(rrow["receipt_json"]))
+            try:
+                receipt = parse_strict_json(str(rrow["receipt_json"]))
+            except ValueError:
+                return self._err(403, "RECEIPT_TAMPERED", f"Corrupt receipt JSON for {rid!r}")
             if sha256_json(receipt) != str(rrow["receipt_sha256"]):
                 return self._err(
                     403, "RECEIPT_TAMPERED", f"Run receipt integrity check failed for {rid!r}"
@@ -840,17 +871,6 @@ class _StudioHandlers:
         raw_tasks = parse_strict_json(str(rrow["tasks_json"])) if rrow["tasks_json"] else []
         tasks_list = raw_tasks if isinstance(raw_tasks, list) else []
         priv = self.rt.ledger.list_private_identifiers()
-
-        def _scrub_rec(obj: Any) -> Any:
-            if isinstance(obj, str):
-                return scrub_sensitive_text(
-                    obj, workspace=self.rt.workspace, private_identifiers=priv
-                )
-            if isinstance(obj, list):
-                return [_scrub_rec(x) for x in obj]
-            if isinstance(obj, dict):
-                return {str(k): _scrub_rec(v) for k, v in obj.items()}
-            return sanitize_finite_value(obj)
 
         payload_out = {
             "ok": True,
@@ -863,11 +883,11 @@ class _StudioHandlers:
                 "evidence_tier": str(rrow["evidence_tier"]),
                 "status": str(rrow["status"]),
                 "receipt_sha256": rrow["receipt_sha256"],
-                "receipt": _scrub_rec(receipt),
+                "receipt": self._scrub_value(receipt, priv=priv),
                 "created_at": str(rrow["created_at"]),
                 "updated_at": str(rrow["updated_at"]),
             },
-            "tasks": _scrub_rec(tasks_list),
+            "tasks": self._scrub_value(tasks_list, priv=priv),
             "clinical_release_allowed": False,
         }
         return Response(canonical_json_bytes(payload_out), media_type="application/json")
@@ -886,12 +906,17 @@ class _StudioHandlers:
         for req_k in ("aim_id", "run_id", "claim_type", "requested_tier"):
             if not data.get(req_k):
                 return self._err(400, "MISSING_FIELDS", f"{req_k} required")
+        claim_type_raw = str(data["claim_type"])
+        if claim_type_raw not in _VALID_CLAIM_TYPES:
+            return self._err(
+                400, "INVALID_CLAIM_TYPE", f"Unsupported claim_type: {claim_type_raw!r}"
+            )
         try:
             report = self.rt.ops.run_critic_review(
                 session_id=sid,
                 aim_id=str(data["aim_id"]),
                 run_id=str(data["run_id"]),
-                claim_type=data["claim_type"],
+                claim_type=claim_type_raw,  # type: ignore[arg-type]
                 requested_tier=data["requested_tier"],
                 design_kind=str(data.get("design_kind", "observational")),
                 table_id=str(data["table_id"]) if data.get("table_id") else None,

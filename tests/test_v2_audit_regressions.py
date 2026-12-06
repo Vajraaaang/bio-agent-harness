@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import gzip
 import io
 import json
 import math
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
 from io import BytesIO
 from pathlib import Path
 from typing import Any
@@ -24,19 +26,32 @@ import pyarrow.parquet as pq
 import pytest
 import scipy.sparse as sp
 import zarr
+from pydantic import ValidationError
+from scipy.io import mmwrite
 from shapely.geometry import MultiPolygon
+from starlette.testclient import TestClient
 
 from devharness.bio.critic import corroborate_external_cohort, validate_claim_scope
 from devharness.bio.design import design_matrix_diagnostics, parse_safe_formula
 from devharness.bio.kernels.bulk_de import run_bulk_de
-from devharness.bio.kernels.countsplit import run_nb_countsplit
+from devharness.bio.kernels.countsplit import FoldDiagnostics, run_nb_countsplit
+from devharness.bio.kernels.normalization import calibrate_dispersions
 from devharness.bio.kernels.scrna_ccc import run_scrna_ccc
 from devharness.bio.kernels.spatial import alpha_shape_polygon
 from devharness.bio.measurement import inspect_expression_artifact
 from devharness.bio.storage import ChunkedExpressionStore
 from devharness.bio.viz.exporter import export_publication_figure
-from devharness.bio.viz.plot_spec import EpistemicPlotHeader, PlotSpecV2
-from devharness.custody.canonical import parse_strict_json, sha256_file
+from devharness.bio.viz.plot_spec import (
+    EpistemicPlotHeader,
+    PlotSpecV2,
+    SpatialImageRegistration,
+)
+from devharness.custody.canonical import (
+    canonical_json_str,
+    parse_strict_json,
+    sha256_file,
+    sha256_json,
+)
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.epistemic import propose_aim, transition_aim
 from devharness.custody.ledger import CustodyLedger
@@ -54,9 +69,10 @@ from devharness.custody.trust import (
 )
 from devharness.interfaces.cli import main as cli_main
 from devharness.interfaces.mcp_server import MAX_TOOLS_LIST_BYTES, TOOLS, DevHarnessMcpController
-from devharness.interfaces.studio_api import serve_studio
-from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor
-from devharness.runtime.images import verify_lockfile_hashes
+from devharness.interfaces.studio_api import StudioRuntime, create_studio_app, serve_studio
+from devharness.runtime.daemon import DaemonStartupConfig, WorkspaceDaemon
+from devharness.runtime.executor import ExecutionRequest, ExecutionResult, RuntimeExecutor
+from devharness.runtime.images import load_images_lock, verify_lockfile_hashes
 from devharness.runtime.oci import (
     OciEngine,
     OciExecutionSpec,
@@ -150,6 +166,8 @@ def test_p0_1_artifact_id_symlink_and_managed_state_blocked() -> None:
 def test_p0_2_lockfile_and_container_pinning() -> None:
     res = verify_lockfile_hashes(REPO_ROOT)
     assert res and all(res.values())
+    assert list(load_images_lock().images.keys()) == ["python-science"]
+    assert not (REPO_ROOT / "containers" / "exploratory-science" / "Dockerfile.r").exists()
     for arch in ("amd64", "arm64"):
         lock_text = (
             REPO_ROOT / "containers" / "exploratory-science" / f"python-{arch}.lock"
@@ -159,14 +177,37 @@ def test_p0_2_lockfile_and_container_pinning() -> None:
         encoding="utf-8"
     )
     assert "--require-hashes" in dockerfile and "--no-deps" in dockerfile
-    dockerfile_r = (REPO_ROOT / "containers" / "exploratory-science" / "Dockerfile.r").read_text(
-        encoding="utf-8"
-    )
-    assert "python3" in dockerfile_r
-    install_r = (
-        REPO_ROOT / "containers" / "exploratory-science" / "install-r-science.R"
-    ).read_text(encoding="utf-8")
-    assert "sha256sum" in install_r and "entry$sha256" in install_r
+
+    with tempfile.TemporaryDirectory(prefix="dh_p02_r_") as td:
+        ws = Path(td).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            ctrl.ledger.create_session(
+                session_id="s_r", title="R refuse", workspace_mode="public_only"
+            )
+            res_r = ctrl.executor.execute_tier2_oci(
+                ExecutionRequest(
+                    session_id="s_r",
+                    branch_id="s_r:main",
+                    aim_id=None,
+                    execution_lane="tier2_exploratory",
+                    kernel_id="exploratory_script",
+                    purpose="exploratory",
+                    language="r",
+                    inline_code="cat('hi\n')",
+                )
+            )
+            assert res_r.status == "failed"
+            assert res_r.evidence_tier == "none"
+            assert "R exploratory container image is disabled" in (res_r.error or "")
+            with ctrl.ledger.transaction() as c:
+                r_row = c.execute(
+                    "SELECT backend FROM runs WHERE run_id = ?", (res_r.run_id,)
+                ).fetchone()
+            assert r_row is not None and str(r_row["backend"]) == "oci_r_unsupported"
+        finally:
+            ctrl.close()
 
 
 def test_p0_3_seccomp_and_inspect_none_bypass_refusals() -> None:
@@ -200,7 +241,10 @@ def test_p0_3_seccomp_and_inspect_none_bypass_refusals() -> None:
             "IpcMode": "",
             "UTSMode": "",
             "CgroupnsMode": "",
-            "Tmpfs": {"/outputs": "rw,noexec,nosuid,nodev,size=256m"},
+            "Tmpfs": {
+                "/outputs": "rw,noexec,nosuid,nodev,size=256m",
+                "/tmp": "rw,noexec,nosuid,nodev,size=64m",
+            },
             "SecurityOpt": ["no-new-privileges:true", "seccomp=/etc/seccomp.json"],
             "Memory": 1024,
             "NanoCpus": 1_000_000_000,
@@ -219,9 +263,40 @@ def test_p0_3_seccomp_and_inspect_none_bypass_refusals() -> None:
         ("HostConfig", "Privileged", None),
         ("HostConfig", "SecurityOpt", ["seccomp=/etc/seccomp.json"]),
         ("HostConfig", "SecurityOpt", ["no-new-privileges:true"]),
+        (
+            "HostConfig",
+            "SecurityOpt",
+            ["no-new-privileges:true", "no-new-privileges:0", "seccomp=/etc/seccomp.json"],
+        ),
+        (
+            "HostConfig",
+            "SecurityOpt",
+            ["no-new-privileges:true", 'seccomp={"defaultAction":"SCMP_ACT_ALLOW"}'],
+        ),
         ("HostConfig", "Memory", None),
+        ("HostConfig", "NanoCpus", None),
+        ("HostConfig", "NanoCpus", 0),
         ("HostConfig", "PidsLimit", None),
         ("HostConfig", "Tmpfs", None),
+        ("HostConfig", "Tmpfs", {"/outputs": "rw,noexec,nosuid,nodev,size=256m"}),
+        (
+            "HostConfig",
+            "Tmpfs",
+            {
+                "/outputs": "rw,noexec,nosuid,nodev,size=256m",
+                "/tmp": "rw,noexec,nosuid,nodev",
+            },
+        ),
+        (
+            "HostConfig",
+            "Tmpfs",
+            {
+                "/outputs": "rw,exec,nosuid,nodev,size=256m",
+                "/tmp": "rw,noexec,nosuid,nodev,size=64m",
+            },
+        ),
+        ("HostConfig", "Mounts", [{"Type": "bind", "Target": "/mnt", "RW": True}]),
+        ("HostConfig", "Binds", "/etc:/mnt:rw"),
         ("HostConfig", "PidMode", "host"),
         ("Config", "User", "0:0"),
         ("NetworkSettings", "Networks", {"bridge": {}}),
@@ -231,6 +306,17 @@ def test_p0_3_seccomp_and_inspect_none_bypass_refusals() -> None:
         bad[section][key] = bad_val
         with pytest.raises(OciIsolationError):
             verify_container_inspect_payload([bad], container_id="cid_123", expected_quota_mb=256)
+
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+        bad_prof = json.loads(json.dumps(profile))
+        bad_prof["syscalls"].append({"names": ["clone3"], "action": "SCMP_ACT_ALLOW"})
+        tf.write(json.dumps(bad_prof))
+        bad_prof_path = Path(tf.name)
+    try:
+        with pytest.raises(OciIsolationError, match="clone3"):
+            verify_seccomp_profile(bad_prof_path)
+    finally:
+        bad_prof_path.unlink(missing_ok=True)
 
 
 def test_p0_4_stdout_harvest_and_tar_traversal_refusals() -> None:
@@ -256,11 +342,54 @@ def test_p0_4_stdout_harvest_and_tar_traversal_refusals() -> None:
         with pytest.raises(OciIsolationError, match=r"Illegal|non-regular|escapes"):
             _write_harvested_tar(sym_buf.getvalue(), out_dir, max_bytes=1024 * 1024)
 
-        # Missing end marker rejected
+        # Missing end marker and duplicated begin/end markers rejected
         with pytest.raises(OciIsolationError, match="harvest"):
             _extract_harvest_stream("__HARVEST__:BEGIN\nabcd\n", "__HARVEST__")
+        with pytest.raises(OciIsolationError, match=r"markers|harvest"):
+            _extract_harvest_stream(
+                "__HARVEST__:BEGIN\na\n__HARVEST__:BEGIN\nb\n__HARVEST__:END\n",
+                "__HARVEST__",
+            )
+        with pytest.raises(OciIsolationError, match=r"markers|harvest"):
+            _extract_harvest_stream(
+                "__HARVEST__:BEGIN\na\n__HARVEST__:END\n__HARVEST__:END\n",
+                "__HARVEST__",
+            )
 
-        # Valid stdout harvest works with zero `docker cp`
+        # Gzip bomb, truncated gzip, duplicate tar member, and pre-seeded output symlink fail closed
+        bomb_buf = BytesIO()
+        with tarfile.open(fileobj=bomb_buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo(name="zeros.bin")
+            zpayload = b"\x00" * (2 * 1024 * 1024)
+            info.size = len(zpayload)
+            tf.addfile(info, BytesIO(zpayload))
+        with pytest.raises(OciIsolationError, match="byte limit"):
+            _write_harvested_tar(bomb_buf.getvalue(), out_dir, max_bytes=1024)
+
+        with pytest.raises(OciIsolationError, match="Corrupt"):
+            _write_harvested_tar(gzip.compress(b"truncated")[:12], out_dir, max_bytes=1024 * 1024)
+
+        dup_buf = BytesIO()
+        with tarfile.open(fileobj=dup_buf, mode="w:gz") as tf:
+            for _ in range(2):
+                info = tarfile.TarInfo(name="dup.txt")
+                info.size = 1
+                tf.addfile(info, BytesIO(b"x"))
+        with pytest.raises(OciIsolationError, match="Corrupt"):
+            _write_harvested_tar(dup_buf.getvalue(), out_dir, max_bytes=1024 * 1024)
+
+        sym_out = Path(tmpdir) / "sym_outputs"
+        sym_out.mkdir(parents=True, exist_ok=True)
+        (sym_out / "sub").symlink_to(Path(tmpdir))
+        sub_buf = BytesIO()
+        with tarfile.open(fileobj=sub_buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo(name="sub/pwn.txt")
+            info.size = 3
+            tf.addfile(info, BytesIO(b"pwn"))
+        with pytest.raises(OciIsolationError, match="Symlink"):
+            _write_harvested_tar(sub_buf.getvalue(), sym_out, max_bytes=1024 * 1024)
+
+        # Valid stdout harvest works with zero `docker cp` and no marker in argv
         good_buf = BytesIO()
         with tarfile.open(fileobj=good_buf, mode="w:gz") as tf:
             info = tarfile.TarInfo(name="result.txt")
@@ -271,14 +400,12 @@ def test_p0_4_stdout_harvest_and_tar_traversal_refusals() -> None:
 
         b64 = base64.b64encode(good_buf.getvalue()).decode("ascii")
         calls: list[list[str]] = []
-        captured_marker: list[str] = []
 
         def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
             calls.append(cmd)
             if "create" in cmd:
-                for tok in cmd:
-                    if tok.startswith("__DH_HARVEST_"):
-                        captured_marker.append(tok)
+                assert "-i" in cmd
+                assert not any(tok.startswith("__DH_HARVEST_") for tok in cmd)
                 return subprocess.CompletedProcess(cmd, 0, stdout="cid_123\n", stderr="")
             if "inspect" in cmd:
                 inspect_payload = [
@@ -294,7 +421,10 @@ def test_p0_4_stdout_harvest_and_tar_traversal_refusals() -> None:
                             "IpcMode": "",
                             "UTSMode": "",
                             "CgroupnsMode": "",
-                            "Tmpfs": {"/outputs": "rw,noexec,nosuid,nodev,size=256m"},
+                            "Tmpfs": {
+                                "/outputs": "rw,noexec,nosuid,nodev,size=256m",
+                                "/tmp": "rw,noexec,nosuid,nodev,size=64m",
+                            },
                             "SecurityOpt": ["no-new-privileges:true", "seccomp=seccomp.json"],
                             "Memory": 1024 * 1024 * 1024,
                             "NanoCpus": 1_000_000_000,
@@ -308,7 +438,9 @@ def test_p0_4_stdout_harvest_and_tar_traversal_refusals() -> None:
                     cmd, 0, stdout=json.dumps(inspect_payload), stderr=""
                 )
             if "start" in cmd:
-                mk = captured_marker[0]
+                assert "-i" in cmd
+                mk = str(_kw.get("input", "")).strip()
+                assert mk.startswith("__DH_HARVEST_")
                 return subprocess.CompletedProcess(
                     cmd, 0, stdout=f"user output\n{mk}:BEGIN\n{b64}\n{mk}:END\n", stderr=""
                 )
@@ -547,6 +679,27 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
                 )[0].text  # type: ignore[union-attr]
             )
             assert isinstance(aim_ok, dict) and aim_ok["ok"] is True
+            with ctrl.ledger.transaction() as c:
+                arow = c.execute(
+                    "SELECT definition_json FROM aims WHERE session_id = 's1' AND aim_id = 'a_ccc'"
+                ).fetchone()
+            assert arow is not None and parse_strict_json(str(arow["definition_json"])) == {
+                "lr_pair_count": 2
+            }
+            aim_bad = parse_strict_json(
+                ctrl.call_tool(
+                    "aim_propose",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a_bad_ct",
+                        "kind": "bulk_de",
+                        "question": "Bad claim",
+                        "estimand": "logFC",
+                        "claim_type": "pathway_activity",
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(aim_bad, dict) and aim_bad["ok"] is False
 
             # Exploratory bulk_de + L2 critic veto + L3 CSV clone veto
             exp_run = parse_strict_json(
@@ -604,6 +757,7 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
                 ctrl.call_tool("job_status", {"job_id": exp_run["job_id"]})[0].text  # type: ignore[union-attr]
             )
             assert isinstance(js, dict) and js["ok"] is True
+            assert "PII_DONOR_" not in json.dumps(js)
         finally:
             ctrl.close()
 
@@ -612,7 +766,70 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
         ledger = CustodyLedger(ws / ".devharness-daemon" / "devharness.sqlite3")
         dag = ExecutionDAG(ws / ".devharness-daemon" / "dag")
         sup = JobSupervisor(RuntimeExecutor(workspace=ws, ledger=ledger, dag=dag, policy=policy))
-        sup.shutdown()
+        evt_q = sup.subscribe()
+        try:
+            gate = threading.Event()
+
+            def _slow_runner(_req: ExecutionRequest) -> ExecutionResult:
+                gate.wait(timeout=2.0)
+                return ExecutionResult(
+                    run_id="run-sup-slow",
+                    plan_id="plan-sup-slow",
+                    execution_lane="tier1_curated",
+                    status="completed",
+                    calibration_status="uncalibrated_L1",
+                    evidence_tier="L1",
+                    execution_receipt_sha256="a" * 64,
+                    dag_node_sha256="b" * 64,
+                    payload={},
+                )
+
+            def _ok_runner(_req: ExecutionRequest) -> ExecutionResult:
+                return ExecutionResult(
+                    run_id="run-sup-ok",
+                    plan_id="plan-sup-ok",
+                    execution_lane="tier1_curated",
+                    status="completed",
+                    calibration_status="uncalibrated_L1",
+                    evidence_tier="L1",
+                    execution_receipt_sha256="a" * 64,
+                    dag_node_sha256="b" * 64,
+                    payload={},
+                )
+
+            bad_req = ExecutionRequest(
+                session_id="s1",
+                branch_id="s1:main",
+                aim_id="a_ccc",
+                execution_lane="tier1_curated",
+                kernel_id="bulk_de",
+                purpose="exploratory",
+                parameters={
+                    "expression": "data/counts.csv",
+                    "metadata": "data/meta.csv",
+                    "formula": "~ arm",
+                    "target_term": "arm",
+                },
+            )
+            j_pre = sup.submit(bad_req, custom_runner=_slow_runner)
+            assert sup.cancel(j_pre.job_id).status == "cancelled"
+            gate.set()
+            assert sup.status(j_pre.job_id).status == "cancelled"
+
+            j_done = sup.submit(bad_req, wait_sec=5.0, custom_runner=_ok_runner)
+            assert j_done.status == "completed"
+            while not evt_q.empty():
+                evt_q.get_nowait()
+            after_cancel = sup.cancel(j_done.job_id)
+            assert after_cancel.status == "completed"
+            assert sup.status(j_done.job_id).status == "completed"
+            emitted_after = []
+            while not evt_q.empty():
+                emitted_after.append(evt_q.get_nowait())
+            assert not any(e.step == "cancelled" for e in emitted_after)
+        finally:
+            sup.unsubscribe(evt_q)
+            sup.shutdown()
 
     # Design interaction DoS cap + no-intercept condition number
     with pytest.raises(ValueError, match="interaction"):
@@ -658,6 +875,11 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
         stz = ChunkedExpressionStore(z_path)
         assert np.array_equal(sp.vstack(list(stz.iter_csr_blocks(block_rows=6))).toarray(), raw)
 
+        mtx_p = tp / "raw.mtx"
+        mmwrite(mtx_p, sp.coo_matrix(raw.T))
+        stm = ChunkedExpressionStore(mtx_p)
+        assert np.array_equal(sp.vstack(list(stm.iter_csr_blocks(block_rows=6))).toarray(), raw)
+
         # scrna_ccc conflicting condition per donor
         h5_ccc = tp / "ccc.h5ad"
         ad.AnnData(
@@ -701,6 +923,14 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
         )
         pq_sp = ep / "sp.parquet"
         pq.write_table(pa.Table.from_pandas(df_sp), pq_sp)
+        with pytest.raises(ValidationError, match="nonsingular"):
+            SpatialImageRegistration(
+                image_sha256=sha256_file(img_p),
+                width=16,
+                height=16,
+                pixel_to_data=(1.0, 0.0, 0.0, 1.0, 0.0, 0.0),
+                coordinate_unit="pixel",
+            )
         spec_sp = PlotSpecV2(
             plot_id="plt_sp",
             chart_type="spatial_scatter",
@@ -709,6 +939,13 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
             x_field="x",
             y_field="y",
             color_field="flag",
+            spatial_image=SpatialImageRegistration(
+                image_sha256=sha256_file(img_p),
+                width=16,
+                height=16,
+                pixel_to_data=(1.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+                coordinate_unit="pixel",
+            ),
             epistemic_header=EpistemicPlotHeader(
                 evidence_level="L1",
                 epistemic_status="exploratory",
@@ -725,7 +962,8 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
             data=pq_sp,
             spatial_image_path=img_p,
         )
-        assert Path(out_res["sidecar_path"]).exists()
+        sidecar = parse_strict_json(Path(out_res["sidecar_path"]).read_bytes())
+        assert isinstance(sidecar, dict) and sidecar["spatial_image_sha256"] == sha256_file(img_p)
 
     # Critic TOST & cell_communication claim_scope
     assert (
@@ -943,3 +1181,869 @@ def test_p2_approve_cli_roundtrip_pdf_determinism_and_unbalanced_bulk_de() -> No
             if row["feature_id"] in {"G0", "G1", "G2", "G3", "G4"} and float(row["effect"]) > 0.5
         )
         assert up_hits >= 3
+
+
+def test_57855e6_p0_l3_clone_and_literature_pii_regressions() -> None:
+    """Prove all 7 L3 near-clone bypasses fail closed and literature PII scrubber preserves mRNA."""
+    with tempfile.TemporaryDirectory(prefix="dh_578_p0_") as td:
+        ws = Path(td).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        cp, mp = _setup_counts_and_meta(ws)
+        cp_copy = ws / "data" / "counts_copy.csv"
+        cp_copy.write_bytes(cp.read_bytes())
+
+        priv_a, pub_a = generate_ed25519_keypair()
+        priv_r, pub_r = generate_ed25519_keypair()
+        sa = TrustedSigner(key_id="ka", subject_id="alice", role="author", public_key_pem=pub_a)
+        sr = TrustedSigner(key_id="kr", subject_id="bob", role="reviewer", public_key_pem=pub_r)
+        init_trust_store(ws, [sa, sr])
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            ctrl.ledger.create_session(session_id="s1", title="P0-AB", workspace_mode="public_only")
+            for aid in ("a_prim", "a_dup"):
+                ctrl.call_tool(
+                    "aim_propose",
+                    {
+                        "session_id": "s1",
+                        "aim_id": aid,
+                        "kind": "bulk_de",
+                        "question": f"Q {aid}",
+                        "estimand": "log2FC",
+                        "claim_type": "differential_expression",
+                        "definition": {},
+                    },
+                )
+                ctrl.call_tool(
+                    "aim_transition",
+                    {"session_id": "s1", "aim_id": aid, "target_state": "E1"},
+                )
+                ctrl.call_tool(
+                    "aim_transition",
+                    {"session_id": "s1", "aim_id": aid, "target_state": "E2"},
+                )
+
+            def _approve_and_run(aid: str, expr_rel: str) -> dict[str, Any]:
+                req = ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id=aid,
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    design_regime="two_arm_independent_counts",
+                    parameters={
+                        "expression": expr_rel,
+                        "metadata": "data/meta.csv",
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                        "rank_sensitivity": aid == "a_prim",
+                    },
+                )
+                frozen = ctrl.executor.freeze_plan(req)
+                with ctrl.ledger.transaction() as c:
+                    srev = int(
+                        c.execute(
+                            "SELECT revision FROM sessions WHERE session_id = 's1'"
+                        ).fetchone()["revision"]
+                    )
+                p1 = sign_approval(
+                    build_approval_payload(
+                        plan_sha256=frozen["plan_sha256"],
+                        plan_id=frozen["plan_id"],
+                        session_id="s1",
+                        revision=srev,
+                        signer=sa,
+                    ),
+                    priv_a,
+                ).model_dump(mode="json")
+                p2 = sign_approval(
+                    build_approval_payload(
+                        plan_sha256=frozen["plan_sha256"],
+                        plan_id=frozen["plan_id"],
+                        session_id="s1",
+                        revision=srev,
+                        signer=sr,
+                    ),
+                    priv_r,
+                ).model_dump(mode="json")
+                ctrl.ops.transition_aim_with_approvals(
+                    session_id="s1",
+                    aim_id=aid,
+                    target_state="E5",
+                    plan_id=frozen["plan_id"],
+                    approvals=[p1, p2],
+                )
+                run_res = parse_strict_json(
+                    ctrl.call_tool(
+                        "kernel_run",
+                        {
+                            "session_id": "s1",
+                            "aim_id": aid,
+                            "plan_id": frozen["plan_id"],
+                            "kernel_id": "bulk_de",
+                            "purpose": "confirmatory",
+                            "design_regime": "two_arm_independent_counts",
+                            "parameters": dict(req.parameters),
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(run_res, dict) and run_res["ok"] is True
+                ctrl.call_tool(
+                    "aim_transition",
+                    {
+                        "session_id": "s1",
+                        "aim_id": aid,
+                        "target_state": "E3",
+                        "run_id": run_res["run_id"],
+                    },
+                )
+                return run_res
+
+            prim_run = _approve_and_run("a_prim", "data/counts.csv")
+            prim_tid = prim_run["payload"]["table_id"]
+            prim_df = pd.read_parquet(ctrl.ops.resolve_table(prim_tid))
+
+            # 1-5 & 6: near-clones and hand-crafted noisy intake table
+            rng = np.random.default_rng(99)
+            variants: dict[str, pd.DataFrame] = {
+                "ext_plus1": pd.concat(
+                    [
+                        prim_df,
+                        pd.DataFrame(
+                            [
+                                {
+                                    "feature_id": "DUMMY",
+                                    "effect": 0.0,
+                                    "se": 0.5,
+                                    "p_value": 0.9,
+                                    "q_value": 0.9,
+                                    "status": "estimated",
+                                }
+                            ]
+                        ),
+                    ],
+                    ignore_index=True,
+                ),
+                "ext_minus1": prim_df.iloc[:-1].copy(),
+                "ext_shift": prim_df.assign(effect=prim_df["effect"] + 2e-6),
+                "ext_scale": prim_df.assign(effect=prim_df["effect"] * 1.0001),
+                "ext_noisy_intake": prim_df.assign(
+                    effect=prim_df["effect"] + rng.normal(0.0, 0.35, size=len(prim_df))
+                ),
+            }
+            for ext_id, df_v in variants.items():
+                ep = ws / "data" / f"{ext_id}.parquet"
+                df_v.to_parquet(ep, index=False)
+                reg = parse_strict_json(
+                    ctrl.call_tool(
+                        "intake_inspect",
+                        {"session_id": "s1", "artifact_id": ext_id, "path": f"data/{ep.name}"},
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(reg, dict) and reg["ok"] is True
+
+            ext_round_p = ws / "data" / "ext_round.csv"
+            prim_df.to_csv(ext_round_p, index=False, float_format="%.4f")
+            ctrl.call_tool(
+                "intake_inspect",
+                {"session_id": "s1", "artifact_id": "ext_round", "path": "data/ext_round.csv"},
+            )
+
+            # 7: independent completed run on byte-identical counts_copy.csv
+            dup_run = _approve_and_run("a_dup", "data/counts_copy.csv")
+            all_ext_ids = [*variants.keys(), "ext_round", dup_run["payload"]["table_id"]]
+            for ext_id in all_ext_ids:
+                rev = parse_strict_json(
+                    ctrl.call_tool(
+                        "critic_review",
+                        {
+                            "session_id": "s1",
+                            "aim_id": "a_prim",
+                            "run_id": prim_run["run_id"],
+                            "table_id": prim_tid,
+                            "external_table_id": ext_id,
+                            "claim_type": "differential_expression",
+                            "requested_tier": "L3",
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(rev, dict) and rev["verdict"] == "VETO", ext_id
+                e6 = parse_strict_json(
+                    ctrl.call_tool(
+                        "aim_transition",
+                        {
+                            "session_id": "s1",
+                            "aim_id": "a_prim",
+                            "target_state": "E6",
+                            "run_id": prim_run["run_id"],
+                            "review_id": rev["review_id"],
+                            "requested_tier": "L3",
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(e6, dict) and e6["ok"] is False
+
+            # Literature search PII / path fail-closed + mRNA preservation (mocked HTTP, 0 live net)
+            seen_urls: list[str] = []
+
+            class _FakeResp:
+                status_code = 200
+                content = json.dumps({"resultList": {"result": []}}).encode("utf-8")
+
+            def _fake_get(_self: Any, url: str, **_kw: Any) -> _FakeResp:
+                seen_urls.append(url)
+                return _FakeResp()
+
+            with patch("httpx.Client.get", new=_fake_get):
+                for bad_q in (
+                    "patient_id=CANARY-9911",
+                    "mrn_id: 9911-SECRET",
+                    f"{ws}/secret_cohort.csv",
+                    "   ",
+                ):
+                    r_bad = parse_strict_json(
+                        ctrl.call_tool("literature_search", {"session_id": "s1", "query": bad_q})[
+                            0
+                        ].text  # type: ignore[union-attr]
+                    )
+                    assert isinstance(r_bad, dict) and r_bad["ok"] is False
+                assert seen_urls == []
+
+                r_ok = parse_strict_json(
+                    ctrl.call_tool(
+                        "literature_search",
+                        {"session_id": "s1", "query": "TP53 mRNA pre-mRNA MRNIP"},
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(r_ok, dict) and r_ok["ok"] is True
+                assert len(seen_urls) == 1
+                assert "TP53+mRNA+pre-mRNA+MRNIP" in seen_urls[0]
+        finally:
+            ctrl.close()
+
+
+def test_57855e6_custody_daemon_mcp_and_studio_regressions() -> None:
+    """Cover custody aim/invalidation/tamper, daemon flock cleanup, MCP/Studio P1s."""
+    with tempfile.TemporaryDirectory(prefix="dh_578_cust_") as td:
+        ws = Path(td).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        cp, mp = _setup_counts_and_meta(ws)
+        (ws / "data" / "int_sym").symlink_to(ws / "data")
+
+        priv_a, pub_a = generate_ed25519_keypair()
+        priv_r, pub_r = generate_ed25519_keypair()
+        sa = TrustedSigner(key_id="ka", subject_id="alice", role="author", public_key_pem=pub_a)
+        sr = TrustedSigner(key_id="kr", subject_id="bob", role="reviewer", public_key_pem=pub_r)
+        init_trust_store(ws, [sa, sr])
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            ctrl.ledger.create_session(
+                session_id="s1", title="Custody", workspace_mode="public_only"
+            )
+            propose_aim(
+                ctrl.ledger,
+                session_id="s1",
+                aim_id="a1",
+                kind="bulk_de",
+                question="Q",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+            transition_aim(ctrl.ledger, session_id="s1", aim_id="a1", target_state="E1")
+            transition_aim(ctrl.ledger, session_id="s1", aim_id="a1", target_state="E2")
+
+            # freeze_plan forbids confirmatory without aim_id
+            with pytest.raises(ValueError, match="aim_id"):
+                ctrl.executor.freeze_plan(
+                    ExecutionRequest(
+                        session_id="s1",
+                        branch_id="s1:main",
+                        aim_id=None,
+                        execution_lane="tier1_curated",
+                        kernel_id="bulk_de",
+                        purpose="confirmatory",
+                        parameters={
+                            "expression": str(cp),
+                            "metadata": str(mp),
+                            "formula": "~ arm",
+                            "target_term": "arm",
+                        },
+                    )
+                )
+
+            frozen = ctrl.executor.freeze_plan(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    design_regime="two_arm_independent_counts",
+                    parameters={
+                        "expression": str(cp),
+                        "metadata": str(mp),
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                        "rank_sensitivity": True,
+                    },
+                )
+            )
+            with pytest.raises(PermissionError, match="bound to aim_id"):
+                ctrl.executor.execute_tier1(
+                    ExecutionRequest(
+                        session_id="s1",
+                        branch_id="s1:main",
+                        aim_id=None,
+                        plan_id=frozen["plan_id"],
+                        execution_lane="tier1_curated",
+                        kernel_id="bulk_de",
+                        purpose="confirmatory",
+                        parameters={
+                            "expression": str(cp),
+                            "metadata": str(mp),
+                            "formula": "~ arm + batch",
+                            "target_term": "arm",
+                        },
+                    )
+                )
+
+            with ctrl.ledger.transaction() as c:
+                srev = int(
+                    c.execute("SELECT revision FROM sessions WHERE session_id = 's1'").fetchone()[
+                        "revision"
+                    ]
+                )
+            p1 = sign_approval(
+                build_approval_payload(
+                    plan_sha256=frozen["plan_sha256"],
+                    plan_id=frozen["plan_id"],
+                    session_id="s1",
+                    revision=srev,
+                    signer=sa,
+                ),
+                priv_a,
+            ).model_dump(mode="json")
+            p2 = sign_approval(
+                build_approval_payload(
+                    plan_sha256=frozen["plan_sha256"],
+                    plan_id=frozen["plan_id"],
+                    session_id="s1",
+                    revision=srev,
+                    signer=sr,
+                ),
+                priv_r,
+            ).model_dump(mode="json")
+            ctrl.ops.transition_aim_with_approvals(
+                session_id="s1",
+                aim_id="a1",
+                target_state="E5",
+                plan_id=frozen["plan_id"],
+                approvals=[p1, p2],
+            )
+            run_res = ctrl.executor.execute_tier1(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    plan_id=frozen["plan_id"],
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    design_regime="two_arm_independent_counts",
+                    parameters={
+                        "expression": str(cp),
+                        "metadata": str(mp),
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                        "rank_sensitivity": True,
+                    },
+                )
+            )
+            assert run_res.status == "completed"
+            transition_aim(
+                ctrl.ledger, session_id="s1", aim_id="a1", target_state="E3", run_id=run_res.run_id
+            )
+            rev = ctrl.ops.run_critic_review(
+                session_id="s1",
+                aim_id="a1",
+                run_id=run_res.run_id,
+                claim_type="differential_expression",
+                requested_tier="L2",
+            )
+            assert rev["verdict"] == "PASS"
+            transition_aim(
+                ctrl.ledger,
+                session_id="s1",
+                aim_id="a1",
+                target_state="E6",
+                run_id=run_res.run_id,
+                review_id=rev["review_id"],
+                requested_tier="L2",
+            )
+
+            # aim_id-only plot (run_id=None) stays L1/exploratory; rank_sensitivity plot succeeds
+            aim_only_plot = parse_strict_json(
+                ctrl.call_tool(
+                    "plot_render",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a1",
+                        "chart_type": "volcano",
+                        "title": "Aim Only",
+                        "table_id": run_res.payload["table_id"],
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert aim_only_plot["ok"] is True
+            sidecar_aim_only = parse_strict_json(
+                (ctrl.outputs_dir / f"{aim_only_plot['plot_id']}.png.provenance.json").read_bytes()
+            )
+            assert isinstance(sidecar_aim_only, dict)
+            assert sidecar_aim_only["epistemic_header"]["evidence_level"] == "L1"
+            assert sidecar_aim_only["epistemic_header"]["epistemic_status"] == "exploratory"
+
+            rank_plot = parse_strict_json(
+                ctrl.call_tool(
+                    "plot_render",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a1",
+                        "run_id": run_res.run_id,
+                        "chart_type": "volcano",
+                        "title": "Rank Sens",
+                        "table_id": run_res.payload["rank_sensitivity_table_id"],
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(rank_plot, dict) and rank_plot["ok"] is True
+
+            # Nonexistent parent/../symlink traversal blocked
+            with pytest.raises(PermissionError, match="Symbolic links"):
+                ctrl.ops.resolve_ws_path("data/nonexistent/../int_sym")
+
+            # Completed matrix_audit run (no table_id in receipt) rejects caller table_id
+            ma_plan = ctrl.executor.freeze_plan(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    execution_lane="tier1_curated",
+                    kernel_id="matrix_audit",
+                    purpose="exploratory",
+                    parameters={
+                        "expression": str(cp),
+                        "metadata": str(mp),
+                        "formula": "~ arm + batch",
+                        "target_column": "arm",
+                    },
+                )
+            )
+            ma_run = ctrl.executor.execute_tier1(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    plan_id=ma_plan["plan_id"],
+                    execution_lane="tier1_curated",
+                    kernel_id="matrix_audit",
+                    purpose="exploratory",
+                    parameters={
+                        "expression": str(cp),
+                        "metadata": str(mp),
+                        "formula": "~ arm + batch",
+                        "target_column": "arm",
+                    },
+                )
+            )
+            assert ma_run.status == "completed" and ma_run.payload.get("table_id") is None
+            with pytest.raises(PermissionError, match="no table_id"):
+                ctrl.ops.run_critic_review(
+                    session_id="s1",
+                    aim_id="a1",
+                    run_id=ma_run.run_id,
+                    table_id=run_res.payload["table_id"],
+                    claim_type="differential_expression",
+                    requested_tier="L1",
+                )
+
+            # 100% status='failed' primary table must veto at L2 even with finite placeholders
+            with patch(
+                "devharness.interfaces.workspace_ops.run_bulk_de",
+                return_value={
+                    "model": "nb_irls",
+                    "normalization": {"method": "median_ratio"},
+                    "rows": [
+                        {
+                            "feature_id": "G000",
+                            "effect": 0.5,
+                            "se": 0.2,
+                            "p_value": 0.01,
+                            "q_value": 0.01,
+                            "status": "failed",
+                        },
+                        {
+                            "feature_id": "G001",
+                            "effect": -0.4,
+                            "se": 0.2,
+                            "p_value": 0.02,
+                            "q_value": 0.02,
+                            "status": "failed",
+                        },
+                    ],
+                    "summary": {"n_features": 2, "n_estimated": 0, "n_failed": 2},
+                },
+            ):
+                all_fail_run = ctrl.executor.execute_tier1(
+                    ExecutionRequest(
+                        session_id="s1",
+                        branch_id="s1:main",
+                        aim_id="a1",
+                        plan_id=frozen["plan_id"],
+                        execution_lane="tier1_curated",
+                        kernel_id="bulk_de",
+                        purpose="confirmatory",
+                        design_regime="two_arm_independent_counts",
+                        parameters={
+                            "expression": str(cp),
+                            "metadata": str(mp),
+                            "formula": "~ arm + batch",
+                            "target_term": "arm",
+                            "rank_sensitivity": True,
+                        },
+                    )
+                )
+            assert all_fail_run.status == "completed"
+            veto_all_fail = ctrl.ops.run_critic_review(
+                session_id="s1",
+                aim_id="a1",
+                run_id=all_fail_run.run_id,
+                table_id=all_fail_run.payload["table_id"],
+                claim_type="differential_expression",
+                requested_tier="L2",
+            )
+            assert veto_all_fail["verdict"] == "VETO"
+            assert "L2_L3_requires_non_empty_estimated_primary_table" in veto_all_fail["holds"]
+            from devharness.custody.epistemic import propagate_invalidation
+
+            propagate_invalidation(
+                ctrl.ledger,
+                session_id="s1",
+                seeds=[("critic_review", rev["review_id"], "claim")],
+                reason="recheck_1",
+            )
+            propagate_invalidation(
+                ctrl.ledger,
+                session_id="s1",
+                seeds=[("critic_review", rev["review_id"], "claim")],
+                reason="recheck_2",
+            )
+            chain_ok, chain_count, _chain_head = ctrl.ledger.verify_chain()
+            assert chain_ok is True and chain_count >= 1
+            with ctrl.ledger.transaction() as c:
+                ev_rows = c.execute(
+                    "SELECT kind FROM events WHERE session_id = 's1' AND kind = 'critic_reviewed'"
+                ).fetchall()
+            assert len(ev_rows) >= 1
+
+        finally:
+            ctrl.close()
+
+        # Daemon flock cleanup on init failure
+        with patch(
+            "devharness.runtime.daemon.write_file_atomic",
+            side_effect=PermissionError("disk full"),
+        ):
+            with pytest.raises(PermissionError, match="disk full"):
+                WorkspaceDaemon(
+                    workspace=ws,
+                    mode="mcp_public",
+                    startup_config=DaemonStartupConfig(mode="mcp_public", session_secret="s" * 40),
+                )
+        d_ok = WorkspaceDaemon(
+            workspace=ws,
+            mode="mcp_public",
+            startup_config=DaemonStartupConfig(mode="mcp_public", session_secret="s" * 40),
+        )
+        d_ok.close()
+
+        # Verify chain catches offline critic_reviews column tamper AND runs clinical_release tamper
+        db_path = ws / ".devharness-daemon" / "devharness.sqlite3"
+        raw_conn = sqlite3.connect(db_path)
+        try:
+            trig_row = raw_conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                "AND name='critic_reviews_monotonic_stale'"
+            ).fetchone()
+            assert trig_row is not None
+            trig_sql = str(trig_row[0])
+            raw_conn.execute("DROP TRIGGER critic_reviews_monotonic_stale")
+            raw_conn.execute(
+                "UPDATE critic_reviews SET claim_tier = 'L3' WHERE review_id = ?",
+                (rev["review_id"],),
+            )
+            raw_conn.execute(trig_sql)
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+        with pytest.raises(ValueError, match="Critic review columns disagree"):
+            CustodyLedger(db_path).verify_chain()
+
+        # Restore critic_reviews and tamper runs.receipt_json clinical_release_allowed=True
+        raw_conn = sqlite3.connect(db_path)
+        try:
+            raw_conn.execute("DROP TRIGGER critic_reviews_monotonic_stale")
+            raw_conn.execute(
+                "UPDATE critic_reviews SET claim_tier = 'L2' WHERE review_id = ?",
+                (rev["review_id"],),
+            )
+            raw_conn.execute(trig_sql)
+            rrow = raw_conn.execute(
+                "SELECT receipt_json FROM runs WHERE run_id = ?", (run_res.run_id,)
+            ).fetchone()
+            bad_rec = parse_strict_json(str(rrow[0]))
+            assert isinstance(bad_rec, dict)
+            bad_rec["clinical_release_allowed"] = True
+            bad_sha = sha256_json(bad_rec)
+            r_trig_row = raw_conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                "AND name='runs_no_update_terminal'"
+            ).fetchone()
+            assert r_trig_row is not None
+            r_trig_sql = str(r_trig_row[0])
+            raw_conn.execute("DROP TRIGGER runs_no_update_terminal")
+            raw_conn.execute(
+                "UPDATE runs SET receipt_json = ?, receipt_sha256 = ? WHERE run_id = ?",
+                (canonical_json_str(bad_rec), bad_sha, run_res.run_id),
+            )
+            raw_conn.execute(r_trig_sql)
+            raw_conn.commit()
+        finally:
+            raw_conn.close()
+        with pytest.raises(ValueError, match="clinical_release_allowed"):
+            CustodyLedger(db_path).verify_chain()
+
+    # Studio API P1s: upload+bulk_de, payload scrub, invalid ClaimType, strict Host parsing
+    with tempfile.TemporaryDirectory(prefix="dh_578_st_") as sd:
+        sws = Path(sd).resolve() / "priv_ws"
+        init_workspace_policy(sws, "private_offline")
+        rt = StudioRuntime(workspace=sws, session_ttl_seconds=300.0)
+        try:
+            rt.ledger.create_session(
+                session_id="s_st", title="Studio", workspace_mode="private_offline"
+            )
+            propose_aim(
+                rt.ledger,
+                session_id="s_st",
+                aim_id="a_st",
+                kind="bulk_de",
+                question="Q",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+            client = TestClient(create_studio_app(rt), base_url="http://127.0.0.1:8765")
+            assert (
+                client.get("/api/health", headers={"Host": "127.0.0.1:8765/evil"}).status_code
+                == 403
+            )
+            assert client.get("/api/health", headers={"Host": " 127.0.0.1:8765"}).status_code == 403
+
+            code = rt.issue_bootstrap_code("http://127.0.0.1:8765")
+            assert (
+                client.post(
+                    "/api/bootstrap",
+                    json={"code": code},
+                    headers={"Origin": "http://127.0.0.1:8765"},
+                ).status_code
+                == 200
+            )
+
+            bad_aim = client.post(
+                "/api/sessions/s_st/aims",
+                json={"aim_id": "a_bad", "question": "Q", "claim_type": "pathway_activity"},
+                headers={"Origin": "http://127.0.0.1:8765"},
+            )
+            assert bad_aim.status_code == 400
+            assert bad_aim.json()["error_code"] == "INVALID_CLAIM_TYPE"
+
+            bad_rev = client.post(
+                "/api/sessions/s_st/reviews",
+                json={
+                    "aim_id": "a_st",
+                    "run_id": "run_x",
+                    "claim_type": "pathway_activity",
+                    "requested_tier": "L1",
+                },
+                headers={"Origin": "http://127.0.0.1:8765"},
+            )
+            assert bad_rev.status_code == 400
+            assert bad_rev.json()["error_code"] == "INVALID_CLAIM_TYPE"
+
+            tmp_src = Path(sd) / "src_files"
+            cp_u, mp_u = _setup_counts_and_meta(tmp_src, donor_prefix="CANARY_9911_")
+            up_c = client.post(
+                "/api/sessions/s_st/upload",
+                content=cp_u.read_bytes(),
+                headers={"Origin": "http://127.0.0.1:8765", "X-Filename": "counts.csv"},
+            )
+            up_m = client.post(
+                "/api/sessions/s_st/upload",
+                content=mp_u.read_bytes(),
+                headers={"Origin": "http://127.0.0.1:8765", "X-Filename": "meta.csv"},
+            )
+            assert up_c.status_code == 200 and up_m.status_code == 200
+            run_up = client.post(
+                "/api/sessions/s_st/runs",
+                json={
+                    "aim_id": "a_st",
+                    "kernel_id": "bulk_de",
+                    "purpose": "exploratory",
+                    "parameters": {
+                        "expression": up_c.json()["relative_path"],
+                        "metadata": up_m.json()["relative_path"],
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                    },
+                },
+                headers={"Origin": "http://127.0.0.1:8765"},
+            )
+            assert run_up.status_code == 200 and run_up.json()["ok"] is True
+
+            with patch.object(
+                rt.executor,
+                "execute_tier1",
+                return_value=ExecutionResult(
+                    run_id="run_scrub_test",
+                    plan_id="p_scrub",
+                    execution_lane="tier1_curated",
+                    status="completed",
+                    calibration_status="uncalibrated_L1",
+                    evidence_tier="L1",
+                    execution_receipt_sha256="a" * 64,
+                    dag_node_sha256="b" * 64,
+                    payload={"note": "patient_id=CANARY-9911"},
+                ),
+            ):
+                scrub_res = client.post(
+                    "/api/sessions/s_st/runs",
+                    json={
+                        "aim_id": "a_st",
+                        "kernel_id": "bulk_de",
+                        "purpose": "exploratory",
+                        "parameters": {"expression": up_c.json()["relative_path"]},
+                    },
+                    headers={"Origin": "http://127.0.0.1:8765"},
+                )
+            assert scrub_res.status_code == 200
+            assert "CANARY-9911" not in json.dumps(scrub_res.json())
+        finally:
+            rt.close()
+
+
+def test_57855e6_bio_pydeseq2_countsplit_measurement_regressions() -> None:
+    """Cover PyDESeq2 size_factors wiring, countsplit edge cases/cancellation, and bulk log1p."""
+    rng = np.random.default_rng(123)
+    n_genes, n_samples = 60, 8
+    counts = rng.negative_binomial(8.0, 8.0 / (8.0 + 50.0), size=(n_genes, n_samples))
+    gene_ids = [f"G{i:03d}" for i in range(n_genes)]
+    meta = pd.DataFrame(
+        {"arm": ["ctrl"] * 4 + ["stim"] * 4},
+        index=[f"S{i}" for i in range(n_samples)],
+    )
+    design = pd.DataFrame(
+        {"Intercept": np.ones(n_samples), "arm_stim": [0.0] * 4 + [1.0] * 4},
+        index=meta.index,
+    )
+    d_default = calibrate_dispersions(counts, gene_ids, meta, design)
+    custom_sf = np.array([0.4, 0.5, 2.2, 2.5, 0.45, 0.55, 2.0, 2.4])
+    d_custom = calibrate_dispersions(counts, gene_ids, meta, design, size_factors=custom_sf)
+    max_disp_diff = float(
+        np.max(np.abs(np.asarray(d_custom["dispersions"]) - np.asarray(d_default["dispersions"])))
+    )
+    assert max_disp_diff > 1e-4
+
+    # Countsplit immutability, small dims, cluster_labels, and mixed-sign cancellation rejection
+    small_1 = sp.csr_matrix(rng.negative_binomial(20.0, 20.0 / 28.0, size=(30, 1)).astype(float))
+    _, _, diag_1 = run_nb_countsplit([small_1], np.full(1, 20.0), fraction=0.5, seed=3)
+    assert diag_1["conservation_verified"] is True
+
+    unsorted_csr = sp.csr_matrix(
+        rng.negative_binomial(25.0, 25.0 / 32.0, size=(8, 2)).astype(float)
+    )
+    unsorted_csr.has_sorted_indices = False
+    _f1s, _f2s, diag_s = run_nb_countsplit([unsorted_csr], np.full(2, 25.0), fraction=0.5, seed=4)
+    assert unsorted_csr.has_sorted_indices is False
+    assert diag_s["conservation_verified"] is True
+
+    # Two distinct cell types with cluster_labels pass cleanly at true NB theta
+    ct_a = rng.negative_binomial(12.0, 12.0 / 16.0, size=(80, 12)).astype(float)
+    ct_b = rng.negative_binomial(12.0, 12.0 / 32.0, size=(80, 12)).astype(float)
+    ct_mat = sp.csr_matrix(np.vstack([ct_a, ct_b]))
+    labels = ["A"] * 80 + ["B"] * 80
+    _, _, diag_cl = run_nb_countsplit(
+        [ct_mat], np.full(12, 12.0), fraction=0.5, seed=5, cluster_labels=labels
+    )
+    assert diag_cl["mean_abs_cross_fold_correlation"] < 0.25
+
+    # Mixed-sign cancellation (+r on genes 0..4, -r on genes 5..9 -> mean(r) ~ 0, mean|r| > 0.25)
+    fd_mix = FoldDiagnostics(expected_fraction=0.5)
+    x_sig = rng.integers(5, 30, size=(200, 5))
+    pos_f1 = np.clip(x_sig + rng.integers(-5, 6, size=(200, 5)), 0, None)
+    pos_f2 = np.clip(x_sig + rng.integers(-5, 6, size=(200, 5)), 0, None)
+    neg_base = np.full((200, 5), 14, dtype=int)
+    neg_delta = rng.integers(-4, 5, size=(200, 5))
+    neg_f1 = neg_base + neg_delta
+    neg_f2 = neg_base - neg_delta
+    f1_mix = sp.csr_matrix(np.hstack([pos_f1, neg_f1]).astype(float))
+    f2_mix = sp.csr_matrix(np.hstack([pos_f2, neg_f2]).astype(float))
+    src_mix = sp.csr_matrix((f1_mix + f2_mix).toarray())
+    fd_mix.observe_block(src_mix, f1_mix, f2_mix, np.full(10, 1000.0))
+    with pytest.raises(ValueError, match="Misspecified"):
+        fd_mix.verify(max_abs_cross_fold_corr=0.25)
+
+    # 5,000-gene bulk rounded normalized refusal vs raw bulk & Poisson mu=4 acceptance
+    with tempfile.TemporaryDirectory(prefix="dh_578_meas_") as md:
+        mp_dir = Path(md)
+        raw_bulk = rng.negative_binomial(10.0, 10.0 / 60.0, size=(5000, 12)).astype(np.int64)
+        lib = raw_bulk.sum(axis=0, keepdims=True)
+        norm_variants = {
+            "log1p_cp10k": np.rint(np.log1p(raw_bulk / lib * 1e4)).astype(np.int64),
+            "log1p_cpm": np.rint(np.log1p(raw_bulk / lib * 1e6)).astype(np.int64),
+            "log2_1p": np.rint(np.log2(1.0 + raw_bulk / lib * 1e4)).astype(np.int64),
+        }
+        pois_bulk = rng.poisson(4.0, size=(5000, 12)).astype(np.int64)
+        for name, mat, expected in [
+            ("raw_bulk", raw_bulk, True),
+            ("pois_mu4", pois_bulk, True),
+            *((k, v, False) for k, v in norm_variants.items()),
+        ]:
+            csv_p = mp_dir / f"{name}.csv"
+            df_out = pd.DataFrame(mat, columns=[f"S{i}" for i in range(12)])
+            df_out.insert(0, "feature_id", [f"G{i:04d}" for i in range(5000)])
+            df_out.to_csv(csv_p, index=False)
+            assert inspect_expression_artifact(csv_p).count_1_verified is expected, f"csv:{name}"
+
+            h5_p = mp_dir / f"{name}.h5ad"
+            ad.AnnData(X=mat.T).write_h5ad(h5_p)
+            assert inspect_expression_artifact(h5_p).count_1_verified is expected, f"h5:{name}"
+
+    # Null NaN effect & L4 claim scope fail closed
+    nan_corrob = corroborate_external_cohort(
+        primary_rows=[{"feature_id": "G1", "effect": float("nan"), "q_value": 0.4, "se": 0.1}],
+        external_rows=[{"feature_id": "G1", "effect": 0.05, "q_value": 0.4, "se": 0.1}],
+        claim_type="null_finding",
+        null_mde_log2fc=0.25,
+    )
+    assert nan_corrob["corroborated"] is False
+    l4_arg: Any = "L4"
+    with pytest.raises(ValueError, match="Unsupported evidence tier"):
+        validate_claim_scope(
+            claim_type="differential_expression",
+            design_kind="observational",
+            calibration_status="calibrated_L2",
+            requested_tier=l4_arg,
+        )

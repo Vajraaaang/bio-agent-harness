@@ -101,29 +101,6 @@ def _default_images_lock_data() -> ImagesLock:
                 },
                 interpreter="python3",
             ),
-            "r-bioconductor": ImageSpec(
-                image_name="r-bioconductor",
-                repository="ghcr.io/vajraaaang/devharness-r-bioconductor",
-                tag="2.0.0",
-                digest=None,
-                digest_status="local_build_required",
-                dockerfile="containers/exploratory-science/Dockerfile.r",
-                platforms={
-                    "linux/amd64": PlatformImageLock(
-                        lockfile="containers/exploratory-science/r-science-amd64.lock.json",
-                        lockfile_sha256=(
-                            "53dc30c46ebbb726ad1153a77a7037aa11702de525101a5cae32fd8af1c52bc3"
-                        ),
-                    ),
-                    "linux/arm64": PlatformImageLock(
-                        lockfile="containers/exploratory-science/r-science-arm64.lock.json",
-                        lockfile_sha256=(
-                            "aa318a23ced77057970f725bea472e65a16caea99a24b9644299bdbf74bf8c2c"
-                        ),
-                    ),
-                },
-                interpreter="Rscript",
-            ),
         }
     )
 

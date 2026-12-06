@@ -134,10 +134,17 @@ class RuntimeExecutor:
             "result_sha256": sha256_json(payload),
             "recorded_at": now,
         }
-        if payload.get("table_id") is not None:
-            receipt_body["table_id"] = str(payload["table_id"])
-        if payload.get("table_sha256") is not None:
-            receipt_body["table_sha256"] = str(payload["table_sha256"])
+        for rec_key in (
+            "table_id",
+            "table_sha256",
+            "lodo_table_id",
+            "lodo_table_sha256",
+            "summary_table_id",
+            "rank_sensitivity_table_id",
+            "rank_sensitivity_table_sha256",
+        ):
+            if payload.get(rec_key) is not None:
+                receipt_body[rec_key] = str(payload[rec_key])
         if bio_count is not None:
             receipt_body["biological_unit_count"] = int(bio_count)
         receipt_sha = sha256_json(receipt_body)
@@ -223,6 +230,8 @@ class RuntimeExecutor:
 
     def freeze_plan(self, request: ExecutionRequest) -> dict[str, Any]:
         """Freeze an immutable execution plan in SQLite + DAG prior to approval/fit."""
+        if request.purpose == "confirmatory" and not request.aim_id:
+            raise ValueError("Confirmatory plan freeze requires a non-null aim_id")
         spec = get_kernel(request.kernel_id)
         cal_status = lookup_calibration_status(
             kernel_id=spec.kernel_id,
@@ -290,10 +299,12 @@ class RuntimeExecutor:
                 or str(prow["session_id"]) != request.session_id
             ):
                 raise ValueError("Frozen plan_id does not match requested session/kernel")
-            if (
-                prow["aim_id"] is not None
-                and request.aim_id is not None
-                and (str(prow["aim_id"]) != request.aim_id)
+            if str(prow["purpose"]) == "confirmatory" and (
+                prow["aim_id"] is None or request.aim_id is None
+            ):
+                raise PermissionError("Confirmatory execution requires a plan bound to aim_id")
+            if (prow["aim_id"] is None) != (request.aim_id is None) or (
+                prow["aim_id"] is not None and str(prow["aim_id"]) != str(request.aim_id)
             ):
                 raise PermissionError("Frozen plan_id belongs to a different aim_id")
             parsed_plan = parse_strict_json(str(prow["plan_json"]))
@@ -482,15 +493,17 @@ class RuntimeExecutor:
                 src = self._resolve_workspace_artifact_src(str(row["relative_path"]), aid)
                 if sha256_file(src) != str(row["sha256"]):
                     raise PermissionError(f"Artifact custody digest mismatch: {aid}")
-                dst = (data_dir / f"{aid}{src.suffix}").resolve()
-                if not dst.is_relative_to(data_root):
+                dst = data_root / f"{aid}{src.suffix}"
+                if dst.parent != data_root or dst.is_symlink():
                     raise PermissionError(f"Staged path escapes staging directory: {aid}")
                 fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444)
                 try:
-                    with open(src, "rb") as src_stream, os.fdopen(fd, "wb") as dst_stream:
-                        shutil.copyfileobj(src_stream, dst_stream)
+                    with os.fdopen(fd, "wb") as dst_stream:
+                        with open(src, "rb") as src_stream:
+                            shutil.copyfileobj(src_stream, dst_stream)
                 except Exception:
                     raise
+                os.chmod(dst, 0o444)
                 staged.append(dst.name)
         return staged
 
@@ -573,6 +586,23 @@ class RuntimeExecutor:
             "operator_acknowledged_L1" if request.operator_acknowledged_l1 else "uncalibrated_L1"
         )
 
+        if request.language == "r":
+            return self._record_run(
+                request=request,
+                run_id=run_id,
+                plan_id=plan_id,
+                plan_sha256=plan_sha,
+                calibration_status=cal_status,
+                status="failed",
+                backend="oci_r_unsupported",
+                evidence_tier="none",
+                payload={"code_sha256": code_sha, "language": "r"},
+                error=(
+                    "R exploratory container image is disabled until a reproducible "
+                    "hash-pinned Bioconductor lockfile is locked"
+                ),
+            )
+
         try:
             engine = self._oci_engine_factory()
         except OciIsolationError as exc:
@@ -590,43 +620,9 @@ class RuntimeExecutor:
             )
 
         images_lock = load_images_lock()
-        img_key = "r-bioconductor" if request.language == "r" else "python-science"
-        image = images_lock.images[img_key]
-        if request.language == "r":
-            try:
-                syntax = engine.check_r_syntax_in_container(
-                    image_ref=image.pinned_ref,
-                    r_code=request.inline_code,
-                    allow_local_tag=not image.is_digest_pinned,
-                )
-            except OciIsolationError as exc:
-                return self._record_run(
-                    request=request,
-                    run_id=run_id,
-                    plan_id=plan_id,
-                    plan_sha256=plan_sha,
-                    calibration_status=cal_status,
-                    status="failed",
-                    backend=f"oci:{engine.engine}",
-                    evidence_tier="none",
-                    payload={"code_sha256": code_sha},
-                    error=str(exc),
-                )
-            if not syntax["valid"]:
-                return self._record_run(
-                    request=request,
-                    run_id=run_id,
-                    plan_id=plan_id,
-                    plan_sha256=plan_sha,
-                    calibration_status=cal_status,
-                    status="failed",
-                    backend=f"oci:{engine.engine}",
-                    evidence_tier="none",
-                    payload={"syntax_check": syntax, "code_sha256": code_sha},
-                    error=f"R syntax check failed in container: {syntax['stderr']}",
-                )
+        image = images_lock.images["python-science"]
 
-        ext = "R" if request.language == "r" else "py"
+        ext = "py"
         with (
             tempfile.TemporaryDirectory(prefix="dh_oci_in_") as tmpdir,
             tempfile.TemporaryDirectory(prefix="dh_oci_out_") as out_tmp,
@@ -652,11 +648,7 @@ class RuntimeExecutor:
             script_file = in_path / f"exploratory.{ext}"
             script_file.write_text(request.inline_code, encoding="utf-8")
             script_file.chmod(0o444)
-            inner_cmd: tuple[str, ...] = (
-                ("Rscript", "--vanilla", f"/inputs/exploratory.{ext}")
-                if request.language == "r"
-                else ("python3", f"/inputs/exploratory.{ext}")
-            )
+            inner_cmd: tuple[str, ...] = ("python3", f"/inputs/exploratory.{ext}")
             cmd = ("python3", "/inputs/_guest_launch.py", *inner_cmd)
             try:
                 oci_res = engine.run(

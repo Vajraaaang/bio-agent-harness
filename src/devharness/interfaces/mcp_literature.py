@@ -56,9 +56,15 @@ def search_public_literature(
         raise PermissionError(
             "Literature broker is disabled in 'private_offline' workspaces to prevent egress"
         )
+    if not query or not query.strip():
+        raise ValueError("Literature query must be non-empty")
+    scrubbed_raw = scrub_sensitive_text(
+        query, workspace=workspace, private_identifiers=private_identifiers
+    )
+    if scrubbed_raw == "diagnostic_recorded" and query.strip() != "diagnostic_recorded":
+        raise ValueError("Literature query must be non-empty after PII scrubbing")
     scrubbed_query = (
-        scrub_sensitive_text(query, workspace=workspace, private_identifiers=private_identifiers)
-        .replace("[REDACTED_PII]", "")
+        scrubbed_raw.replace("[REDACTED_PII]", "")
         .replace("[REDACTED_UNIT]", "")
         .replace("[REDACTED_PATH]", "")
         .replace("[REDACTED_SECRET]", "")

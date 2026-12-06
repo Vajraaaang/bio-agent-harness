@@ -24,8 +24,9 @@ ClaimType = Literal[
 ]
 
 _PII_PATTERN = re.compile(
-    r"(?:mrn|patient)[-_:]?[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*"
-    r"|dob[-_:]?\d{4}[-/]\d{2}[-/]\d{2}"
+    r"\b(?:mrn|patient)(?:_id)?\s*[:=]\s*['\"]?[A-Za-z0-9_.-]{2,}['\"]?"
+    r"|\b(?:mrn|patient)[-_][A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*\b"
+    r"|\bdob[-_:]?\d{4}[-/]\d{2}[-/]\d{2}\b"
     r"|[\w.+-]+@[\w-]+\.[\w.-]+",
     re.IGNORECASE,
 )
@@ -47,6 +48,8 @@ def validate_claim_scope(
     requested_tier: Literal["L1", "L2", "L3"],
 ) -> list[str]:
     """Structurally gate causal/trajectory claims without brittle English regex heuristics."""
+    if requested_tier not in ("L1", "L2", "L3"):
+        raise ValueError(f"Unsupported evidence tier: {requested_tier!r}")
     holds: list[str] = []
     if claim_type == "perturbation_causal" and design_kind != "perturbation":
         holds.append("causal_claim_requires_perturbation_design")
@@ -104,18 +107,24 @@ def corroborate_external_cohort(
         for fid in shared_ids:
             se_p_raw = prim[fid].get("se")
             se_e_raw = ext[fid].get("se")
+            eff_p_raw = prim[fid].get("effect")
+            eff_e_raw = ext[fid].get("effect")
             if (
                 se_p_raw is None
+                or eff_p_raw is None
+                or eff_e_raw is None
                 or not math.isfinite(float(se_p_raw))
                 or float(se_p_raw) <= 0.0
+                or not math.isfinite(float(se_e_raw or 0.0))
                 or se_e_raw is None
-                or not math.isfinite(float(se_e_raw))
                 or float(se_e_raw) <= 0.0
+                or not math.isfinite(float(eff_p_raw))
+                or not math.isfinite(float(eff_e_raw))
             ):
                 missing_se = True
                 break
-            prim_bounds.append(abs(float(prim[fid]["effect"])) + 1.96 * float(se_p_raw))
-            tost_bounds.append(abs(float(ext[fid]["effect"])) + 1.96 * float(se_e_raw))
+            prim_bounds.append(abs(float(eff_p_raw)) + 1.96 * float(se_p_raw))
+            tost_bounds.append(abs(float(eff_e_raw)) + 1.96 * float(se_e_raw))
         max_prim_ci = max(prim_bounds) if prim_bounds else float("inf")
         max_ci_bound = max(tost_bounds) if tost_bounds else float("inf")
         corroborated = (

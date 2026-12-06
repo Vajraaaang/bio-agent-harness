@@ -15,16 +15,12 @@ jobs:
           version: "0.11.3"
       - name: Install Python 3.13 & dev environment
         run: uv sync --extra dev --python 3.13
-      - name: Probe OCI runtime and build Python & R science images
+      - name: Probe OCI runtime and build Python science image
         run: |
           uv run devharness runtime probe
           docker build -f containers/exploratory-science/Dockerfile \
             --build-arg TARGETARCH=amd64 \
             -t ghcr.io/vajraaaang/devharness-python-science:2.0.0 \
-            containers/exploratory-science
-          docker build -f containers/exploratory-science/Dockerfile.r \
-            --build-arg TARGETARCH=amd64 \
-            -t ghcr.io/vajraaaang/devharness-r-bioconductor:2.0.0 \
             containers/exploratory-science
       - name: Verify lockfiles & run Tier 2 OCI isolation suite (0 skips allowed)
         env:

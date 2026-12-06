@@ -63,6 +63,8 @@ function StudioShell() {
   const [transitionTarget, setTransitionTarget] = useState("E5");
   const [transitionTier, setTransitionTier] = useState<"none" | "L1" | "L2" | "L3">("L2");
   const [approvalsJson, setApprovalsJson] = useState("[]");
+  const [transitionReviewId, setTransitionReviewId] = useState("");
+  const [transitionReason, setTransitionReason] = useState("");
   const [reviewAimId, setReviewAimId] = useState("");
   const [reviewRunId, setReviewRunId] = useState("");
   const [reviewTier, setReviewTier] = useState<"L1" | "L2" | "L3">("L2");
@@ -259,7 +261,16 @@ function StudioShell() {
         purpose: planPurpose,
         parameters: params,
       });
-      const pid = typeof res.plan_id === "string" ? res.plan_id : "";
+      const planObj =
+        res.plan && typeof res.plan === "object"
+          ? (res.plan as Record<string, unknown>)
+          : undefined;
+      const pid =
+        typeof planObj?.plan_id === "string"
+          ? planObj.plan_id
+          : typeof res.plan_id === "string"
+            ? res.plan_id
+            : "";
       if (pid) setPlanIdInput(pid);
       setWorkflowMessage(`Frozen plan ${pid}`);
       await qc.invalidateQueries({ queryKey: ["session-detail", selectedSessionId] });
@@ -283,7 +294,6 @@ function StudioShell() {
       });
       const rid = typeof res.run_id === "string" ? res.run_id : "";
       if (rid) {
-        setSelectedRunId(rid);
         setReviewRunId(rid);
       }
       setWorkflowMessage(`Run ${rid || "(queued)"} status: ${String(res.status ?? "ok")}`);
@@ -305,13 +315,19 @@ function StudioShell() {
         requested_tier: transitionTier,
       };
       if (planIdInput.trim()) body.plan_id = planIdInput.trim();
-      if (selectedRunId.trim()) body.run_id = selectedRunId.trim();
+      const runIdForTransition = reviewRunId.trim() || selectedRunId.trim();
+      if (runIdForTransition) body.run_id = runIdForTransition;
+      if (transitionReviewId.trim()) body.review_id = transitionReviewId.trim();
+      if (transitionReason.trim()) body.reason = transitionReason.trim();
       if (Array.isArray(parsedApprovals) && parsedApprovals.length > 0) {
         body.approvals = parsedApprovals;
       } else if (parsedApprovals && !Array.isArray(parsedApprovals) && typeof parsedApprovals === "object") {
         body.approval = parsedApprovals;
       }
       const res = await transitionSessionAim(selectedSessionId, targetAim, body);
+      if (body.approvals || body.approval) {
+        setApprovalsJson("[]");
+      }
       setWorkflowMessage(`Transitioned ${targetAim} -> ${JSON.stringify(res.transition ?? res)}`);
       await qc.invalidateQueries({ queryKey: ["session-detail", selectedSessionId] });
     } catch (err) {
@@ -332,6 +348,13 @@ function StudioShell() {
         claim_type: reviewClaimType,
         requested_tier: reviewTier,
       });
+      const revObj =
+        res.review && typeof res.review === "object"
+          ? (res.review as Record<string, unknown>)
+          : undefined;
+      if (typeof revObj?.review_id === "string" && revObj.review_id) {
+        setTransitionReviewId(revObj.review_id);
+      }
       setWorkflowMessage(`Critic review complete: ${JSON.stringify(res.review ?? res)}`);
       await qc.invalidateQueries({ queryKey: ["session-detail", selectedSessionId] });
     } catch (err) {
@@ -611,10 +634,12 @@ function StudioShell() {
                         className="mt-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
                       >
                         <option value="differential_expression">differential_expression</option>
-                        <option value="pathway_activity">pathway_activity</option>
+                        <option value="correlative_program">correlative_program</option>
+                        <option value="inferred_pseudotime">inferred_pseudotime</option>
+                        <option value="perturbation_causal">perturbation_causal</option>
                         <option value="composition_shift">composition_shift</option>
-                        <option value="cell_communication">cell_communication</option>
                         <option value="spatial_pattern">spatial_pattern</option>
+                        <option value="cell_communication">cell_communication</option>
                         <option value="null_finding">null_finding</option>
                       </select>
                     </div>
@@ -767,6 +792,7 @@ function StudioShell() {
                             <option value="E2">E2</option>
                             <option value="E5">E5</option>
                             <option value="E3">E3</option>
+                            <option value="E4">E4</option>
                             <option value="E6">E6</option>
                             <option value="E_ABSTAIN">E_ABSTAIN</option>
                           </select>
@@ -786,6 +812,28 @@ function StudioShell() {
                             <option value="L2">L2</option>
                             <option value="L3">L3</option>
                           </select>
+                        </div>
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div>
+                          <label htmlFor="trans-review-id" className="block text-slate-300">Review ID (for E6)</label>
+                          <input
+                            id="trans-review-id"
+                            value={transitionReviewId}
+                            onChange={(e) => setTransitionReviewId(e.target.value)}
+                            placeholder="rev-..."
+                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="trans-reason" className="block text-slate-300">Reason</label>
+                          <input
+                            id="trans-reason"
+                            value={transitionReason}
+                            onChange={(e) => setTransitionReason(e.target.value)}
+                            placeholder="Optional transition rationale"
+                            className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                          />
                         </div>
                       </div>
                       <div>
@@ -845,12 +893,21 @@ function StudioShell() {
                       <div className="flex items-end gap-2">
                         <div className="flex-1">
                           <label htmlFor="rev-claim-type" className="block text-slate-300">Review Claim Type</label>
-                          <input
+                          <select
                             id="rev-claim-type"
                             value={reviewClaimType}
                             onChange={(e) => setReviewClaimType(e.target.value)}
                             className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
-                          />
+                          >
+                            <option value="differential_expression">differential_expression</option>
+                            <option value="correlative_program">correlative_program</option>
+                            <option value="inferred_pseudotime">inferred_pseudotime</option>
+                            <option value="perturbation_causal">perturbation_causal</option>
+                            <option value="composition_shift">composition_shift</option>
+                            <option value="spatial_pattern">spatial_pattern</option>
+                            <option value="cell_communication">cell_communication</option>
+                            <option value="null_finding">null_finding</option>
+                          </select>
                         </div>
                         <button
                           type="submit"
@@ -900,7 +957,10 @@ function StudioShell() {
                   <select
                     id="result-artifact-select"
                     value={resultArtifactId}
-                    onChange={(e) => setSelectedResultArtifactId(e.target.value)}
+                    onChange={(e) => {
+                      setSelectedResultArtifactId(e.target.value);
+                      setSelectedRunId("");
+                    }}
                     className="rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
                   >
                     {(detailQuery.data?.artifacts ?? []).map((a) => (

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import base64
 import binascii
+import gzip
 import io
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -41,14 +43,16 @@ REQUIRED_SECCOMP_DENIED_SYSCALLS: frozenset[str] = frozenset(
         "userfaultfd",
     }
 )
-_FORBIDDEN_ALLOWED_SYSCALLS: frozenset[str] = frozenset({"memfd_create", "execveat"})
+_FORBIDDEN_ALLOWED_SYSCALLS: frozenset[str] = frozenset({"memfd_create", "execveat", "clone3"})
 _ALLOWED_NS_MODES: frozenset[str] = frozenset({"", "private", "shareable"})
 _MAX_HARVEST_BYTES = 64 * 1024 * 1024
 
 _HARVEST_WRAPPER = (
     "import base64,io,os,subprocess,sys,tarfile\n"
-    "marker,limit=sys.argv[1],int(sys.argv[2])\n"
-    "proc=subprocess.run(sys.argv[3:])\n"
+    "marker=sys.stdin.readline().strip()\n"
+    "if not marker: sys.exit(2)\n"
+    "limit=int(sys.argv[1])\n"
+    "proc=subprocess.run(sys.argv[2:],stdin=subprocess.DEVNULL)\n"
     "if proc.returncode==0:\n"
     " buf=io.BytesIO();tot=0\n"
     " with tarfile.open(fileobj=buf,mode='w:gz') as tf:\n"
@@ -208,13 +212,13 @@ def build_create_command(
         cmd.extend(["-e", f"{key}={val}"])
     if harvest_marker is not None and spec.output_dir is not None:
         limit_bytes = min(int(spec.output_quota_mb) * 1024 * 1024, _MAX_HARVEST_BYTES)
+        cmd.append("-i")
         cmd.extend(
             [
                 spec.image_ref,
                 "python3",
                 "-c",
                 _HARVEST_WRAPPER,
-                harvest_marker,
                 str(limit_bytes),
                 *spec.command,
             ]
@@ -224,11 +228,18 @@ def build_create_command(
     return cmd
 
 
-def _verify_tmpfs_flags(mount_opts: str, *, path: str, required: tuple[str, ...]) -> None:
+def _verify_tmpfs_flags(
+    mount_opts: str, *, path: str, required: tuple[str, ...], require_size: bool = False
+) -> None:
     tokens = {tok.strip().lower() for tok in mount_opts.split(",") if tok.strip()}
+    for forbidden in ("exec", "suid", "dev"):
+        if forbidden in tokens:
+            raise OciIsolationError(f"{path} tmpfs contains forbidden flag {forbidden!r}")
     for req_flag in required:
         if req_flag not in tokens:
             raise OciIsolationError(f"{path} tmpfs missing {req_flag!r}: {mount_opts!r}")
+    if require_size and not any(tok.startswith("size=") and len(tok) > 5 for tok in tokens):
+        raise OciIsolationError(f"{path} tmpfs missing explicit size limit: {mount_opts!r}")
 
 
 def _verify_inspect_tmpfs_and_mounts(
@@ -251,22 +262,31 @@ def _verify_inspect_tmpfs_and_mounts(
         path="/outputs",
         required=("rw", "noexec", "nosuid", "nodev", f"size={expected_quota_mb}m"),
     )
-    if "/tmp" in tmpfs_map:
-        _verify_tmpfs_flags(
-            str(tmpfs_map["/tmp"] or ""),
-            path="/tmp",
-            required=("rw", "noexec", "nosuid", "nodev"),
-        )
-    if isinstance(mounts, Sequence):
-        for m in mounts:
-            if not isinstance(m, dict):
-                continue
-            m_type = str(m.get("Type") or "").lower()
-            dest = str(m.get("Destination") or "")
-            if m_type == "tmpfs" and dest in {"/outputs", "/tmp"}:
-                continue
-            if bool(m.get("RW", True)):
-                raise OciIsolationError(f"Writable bind mount forbidden: {dest}")
+    tmp_opts = str(tmpfs_map.get("/tmp") or "")
+    if not tmp_opts:
+        raise OciIsolationError("Missing kernel-enforced /tmp tmpfs mount")
+    _verify_tmpfs_flags(
+        tmp_opts,
+        path="/tmp",
+        required=("rw", "noexec", "nosuid", "nodev"),
+        require_size=True,
+    )
+    if mounts is not None and not isinstance(mounts, list):
+        raise OciIsolationError("Container inspect Mounts must be a list")
+    host_mounts = host_cfg.get("Mounts")
+    if host_mounts is not None and not isinstance(host_mounts, list):
+        raise OciIsolationError("Container HostConfig.Mounts must be a list")
+    combined_mounts: list[Any] = [*(mounts or ()), *(host_mounts or ())]
+    for m in combined_mounts:
+        if not isinstance(m, dict):
+            raise OciIsolationError("Malformed container mount entry in inspect payload")
+        m_type = str(m.get("Type") or "").lower()
+        dest = str(m.get("Destination") or m.get("Target") or "")
+        if m_type == "tmpfs" and dest in {"/outputs", "/tmp"}:
+            continue
+        is_ro = m.get("ReadOnly") is True or m.get("RW") is False
+        if not is_ro or bool(m.get("RW", False)):
+            raise OciIsolationError(f"Writable bind mount forbidden: {dest}")
     return outputs_opts, True
 
 
@@ -275,16 +295,27 @@ def _verify_security_opts(host_cfg: Mapping[str, Any]) -> tuple[str, ...]:
     if not isinstance(raw_opts, Sequence) or isinstance(raw_opts, (str, bytes)):
         raise OciIsolationError("Container inspect SecurityOpt must be a non-empty list")
     sec_opts = tuple(str(o) for o in raw_opts)
-    for opt in sec_opts:
-        low = opt.strip().lower()
-        if "no-new-privileges:false" in low or "no-new-privileges=false" in low:
+    norm_opts = [re.sub(r"\s*([:=])\s*", r"\1", o.strip().lower()) for o in sec_opts]
+    for low in norm_opts:
+        if low in {
+            "no-new-privileges:false",
+            "no-new-privileges=false",
+            "no-new-privileges:0",
+            "no-new-privileges=0",
+        }:
             raise OciIsolationError(f"no-new-privileges disabled in SecurityOpt: {sec_opts}")
         if "seccomp=unconfined" in low or "seccomp:unconfined" in low:
             raise OciIsolationError(f"seccomp=unconfined forbidden in SecurityOpt: {sec_opts}")
     if not any(
-        o.strip().lower()
-        in {"no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"}
-        for o in sec_opts
+        low
+        in {
+            "no-new-privileges",
+            "no-new-privileges:true",
+            "no-new-privileges=true",
+            "no-new-privileges:1",
+            "no-new-privileges=1",
+        }
+        for low in norm_opts
     ):
         raise OciIsolationError(f"Missing no-new-privileges:true in SecurityOpt: {sec_opts}")
     has_seccomp = False
@@ -295,6 +326,16 @@ def _verify_security_opts(host_cfg: Mapping[str, Any]) -> tuple[str, ...]:
                 val = stripped[len(prefix) :].strip()
                 if not val or val.lower() == "unconfined":
                     raise OciIsolationError(f"Invalid empty or unconfined seccomp: {sec_opts}")
+                if val.startswith("{"):
+                    parsed_inline = parse_strict_json(val)
+                    if not isinstance(parsed_inline, Mapping):
+                        raise OciIsolationError("Inline seccomp profile must be a JSON object")
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", suffix=".json", encoding="utf-8"
+                    ) as tf_p:
+                        tf_p.write(val)
+                        tf_p.flush()
+                        verify_seccomp_profile(Path(tf_p.name))
                 has_seccomp = True
     if not has_seccomp:
         raise OciIsolationError(f"Missing seccomp profile in SecurityOpt: {sec_opts}")
@@ -319,8 +360,10 @@ def _verify_namespaces_and_devices(host_cfg: Mapping[str, Any]) -> None:
         ns_val = str(host_cfg.get(ns_key) or "").strip().lower()
         if ns_val not in _ALLOWED_NS_MODES:
             raise OciIsolationError(f"Forbidden {ns_key}={ns_val!r} namespace mode")
-    binds = host_cfg.get("Binds") or []
-    if isinstance(binds, Sequence) and not isinstance(binds, (str, bytes)):
+    if "Binds" in host_cfg and host_cfg["Binds"] is not None:
+        binds = host_cfg["Binds"]
+        if not isinstance(binds, list):
+            raise OciIsolationError("Container HostConfig.Binds must be a list")
         for bind in binds:
             b_str = str(bind)
             parts = b_str.split(":")
@@ -334,6 +377,7 @@ def _verify_resource_and_user_limits(
     _verify_namespaces_and_devices(host_cfg)
     _require_pos_int(host_cfg, "Memory")
     _require_pos_int(host_cfg, "PidsLimit")
+    _require_pos_int(host_cfg, "NanoCpus")
     cfg = record.get("Config")
     if not isinstance(cfg, Mapping):
         raise OciIsolationError("Container inspect missing Config")
@@ -391,7 +435,7 @@ def verify_container_inspect_payload(
 
     outputs_opts, mounts_all_readonly = _verify_inspect_tmpfs_and_mounts(
         host_cfg,
-        record.get("Mounts") or [],
+        record.get("Mounts"),
         expected_quota_mb=expected_quota_mb,
     )
     return ContainerInspectReport(
@@ -406,14 +450,20 @@ def verify_container_inspect_payload(
     )
 
 
-def _extract_harvest_stream(stdout: str, marker: str) -> tuple[str, bytes]:
+def _extract_harvest_stream(
+    stdout: str, marker: str, *, max_bytes: int = _MAX_HARVEST_BYTES
+) -> tuple[str, bytes]:
     begin_tok = f"{marker}:BEGIN"
     end_tok = f"{marker}:END"
+    if stdout.count(begin_tok) != 1 or stdout.count(end_tok) != 1:
+        raise OciIsolationError("Container output harvest stream missing or duplicated markers")
     b_idx = stdout.find(begin_tok)
     e_idx = stdout.find(end_tok)
     if b_idx == -1 or e_idx == -1 or e_idx <= b_idx:
         raise OciIsolationError("Container output harvest stream missing or malformed")
     payload_b64 = stdout[b_idx + len(begin_tok) : e_idx].strip()
+    if len(payload_b64) > int(max_bytes * 1.5) + 8192:
+        raise OciIsolationError("Harvested base64 output stream exceeds byte limit")
     clean_stdout = stdout[:b_idx].rstrip("\n") + stdout[e_idx + len(end_tok) :].lstrip("\n")
     try:
         raw_tar = base64.b64decode(payload_b64, validate=True)
@@ -422,12 +472,29 @@ def _extract_harvest_stream(stdout: str, marker: str) -> tuple[str, bytes]:
     return clean_stdout, raw_tar
 
 
+def _decompress_gzip_bounded(archive_bytes: bytes, *, max_raw_bytes: int) -> bytes:
+    out = bytearray()
+    with gzip.GzipFile(fileobj=io.BytesIO(archive_bytes), mode="rb") as gz:
+        while True:
+            chunk = gz.read(65536)
+            if not chunk:
+                break
+            out.extend(chunk)
+            if len(out) > max_raw_bytes:
+                raise OciIsolationError("Decompressed harvest tar stream exceeds byte limit")
+    return bytes(out)
+
+
 def _write_harvested_tar(archive_bytes: bytes, output_dir: Path, *, max_bytes: int) -> None:
+    if len(archive_bytes) > max_bytes + 65536:
+        raise OciIsolationError("Compressed harvest tar stream exceeds byte limit")
     output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     out_root = output_dir.resolve()
     total_bytes = 0
+    decomp_cap = max(max_bytes * 2, 1024 * 1024)
     try:
-        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+        raw_tar = _decompress_gzip_bounded(archive_bytes, max_raw_bytes=decomp_cap)
+        with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
             for member in tf.getmembers():
                 if not member.isreg():
                     raise OciIsolationError(
@@ -447,21 +514,25 @@ def _write_harvested_tar(archive_bytes: bytes, output_dir: Path, *, max_bytes: i
                 total_bytes += int(member.size)
                 if total_bytes > max_bytes:
                     raise OciIsolationError("Harvested container outputs exceed byte limit")
-                target = (out_root / Path(*rel.parts)).resolve()
-                if not target.is_relative_to(out_root):
-                    raise OciIsolationError("Harvested output path escapes output directory")
+                target = out_root.joinpath(*rel.parts)
+                probe = out_root
+                for part in rel.parts[:-1]:
+                    probe = probe / part
+                    if probe.is_symlink():
+                        raise OciIsolationError("Symlink component disallowed in output directory")
                 target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                if target.is_symlink():
+                    raise OciIsolationError("Target output path must not be a symlink")
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     raise OciIsolationError(f"Unable to read tar member: {member.name!r}")
                 fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-                try:
-                    with extracted, os.fdopen(fd, "wb") as dst:
-                        shutil.copyfileobj(extracted, dst)
-                except Exception:
-                    raise
-    except tarfile.TarError as exc:
-        raise OciIsolationError(f"Corrupt container harvest tar archive: {exc}") from exc
+                with extracted, os.fdopen(fd, "wb") as dst:
+                    shutil.copyfileobj(extracted, dst)
+    except OciIsolationError:
+        raise
+    except (tarfile.TarError, gzip.BadGzipFile, EOFError, FileExistsError, OSError) as exc:
+        raise OciIsolationError(f"Corrupt or unsafe container harvest tar archive: {exc}") from exc
 
 
 class OciEngine:
@@ -581,9 +652,16 @@ class OciEngine:
                     timed_out=False,
                     inspect_report=report,
                 )
+            use_harvest = spec.output_dir is not None and harvest_marker is not None
             try:
+                start_cmd = (
+                    [self.binary, "start", "-a", "-i", container_id]
+                    if use_harvest
+                    else [self.binary, "start", "-a", container_id]
+                )
                 started = subprocess.run(
-                    [self.binary, "start", "-a", container_id],
+                    start_cmd,
+                    input=f"{harvest_marker}\n" if use_harvest else None,
                     capture_output=True,
                     text=True,
                     timeout=spec.timeout_sec,
@@ -601,14 +679,12 @@ class OciEngine:
                     inspect_report=report,
                 )
             stdout_clean = started.stdout
-            if (
-                spec.output_dir is not None
-                and harvest_marker is not None
-                and started.returncode == 0
-            ):
-                stdout_clean, tar_bytes = _extract_harvest_stream(started.stdout, harvest_marker)
+            if use_harvest and harvest_marker is not None and started.returncode == 0:
                 limit_bytes = min(int(spec.output_quota_mb) * 1024 * 1024, _MAX_HARVEST_BYTES)
-                _write_harvested_tar(tar_bytes, Path(spec.output_dir), max_bytes=limit_bytes)
+                stdout_clean, tar_bytes = _extract_harvest_stream(
+                    started.stdout, harvest_marker, max_bytes=limit_bytes
+                )
+                _write_harvested_tar(tar_bytes, Path(spec.output_dir or ""), max_bytes=limit_bytes)
             return OciExecutionResult(
                 engine=self.engine,
                 container_id=container_id,

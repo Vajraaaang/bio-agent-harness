@@ -1,34 +1,34 @@
 {
-  "schema_version": "devharness.calibration/2",
   "calibrator_key_id": "devharness-ci-calibrator-v2",
-  "calibrator_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEALM/tOZYoL5/9cb3wP5w+2N4ixh4MvQkwrzruyvJBIdU=\n-----END PUBLIC KEY-----\n",
+  "calibrator_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEARJlirYfsBfN3ORQ3gRDjCcb/Yp8stplp6U/YTQNvSNw=\n-----END PUBLIC KEY-----\n",
   "entries": [
     {
-      "kernel_id": "bulk_de",
-      "runtime_digest": "606ce29c3152286cccf3b56d0617eacb3448c63303e01ab4058311aeb1ae4dcc",
-      "design_regime": "two_arm_independent_counts",
       "calibration_status": "calibrated_L2",
-      "null_fpr": 0.03958333333333333,
+      "design_regime": "two_arm_independent_counts",
       "empirical_fdr": 0.037037037037037035,
       "empirical_power": 1.0,
-      "n_genes": 160,
+      "evaluated_at": "2026-12-06T09:08:20.131641Z",
+      "kernel_id": "bulk_de",
       "n_donors": 10,
-      "seed": 2026,
-      "evaluated_at": "2026-12-06T05:58:11.637628Z"
+      "n_genes": 160,
+      "null_fpr": 0.03958333333333333,
+      "runtime_digest": "896b14b2cd817116f94194589a3461b3ec63a8d56b810aff41444dae75aef7ae",
+      "seed": 2026
     },
     {
-      "kernel_id": "scrna_pseudobulk_dreamlet",
-      "runtime_digest": "606ce29c3152286cccf3b56d0617eacb3448c63303e01ab4058311aeb1ae4dcc",
-      "design_regime": "two_arm_donor_pseudobulk",
       "calibration_status": "calibrated_L2",
-      "null_fpr": 0.016666666666666666,
+      "design_regime": "two_arm_donor_pseudobulk",
       "empirical_fdr": 0.0,
       "empirical_power": 1.0,
-      "n_genes": 120,
+      "evaluated_at": "2026-12-06T09:08:20.131641Z",
+      "kernel_id": "scrna_pseudobulk_dreamlet",
       "n_donors": 10,
-      "seed": 2126,
-      "evaluated_at": "2026-12-06T05:58:11.637628Z"
+      "n_genes": 120,
+      "null_fpr": 0.016666666666666666,
+      "runtime_digest": "896b14b2cd817116f94194589a3461b3ec63a8d56b810aff41444dae75aef7ae",
+      "seed": 2126
     }
   ],
-  "signature": "cP7azOzZ4GM2Mv4thxRy2m+giSlASY+MJn90y01bVRnRG75h4OHaCWLBCUkGlEuaqbZXqqU2OBbuQ4sh59Z6CQ=="
+  "schema_version": "devharness.calibration/2",
+  "signature": "1SmBNzjKZjam3rQGnqfISXEdMgTdYj3eRPG2WbFIGnlQV395qfL7USJ49+rRoAOKjEfdph7A2CRlN8kbngIMDQ=="
 }

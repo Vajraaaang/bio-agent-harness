@@ -116,10 +116,10 @@ def init_workspace_policy(
 
 def _cross_check_ledger_mode(root: Path, mode: WorkspaceMode) -> None:
     db_path = root / ".devharness-daemon" / "devharness.sqlite3"
-    if not db_path.exists():
-        return
     if db_path.is_symlink():
         raise WorkspacePolicyError("Ledger database path cannot be a symlink")
+    if not db_path.exists():
+        return
     if db_path.stat().st_size == 0:
         return
     try:

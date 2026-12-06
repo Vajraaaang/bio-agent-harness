@@ -10,7 +10,7 @@ Map cells to capture, donor or specimen, library chemistry and flowcell where kn
 - Inspect measurement ancestry with `intake_inspect` and check `COUNT-1` on `layers/counts` before pooling or pseudobulking. Run `scrna_nb_countsplit` when count-splitting independent folds with cross-fold residual diagnostics (`max_abs_cross_fold_corr`).
 - For empty-droplet or ambient-adjusted matrices, verify ambient profile genes match the primary universe and check `FP-AMBIENT` concordance via `critic_review`.
 - For snRNA, document whether introns were counted, nuclear complexity and library size. Check genomic feature IDs and annotation before using mitochondrial fractions.
-- Run doublet/integration checks cleanly inside OCI via `exploratory_run` (`src/devharness/bio/r/scrna_doublets.R` or `src/devharness/bio/kernels/embedding_qc.py` diagnostics) without pooling non-independent cells across batches that alias condition.
+- Run doublet/integration diagnostics cleanly inside OCI via `exploratory_run` (inline Python scripts inside the pinned `python-science` container) alongside `matrix_audit` and `scrna_nb_countsplit`, without pooling non-independent cells across batches that alias condition.
 
 Discover available registered implementations with `kernel_catalog` and verify rank/donor replication with `design_audit` before freezing via `plan_freeze`.
 

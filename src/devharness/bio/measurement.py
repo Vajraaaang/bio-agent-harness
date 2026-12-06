@@ -90,9 +90,72 @@ class CountDistribution:
         self._unindexed = False
         self._max = 0
         self._min_nonzero: int | None = None
+        self._vmr_eligible = 0
+        self._vmr_underdispersed = 0
+        self._feat_n_obs = 0
+        self._feat_sum: np.ndarray | None = None
+        self._feat_sq: np.ndarray | None = None
+
+    def observe_matrix_block(self, block: Any, *, shape: tuple[int, int]) -> None:
+        """Accumulate streaming within-gene VMR statistics for bulk dense-block checks."""
+        n_obs, n_vars = int(shape[0]), int(shape[1])
+        if n_obs >= 4 and n_vars >= 4:
+            if n_vars <= 250 and n_obs >= 64:
+                r_sum = np.asarray(block.sum(axis=1), dtype=float).reshape(-1)
+                r_sq = np.asarray(block.power(2).sum(axis=1), dtype=float).reshape(-1)
+                g_mean = r_sum / float(n_vars)
+                g_var = np.maximum(
+                    0.0, (r_sq - float(n_vars) * g_mean * g_mean) / float(n_vars - 1)
+                )
+                mask = g_mean >= 1.0
+                self._vmr_eligible += int(np.count_nonzero(mask))
+                self._vmr_underdispersed += int(np.count_nonzero(g_var[mask] < 0.35 * g_mean[mask]))
+            elif n_obs <= 250 and n_vars >= 64:
+                cap = min(n_vars, 2000)
+                sub = block[:, :cap]
+                if self._feat_sum is None:
+                    self._feat_sum = np.zeros(cap, dtype=np.float64)
+                    self._feat_sq = np.zeros(cap, dtype=np.float64)
+                if sub.shape[1] == self._feat_sum.size:
+                    self._feat_sum += np.asarray(sub.sum(axis=0), dtype=float).reshape(-1)
+                    assert self._feat_sq is not None
+                    self._feat_sq += np.asarray(sub.power(2).sum(axis=0), dtype=float).reshape(-1)
+                    self._feat_n_obs += int(block.shape[0])
+
+    def _observe_within_feature_vmr(self, block: Any) -> None:
+        arr2d = np.asarray(block)
+        if arr2d.ndim != 2 or arr2d.shape[0] < 2 or arr2d.shape[1] < 2:
+            return
+        if not self.libraries_in_rows and arr2d.shape[1] >= 4:
+            g_mean = arr2d.mean(axis=1, dtype=float)
+            g_var = arr2d.var(axis=1, ddof=1, dtype=float)
+            mask = g_mean >= 1.0
+            self._vmr_eligible += int(np.count_nonzero(mask))
+            self._vmr_underdispersed += int(np.count_nonzero(g_var[mask] < 0.35 * g_mean[mask]))
+            return
+        if self.libraries_in_rows and arr2d.shape[1] <= 250 and arr2d.shape[0] >= 64:
+            g_mean = arr2d.mean(axis=1, dtype=float)
+            g_var = arr2d.var(axis=1, ddof=1, dtype=float)
+            mask = g_mean >= 1.0
+            self._vmr_eligible += int(np.count_nonzero(mask))
+            self._vmr_underdispersed += int(np.count_nonzero(g_var[mask] < 0.35 * g_mean[mask]))
+            return
+        if self.libraries_in_rows:
+            cap = min(int(arr2d.shape[1]), 2000)
+            sub = arr2d[:, :cap].astype(float, copy=False)
+            if self._feat_sum is None:
+                self._feat_sum = np.zeros(cap, dtype=np.float64)
+                self._feat_sq = np.zeros(cap, dtype=np.float64)
+            if sub.shape[1] == self._feat_sum.size:
+                self._feat_sum += sub.sum(axis=0)
+                assert self._feat_sq is not None
+                self._feat_sq += (sub * sub).sum(axis=0)
+                self._feat_n_obs += int(sub.shape[0])
 
     def observe(self, block: Any, *, library_indices: Any = None) -> None:
         """Observe a contiguous or coordinate-indexed slice of nonnegative integer counts."""
+        if library_indices is None:
+            self._observe_within_feature_vmr(block)
         values = np.asarray(block).reshape(-1)
         coords = (
             self._coordinates(library_indices, values.size) if library_indices is not None else None
@@ -196,7 +259,23 @@ class CountDistribution:
         nz_var = float(values**2 @ bins) / self._nonzeros - nz_mean**2
         return self._max <= 10 and nz_mean >= 2.0 and nz_var < 0.65 * nz_mean
 
+    def _within_feature_underdispersed(self) -> bool:
+        if not 0 < self._max <= 24:
+            return False
+        eligible = self._vmr_eligible
+        under = self._vmr_underdispersed
+        if self._feat_n_obs >= 4 and self._feat_sum is not None and self._feat_sq is not None:
+            n = float(self._feat_n_obs)
+            g_mean = self._feat_sum / n
+            g_var = np.maximum(0.0, (self._feat_sq - n * g_mean * g_mean) / (n - 1.0))
+            mask = g_mean >= 1.0
+            eligible += int(np.count_nonzero(mask))
+            under += int(np.count_nonzero(g_var[mask] < 0.35 * g_mean[mask]))
+        return eligible >= 32 and (under / eligible) >= 0.70
+
     def _compressed_counts(self, size: int, depths: np.ndarray) -> bool:
+        if self._within_feature_underdispersed():
+            return True
         if self._max > 16:
             return False
         if self._nonzeros >= 64 and self._min_nonzero is not None and self._min_nonzero >= 2:
@@ -206,6 +285,11 @@ class CountDistribution:
             return self._sparse_compressed_counts()
         bins = self._bins[: self._max]
         levels = bins[bins > 0]
+        values = np.arange(1, self._max + 1, dtype=float)
+        mean = float(values @ bins) / size
+        variance = float(values**2 @ bins) / size - mean**2
+        if self._nonzeros >= 64 and mean > 0.0 and variance < 0.35 * mean:
+            return True
         if levels.size < 3:
             return False
         flat = (
@@ -221,9 +305,6 @@ class CountDistribution:
             return True
         if self._nonzeros < 64 or (self._min_nonzero == 1 and levels.size > 12):
             return False
-        values = np.arange(1, self._max + 1, dtype=float)
-        mean = float(values @ bins) / size
-        variance = float(values**2 @ bins) / size - mean**2
         if variance >= 0.82 * mean:
             return False
         expected_zeros = size * exp(-mean)
@@ -321,6 +402,8 @@ def _scan_expression_store(store: ChunkedExpressionStore) -> tuple[bool, bool, b
             return False, False, False
         if not is_int:
             all_int = False
+        if is_int:
+            dist.observe_matrix_block(block, shape=(store.n_obs, store.n_vars))
         if is_int and int_vals.size > 0:
             coo = block.tocoo()
             dist.observe(int_vals, library_indices=coo.row.astype(np.int64) + row_offset)

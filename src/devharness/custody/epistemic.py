@@ -101,7 +101,7 @@ def propagate_invalidation(
                 elif kind == "critic_review":
                     conn.execute(
                         "UPDATE critic_reviews SET stale = 1 "
-                        "WHERE session_id = ? AND review_id = ?",
+                        "WHERE session_id = ? AND review_id = ? AND stale = 0",
                         (session_id, ident),
                     )
                 elif kind == "joint_bh_family" and use == "compute":

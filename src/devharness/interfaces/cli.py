@@ -325,9 +325,7 @@ def build_parser() -> argparse.ArgumentParser:
     for rt_sub in ("pull", "build", "verify"):
         p_sub = sub_rt.add_parser(rt_sub, help=f"{rt_sub.title()} pinned OCI image")
         p_sub.add_argument("--engine", default="docker", choices=["docker", "podman", "apptainer"])
-        p_sub.add_argument(
-            "--image", default="python-science", choices=["python-science", "r-bioconductor"]
-        )
+        p_sub.add_argument("--image", default="python-science", choices=["python-science"])
         p_sub.set_defaults(func=_cmd_runtime)
 
     p_ver = sub.add_parser("verify", help="Verify local ledger, DAG, and calibration manifests")

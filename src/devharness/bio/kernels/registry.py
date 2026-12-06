@@ -36,6 +36,12 @@ class BulkDEParams(BaseModel):
     rank_sensitivity: bool = Field(
         default=False, description="Compute Freedman-Lane permutation rank sensitivity"
     )
+    numerator: str | None = Field(
+        default=None, description="Optional target level for rank sensitivity"
+    )
+    denominator: str | None = Field(
+        default=None, description="Optional reference level for rank sensitivity"
+    )
 
 
 class PseudobulkDEParams(BaseModel):

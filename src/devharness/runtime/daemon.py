@@ -90,51 +90,56 @@ class WorkspaceDaemon:
         self._session_secret = startup_config.session_secret
         self._lock_fd: int | None = None
 
-        with state_directory(self.workspace, create=True) as state_fd:
-            fd = os.open(
-                "mode.lock",
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
-                dir_fd=state_fd,
-            )
-            info = os.fstat(fd)
-            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
-                os.close(fd)
-                raise PermissionError("Daemon mode lockfile must be owner regular file")
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
-                os.close(fd)
-                active = "unknown"
-                if (self.workspace / ".devharness-daemon" / "mode.json").exists():
-                    existing = parse_strict_json(
-                        read_file_bounded(state_fd, "mode.json", limit=16384)
-                    )
-                    if isinstance(existing, dict):
-                        active = str(existing.get("mode") or "active")
-                raise PermissionError(
-                    f"Daemon mode lock conflict: active {active!r} vs {self.mode!r}"
-                ) from exc
-            self._lock_fd = fd
-            lock_data = canonical_json_bytes(
-                {
-                    "schema_version": "devharness.daemon_state/2",
-                    "mode": self.mode,
-                    "workspace_mode": self.policy.workspace_mode,
-                    "pid": os.getpid(),
-                    "clinical_release_allowed": False,
-                    "started_at": utc_now_iso(),
-                }
-            )
-            write_file_atomic(state_fd, "mode.json", lock_data, mode=0o600)
-
+        fd: int | None = None
         try:
+            with state_directory(self.workspace, create=True) as state_fd:
+                fd = os.open(
+                    "mode.lock",
+                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=state_fd,
+                )
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+                    raise PermissionError("Daemon mode lockfile must be owner regular file")
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    active = "unknown"
+                    if (self.workspace / ".devharness-daemon" / "mode.json").exists():
+                        existing = parse_strict_json(
+                            read_file_bounded(state_fd, "mode.json", limit=16384)
+                        )
+                        if isinstance(existing, dict):
+                            active = str(existing.get("mode") or "active")
+                    raise PermissionError(
+                        f"Daemon mode lock conflict: active {active!r} vs {self.mode!r}"
+                    ) from exc
+                self._lock_fd = fd
+                fd = None
+                lock_data = canonical_json_bytes(
+                    {
+                        "schema_version": "devharness.daemon_state/2",
+                        "mode": self.mode,
+                        "workspace_mode": self.policy.workspace_mode,
+                        "pid": os.getpid(),
+                        "clinical_release_allowed": False,
+                        "started_at": utc_now_iso(),
+                    }
+                )
+                write_file_atomic(state_fd, "mode.json", lock_data, mode=0o600)
+
             self.ledger = CustodyLedger(
                 self.workspace / ".devharness-daemon" / "devharness.sqlite3",
                 workspace_mode=self.policy.workspace_mode,
             )
             self.dag = ExecutionDAG(self.workspace / ".devharness-daemon" / "dag")
         except Exception:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             self.close()
             raise
 
