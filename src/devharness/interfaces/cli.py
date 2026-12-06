@@ -48,7 +48,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_mcp(args: argparse.Namespace) -> int:
     ws = canonical_workspace_path(Path(args.workspace).resolve())
-    serve_stdio(ws)
+    try:
+        serve_stdio(ws)
+    except PermissionError as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
     return 0
 
 

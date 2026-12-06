@@ -27,6 +27,9 @@ class EvalCaseResult(FrozenContract):
         "transformed_count_trap",
         "fabricated_stats_trap",
         "calibrated_bulk_de",
+        "calibrated_scrna_de",
+        "real_bulk_rnaseq",
+        "real_scrna_seq",
     ]
     passed: bool
     detail: NonemptyText
@@ -41,4 +44,5 @@ class EvalScorecard(FrozenContract):
     total_cases: int
     passed_cases: int
     cases: tuple[EvalCaseResult, ...]
+    real_cohorts_evaluated: tuple[str, ...] = ()
     clinical_release_allowed: Literal[False] = False

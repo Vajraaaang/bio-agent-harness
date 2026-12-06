@@ -59,9 +59,10 @@ def _render_volcano_or_scatter(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) 
     y_col = spec.y_field or ("neg_log10_p" if "neg_log10_p" in df.columns else "p_value")
     x = pd.to_numeric(df[x_col], errors="coerce").to_numpy(dtype=float)
     y_raw = pd.to_numeric(df[y_col], errors="coerce").to_numpy(dtype=float)
-    if y_col in ("p_value", "pvalue", "pval") and y_col != "neg_log10_p":
+    if y_col in ("p_value", "pvalue", "pval", "q_value", "qvalue") and y_col != "neg_log10_p":
         y = -np.log10(np.clip(y_raw, 1e-300, 1.0))
-        y_lbl = spec.y_label or r"$-\log_{10}(p)$"
+        sym = "q" if y_col.startswith("q") else "p"
+        y_lbl = spec.y_label or rf"$-\log_{{10}}({sym})$"
     else:
         y = y_raw
         y_lbl = spec.y_label or y_col
@@ -156,7 +157,7 @@ def export_publication_figure(
         elif fmt == "svg":
             save_kwargs["metadata"] = {"Creator": "devharness-v2", "Date": None}
         elif fmt == "pdf":
-            save_kwargs["metadata"] = {"Creator": "devharness-v2"}
+            save_kwargs["metadata"] = {"Creator": "devharness-v2", "CreationDate": None}
         fig.savefig(out, **save_kwargs)
 
     fig_sha = sha256_file(out)

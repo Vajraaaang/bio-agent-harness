@@ -1,23 +1,33 @@
-"""Runnable DevHarness V2 MCP-native single-cell pseudobulk RNA-seq example."""
+"""Runnable DevHarness V2 single-cell pseudobulk RNA-seq example strictly via STDIO MCP."""
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sys
 import tempfile
 from pathlib import Path
 from typing import Any
 
 import anndata as ad
+import mcp.types as mcp_types
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
 from devharness.custody.policy import init_workspace_policy
-from devharness.interfaces.mcp_server import DevHarnessMcpController
 
 
-def run_walkthrough() -> dict[str, Any]:
-    """Execute H5AD layers/counts intake and donor pseudobulk DE via MCP tools."""
+def _text_json(res: mcp_types.CallToolResult) -> dict[str, Any]:
+    for block in res.content:
+        if isinstance(block, mcp_types.TextContent):
+            return dict(json.loads(block.text))
+    raise AssertionError("Expected TextContent in MCP tool response")
+
+
+async def _run_stdio_walkthrough() -> dict[str, Any]:
     rng = np.random.default_rng(77)
     n_cells, n_genes = 180, 40
     raw = rng.poisson(3.0, size=(n_cells, n_genes)).astype(np.int64)
@@ -41,58 +51,66 @@ def run_walkthrough() -> dict[str, Any]:
         )
         adata.write_h5ad(ws / "data" / "pbmc.h5ad")
 
-        ctrl = DevHarnessMcpController(ws)
-        try:
-            ctrl.call_tool("session_open", {"session_id": "sc-ex", "title": "scRNA PB"})
-            intake = json.loads(
-                ctrl.call_tool(
-                    "intake_inspect",
-                    {"session_id": "sc-ex", "path": "data/pbmc.h5ad"},
-                )[0].text  # type: ignore[union-attr]
-            )
-            assert intake["selected_layer"] == "counts"
-            assert intake["count_1_verified"] is True
+        params = StdioServerParameters(
+            command=sys.executable,
+            args=["-m", "devharness.interfaces.cli", "mcp", "--workspace", str(ws)],
+        )
+        async with stdio_client(params) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+                await session.call_tool("session_open", {"session_id": "sc-ex", "title": "scRNA"})
+                intake = _text_json(
+                    await session.call_tool(
+                        "intake_inspect",
+                        {"session_id": "sc-ex", "path": "data/pbmc.h5ad"},
+                    )
+                )
+                assert intake["selected_layer"] == "counts"
+                assert intake["count_1_verified"] is True
 
-            run_out = json.loads(
-                ctrl.call_tool(
-                    "kernel_run",
-                    {
-                        "session_id": "sc-ex",
-                        "kernel_id": "scrna_pseudobulk_dreamlet",
-                        "purpose": "confirmatory",
-                        "design_regime": "two_arm_donor_pseudobulk",
-                        "parameters": {
-                            "expression": "data/pbmc.h5ad",
-                            "condition_column": "arm",
-                            "numerator": "stim",
-                            "denominator": "ctrl",
-                            "unit_column": "donor_id",
-                            "layer": "counts",
+                run_out = _text_json(
+                    await session.call_tool(
+                        "kernel_run",
+                        {
+                            "session_id": "sc-ex",
+                            "kernel_id": "scrna_pseudobulk_dreamlet",
+                            "purpose": "confirmatory",
+                            "design_regime": "two_arm_donor_pseudobulk",
+                            "parameters": {
+                                "expression": "data/pbmc.h5ad",
+                                "condition_column": "arm",
+                                "numerator": "stim",
+                                "denominator": "ctrl",
+                                "unit_column": "donor_id",
+                                "layer": "counts",
+                            },
+                            "wait_sec": 30.0,
                         },
-                        "wait_sec": 30.0,
-                    },
-                )[0].text  # type: ignore[union-attr]
-            )
-            assert run_out["ok"] is True
-            page = json.loads(
-                ctrl.call_tool(
-                    "query_table",
-                    {
-                        "table_id": run_out["payload"]["table_id"],
-                        "order_by": "q_value",
-                        "limit": 5,
-                    },
-                )[0].text  # type: ignore[union-attr]
-            )
-            return {
-                "selected_layer": intake["selected_layer"],
-                "donor_count": run_out["payload"]["donor_count"],
-                "calibration_status": run_out["calibration_status"],
-                "top_genes": page["rows"],
-                "clinical_release_allowed": run_out["clinical_release_allowed"],
-            }
-        finally:
-            ctrl.supervisor.shutdown(wait=True)
+                    )
+                )
+                assert run_out["ok"] is True
+                page = _text_json(
+                    await session.call_tool(
+                        "query_table",
+                        {
+                            "table_id": run_out["payload"]["table_id"],
+                            "order_by": "q_value",
+                            "limit": 5,
+                        },
+                    )
+                )
+                return {
+                    "selected_layer": intake["selected_layer"],
+                    "donor_count": run_out["payload"]["donor_count"],
+                    "calibration_status": run_out["calibration_status"],
+                    "top_genes": page["rows"],
+                    "clinical_release_allowed": run_out["clinical_release_allowed"],
+                }
+
+
+def run_walkthrough() -> dict[str, Any]:
+    """Execute H5AD layers/counts intake and donor pseudobulk DE via STDIO MCP."""
+    return asyncio.run(_run_stdio_walkthrough())
 
 
 if __name__ == "__main__":

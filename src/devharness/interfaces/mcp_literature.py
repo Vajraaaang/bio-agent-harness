@@ -8,9 +8,9 @@ from urllib.parse import quote_plus, urlparse
 
 import httpx
 
-from devharness.bio.critic import redact_pii_preserve_genes
 from devharness.custody.canonical import parse_strict_json
 from devharness.custody.policy import WorkspaceMode
+from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text
 
 ALLOWED_LITERATURE_HOSTS: frozenset[str] = frozenset(
     {
@@ -46,7 +46,13 @@ def search_public_literature(
         raise PermissionError(
             "Literature broker is disabled in 'private_offline' workspaces to prevent egress"
         )
-    scrubbed_query = redact_pii_preserve_genes(query).replace("[REDACTED_PII]", "").strip()
+    scrubbed_query = (
+        scrub_sensitive_text(query)
+        .replace("[REDACTED_PII]", "")
+        .replace("[REDACTED_UNIT]", "")
+        .replace("[REDACTED_PATH]", "")
+        .strip()
+    )
     if not scrubbed_query:
         raise ValueError("Literature query must be non-empty after PII scrubbing")
 

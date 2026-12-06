@@ -1,4 +1,10 @@
-import type { ResultRow, SessionDetail, SessionSummary, WorkspaceStatus } from "./types";
+import type {
+  ResultRow,
+  SessionDetail,
+  SessionSummary,
+  VolcanoColumns,
+  WorkspaceStatus,
+} from "./types";
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
@@ -47,10 +53,25 @@ export async function fetchSessionDetail(sessionId: string): Promise<SessionDeta
 export async function fetchResultTable(
   sessionId: string,
   artifactId: string,
-  limit = 200,
-): Promise<{ total_rows: number; rows: ResultRow[] }> {
+  opts: { limit?: number; offset?: number; search?: string; orderBy?: string; desc?: boolean } = {},
+): Promise<{ total_rows: number; matched_rows?: number; rows: ResultRow[] }> {
+  const qs = new URLSearchParams();
+  qs.set("limit", String(opts.limit ?? 100));
+  qs.set("offset", String(opts.offset ?? 0));
+  if (opts.search) qs.set("search", opts.search);
+  if (opts.orderBy) qs.set("order_by", opts.orderBy);
+  if (opts.desc) qs.set("desc", "true");
   return jsonFetch(
-    `/api/sessions/${encodeURIComponent(sessionId)}/table/${encodeURIComponent(artifactId)}?limit=${limit}`,
+    `/api/sessions/${encodeURIComponent(sessionId)}/table/${encodeURIComponent(artifactId)}?${qs.toString()}`,
+  );
+}
+
+export async function fetchVolcanoColumns(
+  sessionId: string,
+  artifactId: string,
+): Promise<VolcanoColumns> {
+  return jsonFetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/table/${encodeURIComponent(artifactId)}?format=volcano_columns`,
   );
 }
 

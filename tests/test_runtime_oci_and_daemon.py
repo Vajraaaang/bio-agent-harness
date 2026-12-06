@@ -42,11 +42,33 @@ from devharness.runtime.supervisor import JobSupervisor
 
 def test_seccomp_profile_and_oci_command_hardening() -> None:
     prof = verify_seccomp_profile(DEFAULT_SECCOMP_PROFILE)
-    denied = set()
+    denied: set[str] = set()
+    denied_errno_map: dict[str, tuple[str, int | None]] = {}
     for rule in prof["syscalls"]:
-        if rule.get("action") == "SCMP_ACT_ERRNO":
-            denied.update(rule.get("names", []))
+        action = str(rule.get("action", ""))
+        if action == "SCMP_ACT_ERRNO":
+            errno_ret = rule.get("errnoRet")
+            for name in rule.get("names", []):
+                denied.add(name)
+                denied_errno_map[name] = (action, errno_ret)
     assert REQUIRED_SECCOMP_DENIED_SYSCALLS.issubset(denied)
+    for high_risk in ("keyctl", "unshare", "ptrace", "bpf", "io_uring_setup"):
+        assert denied_errno_map[high_risk] == ("SCMP_ACT_ERRNO", 1)
+
+    spec_small_quota = OciExecutionSpec(
+        image_ref="ghcr.io/vajraaaang/devharness-python-science@sha256:" + ("a" * 64),
+        command=("python3", "/inputs/script.py"),
+        input_dir="/tmp/ro_inputs",
+        output_quota_mb=4,
+    )
+    cmd_small = build_create_command(
+        engine="docker",
+        binary="/usr/bin/docker",
+        spec=spec_small_quota,
+        container_name="dh-test-4m",
+        seccomp_path=DEFAULT_SECCOMP_PROFILE,
+    )
+    assert "/outputs:rw,noexec,nosuid,nodev,size=4m" in " ".join(cmd_small)
 
     spec = OciExecutionSpec(
         image_ref="ghcr.io/vajraaaang/devharness-python-science@sha256:" + ("a" * 64),

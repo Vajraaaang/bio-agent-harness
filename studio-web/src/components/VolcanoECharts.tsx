@@ -1,14 +1,29 @@
-import { useEffect, useRef } from "react";
-import type { ResultRow } from "../types";
+import { useEffect, useMemo, useRef } from "react";
+import type { VolcanoColumns } from "../types";
 
 interface Props {
-  rows: ResultRow[];
+  columns: VolcanoColumns | null;
   selectedFeature: string | null;
   onSelectFeature: (featureId: string) => void;
 }
 
-export default function VolcanoECharts({ rows, selectedFeature, onSelectFeature }: Props) {
+export default function VolcanoECharts({ columns, selectedFeature, onSelectFeature }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+
+  const points = useMemo(() => {
+    if (!columns) return [] as [number, number, string][];
+    const out: [number, number, string][] = [];
+    const n = columns.feature_id.length;
+    for (let i = 0; i < n; i += 1) {
+      const eff = columns.effect[i];
+      const qv = columns.q_value[i];
+      if (typeof eff === "number" && typeof qv === "number") {
+        const clampedQ = Math.max(qv, 1e-12);
+        out.push([eff, -Math.log10(clampedQ), columns.feature_id[i]]);
+      }
+    }
+    return out;
+  }, [columns]);
 
   useEffect(() => {
     let disposed = false;
@@ -20,12 +35,10 @@ export default function VolcanoECharts({ rows, selectedFeature, onSelectFeature 
       if (disposed || !hostRef.current) return;
       const chart = echarts.init(hostRef.current, undefined, { renderer: "canvas" });
       instance = chart;
-      const points = rows
-        .filter((r) => typeof r.effect === "number" && typeof r.q_value === "number")
-        .map((r) => {
-          const q = Math.max(Number(r.q_value), 1e-12);
-          return [Number(r.effect), -Math.log10(q), r.feature_id] as [number, number, string];
-        });
+
+      const selectedPoint = selectedFeature
+        ? points.filter((p) => p[2] === selectedFeature)
+        : [];
 
       chart.setOption({
         backgroundColor: "#0f172a",
@@ -41,15 +54,19 @@ export default function VolcanoECharts({ rows, selectedFeature, onSelectFeature 
         series: [
           {
             type: "scatter",
-            symbolSize: (val: [number, number, string]) => (val[2] === selectedFeature ? 13 : 7),
+            large: true,
+            largeThreshold: 2000,
+            progressive: 4000,
+            symbolSize: 5,
             data: points,
-            itemStyle: {
-              color: (params: { data?: [number, number, string] }) => {
-                if (!params.data) return "#64748b";
-                if (params.data[2] === selectedFeature) return "#f59e0b";
-                return params.data[1] >= -Math.log10(0.05) ? "#38bdf8" : "#64748b";
-              },
-            },
+            itemStyle: { color: "#38bdf8", opacity: 0.72 },
+          },
+          {
+            type: "scatter",
+            symbolSize: 13,
+            data: selectedPoint,
+            itemStyle: { color: "#f59e0b" },
+            z: 10,
           },
         ],
       });
@@ -65,14 +82,24 @@ export default function VolcanoECharts({ rows, selectedFeature, onSelectFeature 
       disposed = true;
       instance?.dispose();
     };
-  }, [rows, selectedFeature, onSelectFeature]);
+  }, [points, selectedFeature, onSelectFeature]);
 
   return (
-    <div
-      ref={hostRef}
-      data-testid="echarts-volcano"
-      aria-label="Differential expression volcano plot"
-      className="h-80 w-full rounded-lg border border-slate-700 bg-slate-900"
-    />
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between text-xs text-slate-300">
+        <span data-testid="volcano-count">
+          Plotted genes: {points.length.toLocaleString()}
+        </span>
+        <span data-testid="selected-feature" className="font-mono text-amber-300">
+          Selected: {selectedFeature ?? "none"}
+        </span>
+      </div>
+      <div
+        ref={hostRef}
+        data-testid="echarts-volcano"
+        aria-label="Differential expression volcano plot"
+        className="h-80 w-full rounded-lg border border-slate-700 bg-slate-900"
+      />
+    </div>
   );
 }

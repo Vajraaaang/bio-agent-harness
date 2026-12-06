@@ -7,6 +7,7 @@ import {
   fetchResultTable,
   fetchSessionDetail,
   fetchSessions,
+  fetchVolcanoColumns,
   fetchWorkspaceStatus,
   logoutSession,
   uploadSessionFile,
@@ -22,6 +23,7 @@ function StudioShell() {
   const [authError, setAuthError] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string>("");
   const [selectedFeature, setSelectedFeature] = useState<string | null>(null);
+  const [tableSearch, setTableSearch] = useState("");
   const [sseStatus, setSseStatus] = useState<"disconnected" | "connected">("disconnected");
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [uploadMessage, setUploadMessage] = useState<string | null>(null);
@@ -58,8 +60,19 @@ function StudioShell() {
   }, [detailQuery.data]);
 
   const tableQuery = useQuery({
-    queryKey: ["table", selectedSessionId, resultArtifactId],
-    queryFn: () => fetchResultTable(selectedSessionId, resultArtifactId, 200),
+    queryKey: ["table", selectedSessionId, resultArtifactId, tableSearch],
+    queryFn: () =>
+      fetchResultTable(selectedSessionId, resultArtifactId, {
+        limit: 100,
+        search: tableSearch,
+        orderBy: "q_value",
+      }),
+    enabled: authenticated && Boolean(selectedSessionId) && Boolean(resultArtifactId),
+  });
+
+  const volcanoQuery = useQuery({
+    queryKey: ["volcano-columns", selectedSessionId, resultArtifactId],
+    queryFn: () => fetchVolcanoColumns(selectedSessionId, resultArtifactId),
     enabled: authenticated && Boolean(selectedSessionId) && Boolean(resultArtifactId),
   });
 
@@ -73,6 +86,7 @@ function StudioShell() {
     es.addEventListener("studio", () => {
       void detailQuery.refetch();
       void tableQuery.refetch();
+      void volcanoQuery.refetch();
     });
     es.onerror = () => setSseStatus("disconnected");
     return () => {
@@ -112,7 +126,7 @@ function StudioShell() {
     }
   }
 
-  async function handleExport(fmt: "svg" | "png") {
+  async function handleExport(fmt: "svg" | "pdf" | "png") {
     if (!selectedSessionId || !resultArtifactId) return;
     const out = await exportSessionFigure(selectedSessionId, resultArtifactId, fmt);
     setExportMessage(`Exported ${out.plot_id}.${fmt} (${out.figure_sha256.slice(0, 12)})`);
@@ -278,6 +292,14 @@ function StudioShell() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => void handleExport("pdf")}
+                    disabled={!resultArtifactId}
+                    className="rounded border border-slate-600 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    Export Deterministic PDF
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => void handleExport("png")}
                     disabled={!resultArtifactId}
                     className="rounded border border-slate-600 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800 disabled:opacity-50"
@@ -294,13 +316,19 @@ function StudioShell() {
                   fallback={<div className="p-4 text-xs text-slate-400">Loading chart...</div>}
                 >
                   <VolcanoECharts
-                    rows={tableQuery.data?.rows ?? []}
+                    columns={volcanoQuery.data ?? null}
                     selectedFeature={selectedFeature}
-                    onSelectFeature={setSelectedFeature}
+                    onSelectFeature={(fid) => {
+                      setSelectedFeature(fid);
+                      setTableSearch(fid);
+                    }}
                   />
                 </Suspense>
                 <ResultsTable
                   rows={tableQuery.data?.rows ?? []}
+                  totalRows={tableQuery.data?.total_rows ?? 0}
+                  search={tableSearch}
+                  onSearchChange={setTableSearch}
                   selectedFeature={selectedFeature}
                   onSelectFeature={setSelectedFeature}
                 />

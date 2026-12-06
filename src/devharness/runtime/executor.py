@@ -35,6 +35,7 @@ class ExecutionRequest(FrozenContract):
     session_id: NonemptyText
     branch_id: NonemptyText
     aim_id: NonemptyText | None = None
+    plan_id: NonemptyText | None = None
     execution_lane: Literal["tier1_curated", "tier2_exploratory"]
     kernel_id: NonemptyText
     purpose: Literal["exploratory", "confirmatory", "benchmark"] = "confirmatory"
@@ -124,24 +125,29 @@ class RuntimeExecutor:
             object_digests=(obj_digest,),
         )
         with self.ledger.transaction() as conn:
-            conn.execute(
-                "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-                "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-                "clinical_release_allowed, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-                (
-                    plan_id,
-                    request.session_id,
-                    request.aim_id,
-                    request.branch_id,
-                    request.purpose,
-                    request.execution_lane,
-                    request.kernel_id,
-                    calibration_status,
-                    canonical_json_str(request.model_dump(mode="json")),
-                    plan_sha256,
-                    now,
-                ),
-            )
+            existing_plan = conn.execute(
+                "SELECT 1 FROM plans WHERE plan_id = ?", (plan_id,)
+            ).fetchone()
+            if existing_plan is None:
+                conn.execute(
+                    "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
+                    "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
+                    "clinical_release_allowed, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                    (
+                        plan_id,
+                        request.session_id,
+                        request.aim_id,
+                        request.branch_id,
+                        request.purpose,
+                        request.execution_lane,
+                        request.kernel_id,
+                        calibration_status,
+                        canonical_json_str(request.model_dump(mode="json")),
+                        plan_sha256,
+                        now,
+                    ),
+                )
             conn.execute(
                 "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
                 "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
@@ -187,6 +193,57 @@ class RuntimeExecutor:
             error=error,
         )
 
+    def freeze_plan(self, request: ExecutionRequest) -> dict[str, Any]:
+        """Freeze an immutable execution plan in SQLite + DAG prior to approval/fit."""
+        spec = get_kernel(request.kernel_id)
+        cal_status = lookup_calibration_status(
+            kernel_id=spec.kernel_id,
+            design_regime=request.design_regime,
+            operator_acknowledged_l1=request.operator_acknowledged_l1,
+        )
+        plan_id = request.plan_id or f"plan-{uuid.uuid4().hex[:16]}"
+        body = request.model_dump(mode="json")
+        body["plan_id"] = plan_id
+        plan_sha = sha256_json(body)
+        now = utc_now_iso()
+        with self.ledger.transaction() as conn:
+            conn.execute(
+                "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
+                "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
+                "clinical_release_allowed, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                (
+                    plan_id,
+                    request.session_id,
+                    request.aim_id,
+                    request.branch_id,
+                    request.purpose,
+                    request.execution_lane,
+                    request.kernel_id,
+                    cal_status,
+                    canonical_json_str(body),
+                    plan_sha,
+                    now,
+                ),
+            )
+            self.ledger.append_event(
+                conn,
+                session_id=request.session_id,
+                kind="plan_frozen",
+                payload={"plan_id": plan_id, "plan_sha256": plan_sha, "kernel_id": spec.kernel_id},
+            )
+        self.dag.record(
+            kind="plan_frozen",
+            payload={"plan_id": plan_id, "plan_sha256": plan_sha, "kernel_id": spec.kernel_id},
+        )
+        return {
+            "plan_id": plan_id,
+            "plan_sha256": plan_sha,
+            "kernel_id": spec.kernel_id,
+            "calibration_status": cal_status,
+            "clinical_release_allowed": False,
+        }
+
     def execute_tier1(self, request: ExecutionRequest) -> ExecutionResult:
         """Execute a Tier 1 curated kernel and record receipt + DAG regardless of outcome."""
         if request.execution_lane != "tier1_curated":
@@ -198,8 +255,24 @@ class RuntimeExecutor:
             operator_acknowledged_l1=request.operator_acknowledged_l1,
         )
         run_id = f"run-{uuid.uuid4().hex[:16]}"
-        plan_id = f"plan-{uuid.uuid4().hex[:16]}"
-        plan_sha = sha256_json({"plan_id": plan_id, **request.model_dump(mode="json")})
+        if request.plan_id is not None:
+            with self.ledger.transaction() as conn:
+                prow = conn.execute(
+                    "SELECT plan_sha256, kernel_id, session_id FROM plans WHERE plan_id = ?",
+                    (request.plan_id,),
+                ).fetchone()
+            if prow is None:
+                raise ValueError(f"Unknown frozen plan_id: {request.plan_id}")
+            if (
+                str(prow["kernel_id"]) != spec.kernel_id
+                or str(prow["session_id"]) != request.session_id
+            ):
+                raise ValueError("Frozen plan_id does not match requested session/kernel")
+            plan_id = request.plan_id
+            plan_sha = str(prow["plan_sha256"])
+        else:
+            plan_id = f"plan-{uuid.uuid4().hex[:16]}"
+            plan_sha = sha256_json({"plan_id": plan_id, **request.model_dump(mode="json")})
 
         handler = self._tier1_handlers.get(spec.kernel_id)
         if handler is None:

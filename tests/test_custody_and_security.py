@@ -95,6 +95,19 @@ def test_ed25519_dual_approval_and_low_order_point_rejection() -> None:
     )
     assert len(receipts) == 2
 
+    # Bit-flipping Ed25519 signature raises ValueError (forgery detection)
+    raw_sig = bytearray(base64.b64decode(sa.signature))
+    raw_sig[0] ^= 0x01
+    forged = sa.model_copy(update={"signature": base64.b64encode(bytes(raw_sig)).decode("ascii")})
+    with pytest.raises(ValueError, match="Invalid Ed25519 approval signature"):
+        verify_approval(
+            plan_sha256=plan_sha,
+            plan_id="plan-1",
+            session_id="sess-1",
+            approval=forged,
+            signers=signers,
+        )
+
     with pytest.raises(ValueError, match="prime-order point"):
         validate_public_point(b"\x00" * 32)
 
@@ -290,6 +303,25 @@ def test_ledger_immutability_triggers_and_epistemic_invalidation() -> None:
         summary2 = evaluate_stopping(ledger, session_id="s1")
         aim_states2 = {a["aim_id"]: a["epistemic_state"] for a in summary2["aims"]}
         assert aim_states2["aim1"] == "E_ABSTAIN" and summary2["ready_to_seal"] is True
+
+        # Offline SQLite tamper test: even if an attacker drops immutability triggers,
+        # mutating a historical payload breaks verify_chain() SHA-256 verification.
+        conn2 = sqlite3.connect(ledger.db_path)
+        try:
+            trigs = [
+                r[0]
+                for r in conn2.execute(
+                    "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='events'"
+                ).fetchall()
+            ]
+            with conn2:
+                for trig in trigs:
+                    conn2.execute(f'DROP TRIGGER IF EXISTS "{trig}"')
+                conn2.execute("UPDATE events SET payload_json = '{\"tampered\":1}' WHERE seq = 1")
+        finally:
+            conn2.close()
+        with pytest.raises(ValueError, match="Payload tamper detected"):
+            ledger.verify_chain()
 
 
 def test_handoff_codes_ttl_and_origin_binding() -> None:

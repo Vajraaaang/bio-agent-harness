@@ -1,4 +1,4 @@
-"""Milestone 2 MCP conformance tests: 14 tools <=25 KiB, typed ports, receipts, images."""
+"""Milestone 2 MCP conformance tests: 15 tools <=25 KiB, typed ports, receipts, images."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ def test_mcp_tools_list_count_size_and_typed_ports() -> None:
         try:
             assert server.name == "devharness"
             tools = ctrl.list_tools()
-            assert 12 <= len(tools) <= 15
+            assert len(tools) == 15
             raw = canonical_json_bytes([t.model_dump(mode="json") for t in tools])
             assert len(raw) <= MAX_TOOLS_LIST_BYTES
 

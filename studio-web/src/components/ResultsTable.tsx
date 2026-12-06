@@ -13,18 +13,22 @@ const columnHelper = createColumnHelper<ResultRow>();
 
 interface Props {
   rows: ResultRow[];
+  totalRows: number;
+  search: string;
+  onSearchChange: (next: string) => void;
   selectedFeature: string | null;
   onSelectFeature: (featureId: string) => void;
 }
 
-export default function ResultsTable({ rows, selectedFeature, onSelectFeature }: Props) {
+export default function ResultsTable({
+  rows,
+  totalRows,
+  search,
+  onSearchChange,
+  selectedFeature,
+  onSelectFeature,
+}: Props) {
   const [sorting, setSorting] = useState<SortingState>([{ id: "q_value", desc: false }]);
-  const [filterText, setFilterText] = useState("");
-
-  const filtered = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
-    return q ? rows.filter((r) => r.feature_id.toLowerCase().includes(q)) : rows;
-  }, [rows, filterText]);
 
   const columns = useMemo(
     () => [
@@ -46,7 +50,7 @@ export default function ResultsTable({ rows, selectedFeature, onSelectFeature }:
   );
 
   const table = useReactTable({
-    data: filtered,
+    data: rows,
     columns,
     state: { sorting },
     onSortingChange: setSorting,
@@ -56,17 +60,22 @@ export default function ResultsTable({ rows, selectedFeature, onSelectFeature }:
 
   return (
     <div className="space-y-2 rounded-lg border border-slate-700 bg-slate-900 p-4">
-      <div className="flex items-center justify-between gap-3">
-        <label htmlFor="gene-filter" className="text-xs font-medium text-slate-300">
-          Filter gene symbol
-        </label>
-        <input
-          id="gene-filter"
-          value={filterText}
-          onChange={(e) => setFilterText(e.target.value)}
-          placeholder="e.g. TP53"
-          className="rounded border border-slate-600 bg-slate-950 px-2 py-1 text-sm text-slate-100"
-        />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span data-testid="table-total-count" className="text-xs text-slate-300">
+          Universe: {totalRows.toLocaleString()} genes
+        </span>
+        <div className="flex items-center gap-2">
+          <label htmlFor="gene-filter" className="text-xs font-medium text-slate-300">
+            Filter gene symbol
+          </label>
+          <input
+            id="gene-filter"
+            value={search}
+            onChange={(e) => onSearchChange(e.target.value)}
+            placeholder="e.g. TP53"
+            className="rounded border border-slate-600 bg-slate-950 px-2 py-1 text-sm text-slate-100"
+          />
+        </div>
       </div>
       <div className="max-h-72 overflow-auto">
         <table className="w-full text-left text-xs text-slate-200">
@@ -88,7 +97,7 @@ export default function ResultsTable({ rows, selectedFeature, onSelectFeature }:
             ))}
           </thead>
           <tbody>
-            {table.getRowModel().rows.slice(0, 100).map((row) => {
+            {table.getRowModel().rows.map((row) => {
               const fid = row.original.feature_id;
               const isSelected = fid === selectedFeature;
               return (

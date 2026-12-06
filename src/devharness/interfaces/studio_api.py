@@ -490,9 +490,8 @@ class _StudioHandlers:
         else:
             return self._err(400, "UNSUPPORTED_TABLE", "Artifact is not tabular")
 
-        want_arrow = request.query_params.get(
-            "format"
-        ) == "arrow" or "application/vnd.apache.arrow.stream" in (
+        want_fmt = request.query_params.get("format", "")
+        want_arrow = want_fmt == "arrow" or "application/vnd.apache.arrow.stream" in (
             request.headers.get("accept") or ""
         )
         if want_arrow:
@@ -501,17 +500,44 @@ class _StudioHandlers:
                 writer.write_table(table)
             return Response(buf.getvalue(), media_type="application/vnd.apache.arrow.stream")
 
+        if want_fmt == "volcano_columns":
+            capped = table.slice(0, 50_000)
+            cols_out: dict[str, Any] = {
+                "ok": True,
+                "total_rows": table.num_rows,
+                "returned_rows": capped.num_rows,
+                "clinical_release_allowed": False,
+            }
+            for cname in ("feature_id", "effect", "p_value", "q_value"):
+                if cname in capped.column_names:
+                    cols_out[cname] = capped[cname].to_pylist()
+            return Response(canonical_json_bytes(cols_out), media_type="application/json")
+
+        df_view = table.to_pandas()
+        search = (request.query_params.get("search") or "").strip().lower()
+        if search and "feature_id" in df_view.columns:
+            df_view = df_view[df_view["feature_id"].astype(str).str.lower().str.contains(search)]
+        order_by = request.query_params.get("order_by")
+        if order_by and order_by in df_view.columns:
+            desc = request.query_params.get("desc", "false").lower() == "true"
+            df_view = df_view.sort_values(by=order_by, ascending=not desc, na_position="last")
+
         offset = max(0, int(request.query_params.get("offset", "0")))
         limit = max(1, min(200, int(request.query_params.get("limit", "100"))))
-        sliced = table.slice(offset, limit)
+        sliced_rows = (
+            df_view.iloc[offset : offset + limit]
+            .replace({float("nan"): None})
+            .to_dict(orient="records")
+        )
         return Response(
             canonical_json_bytes(
                 {
                     "ok": True,
                     "total_rows": table.num_rows,
+                    "matched_rows": int(len(df_view)),
                     "offset": offset,
                     "limit": limit,
-                    "rows": sliced.to_pylist(),
+                    "rows": sliced_rows,
                     "clinical_release_allowed": False,
                 }
             ),

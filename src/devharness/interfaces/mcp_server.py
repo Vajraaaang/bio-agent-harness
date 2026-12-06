@@ -134,12 +134,27 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
         [],
     ),
     _tool(
+        "plan_freeze",
+        "Freeze an immutable Tier 1 plan (plan_id + plan_sha256) prior to approval and execution.",
+        {
+            "session_id": {"type": "string"},
+            "aim_id": {"type": "string"},
+            "kernel_id": {"type": "string"},
+            "purpose": {"type": "string", "enum": ["exploratory", "confirmatory", "benchmark"]},
+            "design_regime": {"type": "string"},
+            "operator_acknowledged_l1": {"type": "boolean"},
+            "parameters": {"type": "object"},
+        },
+        ["session_id", "kernel_id", "parameters"],
+    ),
+    _tool(
         "kernel_run",
         "Run a Tier 1 curated biological kernel via the single job supervisor.",
         {
             "session_id": {"type": "string"},
             "kernel_id": {"type": "string"},
             "aim_id": {"type": "string"},
+            "plan_id": {"type": "string"},
             "purpose": {"type": "string", "enum": ["exploratory", "confirmatory", "benchmark"]},
             "design_regime": {"type": "string"},
             "operator_acknowledged_l1": {"type": "boolean"},
@@ -610,6 +625,7 @@ class DevHarnessMcpController:
             "intake_inspect": self._tool_intake_inspect,
             "design_audit": self._tool_design_audit,
             "kernel_catalog": self._tool_kernel_catalog,
+            "plan_freeze": self._tool_plan_freeze,
             "kernel_run": self._tool_kernel_run,
             "exploratory_run": self._tool_exploratory_run,
             "job_status": self._tool_job_status,
@@ -759,14 +775,27 @@ class DevHarnessMcpController:
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
         meta_df = self._read_metadata(str(args["metadata_path"]))
+        unit_col = args.get("unit_column")
+        for col in ([str(unit_col)] if unit_col else []) + [
+            "biological_unit_id",
+            "donor_id",
+            "donor",
+            "subject_id",
+            "patient_id",
+            "sample_id",
+        ]:
+            if col in meta_df.columns:
+                for val in meta_df[col].astype(str).tolist()[:500]:
+                    if val and val not in self._private_identifiers:
+                        self._private_identifiers.append(val)
         res = check_answerability(
             meta_df,
             formula=str(args["formula"]),
             target_column=str(args["target_column"]),
             batch_columns=list(args.get("batch_columns") or ()),
-            unit_column=args.get("unit_column"),
+            unit_column=unit_col,
         )
-        forensics = donor_forensics(meta_df, unit_column=args.get("unit_column"))
+        forensics = donor_forensics(meta_df, unit_column=unit_col)
         return list(
             self._ok(
                 "_workspace",
@@ -787,6 +816,27 @@ class DevHarnessMcpController:
             items = list_kernels(oci_available=oci_ready)
         return list(self._ok("_workspace", "kernel_catalog", {"kernels": items}))
 
+    def _tool_plan_freeze(
+        self, args: dict[str, Any]
+    ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
+        sid = str(args["session_id"])
+        purpose: Literal["exploratory", "confirmatory", "benchmark"] = args.get(
+            "purpose", "confirmatory"
+        )
+        req = ExecutionRequest(
+            session_id=sid,
+            branch_id=f"{sid}:main",
+            aim_id=args.get("aim_id"),
+            execution_lane="tier1_curated",
+            kernel_id=str(args["kernel_id"]),
+            purpose=purpose,
+            design_regime=str(args.get("design_regime", "two_arm_independent_counts")),
+            operator_acknowledged_l1=bool(args.get("operator_acknowledged_l1", False)),
+            parameters=dict(args["parameters"]),
+        )
+        frozen = self.executor.freeze_plan(req)
+        return list(self._ok(sid, "plan_freeze", frozen))
+
     def _tool_kernel_run(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
@@ -799,6 +849,7 @@ class DevHarnessMcpController:
             session_id=sid,
             branch_id=f"{sid}:main",
             aim_id=args.get("aim_id"),
+            plan_id=args.get("plan_id"),
             execution_lane="tier1_curated",
             kernel_id=str(args["kernel_id"]),
             purpose=purpose,

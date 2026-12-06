@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pyarrow.ipc as pa_ipc
 import pytest
@@ -47,12 +48,23 @@ def _seed_studio_workspace(
     data_dir = ws / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
     pq_path = data_dir / "de_results.parquet"
+    rng = np.random.default_rng(30_000)
+    n_rows = 30_000
+    features = ["TP53", "BRCA1", "GAPDH", "ACTB"] + [f"GENE_{i:05d}" for i in range(4, n_rows)]
+    eff = rng.normal(0.0, 0.8, size=n_rows)
+    pvals = rng.uniform(0.005, 0.99, size=n_rows)
+    eff[0], pvals[0] = 2.4, 0.0001
+    eff[1], pvals[1] = -1.7, 0.002
+    eff[2], pvals[2] = 0.12, 0.65
+    eff[3], pvals[3] = -0.05, 0.81
+    qvals = np.clip(pvals * 1.25, pvals, 1.0)
+    qvals[0], qvals[1] = 0.0004, 0.004
     df = pd.DataFrame(
         {
-            "feature_id": ["TP53", "BRCA1", "GAPDH", "ACTB"],
-            "effect": [2.4, -1.7, 0.12, -0.05],
-            "p_value": [0.0001, 0.002, 0.65, 0.81],
-            "q_value": [0.0004, 0.004, 0.81, 0.81],
+            "feature_id": features,
+            "effect": eff,
+            "p_value": pvals,
+            "q_value": qvals,
         }
     )
     df.to_parquet(pq_path, index=False)
@@ -69,7 +81,7 @@ def _seed_studio_workspace(
         tainted_noncount=False,
         privacy_class="private",
         source_lane="tier1_curated",
-        metadata={"n_rows": 4},
+        metadata={"n_rows": n_rows},
     )
     return rt, ws.as_posix()
 
@@ -128,13 +140,28 @@ def test_studio_api_security_bootstrap_413_arrow_and_export() -> None:
         assert arrow_resp.status_code == 200
         with pa_ipc.open_stream(io.BytesIO(arrow_resp.content)) as reader:
             tbl = reader.read_all()
-        assert tbl.num_rows == 4 and "TP53" in tbl["feature_id"].to_pylist()
+        assert tbl.num_rows == 30_000 and "TP53" in tbl["feature_id"].to_pylist()
 
-        exp_resp = client.post(
-            "/api/sessions/s_studio/export",
-            json={"artifact_id": "art_de", "format": "svg", "title": "Studio SVG"},
-        )
-        assert exp_resp.status_code == 200 and len(exp_resp.json()["figure_sha256"]) == 64
+        volc_resp = client.get("/api/sessions/s_studio/table/art_de?format=volcano_columns")
+        assert volc_resp.status_code == 200
+        volc_body = volc_resp.json()
+        assert volc_body["total_rows"] == 30_000
+        assert volc_body["returned_rows"] == 30_000
+        assert len(volc_body["feature_id"]) == 30_000
+
+        search_resp = client.get("/api/sessions/s_studio/table/art_de?search=TP53&limit=10")
+        assert search_resp.status_code == 200
+        search_body = search_resp.json()
+        assert search_body["total_rows"] == 30_000
+        assert search_body["matched_rows"] == 1
+        assert search_body["rows"][0]["feature_id"] == "TP53"
+
+        for fmt in ("svg", "pdf", "png"):
+            exp_resp = client.post(
+                "/api/sessions/s_studio/export",
+                json={"artifact_id": "art_de", "format": fmt, "title": f"Studio {fmt.upper()}"},
+            )
+            assert exp_resp.status_code == 200 and len(exp_resp.json()["figure_sha256"]) == 64
 
         # 6) Upload exceeding max_upload_bytes returns 413 cleanly
         r_big = client.post(
@@ -154,7 +181,7 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
     from playwright.sync_api import sync_playwright
 
     with tempfile.TemporaryDirectory(prefix="dh_st_pw_") as tmpdir:
-        rt, _ = _seed_studio_workspace(Path(tmpdir))
+        rt, _ = _seed_studio_workspace(Path(tmpdir), max_upload_bytes=512)
         app = create_studio_app(rt)
 
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -187,8 +214,17 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 )
                 page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-                resp = page.goto(url, wait_until="networkidle")
+                resp = page.goto(url, wait_until="domcontentloaded")
                 assert resp is not None and resp.status == 200
+                page.get_by_label("Bootstrap Code").wait_for(timeout=5_000)
+                nav_ms = float(
+                    page.evaluate(
+                        "() => { const n = performance.getEntriesByType('navigation')[0]; "
+                        "return n ? (n.domContentLoadedEventEnd - n.startTime) : 0; }"
+                    )
+                )
+                assert nav_ms < 500.0, f"Initial shell load exceeded 500ms budget: {nav_ms:.1f}ms"
+                assert "#token=" not in page.url and "token=" not in page.url
                 csp = resp.headers.get("content-security-policy", "")
                 assert "script-src 'nonce-" in csp
 
@@ -201,15 +237,43 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 )
                 assert "aim_1" in page.content()
 
-                # Switch to Volcano & Results tab and verify TanStack Table + SVG Export
+                # Switch to Volcano & Results tab: 30k-gene volcano <-> table linking + SVG/PDF/PNG
                 page.get_by_role("tab", name="Volcano & Results").click()
-                page.get_by_text("TP53").wait_for(timeout=10_000)
-                page.get_by_role("button", name="Export Deterministic SVG").click()
-                page.get_by_test_id("export-status").wait_for(timeout=10_000)
+                page.get_by_test_id("volcano-count").wait_for(timeout=10_000)
+                assert "30,000" in page.get_by_test_id("volcano-count").inner_text()
+                page.get_by_test_id("table-total-count").wait_for(timeout=10_000)
+                assert "30,000" in page.get_by_test_id("table-total-count").inner_text()
+
+                page.get_by_label("Filter gene symbol").fill("TP53")
+                page.get_by_role("cell", name="TP53", exact=True).wait_for(timeout=10_000)
+                page.get_by_role("cell", name="TP53", exact=True).click()
+                page.get_by_test_id("selected-feature").wait_for(timeout=5_000)
+                assert "TP53" in page.get_by_test_id("selected-feature").inner_text()
+
+                for btn_name, ext in (
+                    ("Export Deterministic SVG", ".svg"),
+                    ("Export Deterministic PDF", ".pdf"),
+                    ("Export 300 DPI PNG", ".png"),
+                ):
+                    page.get_by_role("button", name=btn_name).click()
+                    status_badge = page.get_by_test_id("export-status").filter(has_text=ext)
+                    status_badge.wait_for(timeout=10_000)
+                    files = list(rt.exports_dir.glob(f"*{ext}"))
+                    assert files, f"Missing exported {ext} artifact"
+                    assert files[0].with_suffix(ext + ".provenance.json").exists()
 
                 # Switch to WebGL2 Embedding tab (100k scatter points)
                 page.get_by_role("tab", name="WebGL2 Embedding").click()
                 page.get_by_test_id("deckgl-canvas").wait_for(timeout=10_000)
+                assert "100,000" in page.content()
+
+                # Verify live HTTP 413 oversized upload check on authenticated Studio API
+                up_413 = page.request.post(
+                    f"{url}/api/sessions/s_studio/upload",
+                    data=b"X" * 1024,
+                    headers={"x-filename": "too_big.csv", "Origin": url},
+                )
+                assert up_413.status == 413
 
                 # Logout returns cleanly to Bootstrap Gate
                 page.get_by_role("button", name="Logout").click()

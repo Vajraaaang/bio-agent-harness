@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +62,53 @@ def build_calibrated_bulk_cohort(*, seed: int = 2026) -> dict[str, Any]:
         }
     )
     genes = [f"GENE_{i:04d}" for i in range(n_genes)]
-    with tempfile.TemporaryDirectory(prefix="dh_eval_") as _:
-        pass
     return {"counts": counts, "metadata": meta, "genes": genes, "is_de": is_de}
+
+
+def write_calibrated_scrna_cohort_h5ad(dest: Path, *, seed: int = 2027) -> tuple[Path, np.ndarray]:
+    """Build sparse scRNA H5AD with raw layers/counts, donor units, and normalized X."""
+    rng = np.random.default_rng(seed)
+    n_donors, cells_per_donor, n_genes = 8, 75, 100
+    n_cells = n_donors * cells_per_donor
+    is_de = np.zeros(n_genes, dtype=bool)
+    is_de[:12] = True
+
+    donors = [f"DONOR_{i:02d}" for i in range(n_donors)]
+    donor_arms = ["ctrl"] * 4 + ["stim"] * 4
+    obs_donor: list[str] = []
+    obs_arm: list[str] = []
+    counts = np.zeros((n_cells, n_genes), dtype=np.int32)
+
+    row = 0
+    for d_idx, (donor_id, arm) in enumerate(zip(donors, donor_arms, strict=True)):
+        donor_mult = rng.lognormal(mean=0.0, sigma=0.15, size=n_genes)
+        for _ in range(cells_per_donor):
+            means = np.full(n_genes, 1.8, dtype=np.float64) * donor_mult
+            if arm == "stim":
+                means[is_de] *= 3.2
+            p = 10.0 / (10.0 + means)
+            counts[row, :] = rng.negative_binomial(10.0, p)
+            obs_donor.append(donor_id)
+            obs_arm.append(arm)
+            row += 1
+        _ = d_idx
+
+    norm_x = np.log1p(counts.astype(np.float32) * 0.5)
+    obs = pd.DataFrame(
+        {
+            "donor_id": obs_donor,
+            "arm": obs_arm,
+            "cell_type": ["T_cell"] * n_cells,
+        },
+        index=[f"cell_{i:04d}" for i in range(n_cells)],
+    )
+    var = pd.DataFrame(index=[f"GENE_{i:04d}" for i in range(n_genes)])
+    adata = ad.AnnData(
+        X=sp.csr_matrix(norm_x),
+        obs=obs,
+        var=var,
+        layers={"counts": sp.csr_matrix(counts)},
+    )
+    adata.uns["transformation"] = "log1p"
+    adata.write_h5ad(dest)
+    return dest, is_de

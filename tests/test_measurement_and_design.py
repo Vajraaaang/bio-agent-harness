@@ -62,7 +62,39 @@ def test_count_1_ancestry_and_h5ad_layer_discovery() -> None:
         assert insp_t.measurement_class == "continuous_normalized"
         assert insp_t.count_1_verified is False
 
-        # 3) Rounded/scaled sparse matrix + Ed25519 override attestation on suspected counts
+        # 3) Class 2: length_scaled_expected_counts (tximport) requires effective_lengths_path
+        tx_counts = rng.uniform(10.0, 200.0, size=(10, 6))
+        tx_h5 = tmp / "tximport.h5ad"
+        ad.AnnData(X=tx_counts.astype(np.float32)).write_h5ad(tx_h5)
+        with pytest.raises(ValueError, match="effective_lengths"):
+            inspect_expression_artifact(tx_h5, declared_class="length_scaled_expected_counts")
+        eff_csv = tmp / "effective_lengths.csv"
+        pd.DataFrame(rng.uniform(500.0, 2000.0, size=(10, 6))).to_csv(eff_csv, index=False)
+        insp_tx = inspect_expression_artifact(
+            tx_h5,
+            declared_class="length_scaled_expected_counts",
+            effective_lengths_path=eff_csv,
+        )
+        assert insp_tx.measurement_class == "length_scaled_expected_counts"
+        assert insp_tx.count_1_verified is True
+        assert insp_tx.requires_effective_lengths is True
+
+        # 4) Class 3: ambient_adjusted_counts (SoupX/CellBender) requires FP-AMBIENT concordance
+        amb_counts = rng.uniform(0.5, 50.0, size=(10, 6))
+        amb_h5 = tmp / "ambient_adjusted.h5ad"
+        ad.AnnData(X=amb_counts.astype(np.float32)).write_h5ad(amb_h5)
+        insp_amb = inspect_expression_artifact(amb_h5, declared_class="ambient_adjusted_counts")
+        assert insp_amb.measurement_class == "ambient_adjusted_counts"
+        assert insp_amb.requires_ambient_concordance is True
+        assert insp_amb.count_1_verified is False
+
+        # 5) Class 4: continuous fractional CSV + Ed25519 override attestation on suspected counts
+        cont_csv = tmp / "rpkm.csv"
+        pd.DataFrame(rng.uniform(0.1, 25.5, size=(10, 6))).to_csv(cont_csv, index=False)
+        insp_cont = inspect_expression_artifact(cont_csv)
+        assert insp_cont.measurement_class == "continuous_normalized"
+        assert insp_cont.count_1_verified is False
+
         priv, pub = generate_ed25519_keypair()
         raw_sub = rng.poisson(0.6, size=(40, 50))
         scaled_ints = np.where(raw_sub > 0, raw_sub + 2, 0).astype(np.int64)

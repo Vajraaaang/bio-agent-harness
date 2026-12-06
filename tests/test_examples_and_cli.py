@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -20,6 +21,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def test_cli_init_runtime_probe_verify_and_codex_manifests(capsys: object) -> None:
     _ = capsys
+    help_proc = subprocess.run(
+        [sys.executable, "-m", "devharness.interfaces.cli", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert help_proc.returncode == 0
+    for cmd_name in ("init", "mcp", "daemon", "approve", "studio", "runtime", "verify"):
+        assert cmd_name in help_proc.stdout
+
     with tempfile.TemporaryDirectory(prefix="dh_cli_") as tmpdir:
         base = Path(tmpdir).resolve()
         ws = base / "ws"

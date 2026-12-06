@@ -57,6 +57,15 @@ export interface ResultRow {
   status?: string;
 }
 
+export interface VolcanoColumns {
+  total_rows: number;
+  returned_rows: number;
+  feature_id: string[];
+  effect: (number | null)[];
+  q_value: (number | null)[];
+  p_value?: (number | null)[];
+}
+
 export interface EmbeddingPoint {
   x: number;
   y: number;

@@ -1,11 +1,15 @@
-"""Milestone 2 privacy tests: canary leakage across diagnostics, redaction, offline broker."""
+"""Milestone 2 privacy tests: wire sentinel capture on STDIO MCP & private_offline isolation."""
 
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
+import pandas as pd
 import pytest
 
 from devharness.custody.policy import init_workspace_policy
@@ -34,7 +38,6 @@ def test_canary_donor_mrn_and_host_path_zero_leakage() -> None:
     serialized = diag.model_dump_json()
     for canary in (canary_donor, canary_mrn, canary_email, "/private/var/secret_patient_study"):
         assert canary not in serialized
-    # Public HGNC symbols survive PII redaction cleanly
     assert "TP53" in serialized and "CXCR4" in serialized
     assert diag.field == "metadata_path"
 
@@ -47,50 +50,144 @@ def test_canary_donor_mrn_and_host_path_zero_leakage() -> None:
     assert "/Users/alice" not in scrubbed
 
 
-def test_mcp_path_traversal_and_literature_offline_block() -> None:
+def test_stdio_mcp_wire_zero_phi_bytes_and_private_offline_refusal() -> None:
+    canary_phi = ("MRN-CANARY-9911", "DONOR_CANARY_PHI42", "patient-canary-777")
     with tempfile.TemporaryDirectory(prefix="dh_priv_") as tmpdir:
         base = Path(tmpdir).resolve()
-        outside = base / "secret_outside_canary.csv"
-        outside.write_text("col\nDONOR_OUTSIDE_999\n", encoding="utf-8")
+        ws_priv = base / "priv_ws"
+        init_workspace_policy(ws_priv, "private_offline")
 
-        ws = base / "pub_ws"
-        init_workspace_policy(ws, "public_only")
-        ctrl = DevHarnessMcpController(ws)
+        devharness_bin = Path(sys.executable).with_name("devharness")
+        cmd_prefix = (
+            [str(devharness_bin)]
+            if devharness_bin.exists()
+            else [sys.executable, "-m", "devharness.interfaces.cli"]
+        )
+
+        # 1) Subprocess `devharness mcp` MUST fail closed on private_offline workspaces
+        proc_priv = subprocess.run(
+            [*cmd_prefix, "mcp", "--workspace", str(ws_priv)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert proc_priv.returncode != 0
+        assert "private_offline" in proc_priv.stderr
+
+        # 2) Subprocess STDIO MCP wire capture proves 0 leaked PHI bytes in stdout & stderr
+        outside = base / "outside_CANARY_SECRET.csv"
+        outside.write_text("col\nDONOR_CANARY_PHI42\n", encoding="utf-8")
+        ws_pub = base / "pub_ws"
+        init_workspace_policy(ws_pub, "public_only")
+        (ws_pub / "data").mkdir(parents=True)
+        pd.DataFrame(
+            {
+                "donor_id": ["DONOR_CANARY_PHI42", "DONOR_OK_2"],
+                "arm": ["ctrl", "stim"],
+                "batch": ["B1", "B1"],
+            }
+        ).to_csv(ws_pub / "data" / "meta_phi.csv", index=False)
+
+        msgs: list[dict[str, Any]] = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "sentinel", "version": "1.0"},
+                },
+            },
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "session_open",
+                    "arguments": {"session_id": "s_phi", "title": "Sentinel"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "design_audit",
+                    "arguments": {
+                        "metadata_path": "data/meta_phi.csv",
+                        "formula": "~ arm",
+                        "target_column": "arm",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "intake_inspect",
+                    "arguments": {
+                        "session_id": "s_phi",
+                        "path": "../outside_CANARY_SECRET.csv",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "literature_search",
+                    "arguments": {
+                        "query": "TP53 MRN-CANARY-9911 patient-canary-777",
+                    },
+                },
+            },
+        ]
+
+        proc = subprocess.Popen(
+            [*cmd_prefix, "mcp", "--workspace", str(ws_pub)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        out_lines: list[str] = []
         try:
-            ctrl.call_tool("session_open", {"session_id": "s1", "title": "Sec"})
+            for msg in msgs:
+                proc.stdin.write(json.dumps(msg) + "\n")
+                proc.stdin.flush()
+                if "id" in msg:
+                    out_lines.append(proc.stdout.readline())
+            proc.stdin.close()
+            stderr_out = proc.stderr.read()
+            proc.wait(timeout=15)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+        stdout_joined = "".join(out_lines)
+        wire_bytes = stdout_joined + "\n" + stderr_out
+        assert '"id":4' in stdout_joined and '"id":5' in stdout_joined
+        for canary in canary_phi:
+            assert canary not in wire_bytes, f"Leaked PHI canary {canary!r} onto MCP wire!"
+        assert str(base) not in wire_bytes
+
+        ctrl = DevHarnessMcpController(ws_pub)
+        try:
             resp = json.loads(
                 ctrl.call_tool(
                     "intake_inspect",
-                    {"session_id": "s1", "path": "../secret_outside_canary.csv"},
+                    {"session_id": "s_phi", "path": "../outside_CANARY_SECRET.csv"},
                 )[0].text  # type: ignore[union-attr]
             )
-            assert resp["ok"] is False
-            assert str(base) not in json.dumps(resp)
-            assert "DONOR_OUTSIDE_999" not in json.dumps(resp)
-            assert len(resp["execution_receipt_sha256"]) == 64
+            assert resp["ok"] is False and len(resp["execution_receipt_sha256"]) == 64
         finally:
             ctrl.supervisor.shutdown(wait=True)
 
-    # Literature broker refuses private_offline AND scrubs PII from queries in public_only
     with pytest.raises(PermissionError, match="private_offline"):
         search_public_literature(query="TP53 response", workspace_mode="private_offline")
-
-    captured_urls: list[str] = []
-
-    def fake_get(url: str, _timeout: float) -> tuple[int, bytes]:
-        captured_urls.append(url)
-        body = (
-            b'{"resultList":{"result":[{"title":"TP53 paper","pmid":"12345",'
-            b'"doi":"10.1/x","pubYear":"2025"}]}}'
-        )
-        return 200, body
-
-    res = search_public_literature(
-        query="TP53 response MRN-991122 patient-441",
-        workspace_mode="public_only",
-        http_get=fake_get,
-    )
-    assert res["edge_use_policy"] == "claim_only"
-    assert len(res["results"]) == 1
-    assert "MRN-991122" not in captured_urls[0] and "patient-441" not in captured_urls[0]
-    assert "TP53" in captured_urls[0]
