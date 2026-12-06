@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import math
 import sqlite3
 import stat
 import subprocess
@@ -25,6 +28,7 @@ from shapely.geometry import MultiPolygon
 
 from devharness.bio.critic import corroborate_external_cohort, validate_claim_scope
 from devharness.bio.design import design_matrix_diagnostics, parse_safe_formula
+from devharness.bio.kernels.bulk_de import run_bulk_de
 from devharness.bio.kernels.countsplit import run_nb_countsplit
 from devharness.bio.kernels.scrna_ccc import run_scrna_ccc
 from devharness.bio.kernels.spatial import alpha_shape_polygon
@@ -663,7 +667,8 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
                     "donor_id": ["D1", "D1", "D2", "D2"],
                     "arm": ["ctrl", "stim", "stim", "stim"],
                     "cell_type": ["A", "A", "A", "A"],
-                }
+                },
+                index=["c0", "c1", "c2", "c3"],
             ),
             var=pd.DataFrame(index=["L1", "R1"]),
         ).write_h5ad(h5_ccc)
@@ -790,3 +795,151 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
 
         rt2 = StudioRuntime(workspace=sws)
         rt2.close()
+
+
+def test_p2_approve_cli_roundtrip_pdf_determinism_and_unbalanced_bulk_de() -> None:
+    """Cover approve trust-add/sign/verify CLI flow, deterministic PDF, and 2-vs-5 DE."""
+    with tempfile.TemporaryDirectory(prefix="dh_p2_final_") as td:
+        tp = Path(td).resolve()
+        ws = tp / "ws"
+        assert cli_main(["init", "--workspace", str(ws), "--mode", "public_only"]) == 0
+
+        key_pem = tp / "author.pem"
+        assert cli_main(["approve", "keygen", "--out", str(key_pem)]) == 0
+        assert stat.S_IMODE(key_pem.stat().st_mode) == 0o600
+        key_pub = Path(f"{key_pem}.pub")
+        assert key_pub.exists() and stat.S_IMODE(key_pub.stat().st_mode) == 0o644
+
+        assert (
+            cli_main(
+                [
+                    "approve",
+                    "trust-add",
+                    "--workspace",
+                    str(ws),
+                    "--public-key",
+                    str(key_pub),
+                    "--key-id",
+                    "k-author-1",
+                    "--signer-id",
+                    "alice",
+                    "--role",
+                    "author",
+                ]
+            )
+            == 0
+        )
+
+        sign_buf = io.StringIO()
+        plan_sha = "a" * 64
+        with contextlib.redirect_stdout(sign_buf):
+            assert (
+                cli_main(
+                    [
+                        "approve",
+                        "sign",
+                        "--private-key",
+                        str(key_pem),
+                        "--public-key",
+                        str(key_pub),
+                        "--key-id",
+                        "k-author-1",
+                        "--signer-id",
+                        "alice",
+                        "--role",
+                        "author",
+                        "--plan-id",
+                        "plan_cli_1",
+                        "--plan-sha256",
+                        plan_sha,
+                        "--session-id",
+                        "sess_cli_1",
+                        "--revision",
+                        "1",
+                    ]
+                )
+                == 0
+            )
+        approval_path = tp / "approval.json"
+        approval_path.write_text(sign_buf.getvalue(), encoding="utf-8")
+        assert (
+            cli_main(
+                [
+                    "approve",
+                    "verify",
+                    "--workspace",
+                    str(ws),
+                    "--approval-json",
+                    str(approval_path),
+                    "--plan-id",
+                    "plan_cli_1",
+                    "--plan-sha256",
+                    plan_sha,
+                    "--session-id",
+                    "sess_cli_1",
+                ]
+            )
+            == 0
+        )
+
+        # Deterministic PDF figure export
+        pdf_df = pd.DataFrame(
+            {
+                "feature_id": ["G1", "G2", "G3"],
+                "effect": [1.5, -1.1, 0.2],
+                "p_value": [0.001, 0.004, 0.45],
+                "q_value": [0.003, 0.006, 0.45],
+            }
+        )
+        pdf_spec = PlotSpecV2(
+            plot_id="plt_pdf",
+            chart_type="volcano",
+            title="Deterministic PDF Test",
+            data_artifact_sha256="b" * 64,
+            epistemic_header=EpistemicPlotHeader(
+                evidence_level="L1",
+                epistemic_status="exploratory",
+                biological_unit_count=4,
+                observation_count=4,
+                tested_universe_size=3,
+            ),
+        )
+        pdf1 = tp / "det1.pdf"
+        pdf2 = tp / "det2.pdf"
+        r1 = export_publication_figure(pdf_spec, output_path=pdf1, fmt="pdf", data=pdf_df)
+        r2 = export_publication_figure(pdf_spec, output_path=pdf2, fmt="pdf", data=pdf_df)
+        pdf1_bytes = pdf1.read_bytes()
+        assert pdf1_bytes.startswith(b"%PDF")
+        assert pdf1_bytes == pdf2.read_bytes()
+        assert r1["figure_sha256"] == r2["figure_sha256"]
+
+        # Unbalanced [0, 0, 1, 1, 1, 1, 1] bulk DE regression
+        rng = np.random.default_rng(77)
+        samples = [f"S{i}" for i in range(7)]
+        arm = [0, 0, 1, 1, 1, 1, 1]
+        n_genes = 20
+        gene_ids = [f"G{g}" for g in range(n_genes)]
+        counts = np.zeros((n_genes, 7), dtype=np.int64)
+        for g in range(n_genes):
+            mu = np.array([120.0 if (g < 5 and a == 1) else 25.0 for a in arm])
+            theta = 30.0
+            rates = rng.gamma(shape=theta, scale=mu / theta)
+            counts[g] = rng.poisson(rates)
+        meta_df = pd.DataFrame(
+            {"sample_id": samples, "donor_id": [f"D{i}" for i in range(7)], "arm": arm},
+            index=samples,
+        )
+
+        de_res = run_bulk_de(counts, gene_ids, meta_df, formula="~ arm", target_term="arm")
+        est_rows = [r for r in de_res["rows"] if r["status"] == "estimated"]
+        assert len(est_rows) == n_genes
+        for row in est_rows:
+            for key in ("effect", "se", "p_value", "q_value"):
+                assert math.isfinite(float(row[key]))
+            assert 0.0 <= float(row["p_value"]) <= float(row["q_value"]) <= 1.0
+        up_hits = sum(
+            1
+            for row in est_rows
+            if row["feature_id"] in {"G0", "G1", "G2", "G3", "G4"} and float(row["effect"]) > 0.5
+        )
+        assert up_hits >= 3

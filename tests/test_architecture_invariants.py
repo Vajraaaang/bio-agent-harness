@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ast
+import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import tomllib
 import zipfile
@@ -179,9 +182,75 @@ def test_pyproject_excludes_unused_deps_and_non_src_dirs() -> None:
         assert removed not in deps
     assert "zarr>=3" in deps.replace(" ", "")
 
-    dist_wheels = sorted((REPO_ROOT / "dist").glob("devharness-*.whl"))
-    for whl in dist_wheels:
+    find_cfg = pyproject["tool"]["setuptools"]["packages"]["find"]
+    assert find_cfg["where"] == ["src"]
+    assert "devharness*" in find_cfg["include"]
+
+    required_entries = (
+        "devharness/py.typed",
+        "devharness/bio/calibration/manifests.json",
+        "devharness/runtime/seccomp/minimal-compute.json",
+        "devharness/runtime/images.lock.json",
+        "devharness/interfaces/studio_static/index.html",
+    )
+
+    def _assert_wheel_ok(whl: Path) -> None:
+        assert whl.exists() and whl.stat().st_size > 0, f"Empty/missing wheel: {whl}"
         with zipfile.ZipFile(whl) as zf:
             names = zf.namelist()
+        assert len(names) > 0
         for bad in ("evals/", "examples/", "tests/", "benchmarks/", "scripts/", "experiments/"):
-            assert not any(n.startswith(bad) for n in names)
+            assert not any(n.startswith(bad) for n in names), f"Forbidden prefix {bad} in {whl}"
+        for req in required_entries:
+            assert req in names, f"Missing {req} in {whl}"
+
+    dist_dir = REPO_ROOT / "dist"
+    if dist_dir.exists():
+        dist_wheels = sorted(dist_dir.glob("devharness-*.whl"))
+        assert dist_wheels, "dist/ exists without a devharness-*.whl artifact"
+        for whl in dist_wheels:
+            _assert_wheel_ok(whl)
+        return
+
+    with tempfile.TemporaryDirectory(prefix="dh_wheel_test_") as td:
+        tp = Path(td)
+        stage_dir = tp / "stage"
+        stage_dir.mkdir()
+        for doc_name in ("pyproject.toml", "README.md", "LICENSE", "NOTICE.md"):
+            if (REPO_ROOT / doc_name).exists():
+                shutil.copy2(REPO_ROOT / doc_name, stage_dir / doc_name)
+        shutil.copytree(
+            REPO_ROOT / "src",
+            stage_dir / "src",
+            ignore=shutil.ignore_patterns("__pycache__", "*.egg-info", "*.pyc"),
+        )
+        for non_pkg in ("evals", "examples", "tests", "benchmarks", "scripts", "experiments"):
+            (stage_dir / non_pkg).mkdir(exist_ok=True)
+            (stage_dir / non_pkg / "__init__.py").write_text("", encoding="utf-8")
+        out_dir = tp / "dist"
+        out_dir.mkdir()
+        uv_bin = shutil.which("uv")
+        if uv_bin is not None:
+            cmd = [
+                uv_bin,
+                "build",
+                "--wheel",
+                "--offline",
+                "--out-dir",
+                str(out_dir),
+                str(stage_dir),
+            ]
+        else:
+            cmd = [
+                sys.executable,
+                "-m",
+                "build",
+                "--wheel",
+                "--outdir",
+                str(out_dir),
+                str(stage_dir),
+            ]
+        subprocess.run(cmd, check=True, capture_output=True, text=True)
+        built_wheels = sorted(out_dir.glob("devharness-*.whl"))
+        assert len(built_wheels) == 1
+        _assert_wheel_ok(built_wheels[0])
