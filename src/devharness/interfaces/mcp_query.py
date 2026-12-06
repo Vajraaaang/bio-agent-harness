@@ -11,6 +11,7 @@ import pandas as pd
 
 from devharness.bio.multiplicity import validate_dataframe_integrity
 from devharness.custody.canonical import parse_strict_json
+from devharness.interfaces.workspace_ops import read_arrow_ipc
 
 MAX_QUERY_LIMIT = 100
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -20,6 +21,8 @@ def _load_dataframe(path: Path) -> pd.DataFrame:
     name = path.name.lower()
     if name.endswith((".parquet", ".pq")):
         return pd.read_parquet(path)
+    if name.endswith((".arrow", ".ipc")):
+        return read_arrow_ipc(path)
     if name.endswith(".csv"):
         return pd.read_csv(path)
     if name.endswith(".tsv"):

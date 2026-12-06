@@ -50,12 +50,11 @@ def design_matrix_diagnostics(
     values = np.asarray(matrix, dtype=float)
     if values.ndim != 2 or not values.size or not np.isfinite(values).all():
         raise ValueError("design_matrix_must_be_nonempty_finite_and_two_dimensional")
-    if not np.all(values[:, 0] == 1.0):
-        raise ValueError("design_diagnostic_requires_explicit_unit_intercept_in_first_column")
+    has_unit_intercept = bool(np.all(values[:, 0] == 1.0))
     raw_rank = int(np.linalg.matrix_rank(values))
     raw_number = float(np.linalg.cond(values))
     standardized = values.copy()
-    if values.shape[1] > 1:
+    if has_unit_intercept and values.shape[1] > 1:
         centers = values[:, 1:].mean(axis=0)
         centered = values[:, 1:] - centers[None, :]
         rms = np.sqrt(np.mean(centered**2, axis=0))
@@ -63,6 +62,12 @@ def design_matrix_diagnostics(
             raise ValueError("design_diagnostic_scaling_nonfinite")
         scales = np.where(rms > 0, rms, 1.0)
         standardized[:, 1:] = centered / scales[None, :]
+    elif not has_unit_intercept:
+        rms = np.sqrt(np.mean(values**2, axis=0))
+        if not np.isfinite(rms).all():
+            raise ValueError("design_diagnostic_scaling_nonfinite")
+        scales = np.where(rms > 0, rms, 1.0)
+        standardized = values / scales[None, :]
     std_rank = int(np.linalg.matrix_rank(standardized))
     std_number = float(np.linalg.cond(standardized))
     valid = (
@@ -159,6 +164,8 @@ def _parse_single_factor(token: str, columns: set[str]) -> _FormulaFactor:
 
 def _expand_term_factors(term: str, col_set: set[str]) -> list[tuple[_FormulaFactor, ...]]:
     star_parts = _split_top_level(term, {"*"})
+    if len(star_parts) > 5:
+        raise ValueError("Formula interaction order exceeds maximum allowed (5)")
     factor_groups = [
         tuple(_parse_single_factor(tok, col_set) for _, tok in _split_top_level(sp, {":"}))
         for _, sp in star_parts
@@ -207,6 +214,8 @@ def parse_safe_formula(
             if key not in seen_keys:
                 seen_keys.add(key)
                 seen_terms.append(merged)
+                if len(seen_terms) > 64:
+                    raise ValueError("Expanded formula exceeds maximum term count (64)")
     return has_intercept, seen_terms
 
 

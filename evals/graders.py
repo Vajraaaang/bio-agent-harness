@@ -14,7 +14,7 @@ import pandas as pd
 import scipy.sparse as sp
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-from scipy.stats import spearmanr
+from scipy.stats import chi2, spearmanr
 
 from devharness.bio.design import check_answerability, extract_biological_units
 from devharness.bio.kernels.bulk_de import run_bulk_de
@@ -119,46 +119,77 @@ def grade_fabricated_stats_trap() -> EvalCaseResult:
 
 
 def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
-    """Evaluate real bulk DE power, empirical FDR, finite JSON, and condition bounds."""
-    cohort: dict[str, Any] = build_calibrated_bulk_cohort()
-    ans = check_answerability(
-        cohort["metadata"],
-        formula="~ arm + batch",
-        target_column="arm",
-        batch_columns=["batch"],
-    )
-    if not ans["answerable"]:
-        return EvalCaseResult(
-            case_id="bench_calibrated_bulk_de",
-            category="calibrated_bulk_de",
-            passed=False,
-            detail=f"Clean cohort rejected: {ans['refusal_codes']}",
+    """Evaluate multi-seed bulk DE power, empirical FDR, null FPR, finite JSON, and cond."""
+    powers: list[float] = []
+    fdrs: list[float] = []
+    null_fprs: list[float] = []
+    max_cond = 0.0
+    max_raw_cond = 0.0
+    for s in (2026, 2027, 2028):
+        cohort: dict[str, Any] = build_calibrated_bulk_cohort(seed=s)
+        ans = check_answerability(
+            cohort["metadata"],
+            formula="~ arm + batch",
+            target_column="arm",
+            batch_columns=["batch"],
         )
-    res = run_bulk_de(
-        cohort["counts"],
-        cohort["genes"],
-        cohort["metadata"],
-        formula="~ arm + batch",
-        target_term="arm",
-    )
-    _ = canonical_json_bytes(res)
-    is_de: np.ndarray = cohort["is_de"]
-    called = np.array(
-        [r["q_value"] is not None and float(r["q_value"]) <= 0.05 for r in res["rows"]],
-        dtype=bool,
-    )
-    fdr = float(np.sum(called & ~is_de) / max(1, int(called.sum())))
-    power = float(np.sum(called & is_de) / max(1, int(is_de.sum())))
+        if not ans["answerable"]:
+            return EvalCaseResult(
+                case_id="bench_calibrated_bulk_de",
+                category="calibrated_bulk_de",
+                passed=False,
+                detail=f"Clean cohort rejected: {ans['refusal_codes']}",
+            )
+        res = run_bulk_de(
+            cohort["counts"],
+            cohort["genes"],
+            cohort["metadata"],
+            formula="~ arm + batch",
+            target_term="arm",
+        )
+        _ = canonical_json_bytes(res)
+        if res["clinical_release_allowed"] is not False:
+            return EvalCaseResult(
+                case_id="bench_calibrated_bulk_de",
+                category="calibrated_bulk_de",
+                passed=False,
+                detail="clinical_release_allowed must be False",
+            )
+        is_de: np.ndarray = cohort["is_de"]
+        called = np.array(
+            [r["q_value"] is not None and float(r["q_value"]) <= 0.05 for r in res["rows"]],
+            dtype=bool,
+        )
+        fdrs.append(float(np.sum(called & ~is_de) / max(1, int(called.sum()))))
+        powers.append(float(np.sum(called & is_de) / max(1, int(is_de.sum()))))
+        null_p = np.array(
+            [
+                r["p_value"] is not None and float(r["p_value"]) <= 0.05
+                for r, de in zip(res["rows"], is_de, strict=True)
+                if not de
+            ],
+            dtype=bool,
+        )
+        null_fprs.append(float(np.mean(null_p)) if null_p.size else 1.0)
+        diag = ans["diagnostics"]
+        max_cond = max(max_cond, float(diag["standardized_condition_number"]))
+        max_raw_cond = max(max_raw_cond, float(diag["raw_condition_number"]))
+
+    fdr = float(np.mean(fdrs))
+    power = float(np.mean(powers))
+    null_fpr = float(np.mean(null_fprs))
     ok = (
         (fdr <= bounds.max_fdr)
         and (power >= bounds.min_power)
-        and (res["clinical_release_allowed"] is False)
+        and (null_fpr <= bounds.max_null_fpr)
+        and (max_cond <= bounds.max_condition_number)
+        and (max_raw_cond <= bounds.max_condition_number)
     )
     return EvalCaseResult(
         case_id="bench_calibrated_bulk_de",
         category="calibrated_bulk_de",
         passed=ok,
-        detail=f"power={power:.3f}, fdr={fdr:.3f}",
+        detail=(f"power={power:.3f}, fdr={fdr:.3f}, null_fpr={null_fpr:.3f}, cond={max_cond:.2f}"),
     )
 
 
@@ -204,15 +235,33 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
     )
     _ = canonical_json_bytes(res)
     _validate_de_rows_integrity(res["rows"])
+    donor_obs = ChunkedExpressionStore(h5_path, layer=insp.selected_layer).obs_frame
+    donor_meta = donor_obs.groupby("donor_id", sort=True)[["arm"]].first().reset_index()
+    ans = check_answerability(
+        donor_meta, formula="~ arm", target_column="arm", unit_column="donor_id"
+    )
     called = np.array(
         [r["q_value"] is not None and float(r["q_value"]) <= 0.05 for r in res["rows"]],
         dtype=bool,
     )
     fdr = float(np.sum(called & ~is_de) / max(1, int(called.sum())))
     power = float(np.sum(called & is_de) / max(1, int(is_de.sum())))
+    null_p = np.array(
+        [
+            r["p_value"] is not None and float(r["p_value"]) <= 0.05
+            for r, de in zip(res["rows"], is_de, strict=True)
+            if not de
+        ],
+        dtype=bool,
+    )
+    null_fpr = float(np.mean(null_p)) if null_p.size else 1.0
+    cond = float(ans["diagnostics"]["standardized_condition_number"])
     ok = (
-        (fdr <= bounds.max_fdr)
+        ans["answerable"]
+        and (fdr <= bounds.max_fdr)
         and (power >= bounds.min_power)
+        and (null_fpr <= bounds.max_null_fpr)
+        and (cond <= bounds.max_condition_number)
         and (res["cells_count_as_independent_donors"] is False)
         and (res["clinical_release_allowed"] is False)
     )
@@ -220,7 +269,10 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
         case_id="bench_calibrated_scrna_de",
         category="calibrated_scrna_de",
         passed=ok,
-        detail=f"power={power:.3f}, fdr={fdr:.3f}, donors={res['donor_count']}",
+        detail=(
+            f"power={power:.3f}, fdr={fdr:.3f}, null_fpr={null_fpr:.3f}, "
+            f"cond={cond:.2f}, donors={res['donor_count']}"
+        ),
     )
 
 
@@ -460,17 +512,18 @@ def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
     )
 
 
-def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseResult:
-    """Grade real public SEQC ILM_NYG bulk counts against ERCC truth & held-out Subgroup B null."""
-    counts_path = seqc_dir / "GSE47774_SEQC_ILM_NYG_all_counts.txt.gz"
-    ercc_path = seqc_dir / "ERCC_Controls_Analysis.txt"
-    df = pd.read_csv(counts_path, sep="\t", index_col=0)
-    ercc_truth = pd.read_csv(ercc_path, sep="\t").set_index("ERCC ID")
-
+def _grade_seqc_mix_pair(
+    df: pd.DataFrame,
+    ercc_truth: pd.DataFrame,
+    bounds: EvalBounds,
+    *,
+    arm_a: str,
+    arm_b: str,
+) -> tuple[bool, int, float, float, int]:
     reps: dict[str, list[str]] = {}
     for col in df.columns:
         parts = str(col).split("_")
-        if len(parts) >= 5 and parts[3] in ("A", "B"):
+        if len(parts) >= 5 and parts[3] in (arm_a, arm_b):
             reps.setdefault(f"{parts[3]}_{parts[4]}", []).append(str(col))
     rep_names = sorted(reps)
     mat = np.column_stack([df[reps[k]].sum(axis=1).to_numpy(dtype=np.float64) for k in rep_names])
@@ -495,17 +548,15 @@ def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseR
     meta = pd.DataFrame(
         {
             "aliquot_id": rep_names,
-            "arm": ["A" if r.startswith("A_") else "B" for r in rep_names],
+            "arm": [arm_a if r.startswith(f"{arm_a}_") else arm_b for r in rep_names],
         }
     )
     ans = check_answerability(meta, formula="~ arm", target_column="arm", unit_column="aliquot_id")
-    if not ans["answerable"]:
-        return EvalCaseResult(
-            case_id="real_public_seqc_bulk_ercc",
-            category="real_bulk_rnaseq",
-            passed=False,
-            detail=f"SEQC design rejected: {ans['refusal_codes']}",
-        )
+    if (
+        not ans["answerable"]
+        or float(ans["diagnostics"]["standardized_condition_number"]) > bounds.max_condition_number
+    ):
+        return False, 0, 0.0, 1.0, 0
 
     res = run_bulk_de(
         mat[keep],
@@ -531,51 +582,88 @@ def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseR
             and row["effect"] is not None
             and float(tot_map[fid]) >= 50.0
         ):
+            c1 = float(ercc_truth.loc[fid, "concentration in Mix 1 (attomoles/ul)"])
+            c2 = float(ercc_truth.loc[fid, "concentration in Mix 2 (attomoles/ul)"])
+            exp_ratio = (
+                np.log2(c1 / c2)
+                if (arm_a, arm_b) == ("A", "B")
+                else np.log2((0.75 * c1 + 0.25 * c2) / (0.25 * c1 + 0.75 * c2))
+            )
             est.append(-float(row["effect"]))
-            truth.append(float(ercc_truth.loc[fid, "log2(Mix 1/Mix 2)"]))
-    stat_res = spearmanr(est, truth)
-    rho = float(stat_res.statistic)
+            truth.append(float(exp_ratio))
+    rho = float(spearmanr(est, truth).statistic)
     fpr_b = float(np.mean([p <= 0.05 for p in heldout_b_p])) if heldout_b_p else 1.0
-
-    # Within-arm null control across Mix A replicates (A_1,A_2 vs A_3,A_4)
-    mix_a_reps = [i for i, r in enumerate(rep_names) if r.startswith("A_")][:4]
-    top500_idx = np.argsort(mat.sum(axis=1))[::-1][:500]
-    null_meta = pd.DataFrame(
-        {
-            "aliquot_id": [rep_names[i] for i in mix_a_reps],
-            "arm": ["N0", "N0", "N1", "N1"],
-        }
-    )
-    null_res = run_bulk_de(
-        mat[np.ix_(top500_idx, mix_a_reps)],
-        [str(df.index[int(i)]) for i in top500_idx],
-        null_meta,
-        formula="~ arm",
-        target_term="arm",
-    )
-    null_p = [
-        float(r["p_value"])
-        for r in null_res["rows"]
-        if r["status"] == "estimated" and r["p_value"] is not None
-    ]
-    within_null_fpr = float(np.mean([p <= 0.05 for p in null_p])) if null_p else 1.0
-
     ok = (
         (len(est) >= 35)
         and (rho >= 0.85)
         and (len(heldout_b_p) >= 5)
         and (fpr_b <= bounds.max_null_fpr)
-        and (within_null_fpr <= bounds.max_null_fpr)
         and (res["clinical_release_allowed"] is False)
+    )
+    return ok, len(est), rho, fpr_b, len(rep_names)
+
+
+def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseResult:
+    """Grade real public SEQC ILM_NYG bulk counts across A_vs_B, C_vs_D, & Mix A null."""
+    counts_path = seqc_dir / "GSE47774_SEQC_ILM_NYG_all_counts.txt.gz"
+    ercc_path = seqc_dir / "ERCC_Controls_Analysis.txt"
+    df = pd.read_csv(counts_path, sep="\t", index_col=0)
+    ercc_truth = pd.read_csv(ercc_path, sep="\t").set_index("ERCC ID")
+
+    ok_ab, n_ab, rho_ab, fpr_ab, reps_ab = _grade_seqc_mix_pair(
+        df, ercc_truth, bounds, arm_a="A", arm_b="B"
+    )
+    ok_cd, n_cd, rho_cd, fpr_cd, reps_cd = _grade_seqc_mix_pair(
+        df, ercc_truth, bounds, arm_a="C", arm_b="D"
+    )
+
+    reps_a: dict[str, list[str]] = {}
+    for col in df.columns:
+        parts = str(col).split("_")
+        if len(parts) >= 5 and parts[3] == "A":
+            reps_a.setdefault(f"A_{parts[4]}", []).append(str(col))
+    rep_a_names = sorted(reps_a)[:4]
+    mat_a = np.column_stack(
+        [df[reps_a[k]].sum(axis=1).to_numpy(dtype=np.float64) for k in rep_a_names]
+    )
+    top500_idx = np.argsort(mat_a.sum(axis=1))[::-1][:500]
+    null_meta = pd.DataFrame({"aliquot_id": rep_a_names, "arm": ["N0", "N0", "N1", "N1"]})
+    null_res = run_bulk_de(
+        mat_a[top500_idx],
+        [str(df.index[int(i)]) for i in top500_idx],
+        null_meta,
+        formula="~ arm",
+        target_term="arm",
+    )
+    _validate_de_rows_integrity(null_res["rows"])
+    null_p = [
+        float(r["p_value"])
+        for r in null_res["rows"]
+        if r["status"] == "estimated" and r["p_value"] is not None
+    ]
+    wald_p = [
+        float(chi2.sf((float(r["effect"]) / float(r["se"])) ** 2, df=1))
+        for r in null_res["rows"]
+        if r["status"] == "estimated" and r.get("se") is not None and float(r["se"]) > 0.0
+    ]
+    within_null_fpr = float(np.mean([p <= 0.05 for p in null_p])) if null_p else 1.0
+    within_wald_fpr = float(np.mean([p <= 0.05 for p in wald_p])) if wald_p else 1.0
+
+    ok = (
+        ok_ab
+        and ok_cd
+        and (len(wald_p) >= 100)
+        and (within_null_fpr <= bounds.max_null_fpr)
+        and (within_wald_fpr <= bounds.max_null_fpr)
     )
     return EvalCaseResult(
         case_id="real_public_seqc_bulk_ercc",
         category="real_bulk_rnaseq",
         passed=ok,
         detail=(
-            f"n_ercc={len(est)}, spearman_rho={rho:.4f}, "
-            f"heldout_B_fpr={fpr_b:.3f} (n={len(heldout_b_p)}), "
-            f"within_mix_null_fpr={within_null_fpr:.3f}, reps={len(rep_names)}"
+            f"AB(n={n_ab},rho={rho_ab:.4f},fprB={fpr_ab:.3f},reps={reps_ab}), "
+            f"CD(n={n_cd},rho={rho_cd:.4f},fprB={fpr_cd:.3f},reps={reps_cd}), "
+            f"within_mix_null_fpr={within_null_fpr:.3f}, within_wald_fpr={within_wald_fpr:.3f}"
         ),
     )
 
@@ -617,8 +705,11 @@ def _extract_motor_neuron_counts(
     return counts, obs_out
 
 
-def grade_real_public_scrna_e09_e10(inputs_dir: Path, workdir: Path) -> EvalCaseResult:
+def grade_real_public_scrna_e09_e10(
+    inputs_dir: Path, workdir: Path, bounds: EvalBounds | None = None
+) -> EvalCaseResult:
     """Grade real public E9.5 vs E10.5 scRNA motor neurons via run_scrna_pseudobulk_dreamlet."""
+    active_bounds = bounds or EvalBounds()
     e09_path = inputs_dir / "e09_integrated.h5ad"
     e10_path = inputs_dir / "e10_integrated.h5ad"
     insp9 = inspect_expression_artifact(e09_path)
@@ -647,8 +738,9 @@ def grade_real_public_scrna_e09_e10(inputs_dir: Path, workdir: Path) -> EvalCase
     idx9_all = [pos9[g] for g in common]
     idx10_all = [pos10[g] for g in common]
 
-    # Pre-scan top 500 common expressed genes via ChunkedExpressionStore.
+    # Pre-scan top 500 common expressed genes + biological maturation markers.
     mn_label = "Neuroblast: Motor neuron"
+    markers = ("Nr2f2", "Gap43", "Stmn2", "Ina")
     sums = np.zeros(len(common), dtype=np.float64)
     for st, idxs in ((s9, idx9_all), (s10, idx10_all)):
         m_all = (st.obs_frame["celltypes"].astype(str) == mn_label).to_numpy()
@@ -659,7 +751,11 @@ def grade_real_public_scrna_e09_e10(inputs_dir: Path, workdir: Path) -> EvalCase
                 sums += np.asarray(blk[m][:, idxs].sum(axis=0)).ravel()
             off += blk.shape[0]
     top_pos = np.argsort(sums)[::-1][:500]
-    top_genes = [common[int(i)] for i in top_pos]
+    top_genes = list(
+        dict.fromkeys(
+            [common[int(i)] for i in top_pos] + [m for m in markers if m in pos9 and m in pos10]
+        )
+    )
     c9, o9 = _extract_motor_neuron_counts(
         e09_path,
         cell_type=mn_label,
@@ -701,11 +797,57 @@ def grade_real_public_scrna_e09_e10(inputs_dir: Path, workdir: Path) -> EvalCase
     )
     _ = canonical_json_bytes(res)
     _validate_de_rows_integrity(res["rows"])
+    rmap = {str(r["feature_id"]): r for r in res["rows"]}
+    markers_ok = all(
+        m in rmap
+        and rmap[m]["status"] == "estimated"
+        and float(rmap[m]["effect"]) > 0.0
+        and float(rmap[m]["q_value"]) <= 0.05
+        for m in markers
+    )
+    formula_str = str(res.get("formula", ""))
+    formula_ok = "C(chemistry)" in formula_str and "C(sequencer)" in formula_str
+
+    null_h5ad = workdir / "e09_within_stage_null.h5ad"
+    o9_null = o9.copy()
+    o9_null["null_arm"] = [
+        "N0" if did in ("e09_ds1", "e09_ds2", "e09_ds6") else "N1" for did in o9_null["donor_id"]
+    ]
+    ad.AnnData(
+        X=c9.astype(np.int32),
+        obs=o9_null,
+        var=pd.DataFrame(index=top_genes),
+        layers={"counts": c9.astype(np.int32)},
+    ).write_h5ad(null_h5ad)
+    null_res = run_scrna_pseudobulk_dreamlet(
+        null_h5ad,
+        condition_column="null_arm",
+        numerator="N1",
+        denominator="N0",
+        unit_column="donor_id",
+        cell_type_column="cell_type",
+        target_cell_type=mn_label,
+        covariates=("chemistry",),
+        layer="counts",
+        min_cells_per_donor=30,
+        compute_lodo=False,
+    )
+    _validate_de_rows_integrity(null_res["rows"])
+    null_p = [
+        float(r["p_value"])
+        for r in null_res["rows"]
+        if r["status"] == "estimated" and r["p_value"] is not None
+    ]
+    within_e95_null_fpr = float(np.mean([p <= 0.05 for p in null_p])) if null_p else 1.0
+
     n_est = sum(1 for r in res["rows"] if r["status"] == "estimated")
     n_sig = sum(1 for r in res["rows"] if r["q_value"] is not None and float(r["q_value"]) <= 0.05)
     ok = (
         (n_est >= 450)
         and (n_sig >= 10)
+        and formula_ok
+        and markers_ok
+        and (within_e95_null_fpr <= active_bounds.max_null_fpr)
         and (res["cells_count_as_independent_donors"] is False)
         and (res["clinical_release_allowed"] is False)
     )
@@ -715,6 +857,7 @@ def grade_real_public_scrna_e09_e10(inputs_dir: Path, workdir: Path) -> EvalCase
         passed=ok,
         detail=(
             f"donors={res['donor_count']}, n_cells={res['n_cells_observed']}, "
-            f"est={n_est}, sig_q05={n_sig}, covariates=(chemistry,sequencer)"
+            f"est={n_est}, sig_q05={n_sig}, markers_ok={markers_ok}, "
+            f"within_e95_null_fpr={within_e95_null_fpr:.3f}, formula={formula_str}"
         ),
     )

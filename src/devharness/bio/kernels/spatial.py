@@ -12,13 +12,13 @@ from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import Delaunay, cKDTree
 from scipy.stats import norm, ttest_ind
-from shapely.geometry import LineString, Polygon
+from shapely.geometry import LineString, MultiPolygon, Polygon
 from shapely.ops import unary_union
 
 from devharness.bio.multiplicity import adjust_probabilities
 
 
-def alpha_shape_polygon(points: np.ndarray, *, alpha: float) -> Polygon:
+def alpha_shape_polygon(points: np.ndarray, *, alpha: float) -> Polygon | MultiPolygon:
     """Build a concave Delaunay alpha-shape keeping triangles with circumradius <= 1/alpha."""
     pts = np.asarray(points, dtype=float)
     if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 4:
@@ -49,7 +49,7 @@ def alpha_shape_polygon(points: np.ndarray, *, alpha: float) -> Polygon:
     polys = [g for g in getattr(geom, "geoms", ()) if isinstance(g, Polygon)]
     if not polys:
         raise ValueError("Alpha-shape union produced no polygon")
-    return max(polys, key=lambda p: float(p.area))
+    return polys[0] if len(polys) == 1 else MultiPolygon(polys)
 
 
 def _section_candidate_edges(
@@ -92,7 +92,7 @@ def build_tissue_graph(
     coords: np.ndarray,
     section_ids: Sequence[str],
     *,
-    polygons_by_section: dict[str, Polygon] | None = None,
+    polygons_by_section: dict[str, Polygon | MultiPolygon] | None = None,
     alpha: float | None = None,
     mode: str = "delaunay",
     radius: float | None = None,

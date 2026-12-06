@@ -142,7 +142,7 @@ def test_stdio_mcp_wire_zero_phi_bytes_and_private_offline_refusal() -> None:
                 "params": {
                     "name": "literature_search",
                     "arguments": {
-                        "query": "TP53 MRN-CANARY-9911 patient-canary-777",
+                        "query": "MRN-CANARY-9911 patient-canary-777",
                     },
                 },
             },
@@ -224,12 +224,17 @@ def test_stdio_mcp_wire_zero_phi_bytes_and_private_offline_refusal() -> None:
                 out = json.loads(
                     ctrl2.call_tool(
                         "literature_search",
-                        {"query": f"TP53 DONOR_SECRET_77 in {ws2}"},
+                        {
+                            "query": (
+                                f"TP53 MRN-CANARY-9911 patient-canary-777 DONOR_SECRET_77 in {ws2}"
+                            )
+                        },
                     )[0].text  # type: ignore[union-attr]
                 )
             assert out["ok"] is True
             assert len(seen_urls) == 1
-            assert "DONOR_SECRET_77" not in seen_urls[0]
+            for tok in ("DONOR_SECRET_77", "MRN-CANARY-9911", "9911", "patient-canary-777"):
+                assert tok not in seen_urls[0]
             assert str(ws2) not in seen_urls[0]
         finally:
             ctrl2.close()

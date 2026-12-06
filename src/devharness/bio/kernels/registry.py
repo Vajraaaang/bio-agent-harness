@@ -27,9 +27,15 @@ class PortSpec(BaseModel):
 
 class BulkDEParams(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
-    formula: str = Field(default="~ condition", description="Patsy model formula")
+    formula: str = Field(default="~ condition", description="Patsy-style non-eval model formula")
     target_term: str = Field(default="condition", description="Primary contrast term")
     fdr: float = Field(default=0.05, gt=0.0, lt=1.0, description="BH FDR target")
+    use_pydeseq2: bool = Field(
+        default=False, description="Use PyDESeq2 parametric shrinkage dispersions"
+    )
+    rank_sensitivity: bool = Field(
+        default=False, description="Compute Freedman-Lane permutation rank sensitivity"
+    )
 
 
 class PseudobulkDEParams(BaseModel):
@@ -56,6 +62,10 @@ class CountSplitParams(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
     fraction: float = Field(default=0.5, gt=0.0, lt=1.0, description="Fold 1 thinning fraction")
     seed: int = Field(default=42, ge=0, description="Deterministic RNG seed")
+    theta: float = Field(default=10.0, gt=0.0, description="Negative-binomial dispersion theta")
+    max_abs_cross_fold_corr: float | None = Field(
+        default=0.25, gt=0.0, lt=1.0, description="Max allowed cross-fold residual correlation"
+    )
 
 
 class SpatialSVGParams(BaseModel):
@@ -196,7 +206,7 @@ _KERNELS: tuple[KernelSpec, ...] = (
     ),
     KernelSpec(
         kernel_id="scrna_pseudobulk_dreamlet",
-        title="Single-Cell Donor Pseudobulk Differential Expression",
+        title="Single-Cell Donor Pseudobulk Differential Expression (NB-IRLS)",
         assay="scrna_seq",
         design_regime="two_arm_donor_pseudobulk",
         input_ports=(
@@ -232,7 +242,7 @@ _KERNELS: tuple[KernelSpec, ...] = (
     ),
     KernelSpec(
         kernel_id="spatial_svg",
-        title="Sparse Spatial Variable Gene Detection (Moran's I / SPARK-X)",
+        title="Sparse Spatial Variable Gene Detection (Section-Aware Moran's I)",
         assay="spatial",
         design_regime="spatial_autocorrelation",
         input_ports=(

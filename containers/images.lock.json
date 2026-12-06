@@ -12,11 +12,11 @@
       "platforms": {
         "linux/amd64": {
           "lockfile": "containers/exploratory-science/python-amd64.lock",
-          "lockfile_sha256": "bc87ccce907c5328840446a776656958f02cc45bf9c8a18d77e43c785d90a767"
+          "lockfile_sha256": "4b679aabafc7639ab0b192970e90583e185f614bff9e81b52a6b5c43569d7ed6"
         },
         "linux/arm64": {
           "lockfile": "containers/exploratory-science/python-arm64.lock",
-          "lockfile_sha256": "e62b7c7a4094e916dc35d0df05aabba171a44f51569d173e3f4e4443020e0db7"
+          "lockfile_sha256": "de502a87ba17a5e5351ed6cb0d65c3e4685e5d7f97c6b6d1360d41ec40f916c3"
         }
       },
       "interpreter": "python3",

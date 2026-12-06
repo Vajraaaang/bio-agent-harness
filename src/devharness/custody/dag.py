@@ -165,6 +165,8 @@ class ExecutionDAG:
             if not DIGEST_RE.fullmatch(p):
                 raise ValueError(f"Invalid parent digest: {p}")
         for o in object_digests:
+            if not DIGEST_RE.fullmatch(o):
+                raise ValueError(f"Invalid object digest: {o}")
             if not (self.objects_dir / o).exists():
                 raise FileNotFoundError(f"Missing DAG object for digest {o}")
         with file_lock(self.lock_file):

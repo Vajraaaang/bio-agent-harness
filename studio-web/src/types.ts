@@ -123,3 +123,33 @@ export interface EmbeddingPayload {
   cluster_codes: number[];
   clinical_release_allowed: false;
 }
+
+export interface RunReceiptDetail {
+  ok: boolean;
+  run: {
+    run_id: string;
+    session_id: string;
+    branch_id: string;
+    plan_id: string;
+    execution_lane: string;
+    calibration_status: string;
+    evidence_tier: string;
+    status: string;
+    exit_code: number | null;
+    receipt_sha256: string | null;
+    receipt: Record<string, unknown>;
+    started_at: string;
+    finished_at: string | null;
+  };
+  tasks: Array<{
+    task_id: string;
+    kind: string;
+    status: string;
+    exit_code: number | null;
+    artifact_id: string | null;
+    diagnostic: string;
+    started_at: string;
+    finished_at: string | null;
+  }>;
+  clinical_release_allowed: false;
+}

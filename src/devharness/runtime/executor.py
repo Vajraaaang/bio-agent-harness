@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import re
 import shutil
 import tempfile
+import threading
 import uuid
 from collections.abc import Callable
 from contextvars import ContextVar
@@ -29,10 +32,12 @@ from devharness.custody.canonical import (
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import WorkspacePolicy
+from devharness.custody.trust import has_valid_dual_approval_pair
 from devharness.runtime.images import load_images_lock
 from devharness.runtime.oci import OciEngine, OciExecutionSpec, OciIsolationError
 
 Tier1Callable = Callable[..., dict[str, Any]]
+_SAFE_ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _GUEST_LAUNCH_SRC = Path(__file__).resolve().parent / "guest_launch.py"
 _CURRENT_SESSION_ID: ContextVar[str] = ContextVar("_CURRENT_SESSION_ID", default="_workspace")
 
@@ -274,8 +279,8 @@ class RuntimeExecutor:
             raise PermissionError("Confirmatory execution requires a frozen plan_id")
         with self.ledger.transaction() as conn:
             prow = conn.execute(
-                "SELECT plan_sha256, kernel_id, session_id, purpose, calibration_status, "
-                "plan_json FROM plans WHERE plan_id = ?",
+                "SELECT plan_sha256, kernel_id, session_id, aim_id, purpose, "
+                "calibration_status, plan_json FROM plans WHERE plan_id = ?",
                 (request.plan_id,),
             ).fetchone()
             if prow is None:
@@ -285,6 +290,12 @@ class RuntimeExecutor:
                 or str(prow["session_id"]) != request.session_id
             ):
                 raise ValueError("Frozen plan_id does not match requested session/kernel")
+            if (
+                prow["aim_id"] is not None
+                and request.aim_id is not None
+                and (str(prow["aim_id"]) != request.aim_id)
+            ):
+                raise PermissionError("Frozen plan_id belongs to a different aim_id")
             parsed_plan = parse_strict_json(str(prow["plan_json"]))
             if not isinstance(parsed_plan, dict):
                 raise ValueError("Corrupt stored plan_json")
@@ -305,9 +316,7 @@ class RuntimeExecutor:
                     "WHERE plan_id = ? AND plan_sha256 = ?",
                     (request.plan_id, stored_sha),
                 ).fetchall()
-                distinct_subjects = {str(r["signer_id"]) for r in app_rows}
-                distinct_keys = {str(r["public_key_sha256"]) for r in app_rows}
-                if len(app_rows) < 2 or len(distinct_subjects) < 2 or len(distinct_keys) < 2:
+                if not has_valid_dual_approval_pair(app_rows):
                     raise PermissionError(
                         "Confirmatory execution requires dual verified Ed25519 approvals"
                     )
@@ -432,6 +441,21 @@ class RuntimeExecutor:
             error=None,
         )
 
+    def _resolve_workspace_artifact_src(self, rel_path: str, aid: str) -> Path:
+        raw = Path(rel_path)
+        candidate = raw if raw.is_absolute() else (self.workspace / raw)
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(self.workspace):
+            raise PermissionError(f"Artifact path escapes workspace: {aid}")
+        cur = candidate
+        while True:
+            if cur.is_symlink():
+                raise PermissionError(f"Symlink artifact disallowed: {aid}")
+            if cur == self.workspace or cur.parent == cur:
+                break
+            cur = cur.parent
+        return resolved
+
     def _stage_oci_inputs(
         self, staging_dir: Path, session_id: str, artifact_ids: tuple[str, ...]
     ) -> list[str]:
@@ -443,8 +467,11 @@ class RuntimeExecutor:
             return staged
         data_dir = staging_dir / "data"
         data_dir.mkdir(mode=0o755, exist_ok=True)
+        data_root = data_dir.resolve()
         with self.ledger.transaction() as conn:
             for aid in artifact_ids:
+                if not _SAFE_ARTIFACT_ID_RE.fullmatch(aid):
+                    raise PermissionError(f"Invalid artifact_id format: {aid!r}")
                 row = conn.execute(
                     "SELECT relative_path, sha256 FROM artifacts "
                     "WHERE session_id = ? AND artifact_id = ?",
@@ -452,14 +479,18 @@ class RuntimeExecutor:
                 ).fetchone()
                 if row is None:
                     raise KeyError(f"Unknown artifact {aid!r} in session {session_id!r}")
-                src = (self.workspace / str(row["relative_path"])).resolve()
-                if src.is_symlink() or not src.is_relative_to(self.workspace):
-                    raise PermissionError(f"Artifact path escapes workspace: {aid}")
+                src = self._resolve_workspace_artifact_src(str(row["relative_path"]), aid)
                 if sha256_file(src) != str(row["sha256"]):
                     raise PermissionError(f"Artifact custody digest mismatch: {aid}")
-                dst = data_dir / f"{aid}{src.suffix}"
-                shutil.copyfile(src, dst)
-                dst.chmod(0o444)
+                dst = (data_dir / f"{aid}{src.suffix}").resolve()
+                if not dst.is_relative_to(data_root):
+                    raise PermissionError(f"Staged path escapes staging directory: {aid}")
+                fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444)
+                try:
+                    with open(src, "rb") as src_stream, os.fdopen(fd, "wb") as dst_stream:
+                        shutil.copyfileobj(src_stream, dst_stream)
+                except Exception:
+                    raise
                 staged.append(dst.name)
         return staged
 
@@ -519,6 +550,7 @@ class RuntimeExecutor:
         request: ExecutionRequest,
         *,
         on_container_created: Callable[[str, str], None] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> ExecutionResult:
         """Execute exploratory inline code strictly inside a hardened OCI container."""
         if request.execution_lane != "tier2_exploratory":
@@ -600,9 +632,23 @@ class RuntimeExecutor:
             tempfile.TemporaryDirectory(prefix="dh_oci_out_") as out_tmp,
         ):
             in_path = Path(tmpdir)
-            staged_files = self._stage_oci_inputs(
-                in_path, request.session_id, request.input_artifact_ids
-            )
+            try:
+                staged_files = self._stage_oci_inputs(
+                    in_path, request.session_id, request.input_artifact_ids
+                )
+            except Exception as exc:
+                return self._record_run(
+                    request=request,
+                    run_id=run_id,
+                    plan_id=plan_id,
+                    plan_sha256=plan_sha,
+                    calibration_status=cal_status,
+                    status="failed",
+                    backend=f"oci:{engine.engine}",
+                    evidence_tier="none",
+                    payload={"code_sha256": code_sha},
+                    error=f"{type(exc).__name__}: {exc}",
+                )
             script_file = in_path / f"exploratory.{ext}"
             script_file.write_text(request.inline_code, encoding="utf-8")
             script_file.chmod(0o444)
@@ -622,8 +668,16 @@ class RuntimeExecutor:
                         allow_local_tag=not image.is_digest_pinned,
                     ),
                     on_container_created=on_container_created,
+                    cancel_event=cancel_event,
                 )
-            except OciIsolationError as exc:
+                harvested = (
+                    self._register_harvested_outputs(
+                        run_id=run_id, session_id=request.session_id, harvest_dir=Path(out_tmp)
+                    )
+                    if oci_res.returncode == 0 and not oci_res.timed_out
+                    else []
+                )
+            except Exception as exc:
                 return self._record_run(
                     request=request,
                     run_id=run_id,
@@ -636,13 +690,6 @@ class RuntimeExecutor:
                     payload={"code_sha256": code_sha, "staged_inputs": staged_files},
                     error=str(exc),
                 )
-            harvested = (
-                self._register_harvested_outputs(
-                    run_id=run_id, session_id=request.session_id, harvest_dir=Path(out_tmp)
-                )
-                if oci_res.returncode == 0 and not oci_res.timed_out
-                else []
-            )
 
         ok = oci_res.returncode == 0 and not oci_res.timed_out
         return self._record_run(

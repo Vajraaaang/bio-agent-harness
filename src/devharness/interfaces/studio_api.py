@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
 
+import anndata as ad
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -39,6 +40,7 @@ from devharness.custody.canonical import (
     canonical_json_bytes,
     parse_strict_json,
     sha256_bytes,
+    sha256_json,
     utc_now_iso,
 )
 from devharness.custody.epistemic import evaluate_stopping, propose_aim
@@ -67,7 +69,7 @@ class _PayloadTooLargeError(Exception):
 
 def _parse_host_header(host_header: str) -> tuple[str, str]:
     raw = host_header.strip().lower()
-    if not raw:
+    if not raw or "@" in raw or any(ch.isspace() for ch in raw):
         return "", ""
     parsed = urlparse(f"http://{raw}")
     return (parsed.hostname or "").lower(), (parsed.netloc or raw).lower()
@@ -170,6 +172,7 @@ class StudioRuntime:
             ledger=self.ledger,
             dag=self.dag,
             outputs_dir=state_root / "outputs",
+            allowed_managed_dirs=(self.uploads_dir, self.exports_dir),
             privacy_class="private",
         )
         self.executor = RuntimeExecutor(
@@ -338,6 +341,71 @@ def _pick_embedding_columns(
     return x_col, y_col, color_col
 
 
+def _extract_h5ad_embedding(
+    path: Path, *, limit: int, color_override: str | None
+) -> dict[str, Any]:
+    adata = ad.read_h5ad(path, backed="r")
+    try:
+        total_rows = int(adata.n_obs)
+        obsm_keys = list(adata.obsm.keys())
+        chosen_key: str | None = None
+        for cand in ("X_umap", "umap", "X_spatial", "spatial", "X_tsne", "X_pca"):
+            if cand in obsm_keys:
+                chosen_key = cand
+                break
+        if chosen_key is None and obsm_keys:
+            chosen_key = str(obsm_keys[0])
+        if chosen_key is None:
+            raise ValueError("H5AD artifact has no obsm embedding coordinates")
+        coords = np.asarray(adata.obsm[chosen_key][:limit], dtype=float)
+        if coords.ndim != 2 or coords.shape[1] < 2:
+            raise ValueError(f"H5AD obsm[{chosen_key!r}] must have at least 2 columns")
+        x_vals = coords[:, 0]
+        y_vals = coords[:, 1]
+        finite_mask = np.isfinite(x_vals) & np.isfinite(y_vals)
+        obs_df = adata.obs.iloc[: len(x_vals)]
+        color_col: str | None = None
+        if color_override and color_override in obs_df.columns:
+            color_col = color_override
+        else:
+            for cand in ("cell_type", "cluster", "leiden", "louvain", "condition", "arm"):
+                if cand in obs_df.columns:
+                    color_col = cand
+                    break
+        if color_col is not None:
+            cats = pd.Categorical(obs_df.loc[finite_mask, color_col].astype(str))
+            clusters = [str(c) for c in cats.categories]
+            cluster_codes = [int(c) if int(c) >= 0 else 0 for c in cats.codes]
+        else:
+            clusters = ["all"]
+            cluster_codes = [0] * int(finite_mask.sum())
+        return {
+            "total_rows": total_rows,
+            "x_col": f"{chosen_key}[0]",
+            "y_col": f"{chosen_key}[1]",
+            "color_col": color_col,
+            "clusters": clusters,
+            "x_list": x_vals[finite_mask].tolist(),
+            "y_list": y_vals[finite_mask].tolist(),
+            "cluster_codes": cluster_codes,
+        }
+    finally:
+        adata.file.close()
+
+
+_FORBIDDEN_EXPORT_HEADER_KEYS = frozenset(
+    {
+        "evidence_level",
+        "epistemic_status",
+        "biological_unit_count",
+        "observation_count",
+        "tested_universe_size",
+        "n_failed",
+        "clinical_release_allowed",
+    }
+)
+
+
 class _StudioHandlers:
     """Clean modular Starlette route handlers bound to a StudioRuntime."""
 
@@ -346,11 +414,14 @@ class _StudioHandlers:
         self.static_dir = static_dir
 
     def _err(self, status: int, code: str, message: str) -> JSONResponse:
+        priv = self.rt.ledger.list_private_identifiers()
         return JSONResponse(
             {
                 "ok": False,
                 "error_code": code,
-                "error": scrub_sensitive_text(message, workspace=self.rt.workspace),
+                "error": scrub_sensitive_text(
+                    message, workspace=self.rt.workspace, private_identifiers=priv
+                ),
                 "clinical_release_allowed": False,
             },
             status_code=status,
@@ -712,9 +783,15 @@ class _StudioHandlers:
             "ok": job.status == "completed",
             "job_id": job.job_id,
             "status": job.status,
-            "error": scrub_sensitive_text(job.error, workspace=self.rt.workspace)
-            if job.error
-            else None,
+            "error": (
+                scrub_sensitive_text(
+                    job.error,
+                    workspace=self.rt.workspace,
+                    private_identifiers=self.rt.ledger.list_private_identifiers(),
+                )
+                if job.error
+                else None
+            ),
             "clinical_release_allowed": False,
         }
         if res is not None:
@@ -733,6 +810,67 @@ class _StudioHandlers:
             status_code=200 if job.status in {"completed", "queued", "running"} else 400,
             media_type="application/json",
         )
+
+    async def run_detail(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        rid = request.path_params["run_id"]
+        try:
+            self.rt.ops.validate_identifier(sid, label="session_id")
+            self.rt.ops.validate_identifier(rid, label="run_id")
+        except PermissionError as exc:
+            return self._err(400, "INVALID_IDENTIFIER", str(exc))
+        with self.rt.ledger.transaction() as conn:
+            rrow = conn.execute(
+                "SELECT run_id, session_id, plan_id, plan_sha256, status, backend, "
+                "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
+                "created_at, updated_at FROM runs WHERE session_id = ? AND run_id = ?",
+                (sid, rid),
+            ).fetchone()
+        if rrow is None:
+            return self._err(404, "RUN_NOT_FOUND", f"Unknown run_id {rid!r}")
+        receipt: Any = {}
+        if rrow["receipt_json"]:
+            receipt = parse_strict_json(str(rrow["receipt_json"]))
+            if sha256_json(receipt) != str(rrow["receipt_sha256"]):
+                return self._err(
+                    403, "RECEIPT_TAMPERED", f"Run receipt integrity check failed for {rid!r}"
+                )
+        raw_tasks = parse_strict_json(str(rrow["tasks_json"])) if rrow["tasks_json"] else []
+        tasks_list = raw_tasks if isinstance(raw_tasks, list) else []
+        priv = self.rt.ledger.list_private_identifiers()
+
+        def _scrub_rec(obj: Any) -> Any:
+            if isinstance(obj, str):
+                return scrub_sensitive_text(
+                    obj, workspace=self.rt.workspace, private_identifiers=priv
+                )
+            if isinstance(obj, list):
+                return [_scrub_rec(x) for x in obj]
+            if isinstance(obj, dict):
+                return {str(k): _scrub_rec(v) for k, v in obj.items()}
+            return sanitize_finite_value(obj)
+
+        payload_out = {
+            "ok": True,
+            "run": {
+                "run_id": str(rrow["run_id"]),
+                "session_id": str(rrow["session_id"]),
+                "plan_id": str(rrow["plan_id"]),
+                "plan_sha256": str(rrow["plan_sha256"]),
+                "backend": str(rrow["backend"]),
+                "evidence_tier": str(rrow["evidence_tier"]),
+                "status": str(rrow["status"]),
+                "receipt_sha256": rrow["receipt_sha256"],
+                "receipt": _scrub_rec(receipt),
+                "created_at": str(rrow["created_at"]),
+                "updated_at": str(rrow["updated_at"]),
+            },
+            "tasks": _scrub_rec(tasks_list),
+            "clinical_release_allowed": False,
+        }
+        return Response(canonical_json_bytes(payload_out), media_type="application/json")
 
     async def reviews_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -857,6 +995,7 @@ class _StudioHandlers:
             c1 = False
             fmt = raw_name.rsplit(".", 1)[-1] if "." in raw_name else "bin"
             meta = {"bytes": total_bytes}
+        self._record_uploaded_sensitive_ids(dest, low)
         self.rt.ledger.register_artifact(
             artifact_id=aid,
             session_id=sid,
@@ -882,6 +1021,17 @@ class _StudioHandlers:
                 "clinical_release_allowed": False,
             }
         )
+
+    def _record_uploaded_sensitive_ids(self, dest: Path, low: str) -> None:
+        if low.endswith(".h5ad"):
+            adata = ad.read_h5ad(dest, backed="r")
+            try:
+                if not adata.obs.empty:
+                    self.rt.ops.record_sensitive_ids_from_df(adata.obs)
+            finally:
+                adata.file.close()
+        elif low.endswith((".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc")):
+            self.rt.ops.record_sensitive_ids_from_df(read_tabular_file(dest))
 
     async def table_stream(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -963,9 +1113,35 @@ class _StudioHandlers:
         if isinstance(verified, JSONResponse):
             return verified
         path, _ = verified
+        limit = max(1, min(250_000, int(request.query_params.get("limit", "100000"))))
+        if path.name.lower().endswith(".h5ad"):
+            try:
+                emb = _extract_h5ad_embedding(
+                    path, limit=limit, color_override=request.query_params.get("color_col")
+                )
+            except ValueError as exc:
+                return self._err(400, "INVALID_EMBEDDING", str(exc))
+            return Response(
+                canonical_json_bytes(
+                    {
+                        "ok": True,
+                        "artifact_id": aid,
+                        "total_rows": emb["total_rows"],
+                        "returned_rows": len(emb["x_list"]),
+                        "x_col": emb["x_col"],
+                        "y_col": emb["y_col"],
+                        "color_col": emb["color_col"],
+                        "clusters": emb["clusters"],
+                        "x": sanitize_finite_value(emb["x_list"]),
+                        "y": sanitize_finite_value(emb["y_list"]),
+                        "cluster_codes": emb["cluster_codes"],
+                        "clinical_release_allowed": False,
+                    }
+                ),
+                media_type="application/json",
+            )
         try:
             df = read_tabular_file(path)
-            limit = max(1, min(250_000, int(request.query_params.get("limit", "100000"))))
             x_col, y_col, color_col = _pick_embedding_columns(
                 df,
                 x_override=request.query_params.get("x_col"),
@@ -1024,6 +1200,12 @@ class _StudioHandlers:
             return self._err(400, "INVALID_REQUEST", str(exc))
         if not isinstance(data, dict) or not data.get("artifact_id"):
             return self._err(400, "INVALID_JSON", "Object with artifact_id expected")
+        if _FORBIDDEN_EXPORT_HEADER_KEYS & data.keys():
+            return self._err(
+                400,
+                "HEADER_OVERRIDE_FORBIDDEN",
+                "Caller cannot override server-derived epistemic header fields",
+            )
         aid = str(data["artifact_id"])
         fmt: ExportFormat = data.get("format", "svg")
         if fmt not in {"svg", "pdf", "png"}:
@@ -1059,13 +1241,18 @@ class _StudioHandlers:
                 art_meta = parsed_meta
 
         # Epistemic headers MUST be derived from verified ledger records, never request payload.
-        header = self.rt.ops.derive_plot_epistemic_header(
-            session_id=sid,
-            aim_id=str(data["aim_id"]) if data.get("aim_id") else None,
-            run_id=str(data["run_id"]) if data.get("run_id") else None,
-            df=df,
-            artifact_metadata=art_meta,
-        )
+        try:
+            header = self.rt.ops.derive_plot_epistemic_header(
+                session_id=sid,
+                aim_id=str(data["aim_id"]) if data.get("aim_id") else None,
+                run_id=str(data["run_id"]) if data.get("run_id") else None,
+                df=df,
+                artifact_metadata=art_meta,
+                artifact_id=aid,
+                artifact_sha256=expected_sha,
+            )
+        except PermissionError as exc:
+            return self._err(403, "EXPORT_DENIED", str(exc))
         plot_id = f"plt_{uuid.uuid4().hex[:10]}"
         spec = PlotSpecV2(
             plot_id=plot_id,
@@ -1166,6 +1353,7 @@ def create_studio_app(
         ),
         Route("/api/sessions/{session_id}/plans", h.plans_endpoint, methods=["POST"]),
         Route("/api/sessions/{session_id}/runs", h.runs_endpoint, methods=["POST"]),
+        Route("/api/sessions/{session_id}/runs/{run_id}", h.run_detail, methods=["GET"]),
         Route("/api/sessions/{session_id}/reviews", h.reviews_endpoint, methods=["POST"]),
         Route("/api/sessions/{session_id}/upload", h.upload_artifact, methods=["POST"]),
         Route("/api/sessions/{session_id}/table/{artifact_id}", h.table_stream, methods=["GET"]),
@@ -1203,22 +1391,22 @@ def serve_studio(
     if host not in _LOOPBACK_HOSTS:
         raise ValueError("Companion Research Studio can ONLY bind loopback addresses")
     runtime = StudioRuntime(workspace=workspace)
-    origin = f"http://{host}:{port}"
-    code = runtime.issue_bootstrap_code(origin)
-    sys.stdout.write(
-        json.dumps(
-            {
-                "studio_url": origin,
-                "bootstrap_code": code,
-                "workspace_mode": runtime.policy.workspace_mode,
-                "clinical_release_allowed": False,
-            }
-        )
-        + "\n"
-    )
-    sys.stdout.flush()
-    app = create_studio_app(runtime)
+    origin = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
     try:
+        code = runtime.issue_bootstrap_code(origin)
+        sys.stdout.write(
+            json.dumps(
+                {
+                    "studio_url": origin,
+                    "bootstrap_code": code,
+                    "workspace_mode": runtime.policy.workspace_mode,
+                    "clinical_release_allowed": False,
+                }
+            )
+            + "\n"
+        )
+        sys.stdout.flush()
+        app = create_studio_app(runtime)
         uvicorn.run(app, host=host, port=port, log_level="warning")
     finally:
         runtime.close()

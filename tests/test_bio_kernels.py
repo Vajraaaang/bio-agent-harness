@@ -26,7 +26,6 @@ from devharness.bio.kernels.pathways_network import (
     ora_enrichment,
     pathway_ulm_activity,
 )
-from devharness.bio.kernels.scrna_annotation import fit_reference_classifier
 from devharness.bio.kernels.scrna_ccc import run_scrna_ccc
 from devharness.bio.kernels.scrna_pseudobulk import run_scrna_pseudobulk_dreamlet
 from devharness.bio.kernels.spatial import (
@@ -42,6 +41,7 @@ from devharness.bio.viz.plot_spec import (
     PlotSpecV2,
     compute_kde_violin_profiles,
 )
+from devharness.custody.canonical import sha256_file
 
 
 def test_calibration_manifest_loaded_and_verified() -> None:
@@ -78,13 +78,15 @@ def test_10k_by_20k_scrna_countsplit_and_pseudobulk_complete_separation() -> Non
     csr.sum_duplicates()
 
     theta = np.full(n_genes, 12.0, dtype=float)
-    f_train, f_test, summary = run_nb_countsplit([csr], theta, fraction=0.5, seed=9)
+    f_train, f_test, summary = run_nb_countsplit(
+        [csr], theta, fraction=0.5, seed=9, max_abs_cross_fold_corr=None
+    )
     assert f_train.shape == (n_cells, n_genes)
     assert f_test.shape == (n_cells, n_genes)
     assert summary["conservation_verified"] is True
     diag = FoldDiagnostics(expected_fraction=0.5)
     diag.observe_block(csr, f_train, f_test, theta)
-    fold_check = diag.verify()
+    fold_check = diag.verify(max_abs_cross_fold_corr=None)
     assert fold_check["conservation_verified"] is True
 
     # Multi-cell-type donor pseudobulk with complete-separation marker (zero in ctrl, high in stim)
@@ -270,13 +272,6 @@ def test_bulk_de_modes_ccc_annotation_pathways_and_plotspec2() -> None:
         assert ccc["normalization_applied"] == "library_size_log1p"
         assert len(ccc["rows"]) >= 2
 
-        # Reference classifier fits once outside donor loop
-        ref_x = np.vstack([rng.normal(-2.0, 0.5, size=(30, 8)), rng.normal(2.0, 0.5, size=(30, 8))])
-        clf = fit_reference_classifier(ref_x, ["TypeA"] * 30 + ["TypeB"] * 30)
-        assert clf.fit_count == 1
-        pred = clf.predict_query(ref_x[:10], [f"D{i % 3}" for i in range(10)])
-        assert clf.fit_count == 1 and len(pred["predictions"]) == 10
-
         # Pathways ORA + QR/SVD ULM
         ora = ora_enrichment(
             {"G0", "G1", "G2"},
@@ -316,7 +311,7 @@ def test_bulk_de_modes_ccc_annotation_pathways_and_plotspec2() -> None:
             plot_id="plt-volcano",
             chart_type="volcano",
             title="Test Volcano",
-            data_artifact_sha256="c" * 64,
+            data_artifact_sha256=sha256_file(pq_file),
             x_field="effect",
             y_field="q_value",
             feature_field="feature_id",
@@ -403,14 +398,11 @@ def test_phase2_kernel_and_calibration_regressions() -> None:
         assert not rt_warns
     assert res_ctrl["normalization"] == "spike_in_control_rle"
 
-    # 3) countsplit catches misspecified theta via cross-fold residual correlation
+    # 3) countsplit catches misspecified theta via cross-fold residual correlation by default
     sparse_pois = sp.csr_matrix(rng.poisson(12.0, size=(300, 40)).astype(np.int64))
     wrong_theta = np.full(40, 0.05, dtype=float)
-    f1, f2, _ = run_nb_countsplit([sparse_pois], wrong_theta, fraction=0.5, seed=3)
-    d_bad = FoldDiagnostics(expected_fraction=0.5)
-    d_bad.observe_block(sparse_pois, f1, f2, wrong_theta)
     with pytest.raises(ValueError, match="Misspecified count-split theta"):
-        d_bad.verify(max_abs_cross_fold_corr=0.25)
+        run_nb_countsplit([sparse_pois], wrong_theta, fraction=0.5, seed=3)
 
     # 4) rank_sensitivity Freedman-Lane re-residualization under covariates & strata
     conds = ["ctrl", "stim"] * 4

@@ -62,6 +62,7 @@ def search_public_literature(
         .replace("[REDACTED_UNIT]", "")
         .replace("[REDACTED_PATH]", "")
         .replace("[REDACTED_SECRET]", "")
+        .replace("<WORKSPACE>", "")
         .strip()
     )
     if not scrubbed_query:

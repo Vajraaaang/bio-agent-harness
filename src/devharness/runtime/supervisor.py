@@ -7,6 +7,7 @@ import queue
 import signal
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -108,19 +109,50 @@ class JobSupervisor:
             except queue.Full:
                 continue
 
+    def _kill_container_safe(self, binary: str, cid: str) -> None:
+        try:
+            subprocess.run([binary, "kill", cid], capture_output=True, timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    def _kill_pgid_safe(self, pgid: int) -> None:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            return
+        deadline = time.monotonic() + 0.25
+        while time.monotonic() < deadline:
+            try:
+                os.killpg(pgid, 0)
+            except OSError:
+                return
+            time.sleep(0.02)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+
     def register_pgid(self, job_id: str, pgid: int) -> None:
-        """Associate an OS process group ID for SIGTERM/SIGKILL cancellation."""
+        """Associate an OS process group ID and terminate immediately if already cancelled."""
+        cancelled = False
         with self._lock:
             slot = self._jobs.get(job_id)
             if slot is not None:
                 slot.pgids.append(pgid)
+                cancelled = slot.cancel_event.is_set()
+        if cancelled:
+            self._kill_pgid_safe(pgid)
 
     def register_container(self, job_id: str, container_id: str, binary: str) -> None:
-        """Associate an active OCI container ID for `kill` upon job cancellation."""
+        """Associate an active OCI container ID and kill immediately if already cancelled."""
+        cancelled = False
         with self._lock:
             slot = self._jobs.get(job_id)
             if slot is not None:
                 slot.containers.append((binary, container_id))
+                cancelled = slot.cancel_event.is_set()
+        if cancelled:
+            self._kill_container_safe(binary, container_id)
 
     def submit(
         self,
@@ -162,6 +194,7 @@ class JobSupervisor:
                     on_container_created=lambda cid, binary: self.register_container(
                         job_id, cid, binary
                     ),
+                    cancel_event=slot.cancel_event,
                 )
             if slot.cancel_event.is_set():
                 with self._lock:
@@ -222,18 +255,17 @@ class JobSupervisor:
             slot = self._jobs.get(job_id)
             if slot is None:
                 raise KeyError(f"Unknown job_id: {job_id}")
+            if slot.status not in {"queued", "running"}:
+                return self._snapshot_locked(slot)
             slot.cancel_event.set()
             pgids = list(slot.pgids)
             containers = list(slot.containers)
             if slot.future is not None:
                 slot.future.cancel()
         for binary, cid in containers:
-            subprocess.run([binary, "kill", cid], capture_output=True, timeout=5, check=False)
+            self._kill_container_safe(binary, cid)
         for pgid in pgids:
-            try:
-                os.killpg(pgid, signal.SIGTERM)
-            except OSError:
-                continue
+            self._kill_pgid_safe(pgid)
         with self._lock:
             if slot.status in {"queued", "running"}:
                 slot.status = "cancelled"
@@ -241,6 +273,17 @@ class JobSupervisor:
                 slot.done_event.set()
         self._emit(slot=slot, step="cancelled")
         return self.status(job_id)
+
+    def _snapshot_locked(self, slot: _JobSlot) -> JobRecord:
+        return JobRecord(
+            job_id=slot.job_id,
+            session_id=slot.session_id,
+            kernel_id=slot.kernel_id,
+            status=slot.status,
+            tasks=list(slot.tasks),
+            result=slot.result,
+            error=slot.error,
+        )
 
     def shutdown(self, *, wait: bool = True) -> None:
         """Cleanly shut down the supervisor thread pool."""

@@ -3,6 +3,7 @@ import type {
   EmbeddingPayload,
   HealthStatus,
   ResultRow,
+  RunReceiptDetail,
   SessionDetail,
   SessionSummary,
   VolcanoColumns,
@@ -53,8 +54,27 @@ export async function fetchSessions(): Promise<SessionSummary[]> {
   return data.sessions;
 }
 
+export async function createSession(
+  sessionId: string,
+  title?: string,
+): Promise<{ ok: boolean; session: SessionSummary }> {
+  return jsonFetch("/api/sessions", {
+    method: "POST",
+    body: JSON.stringify({ session_id: sessionId, title: title || sessionId }),
+  });
+}
+
 export async function fetchSessionDetail(sessionId: string): Promise<SessionDetail> {
   return jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+}
+
+export async function fetchRunReceipt(
+  sessionId: string,
+  runId: string,
+): Promise<RunReceiptDetail> {
+  return jsonFetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}`,
+  );
 }
 
 export async function proposeSessionAim(
@@ -178,14 +198,18 @@ export async function exportSessionFigure(
   sessionId: string,
   artifactId: string,
   format: "svg" | "pdf" | "png",
+  opts?: { aimId?: string; runId?: string },
 ): Promise<{ plot_id: string; output_path: string; figure_sha256: string }> {
+  const body: Record<string, unknown> = {
+    artifact_id: artifactId,
+    format,
+    chart_type: "volcano",
+    title: "Studio Differential Expression Volcano",
+  };
+  if (opts?.aimId) body.aim_id = opts.aimId;
+  if (opts?.runId) body.run_id = opts.runId;
   return jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}/export`, {
     method: "POST",
-    body: JSON.stringify({
-      artifact_id: artifactId,
-      format,
-      chart_type: "volcano",
-      title: "Studio Differential Expression Volcano",
-    }),
+    body: JSON.stringify(body),
   });
 }

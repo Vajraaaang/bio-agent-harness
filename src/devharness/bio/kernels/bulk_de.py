@@ -200,7 +200,13 @@ def _nb_de_matrix(
     if use_pydeseq2 and effective_lengths is None and len(sub_counts) >= 2:
         sub_genes = [f"g{i}" for i in range(len(sub_counts))]
         cal = calibrate_dispersions(
-            sub_counts, sub_genes, design_df, design_df, fit_type="parametric", strict=False
+            sub_counts,
+            sub_genes,
+            design_df,
+            design_df,
+            fit_type="parametric",
+            strict=False,
+            size_factors=factors,
         )
         alpha_vec = np.asarray(cal["dispersions"], dtype=float)
         fit_type_used = str(cal["trend_type"])

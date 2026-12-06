@@ -38,7 +38,7 @@ from devharness.bio.probes import (
     run_lodo_probe,
     run_null_probe,
 )
-from devharness.custody.trust import generate_ed25519_keypair, sign_detached
+from devharness.custody.trust import TrustedSigner, generate_ed25519_keypair, sign_detached
 
 
 def test_count_1_ancestry_and_h5ad_layer_discovery() -> None:
@@ -109,17 +109,32 @@ def test_count_1_ancestry_and_h5ad_layer_discovery() -> None:
         insp_sus = inspect_expression_artifact(scaled_h5)
         assert insp_sus.suspected_transform is True
         assert insp_sus.count_1_verified is False
+        signer_op = TrustedSigner(
+            key_id="op-override",
+            subject_id="dr-operator",
+            role="operator",
+            public_key_pem=pub,
+        )
         payload = {
+            "key_id": "op-override",
             "artifact_sha256": insp_sus.sha256,
             "layer": insp_sus.selected_layer,
             "reason": "verified integer assay counts",
         }
         sig = sign_detached(payload, priv)
+        # Untrusted override without trust store registration is refused
+        insp_untrusted = inspect_expression_artifact(
+            scaled_h5,
+            operator_override_payload=payload,
+            operator_override_signature=sig,
+        )
+        assert insp_untrusted.count_1_verified is False
+        # Verified trusted signer override unlocks COUNT-1
         insp_over = inspect_expression_artifact(
             scaled_h5,
             operator_override_payload=payload,
             operator_override_signature=sig,
-            operator_public_key_pem=pub,
+            trusted_signers={"op-override": signer_op},
         )
         assert insp_over.count_1_verified is True
 

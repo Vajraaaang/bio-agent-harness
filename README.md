@@ -34,8 +34,8 @@ uv run devharness init --workspace "$workspace" --mode public_only
 # Generate Ed25519 keypairs for dual-signer confirmatory approvals (author + reviewer)
 uv run devharness approve keygen --out "$workspace/.keys/author.pem"
 uv run devharness approve trust-add --workspace "$workspace" \
-  --key-id k-author --subject dr-author --role author \
-  --public-key-pem "$workspace/.keys/author.pem.pub"
+  --key-id k-author --signer-id dr-author --role author \
+  --public-key "$workspace/.keys/author.pem.pub"
 ```
 
 **3. Connect an MCP client** — Register the workspace-scoped STDIO server in a `public_only` workspace (`devharness mcp` refuses `private_offline` workspaces):
@@ -65,7 +65,7 @@ uv run devharness studio --workspace "$priv_workspace"
 
 ## Kernels
 
-DevHarness V2 registers **9 Tier 1 Python kernels** (`devharness kernel_catalog`), backed by pinned-key multi-seed Ed25519 calibration manifests (`src/devharness/bio/calibration/manifests.json`) and curated R exploratory scripts (`src/devharness/bio/r/`):
+DevHarness V2 registers **9 Tier 1 Python kernels** (`devharness kernels`), backed by pinned-key multi-seed Ed25519 calibration manifests (`src/devharness/bio/calibration/manifests.json`), while exploratory Python/R scripts run isolated via `exploratory_run` inside pinned OCI containers:
 
 | Kernel ID | Purpose | Calibration Status |
 | --- | --- | --- |
@@ -89,7 +89,7 @@ DevHarness V2 registers **9 Tier 1 Python kernels** (`devharness kernel_catalog`
 | --- | --- | --- |
 | **Workspace & Intake** | `workspace_status`, `session_open`, `session_state`, `intake_inspect`, `design_audit`, `kernel_catalog` | Inspect policy/ledger/DAG, resume sessions, verify `COUNT-1`, audit design rank, inspect kernel calibration |
 | **Freeze & Execution** | `plan_freeze`, `kernel_run`, `exploratory_run`, `job_status`, `run_receipt` | Freeze immutable `plan_sha256`, run Tier 1 or OCI Tier 2 scripts, monitor jobs, verify SHA-256 receipts |
-| **Epistemic, Review & Viz** | `aim_propose`, `aim_transition`, `query_table`, `plot_render`, `critic_review`, `literature_search` | Propose `E0` aims, enforce dual-signer Ed25519 `E5` gates, paginate tables (`<= 200` rows), export plots, run critic probes & `L3` corroboration |
+| **Epistemic, Review & Viz** | `aim_propose`, `aim_transition`, `query_table`, `plot_render`, `critic_review`, `literature_search` | Propose `E0` aims, enforce dual-signer Ed25519 `E5` gates, paginate tables (`<= 100` rows), export plots, run critic probes & `L3` corroboration |
 
 Eight modular research skills in [`skills/`](skills/) (mirrored identically in [`.agents/skills/`](.agents/skills/) and [`integrations/codex/devharness/skills/`](integrations/codex/devharness/skills/)) guide MCP clients through `E0`–`E6` workflows and private-data handoffs.
 
@@ -102,7 +102,7 @@ Strict 4-layer acyclic package layout under `src/devharness/` (`0` circular SCCs
 1. `custody` — canonical finite JSON, chained WAL SQLite ledger (`clinical_release_allowed = 0` check + immutability triggers), SHA-256 `ExecutionDAG`, Ed25519 trust store & dual approvals, epistemic state machine (`E0`–`E6`, `E_ABSTAIN`), loopback bootstrap handoff, immutable workspace policy.
 2. `bio` — `COUNT-1` ancestry, non-eval formula parser & rank/donor audits, 9 statistical kernels, pinned Ed25519 calibration verifier, falsification probes, outcome-blind critic + `L3` corroboration, chunked H5AD/Zarr/Parquet storage, `PlotSpecV2` + deterministic Matplotlib exporter.
 3. `runtime` — mutually exclusive daemon mode lock (`flock`), unified Docker/Podman/Apptainer OCI runner + custom seccomp profile + inspect verifier, frozen-plan `RuntimeExecutor`, `JobSupervisor` with SSE bus and subprocess cancellation.
-4. `interfaces` — `devharness` CLI, 17-tool STDIO MCP control plane (`mcp_server.py`), privacy/path scrubber, bounded literature proxy, loopback Companion Studio FastAPI/Starlette server (`studio_api.py`), shared `WorkspaceKernelService`, and built `studio_static/` React bundle.
+4. `interfaces` — `devharness` CLI, 17-tool STDIO MCP control plane (`mcp_server.py`), privacy/path scrubber, bounded literature proxy, loopback Companion Studio Starlette/Uvicorn server (`studio_api.py`), shared `WorkspaceKernelService`, and built `studio_static/` React bundle.
 
 ---
 

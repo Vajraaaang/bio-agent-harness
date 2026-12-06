@@ -100,7 +100,7 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
     const span = Math.max(1e-3, maxX - minX, maxY - minY);
-    const zoom = Math.max(0, Math.min(8, Math.log2(260 / span)));
+    const zoom = Math.max(-12, Math.min(8, Math.log2(260 / span)));
     return { points: out, viewCenter: [cx, cy, 0] as [number, number, number], initialZoom: zoom };
   }, [payload]);
 
@@ -112,7 +112,8 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
     async function initRenderer() {
       const canvas = canvasRef.current;
       if (!canvas || !payload) return;
-      const gl = canvas.getContext("webgl2");
+      const probeCanvas = document.createElement("canvas");
+      const gl = probeCanvas.getContext("webgl2");
       if (!gl) {
         setRendererMode("canvas2d");
         drawCanvas2D(canvas, payload);

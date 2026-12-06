@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from devharness.custody.canonical import canonical_json_str, parse_strict_json
 from devharness.custody.ledger import CustodyLedger
+from devharness.custody.trust import has_valid_dual_approval_pair
 
 EpistemicState = Literal["E0", "E1", "E2", "E3", "E4", "E5", "E6", "E_ABSTAIN"]
 ClaimTier = Literal["none", "L1", "L2", "L3"]
@@ -26,11 +27,6 @@ _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "E6": {"E_ABSTAIN"},
     "E_ABSTAIN": {"E1", "E2"},
 }
-_ACCEPTABLE_ROLE_PAIRS = (
-    {"author", "reviewer"},
-    {"author", "operator"},
-    {"operator", "reviewer"},
-)
 
 
 @dataclass(frozen=True)
@@ -154,28 +150,26 @@ def _verify_dual_plan_approvals(
         "WHERE plan_id = ? AND plan_sha256 = ?",
         (plan_id, plan_sha256),
     ).fetchall()
-    subjects = {str(r["signer_id"]) for r in approvals}
-    keys = {str(r["public_key_sha256"]) for r in approvals}
-    roles = {str(r["role"]) for r in approvals}
-    valid_pair = any(roles >= pair for pair in _ACCEPTABLE_ROLE_PAIRS)
-    if len(approvals) < 2 or len(subjects) < 2 or len(keys) < 2 or not valid_pair:
+    if not has_valid_dual_approval_pair(approvals):
         raise ValueError(
             "Confirmatory gate requires dual distinct-signer verified Ed25519 approvals"
         )
 
 
 def _verify_e5_confirmatory(
-    conn: sqlite3.Connection, session_id: str, plan_id: str | None
+    conn: sqlite3.Connection, session_id: str, aim_id: str, plan_id: str | None
 ) -> ClaimTier:
     if plan_id is None:
         raise ValueError("E5 confirmatory transition requires a frozen confirmatory plan_id")
     plan = conn.execute(
-        "SELECT purpose, execution_lane, calibration_status, plan_sha256 "
+        "SELECT aim_id, purpose, execution_lane, calibration_status, plan_sha256 "
         "FROM plans WHERE plan_id = ? AND session_id = ?",
         (plan_id, session_id),
     ).fetchone()
     if plan is None or plan["purpose"] != "confirmatory":
         raise ValueError("E5 transition requires a stored confirmatory plan")
+    if plan["aim_id"] is None or str(plan["aim_id"]) != aim_id:
+        raise ValueError("E5 plan_id is not bound to the target aim_id")
     if plan["execution_lane"] != "tier1_curated":
         raise ValueError("E5 confirmatory plans cannot run on tier2_exploratory")
     if plan["calibration_status"] not in ("calibrated_L2", "operator_acknowledged_L1"):
@@ -216,6 +210,8 @@ def _verify_e6_sealed(
     if run["plan_aim_id"] is not None and str(run["plan_aim_id"]) != aim_id:
         raise ValueError("Completed run belongs to a different aim_id")
     if requested_tier in ("L2", "L3"):
+        if run["plan_aim_id"] is None or str(run["plan_aim_id"]) != aim_id:
+            raise ValueError("L2/L3 E6 sealing requires a plan bound to target aim_id")
         if str(run["purpose"]) != "confirmatory":
             raise ValueError("L2/L3 E6 sealing requires a confirmatory run plan")
         if str(run["calibration_status"]) != "calibrated_L2":
@@ -271,7 +267,7 @@ def _verify_transition_from_db(
             raise ValueError("E4 transition requires a stored benchmark plan")
         return "L1"
     if target_state == "E5":
-        return _verify_e5_confirmatory(conn, session_id, plan_id)
+        return _verify_e5_confirmatory(conn, session_id, aim_id, plan_id)
     return _verify_e6_sealed(
         conn,
         session_id=session_id,

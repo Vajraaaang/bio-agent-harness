@@ -10,10 +10,12 @@ import threading
 import time
 from pathlib import Path
 
+import anndata as ad
 import numpy as np
 import pandas as pd
 import pyarrow.ipc as pa_ipc
 import pytest
+import scipy.sparse as sp
 import uvicorn
 from starlette.testclient import TestClient
 
@@ -213,7 +215,18 @@ def test_studio_api_security_bootstrap_413_arrow_and_export() -> None:
             assert emb_body["returned_rows"] == 100_000
             assert len(emb_body["x"]) == 100_000
 
-            # Export ignores spoofed client evidence_level="L3" & registers figure in artifacts
+            # Export rejects caller-supplied epistemic overrides with 400 and registers clean export
+            spoof_resp = client.post(
+                "/api/sessions/s_studio/export",
+                json={
+                    "artifact_id": "art_de",
+                    "format": "svg",
+                    "title": "Spoofed Header",
+                    "evidence_level": "L3",
+                },
+            )
+            assert spoof_resp.status_code == 400
+            assert spoof_resp.json()["error_code"] == "HEADER_OVERRIDE_FORBIDDEN"
             for fmt in ("svg", "pdf", "png"):
                 exp_resp = client.post(
                     "/api/sessions/s_studio/export",
@@ -221,7 +234,6 @@ def test_studio_api_security_bootstrap_413_arrow_and_export() -> None:
                         "artifact_id": "art_de",
                         "format": fmt,
                         "title": f"Studio {fmt.upper()}",
-                        "evidence_level": "L3",
                     },
                 )
                 assert exp_resp.status_code == 200
@@ -407,6 +419,55 @@ def test_studio_api_mode_lock_integrity_and_private_workflow() -> None:
             run_body = r_run.json()
             assert run_body["status"] == "completed"
 
+            # Verify GET /api/sessions/{sid}/runs/{run_id} & spoofed header / Host @ blocks
+            r_det = client.get(f"/api/sessions/s_studio/runs/{run_body['run_id']}")
+            assert r_det.status_code == 200 and r_det.json()["run"]["run_id"] == run_body["run_id"]
+            assert (
+                client.get("/api/workspace", headers={"Host": "evil@localhost:8765"}).status_code
+                == 403
+            )
+            r_spoof = client.post(
+                "/api/sessions/s_studio/export",
+                json={"artifact_id": "art_de", "format": "svg", "evidence_level": "L3"},
+            )
+            assert (
+                r_spoof.status_code == 400
+                and r_spoof.json()["error_code"] == "HEADER_OVERRIDE_FORBIDDEN"
+            )
+            r_mismatch = client.post(
+                "/api/sessions/s_studio/export",
+                json={"artifact_id": "art_de", "format": "svg", "run_id": run_body["run_id"]},
+            )
+            assert r_mismatch.status_code == 403
+
+            # Upload and stream .h5ad obsm embedding coordinates
+            h5_tmp = tmp / "cells.h5ad"
+            adata = ad.AnnData(
+                X=sp.csr_matrix(np.ones((6, 3), dtype=np.int32)),
+                obs=pd.DataFrame(
+                    {"cell_type": ["A", "A", "B", "B", "A", "B"]},
+                    index=[f"c{i}" for i in range(6)],
+                ),
+                var=pd.DataFrame(index=[f"g{j}" for j in range(3)]),
+                obsm={
+                    "X_umap": np.array(
+                        [[0.1, 0.2], [0.3, 0.4], [1.1, 1.2], [1.3, 1.4], [0.2, 0.1], [1.2, 1.3]]
+                    )
+                },
+            )
+            adata.write_h5ad(h5_tmp)
+            r_h5up = client.post(
+                "/api/sessions/s_studio/upload",
+                content=h5_tmp.read_bytes(),
+                headers={"x-filename": "cells.h5ad"},
+            )
+            assert r_h5up.status_code == 200
+            h5_aid = r_h5up.json()["artifact_id"]
+            r_h5emb = client.get(f"/api/sessions/s_studio/embedding/{h5_aid}")
+            assert r_h5emb.status_code == 200
+            emb_body = r_h5emb.json()
+            assert emb_body["returned_rows"] == 6 and emb_body["x_col"] == "X_umap[0]"
+
             r_rev = client.post(
                 "/api/sessions/s_studio/reviews",
                 json={
@@ -500,6 +561,18 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 assert page.get_by_test_id("clinical-banner").inner_text() == (
                     "clinical_release_allowed=false"
                 )
+                page.get_by_text("aim_1").wait_for(timeout=10_000)
+
+                # Exercise Create Session + Propose Aim + Switch Back cleanly via UI controls
+                page.get_by_label("New Session ID").fill("s_pw_ui")
+                page.get_by_label("Title").fill("PW UI Session")
+                page.get_by_role("button", name="Create Session").click()
+                page.get_by_text("Created session s_pw_ui").wait_for(timeout=10_000)
+                page.get_by_label("Aim ID", exact=True).fill("aim_pw")
+                page.get_by_label("Research Question").fill("UI proposed offline aim?")
+                page.get_by_role("button", name="Propose Aim").click()
+                page.get_by_text("Proposed aim aim_pw in E0").wait_for(timeout=10_000)
+                page.get_by_label("Active Session").select_option("s_studio")
                 page.get_by_text("aim_1").wait_for(timeout=10_000)
 
                 # Switch to Volcano & Results tab: 30k-gene volcano <-> table linking + SVG/PDF/PNG

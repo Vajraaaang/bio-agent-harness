@@ -302,9 +302,7 @@ class ChunkedExpressionStore:
             yield from _iter_zarr_csr(self.path, self.layer, self.n_obs, self.n_vars, block_rows)
             return
         if self.format == "mtx":
-            mat = _read_mtx_csr(self.path, self.n_obs, self.n_vars)
-            for start in range(0, mat.shape[0], block_rows):
-                yield mat[start : start + block_rows]
+            yield from _iter_mtx_csr(self.path, self.n_obs, self.n_vars, block_rows)
             return
         # Stream tabular gene-by-sample in bounded column slices (block_rows samples per chunk).
         if self.format == "parquet":
@@ -359,22 +357,39 @@ def _iter_h5ad_csr(
                 vals = np.asarray(data[p0:p1])
                 yield sparse.csr_matrix((vals, cols, ptr - p0), shape=(end - start, n_vars))
         else:
-            # CSC matrix: convert in column chunks to bounded CSR slabs without extra dense RAM.
-            col_chunk = max(256, block_rows)
-            row_parts: list[list[sparse.csr_matrix]] = [[] for _ in range(0, n_obs, block_rows)]
-            for c0 in range(0, n_vars, col_chunk):
-                c1 = min(n_vars, c0 + col_chunk)
-                cptr = np.asarray(indptr[c0 : c1 + 1], dtype=np.int64)
-                p0, p1 = int(cptr[0]), int(cptr[-1])
-                cidx = np.asarray(indices[p0:p1], dtype=np.int32)
-                cdat = np.asarray(data[p0:p1])
-                slab_csr = sparse.csc_matrix(
-                    (cdat, cidx, cptr - p0), shape=(n_obs, c1 - c0)
-                ).tocsr()
-                for slab_i, r0 in enumerate(range(0, n_obs, block_rows)):
-                    row_parts[slab_i].append(slab_csr[r0 : min(n_obs, r0 + block_rows)])
-            for parts in row_parts:
-                yield sparse.hstack(parts, format="csr") if len(parts) > 1 else parts[0]
+            # CSC matrix: stream row slabs bounded in RAM without holding all slabs together.
+            col_chunk = max(256, min(block_rows, 4096))
+            for r0 in range(0, n_obs, block_rows):
+                r1 = min(n_obs, r0 + block_rows)
+                slab_rows: list[np.ndarray] = []
+                slab_cols: list[np.ndarray] = []
+                slab_vals: list[np.ndarray] = []
+                for c0 in range(0, n_vars, col_chunk):
+                    c1 = min(n_vars, c0 + col_chunk)
+                    cptr = np.asarray(indptr[c0 : c1 + 1], dtype=np.int64)
+                    p0, p1 = int(cptr[0]), int(cptr[-1])
+                    if p1 <= p0:
+                        continue
+                    cidx = np.asarray(indices[p0:p1], dtype=np.int32)
+                    mask = (cidx >= r0) & (cidx < r1)
+                    if not np.any(mask):
+                        continue
+                    counts = np.diff(cptr).astype(np.int64, copy=False)
+                    col_ids = np.repeat(np.arange(c0, c1, dtype=np.int32), counts)
+                    cdat = np.asarray(data[p0:p1])
+                    slab_rows.append(cidx[mask] - r0)
+                    slab_cols.append(col_ids[mask])
+                    slab_vals.append(cdat[mask])
+                if slab_vals:
+                    yield sparse.coo_matrix(
+                        (
+                            np.concatenate(slab_vals),
+                            (np.concatenate(slab_rows), np.concatenate(slab_cols)),
+                        ),
+                        shape=(r1 - r0, n_vars),
+                    ).tocsr()
+                else:
+                    yield sparse.csr_matrix((r1 - r0, n_vars), dtype=float)
 
 
 def _iter_zarr_csr(
@@ -414,13 +429,38 @@ def _iter_zarr_csr(
             vals = np.asarray(data[p0:p1])
             yield sparse.csr_matrix((vals, cols, ptr - p0), shape=(end - start, n_vars))
     else:
-        csc = sparse.csc_matrix(
-            (np.asarray(data[:]), np.asarray(indices[:]), np.asarray(indptr[:])),
-            shape=(n_obs, n_vars),
-        )
-        csr = csc.tocsr()
-        for start in range(0, n_obs, block_rows):
-            yield csr[start : start + block_rows]
+        col_chunk = max(256, min(block_rows, 4096))
+        for r0 in range(0, n_obs, block_rows):
+            r1 = min(n_obs, r0 + block_rows)
+            slab_rows: list[np.ndarray] = []
+            slab_cols: list[np.ndarray] = []
+            slab_vals: list[np.ndarray] = []
+            for c0 in range(0, n_vars, col_chunk):
+                c1 = min(n_vars, c0 + col_chunk)
+                cptr = np.asarray(indptr[c0 : c1 + 1], dtype=np.int64)
+                p0, p1 = int(cptr[0]), int(cptr[-1])
+                if p1 <= p0:
+                    continue
+                cidx = np.asarray(indices[p0:p1], dtype=np.int32)
+                mask = (cidx >= r0) & (cidx < r1)
+                if not np.any(mask):
+                    continue
+                counts = np.diff(cptr).astype(np.int64, copy=False)
+                col_ids = np.repeat(np.arange(c0, c1, dtype=np.int32), counts)
+                cdat = np.asarray(data[p0:p1])
+                slab_rows.append(cidx[mask] - r0)
+                slab_cols.append(col_ids[mask])
+                slab_vals.append(cdat[mask])
+            if slab_vals:
+                yield sparse.coo_matrix(
+                    (
+                        np.concatenate(slab_vals),
+                        (np.concatenate(slab_rows), np.concatenate(slab_cols)),
+                    ),
+                    shape=(r1 - r0, n_vars),
+                ).tocsr()
+            else:
+                yield sparse.csr_matrix((r1 - r0, n_vars), dtype=float)
 
 
 def _read_mtx_header_dims(mtx_path: Path) -> tuple[int, int]:
@@ -496,30 +536,34 @@ def _read_10x_tsv_col(path: Path, col: int) -> list[str]:
     return out
 
 
-def _read_mtx_csr(directory: Path, n_obs: int, n_vars: int) -> sparse.csr_matrix:
+def _iter_mtx_csr(
+    directory: Path, n_obs: int, n_vars: int, block_rows: int
+) -> Iterator[sparse.csr_matrix]:
     mtx, _, _ = _resolve_mtx_files(directory)
     opener = gzip.open if mtx.name.endswith(".gz") else open
-    rows: list[int] = []
-    cols: list[int] = []
-    vals: list[float] = []
-    with opener(mtx, "rt", encoding="utf-8") as handle:
-        header = handle.readline()
-        if not header.startswith("%%MatrixMarket"):
-            raise ValueError("Invalid MatrixMarket header")
-        dims_seen = False
-        for line in handle:
-            stripped = line.strip()
-            if not stripped or stripped.startswith("%"):
-                continue
-            parts = stripped.split()
-            if not dims_seen:
-                dims_seen = True
-                continue
-            # MatrixMarket 10x MTX is gene (row, 1-based) x barcode (col, 1-based)
-            g_idx = int(parts[0]) - 1
-            b_idx = int(parts[1]) - 1
-            val = float(parts[2])
-            rows.append(b_idx)
-            cols.append(g_idx)
-            vals.append(val)
-    return sparse.coo_matrix((vals, (rows, cols)), shape=(n_obs, n_vars)).tocsr()
+    for r0 in range(0, n_obs, block_rows):
+        r1 = min(n_obs, r0 + block_rows)
+        rows: list[int] = []
+        cols: list[int] = []
+        vals: list[float] = []
+        with opener(mtx, "rt", encoding="utf-8") as handle:
+            header = handle.readline()
+            if not header.startswith("%%MatrixMarket"):
+                raise ValueError("Invalid MatrixMarket header")
+            dims_seen = False
+            for line in handle:
+                stripped = line.strip()
+                if not stripped or stripped.startswith("%"):
+                    continue
+                if not dims_seen:
+                    dims_seen = True
+                    continue
+                parts = stripped.split()
+                # MatrixMarket 10x MTX is gene (row, 1-based) x barcode (col, 1-based)
+                b_idx = int(parts[1]) - 1
+                if r0 <= b_idx < r1:
+                    g_idx = int(parts[0]) - 1
+                    rows.append(b_idx - r0)
+                    cols.append(g_idx)
+                    vals.append(float(parts[2]))
+        yield sparse.coo_matrix((vals, (rows, cols)), shape=(r1 - r0, n_vars)).tocsr()

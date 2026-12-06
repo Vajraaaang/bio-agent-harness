@@ -11,14 +11,12 @@ BIO_DIR = Path(__file__).resolve().parent
 
 
 def collect_bio_source_snapshot() -> dict[str, Any]:
-    """Hash every kernel Python file and every R driver under src/devharness/bio/ dynamically."""
+    """Hash every live Python kernel module under src/devharness/bio/kernels/ dynamically."""
     files: dict[str, str] = {}
-    for sub in ("kernels", "r"):
-        base = BIO_DIR / sub
-        if not base.exists():
-            continue
-        for path in sorted(base.rglob("*")):
-            if path.is_file() and path.suffix in {".py", ".R"}:
+    base = BIO_DIR / "kernels"
+    if base.exists():
+        for path in sorted(base.rglob("*.py")):
+            if path.is_file():
                 rel = path.relative_to(BIO_DIR).as_posix()
                 files[rel] = sha256_file(path)
     return {

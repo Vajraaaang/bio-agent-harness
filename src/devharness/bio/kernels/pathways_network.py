@@ -54,6 +54,8 @@ def pathway_ulm_activity(
     stats_vector: np.ndarray,
     gene_ids: Sequence[str],
     regulon_weights: Mapping[str, Mapping[str, float]],
+    *,
+    min_set_size: int = 3,
 ) -> list[dict[str, Any]]:
     """Univariate/multivariate linear pathway activity using QR/SVD and Student-t calibration."""
     y = np.asarray(stats_vector, dtype=float)
@@ -72,7 +74,7 @@ def pathway_ulm_activity(
         for g, weight in weights_map.items():
             if g in gene_idx:
                 w[gene_idx[g]] = float(weight)
-        if np.count_nonzero(w) < 3 or np.ptp(w) == 0.0:
+        if np.count_nonzero(w) < max(1, int(min_set_size)) or np.ptp(w) == 0.0:
             continue
         x = np.column_stack((np.ones(n, dtype=float), w))
         # Use QR / lstsq rather than unstable normal-equation matrix inversion inv(X.T @ X).

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from devharness.custody.canonical import canonical_json_str
-from devharness.custody.policy import WorkspaceMode, init_workspace_policy
+from devharness.custody.policy import WorkspaceMode, init_workspace_policy, load_workspace_policy
 
 
 def configure_codex_workspace(
@@ -21,7 +21,16 @@ def configure_codex_workspace(
     """Initialize workspace policy and emit Codex MCP server configuration."""
     ws = Path(workspace).resolve()
     ws.mkdir(mode=0o700, parents=True, exist_ok=True)
-    policy = init_workspace_policy(ws, mode)
+    policy_file = ws / ".devharness-policy.json"
+    if policy_file.exists():
+        policy = load_workspace_policy(ws)
+        if policy.workspace_mode != mode:
+            raise PermissionError(
+                f"Existing workspace policy is {policy.workspace_mode!r}, "
+                f"cannot reconfigure to {mode!r}"
+            )
+    else:
+        policy = init_workspace_policy(ws, mode)
     mcp_cfg: dict[str, Any] = {
         "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
         "mcpServers": (

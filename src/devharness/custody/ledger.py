@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sqlite3
 import stat
 import uuid
@@ -23,6 +24,7 @@ from devharness.custody.fs import canonical_workspace_path
 GENESIS_SHA256 = sha256_bytes(b"devharness.ledger.v2.genesis")
 SCHEMA_VERSION = "devharness.ledger/2"
 MIN_SQLITE_VERSION = (3, 51, 3)
+SAFE_ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 _DDL_STATEMENTS: tuple[str, ...] = (
     """
@@ -346,6 +348,26 @@ class CustodyLedger:
                 "WHEN OLD.status IN ('completed', 'failed', 'cancelled') "
                 "BEGIN SELECT RAISE(ABORT, 'terminal run is immutable'); END"
             )
+            conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS critic_reviews_no_delete "
+                "BEFORE DELETE ON critic_reviews "
+                "BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END"
+            )
+            conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS critic_reviews_monotonic_stale "
+                "BEFORE UPDATE ON critic_reviews "
+                "WHEN NOT (OLD.stale = 0 AND NEW.stale = 1 "
+                "AND NEW.review_id = OLD.review_id "
+                "AND NEW.session_id = OLD.session_id "
+                "AND NEW.aim_id = OLD.aim_id "
+                "AND NEW.run_id IS OLD.run_id "
+                "AND NEW.verdict = OLD.verdict "
+                "AND NEW.claim_tier = OLD.claim_tier "
+                "AND NEW.report_json = OLD.report_json "
+                "AND NEW.report_sha256 = OLD.report_sha256 "
+                "AND NEW.created_at = OLD.created_at) "
+                "BEGIN SELECT RAISE(ABORT, 'critic_reviews immutable except stale 0->1'); END"
+            )
             row = conn.execute(
                 "SELECT ledger_id, workspace_mode FROM ledger_meta WHERE singleton = 1"
             ).fetchone()
@@ -459,7 +481,12 @@ class CustodyLedger:
     def _verify_triggers_and_meta(self, conn: sqlite3.Connection) -> None:
         expected_triggers = {
             f"{tbl}_no_{act.lower()}" for tbl in _IMMUTABLE_TABLES for act in ("UPDATE", "DELETE")
-        } | {"runs_no_delete", "runs_no_update_terminal"}
+        } | {
+            "runs_no_delete",
+            "runs_no_update_terminal",
+            "critic_reviews_no_delete",
+            "critic_reviews_monotonic_stale",
+        }
         trig_rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
         present = {str(r["name"]) for r in trig_rows}
         missing = sorted(expected_triggers - present)
@@ -470,6 +497,31 @@ class CustodyLedger:
         ).fetchone()
         if meta is None or int(meta["clinical_release_allowed"]) != 0:
             raise ValueError("ledger_meta clinical_release_allowed invariant violated")
+
+    @staticmethod
+    def _verify_critic_and_run_integrity(
+        review_rows: list[sqlite3.Row], run_rows: list[sqlite3.Row]
+    ) -> None:
+        for cr in review_rows:
+            parsed_rep = parse_strict_json(str(cr["report_json"]))
+            if (
+                not isinstance(parsed_rep, dict)
+                or parsed_rep.get("clinical_release_allowed") is not False
+            ):
+                raise ValueError(
+                    f"Critic review clinical_release_allowed violated: {cr['review_id']}"
+                )
+            if sha256_json(parsed_rep) != str(cr["report_sha256"]):
+                raise ValueError(f"Critic review tamper detected for review_id={cr['review_id']}")
+        for rr in run_rows:
+            if int(rr["clinical_release_allowed"]) != 0:
+                raise ValueError(f"Run clinical_release_allowed violated: {rr['run_id']}")
+            if rr["receipt_json"] is not None or rr["receipt_sha256"] is not None:
+                if rr["receipt_json"] is None or rr["receipt_sha256"] is None:
+                    raise ValueError(f"Incomplete run receipt fields for run_id={rr['run_id']}")
+                parsed_rec = parse_strict_json(str(rr["receipt_json"]))
+                if sha256_json(parsed_rec) != str(rr["receipt_sha256"]):
+                    raise ValueError(f"Run receipt tamper detected for run_id={rr['run_id']}")
 
     def verify_chain(self) -> tuple[bool, int, str]:
         """Verify immutability triggers, event chain, plans digests, and approvals links."""
@@ -486,6 +538,12 @@ class CustodyLedger:
             ).fetchall()
             app_rows = conn.execute(
                 "SELECT approval_id, plan_id, plan_sha256 FROM approvals"
+            ).fetchall()
+            review_rows = conn.execute(
+                "SELECT review_id, report_json, report_sha256 FROM critic_reviews"
+            ).fetchall()
+            run_rows = conn.execute(
+                "SELECT run_id, receipt_json, receipt_sha256, clinical_release_allowed FROM runs"
             ).fetchall()
         finally:
             conn.close()
@@ -528,6 +586,7 @@ class CustodyLedger:
                 raise ValueError(f"Event digest tamper detected at seq={row['seq']}")
             expected_prev = expected_event_sha
             expected_seq += 1
+        self._verify_critic_and_run_integrity(review_rows, run_rows)
         return True, len(rows), expected_prev
 
     def add_private_identifiers(self, identifiers: list[str]) -> int:
@@ -671,6 +730,8 @@ class CustodyLedger:
         parents: tuple[tuple[str, str], ...] = (),
     ) -> dict[str, Any]:
         """Register an artifact and enforce sticky ancestry tainting."""
+        if not SAFE_ARTIFACT_ID_RE.fullmatch(artifact_id):
+            raise PermissionError(f"Invalid artifact_id format: {artifact_id!r}")
         now = utc_now_iso()
         with self.transaction() as conn:
             sticky_count = bool(count_1_verified) and not bool(tainted_noncount)

@@ -13,14 +13,15 @@ kernel-enforced `/outputs` `tmpfs` quota.
 ## Commands
 
 ```bash
-# Inspect available Docker / rootless Podman / Apptainer engines
+# Inspect available Docker / rootless Podman engines
 devharness runtime probe
 
-# Pull digest-pinned images
-devharness runtime pull --engine docker --image python-science
-devharness runtime pull --engine docker --image r-bioconductor
-
-# Or rebuild locally from digest-pinned multi-arch lockfiles
+# Build locally from digest-pinned multi-arch lockfiles (required while digest_status = local_build_required)
 devharness runtime build --engine docker --image python-science
+devharness runtime build --engine docker --image r-bioconductor
 devharness runtime verify --engine docker --image python-science
+devharness runtime verify --engine docker --image r-bioconductor
+
+# Once published with immutable @sha256 manifest digests, images can also be pulled:
+# devharness runtime pull --engine docker --image python-science
 ```

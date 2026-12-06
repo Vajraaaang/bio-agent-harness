@@ -34,6 +34,7 @@ jobs:
           print(f'Studio initial shell gzipped bytes: {gz_total}')
           assert gz_total < 350 * 1024
           "
+          git diff --exit-code src/devharness/interfaces/studio_static
 
   tier1-python-and-browser:
     needs: studio-web
@@ -50,17 +51,20 @@ jobs:
       - name: Install Python 3.13 & dev environment
         run: uv sync --extra dev --python 3.13
       - name: Ruff format check
-        run: uv run ruff format --check src tests evals examples
+        run: uv run ruff format --check src tests evals examples integrations/codex/devharness/scripts
       - name: Ruff lint
-        run: uv run ruff check src tests evals examples
+        run: uv run ruff check src tests evals examples integrations/codex/devharness/scripts
       - name: Mypy strict check (100% src + tests + evals + examples)
-        run: uv run mypy --strict src/devharness tests evals examples
+        run: uv run mypy --strict src/devharness tests evals examples integrations/codex/devharness/scripts
       - name: Run Tier 1 pytest (0 unexpected skips)
-        run: uv run pytest -m "not oci and not browser" -W error::RuntimeWarning -q
+        run: |
+          uv run pytest -m "not oci and not browser" -W error::RuntimeWarning --junitxml=/tmp/tier1-junit.xml -q
+          python3 -c "import xml.etree.ElementTree as ET; r = ET.parse('/tmp/tier1-junit.xml').getroot(); s = sum(int(ts.attrib.get('skipped', 0)) for ts in r.iter('testsuite')); assert s == 0, f'Unexpected skips: {s}'"
       - name: Install Chromium & run Studio Playwright browser E2E
         run: |
           uv run playwright install chromium
-          uv run pytest -m browser -W error::RuntimeWarning -q
+          uv run pytest -m browser -W error::RuntimeWarning --junitxml=/tmp/browser-junit.xml -q
+          python3 -c "import xml.etree.ElementTree as ET; r = ET.parse('/tmp/browser-junit.xml').getroot(); s = sum(int(ts.attrib.get('skipped', 0)) for ts in r.iter('testsuite')); assert s == 0, f'Unexpected skips: {s}'"
       - name: Run independent evals suite
         run: uv run python -c "from evals.runner import run_eval_suite; sc = run_eval_suite(); print(sc.model_dump_json()); assert sc.passed"
       - name: Verify wheel isolation and packaged assets

@@ -8,7 +8,7 @@ version = "2.0.0.dev0"
 description = "Review-gated MCP control plane, epistemic custody ledger, and Companion Research Studio for trustworthy AI-assisted RNA-seq"
 readme = "README.md"
 requires-python = ">=3.13"
-license = {text = "MIT"}
+license = "MIT"
 dependencies = [
   "numpy>=2.0,<3",
   "pandas>=2.2,<3",
@@ -54,7 +54,7 @@ include = ["devharness*"]
 
 [tool.setuptools.package-data]
 "devharness" = ["py.typed"]
-"devharness.bio" = ["r/*.R", "calibration/*.json"]
+"devharness.bio" = ["calibration/*.json"]
 "devharness.runtime" = ["seccomp/*.json", "images.lock.json"]
 "devharness.interfaces" = ["studio_static/*", "studio_static/**/*"]
 
@@ -85,8 +85,6 @@ module = [
   "matplotlib.*",
   "nacl",
   "nacl.*",
-  "numcodecs",
-  "numcodecs.*",
   "pandas",
   "pandas.*",
   "pyarrow",
@@ -99,8 +97,6 @@ module = [
   "shapely.*",
   "sklearn",
   "sklearn.*",
-  "statsmodels",
-  "statsmodels.*",
   "zarr",
   "zarr.*",
 ]

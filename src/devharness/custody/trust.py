@@ -51,6 +51,27 @@ TRUST_DIRNAME = ".devharness-trust"
 TRUST_FILENAME = "signers.json"
 
 SignerRole = Literal["author", "reviewer", "operator", "calibrator"]
+ACCEPTABLE_ROLE_PAIRS: tuple[frozenset[str], ...] = (
+    frozenset({"author", "reviewer"}),
+    frozenset({"author", "operator"}),
+    frozenset({"operator", "reviewer"}),
+)
+
+
+def has_valid_dual_approval_pair(rows: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True iff an existential pair has distinct subjects, distinct keys, and valid roles."""
+    for i, r1 in enumerate(rows):
+        s1 = str(r1["signer_id"])
+        k1 = str(r1["public_key_sha256"])
+        role1 = str(r1["role"])
+        for r2 in rows[i + 1 :]:
+            if (
+                s1 != str(r2["signer_id"])
+                and k1 != str(r2["public_key_sha256"])
+                and frozenset({role1, str(r2["role"])}) in ACCEPTABLE_ROLE_PAIRS
+            ):
+                return True
+    return False
 
 
 def validate_public_point(raw: bytes) -> None:

@@ -1,4 +1,5 @@
-# The image build and acceptance run verify required R packages offline.
+# The image build and acceptance run verify python3 and required R packages offline.
+stopifnot(nzchar(Sys.which("python3")))
 .libPaths(c("/opt/exploratory/R", .libPaths()))
 lock <- jsonlite::fromJSON("/opt/exploratory/r-package-lock.json", simplifyVector = FALSE)
 packages <- names(lock$required_packages)

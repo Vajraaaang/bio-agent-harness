@@ -80,7 +80,13 @@ def run_scrna_ccc(
         for row_i in range(n_rows):
             d = unit_slice[row_i]
             ct = ct_slice[row_i]
-            donor_cond[d] = cond_slice[row_i]
+            cond_val = cond_slice[row_i]
+            if d in donor_cond and donor_cond[d] != cond_val:
+                raise ValueError(
+                    f"Biological unit {d!r} spans conflicting conditions "
+                    f"({donor_cond[d]!r} vs {cond_val!r})"
+                )
+            donor_cond[d] = cond_val
             key = (d, ct)
             if key not in sums:
                 sums[key] = np.zeros(len(relevant_genes), dtype=float)

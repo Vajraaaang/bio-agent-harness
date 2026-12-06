@@ -14,6 +14,8 @@ import pyarrow.parquet as pq
 
 matplotlib.use("Agg")
 from matplotlib.figure import Figure  # noqa: E402
+from matplotlib.image import imread  # noqa: E402
+from matplotlib.transforms import Affine2D  # noqa: E402
 
 from devharness.bio.viz.palettes import (  # noqa: E402
     OKABE_ITO,
@@ -59,7 +61,7 @@ def _load_plot_dataframe(
     spec: PlotSpecV2,
     data: Path | pd.DataFrame | None,
     *,
-    verify_data_sha256: bool = False,
+    verify_data_sha256: bool = True,
 ) -> pd.DataFrame:
     if isinstance(data, pd.DataFrame):
         return data
@@ -100,8 +102,47 @@ def _pick_col(df: pd.DataFrame, preferred: str | None, fallbacks: tuple[str, ...
     return str(df.columns[0])
 
 
-def _render_volcano_or_scatter(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
+def _render_spatial_underlay(ax: Any, spec: PlotSpecV2, spatial_image_path: Path | None) -> None:
+    if spec.spatial_image is None:
+        return
+    if spatial_image_path is None:
+        raise ValueError("PlotSpecV2.spatial_image requires spatial_image_path")
+    img_path = Path(spatial_image_path)
+    actual_sha = sha256_file(img_path)
+    if actual_sha != spec.spatial_image.image_sha256:
+        raise ValueError(
+            f"Spatial image SHA-256 mismatch for {img_path}: "
+            f"expected {spec.spatial_image.image_sha256}, got {actual_sha}"
+        )
+    arr = imread(str(img_path))
+    a, b, c, d, e, f = spec.spatial_image.pixel_to_data
+    w = float(spec.spatial_image.width)
+    h = float(spec.spatial_image.height)
+    tx = Affine2D.from_values(a, d, b, e, c, f) + ax.transData
+    im = ax.imshow(arr, origin="upper", extent=(0.0, w, 0.0, h), alpha=0.65, zorder=0)
+    im.set_transform(tx)
+    corners = np.array(
+        [
+            [c, f],
+            [a * w + c, d * w + f],
+            [b * h + c, e * h + f],
+            [a * w + b * h + c, d * w + e * h + f],
+        ],
+        dtype=float,
+    )
+    ax.update_datalim(corners)
+
+
+def _render_volcano_or_scatter(
+    fig: Figure,
+    spec: PlotSpecV2,
+    df: pd.DataFrame,
+    *,
+    spatial_image_path: Path | None = None,
+) -> None:
     ax = fig.add_subplot(111)
+    if spec.chart_type == "spatial_scatter":
+        _render_spatial_underlay(ax, spec, spatial_image_path)
     if spec.chart_type == "ma":
         x_col = _pick_col(df, spec.x_field, ("base_mean", "mean_expr", "mean", "ave_expr"))
         y_col = _pick_col(df, spec.y_field, ("effect", "log2FoldChange", "logfc"))
@@ -129,7 +170,7 @@ def _render_volcano_or_scatter(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) 
 
     if spec.color_field and spec.color_field in df.columns:
         c_series = df.loc[mask, spec.color_field]
-        if pd.api.types.is_numeric_dtype(c_series):
+        if pd.api.types.is_numeric_dtype(c_series) and not pd.api.types.is_bool_dtype(c_series):
             c_vals = pd.to_numeric(c_series, errors="coerce").to_numpy(dtype=float)
             pal = resolve_palette_name(spec.palette if spec.palette != "OkabeIto" else "viridis")
             cmap = matplotlib_colormap(pal)
@@ -240,8 +281,9 @@ def _render_dotplot(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
 
 def _render_heatmap(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
     ax = fig.add_subplot(111)
-    feat_col = spec.feature_field or (
-        "feature" if "feature" in df.columns else ("gene" if "gene" in df.columns else None)
+    feat_col = spec.feature_field or next(
+        (c for c in ("feature_id", "feature", "gene", "gene_symbol") if c in df.columns),
+        None,
     )
     grp_col = spec.group_field or ("group" if "group" in df.columns else None)
     val_col = spec.color_field or spec.y_field or spec.x_field
@@ -257,7 +299,7 @@ def _render_heatmap(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
         if not num_cols:
             raise ValueError("Heatmap requires numeric columns or (feature, group, value) rows")
         label_col = next(
-            (c for c in ("feature", "gene", "gene_symbol", "id") if c in df.columns),
+            (c for c in ("feature_id", "feature", "gene", "gene_symbol", "id") if c in df.columns),
             None,
         )
         row_labels = (
@@ -293,7 +335,7 @@ def _render_forest_ci(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
     label_col = _pick_col(
         df,
         spec.y_field or spec.feature_field or spec.group_field,
-        ("label", "feature", "gene", "group", "contrast"),
+        ("feature_id", "label", "feature", "gene", "group", "contrast"),
     )
     est_col = _pick_col(df, spec.x_field, ("effect", "estimate", "log2FoldChange", "mean"))
     est = pd.to_numeric(df[est_col], errors="coerce").to_numpy(dtype=float)
@@ -361,12 +403,15 @@ def export_publication_figure(
     fmt: ExportFormat = "png",
     data: Path | pd.DataFrame | None = None,
     dpi: int = 300,
-    verify_data_sha256: bool = False,
+    verify_data_sha256: bool = True,
+    spatial_image_path: Path | None = None,
 ) -> dict[str, Any]:
     """Export a deterministic SVG/PDF/PNG figure with compact SHA-256 provenance sidecar."""
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     df = _load_plot_dataframe(spec, data, verify_data_sha256=verify_data_sha256)
+    if spec.spatial_image is not None and spec.chart_type != "spatial_scatter":
+        raise ValueError("spatial_image requires chart_type='spatial_scatter'")
 
     with _EXPORT_LOCK, matplotlib.rc_context():
         _configure_axes_rc(spec.plot_id)
@@ -377,7 +422,7 @@ def export_publication_figure(
             ax = fig.add_subplot(111)
             ax.text(0.5, 0.5, "No plot rows available", ha="center", va="center")
         elif spec.chart_type in ("volcano", "ma", "umap_scatter", "spatial_scatter"):
-            _render_volcano_or_scatter(fig, spec, df)
+            _render_volcano_or_scatter(fig, spec, df, spatial_image_path=spatial_image_path)
         elif spec.chart_type == "dotplot":
             _render_dotplot(fig, spec, df)
         elif spec.chart_type == "heatmap":
@@ -410,6 +455,7 @@ def export_publication_figure(
         "figure_sha256": fig_sha,
         "spec_sha256": sha256_json(spec.model_dump(mode="json", exclude={"inline_rows"})),
         "data_artifact_sha256": spec.data_artifact_sha256,
+        "spatial_image_sha256": spec.spatial_image.image_sha256 if spec.spatial_image else None,
         "epistemic_header": spec.epistemic_header.model_dump(mode="json"),
         "clinical_release_allowed": False,
     }

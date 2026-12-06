@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import io
+import os
 import shutil
 import subprocess
+import tarfile
 import tempfile
+import threading
 import uuid
 from collections.abc import Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from devharness.custody.canonical import FrozenContract, NonemptyText, parse_strict_json
@@ -34,6 +40,30 @@ REQUIRED_SECCOMP_DENIED_SYSCALLS: frozenset[str] = frozenset(
         "unshare",
         "userfaultfd",
     }
+)
+_FORBIDDEN_ALLOWED_SYSCALLS: frozenset[str] = frozenset({"memfd_create", "execveat"})
+_ALLOWED_NS_MODES: frozenset[str] = frozenset({"", "private", "shareable"})
+_MAX_HARVEST_BYTES = 64 * 1024 * 1024
+
+_HARVEST_WRAPPER = (
+    "import base64,io,os,subprocess,sys,tarfile\n"
+    "marker,limit=sys.argv[1],int(sys.argv[2])\n"
+    "proc=subprocess.run(sys.argv[3:])\n"
+    "if proc.returncode==0:\n"
+    " buf=io.BytesIO();tot=0\n"
+    " with tarfile.open(fileobj=buf,mode='w:gz') as tf:\n"
+    "  for dp,_,fns in sorted(os.walk('/outputs',followlinks=False)):\n"
+    "   for fn in sorted(fns):\n"
+    "    p=os.path.join(dp,fn)\n"
+    "    if os.path.islink(p) or not os.path.isfile(p): continue\n"
+    "    sz=os.path.getsize(p);tot+=sz\n"
+    "    if tot>limit: raise RuntimeError('outputs exceed limit')\n"
+    "    tf.add(p,arcname=os.path.relpath(p,'/outputs'),recursive=False)\n"
+    " sys.stdout.flush();sys.stderr.flush()\n"
+    " b64=base64.b64encode(buf.getvalue()).decode('ascii')\n"
+    " sys.stdout.write('\\n'+marker+':BEGIN\\n'+b64+'\\n'+marker+':END\\n')\n"
+    " sys.stdout.flush()\n"
+    "sys.exit(proc.returncode)\n"
 )
 
 
@@ -98,6 +128,7 @@ def verify_seccomp_profile(profile_path: Path = DEFAULT_SECCOMP_PROFILE) -> dict
         )
     allowed: set[str] = set()
     denied: set[str] = set()
+    errno_map: dict[str, Any] = {}
     for entry in parsed.get("syscalls", []):
         if not isinstance(entry, dict):
             continue
@@ -107,12 +138,16 @@ def verify_seccomp_profile(profile_path: Path = DEFAULT_SECCOMP_PROFILE) -> dict
             allowed.update(names)
         elif act in {"SCMP_ACT_ERRNO", "SCMP_ACT_KILL", "SCMP_ACT_KILL_PROCESS"}:
             denied.update(names)
-    leaked = sorted(REQUIRED_SECCOMP_DENIED_SYSCALLS & allowed)
+            for name in names:
+                errno_map[name] = (act, entry.get("errnoRet"))
+    leaked = sorted((REQUIRED_SECCOMP_DENIED_SYSCALLS | _FORBIDDEN_ALLOWED_SYSCALLS) & allowed)
     if leaked:
         raise OciIsolationError(f"Seccomp profile allows forbidden syscalls: {leaked}")
     missing = sorted(REQUIRED_SECCOMP_DENIED_SYSCALLS - denied)
     if missing:
         raise OciIsolationError(f"Seccomp profile missing mandatory denied syscalls: {missing}")
+    if errno_map.get("clone3") != ("SCMP_ACT_ERRNO", 38):
+        raise OciIsolationError("Seccomp profile must return ENOSYS (38) on clone3")
     return parsed
 
 
@@ -123,8 +158,9 @@ def build_create_command(
     spec: OciExecutionSpec,
     container_name: str,
     seccomp_path: Path,
+    harvest_marker: str | None = None,
 ) -> list[str]:
-    """Build hardened OCI create/exec arguments with kernel-enforced /outputs quota."""
+    """Build hardened OCI create/exec arguments with kernel-enforced /outputs and /tmp quotas."""
     if spec.output_quota_mb <= 0 or spec.output_quota_mb > 8192:
         raise OciIsolationError("output_quota_mb must be between 1 and 8192")
     if spec.uid <= 0 or spec.gid <= 0:
@@ -138,7 +174,9 @@ def build_create_command(
             "Apptainer backend disabled until pre-start seccomp/inspect parity is verified"
         )
 
-    tmpfs_spec = f"/outputs:rw,noexec,nosuid,nodev,size={spec.output_quota_mb}m"
+    outputs_tmpfs = f"/outputs:rw,noexec,nosuid,nodev,size={spec.output_quota_mb}m"
+    scratch_tmpfs = "/tmp:rw,noexec,nosuid,nodev,size=64m"
+    merged_env = {"TMPDIR": "/tmp", "MPLCONFIGDIR": "/tmp", **spec.env}
     cmd = [
         binary,
         "create",
@@ -158,16 +196,39 @@ def build_create_command(
         "--cpus",
         str(spec.cpus),
         "--tmpfs",
-        tmpfs_spec,
+        outputs_tmpfs,
+        "--tmpfs",
+        scratch_tmpfs,
         "--workdir",
         "/outputs",
     ]
     if spec.input_dir is not None:
         cmd.extend(["--mount", f"type=bind,src={spec.input_dir},dst=/inputs,readonly"])
-    for key, val in sorted(spec.env.items()):
+    for key, val in sorted(merged_env.items()):
         cmd.extend(["-e", f"{key}={val}"])
-    cmd.extend([spec.image_ref, *spec.command])
+    if harvest_marker is not None and spec.output_dir is not None:
+        limit_bytes = min(int(spec.output_quota_mb) * 1024 * 1024, _MAX_HARVEST_BYTES)
+        cmd.extend(
+            [
+                spec.image_ref,
+                "python3",
+                "-c",
+                _HARVEST_WRAPPER,
+                harvest_marker,
+                str(limit_bytes),
+                *spec.command,
+            ]
+        )
+    else:
+        cmd.extend([spec.image_ref, *spec.command])
     return cmd
+
+
+def _verify_tmpfs_flags(mount_opts: str, *, path: str, required: tuple[str, ...]) -> None:
+    tokens = {tok.strip().lower() for tok in mount_opts.split(",") if tok.strip()}
+    for req_flag in required:
+        if req_flag not in tokens:
+            raise OciIsolationError(f"{path} tmpfs missing {req_flag!r}: {mount_opts!r}")
 
 
 def _verify_inspect_tmpfs_and_mounts(
@@ -177,64 +238,106 @@ def _verify_inspect_tmpfs_and_mounts(
     expected_quota_mb: int,
 ) -> tuple[str, bool]:
     tmpfs_map = host_cfg.get("Tmpfs")
-    outputs_opts = str(tmpfs_map.get("/outputs") or "") if isinstance(tmpfs_map, Mapping) else ""
+    if not isinstance(tmpfs_map, Mapping):
+        raise OciIsolationError("Missing kernel-enforced /outputs tmpfs mount")
+    unknown_tmpfs = set(str(k) for k in tmpfs_map) - {"/outputs", "/tmp"}
+    if unknown_tmpfs:
+        raise OciIsolationError(f"Unexpected tmpfs mount destinations: {sorted(unknown_tmpfs)}")
+    outputs_opts = str(tmpfs_map.get("/outputs") or "")
     if not outputs_opts:
         raise OciIsolationError("Missing kernel-enforced /outputs tmpfs mount")
-    tokens = {tok.strip().lower() for tok in outputs_opts.split(",") if tok.strip()}
-    expected_size = f"size={expected_quota_mb}m"
-    for req_flag in ("rw", "noexec", "nosuid", "nodev", expected_size):
-        if req_flag not in tokens:
-            raise OciIsolationError(f"/outputs tmpfs missing {req_flag!r}: {outputs_opts!r}")
+    _verify_tmpfs_flags(
+        outputs_opts,
+        path="/outputs",
+        required=("rw", "noexec", "nosuid", "nodev", f"size={expected_quota_mb}m"),
+    )
+    if "/tmp" in tmpfs_map:
+        _verify_tmpfs_flags(
+            str(tmpfs_map["/tmp"] or ""),
+            path="/tmp",
+            required=("rw", "noexec", "nosuid", "nodev"),
+        )
     if isinstance(mounts, Sequence):
         for m in mounts:
             if not isinstance(m, dict):
                 continue
             m_type = str(m.get("Type") or "").lower()
-            if m_type == "tmpfs" and str(m.get("Destination") or "") == "/outputs":
+            dest = str(m.get("Destination") or "")
+            if m_type == "tmpfs" and dest in {"/outputs", "/tmp"}:
                 continue
             if bool(m.get("RW", True)):
-                raise OciIsolationError(f"Writable bind mount forbidden: {m.get('Destination')}")
+                raise OciIsolationError(f"Writable bind mount forbidden: {dest}")
     return outputs_opts, True
 
 
 def _verify_security_opts(host_cfg: Mapping[str, Any]) -> tuple[str, ...]:
-    sec_opts = tuple(str(o) for o in (host_cfg.get("SecurityOpt") or []))
-    if any("no-new-privileges:false" in o.lower() for o in sec_opts):
-        raise OciIsolationError(f"no-new-privileges disabled in SecurityOpt: {sec_opts}")
+    raw_opts = host_cfg.get("SecurityOpt")
+    if not isinstance(raw_opts, Sequence) or isinstance(raw_opts, (str, bytes)):
+        raise OciIsolationError("Container inspect SecurityOpt must be a non-empty list")
+    sec_opts = tuple(str(o) for o in raw_opts)
+    for opt in sec_opts:
+        low = opt.strip().lower()
+        if "no-new-privileges:false" in low or "no-new-privileges=false" in low:
+            raise OciIsolationError(f"no-new-privileges disabled in SecurityOpt: {sec_opts}")
+        if "seccomp=unconfined" in low or "seccomp:unconfined" in low:
+            raise OciIsolationError(f"seccomp=unconfined forbidden in SecurityOpt: {sec_opts}")
     if not any(
-        o.strip().lower() in {"no-new-privileges", "no-new-privileges:true"} for o in sec_opts
-    ):
-        raise OciIsolationError(f"Missing no-new-privileges:true in SecurityOpt: {sec_opts}")
-    if any(
-        "seccomp=unconfined" in o.lower() or "seccomp:unconfined" in o.lower() for o in sec_opts
-    ):
-        raise OciIsolationError(f"seccomp=unconfined forbidden in SecurityOpt: {sec_opts}")
-    if not any(
-        (o.startswith("seccomp=") or o.startswith("seccomp:")) and not o.endswith("unconfined")
+        o.strip().lower()
+        in {"no-new-privileges", "no-new-privileges:true", "no-new-privileges=true"}
         for o in sec_opts
     ):
+        raise OciIsolationError(f"Missing no-new-privileges:true in SecurityOpt: {sec_opts}")
+    has_seccomp = False
+    for opt in sec_opts:
+        stripped = opt.strip()
+        for prefix in ("seccomp=", "seccomp:"):
+            if stripped.lower().startswith(prefix):
+                val = stripped[len(prefix) :].strip()
+                if not val or val.lower() == "unconfined":
+                    raise OciIsolationError(f"Invalid empty or unconfined seccomp: {sec_opts}")
+                has_seccomp = True
+    if not has_seccomp:
         raise OciIsolationError(f"Missing seccomp profile in SecurityOpt: {sec_opts}")
     return sec_opts
+
+
+def _require_pos_int(host_cfg: Mapping[str, Any], key: str) -> int:
+    val = host_cfg.get(key)
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        raise OciIsolationError(f"Container {key} limit must be a positive integer, got {val!r}")
+    return val
+
+
+def _verify_namespaces_and_devices(host_cfg: Mapping[str, Any]) -> None:
+    if host_cfg.get("CapAdd"):
+        raise OciIsolationError(f"Container CapAdd is forbidden: {host_cfg.get('CapAdd')}")
+    if [d for d in (host_cfg.get("Devices") or []) if d]:
+        raise OciIsolationError("Host device passthrough forbidden")
+    if [d for d in (host_cfg.get("DeviceRequests") or []) if d]:
+        raise OciIsolationError("Host DeviceRequests passthrough forbidden")
+    for ns_key in ("PidMode", "IpcMode", "UTSMode", "CgroupnsMode"):
+        ns_val = str(host_cfg.get(ns_key) or "").strip().lower()
+        if ns_val not in _ALLOWED_NS_MODES:
+            raise OciIsolationError(f"Forbidden {ns_key}={ns_val!r} namespace mode")
+    binds = host_cfg.get("Binds") or []
+    if isinstance(binds, Sequence) and not isinstance(binds, (str, bytes)):
+        for bind in binds:
+            b_str = str(bind)
+            parts = b_str.split(":")
+            if len(parts) < 3 or parts[-1].lower() != "ro":
+                raise OciIsolationError(f"Writable HostConfig.Binds spec forbidden: {b_str!r}")
 
 
 def _verify_resource_and_user_limits(
     record: Mapping[str, Any], host_cfg: Mapping[str, Any], *, expected_user: str | None
 ) -> None:
-    if host_cfg.get("CapAdd"):
-        raise OciIsolationError(f"Container CapAdd is forbidden: {host_cfg.get('CapAdd')}")
-    if [d for d in (host_cfg.get("Devices") or []) if d]:
-        raise OciIsolationError("Host device passthrough forbidden")
-    for ns_key in ("PidMode", "IpcMode", "UTSMode"):
-        if str(host_cfg.get(ns_key) or "").lower() == "host":
-            raise OciIsolationError(f"Host {ns_key} sharing is forbidden")
-    mem_val = host_cfg.get("Memory")
-    if isinstance(mem_val, (int, float)) and mem_val <= 0 and "Memory" in host_cfg:
-        raise OciIsolationError("Container Memory limit must be > 0 when present")
-    pids_val = host_cfg.get("PidsLimit")
-    if isinstance(pids_val, int) and pids_val <= 0 and "PidsLimit" in host_cfg:
-        raise OciIsolationError("Container PidsLimit must be > 0 when present")
+    _verify_namespaces_and_devices(host_cfg)
+    _require_pos_int(host_cfg, "Memory")
+    _require_pos_int(host_cfg, "PidsLimit")
     cfg = record.get("Config")
-    if isinstance(cfg, dict) and expected_user is not None:
+    if not isinstance(cfg, Mapping):
+        raise OciIsolationError("Container inspect missing Config")
+    if expected_user is not None:
         actual_user = str(cfg.get("User") or "").strip()
         if actual_user in {"", "0", "0:0", "root"} or (
             actual_user != expected_user and ":" in expected_user
@@ -263,13 +366,21 @@ def verify_container_inspect_payload(
     if network_mode != "none":
         raise OciIsolationError(f"Container NetworkMode must be 'none', got {network_mode!r}")
 
-    readonly_rootfs = bool(host_cfg.get("ReadonlyRootfs"))
-    if not readonly_rootfs:
+    if host_cfg.get("ReadonlyRootfs") is not True:
         raise OciIsolationError("Container ReadonlyRootfs must be true")
+    readonly_rootfs = True
 
-    privileged = bool(host_cfg.get("Privileged"))
-    if privileged:
+    if host_cfg.get("Privileged") is not False:
         raise OciIsolationError("Privileged containers are forbidden")
+    privileged = False
+
+    net_settings = record.get("NetworkSettings")
+    if isinstance(net_settings, Mapping):
+        nets = net_settings.get("Networks")
+        if isinstance(nets, Mapping) and any(str(k).lower() != "none" for k in nets):
+            raise OciIsolationError(
+                f"Non-isolated NetworkSettings.Networks forbidden: {list(nets)}"
+            )
 
     cap_drop = tuple(str(c) for c in (host_cfg.get("CapDrop") or []))
     if not any(c.upper() == "ALL" for c in cap_drop):
@@ -295,8 +406,66 @@ def verify_container_inspect_payload(
     )
 
 
+def _extract_harvest_stream(stdout: str, marker: str) -> tuple[str, bytes]:
+    begin_tok = f"{marker}:BEGIN"
+    end_tok = f"{marker}:END"
+    b_idx = stdout.find(begin_tok)
+    e_idx = stdout.find(end_tok)
+    if b_idx == -1 or e_idx == -1 or e_idx <= b_idx:
+        raise OciIsolationError("Container output harvest stream missing or malformed")
+    payload_b64 = stdout[b_idx + len(begin_tok) : e_idx].strip()
+    clean_stdout = stdout[:b_idx].rstrip("\n") + stdout[e_idx + len(end_tok) :].lstrip("\n")
+    try:
+        raw_tar = base64.b64decode(payload_b64, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise OciIsolationError("Container output harvest base64 stream is corrupt") from exc
+    return clean_stdout, raw_tar
+
+
+def _write_harvested_tar(archive_bytes: bytes, output_dir: Path, *, max_bytes: int) -> None:
+    output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    out_root = output_dir.resolve()
+    total_bytes = 0
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:gz") as tf:
+            for member in tf.getmembers():
+                if not member.isreg():
+                    raise OciIsolationError(
+                        f"Harvest archive contains non-regular entry: {member.name!r}"
+                    )
+                raw_posix = PurePosixPath(member.name)
+                if (
+                    raw_posix.is_absolute()
+                    or ".." in raw_posix.parts
+                    or member.name.startswith(("/", "\\", "~"))
+                ):
+                    raise OciIsolationError(f"Illegal harvested output path: {member.name!r}")
+                rel_parts = tuple(p for p in raw_posix.parts if p not in ("", "."))
+                if not rel_parts or any(p == ".." for p in rel_parts):
+                    raise OciIsolationError(f"Illegal harvested output path: {member.name!r}")
+                rel = PurePosixPath(*rel_parts)
+                total_bytes += int(member.size)
+                if total_bytes > max_bytes:
+                    raise OciIsolationError("Harvested container outputs exceed byte limit")
+                target = (out_root / Path(*rel.parts)).resolve()
+                if not target.is_relative_to(out_root):
+                    raise OciIsolationError("Harvested output path escapes output directory")
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                extracted = tf.extractfile(member)
+                if extracted is None:
+                    raise OciIsolationError(f"Unable to read tar member: {member.name!r}")
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                try:
+                    with extracted, os.fdopen(fd, "wb") as dst:
+                        shutil.copyfileobj(extracted, dst)
+                except Exception:
+                    raise
+    except tarfile.TarError as exc:
+        raise OciIsolationError(f"Corrupt container harvest tar archive: {exc}") from exc
+
+
 class OciEngine:
-    """Single hardened OCI execution facade (Docker / rootless Podman / Apptainer)."""
+    """Single hardened OCI execution facade (Docker / rootless Podman)."""
 
     def __init__(
         self,
@@ -345,14 +514,24 @@ class OciEngine:
             check=False,
         )
 
-    def _harvest_outputs(self, container_id: str, output_dir: Path) -> None:
-        output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        subprocess.run(
-            [self.binary, "cp", f"{container_id}:/outputs/.", str(output_dir)],
+    def _inspect_and_verify(
+        self, container_id: str, spec: OciExecutionSpec
+    ) -> ContainerInspectReport:
+        insp = subprocess.run(
+            [self.binary, "inspect", container_id],
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=15,
             check=False,
+        )
+        if insp.returncode != 0:
+            raise OciIsolationError(f"OCI container inspect failed: {insp.stderr.strip()[:240]}")
+        parsed_inspect = parse_strict_json(insp.stdout)
+        return verify_container_inspect_payload(
+            parsed_inspect,
+            container_id=container_id,
+            expected_quota_mb=spec.output_quota_mb,
+            expected_user=f"{spec.uid}:{spec.gid}",
         )
 
     def run(
@@ -360,41 +539,48 @@ class OciEngine:
         spec: OciExecutionSpec,
         *,
         on_container_created: Any | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> OciExecutionResult:
-        """Create, live-inspect, start, harvest bounded /outputs, and reap an OCI container."""
+        """Create, live-inspect, start, harvest bounded /outputs before exit, and reap container."""
         container_name = f"devharness-{uuid.uuid4().hex[:16]}"
+        harvest_marker = f"__DH_HARVEST_{uuid.uuid4().hex}__" if spec.output_dir else None
         cmd = build_create_command(
             engine=self.engine,
             binary=self.binary,
             spec=spec,
             container_name=container_name,
             seccomp_path=self.seccomp_path,
+            harvest_marker=harvest_marker,
         )
         created = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
         if created.returncode != 0:
             raise OciIsolationError(f"OCI container create failed: {created.stderr.strip()[:300]}")
-        container_id = created.stdout.strip().splitlines()[0].strip() or container_name
-        if on_container_created is not None:
-            on_container_created(container_id, self.binary)
+        lines = [ln.strip() for ln in created.stdout.splitlines() if ln.strip()]
+        container_id = lines[0] if lines else container_name
         try:
-            insp = subprocess.run(
-                [self.binary, "inspect", container_id],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            if insp.returncode != 0:
-                raise OciIsolationError(
-                    f"OCI container inspect failed: {insp.stderr.strip()[:240]}"
+            if on_container_created is not None:
+                on_container_created(container_id, self.binary)
+            if cancel_event is not None and cancel_event.is_set():
+                return OciExecutionResult(
+                    engine=self.engine,
+                    container_id=container_id,
+                    returncode=130,
+                    stdout="",
+                    stderr="Container execution cancelled before inspect",
+                    timed_out=False,
+                    inspect_report=None,
                 )
-            parsed_inspect = parse_strict_json(insp.stdout)
-            report = verify_container_inspect_payload(
-                parsed_inspect,
-                container_id=container_id,
-                expected_quota_mb=spec.output_quota_mb,
-                expected_user=f"{spec.uid}:{spec.gid}",
-            )
+            report = self._inspect_and_verify(container_id, spec)
+            if cancel_event is not None and cancel_event.is_set():
+                return OciExecutionResult(
+                    engine=self.engine,
+                    container_id=container_id,
+                    returncode=130,
+                    stdout="",
+                    stderr="Container execution cancelled before start",
+                    timed_out=False,
+                    inspect_report=report,
+                )
             try:
                 started = subprocess.run(
                     [self.binary, "start", "-a", container_id],
@@ -402,17 +588,6 @@ class OciEngine:
                     text=True,
                     timeout=spec.timeout_sec,
                     check=False,
-                )
-                if spec.output_dir is not None and started.returncode == 0:
-                    self._harvest_outputs(container_id, Path(spec.output_dir))
-                return OciExecutionResult(
-                    engine=self.engine,
-                    container_id=container_id,
-                    returncode=started.returncode,
-                    stdout=started.stdout[:16384],
-                    stderr=started.stderr[:16384],
-                    timed_out=False,
-                    inspect_report=report,
                 )
             except subprocess.TimeoutExpired:
                 self.kill_container(container_id)
@@ -425,6 +600,24 @@ class OciEngine:
                     timed_out=True,
                     inspect_report=report,
                 )
+            stdout_clean = started.stdout
+            if (
+                spec.output_dir is not None
+                and harvest_marker is not None
+                and started.returncode == 0
+            ):
+                stdout_clean, tar_bytes = _extract_harvest_stream(started.stdout, harvest_marker)
+                limit_bytes = min(int(spec.output_quota_mb) * 1024 * 1024, _MAX_HARVEST_BYTES)
+                _write_harvested_tar(tar_bytes, Path(spec.output_dir), max_bytes=limit_bytes)
+            return OciExecutionResult(
+                engine=self.engine,
+                container_id=container_id,
+                returncode=started.returncode,
+                stdout=stdout_clean[:16384],
+                stderr=started.stderr[:16384],
+                timed_out=False,
+                inspect_report=report,
+            )
         finally:
             self._remove_container(container_id)
 

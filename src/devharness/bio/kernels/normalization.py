@@ -80,13 +80,26 @@ def calibrate_dispersions(
     *,
     fit_type: str = "parametric",
     strict: bool = False,
+    size_factors: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Fit PyDESeq2 parametric-default dispersions with disclosed mean fallback & retry audit."""
     from pydeseq2.dds import DeseqDataSet
     from pydeseq2.default_inference import DefaultInference
 
     arr = np.asarray(counts, dtype=np.int64)
-    factors, norm_meta = streaming_median_ratio_factors(lambda: [arr.astype(float)], arr.shape[1])
+    if size_factors is not None:
+        factors = np.asarray(size_factors, dtype=float)
+        if (
+            factors.shape != (arr.shape[1],)
+            or not np.all(np.isfinite(factors))
+            or np.any(factors <= 0.0)
+        ):
+            raise ValueError("Supplied size_factors must be finite, positive, and sample-aligned")
+        norm_meta: dict[str, Any] = {"method": "precomputed_control_factors"}
+    else:
+        factors, norm_meta = streaming_median_ratio_factors(
+            lambda: [arr.astype(float)], arr.shape[1]
+        )
     nonzero = np.any(arr > 0, axis=1)
     nonzero_names = [g for g, ok in zip(gene_ids, nonzero, strict=True) if ok]
     retries: list[dict[str, Any]] = []

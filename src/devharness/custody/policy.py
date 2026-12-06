@@ -120,7 +120,14 @@ def _cross_check_ledger_mode(root: Path, mode: WorkspaceMode) -> None:
         return
     if db_path.is_symlink():
         raise WorkspacePolicyError("Ledger database path cannot be a symlink")
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    if db_path.stat().st_size == 0:
+        return
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.DatabaseError as exc:
+        raise WorkspacePolicyError(
+            f"Custody ledger database is unreadable or corrupted: {exc}"
+        ) from exc
     try:
         row = conn.execute("SELECT workspace_mode FROM ledger_meta WHERE singleton = 1").fetchone()
         if row is not None and row[0] is not None and str(row[0]) != mode:
@@ -136,8 +143,16 @@ def _cross_check_ledger_mode(root: Path, mode: WorkspaceMode) -> None:
                     f"Workspace policy mode {mode!r} conflicts with recorded session mode "
                     f"{s_row[0]!r}"
                 )
-    except sqlite3.DatabaseError:
-        return
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return
+        raise WorkspacePolicyError(
+            f"Custody ledger database is unreadable or corrupted: {exc}"
+        ) from exc
+    except sqlite3.DatabaseError as exc:
+        raise WorkspacePolicyError(
+            f"Custody ledger database is unreadable or corrupted: {exc}"
+        ) from exc
     finally:
         conn.close()
 

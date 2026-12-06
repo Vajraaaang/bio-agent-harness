@@ -19,11 +19,14 @@ ClaimType = Literal[
     "perturbation_causal",
     "composition_shift",
     "spatial_pattern",
+    "cell_communication",
     "null_finding",
 ]
 
 _PII_PATTERN = re.compile(
-    r"(mrn[-_:]?\w+|patient[-_:]?\d+|dob[-_:]?\d{4}[-/]\d{2}[-/]\d{2}|[\w.+-]+@[\w-]+\.[\w.-]+)",
+    r"(?:mrn|patient)[-_:]?[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*"
+    r"|dob[-_:]?\d{4}[-/]\d{2}[-/]\d{2}"
+    r"|[\w.+-]+@[\w-]+\.[\w.-]+",
     re.IGNORECASE,
 )
 
@@ -93,22 +96,33 @@ def corroborate_external_cohort(
 
     prim_hits = [fid for fid in shared_ids if float(prim[fid]["q_value"]) <= fdr]
     if claim_type == "null_finding":
-        # Strict TOST equivalence: no FDR hits & 95% CI upper bound <= null_mde_log2fc.
+        # Strict bidirectional TOST equivalence: both primary & external 95% CIs <= null_mde_log2fc.
         ext_hits = [fid for fid in shared_ids if float(ext[fid]["q_value"]) <= fdr]
+        prim_bounds: list[float] = []
         tost_bounds: list[float] = []
         missing_se = False
         for fid in shared_ids:
-            eff = abs(float(ext[fid]["effect"]))
-            se_raw = ext[fid].get("se")
-            if se_raw is None or not math.isfinite(float(se_raw)) or float(se_raw) <= 0.0:
+            se_p_raw = prim[fid].get("se")
+            se_e_raw = ext[fid].get("se")
+            if (
+                se_p_raw is None
+                or not math.isfinite(float(se_p_raw))
+                or float(se_p_raw) <= 0.0
+                or se_e_raw is None
+                or not math.isfinite(float(se_e_raw))
+                or float(se_e_raw) <= 0.0
+            ):
                 missing_se = True
                 break
-            tost_bounds.append(eff + 1.96 * float(se_raw))
+            prim_bounds.append(abs(float(prim[fid]["effect"])) + 1.96 * float(se_p_raw))
+            tost_bounds.append(abs(float(ext[fid]["effect"])) + 1.96 * float(se_e_raw))
+        max_prim_ci = max(prim_bounds) if prim_bounds else float("inf")
         max_ci_bound = max(tost_bounds) if tost_bounds else float("inf")
         corroborated = (
             (not missing_se)
             and (not prim_hits)
             and (not ext_hits)
+            and (max_prim_ci <= null_mde_log2fc)
             and (max_ci_bound <= null_mde_log2fc)
         )
         return {
@@ -118,6 +132,7 @@ def corroborate_external_cohort(
             "primary_hit_count": len(prim_hits),
             "external_hit_count": len(ext_hits),
             "missing_or_invalid_se": missing_se,
+            "max_primary_ci95_upper": max_prim_ci if math.isfinite(max_prim_ci) else None,
             "max_external_ci95_upper": max_ci_bound if math.isfinite(max_ci_bound) else None,
             "mde_bound": null_mde_log2fc,
         }

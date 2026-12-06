@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from devharness.bio.calibration import load_calibration_manifest
+from devharness.bio.kernels.registry import get_kernel, list_kernels
 from devharness.custody.canonical import canonical_json_str, parse_strict_json
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.fs import FILE_FLAGS, canonical_workspace_path
@@ -106,13 +107,26 @@ def _write_private_key_0600(out_path: Path, priv_pem: str) -> Path:
     return target
 
 
+def _write_public_key_0644(out_path: Path, pub_pem: str) -> Path:
+    target = Path(out_path).resolve()
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(pub_pem)
+        stream.flush()
+        os.fsync(fd)
+    return target
+
+
 def _cmd_approve(args: argparse.Namespace) -> int:
     if args.approve_cmd == "keygen":
         priv, pub = generate_ed25519_keypair()
         key_path = _write_private_key_0600(Path(args.out), priv)
+        pub_path = _write_public_key_0644(Path(f"{key_path}.pub"), pub)
         _print_json(
             {
                 "private_key_path": str(key_path),
+                "public_key_path": str(pub_path),
                 "public_key_pem": pub,
                 "public_key_sha256": public_key_fingerprint(pub),
                 "clinical_release_allowed": False,
@@ -229,6 +243,16 @@ def _cmd_studio(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_kernels(args: argparse.Namespace) -> int:
+    oci_ready = any(p.ready for p in probe_engines())
+    if args.kernel_id:
+        kernels = [get_kernel(str(args.kernel_id)).to_catalog_entry(oci_available=oci_ready)]
+    else:
+        kernels = list_kernels(oci_available=oci_ready)
+    _print_json({"ok": True, "kernels": kernels, "clinical_release_allowed": False})
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the unified `devharness` CLI parser."""
     parser = argparse.ArgumentParser(prog="devharness", description="DevHarness V2 CLI")
@@ -290,6 +314,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_studio.add_argument("--host", default="127.0.0.1")
     p_studio.add_argument("--port", type=int, default=8765)
     p_studio.set_defaults(func=_cmd_studio)
+
+    p_kernels = sub.add_parser("kernels", help="List Tier 1 biological kernels and calibration")
+    p_kernels.add_argument("--kernel-id", default=None, help="Optional kernel_id filter")
+    p_kernels.set_defaults(func=_cmd_kernels)
 
     p_rt = sub.add_parser("runtime", help="Manage OCI container engines and images")
     sub_rt = p_rt.add_subparsers(dest="runtime_cmd", required=True)

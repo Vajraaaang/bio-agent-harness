@@ -128,15 +128,27 @@ class WorkspaceDaemon:
             )
             write_file_atomic(state_fd, "mode.json", lock_data, mode=0o600)
 
-        self.ledger = CustodyLedger(
-            self.workspace / ".devharness-daemon" / "devharness.sqlite3",
-            workspace_mode=self.policy.workspace_mode,
-        )
-        self.dag = ExecutionDAG(self.workspace / ".devharness-daemon" / "dag")
+        try:
+            self.ledger = CustodyLedger(
+                self.workspace / ".devharness-daemon" / "devharness.sqlite3",
+                workspace_mode=self.policy.workspace_mode,
+            )
+            self.dag = ExecutionDAG(self.workspace / ".devharness-daemon" / "dag")
+        except Exception:
+            self.close()
+            raise
 
     def close(self) -> None:
-        """Release the exclusive daemon mode lock cleanly."""
+        """Unlink mode.json while holding flock and release the lock cleanly."""
         if self._lock_fd is not None:
+            try:
+                with state_directory(self.workspace, create=False) as state_fd:
+                    try:
+                        os.unlink("mode.json", dir_fd=state_fd)
+                    except FileNotFoundError:
+                        pass
+            except (FileNotFoundError, PermissionError):
+                pass
             try:
                 fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
             except OSError:
@@ -146,14 +158,6 @@ class WorkspaceDaemon:
             except OSError:
                 pass
             self._lock_fd = None
-            try:
-                with state_directory(self.workspace, create=False) as state_fd:
-                    try:
-                        os.unlink("mode.json", dir_fd=state_fd)
-                    except FileNotFoundError:
-                        pass
-            except (FileNotFoundError, PermissionError):
-                pass
             _ = DIR_FLAGS
 
     def verify_session_secret(self, candidate: str) -> bool:

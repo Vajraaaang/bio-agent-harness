@@ -59,8 +59,9 @@ class FoldDiagnostics:
 
     Unlike marginal across-cell correlation (which is strictly positive whenever cell types
     or library sizes vary), this verifies exact additive conservation (X1 + X2 == X),
-    nonnegative integrality, binomial split-fraction unbiasedness, and conditional
-    deviance / centering around E[X1 | X] = eps * X.
+    nonnegative integrality, binomial split-fraction unbiasedness, conditional variance
+    consistency around E[X1 | X] = eps * X, and per-gene mean-centered cross-fold residual
+    correlation across all cells.
     """
 
     def __init__(self, expected_fraction: float) -> None:
@@ -73,12 +74,24 @@ class FoldDiagnostics:
         self.conditional_residual_sum = 0.0
         self.conditional_expected_var_sum = 0.0
         self.observed_pairs = 0
-        self._res_x1_sum = 0.0
-        self._res_x2_sum = 0.0
-        self._res_x1_sq = 0.0
-        self._res_x2_sq = 0.0
-        self._res_x1x2 = 0.0
-        self._res_n = 0
+        self._n_vars: int | None = None
+        self._n_cells = 0
+        self._g_sum1: np.ndarray | None = None
+        self._g_sum2: np.ndarray | None = None
+        self._g_sq1: np.ndarray | None = None
+        self._g_sq2: np.ndarray | None = None
+        self._g_prod: np.ndarray | None = None
+
+    def _ensure_gene_accumulators(self, n_vars: int) -> None:
+        if self._n_vars is None:
+            self._n_vars = int(n_vars)
+            self._g_sum1 = np.zeros(n_vars, dtype=np.float64)
+            self._g_sum2 = np.zeros(n_vars, dtype=np.float64)
+            self._g_sq1 = np.zeros(n_vars, dtype=np.float64)
+            self._g_sq2 = np.zeros(n_vars, dtype=np.float64)
+            self._g_prod = np.zeros(n_vars, dtype=np.float64)
+        elif self._n_vars != int(n_vars):
+            raise ValueError(f"Inconsistent feature count: {n_vars} != {self._n_vars}")
 
     def observe_block(
         self,
@@ -95,7 +108,11 @@ class FoldDiagnostics:
             if np.any(f.data < 0) or np.any(f.data != np.floor(f.data)):
                 raise ValueError("Count-split fold contains negative or non-integer entries")
         orig_csr = original.tocsr()
+        orig_csr.sum_duplicates()
+        orig_csr.eliminate_zeros()
         orig_csr.sort_indices()
+        self._ensure_gene_accumulators(orig_csr.shape[1])
+        self._n_cells += int(orig_csr.shape[0])
         if orig_csr.nnz == 0:
             return
         # Extract fold1 values aligned to original nonzero coordinates.
@@ -114,25 +131,28 @@ class FoldDiagnostics:
         self.conditional_expected_var_sum += float(np.sum(cond_var))
         self.observed_pairs += int(x_vals.size)
 
-        # Residualized cross-fold correlation adjusted for cell depth (catches wrong theta).
+        # Accumulate per-gene sufficient statistics for depth-normalized residuals across all cells.
         row_depths = np.maximum(np.asarray(orig_csr.sum(axis=1)).reshape(-1), 1.0)
-        row_ids = orig_csr.tocoo().row
-        r1 = f1_aligned / (eps * row_depths[row_ids])
-        r2 = f2_aligned / ((1.0 - eps) * row_depths[row_ids])
-        self._res_x1_sum += float(r1.sum())
-        self._res_x2_sum += float(r2.sum())
-        self._res_x1_sq += float(np.dot(r1, r1))
-        self._res_x2_sq += float(np.dot(r2, r2))
-        self._res_x1x2 += float(np.dot(r1, r2))
-        self._res_n += int(x_vals.size)
+        coo = orig_csr.tocoo()
+        r1 = f1_aligned / (eps * row_depths[coo.row])
+        r2 = f2_aligned / ((1.0 - eps) * row_depths[coo.row])
+        col_ids = coo.col.astype(np.intp, copy=False)
+        n_vars = int(orig_csr.shape[1])
+        assert self._g_sum1 is not None and self._g_sum2 is not None
+        assert self._g_sq1 is not None and self._g_sq2 is not None and self._g_prod is not None
+        self._g_sum1 += np.bincount(col_ids, weights=r1, minlength=n_vars)
+        self._g_sum2 += np.bincount(col_ids, weights=r2, minlength=n_vars)
+        self._g_sq1 += np.bincount(col_ids, weights=r1 * r1, minlength=n_vars)
+        self._g_sq2 += np.bincount(col_ids, weights=r2 * r2, minlength=n_vars)
+        self._g_prod += np.bincount(col_ids, weights=r1 * r2, minlength=n_vars)
 
     def verify(
         self,
         *,
         fraction_tol: float = 0.03,
-        max_abs_cross_fold_corr: float | None = None,
+        max_abs_cross_fold_corr: float | None = 0.25,
     ) -> dict[str, Any]:
-        """Verify conservation, unbiased split fraction, and conditional dispersion consistency."""
+        """Verify conservation, unbiased split fraction, and per-gene conditional independence."""
         if self.total_sum <= 0 or self.observed_pairs == 0:
             raise ValueError("No nonzero counts observed in count-split folds")
         empirical_fraction = self.fold1_sum / self.total_sum
@@ -153,15 +173,31 @@ class FoldDiagnostics:
                 f"Conditional Beta-Binomial variance ratio {dispersion_ratio:.3f} not in [0.5, 2.0]"
             )
         cross_corr = 0.0
-        if self._res_n >= 2:
-            m1 = self._res_x1_sum / self._res_n
-            m2 = self._res_x2_sum / self._res_n
-            v1 = max(0.0, self._res_x1_sq / self._res_n - m1 * m1)
-            v2 = max(0.0, self._res_x2_sq / self._res_n - m2 * m2)
-            cov = self._res_x1x2 / self._res_n - m1 * m2
-            if v1 > 1e-12 and v2 > 1e-12:
-                cross_corr = float(cov / math.sqrt(v1 * v2))
-        if max_abs_cross_fold_corr is not None and abs(cross_corr) > max_abs_cross_fold_corr:
+        n_genes_used = 0
+        if (
+            self._n_cells >= 2
+            and self._g_sum1 is not None
+            and self._g_sum2 is not None
+            and self._g_sq1 is not None
+            and self._g_sq2 is not None
+            and self._g_prod is not None
+        ):
+            n = float(self._n_cells)
+            m1 = self._g_sum1 / n
+            m2 = self._g_sum2 / n
+            v1 = np.maximum(0.0, self._g_sq1 / n - m1 * m1)
+            v2 = np.maximum(0.0, self._g_sq2 / n - m2 * m2)
+            cov = self._g_prod / n - m1 * m2
+            valid = (v1 > 1e-12) & (v2 > 1e-12)
+            if np.any(valid):
+                corrs = np.clip(cov[valid] / np.sqrt(v1[valid] * v2[valid]), -1.0, 1.0)
+                cross_corr = float(np.mean(corrs))
+                n_genes_used = int(np.count_nonzero(valid))
+        if (
+            max_abs_cross_fold_corr is not None
+            and self._n_cells >= 10
+            and abs(cross_corr) > max_abs_cross_fold_corr
+        ):
             raise ValueError(
                 f"Misspecified count-split theta: cross-fold residual correlation "
                 f"{cross_corr:.3f} exceeds +/-{max_abs_cross_fold_corr:.3f}"
@@ -172,6 +208,7 @@ class FoldDiagnostics:
             "empirical_fraction": empirical_fraction,
             "conditional_variance_ratio": dispersion_ratio,
             "cross_fold_residual_correlation": cross_corr,
+            "per_gene_residual_corr_genes": n_genes_used,
             "total_counts": self.total_sum,
             "observed_entries": self.observed_pairs,
         }
@@ -183,6 +220,7 @@ def run_nb_countsplit(
     *,
     fraction: float = 0.5,
     seed: int = 42,
+    max_abs_cross_fold_corr: float | None = 0.25,
 ) -> tuple[sparse.csr_matrix, sparse.csr_matrix, dict[str, Any]]:
     """Split a streaming sparse CSR count matrix into two verified independent folds."""
     rng = np.random.default_rng(seed)
@@ -195,5 +233,5 @@ def run_nb_countsplit(
         diag.observe_block(csr, b1, b2, theta)
         f1_parts.append(b1)
         f2_parts.append(b2)
-    summary = diag.verify()
+    summary = diag.verify(max_abs_cross_fold_corr=max_abs_cross_fold_corr)
     return sparse.vstack(f1_parts, format="csr"), sparse.vstack(f2_parts, format="csr"), summary

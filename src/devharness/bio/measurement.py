@@ -199,6 +199,9 @@ class CountDistribution:
     def _compressed_counts(self, size: int, depths: np.ndarray) -> bool:
         if self._max > 16:
             return False
+        if self._nonzeros >= 64 and self._min_nonzero is not None and self._min_nonzero >= 2:
+            # Integers bounded in [2..16] with zero 1s indicate rounded log1p(CP10K).
+            return True
         if self._nonzeros * 10 < 7 * size:
             return self._sparse_compressed_counts()
         bins = self._bins[: self._max]
@@ -353,28 +356,27 @@ def _verify_suspected_override(
     selected_layer: str,
     operator_override_payload: dict[str, Any] | None,
     operator_override_signature: str | None,
-    operator_public_key_pem: str | None,
     trusted_signers: dict[str, TrustedSigner] | None,
 ) -> bool:
-    pem = operator_public_key_pem
     if (
-        trusted_signers is not None
-        and operator_override_payload is not None
-        and operator_override_payload.get("key_id") in trusted_signers
+        trusted_signers is None
+        or operator_override_payload is None
+        or operator_override_signature is None
     ):
-        pem = trusted_signers[str(operator_override_payload["key_id"])].public_key_pem
-    elif trusted_signers is not None and operator_override_payload is not None:
-        pem = None
+        return False
+    key_id = operator_override_payload.get("key_id")
+    if not isinstance(key_id, str) or key_id not in trusted_signers:
+        return False
+    signer = trusted_signers[key_id]
+    if signer.role not in {"operator", "reviewer", "author"}:
+        return False
     if (
-        operator_override_payload is not None
-        and operator_override_signature is not None
-        and pem is not None
-        and operator_override_payload.get("artifact_sha256") == digest
-        and operator_override_payload.get("layer") == selected_layer
+        operator_override_payload.get("artifact_sha256") != digest
+        or operator_override_payload.get("layer") != selected_layer
     ):
-        verify_detached(operator_override_payload, operator_override_signature, pem)
-        return True
-    return False
+        return False
+    verify_detached(operator_override_payload, operator_override_signature, signer.public_key_pem)
+    return True
 
 
 def inspect_expression_artifact(
@@ -385,7 +387,6 @@ def inspect_expression_artifact(
     effective_lengths_path: Path | None = None,
     operator_override_payload: dict[str, Any] | None = None,
     operator_override_signature: str | None = None,
-    operator_public_key_pem: str | None = None,
     trusted_signers: dict[str, TrustedSigner] | None = None,
 ) -> ExpressionInspection:
     """Inspect expression matrix with 4-class measurement taxonomy and COUNT-1 forensics."""
@@ -480,7 +481,6 @@ def inspect_expression_artifact(
             selected_layer=selected_layer,
             operator_override_payload=operator_override_payload,
             operator_override_signature=operator_override_signature,
-            operator_public_key_pem=operator_public_key_pem,
             trusted_signers=trusted_signers,
         )
         if suspected

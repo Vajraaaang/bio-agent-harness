@@ -21,9 +21,11 @@ from devharness.bio.critic import ClaimType, corroborate_external_cohort, valida
 from devharness.bio.design import check_answerability
 from devharness.bio.kernels.bulk_de import run_bulk_de
 from devharness.bio.kernels.countsplit import run_nb_countsplit
+from devharness.bio.kernels.matrix_audit import run_matrix_audit
 from devharness.bio.kernels.meta_analysis import meta_analyze_genes
 from devharness.bio.kernels.pathways_network import pathway_ulm_activity
 from devharness.bio.kernels.perturbation_multimodal import run_scrna_propeller
+from devharness.bio.kernels.rank_sensitivity import prepare_rank_sensitivity, run_rank_sensitivity
 from devharness.bio.kernels.scrna_ccc import run_scrna_ccc
 from devharness.bio.kernels.scrna_pseudobulk import run_scrna_pseudobulk_dreamlet
 from devharness.bio.kernels.spatial import build_tissue_graph, run_sparse_spatial_svg
@@ -47,7 +49,12 @@ from devharness.custody.canonical import (
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.epistemic import calibrated_abstention, transition_aim
 from devharness.custody.ledger import CustodyLedger
-from devharness.custody.trust import load_trust_store, verify_approval, verify_dual_approvals
+from devharness.custody.trust import (
+    has_valid_dual_approval_pair,
+    load_trust_store,
+    verify_approval,
+    verify_dual_approvals,
+)
 from devharness.interfaces.mcp_diagnostics import to_opaque_workspace_path
 from devharness.runtime.executor import current_execution_session_id
 
@@ -121,16 +128,29 @@ class WorkspaceKernelService:
         ledger: CustodyLedger,
         dag: ExecutionDAG,
         outputs_dir: Path,
+        allowed_managed_dirs: tuple[Path, ...] = (),
         privacy_class: Literal["public", "private"] = "public",
         private_identifiers_cache: list[str] | None = None,
     ) -> None:
-        self.workspace = workspace
+        self.workspace = workspace.resolve()
         self.ledger = ledger
         self.dag = dag
-        self.outputs_dir = outputs_dir
+        self.outputs_dir = outputs_dir.resolve()
         self.outputs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._allowed_managed_dirs: tuple[Path, ...] = (
+            self.outputs_dir,
+            *(d.resolve() for d in allowed_managed_dirs),
+        )
         self.privacy_class: Literal["public", "private"] = privacy_class
         self._private_identifiers_cache = private_identifiers_cache
+
+    _MANAGED_STATE_NAMES = frozenset(
+        {
+            ".devharness-daemon",
+            ".devharness-trust",
+            ".devharness-policy.json",
+        }
+    )
 
     def validate_identifier(self, ident: str, *, label: str = "identifier") -> str:
         """Require safe regex ^[A-Za-z0-9_-]{1,64}$ on IDs used in DB/path lookups."""
@@ -138,20 +158,32 @@ class WorkspaceKernelService:
             raise PermissionError(f"Invalid {label} format: {ident!r}")
         return ident
 
-    def resolve_ws_path(self, raw_path: str) -> Path:
-        """Resolve a workspace-relative path safely with symlink and escape checks."""
+    def resolve_ws_path(self, raw_path: str, *, allow_managed_state: bool = False) -> Path:
+        """Resolve a workspace-relative path safely with symlink and boundary checks."""
         p = Path(raw_path)
         candidate = p if p.is_absolute() else (self.workspace / p)
-        if candidate.is_symlink():
+        if p.is_symlink() or candidate.is_symlink():
             raise PermissionError("Symbolic links are disallowed in workspace paths")
-        resolved = candidate.resolve()
-        if not resolved.is_relative_to(self.workspace):
-            raise PermissionError("Path escapes authorized workspace boundary")
-        cur = resolved
-        while cur != self.workspace:
+        cur = candidate
+        while cur != self.workspace and cur != cur.parent:
             if cur.is_symlink():
                 raise PermissionError("Symbolic links are disallowed in workspace paths")
             cur = cur.parent
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(self.workspace):
+            raise PermissionError("Path escapes authorized workspace boundary")
+        rel = resolved.relative_to(self.workspace)
+        probe = self.workspace
+        for part in rel.parts:
+            probe = probe / part
+            if probe.is_symlink():
+                raise PermissionError("Symbolic links are disallowed in workspace paths")
+        if any(part in self._MANAGED_STATE_NAMES for part in rel.parts):
+            allowed_output = allow_managed_state and any(
+                resolved.is_relative_to(allowed_dir) for allowed_dir in self._allowed_managed_dirs
+            )
+            if not allowed_output:
+                raise PermissionError("Access to managed custody or daemon state is disallowed")
         return resolved
 
     def resolve_artifact(
@@ -178,7 +210,7 @@ class WorkspaceKernelService:
                 ).fetchone()
         if row is None:
             raise KeyError(f"Unknown table_id or artifact_id: {artifact_id}")
-        resolved = self.resolve_ws_path(str(row["relative_path"]))
+        resolved = self.resolve_ws_path(str(row["relative_path"]), allow_managed_state=True)
         if not resolved.exists() or not resolved.is_file():
             raise FileNotFoundError(f"Artifact file missing on disk: {artifact_id}")
         expected_sha = str(row["sha256"])
@@ -210,10 +242,13 @@ class WorkspaceKernelService:
                     if str(v).strip() and len(str(v).strip()) >= 3
                 ]
                 found.extend(vals)
-        if found:
-            self.ledger.add_private_identifiers(found)
+        deduped = list(dict.fromkeys(found))[:5000]
+        if deduped:
+            self.ledger.add_private_identifiers(deduped)
             if self._private_identifiers_cache is not None:
-                self._private_identifiers_cache.extend(found)
+                for ident in deduped:
+                    if ident not in self._private_identifiers_cache:
+                        self._private_identifiers_cache.append(ident)
 
     def register_derived_artifact(
         self,
@@ -273,25 +308,60 @@ class WorkspaceKernelService:
 
     def handle_matrix_audit(self, **kwargs: Any) -> dict[str, Any]:
         expr_path = self.resolve_ws_path(str(kwargs["expression"]))
-        insp = inspect_expression_artifact(expr_path, layer=kwargs.get("layer"))
-        out: dict[str, Any] = {
-            "count_1_verified": insp.count_1_verified,
-            "measurement_class": insp.measurement_class,
-            "selected_layer": insp.selected_layer,
-            "n_obs": insp.n_obs,
-            "n_vars": insp.n_vars,
-            "reasons": list(insp.reasons),
+        meta_path = (
+            self.resolve_ws_path(str(kwargs["metadata"])) if kwargs.get("metadata") else None
+        )
+        if meta_path is not None:
+            meta_df = read_tabular_file(meta_path)
+            self.record_sensitive_ids_from_df(meta_df, unit_column=kwargs.get("unit_column"))
+        return run_matrix_audit(
+            expr_path,
+            meta_path,
+            formula=str(kwargs.get("formula", "~ condition")),
+            target_column=str(kwargs.get("target_column", "condition")),
+            batch_columns=tuple(str(b) for b in (kwargs.get("batch_columns") or ())),
+            unit_column=kwargs.get("unit_column"),
+            layer=kwargs.get("layer"),
+        )
+
+    def _run_optional_rank_sensitivity(
+        self,
+        *,
+        mat: np.ndarray,
+        gene_ids: list[str],
+        meta_df: pd.DataFrame,
+        target_term: str,
+        unit_column: str,
+        batch_columns: list[str],
+        numerator: str | None,
+        denominator: str | None,
+    ) -> dict[str, Any]:
+        conds_all = meta_df[target_term].astype(str).tolist()
+        levels = sorted(set(conds_all))
+        denom = str(denominator or levels[0])
+        num = str(numerator or (levels[1] if len(levels) > 1 and levels[1] != denom else levels[0]))
+        mask = np.asarray([c in (num, denom) for c in conds_all], dtype=bool)
+        sub_meta = meta_df.loc[mask]
+        sub_mat = mat[:, mask]
+        lib = np.maximum(sub_mat.sum(axis=0), 1.0)
+        norm_mat = np.log1p(sub_mat / lib * 1_000_000.0)
+        strata = (
+            sub_meta[batch_columns[0]].astype(str).tolist() if len(batch_columns) == 1 else None
+        )
+        plan = prepare_rank_sensitivity(
+            sub_meta[target_term].astype(str).tolist(),
+            sub_meta[unit_column].astype(str).tolist(),
+            numerator=num,
+            denominator=denom,
+            strata=strata,
+        )
+        rs_rows = run_rank_sensitivity(plan, norm_mat, gene_ids)
+        rs_tid, _, _ = self.save_result_table("bulk_rank", rs_rows)
+        return {
+            "rank_sensitivity_table_id": rs_tid,
+            "rank_sensitivity_method": plan.method,
+            "rank_sensitivity_n_rows": len(rs_rows),
         }
-        if kwargs.get("metadata"):
-            meta_df = self._read_metadata(str(kwargs["metadata"]))
-            out["answerability"] = check_answerability(
-                meta_df,
-                formula=str(kwargs.get("formula", "~ condition")),
-                target_column=str(kwargs.get("target_column", "condition")),
-                batch_columns=list(kwargs.get("batch_columns") or ()),
-                unit_column=kwargs.get("unit_column"),
-            )
-        return out
 
     def handle_bulk_de(self, **kwargs: Any) -> dict[str, Any]:
         expr_path = self.resolve_ws_path(str(kwargs["expression"]))
@@ -304,7 +374,7 @@ class WorkspaceKernelService:
         )
         eff_lengths: np.ndarray | None = None
         if eff_path is not None:
-            eff_df = self._read_metadata(str(eff_path))
+            eff_df = read_tabular_file(eff_path)
             eff_lengths = np.asarray(eff_df.select_dtypes(include=["number"]), dtype=float)
         insp = inspect_expression_artifact(
             expr_path,
@@ -323,7 +393,7 @@ class WorkspaceKernelService:
             gene_ids = df[id_col].astype(str).tolist()
             mat = np.asarray(df.iloc[:, 1:], dtype=float)
         else:
-            store = ChunkedExpressionStore(expr_path, layer=kwargs.get("layer"))
+            store = ChunkedExpressionStore(expr_path, layer=insp.selected_layer)
             gene_ids = store.var_names
             blocks = [b.toarray() for b in store.iter_csr_blocks()]
             mat = np.vstack(blocks).T if blocks else np.zeros((len(gene_ids), len(meta_df)))
@@ -348,9 +418,10 @@ class WorkspaceKernelService:
                 [str(g) for g in kwargs["control_genes"]] if kwargs.get("control_genes") else None
             ),
             fdr=float(kwargs.get("fdr", 0.05)),
+            use_pydeseq2=bool(kwargs.get("use_pydeseq2", False)),
         )
         tid, out_path, digest = self.save_result_table("bulk_de", res["rows"])
-        return {
+        out: dict[str, Any] = {
             "kernel_id": "bulk_de",
             "table_id": tid,
             "table_path": to_opaque_workspace_path(out_path, self.workspace),
@@ -360,6 +431,20 @@ class WorkspaceKernelService:
             "n_rows": len(res["rows"]),
             "biological_unit_count": ans["biological_unit_count"],
         }
+        if kwargs.get("rank_sensitivity"):
+            out.update(
+                self._run_optional_rank_sensitivity(
+                    mat=mat,
+                    gene_ids=gene_ids,
+                    meta_df=meta_df,
+                    target_term=str(kwargs["target_term"]),
+                    unit_column=str(ans["biological_unit_column"]),
+                    batch_columns=[str(b) for b in (kwargs.get("batch_columns") or ())],
+                    numerator=kwargs.get("numerator"),
+                    denominator=kwargs.get("denominator"),
+                )
+            )
+        return out
 
     def handle_scrna_pseudobulk(self, **kwargs: Any) -> dict[str, Any]:
         expr_path = self.resolve_ws_path(str(kwargs["expression"]))
@@ -377,7 +462,7 @@ class WorkspaceKernelService:
             cell_type_column=kwargs.get("cell_type_column"),
             target_cell_type=kwargs.get("target_cell_type"),
             covariates=tuple(str(c) for c in (kwargs.get("covariates") or ())),
-            layer=kwargs.get("layer"),
+            layer=insp.selected_layer,
             min_cells_per_donor=int(kwargs.get("min_cells_per_donor", 5)),
             fdr=float(kwargs.get("fdr", 0.05)),
         )
@@ -434,7 +519,7 @@ class WorkspaceKernelService:
         }
 
     def handle_meta_analysis(self, **kwargs: Any) -> dict[str, Any]:
-        study_tables_in = list(kwargs.get("study_table_ids") or ())
+        study_tables_in = list(kwargs.get("study_tables") or kwargs.get("study_table_ids") or ())
         studies: list[dict[str, tuple[float, float]]] = []
         universe: set[str] = set()
         for tid in study_tables_in:
@@ -446,19 +531,26 @@ class WorkspaceKernelService:
                     tbl[fid] = (float(row["effect"]), float(row["se"]))
                     universe.add(fid)
             studies.append(tbl)
-        rows = meta_analyze_genes(studies, gene_universe=sorted(universe))
+        method: Literal["REML", "DL"] = "DL" if kwargs.get("method") == "DL" else "REML"
+        rows = meta_analyze_genes(studies, gene_universe=sorted(universe), method=method)
         tid, out_path, digest = self.save_result_table("meta", rows)
         return {
             "kernel_id": "meta_analysis",
             "table_id": tid,
             "table_path": to_opaque_workspace_path(out_path, self.workspace),
             "table_sha256": digest,
+            "method": method,
             "n_rows": len(rows),
         }
 
     def handle_scrna_ccc(self, **kwargs: Any) -> dict[str, Any]:
         expr_path = self.resolve_ws_path(str(kwargs["expression"]))
         pairs = [tuple(p) for p in kwargs["lr_pairs"]]
+        norm: Literal["library_size_log1p", "already_normalized"] = (
+            "already_normalized"
+            if kwargs.get("normalization") == "already_normalized"
+            else "library_size_log1p"
+        )
         res = run_scrna_ccc(
             expr_path,
             [(str(a), str(b)) for a, b in pairs],
@@ -467,6 +559,8 @@ class WorkspaceKernelService:
             numerator=str(kwargs["numerator"]),
             denominator=str(kwargs["denominator"]),
             unit_column=kwargs.get("unit_column"),
+            layer=kwargs.get("layer"),
+            normalization=norm,
         )
         tid, out_path, digest = self.save_result_table("ccc", res["rows"])
         return {
@@ -484,6 +578,7 @@ class WorkspaceKernelService:
             np.asarray(df_valid["effect"], dtype=float),
             df_valid["feature_id"].astype(str).tolist(),
             dict(kwargs["regulon_weights"]),
+            min_set_size=int(kwargs.get("min_set_size", 3)),
         )
         tid, out_path, digest = self.save_result_table("ulm", rows)
         return {
@@ -499,13 +594,15 @@ class WorkspaceKernelService:
         insp = inspect_expression_artifact(expr_path, layer=kwargs.get("layer"))
         if not insp.count_1_verified:
             raise PermissionError(f"COUNT-1 check failed for countsplit: {insp.reasons}")
-        store = ChunkedExpressionStore(expr_path, layer=kwargs.get("layer"))
+        store = ChunkedExpressionStore(expr_path, layer=insp.selected_layer)
         theta = np.full(store.n_vars, float(kwargs.get("theta", 10.0)), dtype=float)
+        max_corr = kwargs.get("max_abs_cross_fold_corr", 0.25)
         f1, f2, summary = run_nb_countsplit(
             store.iter_csr_blocks(),
             theta,
             fraction=float(kwargs.get("fraction", 0.5)),
             seed=int(kwargs.get("seed", 42)),
+            max_abs_cross_fold_corr=float(max_corr) if max_corr is not None else None,
         )
         sid = current_execution_session_id()
         fold_ids: list[str] = []
@@ -600,6 +697,8 @@ class WorkspaceKernelService:
         run_id: str | None,
         df: pd.DataFrame,
         artifact_metadata: dict[str, Any] | None = None,
+        artifact_id: str | None = None,
+        artifact_sha256: str | None = None,
     ) -> EpistemicPlotHeader:
         """Derive a plot epistemic header strictly from custody DB + result table."""
         ev_level: Literal["L1", "L2", "L3"] = "L1"
@@ -608,37 +707,52 @@ class WorkspaceKernelService:
         with self.ledger.transaction() as conn:
             if run_id:
                 rrow = conn.execute(
-                    "SELECT r.evidence_tier, r.receipt_json, p.purpose "
+                    "SELECT r.evidence_tier, r.receipt_json, r.receipt_sha256, "
+                    "p.purpose, p.aim_id AS plan_aim_id "
                     "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
                     "WHERE r.run_id = ? AND r.session_id = ?",
                     (run_id, session_id),
                 ).fetchone()
-                if rrow is not None:
-                    etier = str(rrow["evidence_tier"])
-                    if etier in ("L1", "L2", "L3"):
-                        ev_level = etier  # type: ignore[assignment]
-                    purp = str(rrow["purpose"])
-                    ep_status = (
-                        "confirmatory"
-                        if purp == "confirmatory"
-                        else ("descriptive" if purp == "benchmark" else "exploratory")
-                    )
-                    if rrow["receipt_json"]:
-                        rec_obj = parse_strict_json(str(rrow["receipt_json"]))
-                        if isinstance(rec_obj, dict) and rec_obj.get("biological_unit_count"):
-                            bio_units = max(bio_units, int(rec_obj["biological_unit_count"]))
+                if rrow is None:
+                    raise PermissionError(f"Unknown run_id {run_id!r} in session {session_id!r}")
+                if (
+                    aim_id
+                    and rrow["plan_aim_id"] is not None
+                    and str(rrow["plan_aim_id"]) != aim_id
+                ):
+                    raise PermissionError("run_id belongs to a different aim_id")
+                rec_obj: Any = {}
+                if rrow["receipt_json"]:
+                    rec_obj = parse_strict_json(str(rrow["receipt_json"]))
+                    if sha256_json(rec_obj) != str(rrow["receipt_sha256"]):
+                        raise PermissionError("Run receipt integrity check failed")
+                self._verify_plot_receipt_binding(
+                    rec_obj, artifact_id=artifact_id, artifact_sha256=artifact_sha256
+                )
+                etier = str(rrow["evidence_tier"])
+                if etier in ("L1", "L2", "L3"):
+                    ev_level = etier  # type: ignore[assignment]
+                purp = str(rrow["purpose"])
+                ep_status = (
+                    "confirmatory"
+                    if purp == "confirmatory"
+                    else ("descriptive" if purp == "benchmark" else "exploratory")
+                )
+                if isinstance(rec_obj, dict) and rec_obj.get("biological_unit_count"):
+                    bio_units = max(bio_units, int(rec_obj["biological_unit_count"]))
             if aim_id:
                 arow = conn.execute(
                     "SELECT epistemic_state, claim_tier FROM aims "
                     "WHERE session_id = ? AND aim_id = ?",
                     (session_id, aim_id),
                 ).fetchone()
-                if arow is not None:
-                    ctier = str(arow["claim_tier"])
-                    if ctier in ("L1", "L2", "L3"):
-                        ev_level = ctier  # type: ignore[assignment]
-                    if str(arow["epistemic_state"]) in ("E5", "E6"):
-                        ep_status = "confirmatory"
+                if arow is None:
+                    raise PermissionError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
+                ctier = str(arow["claim_tier"])
+                if ctier in ("L1", "L2", "L3"):
+                    ev_level = ctier  # type: ignore[assignment]
+                if str(arow["epistemic_state"]) in ("E5", "E6"):
+                    ep_status = "confirmatory"
         n_failed = 0
         if "status" in df.columns:
             n_failed = int((df["status"].astype(str) != "estimated").sum())
@@ -650,6 +764,33 @@ class WorkspaceKernelService:
             tested_universe_size=int(len(df)),
             n_failed=n_failed,
         )
+
+    @staticmethod
+    def _verify_plot_receipt_binding(
+        rec_obj: Any,
+        *,
+        artifact_id: str | None,
+        artifact_sha256: str | None,
+    ) -> None:
+        if artifact_id is None or not isinstance(rec_obj, dict):
+            return
+        candidates: list[tuple[str | None, str | None]] = [
+            (rec_obj.get("table_id"), rec_obj.get("table_sha256")),
+            (rec_obj.get("lodo_table_id"), rec_obj.get("lodo_table_sha256")),
+            (rec_obj.get("summary_table_id"), rec_obj.get("table_sha256")),
+            (rec_obj.get("rank_sensitivity_table_id"), None),
+        ]
+        matched = [
+            (str(tid), sha)
+            for tid, sha in candidates
+            if tid is not None and str(tid) == artifact_id
+        ]
+        if not matched:
+            raise PermissionError("Table artifact does not belong to specified run_id receipt")
+        if artifact_sha256 is not None:
+            for _, expected_sha in matched:
+                if expected_sha is not None and str(expected_sha) != artifact_sha256:
+                    raise PermissionError("Table digest disagrees with run receipt table_sha256")
 
     def transition_aim_with_approvals(
         self,
@@ -687,11 +828,6 @@ class WorkspaceKernelService:
                         session_id=session_id,
                         approvals=list(approvals),
                         signers=trust_store,
-                        acceptable_role_pairs=(
-                            ("author", "reviewer"),
-                            ("author", "operator"),
-                            ("operator", "reviewer"),
-                        ),
                         expected_revision=expected_rev,
                     )
                 elif approval is not None:
@@ -702,6 +838,7 @@ class WorkspaceKernelService:
                             session_id=session_id,
                             approval=approval,
                             signers=trust_store,
+                            allowed_roles={"author", "reviewer", "operator"},
                             expected_revision=expected_rev,
                         )
                     ]
@@ -746,11 +883,7 @@ class WorkspaceKernelService:
                     "SELECT role, signer_id, public_key_sha256 FROM approvals WHERE plan_id = ?",
                     (str(plan_id),),
                 ).fetchall()
-            subjects = {str(r["signer_id"]) for r in arows}
-            keys = {str(r["public_key_sha256"]) for r in arows}
-            roles = {str(r["role"]) for r in arows}
-            pairs = (("author", "reviewer"), ("author", "operator"), ("operator", "reviewer"))
-            if len(subjects) < 2 or len(keys) < 2 or not any(roles >= set(pair) for pair in pairs):
+            if not has_valid_dual_approval_pair(arows):
                 raise PermissionError(
                     "Transition to E5 requires dual distinct-signer Ed25519 approvals "
                     "from trusted signers"
@@ -783,10 +916,11 @@ class WorkspaceKernelService:
         aim_id: str,
         run_id: str,
         table_id: str | None,
-    ) -> tuple[str, Path | None, str | None]:
+    ) -> tuple[str, str, Path | None, str | None]:
         with self.ledger.transaction() as conn:
             row = conn.execute(
-                "SELECT r.status, r.receipt_json, p.calibration_status, p.aim_id AS plan_aim_id "
+                "SELECT r.status, r.receipt_json, r.receipt_sha256, "
+                "p.calibration_status, p.purpose, p.aim_id AS plan_aim_id "
                 "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
                 "WHERE r.run_id = ? AND r.session_id = ?",
                 (run_id, session_id),
@@ -797,7 +931,9 @@ class WorkspaceKernelService:
             raise ValueError(f"critic_review requires a completed run; got {row['status']!r}")
         receipt = parse_strict_json(str(row["receipt_json"])) if row["receipt_json"] else {}
         if not isinstance(receipt, dict):
-            receipt = {}
+            raise PermissionError("Run receipt must be a JSON object")
+        if row["receipt_json"] and sha256_json(receipt) != str(row["receipt_sha256"]):
+            raise PermissionError("Run receipt integrity check failed: receipt_sha256 mismatch")
         run_aim = receipt.get("aim_id") or row["plan_aim_id"]
         if run_aim is not None and str(run_aim) != aim_id:
             raise PermissionError("run_id belongs to a different aim_id")
@@ -809,7 +945,7 @@ class WorkspaceKernelService:
         prim_path = self.resolve_table(eff_tid) if eff_tid else None
         if prim_path is not None and rec_sha and sha256_file(prim_path) != str(rec_sha):
             raise PermissionError("Table digest disagrees with run receipt table_sha256")
-        return str(row["calibration_status"]), prim_path, eff_tid
+        return str(row["calibration_status"]), str(row["purpose"]), prim_path, eff_tid
 
     def _collect_critic_probes(
         self,
@@ -863,6 +999,56 @@ class WorkspaceKernelService:
                 holds.extend(null_probe.get("holds", []))
         return probes, holds
 
+    @staticmethod
+    def _canonical_rows_digest(rows: list[dict[str, Any]]) -> str:
+        norm = sorted(
+            [
+                str(r.get("feature_id", "")),
+                (
+                    round(float(r["effect"]), 8)
+                    if r.get("effect") is not None and math.isfinite(float(r["effect"]))
+                    else None
+                ),
+                (
+                    round(float(r["p_value"]), 12)
+                    if r.get("p_value") is not None and math.isfinite(float(r["p_value"]))
+                    else None
+                ),
+            ]
+            for r in rows
+        )
+        return sha256_json(norm)
+
+    @classmethod
+    def _is_external_clone(
+        cls,
+        *,
+        external_table_id: str,
+        eff_tid: str | None,
+        ext_path: Path,
+        prim_path: Path,
+        primary_rows: list[dict[str, Any]],
+        ext_rows: list[dict[str, Any]],
+    ) -> bool:
+        if (eff_tid and external_table_id == eff_tid) or (
+            sha256_file(ext_path) == sha256_file(prim_path)
+        ):
+            return True
+        if (
+            primary_rows
+            and ext_rows
+            and cls._canonical_rows_digest(primary_rows) == cls._canonical_rows_digest(ext_rows)
+        ):
+            return True
+        pmap = {str(r.get("feature_id", "")): r for r in primary_rows}
+        emap = {str(r.get("feature_id", "")): r for r in ext_rows}
+        common = sorted(pmap.keys() & emap.keys())
+        if len(common) >= 3 and len(pmap) == len(emap) == len(common):
+            eff_diffs = [abs(float(pmap[g]["effect"]) - float(emap[g]["effect"])) for g in common]
+            if max(eff_diffs) <= 1e-6:
+                return True
+        return False
+
     def run_critic_review(
         self,
         *,
@@ -883,7 +1069,7 @@ class WorkspaceKernelService:
         null_table_id: str | None = None,
     ) -> dict[str, Any]:
         """Evaluate DB-backed run custody, falsification probes, and external L3 corroboration."""
-        cal_status, prim_path, eff_tid = self._load_run_for_critic(
+        cal_status, plan_purpose, prim_path, eff_tid = self._load_run_for_critic(
             session_id=session_id,
             aim_id=aim_id,
             run_id=run_id,
@@ -895,11 +1081,15 @@ class WorkspaceKernelService:
             calibration_status=cal_status,
             requested_tier=requested_tier,
         )
+        if requested_tier in ("L2", "L3") and plan_purpose != "confirmatory":
+            holds.append("confirmatory_plan_required_for_L2_L3")
         primary_rows: list[dict[str, Any]] = []
         if prim_path is not None:
             df = read_tabular_file(prim_path)
             est_df = df.dropna(subset=["effect", "q_value"]) if "effect" in df.columns else df
             primary_rows = est_df.to_dict(orient="records")
+        if requested_tier in ("L2", "L3") and (prim_path is None or not primary_rows):
+            holds.append("L2_L3_requires_non_empty_estimated_primary_table")
 
         probes, probe_holds = self._collect_critic_probes(
             primary_rows=primary_rows,
@@ -919,13 +1109,22 @@ class WorkspaceKernelService:
                 holds.append("L3_requires_external_cohort_table")
             else:
                 ext_path = self.resolve_table(external_table_id)
-                same_id = bool(eff_tid and external_table_id == eff_tid)
-                same_sha = sha256_file(ext_path) == sha256_file(prim_path)
-                if same_id or same_sha:
+                ext_df = read_tabular_file(ext_path)
+                ext_rows = (
+                    ext_df.dropna(subset=["effect", "q_value"]).to_dict(orient="records")
+                    if "effect" in ext_df.columns
+                    else ext_df.to_dict(orient="records")
+                )
+                if self._is_external_clone(
+                    external_table_id=external_table_id,
+                    eff_tid=eff_tid,
+                    ext_path=ext_path,
+                    prim_path=prim_path,
+                    primary_rows=primary_rows,
+                    ext_rows=ext_rows,
+                ):
                     holds.append("L3_external_cohort_must_be_distinct_from_primary")
                 else:
-                    ext_df = read_tabular_file(ext_path)
-                    ext_rows = ext_df.dropna(subset=["effect", "q_value"]).to_dict(orient="records")
                     corrob = corroborate_external_cohort(
                         primary_rows=primary_rows,
                         external_rows=ext_rows,

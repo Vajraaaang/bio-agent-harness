@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import platform
 import shutil
 import subprocess
 from pathlib import Path
@@ -88,13 +89,13 @@ def _default_images_lock_data() -> ImagesLock:
                     "linux/amd64": PlatformImageLock(
                         lockfile="containers/exploratory-science/python-amd64.lock",
                         lockfile_sha256=(
-                            "bc87ccce907c5328840446a776656958f02cc45bf9c8a18d77e43c785d90a767"
+                            "4b679aabafc7639ab0b192970e90583e185f614bff9e81b52a6b5c43569d7ed6"
                         ),
                     ),
                     "linux/arm64": PlatformImageLock(
                         lockfile="containers/exploratory-science/python-arm64.lock",
                         lockfile_sha256=(
-                            "e62b7c7a4094e916dc35d0df05aabba171a44f51569d173e3f4e4443020e0db7"
+                            "de502a87ba17a5e5351ed6cb0d65c3e4685e5d7f97c6b6d1360d41ec40f916c3"
                         ),
                     ),
                 },
@@ -218,7 +219,7 @@ def build_image(
     image: ImageSpec,
     *,
     repo_root: Path,
-    platform: str | None = None,
+    platform_target: str | None = None,
 ) -> str:
     """Reproducibly build a digest-locked OCI image from its repo Dockerfile."""
     if engine == "apptainer":
@@ -226,9 +227,24 @@ def build_image(
     dockerfile = (repo_root / image.dockerfile).resolve()
     context = dockerfile.parent
     local_tag = f"{image.repository}:{image.tag}"
-    cmd = [binary, "build", "--no-cache", "-f", str(dockerfile), "-t", local_tag]
-    if platform:
-        cmd.extend(["--platform", platform])
+    arch_raw = (
+        platform_target.split("/")[-1]
+        if platform_target
+        else ("arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "amd64")
+    )
+    cmd = [
+        binary,
+        "build",
+        "--no-cache",
+        "--build-arg",
+        f"TARGETARCH={arch_raw}",
+        "-f",
+        str(dockerfile),
+        "-t",
+        local_tag,
+    ]
+    if platform_target:
+        cmd.extend(["--platform", platform_target])
     cmd.append(str(context))
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800, check=False)
     if proc.returncode != 0:
