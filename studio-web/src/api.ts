@@ -1,0 +1,93 @@
+import type { ResultRow, SessionDetail, SessionSummary, WorkspaceStatus } from "./types";
+
+async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, {
+    credentials: "same-origin",
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+  const body = (await resp.json()) as T & { error?: string; ok?: boolean };
+  if (!resp.ok) {
+    throw new Error(body.error ?? `HTTP ${resp.status}`);
+  }
+  return body;
+}
+
+export async function exchangeBootstrapCode(code: string): Promise<{
+  ok: boolean;
+  authenticated: boolean;
+  workspace_mode: string;
+}> {
+  return jsonFetch("/api/bootstrap", {
+    method: "POST",
+    body: JSON.stringify({ code }),
+  });
+}
+
+export async function logoutSession(): Promise<void> {
+  await jsonFetch("/api/logout", { method: "POST", body: "{}" });
+}
+
+export async function fetchWorkspaceStatus(): Promise<WorkspaceStatus> {
+  return jsonFetch("/api/workspace");
+}
+
+export async function fetchSessions(): Promise<SessionSummary[]> {
+  const data = await jsonFetch<{ sessions: SessionSummary[] }>("/api/sessions");
+  return data.sessions;
+}
+
+export async function fetchSessionDetail(sessionId: string): Promise<SessionDetail> {
+  return jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+}
+
+export async function fetchResultTable(
+  sessionId: string,
+  artifactId: string,
+  limit = 200,
+): Promise<{ total_rows: number; rows: ResultRow[] }> {
+  return jsonFetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/table/${encodeURIComponent(artifactId)}?limit=${limit}`,
+  );
+}
+
+export async function uploadSessionFile(
+  sessionId: string,
+  file: File,
+): Promise<{ artifact_id: string; measurement_class: string; count_1_verified: boolean }> {
+  const resp = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/upload`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "x-filename": file.name },
+    body: file,
+  });
+  const data = (await resp.json()) as {
+    artifact_id: string;
+    measurement_class: string;
+    count_1_verified: boolean;
+    error?: string;
+  };
+  if (!resp.ok) {
+    throw new Error(data.error ?? `Upload failed (${resp.status})`);
+  }
+  return data;
+}
+
+export async function exportSessionFigure(
+  sessionId: string,
+  artifactId: string,
+  format: "svg" | "pdf" | "png",
+): Promise<{ plot_id: string; output_path: string; figure_sha256: string }> {
+  return jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}/export`, {
+    method: "POST",
+    body: JSON.stringify({
+      artifact_id: artifactId,
+      format,
+      chart_type: "volcano",
+      title: "Studio Differential Expression Volcano",
+    }),
+  });
+}

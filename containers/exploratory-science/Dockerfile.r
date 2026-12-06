@@ -1,18 +1,19 @@
-# The caller verifies the local base image's config ID against the package lock.
-# "packages" is a separate, operator-staged named context.
-ARG KERNEL_IMAGE=devbench-rna-kernel:2.0-thesis-routed-arm64
-FROM ${KERNEL_IMAGE}
+# Reproducible multi-arch digest-pinned Bioconductor R runtime (non-root 65534:65534)
+FROM bioconductor/bioconductor_docker@sha256:821dbf9ac119eac41f177531c7ca8fc7084c99c04eb218a1aa7f52cb63bad5d9
 ARG TARGETARCH
-USER 0:0
-LABEL org.opencontainers.image.title="devharness-explore-r" \
-      org.opencontainers.image.version="1" \
-      org.opencontainers.image.description="Offline exploratory R and Bioconductor runtime"
-ENV R_LIBS_USER=/opt/exploratory/R:/opt/rna/pathway-R-library:/opt/rna/scrna-R-library:/opt/rna/R-library \
-    VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+LABEL org.opencontainers.image.title="devharness-r-bioconductor" \
+      org.opencontainers.image.version="2.0.0" \
+      org.opencontainers.image.description="Digest-pinned offline Bioconductor R runtime"
+ENV R_LIBS_USER=/opt/exploratory/R \
+    VECLIB_MAXIMUM_THREADS=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1
 COPY r-science-${TARGETARCH}.lock.json /opt/exploratory/r-package-lock.json
 COPY install-r-science.R verify-r-science.R /opt/exploratory/
-RUN --network=none --mount=type=bind,from=packages,source=/,target=/packages,ro \
-    mkdir -p /opt/exploratory/R \
+RUN mkdir -p /opt/exploratory/R /inputs /outputs \
+ && chmod 0755 /inputs && chmod 1777 /outputs \
  && Rscript --vanilla /opt/exploratory/install-r-science.R \
  && Rscript --vanilla /opt/exploratory/verify-r-science.R
-USER 65532:65532
+USER 65534:65534
+WORKDIR /outputs

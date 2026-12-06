@@ -22,6 +22,7 @@ from devharness.custody.trust import (
     verify_approval,
 )
 from devharness.interfaces.mcp_server import serve_stdio
+from devharness.interfaces.studio_api import serve_studio
 from devharness.runtime.daemon import WorkspaceDaemon, parse_stdin_startup_config
 from devharness.runtime.images import (
     EngineKind,
@@ -155,8 +156,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 def _cmd_studio(args: argparse.Namespace) -> int:
     ws = canonical_workspace_path(Path(args.workspace).resolve())
-    _ = (ws, args.host, args.port)
-    raise RuntimeError("Studio web server is finalized in Milestone 3")
+    serve_studio(workspace=ws, host=args.host, port=args.port)
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:

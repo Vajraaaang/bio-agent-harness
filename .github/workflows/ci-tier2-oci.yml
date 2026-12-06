@@ -1,0 +1,26 @@
+name: DevHarness V2 Tier 2 OCI Verification
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+jobs:
+  tier2-oci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: "0.11.3"
+      - name: Install Python 3.13 & dev environment
+        run: uv sync --extra dev --python 3.13
+      - name: Probe OCI runtime and build python-science image
+        run: |
+          uv run devharness runtime probe
+          docker build -f containers/exploratory-science/Dockerfile \
+            --build-arg TARGETARCH=amd64 \
+            -t ghcr.io/vajraaaang/devharness-python-science:2.0.0 \
+            containers/exploratory-science
+      - name: Verify lockfiles & run Tier 2 OCI isolation suite
+        run: uv run pytest -m oci -v

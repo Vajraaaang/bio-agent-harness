@@ -1,4 +1,4 @@
-name: DevHarness V2 Tier 1 CI
+name: DevHarness V2 Tier 1 + Studio CI
 
 on:
   push:
@@ -7,7 +7,36 @@ on:
     branches: [v2-clean-slate, main]
 
 jobs:
-  tier1-python:
+  studio-web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: studio-web/package-lock.json
+      - name: Typecheck, test, build studio-web & enforce <350 KB shell
+        run: |
+          cd studio-web
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+          cd ..
+          python3 -c "
+          import gzip, re
+          from pathlib import Path
+          static = Path('src/devharness/interfaces/studio_static')
+          html = (static / 'index.html').read_text(encoding='utf-8')
+          assets = re.findall(r'(?:src|href)=\"(/assets/[^\"]+)\"', html)
+          gz_total = sum(len(gzip.compress((static / a.lstrip('/')).read_bytes())) for a in assets)
+          print(f'Studio initial shell gzipped bytes: {gz_total}')
+          assert gz_total < 350 * 1024
+          "
+
+  tier1-python-and-browser:
+    needs: studio-web
     strategy:
       fail-fast: false
       matrix:
@@ -21,14 +50,18 @@ jobs:
       - name: Install Python 3.13 & dev environment
         run: uv sync --extra dev --python 3.13
       - name: Ruff format check
-        run: uv run ruff format --check src tests examples
+        run: uv run ruff format --check src tests evals examples
       - name: Ruff lint
-        run: uv run ruff check src tests examples
-      - name: Mypy strict check (100% src + tests + examples)
-        run: uv run mypy src/devharness tests examples
+        run: uv run ruff check src tests evals examples
+      - name: Mypy strict check (100% src + tests + evals + examples)
+        run: uv run mypy src/devharness tests evals examples
       - name: Run Tier 1 pytest (0 unexpected skips)
         run: uv run pytest -m "not oci and not browser" -q
-      - name: Verify wheel isolation (no dev/eval dirs)
+      - name: Install Chromium & run Studio Playwright browser E2E
+        run: |
+          uv run playwright install chromium
+          uv run pytest -m browser -q
+      - name: Verify wheel isolation and packaged assets
         run: |
           uv build --wheel
           python3 -c "
@@ -41,5 +74,6 @@ jobs:
               assert not any(n.startswith(bad) for n in names), f'Leaked {bad} into wheel'
           assert any('calibration/manifests.json' in n for n in names)
           assert any('seccomp/minimal-compute.json' in n for n in names)
+          assert any('studio_static/index.html' in n for n in names)
           print('Wheel verified cleanly:', wheels[0], len(names), 'files')
           "

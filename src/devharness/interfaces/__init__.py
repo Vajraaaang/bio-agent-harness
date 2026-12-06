@@ -16,6 +16,11 @@ from devharness.interfaces.mcp_server import (
     build_mcp_server,
     serve_stdio,
 )
+from devharness.interfaces.studio_api import (
+    StudioRuntime,
+    create_studio_app,
+    serve_studio,
+)
 
 __all__ = [
     "ALLOWED_LITERATURE_HOSTS",
@@ -23,14 +28,17 @@ __all__ = [
     "MAX_QUERY_LIMIT",
     "MAX_TOOLS_LIST_BYTES",
     "PrivacySafeDiagnostic",
+    "StudioRuntime",
     "TOOLS",
     "build_diagnostic",
     "build_mcp_server",
     "build_parser",
+    "create_studio_app",
     "main",
     "query_result_table",
     "scrub_sensitive_text",
     "search_public_literature",
     "serve_stdio",
+    "serve_studio",
     "to_opaque_workspace_path",
 ]
