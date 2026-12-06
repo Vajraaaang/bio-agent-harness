@@ -1,3 +1,9 @@
 {
-  "mcpServers": {}
+  "mcpServers": {
+    "devharness": {
+      "type": "stdio",
+      "command": "devharness",
+      "args": ["mcp", "--workspace", "."]
+    }
+  }
 }

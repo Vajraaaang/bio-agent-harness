@@ -113,7 +113,7 @@ class KernelSpec:
             "title": self.title,
             "assay": self.assay,
             "design_regime": self.design_regime,
-            "input_ports": [p.model_dump() for p in self.input_ports],
+            "input_ports": [p.model_dump(mode="json") for p in self.input_ports],
             "output_ports": list(self.output_ports),
             "parameter_schema": self.parameter_model.model_json_schema(),
             "supported_backends": list(self.supported_backends),

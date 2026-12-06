@@ -1,7 +1,7 @@
 {
   "name": "devharness",
-  "version": "0.4.0",
-  "description": "Governed local single-cell, single-nucleus, and general RNA-seq research engine.",
+  "version": "2.0.0",
+  "description": "Governed local single-cell, spatial, and bulk RNA-seq research platform (V2).",
   "author": {
     "name": "DevHarness contributors"
   },
@@ -9,15 +9,15 @@
   "keywords": [
     "rna-seq",
     "scrna-seq",
-    "transcriptomics",
-    "research"
+    "spatial-transcriptomics",
+    "mcp"
   ],
   "skills": "./skills/",
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "DevHarness RNA Research",
-    "shortDescription": "Inspect RNA datasets, check design identifiability, and run governed scRNA/bulk workflows.",
-    "longDescription": "Chain local RNA-seq analyses, inspect each receipt-bound chart and compare sensitivity runs in Companion Studio. Package the figures, tables and conclusions together.",
+    "shortDescription": "Inspect RNA datasets, verify COUNT-1 and donor replication, and run governed Tier 1/OCI workflows.",
+    "longDescription": "Enforce strict measurement ancestry, design identifiability, Ed25519 custody receipts, and offline Companion Studio visualization.",
     "developerName": "DevHarness contributors",
     "category": "Education & Research",
     "capabilities": [
@@ -25,9 +25,9 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Inspect my single-cell H5AD input and donor metadata.",
-      "Check whether my study design supports donor-level differential state testing.",
-      "Follow a QC finding through a marker analysis and a sensitivity check, then assemble the figures and evidence."
+      "Inspect my expression H5AD and verify COUNT-1 and biological units.",
+      "Audit design rank and run donor-level differential expression with LODO checks.",
+      "Inspect the PlotSpecV2 volcano output and run critic corroboration."
     ]
   }
 }

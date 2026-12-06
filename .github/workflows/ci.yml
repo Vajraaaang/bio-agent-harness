@@ -21,11 +21,11 @@ jobs:
       - name: Install Python 3.13 & dev environment
         run: uv sync --extra dev --python 3.13
       - name: Ruff format check
-        run: uv run ruff format --check src tests
+        run: uv run ruff format --check src tests examples
       - name: Ruff lint
-        run: uv run ruff check src tests
-      - name: Mypy strict check (100% src + tests)
-        run: uv run mypy src/devharness tests
+        run: uv run ruff check src tests examples
+      - name: Mypy strict check (100% src + tests + examples)
+        run: uv run mypy src/devharness tests examples
       - name: Run Tier 1 pytest (0 unexpected skips)
         run: uv run pytest -m "not oci and not browser" -q
       - name: Verify wheel isolation (no dev/eval dirs)

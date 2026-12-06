@@ -1,0 +1,80 @@
+"""Privacy-safe structured MCP diagnostics: field/port/line only, zero host paths or PII."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Literal
+
+from devharness.bio.critic import redact_pii_preserve_genes
+from devharness.custody.canonical import FrozenContract, NonemptyText
+
+_ABS_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._-]+){2,}")
+_QUOTED_SENSITIVE_RE = re.compile(
+    r"\b(?:donor_id|patient_id|subject_id|specimen_id|sample_id|"
+    r"donor|patient|subject|specimen|sample|mrn)(?:[-_:\s=]+)[A-Za-z0-9_-]{2,}\b",
+    re.IGNORECASE,
+)
+
+
+class PrivacySafeDiagnostic(FrozenContract):
+    """Structured error/warning diagnostic guaranteed free of PII and host filesystem paths."""
+
+    error_code: NonemptyText
+    severity: Literal["error", "warning", "info"] = "error"
+    field: str | None = None
+    port: str | None = None
+    line: int | None = None
+    message: NonemptyText
+
+
+def scrub_sensitive_text(
+    text: str,
+    *,
+    workspace: Path | None = None,
+    private_identifiers: Sequence[str] = (),
+) -> str:
+    """Scrub PII, private sample/donor identifiers, and host filesystem prefixes."""
+    cleaned = redact_pii_preserve_genes(text, private_identifiers=private_identifiers)
+    if workspace is not None:
+        ws_str = str(workspace.resolve())
+        cleaned = cleaned.replace(ws_str, "<WORKSPACE>")
+    cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", cleaned)
+    cleaned = _ABS_PATH_RE.sub("[REDACTED_PATH]", cleaned)
+    return cleaned[:400] if cleaned else "diagnostic_recorded"
+
+
+def to_opaque_workspace_path(path: Path, workspace: Path) -> str:
+    """Validate path stays inside workspace and return an opaque workspace-relative path."""
+    ws = workspace.resolve()
+    resolved = path.resolve()
+    if resolved == ws:
+        return "."
+    try:
+        rel = resolved.relative_to(ws)
+    except ValueError as exc:
+        raise PermissionError("Path escapes authorized workspace boundary") from exc
+    return rel.as_posix()
+
+
+def build_diagnostic(
+    *,
+    error_code: str,
+    message: str,
+    field: str | None = None,
+    port: str | None = None,
+    line: int | None = None,
+    workspace: Path | None = None,
+    private_identifiers: Sequence[str] = (),
+) -> PrivacySafeDiagnostic:
+    """Construct a redacted PrivacySafeDiagnostic packet."""
+    return PrivacySafeDiagnostic(
+        error_code=error_code,
+        field=field,
+        port=port,
+        line=line,
+        message=scrub_sensitive_text(
+            message, workspace=workspace, private_identifiers=private_identifiers
+        ),
+    )

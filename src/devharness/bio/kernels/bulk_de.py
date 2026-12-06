@@ -291,7 +291,9 @@ def run_bulk_de(
     design_df = dmatrix("~ " + rhs, metadata, return_type="dataframe")
     if target_term not in design_df.columns:
         matching = [
-            c for c in design_df.columns if c.startswith(f"C({target_term})") or c == target_term
+            c
+            for c in design_df.columns
+            if c.startswith((f"{target_term}[", f"C({target_term})")) or c == target_term
         ]
         if len(matching) != 1:
             raise ValueError(
