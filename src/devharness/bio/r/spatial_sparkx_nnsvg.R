@@ -63,7 +63,9 @@ condition_nb_sparse <- function(raw_mat, depth) {
         mu <- outer(rate, depth)
         phi <- pmax(0, rowSums((y - mu)^2 - mu) / pmax(1e-12, rowSums(mu^2)))
         resid <- (y - mu) / sqrt(pmax(1e-12, mu + phi * mu^2))
-        out[[k]] <- Matrix::Matrix(resid - apply(resid, 1L, min) + 1, sparse = TRUE)
+        # Preserve sparsity: scale positive Pearson residuals without densifying zero entries via min-shift.
+        pos_mask <- resid > 0
+        out[[k]] <- Matrix::Matrix(ifelse(pos_mask, resid, 0), sparse = TRUE)
         k <- k + 1L
     }
     do.call(rbind, out)
@@ -81,7 +83,25 @@ run_section <- function(ix) {
     depth <- colSums(raw)
     mode <- "not_fitted"
     reason <- if (length(ix) < 4L) "fewer_than_four_nonempty_spots" else NULL
-    rho <- as.list(setNames(rep(NA_real_, length(genes)), genes))
+    rho <- setNames(lapply(seq_along(genes), function(gi) {
+        vals <- as.numeric(raw[gi, ])
+        if (length(unique(vals)) < 2L || length(unique(depth)) < 2L) NA_real_
+        else suppressWarnings(cor(vals, depth, method = "spearman"))
+    }), genes)
+    nnsvg_track <- function(values, coords_mat) {
+        if (!want_nnsvg) return(track(reason = "nnsvg_not_requested"))
+        if (!has_nn) return(track(reason = "R_package_nnSVG_unavailable"))
+        tryCatch({
+            spe <- SpatialExperiment::SpatialExperiment(
+                assays = list(counts = values),
+                spatialCoords = coords_mat
+            )
+            spe <- scuttle::logNormCounts(spe)
+            fit_nn <- nnSVG::nnSVG(spe, n_threads = 1L, verbose = FALSE)
+            rd <- SummarizedExperiment::rowData(fit_nn)
+            track(setNames(as.numeric(rd$pval), rownames(rd)))
+        }, error = function(e) track(reason = paste0("nnsvg_fit_failed: ", conditionMessage(e))))
+    }
     if (!is.null(reason)) {
         unadjusted <- adjusted <- nn <- track(reason = reason)
     } else {
@@ -89,7 +109,7 @@ run_section <- function(ix) {
         positive <- rowSums(raw) > 0
         unadjusted <- spark_track(raw, coords, mode)
         adjusted <- if (any(positive)) spark_track(condition_nb_sparse(raw[positive, , drop = FALSE], depth), coords, mode) else track()
-        nn <- if (!want_nnsvg) track(reason = "nnsvg_not_requested") else if (!has_nn) track(reason = "R_package_nnSVG_unavailable") else track(reason = "nnsvg_available_via_spatial_svg")
+        nn <- nnsvg_track(raw, coords)
     }
     list(section_id = as.character(block$section_id), coordinate_mode = mode,
          n_spots_input = original_n, n_spots_fitted = length(ix), omitted_spots = omitted,

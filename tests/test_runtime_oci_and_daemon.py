@@ -6,7 +6,6 @@ import io
 import json
 import subprocess
 import tempfile
-import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -102,10 +101,13 @@ def test_seccomp_profile_and_oci_command_hardening() -> None:
 def test_post_create_pre_start_live_inspect_fail_closed() -> None:
     valid_payload = [
         {
+            "Config": {"User": "65534:65534"},
             "HostConfig": {
                 "NetworkMode": "none",
                 "ReadonlyRootfs": True,
                 "Privileged": False,
+                "Memory": 2147483648,
+                "PidsLimit": 256,
                 "CapDrop": ["ALL"],
                 "SecurityOpt": [
                     "no-new-privileges:true",
@@ -122,6 +124,23 @@ def test_post_create_pre_start_live_inspect_fail_closed() -> None:
         expected_quota_mb=128,
     )
     assert report.network_mode == "none" and report.readonly_rootfs is True
+
+    # Default-deny seccomp & tightened pre-start inspect rejections
+    prof_checked = verify_seccomp_profile(DEFAULT_SECCOMP_PROFILE)
+    assert (
+        prof_checked["defaultAction"] == "SCMP_ACT_ERRNO" and prof_checked["defaultErrnoRet"] == 1
+    )
+    bad_seccomp = json.loads(json.dumps(valid_payload))
+    bad_seccomp[0]["HostConfig"]["SecurityOpt"] = ["no-new-privileges:true", "seccomp=unconfined"]
+    with pytest.raises(OciIsolationError, match="seccomp"):
+        verify_container_inspect_payload(bad_seccomp, container_id="cid-sec", expected_quota_mb=128)
+    for bad_uid in ("0:0", "1000:1000"):
+        bad_user = json.loads(json.dumps(valid_payload))
+        bad_user[0]["Config"]["User"] = bad_uid
+        with pytest.raises(OciIsolationError, match="non-root"):
+            verify_container_inspect_payload(
+                bad_user, container_id="cid-usr", expected_quota_mb=128
+            )
 
     # Tampered HostConfig (host network or writable bind mount) MUST raise before start
     bad_net = json.loads(json.dumps(valid_payload))
@@ -166,10 +185,13 @@ def test_r_syntax_in_container_contract_and_no_non_oci_fallback() -> None:
     engine = OciEngine(engine="docker", binary="/usr/bin/docker")
     good_inspect = [
         {
+            "Config": {"User": "65534:65534"},
             "HostConfig": {
                 "NetworkMode": "none",
                 "ReadonlyRootfs": True,
                 "Privileged": False,
+                "Memory": 2147483648,
+                "PidsLimit": 256,
                 "CapDrop": ["ALL"],
                 "SecurityOpt": ["no-new-privileges:true", "seccomp=/tmp/p.json"],
                 "Tmpfs": {"/outputs": "rw,noexec,nosuid,nodev,size=16m"},
@@ -230,6 +252,17 @@ def test_r_syntax_in_container_contract_and_no_non_oci_fallback() -> None:
         assert res.evidence_tier == "none"
         assert len(res.execution_receipt_sha256) == 64
         assert "no OCI daemon" in (res.error or "")
+        daemon.close()
+
+    # Apptainer without mandatory isolation fails closed
+    appt = OciEngine(engine="apptainer", binary="/usr/bin/apptainer")
+    with pytest.raises(OciIsolationError, match="Apptainer"):
+        appt.run(
+            OciExecutionSpec(
+                image_ref="ghcr.io/vajraaaang/devharness-python-science@sha256:" + ("a" * 64),
+                command=("python3", "-c", "print(1)"),
+            )
+        )
 
 
 def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
@@ -252,27 +285,49 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
         daemon = WorkspaceDaemon(
             workspace=ws_priv, mode="studio_offline_private", startup_config=priv_cfg
         )
+        # Live flock conflict blocks a second daemon on the same workspace until closed
+        with pytest.raises(PermissionError, match="lock conflict"):
+            WorkspaceDaemon(
+                workspace=ws_priv, mode="studio_offline_private", startup_config=priv_cfg
+            )
         assert daemon.verify_session_secret("x" * 32) is True
         daemon.ledger.create_session(
             session_id="s1", title="Priv", workspace_mode="private_offline"
         )
+        plan_req = ExecutionRequest(
+            session_id="s1",
+            branch_id="s1:main",
+            execution_lane="tier1_curated",
+            kernel_id="bulk_de",
+            purpose="confirmatory",
+            design_regime="two_arm_independent_counts",
+        )
+        plan_body = plan_req.model_dump(mode="json")
+        plan_body["plan_id"] = "p1"
+        from devharness.custody.canonical import sha256_json
+
+        plan_sha = sha256_json(plan_body)
         with daemon.ledger.transaction() as conn:
             conn.execute(
                 "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
                 "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
                 "clinical_release_allowed, created_at) VALUES "
                 "('p1', 's1', NULL, 's1:main', 'confirmatory', 'tier1_curated', 'bulk_de', "
-                "'calibrated_L2', '{}', ?, 0, 'now')",
-                ("d" * 64,),
+                "'calibrated_L2', ?, ?, 0, 'now')",
+                (canonical_json_str(plan_body), plan_sha),
             )
 
         priv_k, pub_k = generate_ed25519_keypair()
+        priv_k2, pub_k2 = generate_ed25519_keypair()
         signer = TrustedSigner(
             key_id="op1", subject_id="operator-1", role="operator", public_key_pem=pub_k
         )
+        signer2 = TrustedSigner(
+            key_id="rev1", subject_id="reviewer-1", role="reviewer", public_key_pem=pub_k2
+        )
         app = sign_approval(
             build_approval_payload(
-                plan_sha256="d" * 64,
+                plan_sha256=plan_sha,
                 plan_id="p1",
                 session_id="s1",
                 revision=1,
@@ -280,36 +335,58 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
             ),
             priv_k,
         )
+        app2 = sign_approval(
+            build_approval_payload(
+                plan_sha256=plan_sha,
+                plan_id="p1",
+                session_id="s1",
+                revision=1,
+                signer=signer2,
+            ),
+            priv_k2,
+        )
         rec = daemon.record_signed_approval(
             session_id="s1",
             plan_id="p1",
-            plan_sha256="d" * 64,
+            plan_sha256=plan_sha,
             approval=app,
-            trusted_signers={"op1": signer},
+            trusted_signers={"op1": signer, "rev1": signer2},
         )
         assert len(rec["approval_ids"]) == 1 and rec["clinical_release_allowed"] is False
 
-        # JobSupervisor synchronous wait_sec + SSE event queue + cancellation
+        # Confirmatory run MUST reject single approval & param mutation, then pass with dual
+        real_exec = RuntimeExecutor(
+            workspace=ws_priv,
+            ledger=daemon.ledger,
+            dag=daemon.dag,
+            policy=daemon.policy,
+            tier1_handlers={"bulk_de": lambda: {"ok": True}},
+        )
+        with pytest.raises(PermissionError, match="dual verified"):
+            real_exec.execute_tier1(plan_req.model_copy(update={"plan_id": "p1"}))
+        daemon.record_signed_approval(
+            session_id="s1",
+            plan_id="p1",
+            plan_sha256=plan_sha,
+            approval=app2,
+            trusted_signers={"op1": signer, "rev1": signer2},
+        )
+        with pytest.raises(PermissionError, match="mutation"):
+            real_exec.execute_tier1(
+                plan_req.model_copy(update={"plan_id": "p1", "parameters": {"fdr": 0.25}})
+            )
+
+        # JobSupervisor synchronous wait_sec + SSE event queue + deterministic cancellation
+        import threading
+
         mock_exec = MagicMock()
         sup = JobSupervisor(mock_exec, max_workers=1)
         q = sup.subscribe()
         try:
-            real_exec = RuntimeExecutor(
-                workspace=ws_priv,
-                ledger=daemon.ledger,
-                dag=daemon.dag,
-                policy=daemon.policy,
-                tier1_handlers={"bulk_de": lambda: {"ok": True}},
-            )
             sup2 = JobSupervisor(real_exec, max_workers=1)
             q2 = sup2.subscribe()
             job = sup2.submit(
-                ExecutionRequest(
-                    session_id="s1",
-                    branch_id="s1:main",
-                    execution_lane="tier1_curated",
-                    kernel_id="bulk_de",
-                ),
+                plan_req.model_copy(update={"plan_id": "p1"}),
                 wait_sec=5.0,
             )
             assert job.status == "completed"
@@ -320,24 +397,31 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
             assert any(e.status == "completed" for e in events)
             sup2.shutdown(wait=True)
 
+            started_evt = threading.Event()
+            release_evt = threading.Event()
+
             def _slow_runner(req: ExecutionRequest) -> object:
-                time.sleep(0.1)
+                started_evt.set()
+                release_evt.wait(timeout=2.0)
                 return real_exec.execute_tier1(req)
 
-            # Cancel slow job
             slow_job = sup.submit(
                 ExecutionRequest(
                     session_id="s1",
                     branch_id="s1:main",
                     execution_lane="tier1_curated",
                     kernel_id="bulk_de",
+                    purpose="exploratory",
                 ),
                 wait_sec=0.0,
                 custom_runner=_slow_runner,  # type: ignore[arg-type]
             )
+            assert started_evt.wait(timeout=2.0)
             cancelled = sup.cancel(slow_job.job_id)
-            assert cancelled.status in {"cancelled", "completed"}
+            release_evt.set()
+            assert cancelled.status == "cancelled"
+            assert sup.status(slow_job.job_id).status == "cancelled"
             sup.unsubscribe(q)
             sup.shutdown(wait=True)
         finally:
-            pass
+            daemon.close()

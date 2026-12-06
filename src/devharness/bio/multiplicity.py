@@ -91,25 +91,39 @@ def adjust_stage_r_ofdr(
 
 
 def validate_dataframe_integrity(df: pd.DataFrame) -> dict[str, Any]:
-    """Ensure zero NaN/Inf numeric entries and valid 0 <= p <= q <= 1 across probability columns."""
-    numeric = df.select_dtypes(include=["number"])
-    if not numeric.empty:
-        arr = numeric.to_numpy(dtype=float, copy=False)
-        if not np.isfinite(arr).all():
-            raise ValueError("Non-finite NaN or Inf values detected in tabular output")
+    """Ensure finite estimates and valid 0 <= p <= q <= 1; filtered/failed rows allow NULL."""
     lower_cols = {str(c).casefold(): str(c) for c in df.columns}
     p_col = next((lower_cols[k] for k in _P_COLUMNS if k in lower_cols), None)
     q_col = next((lower_cols[k] for k in _Q_COLUMNS if k in lower_cols), None)
-    if p_col is not None:
-        p_vals = pd.to_numeric(df[p_col], errors="raise")
+    status_col = lower_cols.get("status")
+    if status_col is not None:
+        statuses = df[status_col].astype(str).str.casefold()
+        est_mask = ~statuses.isin({"filtered", "failed"})
+    else:
+        est_mask = pd.Series(True, index=df.index)
+
+    numeric_all = df.select_dtypes(include=["number"])
+    if not numeric_all.empty:
+        arr_all = numeric_all.to_numpy(dtype=float, copy=False)
+        if np.isinf(arr_all).any():
+            raise ValueError("Infinite (+/-Inf) numeric values detected in tabular output")
+    est_df = df.loc[est_mask]
+    numeric_est = est_df.select_dtypes(include=["number"])
+    if not numeric_est.empty:
+        arr_est = numeric_est.to_numpy(dtype=float, copy=False)
+        if not np.isfinite(arr_est).all():
+            raise ValueError("Non-finite NaN or Inf values detected in estimated tabular rows")
+
+    if p_col is not None and not est_df.empty:
+        p_vals = pd.to_numeric(est_df[p_col], errors="raise")
         if p_vals.isna().any() or not ((p_vals >= 0.0) & (p_vals <= 1.0)).all():
             raise ValueError(f"Invalid probability bounds in column {p_col}")
-    if q_col is not None:
-        q_vals = pd.to_numeric(df[q_col], errors="raise")
+    if q_col is not None and not est_df.empty:
+        q_vals = pd.to_numeric(est_df[q_col], errors="raise")
         if q_vals.isna().any() or not ((q_vals >= 0.0) & (q_vals <= 1.0)).all():
             raise ValueError(f"Invalid probability bounds in column {q_col}")
         if p_col is not None:
-            p_vals = pd.to_numeric(df[p_col], errors="raise")
+            p_vals = pd.to_numeric(est_df[p_col], errors="raise")
             if (q_vals + 1e-12 < p_vals).any():
                 raise ValueError(f"Multiplicity invariant violated: {q_col} < {p_col}")
     return {"rows": int(len(df)), "p_column": p_col, "q_column": q_col, "finite_verified": True}

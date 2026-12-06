@@ -1,0 +1,969 @@
+"""Shared workspace kernel dispatch, artifact verification, approvals, and critic operations."""
+
+from __future__ import annotations
+
+import math
+import re
+import uuid
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, Literal
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.ipc as pa_ipc
+import pyarrow.parquet as pq
+import scipy.sparse as sp
+
+from devharness.bio.critic import ClaimType, corroborate_external_cohort, validate_claim_scope
+from devharness.bio.design import check_answerability
+from devharness.bio.kernels.bulk_de import run_bulk_de
+from devharness.bio.kernels.countsplit import run_nb_countsplit
+from devharness.bio.kernels.meta_analysis import meta_analyze_genes
+from devharness.bio.kernels.pathways_network import pathway_ulm_activity
+from devharness.bio.kernels.perturbation_multimodal import run_scrna_propeller
+from devharness.bio.kernels.scrna_ccc import run_scrna_ccc
+from devharness.bio.kernels.scrna_pseudobulk import run_scrna_pseudobulk_dreamlet
+from devharness.bio.kernels.spatial import build_tissue_graph, run_sparse_spatial_svg
+from devharness.bio.measurement import inspect_expression_artifact
+from devharness.bio.probes import (
+    run_ambient_probe,
+    run_composition_probe,
+    run_depth_probe,
+    run_lodo_probe,
+    run_null_probe,
+)
+from devharness.bio.storage import ChunkedExpressionStore
+from devharness.bio.viz.plot_spec import EpistemicPlotHeader
+from devharness.custody.canonical import (
+    canonical_json_str,
+    parse_strict_json,
+    sha256_file,
+    sha256_json,
+    utc_now_iso,
+)
+from devharness.custody.dag import ExecutionDAG
+from devharness.custody.epistemic import calibrated_abstention, transition_aim
+from devharness.custody.ledger import CustodyLedger
+from devharness.custody.trust import load_trust_store, verify_approval, verify_dual_approvals
+from devharness.interfaces.mcp_diagnostics import to_opaque_workspace_path
+from devharness.runtime.executor import current_execution_session_id
+
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SENSITIVE_ID_COLUMNS = (
+    "biological_unit_id",
+    "donor_id",
+    "donor",
+    "subject_id",
+    "patient_id",
+    "sample_id",
+    "patient",
+    "mrn",
+)
+
+
+def sanitize_finite_value(val: Any) -> Any:
+    """Recursively replace non-finite floats (NaN/±Inf) with None for finite JSON serialization."""
+    if isinstance(val, float):
+        return val if math.isfinite(val) else None
+    if isinstance(val, (np.floating,)):
+        fval = float(val)
+        return fval if math.isfinite(fval) else None
+    if isinstance(val, (np.integer,)):
+        return int(val)
+    if isinstance(val, list):
+        return [sanitize_finite_value(x) for x in val]
+    if isinstance(val, tuple):
+        return [sanitize_finite_value(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): sanitize_finite_value(v) for k, v in val.items()}
+    return val
+
+
+def sanitize_finite_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sanitize a list of row dicts so NaN/Inf/numpy scalars serialize finitely."""
+    return [{str(k): sanitize_finite_value(v) for k, v in row.items()} for row in records]
+
+
+def read_arrow_ipc(path: Path) -> pd.DataFrame:
+    """Read an Arrow IPC file or stream into a pandas DataFrame."""
+    try:
+        with pa_ipc.open_file(path) as reader:
+            return reader.read_all().to_pandas()
+    except Exception:
+        with pa_ipc.open_stream(path) as reader:
+            return reader.read_all().to_pandas()
+
+
+def read_tabular_file(path: Path) -> pd.DataFrame:
+    """Read Parquet, Arrow IPC, TSV, or CSV artifact into a pandas DataFrame."""
+    low = path.name.lower()
+    if low.endswith((".parquet", ".pq")):
+        return pd.read_parquet(path)
+    if low.endswith((".arrow", ".ipc")):
+        return read_arrow_ipc(path)
+    if low.endswith(".tsv"):
+        return pd.read_csv(path, sep="\t")
+    if low.endswith(".csv"):
+        return pd.read_csv(path)
+    raise ValueError(f"Unsupported tabular file format: {path.name}")
+
+
+class WorkspaceKernelService:
+    """Verified artifact IO, Tier 1 kernel execution, approvals, and critic service."""
+
+    def __init__(
+        self,
+        *,
+        workspace: Path,
+        ledger: CustodyLedger,
+        dag: ExecutionDAG,
+        outputs_dir: Path,
+        privacy_class: Literal["public", "private"] = "public",
+        private_identifiers_cache: list[str] | None = None,
+    ) -> None:
+        self.workspace = workspace
+        self.ledger = ledger
+        self.dag = dag
+        self.outputs_dir = outputs_dir
+        self.outputs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.privacy_class: Literal["public", "private"] = privacy_class
+        self._private_identifiers_cache = private_identifiers_cache
+
+    def validate_identifier(self, ident: str, *, label: str = "identifier") -> str:
+        """Require safe regex ^[A-Za-z0-9_-]{1,64}$ on IDs used in DB/path lookups."""
+        if not SAFE_ID_RE.fullmatch(ident):
+            raise PermissionError(f"Invalid {label} format: {ident!r}")
+        return ident
+
+    def resolve_ws_path(self, raw_path: str) -> Path:
+        """Resolve a workspace-relative path safely with symlink and escape checks."""
+        p = Path(raw_path)
+        candidate = p if p.is_absolute() else (self.workspace / p)
+        if candidate.is_symlink():
+            raise PermissionError("Symbolic links are disallowed in workspace paths")
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(self.workspace):
+            raise PermissionError("Path escapes authorized workspace boundary")
+        cur = resolved
+        while cur != self.workspace:
+            if cur.is_symlink():
+                raise PermissionError("Symbolic links are disallowed in workspace paths")
+            cur = cur.parent
+        return resolved
+
+    def resolve_artifact(
+        self,
+        artifact_id: str,
+        *,
+        session_id: str | None = None,
+    ) -> tuple[Path, str]:
+        """Resolve an artifact ID from the ledger and verify symlink/relative_to/SHA-256."""
+        self.validate_identifier(artifact_id, label="artifact_id")
+        if session_id is not None:
+            self.validate_identifier(session_id, label="session_id")
+        with self.ledger.transaction() as conn:
+            if session_id is not None:
+                row = conn.execute(
+                    "SELECT relative_path, sha256 FROM artifacts "
+                    "WHERE session_id = ? AND artifact_id = ?",
+                    (session_id, artifact_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT relative_path, sha256 FROM artifacts WHERE artifact_id = ?",
+                    (artifact_id,),
+                ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown table_id or artifact_id: {artifact_id}")
+        resolved = self.resolve_ws_path(str(row["relative_path"]))
+        if not resolved.exists() or not resolved.is_file():
+            raise FileNotFoundError(f"Artifact file missing on disk: {artifact_id}")
+        expected_sha = str(row["sha256"])
+        actual_sha = sha256_file(resolved)
+        if actual_sha != expected_sha:
+            raise PermissionError(
+                f"Artifact integrity check failed for {artifact_id!r}: SHA-256 mismatch"
+            )
+        return resolved, expected_sha
+
+    def resolve_table(self, table_id: str, *, session_id: str | None = None) -> Path:
+        """Resolve a verified tabular artifact path."""
+        path, _ = self.resolve_artifact(table_id, session_id=session_id)
+        return path
+
+    def record_sensitive_ids_from_df(
+        self, df: pd.DataFrame, *, unit_column: str | None = None
+    ) -> None:
+        """Persist sensitive biological/donor identifiers for diagnostic redaction."""
+        cols = list(SENSITIVE_ID_COLUMNS)
+        if unit_column and unit_column not in cols:
+            cols.append(unit_column)
+        found: list[str] = []
+        for col in cols:
+            if col in df.columns:
+                vals = [
+                    str(v).strip()
+                    for v in df[col].dropna().tolist()
+                    if str(v).strip() and len(str(v).strip()) >= 3
+                ]
+                found.extend(vals)
+        if found:
+            self.ledger.add_private_identifiers(found)
+            if self._private_identifiers_cache is not None:
+                self._private_identifiers_cache.extend(found)
+
+    def register_derived_artifact(
+        self,
+        *,
+        artifact_id: str,
+        session_id: str,
+        path: Path,
+        fmt: str,
+        source_lane: Literal["intake", "tier1_curated", "tier2_exploratory", "export"],
+        measurement_class: Literal["derived_result", "plot_spec"] = "derived_result",
+        metadata: dict[str, Any],
+    ) -> str:
+        """Register a derived artifact or figure in the immutable ledger."""
+        digest = sha256_file(path)
+        rel = to_opaque_workspace_path(path, self.workspace)
+        with self.ledger.transaction() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            target_sid = session_id if row is not None else "_workspace"
+        self.ledger.register_artifact(
+            artifact_id=artifact_id,
+            session_id=target_sid,
+            relative_path=rel,
+            sha256=digest,
+            fmt=fmt,
+            measurement_class=measurement_class,
+            count_1_verified=False,
+            tainted_noncount=True,
+            privacy_class=self.privacy_class,
+            source_lane=source_lane,
+            metadata=metadata,
+        )
+        return digest
+
+    def save_result_table(
+        self, prefix: str, rows: list[dict[str, Any]], *, session_id: str | None = None
+    ) -> tuple[str, Path, str]:
+        """Write a derived Parquet result table and register its SHA-256 digest."""
+        tid = f"tbl_{prefix}_{uuid.uuid4().hex[:10]}"
+        out_path = self.outputs_dir / f"{tid}.parquet"
+        df = pd.DataFrame(rows)
+        pq.write_table(pa.Table.from_pandas(df), out_path)
+        sid = session_id or current_execution_session_id()
+        digest = self.register_derived_artifact(
+            artifact_id=tid,
+            session_id=sid,
+            path=out_path,
+            fmt="parquet",
+            source_lane="tier1_curated",
+            metadata={"prefix": prefix, "n_rows": len(rows)},
+        )
+        return tid, out_path, digest
+
+    def _read_metadata(self, rel_path: str) -> pd.DataFrame:
+        return read_tabular_file(self.resolve_ws_path(rel_path))
+
+    def handle_matrix_audit(self, **kwargs: Any) -> dict[str, Any]:
+        expr_path = self.resolve_ws_path(str(kwargs["expression"]))
+        insp = inspect_expression_artifact(expr_path, layer=kwargs.get("layer"))
+        out: dict[str, Any] = {
+            "count_1_verified": insp.count_1_verified,
+            "measurement_class": insp.measurement_class,
+            "selected_layer": insp.selected_layer,
+            "n_obs": insp.n_obs,
+            "n_vars": insp.n_vars,
+            "reasons": list(insp.reasons),
+        }
+        if kwargs.get("metadata"):
+            meta_df = self._read_metadata(str(kwargs["metadata"]))
+            out["answerability"] = check_answerability(
+                meta_df,
+                formula=str(kwargs.get("formula", "~ condition")),
+                target_column=str(kwargs.get("target_column", "condition")),
+                batch_columns=list(kwargs.get("batch_columns") or ()),
+                unit_column=kwargs.get("unit_column"),
+            )
+        return out
+
+    def handle_bulk_de(self, **kwargs: Any) -> dict[str, Any]:
+        expr_path = self.resolve_ws_path(str(kwargs["expression"]))
+        meta_df = self._read_metadata(str(kwargs["metadata"]))
+        self.record_sensitive_ids_from_df(meta_df, unit_column=kwargs.get("unit_column"))
+        eff_path = (
+            self.resolve_ws_path(str(kwargs["effective_lengths"]))
+            if kwargs.get("effective_lengths")
+            else None
+        )
+        eff_lengths: np.ndarray | None = None
+        if eff_path is not None:
+            eff_df = self._read_metadata(str(eff_path))
+            eff_lengths = np.asarray(eff_df.select_dtypes(include=["number"]), dtype=float)
+        insp = inspect_expression_artifact(
+            expr_path,
+            layer=kwargs.get("layer"),
+            declared_class=kwargs.get("measurement_class"),
+            effective_lengths_path=eff_path,
+        )
+        meas_class = str(kwargs.get("measurement_class") or insp.measurement_class)
+        if meas_class in ("raw_integer_counts", "length_scaled_expected_counts") and (
+            not insp.count_1_verified
+        ):
+            raise PermissionError(f"COUNT-1 verification failed: {insp.reasons}")
+        if expr_path.name.lower().endswith((".csv", ".tsv", ".parquet", ".arrow", ".ipc")):
+            df = read_tabular_file(expr_path)
+            id_col = df.columns[0]
+            gene_ids = df[id_col].astype(str).tolist()
+            mat = np.asarray(df.iloc[:, 1:], dtype=float)
+        else:
+            store = ChunkedExpressionStore(expr_path, layer=kwargs.get("layer"))
+            gene_ids = store.var_names
+            blocks = [b.toarray() for b in store.iter_csr_blocks()]
+            mat = np.vstack(blocks).T if blocks else np.zeros((len(gene_ids), len(meta_df)))
+        ans = check_answerability(
+            meta_df,
+            formula=str(kwargs["formula"]),
+            target_column=str(kwargs["target_term"]),
+            batch_columns=list(kwargs.get("batch_columns") or ()),
+            unit_column=kwargs.get("unit_column"),
+        )
+        if not ans["answerable"]:
+            raise ValueError(f"Design rejected by answerability gate: {ans['refusal_codes']}")
+        res = run_bulk_de(
+            mat,
+            gene_ids,
+            meta_df,
+            formula=str(kwargs["formula"]),
+            target_term=str(kwargs["target_term"]),
+            measurement_class=meas_class,  # type: ignore[arg-type]
+            effective_lengths=eff_lengths,
+            control_genes=(
+                [str(g) for g in kwargs["control_genes"]] if kwargs.get("control_genes") else None
+            ),
+            fdr=float(kwargs.get("fdr", 0.05)),
+        )
+        tid, out_path, digest = self.save_result_table("bulk_de", res["rows"])
+        return {
+            "kernel_id": "bulk_de",
+            "table_id": tid,
+            "table_path": to_opaque_workspace_path(out_path, self.workspace),
+            "table_sha256": digest,
+            "model": res["model"],
+            "normalization": res["normalization"],
+            "n_rows": len(res["rows"]),
+            "biological_unit_count": ans["biological_unit_count"],
+        }
+
+    def handle_scrna_pseudobulk(self, **kwargs: Any) -> dict[str, Any]:
+        expr_path = self.resolve_ws_path(str(kwargs["expression"]))
+        insp = inspect_expression_artifact(expr_path, layer=kwargs.get("layer"))
+        if not insp.count_1_verified:
+            raise PermissionError(
+                f"COUNT-1 verification failed for scRNA pseudobulk: {insp.reasons}"
+            )
+        res = run_scrna_pseudobulk_dreamlet(
+            expr_path,
+            condition_column=str(kwargs["condition_column"]),
+            numerator=str(kwargs["numerator"]),
+            denominator=str(kwargs["denominator"]),
+            unit_column=kwargs.get("unit_column"),
+            cell_type_column=kwargs.get("cell_type_column"),
+            target_cell_type=kwargs.get("target_cell_type"),
+            covariates=tuple(str(c) for c in (kwargs.get("covariates") or ())),
+            layer=kwargs.get("layer"),
+            min_cells_per_donor=int(kwargs.get("min_cells_per_donor", 5)),
+            fdr=float(kwargs.get("fdr", 0.05)),
+        )
+        tid, out_path, digest = self.save_result_table("pb_de", res["rows"])
+        lodo_rows: list[dict[str, Any]] = []
+        raw_lodo = dict(res.get("lodo_fits") or {})
+        for donor_id, drows in raw_lodo.items():
+            for idx, r in enumerate(drows):
+                lodo_rows.append({"lodo_fold": str(donor_id), "row_index": idx, **dict(r)})
+        lodo_tid, _, lodo_sha = self.save_result_table("pb_lodo", lodo_rows)
+        if raw_lodo:
+            self.ledger.add_private_identifiers([str(k) for k in raw_lodo])
+            if self._private_identifiers_cache is not None:
+                self._private_identifiers_cache.extend([str(k) for k in raw_lodo])
+        return {
+            "kernel_id": "scrna_pseudobulk_dreamlet",
+            "table_id": tid,
+            "table_path": to_opaque_workspace_path(out_path, self.workspace),
+            "table_sha256": digest,
+            "lodo_table_id": lodo_tid,
+            "lodo_table_sha256": lodo_sha,
+            "donor_count": res["donor_count"],
+            "biological_unit_count": res["donor_count"],
+            "n_cells_observed": res["n_cells_observed"],
+            "n_genes": res["n_genes"],
+            "lodo_leaveout_count": len(raw_lodo),
+        }
+
+    def handle_spatial_svg(self, **kwargs: Any) -> dict[str, Any]:
+        expr_path = self.resolve_ws_path(str(kwargs["expression"]))
+        adata = ad.read_h5ad(expr_path)
+        coords = np.asarray(adata.obsm["spatial"], dtype=float)
+        sec_col = str(kwargs.get("section_column", "section"))
+        sections = (
+            adata.obs[sec_col].astype(str).tolist()
+            if sec_col in adata.obs.columns
+            else ["S1"] * adata.n_obs
+        )
+        graph = build_tissue_graph(coords, sections, mode="knn", k_neighbors=6)
+        mat = adata.X if sp.isspmatrix_csr(adata.X) else sp.csr_matrix(adata.X)
+        res = run_sparse_spatial_svg(
+            mat,
+            graph,
+            [str(g) for g in adata.var_names],
+            min_nonzero_spots=int(kwargs.get("min_nonzero_spots", 5)),
+        )
+        tid, out_path, digest = self.save_result_table("svg", res["rows"])
+        return {
+            "kernel_id": "spatial_svg",
+            "table_id": tid,
+            "table_path": to_opaque_workspace_path(out_path, self.workspace),
+            "table_sha256": digest,
+            "n_spots": res["n_spots"],
+        }
+
+    def handle_meta_analysis(self, **kwargs: Any) -> dict[str, Any]:
+        study_tables_in = list(kwargs.get("study_table_ids") or ())
+        studies: list[dict[str, tuple[float, float]]] = []
+        universe: set[str] = set()
+        for tid in study_tables_in:
+            df = read_tabular_file(self.resolve_table(str(tid)))
+            tbl: dict[str, tuple[float, float]] = {}
+            for _, row in df.iterrows():
+                if pd.notna(row.get("effect")) and pd.notna(row.get("se")):
+                    fid = str(row["feature_id"])
+                    tbl[fid] = (float(row["effect"]), float(row["se"]))
+                    universe.add(fid)
+            studies.append(tbl)
+        rows = meta_analyze_genes(studies, gene_universe=sorted(universe))
+        tid, out_path, digest = self.save_result_table("meta", rows)
+        return {
+            "kernel_id": "meta_analysis",
+            "table_id": tid,
+            "table_path": to_opaque_workspace_path(out_path, self.workspace),
+            "table_sha256": digest,
+            "n_rows": len(rows),
+        }
+
+    def handle_scrna_ccc(self, **kwargs: Any) -> dict[str, Any]:
+        expr_path = self.resolve_ws_path(str(kwargs["expression"]))
+        pairs = [tuple(p) for p in kwargs["lr_pairs"]]
+        res = run_scrna_ccc(
+            expr_path,
+            [(str(a), str(b)) for a, b in pairs],
+            cell_type_column=str(kwargs["cell_type_column"]),
+            condition_column=str(kwargs["condition_column"]),
+            numerator=str(kwargs["numerator"]),
+            denominator=str(kwargs["denominator"]),
+            unit_column=kwargs.get("unit_column"),
+        )
+        tid, out_path, digest = self.save_result_table("ccc", res["rows"])
+        return {
+            "kernel_id": "scrna_ccc",
+            "table_id": tid,
+            "table_path": to_opaque_workspace_path(out_path, self.workspace),
+            "table_sha256": digest,
+            "n_rows": len(res["rows"]),
+        }
+
+    def handle_pathways_ulm(self, **kwargs: Any) -> dict[str, Any]:
+        df = read_tabular_file(self.resolve_table(str(kwargs["table_id"])))
+        df_valid = df.dropna(subset=["effect"])
+        rows = pathway_ulm_activity(
+            np.asarray(df_valid["effect"], dtype=float),
+            df_valid["feature_id"].astype(str).tolist(),
+            dict(kwargs["regulon_weights"]),
+        )
+        tid, out_path, digest = self.save_result_table("ulm", rows)
+        return {
+            "kernel_id": "pathways_ulm",
+            "table_id": tid,
+            "table_path": to_opaque_workspace_path(out_path, self.workspace),
+            "table_sha256": digest,
+            "n_rows": len(rows),
+        }
+
+    def handle_scrna_nb_countsplit(self, **kwargs: Any) -> dict[str, Any]:
+        expr_path = self.resolve_ws_path(str(kwargs["expression"]))
+        insp = inspect_expression_artifact(expr_path, layer=kwargs.get("layer"))
+        if not insp.count_1_verified:
+            raise PermissionError(f"COUNT-1 check failed for countsplit: {insp.reasons}")
+        store = ChunkedExpressionStore(expr_path, layer=kwargs.get("layer"))
+        theta = np.full(store.n_vars, float(kwargs.get("theta", 10.0)), dtype=float)
+        f1, f2, summary = run_nb_countsplit(
+            store.iter_csr_blocks(),
+            theta,
+            fraction=float(kwargs.get("fraction", 0.5)),
+            seed=int(kwargs.get("seed", 42)),
+        )
+        sid = current_execution_session_id()
+        fold_ids: list[str] = []
+        for idx, mat in ((1, f1), (2, f2)):
+            fid = f"tbl_cs_fold{idx}_{uuid.uuid4().hex[:10]}"
+            out_h5ad = self.outputs_dir / f"{fid}.h5ad"
+            ad.AnnData(
+                X=mat,
+                obs=pd.DataFrame(index=store.obs_names),
+                var=pd.DataFrame(index=store.var_names),
+            ).write_h5ad(out_h5ad)
+            self.register_derived_artifact(
+                artifact_id=fid,
+                session_id=sid,
+                path=out_h5ad,
+                fmt="h5ad",
+                source_lane="tier1_curated",
+                metadata={"fold": idx, "n_obs": int(store.n_obs), "n_vars": int(store.n_vars)},
+            )
+            fold_ids.append(fid)
+        sum_tid, sum_path, sum_sha = self.save_result_table("cs_diag", [dict(summary)])
+        return {
+            "kernel_id": "scrna_nb_countsplit",
+            "fold_1_table_id": fold_ids[0],
+            "fold_2_table_id": fold_ids[1],
+            "summary_table_id": sum_tid,
+            "table_path": to_opaque_workspace_path(sum_path, self.workspace),
+            "table_sha256": sum_sha,
+            "summary": dict(summary),
+        }
+
+    def handle_scrna_propeller(self, **kwargs: Any) -> dict[str, Any]:
+        raw_tbl = kwargs.get("counts_table") or kwargs.get("table_id")
+        if raw_tbl is None:
+            raise ValueError("scrna_propeller requires 'counts_table' path or table_id")
+        tbl_str = str(raw_tbl)
+        is_tbl_id = bool(
+            SAFE_ID_RE.fullmatch(tbl_str) and not tbl_str.endswith((".csv", ".tsv", ".parquet"))
+        )
+        df = (
+            read_tabular_file(self.resolve_table(tbl_str))
+            if is_tbl_id
+            else self._read_metadata(tbl_str)
+        )
+        arm_col = str(kwargs.get("arm_column", "condition"))
+        if arm_col not in df.columns:
+            arm_col = "arm" if "arm" in df.columns else str(df.columns[1])
+        self.record_sensitive_ids_from_df(df)
+        donor_arms = df[arm_col].astype(str).tolist()
+        numeric_cols = [c for c in df.select_dtypes(include=["number"]).columns if c != arm_col]
+        transform: Literal["logit", "asin"] = (
+            "asin" if kwargs.get("transform") == "asin" else "logit"
+        )
+        res = run_scrna_propeller(
+            np.asarray(df[numeric_cols], dtype=float),
+            [str(c) for c in numeric_cols],
+            donor_arms,
+            numerator=str(kwargs["numerator"]),
+            denominator=str(kwargs["denominator"]),
+            transform=transform,
+        )
+        tid, out_path, digest = self.save_result_table("propeller", res["rows"])
+        return {
+            "kernel_id": "scrna_propeller",
+            "table_id": tid,
+            "table_path": to_opaque_workspace_path(out_path, self.workspace),
+            "table_sha256": digest,
+            "transform": res["transform"],
+            "n_rows": len(res["rows"]),
+            "biological_unit_count": len(donor_arms),
+        }
+
+    def build_handlers(self) -> dict[str, Callable[..., dict[str, Any]]]:
+        """Return the complete Tier 1 Python handler map for RuntimeExecutor."""
+        return {
+            "matrix_audit": self.handle_matrix_audit,
+            "bulk_de": self.handle_bulk_de,
+            "scrna_pseudobulk_dreamlet": self.handle_scrna_pseudobulk,
+            "scrna_nb_countsplit": self.handle_scrna_nb_countsplit,
+            "spatial_svg": self.handle_spatial_svg,
+            "scrna_ccc": self.handle_scrna_ccc,
+            "scrna_propeller": self.handle_scrna_propeller,
+            "meta_analysis": self.handle_meta_analysis,
+            "pathways_ulm": self.handle_pathways_ulm,
+        }
+
+    def derive_plot_epistemic_header(
+        self,
+        *,
+        session_id: str,
+        aim_id: str | None,
+        run_id: str | None,
+        df: pd.DataFrame,
+        artifact_metadata: dict[str, Any] | None = None,
+    ) -> EpistemicPlotHeader:
+        """Derive a plot epistemic header strictly from custody DB + result table."""
+        ev_level: Literal["L1", "L2", "L3"] = "L1"
+        ep_status: Literal["exploratory", "confirmatory", "descriptive"] = "exploratory"
+        bio_units = int((artifact_metadata or {}).get("biological_unit_count") or 0)
+        with self.ledger.transaction() as conn:
+            if run_id:
+                rrow = conn.execute(
+                    "SELECT r.evidence_tier, r.receipt_json, p.purpose "
+                    "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+                    "WHERE r.run_id = ? AND r.session_id = ?",
+                    (run_id, session_id),
+                ).fetchone()
+                if rrow is not None:
+                    etier = str(rrow["evidence_tier"])
+                    if etier in ("L1", "L2", "L3"):
+                        ev_level = etier  # type: ignore[assignment]
+                    purp = str(rrow["purpose"])
+                    ep_status = (
+                        "confirmatory"
+                        if purp == "confirmatory"
+                        else ("descriptive" if purp == "benchmark" else "exploratory")
+                    )
+                    if rrow["receipt_json"]:
+                        rec_obj = parse_strict_json(str(rrow["receipt_json"]))
+                        if isinstance(rec_obj, dict) and rec_obj.get("biological_unit_count"):
+                            bio_units = max(bio_units, int(rec_obj["biological_unit_count"]))
+            if aim_id:
+                arow = conn.execute(
+                    "SELECT epistemic_state, claim_tier FROM aims "
+                    "WHERE session_id = ? AND aim_id = ?",
+                    (session_id, aim_id),
+                ).fetchone()
+                if arow is not None:
+                    ctier = str(arow["claim_tier"])
+                    if ctier in ("L1", "L2", "L3"):
+                        ev_level = ctier  # type: ignore[assignment]
+                    if str(arow["epistemic_state"]) in ("E5", "E6"):
+                        ep_status = "confirmatory"
+        n_failed = 0
+        if "status" in df.columns:
+            n_failed = int((df["status"].astype(str) != "estimated").sum())
+        return EpistemicPlotHeader(
+            evidence_level=ev_level,
+            epistemic_status=ep_status,
+            biological_unit_count=max(0, bio_units),
+            observation_count=int(len(df)),
+            tested_universe_size=int(len(df)),
+            n_failed=n_failed,
+        )
+
+    def transition_aim_with_approvals(
+        self,
+        *,
+        session_id: str,
+        aim_id: str,
+        target_state: Literal["E0", "E1", "E2", "E3", "E4", "E5", "E6", "E_ABSTAIN"],
+        plan_id: str | None = None,
+        run_id: str | None = None,
+        review_id: str | None = None,
+        requested_tier: Literal["none", "L1", "L2", "L3"] = "none",
+        approvals: list[Any] | None = None,
+        approval: Any | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Verify Ed25519 signed approvals against trust store and transition an aim."""
+        if plan_id and (approvals or approval):
+            trust_store = load_trust_store(self.workspace, required=True)
+            with self.ledger.transaction() as conn:
+                prow = conn.execute(
+                    "SELECT plan_sha256 FROM plans WHERE plan_id = ? AND session_id = ?",
+                    (str(plan_id), session_id),
+                ).fetchone()
+                if prow is None:
+                    raise ValueError(f"Unknown plan_id: {plan_id}")
+                srow = conn.execute(
+                    "SELECT revision FROM sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                expected_rev = int(srow["revision"]) if srow is not None else 1
+                plan_sha = str(prow["plan_sha256"])
+                if approvals is not None:
+                    recs = verify_dual_approvals(
+                        plan_sha256=plan_sha,
+                        plan_id=str(plan_id),
+                        session_id=session_id,
+                        approvals=list(approvals),
+                        signers=trust_store,
+                        acceptable_role_pairs=(
+                            ("author", "reviewer"),
+                            ("author", "operator"),
+                            ("operator", "reviewer"),
+                        ),
+                        expected_revision=expected_rev,
+                    )
+                elif approval is not None:
+                    recs = [
+                        verify_approval(
+                            plan_sha256=plan_sha,
+                            plan_id=str(plan_id),
+                            session_id=session_id,
+                            approval=approval,
+                            signers=trust_store,
+                            expected_revision=expected_rev,
+                        )
+                    ]
+                for rec in recs:
+                    seq, _ = self.ledger.append_event(
+                        conn,
+                        session_id=session_id,
+                        kind="approval_verified",
+                        payload={
+                            "plan_id": str(plan_id),
+                            "role": rec["role"],
+                            "signer_id": rec["signer_id"],
+                        },
+                    )
+                    conn.execute(
+                        "INSERT INTO approvals (approval_id, plan_id, plan_sha256, role, key_id, "
+                        "signer_id, public_key_sha256, nonce, approval_sha256, signature, "
+                        "payload_json, verified_at, event_seq) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            f"app-{uuid.uuid4().hex[:12]}",
+                            str(plan_id),
+                            plan_sha,
+                            rec["role"],
+                            rec["key_id"],
+                            rec["signer_id"],
+                            rec["public_key_sha256"],
+                            rec["nonce"],
+                            rec["approval_sha256"],
+                            rec["signature"],
+                            rec["payload_json"],
+                            utc_now_iso(),
+                            seq,
+                        ),
+                    )
+
+        if target_state == "E5":
+            if not plan_id:
+                raise PermissionError("Transition to E5 requires a frozen plan_id")
+            with self.ledger.transaction() as conn:
+                arows = conn.execute(
+                    "SELECT role, signer_id, public_key_sha256 FROM approvals WHERE plan_id = ?",
+                    (str(plan_id),),
+                ).fetchall()
+            subjects = {str(r["signer_id"]) for r in arows}
+            keys = {str(r["public_key_sha256"]) for r in arows}
+            roles = {str(r["role"]) for r in arows}
+            pairs = (("author", "reviewer"), ("author", "operator"), ("operator", "reviewer"))
+            if len(subjects) < 2 or len(keys) < 2 or not any(roles >= set(pair) for pair in pairs):
+                raise PermissionError(
+                    "Transition to E5 requires dual distinct-signer Ed25519 approvals "
+                    "from trusted signers"
+                )
+
+        outcome: dict[str, Any] | None = None
+        if target_state == "E_ABSTAIN":
+            outcome = calibrated_abstention(
+                reason_code="OPERATOR_OR_GATE_ABSTENTION",
+                explanation=reason or "Abstained due to unmet validity gate",
+                blocking_gates=[reason or "validity_gate"],
+            )
+        return transition_aim(
+            self.ledger,
+            session_id=session_id,
+            aim_id=aim_id,
+            target_state=target_state,
+            plan_id=str(plan_id) if plan_id else None,
+            run_id=str(run_id) if run_id else None,
+            review_id=str(review_id) if review_id else None,
+            requested_tier=requested_tier,
+            outcome=outcome,
+            reason=reason,
+        )
+
+    def _load_run_for_critic(
+        self,
+        *,
+        session_id: str,
+        aim_id: str,
+        run_id: str,
+        table_id: str | None,
+    ) -> tuple[str, Path | None, str | None]:
+        with self.ledger.transaction() as conn:
+            row = conn.execute(
+                "SELECT r.status, r.receipt_json, p.calibration_status, p.aim_id AS plan_aim_id "
+                "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+                "WHERE r.run_id = ? AND r.session_id = ?",
+                (run_id, session_id),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown run_id {run_id!r} in session {session_id!r}")
+        if str(row["status"]) != "completed":
+            raise ValueError(f"critic_review requires a completed run; got {row['status']!r}")
+        receipt = parse_strict_json(str(row["receipt_json"])) if row["receipt_json"] else {}
+        if not isinstance(receipt, dict):
+            receipt = {}
+        run_aim = receipt.get("aim_id") or row["plan_aim_id"]
+        if run_aim is not None and str(run_aim) != aim_id:
+            raise PermissionError("run_id belongs to a different aim_id")
+        rec_tid = receipt.get("table_id")
+        rec_sha = receipt.get("table_sha256")
+        if table_id and rec_tid and str(table_id) != str(rec_tid):
+            raise PermissionError("Requested table_id does not match run receipt table_id")
+        eff_tid = str(table_id or rec_tid) if (table_id or rec_tid) else None
+        prim_path = self.resolve_table(eff_tid) if eff_tid else None
+        if prim_path is not None and rec_sha and sha256_file(prim_path) != str(rec_sha):
+            raise PermissionError("Table digest disagrees with run receipt table_sha256")
+        return str(row["calibration_status"]), prim_path, eff_tid
+
+    def _collect_critic_probes(
+        self,
+        *,
+        primary_rows: list[dict[str, Any]],
+        lodo_table_id: str | None,
+        lodo_fits: dict[str, list[dict[str, Any]]] | None,
+        empty_droplet_counts: dict[str, int] | None,
+        library_depths: list[float] | None,
+        group_labels: list[str] | None,
+        donor_proportions: dict[str, dict[str, list[float]]] | None,
+        null_table_id: str | None,
+    ) -> tuple[dict[str, Any], list[str]]:
+        probes: dict[str, Any] = {}
+        holds: list[str] = []
+        eff_lodo = lodo_fits
+        if lodo_table_id:
+            ldf = read_tabular_file(self.resolve_table(lodo_table_id))
+            grouped: dict[str, list[dict[str, Any]]] = {}
+            for _, lrow in ldf.iterrows():
+                rdict = dict(lrow)
+                fold_key = str(rdict.pop("lodo_fold", "fold"))
+                grouped.setdefault(fold_key, []).append(rdict)
+            eff_lodo = grouped
+        if eff_lodo and primary_rows:
+            lodo = run_lodo_probe(primary_rows, eff_lodo)
+            probes["FP-LODO"] = lodo
+            holds.extend(lodo.get("holds", []))
+        if empty_droplet_counts and primary_rows:
+            amb = run_ambient_probe(primary_rows, dict(empty_droplet_counts))
+            probes["FP-AMBIENT"] = amb
+            holds.extend(amb.get("holds", []))
+        if library_depths and group_labels and primary_rows:
+            depth = run_depth_probe(
+                primary_rows,
+                [float(x) for x in library_depths],
+                [str(x) for x in group_labels],
+            )
+            probes["FP-DEPTH"] = depth
+            holds.extend(depth.get("holds", []))
+        if donor_proportions:
+            comp = run_composition_probe(dict(donor_proportions))
+            probes["FP-COMP"] = comp
+            holds.extend(comp.get("holds", []))
+        if null_table_id:
+            ndf = read_tabular_file(self.resolve_table(null_table_id))
+            if "p_value" in ndf.columns:
+                p_null = [float(x) for x in ndf["p_value"].dropna().tolist()]
+                null_probe = run_null_probe(p_null)
+                probes["FP-NULL"] = null_probe
+                holds.extend(null_probe.get("holds", []))
+        return probes, holds
+
+    def run_critic_review(
+        self,
+        *,
+        session_id: str,
+        aim_id: str,
+        run_id: str,
+        claim_type: ClaimType,
+        requested_tier: Literal["L1", "L2", "L3"],
+        design_kind: str = "observational",
+        table_id: str | None = None,
+        external_table_id: str | None = None,
+        lodo_table_id: str | None = None,
+        lodo_fits: dict[str, list[dict[str, Any]]] | None = None,
+        empty_droplet_counts: dict[str, int] | None = None,
+        library_depths: list[float] | None = None,
+        group_labels: list[str] | None = None,
+        donor_proportions: dict[str, dict[str, list[float]]] | None = None,
+        null_table_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate DB-backed run custody, falsification probes, and external L3 corroboration."""
+        cal_status, prim_path, eff_tid = self._load_run_for_critic(
+            session_id=session_id,
+            aim_id=aim_id,
+            run_id=run_id,
+            table_id=table_id,
+        )
+        holds = validate_claim_scope(
+            claim_type=claim_type,
+            design_kind=design_kind,
+            calibration_status=cal_status,
+            requested_tier=requested_tier,
+        )
+        primary_rows: list[dict[str, Any]] = []
+        if prim_path is not None:
+            df = read_tabular_file(prim_path)
+            est_df = df.dropna(subset=["effect", "q_value"]) if "effect" in df.columns else df
+            primary_rows = est_df.to_dict(orient="records")
+
+        probes, probe_holds = self._collect_critic_probes(
+            primary_rows=primary_rows,
+            lodo_table_id=lodo_table_id,
+            lodo_fits=lodo_fits,
+            empty_droplet_counts=empty_droplet_counts,
+            library_depths=library_depths,
+            group_labels=group_labels,
+            donor_proportions=donor_proportions,
+            null_table_id=null_table_id,
+        )
+        holds.extend(probe_holds)
+
+        corrob: dict[str, Any] | None = None
+        if requested_tier == "L3":
+            if not external_table_id or not primary_rows or prim_path is None:
+                holds.append("L3_requires_external_cohort_table")
+            else:
+                ext_path = self.resolve_table(external_table_id)
+                same_id = bool(eff_tid and external_table_id == eff_tid)
+                same_sha = sha256_file(ext_path) == sha256_file(prim_path)
+                if same_id or same_sha:
+                    holds.append("L3_external_cohort_must_be_distinct_from_primary")
+                else:
+                    ext_df = read_tabular_file(ext_path)
+                    ext_rows = ext_df.dropna(subset=["effect", "q_value"]).to_dict(orient="records")
+                    corrob = corroborate_external_cohort(
+                        primary_rows=primary_rows,
+                        external_rows=ext_rows,
+                        claim_type=claim_type,
+                    )
+                    if not corrob["corroborated"]:
+                        holds.append(
+                            f"L3_corroboration_failed:{corrob.get('reason', 'discordant')}"
+                        )
+
+        verdict = "VETO" if holds else "PASS"
+        tier_granted = "none" if holds else requested_tier
+        review_id = f"rev-{uuid.uuid4().hex[:14]}"
+        report = {
+            "review_id": review_id,
+            "verdict": verdict,
+            "claim_tier": tier_granted,
+            "holds": sorted(set(holds)),
+            "probes": probes,
+            "corroboration": corrob,
+            "clinical_release_allowed": False,
+        }
+        report_sha = sha256_json(report)
+        with self.ledger.transaction() as conn:
+            conn.execute(
+                "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
+                "claim_tier, stale, report_json, report_sha256, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+                (
+                    review_id,
+                    session_id,
+                    aim_id,
+                    run_id,
+                    verdict,
+                    tier_granted,
+                    canonical_json_str(report),
+                    report_sha,
+                    utc_now_iso(),
+                ),
+            )
+        return report

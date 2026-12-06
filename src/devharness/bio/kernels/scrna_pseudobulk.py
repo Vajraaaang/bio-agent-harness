@@ -8,10 +8,44 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from scipy import sparse
 
 from devharness.bio.design import extract_biological_units
 from devharness.bio.kernels.bulk_de import run_bulk_de
+from devharness.bio.measurement import inspect_expression_artifact
 from devharness.bio.storage import ChunkedExpressionStore
+
+
+def _build_donor_metadata(
+    obs: pd.DataFrame,
+    keep_mask: np.ndarray,
+    eligible_donors: Sequence[str],
+    *,
+    resolved_unit_col: str,
+    condition_column: str,
+    covariates: Sequence[str],
+) -> pd.DataFrame:
+    meta_rows: list[dict[str, Any]] = []
+    for d in eligible_donors:
+        sub_obs = obs.loc[keep_mask & (obs["_unit_id"] == d)]
+        conds = sub_obs[condition_column].astype(str).unique().tolist()
+        if len(conds) != 1:
+            raise ValueError(f"Donor '{d}' spans multiple condition levels: {conds}")
+        row_meta: dict[str, Any] = {
+            resolved_unit_col: d,
+            condition_column: conds[0],
+            "cell_count": int(len(sub_obs)),
+        }
+        for cov in covariates:
+            vals = sub_obs[cov].unique().tolist()
+            if len(vals) == 1:
+                row_meta[cov] = vals[0]
+            elif pd.api.types.is_numeric_dtype(sub_obs[cov]):
+                row_meta[cov] = float(sub_obs[cov].mean())
+            else:
+                raise ValueError(f"Donor '{d}' spans multiple values for covariate '{cov}'")
+        meta_rows.append(row_meta)
+    return pd.DataFrame(meta_rows).set_index(resolved_unit_col, drop=False)
 
 
 def aggregate_donor_pseudobulk(
@@ -21,12 +55,16 @@ def aggregate_donor_pseudobulk(
     unit_column: str | None = None,
     cell_type_column: str | None = None,
     target_cell_type: str | None = None,
+    covariates: Sequence[str] = (),
     min_cells_per_donor: int = 5,
 ) -> tuple[np.ndarray, pd.DataFrame]:
     """Sum sparse CSR cell chunks into donor-level pseudobulk counts without dense cell RAM."""
     obs = store.obs_frame.copy()
     if condition_column not in obs.columns:
         raise KeyError(f"Condition column '{condition_column}' missing from obs")
+    for cov in covariates:
+        if cov not in obs.columns:
+            raise KeyError(f"Covariate column '{cov}' missing from obs")
     units, resolved_unit_col = extract_biological_units(obs, unit_column=unit_column)
     obs["_unit_id"] = units
 
@@ -46,7 +84,8 @@ def aggregate_donor_pseudobulk(
         raise ValueError("No biological units satisfy min_cells_per_donor")
 
     donor_index = {d: i for i, d in enumerate(eligible_donors)}
-    pb_matrix = np.zeros((store.n_vars, len(eligible_donors)), dtype=np.float64)
+    n_donors = len(eligible_donors)
+    pb_matrix = np.zeros((store.n_vars, n_donors), dtype=np.float64)
 
     offset = 0
     for block in store.iter_csr_blocks(block_rows=2048):
@@ -55,27 +94,24 @@ def aggregate_donor_pseudobulk(
         if np.any(sub_mask):
             sub_block = block[sub_mask]
             sub_units = obs.iloc[offset : offset + n_rows].loc[sub_mask, "_unit_id"].astype(str)
-            for idx, donor in enumerate(sub_units):
-                d_col = donor_index.get(donor)
-                if d_col is not None:
-                    row_slice = sub_block[idx]
-                    pb_matrix[row_slice.indices, d_col] += row_slice.data
+            pairs = [(idx, donor_index[d]) for idx, d in enumerate(sub_units) if d in donor_index]
+            if pairs:
+                r_ids, c_ids = zip(*pairs, strict=True)
+                indicator = sparse.csr_matrix(
+                    (np.ones(len(pairs), dtype=np.float64), (r_ids, c_ids)),
+                    shape=(sub_block.shape[0], n_donors),
+                )
+                pb_matrix += (sub_block.T @ indicator).toarray()
         offset += n_rows
 
-    meta_rows: list[dict[str, Any]] = []
-    for d in eligible_donors:
-        sub_obs = obs.loc[keep_mask & (obs["_unit_id"] == d)]
-        conds = sub_obs[condition_column].astype(str).unique().tolist()
-        if len(conds) != 1:
-            raise ValueError(f"Donor '{d}' spans multiple condition levels: {conds}")
-        meta_rows.append(
-            {
-                resolved_unit_col: d,
-                condition_column: conds[0],
-                "cell_count": int(len(sub_obs)),
-            }
-        )
-    pb_meta = pd.DataFrame(meta_rows).set_index(resolved_unit_col, drop=False)
+    pb_meta = _build_donor_metadata(
+        obs,
+        keep_mask,
+        eligible_donors,
+        resolved_unit_col=resolved_unit_col,
+        condition_column=condition_column,
+        covariates=covariates,
+    )
     return pb_matrix, pb_meta
 
 
@@ -88,6 +124,7 @@ def run_scrna_pseudobulk_dreamlet(
     unit_column: str | None = None,
     cell_type_column: str | None = None,
     target_cell_type: str | None = None,
+    covariates: Sequence[str] = (),
     layer: str | None = None,
     min_cells_per_donor: int = 5,
     min_donors_per_arm: int = 2,
@@ -95,21 +132,25 @@ def run_scrna_pseudobulk_dreamlet(
     compute_lodo: bool = True,
 ) -> dict[str, Any]:
     """Run donor-level pseudobulk DE on sparse scRNA-seq with separation-safe inference & LODO."""
-    store = ChunkedExpressionStore(expression_path, layer=layer)
+    insp = inspect_expression_artifact(expression_path, layer=layer)
+    if not insp.count_1_verified:
+        raise PermissionError(
+            f"COUNT-1 verification failed for scrna_pseudobulk_dreamlet: {insp.reasons}"
+        )
+    store = ChunkedExpressionStore(expression_path, layer=insp.selected_layer)
     pb_counts, pb_meta = aggregate_donor_pseudobulk(
         store,
         condition_column=condition_column,
         unit_column=unit_column,
         cell_type_column=cell_type_column,
         target_cell_type=target_cell_type,
+        covariates=covariates,
         min_cells_per_donor=min_cells_per_donor,
     )
-    all_donors = [str(d) for d in pb_meta.index.tolist()]
     keep_mask = pb_meta[condition_column].isin([denominator, numerator]).to_numpy()
     if not np.all(keep_mask):
         pb_counts = pb_counts[:, keep_mask]
         pb_meta = pb_meta.iloc[keep_mask].copy()
-        _ = all_donors
     pb_meta["_arm"] = (pb_meta[condition_column].astype(str) == numerator).astype(int)
     n_num = int((pb_meta["_arm"] == 1).sum())
     n_den = int((pb_meta["_arm"] == 0).sum())
@@ -119,11 +160,19 @@ def run_scrna_pseudobulk_dreamlet(
             "cells do not count as independent donors"
         )
 
+    cov_terms: list[str] = []
+    for cov in covariates:
+        if pd.api.types.is_numeric_dtype(pb_meta[cov]):
+            cov_terms.append(cov)
+        elif pb_meta[cov].nunique() >= 2:
+            cov_terms.append(f"C({cov})")
+    pb_formula = "~ _arm" + ("".join(f" + {t}" for t in cov_terms))
+
     primary = run_bulk_de(
         pb_counts,
         store.var_names,
         pb_meta,
-        formula="~ _arm",
+        formula=pb_formula,
         target_term="_arm",
         measurement_class="raw_integer_counts",
         fdr=fdr,
@@ -135,12 +184,19 @@ def run_scrna_pseudobulk_dreamlet(
             sub_meta = pb_meta.drop(index=omitted)
             if min(int((sub_meta["_arm"] == 1).sum()), int((sub_meta["_arm"] == 0).sum())) < 2:
                 continue
+            sub_cov_terms: list[str] = []
+            for cov in covariates:
+                if pd.api.types.is_numeric_dtype(sub_meta[cov]):
+                    sub_cov_terms.append(cov)
+                elif sub_meta[cov].nunique() >= 2:
+                    sub_cov_terms.append(f"C({cov})")
+            sub_formula = "~ _arm" + ("".join(f" + {t}" for t in sub_cov_terms))
             sub_counts = np.delete(pb_counts, idx, axis=1)
             fit = run_bulk_de(
                 sub_counts,
                 store.var_names,
                 sub_meta,
-                formula="~ _arm",
+                formula=sub_formula,
                 target_term="_arm",
                 measurement_class="raw_integer_counts",
                 fdr=fdr,
@@ -151,6 +207,8 @@ def run_scrna_pseudobulk_dreamlet(
         "kernel_id": "scrna_pseudobulk_dreamlet",
         "cells_count_as_independent_donors": False,
         "clinical_release_allowed": False,
+        "selected_layer": insp.selected_layer,
+        "formula": pb_formula,
         "n_cells_observed": store.n_obs,
         "n_genes": store.n_vars,
         "donor_count": len(pb_meta),

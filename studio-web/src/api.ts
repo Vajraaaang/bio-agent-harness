@@ -1,4 +1,7 @@
 import type {
+  AimRecord,
+  EmbeddingPayload,
+  HealthStatus,
   ResultRow,
   SessionDetail,
   SessionSummary,
@@ -20,6 +23,10 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(body.error ?? `HTTP ${resp.status}`);
   }
   return body;
+}
+
+export async function fetchHealthStatus(): Promise<HealthStatus> {
+  return jsonFetch("/api/health");
 }
 
 export async function exchangeBootstrapCode(code: string): Promise<{
@@ -50,6 +57,66 @@ export async function fetchSessionDetail(sessionId: string): Promise<SessionDeta
   return jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
 }
 
+export async function proposeSessionAim(
+  sessionId: string,
+  payload: {
+    aim_id: string;
+    question: string;
+    kind?: string;
+    estimand?: string;
+    claim_type?: string;
+  },
+): Promise<{ ok: boolean; aim: AimRecord }> {
+  return jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}/aims`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function freezeSessionPlan(
+  sessionId: string,
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  return jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}/plans`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function submitSessionRun(
+  sessionId: string,
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  return jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}/runs`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function transitionSessionAim(
+  sessionId: string,
+  aimId: string,
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  return jsonFetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/aims/${encodeURIComponent(aimId)}/transition`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function submitSessionReview(
+  sessionId: string,
+  payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  return jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}/reviews`, {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
 export async function fetchResultTable(
   sessionId: string,
   artifactId: string,
@@ -72,6 +139,16 @@ export async function fetchVolcanoColumns(
 ): Promise<VolcanoColumns> {
   return jsonFetch(
     `/api/sessions/${encodeURIComponent(sessionId)}/table/${encodeURIComponent(artifactId)}?format=volcano_columns`,
+  );
+}
+
+export async function fetchEmbeddingPayload(
+  sessionId: string,
+  artifactId: string,
+  limit = 100_000,
+): Promise<EmbeddingPayload> {
+  return jsonFetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/embedding/${encodeURIComponent(artifactId)}?limit=${limit}`,
   );
 }
 

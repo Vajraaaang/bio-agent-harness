@@ -38,9 +38,10 @@ def verify_numerical_equivalence(
     genes = sorted(src_map)
     boundary_band: list[str] = []
     for side_name, mapping in (("source", src_map), ("target", tgt_map)):
-        p_raw = [mapping[g].get("p_value") for g in genes]
+        tested = [g for g in genes if mapping[g].get("status") != "filtered"]
+        p_raw = [mapping[g].get("p_value") for g in tested]
         recomputed = adjust_probabilities(p_raw, method="BH")
-        for g, q_exp in zip(genes, recomputed, strict=True):
+        for g, q_exp in zip(tested, recomputed, strict=True):
             q_obs = mapping[g].get("q_value")
             if q_exp is None or q_obs is None:
                 if q_exp != q_obs:

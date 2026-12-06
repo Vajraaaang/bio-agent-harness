@@ -9,11 +9,47 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from scipy import sparse
+from scipy.sparse.csgraph import connected_components
 from scipy.spatial import Delaunay, cKDTree
 from scipy.stats import norm, ttest_ind
 from shapely.geometry import LineString, Polygon
+from shapely.ops import unary_union
 
 from devharness.bio.multiplicity import adjust_probabilities
+
+
+def alpha_shape_polygon(points: np.ndarray, *, alpha: float) -> Polygon:
+    """Build a concave Delaunay alpha-shape keeping triangles with circumradius <= 1/alpha."""
+    pts = np.asarray(points, dtype=float)
+    if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) < 4:
+        raise ValueError("alpha_shape_polygon requires >= 4 2D coordinates")
+    if alpha <= 0.0 or not math.isfinite(alpha):
+        raise ValueError("alpha must be positive and finite")
+    inv_alpha = 1.0 / alpha
+    tri = Delaunay(pts)
+    kept_tris: list[Polygon] = []
+    for a_i, b_i, c_i in tri.simplices:
+        pa, pb, pc = pts[a_i], pts[b_i], pts[c_i]
+        la = float(np.linalg.norm(pb - pc))
+        lb = float(np.linalg.norm(pa - pc))
+        lc = float(np.linalg.norm(pa - pb))
+        s = 0.5 * (la + lb + lc)
+        area_sq = max(0.0, s * (s - la) * (s - lb) * (s - lc))
+        area = math.sqrt(area_sq)
+        if area <= 1e-12:
+            continue
+        circum_r = (la * lb * lc) / (4.0 * area)
+        if circum_r <= inv_alpha:
+            kept_tris.append(Polygon([tuple(pa), tuple(pb), tuple(pc)]))
+    if not kept_tris:
+        raise ValueError("No Delaunay triangles satisfy the requested alpha radius")
+    geom = unary_union(kept_tris)
+    if isinstance(geom, Polygon):
+        return geom
+    polys = [g for g in getattr(geom, "geoms", ()) if isinstance(g, Polygon)]
+    if not polys:
+        raise ValueError("Alpha-shape union produced no polygon")
+    return max(polys, key=lambda p: float(p.area))
 
 
 def _section_candidate_edges(
@@ -57,11 +93,12 @@ def build_tissue_graph(
     section_ids: Sequence[str],
     *,
     polygons_by_section: dict[str, Polygon] | None = None,
+    alpha: float | None = None,
     mode: str = "delaunay",
     radius: float | None = None,
     k_neighbors: int = 6,
 ) -> sparse.csr_matrix:
-    """Build within-section spatial graph with per-section k and polygon clipping."""
+    """Build within-section spatial graph with per-section k and alpha/polygon clipping."""
     xy = np.asarray(coords, dtype=float)
     n = len(xy)
     if xy.shape != (n, 2) or not np.isfinite(xy).all():
@@ -79,6 +116,8 @@ def build_tissue_graph(
         if len(idx) < 2:
             continue
         poly = polygons_by_section.get(sec) if polygons_by_section else None
+        if poly is None and alpha is not None and len(idx) >= 4:
+            poly = alpha_shape_polygon(xy[idx], alpha=alpha)
         candidates = _section_candidate_edges(
             xy[idx], idx, mode=mode, radius=radius, k_neighbors=k_neighbors
         )
@@ -102,8 +141,9 @@ def run_sparse_spatial_svg(
     gene_ids: Sequence[str],
     *,
     min_nonzero_spots: int = 5,
+    section_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Compute sparse Moran's I across full Visium gene panels (zero 5M dense cap)."""
+    """Compute section-aware sparse Moran's I across full Visium panels (zero dense 5M cap)."""
     if not sparse.isspmatrix_csr(counts_csr):
         counts_csr = counts_csr.tocsr()
     n_spots, n_genes = counts_csr.shape
@@ -112,13 +152,31 @@ def run_sparse_spatial_svg(
     if graph.shape != (n_spots, n_spots):
         raise ValueError("Spatial graph shape must match spot count")
 
-    # Row-normalize spatial weight matrix W and compute library-size log-normalized sparse CSC.
+    # Row-normalize spatial weight matrix W and isolate active connected spots.
     row_sums = np.asarray(graph.sum(axis=1)).reshape(-1)
     inv_row = np.where(row_sums > 0.0, 1.0 / np.maximum(row_sums, 1e-12), 0.0)
     w_norm = sparse.diags(inv_row) @ graph
     s0 = float(w_norm.sum())
     if s0 <= 0.0:
         raise ValueError("Spatial graph has zero edge weight")
+
+    if section_ids is not None:
+        if len(section_ids) != n_spots:
+            raise ValueError("section_ids length must match n_spots")
+        sec_arr = np.asarray([str(s) for s in section_ids])
+        sec_groups = [np.flatnonzero(sec_arr == s) for s in sorted(set(sec_arr.tolist()))]
+    else:
+        _, comp_labels = connected_components(w_norm > 0, directed=False)
+        active_spots = np.flatnonzero(row_sums > 0.0)
+        sec_groups = [
+            active_spots[comp_labels[active_spots] == c]
+            for c in np.unique(comp_labels[active_spots])
+        ]
+    active_mask = row_sums > 0.0
+    n_active = float(np.sum(active_mask))
+    if n_active < 4.0:
+        raise ValueError("Spatial Moran's I requires >= 4 connected spots")
+
     w_sym = 0.5 * (w_norm + w_norm.T)
     s1 = float(2.0 * w_sym.multiply(w_sym).sum())
     w_in = np.asarray(w_norm.sum(axis=0)).reshape(-1)
@@ -131,7 +189,7 @@ def run_sparse_spatial_svg(
     scaled = (sparse.diags(scale) @ counts_csr).tocsc()
     scaled.data = np.log1p(scaled.data)
 
-    n = float(n_spots)
+    n = n_active
     exp_i = -1.0 / max(1.0, n - 1.0)
     rows_out: list[dict[str, Any]] = []
     p_vals: list[float | None] = []
@@ -153,10 +211,13 @@ def run_sparse_spatial_svg(
             continue
         col_rows = scaled.indices[p0:p1]
         col_vals = scaled.data[p0:p1]
-        mean = float(col_vals.sum()) / n
-        # Expand 1D gene vector (size n_spots = few thousand, never n_spots * n_genes!).
-        z = np.full(n_spots, -mean, dtype=float)
-        z[col_rows] = col_vals - mean
+        # Section-aware centering eliminates cross-section mean shift inflation.
+        z = np.zeros(n_spots, dtype=float)
+        z[col_rows] = col_vals
+        for grp in sec_groups:
+            if grp.size > 0:
+                z[grp] -= float(np.mean(z[grp]))
+        z[~active_mask] = 0.0
         m2 = float(np.dot(z, z))
         if m2 <= 1e-12:
             rows_out.append(
@@ -220,7 +281,13 @@ def analyze_compositional_domains(
     if not donor_domain_counts.index.equals(donor_arms.index):
         raise ValueError("donor_domain_counts index must align with donor_arms")
     # Multiplicative zero replacement + CLR respects the simplex compositional closure.
-    prop = donor_domain_counts.to_numpy(dtype=float) + 0.5
+    raw = donor_domain_counts.to_numpy(dtype=float)
+    row_tot = np.maximum(raw.sum(axis=1, keepdims=True), 1.0)
+    prop = raw / row_tot
+    eps = min(1e-3, 0.5 / max(2, prop.shape[1]))
+    zero_mask = prop <= 0.0
+    n_zeros = zero_mask.sum(axis=1, keepdims=True)
+    prop = np.where(zero_mask, eps, prop * (1.0 - n_zeros * eps))
     prop = prop / prop.sum(axis=1, keepdims=True)
     log_p = np.log(prop)
     clr = log_p - log_p.mean(axis=1, keepdims=True)

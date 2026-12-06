@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import os
+import signal
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -11,13 +14,16 @@ from typing import Any, Literal
 from devharness.bio.calibration import load_calibration_manifest
 from devharness.custody.canonical import canonical_json_str, parse_strict_json
 from devharness.custody.dag import ExecutionDAG
-from devharness.custody.fs import canonical_workspace_path
+from devharness.custody.fs import FILE_FLAGS, canonical_workspace_path
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import init_workspace_policy
 from devharness.custody.trust import (
     TrustedSigner,
+    add_trusted_signer,
     build_approval_payload,
     generate_ed25519_keypair,
+    load_trust_store,
+    public_key_fingerprint,
     sign_approval,
     verify_approval,
 )
@@ -65,25 +71,82 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
             "status": "ready",
             "mode": daemon.mode,
             "workspace_mode": daemon.policy.workspace_mode,
+            "pid": os.getpid(),
             "clinical_release_allowed": False,
         }
     )
+    sys.stdout.flush()
+    if getattr(args, "oneshot", False):
+        daemon.close()
+        return 0
+    stop = False
+
+    def _on_sig(_signum: int, _frame: Any) -> None:
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _on_sig)
+    signal.signal(signal.SIGINT, _on_sig)
+    try:
+        while not stop:
+            time.sleep(0.2)
+    finally:
+        daemon.close()
     return 0
+
+
+def _write_private_key_0600(out_path: Path, priv_pem: str) -> Path:
+    target = Path(out_path).resolve()
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        stream.write(priv_pem)
+        stream.flush()
+        os.fsync(fd)
+    return target
 
 
 def _cmd_approve(args: argparse.Namespace) -> int:
     if args.approve_cmd == "keygen":
         priv, pub = generate_ed25519_keypair()
-        _print_json({"private_key_pem": priv, "public_key_pem": pub})
+        key_path = _write_private_key_0600(Path(args.out), priv)
+        _print_json(
+            {
+                "private_key_path": str(key_path),
+                "public_key_pem": pub,
+                "public_key_sha256": public_key_fingerprint(pub),
+                "clinical_release_allowed": False,
+            }
+        )
         return 0
-    if args.approve_cmd == "sign":
-        priv_pem = Path(args.private_key).read_text(encoding="utf-8")
+    if args.approve_cmd == "trust-add":
+        ws = canonical_workspace_path(Path(args.workspace).resolve())
         pub_pem = Path(args.public_key).read_text(encoding="utf-8")
         role: Literal["author", "reviewer", "operator", "calibrator"] = args.role
         signer = TrustedSigner(
             key_id=args.key_id,
             subject_id=args.signer_id,
             role=role,
+            public_key_pem=pub_pem,
+        )
+        store = add_trusted_signer(ws, signer)
+        _print_json(
+            {
+                "trusted_signers": len(store.signers),
+                "store_sha256": store.store_sha256,
+                "key_id": signer.key_id,
+                "clinical_release_allowed": False,
+            }
+        )
+        return 0
+    if args.approve_cmd == "sign":
+        priv_pem = Path(args.private_key).read_text(encoding="utf-8")
+        pub_pem = Path(args.public_key).read_text(encoding="utf-8")
+        role_s: Literal["author", "reviewer", "operator", "calibrator"] = args.role
+        signer = TrustedSigner(
+            key_id=args.key_id,
+            subject_id=args.signer_id,
+            role=role_s,
             public_key_pem=pub_pem,
         )
         payload = build_approval_payload(
@@ -94,18 +157,20 @@ def _cmd_approve(args: argparse.Namespace) -> int:
             signer=signer,
         )
         signed = sign_approval(payload, priv_pem)
-        _print_json({"approval": signed.model_dump(mode="json"), "signer": signer.model_dump()})
+        _print_json({"approval": signed.model_dump(mode="json")})
         return 0
+    ws = canonical_workspace_path(Path(args.workspace).resolve())
+    signers = load_trust_store(ws)
     raw = parse_strict_json(Path(args.approval_json).read_bytes())
     if not isinstance(raw, dict):
         raise ValueError("Approval JSON must be an object")
-    signer = TrustedSigner.model_validate(raw["signer"])
+    approval_obj = raw.get("approval", raw)
     rec = verify_approval(
         plan_sha256=args.plan_sha256,
         plan_id=args.plan_id,
         session_id=args.session_id,
-        approval=raw["approval"],
-        signers={signer.key_id: signer},
+        approval=approval_obj,
+        signers=signers,
     )
     _print_json({"verified": True, "receipt": rec})
     return 0
@@ -178,14 +243,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument("--workspace", required=True)
     p_mcp.set_defaults(func=_cmd_mcp)
 
-    p_daemon = sub.add_parser("daemon", help="Initialize workspace daemon from stdin config")
+    p_daemon = sub.add_parser("daemon", help="Run workspace mode lock daemon from stdin config")
     p_daemon.add_argument("--workspace", required=True)
     p_daemon.add_argument("--mode", required=True, choices=["mcp_public", "studio_offline_private"])
+    p_daemon.add_argument("--oneshot", action="store_true", help="Verify lock/init and exit")
     p_daemon.set_defaults(func=_cmd_daemon)
 
     p_app = sub.add_parser("approve", help="Manage Ed25519 plan approvals")
     sub_app = p_app.add_subparsers(dest="approve_cmd", required=True)
-    sub_app.add_parser("keygen", help="Generate Ed25519 keypair").set_defaults(func=_cmd_approve)
+    p_kg = sub_app.add_parser("keygen", help="Generate Ed25519 keypair to 0o600 private key file")
+    p_kg.add_argument("--out", required=True, help="Output 0o600 path for private key PEM")
+    p_kg.set_defaults(func=_cmd_approve)
+
+    p_ta = sub_app.add_parser("trust-add", help="Register public key in workspace trust store")
+    p_ta.add_argument("--workspace", required=True)
+    p_ta.add_argument("--public-key", required=True)
+    p_ta.add_argument("--key-id", required=True)
+    p_ta.add_argument("--signer-id", required=True)
+    p_ta.add_argument("--role", required=True, choices=["author", "reviewer", "operator"])
+    p_ta.set_defaults(func=_cmd_approve)
 
     p_sign = sub_app.add_parser("sign", help="Sign an approval payload")
     p_sign.add_argument("--private-key", required=True)
@@ -202,6 +278,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sign.set_defaults(func=_cmd_approve)
 
     p_ver_app = sub_app.add_parser("verify", help="Verify an Ed25519 approval packet")
+    p_ver_app.add_argument("--workspace", required=True)
     p_ver_app.add_argument("--approval-json", required=True)
     p_ver_app.add_argument("--plan-id", required=True)
     p_ver_app.add_argument("--plan-sha256", required=True)

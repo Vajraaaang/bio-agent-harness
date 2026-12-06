@@ -6,7 +6,8 @@
       "image_name": "python-science",
       "repository": "ghcr.io/vajraaaang/devharness-python-science",
       "tag": "2.0.0",
-      "digest": "sha256:4a66b4c2fffc074f7731e98206e3bfd5981d36b59aa136ec6fb2a154ec2ea270",
+      "digest": null,
+      "digest_status": "local_build_required",
       "dockerfile": "containers/exploratory-science/Dockerfile",
       "platforms": {
         "linux/amd64": {
@@ -26,7 +27,8 @@
       "image_name": "r-bioconductor",
       "repository": "ghcr.io/vajraaaang/devharness-r-bioconductor",
       "tag": "2.0.0",
-      "digest": "sha256:9b7b0e2e3d06d0c0d39f49f6ad5eb243f5f65c4fa168b7cc26e81a50681f384d",
+      "digest": null,
+      "digest_status": "local_build_required",
       "dockerfile": "containers/exploratory-science/Dockerfile.r",
       "platforms": {
         "linux/amd64": {

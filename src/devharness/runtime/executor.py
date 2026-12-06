@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import shutil
 import tempfile
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
+
+from pydantic import ValidationError
 
 from devharness.bio.calibration import lookup_calibration_status
 from devharness.bio.kernels.registry import get_kernel
@@ -17,6 +21,8 @@ from devharness.custody.canonical import (
     NonemptyText,
     canonical_json_bytes,
     canonical_json_str,
+    parse_strict_json,
+    sha256_file,
     sha256_json,
     utc_now_iso,
 )
@@ -27,6 +33,13 @@ from devharness.runtime.images import load_images_lock
 from devharness.runtime.oci import OciEngine, OciExecutionSpec, OciIsolationError
 
 Tier1Callable = Callable[..., dict[str, Any]]
+_GUEST_LAUNCH_SRC = Path(__file__).resolve().parent / "guest_launch.py"
+_CURRENT_SESSION_ID: ContextVar[str] = ContextVar("_CURRENT_SESSION_ID", default="_workspace")
+
+
+def current_execution_session_id() -> str:
+    """Return the active execution session ID inside a Tier 1 worker invocation."""
+    return _CURRENT_SESSION_ID.get()
 
 
 class ExecutionRequest(FrozenContract):
@@ -42,6 +55,7 @@ class ExecutionRequest(FrozenContract):
     design_regime: str = "two_arm_independent_counts"
     operator_acknowledged_l1: bool = False
     parameters: dict[str, Any] = {}
+    input_artifact_ids: tuple[str, ...] = ()
     inline_code: str | None = None
     language: Literal["python", "r"] = "python"
 
@@ -97,7 +111,8 @@ class RuntimeExecutor:
         error: str | None,
     ) -> ExecutionResult:
         now = utc_now_iso()
-        receipt_body = {
+        bio_count = payload.get("biological_unit_count", payload.get("donor_count"))
+        receipt_body: dict[str, Any] = {
             "schema_version": "devharness.receipt/2",
             "run_id": run_id,
             "plan_id": plan_id,
@@ -114,6 +129,12 @@ class RuntimeExecutor:
             "result_sha256": sha256_json(payload),
             "recorded_at": now,
         }
+        if payload.get("table_id") is not None:
+            receipt_body["table_id"] = str(payload["table_id"])
+        if payload.get("table_sha256") is not None:
+            receipt_body["table_sha256"] = str(payload["table_sha256"])
+        if bio_count is not None:
+            receipt_body["biological_unit_count"] = int(bio_count)
         receipt_sha = sha256_json(receipt_body)
         ledger_status = "completed" if status == "completed" else "failed"
         if status == "cancelled":
@@ -129,6 +150,8 @@ class RuntimeExecutor:
                 "SELECT 1 FROM plans WHERE plan_id = ?", (plan_id,)
             ).fetchone()
             if existing_plan is None:
+                auto_body = request.model_dump(mode="json")
+                auto_body["plan_id"] = plan_id
                 conn.execute(
                     "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
                     "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
@@ -143,7 +166,7 @@ class RuntimeExecutor:
                         request.execution_lane,
                         request.kernel_id,
                         calibration_status,
-                        canonical_json_str(request.model_dump(mode="json")),
+                        canonical_json_str(auto_body),
                         plan_sha256,
                         now,
                     ),
@@ -244,35 +267,119 @@ class RuntimeExecutor:
             "clinical_release_allowed": False,
         }
 
+    def _load_and_verify_frozen_plan(
+        self, request: ExecutionRequest
+    ) -> tuple[str, str, dict[str, Any], str]:
+        if request.plan_id is None:
+            raise PermissionError("Confirmatory execution requires a frozen plan_id")
+        with self.ledger.transaction() as conn:
+            prow = conn.execute(
+                "SELECT plan_sha256, kernel_id, session_id, purpose, calibration_status, "
+                "plan_json FROM plans WHERE plan_id = ?",
+                (request.plan_id,),
+            ).fetchone()
+            if prow is None:
+                raise ValueError(f"Unknown frozen plan_id: {request.plan_id}")
+            if (
+                str(prow["kernel_id"]) != request.kernel_id
+                or str(prow["session_id"]) != request.session_id
+            ):
+                raise ValueError("Frozen plan_id does not match requested session/kernel")
+            parsed_plan = parse_strict_json(str(prow["plan_json"]))
+            if not isinstance(parsed_plan, dict):
+                raise ValueError("Corrupt stored plan_json")
+            stored_sha = str(prow["plan_sha256"])
+            if sha256_json(parsed_plan) != stored_sha:
+                raise PermissionError("Stored plan_json digest mismatch")
+            if (
+                parsed_plan.get("design_regime") != request.design_regime
+                or str(prow["purpose"]) != request.purpose
+            ):
+                raise PermissionError("Execution request diverges from frozen plan purpose/regime")
+            frozen_params = dict(parsed_plan.get("parameters") or {})
+            if request.parameters and request.parameters != frozen_params:
+                raise PermissionError("Frozen plan parameter mutation rejected")
+            if request.purpose == "confirmatory":
+                app_rows = conn.execute(
+                    "SELECT role, signer_id, public_key_sha256 FROM approvals "
+                    "WHERE plan_id = ? AND plan_sha256 = ?",
+                    (request.plan_id, stored_sha),
+                ).fetchall()
+                distinct_subjects = {str(r["signer_id"]) for r in app_rows}
+                distinct_keys = {str(r["public_key_sha256"]) for r in app_rows}
+                if len(app_rows) < 2 or len(distinct_subjects) < 2 or len(distinct_keys) < 2:
+                    raise PermissionError(
+                        "Confirmatory execution requires dual verified Ed25519 approvals"
+                    )
+        return request.plan_id, stored_sha, frozen_params, str(prow["calibration_status"])
+
+    _BINDING_KEYS = frozenset(
+        {
+            "expression",
+            "metadata",
+            "effective_lengths",
+            "layer",
+            "measurement_class",
+            "batch_columns",
+            "unit_column",
+            "section_column",
+            "arm_column",
+            "donor_column",
+            "counts_table",
+            "study_table_ids",
+            "table_id",
+            "regulon_weights",
+            "lr_pairs",
+            "covariates",
+            "control_genes",
+        }
+    )
+
+    def _validate_kernel_parameters(self, kernel_id: str, params: dict[str, Any]) -> None:
+        spec = get_kernel(kernel_id)
+        if spec.parameter_model is None or not params:
+            return
+        excluded = {p.name for p in spec.input_ports} | self._BINDING_KEYS
+        param_only = {k: v for k, v in params.items() if k not in excluded}
+        try:
+            spec.parameter_model.model_validate(param_only)
+        except ValidationError as exc:
+            raise ValueError(f"Invalid parameters for kernel {kernel_id!r}: {exc}") from exc
+
     def execute_tier1(self, request: ExecutionRequest) -> ExecutionResult:
         """Execute a Tier 1 curated kernel and record receipt + DAG regardless of outcome."""
         if request.execution_lane != "tier1_curated":
             raise ValueError("execute_tier1 requires execution_lane='tier1_curated'")
         spec = get_kernel(request.kernel_id)
-        cal_status = lookup_calibration_status(
-            kernel_id=spec.kernel_id,
-            design_regime=request.design_regime,
-            operator_acknowledged_l1=request.operator_acknowledged_l1,
-        )
         run_id = f"run-{uuid.uuid4().hex[:16]}"
         if request.plan_id is not None:
-            with self.ledger.transaction() as conn:
-                prow = conn.execute(
-                    "SELECT plan_sha256, kernel_id, session_id FROM plans WHERE plan_id = ?",
-                    (request.plan_id,),
-                ).fetchone()
-            if prow is None:
-                raise ValueError(f"Unknown frozen plan_id: {request.plan_id}")
-            if (
-                str(prow["kernel_id"]) != spec.kernel_id
-                or str(prow["session_id"]) != request.session_id
-            ):
-                raise ValueError("Frozen plan_id does not match requested session/kernel")
-            plan_id = request.plan_id
-            plan_sha = str(prow["plan_sha256"])
+            plan_id, plan_sha, exec_params, cal_status_str = self._load_and_verify_frozen_plan(
+                request
+            )
+            cal_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"] = (
+                "calibrated_L2"
+                if cal_status_str == "calibrated_L2"
+                else (
+                    "operator_acknowledged_L1"
+                    if cal_status_str == "operator_acknowledged_L1"
+                    else "uncalibrated_L1"
+                )
+            )
         else:
+            if request.purpose == "confirmatory":
+                raise PermissionError(
+                    "Confirmatory execution requires a frozen plan_id with dual Ed25519 approvals"
+                )
+            cal_status = lookup_calibration_status(
+                kernel_id=spec.kernel_id,
+                design_regime=request.design_regime,
+                operator_acknowledged_l1=request.operator_acknowledged_l1,
+            )
             plan_id = f"plan-{uuid.uuid4().hex[:16]}"
-            plan_sha = sha256_json({"plan_id": plan_id, **request.model_dump(mode="json")})
+            plan_body = request.model_dump(mode="json")
+            plan_body["plan_id"] = plan_id
+            plan_sha = sha256_json(plan_body)
+            exec_params = dict(request.parameters)
 
         handler = self._tier1_handlers.get(spec.kernel_id)
         if handler is None:
@@ -289,8 +396,10 @@ class RuntimeExecutor:
                 error=f"No execution handler bound for kernel {spec.kernel_id!r}",
             )
 
+        token = _CURRENT_SESSION_ID.set(request.session_id)
         try:
-            output = handler(**request.parameters)
+            self._validate_kernel_parameters(spec.kernel_id, exec_params)
+            output = handler(**exec_params)
         except Exception as exc:
             return self._record_run(
                 request=request,
@@ -304,6 +413,8 @@ class RuntimeExecutor:
                 payload={"kernel_id": spec.kernel_id},
                 error=f"{type(exc).__name__}: {exc}",
             )
+        finally:
+            _CURRENT_SESSION_ID.reset(token)
 
         tier: Literal["none", "L1", "L2", "L3"] = (
             "L2" if (request.purpose == "confirmatory" and cal_status == "calibrated_L2") else "L1"
@@ -321,8 +432,95 @@ class RuntimeExecutor:
             error=None,
         )
 
-    def execute_tier2_oci(self, request: ExecutionRequest) -> ExecutionResult:
-        """Execute exploratory inline code strictly inside a pinned OCI container."""
+    def _stage_oci_inputs(
+        self, staging_dir: Path, session_id: str, artifact_ids: tuple[str, ...]
+    ) -> list[str]:
+        staging_dir.chmod(0o755)
+        shutil.copy2(_GUEST_LAUNCH_SRC, staging_dir / "_guest_launch.py")
+        (staging_dir / "_guest_launch.py").chmod(0o444)
+        staged: list[str] = []
+        if not artifact_ids:
+            return staged
+        data_dir = staging_dir / "data"
+        data_dir.mkdir(mode=0o755, exist_ok=True)
+        with self.ledger.transaction() as conn:
+            for aid in artifact_ids:
+                row = conn.execute(
+                    "SELECT relative_path, sha256 FROM artifacts "
+                    "WHERE session_id = ? AND artifact_id = ?",
+                    (session_id, aid),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown artifact {aid!r} in session {session_id!r}")
+                src = (self.workspace / str(row["relative_path"])).resolve()
+                if src.is_symlink() or not src.is_relative_to(self.workspace):
+                    raise PermissionError(f"Artifact path escapes workspace: {aid}")
+                if sha256_file(src) != str(row["sha256"]):
+                    raise PermissionError(f"Artifact custody digest mismatch: {aid}")
+                dst = data_dir / f"{aid}{src.suffix}"
+                shutil.copyfile(src, dst)
+                dst.chmod(0o444)
+                staged.append(dst.name)
+        return staged
+
+    def _register_harvested_outputs(
+        self, *, run_id: str, session_id: str, harvest_dir: Path
+    ) -> list[dict[str, Any]]:
+        if not harvest_dir.exists():
+            return []
+        dest_root = self.workspace / ".devharness-daemon" / "tier2_outputs" / run_id
+        dest_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        out_records: list[dict[str, Any]] = []
+        total_bytes = 0
+        for item in sorted(harvest_dir.rglob("*")):
+            if not item.is_file() or item.is_symlink():
+                continue
+            size = item.stat().st_size
+            total_bytes += size
+            if total_bytes > 64 * 1024 * 1024:
+                raise ValueError("Harvested Tier 2 outputs exceed 64 MiB custody limit")
+            rel_sub = item.relative_to(harvest_dir)
+            target = (dest_root / rel_sub).resolve()
+            if not target.is_relative_to(dest_root):
+                raise PermissionError("Harvested output path escapes output sandbox")
+            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            shutil.copyfile(item, target)
+            target.chmod(0o600)
+            digest = self.dag.store_file(target)
+            aid = f"t2_{uuid.uuid4().hex[:12]}"
+            fmt = target.suffix.lstrip(".").lower() or "bin"
+            self.ledger.register_artifact(
+                artifact_id=aid,
+                session_id=session_id,
+                relative_path=target.relative_to(self.workspace).as_posix(),
+                sha256=digest,
+                fmt=fmt,
+                measurement_class="derived_result",
+                count_1_verified=False,
+                tainted_noncount=True,
+                privacy_class=(
+                    "private" if self.policy.workspace_mode == "private_offline" else "public"
+                ),
+                source_lane="tier2_exploratory",
+                metadata={"run_id": run_id, "bytes": size},
+            )
+            out_records.append(
+                {
+                    "artifact_id": aid,
+                    "filename": rel_sub.as_posix(),
+                    "sha256": digest,
+                    "bytes": size,
+                }
+            )
+        return out_records
+
+    def execute_tier2_oci(
+        self,
+        request: ExecutionRequest,
+        *,
+        on_container_created: Callable[[str, str], None] | None = None,
+    ) -> ExecutionResult:
+        """Execute exploratory inline code strictly inside a hardened OCI container."""
         if request.execution_lane != "tier2_exploratory":
             raise ValueError("execute_tier2_oci requires execution_lane='tier2_exploratory'")
         if "script_path" in request.parameters:
@@ -335,7 +533,10 @@ class RuntimeExecutor:
         run_id = f"run-{uuid.uuid4().hex[:16]}"
         plan_id = f"plan-{uuid.uuid4().hex[:16]}"
         code_sha = hashlib.sha256(request.inline_code.encode("utf-8")).hexdigest()
-        plan_sha = sha256_json({"plan_id": plan_id, "code_sha256": code_sha})
+        plan_body = request.model_dump(mode="json")
+        plan_body["plan_id"] = plan_id
+        plan_body["code_sha256"] = code_sha
+        plan_sha = sha256_json(plan_body)
         cal_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"] = (
             "operator_acknowledged_L1" if request.operator_acknowledged_l1 else "uncalibrated_L1"
         )
@@ -360,10 +561,25 @@ class RuntimeExecutor:
         img_key = "r-bioconductor" if request.language == "r" else "python-science"
         image = images_lock.images[img_key]
         if request.language == "r":
-            syntax = engine.check_r_syntax_in_container(
-                image_ref=image.pinned_ref,
-                r_code=request.inline_code,
-            )
+            try:
+                syntax = engine.check_r_syntax_in_container(
+                    image_ref=image.pinned_ref,
+                    r_code=request.inline_code,
+                    allow_local_tag=not image.is_digest_pinned,
+                )
+            except OciIsolationError as exc:
+                return self._record_run(
+                    request=request,
+                    run_id=run_id,
+                    plan_id=plan_id,
+                    plan_sha256=plan_sha,
+                    calibration_status=cal_status,
+                    status="failed",
+                    backend=f"oci:{engine.engine}",
+                    evidence_tier="none",
+                    payload={"code_sha256": code_sha},
+                    error=str(exc),
+                )
             if not syntax["valid"]:
                 return self._record_run(
                     request=request,
@@ -379,21 +595,33 @@ class RuntimeExecutor:
                 )
 
         ext = "R" if request.language == "r" else "py"
-        with tempfile.TemporaryDirectory(prefix="dh_oci_in_") as tmpdir:
-            script_file = Path(tmpdir) / f"exploratory.{ext}"
+        with (
+            tempfile.TemporaryDirectory(prefix="dh_oci_in_") as tmpdir,
+            tempfile.TemporaryDirectory(prefix="dh_oci_out_") as out_tmp,
+        ):
+            in_path = Path(tmpdir)
+            staged_files = self._stage_oci_inputs(
+                in_path, request.session_id, request.input_artifact_ids
+            )
+            script_file = in_path / f"exploratory.{ext}"
             script_file.write_text(request.inline_code, encoding="utf-8")
-            cmd: tuple[str, ...] = (
+            script_file.chmod(0o444)
+            inner_cmd: tuple[str, ...] = (
                 ("Rscript", "--vanilla", f"/inputs/exploratory.{ext}")
                 if request.language == "r"
                 else ("python3", f"/inputs/exploratory.{ext}")
             )
+            cmd = ("python3", "/inputs/_guest_launch.py", *inner_cmd)
             try:
                 oci_res = engine.run(
                     OciExecutionSpec(
                         image_ref=image.pinned_ref,
                         command=cmd,
                         input_dir=tmpdir,
-                    )
+                        output_dir=out_tmp,
+                        allow_local_tag=not image.is_digest_pinned,
+                    ),
+                    on_container_created=on_container_created,
                 )
             except OciIsolationError as exc:
                 return self._record_run(
@@ -405,9 +633,16 @@ class RuntimeExecutor:
                     status="failed",
                     backend=f"oci:{engine.engine}",
                     evidence_tier="none",
-                    payload={"code_sha256": code_sha},
+                    payload={"code_sha256": code_sha, "staged_inputs": staged_files},
                     error=str(exc),
                 )
+            harvested = (
+                self._register_harvested_outputs(
+                    run_id=run_id, session_id=request.session_id, harvest_dir=Path(out_tmp)
+                )
+                if oci_res.returncode == 0 and not oci_res.timed_out
+                else []
+            )
 
         ok = oci_res.returncode == 0 and not oci_res.timed_out
         return self._record_run(
@@ -426,6 +661,8 @@ class RuntimeExecutor:
                 "stderr": oci_res.stderr,
                 "timed_out": oci_res.timed_out,
                 "pinned_image": image.pinned_ref,
+                "staged_inputs": staged_files,
+                "harvested_outputs": harvested,
             },
             error=None if ok else (oci_res.stderr or f"Exit code {oci_res.returncode}"),
         )

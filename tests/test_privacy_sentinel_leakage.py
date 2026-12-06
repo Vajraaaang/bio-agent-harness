@@ -191,3 +191,45 @@ def test_stdio_mcp_wire_zero_phi_bytes_and_private_offline_refusal() -> None:
 
     with pytest.raises(PermissionError, match="private_offline"):
         search_public_literature(query="TP53 response", workspace_mode="private_offline")
+
+    # Offline HTTP mock verifies literature_search scrubs workspace paths & identifiers outbound
+    from unittest.mock import patch
+
+    seen_urls: list[str] = []
+
+    def _fake_http_get(url: str, _timeout: float) -> tuple[int, bytes]:
+        seen_urls.append(url)
+        return (
+            200,
+            b'{"resultList":{"result":[{"title":"TP53","pmid":"123","pubYear":"2024"}]}}',
+        )
+
+    with tempfile.TemporaryDirectory(prefix="dh_lit_") as tmpdir2:
+        ws2 = Path(tmpdir2).resolve() / "ws2"
+        init_workspace_policy(ws2, "public_only")
+        (ws2 / "data").mkdir(parents=True)
+        pd.DataFrame(
+            {"donor_id": ["DONOR_SECRET_77", "DONOR_OK_2"], "arm": ["ctrl", "stim"]}
+        ).to_csv(ws2 / "data" / "meta.csv", index=False)
+        ctrl2 = DevHarnessMcpController(ws2)
+        try:
+            ctrl2.call_tool(
+                "design_audit",
+                {"metadata_path": "data/meta.csv", "formula": "~ arm", "target_column": "arm"},
+            )
+            with patch(
+                "devharness.interfaces.mcp_literature._default_http_get",
+                side_effect=_fake_http_get,
+            ):
+                out = json.loads(
+                    ctrl2.call_tool(
+                        "literature_search",
+                        {"query": f"TP53 DONOR_SECRET_77 in {ws2}"},
+                    )[0].text  # type: ignore[union-attr]
+                )
+            assert out["ok"] is True
+            assert len(seen_urls) == 1
+            assert "DONOR_SECRET_77" not in seen_urls[0]
+            assert str(ws2) not in seen_urls[0]
+        finally:
+            ctrl2.close()

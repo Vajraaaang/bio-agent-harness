@@ -42,7 +42,10 @@ def test_cli_init_runtime_probe_verify_and_codex_manifests(capsys: object) -> No
         # Daemon CLI reads startup secret strictly from stdin
         cfg_json = canonical_json_str({"mode": "mcp_public", "session_secret": "s" * 32})
         with patch.object(sys, "stdin", io.StringIO(cfg_json)):
-            assert cli_main(["daemon", "--workspace", str(ws), "--mode", "mcp_public"]) == 0
+            assert (
+                cli_main(["daemon", "--workspace", str(ws), "--mode", "mcp_public", "--oneshot"])
+                == 0
+            )
         assert cli_main(["verify", "ledger", "--workspace", str(ws)]) == 0
         assert cli_main(["verify", "dag", "--workspace", str(ws)]) == 0
 

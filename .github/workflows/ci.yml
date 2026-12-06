@@ -54,13 +54,15 @@ jobs:
       - name: Ruff lint
         run: uv run ruff check src tests evals examples
       - name: Mypy strict check (100% src + tests + evals + examples)
-        run: uv run mypy src/devharness tests evals examples
+        run: uv run mypy --strict src/devharness tests evals examples
       - name: Run Tier 1 pytest (0 unexpected skips)
-        run: uv run pytest -m "not oci and not browser" -q
+        run: uv run pytest -m "not oci and not browser" -W error::RuntimeWarning -q
       - name: Install Chromium & run Studio Playwright browser E2E
         run: |
           uv run playwright install chromium
-          uv run pytest -m browser -q
+          uv run pytest -m browser -W error::RuntimeWarning -q
+      - name: Run independent evals suite
+        run: uv run python -c "from evals.runner import run_eval_suite; sc = run_eval_suite(); print(sc.model_dump_json()); assert sc.passed"
       - name: Verify wheel isolation and packaged assets
         run: |
           uv build --wheel
@@ -72,8 +74,10 @@ jobs:
               names = zf.namelist()
           for bad in ('evals/', 'examples/', 'tests/', 'benchmarks/', 'scripts/', 'experiments/'):
               assert not any(n.startswith(bad) for n in names), f'Leaked {bad} into wheel'
+          assert any('devharness/py.typed' in n for n in names)
           assert any('calibration/manifests.json' in n for n in names)
           assert any('seccomp/minimal-compute.json' in n for n in names)
+          assert any('runtime/images.lock.json' in n for n in names)
           assert any('studio_static/index.html' in n for n in names)
           print('Wheel verified cleanly:', wheels[0], len(names), 'files')
           "

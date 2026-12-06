@@ -8,9 +8,10 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+import pandas as pd
 
 from devharness.bio.storage import ChunkedExpressionStore, list_h5ad_layers
-from devharness.custody.trust import verify_detached
+from devharness.custody.trust import TrustedSigner, verify_detached
 
 MeasurementClass = Literal[
     "raw_integer_counts",
@@ -324,6 +325,58 @@ def _scan_expression_store(store: ChunkedExpressionStore) -> tuple[bool, bool, b
     return all_nonneg, all_int, (all_int and dist.suspected_transform)
 
 
+def _validate_effective_lengths_matrix(path: Path, *, n_obs: int, n_vars: int) -> None:
+    low = path.name.lower()
+    if low.endswith((".parquet", ".pq")):
+        df = pd.read_parquet(path)
+    elif low.endswith(".tsv"):
+        df = pd.read_csv(path, sep="\t")
+    else:
+        df = pd.read_csv(path)
+    num = df.select_dtypes(include=["number"]).to_numpy(dtype=float)
+    if num.size == 0 or not np.all(np.isfinite(num)) or np.any(num <= 0.0):
+        raise ValueError("effective_lengths must be a strictly positive finite numeric matrix")
+    valid_shapes = {(n_obs, n_vars), (n_vars, n_obs)}
+    if num.shape not in valid_shapes and (num.ndim == 2 and num.shape[1] - 1 == n_vars):
+        raise ValueError(
+            f"effective_lengths shape {num.shape} incompatible with expression ({n_obs}, {n_vars})"
+        )
+    if num.shape not in valid_shapes:
+        raise ValueError(
+            f"effective_lengths shape {num.shape} incompatible with expression ({n_obs}, {n_vars})"
+        )
+
+
+def _verify_suspected_override(
+    *,
+    digest: str,
+    selected_layer: str,
+    operator_override_payload: dict[str, Any] | None,
+    operator_override_signature: str | None,
+    operator_public_key_pem: str | None,
+    trusted_signers: dict[str, TrustedSigner] | None,
+) -> bool:
+    pem = operator_public_key_pem
+    if (
+        trusted_signers is not None
+        and operator_override_payload is not None
+        and operator_override_payload.get("key_id") in trusted_signers
+    ):
+        pem = trusted_signers[str(operator_override_payload["key_id"])].public_key_pem
+    elif trusted_signers is not None and operator_override_payload is not None:
+        pem = None
+    if (
+        operator_override_payload is not None
+        and operator_override_signature is not None
+        and pem is not None
+        and operator_override_payload.get("artifact_sha256") == digest
+        and operator_override_payload.get("layer") == selected_layer
+    ):
+        verify_detached(operator_override_payload, operator_override_signature, pem)
+        return True
+    return False
+
+
 def inspect_expression_artifact(
     path: Path,
     *,
@@ -333,6 +386,7 @@ def inspect_expression_artifact(
     operator_override_payload: dict[str, Any] | None = None,
     operator_override_signature: str | None = None,
     operator_public_key_pem: str | None = None,
+    trusted_signers: dict[str, TrustedSigner] | None = None,
 ) -> ExpressionInspection:
     """Inspect expression matrix with 4-class measurement taxonomy and COUNT-1 forensics."""
     p = Path(path)
@@ -360,8 +414,13 @@ def inspect_expression_artifact(
     if declared_class == "length_scaled_expected_counts":
         if not all_nonneg:
             raise ValueError("length_scaled_expected_counts must be nonnegative and finite")
+        if explicit_tx:
+            raise ValueError("length_scaled_expected_counts cannot declare normalized transform")
         if effective_lengths_path is None or not Path(effective_lengths_path).exists():
             raise ValueError("length_scaled_expected_counts requires an effective_lengths matrix")
+        _validate_effective_lengths_matrix(
+            Path(effective_lengths_path), n_obs=store.n_obs, n_vars=store.n_vars
+        )
         return ExpressionInspection(
             path=str(p),
             sha256=store.content_sha256(),
@@ -415,36 +474,34 @@ def inspect_expression_artifact(
         )
 
     digest = store.content_sha256()
-    if suspected:
-        # Override requires a valid Ed25519 operator signature binding the artifact SHA-256.
-        override_ok = False
-        if (
-            operator_override_payload is not None
-            and operator_override_signature is not None
-            and operator_public_key_pem is not None
-            and operator_override_payload.get("artifact_sha256") == digest
-            and operator_override_payload.get("layer") == selected_layer
-        ):
-            verify_detached(
-                operator_override_payload, operator_override_signature, operator_public_key_pem
-            )
-            override_ok = True
-        if not override_ok:
-            return ExpressionInspection(
-                path=str(p),
-                sha256=digest,
-                format=store.format,
-                selected_layer=selected_layer,
-                available_layers=tuple(store.available_layers()),
-                n_obs=store.n_obs,
-                n_vars=store.n_vars,
-                measurement_class="continuous_normalized",
-                count_1_verified=False,
-                suspected_transform=True,
-                requires_effective_lengths=False,
-                requires_ambient_concordance=False,
-                reasons=tuple(reasons),
-            )
+    override_ok = (
+        _verify_suspected_override(
+            digest=digest,
+            selected_layer=selected_layer,
+            operator_override_payload=operator_override_payload,
+            operator_override_signature=operator_override_signature,
+            operator_public_key_pem=operator_public_key_pem,
+            trusted_signers=trusted_signers,
+        )
+        if suspected
+        else True
+    )
+    if suspected and not override_ok:
+        return ExpressionInspection(
+            path=str(p),
+            sha256=digest,
+            format=store.format,
+            selected_layer=selected_layer,
+            available_layers=tuple(store.available_layers()),
+            n_obs=store.n_obs,
+            n_vars=store.n_vars,
+            measurement_class="continuous_normalized",
+            count_1_verified=False,
+            suspected_transform=True,
+            requires_effective_lengths=False,
+            requires_ambient_concordance=False,
+            reasons=tuple(reasons),
+        )
 
     return ExpressionInspection(
         path=str(p),

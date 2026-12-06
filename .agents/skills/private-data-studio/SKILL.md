@@ -3,16 +3,27 @@ name: private-data-studio
 description: Hand private, clinical or embargoed RNA investigations to offline Companion Studio while keeping identifying details and results local.
 ---
 
-# Private and clinical handoff
+# Private and clinical handoff (Companion Studio)
 
-Distinguish unlabeled `"unclassified"` inputs from confirmed `"private"`/`"clinical"` or already-tainted material:
-- If the user has not yet declared a classification and `inspect_inputs` fails closed on `"unclassified"`, pause and ask the user **once** whether the inputs are `public`/`synthetic` or `private`/`clinical`. Only if the user explicitly confirms `public` or `synthetic` may you re-run `inspect_inputs` with that classification. Never register unlabeled inputs as `"unclassified"` just to probe, because admission sticky-taints the digest in the ledger.
-- Once material is confirmed `private`/`clinical`, uncertain, embargoed, or already `private_tainted`, stop all MCP inspection/disclosure immediately and hand off to offline Companion Studio. **Never bypass `private_data_local_studio_only` or `awaiting_information` by reading input files, running analyses, or creating plots with standalone local shell, Python, or Matplotlib scripts outside DevHarness.**
+DevHarness enforces an immutable workspace policy in `.devharness-policy.json` (`public_only` vs `private_offline`) created at initialization (`devharness init --workspace <path> --mode private_offline`).
 
-Treat filenames, paths, column names, free text, outcomes, axes, statistics and plots as potentially identifying. Keep private/clinical material and PartitionVault-embargoed content out of model prompts, MCP arguments, logs, error details, UI resources and remote tools. Use only opaque handles and generic handoff status already returned by the control plane. Never request data excerpts to diagnose a refusal.
+- `devharness mcp` and `literature_search` strictly **refuse to run** in `private_offline` workspaces.
+- Never bypass `private_offline` isolation by inspecting, copying, plotting, or analyzing private inputs with standalone Python, R, shell scripts, or external model services outside offline Companion Studio.
+- Treat filenames, sample/donor IDs, column names, statistics, plots, and error traces as potentially identifying; never paste private identifiers or local paths into external prompts. Persistent `private_identifiers` scrubbing strips registered IDs before diagnostics are returned.
 
-Classification is sticky across aliases, derivatives, prior public registrations and mixed sessions. When private material enters a session, follow local handling for the entire affected lineage. Hiding a column, changing a filename or hashing a path cannot authorize disclosure.
+## Local Offline Studio Workflow (`devharness studio`)
 
-Use the supplied local handoff to Companion Studio with `--offline-only`. The operator admits inputs, inspects fields, binds exact permissions and reviews the plan locally. Keep browser launch opt-in. For Tier 2, author a schema-blind template against synthetic fixtures and placeholders first. Bind local fields, data and outputs only inside offline Studio after review. Do not return the binding, diagnostics or fitted results through MCP.
+1. Launch loopback-only Companion Research Studio from the local terminal:
+   ```sh
+   uv run devharness studio --workspace /abs/path/to/priv_ws
+   ```
+   Studio prints the loopback URL (`http://127.0.0.1:8765`) and a **single-use 30-second bootstrap code** (never placed in URL `#token=` or CLI argv). Exchange it via `POST /api/bootstrap` for an origin-scoped HttpOnly `SameSite=Strict` session cookie.
+2. Upload matrices/metadata cleanly inside Studio (`POST /api/sessions/{sid}/upload`, `0o600` vault storage, streaming HTTP `413` caps).
+3. Inspect 30k-gene volcano plots, server-paginated result tables, and 100k+ WebGL2/Canvas2D embeddings (`/api/sessions/{sid}/embedding/{aid}`), and execute `private_offline` planning, dual-signer Ed25519 approvals, Tier 1 runs, critic reviews, and transitions locally via:
+   - `POST /api/sessions/{sid}/plans`
+   - `POST /api/sessions/{sid}/aims/{aim_id}/transition`
+   - `POST /api/sessions/{sid}/runs`
+   - `POST /api/sessions/{sid}/reviews`
+   - `POST /api/sessions/{sid}/export` (deterministic SVG/PDF/PNG with server-derived `EpistemicPlotHeader` and SHA-256 provenance sidecar)
 
-A handoff establishes custody only. Report the local action still required using bounded status, or abstain if the offline route is unavailable. Keep `clinical_release_allowed = false` for every receipt and package.
+Keep `clinical_release_allowed = false` permanently across all Studio exports, banners, and receipts.

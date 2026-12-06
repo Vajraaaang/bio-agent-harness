@@ -17,7 +17,7 @@ ClaimTier = Literal["none", "L1", "L2", "L3"]
 _REVERT_RANK: dict[str, int] = {"E0": 0, "E1": 1, "E2": 2, "E3": 3}
 
 _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
-    "E0": {"E1", "E2", "E4", "E5", "E_ABSTAIN"},
+    "E0": {"E1", "E_ABSTAIN"},
     "E1": {"E2", "E4", "E5", "E_ABSTAIN"},
     "E2": {"E3", "E4", "E5", "E_ABSTAIN"},
     "E3": {"E2", "E4", "E5", "E6", "E_ABSTAIN"},
@@ -26,6 +26,11 @@ _ALLOWED_TRANSITIONS: dict[str, set[str]] = {
     "E6": {"E_ABSTAIN"},
     "E_ABSTAIN": {"E1", "E2"},
 }
+_ACCEPTABLE_ROLE_PAIRS = (
+    {"author", "reviewer"},
+    {"author", "operator"},
+    {"operator", "reviewer"},
+)
 
 
 @dataclass(frozen=True)
@@ -141,13 +146,31 @@ def propagate_invalidation(
     return InvalidationReport(impact=impact, reason=reason)
 
 
+def _verify_dual_plan_approvals(
+    conn: sqlite3.Connection, *, plan_id: str, plan_sha256: str
+) -> None:
+    approvals = conn.execute(
+        "SELECT role, signer_id, public_key_sha256 FROM approvals "
+        "WHERE plan_id = ? AND plan_sha256 = ?",
+        (plan_id, plan_sha256),
+    ).fetchall()
+    subjects = {str(r["signer_id"]) for r in approvals}
+    keys = {str(r["public_key_sha256"]) for r in approvals}
+    roles = {str(r["role"]) for r in approvals}
+    valid_pair = any(roles >= pair for pair in _ACCEPTABLE_ROLE_PAIRS)
+    if len(approvals) < 2 or len(subjects) < 2 or len(keys) < 2 or not valid_pair:
+        raise ValueError(
+            "Confirmatory gate requires dual distinct-signer verified Ed25519 approvals"
+        )
+
+
 def _verify_e5_confirmatory(
     conn: sqlite3.Connection, session_id: str, plan_id: str | None
 ) -> ClaimTier:
     if plan_id is None:
         raise ValueError("E5 confirmatory transition requires a frozen confirmatory plan_id")
     plan = conn.execute(
-        "SELECT purpose, execution_lane, calibration_status "
+        "SELECT purpose, execution_lane, calibration_status, plan_sha256 "
         "FROM plans WHERE plan_id = ? AND session_id = ?",
         (plan_id, session_id),
     ).fetchone()
@@ -157,9 +180,7 @@ def _verify_e5_confirmatory(
         raise ValueError("E5 confirmatory plans cannot run on tier2_exploratory")
     if plan["calibration_status"] not in ("calibrated_L2", "operator_acknowledged_L1"):
         raise ValueError("E5 requires calibrated_L2 or operator_acknowledged_L1")
-    approvals = conn.execute("SELECT role FROM approvals WHERE plan_id = ?", (plan_id,)).fetchall()
-    if not approvals:
-        raise ValueError("E5 transition requires at least one verified Ed25519 approval")
+    _verify_dual_plan_approvals(conn, plan_id=plan_id, plan_sha256=str(plan["plan_sha256"]))
     return "L2" if plan["calibration_status"] == "calibrated_L2" else "L1"
 
 
@@ -175,18 +196,33 @@ def _verify_e6_sealed(
     if review_id is None or run_id is None:
         raise ValueError("E6 transition requires both review_id and run_id")
     review = conn.execute(
-        "SELECT verdict, claim_tier, stale FROM critic_reviews "
+        "SELECT verdict, claim_tier, stale, run_id FROM critic_reviews "
         "WHERE review_id = ? AND session_id = ? AND aim_id = ?",
         (review_id, session_id, aim_id),
     ).fetchone()
     if review is None or int(review["stale"]) != 0 or review["verdict"] != "PASS":
         raise ValueError("E6 transition requires a non-stale PASS critic review")
+    if review["run_id"] is not None and str(review["run_id"]) != run_id:
+        raise ValueError("Critic review run_id does not match requested run_id")
     run = conn.execute(
-        "SELECT status, plan_id FROM runs WHERE run_id = ? AND session_id = ?",
+        "SELECT r.status, r.plan_id, r.plan_sha256, p.aim_id AS plan_aim_id, "
+        "p.purpose, p.calibration_status "
+        "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+        "WHERE r.run_id = ? AND r.session_id = ?",
         (run_id, session_id),
     ).fetchone()
     if run is None or run["status"] != "completed":
         raise ValueError("E6 transition requires a completed run record")
+    if run["plan_aim_id"] is not None and str(run["plan_aim_id"]) != aim_id:
+        raise ValueError("Completed run belongs to a different aim_id")
+    if requested_tier in ("L2", "L3"):
+        if str(run["purpose"]) != "confirmatory":
+            raise ValueError("L2/L3 E6 sealing requires a confirmatory run plan")
+        if str(run["calibration_status"]) != "calibrated_L2":
+            raise ValueError("L2/L3 E6 sealing requires calibrated_L2 plan")
+        _verify_dual_plan_approvals(
+            conn, plan_id=str(run["plan_id"]), plan_sha256=str(run["plan_sha256"])
+        )
     allowed_tier = str(review["claim_tier"])
     rank = {"none": 0, "L1": 1, "L2": 2, "L3": 3}
     if rank[requested_tier] > rank[allowed_tier]:

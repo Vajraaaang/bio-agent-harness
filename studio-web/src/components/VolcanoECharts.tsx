@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { VolcanoColumns } from "../types";
 
 interface Props {
@@ -7,8 +7,19 @@ interface Props {
   onSelectFeature: (featureId: string) => void;
 }
 
+type EChartsInstance = {
+  setOption: (option: Record<string, unknown>) => void;
+  on: (event: string, handler: (params: { data?: unknown }) => void) => void;
+  resize: () => void;
+  dispose: () => void;
+};
+
 export default function VolcanoECharts({ columns, selectedFeature, onSelectFeature }: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<EChartsInstance | null>(null);
+  const onSelectRef = useRef(onSelectFeature);
+  onSelectRef.current = onSelectFeature;
+  const [chartReady, setChartReady] = useState(false);
 
   const points = useMemo(() => {
     if (!columns) return [] as [number, number, string][];
@@ -27,62 +38,69 @@ export default function VolcanoECharts({ columns, selectedFeature, onSelectFeatu
 
   useEffect(() => {
     let disposed = false;
-    let instance: { dispose: () => void } | null = null;
+    let instance: EChartsInstance | null = null;
 
-    async function mount() {
+    async function mountChart() {
       if (!hostRef.current) return;
       const echarts = await import("echarts");
       if (disposed || !hostRef.current) return;
       const chart = echarts.init(hostRef.current, undefined, { renderer: "canvas" });
-      instance = chart;
-
-      const selectedPoint = selectedFeature
-        ? points.filter((p) => p[2] === selectedFeature)
-        : [];
-
-      chart.setOption({
-        backgroundColor: "#0f172a",
-        tooltip: {
-          trigger: "item",
-          formatter: (params: { data?: [number, number, string] }) =>
-            params.data
-              ? `${params.data[2]}<br/>log2FC: ${params.data[0].toFixed(2)}<br/>-log10(q): ${params.data[1].toFixed(2)}`
-              : "",
-        },
-        xAxis: { name: "log2FC", type: "value", axisLabel: { color: "#cbd5e1" } },
-        yAxis: { name: "-log10(q)", type: "value", axisLabel: { color: "#cbd5e1" } },
-        series: [
-          {
-            type: "scatter",
-            large: true,
-            largeThreshold: 2000,
-            progressive: 4000,
-            symbolSize: 5,
-            data: points,
-            itemStyle: { color: "#38bdf8", opacity: 0.72 },
-          },
-          {
-            type: "scatter",
-            symbolSize: 13,
-            data: selectedPoint,
-            itemStyle: { color: "#f59e0b" },
-            z: 10,
-          },
-        ],
-      });
+      instance = chart as unknown as EChartsInstance;
+      chartRef.current = instance;
       chart.on("click", (params: { data?: unknown }) => {
         if (Array.isArray(params.data) && typeof params.data[2] === "string") {
-          onSelectFeature(params.data[2]);
+          onSelectRef.current(params.data[2]);
         }
       });
+      setChartReady(true);
     }
 
-    void mount().catch(() => undefined);
+    void mountChart().catch(() => undefined);
     return () => {
       disposed = true;
+      chartRef.current = null;
+      setChartReady(false);
       instance?.dispose();
     };
-  }, [points, selectedFeature, onSelectFeature]);
+  }, []);
+
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chartReady || !chart) return;
+    const selectedPoint = selectedFeature
+      ? points.filter((p) => p[2] === selectedFeature)
+      : [];
+    chart.setOption({
+      backgroundColor: "#0f172a",
+      tooltip: {
+        trigger: "item",
+        formatter: (params: { data?: [number, number, string] }) =>
+          params.data
+            ? `${params.data[2]}<br/>log2FC: ${params.data[0].toFixed(2)}<br/>-log10(q): ${params.data[1].toFixed(2)}`
+            : "",
+      },
+      xAxis: { name: "log2FC", type: "value", axisLabel: { color: "#cbd5e1" } },
+      yAxis: { name: "-log10(q)", type: "value", axisLabel: { color: "#cbd5e1" } },
+      series: [
+        {
+          type: "scatter",
+          large: true,
+          largeThreshold: 2000,
+          progressive: 4000,
+          symbolSize: 5,
+          data: points,
+          itemStyle: { color: "#38bdf8", opacity: 0.72 },
+        },
+        {
+          type: "scatter",
+          symbolSize: 13,
+          data: selectedPoint,
+          itemStyle: { color: "#f59e0b" },
+          z: 10,
+        },
+      ],
+    });
+  }, [chartReady, points, selectedFeature]);
 
   return (
     <div className="space-y-1.5">

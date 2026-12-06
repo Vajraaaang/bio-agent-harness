@@ -73,6 +73,12 @@ class FoldDiagnostics:
         self.conditional_residual_sum = 0.0
         self.conditional_expected_var_sum = 0.0
         self.observed_pairs = 0
+        self._res_x1_sum = 0.0
+        self._res_x2_sum = 0.0
+        self._res_x1_sq = 0.0
+        self._res_x2_sq = 0.0
+        self._res_x1x2 = 0.0
+        self._res_n = 0
 
     def observe_block(
         self,
@@ -95,10 +101,11 @@ class FoldDiagnostics:
         # Extract fold1 values aligned to original nonzero coordinates.
         f1_aligned = np.asarray(fold1[orig_csr.nonzero()]).reshape(-1).astype(float)
         x_vals = orig_csr.data.astype(float)
+        f2_aligned = x_vals - f1_aligned
         eps = self.expected_fraction
         th = theta[orig_csr.indices]
         self.fold1_sum += int(f1_aligned.sum())
-        self.fold2_sum += int((x_vals - f1_aligned).sum())
+        self.fold2_sum += int(f2_aligned.sum())
         self.total_sum += int(x_vals.sum())
         # E[X1 | X=x] = eps * x; Var(X1 | X=x) = eps*(1-eps)*x * (theta + x) / (theta + 1)
         resid = f1_aligned - eps * x_vals
@@ -107,7 +114,24 @@ class FoldDiagnostics:
         self.conditional_expected_var_sum += float(np.sum(cond_var))
         self.observed_pairs += int(x_vals.size)
 
-    def verify(self, *, fraction_tol: float = 0.03) -> dict[str, Any]:
+        # Residualized cross-fold correlation adjusted for cell depth (catches wrong theta).
+        row_depths = np.maximum(np.asarray(orig_csr.sum(axis=1)).reshape(-1), 1.0)
+        row_ids = orig_csr.tocoo().row
+        r1 = f1_aligned / (eps * row_depths[row_ids])
+        r2 = f2_aligned / ((1.0 - eps) * row_depths[row_ids])
+        self._res_x1_sum += float(r1.sum())
+        self._res_x2_sum += float(r2.sum())
+        self._res_x1_sq += float(np.dot(r1, r1))
+        self._res_x2_sq += float(np.dot(r2, r2))
+        self._res_x1x2 += float(np.dot(r1, r2))
+        self._res_n += int(x_vals.size)
+
+    def verify(
+        self,
+        *,
+        fraction_tol: float = 0.03,
+        max_abs_cross_fold_corr: float | None = None,
+    ) -> dict[str, Any]:
         """Verify conservation, unbiased split fraction, and conditional dispersion consistency."""
         if self.total_sum <= 0 or self.observed_pairs == 0:
             raise ValueError("No nonzero counts observed in count-split folds")
@@ -128,11 +152,26 @@ class FoldDiagnostics:
             raise ValueError(
                 f"Conditional Beta-Binomial variance ratio {dispersion_ratio:.3f} not in [0.5, 2.0]"
             )
+        cross_corr = 0.0
+        if self._res_n >= 2:
+            m1 = self._res_x1_sum / self._res_n
+            m2 = self._res_x2_sum / self._res_n
+            v1 = max(0.0, self._res_x1_sq / self._res_n - m1 * m1)
+            v2 = max(0.0, self._res_x2_sq / self._res_n - m2 * m2)
+            cov = self._res_x1x2 / self._res_n - m1 * m2
+            if v1 > 1e-12 and v2 > 1e-12:
+                cross_corr = float(cov / math.sqrt(v1 * v2))
+        if max_abs_cross_fold_corr is not None and abs(cross_corr) > max_abs_cross_fold_corr:
+            raise ValueError(
+                f"Misspecified count-split theta: cross-fold residual correlation "
+                f"{cross_corr:.3f} exceeds +/-{max_abs_cross_fold_corr:.3f}"
+            )
         return {
             "conservation_verified": True,
             "expected_fraction": self.expected_fraction,
             "empirical_fraction": empirical_fraction,
             "conditional_variance_ratio": dispersion_ratio,
+            "cross_fold_residual_correlation": cross_corr,
             "total_counts": self.total_sum,
             "observed_entries": self.observed_pairs,
         }

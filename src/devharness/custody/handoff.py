@@ -9,12 +9,12 @@ import secrets
 import threading
 import time
 
-_ORIGIN_RE = re.compile(r"^http://127\.0\.0\.1:([1-9][0-9]{0,4})$")
+_ORIGIN_RE = re.compile(r"^http://(?:127\.0\.0\.1|localhost|\[::1\]):([1-9][0-9]{0,4})$")
 _CODE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
 
 def loopback_origin(origin: object) -> bool:
-    """Return True iff origin is a valid http://127.0.0.1:<port> origin."""
+    """Return True iff origin is a valid loopback http://(127.0.0.1|localhost|[::1]):<port>."""
     match = _ORIGIN_RE.fullmatch(origin) if isinstance(origin, str) else None
     return bool(match and int(match[1]) <= 65535)
 
@@ -30,7 +30,7 @@ class HandoffCodes:
     def issue(self, origin: str) -> str:
         """Mint a 256-bit single-use handoff code bound to origin."""
         if not loopback_origin(origin):
-            raise ValueError("Expected a valid 127.0.0.1 loopback origin")
+            raise ValueError("Expected a valid loopback origin")
         with self._lock:
             now = time.monotonic()
             self._entries = {k: v for k, v in self._entries.items() if now < v[1]}

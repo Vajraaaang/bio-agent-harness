@@ -21,6 +21,7 @@ from devharness.custody.trust import (
     TrustedSigner,
     build_approval_payload,
     generate_ed25519_keypair,
+    init_trust_store,
     sign_approval,
 )
 
@@ -41,6 +42,15 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="dh_ex_bulk_") as tmpdir:
         ws = Path(tmpdir).resolve() / "workspace"
         init_workspace_policy(ws, "public_only")
+        priv_a, pub_a = generate_ed25519_keypair()
+        priv_r, pub_r = generate_ed25519_keypair()
+        signer_a = TrustedSigner(
+            key_id="op-author", subject_id="analyst-1", role="author", public_key_pem=pub_a
+        )
+        signer_r = TrustedSigner(
+            key_id="op-reviewer", subject_id="reviewer-1", role="reviewer", public_key_pem=pub_r
+        )
+        init_trust_store(ws, [signer_a, signer_r])
         (ws / "data").mkdir(parents=True)
 
         count_df = pd.DataFrame(counts, columns=[f"S{i}" for i in range(n_donors)])
@@ -67,7 +77,7 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                 tools_bytes = canonical_json_bytes(
                     [t.model_dump(mode="json") for t in listed.tools]
                 )
-                assert len(listed.tools) == 15 and len(tools_bytes) <= 25_600
+                assert len(listed.tools) == 17 and len(tools_bytes) <= 25_600
 
                 await session.call_tool(
                     "session_open", {"session_id": "bulk-ex", "title": "Bulk STDIO Example"}
@@ -115,6 +125,10 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                     "target_term": "arm",
                     "batch_columns": ["batch"],
                 }
+                await session.call_tool(
+                    "aim_transition",
+                    {"session_id": "bulk-ex", "aim_id": "aim_bulk", "target_state": "E1"},
+                )
                 frozen = _text_json(
                     await session.call_tool(
                         "plan_freeze",
@@ -128,19 +142,25 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                         },
                     )
                 )
-                priv, pub = generate_ed25519_keypair()
-                signer = TrustedSigner(
-                    key_id="op-bulk", subject_id="analyst", role="operator", public_key_pem=pub
-                )
-                app = sign_approval(
+                app_a = sign_approval(
                     build_approval_payload(
                         plan_sha256=frozen["plan_sha256"],
                         plan_id=frozen["plan_id"],
                         session_id="bulk-ex",
-                        revision=1,
-                        signer=signer,
+                        revision=int(frozen["session_revision"]),
+                        signer=signer_a,
                     ),
-                    priv,
+                    priv_a,
+                )
+                app_r = sign_approval(
+                    build_approval_payload(
+                        plan_sha256=frozen["plan_sha256"],
+                        plan_id=frozen["plan_id"],
+                        session_id="bulk-ex",
+                        revision=int(frozen["session_revision"]),
+                        signer=signer_r,
+                    ),
+                    priv_r,
                 )
                 e5 = _text_json(
                     await session.call_tool(
@@ -150,8 +170,10 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                             "aim_id": "aim_bulk",
                             "target_state": "E5",
                             "plan_id": frozen["plan_id"],
-                            "approval": app.model_dump(mode="json"),
-                            "signer": signer.model_dump(mode="json"),
+                            "approvals": [
+                                app_a.model_dump(mode="json"),
+                                app_r.model_dump(mode="json"),
+                            ],
                         },
                     )
                 )

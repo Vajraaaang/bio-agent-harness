@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import numbers
 from collections import Counter
+from collections.abc import Sequence
+from typing import Any
 
 OKABE_ITO = ("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#F0E442", "#000000")
 SHAPES = ("o", "s", "^", "D", "p", "h", "*", "P")
@@ -2197,7 +2199,7 @@ def register_matplotlib_colormaps() -> None:
             colormaps.register(cmap_r, name=rev_name)
 
 
-def matplotlib_colormap(name: str):
+def matplotlib_colormap(name: str) -> Any:
     canonical = resolve_palette_name(name)
     if canonical not in LUT:
         raise ValueError("unsupported_scientific_palette")
@@ -2207,7 +2209,7 @@ def matplotlib_colormap(name: str):
     return colormaps[canonical]
 
 
-def category(index):
+def category(index: int) -> tuple[str, str]:
     return OKABE_ITO[index % len(OKABE_ITO)], SHAPES[(index // len(OKABE_ITO)) % len(SHAPES)]
 
 
@@ -2218,12 +2220,12 @@ def plotly_category(index: int) -> tuple[str, str]:
 
 
 def collapse_categories(
-    values,
+    values: Sequence[Any],
     *,
     max_categories: int = 8,
     other_label: str = OTHER_LABEL,
-    priority_order=None,
-) -> dict:
+    priority_order: Sequence[Any] | None = None,
+) -> dict[str, Any]:
     if type(max_categories) is not int or max_categories < 2:
         raise ValueError("max_categories must be an integer >= 2")
     raw = list(values)
@@ -2275,7 +2277,7 @@ def collapse_categories(
 categorical_top_n = collapse_categories
 
 
-def continuous_domain(palette, low, high):
+def continuous_domain(palette: str, low: float, high: float) -> tuple[float, float]:
     canonical = resolve_palette_name(palette)
     if canonical not in PALETTES:
         raise ValueError("unsupported_scientific_palette")
@@ -2293,7 +2295,9 @@ def continuous_domain(palette, low, high):
     return lo, hi
 
 
-def diverging_bounds(values, *, symmetric_cap=None) -> dict:
+def diverging_bounds(
+    values: Sequence[Any], *, symmetric_cap: float | None = None
+) -> dict[str, Any]:
     finite_vals = []
     for v in values:
         if v is None:

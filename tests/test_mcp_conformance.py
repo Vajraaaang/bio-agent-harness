@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import base64
-import io
 import json
+import struct
 import tempfile
 from pathlib import Path
 
 import pandas as pd
 import pytest
-from PIL import Image
 
 from devharness.custody.canonical import canonical_json_bytes
 from devharness.custody.policy import init_workspace_policy
@@ -29,9 +28,12 @@ def test_mcp_tools_list_count_size_and_typed_ports() -> None:
         try:
             assert server.name == "devharness"
             tools = ctrl.list_tools()
-            assert len(tools) == 15
+            assert len(tools) == 17
             raw = canonical_json_bytes([t.model_dump(mode="json") for t in tools])
             assert len(raw) <= MAX_TOOLS_LIST_BYTES
+            for tool in tools:
+                assert tool.outputSchema is not None
+                assert tool.annotations is not None
 
             cat = json.loads(ctrl.call_tool("kernel_catalog", {})[0].text)  # type: ignore[union-attr]
             assert cat["ok"] is True
@@ -137,7 +139,56 @@ def test_mcp_plot_render_non_duplicated_image_and_query_pagination() -> None:
             meta = json.loads(text_block.text)
             assert meta["ok"] is True and meta["clinical_release_allowed"] is False
             raw_png = base64.b64decode(img_block.data)
-            with Image.open(io.BytesIO(raw_png)) as im:
-                assert im.size[0] >= 640
+            assert raw_png[:8] == b"\x89PNG\r\n\x1a\n"
+            png_width, _png_height = struct.unpack(">II", raw_png[16:24])
+            assert png_width >= 640
+
+            # Path traversal and SHA-256 tamper rejection on _resolve_table / query_table
+            trav = json.loads(
+                ctrl.call_tool("query_table", {"table_id": "../secret"})[0].text  # type: ignore[union-attr]
+            )
+            assert trav["ok"] is False
+
+            # Tamper artifact bytes on disk -> SHA-256 mismatch refused
+            (ws / "data" / "results.parquet").write_bytes(b"corrupted")
+            tamp = json.loads(
+                ctrl.call_tool("query_table", {"table_id": "res_tbl"})[0].text  # type: ignore[union-attr]
+            )
+            assert tamp["ok"] is False
+
+            # Caller-supplied header override on plot_render and calibration_status on critic_review
+            bad_plt = json.loads(
+                ctrl.call_tool(
+                    "plot_render",
+                    {
+                        "session_id": "s1",
+                        "chart_type": "volcano",
+                        "title": "Spoof",
+                        "table_id": "res_tbl",
+                        "evidence_level": "L3",
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert bad_plt["ok"] is False
+
+            bad_rev = json.loads(
+                ctrl.call_tool(
+                    "critic_review",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a1",
+                        "run_id": "r1",
+                        "claim_type": "differential_expression",
+                        "requested_tier": "L2",
+                        "calibration_status": "calibrated_L2",
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert bad_rev["ok"] is False
+
+            state = json.loads(
+                ctrl.call_tool("session_state", {"session_id": "s1"})[0].text  # type: ignore[union-attr]
+            )
+            assert state["ok"] is True and state["session"]["session_id"] == "s1"
         finally:
             ctrl.supervisor.shutdown(wait=True)

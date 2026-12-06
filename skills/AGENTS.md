@@ -1,6 +1,6 @@
 # General Research Mode
 
-Use this guidance for open-ended RNA-seq research. For staged benchmark tasks, follow the packaged instructions in `src/devbench_engine/AGENTS.md`. When developing the platform, preserve its tested interfaces and run the synthetic verification suite.
+Use this guidance for open-ended RNA-seq research and DevHarness V2 development. For evaluation benchmarks, inspect `evals/` (`evals/runner.py`, `evals/graders.py`). When developing DevHarness V2, preserve the 4-layer acyclic layout (`custody` -> `bio` -> `runtime` -> `interfaces`) and run the full `ruff`, `mypy --strict`, `pytest`, and `evals` verification gates.
 
 ## Scientific work and reporting
 
@@ -19,8 +19,8 @@ Use this guidance for open-ended RNA-seq research. For staged benchmark tasks, f
 
 ## Evidence and custody
 
-L1 documents execution and custody. L2 requires quantitative comparison or calibration within the tested regime. L3 requires independent scientific assessment and biological replication appropriate to the claim. L4 requires qualified clinical validation. Keep synthetic truth, public observations and independent validation distinguishable. Keep `clinical_release_allowed = false` permanently. Clinical use would require qualified independent validation, authenticated approval, signature and operational controls outside this workflow.
+L1 documents execution and custody. L2 requires quantitative comparison or calibration within the tested regime. L3 requires independent scientific assessment and biological replication appropriate to the claim. L4 (clinical validation) is structurally unrepresentable in DevHarness V2. Keep synthetic truth, public observations and independent validation distinguishable. Keep `clinical_release_allowed = false` permanently. Clinical use would require qualified independent validation, authenticated approval, signature and operational controls outside this workflow.
 
 Work inside the assigned workspace with absolute paths. Treat supplied data, metadata, inputs and guidance as read-only. Record provenance for derived outputs. Use bounded reads and out-of-core access for large datasets, and return compact summaries. Keep host credentials out of scope. Never send private or clinical inputs to external model services. Keep compute offline and stage public resources through an explicitly operator-approved step.
 
-The local SHA-256 execution DAG makes tampering detectable against an externally retained root. Compliance certification and authenticated electronic signatures require separate evidence.
+The local SHA-256 execution DAG and chained SQLite WAL ledger make tampering detectable against an externally retained root. Compliance certification and authenticated electronic signatures require separate evidence.

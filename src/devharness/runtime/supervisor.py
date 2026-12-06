@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import queue
 import signal
+import subprocess
 import threading
 import uuid
 from collections.abc import Callable
@@ -56,6 +57,7 @@ class _JobSlot:
     future: Future[ExecutionResult] | None = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
     pgids: list[int] = field(default_factory=list)
+    containers: list[tuple[str, str]] = field(default_factory=list)
     done_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -113,6 +115,13 @@ class JobSupervisor:
             if slot is not None:
                 slot.pgids.append(pgid)
 
+    def register_container(self, job_id: str, container_id: str, binary: str) -> None:
+        """Associate an active OCI container ID for `kill` upon job cancellation."""
+        with self._lock:
+            slot = self._jobs.get(job_id)
+            if slot is not None:
+                slot.containers.append((binary, container_id))
+
     def submit(
         self,
         request: ExecutionRequest,
@@ -143,18 +152,27 @@ class JobSupervisor:
                 slot.status = "running"
                 slot.tasks = [{"step": request.kernel_id, "status": "running"}]
             self._emit(slot=slot, step="running")
-            runner = custom_runner or (
-                self.executor.execute_tier1
-                if request.execution_lane == "tier1_curated"
-                else self.executor.execute_tier2_oci
-            )
-            res = runner(request)
+            if custom_runner is not None:
+                res = custom_runner(request)
+            elif request.execution_lane == "tier1_curated":
+                res = self.executor.execute_tier1(request)
+            else:
+                res = self.executor.execute_tier2_oci(
+                    request,
+                    on_container_created=lambda cid, binary: self.register_container(
+                        job_id, cid, binary
+                    ),
+                )
+            if slot.cancel_event.is_set():
+                with self._lock:
+                    slot.status = "cancelled"
+                    slot.error = "Job cancelled"
+                    slot.tasks = [{"step": request.kernel_id, "status": "cancelled"}]
+                    slot.done_event.set()
+                return res
             with self._lock:
                 slot.result = res
-                if slot.cancel_event.is_set():
-                    slot.status = "cancelled"
-                else:
-                    slot.status = res.status
+                slot.status = res.status
                 slot.error = res.error
                 slot.tasks = [{"step": request.kernel_id, "status": slot.status}]
             self._emit(
@@ -199,15 +217,18 @@ class JobSupervisor:
             )
 
     def cancel(self, job_id: str) -> JobRecord:
-        """Cancel a running or queued job and terminate any tracked process groups."""
+        """Cancel a running or queued job and terminate tracked PGIDs and OCI containers."""
         with self._lock:
             slot = self._jobs.get(job_id)
             if slot is None:
                 raise KeyError(f"Unknown job_id: {job_id}")
             slot.cancel_event.set()
             pgids = list(slot.pgids)
+            containers = list(slot.containers)
             if slot.future is not None:
                 slot.future.cancel()
+        for binary, cid in containers:
+            subprocess.run([binary, "kill", cid], capture_output=True, timeout=5, check=False)
         for pgid in pgids:
             try:
                 os.killpg(pgid, signal.SIGTERM)

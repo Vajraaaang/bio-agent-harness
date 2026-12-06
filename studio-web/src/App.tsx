@@ -1,15 +1,18 @@
 import * as Tabs from "@radix-ui/react-tabs";
-import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import {
   exchangeBootstrapCode,
   exportSessionFigure,
+  fetchEmbeddingPayload,
+  fetchHealthStatus,
   fetchResultTable,
   fetchSessionDetail,
   fetchSessions,
   fetchVolcanoColumns,
   fetchWorkspaceStatus,
   logoutSession,
+  proposeSessionAim,
   uploadSessionFile,
 } from "./api";
 import ResultsTable from "./components/ResultsTable";
@@ -18,15 +21,35 @@ const VolcanoECharts = lazy(() => import("./components/VolcanoECharts"));
 const EmbeddingDeckGL = lazy(() => import("./components/EmbeddingDeckGL"));
 
 function StudioShell() {
+  const qc = useQueryClient();
   const [authenticated, setAuthenticated] = useState(false);
   const [bootstrapInput, setBootstrapInput] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [selectedSessionId, setSelectedSessionId] = useState<string>("");
   const [selectedFeature, setSelectedFeature] = useState<string | null>(null);
   const [tableSearch, setTableSearch] = useState("");
+  const [tableOrderBy, setTableOrderBy] = useState("q_value");
+  const [tableDesc, setTableDesc] = useState(false);
+  const [tableOffset, setTableOffset] = useState(0);
+  const tableLimit = 100;
   const [sseStatus, setSseStatus] = useState<"disconnected" | "connected">("disconnected");
   const [exportMessage, setExportMessage] = useState<string | null>(null);
   const [uploadMessage, setUploadMessage] = useState<string | null>(null);
+  const [newAimId, setNewAimId] = useState("");
+  const [newAimQuestion, setNewAimQuestion] = useState("");
+  const [aimMessage, setAimMessage] = useState<string | null>(null);
+
+  const healthQuery = useQuery({
+    queryKey: ["health"],
+    queryFn: fetchHealthStatus,
+    retry: false,
+  });
+
+  useEffect(() => {
+    if (healthQuery.data?.authenticated) {
+      setAuthenticated(true);
+    }
+  }, [healthQuery.data?.authenticated]);
 
   const wsQuery = useQuery({
     queryKey: ["workspace"],
@@ -53,19 +76,40 @@ function StudioShell() {
     enabled: authenticated && Boolean(selectedSessionId),
   });
 
-  const resultArtifactId = useMemo(() => {
+  const { resultArtifactId, embeddingArtifactId } = useMemo(() => {
     const arts = detailQuery.data?.artifacts ?? [];
-    const hit = arts.find((a) => a.format === "parquet" || a.relative_path.endsWith(".parquet"));
-    return hit?.artifact_id ?? "";
+    const isEmb = (a: (typeof arts)[number]) =>
+      a.artifact_id.includes("umap") ||
+      a.relative_path.toLowerCase().includes("umap") ||
+      a.relative_path.toLowerCase().includes("embedding") ||
+      (a.metadata_json ?? "").includes('"embedding"');
+    const resHit = arts.find(
+      (a) => !isEmb(a) && (a.format === "parquet" || a.relative_path.endsWith(".parquet")),
+    );
+    const embHit = arts.find((a) => isEmb(a));
+    return {
+      resultArtifactId: resHit?.artifact_id ?? "",
+      embeddingArtifactId: embHit?.artifact_id ?? "",
+    };
   }, [detailQuery.data]);
 
   const tableQuery = useQuery({
-    queryKey: ["table", selectedSessionId, resultArtifactId, tableSearch],
+    queryKey: [
+      "table",
+      selectedSessionId,
+      resultArtifactId,
+      tableSearch,
+      tableOrderBy,
+      tableDesc,
+      tableOffset,
+    ],
     queryFn: () =>
       fetchResultTable(selectedSessionId, resultArtifactId, {
-        limit: 100,
+        limit: tableLimit,
+        offset: tableOffset,
         search: tableSearch,
-        orderBy: "q_value",
+        orderBy: tableOrderBy,
+        desc: tableDesc,
       }),
     enabled: authenticated && Boolean(selectedSessionId) && Boolean(resultArtifactId),
   });
@@ -76,6 +120,12 @@ function StudioShell() {
     enabled: authenticated && Boolean(selectedSessionId) && Boolean(resultArtifactId),
   });
 
+  const embeddingQuery = useQuery({
+    queryKey: ["embedding", selectedSessionId, embeddingArtifactId],
+    queryFn: () => fetchEmbeddingPayload(selectedSessionId, embeddingArtifactId, 100_000),
+    enabled: authenticated && Boolean(selectedSessionId) && Boolean(embeddingArtifactId),
+  });
+
   useEffect(() => {
     if (!authenticated || !selectedSessionId || typeof EventSource === "undefined") {
       setSseStatus("disconnected");
@@ -84,16 +134,18 @@ function StudioShell() {
     const es = new EventSource(`/api/sessions/${encodeURIComponent(selectedSessionId)}/events`);
     es.addEventListener("connected", () => setSseStatus("connected"));
     es.addEventListener("studio", () => {
-      void detailQuery.refetch();
-      void tableQuery.refetch();
-      void volcanoQuery.refetch();
+      void qc.invalidateQueries({ queryKey: ["workspace"] });
+      void qc.invalidateQueries({ queryKey: ["session-detail", selectedSessionId] });
+      void qc.invalidateQueries({ queryKey: ["table", selectedSessionId] });
+      void qc.invalidateQueries({ queryKey: ["volcano-columns", selectedSessionId] });
+      void qc.invalidateQueries({ queryKey: ["embedding", selectedSessionId] });
     });
     es.onerror = () => setSseStatus("disconnected");
     return () => {
       es.close();
       setSseStatus("disconnected");
     };
-  }, [authenticated, selectedSessionId]);
+  }, [authenticated, selectedSessionId, qc]);
 
   async function handleBootstrap(e: React.FormEvent) {
     e.preventDefault();
@@ -111,6 +163,7 @@ function StudioShell() {
     await logoutSession();
     setAuthenticated(false);
     setSelectedSessionId("");
+    qc.clear();
   }
 
   async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -120,9 +173,27 @@ function StudioShell() {
     try {
       const res = await uploadSessionFile(selectedSessionId, f);
       setUploadMessage(`Uploaded ${res.artifact_id} (${res.measurement_class})`);
-      await detailQuery.refetch();
+      await qc.invalidateQueries({ queryKey: ["session-detail", selectedSessionId] });
     } catch (err) {
       setUploadMessage(err instanceof Error ? err.message : "Upload failed");
+    }
+  }
+
+  async function handleProposeAim(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedSessionId || !newAimId.trim() || !newAimQuestion.trim()) return;
+    setAimMessage(null);
+    try {
+      await proposeSessionAim(selectedSessionId, {
+        aim_id: newAimId.trim(),
+        question: newAimQuestion.trim(),
+      });
+      setAimMessage(`Proposed aim ${newAimId.trim()} in E0`);
+      setNewAimId("");
+      setNewAimQuestion("");
+      await qc.invalidateQueries({ queryKey: ["session-detail", selectedSessionId] });
+    } catch (err) {
+      setAimMessage(err instanceof Error ? err.message : "Aim proposal failed");
     }
   }
 
@@ -158,7 +229,7 @@ function StudioShell() {
                 </span>
                 <button
                   type="button"
-                  onClick={handleLogout}
+                  onClick={() => void handleLogout()}
                   className="rounded border border-slate-600 px-2.5 py-1 text-slate-200 hover:bg-slate-800"
                 >
                   Logout
@@ -179,7 +250,7 @@ function StudioShell() {
             <p className="mb-4 text-xs text-slate-300">
               Enter the single-use 30s bootstrap code printed by <code>devharness studio</code>.
             </p>
-            <form onSubmit={handleBootstrap} className="space-y-3">
+            <form onSubmit={(e) => void handleBootstrap(e)} className="space-y-3">
               <label htmlFor="bootstrap-code" className="block text-xs font-medium text-slate-200">
                 Bootstrap Code
               </label>
@@ -256,7 +327,7 @@ function StudioShell() {
                       <input
                         aria-label="Upload artifact"
                         type="file"
-                        onChange={handleFileUpload}
+                        onChange={(e) => void handleFileUpload(e)}
                         className="ml-2 text-xs text-slate-300"
                       />
                     </label>
@@ -277,6 +348,75 @@ function StudioShell() {
                       </li>
                     ))}
                   </ul>
+
+                  <form
+                    onSubmit={(e) => void handleProposeAim(e)}
+                    className="mt-4 flex flex-wrap items-end gap-2 border-t border-slate-800 pt-3 text-xs"
+                  >
+                    <div>
+                      <label htmlFor="new-aim-id" className="block text-slate-300">
+                        Aim ID
+                      </label>
+                      <input
+                        id="new-aim-id"
+                        value={newAimId}
+                        onChange={(e) => setNewAimId(e.target.value)}
+                        placeholder="aim_2"
+                        className="mt-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                      />
+                    </div>
+                    <div className="min-w-56 flex-1">
+                      <label htmlFor="new-aim-question" className="block text-slate-300">
+                        Research Question
+                      </label>
+                      <input
+                        id="new-aim-question"
+                        value={newAimQuestion}
+                        onChange={(e) => setNewAimQuestion(e.target.value)}
+                        placeholder="Is expression altered across donors?"
+                        className="mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
+                      />
+                    </div>
+                    <button
+                      type="submit"
+                      className="rounded bg-sky-700 px-3 py-1.5 font-medium text-white hover:bg-sky-600"
+                    >
+                      Propose Aim
+                    </button>
+                  </form>
+                  {aimMessage && <p className="mt-2 text-xs text-sky-300">{aimMessage}</p>}
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  <div className="rounded-lg border border-slate-800 bg-slate-900 p-4 text-xs">
+                    <h3 className="mb-2 font-semibold text-white">
+                      Registered Artifacts ({detailQuery.data?.artifacts.length ?? 0})
+                    </h3>
+                    <ul className="space-y-1.5">
+                      {(detailQuery.data?.artifacts ?? []).map((art) => (
+                        <li
+                          key={art.artifact_id}
+                          className="flex items-center justify-between rounded bg-slate-950 px-2.5 py-1.5"
+                        >
+                          <span className="font-mono text-slate-200">{art.artifact_id}</span>
+                          <span className="text-slate-400">
+                            {art.measurement_class} · {art.format}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  <div className="rounded-lg border border-slate-800 bg-slate-900 p-4 text-xs">
+                    <h3 className="mb-2 font-semibold text-white">
+                      Plans, Runs &amp; Critic Reviews
+                    </h3>
+                    <p className="text-slate-300">
+                      Frozen Plans: {detailQuery.data?.plans?.length ?? 0} · Runs:{" "}
+                      {detailQuery.data?.runs?.length ?? 0} · Reviews:{" "}
+                      {detailQuery.data?.reviews?.length ?? 0}
+                    </p>
+                  </div>
                 </div>
               </Tabs.Content>
 
@@ -321,14 +461,29 @@ function StudioShell() {
                     onSelectFeature={(fid) => {
                       setSelectedFeature(fid);
                       setTableSearch(fid);
+                      setTableOffset(0);
                     }}
                   />
                 </Suspense>
                 <ResultsTable
                   rows={tableQuery.data?.rows ?? []}
                   totalRows={tableQuery.data?.total_rows ?? 0}
+                  matchedRows={tableQuery.data?.matched_rows ?? tableQuery.data?.total_rows ?? 0}
+                  offset={tableOffset}
+                  limit={tableLimit}
+                  orderBy={tableOrderBy}
+                  desc={tableDesc}
                   search={tableSearch}
-                  onSearchChange={setTableSearch}
+                  onSearchChange={(next) => {
+                    setTableSearch(next);
+                    setTableOffset(0);
+                  }}
+                  onSortChange={(nextCol, nextDesc) => {
+                    setTableOrderBy(nextCol);
+                    setTableDesc(nextDesc);
+                    setTableOffset(0);
+                  }}
+                  onPageChange={setTableOffset}
                   selectedFeature={selectedFeature}
                   onSelectFeature={setSelectedFeature}
                 />
@@ -338,7 +493,13 @@ function StudioShell() {
                 <Suspense
                   fallback={<div className="p-4 text-xs text-slate-400">Loading WebGL2 view...</div>}
                 >
-                  <EmbeddingDeckGL />
+                  <EmbeddingDeckGL
+                    payload={embeddingQuery.data ?? null}
+                    loading={embeddingQuery.isLoading}
+                    error={
+                      embeddingQuery.error instanceof Error ? embeddingQuery.error.message : null
+                    }
+                  />
                 </Suspense>
               </Tabs.Content>
             </Tabs.Root>

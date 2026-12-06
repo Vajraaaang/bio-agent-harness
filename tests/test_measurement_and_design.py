@@ -31,7 +31,13 @@ from devharness.bio.multiplicity import (
     adjust_stage_r_ofdr,
     validate_result_table,
 )
-from devharness.bio.probes import run_ambient_probe, run_depth_probe, run_lodo_probe, run_null_probe
+from devharness.bio.probes import (
+    run_ambient_probe,
+    run_composition_probe,
+    run_depth_probe,
+    run_lodo_probe,
+    run_null_probe,
+)
 from devharness.custody.trust import generate_ed25519_keypair, sign_detached
 
 
@@ -239,12 +245,33 @@ def test_multiplicity_tables_probes_and_critic() -> None:
 
     amb_counts = {f"GENE{i}": (500 if i < 6 else 1) for i in range(60)}
     assert run_ambient_probe(prim, amb_counts)["status"] == "failed"
-    assert run_depth_probe(
-        prim[:20],
-        [float(1000 + 10 * i) for i in range(20)],
-        ["ctrl"] * 10 + ["stim"] * 10,
-    )["status"] in {"passed", "inconclusive", "failed"}
+    assert (
+        run_depth_probe(
+            prim[:20],
+            [float(1000 + 10 * i) for i in range(20)],
+            ["ctrl"] * 10 + ["stim"] * 10,
+        )["status"]
+        == "failed"
+    )
+    assert (
+        run_depth_probe(
+            prim[:20],
+            [1000.0, 2000.0, 1000.0, 2000.0] * 5,
+            ["ctrl", "ctrl", "stim", "stim"] * 5,
+        )["status"]
+        == "passed"
+    )
     assert run_null_probe(list(np.linspace(0.01, 0.99, 100)))["status"] == "passed"
+    assert run_null_probe([0.005] * 5 + [0.5] * 95, alpha=0.01)["status"] == "failed"
+    comp_res = run_composition_probe(
+        {
+            "ctrl": {"CD4": [0.7, 0.72, 0.68], "Myeloid": [0.3, 0.28, 0.32]},
+            "stim": {"CD4": [0.2, 0.22, 0.18], "Myeloid": [0.8, 0.78, 0.82]},
+        }
+    )
+    assert (
+        comp_res["status"] == "failed" and "cell_type_composition_confounding" in comp_res["holds"]
+    )
 
     cleaned = redact_pii_preserve_genes(
         "Patient MRN-99281 (donor D_CANARY_01) upregulates TP53 and CXCR4",
@@ -276,3 +303,95 @@ def test_multiplicity_tables_probes_and_critic() -> None:
         claim_type="differential_expression",
     )
     assert l3["corroborated"] is True
+
+    # Phase 2 critic & multiplicity regressions
+    # 1) operator_acknowledged_L1 CANNOT support L2/L3 claims
+    holds_l1 = validate_claim_scope(
+        claim_type="differential_expression",
+        design_kind="observational",
+        calibration_status="operator_acknowledged_L1",
+        requested_tier="L2",
+    )
+    assert "uncalibrated_kernel_cannot_support_L2_or_L3" in holds_l1
+
+    # 2) Positive claim_type with 0 primary hits cannot slip through null equivalence
+    null_prim = [
+        {"feature_id": f"GENE{i}", "effect": 0.01, "se": 0.1, "p_value": 0.9, "q_value": 0.95}
+        for i in range(60)
+    ]
+    bad_pos = corroborate_external_cohort(
+        primary_rows=null_prim, external_rows=null_prim, claim_type="differential_expression"
+    )
+    assert bad_pos["corroborated"] is False
+
+    # 3) null_finding requires valid positive SE proving TOST equivalence within MDE
+    no_se_null = [
+        {"feature_id": f"GENE{i}", "effect": 0.01, "p_value": 0.9, "q_value": 0.95}
+        for i in range(60)
+    ]
+    assert (
+        corroborate_external_cohort(
+            primary_rows=no_se_null, external_rows=no_se_null, claim_type="null_finding"
+        )["corroborated"]
+        is False
+    )
+    assert (
+        corroborate_external_cohort(
+            primary_rows=null_prim, external_rows=null_prim, claim_type="null_finding"
+        )["corroborated"]
+        is True
+    )
+
+    # 4) Primary-dominated noise without external p <= 0.05 fails positive L3 corroboration
+    weak_ext = [
+        {
+            "feature_id": f"GENE{i}",
+            "effect": 0.05,
+            "se": 0.5,
+            "p_value": 0.6 if i < 6 else 0.7,
+            "q_value": 0.9,
+        }
+        for i in range(60)
+    ]
+    assert (
+        corroborate_external_cohort(
+            primary_rows=[{**r, "se": 0.01} for r in prim],
+            external_rows=weak_ext,
+            claim_type="differential_expression",
+        )["corroborated"]
+        is False
+    )
+
+    # 5) Multiplicity validator allows NULL on status='filtered' rows & rejects NaN on 'estimated'
+    from devharness.bio.multiplicity import validate_dataframe_integrity
+
+    df_filt = pd.DataFrame(
+        {
+            "feature_id": ["G1", "G2"],
+            "status": ["estimated", "filtered"],
+            "effect": [1.2, float("nan")],
+            "p_value": [0.01, float("nan")],
+            "q_value": [0.02, float("nan")],
+        }
+    )
+    assert validate_dataframe_integrity(df_filt)["finite_verified"] is True
+
+    # 6) Measurement rejects bad effective_lengths & accepts standalone .mtx
+    with tempfile.TemporaryDirectory(prefix="dh_mtx_") as td:
+        tp = Path(td)
+        bad_h5 = tp / "tx.h5ad"
+        ad.AnnData(X=np.ones((4, 3), dtype=np.float32)).write_h5ad(bad_h5)
+        bad_len = tp / "bad_len.csv"
+        pd.DataFrame([[-1.0, 100.0, 200.0]] * 4).to_csv(bad_len, index=False)
+        with pytest.raises(ValueError, match="strictly positive"):
+            inspect_expression_artifact(
+                bad_h5,
+                declared_class="length_scaled_expected_counts",
+                effective_lengths_path=bad_len,
+            )
+        mtx_file = tp / "raw.mtx"
+        mtx_file.write_text(
+            "%%MatrixMarket matrix coordinate integer general\n3 4 2\n1 1 5\n2 3 8\n",
+            encoding="utf-8",
+        )
+        assert inspect_expression_artifact(mtx_file).count_1_verified is True

@@ -260,28 +260,38 @@ class ChunkedExpressionStore:
             return
         if self.format in ("csv", "tsv", "parquet"):
             self._samples_are_columns = True
-            df = self._read_table_head_or_all()
-            if df.shape[1] < 2:
-                raise ValueError("Expression matrix table requires feature column and >=1 sample")
-            feature_col = str(df.columns[0])
-            self.var_names = [str(v) for v in df[feature_col].tolist()]
-            self.obs_names = [str(c) for c in df.columns[1:]]
+            if self.format == "parquet":
+                pf = pq.ParquetFile(self.path)
+                cols = list(pf.schema_arrow.names)
+                if len(cols) < 2:
+                    raise ValueError(
+                        "Expression matrix table requires feature column and >=1 sample"
+                    )
+                feature_col = str(cols[0])
+                col0_tbl = pf.read(columns=[feature_col])
+                self.var_names = [str(v) for v in col0_tbl.column(0).to_pylist()]
+                self.obs_names = [str(c) for c in cols[1:]]
+            else:
+                sep = "\t" if self.format == "tsv" else ","
+                header_df = pd.read_csv(self.path, sep=sep, nrows=0)
+                if header_df.shape[1] < 2:
+                    raise ValueError(
+                        "Expression matrix table requires feature column and >=1 sample"
+                    )
+                feature_col = str(header_df.columns[0])
+                col0_df = pd.read_csv(self.path, sep=sep, usecols=[0])
+                self.var_names = [str(v) for v in col0_df.iloc[:, 0].tolist()]
+                self.obs_names = [str(c) for c in header_df.columns[1:]]
             self.var_frame = pd.DataFrame(index=pd.Index(self.var_names, name=feature_col))
             self.obs_frame = pd.DataFrame(index=pd.Index(self.obs_names, name="sample_id"))
             return
-        # 10x MTX directory
+        # 10x MTX directory or standalone .mtx(.gz) file
         mtx_file, barcodes, features = _resolve_mtx_files(self.path)
         self.obs_names = barcodes
         self.var_names = features
         self.obs_frame = pd.DataFrame(index=pd.Index(barcodes, name="barcode"))
         self.var_frame = pd.DataFrame(index=pd.Index(features, name="feature_id"))
         self.matrix_attrs = {"mtx_file": mtx_file.name}
-
-    def _read_table_head_or_all(self) -> pd.DataFrame:
-        if self.format == "parquet":
-            return pq.read_table(self.path).to_pandas()
-        sep = "\t" if self.format == "tsv" else ","
-        return pd.read_csv(self.path, sep=sep)
 
     def iter_csr_blocks(self, *, block_rows: int = _BLOCK_ROWS) -> Iterator[sparse.csr_matrix]:
         """Yield observation-by-feature sparse CSR chunks bounded in memory."""
@@ -296,12 +306,22 @@ class ChunkedExpressionStore:
             for start in range(0, mat.shape[0], block_rows):
                 yield mat[start : start + block_rows]
             return
-        # Tabular gene-by-sample -> transpose chunks to observation-by-feature
-        df = self._read_table_head_or_all()
-        vals = df.iloc[:, 1:].to_numpy(dtype=np.float64, copy=False).T
-        mat = sparse.csr_matrix(vals)
-        for start in range(0, mat.shape[0], block_rows):
-            yield mat[start : start + block_rows]
+        # Stream tabular gene-by-sample in bounded column slices (block_rows samples per chunk).
+        if self.format == "parquet":
+            pf = pq.ParquetFile(self.path)
+            sample_cols = [c for c in pf.schema_arrow.names[1:]]
+            for start in range(0, len(sample_cols), block_rows):
+                chunk_cols = sample_cols[start : start + block_rows]
+                vals = pf.read(columns=chunk_cols).to_pandas().to_numpy(dtype=np.float64).T
+                yield sparse.csr_matrix(vals)
+            return
+        sep = "\t" if self.format == "tsv" else ","
+        for start in range(0, self.n_obs, block_rows):
+            end = min(self.n_obs, start + block_rows)
+            col_indices = list(range(1 + start, 1 + end))
+            chunk_df = pd.read_csv(self.path, sep=sep, usecols=col_indices)
+            vals = chunk_df.to_numpy(dtype=np.float64, copy=False).T
+            yield sparse.csr_matrix(vals)
 
 
 def _h5_shape(node: h5py.Dataset | h5py.Group) -> tuple[int, int]:
@@ -339,14 +359,22 @@ def _iter_h5ad_csr(
                 vals = np.asarray(data[p0:p1])
                 yield sparse.csr_matrix((vals, cols, ptr - p0), shape=(end - start, n_vars))
         else:
-            # CSC matrix: assemble CSC then slice row blocks.
-            full_ptr = np.asarray(indptr[:], dtype=np.int64)
-            full_idx = np.asarray(indices[:], dtype=np.int32)
-            full_dat = np.asarray(data[:])
-            csc = sparse.csc_matrix((full_dat, full_idx, full_ptr), shape=(n_obs, n_vars))
-            csr = csc.tocsr()
-            for start in range(0, n_obs, block_rows):
-                yield csr[start : start + block_rows]
+            # CSC matrix: convert in column chunks to bounded CSR slabs without extra dense RAM.
+            col_chunk = max(256, block_rows)
+            row_parts: list[list[sparse.csr_matrix]] = [[] for _ in range(0, n_obs, block_rows)]
+            for c0 in range(0, n_vars, col_chunk):
+                c1 = min(n_vars, c0 + col_chunk)
+                cptr = np.asarray(indptr[c0 : c1 + 1], dtype=np.int64)
+                p0, p1 = int(cptr[0]), int(cptr[-1])
+                cidx = np.asarray(indices[p0:p1], dtype=np.int32)
+                cdat = np.asarray(data[p0:p1])
+                slab_csr = sparse.csc_matrix(
+                    (cdat, cidx, cptr - p0), shape=(n_obs, c1 - c0)
+                ).tocsr()
+                for slab_i, r0 in enumerate(range(0, n_obs, block_rows)):
+                    row_parts[slab_i].append(slab_csr[r0 : min(n_obs, r0 + block_rows)])
+            for parts in row_parts:
+                yield sparse.hstack(parts, format="csr") if len(parts) > 1 else parts[0]
 
 
 def _iter_zarr_csr(
@@ -395,29 +423,63 @@ def _iter_zarr_csr(
             yield csr[start : start + block_rows]
 
 
-def _resolve_mtx_files(directory: Path) -> tuple[Path, list[str], list[str]]:
-    mtx = (
-        directory / "matrix.mtx.gz"
-        if (directory / "matrix.mtx.gz").exists()
-        else directory / "matrix.mtx"
-    )
+def _read_mtx_header_dims(mtx_path: Path) -> tuple[int, int]:
+    opener = gzip.open if mtx_path.name.endswith(".gz") else open
+    with opener(mtx_path, "rt", encoding="utf-8") as handle:
+        header = handle.readline()
+        if not header.startswith("%%MatrixMarket"):
+            raise ValueError("Invalid MatrixMarket header")
+        for line in handle:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("%"):
+                continue
+            parts = stripped.split()
+            if len(parts) >= 2:
+                return int(parts[0]), int(parts[1])
+    raise ValueError("Malformed MatrixMarket coordinate dimensions")
+
+
+def _resolve_mtx_files(target: Path) -> tuple[Path, list[str], list[str]]:
+    if target.is_file():
+        n_rows, n_cols = _read_mtx_header_dims(target)
+        parent = target.parent
+        barcodes_cand = next(
+            (parent / n for n in ("barcodes.tsv.gz", "barcodes.tsv") if (parent / n).exists()),
+            None,
+        )
+        features_cand = next(
+            (
+                parent / n
+                for n in ("features.tsv.gz", "features.tsv", "genes.tsv.gz", "genes.tsv")
+                if (parent / n).exists()
+            ),
+            None,
+        )
+        if barcodes_cand is not None and features_cand is not None:
+            return target, _read_10x_tsv_col(barcodes_cand, 0), _read_10x_tsv_col(features_cand, 0)
+        return (
+            target,
+            [f"obs_{i}" for i in range(n_cols)],
+            [f"var_{j}" for j in range(n_rows)],
+        )
+    mtx = target / "matrix.mtx.gz" if (target / "matrix.mtx.gz").exists() else target / "matrix.mtx"
     if not mtx.exists():
-        raise FileNotFoundError(f"Missing matrix.mtx(.gz) in {directory}")
+        raise FileNotFoundError(f"Missing matrix.mtx(.gz) in {target}")
     barcodes_path = (
-        directory / "barcodes.tsv.gz"
-        if (directory / "barcodes.tsv.gz").exists()
-        else directory / "barcodes.tsv"
+        target / "barcodes.tsv.gz"
+        if (target / "barcodes.tsv.gz").exists()
+        else target / "barcodes.tsv"
     )
     features_path = next(
         (
-            directory / name
+            target / name
             for name in ("features.tsv.gz", "features.tsv", "genes.tsv.gz", "genes.tsv")
-            if (directory / name).exists()
+            if (target / name).exists()
         ),
         None,
     )
     if not barcodes_path.exists() or features_path is None:
-        raise FileNotFoundError(f"Missing 10x barcodes/features TSV in {directory}")
+        raise FileNotFoundError(f"Missing 10x barcodes/features TSV in {target}")
     barcodes = _read_10x_tsv_col(barcodes_path, 0)
     features = _read_10x_tsv_col(features_path, 0)
     return mtx, barcodes, features

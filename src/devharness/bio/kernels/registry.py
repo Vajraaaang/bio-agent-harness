@@ -86,6 +86,11 @@ class MetaAnalysisParams(BaseModel):
     method: Literal["REML", "DL"] = Field(default="REML", description="Random-effects estimator")
 
 
+class PathwayULMParams(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    min_set_size: int = Field(default=3, ge=1, description="Minimum genes per regulon")
+
+
 @dataclass(frozen=True)
 class KernelSpec:
     """Single source of truth for kernel metadata, ports, parameters, and execution capability."""
@@ -151,7 +156,7 @@ _KERNELS: tuple[KernelSpec, ...] = (
         ),
         output_ports=("audit_json",),
         parameter_model=MatrixAuditParams,
-        supported_backends=("local_python", "oci"),
+        supported_backends=("local_python",),
         supports_confirmatory=False,
     ),
     KernelSpec(
@@ -186,7 +191,7 @@ _KERNELS: tuple[KernelSpec, ...] = (
         ),
         output_ports=("de_table", "plot_volcano"),
         parameter_model=BulkDEParams,
-        supported_backends=("local_python", "oci"),
+        supported_backends=("local_python",),
         supports_confirmatory=True,
     ),
     KernelSpec(
@@ -204,7 +209,7 @@ _KERNELS: tuple[KernelSpec, ...] = (
         ),
         output_ports=("de_table", "plot_volcano", "lodo_summary"),
         parameter_model=PseudobulkDEParams,
-        supported_backends=("local_python", "oci"),
+        supported_backends=("local_python",),
         supports_confirmatory=True,
     ),
     KernelSpec(
@@ -240,7 +245,7 @@ _KERNELS: tuple[KernelSpec, ...] = (
         ),
         output_ports=("svg_table", "plot_spatial"),
         parameter_model=SpatialSVGParams,
-        supported_backends=("local_python", "oci"),
+        supported_backends=("local_python",),
         supports_confirmatory=False,
     ),
     KernelSpec(
@@ -258,7 +263,7 @@ _KERNELS: tuple[KernelSpec, ...] = (
         ),
         output_ports=("ccc_table",),
         parameter_model=CCCParams,
-        supported_backends=("local_python", "oci"),
+        supported_backends=("local_python",),
         supports_confirmatory=False,
     ),
     KernelSpec(
@@ -276,7 +281,7 @@ _KERNELS: tuple[KernelSpec, ...] = (
         ),
         output_ports=("composition_table",),
         parameter_model=PropellerParams,
-        supported_backends=("local_python", "oci"),
+        supported_backends=("local_python",),
         supports_confirmatory=False,
     ),
     KernelSpec(
@@ -294,6 +299,24 @@ _KERNELS: tuple[KernelSpec, ...] = (
         ),
         output_ports=("meta_table",),
         parameter_model=MetaAnalysisParams,
+        supported_backends=("local_python",),
+        supports_confirmatory=False,
+    ),
+    KernelSpec(
+        kernel_id="pathways_ulm",
+        title="Univariate Linear Model Pathway / Regulon Activity",
+        assay="bulk_or_scrna",
+        design_regime="pathway_ulm",
+        input_ports=(
+            PortSpec(
+                name="table_id",
+                formats=("parquet", "csv", "tsv"),
+                measurement_classes=("derived_result",),
+                description="DE result table with effect and feature_id columns",
+            ),
+        ),
+        output_ports=("ulm_table",),
+        parameter_model=PathwayULMParams,
         supported_backends=("local_python",),
         supports_confirmatory=False,
     ),

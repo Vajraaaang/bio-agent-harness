@@ -22,6 +22,7 @@ from devharness.custody.trust import (
     TrustedSigner,
     build_approval_payload,
     generate_ed25519_keypair,
+    init_trust_store,
     sign_approval,
 )
 
@@ -93,6 +94,10 @@ async def _run_stdio_e0_e5_e3_e6(ws: Path) -> None:
                 "target_term": "arm",
                 "batch_columns": ["batch"],
             }
+            await session.call_tool(
+                "aim_transition",
+                {"session_id": "s_conf", "aim_id": "aim_l3", "target_state": "E1"},
+            )
             frozen = _text_json(
                 await session.call_tool(
                     "plan_freeze",
@@ -108,20 +113,35 @@ async def _run_stdio_e0_e5_e3_e6(ws: Path) -> None:
             )
             assert frozen["calibration_status"] == "calibrated_L2"
 
-            # E0 -> E5 via Ed25519 approval on frozen plan BEFORE executing kernel_run
-            priv, pub = generate_ed25519_keypair()
-            signer = TrustedSigner(
-                key_id="op-l3", subject_id="lead-scientist", role="operator", public_key_pem=pub
+            # E1 -> E5 via dual Ed25519 approvals from trust store BEFORE executing kernel_run
+            priv_a, pub_a = generate_ed25519_keypair()
+            priv_r, pub_r = generate_ed25519_keypair()
+            signer_a = TrustedSigner(
+                key_id="op-a", subject_id="lead-scientist", role="author", public_key_pem=pub_a
             )
-            app = sign_approval(
+            signer_r = TrustedSigner(
+                key_id="op-r", subject_id="stats-reviewer", role="reviewer", public_key_pem=pub_r
+            )
+            init_trust_store(ws, [signer_a, signer_r])
+            app_a = sign_approval(
                 build_approval_payload(
                     plan_sha256=frozen["plan_sha256"],
                     plan_id=frozen["plan_id"],
                     session_id="s_conf",
-                    revision=1,
-                    signer=signer,
+                    revision=int(frozen["session_revision"]),
+                    signer=signer_a,
                 ),
-                priv,
+                priv_a,
+            )
+            app_r = sign_approval(
+                build_approval_payload(
+                    plan_sha256=frozen["plan_sha256"],
+                    plan_id=frozen["plan_id"],
+                    session_id="s_conf",
+                    revision=int(frozen["session_revision"]),
+                    signer=signer_r,
+                ),
+                priv_r,
             )
             e5 = _text_json(
                 await session.call_tool(
@@ -131,8 +151,10 @@ async def _run_stdio_e0_e5_e3_e6(ws: Path) -> None:
                         "aim_id": "aim_l3",
                         "target_state": "E5",
                         "plan_id": frozen["plan_id"],
-                        "approval": app.model_dump(mode="json"),
-                        "signer": signer.model_dump(mode="json"),
+                        "approvals": [
+                            app_a.model_dump(mode="json"),
+                            app_r.model_dump(mode="json"),
+                        ],
                     },
                 )
             )
@@ -168,25 +190,123 @@ async def _run_stdio_e0_e5_e3_e6(ws: Path) -> None:
             )
             assert e3["epistemic_state"] == "E3"
 
+            await session.call_tool(
+                "aim_propose",
+                {
+                    "session_id": "s_conf",
+                    "aim_id": "aim_l3_ext",
+                    "kind": "bulk_de",
+                    "question": "Independent replication cohort stimulation markers",
+                    "estimand": "log2FC",
+                    "claim_type": "differential_expression",
+                },
+            )
+            ext_params = {
+                "expression": "data/external_counts.csv",
+                "metadata": "data/external_meta.csv",
+                "formula": "~ arm + batch",
+                "target_term": "arm",
+                "batch_columns": ["batch"],
+            }
+            await session.call_tool(
+                "aim_transition",
+                {"session_id": "s_conf", "aim_id": "aim_l3_ext", "target_state": "E1"},
+            )
+            ext_frozen = _text_json(
+                await session.call_tool(
+                    "plan_freeze",
+                    {
+                        "session_id": "s_conf",
+                        "aim_id": "aim_l3_ext",
+                        "kernel_id": "bulk_de",
+                        "purpose": "confirmatory",
+                        "design_regime": "two_arm_independent_counts",
+                        "parameters": ext_params,
+                    },
+                )
+            )
+            ext_app_a = sign_approval(
+                build_approval_payload(
+                    plan_sha256=ext_frozen["plan_sha256"],
+                    plan_id=ext_frozen["plan_id"],
+                    session_id="s_conf",
+                    revision=int(ext_frozen["session_revision"]),
+                    signer=signer_a,
+                ),
+                priv_a,
+            )
+            ext_app_r = sign_approval(
+                build_approval_payload(
+                    plan_sha256=ext_frozen["plan_sha256"],
+                    plan_id=ext_frozen["plan_id"],
+                    session_id="s_conf",
+                    revision=int(ext_frozen["session_revision"]),
+                    signer=signer_r,
+                ),
+                priv_r,
+            )
+            await session.call_tool(
+                "aim_transition",
+                {
+                    "session_id": "s_conf",
+                    "aim_id": "aim_l3_ext",
+                    "target_state": "E5",
+                    "plan_id": ext_frozen["plan_id"],
+                    "approvals": [
+                        ext_app_a.model_dump(mode="json"),
+                        ext_app_r.model_dump(mode="json"),
+                    ],
+                },
+            )
             ext_run = _text_json(
                 await session.call_tool(
                     "kernel_run",
                     {
                         "session_id": "s_conf",
+                        "aim_id": "aim_l3_ext",
+                        "plan_id": ext_frozen["plan_id"],
                         "kernel_id": "bulk_de",
                         "purpose": "confirmatory",
                         "design_regime": "two_arm_independent_counts",
-                        "parameters": {
-                            "expression": "data/external_counts.csv",
-                            "metadata": "data/external_meta.csv",
-                            "formula": "~ arm + batch",
-                            "target_term": "arm",
-                            "batch_columns": ["batch"],
-                        },
+                        "parameters": ext_params,
                     },
                 )
             )
             assert ext_run["ok"] is True
+            await session.call_tool(
+                "aim_transition",
+                {
+                    "session_id": "s_conf",
+                    "aim_id": "aim_l3_ext",
+                    "target_state": "E3",
+                    "run_id": ext_run["run_id"],
+                },
+            )
+            ext_rev = _text_json(
+                await session.call_tool(
+                    "critic_review",
+                    {
+                        "session_id": "s_conf",
+                        "aim_id": "aim_l3_ext",
+                        "run_id": ext_run["run_id"],
+                        "table_id": ext_run["payload"]["table_id"],
+                        "claim_type": "differential_expression",
+                        "requested_tier": "L2",
+                    },
+                )
+            )
+            assert ext_rev["verdict"] == "PASS"
+            await session.call_tool(
+                "aim_transition",
+                {
+                    "session_id": "s_conf",
+                    "aim_id": "aim_l3_ext",
+                    "target_state": "E6",
+                    "run_id": ext_run["run_id"],
+                    "review_id": ext_rev["review_id"],
+                    "requested_tier": "L2",
+                },
+            )
 
             # Verify L2 critic review and L3 external cohort corroboration -> E6
             rev_l2 = _text_json(

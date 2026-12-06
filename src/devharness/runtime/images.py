@@ -19,7 +19,7 @@ from devharness.custody.canonical import (
 
 EngineKind = Literal["docker", "podman", "apptainer"]
 OciDigest = Annotated[str, Field(pattern=r"^sha256:[0-9a-f]{64}$")]
-DEFAULT_IMAGES_LOCK = Path(__file__).resolve().parents[3] / "containers" / "images.lock.json"
+DEFAULT_IMAGES_LOCK = Path(__file__).resolve().parent / "images.lock.json"
 
 
 class PlatformImageLock(FrozenContract):
@@ -30,12 +30,13 @@ class PlatformImageLock(FrozenContract):
 
 
 class ImageSpec(FrozenContract):
-    """Digest-pinned OCI image specification (zero unbuildable local config SHAs)."""
+    """OCI image specification with honest digest vs local-build status (no fake digests)."""
 
     image_name: NonemptyText
     repository: NonemptyText
     tag: NonemptyText
-    digest: OciDigest
+    digest: OciDigest | None = None
+    digest_status: Literal["local_build_required", "published_manifest"] = "local_build_required"
     dockerfile: NonemptyText
     platforms: dict[str, PlatformImageLock]
     interpreter: NonemptyText
@@ -44,8 +45,15 @@ class ImageSpec(FrozenContract):
 
     @property
     def pinned_ref(self) -> str:
-        """Return immutable OCI repository@sha256:... reference."""
-        return f"{self.repository}@{self.digest}"
+        """Return immutable @sha256 reference when published, or explicit local repo:tag."""
+        if self.digest is not None:
+            return f"{self.repository}@{self.digest}"
+        return f"{self.repository}:{self.tag}"
+
+    @property
+    def is_digest_pinned(self) -> bool:
+        """True iff this image specifies a real published registry manifest digest."""
+        return self.digest is not None and self.digest_status == "published_manifest"
 
 
 class ImagesLock(FrozenContract):
@@ -73,7 +81,8 @@ def _default_images_lock_data() -> ImagesLock:
                 image_name="python-science",
                 repository="ghcr.io/vajraaaang/devharness-python-science",
                 tag="2.0.0",
-                digest="sha256:4a66b4c2fffc074f7731e98206e3bfd5981d36b59aa136ec6fb2a154ec2ea270",
+                digest=None,
+                digest_status="local_build_required",
                 dockerfile="containers/exploratory-science/Dockerfile",
                 platforms={
                     "linux/amd64": PlatformImageLock(
@@ -95,7 +104,8 @@ def _default_images_lock_data() -> ImagesLock:
                 image_name="r-bioconductor",
                 repository="ghcr.io/vajraaaang/devharness-r-bioconductor",
                 tag="2.0.0",
-                digest="sha256:9b7b0e2e3d06d0c0d39f49f6ad5eb243f5f65c4fa168b7cc26e81a50681f384d",
+                digest=None,
+                digest_status="local_build_required",
                 dockerfile="containers/exploratory-science/Dockerfile.r",
                 platforms={
                     "linux/amd64": PlatformImageLock(
@@ -186,6 +196,11 @@ def verify_lockfile_hashes(repo_root: Path, lock: ImagesLock | None = None) -> d
 
 def pull_image(engine: EngineKind, binary: str, image: ImageSpec) -> str:
     """Pull a digest-pinned OCI image from its immutable repository@sha256 reference."""
+    if not image.is_digest_pinned:
+        raise RuntimeError(
+            f"Image {image.image_name!r} has digest_status={image.digest_status!r}; "
+            "run 'devharness runtime build' locally instead of pulling unpinned manifest"
+        )
     ref = image.pinned_ref
     if engine in {"docker", "podman"}:
         cmd = [binary, "pull", ref]
@@ -222,9 +237,9 @@ def build_image(
 
 
 def verify_image(engine: EngineKind, binary: str, image: ImageSpec) -> dict[str, str]:
-    """Verify the locally cached OCI image matches the pinned digest in images.lock.json."""
+    """Verify locally cached OCI image (published RepoDigest when pinned, else local image Id)."""
     if engine == "apptainer":
-        raise RuntimeError("Apptainer digest verification operates on SIF image pull")
+        raise RuntimeError("Apptainer verification disabled until pre-start inspect parity")
     ref = image.pinned_ref
     proc = subprocess.run(
         [binary, "image", "inspect", ref],
@@ -234,15 +249,13 @@ def verify_image(engine: EngineKind, binary: str, image: ImageSpec) -> dict[str,
         check=False,
     )
     if proc.returncode != 0:
-        raise RuntimeError(
-            f"Pinned image {ref} unavailable in {engine}: {proc.stderr.strip()[:240]}"
-        )
+        raise RuntimeError(f"Image {ref} unavailable in {engine}: {proc.stderr.strip()[:240]}")
     parsed = parse_strict_json(proc.stdout)
     if not isinstance(parsed, list) or not parsed:
         raise RuntimeError(f"Unexpected {engine} image inspect payload")
     record = parsed[0]
     image_id = str(record.get("Id", ""))
     repo_digests = [str(d) for d in (record.get("RepoDigests") or [])]
-    if ref not in repo_digests:
+    if image.is_digest_pinned and ref not in repo_digests:
         raise RuntimeError(f"Image RepoDigests {repo_digests} do not match pinned {ref}")
     return {"engine": engine, "pinned_ref": ref, "image_id": image_id}

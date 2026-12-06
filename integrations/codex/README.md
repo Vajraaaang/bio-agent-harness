@@ -1,40 +1,24 @@
-# DevHarness agent plugin
+# DevHarness V2 Codex Plugin
 
-DevHarness 0.4.0 connects a local client to the workspace daemon through the
-`devbench mcp` STDIO shim. The configured plugin contains eight research skills
-and exposes 13 control-plane tools.
+DevHarness V2 (`2.0.0`) connects a local Codex or STDIO MCP client to a governed workspace through `devharness mcp` (`public_only` workspaces only) or launches the offline loopback workbench through `devharness studio` (`private_offline` workspaces). The packaged plugin ships eight modular RNA research skills and exposes **17 control-plane tools** (`<= 25 KiB` `tools/list`).
 
-| Task | Tools |
+| Stage | Tools |
 | --- | --- |
-| Discover runtime, inspect data and register inputs | `inspect_runtime_capabilities`, `inspect_inputs`, `register_investigation_input` |
-| Assess the study design and available methods | `check_answerability`, `list_kernels_and_methods` |
-| Manage aims, revisit investigations and inspect bounded tables | `manage_research_aim`, `list_investigation_state`, `query_artifact_table` |
-| Freeze a plan and submit a reviewed run | `freeze_analysis_plan`, `submit_reviewed_run` |
-| Follow a run, cancel it or read the receipt | `get_run_status`, `cancel_run`, `get_run_receipt` |
+| Workspace, Intake & Catalog | `workspace_status`, `session_open`, `session_state`, `intake_inspect`, `design_audit`, `kernel_catalog` |
+| Plan Freeze & Execution | `plan_freeze`, `kernel_run`, `exploratory_run`, `job_status`, `run_receipt` |
+| Aims, Review & Visualization | `aim_propose`, `aim_transition`, `query_table`, `plot_render`, `critic_review`, `literature_search` |
 
-## Configure a local copy
+## Configure a Local Workspace
 
-From the repository root, synchronize the locked environment. The pinned
-uv-managed Python supplies patched stdlib SQLite for scientific WAL. CI uses
-uv 0.13.10, which can install the pinned Python 3.13.18 build on a fresh host.
+Provision the Python 3.13 environment and configure an isolated workspace:
 
 ```sh
-uv python install
-uv sync --locked --extra dev --python-preference only-managed
-.venv/bin/python integrations/codex/devharness/scripts/configure.py \
-  --python /absolute/path/to/.venv/bin/python \
-  --input-root /absolute/path/to/read-only-inputs \
+uv sync --extra dev --python 3.13
+uv run python integrations/codex/devharness/scripts/configure.py \
   --workspace /absolute/path/to/investigation-workspace \
-  --output /absolute/path/to/marketplace/devharness \
-  --write-marketplace /absolute/path/to/marketplace
+  --mode public_only
 ```
 
-Choose existing, disjoint input and workspace directories and a fresh plugin
-destination. The source template has empty MCP server maps. Configuration binds
-the local interpreter and packages one copy of each canonical skill from
-`.agents/skills/`. The daemon starts or reattaches on client connection.
+Keep inputs, workspace, and source checkout disjoint. For `public_only`, provision dual distinct-signer Ed25519 keys with `devharness approve keygen --out` and `devharness approve trust-add` before advancing confirmatory plans into `E5`. For `private_offline`, never attach `devharness mcp`; launch `uv run devharness studio --workspace <ws>` instead.
 
-Run the packaging and real STDIO checks with
-`.venv/bin/python -m pytest -q integrations/codex/tests/test_plugin.py`.
-See the [installation and client mirroring guide](devharness/README.md) for
-the skill names, marketplace installation and optional bindings.
+See [the plugin guide](devharness/README.md) and [`examples/bulk-rnaseq/README.md`](../../examples/bulk-rnaseq/README.md).

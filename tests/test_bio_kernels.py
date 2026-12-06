@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import tempfile
 from pathlib import Path
+from typing import Any
 
 import anndata as ad
 import numpy as np
@@ -236,7 +237,7 @@ def test_bulk_de_modes_ccc_annotation_pathways_and_plotspec2() -> None:
         measurement_class="continuous_normalized",
     )
     assert res_nb["model"] == "negative_binomial_irls_lrt"
-    assert res_deseq["fit_type"] in {"parametric", "mean_fallback"}
+    assert res_deseq["fit_type"] in {"parametric", "mean"}
     assert res_tx["normalization"] == "tximport_2d_rle_offset"
     assert res_cont["model"] == "gaussian_ols"
 
@@ -331,10 +332,11 @@ def test_bulk_de_modes_ccc_annotation_pathways_and_plotspec2() -> None:
         png_out = tmp / "volcano.png"
         exp = export_publication_figure(spec, output_path=png_out, fmt="png", data=pq_file, dpi=300)
         exp_svg = export_publication_figure(spec, output_path=svg_out, fmt="svg", data=pq_file)
-        from PIL import Image
+        import struct
 
-        with Image.open(png_out) as img:
-            width_px, height_px = img.size
+        png_bytes = png_out.read_bytes()
+        assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+        width_px, height_px = struct.unpack(">II", png_bytes[16:24])
         assert png_out.exists() and width_px >= 640 and height_px >= 480
         assert svg_out.exists() and Path(exp["sidecar_path"]).exists()
         assert Path(exp_svg["sidecar_path"]).exists()
@@ -342,3 +344,289 @@ def test_bulk_de_modes_ccc_annotation_pathways_and_plotspec2() -> None:
         # Verify ChunkedExpressionStore reads the parquet cleanly
         store = ChunkedExpressionStore(pq_file)
         assert store.format == "parquet"
+
+
+def test_phase2_kernel_and_calibration_regressions() -> None:
+    import warnings
+
+    from devharness.bio.calibration import CalibrationManifest, verify_calibration_manifest
+    from devharness.bio.kernels.numerical_equivalence import verify_numerical_equivalence
+    from devharness.bio.kernels.rank_sensitivity import (
+        prepare_rank_sensitivity,
+        run_rank_sensitivity,
+    )
+    from devharness.bio.kernels.registry import KERNEL_CATALOG
+    from devharness.custody.trust import generate_ed25519_keypair, sign_detached
+
+    # 1) Unpinned self-signed calibration manifest MUST be rejected
+    priv, pub = generate_ed25519_keypair()
+    fake_payload = {
+        "schema_version": "devharness.calibration/2",
+        "calibrator_key_id": "rogue",
+        "entries": [],
+    }
+    fake_manifest = CalibrationManifest(
+        calibrator_key_id="rogue",
+        calibrator_public_key_pem=pub,
+        entries=(),
+        signature=sign_detached(fake_payload, priv),
+    )
+    with pytest.raises(PermissionError, match="not pinned"):
+        verify_calibration_manifest(fake_manifest)
+
+    # 2) bulk_de: strict COUNT-1 integrality refusal, control_genes RLE, and 0 RuntimeWarnings
+    rng = np.random.default_rng(7)
+    counts = rng.negative_binomial(10.0, 10.0 / 110.0, size=(30, 6)).astype(float)
+    counts[0, :4] = 0.0
+    counts[0, 4:] = 40.0
+    genes = [f"G{i}" for i in range(30)]
+    meta = pd.DataFrame(
+        {
+            "donor_id": [f"D{i}" for i in range(6)],
+            "arm": [0, 0, 0, 0, 1, 1],
+            "batch": ["B1", "B2"] * 3,
+        }
+    )
+    with pytest.raises(ValueError, match="COUNT-1"):
+        run_bulk_de(counts + 0.3, genes, meta, formula="~ arm + batch", target_term="arm")
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        res_ctrl = run_bulk_de(
+            counts,
+            genes,
+            meta,
+            formula="~ arm + batch",
+            target_term="arm",
+            control_genes=genes[20:],
+        )
+        rt_warns = [w for w in rec if issubclass(w.category, RuntimeWarning)]
+        assert not rt_warns
+    assert res_ctrl["normalization"] == "spike_in_control_rle"
+
+    # 3) countsplit catches misspecified theta via cross-fold residual correlation
+    sparse_pois = sp.csr_matrix(rng.poisson(12.0, size=(300, 40)).astype(np.int64))
+    wrong_theta = np.full(40, 0.05, dtype=float)
+    f1, f2, _ = run_nb_countsplit([sparse_pois], wrong_theta, fraction=0.5, seed=3)
+    d_bad = FoldDiagnostics(expected_fraction=0.5)
+    d_bad.observe_block(sparse_pois, f1, f2, wrong_theta)
+    with pytest.raises(ValueError, match="Misspecified count-split theta"):
+        d_bad.verify(max_abs_cross_fold_corr=0.25)
+
+    # 4) rank_sensitivity Freedman-Lane re-residualization under covariates & strata
+    conds = ["ctrl", "stim"] * 4
+    uids = [f"U{i}" for i in range(8)]
+    plan = prepare_rank_sensitivity(
+        conds,
+        uids,
+        numerator="stim",
+        denominator="ctrl",
+        strata=["S1", "S1", "S1", "S1", "S2", "S2", "S2", "S2"],
+        covariates=np.array([0.1, 0.2, 0.3, 0.4, 0.1, 0.2, 0.3, 0.4]),
+        permutations=49,
+        seed=5,
+    )
+    fl_rows = run_rank_sensitivity(
+        plan, rng.normal(0, 1, size=(10, 8)), [f"F{i}" for i in range(10)]
+    )
+    assert len(fl_rows) == 10 and all(r["status"] == "estimated" for r in fl_rows)
+
+    # 5) spatial alpha-shape concave hull + scrna_ccc dual expression gate & double-norm refusal
+    from devharness.bio.kernels.spatial import alpha_shape_polygon
+
+    ring_pts = np.vstack([rng.uniform(0, 10, (40, 2)), rng.uniform(20, 30, (40, 2))])
+    poly = alpha_shape_polygon(ring_pts, alpha=0.35)
+    assert poly.area > 0.0
+
+    with tempfile.TemporaryDirectory(prefix="dh_ccc2_") as td:
+        tdir = Path(td)
+        # Receptor missing (all zero REC1) -> filtered by dual expression gate
+        obs = pd.DataFrame(
+            {
+                "donor_id": [f"D{i % 4}" for i in range(40)],
+                "cell_type": ["A", "B"] * 20,
+                "arm": ["ctrl", "ctrl", "stim", "stim"] * 10,
+            },
+            index=[f"c{i}" for i in range(40)],
+        )
+        x_zero_rec = rng.poisson(1.2, size=(40, 10)).astype(np.float32)
+        x_zero_rec[:, 1] = 0.0
+        p_ccc = tdir / "ccc_zero.h5ad"
+        ad.AnnData(
+            X=sp.csr_matrix(x_zero_rec),
+            obs=obs,
+            var=pd.DataFrame(index=["LIG1", "REC1"] + [f"G{i}" for i in range(3, 11)]),
+        ).write_h5ad(p_ccc)
+        ccc_empty = run_scrna_ccc(
+            p_ccc,
+            [("LIG1", "REC1")],
+            cell_type_column="cell_type",
+            condition_column="arm",
+            numerator="stim",
+            denominator="ctrl",
+            unit_column="donor_id",
+            min_cells_per_donor_type=2,
+        )
+        assert ccc_empty["rows"] == []
+
+        # Log-transformed matrix passed with library_size_log1p -> refused (double-norm guard)
+        p_log = tdir / "ccc_log.h5ad"
+        ad.AnnData(
+            X=sp.csr_matrix(np.log1p(x_zero_rec + 1.0)),
+            obs=obs,
+            var=pd.DataFrame(index=["LIG1", "REC1"] + [f"G{i}" for i in range(3, 11)]),
+        ).write_h5ad(p_log)
+        with pytest.raises(ValueError, match="double|already-transformed|COUNT-1"):
+            run_scrna_ccc(
+                p_log,
+                [("LIG1", "REC1")],
+                cell_type_column="cell_type",
+                condition_column="arm",
+                numerator="stim",
+                denominator="ctrl",
+                unit_column="donor_id",
+            )
+
+    # 6) numerical_equivalence ignores filtered rows from BH m + registry has pathways_ulm
+    rows_a: list[dict[str, Any]] = [
+        {
+            "feature_id": "G1",
+            "status": "estimated",
+            "effect": 1.0,
+            "p_value": 0.01,
+            "q_value": 0.02,
+        },
+        {"feature_id": "G2", "status": "estimated", "effect": 0.2, "p_value": 0.5, "q_value": 0.5},
+        {
+            "feature_id": "G3",
+            "status": "filtered",
+            "effect": None,
+            "p_value": None,
+            "q_value": None,
+        },
+    ]
+    assert verify_numerical_equivalence(rows_a, rows_a)["passed"] is True
+    assert "pathways_ulm" in KERNEL_CATALOG
+
+
+def test_phase3_exporter_all_chart_types_arrow_and_determinism() -> None:
+    import json
+
+    import pyarrow as pa
+    import pyarrow.ipc as pa_ipc
+
+    from devharness.bio.viz import EpistemicPlotHeader, PlotSpecV2, export_publication_figure
+    from devharness.custody.canonical import sha256_file
+
+    with tempfile.TemporaryDirectory(prefix="dh_exp_all_") as tmpdir:
+        tmp = Path(tmpdir)
+        hdr = EpistemicPlotHeader(
+            evidence_level="L2",
+            epistemic_status="confirmatory",
+            biological_unit_count=8,
+            observation_count=6,
+            tested_universe_size=6,
+            n_failed=2,
+            subsampling_disclosure="top 50k rows",
+            clipping_disclosure="clipped [-4, +4]",
+        )
+        df_base = pd.DataFrame(
+            {
+                "feature_id": ["G1", "G2", "G3", "G4"],
+                "effect": [2.1, -1.5, 0.3, -0.4],
+                "p_value": [1e-4, 2e-3, 0.4, 0.7],
+                "q_value": [4e-4, 4e-3, 0.6, 0.8],
+                "base_mean": [120.0, 80.0, 45.0, 20.0],
+                "se": [0.3, 0.4, 0.5, 0.4],
+                "umap_1": [0.1, -1.2, 0.9, -0.3],
+                "umap_2": [1.0, -0.5, 0.2, 0.8],
+                "x": [10.0, 20.0, 30.0, 40.0],
+                "y": [15.0, 25.0, 12.0, 35.0],
+                "cluster": ["C1", "C2", "C1", "C2"],
+                "group": ["C1", "C2", "C1", "C2"],
+                "value": [1.2, 3.4, 1.8, 2.9],
+                "mean_expr": [2.0, -1.0, 0.5, 1.5],
+                "pct_expressed": [80.0, 40.0, 60.0, 25.0],
+            }
+        )
+        arrow_path = tmp / "plot_data.arrow"
+        with pa_ipc.new_file(arrow_path, pa.Table.from_pandas(df_base).schema) as writer:
+            writer.write_table(pa.Table.from_pandas(df_base))
+        arrow_sha = sha256_file(arrow_path)
+
+        charts: list[Any] = [
+            "volcano",
+            "ma",
+            "violin_kde",
+            "umap_scatter",
+            "spatial_scatter",
+            "dotplot",
+            "heatmap",
+            "forest_ci",
+        ]
+        for chart in charts:
+            spec = PlotSpecV2(
+                plot_id=f"plt-{chart}",
+                chart_type=chart,
+                title=f"Chart {chart}",
+                data_artifact_sha256=arrow_sha,
+                data_format="arrow",
+                group_field="group",
+                feature_field="feature_id",
+                y_field="value" if chart == "violin_kde" else None,
+                epistemic_header=hdr,
+            )
+            out_svg = tmp / f"{chart}.svg"
+            res = export_publication_figure(
+                spec,
+                output_path=out_svg,
+                fmt="svg",
+                data=arrow_path,
+                verify_data_sha256=True,
+            )
+            assert out_svg.exists()
+            sidecar = json.loads(Path(res["sidecar_path"]).read_text(encoding="utf-8"))
+            assert sidecar["provenance_sha256"] == res["provenance_sha256"]
+            assert sidecar["epistemic_header"]["n_failed"] == 2
+            assert sidecar["clinical_release_allowed"] is False
+
+        # Byte-identical deterministic SVG and PNG across repeated runs
+        det_spec = PlotSpecV2(
+            plot_id="plt-det-check",
+            chart_type="volcano",
+            title="Determinism Check",
+            data_artifact_sha256=arrow_sha,
+            data_format="arrow",
+            epistemic_header=hdr,
+        )
+        svg1 = export_publication_figure(
+            det_spec, output_path=tmp / "d1.svg", fmt="svg", data=arrow_path
+        )
+        svg2 = export_publication_figure(
+            det_spec, output_path=tmp / "d2.svg", fmt="svg", data=arrow_path
+        )
+        assert svg1["figure_sha256"] == svg2["figure_sha256"]
+
+        png1 = export_publication_figure(
+            det_spec, output_path=tmp / "d1.png", fmt="png", data=arrow_path
+        )
+        png2 = export_publication_figure(
+            det_spec, output_path=tmp / "d2.png", fmt="png", data=arrow_path
+        )
+        assert png1["figure_sha256"] == png2["figure_sha256"]
+
+        bad_spec = PlotSpecV2(
+            plot_id="plt-bad-sha",
+            chart_type="volcano",
+            title="Bad SHA",
+            data_artifact_sha256="0" * 64,
+            data_format="arrow",
+            epistemic_header=hdr,
+        )
+        with pytest.raises(ValueError, match="SHA-256 mismatch"):
+            export_publication_figure(
+                bad_spec,
+                output_path=tmp / "bad.svg",
+                fmt="svg",
+                data=arrow_path,
+                verify_data_sha256=True,
+            )

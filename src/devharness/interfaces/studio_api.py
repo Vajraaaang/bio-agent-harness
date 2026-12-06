@@ -6,19 +6,24 @@ import asyncio
 import hmac
 import io
 import json
+import os
+import queue
+import re
 import secrets
 import sys
+import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.ipc as pa_ipc
-import pyarrow.parquet as pq
 import uvicorn
 from starlette.applications import Starlette
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -29,31 +34,49 @@ from starlette.staticfiles import StaticFiles
 
 from devharness.bio.measurement import inspect_expression_artifact
 from devharness.bio.viz.exporter import ExportFormat, export_publication_figure
-from devharness.bio.viz.plot_spec import EpistemicPlotHeader, PlotSpecV2
+from devharness.bio.viz.plot_spec import ChartType, PlotSpecV2
 from devharness.custody.canonical import (
     canonical_json_bytes,
     parse_strict_json,
     sha256_bytes,
-    sha256_file,
     utc_now_iso,
 )
-from devharness.custody.dag import ExecutionDAG
 from devharness.custody.epistemic import evaluate_stopping, propose_aim
 from devharness.custody.fs import canonical_workspace_path
 from devharness.custody.handoff import HandoffCodes, loopback_origin
-from devharness.custody.ledger import CustodyLedger
-from devharness.custody.policy import load_workspace_policy
 from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text
-from devharness.runtime.executor import RuntimeExecutor
-from devharness.runtime.supervisor import JobSupervisor
+from devharness.interfaces.workspace_ops import (
+    WorkspaceKernelService,
+    read_tabular_file,
+    sanitize_finite_records,
+    sanitize_finite_value,
+)
+from devharness.runtime.daemon import DaemonStartupConfig, WorkspaceDaemon
+from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor
+from devharness.runtime.supervisor import JobSupervisor, SupervisorEvent
 
 STATIC_DIR = Path(__file__).resolve().parent / "studio_static"
 COOKIE_NAME = "dh_studio_session"
 DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 
 class _PayloadTooLargeError(Exception):
     pass
+
+
+def _parse_host_header(host_header: str) -> tuple[str, str]:
+    raw = host_header.strip().lower()
+    if not raw:
+        return "", ""
+    parsed = urlparse(f"http://{raw}")
+    return (parsed.hostname or "").lower(), (parsed.netloc or raw).lower()
+
+
+def _request_origin(request: Request) -> str:
+    _, netloc = _parse_host_header(request.headers.get("host") or request.url.netloc)
+    scheme = request.url.scheme or "http"
+    return f"{scheme}://{netloc}"
 
 
 class _LoopbackSecurityMiddleware(BaseHTTPMiddleware):
@@ -64,16 +87,24 @@ class _LoopbackSecurityMiddleware(BaseHTTPMiddleware):
         request: Request,
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
-        host_header = (request.headers.get("host") or "").split(":")[0].strip("[]").lower()
-        if host_header not in {"127.0.0.1", "localhost", "::1"}:
+        raw_host = request.headers.get("host") or ""
+        hostname, netloc = _parse_host_header(raw_host)
+        if hostname not in _LOOPBACK_HOSTS:
             return JSONResponse({"ok": False, "error": "Loopback Host required"}, status_code=403)
 
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             origin = request.headers.get("origin")
-            if origin is not None and not loopback_origin(origin):
-                return JSONResponse(
-                    {"ok": False, "error": "Non-loopback Origin rejected"}, status_code=403
-                )
+            if origin is not None:
+                if not loopback_origin(origin):
+                    return JSONResponse(
+                        {"ok": False, "error": "Non-loopback Origin rejected"}, status_code=403
+                    )
+                parsed_origin = urlparse(origin)
+                if parsed_origin.netloc.lower() != netloc:
+                    return JSONResponse(
+                        {"ok": False, "error": "Cross-origin port/host mismatch rejected"},
+                        status_code=403,
+                    )
             sec_fetch = (request.headers.get("sec-fetch-site") or "").lower()
             if sec_fetch and sec_fetch not in {"same-origin", "none"}:
                 return JSONResponse(
@@ -90,8 +121,9 @@ class _LoopbackSecurityMiddleware(BaseHTTPMiddleware):
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
             f"script-src 'nonce-{nonce}' 'strict-dynamic'; "
-            "style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: blob:; "
+            "style-src 'self'; "
+            "style-src-attr 'unsafe-inline'; "
+            "img-src 'self' blob:; "
             "connect-src 'self'; "
             "worker-src 'self' blob:; "
             "child-src 'self' blob:; "
@@ -114,28 +146,89 @@ class StudioRuntime:
         handoff_ttl_seconds: float = 30.0,
     ) -> None:
         self.workspace = canonical_workspace_path(workspace)
-        self.policy = load_workspace_policy(self.workspace)
+        self._daemon = WorkspaceDaemon(
+            workspace=self.workspace,
+            mode="studio_offline_private",
+            startup_config=DaemonStartupConfig(
+                mode="studio_offline_private",
+                session_secret=secrets.token_hex(32),
+                handoff_ttl_seconds=handoff_ttl_seconds,
+            ),
+        )
+        self.policy = self._daemon.policy
+        self.ledger = self._daemon.ledger
+        self.dag = self._daemon.dag
+
         state_root = self.workspace / ".devharness-daemon"
-        state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.uploads_dir = state_root / "studio_uploads"
         self.uploads_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.exports_dir = state_root / "studio_exports"
         self.exports_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-        self.ledger = CustodyLedger(state_root / "devharness.sqlite3")
-        self.dag = ExecutionDAG(state_root / "dag")
+        self.ops = WorkspaceKernelService(
+            workspace=self.workspace,
+            ledger=self.ledger,
+            dag=self.dag,
+            outputs_dir=state_root / "outputs",
+            privacy_class="private",
+        )
         self.executor = RuntimeExecutor(
             workspace=self.workspace,
             ledger=self.ledger,
             dag=self.dag,
             policy=self.policy,
+            tier1_handlers=self.ops.build_handlers(),
         )
         self.supervisor = JobSupervisor(self.executor, max_workers=2)
         self.handoff_codes = HandoffCodes(ttl_seconds=handoff_ttl_seconds)
         self.session_ttl_seconds = float(session_ttl_seconds)
         self.max_upload_bytes = int(max_upload_bytes)
-        self._sessions: dict[str, float] = {}
+        self._sessions: dict[str, tuple[float, str]] = {}
         self._local_events: list[asyncio.Queue[dict[str, Any]]] = []
+
+        self._close_lock = threading.Lock()
+        self._closed_flag = False
+        self._stop_relay = threading.Event()
+        self._sup_queue: queue.Queue[SupervisorEvent] = self.supervisor.subscribe()
+        self._relay_thread = threading.Thread(
+            target=self._relay_supervisor_events,
+            name="dh-studio-sse-relay",
+            daemon=True,
+        )
+        self._relay_thread.start()
+
+        orig_shutdown = self.supervisor.shutdown
+
+        def _shutdown_and_unlock(*, wait: bool = True) -> None:
+            with self._close_lock:
+                self._stop_relay.set()
+                already_closed = self._closed_flag
+                self._closed_flag = True
+            if not already_closed:
+                try:
+                    self.supervisor.unsubscribe(self._sup_queue)
+                except Exception:
+                    pass
+                if self._relay_thread.is_alive():
+                    self._relay_thread.join(timeout=2.0)
+                try:
+                    orig_shutdown(wait=wait)
+                finally:
+                    self._daemon.close()
+
+        self.supervisor.shutdown = _shutdown_and_unlock  # type: ignore[method-assign]
+
+    def _relay_supervisor_events(self) -> None:
+        while not self._stop_relay.is_set():
+            try:
+                evt = self._sup_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            self.push_studio_event(evt.session_id, "job_status", evt.model_dump(mode="json"))
+
+    def close(self) -> None:
+        """Idempotently shut down worker pool, SSE relay, and daemon mode lock."""
+        self.supervisor.shutdown(wait=True)
 
     def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
         """Register an async queue for SSE events."""
@@ -152,24 +245,25 @@ class StudioRuntime:
         """Issue a 30s single-use origin-bound bootstrap handoff code (never in URL #token)."""
         return self.handoff_codes.issue(origin)
 
-    def create_session_cookie(self) -> str:
-        """Mint an opaque HttpOnly session cookie token bound to server TTL."""
+    def create_session_cookie(self, origin: str) -> str:
+        """Mint an opaque HttpOnly session cookie token bound to origin and server TTL."""
         token = secrets.token_urlsafe(32)
-        self._sessions[token] = time.monotonic() + self.session_ttl_seconds
+        self._sessions[token] = (time.monotonic() + self.session_ttl_seconds, origin.lower())
         return token
 
     def authenticate(self, request: Request) -> str | None:
-        """Verify HttpOnly session cookie constantly and enforce TTL."""
+        """Verify HttpOnly session cookie constantly, binding exact loopback origin and TTL."""
         raw = request.cookies.get(COOKIE_NAME)
         if not raw:
             return None
+        req_origin = _request_origin(request).lower()
         now = time.monotonic()
         matched: str | None = None
-        for tok, exp in list(self._sessions.items()):
+        for tok, (exp, bound_origin) in list(self._sessions.items()):
             if exp <= now:
                 self._sessions.pop(tok, None)
                 continue
-            if hmac.compare_digest(raw, tok):
+            if hmac.compare_digest(raw, tok) and hmac.compare_digest(req_origin, bound_origin):
                 matched = tok
         return matched
 
@@ -198,6 +292,52 @@ class StudioRuntime:
                 continue
 
 
+def _sanitize_upload_filename(raw_header: str | None) -> str:
+    base = Path(raw_header or "upload.parquet").name
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base).lstrip(".")
+    if not cleaned:
+        return "upload.parquet"
+    return cleaned[:128]
+
+
+def _pick_embedding_columns(
+    df: pd.DataFrame,
+    *,
+    x_override: str | None,
+    y_override: str | None,
+    color_override: str | None,
+) -> tuple[str, str, str | None]:
+    num_cols = [str(c) for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
+    x_col = x_override if x_override and x_override in df.columns else ""
+    y_col = y_override if y_override and y_override in df.columns else ""
+    if not x_col:
+        for cand in ("umap_1", "UMAP_1", "x", "spatial_1", "coord_x", "pc_1"):
+            if cand in df.columns:
+                x_col = cand
+                break
+        if not x_col and num_cols:
+            x_col = num_cols[0]
+    if not y_col:
+        for cand in ("umap_2", "UMAP_2", "y", "spatial_2", "coord_y", "pc_2"):
+            if cand in df.columns and cand != x_col:
+                y_col = cand
+                break
+        if not y_col:
+            rem = [c for c in num_cols if c != x_col]
+            if rem:
+                y_col = rem[0]
+    if not x_col or not y_col:
+        raise ValueError("Embedding artifact requires at least two numeric coordinate columns")
+
+    color_col = color_override if color_override and color_override in df.columns else None
+    if color_col is None:
+        for cand in ("cluster", "cell_type", "leiden", "group", "label", "condition"):
+            if cand in df.columns:
+                color_col = cand
+                break
+    return x_col, y_col, color_col
+
+
 class _StudioHandlers:
     """Clean modular Starlette route handlers bound to a StudioRuntime."""
 
@@ -221,6 +361,21 @@ class _StudioHandlers:
             return self._err(401, "UNAUTHORIZED", "Valid studio session cookie required")
         return None
 
+    def _resolve_verified(self, sid: str, aid: str) -> tuple[Path, str] | JSONResponse:
+        try:
+            self.rt.ops.validate_identifier(sid, label="session_id")
+            self.rt.ops.validate_identifier(aid, label="artifact_id")
+        except PermissionError as exc:
+            return self._err(400, "INVALID_IDENTIFIER", str(exc))
+        try:
+            return self.rt.ops.resolve_artifact(aid, session_id=sid)
+        except KeyError as exc:
+            return self._err(404, "NOT_FOUND", str(exc))
+        except FileNotFoundError as exc:
+            return self._err(404, "MISSING_FILE", str(exc))
+        except PermissionError as exc:
+            return self._err(409, "INTEGRITY_ERROR", str(exc))
+
     async def index_page(self, request: Request) -> Response:
         nonce = getattr(request.state, "csp_nonce", "")
         idx = self.static_dir / "index.html"
@@ -233,11 +388,12 @@ class _StudioHandlers:
             media_type="text/html; charset=utf-8",
         )
 
-    async def health(self, _request: Request) -> Response:
+    async def health(self, request: Request) -> Response:
         return JSONResponse(
             {
                 "ok": True,
                 "status": "healthy",
+                "authenticated": self.rt.authenticate(request) is not None,
                 "workspace_mode": self.rt.policy.workspace_mode,
                 "clinical_release_allowed": False,
             }
@@ -259,13 +415,12 @@ class _StudioHandlers:
             parsed = urlparse(origin_hdr)
             origin = f"{parsed.scheme}://{parsed.netloc}"
         else:
-            host = request.headers.get("host") or request.url.netloc
-            origin = f"{request.url.scheme or 'http'}://{host}"
+            origin = _request_origin(request)
 
         if not self.rt.handoff_codes.consume(origin, data["code"]):
             return self._err(401, "INVALID_HANDOFF", "Invalid or expired bootstrap code")
 
-        cookie_tok = self.rt.create_session_cookie()
+        cookie_tok = self.rt.create_session_cookie(_request_origin(request))
         resp = JSONResponse(
             {
                 "ok": True,
@@ -320,7 +475,8 @@ class _StudioHandlers:
                     dict(r)
                     for r in conn.execute(
                         "SELECT session_id, title, workspace_mode, revision, created_at, "
-                        "updated_at FROM sessions ORDER BY created_at DESC"
+                        "updated_at FROM sessions WHERE session_id != '_workspace' "
+                        "ORDER BY created_at DESC"
                     ).fetchall()
                 ]
             return JSONResponse({"ok": True, "sessions": rows, "clinical_release_allowed": False})
@@ -328,6 +484,10 @@ class _StudioHandlers:
         if not isinstance(data, dict) or not data.get("session_id"):
             return self._err(400, "MISSING_SESSION_ID", "session_id required")
         sid = str(data["session_id"])
+        try:
+            self.rt.ops.validate_identifier(sid, label="session_id")
+        except PermissionError as exc:
+            return self._err(400, "INVALID_SESSION_ID", str(exc))
         created = self.rt.ledger.create_session(
             session_id=sid,
             title=str(data.get("title") or sid),
@@ -340,6 +500,10 @@ class _StudioHandlers:
         if (err := self._require_auth(request)) is not None:
             return err
         sid = request.path_params["session_id"]
+        try:
+            self.rt.ops.validate_identifier(sid, label="session_id")
+        except PermissionError as exc:
+            return self._err(400, "INVALID_SESSION_ID", str(exc))
         with self.rt.ledger.transaction() as conn:
             srow = conn.execute(
                 "SELECT session_id, title, workspace_mode, revision FROM sessions "
@@ -360,7 +524,35 @@ class _StudioHandlers:
                 dict(r)
                 for r in conn.execute(
                     "SELECT artifact_id, relative_path, sha256, format, measurement_class, "
-                    "count_1_verified, source_lane FROM artifacts WHERE session_id = ?",
+                    "count_1_verified, source_lane, metadata_json "
+                    "FROM artifacts WHERE session_id = ?",
+                    (sid,),
+                ).fetchall()
+            ]
+            plans = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT plan_id, aim_id, kernel_id, purpose, calibration_status, "
+                    "plan_sha256, created_at FROM plans WHERE session_id = ? "
+                    "ORDER BY created_at DESC",
+                    (sid,),
+                ).fetchall()
+            ]
+            runs = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT run_id, plan_id, status, evidence_tier, receipt_sha256, "
+                    "created_at, updated_at FROM runs WHERE session_id = ? "
+                    "ORDER BY created_at DESC",
+                    (sid,),
+                ).fetchall()
+            ]
+            reviews = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT review_id, aim_id, run_id, verdict, claim_tier, stale, "
+                    "report_sha256, created_at FROM critic_reviews WHERE session_id = ? "
+                    "ORDER BY created_at DESC",
                     (sid,),
                 ).fetchall()
             ]
@@ -371,6 +563,9 @@ class _StudioHandlers:
                 "session": dict(srow),
                 "aims": aims,
                 "artifacts": artifacts,
+                "plans": plans,
+                "runs": runs,
+                "reviews": reviews,
                 "stopping": stop,
                 "clinical_release_allowed": False,
             }
@@ -380,26 +575,224 @@ class _StudioHandlers:
         if (err := self._require_auth(request)) is not None:
             return err
         sid = request.path_params["session_id"]
-        data = parse_strict_json(await request.body())
-        if not isinstance(data, dict):
-            return self._err(400, "INVALID_JSON", "Object payload expected")
-        res = propose_aim(
-            self.rt.ledger,
-            session_id=sid,
-            aim_id=str(data["aim_id"]),
-            kind=str(data.get("kind") or "de"),
-            question=str(data["question"]),
-            estimand=str(data.get("estimand") or "log2FC"),
-            claim_type=str(data.get("claim_type") or "differential_expression"),
-            definition={},
-        )
+        try:
+            self.rt.ops.validate_identifier(sid, label="session_id")
+            data = parse_strict_json(await request.body())
+        except (PermissionError, ValueError) as exc:
+            return self._err(400, "INVALID_REQUEST", str(exc))
+        if not isinstance(data, dict) or not data.get("aim_id") or not data.get("question"):
+            return self._err(400, "MISSING_FIELDS", "aim_id and question required")
+        try:
+            aim_id = self.rt.ops.validate_identifier(str(data["aim_id"]), label="aim_id")
+            defn = dict(data.get("definition") or {})
+            if data.get("parent_artifact_ids"):
+                defn["parent_artifact_ids"] = [str(x) for x in data["parent_artifact_ids"]]
+            res = propose_aim(
+                self.rt.ledger,
+                session_id=sid,
+                aim_id=aim_id,
+                kind=str(data.get("kind") or "bulk_de"),
+                question=str(data["question"]),
+                estimand=str(data.get("estimand") or "log2FC"),
+                claim_type=str(data.get("claim_type") or "differential_expression"),
+                definition=defn,
+            )
+        except Exception as exc:
+            return self._err(400, "AIM_PROPOSE_FAILED", str(exc))
         self.rt.push_studio_event(sid, "aim_proposed", res)
         return JSONResponse({"ok": True, "aim": res, "clinical_release_allowed": False})
+
+    async def plans_endpoint(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        try:
+            self.rt.ops.validate_identifier(sid, label="session_id")
+            data = parse_strict_json(await request.body())
+        except (PermissionError, ValueError) as exc:
+            return self._err(400, "INVALID_REQUEST", str(exc))
+        if not isinstance(data, dict) or not data.get("kernel_id"):
+            return self._err(400, "MISSING_KERNEL", "kernel_id and parameters required")
+        purpose_raw = str(data.get("purpose", "confirmatory"))
+        if purpose_raw not in {"exploratory", "confirmatory", "benchmark"}:
+            return self._err(400, "INVALID_PURPOSE", "Unsupported plan purpose")
+        purpose: Literal["exploratory", "confirmatory", "benchmark"] = purpose_raw  # type: ignore[assignment]
+        try:
+            req = ExecutionRequest(
+                session_id=sid,
+                branch_id=str(data.get("branch_id") or f"{sid}:main"),
+                aim_id=str(data["aim_id"]) if data.get("aim_id") else None,
+                execution_lane="tier1_curated",
+                kernel_id=str(data["kernel_id"]),
+                purpose=purpose,
+                design_regime=str(data.get("design_regime", "two_arm_independent_counts")),
+                operator_acknowledged_l1=bool(data.get("operator_acknowledged_l1", False)),
+                parameters=dict(data.get("parameters") or {}),
+            )
+            frozen = self.rt.executor.freeze_plan(req)
+            with self.rt.ledger.transaction() as conn:
+                srow = conn.execute(
+                    "SELECT revision FROM sessions WHERE session_id = ?", (sid,)
+                ).fetchone()
+                frozen["session_revision"] = int(srow["revision"]) if srow is not None else 1
+        except Exception as exc:
+            return self._err(400, "PLAN_FREEZE_FAILED", str(exc))
+        self.rt.push_studio_event(sid, "plan_frozen", frozen)
+        return JSONResponse({"ok": True, "plan": frozen, "clinical_release_allowed": False})
+
+    async def aim_transition_endpoint(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        aim_id = request.path_params["aim_id"]
+        try:
+            self.rt.ops.validate_identifier(sid, label="session_id")
+            self.rt.ops.validate_identifier(aim_id, label="aim_id")
+            data = parse_strict_json(await request.body())
+        except (PermissionError, ValueError) as exc:
+            return self._err(400, "INVALID_REQUEST", str(exc))
+        if not isinstance(data, dict) or not data.get("target_state"):
+            return self._err(400, "MISSING_STATE", "target_state required")
+        try:
+            res = self.rt.ops.transition_aim_with_approvals(
+                session_id=sid,
+                aim_id=aim_id,
+                target_state=data["target_state"],
+                plan_id=str(data["plan_id"]) if data.get("plan_id") else None,
+                run_id=str(data["run_id"]) if data.get("run_id") else None,
+                review_id=str(data["review_id"]) if data.get("review_id") else None,
+                requested_tier=data.get("requested_tier", "none"),
+                approvals=list(data["approvals"]) if data.get("approvals") is not None else None,
+                approval=data.get("approval"),
+                reason=str(data.get("reason") or ""),
+            )
+        except PermissionError as exc:
+            return self._err(403, "APPROVAL_OR_GATE_DENIED", str(exc))
+        except Exception as exc:
+            return self._err(400, "TRANSITION_FAILED", str(exc))
+        self.rt.push_studio_event(sid, "aim_transitioned", res)
+        return JSONResponse({"ok": True, "transition": res, "clinical_release_allowed": False})
+
+    async def runs_endpoint(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        try:
+            self.rt.ops.validate_identifier(sid, label="session_id")
+            data = parse_strict_json(await request.body())
+        except (PermissionError, ValueError) as exc:
+            return self._err(400, "INVALID_REQUEST", str(exc))
+        if not isinstance(data, dict) or not data.get("kernel_id"):
+            return self._err(400, "MISSING_KERNEL", "kernel_id required")
+        purpose_raw = str(data.get("purpose", "confirmatory"))
+        if purpose_raw not in {"exploratory", "confirmatory", "benchmark"}:
+            return self._err(400, "INVALID_PURPOSE", "Unsupported run purpose")
+        purpose: Literal["exploratory", "confirmatory", "benchmark"] = purpose_raw  # type: ignore[assignment]
+        wait_sec = float(data.get("wait_sec", 30.0))
+        try:
+            req = ExecutionRequest(
+                session_id=sid,
+                branch_id=str(data.get("branch_id") or f"{sid}:main"),
+                aim_id=str(data["aim_id"]) if data.get("aim_id") else None,
+                plan_id=str(data["plan_id"]) if data.get("plan_id") else None,
+                execution_lane="tier1_curated",
+                kernel_id=str(data["kernel_id"]),
+                purpose=purpose,
+                design_regime=str(data.get("design_regime", "two_arm_independent_counts")),
+                operator_acknowledged_l1=bool(data.get("operator_acknowledged_l1", False)),
+                parameters=dict(data.get("parameters") or {}),
+            )
+            job = self.rt.supervisor.submit(req, wait_sec=wait_sec)
+        except PermissionError as exc:
+            return self._err(403, "EXECUTION_DENIED", str(exc))
+        except Exception as exc:
+            return self._err(400, "RUN_FAILED", str(exc))
+        res = job.result
+        out: dict[str, Any] = {
+            "ok": job.status == "completed",
+            "job_id": job.job_id,
+            "status": job.status,
+            "error": scrub_sensitive_text(job.error, workspace=self.rt.workspace)
+            if job.error
+            else None,
+            "clinical_release_allowed": False,
+        }
+        if res is not None:
+            out.update(
+                {
+                    "run_id": res.run_id,
+                    "plan_id": res.plan_id,
+                    "calibration_status": res.calibration_status,
+                    "evidence_tier": res.evidence_tier,
+                    "execution_receipt_sha256": res.execution_receipt_sha256,
+                    "payload": sanitize_finite_value(res.payload),
+                }
+            )
+        return Response(
+            canonical_json_bytes(out),
+            status_code=200 if job.status in {"completed", "queued", "running"} else 400,
+            media_type="application/json",
+        )
+
+    async def reviews_endpoint(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        try:
+            self.rt.ops.validate_identifier(sid, label="session_id")
+            data = parse_strict_json(await request.body())
+        except (PermissionError, ValueError) as exc:
+            return self._err(400, "INVALID_REQUEST", str(exc))
+        if not isinstance(data, dict):
+            return self._err(400, "INVALID_JSON", "Object payload expected")
+        for req_k in ("aim_id", "run_id", "claim_type", "requested_tier"):
+            if not data.get(req_k):
+                return self._err(400, "MISSING_FIELDS", f"{req_k} required")
+        try:
+            report = self.rt.ops.run_critic_review(
+                session_id=sid,
+                aim_id=str(data["aim_id"]),
+                run_id=str(data["run_id"]),
+                claim_type=data["claim_type"],
+                requested_tier=data["requested_tier"],
+                design_kind=str(data.get("design_kind", "observational")),
+                table_id=str(data["table_id"]) if data.get("table_id") else None,
+                external_table_id=str(data["external_table_id"])
+                if data.get("external_table_id")
+                else None,
+                lodo_table_id=str(data["lodo_table_id"]) if data.get("lodo_table_id") else None,
+                lodo_fits=dict(data["lodo_fits"]) if data.get("lodo_fits") else None,
+                empty_droplet_counts=dict(data["empty_droplet_counts"])
+                if data.get("empty_droplet_counts")
+                else None,
+                library_depths=[float(x) for x in data["library_depths"]]
+                if data.get("library_depths")
+                else None,
+                group_labels=[str(x) for x in data["group_labels"]]
+                if data.get("group_labels")
+                else None,
+                donor_proportions=dict(data["donor_proportions"])
+                if data.get("donor_proportions")
+                else None,
+                null_table_id=str(data["null_table_id"]) if data.get("null_table_id") else None,
+            )
+        except PermissionError as exc:
+            return self._err(403, "REVIEW_DENIED", str(exc))
+        except KeyError as exc:
+            return self._err(404, "NOT_FOUND", str(exc))
+        except Exception as exc:
+            return self._err(400, "REVIEW_FAILED", str(exc))
+        self.rt.push_studio_event(sid, "critic_reviewed", report)
+        return JSONResponse({"ok": True, "review": report, "clinical_release_allowed": False})
 
     async def upload_artifact(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
         sid = request.path_params["session_id"]
+        try:
+            self.rt.ops.validate_identifier(sid, label="session_id")
+        except PermissionError as exc:
+            return self._err(400, "INVALID_SESSION_ID", str(exc))
         content_len = request.headers.get("content-length")
         if content_len and int(content_len) > self.rt.max_upload_bytes:
             return self._err(413, "PAYLOAD_TOO_LARGE", "Upload exceeds size cap")
@@ -414,9 +807,15 @@ class _StudioHandlers:
         except _PayloadTooLargeError:
             return self._err(413, "PAYLOAD_TOO_LARGE", "Upload exceeds size cap")
 
-        raw_name = Path(request.headers.get("x-filename") or "upload.parquet").name
+        raw_name = _sanitize_upload_filename(request.headers.get("x-filename"))
         dest = (self.rt.uploads_dir / f"{uuid.uuid4().hex[:8]}_{raw_name}").resolve()
-        dest.write_bytes(b"".join(chunks))
+        if not dest.is_relative_to(self.rt.uploads_dir.resolve()):
+            return self._err(400, "INVALID_FILENAME", "Upload path escapes upload vault")
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, b"".join(chunks))
+        finally:
+            os.close(fd)
         return self._register_uploaded_file(sid, dest, raw_name, total)
 
     def _register_uploaded_file(
@@ -425,22 +824,39 @@ class _StudioHandlers:
         aid = f"art_{uuid.uuid4().hex[:12]}"
         rel = dest.relative_to(self.rt.workspace).as_posix()
         digest = sha256_bytes(dest.read_bytes())
-        if raw_name.lower().endswith((".h5ad", ".csv", ".tsv", ".parquet")):
-            insp = inspect_expression_artifact(dest)
-            meas_class: str = insp.measurement_class
-            c1 = insp.count_1_verified
-            fmt = insp.format
-            meta: dict[str, Any] = {
-                "n_obs": insp.n_obs,
-                "n_vars": insp.n_vars,
-                "selected_layer": insp.selected_layer,
-            }
+        low = raw_name.lower()
+        if low.endswith((".h5ad", ".csv", ".tsv", ".parquet")):
+            try:
+                insp = inspect_expression_artifact(dest)
+                meas_class: str = insp.measurement_class
+                c1 = insp.count_1_verified
+                fmt = insp.format
+                meta: dict[str, Any] = {
+                    "n_obs": insp.n_obs,
+                    "n_vars": insp.n_vars,
+                    "selected_layer": insp.selected_layer,
+                }
+            except ValueError:
+                # Sample/donor design metadata tables (e.g. design.csv) contain non-numeric columns.
+                if low.endswith((".csv", ".tsv")):
+                    df_meta = read_tabular_file(dest)
+                    meas_class = "metadata_only"
+                    c1 = False
+                    fmt = "tsv" if low.endswith(".tsv") else "csv"
+                    meta = {
+                        "n_rows": int(len(df_meta)),
+                        "columns": [str(c) for c in df_meta.columns],
+                    }
+                else:
+                    meas_class = "derived_result"
+                    c1 = False
+                    fmt = raw_name.rsplit(".", 1)[-1]
+                    meta = {"bytes": total_bytes}
         else:
             meas_class = "derived_result"
             c1 = False
             fmt = raw_name.rsplit(".", 1)[-1] if "." in raw_name else "bin"
             meta = {"bytes": total_bytes}
-        priv = "private" if self.rt.policy.workspace_mode == "private_offline" else "public"
         self.rt.ledger.register_artifact(
             artifact_id=aid,
             session_id=sid,
@@ -450,7 +866,7 @@ class _StudioHandlers:
             measurement_class=meas_class,
             count_1_verified=c1,
             tainted_noncount=not c1,
-            privacy_class=priv,
+            privacy_class="private",
             source_lane="intake",
             metadata=meta,
         )
@@ -472,23 +888,15 @@ class _StudioHandlers:
             return err
         sid = request.path_params["session_id"]
         aid = request.path_params["artifact_id"]
-        with self.rt.ledger.transaction() as conn:
-            row = conn.execute(
-                "SELECT relative_path FROM artifacts WHERE session_id = ? AND artifact_id = ?",
-                (sid, aid),
-            ).fetchone()
-        if row is None:
-            return self._err(404, "NOT_FOUND", "Unknown artifact")
-        path = (self.rt.workspace / str(row["relative_path"])).resolve()
-        low = path.name.lower()
-        if low.endswith((".parquet", ".pq")):
-            table = pq.read_table(path)
-        elif low.endswith(".csv"):
-            table = pa.Table.from_pandas(pd.read_csv(path))
-        elif low.endswith(".tsv"):
-            table = pa.Table.from_pandas(pd.read_csv(path, sep="\t"))
-        else:
+        verified = self._resolve_verified(sid, aid)
+        if isinstance(verified, JSONResponse):
+            return verified
+        path, _ = verified
+        try:
+            df_loaded = read_tabular_file(path)
+        except ValueError:
             return self._err(400, "UNSUPPORTED_TABLE", "Artifact is not tabular")
+        table = pa.Table.from_pandas(df_loaded, preserve_index=False)
 
         want_fmt = request.query_params.get("format", "")
         want_arrow = want_fmt == "arrow" or "application/vnd.apache.arrow.stream" in (
@@ -510,25 +918,27 @@ class _StudioHandlers:
             }
             for cname in ("feature_id", "effect", "p_value", "q_value"):
                 if cname in capped.column_names:
-                    cols_out[cname] = capped[cname].to_pylist()
+                    cols_out[cname] = sanitize_finite_value(capped[cname].to_pylist())
             return Response(canonical_json_bytes(cols_out), media_type="application/json")
 
-        df_view = table.to_pandas()
+        df_view = df_loaded.copy()
         search = (request.query_params.get("search") or "").strip().lower()
         if search and "feature_id" in df_view.columns:
-            df_view = df_view[df_view["feature_id"].astype(str).str.lower().str.contains(search)]
+            df_view = df_view[
+                df_view["feature_id"].astype(str).str.lower().str.contains(search, regex=False)
+            ]
         order_by = request.query_params.get("order_by")
         if order_by and order_by in df_view.columns:
             desc = request.query_params.get("desc", "false").lower() == "true"
             df_view = df_view.sort_values(by=order_by, ascending=not desc, na_position="last")
 
-        offset = max(0, int(request.query_params.get("offset", "0")))
-        limit = max(1, min(200, int(request.query_params.get("limit", "100"))))
-        sliced_rows = (
-            df_view.iloc[offset : offset + limit]
-            .replace({float("nan"): None})
-            .to_dict(orient="records")
-        )
+        try:
+            offset = max(0, int(request.query_params.get("offset", "0")))
+            limit = max(1, min(200, int(request.query_params.get("limit", "100"))))
+        except ValueError:
+            return self._err(400, "INVALID_PAGINATION", "offset and limit must be integers")
+        raw_rows = df_view.iloc[offset : offset + limit].to_dict(orient="records")
+        sliced_rows = sanitize_finite_records([{str(k): v for k, v in r.items()} for r in raw_rows])
         return Response(
             canonical_json_bytes(
                 {
@@ -544,50 +954,164 @@ class _StudioHandlers:
             media_type="application/json",
         )
 
+    async def embedding_stream(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        aid = request.path_params["artifact_id"]
+        verified = self._resolve_verified(sid, aid)
+        if isinstance(verified, JSONResponse):
+            return verified
+        path, _ = verified
+        try:
+            df = read_tabular_file(path)
+            limit = max(1, min(250_000, int(request.query_params.get("limit", "100000"))))
+            x_col, y_col, color_col = _pick_embedding_columns(
+                df,
+                x_override=request.query_params.get("x_col"),
+                y_override=request.query_params.get("y_col"),
+                color_override=request.query_params.get("color_col"),
+            )
+        except ValueError as exc:
+            return self._err(400, "INVALID_EMBEDDING", str(exc))
+
+        total_rows = int(len(df))
+        sliced = df.iloc[:limit]
+        x_vals = pd.to_numeric(sliced[x_col], errors="coerce").to_numpy(dtype=float)
+        y_vals = pd.to_numeric(sliced[y_col], errors="coerce").to_numpy(dtype=float)
+        finite_mask = np.isfinite(x_vals) & np.isfinite(y_vals)
+        x_list = x_vals[finite_mask].tolist()
+        y_list = y_vals[finite_mask].tolist()
+
+        clusters: list[str] = []
+        cluster_codes: list[int] = []
+        if color_col is not None:
+            cats = pd.Categorical(sliced.loc[finite_mask, color_col].astype(str))
+            clusters = [str(c) for c in cats.categories]
+            cluster_codes = [int(c) if int(c) >= 0 else 0 for c in cats.codes]
+        else:
+            clusters = ["all"]
+            cluster_codes = [0] * len(x_list)
+
+        return Response(
+            canonical_json_bytes(
+                {
+                    "ok": True,
+                    "artifact_id": aid,
+                    "total_rows": total_rows,
+                    "returned_rows": len(x_list),
+                    "x_col": x_col,
+                    "y_col": y_col,
+                    "color_col": color_col,
+                    "clusters": clusters,
+                    "x": sanitize_finite_value(x_list),
+                    "y": sanitize_finite_value(y_list),
+                    "cluster_codes": cluster_codes,
+                    "clinical_release_allowed": False,
+                }
+            ),
+            media_type="application/json",
+        )
+
     async def export_figure(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
         sid = request.path_params["session_id"]
-        data = parse_strict_json(await request.body())
-        if not isinstance(data, dict):
-            return self._err(400, "INVALID_JSON", "Object expected")
+        try:
+            self.rt.ops.validate_identifier(sid, label="session_id")
+            data = parse_strict_json(await request.body())
+        except (PermissionError, ValueError) as exc:
+            return self._err(400, "INVALID_REQUEST", str(exc))
+        if not isinstance(data, dict) or not data.get("artifact_id"):
+            return self._err(400, "INVALID_JSON", "Object with artifact_id expected")
         aid = str(data["artifact_id"])
         fmt: ExportFormat = data.get("format", "svg")
         if fmt not in {"svg", "pdf", "png"}:
             return self._err(400, "BAD_FORMAT", "format must be svg, pdf, or png")
+        chart_raw = str(data.get("chart_type", "volcano"))
+        if chart_raw not in {
+            "volcano",
+            "ma",
+            "violin_kde",
+            "umap_scatter",
+            "spatial_scatter",
+            "dotplot",
+            "heatmap",
+            "forest_ci",
+        }:
+            return self._err(400, "BAD_CHART_TYPE", "Unsupported chart_type")
+        chart_type: ChartType = chart_raw  # type: ignore[assignment]
+
+        verified = self._resolve_verified(sid, aid)
+        if isinstance(verified, JSONResponse):
+            return verified
+        src, expected_sha = verified
+        df = read_tabular_file(src)
         with self.rt.ledger.transaction() as conn:
-            row = conn.execute(
-                "SELECT relative_path FROM artifacts WHERE session_id = ? AND artifact_id = ?",
+            arow = conn.execute(
+                "SELECT metadata_json FROM artifacts WHERE session_id = ? AND artifact_id = ?",
                 (sid, aid),
             ).fetchone()
-        if row is None:
-            return self._err(404, "NOT_FOUND", "Unknown artifact")
-        src = (self.rt.workspace / str(row["relative_path"])).resolve()
+        art_meta: dict[str, Any] = {}
+        if arow is not None and arow["metadata_json"]:
+            parsed_meta = parse_strict_json(str(arow["metadata_json"]))
+            if isinstance(parsed_meta, dict):
+                art_meta = parsed_meta
+
+        # Epistemic headers MUST be derived from verified ledger records, never request payload.
+        header = self.rt.ops.derive_plot_epistemic_header(
+            session_id=sid,
+            aim_id=str(data["aim_id"]) if data.get("aim_id") else None,
+            run_id=str(data["run_id"]) if data.get("run_id") else None,
+            df=df,
+            artifact_metadata=art_meta,
+        )
+        plot_id = f"plt_{uuid.uuid4().hex[:10]}"
         spec = PlotSpecV2(
-            plot_id=f"plt-{uuid.uuid4().hex[:10]}",
-            chart_type=data.get("chart_type", "volcano"),
+            plot_id=plot_id,
+            chart_type=chart_type,
             title=str(data.get("title") or "Studio Export"),
-            data_artifact_sha256=sha256_file(src),
-            x_field=str(data.get("x_field") or "effect"),
-            y_field=str(data.get("y_field") or "q_value"),
-            feature_field=str(data.get("feature_field") or "feature_id"),
-            epistemic_header=EpistemicPlotHeader(
-                evidence_level=data.get("evidence_level", "L2"),
-                epistemic_status=data.get("epistemic_status", "confirmatory"),
-                biological_unit_count=int(data.get("biological_unit_count", 6)),
-                observation_count=int(data.get("observation_count", 10)),
-                tested_universe_size=int(data.get("tested_universe_size", 10)),
-            ),
+            data_artifact_sha256=expected_sha,
+            x_field=str(data["x_field"]) if data.get("x_field") else None,
+            y_field=str(data["y_field"]) if data.get("y_field") else None,
+            feature_field=str(data["feature_field"]) if data.get("feature_field") else None,
+            group_field=str(data["group_field"]) if data.get("group_field") else None,
+            color_field=str(data["color_field"]) if data.get("color_field") else None,
+            epistemic_header=header,
         )
         out_path = self.rt.exports_dir / f"{spec.plot_id}.{fmt}"
-        exp = export_publication_figure(spec, output_path=out_path, fmt=fmt, data=src, dpi=300)
+        exp = export_publication_figure(
+            spec,
+            output_path=out_path,
+            fmt=fmt,
+            data=src,
+            dpi=300,
+            verify_data_sha256=True,
+        )
+        self.rt.ops.register_derived_artifact(
+            artifact_id=plot_id,
+            session_id=sid,
+            path=out_path,
+            fmt=fmt,
+            source_lane="export",
+            measurement_class="plot_spec",
+            metadata={
+                "source_artifact_id": aid,
+                "chart_type": chart_type,
+                "evidence_level": header.evidence_level,
+                "epistemic_status": header.epistemic_status,
+            },
+        )
         self.rt.push_studio_event(sid, "figure_exported", {"plot_id": spec.plot_id, "format": fmt})
         return JSONResponse(
             {
                 "ok": True,
+                "artifact_id": plot_id,
                 "plot_id": spec.plot_id,
                 "output_path": out_path.relative_to(self.rt.workspace).as_posix(),
                 "figure_sha256": exp["figure_sha256"],
+                "provenance_sha256": exp["provenance_sha256"],
+                "epistemic_header": header.model_dump(mode="json"),
                 "clinical_release_allowed": False,
             }
         )
@@ -635,8 +1159,21 @@ def create_studio_app(
         Route("/api/sessions", h.sessions_endpoint, methods=["GET", "POST"]),
         Route("/api/sessions/{session_id}", h.session_detail, methods=["GET"]),
         Route("/api/sessions/{session_id}/aims", h.aims_endpoint, methods=["POST"]),
+        Route(
+            "/api/sessions/{session_id}/aims/{aim_id}/transition",
+            h.aim_transition_endpoint,
+            methods=["POST"],
+        ),
+        Route("/api/sessions/{session_id}/plans", h.plans_endpoint, methods=["POST"]),
+        Route("/api/sessions/{session_id}/runs", h.runs_endpoint, methods=["POST"]),
+        Route("/api/sessions/{session_id}/reviews", h.reviews_endpoint, methods=["POST"]),
         Route("/api/sessions/{session_id}/upload", h.upload_artifact, methods=["POST"]),
         Route("/api/sessions/{session_id}/table/{artifact_id}", h.table_stream, methods=["GET"]),
+        Route(
+            "/api/sessions/{session_id}/embedding/{artifact_id}",
+            h.embedding_stream,
+            methods=["GET"],
+        ),
         Route("/api/sessions/{session_id}/export", h.export_figure, methods=["POST"]),
         Route("/api/sessions/{session_id}/events", h.sse_events, methods=["GET"]),
     ]
@@ -644,7 +1181,14 @@ def create_studio_app(
     if assets_dir.exists():
         routes.append(Mount("/assets", app=StaticFiles(directory=str(assets_dir)), name="assets"))
 
-    app = Starlette(routes=routes)
+    @asynccontextmanager
+    async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            runtime.close()
+
+    app = Starlette(routes=routes, lifespan=_lifespan)
     app.add_middleware(_LoopbackSecurityMiddleware)
     return app
 
@@ -656,7 +1200,7 @@ def serve_studio(
     port: int = 8765,
 ) -> None:
     """Launch Companion Research Studio strictly bound to loopback interface."""
-    if host not in {"127.0.0.1", "localhost", "::1"}:
+    if host not in _LOOPBACK_HOSTS:
         raise ValueError("Companion Research Studio can ONLY bind loopback addresses")
     runtime = StudioRuntime(workspace=workspace)
     origin = f"http://{host}:{port}"
@@ -674,4 +1218,7 @@ def serve_studio(
     )
     sys.stdout.flush()
     app = create_studio_app(runtime)
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+    try:
+        uvicorn.run(app, host=host, port=port, log_level="warning")
+    finally:
+        runtime.close()

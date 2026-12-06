@@ -38,11 +38,14 @@ def run_matrix_audit(
     total_entries = max(1, store.n_obs * store.n_vars)
     zero_fraction = 1.0 - (nnz_total / total_entries)
 
-    meta_df = (
-        pd.read_csv(metadata_path, sep="\t" if metadata_path.name.lower().endswith(".tsv") else ",")
-        if metadata_path is not None
-        else store.obs_frame
-    )
+    if metadata_path is None:
+        meta_df = store.obs_frame
+    elif metadata_path.name.lower().endswith((".parquet", ".pq")):
+        meta_df = pd.read_parquet(metadata_path)
+    else:
+        meta_df = pd.read_csv(
+            metadata_path, sep="\t" if metadata_path.name.lower().endswith(".tsv") else ","
+        )
     answerability: dict[str, Any] | None = None
     units_summary: dict[str, Any] = {}
     if target_column in meta_df.columns:

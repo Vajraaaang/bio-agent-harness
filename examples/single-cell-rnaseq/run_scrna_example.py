@@ -74,8 +74,9 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                         {
                             "session_id": "sc-ex",
                             "kernel_id": "scrna_pseudobulk_dreamlet",
-                            "purpose": "confirmatory",
+                            "purpose": "exploratory",
                             "design_regime": "two_arm_donor_pseudobulk",
+                            "operator_acknowledged_l1": True,
                             "parameters": {
                                 "expression": "data/pbmc.h5ad",
                                 "condition_column": "arm",

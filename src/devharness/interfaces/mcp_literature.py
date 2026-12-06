@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus, urlparse
 
@@ -24,13 +25,20 @@ ALLOWED_LITERATURE_HOSTS: frozenset[str] = frozenset(
 HttpGetter = Callable[[str, float], tuple[int, bytes]]
 
 
+MAX_LITERATURE_BYTES = 524_288
+
+
 def _default_http_get(url: str, timeout: float) -> tuple[int, bytes]:
     parsed = urlparse(url)
     if parsed.scheme != "https" or parsed.netloc.lower() not in ALLOWED_LITERATURE_HOSTS:
         raise PermissionError(f"Blocked non-allowlisted literature URL: {parsed.netloc}")
     with httpx.Client(timeout=timeout, follow_redirects=False) as client:
         resp = client.get(url, headers={"Accept": "application/json"})
-        return int(resp.status_code), resp.content[:65536]
+        if len(resp.content) > MAX_LITERATURE_BYTES:
+            raise RuntimeError(
+                f"Literature response exceeds bounded {MAX_LITERATURE_BYTES} byte limit"
+            )
+        return int(resp.status_code), resp.content
 
 
 def search_public_literature(
@@ -39,6 +47,8 @@ def search_public_literature(
     workspace_mode: WorkspaceMode,
     provider: str = "europepmc",
     max_results: int = 5,
+    workspace: Path | None = None,
+    private_identifiers: Sequence[str] = (),
     http_get: HttpGetter | None = None,
 ) -> dict[str, Any]:
     """Query an allowlisted public literature API after failing closed in private_offline."""
@@ -47,10 +57,11 @@ def search_public_literature(
             "Literature broker is disabled in 'private_offline' workspaces to prevent egress"
         )
     scrubbed_query = (
-        scrub_sensitive_text(query)
+        scrub_sensitive_text(query, workspace=workspace, private_identifiers=private_identifiers)
         .replace("[REDACTED_PII]", "")
         .replace("[REDACTED_UNIT]", "")
         .replace("[REDACTED_PATH]", "")
+        .replace("[REDACTED_SECRET]", "")
         .strip()
     )
     if not scrubbed_query:
@@ -61,10 +72,13 @@ def search_public_literature(
     if provider == "europepmc":
         url = (
             "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-            f"?query={encoded}&format=json&pageSize={limit}"
+            f"?query={encoded}&format=json&resultType=lite&pageSize={limit}"
         )
     elif provider == "openalex":
-        url = f"https://api.openalex.org/works?search={encoded}&per-page={limit}"
+        url = (
+            f"https://api.openalex.org/works?search={encoded}"
+            f"&select=id,title,doi,publication_year&per-page={limit}"
+        )
     else:
         raise ValueError(f"Unsupported literature provider: {provider!r}")
 
@@ -77,6 +91,8 @@ def search_public_literature(
     if status_code != 200:
         raise RuntimeError(f"Literature provider returned HTTP {status_code}")
 
+    if len(body) > MAX_LITERATURE_BYTES:
+        raise RuntimeError(f"Literature response exceeds bounded {MAX_LITERATURE_BYTES} byte limit")
     payload = parse_strict_json(body)
     items: list[dict[str, str]] = []
     if provider == "europepmc" and isinstance(payload, dict):

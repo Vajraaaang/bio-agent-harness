@@ -115,7 +115,12 @@ class PlotSpecV2(FrozenContract):
     def validate_contents(self) -> PlotSpecV2:
         if self.inline_rows:
             check_finite_json_value([dict(r) for r in self.inline_rows])
-        if self.chart_type == "violin_kde" and not self.kde_profiles and not self.inline_rows:
+        if (
+            self.chart_type == "violin_kde"
+            and self.data_format == "inline_table"
+            and not self.kde_profiles
+            and not self.inline_rows
+        ):
             raise ValueError("violin_kde requires kde_profiles or data rows")
         return self
 

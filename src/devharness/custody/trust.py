@@ -5,9 +5,12 @@ from __future__ import annotations
 import base64
 import binascii
 import hashlib
+import os
 import secrets
+import stat
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal
 
 from cryptography.exceptions import InvalidSignature
@@ -29,12 +32,23 @@ from devharness.custody.canonical import (
     FrozenContract,
     NonemptyText,
     canonical_json_bytes,
+    parse_strict_json,
     sha256_bytes,
+    sha256_json,
     utc_now,
+)
+from devharness.custody.fs import (
+    DIR_FLAGS,
+    FILE_FLAGS,
+    canonical_workspace_path,
+    write_file_atomic,
 )
 
 _IDENTITY = b"\x01" + bytes(31)
 _ORDER_MINUS_ONE = (2**252 + 27742317777372353535851937790883648493 - 1).to_bytes(32, "little")
+MAX_APPROVAL_TTL_SECONDS = 86_400
+TRUST_DIRNAME = ".devharness-trust"
+TRUST_FILENAME = "signers.json"
 
 SignerRole = Literal["author", "reviewer", "operator", "calibrator"]
 
@@ -159,6 +173,8 @@ class ApprovalPayload(FrozenContract):
     def chronological_validity(self) -> ApprovalPayload:
         if self.expires_at <= self.issued_at:
             raise ValueError("Approval expiry must be after issue time")
+        if (self.expires_at - self.issued_at).total_seconds() > MAX_APPROVAL_TTL_SECONDS:
+            raise ValueError(f"Approval TTL cannot exceed {MAX_APPROVAL_TTL_SECONDS} seconds")
         return self
 
     def canonical_bytes(self) -> bytes:
@@ -191,6 +207,8 @@ def build_approval_payload(
     now: datetime | None = None,
 ) -> ApprovalPayload:
     """Construct a fresh ApprovalPayload for signing."""
+    if ttl_seconds <= 0 or ttl_seconds > MAX_APPROVAL_TTL_SECONDS:
+        raise ValueError(f"Approval TTL must be in (0, {MAX_APPROVAL_TTL_SECONDS}]")
     issued = ensure_aware_utc(now or utc_now())
     return ApprovalPayload(
         plan_sha256=plan_sha256,
@@ -242,6 +260,7 @@ def verify_approval(
     approval: SignedApproval | Mapping[str, Any],
     signers: Sequence[TrustedSigner | Mapping[str, Any]] | Mapping[str, Any],
     allowed_roles: set[SignerRole] | None = None,
+    expected_revision: int | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Verify a single Ed25519 approval against a trusted signer registry."""
@@ -259,6 +278,10 @@ def verify_approval(
         session_id,
     ):
         raise ValueError("Approval does not bind the target plan")
+    if expected_revision is not None and payload.revision != expected_revision:
+        raise ValueError(
+            f"Approval revision {payload.revision} != expected session revision {expected_revision}"
+        )
     if payload.issued_at > verified_at or payload.expires_at <= verified_at:
         raise ValueError("Approval is expired or issued in the future")
     if payload.key_id not in registry:
@@ -278,6 +301,7 @@ def verify_approval(
         "plan_id": payload.plan_id,
         "session_id": payload.session_id,
         "revision": payload.revision,
+        "nonce": payload.nonce,
         "key_id": payload.key_id,
         "signer_id": payload.signer_id,
         "role": payload.role,
@@ -296,11 +320,15 @@ def verify_dual_approvals(
     approvals: Sequence[SignedApproval | Mapping[str, Any]],
     signers: Sequence[TrustedSigner | Mapping[str, Any]] | Mapping[str, Any],
     required_roles: tuple[SignerRole, SignerRole] = ("author", "reviewer"),
+    acceptable_role_pairs: tuple[tuple[SignerRole, SignerRole], ...] | None = None,
+    expected_revision: int | None = None,
     now: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Verify two distinct-subject, distinct-key Ed25519 approvals covering required_roles."""
     if len(approvals) != 2:
         raise ValueError("Exactly two signed approvals are required")
+    pairs = acceptable_role_pairs or (required_roles,)
+    all_roles: set[SignerRole] = {r for pair in pairs for r in pair}
     receipts = [
         verify_approval(
             plan_sha256=plan_sha256,
@@ -308,7 +336,8 @@ def verify_dual_approvals(
             session_id=session_id,
             approval=item,
             signers=signers,
-            allowed_roles=set(required_roles),
+            allowed_roles=all_roles,
+            expected_revision=expected_revision,
             now=now,
         )
         for item in approvals
@@ -317,9 +346,113 @@ def verify_dual_approvals(
         raise ValueError("Dual approval requires distinct signer subjects")
     if receipts[0]["public_key_sha256"] == receipts[1]["public_key_sha256"]:
         raise ValueError("Dual approval requires distinct Ed25519 public keys")
-    if {receipts[0]["role"], receipts[1]["role"]} != set(required_roles):
-        raise ValueError(f"Dual approval requires roles {required_roles}")
+    if receipts[0]["nonce"] == receipts[1]["nonce"]:
+        raise ValueError("Dual approval nonces must be distinct")
+    seen_roles = {receipts[0]["role"], receipts[1]["role"]}
+    if not any(seen_roles == set(pair) for pair in pairs):
+        raise ValueError(f"Dual approval requires one of role pairs {pairs}")
     return receipts
+
+
+class TrustStore(FrozenContract):
+    """Operator-managed persistent Ed25519 trusted signer registry."""
+
+    schema_version: Literal["devharness.trust-store/2"] = "devharness.trust-store/2"
+    signers: tuple[TrustedSigner, ...]
+    store_sha256: Digest
+
+
+def _trust_store_digest(signers: Sequence[TrustedSigner]) -> str:
+    return sha256_json(
+        {
+            "schema_version": "devharness.trust-store/2",
+            "signers": [s.model_dump(mode="json") for s in signers],
+        }
+    )
+
+
+def init_trust_store(
+    workspace: Path,
+    signers: Sequence[TrustedSigner],
+    *,
+    overwrite: bool = False,
+) -> TrustStore:
+    """Persist an operator-managed owner-only Ed25519 trust store outside MCP write paths."""
+    root = canonical_workspace_path(workspace)
+    _ = _index_registry(signers)
+    ordered = tuple(sorted(signers, key=lambda s: s.key_id))
+    store = TrustStore(signers=ordered, store_sha256=_trust_store_digest(ordered))
+    trust_dir = root / TRUST_DIRNAME
+    trust_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    parent_fd = os.open(root, DIR_FLAGS)
+    try:
+        dir_fd = os.open(TRUST_DIRNAME, DIR_FLAGS, dir_fd=parent_fd)
+        try:
+            target = trust_dir / TRUST_FILENAME
+            if (target.exists() or target.is_symlink()) and not overwrite:
+                raise PermissionError("Trust store already exists; use add_trusted_signer")
+            if target.exists() and not target.is_symlink():
+                os.chmod(target, 0o600)
+            write_file_atomic(
+                dir_fd,
+                TRUST_FILENAME,
+                canonical_json_bytes(store.model_dump(mode="json")),
+                mode=0o600,
+            )
+            os.chmod(target, 0o400)
+        finally:
+            os.close(dir_fd)
+    finally:
+        os.close(parent_fd)
+    return store
+
+
+def add_trusted_signer(workspace: Path, signer: TrustedSigner) -> TrustStore:
+    """Register an additional trusted operator/author/reviewer signer via operator CLI."""
+    existing = load_trust_store(workspace, required=False)
+    merged = list(existing.values()) + [signer]
+    return init_trust_store(workspace, merged, overwrite=True)
+
+
+def load_trust_store(workspace: Path, *, required: bool = True) -> dict[str, TrustedSigner]:
+    """Load and cryptographically validate the persistent workspace Ed25519 trust store."""
+    root = canonical_workspace_path(workspace)
+    trust_path = root / TRUST_DIRNAME / TRUST_FILENAME
+    if not trust_path.exists():
+        if required:
+            raise PermissionError(
+                "Workspace Ed25519 trust store missing; run 'devharness approve trust-add'"
+            )
+        return {}
+    parent_fd = os.open(root, DIR_FLAGS)
+    try:
+        tdir_fd = os.open(TRUST_DIRNAME, DIR_FLAGS, dir_fd=parent_fd)
+        try:
+            dir_info = os.fstat(tdir_fd)
+            if dir_info.st_uid != os.getuid() or (stat.S_IMODE(dir_info.st_mode) & 0o077) != 0:
+                raise PermissionError("Trust store directory must be owner-only")
+            fd = os.open(TRUST_FILENAME, FILE_FLAGS | os.O_RDONLY, dir_fd=tdir_fd)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if (
+                    info.st_uid != os.getuid()
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or (stat.S_IMODE(info.st_mode) & 0o077) != 0
+                ):
+                    raise PermissionError("Trust store file must be owner-only regular non-symlink")
+                raw = stream.read(131_073)
+        finally:
+            os.close(tdir_fd)
+    finally:
+        os.close(parent_fd)
+    if len(raw) > 131_072:
+        raise ValueError("Trust store exceeds maximum size")
+    store = TrustStore.model_validate(parse_strict_json(raw))
+    if store.store_sha256 != _trust_store_digest(store.signers):
+        raise PermissionError("Trust store digest mismatch")
+    indexed = _index_registry(store.signers)
+    return {kid: entry[0] for kid, entry in indexed.items()}
 
 
 def sign_detached(payload: Mapping[str, Any], private_key_pem: str) -> str:

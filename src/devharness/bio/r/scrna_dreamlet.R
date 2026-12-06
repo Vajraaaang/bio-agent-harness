@@ -1,6 +1,7 @@
 # Fixed B1 scRNA pseudobulk driver: separation-safe QL F-test, preserved lib.sizes, studentized rank_fit.
-run_b1 <- function(root, driver_dir) {
+run_b1 <- function(root, driver_dir, primary_only = NULL) {
 cfg <- jsonlite::read_json(file.path(root, "config.json"), simplifyVector = TRUE)
+if (is.null(primary_only)) primary_only <- isTRUE(cfg$primary_only)
 meta <- read.csv(file.path(root, "metadata.csv"), stringsAsFactors = FALSE)
 genes <- arrow::read_parquet(file.path(root, "genes.parquet"))$gene
 rownames(meta) <- meta$profile
@@ -109,8 +110,11 @@ rank_fit <- function(y, design) {
     t_obs <- abs(obs_score) / sqrt(rss_obs / df_res)
     exceed <- numeric(length(t_obs))
     for (i in seq_len(999L)) {
-        perm_score <- drop(residuals[, sample.int(ncol(ranks))] %*% target)
-        rss_perm <- pmax(1e-12, rowSums(residuals^2) - (perm_score^2) / t_norm)
+        perm_ix <- sample.int(ncol(ranks))
+        perm_resid <- residuals[, perm_ix, drop = FALSE]
+        resid_star <- t(qr.resid(qr(X0), t(perm_resid)))
+        perm_score <- drop(perm_resid %*% target)
+        rss_perm <- pmax(1e-12, rowSums(resid_star^2) - (perm_score^2) / t_norm)
         t_perm <- abs(perm_score) / sqrt(rss_perm / df_res)
         exceed <- exceed + (t_perm >= t_obs - 1e-10)
     }

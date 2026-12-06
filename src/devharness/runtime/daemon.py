@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
+import fcntl
 import hmac
 import os
+import stat
 import sys
 import uuid
 from pathlib import Path
 from typing import IO, Any, Literal
 
+from pydantic import Field
+
 from devharness.custody.canonical import (
     FrozenContract,
-    NonemptyText,
     canonical_json_bytes,
     parse_strict_json,
-    sha256_json,
     utc_now_iso,
 )
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.fs import (
+    DIR_FLAGS,
     canonical_workspace_path,
     read_file_bounded,
     state_directory,
@@ -40,7 +43,7 @@ class DaemonStartupConfig(FrozenContract):
     """Startup configuration parsed exclusively from stdin/pipe (never CLI argv)."""
 
     mode: DaemonMode
-    session_secret: NonemptyText
+    session_secret: str = Field(min_length=32, max_length=256)
     handoff_ttl_seconds: float = 30.0
 
 
@@ -85,8 +88,34 @@ class WorkspaceDaemon:
             raise ValueError("Startup config mode does not match requested daemon mode")
         self.mode = mode
         self._session_secret = startup_config.session_secret
+        self._lock_fd: int | None = None
 
         with state_directory(self.workspace, create=True) as state_fd:
+            fd = os.open(
+                "mode.lock",
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+                dir_fd=state_fd,
+            )
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+                os.close(fd)
+                raise PermissionError("Daemon mode lockfile must be owner regular file")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                os.close(fd)
+                active = "unknown"
+                if (self.workspace / ".devharness-daemon" / "mode.json").exists():
+                    existing = parse_strict_json(
+                        read_file_bounded(state_fd, "mode.json", limit=16384)
+                    )
+                    if isinstance(existing, dict):
+                        active = str(existing.get("mode") or "active")
+                raise PermissionError(
+                    f"Daemon mode lock conflict: active {active!r} vs {self.mode!r}"
+                ) from exc
+            self._lock_fd = fd
             lock_data = canonical_json_bytes(
                 {
                     "schema_version": "devharness.daemon_state/2",
@@ -97,17 +126,35 @@ class WorkspaceDaemon:
                     "started_at": utc_now_iso(),
                 }
             )
-            if (self.workspace / ".devharness-daemon" / "mode.json").exists():
-                existing = parse_strict_json(read_file_bounded(state_fd, "mode.json", limit=16384))
-                if isinstance(existing, dict) and existing.get("mode") not in {None, self.mode}:
-                    active = existing.get("mode")
-                    raise PermissionError(
-                        f"Daemon mode lock conflict: active {active!r} vs {self.mode!r}"
-                    )
             write_file_atomic(state_fd, "mode.json", lock_data, mode=0o600)
 
-        self.ledger = CustodyLedger(self.workspace / ".devharness-daemon" / "devharness.sqlite3")
+        self.ledger = CustodyLedger(
+            self.workspace / ".devharness-daemon" / "devharness.sqlite3",
+            workspace_mode=self.policy.workspace_mode,
+        )
         self.dag = ExecutionDAG(self.workspace / ".devharness-daemon" / "dag")
+
+    def close(self) -> None:
+        """Release the exclusive daemon mode lock cleanly."""
+        if self._lock_fd is not None:
+            try:
+                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
+            try:
+                with state_directory(self.workspace, create=False) as state_fd:
+                    try:
+                        os.unlink("mode.json", dir_fd=state_fd)
+                    except FileNotFoundError:
+                        pass
+            except (FileNotFoundError, PermissionError):
+                pass
+            _ = DIR_FLAGS
 
     def verify_session_secret(self, candidate: str) -> bool:
         """Constant-time check of the stdin-supplied daemon startup secret."""
@@ -166,8 +213,9 @@ class WorkspaceDaemon:
                 )
                 conn.execute(
                     "INSERT INTO approvals (approval_id, plan_id, plan_sha256, role, key_id, "
-                    "signer_id, public_key_sha256, signature, payload_json, "
-                    "verified_at, event_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "signer_id, public_key_sha256, nonce, approval_sha256, signature, "
+                    "payload_json, verified_at, event_seq) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         approval_id,
                         plan_id,
@@ -176,6 +224,8 @@ class WorkspaceDaemon:
                         receipt["key_id"],
                         receipt["signer_id"],
                         receipt["public_key_sha256"],
+                        receipt["nonce"],
+                        receipt["approval_sha256"],
                         receipt["signature"],
                         receipt["payload_json"],
                         now,
@@ -194,7 +244,7 @@ class WorkspaceDaemon:
         return {
             "approval_ids": approval_ids,
             "plan_id": plan_id,
-            "plan_sha256": sha256_json({"plan_sha256": plan_sha256}),
+            "plan_sha256": plan_sha256,
             "verified_at": now,
             "clinical_release_allowed": False,
         }

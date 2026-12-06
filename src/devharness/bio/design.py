@@ -3,16 +3,17 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from fractions import Fraction
-from itertools import combinations
+from itertools import combinations, product
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
-from patsy import dmatrix
 
 from devharness.bio.storage import ChunkedExpressionStore
 
@@ -83,6 +84,215 @@ def design_matrix_diagnostics(
         "condition_number_validated": bool(valid),
         "condition_number_limit": float(condition_number_limit),
     }
+
+
+_CATEGORICAL_RE = re.compile(
+    r"^C\(\s*([A-Za-z_][A-Za-z0-9_.-]*)\s*"
+    r"(?:,\s*Treatment\(\s*reference\s*=\s*(['\"])([^'\"]+)\2\s*\))?\s*\)$"
+)
+_BARE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]*$")
+
+
+@dataclass(frozen=True)
+class _FormulaFactor:
+    column: str
+    categorical: bool = False
+    reference: str | None = None
+
+
+def _split_top_level(expr: str, seps: set[str]) -> list[tuple[str, str]]:
+    """Split formula RHS by top-level operators outside parens and quotes."""
+    parts: list[tuple[str, str]] = []
+    buf: list[str] = []
+    depth = 0
+    quote: str | None = None
+    last_op = "+"
+    for ch in expr:
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            buf.append(ch)
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError("Unsafe or unsupported formula syntax: unmatched ')'")
+            buf.append(ch)
+        elif depth == 0 and ch in seps:
+            token = "".join(buf).strip()
+            if not token:
+                raise ValueError("Unsafe or unsupported formula syntax: empty term")
+            parts.append((last_op, token))
+            buf.clear()
+            last_op = ch
+        else:
+            buf.append(ch)
+    if depth != 0 or quote is not None:
+        raise ValueError("Unsafe or unsupported formula syntax: unclosed group or quote")
+    tail = "".join(buf).strip()
+    if not tail:
+        raise ValueError("Unsafe or unsupported formula syntax: trailing operator")
+    parts.append((last_op, tail))
+    return parts
+
+
+def _parse_single_factor(token: str, columns: set[str]) -> _FormulaFactor:
+    m = _CATEGORICAL_RE.fullmatch(token.strip())
+    if m is not None:
+        col, _, ref = m.groups()
+        if col not in columns:
+            raise KeyError(f"Formula references unknown column '{col}'")
+        return _FormulaFactor(column=col, categorical=True, reference=ref)
+    if _BARE_IDENT_RE.fullmatch(token.strip()):
+        col = token.strip()
+        if col not in columns:
+            raise KeyError(f"Formula references unknown column '{col}'")
+        return _FormulaFactor(column=col, categorical=False, reference=None)
+    raise ValueError(f"Unsafe or unsupported formula token: {token!r}")
+
+
+def _expand_term_factors(term: str, col_set: set[str]) -> list[tuple[_FormulaFactor, ...]]:
+    star_parts = _split_top_level(term, {"*"})
+    factor_groups = [
+        tuple(_parse_single_factor(tok, col_set) for _, tok in _split_top_level(sp, {":"}))
+        for _, sp in star_parts
+    ]
+    expanded: list[tuple[_FormulaFactor, ...]] = []
+    n_grp = len(factor_groups)
+    for r in range(1, n_grp + 1):
+        for combo in combinations(range(n_grp), r):
+            expanded.append(tuple(f for idx in combo for f in factor_groups[idx]))
+    return expanded
+
+
+def parse_safe_formula(
+    formula: str,
+    columns: Sequence[str],
+) -> tuple[bool, list[tuple[_FormulaFactor, ...]]]:
+    """Parse a strict non-eval R-style RHS formula into intercept flag and interaction terms."""
+    if not isinstance(formula, str) or len(formula) > 2048:
+        raise ValueError("Formula must be a concise string")
+    text = formula.strip()
+    if "~" in text:
+        lhs, rhs = text.split("~", 1)
+        if lhs.strip() or "~" in rhs:
+            raise ValueError("Only single right-hand-side formulas ('~ ...') are allowed")
+        text = rhs.strip()
+    if not text:
+        return True, []
+
+    col_set = {str(c) for c in columns}
+    has_intercept = True
+    seen_terms: list[tuple[_FormulaFactor, ...]] = []
+    seen_keys: set[tuple[str, ...]] = set()
+
+    for op, raw_term in _split_top_level(text, {"+", "-"}):
+        term = raw_term.strip()
+        if op == "-":
+            if term != "1":
+                raise ValueError(f"Unsupported subtraction term '- {term}' in formula")
+            has_intercept = False
+            continue
+        if term in {"0", "1"}:
+            has_intercept = term == "1"
+            continue
+        for merged in _expand_term_factors(term, col_set):
+            key = tuple(f.column for f in merged)
+            if key not in seen_keys:
+                seen_keys.add(key)
+                seen_terms.append(merged)
+    return has_intercept, seen_terms
+
+
+def extract_formula_columns(formula: str, columns: Sequence[str]) -> set[str]:
+    """Return the set of metadata column names referenced by a safe formula."""
+    _, terms = parse_safe_formula(formula, columns)
+    return {factor.column for term in terms for factor in term}
+
+
+def _encode_factor_columns(
+    series: pd.Series,
+    factor: _FormulaFactor,
+    *,
+    drop_reference: bool,
+) -> list[tuple[str, np.ndarray]]:
+    is_cat = (
+        factor.categorical
+        or pd.api.types.is_bool_dtype(series)
+        or isinstance(series.dtype, pd.CategoricalDtype)
+        or not pd.api.types.is_numeric_dtype(series)
+    )
+    if not is_cat:
+        vals = pd.to_numeric(series, errors="raise").to_numpy(dtype=float)
+        if not np.isfinite(vals).all():
+            raise ValueError(f"Numeric covariate '{factor.column}' contains non-finite entries")
+        return [(factor.column, vals)]
+
+    raw_str = series.astype(str).tolist()
+    levels = sorted(set(raw_str))
+    if not levels:
+        raise ValueError(f"Categorical covariate '{factor.column}' is empty")
+    ref = factor.reference
+    if ref is not None:
+        if ref not in levels:
+            raise ValueError(f"Reference level {ref!r} absent from column '{factor.column}'")
+        ordered = [ref] + [lvl for lvl in levels if lvl != ref]
+    else:
+        ordered = levels
+    emitted = ordered[1:] if drop_reference else ordered
+    prefix = f"C({factor.column})" if factor.categorical else factor.column
+    tag = "T." if drop_reference else ""
+    out: list[tuple[str, np.ndarray]] = []
+    arr = np.asarray(raw_str, dtype=object)
+    for lvl in emitted:
+        out.append((f"{prefix}[{tag}{lvl}]", (arr == lvl).astype(float)))
+    return out
+
+
+def build_design_matrix(formula: str, df: pd.DataFrame) -> pd.DataFrame:
+    """Safely construct a finite design DataFrame without eval() or Patsy dmatrix()."""
+    if df.empty:
+        raise ValueError("Metadata DataFrame cannot be empty")
+    cols = [str(c) for c in df.columns]
+    has_intercept, terms = parse_safe_formula(formula, cols)
+    out_cols: dict[str, np.ndarray] = {}
+    if has_intercept:
+        out_cols["Intercept"] = np.ones(len(df), dtype=float)
+
+    first_cat_full_rank = not has_intercept
+    for term in terms:
+        if len(term) == 1:
+            encoded = _encode_factor_columns(
+                df[term[0].column],
+                term[0],
+                drop_reference=not first_cat_full_rank,
+            )
+            if (
+                encoded
+                and first_cat_full_rank
+                and (term[0].categorical or not pd.api.types.is_numeric_dtype(df[term[0].column]))
+            ):
+                first_cat_full_rank = False
+            for name, vec in encoded:
+                out_cols[name] = vec
+        else:
+            blocks = [_encode_factor_columns(df[f.column], f, drop_reference=True) for f in term]
+            for prod_items in product(*blocks):
+                name = ":".join(item[0] for item in prod_items)
+                vec = prod_items[0][1].copy()
+                for _, next_vec in prod_items[1:]:
+                    vec = vec * next_vec
+                out_cols[name] = vec
+
+    if not out_cols:
+        raise ValueError("Design formula produced zero columns")
+    return pd.DataFrame(out_cols, index=df.index)
 
 
 def require_design_condition(
@@ -167,6 +377,48 @@ def extract_biological_units(
     return raw_vals, col
 
 
+def _collapse_constant_units(
+    df: pd.DataFrame, units: list[str], model_cols: Sequence[str]
+) -> pd.DataFrame:
+    if len(set(units)) >= len(df) or not model_cols:
+        return df
+    tagged = df.copy()
+    tagged["_unit_tmp"] = units
+    max_nunique = int(
+        tagged.groupby("_unit_tmp", sort=False)[list(model_cols)].nunique(dropna=False).max().max()
+    )
+    if max_nunique <= 1:
+        return tagged.groupby("_unit_tmp", sort=False, as_index=False).first()
+    return df
+
+
+def _target_alias_witness(design_df: pd.DataFrame, target_column: str) -> dict[str, Any] | None:
+    mat = np.asarray(design_df, dtype=float)
+    if mat.shape[1] < 2:
+        return None
+    prefixes = (f"{target_column}[", f"C({target_column})[")
+    target_idx = next(
+        (
+            i
+            for i, c in enumerate(design_df.columns)
+            if c == target_column or c.startswith(prefixes)
+        ),
+        mat.shape[1] - 1,
+    )
+    nuis = [[float(x) for x in mat[:, j]] for j in range(mat.shape[1]) if j != target_idx]
+    return alias_proof(nuis, [float(x) for x in mat[:, target_idx]])
+
+
+def _unit_level_counts(df: pd.DataFrame, units: list[str], target_column: str) -> dict[str, int]:
+    unit_to_levels: dict[str, set[str]] = {}
+    for u, lvl in zip(units, df[target_column].astype(str), strict=True):
+        unit_to_levels.setdefault(u, set()).add(lvl)
+    return {
+        lvl: sum(1 for lvls in unit_to_levels.values() if lvl in lvls)
+        for lvl in sorted(df[target_column].astype(str).unique())
+    }
+
+
 def check_answerability(
     metadata: Path | pd.DataFrame,
     *,
@@ -185,67 +437,69 @@ def check_answerability(
 
     units, resolved_unit_col = extract_biological_units(df, unit_column=unit_column)
     unique_units = sorted(set(units))
-
     rhs = formula.strip().removeprefix("~").strip()
+    used_cols = extract_formula_columns(rhs or "1", [str(c) for c in df.columns])
+
     effective_terms = [rhs] if rhs else ["1"]
-    formula_lower = rhs.casefold()
-    forced_batches: list[str] = []
+    forced_batches = [b for b in batch_columns if b not in used_cols]
     for batch_col in batch_columns:
         if batch_col not in df.columns:
             raise KeyError(f"Declared batch column '{batch_col}' missing from metadata")
-        if batch_col.casefold() not in formula_lower:
-            effective_terms.append(f"C({batch_col})")
-            forced_batches.append(batch_col)
+    effective_terms.extend(f"C({b})" for b in forced_batches)
 
+    excluded_nuisance = {target_column, resolved_unit_col, *batch_columns, *used_cols}
     undeclared = [
         str(col)
         for col in df.columns
-        if str(col).casefold() in _NUISANCE_CANDIDATES
-        and str(col) != target_column
-        and str(col) != resolved_unit_col
-        and str(col) not in batch_columns
-        and str(col).casefold() not in formula_lower
+        if str(col).casefold() in _NUISANCE_CANDIDATES and str(col) not in excluded_nuisance
     ]
 
     full_formula = "~ " + " + ".join(effective_terms)
-    design_mat = np.asarray(dmatrix(full_formula, df, return_type="dataframe"), dtype=float)
-    diag = design_matrix_diagnostics(design_mat, condition_number_limit=condition_number_limit)
+    model_cols = sorted(
+        extract_formula_columns(full_formula, [str(c) for c in df.columns]) | {target_column}
+    )
+    eval_df = _collapse_constant_units(df, units, model_cols)
+    design_df = build_design_matrix(full_formula, eval_df)
+    diag = design_matrix_diagnostics(
+        np.asarray(design_df, dtype=float), condition_number_limit=condition_number_limit
+    )
 
     refusal_codes: list[str] = []
+    alias_witness: dict[str, Any] | None = None
     if forced_batches:
         refusal_codes.append("confounded_batch_dropped_checked_jointly")
     if diag["rank"] != diag["column_count"] or diag["standardized_rank"] != diag["column_count"]:
         refusal_codes.append("rank_deficient_or_confounded_design")
+        alias_witness = _target_alias_witness(design_df, target_column)
     elif not diag["condition_number_validated"]:
         refusal_codes.append("ill_conditioned_design")
     if diag["residual_df"] <= 0:
         refusal_codes.append("zero_residual_df")
 
-    # Donor-level count check across target levels
-    unit_to_levels: dict[str, set[str]] = {}
-    for u, lvl in zip(units, df[target_column].astype(str), strict=True):
-        unit_to_levels.setdefault(u, set()).add(lvl)
-    level_unit_counts: dict[str, int] = {}
-    for lvl in sorted(df[target_column].astype(str).unique()):
-        level_unit_counts[lvl] = sum(1 for lvls in unit_to_levels.values() if lvl in lvls)
-    if require_independent_donors and any(
-        c < min_units_per_arm for c in level_unit_counts.values()
-    ):
-        refusal_codes.append("insufficient_biological_units_per_arm")
-    if require_independent_donors and len(unique_units) < 2 * min_units_per_arm:
-        refusal_codes.append("insufficient_total_biological_units")
-
-    answerable = not any(
-        code
-        in {
-            "rank_deficient_or_confounded_design",
-            "ill_conditioned_design",
-            "zero_residual_df",
-            "insufficient_biological_units_per_arm",
-            "insufficient_total_biological_units",
-        }
-        for code in refusal_codes
+    level_unit_counts = _unit_level_counts(df, units, target_column)
+    is_numeric_target = (
+        pd.api.types.is_numeric_dtype(df[target_column])
+        and not pd.api.types.is_bool_dtype(df[target_column])
+        and f"C({target_column})" not in full_formula
     )
+    if require_independent_donors:
+        if is_numeric_target and len(level_unit_counts) >= max(3, 2 * min_units_per_arm):
+            unit_vals = pd.to_numeric(eval_df[target_column], errors="raise").to_numpy(dtype=float)
+            if not np.isfinite(unit_vals).all() or float(np.ptp(unit_vals)) <= 0.0:
+                refusal_codes.append("insufficient_biological_units_per_arm")
+        elif any(c < min_units_per_arm for c in level_unit_counts.values()):
+            refusal_codes.append("insufficient_biological_units_per_arm")
+        if len(unique_units) < 2 * min_units_per_arm:
+            refusal_codes.append("insufficient_total_biological_units")
+
+    fatal = {
+        "rank_deficient_or_confounded_design",
+        "ill_conditioned_design",
+        "zero_residual_df",
+        "insufficient_biological_units_per_arm",
+        "insufficient_total_biological_units",
+    }
+    answerable = not any(code in fatal for code in refusal_codes)
     return {
         "answerable": bool(answerable),
         "epistemic_state": "E1" if answerable else "E_ABSTAIN",
@@ -256,6 +510,7 @@ def check_answerability(
         "biological_unit_count": len(unique_units),
         "observation_count": int(len(df)),
         "level_unit_counts": level_unit_counts,
+        "alias_proof": alias_witness,
         "diagnostics": diag,
         "refusal_codes": refusal_codes,
     }

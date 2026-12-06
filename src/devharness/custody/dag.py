@@ -17,7 +17,13 @@ from devharness.custody.canonical import (
     sha256_bytes,
     utc_now_iso,
 )
-from devharness.custody.fs import FILE_FLAGS, canonical_workspace_path
+from devharness.custody.fs import (
+    DIR_FLAGS,
+    FILE_FLAGS,
+    canonical_workspace_path,
+    file_lock,
+    write_file_atomic,
+)
 
 EMPTY_ROOT = sha256_bytes(b"")
 
@@ -91,14 +97,31 @@ class ExecutionDAG:
         self.nodes_dir = self.root / "nodes"
         self.objects_dir = self.root / "objects"
         self.root_file = self.root / "root.sha256"
+        self.lock_file = self.root / "dag.lock"
         for directory in (self.root, self.nodes_dir, self.objects_dir):
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def _read_regular_bounded(self, dir_path: Path, name: str, *, limit: int) -> bytes:
+        d_fd = os.open(dir_path, DIR_FLAGS)
+        try:
+            fd = os.open(name, FILE_FLAGS | os.O_RDONLY, dir_fd=d_fd)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+                    raise PermissionError(f"DAG entry {name!r} must be an owner regular file")
+                data = stream.read(limit + 1)
+                if len(data) > limit:
+                    raise ValueError(f"DAG entry {name!r} exceeds bounded size {limit}")
+                return data
+        finally:
+            os.close(d_fd)
 
     def head(self) -> str:
         """Return the current DAG root digest, or EMPTY_ROOT if empty."""
         if not self.root_file.exists():
             return EMPTY_ROOT
-        value = self.root_file.read_text(encoding="ascii").strip()
+        raw_root = self._read_regular_bounded(self.root, "root.sha256", limit=256)
+        value = raw_root.decode("ascii").strip()
         if not DIGEST_RE.fullmatch(value):
             raise ValueError("Corrupt ExecutionDAG root.sha256")
         return value
@@ -144,22 +167,27 @@ class ExecutionDAG:
         for o in object_digests:
             if not (self.objects_dir / o).exists():
                 raise FileNotFoundError(f"Missing DAG object for digest {o}")
-        previous = self.head()
-        node = {
-            "schema_version": "devharness.dag-node/2",
-            "kind": kind,
-            "previous": previous,
-            "parents": list(parents),
-            "objects": list(object_digests),
-            "payload": payload,
-            "recorded_at": utc_now_iso(),
-        }
-        raw = canonical_json_bytes(node)
-        node_sha = sha256_bytes(raw)
-        _atomic_link_bytes(self.nodes_dir / f"{node_sha}.json", raw)
-        tmp_root = self.root / f".root-{secrets.token_hex(8)}"
-        tmp_root.write_text(node_sha + "\n", encoding="ascii")
-        os.replace(tmp_root, self.root_file)
+        with file_lock(self.lock_file):
+            previous = self.head()
+            node = {
+                "schema_version": "devharness.dag-node/2",
+                "kind": kind,
+                "previous": previous,
+                "parents": list(parents),
+                "objects": list(object_digests),
+                "payload": payload,
+                "recorded_at": utc_now_iso(),
+            }
+            raw = canonical_json_bytes(node)
+            node_sha = sha256_bytes(raw)
+            _atomic_link_bytes(self.nodes_dir / f"{node_sha}.json", raw)
+            root_fd = os.open(self.root, DIR_FLAGS)
+            try:
+                write_file_atomic(
+                    root_fd, "root.sha256", (node_sha + "\n").encode("ascii"), mode=0o600
+                )
+            finally:
+                os.close(root_fd)
         return node_sha
 
     def verify_root(self) -> tuple[bool, int]:
@@ -171,18 +199,25 @@ class ExecutionDAG:
             if cur in seen:
                 raise ValueError("Cycle detected in ExecutionDAG")
             seen.add(cur)
-            node_path = self.nodes_dir / f"{cur}.json"
-            if not node_path.exists():
-                raise FileNotFoundError(f"Missing DAG node {cur}")
-            raw = node_path.read_bytes()
+            raw = self._read_regular_bounded(self.nodes_dir, f"{cur}.json", limit=1_048_576)
             if sha256_bytes(raw) != cur:
                 raise ValueError(f"Hash mismatch for DAG node {cur}")
             node = parse_strict_json(raw)
+            for parent_sha in node.get("parents", []):
+                if not isinstance(parent_sha, str) or not DIGEST_RE.fullmatch(parent_sha):
+                    raise ValueError(f"Invalid parent reference in DAG node {cur}")
+                p_raw = self._read_regular_bounded(
+                    self.nodes_dir, f"{parent_sha}.json", limit=1_048_576
+                )
+                if sha256_bytes(p_raw) != parent_sha:
+                    raise ValueError(f"Hash mismatch for DAG parent {parent_sha}")
             for obj_sha in node.get("objects", []):
-                obj_path = self.objects_dir / obj_sha
-                if not obj_path.exists():
-                    raise FileNotFoundError(f"Missing DAG object {obj_sha}")
-                if sha256_bytes(obj_path.read_bytes()) != obj_sha:
+                if not isinstance(obj_sha, str) or not DIGEST_RE.fullmatch(obj_sha):
+                    raise ValueError(f"Invalid object digest in DAG node {cur}")
+                obj_raw = self._read_regular_bounded(
+                    self.objects_dir, obj_sha, limit=64 * 1024 * 1024
+                )
+                if sha256_bytes(obj_raw) != obj_sha:
                     raise ValueError(f"Hash mismatch for DAG object {obj_sha}")
             cur = str(node["previous"])
             count += 1

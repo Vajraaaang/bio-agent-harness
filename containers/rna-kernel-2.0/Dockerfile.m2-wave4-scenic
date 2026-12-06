@@ -1,8 +1,0 @@
-# SCENIC+ requires CPython <=3.11.8. Keep its package environment separate.
-FROM genevia/scenicplus@sha256:08a593ef846d9f9bee6fad90f66d4d92122d51050772d6ee9b82461af3b3b2fe AS scenic
-FROM science_base AS scenic_runtime
-COPY --from=scenic /usr/local /opt/scenic
-RUN --network=none env -u PYTHONPATH /opt/scenic/bin/python -I -c 'import scenicplus; from scenicplus.grn_builder.gsea_approach import build_grn'
-FROM scenic_runtime AS worker
-COPY src/devbench/core/ /opt/rna/runtime/devbench/core/
-COPY src/rna_kernels/ /opt/rna/runtime/rna_kernels/

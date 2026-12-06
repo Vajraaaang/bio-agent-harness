@@ -8,13 +8,12 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
-from patsy import dmatrix
 from scipy.special import gammaln
 from scipy.stats import chi2
 from scipy.stats import f as f_dist
 from scipy.stats import t as t_dist
 
-from devharness.bio.design import require_design_condition
+from devharness.bio.design import build_design_matrix, require_design_condition
 from devharness.bio.kernels.nb_irls import DenseDesign, FixedEffectDesign, fit_statsmodels_nb
 from devharness.bio.kernels.normalization import calibrate_dispersions
 from devharness.bio.kernels.streaming_rle import streaming_median_ratio_factors
@@ -50,7 +49,7 @@ def _estimate_mom_dispersions(
     alpha_prior = float(np.median(raw_clipped)) if n_genes > 0 else 0.05
     df_prior = 10.0
     shrunk = (df_resid * raw_clipped + df_prior * alpha_prior) / (df_resid + df_prior)
-    return np.clip(shrunk, 1e-4, 10.0)
+    return np.asarray(np.clip(shrunk, 1e-4, 10.0), dtype=float)
 
 
 def _nb_llf_per_gene(counts: np.ndarray, mu: np.ndarray, alpha: np.ndarray) -> np.ndarray:
@@ -93,12 +92,55 @@ def _gaussian_fit(
     return eff, se, lower, upper, p
 
 
+def _fit_separated_gene_lrt(
+    *,
+    y_row: np.ndarray,
+    alpha_slice: np.ndarray,
+    design_mat: np.ndarray,
+    red_design: DenseDesign,
+    red_params: np.ndarray,
+    off_row: np.ndarray,
+    target_idx: int,
+    log2_inv: float,
+) -> tuple[float, float] | None:
+    """Covariate-preserving Firth/ridge-stabilized NB LRT for completely separated genes."""
+    mu_red = np.exp(np.clip(red_design.predict(red_params[None, :])[0] + off_row, -20.0, 20.0))
+    ll_red = float(_nb_llf_per_gene(y_row[None, :], mu_red[None, :], alpha_slice)[0])
+    beta_full = np.insert(red_params.copy(), target_idx, 0.0)
+    alpha_i = float(alpha_slice[0])
+    for _ in range(25):
+        eta = np.clip(design_mat @ beta_full + off_row, -20.0, 20.0)
+        mu_f = np.exp(eta)
+        w = mu_f / (1.0 + alpha_i * mu_f)
+        score = design_mat.T @ ((y_row - mu_f) / (1.0 + alpha_i * mu_f))
+        score[target_idx] -= 1e-2 * beta_full[target_idx]
+        hess = (design_mat.T * w) @ design_mat
+        hess[target_idx, target_idx] += 1e-2
+        try:
+            step = np.linalg.solve(hess, score)
+        except np.linalg.LinAlgError:
+            break
+        beta_full += np.clip(step, -2.0, 2.0)
+        if float(np.max(np.abs(step))) < 1e-6:
+            break
+    mu_full = np.exp(np.clip(design_mat @ beta_full + off_row, -20.0, 20.0))
+    ll_full = float(_nb_llf_per_gene(y_row[None, :], mu_full[None, :], alpha_slice)[0])
+    lr = max(0.0, 2.0 * (ll_full - ll_red))
+    p_lr = float(chi2.sf(lr, 1))
+    eff_sep = float(beta_full[target_idx]) * log2_inv
+    if math.isfinite(p_lr) and math.isfinite(eff_sep):
+        return eff_sep, p_lr
+    return None
+
+
 def _nb_de_matrix(
     counts: np.ndarray,
+    gene_ids: Sequence[str],
     design_df: pd.DataFrame,
     target_col: str,
     *,
     effective_lengths: np.ndarray | None = None,
+    control_genes: Sequence[str] | None = None,
     alpha_fdr: float = 0.05,
     use_pydeseq2: bool = False,
 ) -> dict[str, Any]:
@@ -116,6 +158,14 @@ def _nb_de_matrix(
         raise ValueError("All features have zero total counts")
 
     sub_counts = counts[expressed]
+    control_mask: np.ndarray | None = None
+    if control_genes is not None:
+        ctrl_set = {str(g) for g in control_genes}
+        exp_genes = [str(g) for g, keep in zip(gene_ids, expressed, strict=True) if keep]
+        control_mask = np.asarray([g in ctrl_set for g in exp_genes], dtype=bool)
+        if not np.any(control_mask):
+            raise ValueError("None of the specified control_genes matched expressed features")
+
     if effective_lengths is not None:
         eff_sub = effective_lengths[expressed]
         if (
@@ -128,36 +178,35 @@ def _nb_de_matrix(
         log_len = np.log(eff_sub)
         log_len -= log_len.mean(axis=1, keepdims=True)
         norm_counts = sub_counts / np.exp(log_len)
-        factors, norm_info = streaming_median_ratio_factors(
-            lambda: [norm_counts], sub_counts.shape[1]
-        )
+        sf_source = norm_counts[control_mask] if control_mask is not None else norm_counts
+        factors, _ = streaming_median_ratio_factors(lambda: [sf_source], sub_counts.shape[1])
         offset = np.log(factors)[None, :] + log_len
-        norm_method = "tximport_2d_rle_offset"
+        norm_method = (
+            "tximport_control_rle" if control_mask is not None else "tximport_2d_rle_offset"
+        )
     else:
+        sf_source = sub_counts[control_mask] if control_mask is not None else sub_counts
         factors, norm_info = streaming_median_ratio_factors(
-            lambda: [sub_counts], sub_counts.shape[1]
+            lambda: [sf_source], sub_counts.shape[1]
         )
         offset = np.log(factors)
-        norm_method = str(norm_info["method"])
+        norm_method = (
+            "spike_in_control_rle" if control_mask is not None else str(norm_info["method"])
+        )
 
     nb_design = FixedEffectDesign.from_design(design_df) or DenseDesign(design_mat)
     fit_type_used = "nb_irls_eb"
     alpha_vec = _estimate_mom_dispersions(sub_counts, nb_design, design_mat, offset)
     if use_pydeseq2 and effective_lengths is None and len(sub_counts) >= 2:
-        try:
-            sub_genes = [f"g{i}" for i in range(len(sub_counts))]
-            cal = calibrate_dispersions(
-                sub_counts, sub_genes, design_df, design_df, fit_type="parametric", strict=False
-            )
-            alpha_vec = np.asarray(cal["dispersions"], dtype=float)
-            fit_type_used = str(cal["trend_type"])
-        except Exception:
-            fit_type_used = "mean_fallback"
+        sub_genes = [f"g{i}" for i in range(len(sub_counts))]
+        cal = calibrate_dispersions(
+            sub_counts, sub_genes, design_df, design_df, fit_type="parametric", strict=False
+        )
+        alpha_vec = np.asarray(cal["dispersions"], dtype=float)
+        fit_type_used = str(cal["trend_type"])
     batch = fit_statsmodels_nb(nb_design, sub_counts, alpha_vec, offset)
 
-    # Fit reduced design (without target) so complete-separation markers get finite LRT p.
-    red_df = design_df.drop(columns=[target_col])
-    red_design = DenseDesign(np.asarray(red_df, dtype=float))
+    red_design = DenseDesign(np.asarray(design_df.drop(columns=[target_col]), dtype=float))
     red_batch = fit_statsmodels_nb(red_design, sub_counts, alpha_vec, offset)
 
     effects: list[float | None] = []
@@ -170,23 +219,24 @@ def _nb_de_matrix(
     log2_inv = 1.0 / math.log(2.0)
     crit = float(t_dist.ppf(0.975, max(1, sub_counts.shape[1] - design_mat.shape[1])))
 
-    # Compute group means for bounded separation log2FC fallback when one arm is all zero.
     target_vals = design_mat[:, target_idx]
-    mask_hi = target_vals > np.median(target_vals)
+    midpoint = 0.5 * (float(np.min(target_vals)) + float(np.max(target_vals)))
+    mask_hi = target_vals > midpoint
     mask_lo = ~mask_hi
 
     for idx in range(len(sub_counts)):
         off_row = offset[idx] if offset.ndim == 2 else offset
         g_res = batch[idx]
         norm_row = sub_counts[idx] / factors
-        mean_hi = float(np.mean(norm_row[mask_hi]))
-        mean_lo = float(np.mean(norm_row[mask_lo]))
-        separated = (mean_hi == 0.0) != (mean_lo == 0.0)
+        mean_hi = float(np.mean(norm_row[mask_hi])) if np.any(mask_hi) else 0.0
+        mean_lo = float(np.mean(norm_row[mask_lo])) if np.any(mask_lo) else 0.0
+        separated = bool(
+            np.any(mask_hi) and np.any(mask_lo) and ((mean_hi == 0.0) != (mean_lo == 0.0))
+        )
 
         if bool(batch.converged[idx]) and not separated and np.isfinite(g_res.params).all():
             eff = float(g_res.params[target_idx]) * log2_inv
-            cov = g_res.covariance
-            se_raw = float(cov[target_idx, target_idx])
+            se_raw = float(g_res.covariance[target_idx, target_idx])
             if np.isfinite(se_raw) and 0.0 < se_raw < 1e4:
                 se = math.sqrt(se_raw) * log2_inv
                 wald = g_res.f_test(contrast)
@@ -200,44 +250,28 @@ def _nb_de_matrix(
                     statuses.append("estimated")
                     continue
 
-        # Exact 1-df arm MLE when IRLS fails to converge under complete separation.
-        scale_row = np.exp(off_row)
-        rate_hi = max(
-            1e-12,
-            float(sub_counts[idx][mask_hi].sum()) / max(1e-12, float(scale_row[mask_hi].sum())),
-        )
-        rate_lo = max(
-            1e-12,
-            float(sub_counts[idx][mask_lo].sum()) / max(1e-12, float(scale_row[mask_lo].sum())),
-        )
-        bounded_eff = math.log2(rate_hi / rate_lo)
-        if bool(red_batch.converged[idx]):
-            r_res = red_batch[idx]
-            mu_red = np.exp(red_design.predict(r_res.params[None, :])[0] + off_row)
-            ll_red = float(
-                _nb_llf_per_gene(
-                    sub_counts[idx : idx + 1], mu_red[None, :], alpha_vec[idx : idx + 1]
-                )[0]
+        sep_fit = (
+            _fit_separated_gene_lrt(
+                y_row=sub_counts[idx],
+                alpha_slice=alpha_vec[idx : idx + 1],
+                design_mat=design_mat,
+                red_design=red_design,
+                red_params=red_batch[idx].params,
+                off_row=off_row,
+                target_idx=target_idx,
+                log2_inv=log2_inv,
             )
-            if bool(batch.converged[idx]):
-                mu_full = np.exp(nb_design.predict(g_res.params[None, :])[0] + off_row)
-            else:
-                mu_full = np.where(mask_hi, scale_row * rate_hi, scale_row * rate_lo)
-            ll_full = float(
-                _nb_llf_per_gene(
-                    sub_counts[idx : idx + 1], mu_full[None, :], alpha_vec[idx : idx + 1]
-                )[0]
-            )
-            lr = max(0.0, 2.0 * (ll_full - ll_red))
-            p_lr = float(chi2.sf(lr, 1))
-            if math.isfinite(p_lr):
-                effects.append(bounded_eff)
-                ses.append(None)
-                lowers.append(None)
-                uppers.append(None)
-                p_vals.append(p_lr)
-                statuses.append("estimated")
-                continue
+            if bool(red_batch.converged[idx])
+            else None
+        )
+        if sep_fit is not None:
+            effects.append(sep_fit[0])
+            ses.append(None)
+            lowers.append(None)
+            uppers.append(None)
+            p_vals.append(sep_fit[1])
+            statuses.append("estimated")
+            continue
 
         effects.append(None)
         ses.append(None)
@@ -278,6 +312,7 @@ def run_bulk_de(
         "continuous_normalized",
     ] = "raw_integer_counts",
     effective_lengths: np.ndarray | None = None,
+    control_genes: Sequence[str] | None = None,
     fdr: float = 0.05,
     use_pydeseq2: bool = False,
 ) -> dict[str, Any]:
@@ -288,7 +323,7 @@ def run_bulk_de(
     if not np.isfinite(arr).all():
         raise ValueError("Bulk DE input matrix contains non-finite entries")
     rhs = formula.strip().removeprefix("~").strip()
-    design_df = dmatrix("~ " + rhs, metadata, return_type="dataframe")
+    design_df = build_design_matrix("~ " + rhs, metadata)
     if target_term not in design_df.columns:
         matching = [
             c
@@ -337,11 +372,15 @@ def run_bulk_de(
 
     if np.any(arr < 0):
         raise ValueError("Count models require nonnegative counts")
+    if measurement_class == "raw_integer_counts" and np.any(arr != np.floor(arr)):
+        raise ValueError("raw_integer_counts requires exact nonnegative integers (COUNT-1)")
     res = _nb_de_matrix(
         arr,
+        gene_ids,
         design_df,
         target_col,
         effective_lengths=effective_lengths,
+        control_genes=control_genes,
         alpha_fdr=fdr,
         use_pydeseq2=use_pydeseq2,
     )

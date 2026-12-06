@@ -1,0 +1,16 @@
+---
+name: composition-and-da
+description: Test cell-type composition or neighborhood differential abundance across biological units and assess reference-based bulk mixture estimates.
+---
+
+# Composition and differential abundance
+
+Build a donor-by-population count table with retained-cell totals and independent unit labels (`donor_id`, arm/condition). Confirm comparable sampling, QC retention, and annotation across groups before freezing analysis. Relative abundance alone does not identify an absolute increase or loss.
+
+Use `scrna_propeller` via `plan_freeze` + `kernel_run` (`transform="logit"` or `"asin"`) for donor-level cell-type compositional inference, or run `FP-COMP` directly inside `critic_review(donor_proportions=...)` to test whether differential expression is confounded by cell-type composition shifts across arms.
+
+## Compositional Sensitivity & Reporting
+
+In `E2`, save per-unit state counts, denominators, and mean expression on a common scale using fixed state definitions. On shared states, renormalize state fractions (`p0`, `p1`) and compare composition contribution `sum((p1 - p0) * (m0 + m1) / 2)` against within-state change `sum((p0 + p1) * (m1 - m0) / 2)`.
+
+Note `scrna_propeller` currently carries `uncalibrated_L1` status in `kernel_catalog`, so confirmatory promotion to `E5` requires explicit `operator_acknowledged_L1` plus dual Ed25519 trust-store approvals. Inspect composition figures with `plot_render` (`dotplot`, `heatmap`, `forest_ci`) and check underlying numeric rows via `query_table`. At `E3`, check leave-one-donor-out sensitivity and depth restrictions before finalizing conclusions in `E6`.

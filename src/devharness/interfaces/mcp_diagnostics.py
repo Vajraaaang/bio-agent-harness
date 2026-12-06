@@ -10,12 +10,20 @@ from typing import Literal
 from devharness.bio.critic import redact_pii_preserve_genes
 from devharness.custody.canonical import FrozenContract, NonemptyText
 
-_ABS_PATH_RE = re.compile(r"(?:/[A-Za-z0-9._-]+){2,}")
+_ABS_PATH_RE = re.compile(
+    r"(?:/(?:Users|home|tmp|var|private|opt|etc|srv|mnt|Volumes)"
+    r"(?:/[^\s,;\"'<>|]+(?:\s+[A-Za-z0-9._-]+)*)|(?:/[A-Za-z0-9._-]+){2,})"
+)
 _QUOTED_SENSITIVE_RE = re.compile(
     r"\b(?:donor_id|patient_id|subject_id|specimen_id|sample_id|"
-    r"donor|patient|subject|specimen|sample|mrn)(?:[-_:\s=]+)[A-Za-z0-9_-]{2,}\b",
+    r"donor|patient|subject|specimen|sample|mrn)(?:[\"']?\s*[:=\s_-]+[\"']?)([A-Za-z0-9_.-]{2,})",
     re.IGNORECASE,
 )
+_TOKEN_SECRET_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|#?token=[A-Za-z0-9._~+/=-]{6,})",
+    re.IGNORECASE,
+)
+_SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
 
 
 class PrivacySafeDiagnostic(FrozenContract):
@@ -40,6 +48,8 @@ def scrub_sensitive_text(
     if workspace is not None:
         ws_str = str(workspace.resolve())
         cleaned = cleaned.replace(ws_str, "<WORKSPACE>")
+    cleaned = _TOKEN_SECRET_RE.sub("[REDACTED_SECRET]", cleaned)
+    cleaned = _SSN_RE.sub("[REDACTED_PII]", cleaned)
     cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", cleaned)
     cleaned = _ABS_PATH_RE.sub("[REDACTED_PATH]", cleaned)
     return cleaned[:400] if cleaned else "diagnostic_recorded"

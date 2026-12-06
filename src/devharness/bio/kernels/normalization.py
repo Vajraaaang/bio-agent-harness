@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import warnings
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -93,10 +93,12 @@ def calibrate_dispersions(
     diagnostics: list[dict[str, Any]] = []
     mean_converged = dict.fromkeys(nonzero_names, True)
 
-    class AuditedInference(DefaultInference):
+    class AuditedInference(DefaultInference):  # type: ignore[misc]
         def irls(self, *args: Any, **kwargs: Any) -> Any:
             beta, mu, leverage, converged = super().irls(*args, **kwargs)
-            failed = [nonzero_names[i] for i in np.flatnonzero(~converged)]
+            failed = [
+                nonzero_names[i] for i in np.flatnonzero(~converged) if i < len(nonzero_names)
+            ]
             for g in failed:
                 mean_converged[g] = False
             if failed:
@@ -107,23 +109,33 @@ def calibrate_dispersions(
 
         def alpha_mle(
             self,
-            c_mat: Any,
-            d_mat: Any,
-            mu: Any,
-            alpha_hat: Any,
+            counts: np.ndarray,
+            design_matrix: np.ndarray,
+            mu: np.ndarray,
+            alpha_hat: np.ndarray,
             min_disp: float,
             max_disp: float,
             prior_disp_var: float | None = None,
             cr_reg: bool = True,
             prior_reg: bool = False,
+            optimizer: Literal["BFGS", "L-BFGS-B"] = "L-BFGS-B",
         ) -> Any:
             est, conv = super().alpha_mle(
-                c_mat, d_mat, mu, alpha_hat, min_disp, max_disp, prior_disp_var, cr_reg, prior_reg
+                counts,
+                design_matrix,
+                mu,
+                alpha_hat,
+                min_disp,
+                max_disp,
+                prior_disp_var,
+                cr_reg,
+                prior_reg,
+                optimizer,
             )
             for i in np.flatnonzero(~conv):
                 rec = retry_dispersion(
-                    c_mat[:, i],
-                    d_mat,
+                    counts[:, i],
+                    design_matrix,
                     mu[:, i],
                     float(alpha_hat[i]),
                     min_disp,
@@ -135,22 +147,28 @@ def calibrate_dispersions(
                 if rec is not None:
                     est[i], info = rec
                     conv[i] = True
+                    gid = nonzero_names[i] if i < len(nonzero_names) else f"g{i}"
                     retries.append(
                         {
-                            "gene_id": nonzero_names[i],
+                            "gene_id": gid,
                             "phase": "map" if prior_reg else "genewise",
                             **info,
                         }
                     )
             return est, conv
 
-    adata_df = pd.DataFrame(arr.T, index=metadata.index, columns=gene_ids)
+    obs_idx = pd.Index([str(x) for x in metadata.index])
+    meta_aligned = metadata.copy()
+    meta_aligned.index = obs_idx
+    design_aligned = design_df.copy()
+    design_aligned.index = obs_idx
+    adata_df = pd.DataFrame(arr.T, index=obs_idx, columns=gene_ids)
     with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("always")
         dds = DeseqDataSet(
             counts=adata_df,
-            metadata=metadata,
-            design=design_df,
+            metadata=meta_aligned,
+            design=design_aligned,
             inference=AuditedInference(n_cpus=1),
             fit_type=fit_type,
             refit_cooks=False,

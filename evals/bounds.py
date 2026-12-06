@@ -28,6 +28,7 @@ class EvalCaseResult(FrozenContract):
         "fabricated_stats_trap",
         "calibrated_bulk_de",
         "calibrated_scrna_de",
+        "mcp_stdio_governance",
         "real_bulk_rnaseq",
         "real_scrna_seq",
     ]

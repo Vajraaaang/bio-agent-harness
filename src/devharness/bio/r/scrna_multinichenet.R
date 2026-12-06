@@ -28,10 +28,11 @@ fit <- multinichenetr::multi_nichenet_analysis(
 priority <- as.data.frame(fit$prioritization_tables$group_prioritization_tbl)
 activity <- as.data.frame(fit$ligand_activities_targets_DEgenes$ligand_activities)
 priority <- unique(priority[, c("group", "sender", "receiver", "ligand", "receptor", "prioritization_score")])
-# Retain both Target ("up") and Baseline ("down") contrasts rather than silently dropping downregulated edges.
+# Retain both Target ("up") and Baseline ("down") contrasts matched cleanly to their group.
 activity <- unique(activity[activity$contrast %in% c("Target-Baseline", "Baseline-Target"),
                             c("contrast", "direction_regulation", "receiver", "ligand", "target", "activity", "ligand_target_weight")])
-combined <- merge(priority, activity, by = c("receiver", "ligand"))
+activity$group <- ifelse(activity$contrast == "Target-Baseline", "Target", "Baseline")
+combined <- merge(priority, activity, by = c("group", "receiver", "ligand"))
 combined <- combined[complete.cases(combined), ]
 names(combined)[match(c("prioritization_score", "activity", "ligand_target_weight"), names(combined))] <-
     c("score", "receiver_activity", "target_weight")

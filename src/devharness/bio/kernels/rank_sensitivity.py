@@ -34,6 +34,7 @@ class RankSensitivityPlan:
     q_nuisance: np.ndarray | None = field(default=None, repr=False, compare=False)
     contrast: np.ndarray | None = field(default=None, repr=False, compare=False)
     weights: np.ndarray | None = field(default=None, repr=False, compare=False)
+    perm_indices: np.ndarray | None = field(default=None, repr=False, compare=False)
 
 
 def _build_strata_and_covariates(
@@ -129,9 +130,12 @@ def prepare_rank_sensitivity(
     contrast = target.astype(float) - q_nuis @ (q_nuis.T @ target.astype(float))
     rng = np.random.Generator(np.random.PCG64(seed))
     weights = np.empty((permutations, samples), dtype=float)
-    for row in weights:
+    perm_indices = np.arange(samples, dtype=np.intp)[None, :].repeat(permutations, axis=0)
+    for row_idx in range(permutations):
         for grp in groups:
-            row[rng.permutation(grp)] = contrast[grp]
+            perm_g = rng.permutation(grp)
+            perm_indices[row_idx, grp] = perm_g
+            weights[row_idx, perm_g] = contrast[grp]
 
     return RankSensitivityPlan(
         "freedman_lane",
@@ -147,6 +151,7 @@ def prepare_rank_sensitivity(
         q_nuis,
         contrast,
         weights,
+        perm_indices,
     )
 
 
@@ -184,23 +189,26 @@ def run_rank_sensitivity(
     else:
         assert plan.q_nuisance is not None
         assert plan.contrast is not None
-        assert plan.weights is not None
+        assert plan.perm_indices is not None
         ranks = stats.rankdata(vals, axis=1)
         resid = ranks - (ranks @ plan.q_nuisance) @ plan.q_nuisance.T
+        contrast_norm2 = float(np.sum(plan.contrast**2))
+        resid_norm2 = np.sum(resid**2, axis=1)
         obs = resid @ plan.contrast
-        perm_scores = resid @ plan.weights.T
-        # Studentize by residual variance so Freedman-Lane is pivotal under nuisance covariates.
         df_res = max(1, plan.n_units - plan.q_nuisance.shape[1] - 1)
-        rss = np.maximum(1e-12, np.sum(resid**2, axis=1) - (obs**2) / np.sum(plan.contrast**2))
+        rss = np.maximum(1e-12, resid_norm2 - (obs**2) / contrast_norm2)
         t_obs = np.abs(obs) / np.sqrt(rss / df_res)
-        rss_perm = np.maximum(
-            1e-12,
-            np.sum(resid**2, axis=1, keepdims=True) - (perm_scores**2) / np.sum(plan.contrast**2),
-        )
-        t_perm = np.abs(perm_scores) / np.sqrt(rss_perm / df_res)
-        exceed = np.sum(t_perm >= (t_obs[:, None] - 1e-10), axis=1)
+        exceed = np.zeros(len(gene_ids), dtype=np.int64)
+        for perm_row in plan.perm_indices:
+            p_resid = resid[:, perm_row]
+            proj_q = p_resid @ plan.q_nuisance
+            mz_pe_norm2 = np.maximum(1e-12, resid_norm2 - np.sum(proj_q**2, axis=1))
+            perm_num = p_resid @ plan.contrast
+            rss_perm = np.maximum(1e-12, mz_pe_norm2 - (perm_num**2) / contrast_norm2)
+            t_perm = np.abs(perm_num) / np.sqrt(rss_perm / df_res)
+            exceed += (t_perm >= (t_obs - 1e-10)).astype(np.int64)
         p_arr = (exceed + 1.0) / (plan.permutations + 1.0)
-        eff_arr = obs / (float(np.sum(plan.contrast**2)) * plan.n_units)
+        eff_arr = obs / (contrast_norm2 * plan.n_units)
 
     p_list: list[float | None] = [float(p) if np.isfinite(p) else None for p in p_arr]
     q_list = adjust_probabilities(p_list, method="BH")

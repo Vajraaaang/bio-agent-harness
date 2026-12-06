@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import socket
+import stat
 import tempfile
 import threading
 import time
@@ -16,7 +17,16 @@ import pytest
 import uvicorn
 from starlette.testclient import TestClient
 
+from devharness.custody.canonical import sha256_file
+from devharness.custody.epistemic import propose_aim
 from devharness.custody.policy import init_workspace_policy
+from devharness.custody.trust import (
+    TrustedSigner,
+    add_trusted_signer,
+    build_approval_payload,
+    generate_ed25519_keypair,
+    sign_approval,
+)
 from devharness.interfaces.studio_api import COOKIE_NAME, StudioRuntime, create_studio_app
 
 
@@ -33,8 +43,6 @@ def _seed_studio_workspace(
     rt.ledger.create_session(
         session_id="s_studio", title="Private Studio", workspace_mode="private_offline"
     )
-    from devharness.custody.epistemic import propose_aim
-
     propose_aim(
         rt.ledger,
         session_id="s_studio",
@@ -47,6 +55,8 @@ def _seed_studio_workspace(
     )
     data_dir = ws / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
+
+    # Seed 30k-gene DE result Parquet
     pq_path = data_dir / "de_results.parquet"
     rng = np.random.default_rng(30_000)
     n_rows = 30_000
@@ -59,17 +69,9 @@ def _seed_studio_workspace(
     eff[3], pvals[3] = -0.05, 0.81
     qvals = np.clip(pvals * 1.25, pvals, 1.0)
     qvals[0], qvals[1] = 0.0004, 0.004
-    df = pd.DataFrame(
-        {
-            "feature_id": features,
-            "effect": eff,
-            "p_value": pvals,
-            "q_value": qvals,
-        }
-    )
-    df.to_parquet(pq_path, index=False)
-    from devharness.custody.canonical import sha256_file
-
+    pd.DataFrame(
+        {"feature_id": features, "effect": eff, "p_value": pvals, "q_value": qvals}
+    ).to_parquet(pq_path, index=False)
     rt.ledger.register_artifact(
         artifact_id="art_de",
         session_id="s_studio",
@@ -83,97 +85,360 @@ def _seed_studio_workspace(
         source_lane="tier1_curated",
         metadata={"n_rows": n_rows},
     )
+
+    # Seed 100k-point real embedding Parquet served by GET /api/sessions/{sid}/embedding/{aid}
+    emb_path = data_dir / "umap_embedding.parquet"
+    n_cells = 100_000
+    angles = rng.uniform(0.0, 2.0 * np.pi, size=n_cells)
+    radii = rng.uniform(0.0, 1.5, size=n_cells)
+    clusters = np.array(["T_cell", "B_cell", "Myeloid", "NK_cell"])[np.arange(n_cells) % 4]
+    cx = np.where(np.arange(n_cells) % 4 < 2, -2.0, 2.0)
+    cy = np.where(np.arange(n_cells) % 2 == 0, -1.5, 1.5)
+    pd.DataFrame(
+        {
+            "umap_1": cx + np.cos(angles) * radii,
+            "umap_2": cy + np.sin(angles) * radii,
+            "cluster": clusters,
+        }
+    ).to_parquet(emb_path, index=False)
+    rt.ledger.register_artifact(
+        artifact_id="art_umap",
+        session_id="s_studio",
+        relative_path="data/umap_embedding.parquet",
+        sha256=sha256_file(emb_path),
+        fmt="parquet",
+        measurement_class="derived_result",
+        count_1_verified=False,
+        tainted_noncount=True,
+        privacy_class="private",
+        source_lane="tier1_curated",
+        metadata={"kind": "embedding", "n_rows": n_cells},
+    )
     return rt, ws.as_posix()
 
 
 def test_studio_api_security_bootstrap_413_arrow_and_export() -> None:
     with tempfile.TemporaryDirectory(prefix="dh_st_api_") as tmpdir:
         rt, _ = _seed_studio_workspace(Path(tmpdir), max_upload_bytes=512)
-        app = create_studio_app(rt)
-        client = TestClient(app, base_url="http://127.0.0.1:8765")
+        try:
+            app = create_studio_app(rt)
+            client = TestClient(app, base_url="http://127.0.0.1:8765")
 
-        # 1) Non-loopback Host & cross-site POST rejected (403)
-        r_bad_host = client.get("/api/health", headers={"Host": "evil.example:8765"})
-        assert r_bad_host.status_code == 403
-        r_bad_origin = client.post(
-            "/api/bootstrap",
-            json={"code": "abc"},
-            headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
-        )
-        assert r_bad_origin.status_code == 403
+            # 1) Non-loopback Host & cross-site/cross-port Origin POST rejected (403)
+            r_bad_host = client.get("/api/health", headers={"Host": "evil.example:8765"})
+            assert r_bad_host.status_code == 403
+            r_bad_origin = client.post(
+                "/api/bootstrap",
+                json={"code": "abc"},
+                headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"},
+            )
+            assert r_bad_origin.status_code == 403
+            r_cross_port = client.post(
+                "/api/bootstrap",
+                json={"code": "abc"},
+                headers={"Origin": "http://127.0.0.1:9999"},
+            )
+            assert r_cross_port.status_code == 403
 
-        # 2) Unauthenticated /api/workspace rejected (401)
-        assert client.get("/api/workspace").status_code == 401
+            # 2) /api/health returns 200 authenticated=false; /api/workspace returns 401
+            h0 = client.get("/api/health")
+            assert h0.status_code == 200 and h0.json()["authenticated"] is False
+            assert client.get("/api/workspace").status_code == 401
 
-        # 3) Nonce CSP present on index
-        idx = client.get("/")
-        assert idx.status_code == 200
-        csp = idx.headers.get("content-security-policy", "")
-        assert "script-src 'nonce-" in csp and "object-src 'none'" in csp
+            # 3) Nonce CSP present on index without unsafe-inline style-src
+            idx = client.get("/")
+            assert idx.status_code == 200
+            csp = idx.headers.get("content-security-policy", "")
+            assert "script-src 'nonce-" in csp and "object-src 'none'" in csp
+            assert "style-src 'self'; style-src-attr 'unsafe-inline'" in csp
 
-        # 4) Single-use 30s bootstrap code -> HttpOnly SameSite=Strict cookie; replay denied
-        code = rt.issue_bootstrap_code("http://127.0.0.1:8765")
-        r_boot = client.post(
-            "/api/bootstrap",
-            json={"code": code},
-            headers={"Origin": "http://127.0.0.1:8765"},
-        )
-        assert r_boot.status_code == 200
-        assert COOKIE_NAME in r_boot.cookies
-        assert "httponly" in r_boot.headers.get("set-cookie", "").lower()
-        assert "samesite=strict" in r_boot.headers.get("set-cookie", "").lower()
-        assert (
-            client.post(
+            # 4) Single-use 30s bootstrap code -> HttpOnly SameSite=Strict cookie; replay denied
+            code = rt.issue_bootstrap_code("http://127.0.0.1:8765")
+            r_boot = client.post(
                 "/api/bootstrap",
                 json={"code": code},
                 headers={"Origin": "http://127.0.0.1:8765"},
-            ).status_code
-            == 401
-        )
-
-        # 5) Workspace + Arrow IPC table streaming + deterministic SVG export
-        ws_info = client.get("/api/workspace").json()
-        assert ws_info["workspace_mode"] == "private_offline"
-        assert ws_info["clinical_release_allowed"] is False
-
-        arrow_resp = client.get("/api/sessions/s_studio/table/art_de?format=arrow")
-        assert arrow_resp.status_code == 200
-        with pa_ipc.open_stream(io.BytesIO(arrow_resp.content)) as reader:
-            tbl = reader.read_all()
-        assert tbl.num_rows == 30_000 and "TP53" in tbl["feature_id"].to_pylist()
-
-        volc_resp = client.get("/api/sessions/s_studio/table/art_de?format=volcano_columns")
-        assert volc_resp.status_code == 200
-        volc_body = volc_resp.json()
-        assert volc_body["total_rows"] == 30_000
-        assert volc_body["returned_rows"] == 30_000
-        assert len(volc_body["feature_id"]) == 30_000
-
-        search_resp = client.get("/api/sessions/s_studio/table/art_de?search=TP53&limit=10")
-        assert search_resp.status_code == 200
-        search_body = search_resp.json()
-        assert search_body["total_rows"] == 30_000
-        assert search_body["matched_rows"] == 1
-        assert search_body["rows"][0]["feature_id"] == "TP53"
-
-        for fmt in ("svg", "pdf", "png"):
-            exp_resp = client.post(
-                "/api/sessions/s_studio/export",
-                json={"artifact_id": "art_de", "format": fmt, "title": f"Studio {fmt.upper()}"},
             )
-            assert exp_resp.status_code == 200 and len(exp_resp.json()["figure_sha256"]) == 64
+            assert r_boot.status_code == 200
+            assert COOKIE_NAME in r_boot.cookies
+            assert "httponly" in r_boot.headers.get("set-cookie", "").lower()
+            assert "samesite=strict" in r_boot.headers.get("set-cookie", "").lower()
+            assert (
+                client.post(
+                    "/api/bootstrap",
+                    json={"code": code},
+                    headers={"Origin": "http://127.0.0.1:8765"},
+                ).status_code
+                == 401
+            )
 
-        # 6) Upload exceeding max_upload_bytes returns 413 cleanly
-        r_big = client.post(
-            "/api/sessions/s_studio/upload",
-            content=b"X" * 1024,
-            headers={"x-filename": "too_big.csv"},
-        )
-        assert r_big.status_code == 413
+            # Port-scoped cookie rejected under another loopback port Host
+            assert (
+                client.get("/api/workspace", headers={"Host": "127.0.0.1:9999"}).status_code == 401
+            )
 
-        # 7) Logout invalidates session cookie
-        assert client.post("/api/logout").status_code == 200
-        assert client.get("/api/workspace").status_code == 401
+            # 5) Workspace + Arrow IPC + regex=False search + 100k embedding + deterministic exports
+            ws_info = client.get("/api/workspace").json()
+            assert ws_info["workspace_mode"] == "private_offline"
+            assert ws_info["clinical_release_allowed"] is False
+
+            arrow_resp = client.get("/api/sessions/s_studio/table/art_de?format=arrow")
+            assert arrow_resp.status_code == 200
+            with pa_ipc.open_stream(io.BytesIO(arrow_resp.content)) as reader:
+                tbl = reader.read_all()
+            assert tbl.num_rows == 30_000 and "TP53" in tbl["feature_id"].to_pylist()
+
+            volc_resp = client.get("/api/sessions/s_studio/table/art_de?format=volcano_columns")
+            assert volc_resp.status_code == 200
+            volc_body = volc_resp.json()
+            assert volc_body["total_rows"] == 30_000
+            assert volc_body["returned_rows"] == 30_000
+            assert len(volc_body["feature_id"]) == 30_000
+
+            search_resp = client.get("/api/sessions/s_studio/table/art_de?search=TP53&limit=10")
+            assert search_resp.status_code == 200
+            search_body = search_resp.json()
+            assert search_body["total_rows"] == 30_000
+            assert search_body["matched_rows"] == 1
+            assert search_body["rows"][0]["feature_id"] == "TP53"
+
+            regex_safe = client.get("/api/sessions/s_studio/table/art_de?search=(a%2B)%2B$&limit=5")
+            assert regex_safe.status_code == 200
+            assert regex_safe.json()["matched_rows"] == 0
+
+            emb_resp = client.get("/api/sessions/s_studio/embedding/art_umap")
+            assert emb_resp.status_code == 200
+            emb_body = emb_resp.json()
+            assert emb_body["total_rows"] == 100_000
+            assert emb_body["returned_rows"] == 100_000
+            assert len(emb_body["x"]) == 100_000
+
+            # Export ignores spoofed client evidence_level="L3" & registers figure in artifacts
+            for fmt in ("svg", "pdf", "png"):
+                exp_resp = client.post(
+                    "/api/sessions/s_studio/export",
+                    json={
+                        "artifact_id": "art_de",
+                        "format": fmt,
+                        "title": f"Studio {fmt.upper()}",
+                        "evidence_level": "L3",
+                    },
+                )
+                assert exp_resp.status_code == 200
+                ej = exp_resp.json()
+                assert len(ej["figure_sha256"]) == 64
+                assert len(ej["provenance_sha256"]) == 64
+                assert ej["epistemic_header"]["evidence_level"] == "L1"
+                assert ej["epistemic_header"]["epistemic_status"] == "exploratory"
+
+            # 6) Upload exceeding max_upload_bytes returns 413 cleanly
+            r_big = client.post(
+                "/api/sessions/s_studio/upload",
+                content=b"X" * 1024,
+                headers={"x-filename": "too_big.csv"},
+            )
+            assert r_big.status_code == 413
+
+            # 7) Non-numeric metadata CSV upload (design.csv) succeeds with 0o600 mode
+            design_bytes = b"sample_id,donor_id,arm,batch\nS1,D1,ctrl,B1\nS2,D2,stim,B2\n"
+            r_meta = client.post(
+                "/api/sessions/s_studio/upload",
+                content=design_bytes,
+                headers={"x-filename": "../design.csv"},
+            )
+            assert r_meta.status_code == 200
+            mj = r_meta.json()
+            assert mj["measurement_class"] == "metadata_only"
+            uploaded_file = Path(rt.workspace) / mj["relative_path"]
+            assert stat.S_IMODE(uploaded_file.stat().st_mode) == 0o600
+
+            # 8) Logout invalidates session cookie
+            assert client.post("/api/logout").status_code == 200
+            assert client.get("/api/workspace").status_code == 401
+        finally:
+            rt.close()
+
+
+def test_studio_api_mode_lock_integrity_and_private_workflow() -> None:
+    with tempfile.TemporaryDirectory(prefix="dh_st_wf_") as tmpdir:
+        tmp = Path(tmpdir).resolve()
+        ws_pub = tmp / "pub_ws"
+        init_workspace_policy(ws_pub, "public_only")
+        with pytest.raises(PermissionError, match="public_only"):
+            StudioRuntime(workspace=ws_pub)
+
+        rt, ws_str = _seed_studio_workspace(tmp)
+        ws = Path(ws_str)
+        try:
+            # Concurrent StudioRuntime on same workspace rejected by live daemon mode.lock
+            with pytest.raises(PermissionError, match="lock conflict"):
+                StudioRuntime(workspace=ws)
+
+            app = create_studio_app(rt)
+            client = TestClient(app, base_url="http://127.0.0.1:8766")
+            code = rt.issue_bootstrap_code("http://127.0.0.1:8766")
+            assert (
+                client.post(
+                    "/api/bootstrap",
+                    json={"code": code},
+                    headers={"Origin": "http://127.0.0.1:8766"},
+                ).status_code
+                == 200
+            )
+
+            # Seed private raw count matrix & design CSV for real bulk_de workflow run
+            rng = np.random.default_rng(19)
+            n_genes, n_donors = 40, 8
+            counts = rng.negative_binomial(12.0, 12.0 / (12.0 + 140.0), size=(n_genes, n_donors))
+            counts[:6, 4:] = rng.negative_binomial(12.0, 12.0 / (12.0 + 500.0), size=(6, 4))
+            df_counts = pd.DataFrame(
+                counts,
+                columns=[f"S{i}" for i in range(n_donors)],
+            )
+            df_counts.insert(0, "feature_id", [f"G{i}" for i in range(n_genes)])
+            (ws / "data" / "priv_counts.csv").write_text(
+                df_counts.to_csv(index=False), encoding="utf-8"
+            )
+            pd.DataFrame(
+                {
+                    "donor_id": [f"PRIV_DONOR_{i}" for i in range(n_donors)],
+                    "arm": ["ctrl"] * 4 + ["stim"] * 4,
+                    "batch": ["B1", "B2"] * 4,
+                }
+            ).to_csv(ws / "data" / "priv_design.csv", index=False)
+
+            priv_a, pub_a = generate_ed25519_keypair()
+            priv_r, pub_r = generate_ed25519_keypair()
+            signer_a = TrustedSigner(
+                key_id="k-author",
+                subject_id="dr-author",
+                role="author",
+                public_key_pem=pub_a,
+            )
+            signer_r = TrustedSigner(
+                key_id="k-reviewer",
+                subject_id="dr-reviewer",
+                role="reviewer",
+                public_key_pem=pub_r,
+            )
+            add_trusted_signer(ws, signer_a)
+            add_trusted_signer(ws, signer_r)
+
+            assert (
+                client.post(
+                    "/api/sessions/s_studio/aims/aim_1/transition", json={"target_state": "E1"}
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    "/api/sessions/s_studio/aims/aim_1/transition", json={"target_state": "E2"}
+                ).status_code
+                == 200
+            )
+            r_plan = client.post(
+                "/api/sessions/s_studio/plans",
+                json={
+                    "aim_id": "aim_1",
+                    "kernel_id": "bulk_de",
+                    "purpose": "confirmatory",
+                    "parameters": {
+                        "expression": "data/priv_counts.csv",
+                        "metadata": "data/priv_design.csv",
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                    },
+                },
+            )
+            assert r_plan.status_code == 200
+            plan = r_plan.json()["plan"]
+            assert plan["calibration_status"] == "calibrated_L2"
+            s_rev = int(plan["session_revision"])
+
+            app_a = sign_approval(
+                build_approval_payload(
+                    plan_sha256=plan["plan_sha256"],
+                    plan_id=plan["plan_id"],
+                    session_id="s_studio",
+                    revision=s_rev,
+                    signer=signer_a,
+                ),
+                priv_a,
+            )
+            app_r = sign_approval(
+                build_approval_payload(
+                    plan_sha256=plan["plan_sha256"],
+                    plan_id=plan["plan_id"],
+                    session_id="s_studio",
+                    revision=s_rev,
+                    signer=signer_r,
+                ),
+                priv_r,
+            )
+            r_e5 = client.post(
+                "/api/sessions/s_studio/aims/aim_1/transition",
+                json={
+                    "target_state": "E5",
+                    "plan_id": plan["plan_id"],
+                    "approvals": [
+                        app_a.model_dump(mode="json"),
+                        app_r.model_dump(mode="json"),
+                    ],
+                },
+            )
+            assert r_e5.status_code == 200
+
+            r_run = client.post(
+                "/api/sessions/s_studio/runs",
+                json={
+                    "aim_id": "aim_1",
+                    "plan_id": plan["plan_id"],
+                    "kernel_id": "bulk_de",
+                    "purpose": "confirmatory",
+                    "parameters": {
+                        "expression": "data/priv_counts.csv",
+                        "metadata": "data/priv_design.csv",
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                    },
+                },
+            )
+            assert r_run.status_code == 200
+            run_body = r_run.json()
+            assert run_body["status"] == "completed"
+
+            r_rev = client.post(
+                "/api/sessions/s_studio/reviews",
+                json={
+                    "aim_id": "aim_1",
+                    "run_id": run_body["run_id"],
+                    "claim_type": "differential_expression",
+                    "requested_tier": "L2",
+                    "table_id": run_body["payload"]["table_id"],
+                },
+            )
+            assert r_rev.status_code == 200
+            assert r_rev.json()["review"]["verdict"] == "PASS"
+
+            r_e6 = client.post(
+                "/api/sessions/s_studio/aims/aim_1/transition",
+                json={
+                    "target_state": "E6",
+                    "plan_id": plan["plan_id"],
+                    "run_id": run_body["run_id"],
+                    "review_id": r_rev.json()["review"]["review_id"],
+                    "requested_tier": "L2",
+                },
+            )
+            assert r_e6.status_code == 200
+            assert r_e6.json()["transition"]["epistemic_state"] == "E6"
+
+            # Tamper artifact bytes on disk -> 409 SHA-256 integrity rejection on /table/
+            (ws / "data" / "de_results.parquet").write_bytes(b"corrupted")
+            assert client.get("/api/sessions/s_studio/table/art_de").status_code == 409
+            assert client.get("/api/sessions/s_studio/table/..bad").status_code == 400
+        finally:
+            rt.close()
 
 
 @pytest.mark.browser
@@ -235,7 +500,7 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 assert page.get_by_test_id("clinical-banner").inner_text() == (
                     "clinical_release_allowed=false"
                 )
-                assert "aim_1" in page.content()
+                page.get_by_text("aim_1").wait_for(timeout=10_000)
 
                 # Switch to Volcano & Results tab: 30k-gene volcano <-> table linking + SVG/PDF/PNG
                 page.get_by_role("tab", name="Volcano & Results").click()
@@ -262,10 +527,10 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                     assert files, f"Missing exported {ext} artifact"
                     assert files[0].with_suffix(ext + ".provenance.json").exists()
 
-                # Switch to WebGL2 Embedding tab (100k scatter points)
+                # Switch to WebGL2 Embedding tab: fetches real 100k embedding from backend API
                 page.get_by_role("tab", name="WebGL2 Embedding").click()
                 page.get_by_test_id("deckgl-canvas").wait_for(timeout=10_000)
-                assert "100,000" in page.content()
+                page.get_by_text("100,000 points").wait_for(timeout=10_000)
 
                 # Verify live HTTP 413 oversized upload check on authenticated Studio API
                 up_413 = page.request.post(
@@ -285,4 +550,4 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
         finally:
             server.should_exit = True
             thread.join(timeout=5)
-            rt.supervisor.shutdown(wait=True)
+            rt.close()

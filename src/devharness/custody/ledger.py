@@ -30,6 +30,7 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
         schema_version TEXT NOT NULL CHECK(schema_version = 'devharness.ledger/2'),
         ledger_id TEXT NOT NULL UNIQUE,
+        workspace_mode TEXT CHECK(workspace_mode IN ('public_only', 'private_offline')),
         clinical_release_allowed INTEGER NOT NULL DEFAULT 0 CHECK(clinical_release_allowed = 0),
         created_at TEXT NOT NULL
     )
@@ -74,7 +75,16 @@ _DDL_STATEMENTS: tuple[str, ...] = (
             'derived_result',
             'plot_spec'
         )),
-        count_1_verified INTEGER NOT NULL CHECK(count_1_verified IN (0, 1)),
+        count_1_verified INTEGER NOT NULL CHECK(
+            count_1_verified IN (0, 1)
+            AND (
+                count_1_verified = 0
+                OR (
+                    tainted_noncount = 0
+                    AND measurement_class IN ('raw_integer_counts', 'length_scaled_expected_counts')
+                )
+            )
+        ),
         tainted_noncount INTEGER NOT NULL CHECK(tainted_noncount IN (0, 1)),
         privacy_class TEXT NOT NULL CHECK(privacy_class IN ('public', 'private')),
         source_lane TEXT NOT NULL CHECK(source_lane IN (
@@ -152,6 +162,8 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         key_id TEXT NOT NULL,
         signer_id TEXT NOT NULL,
         public_key_sha256 TEXT NOT NULL,
+        nonce TEXT NOT NULL UNIQUE,
+        approval_sha256 TEXT NOT NULL UNIQUE,
         signature TEXT NOT NULL,
         payload_json TEXT NOT NULL,
         verified_at TEXT NOT NULL,
@@ -217,9 +229,22 @@ _DDL_STATEMENTS: tuple[str, ...] = (
         created_at TEXT NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS private_identifiers (
+        identifier TEXT PRIMARY KEY,
+        recorded_at TEXT NOT NULL
+    )
+    """,
 )
 
-_IMMUTABLE_TABLES: tuple[str, ...] = ("ledger_meta", "events", "approvals")
+_IMMUTABLE_TABLES: tuple[str, ...] = (
+    "ledger_meta",
+    "events",
+    "approvals",
+    "plans",
+    "artifacts",
+    "artifact_lineage",
+)
 
 
 def require_patched_sqlite() -> tuple[int, int, int]:
@@ -256,19 +281,31 @@ def _compute_event_sha256(
 class CustodyLedger:
     """Single WAL SQLite epistemic and custody ledger with append-only event chaining."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, workspace_mode: str | None = None) -> None:
         require_patched_sqlite()
         resolved = canonical_workspace_path(db_path.parent) / db_path.name
         if resolved.exists() and resolved.is_symlink():
             raise PermissionError("Ledger database path must not be a symlink")
         self.db_path = resolved
         self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._init_schema()
+        self._init_schema(workspace_mode=workspace_mode)
+
+    def _enforce_private_db_perms(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(f"{self.db_path}{suffix}")
+            if p.exists():
+                if p.is_symlink():
+                    raise PermissionError("Ledger SQLite file must not be a symlink")
+                info = os.stat(p, follow_symlinks=False)
+                if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+                    raise PermissionError("Ledger file must be an owner regular file")
+                if (stat.S_IMODE(info.st_mode) & 0o077) != 0:
+                    os.chmod(p, 0o600)
 
     def _connect(self) -> sqlite3.Connection:
         if self.db_path.exists():
             info = os.stat(self.db_path, follow_symlinks=False)
-            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise PermissionError("Ledger database must be an owner-only regular file")
         conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=15.0)
         conn.row_factory = sqlite3.Row
@@ -278,12 +315,21 @@ class CustodyLedger:
         if str(mode).lower() != "wal":
             conn.close()
             raise RuntimeError(f"Expected WAL journal_mode, got {mode!r}")
+        self._enforce_private_db_perms()
         return conn
 
-    def _init_schema(self) -> None:
+    def _init_schema(self, *, workspace_mode: str | None = None) -> None:
         with self.transaction() as conn:
             for ddl in _DDL_STATEMENTS:
                 conn.execute(ddl)
+            cols = {
+                str(r["name"]) for r in conn.execute("PRAGMA table_info(ledger_meta)").fetchall()
+            }
+            if "workspace_mode" not in cols:
+                conn.execute(
+                    "ALTER TABLE ledger_meta ADD COLUMN workspace_mode TEXT "
+                    "CHECK(workspace_mode IN ('public_only', 'private_offline'))"
+                )
             for table in _IMMUTABLE_TABLES:
                 for action in ("UPDATE", "DELETE"):
                     name = f"{table}_no_{action.lower()}"
@@ -291,13 +337,65 @@ class CustodyLedger:
                         f"CREATE TRIGGER IF NOT EXISTS {name} BEFORE {action} ON {table} "
                         "BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END"
                     )
-            row = conn.execute("SELECT ledger_id FROM ledger_meta WHERE singleton = 1").fetchone()
+            conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS runs_no_delete BEFORE DELETE ON runs "
+                "BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END"
+            )
+            conn.execute(
+                "CREATE TRIGGER IF NOT EXISTS runs_no_update_terminal BEFORE UPDATE ON runs "
+                "WHEN OLD.status IN ('completed', 'failed', 'cancelled') "
+                "BEGIN SELECT RAISE(ABORT, 'terminal run is immutable'); END"
+            )
+            row = conn.execute(
+                "SELECT ledger_id, workspace_mode FROM ledger_meta WHERE singleton = 1"
+            ).fetchone()
             if row is None:
                 conn.execute(
                     "INSERT INTO ledger_meta (singleton, schema_version, ledger_id, "
-                    "clinical_release_allowed, created_at) VALUES (1, ?, ?, 0, ?)",
-                    (SCHEMA_VERSION, uuid.uuid4().hex, utc_now_iso()),
+                    "workspace_mode, clinical_release_allowed, created_at) "
+                    "VALUES (1, ?, ?, ?, 0, ?)",
+                    (SCHEMA_VERSION, uuid.uuid4().hex, workspace_mode, utc_now_iso()),
                 )
+            elif (
+                workspace_mode is not None
+                and row["workspace_mode"] is not None
+                and str(row["workspace_mode"]) != workspace_mode
+            ):
+                raise PermissionError(
+                    f"Ledger workspace_mode {row['workspace_mode']!r} != {workspace_mode!r}"
+                )
+            ws_row = conn.execute(
+                "SELECT session_id FROM sessions WHERE session_id = '_workspace'"
+            ).fetchone()
+            if ws_row is None and workspace_mode in ("public_only", "private_offline"):
+                now = utc_now_iso()
+                conn.execute(
+                    "INSERT INTO sessions (session_id, title, workspace_mode, revision, "
+                    "created_at, updated_at) "
+                    "VALUES ('_workspace', 'Workspace Control', ?, 0, ?, ?)",
+                    (workspace_mode, now, now),
+                )
+        self._enforce_private_db_perms()
+
+    def verify_workspace_mode(self, expected_mode: str) -> None:
+        """Fail closed if stored ledger workspace_mode conflicts with expected policy mode."""
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT workspace_mode FROM ledger_meta WHERE singleton = 1"
+            ).fetchone()
+            if row is not None and row["workspace_mode"] is not None:
+                if str(row["workspace_mode"]) != expected_mode:
+                    raise PermissionError(
+                        f"Ledger workspace_mode {row['workspace_mode']!r} != {expected_mode!r}"
+                    )
+            s_rows = conn.execute(
+                "SELECT DISTINCT workspace_mode FROM sessions WHERE session_id != '_workspace'"
+            ).fetchall()
+            for s in s_rows:
+                if str(s["workspace_mode"]) != expected_mode:
+                    raise PermissionError(
+                        f"Session workspace_mode {s['workspace_mode']!r} != {expected_mode!r}"
+                    )
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -358,17 +456,51 @@ class CustodyLedger:
         )
         return int(cur.lastrowid or 0), event_sha
 
+    def _verify_triggers_and_meta(self, conn: sqlite3.Connection) -> None:
+        expected_triggers = {
+            f"{tbl}_no_{act.lower()}" for tbl in _IMMUTABLE_TABLES for act in ("UPDATE", "DELETE")
+        } | {"runs_no_delete", "runs_no_update_terminal"}
+        trig_rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
+        present = {str(r["name"]) for r in trig_rows}
+        missing = sorted(expected_triggers - present)
+        if missing:
+            raise ValueError(f"Missing custody immutability triggers: {missing}")
+        meta = conn.execute(
+            "SELECT clinical_release_allowed FROM ledger_meta WHERE singleton = 1"
+        ).fetchone()
+        if meta is None or int(meta["clinical_release_allowed"]) != 0:
+            raise ValueError("ledger_meta clinical_release_allowed invariant violated")
+
     def verify_chain(self) -> tuple[bool, int, str]:
-        """Verify every event row's payload digest, prev_sha256 link, and event_sha256."""
+        """Verify immutability triggers, event chain, plans digests, and approvals links."""
         conn = self._connect()
         try:
+            self._verify_triggers_and_meta(conn)
             rows = conn.execute(
                 "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
                 "prev_sha256, event_sha256, created_at, clinical_release_allowed "
                 "FROM events ORDER BY seq ASC"
             ).fetchall()
+            plan_rows = conn.execute(
+                "SELECT plan_id, plan_json, plan_sha256, clinical_release_allowed FROM plans"
+            ).fetchall()
+            app_rows = conn.execute(
+                "SELECT approval_id, plan_id, plan_sha256 FROM approvals"
+            ).fetchall()
         finally:
             conn.close()
+        plan_digests: dict[str, str] = {}
+        for pr in plan_rows:
+            if int(pr["clinical_release_allowed"]) != 0:
+                raise ValueError("plan clinical_release_allowed violated")
+            parsed_plan = parse_strict_json(str(pr["plan_json"]))
+            if sha256_json(parsed_plan) != str(pr["plan_sha256"]):
+                raise ValueError(f"Plan digest tamper detected for plan_id={pr['plan_id']}")
+            plan_digests[str(pr["plan_id"])] = str(pr["plan_sha256"])
+        for ar in app_rows:
+            pid = str(ar["plan_id"])
+            if pid not in plan_digests or plan_digests[pid] != str(ar["plan_sha256"]):
+                raise ValueError(f"Approval {ar['approval_id']} does not bind stored plan digest")
         expected_prev = GENESIS_SHA256
         expected_seq = 1
         for row in rows:
@@ -397,6 +529,85 @@ class CustodyLedger:
             expected_prev = expected_event_sha
             expected_seq += 1
         return True, len(rows), expected_prev
+
+    def add_private_identifiers(self, identifiers: list[str]) -> int:
+        """Persist workspace private donor/sample identifiers across daemon restarts."""
+        cleaned = sorted({str(x).strip() for x in identifiers if len(str(x).strip()) >= 2})
+        if not cleaned:
+            return 0
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.executemany(
+                "INSERT OR IGNORE INTO private_identifiers (identifier, recorded_at) VALUES (?, ?)",
+                [(ident, now) for ident in cleaned],
+            )
+        return len(cleaned)
+
+    def list_private_identifiers(self, *, limit: int = 5000) -> list[str]:
+        """Return persisted workspace private identifiers for outbound diagnostic redaction."""
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT identifier FROM private_identifiers ORDER BY identifier ASC LIMIT ?",
+                (int(limit),),
+            ).fetchall()
+        return [str(r["identifier"]) for r in rows]
+
+    def freeze_joint_family(
+        self,
+        *,
+        family_id: str,
+        session_id: str,
+        procedure: str,
+        specification: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Freeze a confirmatory joint multiplicity family specification in SQLite."""
+        spec_str = canonical_json_str(specification)
+        spec_sha = sha256_bytes(spec_str.encode("utf-8"))
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO joint_families (family_id, session_id, procedure, status, "
+                "specification_json, specification_sha256, created_at) "
+                "VALUES (?, ?, ?, 'frozen', ?, ?, ?)",
+                (family_id, session_id, procedure, spec_str, spec_sha, now),
+            )
+            self.append_event(
+                conn,
+                session_id=session_id,
+                kind="joint_family_frozen",
+                payload={"family_id": family_id, "procedure": procedure, "spec_sha256": spec_sha},
+            )
+        return {"family_id": family_id, "status": "frozen", "specification_sha256": spec_sha}
+
+    def release_joint_family(
+        self,
+        *,
+        family_id: str,
+        session_id: str,
+        release_payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Release a frozen joint multiplicity family with bound adjusted q-values."""
+        rel_str = canonical_json_str(release_payload)
+        rel_sha = sha256_bytes(rel_str.encode("utf-8"))
+        with self.transaction() as conn:
+            row = conn.execute(
+                "SELECT status FROM joint_families WHERE family_id = ? AND session_id = ?",
+                (family_id, session_id),
+            ).fetchone()
+            if row is None or str(row["status"]) != "frozen":
+                raise ValueError(f"Joint family {family_id!r} must be frozen before release")
+            conn.execute(
+                "UPDATE joint_families SET status = 'released', release_json = ?, "
+                "release_sha256 = ? WHERE family_id = ? AND session_id = ?",
+                (rel_str, rel_sha, family_id, session_id),
+            )
+            self.append_event(
+                conn,
+                session_id=session_id,
+                kind="joint_family_released",
+                payload={"family_id": family_id, "release_sha256": rel_sha},
+            )
+        return {"family_id": family_id, "status": "released", "release_sha256": rel_sha}
 
     def create_session(
         self,
@@ -475,9 +686,16 @@ class CustodyLedger:
                     sticky_taint = True
                 if anc["privacy_class"] == "private":
                     sticky_privacy = "private"
-            if measurement_class in ("continuous_normalized", "ambient_adjusted_counts"):
+            if measurement_class in (
+                "continuous_normalized",
+                "ambient_adjusted_counts",
+                "derived_result",
+                "metadata_only",
+                "plot_spec",
+            ):
                 sticky_count = False
-                sticky_taint = True
+                if measurement_class in ("continuous_normalized", "ambient_adjusted_counts"):
+                    sticky_taint = True
             conn.execute(
                 "INSERT INTO artifacts (artifact_id, session_id, relative_path, sha256, format, "
                 "measurement_class, count_1_verified, tainted_noncount, privacy_class, "

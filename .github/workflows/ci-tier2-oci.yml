@@ -22,5 +22,7 @@ jobs:
             --build-arg TARGETARCH=amd64 \
             -t ghcr.io/vajraaaang/devharness-python-science:2.0.0 \
             containers/exploratory-science
-      - name: Verify lockfiles & run Tier 2 OCI isolation suite
-        run: uv run pytest -m oci -v
+      - name: Verify lockfiles & run Tier 2 OCI isolation suite (0 skips allowed)
+        env:
+          DEVHARNESS_REQUIRE_LIVE_OCI: "1"
+        run: uv run pytest -m oci -rs -v

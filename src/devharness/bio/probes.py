@@ -14,6 +14,9 @@ from scipy import stats
 def _fit_map(rows: Sequence[Mapping[str, Any]]) -> dict[str, tuple[float, float]]:
     out: dict[str, tuple[float, float]] = {}
     for r in rows:
+        status = str(r.get("status", "estimated"))
+        if status != "estimated":
+            continue
         fid = str(r["feature_id"])
         eff = float(r["effect"])
         q = float(r["q_value"])
@@ -140,16 +143,67 @@ def run_depth_probe(
 
 def run_null_probe(null_p_values: Sequence[float], *, alpha: float = 0.05) -> dict[str, Any]:
     """FP-NULL: check empirical rejection rate on negative-control or permuted-donor p-values."""
+    if not 0.0 < alpha < 1.0:
+        raise ValueError("alpha must be strictly between 0 and 1")
     if len(null_p_values) < 20:
         return {"probe": "FP-NULL", "status": "inconclusive", "holds": []}
     arr = np.asarray(null_p_values, dtype=float)
     if not np.all(np.isfinite(arr)) or np.any((arr < 0.0) | (arr > 1.0)):
         raise ValueError("Null probe p-values must be finite in [0, 1]")
     rej_rate = float(np.mean(arr <= alpha))
-    holds = ["null_calibration_inflation"] if rej_rate > 0.075 else []
+    max_allowed = max(1.5 * alpha, alpha + 0.025)
+    holds = ["null_calibration_inflation"] if rej_rate > max_allowed else []
     return {
         "probe": "FP-NULL",
         "status": "failed" if holds else "passed",
         "holds": holds,
+        "alpha": alpha,
+        "max_allowed_rejection_rate": max_allowed,
         "empirical_rejection_rate": rej_rate,
+    }
+
+
+def run_composition_probe(
+    donor_proportions: Mapping[str, Mapping[str, Sequence[float]]],
+    *,
+    alpha: float = 0.05,
+) -> dict[str, Any]:
+    """FP-COMP: test whether cell-type composition shifts sharply across compared arms."""
+    arms = sorted(donor_proportions.keys())
+    if len(arms) != 2:
+        return {"probe": "FP-COMP", "status": "inconclusive", "holds": []}
+    a0, a1 = arms[0], arms[1]
+    clusters = sorted(set(donor_proportions[a0].keys()) & set(donor_proportions[a1].keys()))
+    if not clusters:
+        return {"probe": "FP-COMP", "status": "inconclusive", "holds": []}
+    p_vals: list[float] = []
+    min_p = 1.0
+    shifted_clusters: list[str] = []
+    for cname in clusters:
+        v0 = np.clip(np.asarray(donor_proportions[a0][cname], dtype=float), 1e-4, 1.0 - 1e-4)
+        v1 = np.clip(np.asarray(donor_proportions[a1][cname], dtype=float), 1e-4, 1.0 - 1e-4)
+        if v0.size < 2 or v1.size < 2:
+            continue
+        l0 = np.log(v0 / (1.0 - v0))
+        l1 = np.log(v1 / (1.0 - v1))
+        _, pval = stats.ttest_ind(l0, l1, equal_var=False)
+        if math.isfinite(float(pval)):
+            fp = float(pval)
+            p_vals.append(fp)
+            if fp < min_p:
+                min_p = fp
+            if fp <= alpha:
+                shifted_clusters.append(cname)
+    if not p_vals:
+        return {"probe": "FP-COMP", "status": "inconclusive", "holds": []}
+    q_vals = stats.false_discovery_control(np.asarray(p_vals, dtype=float), method="bh")
+    min_q = float(np.min(q_vals))
+    holds = ["cell_type_composition_confounding"] if min_q <= alpha else []
+    return {
+        "probe": "FP-COMP",
+        "status": "failed" if holds else "passed",
+        "holds": holds,
+        "min_q_value": min_q,
+        "min_p_value": min_p,
+        "shifted_clusters": shifted_clusters,
     }

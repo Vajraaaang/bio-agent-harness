@@ -1,3 +1,11 @@
+export interface HealthStatus {
+  ok: boolean;
+  status: string;
+  authenticated: boolean;
+  workspace_mode: "public_only" | "private_offline";
+  clinical_release_allowed: false;
+}
+
 export interface WorkspaceStatus {
   ok: boolean;
   workspace_id: string;
@@ -38,6 +46,38 @@ export interface ArtifactRecord {
   measurement_class: string;
   count_1_verified: number;
   source_lane: string;
+  metadata_json?: string;
+}
+
+export interface PlanRecord {
+  plan_id: string;
+  aim_id: string | null;
+  kernel_id: string;
+  purpose: string;
+  calibration_status: string;
+  plan_sha256: string;
+  created_at: string;
+}
+
+export interface RunRecord {
+  run_id: string;
+  plan_id: string;
+  status: string;
+  evidence_tier: string;
+  receipt_sha256: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReviewRecord {
+  review_id: string;
+  aim_id: string;
+  run_id: string;
+  verdict: string;
+  claim_tier: string;
+  stale: number;
+  report_sha256: string;
+  created_at: string;
 }
 
 export interface SessionDetail {
@@ -45,6 +85,9 @@ export interface SessionDetail {
   session: SessionSummary;
   aims: AimRecord[];
   artifacts: ArtifactRecord[];
+  plans?: PlanRecord[];
+  runs?: RunRecord[];
+  reviews?: ReviewRecord[];
   clinical_release_allowed: false;
 }
 
@@ -66,9 +109,17 @@ export interface VolcanoColumns {
   p_value?: (number | null)[];
 }
 
-export interface EmbeddingPoint {
-  x: number;
-  y: number;
-  cluster: number;
-  label: string;
+export interface EmbeddingPayload {
+  ok: boolean;
+  artifact_id: string;
+  total_rows: number;
+  returned_rows: number;
+  x_col: string;
+  y_col: string;
+  color_col: string | null;
+  clusters: string[];
+  x: number[];
+  y: number[];
+  cluster_codes: number[];
+  clinical_release_allowed: false;
 }

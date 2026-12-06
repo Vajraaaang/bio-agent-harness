@@ -15,17 +15,13 @@ dependencies = [
   "pyarrow>=18,<24",
   "scipy>=1.13,<2",
   "scikit-learn>=1.5,<2",
-  "statsmodels>=0.14,<0.15",
-  "patsy>=0.5.6,<2",
   "zarr>=3,<4",
   "h5py>=3.10,<4",
   "anndata>=0.12,<0.13",
   "pydeseq2>=0.5.2,<0.6",
   "shapely>=2.0,<3",
-  "psutil>=5.9,<8",
   "mcp>=1.29.1,<2",
   "jsonschema>=4.20,<5",
-  "certifi>=2024.2.2",
   "pydantic>=2.10,<3",
   "cryptography>=44,<51",
   "PyNaCl>=1.6.2,<2",
@@ -33,7 +29,6 @@ dependencies = [
   "uvicorn>=0.34,<1",
   "httpx>=0.28,<1",
   "matplotlib>=3.9,<4",
-  "pillow>=11,<13",
 ]
 
 [project.optional-dependencies]
@@ -43,7 +38,6 @@ dev = [
   "ruff==0.14.14",
   "mypy==1.19.1",
   "playwright>=1.50,<2",
-  "pypdf>=5,<7",
   "build>=1.2,<2",
 ]
 
@@ -59,8 +53,9 @@ namespaces = false
 include = ["devharness*"]
 
 [tool.setuptools.package-data]
+"devharness" = ["py.typed"]
 "devharness.bio" = ["r/*.R", "calibration/*.json"]
-"devharness.runtime" = ["seccomp/*.json"]
+"devharness.runtime" = ["seccomp/*.json", "images.lock.json"]
 "devharness.interfaces" = ["studio_static/*", "studio_static/**/*"]
 
 [tool.ruff]
@@ -76,8 +71,8 @@ max-complexity = 15
 
 [tool.mypy]
 python_version = "3.13"
-files = ["src/devharness", "tests", "evals"]
-check_untyped_defs = true
+strict = true
+files = ["src/devharness", "tests", "evals", "examples"]
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
@@ -94,14 +89,10 @@ module = [
   "numcodecs.*",
   "pandas",
   "pandas.*",
-  "patsy",
-  "patsy.*",
   "pyarrow",
   "pyarrow.*",
   "pydeseq2",
   "pydeseq2.*",
-  "pypdf",
-  "pypdf.*",
   "scipy",
   "scipy.*",
   "shapely",

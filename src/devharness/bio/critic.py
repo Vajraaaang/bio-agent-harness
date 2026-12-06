@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
@@ -52,7 +53,7 @@ def validate_claim_scope(
         "scrna",
     ):
         holds.append("pseudotime_design_mismatch")
-    if requested_tier in ("L2", "L3") and calibration_status == "uncalibrated_L1":
+    if requested_tier in ("L2", "L3") and calibration_status != "calibrated_L2":
         holds.append("uncalibrated_kernel_cannot_support_L2_or_L3")
     return holds
 
@@ -91,22 +92,46 @@ def corroborate_external_cohort(
         }
 
     prim_hits = [fid for fid in shared_ids if float(prim[fid]["q_value"]) <= fdr]
-    if claim_type == "null_finding" or not prim_hits:
-        # Null corroboration: both cohorts show no FDR hits and external CIs/effects bounded by MDE.
+    if claim_type == "null_finding":
+        # Strict TOST equivalence: no FDR hits & 95% CI upper bound <= null_mde_log2fc.
         ext_hits = [fid for fid in shared_ids if float(ext[fid]["q_value"]) <= fdr]
-        max_abs_eff = max(abs(float(ext[fid]["effect"])) for fid in shared_ids)
-        corroborated = (not prim_hits) and (not ext_hits) and (max_abs_eff <= null_mde_log2fc)
+        tost_bounds: list[float] = []
+        missing_se = False
+        for fid in shared_ids:
+            eff = abs(float(ext[fid]["effect"]))
+            se_raw = ext[fid].get("se")
+            if se_raw is None or not math.isfinite(float(se_raw)) or float(se_raw) <= 0.0:
+                missing_se = True
+                break
+            tost_bounds.append(eff + 1.96 * float(se_raw))
+        max_ci_bound = max(tost_bounds) if tost_bounds else float("inf")
+        corroborated = (
+            (not missing_se)
+            and (not prim_hits)
+            and (not ext_hits)
+            and (max_ci_bound <= null_mde_log2fc)
+        )
         return {
             "corroborated": bool(corroborated),
             "mode": "null_equivalence",
             "shared_universe_size": len(shared_ids),
             "primary_hit_count": len(prim_hits),
             "external_hit_count": len(ext_hits),
-            "max_abs_external_effect": max_abs_eff,
+            "missing_or_invalid_se": missing_se,
+            "max_external_ci95_upper": max_ci_bound if math.isfinite(max_ci_bound) else None,
             "mde_bound": null_mde_log2fc,
         }
 
-    # Positive discovery corroboration: sign concordance + Storey pi1 + meta-analysis.
+    if not prim_hits:
+        return {
+            "corroborated": False,
+            "mode": "positive_discovery_replication",
+            "reason": "no_primary_discoveries",
+            "shared_universe_size": len(shared_ids),
+            "primary_hit_count": 0,
+        }
+
+    # Positive discovery corroboration: require independent external support.
     same_sign = sum(
         1 for fid in prim_hits if (float(prim[fid]["effect"]) * float(ext[fid]["effect"])) > 0.0
     )
@@ -115,6 +140,12 @@ def corroborate_external_cohort(
     ext_hit_pvals = [float(ext[fid]["p_value"]) for fid in prim_hits]
     pi1 = estimate_storey_pi1(ext_hit_pvals)
 
+    ext_supported = sum(
+        1
+        for fid in prim_hits
+        if float(ext[fid]["p_value"]) <= 0.05
+        and (float(prim[fid]["effect"]) * float(ext[fid]["effect"])) > 0.0
+    )
     meta_supported = 0
     for fid in prim_hits:
         se_p = prim[fid].get("se")
@@ -126,15 +157,12 @@ def corroborate_external_cohort(
             )
             if pooled["p_value"] is not None and pooled["p_value"] <= fdr:
                 meta_supported += 1
-        elif float(ext[fid]["p_value"]) <= fdr and (
-            float(prim[fid]["effect"]) * float(ext[fid]["effect"]) > 0
-        ):
-            meta_supported += 1
 
     corroborated = (
         concordance >= min_sign_concordance
         and sign_p < 0.05
-        and (pi1 >= min_pi1 or meta_supported >= max(1, len(prim_hits) // 2))
+        and pi1 >= min_pi1
+        and ext_supported >= max(1, len(prim_hits) // 2)
     )
     return {
         "corroborated": bool(corroborated),
@@ -145,6 +173,7 @@ def corroborate_external_cohort(
         "sign_concordance": concordance,
         "sign_binomial_p_value": sign_p,
         "external_storey_pi1": pi1,
+        "external_supported_count": ext_supported,
         "meta_supported_count": meta_supported,
     }
 

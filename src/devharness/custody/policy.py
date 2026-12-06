@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import stat
 import uuid
 from pathlib import Path
@@ -18,7 +19,7 @@ from devharness.custody.canonical import (
     sha256_json,
     utc_now_iso,
 )
-from devharness.custody.fs import DIR_FLAGS, FILE_FLAGS, canonical_workspace_path, write_file_atomic
+from devharness.custody.fs import DIR_FLAGS, FILE_FLAGS, canonical_workspace_path
 
 POLICY_FILENAME = ".devharness-policy.json"
 WorkspaceMode = Literal["public_only", "private_offline"]
@@ -87,10 +88,58 @@ def init_workspace_policy(
     )
     parent_fd = os.open(root, DIR_FLAGS)
     try:
-        write_file_atomic(parent_fd, POLICY_FILENAME, canonical_json_bytes(policy.model_dump()))
+        dir_info = os.fstat(parent_fd)
+        if dir_info.st_uid != os.getuid() or (stat.S_IMODE(dir_info.st_mode) & 0o022) != 0:
+            raise WorkspacePolicyError("Workspace directory must be owner-controlled")
+        try:
+            fd = os.open(
+                POLICY_FILENAME,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS,
+                0o400,
+                dir_fd=parent_fd,
+            )
+        except FileExistsError as exc:
+            existing = load_workspace_policy(root)
+            raise WorkspacePolicyError(
+                f"Workspace policy already locked to '{existing.workspace_mode}' "
+                "and cannot be mutated"
+            ) from exc
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(canonical_json_bytes(policy.model_dump()))
+            stream.flush()
+            os.fsync(fd)
+        os.fsync(parent_fd)
     finally:
         os.close(parent_fd)
     return policy
+
+
+def _cross_check_ledger_mode(root: Path, mode: WorkspaceMode) -> None:
+    db_path = root / ".devharness-daemon" / "devharness.sqlite3"
+    if not db_path.exists():
+        return
+    if db_path.is_symlink():
+        raise WorkspacePolicyError("Ledger database path cannot be a symlink")
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    try:
+        row = conn.execute("SELECT workspace_mode FROM ledger_meta WHERE singleton = 1").fetchone()
+        if row is not None and row[0] is not None and str(row[0]) != mode:
+            raise WorkspacePolicyError(
+                f"Workspace policy mode {mode!r} conflicts with custody ledger mode {row[0]!r}"
+            )
+        s_rows = conn.execute(
+            "SELECT DISTINCT workspace_mode FROM sessions WHERE session_id != '_workspace'"
+        ).fetchall()
+        for s_row in s_rows:
+            if str(s_row[0]) != mode:
+                raise WorkspacePolicyError(
+                    f"Workspace policy mode {mode!r} conflicts with recorded session mode "
+                    f"{s_row[0]!r}"
+                )
+    except sqlite3.DatabaseError:
+        return
+    finally:
+        conn.close()
 
 
 def load_workspace_policy(workspace: Path) -> WorkspacePolicy:
@@ -103,15 +152,21 @@ def load_workspace_policy(workspace: Path) -> WorkspacePolicy:
         )
     parent_fd = os.open(root, DIR_FLAGS)
     try:
+        dir_info = os.fstat(parent_fd)
+        if dir_info.st_uid != os.getuid() or (stat.S_IMODE(dir_info.st_mode) & 0o022) != 0:
+            raise WorkspacePolicyError("Workspace directory must be owner-controlled")
         fd = os.open(POLICY_FILENAME, FILE_FLAGS | os.O_RDONLY, dir_fd=parent_fd)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
             if (
                 info.st_uid != os.getuid()
                 or not stat.S_ISREG(info.st_mode)
-                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) not in (0o400, 0o600)
             ):
-                raise WorkspacePolicyError("Workspace policy file must be owner-only 0o600")
+                raise WorkspacePolicyError(
+                    "Workspace policy file must be owner-only (0o400/0o600) with nlink=1"
+                )
             raw = stream.read(65_537)
     finally:
         os.close(parent_fd)
@@ -127,4 +182,5 @@ def load_workspace_policy(workspace: Path) -> WorkspacePolicy:
     )
     if policy.policy_sha256 != expected:
         raise WorkspacePolicyError("Workspace policy digest verification failed")
+    _cross_check_ledger_mode(root, policy.workspace_mode)
     return policy

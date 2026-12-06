@@ -2,26 +2,16 @@
 
 # DevHarness
 
-**A review-gated MCP control plane and local workbench for AI-assisted RNA-seq.**
+**A review-gated MCP control plane, Ed25519 custody ledger, and offline Companion Studio for trustworthy AI-assisted RNA-seq.**
 
 Give Codex, Claude Code, Cursor, or any STDIO MCP client bounded tools to inspect local expression data, audit experimental design and biological units, freeze immutable analysis plans, and verify SHA-256 execution receipts.
 
-[![CI](https://img.shields.io/github/actions/workflow/status/Vajraaaang/bio-agent-harness/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0a0a0a)](https://github.com/Vajraaaang/bio-agent-harness/actions/workflows/ci.yml)
+[![CI](https://img.shields.io/github/actions/workflow/status/Vajraaaang/bio-agent-harness/ci.yml?branch=v2-clean-slate&style=flat-square&label=CI&labelColor=0a0a0a)](https://github.com/Vajraaaang/bio-agent-harness/actions/workflows/ci.yml)
 [![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-262626?style=flat-square&labelColor=0a0a0a)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-262626?style=flat-square&labelColor=0a0a0a)](LICENSE)
 [![Scope: Research Only](https://img.shields.io/badge/Scope-Computational%20Research-525252?style=flat-square&labelColor=0a0a0a)](AGENTS.md)
 
-[Quickstart](#quickstart) · [Capabilities](#capabilities) · [Workflows](#workflows) · [MCP Tools](#mcp-tools) · [Architecture](#architecture) · [Evaluation](#evaluation) · [PBMC Case Study](examples/single-cell-rnaseq/README.md) · [Studio Demo](https://vajraaaang.github.io/bio-agent-harness/)
-
-<br />
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-map-dark.gif" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-map.gif" />
-  <img alt="Epistemic Investigation Graph (E0 Scope through E6 Multi-Aim Synthesis) showing E1 Custody & Vault, dual E2 Exploratory and E4 Benchmark lanes, Critic Gate 1, E5 Confirmatory fit, E3 Falsification probes, Critic Gate 2, E_ABSTAIN hold branch, and SQLite WAL atomic transitive invalidation loop." src="docs/assets/workflow-map.gif" width="100%" />
-</picture>
-
-<sub>Static maps: [Light PNG](docs/assets/workflow-map.png) · [Dark PNG](docs/assets/workflow-map-dark.png)</sub>
+[Quickstart](#quickstart) · [Capabilities](#capabilities) · [Kernels](#kernels) · [MCP Tools](#mcp-tools) · [Architecture](#architecture) · [Companion Studio](#companion-studio) · [Evaluation](#evaluation) · [Examples](examples/bulk-rnaseq/README.md)
 
 </div>
 
@@ -29,87 +19,110 @@ Give Codex, Claude Code, Cursor, or any STDIO MCP client bounded tools to inspec
 
 ## Quickstart
 
-**1. Install** — Provision the locked Python 3.13 environment (`uv`-managed SQLite ≥ 3.51.3 for scientific WAL) on native macOS or Linux. See [Installation](docs/installation.md) for runtime and container details.
+**1. Install** — Provision the Python 3.13 environment with `uv`:
 
 ```sh
-uv sync --locked --extra dev --python-preference only-managed
+uv sync --extra dev --python 3.13
 ```
 
-**2. Connect an MCP client** — Register the workspace-scoped STDIO server in Codex (or install the [Codex plugin](docs/quickstart.md#install-the-codex-plugin) with eight modular RNA research skills). Claude Code, Cursor, and generic STDIO clients use the same server command; see [Client setup](docs/quickstart.md).
+**2. Initialize a workspace & Ed25519 trust store** — Set an immutable classification policy (`public_only` or `private_offline`) in `.devharness-policy.json`:
 
 ```sh
-repo="$(pwd -P)"
-input_root="$repo/examples/bulk-rnaseq/data"
-workspace="$repo/results/mcp-quickstart"
-mkdir -p "$workspace"
+workspace="$(pwd -P)/results/mcp-quickstart"
+uv run devharness init --workspace "$workspace" --mode public_only
 
-codex mcp add devharness -- "$repo/.venv/bin/devbench" mcp \
-  --input-root "$input_root" --workspace "$workspace" --no-auto-browser
+# Generate Ed25519 keypairs for dual-signer confirmatory approvals (author + reviewer)
+uv run devharness approve keygen --out "$workspace/.keys/author.pem"
+uv run devharness approve trust-add --workspace "$workspace" \
+  --key-id k-author --subject dr-author --role author \
+  --public-key-pem "$workspace/.keys/author.pem.pub"
 ```
 
-**3. Run your first investigation** — Pass the absolute paths to `counts.csv` and `design.csv` in your client:
+**3. Connect an MCP client** — Register the workspace-scoped STDIO server in a `public_only` workspace (`devharness mcp` refuses `private_offline` workspaces):
 
-> Use DevHarness to inspect these files. The synthetic study has distinct donors identified by `donor_id`. Check whether treated versus control is estimable with `~ condition + batch`. If the contrast is blocked, explain why and run a descriptive audit of the original counts.
+```sh
+codex mcp add devharness -- "$(pwd -P)/.venv/bin/devharness" mcp --workspace "$workspace"
+```
 
-See the [bulk walkthrough](examples/bulk-rnaseq/README.md) for the expected design refusal and matrix-audit receipt, or the [Kang PBMC single-cell walkthrough](examples/single-cell-rnaseq/README.md) for a worked multi-donor plan revision.
+**4. Private or clinical data** — Never attach `devharness mcp` to private workspaces. Initialize with `--mode private_offline` and open the offline loopback workbench:
+
+```sh
+uv run devharness studio --workspace "$priv_workspace"
+```
 
 ---
 
 ## Capabilities
 
-- **Design, Unit & `COUNT-1` Gates (`A0`–`A2`)** — Audits measurement ancestry back to nonnegative integer counts, distinguishes donors/subjects from repeated cells or technical captures, verifies full-rank estimable contrasts before model fitting, and issues structured `E_ABSTAIN` holds when evidence is missing.
-- **Epistemic Investigation Graph (`E0`–`E6`)** — Tracks aims, branches, and dependencies in a SQLite WAL ledger with atomic transitive invalidation, frozen `E4` method benchmarks, post-fit falsification probes (`FP-LODO`, `FP-DEPTH`, `FP-AMBIENT`, `FP-COMP`, `FP-NULL`), cross-aim joint multiplicity (`BH`, `BY`, `Holm`, `stageR_OFDR`), read-only literature retraction checks, and a 3-layer Non-Author Critic.
-- **Dual-Lane Execution & Custody** — Routes across **59 registered Tier 1 kernels** or a **Tier 2** offline exploratory Python/R sandbox over Docker, rootless Podman, or HPC Apptainer (`--network none`), with out-of-core H5AD/Zarr/`SpatialData`/`TileDB-SOMA` streaming and SHA-256 content-addressed receipts.
-- **Verified Scientific Visualization & Reporting** — Ships **87 ledger-bound RNA-seq plot capabilities** across all domains (`A0`–`A3`, `B1`–`B12`, `C1`–`C2`, `B_OPEN`) with colorblind-safe Okabe–Ito and Crameri v8.0 palettes, strict finite JSON (`allow_nan=False`), epistemic/custody badges (`COUNT-1`, `L1`–`L3`, exploratory vs. confirmatory), paired `plot_sidecar.json` + static figures across all 59 Tier 1 MCP kernels, offline `plotly-strict` v4.3.0 HTML reports, nonce-CSP Companion Studio rendering, and Thesis Package v2 exports.
-- **Private-Data Isolation** — Keeps `private` and `unclassified` investigations confined to the local offline Workbench/Studio (`--offline-only`) with opaque handles, fail-closed MCP plot/sidecar redaction, and zero external model disclosure.
+- **4-Class `COUNT-1` Measurement Ancestry (`bio/measurement.py`)** — Audits matrix lineage back to raw nonnegative integer counts (`raw_integer_counts`, `length_scaled_expected_counts` with `effective_lengths`, `ambient_adjusted_counts`, `continuous_normalized`), auto-discovers H5AD `layers/counts` and Zarr/MatrixMarket/chunked CSV/Parquet inputs, and refuses relabeled transformed descendants.
+- **Design Rank & Biological-Unit Gates (`bio/design.py`)** — Parses formulas strictly without `eval()`, distinguishes donor/subject biological units from repeated cells or technical lanes, rejects confounded designs and unestimable contrasts into `E_ABSTAIN`, and checks raw and RMS-standardized condition numbers (`cond <= 1000`).
+- **Epistemic Investigation Graph (`E0`–`E6`, `E_ABSTAIN`)** — Stores aims, plans, Ed25519 dual-signer approvals, runs, critic reviews, and compute/claim dependencies in a chained-SHA-256 SQLite WAL ledger with BFS transitive invalidation.
+- **Outcome-Blind Critic & Falsification Probes (`bio/critic.py`, `bio/probes.py`)** — Evaluates `FP-LODO`, `FP-AMBIENT`, `FP-DEPTH`, `FP-COMP`, and `FP-NULL`, cross-aim joint multiplicity (`BH`, `BY`, `holm`, `stageR_OFDR`), read-only literature links (`claim`-only edges), and `L3` external cohort corroboration over intersected gene universes.
+- **Unified OCI Isolation (`runtime/oci.py`)** — Runs exploratory inline Python/R code (`exploratory_run`) inside Docker, rootless Podman, or Apptainer (`--network none`, read-only rootfs, custom `SCMP_ACT_ERRNO` seccomp profile, kernel `/outputs` quotas, UID 65534, zero non-OCI fallbacks).
+- **Deterministic Publication Figures (`bio/viz/`)** — Renders all 8 `ChartType`s (`volcano`, `ma`, `violin_kde`, `umap_scatter`, `spatial_scatter`, `dotplot`, `heatmap`, `forest_ci`) deterministically to SVG, PDF, and PNG (`>= 640px`) with `EpistemicPlotHeader` disclosures and SHA-256 `.provenance.json` sidecars.
 
 ---
 
-## Workflows
+## Kernels
 
-DevHarness exposes **59 registered Tier 1 kernels** across upstream intake, bulk, single-cell, long-read, multimodal, eQTL/ASE, meta-analysis, perturbation, and spatial transcriptomics:
+DevHarness V2 registers **9 Tier 1 Python kernels** (`devharness kernel_catalog`), backed by pinned-key multi-seed Ed25519 calibration manifests (`src/devharness/bio/calibration/manifests.json`) and curated R exploratory scripts (`src/devharness/bio/r/`):
 
-| Domain | Registered Scope | Starting Point |
+| Kernel ID | Purpose | Calibration Status |
 | --- | --- | --- |
-| **Upstream & Custody (`A0`–`A2`)** | `matrix_audit`, `donor_forensics`, ambient decontamination (`CellBender`, `SoupX`, `DecontX`), doublets, droplet QC, offline `nf-core/rnaseq` & `nf-core/scrnaseq` | Raw reads/manifests or unfiltered/filtered count matrices with capture and donor declarations |
-| **Bulk & Prediction (`B1`, `B3`, `B4`, `B12`)** | Regime-routed bulk DE (`edgeR v4`, `limma-voom`, `DESeq2`), continuous contrasts, `bulk_dtu` & `LeafCutter` splicing, `bulk_deconvolution`, `phenotype_prediction` | Replicated count matrices and design metadata, or donor-linked outcomes with locked partitions |
-| **Single-Cell Core (`B1`–`B3`, `B7`)** | Qualified integration (`scib-metrics`, cross-species), reference annotation, `ClusterDE`/`CADET`/count-splitting, donor pseudobulk (`dreamlet`, `NEBULA`, `lemur`), `miloR` DA, `scCODA`/`propeller` | Accepted QC selection, donor identities, cell-type labels, and compatible representations |
-| **Programs & Perturbations (`B5`, `B6`, `B9`, `B10`)** | Donor trajectories (`CellRank 2`, `Lamian`, `condiments`, `tradeSeq`, `Palantir`), `CAMERA`/`decoupler`/`SCENIC+`, `LIANA`/`MultiNicheNet`, `SCEPTRE`/`Mixscape`/`CINEMA-OT` | Verified upstream fits, mapped gene/ligand–receptor universes, and replicated control groups |
-| **Spatial (`B8`)** | `SpatialData` v0.8+ intake, tissue-mask graphs, depth-conditioned `SPARK-X` / `nnSVG`, `Banksy`, `RCTD`, `Giotto` | Expression matrices with physical coordinates, tissue masks, donor IDs, and section IDs |
-| **Long-Read, Multimodal, Genetics & Meta (`A3`, `B4×A3`, `B11`, `C1`–`C2`)** | `SQANTI3` long-read isoforms, `MuData` multimodal & `Scirpy` immune repertoire, `tensorQTL`/`WASP2` ASE & matched-normal somatic RNA, REML+HKSJ meta-analysis, frozen-criteria method benchmarking | Verified long-read/multimodal/genotype inputs or donor-level cohort summaries with explicit reference universes |
-
-Exact prerequisites, parameter schemas, and review points are documented in [Workflows](docs/capabilities.md) and [MCP Tools](docs/mcp-tools.md).
+| `bulk_de` | Bulk negative-binomial LRT / Wald differential expression (spike-in RLE, library offsets, ridge separation fit) | `calibrated_L2` |
+| `scrna_pseudobulk_dreamlet` | Donor-level sparse pseudobulk DE with covariate adjustment and LODO fits | `calibrated_L2` |
+| `matrix_audit` | 4-class `COUNT-1` ancestry and design answerability preflight | `uncalibrated_L1` |
+| `scrna_nb_countsplit` | Sparse Negative-Binomial count splitting with cross-fold correlation diagnostics | `uncalibrated_L1` |
+| `spatial_svg` | Section/component-aware tissue graphs, Moran's I, and multiplicative CLR SVG | `uncalibrated_L1` |
+| `scrna_ccc` | Dual L&R percentage gating (`sqrt(L * R)`) cell-cell communication with double-norm guard | `uncalibrated_L1` |
+| `scrna_propeller` | Donor-level cell-type compositional testing (`logit` / `asin` variance stabilization) | `uncalibrated_L1` |
+| `meta_analysis` | Random-effects REML + Hartung-Knapp-Sidik-Jonkman (HKSJ) pooling | `uncalibrated_L1` |
+| `pathways_ulm` | Univariate linear model (ULM) transcription factor / pathway activity inference | `uncalibrated_L1` |
 
 ---
 
 ## MCP Tools
 
-`devbench mcp` attaches a STDIO client to the workspace daemon and exposes **13 typed tools** with JSON `outputSchema` and explicit read-only annotations:
+`devharness mcp` serves **17 typed tools** (`tools/list <= 25 KiB`) with strict `additionalProperties: False` schemas, structured `clinical_release_allowed: false` outputs, and read-only annotations:
 
 | Stage | Tools | Role |
 | --- | --- | --- |
-| **Inspection & Custody** | `inspect_runtime_capabilities`, `inspect_inputs`, `register_investigation_input`, `check_answerability`, `list_kernels_and_methods`, `list_investigation_state` | Probe local runtimes/images, inspect bounded inputs, register digest-bound files, verify design estimability, and resume sessions |
-| **Planning & Review** | `manage_research_aim`, `freeze_analysis_plan`, `submit_reviewed_run`, `cancel_run` | Maintain epistemic aims/branches, request Critic review or joint multiplicity, freeze exact plan digests, and submit or cancel runs |
-| **Verification & Readback** | `get_run_status`, `get_run_receipt`, `query_artifact_table` | Poll run completion, verify SHA-256 terminal receipts and plot bindings, and paginate bounded artifact tables (`<= 200` rows/call) |
+| **Workspace & Intake** | `workspace_status`, `session_open`, `session_state`, `intake_inspect`, `design_audit`, `kernel_catalog` | Inspect policy/ledger/DAG, resume sessions, verify `COUNT-1`, audit design rank, inspect kernel calibration |
+| **Freeze & Execution** | `plan_freeze`, `kernel_run`, `exploratory_run`, `job_status`, `run_receipt` | Freeze immutable `plan_sha256`, run Tier 1 or OCI Tier 2 scripts, monitor jobs, verify SHA-256 receipts |
+| **Epistemic, Review & Viz** | `aim_propose`, `aim_transition`, `query_table`, `plot_render`, `critic_review`, `literature_search` | Propose `E0` aims, enforce dual-signer Ed25519 `E5` gates, paginate tables (`<= 200` rows), export plots, run critic probes & `L3` corroboration |
 
-Eight modular agent skills in [`.agents/skills/`](.agents/skills/) (`rna-research-core`, `scrna-snrna-qc-integration`, `pseudobulk-and-de`, `composition-and-da`, `trajectory-and-programs`, `spatial-and-ccc`, `method-benchmarking-and-critic`, and `private-data-studio`) guide Codex, Claude Code, and Cursor through the `E0`–`E6` protocol. See [MCP Tool Reference](docs/mcp-tools.md) for payload examples.
+Eight modular research skills in [`skills/`](skills/) (mirrored identically in [`.agents/skills/`](.agents/skills/) and [`integrations/codex/devharness/skills/`](integrations/codex/devharness/skills/)) guide MCP clients through `E0`–`E6` workflows and private-data handoffs.
 
 ---
 
 ## Architecture
 
-A workspace-scoped daemon (`devbench daemon`) coordinates SQLite WAL investigation state, bounded input projections, worker pools, and container isolation across both the STDIO MCP shim (`devbench mcp`) and the local loopback Workbench (`devbench workbench` / `devbench approve`). Every frozen plan receives an immutable `plan_sha256` bound to its inputs, parameters, and runtime image before execution. See [Architecture and trust boundaries](docs/architecture.md) for the full execution flow.
+Strict 4-layer acyclic package layout under `src/devharness/` (`0` circular SCCs, `0` upward imports):
+
+1. `custody` — canonical finite JSON, chained WAL SQLite ledger (`clinical_release_allowed = 0` check + immutability triggers), SHA-256 `ExecutionDAG`, Ed25519 trust store & dual approvals, epistemic state machine (`E0`–`E6`, `E_ABSTAIN`), loopback bootstrap handoff, immutable workspace policy.
+2. `bio` — `COUNT-1` ancestry, non-eval formula parser & rank/donor audits, 9 statistical kernels, pinned Ed25519 calibration verifier, falsification probes, outcome-blind critic + `L3` corroboration, chunked H5AD/Zarr/Parquet storage, `PlotSpecV2` + deterministic Matplotlib exporter.
+3. `runtime` — mutually exclusive daemon mode lock (`flock`), unified Docker/Podman/Apptainer OCI runner + custom seccomp profile + inspect verifier, frozen-plan `RuntimeExecutor`, `JobSupervisor` with SSE bus and subprocess cancellation.
+4. `interfaces` — `devharness` CLI, 17-tool STDIO MCP control plane (`mcp_server.py`), privacy/path scrubber, bounded literature proxy, loopback Companion Studio FastAPI/Starlette server (`studio_api.py`), shared `WorkspaceKernelService`, and built `studio_static/` React bundle.
+
+---
+
+## Companion Studio
+
+`devharness studio` binds strictly to loopback (`127.0.0.1` / `localhost` / `[::1]`):
+
+- Prints a **30-second single-use bootstrap code** (`POST /api/bootstrap` -> HttpOnly `SameSite=Strict` origin-scoped session cookie; zero tokens in URL fragments or CLI arguments).
+- Enforces non-eval strict nonce CSP (`style-src 'self'; style-src-attr 'unsafe-inline'; object-src 'none'`), cross-port `Origin` rejection, and `413` streaming upload caps.
+- Streams Arrow IPC, volcano columns, server-paginated results, and `100k+` embedding coordinates (`/api/sessions/{sid}/embedding/{aid}`) rendered with ECharts, TanStack Table, and Deck.gl (`Canvas2D` fallback), plus live SSE updates and `private_offline` plan/run/review/transition endpoints.
 
 ---
 
 ## Evaluation
 
-- **DevBench Harness** — Evaluates AI agents across matched **baseline**, **optional-tool**, and **enforced-tool** conditions against synthetic and public transcriptomics tasks with deterministic biological/mathematical graders (`src/devbench_engine/`). See [Evaluation](docs/evaluation.md).
-- **Visualization Verification** — Binds all 87 plot capabilities to a byte-for-byte reproducible verification ledger (`src/devbench/analysis/assets/scientific-plot-verification.json`) and validates strict-Plotly v4.3.0 compatibility, sidecar numeric parity, privacy redaction, and live nonce-CSP rendering via a 4-tier E2E + headless Chromium Playwright suite (`tests/e2e_plots/`).
-- **Evidence Boundaries (`L1`–`L4`)** — Tier 1 CI verifies `L1` software contracts, custody, and privacy boundaries on macOS and Linux. `L2` calibration applies only to explicitly benchmarked regimes (such as paired bulk DE routing and depth-conditioned `SPARK-X` at 18/1,200 complete-null studies, Clopper–Pearson UCB 0.0262 ≤ 0.075), while bulk DTU engines remain `uncalibrated_L1` and external `L3` evaluation remains pending. **Clinical use is permanently out of scope (`clinical_release_allowed = false`).** See [Evaluation](docs/evaluation.md).
+- **Independent Benchmark & Trap Suite (`evals/`)** — Tests pseudoreplication refusal, confounded batch+arm -> `E_ABSTAIN`, transformed-as-counts `COUNT-1` refusal, fabricated/NaN stats refusal, calibrated bulk & scRNA power/FDR (`min_power >= 0.70`, `max_fdr <= 0.12`), live STDIO MCP governance end-to-end (`grade_mcp_stdio_governance_e2e`), real public SEQC bulk counts (`ERCC` correlation + held-out Subgroup B null `FPR <= 0.08`), and real mouse E9.5/E10.5 scRNA motor-neuron pseudobulk DE with `chemistry` + `sequencer` covariates.
+- **Evidence Boundaries (`L1`–`L3`)** — `L1` establishes execution & custody; `L2` requires pinned Ed25519 calibration (`bulk_de`, `scrna_pseudobulk_dreamlet`); `L3` requires independent external-cohort corroboration; **`L4` is structurally unrepresentable and `clinical_release_allowed = false` permanently.**
 
 ---
 
 ## License & Scope
 
-DevHarness is built strictly for **computational RNA-seq research**. Original code is [MIT licensed](LICENSE); see [NOTICE.md](NOTICE.md) for third-party data and reference terms.
+DevHarness is built strictly for **computational RNA-seq research**. Original code is [MIT licensed](LICENSE); see [NOTICE.md](NOTICE.md) for third-party notices.
