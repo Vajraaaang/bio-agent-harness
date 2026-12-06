@@ -562,3 +562,126 @@ def test_count_1_large_matrix_vmr_and_zero_false_positives() -> None:
                     p_h5 = tp / "pois_small.h5ad"
                     ad.AnnData(X=rp.poisson(mu_p, size=sh).astype(np.int64)).write_h5ad(p_h5)
                     assert inspect_expression_artifact(p_h5).count_1_verified is True
+
+
+def test_stage2_measurement_outlier_hybrid_int8_and_critic_pii_regressions() -> None:
+    rng = np.random.default_rng(202605)
+    with tempfile.TemporaryDirectory(prefix="dh_stage2_meas_") as td:
+        tp = Path(td)
+        ng, ns = 5000, 300
+        mu_g = rng.uniform(5.0, 400.0, size=(ng, 1))
+        raw_bulk = rng.negative_binomial(10.0, 10.0 / (10.0 + mu_g), size=(ng, ns)).astype(np.int64)
+        lib = raw_bulk.sum(axis=0, keepdims=True)
+        log_cpm = np.rint(np.log1p(raw_bulk / lib * 1e6)).astype(np.int64)
+
+        # 1) Single-entry mat[0,0]=25 kill-switch bypass on 295x5000 rounded log1p(CPM) -> CAUGHT
+        m_spike = log_cpm.T[:295].copy()
+        m_spike[0, 0] = 25
+        p_spike = tp / "rounded_spike25.h5ad"
+        ad.AnnData(X=m_spike).write_h5ad(p_spike)
+        insp_spike = inspect_expression_artifact(p_spike)
+        assert insp_spike.count_1_verified is False and insp_spike.suspected_transform is True
+
+        # 2) Hybrid 5 raw NB(100) rows + 295 rounded log1p(CPM) rows (both orientations) -> CAUGHT
+        raw_5 = rng.negative_binomial(10.0, 10.0 / 110.0, size=(5, ng)).astype(np.int64)
+        m_hyb = np.vstack([raw_5, log_cpm.T[:295]])
+        for tag, mat_h in (("obs_x_var", m_hyb), ("var_x_obs", m_hyb.T)):
+            p_hyb = tp / f"hybrid_{tag}.h5ad"
+            ad.AnnData(X=mat_h).write_h5ad(p_hyb)
+            insp_h = inspect_expression_artifact(p_hyb)
+            assert insp_h.count_1_verified is False and insp_h.suspected_transform is True
+
+        # 3) Sparse scRNA rounded log1p(CP10K) with single outlier mat[0,0]=25 -> CAUGHT
+        mu_sc = rng.exponential(0.3, size=(1, 1000))
+        lib_sc = rng.lognormal(0.0, 0.5, size=(500, 1))
+        sc_raw = rng.poisson(mu_sc * lib_sc).astype(np.int64)
+        sc_log = np.rint(
+            np.log1p(sc_raw / np.maximum(sc_raw.sum(axis=1, keepdims=True), 1) * 1e4)
+        ).astype(np.int64)
+        sc_log[0, 0] = 25
+        p_sc_log = tp / "sc_log_spike25.h5ad"
+        ad.AnnData(X=sp.csr_matrix(sc_log)).write_h5ad(p_sc_log)
+        insp_sc_log = inspect_expression_artifact(p_sc_log)
+        assert insp_sc_log.count_1_verified is False and insp_sc_log.suspected_transform is True
+
+        # 4) Late-row floats in X (row >= 128) still auto-discover layers/counts
+        x_late = np.zeros((200, 20), dtype=np.float32)
+        x_late[128:, :] = 1.37
+        ad_late = ad.AnnData(X=sp.csr_matrix(x_late))
+        ad_late.layers["counts"] = sp.csr_matrix(rng.poisson(5.0, size=(200, 20)).astype(np.int32))
+        p_late = tp / "late_float.h5ad"
+        ad_late.write_h5ad(p_late)
+        insp_late = inspect_expression_artifact(p_late)
+        assert insp_late.selected_layer == "counts" and insp_late.count_1_verified is True
+
+        # 5) 0 FPs on int8/uint8 Poisson(6/10), Poisson(4..10), raw bulk NB, and raw scRNA UMI
+        for dt, mu_val in ((np.int8, 6.0), (np.uint8, 6.0), (np.uint8, 10.0)):
+            for seed in range(10):
+                r_dt = np.random.default_rng(3100 + int(mu_val * 10) + seed)
+                x_dt = r_dt.poisson(mu_val, size=(200, 200)).astype(dt)
+                p_dt = tp / f"pois_{dt.__name__}_{int(mu_val)}_{seed}.h5ad"
+                ad.AnnData(X=sp.csr_matrix(x_dt)).write_h5ad(p_dt)
+                assert inspect_expression_artifact(p_dt).count_1_verified is True
+
+        p_raw_bulk = tp / "raw_bulk.h5ad"
+        ad.AnnData(X=raw_bulk.T).write_h5ad(p_raw_bulk)
+        assert inspect_expression_artifact(p_raw_bulk).count_1_verified is True
+
+        p_raw_sc = tp / "raw_sc.h5ad"
+        ad.AnnData(X=sp.csr_matrix(sc_raw)).write_h5ad(p_raw_sc)
+        assert inspect_expression_artifact(p_raw_sc).count_1_verified is True
+
+    # 6) critic.py case-insensitive token-bounded private IDs, JSON arrays/nested, spaced labels
+    for payload, canary, pids in (
+        ("TP53 clinic_alpha_9911 response", "clinic_alpha_9911", ("CLINIC_ALPHA_9911",)),
+        ("CLINIC%5FALPHA%5F9911", "CLINIC", ("CLINIC_ALPHA_9911",)),
+        ('{"patient_id": ["CANARY-9911"]}', "CANARY-9911", ()),
+        ('{"mrn_id": ["9911-SECRET"]}', "9911-SECRET", ()),
+        ('{"dob": ["1985-04-12"]}', "1985-04-12", ()),
+        ('{"patient": {"id": "CANARY-9911"}}', "CANARY-9911", ()),
+        ("TP53 donor id=SECRET_X99", "SECRET_X99", ()),
+        ("patient id=PT_8821", "PT_8821", ()),
+        ("subject id: SUBJ_42", "SUBJ_42", ()),
+        ("sample id=SMP_77", "SMP_77", ()),
+        ("date_of_birth=1985-04-12", "1985-04-12", ()),
+        ("subject 9911-SECRET", "9911-SECRET", ()),
+        ("donor 9911-SECRET", "9911-SECRET", ()),
+        ('patient_id="\nCANARY-9911"', "CANARY-9911", ()),
+    ):
+        scrubbed = redact_pii_preserve_genes(payload, private_identifiers=pids)
+        assert canary not in scrubbed, f"Leaked {canary!r} from {payload!r} -> {scrubbed!r}"
+
+    # 64-hex SHA-256 containing short hex donor ID 'd00' MUST NOT be corrupted
+    for digest in (
+        "055c3fd00762a1b2c3d4e5f67890abcdef1234567890abcdef1234567890abcd",
+        "d00762a1b2c3d4e5f67890abcdef1234567890abcdef1234567890abcdef0123",
+        "055c3f762a1b2c3d4e5f67890abcdef1234567890abcdef1234567890abcdd00",
+    ):
+        assert redact_pii_preserve_genes(digest, private_identifiers=["d00"]) == digest
+
+    # Benign relative filenames, formulas, and biological terms MUST stay intact
+    for benign in (
+        "data/sub/sample_counts.csv",
+        "formula ~ arm + donor + batch",
+        "Patients with TP53 mRNA, pre-mRNA, MRNIP, and mRNA-seq profiles",
+    ):
+        assert redact_pii_preserve_genes(benign) == benign
+
+    # 7) critic null_finding rejects invalid explicit p_value & duplicate feature_id
+    base_null = [
+        {"feature_id": f"G{i}", "effect": 0.01, "se": 0.05, "p_value": 0.85, "q_value": 0.90}
+        for i in range(60)
+    ]
+    for bad_p in (float("nan"), float("inf"), -0.5, 2.0, None):
+        mut = [dict(r) for r in base_null]
+        mut[5]["p_value"] = bad_p
+        res_p = corroborate_external_cohort(
+            primary_rows=mut, external_rows=base_null, claim_type="null_finding"
+        )
+        assert res_p["corroborated"] is False and res_p["reason"] == "invalid_or_missing_p_value"
+
+    dup_prim = [dict(base_null[0]), *base_null]
+    res_dup = corroborate_external_cohort(
+        primary_rows=dup_prim, external_rows=base_null, claim_type="null_finding"
+    )
+    assert res_dup["corroborated"] is False and res_dup["reason"] == "duplicate_feature_id"

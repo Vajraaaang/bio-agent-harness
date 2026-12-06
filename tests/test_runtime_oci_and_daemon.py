@@ -363,7 +363,14 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
             ledger=daemon.ledger,
             dag=daemon.dag,
             policy=daemon.policy,
-            tier1_handlers={"bulk_de": lambda: {"ok": True}},
+            tier1_handlers={
+                "bulk_de": lambda: {
+                    "ok": True,
+                    "model": "negative_binomial_irls_lrt",
+                    "measurement_class": "raw_integer_counts",
+                    "count_1_verified": True,
+                }
+            },
         )
         plan_req = ExecutionRequest(
             session_id="s1",
@@ -971,3 +978,622 @@ def test_p2_daemon_close_releases_flock_on_unexpected_oserror() -> None:
         # Lock MUST have been released cleanly so a new daemon starts immediately
         daemon2 = WorkspaceDaemon(workspace=ws, mode="mcp_public", startup_config=cfg)
         daemon2.close()
+
+
+def test_p1_b_seccomp_profile_tightening() -> None:
+    base_profile = json.loads(DEFAULT_SECCOMP_PROFILE.read_text(encoding="utf-8"))
+
+    with tempfile.TemporaryDirectory(prefix="dh_p1b_prof_") as tmpdir:
+        tp = Path(tmpdir).resolve()
+
+        # Tightened verify_seccomp_profile: setns/init_module/kexec_file_load/pivot_root
+        for dangerous in ("setns", "init_module", "kexec_file_load", "pivot_root"):
+            prof = json.loads(json.dumps(base_profile))
+            for rule in prof["syscalls"]:
+                if rule.get("action") == "SCMP_ACT_ERRNO" and dangerous in rule.get("names", []):
+                    rule["names"] = [n for n in rule["names"] if n != dangerous]
+                if rule.get("action") == "SCMP_ACT_ALLOW" and "read" in rule.get("names", []):
+                    rule["names"].append(dangerous)
+            p_bad = tp / f"allow_{dangerous}.json"
+            p_bad.write_text(json.dumps(prof), encoding="utf-8")
+            with pytest.raises(OciIsolationError):
+                verify_seccomp_profile(p_bad)
+
+        # Conditional includes/excludes on mandatory deny rules MUST fail closed
+        for cond_key, cond_val in (
+            ("includes", {"minKernel": "99.99"}),
+            ("excludes", {"arches": ["SCMP_ARCH_X86_64"]}),
+        ):
+            prof_cond = json.loads(json.dumps(base_profile))
+            prof_cond["syscalls"][0][cond_key] = cond_val
+            p_cond = tp / f"cond_{cond_key}.json"
+            p_cond.write_text(json.dumps(prof_cond), encoding="utf-8")
+            with pytest.raises(OciIsolationError, match=cond_key):
+                verify_seccomp_profile(p_cond)
+
+        # Negative and > uint64 clone masks MUST fail closed
+        for label, bad_mask in (
+            ("neg", -1),
+            ("overflow_u64", (1 << 64) | 0x7E020000),
+        ):
+            prof_mask = json.loads(json.dumps(base_profile))
+            for rule in prof_mask["syscalls"]:
+                if "clone" in rule.get("names", []):
+                    rule["args"] = [
+                        {
+                            "index": 0,
+                            "value": bad_mask,
+                            "valueTwo": 0,
+                            "op": "SCMP_CMP_MASKED_EQ",
+                        }
+                    ]
+            p_mask = tp / f"bad_mask_{label}.json"
+            p_mask.write_text(json.dumps(prof_mask), encoding="utf-8")
+            with pytest.raises(OciIsolationError, match="clone"):
+                verify_seccomp_profile(p_mask)
+
+
+def test_p1_b_oci_engine_run_seccomp_attacks() -> None:
+    base_profile = json.loads(DEFAULT_SECCOMP_PROFILE.read_text(encoding="utf-8"))
+
+    with tempfile.TemporaryDirectory(prefix="dh_p1b_run_") as tmpdir:
+        tp = Path(tmpdir).resolve()
+
+        # End-to-end OciEngine.run() MUST reject all 3 P1-B seccomp attacks BEFORE start
+        weak_prof = json.loads(json.dumps(base_profile))
+        for rule in weak_prof["syscalls"]:
+            if rule.get("action") == "SCMP_ACT_ERRNO":
+                rule["names"] = [
+                    n for n in rule.get("names", []) if n not in {"setns", "init_module"}
+                ]
+            if rule.get("action") == "SCMP_ACT_ALLOW" and "read" in rule.get("names", []):
+                rule["names"].extend(["setns", "init_module"])
+        weak_path = tp / "weak_substituted.json"
+        weak_path.write_text(json.dumps(weak_prof), encoding="utf-8")
+
+        alt_valid_path = tp / "alt_copy.json"
+        alt_valid_path.write_text(
+            DEFAULT_SECCOMP_PROFILE.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+
+        engine = OciEngine(engine="docker", binary="/usr/bin/docker")
+        attack_opts = (
+            "seccomp=/nonexistent/evil.json",
+            "seccomp=unconfined.json",
+            f"seccomp={weak_path}",
+            f"seccomp={alt_valid_path}",
+        )
+        for seccomp_opt in attack_opts:
+            calls: list[list[str]] = []
+            inspect_payload = [
+                {
+                    "Config": {"User": "65534:65534"},
+                    "HostConfig": {
+                        "NetworkMode": "none",
+                        "ReadonlyRootfs": True,
+                        "Privileged": False,
+                        "Memory": 2147483648,
+                        "PidsLimit": 256,
+                        "NanoCpus": 2_000_000_000,
+                        "CapDrop": ["ALL"],
+                        "SecurityOpt": ["no-new-privileges:true", seccomp_opt],
+                        "Tmpfs": {
+                            "/outputs": "rw,noexec,nosuid,nodev,size=128m",
+                            "/tmp": "rw,noexec,nosuid,nodev,size=64m",
+                        },
+                    },
+                    "Mounts": [],
+                    "NetworkSettings": {"Networks": {}},
+                }
+            ]
+
+            def _fake_run(
+                cmd: list[str],
+                _payload: list[dict[str, object]] = inspect_payload,
+                _calls: list[list[str]] = calls,
+                **_kwargs: object,
+            ) -> subprocess.CompletedProcess[str]:
+                _calls.append(cmd)
+                if cmd[1] == "create":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="cid-sec\n", stderr="")
+                if cmd[1] == "inspect":
+                    return subprocess.CompletedProcess(
+                        cmd, 0, stdout=json.dumps(_payload), stderr=""
+                    )
+                if cmd[1] == "rm":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                raise AssertionError(f"Container started despite seccomp bypass: {cmd}")
+
+            with patch("devharness.runtime.oci.subprocess.run", side_effect=_fake_run):
+                with pytest.raises(OciIsolationError):
+                    engine.run(
+                        OciExecutionSpec(
+                            image_ref="ghcr.io/vajraaaang/devharness-python-science@sha256:"
+                            + ("a" * 64),
+                            command=("python3", "-c", "print(1)"),
+                            output_quota_mb=128,
+                        )
+                    )
+            assert [c[1] for c in calls] == ["create", "inspect", "rm"], seccomp_opt
+
+
+def test_p1_c_all_13_oci_inspect_bypasses_and_command_bounds() -> None:
+    good_inspect = [
+        {
+            "Config": {"User": "65534:65534"},
+            "HostConfig": {
+                "NetworkMode": "none",
+                "ReadonlyRootfs": True,
+                "Privileged": False,
+                "Memory": 2147483648,
+                "PidsLimit": 256,
+                "NanoCpus": 2_000_000_000,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": [
+                    "no-new-privileges:true",
+                    f"seccomp={DEFAULT_SECCOMP_PROFILE}",
+                ],
+                "Tmpfs": {
+                    "/outputs": "rw,noexec,nosuid,nodev,size=256m",
+                    "/tmp": "rw,noexec,nosuid,nodev,size=64m",
+                },
+                "MaskedPaths": None,
+                "UsernsMode": "",
+            },
+            "Mounts": [{"Destination": "/inputs", "RW": False}],
+            "NetworkSettings": {"Networks": {"none": {}}},
+        }
+    ]
+    verify_container_inspect_payload(
+        good_inspect,
+        container_id="cid-good",
+        expected_quota_mb=256,
+        expected_seccomp_path=DEFAULT_SECCOMP_PROFILE,
+    )
+
+    # Valid HostConfig.Mounts tmpfs within caps and bare no-new-privileges still pass
+    valid_extra = json.loads(json.dumps(good_inspect))
+    valid_extra[0]["HostConfig"]["SecurityOpt"] = [
+        "no-new-privileges",
+        f"seccomp={DEFAULT_SECCOMP_PROFILE}",
+    ]
+    valid_extra[0]["HostConfig"]["MaskedPaths"] = ["/proc/kcore", "/proc/keys"]
+    valid_extra[0]["HostConfig"]["UsernsMode"] = "private"
+    valid_extra[0]["HostConfig"]["Mounts"] = [
+        {"Type": "tmpfs", "Target": "/outputs", "TmpfsOptions": {"SizeBytes": 256 * 1024 * 1024}},
+        {"Type": "tmpfs", "Target": "/tmp", "TmpfsOptions": {"SizeBytes": 64 * 1024 * 1024}},
+    ]
+    verify_container_inspect_payload(
+        valid_extra,
+        container_id="cid-valid-extra",
+        expected_quota_mb=256,
+        expected_seccomp_path=DEFAULT_SECCOMP_PROFILE,
+    )
+
+    # All 13 P1-C inspect bypasses + bonus hardening edge cases
+    p1c_cases: list[tuple[str, str, str, object]] = [
+        # 1-2) nr_blocks=0 on /outputs and /tmp
+        (
+            "nr_blocks_outputs",
+            "HostConfig",
+            "Tmpfs",
+            {
+                "/outputs": "rw,noexec,nosuid,nodev,size=256m,nr_blocks=0",
+                "/tmp": "rw,noexec,nosuid,nodev,size=64m",
+            },
+        ),
+        (
+            "nr_blocks_tmp",
+            "HostConfig",
+            "Tmpfs",
+            {
+                "/outputs": "rw,noexec,nosuid,nodev,size=256m",
+                "/tmp": "rw,noexec,nosuid,nodev,size=64m,nr_blocks=0",
+            },
+        ),
+        # 3) HostConfig.Mounts tmpfs SizeBytes=0 / missing TmpfsOptions / over cap
+        (
+            "host_mounts_tmpfs_size0",
+            "HostConfig",
+            "Mounts",
+            [{"Type": "tmpfs", "Target": "/outputs", "TmpfsOptions": {"SizeBytes": 0}}],
+        ),
+        (
+            "host_mounts_tmpfs_missing_opts",
+            "HostConfig",
+            "Mounts",
+            [{"Type": "tmpfs", "Target": "/tmp"}],
+        ),
+        (
+            "host_mounts_tmpfs_tmp_over_cap",
+            "HostConfig",
+            "Mounts",
+            [{"Type": "tmpfs", "Target": "/tmp", "TmpfsOptions": {"SizeBytes": 65 * 1024 * 1024}}],
+        ),
+        (
+            "host_mounts_tmpfs_outputs_over_cap",
+            "HostConfig",
+            "Mounts",
+            [
+                {
+                    "Type": "tmpfs",
+                    "Target": "/outputs",
+                    "TmpfsOptions": {"SizeBytes": 513 * 1024 * 1024},
+                }
+            ],
+        ),
+        # 4-6) SecurityOpt: systempaths=unconfined, apparmor=unconfined, label=disable, empty nnp:
+        (
+            "systempaths_unconfined",
+            "HostConfig",
+            "SecurityOpt",
+            [
+                "no-new-privileges:true",
+                f"seccomp={DEFAULT_SECCOMP_PROFILE}",
+                "systempaths=unconfined",
+            ],
+        ),
+        (
+            "apparmor_unconfined",
+            "HostConfig",
+            "SecurityOpt",
+            [
+                "no-new-privileges:true",
+                f"seccomp={DEFAULT_SECCOMP_PROFILE}",
+                "apparmor=unconfined",
+            ],
+        ),
+        (
+            "label_disable",
+            "HostConfig",
+            "SecurityOpt",
+            [
+                "no-new-privileges:true",
+                f"seccomp={DEFAULT_SECCOMP_PROFILE}",
+                "label=disable",
+            ],
+        ),
+        (
+            "any_unconfined",
+            "HostConfig",
+            "SecurityOpt",
+            [
+                "no-new-privileges:true",
+                f"seccomp={DEFAULT_SECCOMP_PROFILE}",
+                "custom-lsm=unconfined",
+            ],
+        ),
+        (
+            "empty_nnp_colon",
+            "HostConfig",
+            "SecurityOpt",
+            ["no-new-privileges:", f"seccomp={DEFAULT_SECCOMP_PROFILE}"],
+        ),
+        (
+            "empty_nnp_eq",
+            "HostConfig",
+            "SecurityOpt",
+            ["no-new-privileges=", f"seccomp={DEFAULT_SECCOMP_PROFILE}"],
+        ),
+        # 7-11) DeviceCgroupRules, GroupAdd, UsernsMode=host, VolumesFrom, MaskedPaths=[]
+        ("device_cgroup_rules", "HostConfig", "DeviceCgroupRules", ["a *:* rwm"]),
+        ("group_add", "HostConfig", "GroupAdd", ["0"]),
+        ("userns_host", "HostConfig", "UsernsMode", "host"),
+        ("volumes_from", "HostConfig", "VolumesFrom", ["other"]),
+        ("masked_paths_empty", "HostConfig", "MaskedPaths", []),
+        ("readonly_paths_empty", "HostConfig", "ReadonlyPaths", []),
+        # 12-13) Malformed NetworkSettings / Networks
+        ("network_settings_str", "NetworkSettings", "__replace__", "bad"),
+        ("networks_list", "NetworkSettings", "Networks", ["bridge"]),
+        # P2-B: 4-part HostConfig.Binds "/etc:/mnt:rw:ro"
+        ("binds_4_part", "HostConfig", "Binds", ["/etc:/mnt:rw:ro"]),
+    ]
+    for label, section, key, bad_val in p1c_cases:
+        mutated = json.loads(json.dumps(good_inspect))
+        if key == "__replace__":
+            mutated[0][section] = bad_val
+        else:
+            mutated[0][section][key] = bad_val
+        with pytest.raises(OciIsolationError):
+            verify_container_inspect_payload(
+                mutated,
+                container_id=f"cid-{label}",
+                expected_quota_mb=256,
+                expected_seccomp_path=DEFAULT_SECCOMP_PROFILE,
+            )
+
+    # P2-B: build_create_command rejects non-positive memory_mb, pids_limit, cpus
+    digest_ref = "ghcr.io/vajraaaang/devharness-python-science@sha256:" + ("a" * 64)
+    for bad_spec in (
+        OciExecutionSpec(image_ref=digest_ref, command=("python3", "-c", "1"), memory_mb=0),
+        OciExecutionSpec(image_ref=digest_ref, command=("python3", "-c", "1"), pids_limit=-1),
+        OciExecutionSpec(image_ref=digest_ref, command=("python3", "-c", "1"), cpus=0.0),
+    ):
+        with pytest.raises(OciIsolationError):
+            build_create_command(
+                engine="docker",
+                binary="/usr/bin/docker",
+                spec=bad_spec,
+                container_name="dh-bad-limits",
+                seccomp_path=DEFAULT_SECCOMP_PROFILE,
+            )
+
+
+def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
+    with tempfile.TemporaryDirectory(prefix="dh_p01_cal_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        cfg = DaemonStartupConfig(mode="mcp_public", session_secret="c" * 32)
+        daemon = WorkspaceDaemon(workspace=ws, mode="mcp_public", startup_config=cfg)
+        try:
+            daemon.ledger.create_session(session_id="s1", title="Cal", workspace_mode="public_only")
+            propose_aim(
+                daemon.ledger,
+                session_id="s1",
+                aim_id="a1",
+                kind="bulk_de",
+                question="Q",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+
+            priv_a, pub_a = generate_ed25519_keypair()
+            priv_r, pub_r = generate_ed25519_keypair()
+            sa = TrustedSigner(
+                key_id="op1", subject_id="alice", role="operator", public_key_pem=pub_a
+            )
+            sr = TrustedSigner(
+                key_id="rev1", subject_id="bob", role="reviewer", public_key_pem=pub_r
+            )
+            trusted = {"op1": sa, "rev1": sr}
+
+            def _approve_plan(plan_id: str, plan_sha: str) -> None:
+                for priv, signer in ((priv_a, sa), (priv_r, sr)):
+                    app = sign_approval(
+                        build_approval_payload(
+                            plan_sha256=plan_sha,
+                            plan_id=plan_id,
+                            session_id="s1",
+                            revision=1,
+                            signer=signer,
+                        ),
+                        priv,
+                    )
+                    daemon.record_signed_approval(
+                        session_id="s1",
+                        plan_id=plan_id,
+                        plan_sha256=plan_sha,
+                        approval=app,
+                        trusted_signers=trusted,
+                    )
+
+            mode_box: dict[str, object] = {
+                "model": "negative_binomial_irls_lrt",
+                "measurement_class": "raw_integer_counts",
+                "count_1_verified": True,
+                "input_matrix_values_sha256": "9" * 64,
+            }
+
+            def _bulk_handler(**_kwargs: object) -> dict[str, object]:
+                return dict(mode_box)
+
+            executor = RuntimeExecutor(
+                workspace=ws,
+                ledger=daemon.ledger,
+                dag=daemon.dag,
+                policy=daemon.policy,
+                tier1_handlers={"bulk_de": _bulk_handler},
+            )
+
+            # 1) freeze_plan refuses calibrated_L2 for continuous_normalized & ambient_adjusted
+            for non_raw in (
+                "continuous_normalized",
+                "ambient_adjusted_counts",
+                "length_scaled_expected_counts",
+            ):
+                f_nonraw = executor.freeze_plan(
+                    ExecutionRequest(
+                        session_id="s1",
+                        branch_id="s1:main",
+                        aim_id="a1",
+                        execution_lane="tier1_curated",
+                        kernel_id="bulk_de",
+                        purpose="confirmatory",
+                        design_regime="two_arm_independent_counts",
+                        parameters={"measurement_class": non_raw},
+                    )
+                )
+                assert f_nonraw["calibration_status"] == "uncalibrated_L1", non_raw
+
+            # 2) freeze_plan allows calibrated_L2 for raw_integer_counts or omitted class
+            f_raw = executor.freeze_plan(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    design_regime="two_arm_independent_counts",
+                    parameters={"measurement_class": "raw_integer_counts"},
+                )
+            )
+            assert f_raw["calibration_status"] == "calibrated_L2"
+            _approve_plan(str(f_raw["plan_id"]), str(f_raw["plan_sha256"]))
+
+            f_omitted = executor.freeze_plan(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    design_regime="two_arm_independent_counts",
+                    parameters={},
+                )
+            )
+            assert f_omitted["calibration_status"] == "calibrated_L2"
+            _approve_plan(str(f_omitted["plan_id"]), str(f_omitted["plan_sha256"]))
+
+            # 3) Confirmatory omitted-class plan running Gaussian OLS MUST abstain (fail closed)
+            mode_box.clear()
+            mode_box.update(
+                {
+                    "model": "gaussian_ols",
+                    "measurement_class": "continuous_normalized",
+                    "count_1_verified": False,
+                }
+            )
+            abstained_ols = executor.execute_tier1(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    plan_id=str(f_omitted["plan_id"]),
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    design_regime="two_arm_independent_counts",
+                )
+            )
+            assert abstained_ols.status == "abstained"
+            assert abstained_ols.calibration_status == "uncalibrated_L1"
+            assert abstained_ols.evidence_tier == "none"
+            assert "negative_binomial_irls_lrt" in (abstained_ols.error or "")
+
+            # With operator_acknowledged_l1=True, cap strictly at operator_acknowledged_L1 / L1
+            ack_ols = executor.execute_tier1(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    plan_id=str(f_omitted["plan_id"]),
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    design_regime="two_arm_independent_counts",
+                    operator_acknowledged_l1=True,
+                )
+            )
+            assert ack_ols.status == "completed"
+            assert ack_ols.calibration_status == "operator_acknowledged_L1"
+            assert ack_ols.evidence_tier == "L1"
+
+            # 4) Confirmatory run with ambient_adjusted_counts or count_1_verified=False abstains
+            for bad_payload in (
+                {
+                    "model": "negative_binomial_irls_lrt",
+                    "measurement_class": "ambient_adjusted_counts",
+                    "count_1_verified": True,
+                },
+                {
+                    "model": "negative_binomial_irls_lrt",
+                    "measurement_class": "raw_integer_counts",
+                    "count_1_verified": False,
+                },
+            ):
+                mode_box.clear()
+                mode_box.update(bad_payload)
+                res_bad = executor.execute_tier1(
+                    ExecutionRequest(
+                        session_id="s1",
+                        branch_id="s1:main",
+                        aim_id="a1",
+                        plan_id=str(f_omitted["plan_id"]),
+                        execution_lane="tier1_curated",
+                        kernel_id="bulk_de",
+                        purpose="confirmatory",
+                        design_regime="two_arm_independent_counts",
+                    )
+                )
+                assert res_bad.status == "abstained"
+                assert res_bad.calibration_status == "uncalibrated_L1"
+                assert res_bad.evidence_tier == "none"
+
+            # 5) Exploratory OLS completes cleanly but is downgraded to uncalibrated_L1 / L1
+            mode_box.clear()
+            mode_box.update(
+                {
+                    "model": "gaussian_ols",
+                    "measurement_class": "continuous_normalized",
+                    "count_1_verified": False,
+                }
+            )
+            exp_ols = executor.execute_tier1(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="exploratory",
+                    design_regime="two_arm_independent_counts",
+                    parameters={"measurement_class": "continuous_normalized"},
+                )
+            )
+            assert exp_ols.status == "completed"
+            assert exp_ols.calibration_status == "uncalibrated_L1"
+            assert exp_ols.evidence_tier == "L1"
+
+            # 6) Legitimate raw_integer_counts NB-IRLS receives calibrated_L2 / L2 + receipt fields
+            mode_box.clear()
+            mode_box.update(
+                {
+                    "model": "negative_binomial_irls_lrt",
+                    "measurement_class": "raw_integer_counts",
+                    "count_1_verified": True,
+                    "input_matrix_values_sha256": "8" * 64,
+                }
+            )
+            ok_nb = executor.execute_tier1(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    plan_id=str(f_raw["plan_id"]),
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    design_regime="two_arm_independent_counts",
+                    parameters={"measurement_class": "raw_integer_counts"},
+                )
+            )
+            assert ok_nb.status == "completed"
+            assert ok_nb.calibration_status == "calibrated_L2"
+            assert ok_nb.evidence_tier == "L2"
+            with daemon.ledger.transaction() as conn:
+                rrow = conn.execute(
+                    "SELECT receipt_json FROM runs WHERE run_id = ?", (ok_nb.run_id,)
+                ).fetchone()
+                assert rrow is not None
+                rec = parse_strict_json(str(rrow["receipt_json"]))
+                assert isinstance(rec, dict)
+                assert rec["model"] == "negative_binomial_irls_lrt"
+                assert rec["measurement_class"] == "raw_integer_counts"
+                assert rec["count_1_verified"] is True
+                assert rec["input_matrix_values_sha256"] == "8" * 64
+
+            # 7) P2-C: _stage_oci_inputs deduplicates duplicate input_artifact_ids cleanly
+            (ws / "data").mkdir(parents=True, exist_ok=True)
+            csv_p = ws / "data" / "dup_test.csv"
+            csv_p.write_text("gene,s1\nTP53,10\n", encoding="utf-8")
+            daemon.ledger.register_artifact(
+                artifact_id="a_dup",
+                session_id="s1",
+                relative_path="data/dup_test.csv",
+                sha256=sha256_file(csv_p),
+                fmt="csv",
+                measurement_class="raw_integer_counts",
+                count_1_verified=True,
+                tainted_noncount=False,
+                privacy_class="public",
+                source_lane="intake",
+                metadata={},
+            )
+            stage_dir = Path(tmpdir).resolve() / "stage_dup"
+            stage_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            staged = executor._stage_oci_inputs(stage_dir, "s1", ("a_dup", "a_dup"))
+            assert staged == ["a_dup.csv"]
+        finally:
+            daemon.close()

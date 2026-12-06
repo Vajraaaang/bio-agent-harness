@@ -23,17 +23,43 @@ ClaimType = Literal[
     "null_finding",
 ]
 
+_ENC_QUOTE = r"(?:['\"]|%(?:25)*(?:22|27))"
+_ENC_WS = r"(?:\s|%(?:25)*20)"
+_ENC_DELIM = r"(?:[:=]|%(?:25)*3[ad])"
+_KEY_SEP = r"(?:[-_\s]|%(?:25)*(?:20|5f))"
+_ENTITY_CORE = rf"(?:mrn|patient|subject|donor|specimen|sample)(?:{_KEY_SEP}+id)?"
+_ENTITY_ID_CORE = rf"(?:mrn|patient|subject|donor|specimen|sample){_KEY_SEP}+id"
+_DOB_CORE = rf"(?:dob|date{_KEY_SEP}+of{_KEY_SEP}+birth)"
+_VAL_ATOM = (
+    r"(?:\"[^\"]{1,256}\"|'[^']{1,256}'"
+    r"|%(?:25)*22(?:(?!%(?:25)*22).){1,256}%(?:25)*22"
+    r"|%(?:25)*27(?:(?!%(?:25)*27).){1,256}%(?:25)*27"
+    r"|\[[^\]]{1,256}\]"
+    r"|\{[^{}]{1,256}\}"
+    r"|(?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2}){2,}|\d)"
+)
+_DOB_VAL = (
+    r"(?:\"[^\"]{1,256}\"|'[^']{1,256}'"
+    r"|%(?:25)*22(?:(?!%(?:25)*22).){1,256}%(?:25)*22"
+    r"|%(?:25)*27(?:(?!%(?:25)*27).){1,256}%(?:25)*27"
+    r"|\[[^\]]{1,256}\]"
+    r"|(?:[A-Za-z0-9_./-]|%[0-9A-Fa-f]{2}){2,})"
+)
+
 _PII_PATTERN = re.compile(
-    r"['\"]?\b(?:mrn|patient|subject|donor|specimen)(?:[-_]id)?\b['\"]?"
-    r"\s*(?:[:=]|%3[ad])\s*"
-    r"(?:\"[^\"\r\n]{2,}\"|'[^'\r\n]{2,}'|(?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2}){2,})"
-    r"|['\"]?\b(?:mrn|patient|subject|donor|specimen)[-_]id\b['\"]?"
-    r"\s+(?:\"[^\"\r\n]{2,}\"|'[^'\r\n]{2,}'|(?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2}){2,})"
-    r"|\bmrn\s+(?:\"[^\"\r\n]{2,}\"|'[^'\r\n]{2,}'|[A-Za-z0-9_.-]{2,})"
-    r"|\b(?:mrn|patient|subject)[-_][A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*\b"
+    rf"(?:{_ENC_QUOTE}{_ENTITY_CORE}{_ENC_QUOTE}|\b{_ENTITY_CORE}\b)"
+    rf"{_ENC_WS}*{_ENC_DELIM}{_ENC_WS}*{_VAL_ATOM}"
+    rf"|(?:{_ENC_QUOTE}{_ENTITY_ID_CORE}{_ENC_QUOTE}|\b{_ENTITY_ID_CORE}\b)"
+    rf"{_ENC_WS}+{_VAL_ATOM}"
+    r"|\bmrn\s+(?:\"[^\"]{1,256}\"|'[^']{1,256}'|[A-Za-z0-9_.-]{2,})"
+    r"|\b(?:patient|subject|donor)\s+"
+    r"(?:\"[^\"]{1,256}\"|'[^']{1,256}'|(?=[A-Za-z0-9_.-]*\d)[A-Za-z0-9_.-]{2,})\b"
+    r"|\b(?:mrn|patient|subject)[-_](?!id\b)[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*\b"
     r"|\b(?:mrn|patient|subject)\d+[A-Za-z0-9_.-]*\b"
-    r"|['\"]?\bdob\b['\"]?\s*(?:[:=]|%3[ad])\s*"
-    r"(?:\"[^\"\r\n]{2,}\"|'[^'\r\n]{2,}'|(?:[A-Za-z0-9_./-]|%[0-9A-Fa-f]{2}){2,})"
+    rf"|(?:{_ENC_QUOTE}{_DOB_CORE}{_ENC_QUOTE}|\b{_DOB_CORE}\b)"
+    rf"{_ENC_WS}*{_ENC_DELIM}{_ENC_WS}*{_DOB_VAL}"
+    rf"|\b{_DOB_CORE}\s+['\"]?"
+    r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})['\"]?"
     r"|\bdob[-_:]?\d{4}[-/]\d{2}[-/]\d{2}\b"
     r"|\b\d{3}-\d{2}-\d{4}\b"
     r"|[\w.+-]+@[\w-]+\.[\w.-]+",
@@ -54,8 +80,14 @@ def _finite_float(val: Any) -> float | None:
 def redact_pii_preserve_genes(text: str, *, private_identifiers: Sequence[str] = ()) -> str:
     """Redact donor/patient PII and private sample IDs while keeping public gene symbols."""
     cleaned = _PII_PATTERN.sub("[REDACTED_PII]", text)
-    for ident in sorted((str(x) for x in private_identifiers if str(x)), key=len, reverse=True):
-        cleaned = cleaned.replace(ident, "[REDACTED_UNIT]")
+    for ident in sorted({str(x) for x in private_identifiers if str(x)}, key=len, reverse=True):
+        pat = re.escape(ident).replace("_", r"(?:_|%(?:25)*5f)")
+        cleaned = re.sub(
+            rf"(?<![A-Za-z0-9]){pat}(?![A-Za-z0-9])",
+            "[REDACTED_UNIT]",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
     return cleaned
 
 
@@ -110,18 +142,33 @@ def _has_invalid_explicit_se(row: Mapping[str, Any]) -> bool:
     return (not math.isfinite(se_f)) or se_f <= 0.0
 
 
+def _has_invalid_explicit_p(row: Mapping[str, Any]) -> bool:
+    if "p_value" not in row:
+        return False
+    p_f = _finite_float(row.get("p_value"))
+    return p_f is None or not (0.0 <= p_f <= 1.0)
+
+
 def _extract_shared_metrics(
     prim: Mapping[str, Mapping[str, Any]],
     ext: Mapping[str, Mapping[str, Any]],
     shared_ids: Sequence[str],
 ) -> tuple[
-    dict[str, float], dict[str, float], dict[str, float], dict[str, float], bool, bool, bool
+    dict[str, float],
+    dict[str, float],
+    dict[str, float],
+    dict[str, float],
+    bool,
+    bool,
+    bool,
+    bool,
 ]:
     prim_q: dict[str, float] = {}
     ext_q: dict[str, float] = {}
     prim_eff: dict[str, float] = {}
     ext_eff: dict[str, float] = {}
     invalid_q = False
+    invalid_p = False
     invalid_effect = False
     invalid_se_value = False
     for fid in shared_ids:
@@ -132,6 +179,8 @@ def _extract_shared_metrics(
         else:
             prim_q[fid] = qp
             ext_q[fid] = qe
+        if _has_invalid_explicit_p(prim[fid]) or _has_invalid_explicit_p(ext[fid]):
+            invalid_p = True
         ep = _finite_float(prim[fid].get("effect"))
         ee = _finite_float(ext[fid].get("effect"))
         if ep is None or ee is None:
@@ -141,7 +190,7 @@ def _extract_shared_metrics(
             ext_eff[fid] = ee
         if _has_invalid_explicit_se(prim[fid]) or _has_invalid_explicit_se(ext[fid]):
             invalid_se_value = True
-    return prim_q, ext_q, prim_eff, ext_eff, invalid_q, invalid_effect, invalid_se_value
+    return prim_q, ext_q, prim_eff, ext_eff, invalid_q, invalid_p, invalid_effect, invalid_se_value
 
 
 def _corroborate_null_equivalence(
@@ -154,6 +203,7 @@ def _corroborate_null_equivalence(
     prim_eff: Mapping[str, float],
     ext_eff: Mapping[str, float],
     invalid_q: bool,
+    invalid_p: bool,
     invalid_effect: bool,
     invalid_se_value: bool,
     fdr: float,
@@ -177,6 +227,7 @@ def _corroborate_null_equivalence(
     max_ci_bound = max(tost_bounds) if (tost_bounds and not missing_se) else float("inf")
     corroborated = (
         (not invalid_q)
+        and (not invalid_p)
         and (not missing_se)
         and (not prim_hits)
         and (not ext_hits)
@@ -190,6 +241,7 @@ def _corroborate_null_equivalence(
         "primary_hit_count": len(prim_hits),
         "external_hit_count": len(ext_hits),
         "invalid_q_value": invalid_q,
+        "invalid_p_value": invalid_p,
         "missing_or_invalid_se": missing_se,
         "max_primary_ci95_upper": max_prim_ci if math.isfinite(max_prim_ci) else None,
         "max_external_ci95_upper": max_ci_bound if math.isfinite(max_ci_bound) else None,
@@ -198,6 +250,8 @@ def _corroborate_null_equivalence(
     if not corroborated:
         if invalid_q:
             out["reason"] = "invalid_or_missing_q_value"
+        elif invalid_p:
+            out["reason"] = "invalid_or_missing_p_value"
         elif invalid_effect:
             out["reason"] = "invalid_or_missing_effect"
         elif missing_se:
@@ -221,8 +275,26 @@ def corroborate_external_cohort(
     null_mde_log2fc: float = 0.50,
 ) -> dict[str, Any]:
     """Evaluate L3 external replication on the intersected tested universe (positive or null)."""
-    prim = {str(r["feature_id"]): r for r in primary_rows}
-    ext = {str(r["feature_id"]): r for r in external_rows}
+    prim: dict[str, Mapping[str, Any]] = {}
+    for row in primary_rows:
+        fid = str(row["feature_id"])
+        if fid in prim:
+            return {
+                "corroborated": False,
+                "reason": "duplicate_feature_id",
+                "shared_universe_size": 0,
+            }
+        prim[fid] = row
+    ext: dict[str, Mapping[str, Any]] = {}
+    for row in external_rows:
+        fid = str(row["feature_id"])
+        if fid in ext:
+            return {
+                "corroborated": False,
+                "reason": "duplicate_feature_id",
+                "shared_universe_size": 0,
+            }
+        ext[fid] = row
     shared_ids = sorted(prim.keys() & ext.keys())
     if len(shared_ids) < min_overlap_features:
         return {
@@ -237,6 +309,7 @@ def corroborate_external_cohort(
         prim_eff,
         ext_eff,
         invalid_q,
+        invalid_p,
         invalid_effect,
         invalid_se_value,
     ) = _extract_shared_metrics(prim, ext, shared_ids)
@@ -252,17 +325,22 @@ def corroborate_external_cohort(
             prim_eff=prim_eff,
             ext_eff=ext_eff,
             invalid_q=invalid_q,
+            invalid_p=invalid_p,
             invalid_effect=invalid_effect,
             invalid_se_value=invalid_se_value,
             fdr=fdr,
             null_mde_log2fc=null_mde_log2fc,
         )
 
-    if invalid_q or invalid_effect or invalid_se_value:
+    if invalid_q or invalid_p or invalid_effect or invalid_se_value:
         fail_reason = (
             "invalid_or_missing_q_value"
             if invalid_q
-            else ("invalid_or_missing_effect" if invalid_effect else "invalid_se")
+            else (
+                "invalid_or_missing_p_value"
+                if invalid_p
+                else ("invalid_or_missing_effect" if invalid_effect else "invalid_se")
+            )
         )
         return {
             "corroborated": False,

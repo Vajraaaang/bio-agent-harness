@@ -1,18 +1,18 @@
 {
   "calibrator_key_id": "devharness-ci-calibrator-v2",
-  "calibrator_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEASY6uxj1Qon1ZZIfv7VsD+LVD4TFD+PvKzbgmM9EBdMI=\n-----END PUBLIC KEY-----\n",
+  "calibrator_public_key_pem": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA5yeZhDLMAFDfoa/iSzuKkSfwnr3edNPmzn89CJLgRaQ=\n-----END PUBLIC KEY-----\n",
   "entries": [
     {
       "calibration_status": "calibrated_L2",
       "design_regime": "two_arm_independent_counts",
       "empirical_fdr": 0.037037037037037035,
       "empirical_power": 1.0,
-      "evaluated_at": "2026-12-06T22:20:32.383204Z",
+      "evaluated_at": "2026-12-06T23:17:26.765170Z",
       "kernel_id": "bulk_de",
       "n_donors": 10,
       "n_genes": 160,
       "null_fpr": 0.03958333333333333,
-      "runtime_digest": "2e7e54bdf7860d122945a37aee32b8b50598589987594674a4f682ce4cdd4141",
+      "runtime_digest": "dff122cac4c222ffa86f2ddb0c8c886c018a310b06a7a571bf5270596e4c2ef0",
       "seed": 2026
     },
     {
@@ -20,15 +20,15 @@
       "design_regime": "two_arm_donor_pseudobulk",
       "empirical_fdr": 0.0,
       "empirical_power": 1.0,
-      "evaluated_at": "2026-12-06T22:20:32.383204Z",
+      "evaluated_at": "2026-12-06T23:17:26.765170Z",
       "kernel_id": "scrna_pseudobulk_dreamlet",
       "n_donors": 10,
       "n_genes": 120,
       "null_fpr": 0.016666666666666666,
-      "runtime_digest": "2e7e54bdf7860d122945a37aee32b8b50598589987594674a4f682ce4cdd4141",
+      "runtime_digest": "dff122cac4c222ffa86f2ddb0c8c886c018a310b06a7a571bf5270596e4c2ef0",
       "seed": 2126
     }
   ],
   "schema_version": "devharness.calibration/2",
-  "signature": "ejru6HdrDqYItccn5Dj32Vqs/Bc+pH1KuNuADRURD1cFyGsVI71qTjnRRT8koOkb2ytDdpayl5KHGviHMa/oDQ=="
+  "signature": "cvrv/0vRGh0P97m97KfEnTYgXIJDmcXOYCM2stoz3tInZD4AGTHWKqTDUdczNS81aqzpVzn1EGKH/O7PmvIqCQ=="
 }

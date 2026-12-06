@@ -819,6 +819,166 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
             r_nondict = client.get(f"/api/sessions/s_studio/runs/{exp_run['run_id']}")
             assert r_nondict.status_code == 403
             assert r_nondict.json()["error_code"] == "RECEIPT_TAMPERED"
+
+            # Stage 2 (#109 P1 #1): abstained aim (E6 -> E_ABSTAIN) MUST NOT elevate /export
+            r_abs = client.post(
+                "/api/sessions/s_studio/aims/aim_1/transition",
+                json={"target_state": "E_ABSTAIN", "reason": "post_hoc_abstain"},
+                headers=orig_hdr,
+            )
+            assert r_abs.status_code == 200
+            abs_export = client.post(
+                "/api/sessions/s_studio/export",
+                json={
+                    "artifact_id": conf_run["payload"]["table_id"],
+                    "format": "svg",
+                    "aim_id": "aim_1",
+                    "run_id": conf_run["run_id"],
+                },
+                headers=orig_hdr,
+            )
+            assert abs_export.status_code == 200
+            abs_hdr = abs_export.json()["epistemic_header"]
+            assert abs_hdr["evidence_level"] == "L1"
+            assert abs_hdr["epistemic_status"] == "exploratory"
+
+            # Stage 2 (#109 P1 cross-session isolation): s_other cannot read s_studio artifacts
+            r_s2 = client.post(
+                "/api/sessions", json={"session_id": "s_other", "title": "Other"}, headers=orig_hdr
+            )
+            assert r_s2.status_code == 200
+            de_priv = client.post(
+                "/api/sessions/s_studio/upload",
+                content=(
+                    b"feature_id,effect,se,p_value,q_value\n"
+                    b"SECRET_GENE_1,4.25,0.2,0.001,0.002\n"
+                    b"SECRET_GENE_2,-3.1,0.2,0.001,0.002\n"
+                    b"SECRET_GENE_3,1.5,0.2,0.01,0.02\n"
+                ),
+                headers={**orig_hdr, "x-filename": "priv_de.csv"},
+            )
+            assert de_priv.status_code == 200
+            priv_aid = de_priv.json()["artifact_id"]
+            prop_priv = client.post(
+                "/api/sessions/s_studio/upload",
+                content=(
+                    b"donor_id,condition,SECRET_CELLTYPE_ALPHA,SECRET_CELLTYPE_BETA\n"
+                    b"D1,ctrl,10,20\nD2,ctrl,12,18\nD3,stim,25,5\nD4,stim,28,4\n"
+                ),
+                headers={**orig_hdr, "x-filename": "priv_prop.csv"},
+            )
+            assert prop_priv.status_code == 200
+            prop_aid = prop_priv.json()["artifact_id"]
+            assert client.get(f"/api/sessions/s_other/table/{priv_aid}").status_code == 404
+
+            for kid, params in (
+                ("meta_analysis", {"study_table_ids": [priv_aid, priv_aid]}),
+                (
+                    "pathways_ulm",
+                    {
+                        "table_id": priv_aid,
+                        "regulon_weights": {
+                            "P1": {
+                                "SECRET_GENE_1": 1.0,
+                                "SECRET_GENE_2": -1.0,
+                                "SECRET_GENE_3": 1.0,
+                            }
+                        },
+                    },
+                ),
+                (
+                    "scrna_propeller",
+                    {"table_id": prop_aid, "numerator": "stim", "denominator": "ctrl"},
+                ),
+            ):
+                r_x = client.post(
+                    "/api/sessions/s_other/runs",
+                    json={"kernel_id": kid, "purpose": "exploratory", "parameters": params},
+                    headers=orig_hdr,
+                )
+                assert r_x.status_code == 400, (kid, r_x.status_code, r_x.text)
+                assert r_x.json()["status"] == "failed"
+
+            # Stage 2 (P1-A Studio dict-key scrubbing): dict keys AND values scrubbed
+            with patch.object(
+                rt.executor,
+                "execute_tier1",
+                return_value=ExecutionResult(
+                    run_id="run_dict_key_scrub",
+                    plan_id="p_dks",
+                    execution_lane="tier1_curated",
+                    status="completed",
+                    calibration_status="uncalibrated_L1",
+                    evidence_tier="L1",
+                    execution_receipt_sha256="a" * 64,
+                    dag_node_sha256="b" * 64,
+                    payload={"DONOR_KEY_SECRET_99": "patient_id=CANARY-9911"},
+                ),
+            ):
+                r_dk = client.post(
+                    "/api/sessions/s_studio/runs",
+                    json={"kernel_id": "bulk_de", "purpose": "exploratory", "parameters": {}},
+                    headers=orig_hdr,
+                )
+            assert r_dk.status_code == 200
+            raw_dk = json.dumps(r_dk.json())
+            assert "DONOR_KEY_SECRET_99" not in raw_dk
+            assert "CANARY-9911" not in raw_dk
+
+            # Stage 2 (Studio 6 HTTP 500 -> clean 409/400/403 guards)
+            assert (
+                client.post(
+                    "/api/sessions", json={"session_id": "s_studio"}, headers=orig_hdr
+                ).status_code
+                == 409
+            )
+            for bad_wait in ("abc", None, True, -1.0):
+                assert (
+                    client.post(
+                        "/api/sessions/s_studio/runs",
+                        json={
+                            "kernel_id": "bulk_de",
+                            "purpose": "exploratory",
+                            "wait_sec": bad_wait,
+                            "parameters": {},
+                        },
+                        headers=orig_hdr,
+                    ).status_code
+                    == 400
+                )
+            assert (
+                client.post(
+                    "/api/sessions/s_studio/upload",
+                    content=b"a,b\n1,2\n",
+                    headers={**orig_hdr, "x-filename": "x.csv", "Content-Length": "abc"},
+                ).status_code
+                == 400
+            )
+            assert (
+                client.get("/api/sessions/s_studio/embedding/art_umap?limit=abc").status_code == 400
+            )
+            assert (
+                client.post(
+                    "/api/sessions/s_studio/export",
+                    json={"artifact_id": "art_de", "format": ["svg"]},
+                    headers=orig_hdr,
+                ).status_code
+                == 400
+            )
+            raw_conn2 = sqlite3.connect(db_path)
+            try:
+                raw_conn2.execute("DROP TRIGGER runs_no_update_terminal")
+                raw_conn2.execute(
+                    "UPDATE runs SET tasks_json = '{corrupt' WHERE run_id = ?",
+                    (conf_run["run_id"],),
+                )
+                raw_conn2.execute(trig_sql)
+                raw_conn2.commit()
+            finally:
+                raw_conn2.close()
+            r_ctask = client.get(f"/api/sessions/s_studio/runs/{conf_run['run_id']}")
+            assert r_ctask.status_code == 403
+            assert r_ctask.json()["error_code"] == "RECEIPT_TAMPERED"
         finally:
             rt.close()
 

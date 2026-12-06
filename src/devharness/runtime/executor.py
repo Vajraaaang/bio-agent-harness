@@ -54,6 +54,40 @@ def current_execution_session_id() -> str:
     return _CURRENT_SESSION_ID.get()
 
 
+def _resolve_plan_calibration_status(
+    *,
+    kernel_id: str,
+    design_regime: str,
+    parameters: dict[str, Any],
+    operator_acknowledged_l1: bool,
+) -> Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"]:
+    if kernel_id == "bulk_de":
+        raw_meas = parameters.get("measurement_class")
+        if raw_meas is not None and raw_meas != "raw_integer_counts":
+            return "operator_acknowledged_L1" if operator_acknowledged_l1 else "uncalibrated_L1"
+    return lookup_calibration_status(
+        kernel_id=kernel_id,
+        design_regime=design_regime,
+        operator_acknowledged_l1=operator_acknowledged_l1,
+    )
+
+
+def _is_bulk_de_uncalibrated_execution(
+    *,
+    kernel_id: str,
+    exec_params: dict[str, Any],
+    payload: dict[str, Any],
+) -> bool:
+    if kernel_id != "bulk_de":
+        return False
+    return (
+        payload.get("model") != "negative_binomial_irls_lrt"
+        or payload.get("measurement_class") not in (None, "raw_integer_counts")
+        or exec_params.get("measurement_class") not in (None, "raw_integer_counts")
+        or payload.get("count_1_verified") is False
+    )
+
+
 class ExecutionRequest(FrozenContract):
     """Typed execution request for Tier 1 kernels or Tier 2 OCI exploration."""
 
@@ -151,10 +185,15 @@ class RuntimeExecutor:
             "rank_sensitivity_table_id",
             "rank_sensitivity_table_sha256",
             "input_matrix_sha256",
+            "input_matrix_values_sha256",
             "input_metadata_sha256",
+            "model",
+            "measurement_class",
         ):
             if payload.get(rec_key) is not None:
                 receipt_body[rec_key] = str(payload[rec_key])
+        if isinstance(payload.get("count_1_verified"), bool):
+            receipt_body["count_1_verified"] = payload["count_1_verified"]
         raw_unit_hashes = payload.get("biological_unit_hashes")
         if isinstance(raw_unit_hashes, list):
             receipt_body["biological_unit_hashes"] = sorted(
@@ -245,6 +284,7 @@ class RuntimeExecutor:
                     "dag_node_sha256": dag_node_sha,
                     "status": status,
                     "evidence_tier": evidence_tier,
+                    "calibration_status": calibration_status,
                 },
             )
         return ExecutionResult(
@@ -265,9 +305,10 @@ class RuntimeExecutor:
         if request.purpose == "confirmatory" and not request.aim_id:
             raise ValueError("Confirmatory plan freeze requires a non-null aim_id")
         spec = get_kernel(request.kernel_id)
-        cal_status = lookup_calibration_status(
+        cal_status = _resolve_plan_calibration_status(
             kernel_id=spec.kernel_id,
             design_regime=request.design_regime,
+            parameters=request.parameters,
             operator_acknowledged_l1=request.operator_acknowledged_l1,
         )
         plan_id = request.plan_id or f"plan-{uuid.uuid4().hex[:16]}"
@@ -437,9 +478,10 @@ class RuntimeExecutor:
                 raise PermissionError(
                     "Confirmatory execution requires a frozen plan_id with dual Ed25519 approvals"
                 )
-            cal_status = lookup_calibration_status(
+            cal_status = _resolve_plan_calibration_status(
                 kernel_id=spec.kernel_id,
                 design_regime=request.design_regime,
+                parameters=request.parameters,
                 operator_acknowledged_l1=request.operator_acknowledged_l1,
             )
             plan_id = f"plan-{uuid.uuid4().hex[:16]}"
@@ -485,6 +527,33 @@ class RuntimeExecutor:
             )
         finally:
             _CURRENT_SESSION_ID.reset(token)
+
+        if _is_bulk_de_uncalibrated_execution(
+            kernel_id=spec.kernel_id,
+            exec_params=exec_params,
+            payload=output,
+        ):
+            effective_ack_l1 = (
+                request.operator_acknowledged_l1 or cal_status == "operator_acknowledged_L1"
+            )
+            if request.purpose == "confirmatory" and not effective_ack_l1:
+                return self._record_run(
+                    request=request,
+                    run_id=run_id,
+                    plan_id=plan_id,
+                    plan_sha256=plan_sha,
+                    calibration_status="uncalibrated_L1",
+                    status="abstained",
+                    backend="tier1_python",
+                    evidence_tier="none",
+                    payload=output,
+                    error=(
+                        "bulk_de confirmatory calibrated_L2 requires COUNT-1 verified "
+                        "raw_integer_counts with negative_binomial_irls_lrt"
+                    ),
+                    auto_plan_body=auto_plan_body,
+                )
+            cal_status = "operator_acknowledged_L1" if effective_ack_l1 else "uncalibrated_L1"
 
         tier: Literal["none", "L1", "L2", "L3"] = (
             "L2" if (request.purpose == "confirmatory" and cal_status == "calibrated_L2") else "L1"
@@ -557,8 +626,12 @@ class RuntimeExecutor:
         data_dir.mkdir(mode=0o755, exist_ok=True)
         data_dir.chmod(0o755)
         data_root = data_dir.resolve()
+        seen_aids: set[str] = set()
         with self.ledger.transaction() as conn:
             for aid in artifact_ids:
+                if aid in seen_aids:
+                    continue
+                seen_aids.add(aid)
                 if not _SAFE_ARTIFACT_ID_RE.fullmatch(aid):
                     raise PermissionError(f"Invalid artifact_id format: {aid!r}")
                 row = conn.execute(

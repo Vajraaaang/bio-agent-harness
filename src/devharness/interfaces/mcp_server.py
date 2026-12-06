@@ -248,6 +248,7 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
         "query_table",
         "Run a bounded SQLite query over a registered Parquet/CSV/TSV result table.",
         {
+            "session_id": {"type": "string"},
             "table_id": {"type": "string"},
             "columns": {"type": "array", "items": {"type": "string"}},
             "order_by": {"type": "string"},
@@ -380,15 +381,20 @@ class DevHarnessMcpController:
         return list(self._private_identifiers)
 
     def _scrub_value(self, value: Any) -> Any:
-        priv = self._all_private_identifiers()
+        return self._scrub_value_with_priv(value, priv=self._all_private_identifiers())
+
+    def _scrub_value_with_priv(self, value: Any, *, priv: list[str]) -> Any:
         if isinstance(value, str):
             return scrub_sensitive_text(value, workspace=self.workspace, private_identifiers=priv)
-        if isinstance(value, list):
-            return [self._scrub_value(v) for v in value]
-        if isinstance(value, tuple):
-            return [self._scrub_value(v) for v in value]
+        if isinstance(value, (list, tuple)):
+            return [self._scrub_value_with_priv(v, priv=priv) for v in value]
         if isinstance(value, dict):
-            return {str(k): self._scrub_value(v) for k, v in value.items()}
+            return {
+                scrub_sensitive_text(
+                    str(k), workspace=self.workspace, private_identifiers=priv
+                ): self._scrub_value_with_priv(v, priv=priv)
+                for k, v in value.items()
+            }
         return value
 
     def _emit_receipt(self, session_id: str, kind: str, payload: dict[str, Any]) -> str:
@@ -1049,7 +1055,20 @@ class DevHarnessMcpController:
     def _tool_query_table(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        path = self.ops.resolve_table(str(args["table_id"]))
+        raw_sid = args.get("session_id")
+        if raw_sid is not None:
+            sid = self.ops.validate_identifier(str(raw_sid), label="session_id")
+        else:
+            with self.ledger.transaction() as conn:
+                user_sids = conn.execute(
+                    "SELECT session_id FROM sessions WHERE session_id != '_workspace'"
+                ).fetchall()
+            if len(user_sids) > 1:
+                raise PermissionError(
+                    "query_table requires explicit session_id when multiple sessions exist"
+                )
+            sid = str(user_sids[0]["session_id"]) if len(user_sids) == 1 else "_workspace"
+        path = self.ops.resolve_table(str(args["table_id"]), session_id=sid)
         page = query_result_table(
             path,
             columns=args.get("columns"),
@@ -1060,7 +1079,7 @@ class DevHarnessMcpController:
             limit=int(args.get("limit", 25)),
             offset=int(args.get("offset", 0)),
         )
-        return list(self._ok("_workspace", "query_table", page))
+        return list(self._ok(sid, "query_table", page))
 
     def _tool_plot_render(
         self, args: dict[str, Any]

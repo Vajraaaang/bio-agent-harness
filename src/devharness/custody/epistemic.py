@@ -8,8 +8,8 @@ from collections import deque
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from devharness.custody.canonical import canonical_json_str, parse_strict_json
-from devharness.custody.ledger import CustodyLedger
+from devharness.custody.canonical import canonical_json_str, parse_strict_json, sha256_bytes
+from devharness.custody.ledger import CustodyLedger, append_ledger_event
 from devharness.custody.trust import has_valid_dual_approval_pair
 
 EpistemicState = Literal["E0", "E1", "E2", "E3", "E4", "E5", "E6", "E_ABSTAIN"]
@@ -52,12 +52,25 @@ def add_dependency_edge(
         raise RuntimeError("Dependency edges require an active transaction")
     if source_kind == "literature" and edge_use != "claim":
         raise ValueError("Literature supports claims only, never compute edges")
-    conn.execute(
+    cur = conn.execute(
         "INSERT OR IGNORE INTO dependency_edges "
         "(session_id, source_kind, source_id, target_kind, target_id, edge_use) "
         "VALUES (?, ?, ?, ?, ?, ?)",
         (session_id, source_kind, source_id, target_kind, target_id, edge_use),
     )
+    if cur.rowcount > 0:
+        append_ledger_event(
+            conn,
+            session_id=session_id,
+            kind="dependency_edge_recorded",
+            payload={
+                "source_kind": source_kind,
+                "source_id": source_id,
+                "target_kind": target_kind,
+                "target_id": target_id,
+                "edge_use": edge_use,
+            },
+        )
 
 
 def _revert_target(current_state: str, incoming_use: str) -> str:
@@ -77,6 +90,7 @@ def propagate_invalidation(
 ) -> InvalidationReport:
     """Walk compute/claim dependency edges via BFS inside a SAVEPOINT and revert stale states."""
     impact: dict[tuple[str, str], str] = {}
+    staled_review_ids: set[str] = set()
     queue: deque[tuple[str, str, str]] = deque(seeds)
     with ledger.transaction() as conn:
         conn.execute("SAVEPOINT epistemic_invalidation")
@@ -101,6 +115,18 @@ def propagate_invalidation(
                             "disposition = ? WHERE session_id = ? AND aim_id = ?",
                             (reverted, disposition, session_id, ident),
                         )
+                        rev_rows = conn.execute(
+                            "SELECT review_id FROM critic_reviews "
+                            "WHERE session_id = ? AND aim_id = ? AND stale = 0",
+                            (session_id, ident),
+                        ).fetchall()
+                        if rev_rows:
+                            conn.execute(
+                                "UPDATE critic_reviews SET stale = 1 "
+                                "WHERE session_id = ? AND aim_id = ? AND stale = 0",
+                                (session_id, ident),
+                            )
+                            staled_review_ids.update(str(rr["review_id"]) for rr in rev_rows)
                 elif kind == "critic_review":
                     conn.execute(
                         "UPDATE critic_reviews SET stale = 1 "
@@ -125,17 +151,19 @@ def propagate_invalidation(
                     propagated = "claim" if (use == "claim" or edge_use == "claim") else "compute"
                     queue.append((str(edge["target_kind"]), str(edge["target_id"]), propagated))
             ledger.bump_revision(conn, session_id)
+            event_payload: dict[str, Any] = {
+                "reason": reason,
+                "impact": [
+                    {"kind": k, "id": ident, "use": u} for (k, ident), u in sorted(impact.items())
+                ],
+            }
+            if staled_review_ids:
+                event_payload["staled_review_ids"] = sorted(staled_review_ids)
             ledger.append_event(
                 conn,
                 session_id=session_id,
                 kind="epistemic_invalidation",
-                payload={
-                    "reason": reason,
-                    "impact": [
-                        {"kind": k, "id": ident, "use": u}
-                        for (k, ident), u in sorted(impact.items())
-                    ],
-                },
+                payload=event_payload,
             )
             conn.execute("RELEASE SAVEPOINT epistemic_invalidation")
         except Exception:
@@ -202,7 +230,7 @@ def _verify_e6_sealed(
     if review["run_id"] is not None and str(review["run_id"]) != run_id:
         raise ValueError("Critic review run_id does not match requested run_id")
     run = conn.execute(
-        "SELECT r.status, r.plan_id, r.plan_sha256, p.aim_id AS plan_aim_id, "
+        "SELECT r.status, r.plan_id, r.plan_sha256, r.evidence_tier, p.aim_id AS plan_aim_id, "
         "p.purpose, p.calibration_status "
         "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
         "WHERE r.run_id = ? AND r.session_id = ?",
@@ -219,6 +247,8 @@ def _verify_e6_sealed(
             raise ValueError("L2/L3 E6 sealing requires a confirmatory run plan")
         if str(run["calibration_status"]) != "calibrated_L2":
             raise ValueError("L2/L3 E6 sealing requires calibrated_L2 plan")
+        if str(run["evidence_tier"]) != "L2":
+            raise ValueError("L2/L3 E6 sealing requires a completed L2 calibrated run")
         _verify_dual_plan_approvals(
             conn, plan_id=str(run["plan_id"]), plan_sha256=str(run["plan_sha256"])
         )
@@ -295,6 +325,9 @@ def propose_aim(
 ) -> dict[str, Any]:
     """Create a research aim in state E0."""
     branch = branch_id or f"{session_id}:main"
+    definition_str = canonical_json_str(definition)
+    definition_sha = sha256_bytes(definition_str.encode("utf-8"))
+    question_sha = sha256_bytes(question.encode("utf-8"))
     with ledger.transaction() as conn:
         conn.execute(
             "INSERT INTO aims (aim_id, session_id, branch_id, kind, question, estimand, "
@@ -309,7 +342,7 @@ def propose_aim(
                 question,
                 estimand,
                 claim_type,
-                canonical_json_str(definition),
+                definition_str,
             ),
         )
         rev = ledger.bump_revision(conn, session_id)
@@ -323,9 +356,12 @@ def propose_aim(
             kind="aim_proposed",
             payload={
                 "aim_id": aim_id,
+                "branch_id": branch,
                 "kind": kind,
                 "estimand": estimand,
                 "claim_type": claim_type,
+                "question_sha256": question_sha,
+                "definition_sha256": definition_sha,
             },
         )
     return {"aim_id": aim_id, "epistemic_state": "E0", "claim_tier": "none", "revision": rev}
@@ -367,6 +403,21 @@ def transition_aim(
         if target_state == "E6":
             disposition = "sealed"
         outcome_str = canonical_json_str(outcome) if outcome is not None else None
+        staled_review_ids: list[str] = []
+        if target_state == "E_ABSTAIN":
+            rev_rows = conn.execute(
+                "SELECT review_id FROM critic_reviews "
+                "WHERE session_id = ? AND aim_id = ? AND stale = 0 "
+                "ORDER BY review_id ASC",
+                (session_id, aim_id),
+            ).fetchall()
+            if rev_rows:
+                conn.execute(
+                    "UPDATE critic_reviews SET stale = 1 "
+                    "WHERE session_id = ? AND aim_id = ? AND stale = 0",
+                    (session_id, aim_id),
+                )
+                staled_review_ids = [str(rr["review_id"]) for rr in rev_rows]
         rev = ledger.bump_revision(conn, session_id)
         conn.execute(
             "UPDATE aims SET epistemic_state = ?, claim_tier = ?, disposition = ?, "
@@ -374,21 +425,27 @@ def transition_aim(
             "WHERE session_id = ? AND aim_id = ?",
             (target_state, verified_tier, disposition, outcome_str, rev, session_id, aim_id),
         )
+        event_payload: dict[str, Any] = {
+            "aim_id": aim_id,
+            "from_state": str(row["epistemic_state"]),
+            "to_state": target_state,
+            "claim_tier": verified_tier,
+            "disposition": disposition,
+            "plan_id": plan_id,
+            "run_id": run_id,
+            "review_id": review_id,
+            "reason": reason,
+            "transition_id": uuid.uuid4().hex,
+        }
+        if outcome_str is not None:
+            event_payload["outcome_sha256"] = sha256_bytes(outcome_str.encode("utf-8"))
+        if staled_review_ids:
+            event_payload["staled_review_ids"] = staled_review_ids
         ledger.append_event(
             conn,
             session_id=session_id,
             kind="epistemic_transition",
-            payload={
-                "aim_id": aim_id,
-                "from_state": str(row["epistemic_state"]),
-                "to_state": target_state,
-                "claim_tier": verified_tier,
-                "plan_id": plan_id,
-                "run_id": run_id,
-                "review_id": review_id,
-                "reason": reason,
-                "transition_id": uuid.uuid4().hex,
-            },
+            payload=event_payload,
         )
     return {
         "aim_id": aim_id,

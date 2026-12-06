@@ -6,6 +6,7 @@ import hashlib
 import math
 import os
 import re
+import struct
 import uuid
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
@@ -18,6 +19,7 @@ import pyarrow as pa
 import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 import scipy.sparse as sp
+from scipy import stats as sp_stats
 
 from devharness.bio.critic import ClaimType, corroborate_external_cohort, validate_claim_scope
 from devharness.bio.design import check_answerability, extract_biological_units
@@ -51,7 +53,11 @@ from devharness.custody.canonical import (
     utc_now_iso,
 )
 from devharness.custody.dag import ExecutionDAG
-from devharness.custody.epistemic import calibrated_abstention, transition_aim
+from devharness.custody.epistemic import (
+    add_dependency_edge,
+    calibrated_abstention,
+    transition_aim,
+)
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.trust import (
     ACCEPTABLE_ROLE_PAIRS,
@@ -136,26 +142,32 @@ def is_de_result_columns(columns: Iterable[Any]) -> bool:
 def _hash_biological_units(units: Sequence[str]) -> list[str]:
     """Return sorted deterministic SHA-256 prefixes for biological unit IDs (never raw IDs)."""
     return sorted(
-        {sha256_bytes(f"unit:{str(u).strip()}".encode())[:24] for u in units if str(u).strip()}
+        {
+            sha256_bytes(f"unit:{str(u).strip().casefold()}".encode())[:24]
+            for u in units
+            if str(u).strip()
+        }
     )
 
 
-def _canonical_csr_blocks_matrix_sha256(
+def _canonical_csr_blocks_matrix_digests(
     blocks: Iterable[Any],
     obs_names: Sequence[str],
     var_names: Sequence[str],
-) -> str:
-    """Canonical SHA-256 over parsed expression matrix values and obs/var axes."""
+) -> tuple[str, str]:
+    """Return (axis+value SHA-256, label/permutation-invariant numeric values SHA-256)."""
     h = hashlib.sha256()
     h.update(b"devharness.matrix.v1\0")
     h.update(canonical_json_bytes([str(x) for x in obs_names]))
     h.update(b"\0")
     h.update(canonical_json_bytes([str(x) for x in var_names]))
     h.update(b"\0")
-    h.update(f"{len(obs_names)}x{len(var_names)}\0".encode("ascii"))
+    shape_tag = f"{len(obs_names)}x{len(var_names)}\0".encode("ascii")
+    h.update(shape_tag)
     h_counts = hashlib.sha256()
     h_indices = hashlib.sha256()
     h_data = hashlib.sha256()
+    row_digests: list[bytes] = []
     for blk in blocks:
         csr = blk.tocsr().astype(np.float64, copy=True)
         csr.eliminate_zeros()
@@ -170,10 +182,26 @@ def _canonical_csr_blocks_matrix_sha256(
         h_counts.update(row_nnz.tobytes())
         h_indices.update(col_idx.tobytes())
         h_data.update(vals.tobytes())
+        indptr = csr.indptr
+        for r_idx in range(csr.shape[0]):
+            start = int(indptr[r_idx])
+            end = int(indptr[r_idx + 1])
+            row_vals = np.sort(vals[start:end]) if end > start else np.empty(0, dtype="<f8")
+            rh = hashlib.sha256()
+            rh.update(b"row\0")
+            rh.update(struct.pack("<I", int(row_vals.size)))
+            rh.update(row_vals.astype("<f8", copy=False).tobytes())
+            row_digests.append(rh.digest())
     h.update(h_counts.digest())
     h.update(h_indices.digest())
     h.update(h_data.digest())
-    return h.hexdigest()
+    hv = hashlib.sha256()
+    hv.update(b"devharness.matrix_values.v1\0")
+    hv.update(shape_tag)
+    row_digests.sort()
+    for rd in row_digests:
+        hv.update(rd)
+    return h.hexdigest(), hv.hexdigest()
 
 
 def _canonical_metadata_sha256(df: pd.DataFrame) -> str:
@@ -554,9 +582,11 @@ class WorkspaceKernelService:
             effective_lengths_path=eff_path,
         )
         meas_class = str(kwargs.get("measurement_class") or insp.measurement_class)
-        if meas_class in ("raw_integer_counts", "length_scaled_expected_counts") and (
-            not insp.count_1_verified
-        ):
+        if meas_class in (
+            "raw_integer_counts",
+            "length_scaled_expected_counts",
+            "ambient_adjusted_counts",
+        ) and (not insp.count_1_verified):
             raise PermissionError(f"COUNT-1 verification failed: {insp.reasons}")
         if expr_path.name.lower().endswith((".csv", ".tsv", ".parquet", ".arrow", ".ipc")):
             df = read_tabular_file(expr_path)
@@ -564,14 +594,14 @@ class WorkspaceKernelService:
             gene_ids = df[id_col].astype(str).tolist()
             sample_ids = [str(c) for c in df.columns[1:]]
             mat = np.asarray(df.iloc[:, 1:], dtype=float)
-            input_matrix_sha256 = _canonical_csr_blocks_matrix_sha256(
+            input_matrix_sha256, input_matrix_values_sha256 = _canonical_csr_blocks_matrix_digests(
                 [sp.csr_matrix(mat.T)], sample_ids, gene_ids
             )
         else:
             store = ChunkedExpressionStore(expr_path, layer=insp.selected_layer)
             gene_ids = store.var_names
             csr_blocks = list(store.iter_csr_blocks())
-            input_matrix_sha256 = _canonical_csr_blocks_matrix_sha256(
+            input_matrix_sha256, input_matrix_values_sha256 = _canonical_csr_blocks_matrix_digests(
                 csr_blocks, store.obs_names, store.var_names
             )
             blocks = [b.toarray() for b in csr_blocks]
@@ -588,6 +618,7 @@ class WorkspaceKernelService:
         units_bulk, _ = extract_biological_units(meta_df, unit_column=kwargs.get("unit_column"))
         cohort_prov: dict[str, Any] = {
             "input_matrix_sha256": input_matrix_sha256,
+            "input_matrix_values_sha256": input_matrix_values_sha256,
             "input_metadata_sha256": _canonical_metadata_sha256(meta_df),
             "biological_unit_hashes": _hash_biological_units(units_bulk),
         }
@@ -605,8 +636,14 @@ class WorkspaceKernelService:
             fdr=float(kwargs.get("fdr", 0.05)),
             use_pydeseq2=bool(kwargs.get("use_pydeseq2", False)),
         )
+        table_meta: dict[str, Any] = {
+            **cohort_prov,
+            "model": str(res["model"]),
+            "measurement_class": meas_class,
+            "count_1_verified": bool(insp.count_1_verified),
+        }
         tid, out_path, digest = self.save_result_table(
-            "bulk_de", res["rows"], extra_metadata=cohort_prov
+            "bulk_de", res["rows"], extra_metadata=table_meta
         )
         out: dict[str, Any] = {
             "kernel_id": "bulk_de",
@@ -614,6 +651,8 @@ class WorkspaceKernelService:
             "table_path": to_opaque_workspace_path(out_path, self.workspace),
             "table_sha256": digest,
             "model": res["model"],
+            "measurement_class": meas_class,
+            "count_1_verified": bool(insp.count_1_verified),
             "normalization": res["normalization"],
             "n_rows": len(res["rows"]),
             "biological_unit_count": ans["biological_unit_count"],
@@ -671,10 +710,12 @@ class WorkspaceKernelService:
         pb_units = [
             u for u, keep in zip(pb_units_all, pb_mask.tolist(), strict=True) if keep
         ] or pb_units_all
+        pb_mat_sha, pb_mat_val_sha = _canonical_csr_blocks_matrix_digests(
+            pb_store.iter_csr_blocks(), pb_store.obs_names, pb_store.var_names
+        )
         cohort_prov: dict[str, Any] = {
-            "input_matrix_sha256": _canonical_csr_blocks_matrix_sha256(
-                pb_store.iter_csr_blocks(), pb_store.obs_names, pb_store.var_names
-            ),
+            "input_matrix_sha256": pb_mat_sha,
+            "input_matrix_values_sha256": pb_mat_val_sha,
             "input_metadata_sha256": _canonical_metadata_sha256(pb_obs),
             "biological_unit_hashes": _hash_biological_units(pb_units),
         }
@@ -732,10 +773,12 @@ class WorkspaceKernelService:
             sp_units, _ = extract_biological_units(adata.obs, unit_column=kwargs.get("unit_column"))
         except (ValueError, KeyError):
             sp_units = sections
+        sp_mat_sha, sp_mat_val_sha = _canonical_csr_blocks_matrix_digests(
+            [mat], [str(x) for x in adata.obs_names], [str(g) for g in adata.var_names]
+        )
         cohort_prov: dict[str, Any] = {
-            "input_matrix_sha256": _canonical_csr_blocks_matrix_sha256(
-                [mat], [str(x) for x in adata.obs_names], [str(g) for g in adata.var_names]
-            ),
+            "input_matrix_sha256": sp_mat_sha,
+            "input_matrix_values_sha256": sp_mat_val_sha,
             "input_metadata_sha256": _canonical_metadata_sha256(adata.obs),
             "biological_unit_hashes": _hash_biological_units(sp_units),
         }
@@ -755,8 +798,9 @@ class WorkspaceKernelService:
         study_tables_in = list(kwargs.get("study_tables") or kwargs.get("study_table_ids") or ())
         studies: list[dict[str, tuple[float, float]]] = []
         universe: set[str] = set()
+        sid = current_execution_session_id()
         for tid in study_tables_in:
-            df = read_tabular_file(self.resolve_table(str(tid)))
+            df = read_tabular_file(self.resolve_table(str(tid), session_id=sid))
             tbl: dict[str, tuple[float, float]] = {}
             for _, row in df.iterrows():
                 fid = str(row["feature_id"])
@@ -800,10 +844,12 @@ class WorkspaceKernelService:
         ccc_units, _ = extract_biological_units(
             ccc_store.obs_frame, unit_column=kwargs.get("unit_column")
         )
+        ccc_mat_sha, ccc_mat_val_sha = _canonical_csr_blocks_matrix_digests(
+            ccc_store.iter_csr_blocks(), ccc_store.obs_names, ccc_store.var_names
+        )
         cohort_prov: dict[str, Any] = {
-            "input_matrix_sha256": _canonical_csr_blocks_matrix_sha256(
-                ccc_store.iter_csr_blocks(), ccc_store.obs_names, ccc_store.var_names
-            ),
+            "input_matrix_sha256": ccc_mat_sha,
+            "input_matrix_values_sha256": ccc_mat_val_sha,
             "input_metadata_sha256": _canonical_metadata_sha256(ccc_store.obs_frame),
             "biological_unit_hashes": _hash_biological_units(ccc_units),
         }
@@ -820,7 +866,9 @@ class WorkspaceKernelService:
         }
 
     def handle_pathways_ulm(self, **kwargs: Any) -> dict[str, Any]:
-        df = read_tabular_file(self.resolve_table(str(kwargs["table_id"])))
+        df = read_tabular_file(
+            self.resolve_table(str(kwargs["table_id"]), session_id=current_execution_session_id())
+        )
         df_valid = df.dropna(subset=["effect"])
         rows = pathway_ulm_activity(
             np.asarray(df_valid["effect"], dtype=float),
@@ -890,8 +938,9 @@ class WorkspaceKernelService:
         is_tbl_id = bool(
             SAFE_ID_RE.fullmatch(tbl_str) and not tbl_str.endswith((".csv", ".tsv", ".parquet"))
         )
+        sid = current_execution_session_id()
         df = (
-            read_tabular_file(self.resolve_table(tbl_str))
+            read_tabular_file(self.resolve_table(tbl_str, session_id=sid))
             if is_tbl_id
             else self._read_metadata(tbl_str)
         )
@@ -922,12 +971,14 @@ class WorkspaceKernelService:
                 if non_num
                 else [str(i) for i in df.index.tolist()]
             )
+        prop_mat_sha, prop_mat_val_sha = _canonical_csr_blocks_matrix_digests(
+            [sp.csr_matrix(mat_prop)],
+            [str(u) for u in prop_units],
+            [str(c) for c in numeric_cols],
+        )
         cohort_prov: dict[str, Any] = {
-            "input_matrix_sha256": _canonical_csr_blocks_matrix_sha256(
-                [sp.csr_matrix(mat_prop)],
-                [str(u) for u in prop_units],
-                [str(c) for c in numeric_cols],
-            ),
+            "input_matrix_sha256": prop_mat_sha,
+            "input_matrix_values_sha256": prop_mat_val_sha,
             "input_metadata_sha256": _canonical_metadata_sha256(df),
             "biological_unit_hashes": _hash_biological_units(prop_units),
         }
@@ -971,11 +1022,18 @@ class WorkspaceKernelService:
     ) -> Literal["L2", "L3"] | None:
         if (
             rrow is None
+            or arow is None
             or str(rrow["status"]) != "completed"
             or str(rrow["purpose"]) != "confirmatory"
+            or str(rrow["evidence_tier"]) not in ("L2", "L3")
             or rrow["plan_aim_id"] is None
             or str(rrow["plan_aim_id"]) != aim_id
         ):
+            return None
+        if str(arow["epistemic_state"]) != "E6" or str(arow["disposition"]) != "sealed":
+            return None
+        aim_tier = str(arow["claim_tier"])
+        if aim_tier not in ("L2", "L3"):
             return None
         rev_rows = conn.execute(
             "SELECT claim_tier FROM critic_reviews "
@@ -984,21 +1042,14 @@ class WorkspaceKernelService:
             (session_id, aim_id, run_id),
         ).fetchall()
         granted = [
-            str(rv["claim_tier"]) for rv in rev_rows if str(rv["claim_tier"]) in ("L1", "L2", "L3")
+            str(rv["claim_tier"]) for rv in rev_rows if str(rv["claim_tier"]) in ("L2", "L3")
         ]
         if not granted:
             return None
-        tier_rank = {"L1": 1, "L2": 2, "L3": 3}
+        tier_rank = {"L2": 2, "L3": 3}
         best_rev = max(granted, key=lambda t: tier_rank[t])
-        aim_tier = str(arow["claim_tier"])
-        eff_tier = best_rev
-        if str(arow["epistemic_state"]) == "E6" and aim_tier in ("L1", "L2", "L3"):
-            eff_tier = best_rev if tier_rank[best_rev] <= tier_rank[aim_tier] else aim_tier
-        if eff_tier == "L3":
-            return "L3"
-        if eff_tier == "L2":
-            return "L2"
-        return None
+        eff_tier = best_rev if tier_rank[best_rev] <= tier_rank[aim_tier] else aim_tier
+        return "L3" if eff_tier == "L3" else "L2"
 
     def derive_plot_epistemic_header(
         self,
@@ -1051,7 +1102,7 @@ class WorkspaceKernelService:
                     bio_units = max(bio_units, int(rec_obj["biological_unit_count"]))
             if aim_id:
                 arow = conn.execute(
-                    "SELECT epistemic_state, claim_tier FROM aims "
+                    "SELECT epistemic_state, claim_tier, disposition FROM aims "
                     "WHERE session_id = ? AND aim_id = ?",
                     (session_id, aim_id),
                 ).fetchone()
@@ -1165,14 +1216,22 @@ class WorkspaceKernelService:
                         )
                     ]
                 for rec in recs:
+                    approval_id = f"app-{uuid.uuid4().hex[:12]}"
                     seq, _ = self.ledger.append_event(
                         conn,
                         session_id=session_id,
                         kind="approval_verified",
                         payload={
+                            "approval_id": approval_id,
                             "plan_id": str(plan_id),
+                            "plan_sha256": plan_sha,
                             "role": rec["role"],
                             "signer_id": rec["signer_id"],
+                            "key_id": rec["key_id"],
+                            "public_key_sha256": rec["public_key_sha256"],
+                            "nonce": rec["nonce"],
+                            "signature": rec["signature"],
+                            "approval_sha256": rec["approval_sha256"],
                         },
                     )
                     conn.execute(
@@ -1181,7 +1240,7 @@ class WorkspaceKernelService:
                         "payload_json, verified_at, event_seq) "
                         "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
-                            f"app-{uuid.uuid4().hex[:12]}",
+                            approval_id,
                             str(plan_id),
                             plan_sha,
                             rec["role"],
@@ -1231,6 +1290,56 @@ class WorkspaceKernelService:
             reason=reason,
         )
 
+    @staticmethod
+    def _effective_calibration_status(
+        plan_cal: str,
+        receipt: dict[str, Any],
+    ) -> str:
+        """Return effective calibration status, never higher than plans.calibration_status."""
+        rec_cal = receipt.get("calibration_status")
+        if plan_cal != "calibrated_L2":
+            return plan_cal
+        if isinstance(rec_cal, str) and rec_cal in (
+            "uncalibrated_L1",
+            "operator_acknowledged_L1",
+            "calibrated_L2",
+        ):
+            return rec_cal
+        return plan_cal
+
+    @staticmethod
+    def _is_bulk_de_calibrated_count_model(
+        rec: dict[str, Any],
+        art_meta: dict[str, Any],
+        plan_obj: dict[str, Any],
+    ) -> bool:
+        """Verify bulk_de runs used COUNT-1 raw_integer_counts with negative_binomial_irls_lrt."""
+        kernel_id = str(rec.get("kernel_id") or plan_obj.get("kernel_id") or "")
+        if kernel_id != "bulk_de":
+            return True
+        rec_model = rec.get("model")
+        meta_model = art_meta.get("model")
+        if rec_model is not None and meta_model is not None and str(rec_model) != str(meta_model):
+            return False
+        eff_model = rec_model if rec_model is not None else meta_model
+        if str(eff_model or "") != "negative_binomial_irls_lrt":
+            return False
+        rec_mc = rec.get("measurement_class")
+        meta_mc = art_meta.get("measurement_class")
+        if rec_mc is not None and meta_mc is not None and str(rec_mc) != str(meta_mc):
+            return False
+        params = plan_obj.get("parameters")
+        param_mc = params.get("measurement_class") if isinstance(params, dict) else None
+        eff_mc = rec_mc if rec_mc is not None else (meta_mc if meta_mc is not None else param_mc)
+        if str(eff_mc or "") != "raw_integer_counts":
+            return False
+        rec_c1 = rec.get("count_1_verified") if "count_1_verified" in rec else None
+        meta_c1 = art_meta.get("count_1_verified") if "count_1_verified" in art_meta else None
+        if rec_c1 is not None and meta_c1 is not None and bool(rec_c1) != bool(meta_c1):
+            return False
+        eff_c1 = rec_c1 if rec_c1 is not None else meta_c1
+        return eff_c1 is True
+
     def _load_run_for_critic(
         self,
         *,
@@ -1242,8 +1351,8 @@ class WorkspaceKernelService:
         with self.ledger.transaction() as conn:
             row = conn.execute(
                 "SELECT r.status, r.plan_id, r.receipt_json, r.receipt_sha256, "
-                "p.calibration_status, p.purpose, p.aim_id AS plan_aim_id, "
-                "p.plan_json AS plan_json "
+                "r.evidence_tier, p.calibration_status, p.purpose, p.aim_id AS plan_aim_id, "
+                "p.plan_json AS plan_json, p.kernel_id AS kernel_id "
                 "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
                 "WHERE r.run_id = ? AND r.session_id = ?",
                 (run_id, session_id),
@@ -1274,7 +1383,27 @@ class WorkspaceKernelService:
         prim_path = self.resolve_table(eff_tid, session_id=session_id) if eff_tid else None
         if prim_path is not None and rec_sha and sha256_file(prim_path) != str(rec_sha):
             raise PermissionError("Table digest disagrees with run receipt table_sha256")
-        return str(row["calibration_status"]), str(row["purpose"]), prim_path, eff_tid
+        prim_meta: dict[str, Any] = {}
+        if eff_tid is not None:
+            with self.ledger.transaction() as conn:
+                art_row = conn.execute(
+                    "SELECT metadata_json FROM artifacts WHERE artifact_id = ? AND session_id = ?",
+                    (eff_tid, session_id),
+                ).fetchone()
+            if art_row is not None and art_row["metadata_json"]:
+                parsed_meta = parse_strict_json(str(art_row["metadata_json"]))
+                if isinstance(parsed_meta, dict):
+                    prim_meta = parsed_meta
+        plan_obj_raw = parse_strict_json(str(row["plan_json"])) if row["plan_json"] else {}
+        plan_obj = plan_obj_raw if isinstance(plan_obj_raw, dict) else {}
+        eff_cal = self._effective_calibration_status(str(row["calibration_status"]), receipt)
+        if str(row["purpose"]) == "confirmatory" and str(row["evidence_tier"]) not in ("L2", "L3"):
+            eff_cal = "uncalibrated_L1"
+        if eff_cal == "calibrated_L2" and not self._is_bulk_de_calibrated_count_model(
+            receipt, prim_meta, plan_obj
+        ):
+            eff_cal = "uncalibrated_L1"
+        return eff_cal, str(row["purpose"]), prim_path, eff_tid
 
     def _collect_critic_probes(
         self,
@@ -1334,18 +1463,18 @@ class WorkspaceKernelService:
         for r in rows:
             if "effect" in r:
                 eff = r.get("effect")
-                if eff is None or not math.isfinite(float(eff)):
+                if eff is None or isinstance(eff, bool) or not math.isfinite(float(eff)):
                     return True
             if "q_value" in r:
                 qv = r.get("q_value")
-                if qv is None:
+                if qv is None or isinstance(qv, bool):
                     return True
                 qval = float(qv)
                 if not math.isfinite(qval) or qval < 0.0 or qval > 1.0:
                     return True
             if require_se:
                 sv = r.get("se")
-                if sv is None:
+                if sv is None or isinstance(sv, bool):
                     return True
                 sval = float(sv)
                 if not math.isfinite(sval) or sval <= 0.0:
@@ -1355,13 +1484,25 @@ class WorkspaceKernelService:
     @staticmethod
     def _extract_cohort_provenance(
         rec: dict[str, Any], art_meta: dict[str, Any]
-    ) -> tuple[str | None, str | None, list[str] | None, bool]:
+    ) -> tuple[str | None, str | None, str | None, list[str] | None, bool]:
         mat_rec = str(rec["input_matrix_sha256"]) if rec.get("input_matrix_sha256") else None
         mat_meta = (
             str(art_meta["input_matrix_sha256"]) if art_meta.get("input_matrix_sha256") else None
         )
         if mat_rec and mat_meta and mat_rec != mat_meta:
-            return None, None, None, False
+            return None, None, None, None, False
+        val_rec = (
+            str(rec["input_matrix_values_sha256"])
+            if rec.get("input_matrix_values_sha256")
+            else None
+        )
+        val_meta = (
+            str(art_meta["input_matrix_values_sha256"])
+            if art_meta.get("input_matrix_values_sha256")
+            else None
+        )
+        if val_rec and val_meta and val_rec != val_meta:
+            return None, None, None, None, False
         meta_rec = str(rec["input_metadata_sha256"]) if rec.get("input_metadata_sha256") else None
         meta_meta = (
             str(art_meta["input_metadata_sha256"])
@@ -1369,7 +1510,7 @@ class WorkspaceKernelService:
             else None
         )
         if meta_rec and meta_meta and meta_rec != meta_meta:
-            return None, None, None, False
+            return None, None, None, None, False
         u_rec_raw = rec.get("biological_unit_hashes")
         u_meta_raw = art_meta.get("biological_unit_hashes")
         u_rec = (
@@ -1379,9 +1520,10 @@ class WorkspaceKernelService:
             sorted({str(x) for x in u_meta_raw if str(x)}) if isinstance(u_meta_raw, list) else None
         )
         if u_rec is not None and u_meta is not None and u_rec != u_meta:
-            return None, None, None, False
+            return None, None, None, None, False
         return (
             mat_rec or mat_meta,
+            val_rec or val_meta,
             meta_rec or meta_meta,
             u_rec if u_rec is not None else u_meta,
             True,
@@ -1444,9 +1586,18 @@ class WorkspaceKernelService:
             e_vec = np.asarray([x[1] for x in paired], dtype=float)
             if float(np.max(np.abs(p_vec - e_vec))) <= 1e-4:
                 return True
-            if float(np.std(p_vec)) > 1e-12 and float(np.std(e_vec)) > 1e-12:
+            if (
+                float(np.std(p_vec)) > 1e-12
+                and float(np.std(e_vec)) > 1e-12
+                and len(set(p_vec.tolist())) > 1
+                and len(set(e_vec.tolist())) > 1
+            ):
                 corr = float(np.corrcoef(p_vec, e_vec)[0, 1])
                 if math.isfinite(corr) and corr >= 0.99:
+                    return True
+                sp_res: Any = sp_stats.spearmanr(p_vec, e_vec)
+                sp_rho = float(getattr(sp_res, "statistic", sp_res[0]))
+                if math.isfinite(sp_rho) and sp_rho >= 0.99:
                     return True
         return False
 
@@ -1473,6 +1624,29 @@ class WorkspaceKernelService:
                 fps.add(f"dir_sha256:{_dir_tree_sha256(p)}")
         return fps
 
+    @staticmethod
+    def _compare_cohort_provenance(
+        prim_prov: tuple[str | None, str | None, str | None, list[str] | None, bool],
+        ext_prov: tuple[str | None, str | None, str | None, list[str] | None, bool],
+    ) -> tuple[bool, str | None]:
+        prim_mat_sha, prim_val_sha, prim_meta_sha, prim_units, prim_ok = prim_prov
+        ext_mat_sha, ext_val_sha, ext_meta_sha, ext_units, ext_ok = ext_prov
+        if not prim_ok or not ext_ok:
+            return False, "L3_cohort_provenance_mismatch"
+        if not prim_units or not ext_units:
+            return False, "L3_external_cohort_requires_biological_unit_provenance"
+        if not set(prim_units).isdisjoint(set(ext_units)):
+            return False, "L3_external_cohort_must_have_disjoint_biological_units"
+        if not prim_mat_sha or not ext_mat_sha or not prim_val_sha or not ext_val_sha:
+            return False, "L3_external_cohort_requires_input_matrix_digest"
+        if prim_mat_sha == ext_mat_sha or prim_val_sha == ext_val_sha:
+            return False, "L3_external_cohort_must_use_independent_expression_input"
+        if not prim_meta_sha or not ext_meta_sha:
+            return False, "L3_external_cohort_requires_input_metadata_digest"
+        if prim_meta_sha == ext_meta_sha:
+            return False, "L3_external_cohort_must_use_independent_metadata_input"
+        return True, None
+
     def _validate_external_l3_candidate(
         self,
         conn: Any,
@@ -1481,18 +1655,26 @@ class WorkspaceKernelService:
         rec: dict[str, Any],
         primary_run_id: str,
         frozen_events: Sequence[Any],
-        prim_prov: tuple[str | None, str | None, list[str] | None, bool],
+        prim_prov: tuple[str | None, str | None, str | None, list[str] | None, bool],
         prim_fps: set[str],
         ext_meta: dict[str, Any],
-    ) -> tuple[bool, str | None]:
+    ) -> tuple[bool, str | None, str | None]:
         if sha256_json(rec) != str(er["receipt_sha256"]):
-            return False, "L3_external_cohort_receipt_tampered"
+            return False, "L3_external_cohort_receipt_tampered", None
         if str(er["run_id"]) == primary_run_id:
-            return False, "L3_external_cohort_must_be_distinct_from_primary"
+            return False, "L3_external_cohort_must_be_distinct_from_primary", None
         if str(er["purpose"]) != "confirmatory":
-            return False, "L3_external_cohort_requires_confirmatory_run"
-        if str(er["calibration_status"]) != "calibrated_L2":
-            return False, "L3_external_cohort_requires_calibrated_L2_run"
+            return False, "L3_external_cohort_requires_confirmatory_run", None
+        eff_cal = self._effective_calibration_status(str(er["calibration_status"]), rec)
+        if eff_cal != "calibrated_L2" or str(er["evidence_tier"]) not in ("L2", "L3"):
+            return False, "L3_external_cohort_requires_calibrated_L2_run", None
+        rec_tsha = rec.get("table_sha256")
+        if not isinstance(rec_tsha, str) or not rec_tsha.strip():
+            return False, "L3_external_cohort_missing_table_sha256", None
+        eplan_raw = parse_strict_json(str(er["plan_json"])) if er["plan_json"] else {}
+        eplan = eplan_raw if isinstance(eplan_raw, dict) else {}
+        if not self._is_bulk_de_calibrated_count_model(rec, ext_meta, eplan):
+            return False, "L3_external_cohort_requires_calibrated_count_model", None
         ext_plan_id = str(er["plan_id"])
         ext_plan_sha = str(er["plan_sha256"])
         has_frozen_ev = any(
@@ -1502,37 +1684,22 @@ class WorkspaceKernelService:
             for fev in frozen_events
         )
         if not has_frozen_ev:
-            return False, "L3_external_cohort_requires_frozen_confirmatory_plan"
+            return False, "L3_external_cohort_requires_frozen_confirmatory_plan", None
         app_rows = conn.execute(
             "SELECT role, signer_id, public_key_sha256 FROM approvals "
             "WHERE plan_id = ? AND plan_sha256 = ?",
             (ext_plan_id, ext_plan_sha),
         ).fetchall()
         if not has_valid_dual_approval_pair(app_rows):
-            return False, "L3_external_cohort_requires_dual_approved_plan"
-        prim_mat_sha, prim_meta_sha, prim_units, prim_ok = prim_prov
-        ext_mat_sha, ext_meta_sha, ext_units, ext_ok = self._extract_cohort_provenance(
-            rec, ext_meta
-        )
-        if not prim_ok or not ext_ok:
-            return False, "L3_cohort_provenance_mismatch"
-        if not prim_units or not ext_units:
-            return False, "L3_external_cohort_requires_biological_unit_provenance"
-        if not set(prim_units).isdisjoint(set(ext_units)):
-            return False, "L3_external_cohort_must_have_disjoint_biological_units"
-        if not prim_mat_sha or not ext_mat_sha:
-            return False, "L3_external_cohort_requires_input_matrix_digest"
-        if prim_mat_sha == ext_mat_sha:
-            return False, "L3_external_cohort_must_use_independent_expression_input"
-        if not prim_meta_sha or not ext_meta_sha:
-            return False, "L3_external_cohort_requires_input_metadata_digest"
-        if prim_meta_sha == ext_meta_sha:
-            return False, "L3_external_cohort_must_use_independent_metadata_input"
-        eplan = parse_strict_json(str(er["plan_json"])) if er["plan_json"] else {}
+            return False, "L3_external_cohort_requires_dual_approved_plan", None
+        ext_prov = self._extract_cohort_provenance(rec, ext_meta)
+        prov_ok, prov_err = self._compare_cohort_provenance(prim_prov, ext_prov)
+        if not prov_ok:
+            return False, prov_err, None
         ext_fps = self._plan_input_fingerprints(eplan)
         if prim_fps and ext_fps and (prim_fps & ext_fps):
-            return False, "L3_external_cohort_must_use_independent_expression_input"
-        return True, None
+            return False, "L3_external_cohort_must_use_independent_expression_input", None
+        return True, None, rec_tsha
 
     def _external_l3_provenance_valid(
         self,
@@ -1541,7 +1708,7 @@ class WorkspaceKernelService:
         primary_run_id: str,
         primary_table_id: str,
         external_table_id: str,
-    ) -> tuple[bool, str | None]:
+    ) -> tuple[bool, str | None, str | None]:
         """Require independent confirmatory calibrated_L2 cohort provenance for L3."""
         with self.ledger.transaction() as conn:
             ext_art = conn.execute(
@@ -1550,9 +1717,9 @@ class WorkspaceKernelService:
                 (external_table_id, session_id),
             ).fetchone()
             if ext_art is None:
-                return False, "L3_external_cohort_must_be_registered_artifact"
+                return False, "L3_external_cohort_must_be_registered_artifact", None
             if str(ext_art["measurement_class"]) == "metadata_only":
-                return False, "L3_external_cohort_cannot_be_metadata_only"
+                return False, "L3_external_cohort_cannot_be_metadata_only", None
             lineage_same = conn.execute(
                 "SELECT 1 FROM artifact_lineage "
                 "WHERE (parent_artifact_id = ? AND child_artifact_id = ?) "
@@ -1560,7 +1727,7 @@ class WorkspaceKernelService:
                 (primary_table_id, external_table_id, external_table_id, primary_table_id),
             ).fetchone()
             if lineage_same is not None:
-                return False, "L3_external_cohort_must_be_distinct_from_primary"
+                return False, "L3_external_cohort_must_be_distinct_from_primary", None
             prim_art = conn.execute(
                 "SELECT metadata_json FROM artifacts WHERE artifact_id = ? AND session_id = ?",
                 (primary_table_id, session_id),
@@ -1576,7 +1743,7 @@ class WorkspaceKernelService:
             )
             prim_meta = prim_meta_raw if isinstance(prim_meta_raw, dict) else {}
             if ext_meta.get("run_id") == primary_run_id:
-                return False, "L3_external_cohort_must_be_distinct_from_primary"
+                return False, "L3_external_cohort_must_be_distinct_from_primary", None
             prim_row = conn.execute(
                 "SELECT r.receipt_json, r.receipt_sha256, p.plan_json "
                 "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
@@ -1584,7 +1751,7 @@ class WorkspaceKernelService:
                 (primary_run_id, session_id),
             ).fetchone()
             ext_runs = conn.execute(
-                "SELECT r.run_id, r.plan_id, r.receipt_json, r.receipt_sha256, "
+                "SELECT r.run_id, r.plan_id, r.receipt_json, r.receipt_sha256, r.evidence_tier, "
                 "p.plan_json, p.plan_sha256, p.purpose, p.calibration_status "
                 "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
                 "WHERE r.session_id = ? AND r.status = 'completed'",
@@ -1625,7 +1792,7 @@ class WorkspaceKernelService:
                     prim_fps=prim_fps,
                     ext_meta=ext_meta,
                 )
-        return False, "L3_external_cohort_requires_independent_completed_run"
+        return False, "L3_external_cohort_requires_independent_completed_run", None
 
     def _load_critic_table_rows(
         self, path: Path, *, claim_type: ClaimType
@@ -1707,7 +1874,7 @@ class WorkspaceKernelService:
             if not external_table_id or not primary_rows or prim_path is None or eff_tid is None:
                 holds.append("L3_requires_external_cohort_table")
             else:
-                prov_ok, prov_reason = self._external_l3_provenance_valid(
+                prov_ok, prov_reason, ext_rec_sha = self._external_l3_provenance_valid(
                     session_id=session_id,
                     primary_run_id=run_id,
                     primary_table_id=eff_tid,
@@ -1717,6 +1884,10 @@ class WorkspaceKernelService:
                     holds.append(prov_reason)
                 else:
                     ext_path = self.resolve_table(external_table_id, session_id=session_id)
+                    if not ext_rec_sha or sha256_file(ext_path) != ext_rec_sha:
+                        raise PermissionError(
+                            "External table digest disagrees with run receipt table_sha256"
+                        )
                     ext_rows, ext_nonfinite = self._load_critic_table_rows(
                         ext_path, claim_type=claim_type
                     )
@@ -1784,5 +1955,14 @@ class WorkspaceKernelService:
                     "claim_tier": tier_granted,
                     "report_sha256": report_sha,
                 },
+            )
+            add_dependency_edge(
+                conn,
+                session_id=session_id,
+                source_kind="aim",
+                source_id=aim_id,
+                target_kind="critic_review",
+                target_id=review_id,
+                edge_use="claim",
             )
         return report

@@ -832,3 +832,97 @@ def test_spatial_underlay_orientation_and_exporter_edge_cases() -> None:
                     if spec_e.chart_type == "heatmap":
                         assert ">flag<" not in svg_txt
             assert not [w for w in rec if issubclass(w.category, RuntimeWarning)]
+
+
+def test_stage2_bulk_de_ambient_count1_and_countsplit_tiny_cluster_regressions() -> None:
+    rng = np.random.default_rng(202604)
+
+    # 1) bulk_de MUST refuse fractional / non-COUNT-1 ambient_adjusted_counts
+    counts = rng.negative_binomial(10.0, 10.0 / 110.0, size=(30, 8)).astype(float)
+    genes = [f"G{i:03d}" for i in range(30)]
+    meta = pd.DataFrame(
+        {
+            "donor_id": [f"D{i}" for i in range(8)],
+            "arm": [0, 0, 0, 0, 1, 1, 1, 1],
+            "batch": ["B1", "B2"] * 4,
+        }
+    )
+    for bad_mat, c1_flag in (
+        (counts + 0.37, None),
+        (counts + 0.37, True),
+        (counts, None),
+        (counts, False),
+    ):
+        with pytest.raises(ValueError, match="COUNT-1"):
+            run_bulk_de(
+                bad_mat,
+                genes,
+                meta,
+                formula="~ arm + batch",
+                target_term="arm",
+                measurement_class="ambient_adjusted_counts",
+                count_1_verified=c1_flag,
+            )
+    with pytest.raises(ValueError, match="effective_lengths"):
+        run_bulk_de(
+            counts,
+            genes,
+            meta,
+            formula="~ arm + batch",
+            target_term="arm",
+            measurement_class="length_scaled_expected_counts",
+            effective_lengths=None,
+        )
+
+    # 2) countsplit MUST reject all-tiny-cluster misspecification (100x3, 80x5, 50x9, 50x10, 300x1)
+    for n_clusters, cl_size in ((100, 3), (80, 5), (50, 9), (50, 10), (150, 2), (300, 1)):
+        n_cells = n_clusters * cl_size
+        lbls = [f"c{i // cl_size}" for i in range(n_cells)]
+        x_over = rng.negative_binomial(0.3, 0.3 / 25.3, size=(n_cells, 20))
+        x_under = rng.poisson(25.0, size=(n_cells, 20))
+        mat_mix = sp.csr_matrix(np.hstack([x_over, x_under]).astype(float))
+        th_mix = np.concatenate([np.full(20, 100.0), np.full(20, 0.1)])
+        with pytest.raises(ValueError, match="Misspecified count-split theta"):
+            run_nb_countsplit([mat_mix], th_mix, fraction=0.5, seed=7, cluster_labels=lbls)
+        # Single-sign extreme misspecification on 100x3 also rejected
+        if cl_size == 3:
+            with pytest.raises(ValueError, match="Misspecified count-split theta"):
+                run_nb_countsplit(
+                    [sp.csr_matrix(x_over.astype(float))],
+                    np.full(20, 100.0),
+                    fraction=0.5,
+                    seed=9,
+                    cluster_labels=lbls,
+                )
+
+    # 3) 0 FPs on genuine true-theta NB across tiny clusters (100x3, 80x5, 50x10) & small n (10x2)
+    for n_clusters, cl_size in ((100, 3), (80, 5), (50, 10)):
+        n_cells = n_clusters * cl_size
+        lbls = [f"c{i // cl_size}" for i in range(n_cells)]
+        for seed in range(5):
+            r_t = np.random.default_rng(8100 + cl_size * 10 + seed)
+            lib = r_t.lognormal(0.0, 0.5, size=(n_cells, 1))
+            mat_ok = sp.csr_matrix(
+                r_t.negative_binomial(8.0, 8.0 / (8.0 + 20.0 * lib), size=(n_cells, 40)).astype(
+                    float
+                )
+            )
+            _, _, diag_ok = run_nb_countsplit(
+                [mat_ok], np.full(40, 8.0), fraction=0.5, seed=seed, cluster_labels=lbls
+            )
+            assert diag_ok["conservation_verified"] is True
+            assert diag_ok["per_gene_residual_corr_genes"] > 0
+
+    for n_cells, n_vars in ((10, 2), (15, 2), (120, 2), (120, 5)):
+        for seed in range(20):
+            r_sm = np.random.default_rng(9200 + n_cells * 10 + n_vars + seed)
+            lib_sm = r_sm.lognormal(0.0, 0.5, size=(n_cells, 1))
+            mat_sm = sp.csr_matrix(
+                r_sm.negative_binomial(
+                    8.0, 8.0 / (8.0 + 25.0 * lib_sm), size=(n_cells, n_vars)
+                ).astype(float)
+            )
+            _, _, diag_sm = run_nb_countsplit(
+                [mat_sm], np.full(n_vars, 8.0), fraction=0.5, seed=seed
+            )
+            assert diag_sm["conservation_verified"] is True

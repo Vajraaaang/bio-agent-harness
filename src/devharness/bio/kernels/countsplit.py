@@ -13,6 +13,12 @@ _MAX_COUNT = 2**31 - 1
 _ClusterMoment = tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 
 
+def _expected_abs_corr(df: float) -> float:
+    """Exact null E[|r|] for Pearson correlation with df degrees of freedom."""
+    d = max(float(df), 1.0)
+    return math.exp(math.lgamma(0.5 * d) - math.lgamma(0.5 * (d + 1.0))) / math.sqrt(math.pi)
+
+
 def _fold_block(template: sparse.csr_matrix, values: np.ndarray) -> sparse.csr_matrix:
     out = sparse.csr_matrix(
         (values.astype(np.int64, copy=False), template.indices.copy(), template.indptr.copy()),
@@ -153,15 +159,20 @@ class FoldDiagnostics:
         self.conditional_expected_var_sum += float(np.sum(cond_var))
         self.observed_pairs += int(x_vals.size)
 
-        # Accumulate per-gene sufficient statistics using leave-one-gene-out library depth.
-        row_depths = np.asarray(orig_csr.sum(axis=1)).reshape(-1)
+        # Accumulate per-gene sufficient statistics using fold-specific leave-one-gene-out
+        # library depth so folds remain conditionally independent even at tiny n_vars.
         coo = orig_csr.tocoo()
-        if n_vars >= 10:
-            lo_depth = np.maximum(row_depths[coo.row] - x_vals, 1.0)
+        if n_vars >= 2:
+            d1_row = np.asarray(fold1.sum(axis=1, dtype=np.float64), dtype=float).reshape(-1)
+            d2_row = np.asarray(fold2.sum(axis=1, dtype=np.float64), dtype=float).reshape(-1)
+            lo1 = np.maximum(d1_row[coo.row] - f1_aligned, eps)
+            lo2 = np.maximum(d2_row[coo.row] - f2_aligned, 1.0 - eps)
+            scale = float(n_vars - 1)
+            r1 = np.log1p((f1_aligned * scale) / lo1)
+            r2 = np.log1p((f2_aligned * scale) / lo2)
         else:
-            lo_depth = np.ones_like(x_vals)
-        r1 = f1_aligned / (eps * lo_depth)
-        r2 = f2_aligned / ((1.0 - eps) * lo_depth)
+            r1 = np.log1p(f1_aligned / eps)
+            r2 = np.log1p(f2_aligned / (1.0 - eps))
         col_ids = coo.col.astype(np.intp, copy=False)
         if cluster_labels is not None:
             labels_arr = np.asarray([str(lbl) for lbl in cluster_labels])
@@ -246,6 +257,40 @@ class FoldDiagnostics:
                 group_corrs.append(("all", self._n_cells, c_arr))
         return group_corrs
 
+    def _pooled_cluster_corrs(self) -> tuple[np.ndarray, np.ndarray, float, int]:
+        """Compute pooled cluster-centered residual correlations and per-gene effective df."""
+        if not self._cluster_stats or self._n_vars is None:
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty, 0.0, 0
+        n_vars = self._n_vars
+        ss1_tot = np.zeros(n_vars, dtype=np.float64)
+        ss2_tot = np.zeros(n_vars, dtype=np.float64)
+        cp_tot = np.zeros(n_vars, dtype=np.float64)
+        var_num = np.zeros(n_vars, dtype=np.float64)
+        total_df = 0.0
+        testable_cells = 0
+        for cnt, s1, s2, q1, q2, pr in self._cluster_stats.values():
+            if cnt < 2:
+                continue
+            n = float(cnt)
+            total_df += n - 1.0
+            testable_cells += cnt
+            ss1 = np.maximum(0.0, q1 - (s1 * s1) / n)
+            ss2 = np.maximum(0.0, q2 - (s2 * s2) / n)
+            cp = pr - (s1 * s2) / n
+            ss1_tot += ss1
+            ss2_tot += ss2
+            cp_tot += cp
+            var_num += (ss1 * ss2) / (n - 1.0)
+        valid = (ss1_tot > 1e-12) & (ss2_tot > 1e-12)
+        if not np.any(valid):
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty, total_df, testable_cells
+        denom = ss1_tot[valid] * ss2_tot[valid]
+        corrs = np.clip(cp_tot[valid] / np.sqrt(denom), -1.0, 1.0)
+        eff_df = np.clip(denom / np.maximum(var_num[valid], 1e-30), 1.0, max(total_df, 1.0))
+        return corrs, eff_df, total_df, testable_cells
+
     def verify(
         self,
         *,
@@ -272,61 +317,153 @@ class FoldDiagnostics:
             if self.conditional_expected_var_sum > 0
             else 1.0
         )
-        if not 0.5 <= dispersion_ratio <= 2.0:
+        disp_margin = max(0.5, min(0.85, 3.5 / math.sqrt(self.observed_pairs)))
+        disp_lo = 1.0 - disp_margin
+        disp_hi = max(2.0, 1.0 + 2.0 * disp_margin)
+        if not disp_lo <= dispersion_ratio <= disp_hi:
             raise ValueError(
-                f"Conditional Beta-Binomial variance ratio {dispersion_ratio:.3f} not in [0.5, 2.0]"
+                f"Conditional Beta-Binomial variance ratio {dispersion_ratio:.3f} "
+                f"not in [{disp_lo:.2f}, {disp_hi:.2f}]"
             )
         cross_corr = 0.0
         mean_abs_corr = 0.0
         n_genes_used = 0
         group_corrs = self._collect_group_corrs()
-        weighted_floor = 0.0
+        total_w = 0.0
+        total_w_indep = 0.0
+        weighted_mu_abs = 0.0
+        agg_se_abs = 0.0
+        two_var_coupled = self._n_vars == 2
         if group_corrs:
             weights = np.array(
                 [max(cnt - 1, 1) * int(arr.size) for _, cnt, arr in group_corrs],
                 dtype=float,
             )
             total_w = float(np.sum(weights))
+            total_w_indep = float(
+                sum(
+                    max(cnt - 1, 1) * (1 if (two_var_coupled and arr.size >= 2) else int(arr.size))
+                    for _, cnt, arr in group_corrs
+                )
+            )
             group_means = np.array([float(np.mean(arr)) for _, _, arr in group_corrs], dtype=float)
             group_abs_means = np.array(
                 [float(np.mean(np.abs(arr))) for _, _, arr in group_corrs], dtype=float
             )
-            group_floors = np.array(
-                [min(1.0, 3.0 / math.sqrt(max(cnt - 1, 1))) for _, cnt, _ in group_corrs],
+            group_mu_abs = np.array(
+                [_expected_abs_corr(float(max(cnt - 1, 1))) for _, cnt, _ in group_corrs],
+                dtype=float,
+            )
+            group_var_abs = np.array(
+                [
+                    max(0.0, 1.0 / float(max(cnt - 1, 1)) - mu * mu)
+                    for (_, cnt, _), mu in zip(group_corrs, group_mu_abs, strict=True)
+                ],
                 dtype=float,
             )
             cross_corr = float(np.sum(weights * group_means) / total_w)
             mean_abs_corr = float(np.sum(weights * group_abs_means) / total_w)
-            weighted_floor = float(np.sum(weights * group_floors) / total_w)
+            weighted_mu_abs = float(np.sum(weights * group_mu_abs) / total_w)
+            var_num_abs = float(
+                np.sum(
+                    [
+                        (
+                            (int(arr.size) ** 2)
+                            if (two_var_coupled and arr.size >= 2)
+                            else int(arr.size)
+                        )
+                        * (float(max(cnt - 1, 1)) ** 2)
+                        * v
+                        for (_, cnt, arr), v in zip(group_corrs, group_var_abs, strict=True)
+                    ]
+                )
+            )
+            agg_se_abs = math.sqrt(var_num_abs) / total_w
             n_genes_used = int(sum(arr.size for _, _, arr in group_corrs))
 
+        pooled_corrs, pooled_eff_df, pooled_total_df, pooled_testable_cells = (
+            self._pooled_cluster_corrs()
+        )
+        if not group_corrs and pooled_corrs.size > 0:
+            cross_corr = float(np.mean(pooled_corrs))
+            mean_abs_corr = float(np.mean(np.abs(pooled_corrs)))
+            n_genes_used = int(pooled_corrs.size)
+
         if max_abs_cross_fold_corr is not None and self._n_cells >= 10:
+            z_multi = max(4.0, math.sqrt(2.0 * math.log(max(len(group_corrs), 1) * 1000.0)))
             # Gate each cluster independently so a tiny rare cluster cannot blind large clusters.
             for key, cnt, c_arr in group_corrs:
                 if cnt < 10:
                     continue
+                df_c = float(cnt - 1)
+                n_indep = 1 if (two_var_coupled and c_arr.size >= 2) else max(int(c_arr.size), 1)
                 c_mean = float(np.mean(c_arr))
                 c_mean_abs = float(np.mean(np.abs(c_arr)))
+                c_mu = _expected_abs_corr(df_c)
+                c_var = max(0.0, 1.0 / df_c - c_mu * c_mu)
                 c_mean_floor = max(
                     max_abs_cross_fold_corr,
-                    3.0 / math.sqrt(max(int(c_arr.size) * (cnt - 1), 1)),
+                    z_multi / math.sqrt(max(float(n_indep) * df_c, 1.0)),
                 )
-                c_abs_floor = max(max_abs_cross_fold_corr, 3.0 / math.sqrt(cnt - 1))
+                c_abs_floor = c_mu + max(
+                    max_abs_cross_fold_corr,
+                    z_multi * math.sqrt(c_var / float(n_indep)),
+                )
                 if abs(c_mean) > c_mean_floor or c_mean_abs > c_abs_floor:
                     raise ValueError(
                         f"Misspecified count-split theta in cluster {key!r} (n={cnt}): "
                         f"cross-fold residual correlation {c_mean:.3f} (mean|r|={c_mean_abs:.3f}) "
                         f"exceeds +/-{max_abs_cross_fold_corr:.3f}"
                     )
-            if group_corrs and (
-                abs(cross_corr) > max_abs_cross_fold_corr
-                or mean_abs_corr > max(max_abs_cross_fold_corr, weighted_floor)
-            ):
-                raise ValueError(
-                    "Misspecified count-split theta: cross-fold residual correlation "
-                    f"{cross_corr:.3f} (mean|r|={mean_abs_corr:.3f}) exceeds "
-                    f"+/-{max_abs_cross_fold_corr:.3f}"
+            if group_corrs:
+                agg_mean_floor = max(
+                    max_abs_cross_fold_corr,
+                    4.0 / math.sqrt(max(total_w_indep, 1.0)),
                 )
+                agg_abs_floor = weighted_mu_abs + max(
+                    max_abs_cross_fold_corr,
+                    4.0 * agg_se_abs,
+                )
+                if abs(cross_corr) > agg_mean_floor or mean_abs_corr > agg_abs_floor:
+                    raise ValueError(
+                        "Misspecified count-split theta: cross-fold residual correlation "
+                        f"{cross_corr:.3f} (mean|r|={mean_abs_corr:.3f}) exceeds "
+                        f"+/-{max_abs_cross_fold_corr:.3f}"
+                    )
+            if self._cluster_stats:
+                if (
+                    pooled_total_df < 4.0
+                    or pooled_testable_cells < max(4, self._n_cells // 2)
+                    or pooled_corrs.size == 0
+                ):
+                    raise ValueError(
+                        "Misspecified count-split theta: insufficient testable within-cluster "
+                        f"degrees of freedom (testable_cells={pooled_testable_cells}, "
+                        f"df={pooled_total_df:.1f}, genes={pooled_corrs.size})"
+                    )
+                p_mu_arr = np.array(
+                    [_expected_abs_corr(float(d)) for d in pooled_eff_df], dtype=float
+                )
+                p_var_arr = np.maximum(0.0, 1.0 / pooled_eff_df - p_mu_arr * p_mu_arr)
+                p_mean = float(np.mean(pooled_corrs))
+                p_abs = float(np.mean(np.abs(pooled_corrs)))
+                p_denom = (
+                    1.0
+                    if (two_var_coupled and pooled_corrs.size >= 2)
+                    else float(pooled_corrs.size)
+                )
+                p_se_mean = math.sqrt(float(np.mean(1.0 / pooled_eff_df)) / p_denom)
+                p_mu_mean = float(np.mean(p_mu_arr))
+                p_se_abs = math.sqrt(float(np.mean(p_var_arr)) / p_denom)
+                p_mean_floor = max(max_abs_cross_fold_corr, 4.0 * p_se_mean)
+                p_abs_floor = p_mu_mean + max(max_abs_cross_fold_corr, 4.0 * p_se_abs)
+                if abs(p_mean) > p_mean_floor or p_abs > p_abs_floor:
+                    raise ValueError(
+                        "Misspecified count-split theta: pooled within-cluster residual "
+                        f"correlation {p_mean:.3f} (mean|r|={p_abs:.3f}, "
+                        f"expected_null={p_mu_mean:.3f}) "
+                        f"exceeds +/-{max_abs_cross_fold_corr:.3f}"
+                    )
         return {
             "conservation_verified": True,
             "expected_fraction": self.expected_fraction,

@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus, unquote, urlparse
+from urllib.parse import quote_plus, unquote_plus, urlparse
 
 import httpx
 
 from devharness.custody.canonical import parse_strict_json
 from devharness.custody.policy import WorkspaceMode
 from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text
+
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff\u00ad]")
+_WS_RUN_RE = re.compile(r"\s+")
 
 ALLOWED_LITERATURE_HOSTS: frozenset[str] = frozenset(
     {
@@ -49,28 +54,55 @@ def _normalize_and_scrub_query(
 ) -> str:
     if not query or not query.strip():
         raise ValueError("Literature query must be non-empty")
-    decoded_query = query
+    decoded_query = _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", query))
+    if "%%" in decoded_query:
+        raise ValueError("Literature query contains malformed percent-encoding")
     for _ in range(16):
-        next_decoded = unquote(decoded_query)
+        next_decoded = _ZERO_WIDTH_RE.sub(
+            "", unicodedata.normalize("NFKC", unquote_plus(decoded_query))
+        )
+        if "%%" in next_decoded:
+            raise ValueError("Literature query contains malformed percent-encoding")
         if next_decoded == decoded_query:
             break
         decoded_query = next_decoded
     else:
-        if unquote(decoded_query) != decoded_query:
+        if _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", unquote_plus(decoded_query))) != (
+            decoded_query
+        ):
             raise ValueError("Literature query contains excessive URL-encoding nesting")
+    decoded_query = _WS_RUN_RE.sub(" ", decoded_query).strip()
+    if not decoded_query:
+        raise ValueError("Literature query must be non-empty")
     scrubbed_raw = scrub_sensitive_text(
         decoded_query, workspace=workspace, private_identifiers=private_identifiers
     )
-    if scrubbed_raw == "diagnostic_recorded" and decoded_query.strip() != "diagnostic_recorded":
+    if scrubbed_raw == "diagnostic_recorded" and decoded_query != "diagnostic_recorded":
         raise ValueError("Literature query must be non-empty after PII scrubbing")
-    scrubbed_query = (
+    for ident in sorted(
+        {
+            _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", str(x).strip()))
+            for x in private_identifiers
+            if str(x).strip()
+        },
+        key=len,
+        reverse=True,
+    ):
+        if ident:
+            scrubbed_raw = re.sub(
+                rf"(?<![A-Za-z0-9]){re.escape(ident)}(?![A-Za-z0-9])",
+                "[REDACTED_UNIT]",
+                scrubbed_raw,
+                flags=re.IGNORECASE,
+            )
+    scrubbed_query = _WS_RUN_RE.sub(
+        " ",
         scrubbed_raw.replace("[REDACTED_PII]", "")
         .replace("[REDACTED_UNIT]", "")
         .replace("[REDACTED_PATH]", "")
         .replace("[REDACTED_SECRET]", "")
-        .replace("<WORKSPACE>", "")
-        .strip()
-    )
+        .replace("<WORKSPACE>", ""),
+    ).strip()
     if not scrubbed_query or not any(ch.isalnum() for ch in scrubbed_query):
         raise ValueError("Literature query must be non-empty after PII scrubbing")
     return scrubbed_query

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from devharness.custody.canonical import (
+    DIGEST_RE,
     canonical_json_str,
     parse_strict_json,
     sha256_bytes,
@@ -21,6 +22,7 @@ from devharness.custody.canonical import (
     utc_now_iso,
 )
 from devharness.custody.fs import canonical_workspace_path
+from devharness.custody.trust import validate_canonical_ed25519_b64
 
 GENESIS_SHA256 = sha256_bytes(b"devharness.ledger.v2.genesis")
 SCHEMA_VERSION = "devharness.ledger/2"
@@ -247,11 +249,30 @@ _IMMUTABLE_TABLES: tuple[str, ...] = (
     "plans",
     "artifacts",
     "artifact_lineage",
+    "dependency_edges",
 )
 
 _RUN_EVENT_KINDS: frozenset[str] = frozenset(
     {"run_completed", "run_failed", "run_abstained", "run_cancelled"}
 )
+_VALID_EPISTEMIC_STATES: frozenset[str] = frozenset(
+    {"E0", "E1", "E2", "E3", "E4", "E5", "E6", "E_ABSTAIN"}
+)
+_VALID_CLAIM_TIERS: frozenset[str] = frozenset({"none", "L1", "L2", "L3"})
+_VALID_APPROVAL_ROLES: frozenset[str] = frozenset({"author", "reviewer", "operator", "calibrator"})
+_REVERT_RANK: dict[str, int] = {"E0": 0, "E1": 1, "E2": 2, "E3": 3}
+_CREATE_TABLE_NAME_RE = re.compile(r"^create\s+table\s+([a-z_][a-z0-9_]*)\s*\(")
+
+_LEGACY_LEDGER_META_DDL = """
+CREATE TABLE ledger_meta (
+    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    schema_version TEXT NOT NULL CHECK(schema_version = 'devharness.ledger/2'),
+    ledger_id TEXT NOT NULL UNIQUE,
+    clinical_release_allowed INTEGER NOT NULL DEFAULT 0 CHECK(clinical_release_allowed = 0),
+    created_at TEXT NOT NULL,
+    workspace_mode TEXT CHECK(workspace_mode IN ('public_only', 'private_offline'))
+)
+"""
 
 
 def _build_canonical_triggers() -> dict[str, tuple[str, str]]:
@@ -263,6 +284,10 @@ def _build_canonical_triggers() -> dict[str, tuple[str, str]]:
                 table,
                 f"BEFORE {action} ON {table} BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
             )
+    triggers["aims_no_delete"] = (
+        "aims",
+        "BEFORE DELETE ON aims BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
+    )
     triggers["runs_no_delete"] = (
         "runs",
         "BEFORE DELETE ON runs BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
@@ -298,12 +323,68 @@ def _build_canonical_triggers() -> dict[str, tuple[str, str]]:
 _CANONICAL_TRIGGERS: dict[str, tuple[str, str]] = _build_canonical_triggers()
 
 
-def _normalize_trigger_sql(sql: str) -> str:
-    no_block = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
-    no_line = re.sub(r"--[^\n]*", " ", no_block)
-    collapsed = re.sub(r"\s+", " ", no_line).strip().rstrip(";").strip().lower()
-    collapsed = re.sub(r"^create\s+trigger\s+if\s+not\s+exists\s+", "create trigger ", collapsed)
+def _normalize_unquoted_sql(chunk: str) -> str:
+    collapsed = re.sub(r"\s+", " ", chunk.lower())
     return re.sub(r"\s*([(),;])\s*", r"\1", collapsed)
+
+
+def _normalize_canonical_sql(sql: str, *, kind: str) -> str:
+    """Normalize canonical table/trigger SQL while rejecting any comment outside string literals."""
+    parts: list[str] = []
+    buf: list[str] = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            if buf:
+                parts.append(_normalize_unquoted_sql("".join(buf)))
+                buf.clear()
+            start = i
+            i += 1
+            closed = False
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                i += 1
+            if not closed:
+                raise ValueError(f"Unterminated SQL string literal in {kind} SQL")
+            parts.append(sql[start:i])
+            continue
+        two = sql[i : i + 2]
+        if two in ("--", "/*", "*/"):
+            raise ValueError(f"SQL comment token {two!r} forbidden in {kind} SQL")
+        buf.append(ch)
+        i += 1
+    if buf:
+        parts.append(_normalize_unquoted_sql("".join(buf)))
+    normalized = "".join(parts).strip().rstrip(";").strip()
+    if kind == "trigger":
+        return re.sub(r"^create\s+trigger\s+if\s+not\s+exists\s+", "create trigger ", normalized)
+    return re.sub(r"^create\s+table\s+if\s+not\s+exists\s+", "create table ", normalized)
+
+
+def _build_canonical_table_ddls() -> dict[str, tuple[str, ...]]:
+    ddls: dict[str, tuple[str, ...]] = {}
+    for stmt in _DDL_STATEMENTS:
+        norm = _normalize_canonical_sql(stmt, kind="table")
+        match = _CREATE_TABLE_NAME_RE.match(norm)
+        if match is None:
+            raise RuntimeError(f"Unable to parse canonical table DDL: {norm!r}")
+        ddls[match.group(1)] = (norm,)
+    ddls["ledger_meta"] = (
+        ddls["ledger_meta"][0],
+        _normalize_canonical_sql(_LEGACY_LEDGER_META_DDL, kind="table"),
+    )
+    return ddls
+
+
+_CANONICAL_TABLE_DDLS: dict[str, tuple[str, ...]] = _build_canonical_table_ddls()
 
 
 def _expected_ledger_run_status(event_status: str) -> str:
@@ -316,6 +397,43 @@ def _expected_ledger_run_status(event_status: str) -> str:
     return event_status
 
 
+def _calibration_status_compatible(
+    *,
+    expected_plan_cal: str,
+    receipt_cal: str,
+    evidence_tier: str,
+) -> bool:
+    if receipt_cal == expected_plan_cal:
+        return True
+    return (
+        expected_plan_cal == "calibrated_L2"
+        and receipt_cal in ("uncalibrated_L1", "operator_acknowledged_L1")
+        and evidence_tier in ("none", "L1")
+    )
+
+
+def _replay_revert_target(current_state: str, incoming_use: str) -> str:
+    if current_state == "E_ABSTAIN":
+        return "E_ABSTAIN"
+    if incoming_use == "claim":
+        return "E3" if _REVERT_RANK.get(current_state, 3) >= 3 else current_state
+    return "E1" if _REVERT_RANK.get(current_state, 3) >= 1 else current_state
+
+
+@dataclass
+class _AimReplayState:
+    epistemic_state: str
+    claim_tier: str
+    disposition: str
+    kind: str
+    estimand: str
+    claim_type: str
+    branch_id: str | None = None
+    question_sha256: str | None = None
+    definition_sha256: str | None = None
+    outcome_sha256: str | None = None
+
+
 @dataclass
 class _ChainedEventIndex:
     plan_frozen: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
@@ -323,7 +441,21 @@ class _ChainedEventIndex:
     runs: dict[str, tuple[str, str, dict[str, Any]]] = field(default_factory=dict)
     critic_reviews: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
     approvals: dict[int, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    artifacts: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    artifact_lineage: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+    aims: dict[tuple[str, str], _AimReplayState] = field(default_factory=dict)
+    dependency_edges: set[tuple[str, str, str, str, str, str]] = field(default_factory=set)
     invalidated_reviews: set[tuple[str, str]] = field(default_factory=set)
+    active_reviews_by_aim: dict[tuple[str, str], set[str]] = field(default_factory=dict)
+
+    def _stale_aim_reviews(self, sid: str, aim_id: str) -> None:
+        for rev_id in self.active_reviews_by_aim.pop((sid, aim_id), set()):
+            self.invalidated_reviews.add((sid, rev_id))
+
+    def _mark_review_stale(self, sid: str, rev_id: str) -> None:
+        self.invalidated_reviews.add((sid, rev_id))
+        for active in self.active_reviews_by_aim.values():
+            active.discard(rev_id)
 
     def _record_plan(self, seq: int, sid: str, kind: str, parsed: Any) -> None:
         if not isinstance(parsed, dict) or not isinstance(parsed.get("plan_id"), str):
@@ -336,16 +468,145 @@ class _ChainedEventIndex:
         else:
             self.plan_auto[pid] = (sid, parsed)
 
+    def _record_artifact(self, seq: int, sid: str, parsed: Any) -> None:
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("artifact_id"), str):
+            raise ValueError(f"Malformed artifact_registered event at seq={seq}")
+        aid = str(parsed["artifact_id"])
+        if aid in self.artifacts:
+            raise ValueError(f"Duplicate artifact_registered event for artifact_id={aid}")
+        self.artifacts[aid] = (sid, parsed)
+
+    def _record_artifact_lineage(self, seq: int, sid: str, parsed: Any) -> None:
+        if (
+            not isinstance(parsed, dict)
+            or not isinstance(parsed.get("child_artifact_id"), str)
+            or not isinstance(parsed.get("parent_artifact_id"), str)
+            or not isinstance(parsed.get("relation"), str)
+        ):
+            raise ValueError(f"Malformed artifact_lineage_recorded event at seq={seq}")
+        edge = (str(parsed["child_artifact_id"]), str(parsed["parent_artifact_id"]))
+        if edge in self.artifact_lineage:
+            raise ValueError(f"Duplicate artifact_lineage_recorded event for edge={edge}")
+        self.artifact_lineage[edge] = (sid, str(parsed["relation"]))
+
+    def _record_dependency_edge(self, seq: int, sid: str, parsed: Any) -> None:
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Malformed dependency_edge_recorded event at seq={seq}")
+        fields = ("source_kind", "source_id", "target_kind", "target_id", "edge_use")
+        if any(not isinstance(parsed.get(f), str) or not str(parsed[f]) for f in fields):
+            raise ValueError(f"Malformed dependency_edge_recorded event at seq={seq}")
+        edge_use = str(parsed["edge_use"])
+        if edge_use not in ("compute", "claim"):
+            raise ValueError(f"Invalid dependency edge_use={edge_use!r} at seq={seq}")
+        if str(parsed["source_kind"]) == "literature" and edge_use != "claim":
+            raise ValueError(f"Literature compute edge forbidden at seq={seq}")
+        edge = (
+            sid,
+            str(parsed["source_kind"]),
+            str(parsed["source_id"]),
+            str(parsed["target_kind"]),
+            str(parsed["target_id"]),
+            edge_use,
+        )
+        self.dependency_edges.add(edge)
+
+    def _record_aim_proposed(self, seq: int, sid: str, parsed: Any) -> None:
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Malformed aim_proposed event at seq={seq}")
+        for req in ("aim_id", "kind", "estimand", "claim_type"):
+            if not isinstance(parsed.get(req), str):
+                raise ValueError(f"Malformed aim_proposed event at seq={seq}")
+        key = (sid, str(parsed["aim_id"]))
+        if key in self.aims:
+            raise ValueError(f"Duplicate aim_proposed event for {key}")
+        branch = parsed.get("branch_id")
+        q_sha = parsed.get("question_sha256")
+        def_sha = parsed.get("definition_sha256")
+        self.aims[key] = _AimReplayState(
+            epistemic_state="E0",
+            claim_tier="none",
+            disposition="active",
+            kind=str(parsed["kind"]),
+            estimand=str(parsed["estimand"]),
+            claim_type=str(parsed["claim_type"]),
+            branch_id=str(branch) if isinstance(branch, str) else None,
+            question_sha256=str(q_sha) if isinstance(q_sha, str) else None,
+            definition_sha256=str(def_sha) if isinstance(def_sha, str) else None,
+        )
+
+    def _record_aim_transition(self, seq: int, sid: str, parsed: Any) -> None:
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("aim_id"), str):
+            raise ValueError(f"Malformed epistemic_transition event at seq={seq}")
+        aim_id = str(parsed["aim_id"])
+        key = (sid, aim_id)
+        cur = self.aims.get(key)
+        if cur is None:
+            raise ValueError(f"epistemic_transition for unknown aim {key} at seq={seq}")
+        from_state = str(parsed.get("from_state"))
+        to_state = str(parsed.get("to_state"))
+        claim_tier = str(parsed.get("claim_tier"))
+        if to_state not in _VALID_EPISTEMIC_STATES or claim_tier not in _VALID_CLAIM_TIERS:
+            raise ValueError(f"Forbidden epistemic_transition target/tier at seq={seq}")
+        if cur.epistemic_state != from_state:
+            raise ValueError(
+                f"Discontinuous epistemic_transition for {key} at seq={seq}: "
+                f"expected from_state={cur.epistemic_state!r}, got {from_state!r}"
+            )
+        expected_disp = (
+            "abstained" if to_state == "E_ABSTAIN" else ("sealed" if to_state == "E6" else "active")
+        )
+        if "disposition" in parsed and str(parsed["disposition"]) != expected_disp:
+            raise ValueError(f"Malformed epistemic_transition disposition at seq={seq}")
+        cur.epistemic_state = to_state
+        cur.claim_tier = claim_tier
+        cur.disposition = expected_disp
+        if isinstance(parsed.get("outcome_sha256"), str):
+            cur.outcome_sha256 = str(parsed["outcome_sha256"])
+        if to_state == "E_ABSTAIN":
+            self._stale_aim_reviews(sid, aim_id)
+        staled = parsed.get("staled_review_ids")
+        if isinstance(staled, list):
+            for rev_id in staled:
+                if isinstance(rev_id, str):
+                    self._mark_review_stale(sid, rev_id)
+
     def _record_invalidation(self, sid: str, parsed: Any) -> None:
-        if not isinstance(parsed, dict) or not isinstance(parsed.get("impact"), list):
+        if not isinstance(parsed, dict):
             return
-        for item in parsed["impact"]:
-            if (
-                isinstance(item, dict)
-                and item.get("kind") == "critic_review"
-                and isinstance(item.get("id"), str)
-            ):
-                self.invalidated_reviews.add((sid, str(item["id"])))
+        impact = parsed.get("impact")
+        if isinstance(impact, list):
+            for item in impact:
+                if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                    continue
+                item_kind = item.get("kind")
+                item_id = str(item["id"])
+                if item_kind == "critic_review":
+                    self._mark_review_stale(sid, item_id)
+                elif item_kind == "aim":
+                    cur = self.aims.get((sid, item_id))
+                    if cur is not None:
+                        reverted = _replay_revert_target(
+                            cur.epistemic_state, str(item.get("use", "compute"))
+                        )
+                        cur.epistemic_state = reverted
+                        cur.claim_tier = "none"
+                        cur.disposition = "abstained" if reverted == "E_ABSTAIN" else "invalidated"
+                    self._stale_aim_reviews(sid, item_id)
+        staled = parsed.get("staled_review_ids")
+        if isinstance(staled, list):
+            for rev_id in staled:
+                if isinstance(rev_id, str):
+                    self._mark_review_stale(sid, rev_id)
+
+    def _record_critic_review(self, seq: int, sid: str, parsed: Any) -> None:
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("review_id"), str):
+            raise ValueError(f"Malformed critic_reviewed event at seq={seq}")
+        rev_id = str(parsed["review_id"])
+        if rev_id in self.critic_reviews:
+            raise ValueError(f"Duplicate critic_reviewed event for review_id={rev_id}")
+        self.critic_reviews[rev_id] = (sid, parsed)
+        if isinstance(parsed.get("aim_id"), str):
+            self.active_reviews_by_aim.setdefault((sid, str(parsed["aim_id"])), set()).add(rev_id)
 
     def record(self, seq: int, sid: str, kind: str, parsed: Any) -> None:
         if kind in ("plan_frozen", "plan_auto_recorded"):
@@ -358,16 +619,21 @@ class _ChainedEventIndex:
                 raise ValueError(f"Duplicate run event for run_id={rid}")
             self.runs[rid] = (sid, kind, parsed)
         elif kind == "critic_reviewed":
-            if not isinstance(parsed, dict) or not isinstance(parsed.get("review_id"), str):
-                raise ValueError(f"Malformed critic_reviewed event at seq={seq}")
-            rev_id = str(parsed["review_id"])
-            if rev_id in self.critic_reviews:
-                raise ValueError(f"Duplicate critic_reviewed event for review_id={rev_id}")
-            self.critic_reviews[rev_id] = (sid, parsed)
+            self._record_critic_review(seq, sid, parsed)
         elif kind == "approval_verified":
             if not isinstance(parsed, dict):
                 raise ValueError(f"Malformed approval_verified event at seq={seq}")
             self.approvals[seq] = (sid, parsed)
+        elif kind == "artifact_registered":
+            self._record_artifact(seq, sid, parsed)
+        elif kind == "artifact_lineage_recorded":
+            self._record_artifact_lineage(seq, sid, parsed)
+        elif kind == "dependency_edge_recorded":
+            self._record_dependency_edge(seq, sid, parsed)
+        elif kind == "aim_proposed":
+            self._record_aim_proposed(seq, sid, parsed)
+        elif kind == "epistemic_transition":
+            self._record_aim_transition(seq, sid, parsed)
         elif kind == "epistemic_invalidation":
             self._record_invalidation(sid, parsed)
 
@@ -401,6 +667,48 @@ def _compute_event_sha256(
             "created_at": created_at,
         }
     )
+
+
+def append_ledger_event(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    kind: str,
+    payload: dict[str, Any],
+) -> tuple[int, str]:
+    """Append a chained event row within an active SQLite ledger transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError("append_event requires an active transaction")
+    payload_str = canonical_json_str(payload)
+    payload_sha = sha256_bytes(payload_str.encode("utf-8"))
+    prev_row = conn.execute("SELECT event_sha256 FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+    prev_sha = str(prev_row["event_sha256"]) if prev_row is not None else GENESIS_SHA256
+    event_id = f"evt-{uuid.uuid4().hex}"
+    created_at = utc_now_iso()
+    event_sha = _compute_event_sha256(
+        event_id=event_id,
+        session_id=session_id,
+        kind=kind,
+        payload_sha256=payload_sha,
+        prev_sha256=prev_sha,
+        created_at=created_at,
+    )
+    cur = conn.execute(
+        "INSERT INTO events (event_id, session_id, kind, payload_json, payload_sha256, "
+        "prev_sha256, event_sha256, created_at, clinical_release_allowed) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+        (
+            event_id,
+            session_id,
+            kind,
+            payload_str,
+            payload_sha,
+            prev_sha,
+            event_sha,
+            created_at,
+        ),
+    )
+    return int(cur.lastrowid or 0), event_sha
 
 
 class CustodyLedger:
@@ -514,42 +822,23 @@ class CustodyLedger:
         payload: dict[str, Any],
     ) -> tuple[int, str]:
         """Append a chained event row within an active transaction."""
-        if not conn.in_transaction:
-            raise RuntimeError("append_event requires an active transaction")
-        payload_str = canonical_json_str(payload)
-        payload_sha = sha256_bytes(payload_str.encode("utf-8"))
-        prev_row = conn.execute(
-            "SELECT event_sha256 FROM events ORDER BY seq DESC LIMIT 1"
-        ).fetchone()
-        prev_sha = str(prev_row["event_sha256"]) if prev_row is not None else GENESIS_SHA256
-        event_id = f"evt-{uuid.uuid4().hex}"
-        created_at = utc_now_iso()
-        event_sha = _compute_event_sha256(
-            event_id=event_id,
-            session_id=session_id,
-            kind=kind,
-            payload_sha256=payload_sha,
-            prev_sha256=prev_sha,
-            created_at=created_at,
-        )
-        cur = conn.execute(
-            "INSERT INTO events (event_id, session_id, kind, payload_json, payload_sha256, "
-            "prev_sha256, event_sha256, created_at, clinical_release_allowed) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
-            (
-                event_id,
-                session_id,
-                kind,
-                payload_str,
-                payload_sha,
-                prev_sha,
-                event_sha,
-                created_at,
-            ),
-        )
-        return int(cur.lastrowid or 0), event_sha
+        return append_ledger_event(conn, session_id=session_id, kind=kind, payload=payload)
 
     def _verify_triggers_and_meta(self, conn: sqlite3.Connection) -> None:
+        table_rows = conn.execute(
+            "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        tables = {str(r["name"]): str(r["sql"]) if r["sql"] is not None else "" for r in table_rows}
+        missing_tables = sorted(set(_CANONICAL_TABLE_DDLS) - set(tables))
+        if missing_tables:
+            raise ValueError(f"Missing custody ledger tables: {missing_tables}")
+        for tbl_name, allowed_norms in _CANONICAL_TABLE_DDLS.items():
+            try:
+                actual_tbl_norm = _normalize_canonical_sql(tables[tbl_name], kind="table")
+            except ValueError as exc:
+                raise ValueError(f"Tampered custody table DDL for {tbl_name!r}: {exc}") from exc
+            if actual_tbl_norm not in allowed_norms:
+                raise ValueError(f"Tampered custody table DDL for {tbl_name!r}")
         trig_rows = conn.execute(
             "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'"
         ).fetchall()
@@ -560,16 +849,30 @@ class CustodyLedger:
         missing = sorted(set(_CANONICAL_TRIGGERS) - set(present))
         if missing:
             raise ValueError(f"Missing custody immutability triggers: {missing}")
+        extra = sorted(set(present) - set(_CANONICAL_TRIGGERS))
+        if extra:
+            raise ValueError(f"Unexpected non-canonical custody triggers: {extra}")
         for name, (expected_tbl, expected_body) in _CANONICAL_TRIGGERS.items():
             actual_tbl, actual_sql = present[name]
-            expected_norm = _normalize_trigger_sql(f"CREATE TRIGGER {name} {expected_body}")
-            actual_norm = _normalize_trigger_sql(actual_sql)
+            expected_norm = _normalize_canonical_sql(
+                f"CREATE TRIGGER {name} {expected_body}", kind="trigger"
+            )
+            try:
+                actual_norm = _normalize_canonical_sql(actual_sql, kind="trigger")
+            except ValueError as exc:
+                raise ValueError(
+                    f"Tampered custody immutability trigger SQL for {name!r}: {exc}"
+                ) from exc
             if actual_tbl != expected_tbl or actual_norm != expected_norm:
                 raise ValueError(f"Tampered custody immutability trigger SQL for {name!r}")
         meta = conn.execute(
-            "SELECT clinical_release_allowed FROM ledger_meta WHERE singleton = 1"
+            "SELECT schema_version, clinical_release_allowed FROM ledger_meta WHERE singleton = 1"
         ).fetchone()
-        if meta is None or int(meta["clinical_release_allowed"]) != 0:
+        if (
+            meta is None
+            or str(meta["schema_version"]) != SCHEMA_VERSION
+            or int(meta["clinical_release_allowed"]) != 0
+        ):
             raise ValueError("ledger_meta clinical_release_allowed invariant violated")
 
     @staticmethod
@@ -681,7 +984,78 @@ class CustodyLedger:
         return plan_digests, plan_sessions, plan_calibrations
 
     @staticmethod
+    def _verify_single_approval_row(
+        ar: sqlite3.Row,
+        *,
+        plan_digests: dict[str, str],
+        plan_sessions: dict[str, str],
+        ev_sid: str,
+        ev_payload: dict[str, Any],
+    ) -> None:
+        app_id = str(ar["approval_id"])
+        pid = str(ar["plan_id"])
+        plan_sha = str(ar["plan_sha256"])
+        role = str(ar["role"])
+        key_id = str(ar["key_id"])
+        signer_id = str(ar["signer_id"])
+        pub_sha = str(ar["public_key_sha256"])
+        nonce = str(ar["nonce"])
+        app_sha = str(ar["approval_sha256"])
+        sig = str(ar["signature"])
+        payload_str = str(ar["payload_json"])
+        if not all((app_id, pid, plan_sha, role, key_id, signer_id, pub_sha, nonce, app_sha, sig)):
+            raise ValueError(f"Approval {app_id} has empty required cryptographic field")
+        if role not in _VALID_APPROVAL_ROLES:
+            raise ValueError(f"Approval {app_id} has invalid role {role!r}")
+        if not DIGEST_RE.fullmatch(pub_sha) or not DIGEST_RE.fullmatch(app_sha):
+            raise ValueError(f"Approval {app_id} has invalid SHA-256 digest column")
+        validate_canonical_ed25519_b64(sig)
+        if pid not in plan_digests or plan_digests[pid] != plan_sha:
+            raise ValueError(f"Approval {app_id} does not bind stored plan digest")
+        parsed_payload = parse_strict_json(payload_str)
+        if not isinstance(parsed_payload, dict):
+            raise ValueError(f"Approval {app_id} payload_json must be a JSON object")
+        if (
+            "clinical_release_allowed" in parsed_payload
+            and parsed_payload["clinical_release_allowed"] is not False
+        ):
+            raise ValueError(f"Approval {app_id} clinical_release_allowed violated")
+        if (
+            parsed_payload.get("plan_id") != pid
+            or parsed_payload.get("plan_sha256") != plan_sha
+            or parsed_payload.get("session_id") != plan_sessions[pid]
+            or parsed_payload.get("role") != role
+            or parsed_payload.get("key_id") != key_id
+            or parsed_payload.get("signer_id") != signer_id
+            or parsed_payload.get("nonce") != nonce
+        ):
+            raise ValueError(f"Approval {app_id} columns disagree with payload_json")
+        if sha256_json({"payload": parsed_payload, "signature": sig}) != app_sha:
+            raise ValueError(f"Approval {app_id} approval_sha256 tamper detected")
+        if (
+            ev_sid != plan_sessions[pid]
+            or str(ev_payload.get("plan_id")) != pid
+            or str(ev_payload.get("role")) != role
+            or str(ev_payload.get("signer_id")) != signer_id
+        ):
+            raise ValueError(f"Approval {app_id} disagrees with chained approval_verified event")
+        for field_name, col_val in (
+            ("approval_id", app_id),
+            ("plan_sha256", plan_sha),
+            ("key_id", key_id),
+            ("public_key_sha256", pub_sha),
+            ("nonce", nonce),
+            ("signature", sig),
+            ("approval_sha256", app_sha),
+        ):
+            if field_name in ev_payload and str(ev_payload[field_name]) != col_val:
+                raise ValueError(
+                    f"Approval {app_id} {field_name} disagrees with chained approval_verified event"
+                )
+
+    @classmethod
     def _verify_approvals(
+        cls,
         app_rows: list[sqlite3.Row],
         *,
         plan_digests: dict[str, str],
@@ -690,9 +1064,6 @@ class CustodyLedger:
     ) -> None:
         seen_app_seqs: set[int] = set()
         for ar in app_rows:
-            pid = str(ar["plan_id"])
-            if pid not in plan_digests or plan_digests[pid] != str(ar["plan_sha256"]):
-                raise ValueError(f"Approval {ar['approval_id']} does not bind stored plan digest")
             ev_seq = int(ar["event_seq"])
             ev_app = approval_events.get(ev_seq)
             if ev_app is None or ev_seq in seen_app_seqs:
@@ -700,23 +1071,13 @@ class CustodyLedger:
                     f"Approval {ar['approval_id']} missing matching chained approval_verified event"
                 )
             ev_sid, ev_payload = ev_app
-            if (
-                ev_sid != plan_sessions[pid]
-                or str(ev_payload.get("plan_id")) != pid
-                or str(ev_payload.get("role")) != str(ar["role"])
-                or str(ev_payload.get("signer_id")) != str(ar["signer_id"])
-                or (
-                    "plan_sha256" in ev_payload
-                    and str(ev_payload["plan_sha256"]) != str(ar["plan_sha256"])
-                )
-                or (
-                    "approval_id" in ev_payload
-                    and str(ev_payload["approval_id"]) != str(ar["approval_id"])
-                )
-            ):
-                raise ValueError(
-                    f"Approval {ar['approval_id']} disagrees with chained approval_verified event"
-                )
+            cls._verify_single_approval_row(
+                ar,
+                plan_digests=plan_digests,
+                plan_sessions=plan_sessions,
+                ev_sid=ev_sid,
+                ev_payload=ev_payload,
+            )
             seen_app_seqs.add(ev_seq)
         if seen_app_seqs != set(approval_events):
             raise ValueError("Chained approval_verified event missing approvals row")
@@ -796,7 +1157,11 @@ class CustodyLedger:
             or str(raw_rec.get("evidence_tier")) != str(rr["evidence_tier"])
             or (
                 "calibration_status" in raw_rec
-                and str(raw_rec["calibration_status"]) != expected_calibration
+                and not _calibration_status_compatible(
+                    expected_plan_cal=expected_calibration,
+                    receipt_cal=str(raw_rec["calibration_status"]),
+                    evidence_tier=str(rr["evidence_tier"]),
+                )
             )
         ):
             raise ValueError(f"Run columns disagree with receipt_json for run_id={rid}")
@@ -850,11 +1215,201 @@ class CustodyLedger:
                     "evidence_tier" in ev_payload
                     and str(ev_payload["evidence_tier"]) != str(rr["evidence_tier"])
                 )
+                or (
+                    "calibration_status" in ev_payload
+                    and str(ev_payload["calibration_status"])
+                    != str(parsed_rec.get("calibration_status"))
+                )
             ):
                 raise ValueError(f"Run disagrees with chained {ev_kind} event: run_id={rid}")
             seen_runs.add(rid)
         if seen_runs != set(run_events):
             raise ValueError("Chained run event missing runs row")
+
+    @staticmethod
+    def _verify_artifacts(
+        artifact_rows: list[sqlite3.Row],
+        *,
+        artifact_events: dict[str, tuple[str, dict[str, Any]]],
+    ) -> dict[str, str]:
+        artifact_sessions: dict[str, str] = {}
+        for ar in artifact_rows:
+            aid = str(ar["artifact_id"])
+            sid = str(ar["session_id"])
+            count_1 = int(ar["count_1_verified"])
+            tainted = int(ar["tainted_noncount"])
+            mclass = str(ar["measurement_class"])
+            pclass = str(ar["privacy_class"])
+            if (
+                count_1 not in (0, 1)
+                or tainted not in (0, 1)
+                or pclass not in ("public", "private")
+            ):
+                raise ValueError(f"Artifact invariant violated for artifact_id={aid}")
+            if count_1 == 1 and (
+                tainted != 0
+                or mclass not in ("raw_integer_counts", "length_scaled_expected_counts")
+            ):
+                raise ValueError(f"Artifact COUNT-1 invariant violated for artifact_id={aid}")
+            parsed_meta = parse_strict_json(str(ar["metadata_json"]))
+            if not isinstance(parsed_meta, dict):
+                raise ValueError(f"Artifact metadata_json must be a JSON object: {aid}")
+            ev_art = artifact_events.get(aid)
+            if ev_art is None:
+                raise ValueError(
+                    f"Artifact missing chained artifact_registered event: artifact_id={aid}"
+                )
+            ev_sid, ev_payload = ev_art
+            if (
+                ev_sid != sid
+                or str(ev_payload.get("artifact_id")) != aid
+                or ("session_id" in ev_payload and str(ev_payload["session_id"]) != sid)
+                or str(ev_payload.get("sha256")) != str(ar["sha256"])
+                or str(ev_payload.get("measurement_class")) != mclass
+                or not isinstance(ev_payload.get("count_1_verified"), bool)
+                or int(ev_payload["count_1_verified"]) != count_1
+                or not isinstance(ev_payload.get("tainted_noncount"), bool)
+                or int(ev_payload["tainted_noncount"]) != tainted
+                or str(ev_payload.get("privacy_class")) != pclass
+                or (
+                    "relative_path" in ev_payload
+                    and str(ev_payload["relative_path"]) != str(ar["relative_path"])
+                )
+                or ("format" in ev_payload and str(ev_payload["format"]) != str(ar["format"]))
+                or (
+                    "source_lane" in ev_payload
+                    and str(ev_payload["source_lane"]) != str(ar["source_lane"])
+                )
+                or (
+                    "metadata_sha256" in ev_payload
+                    and (
+                        sha256_bytes(str(ar["metadata_json"]).encode("utf-8"))
+                        != str(ev_payload["metadata_sha256"])
+                        or sha256_json(parsed_meta) != str(ev_payload["metadata_sha256"])
+                    )
+                )
+            ):
+                raise ValueError(
+                    f"Artifact disagrees with chained artifact_registered event: artifact_id={aid}"
+                )
+            artifact_sessions[aid] = sid
+        if set(artifact_sessions) != set(artifact_events):
+            raise ValueError("Chained artifact_registered event missing artifacts row")
+        return artifact_sessions
+
+    @staticmethod
+    def _verify_artifact_lineage(
+        lineage_rows: list[sqlite3.Row],
+        *,
+        lineage_events: dict[tuple[str, str], tuple[str, str]],
+        artifact_sessions: dict[str, str],
+    ) -> None:
+        seen_edges: set[tuple[str, str]] = set()
+        for lr in lineage_rows:
+            child = str(lr["child_artifact_id"])
+            parent = str(lr["parent_artifact_id"])
+            rel = str(lr["relation"])
+            edge = (child, parent)
+            if child not in artifact_sessions or parent not in artifact_sessions:
+                raise ValueError(f"Artifact lineage references unknown artifact: {edge}")
+            ev = lineage_events.get(edge)
+            if ev is None:
+                raise ValueError(
+                    f"Artifact lineage missing chained artifact_lineage_recorded event: {edge}"
+                )
+            ev_sid, ev_rel = ev
+            if ev_sid != artifact_sessions[child] or ev_rel != rel:
+                raise ValueError(f"Artifact lineage disagrees with chained event: {edge}")
+            seen_edges.add(edge)
+        if seen_edges != set(lineage_events):
+            raise ValueError("Chained artifact_lineage_recorded event missing artifact_lineage row")
+
+    @staticmethod
+    def _verify_aims(
+        aim_rows: list[sqlite3.Row],
+        *,
+        aim_states: dict[tuple[str, str], _AimReplayState],
+    ) -> None:
+        seen_aims: set[tuple[str, str]] = set()
+        for ar in aim_rows:
+            sid = str(ar["session_id"])
+            aid = str(ar["aim_id"])
+            key = (sid, aid)
+            if int(ar["clinical_release_allowed"]) != 0:
+                raise ValueError(f"Aim clinical_release_allowed violated: {aid}")
+            tier = str(ar["claim_tier"])
+            state = str(ar["epistemic_state"])
+            if tier not in _VALID_CLAIM_TIERS:
+                raise ValueError(f"Forbidden aim claim_tier {tier!r} for aim_id={aid}")
+            if state not in _VALID_EPISTEMIC_STATES:
+                raise ValueError(f"Invalid aim epistemic_state {state!r} for aim_id={aid}")
+            expected = aim_states.get(key)
+            if expected is None:
+                raise ValueError(f"Aim missing chained aim_proposed event: {aid}")
+            if (
+                state != expected.epistemic_state
+                or tier != expected.claim_tier
+                or str(ar["disposition"]) != expected.disposition
+                or str(ar["kind"]) != expected.kind
+                or str(ar["estimand"]) != expected.estimand
+                or str(ar["claim_type"]) != expected.claim_type
+                or (expected.branch_id is not None and str(ar["branch_id"]) != expected.branch_id)
+            ):
+                raise ValueError(f"Aim disagrees with chained epistemic events: aim_id={aid}")
+            if expected.question_sha256 is not None and (
+                sha256_bytes(str(ar["question"]).encode("utf-8")) != expected.question_sha256
+            ):
+                raise ValueError(f"Aim question tamper detected: aim_id={aid}")
+            if expected.definition_sha256 is not None and (
+                sha256_bytes(str(ar["definition_json"]).encode("utf-8"))
+                != expected.definition_sha256
+            ):
+                raise ValueError(f"Aim definition_json tamper detected: aim_id={aid}")
+            if ar["outcome_json"] is not None:
+                parsed_out = parse_strict_json(str(ar["outcome_json"]))
+                if (
+                    isinstance(parsed_out, dict)
+                    and "clinical_release_allowed" in parsed_out
+                    and parsed_out["clinical_release_allowed"] is not False
+                ):
+                    raise ValueError(f"Aim outcome clinical_release_allowed violated: {aid}")
+                if expected.outcome_sha256 is None or (
+                    sha256_bytes(str(ar["outcome_json"]).encode("utf-8")) != expected.outcome_sha256
+                ):
+                    raise ValueError(f"Aim outcome_json tamper detected: aim_id={aid}")
+            elif expected.outcome_sha256 is not None:
+                raise ValueError(f"Aim outcome_json missing for chained outcome: aim_id={aid}")
+            seen_aims.add(key)
+        if seen_aims != set(aim_states):
+            raise ValueError("Chained aim_proposed event missing aims row")
+
+    @staticmethod
+    def _verify_dependency_edges(
+        edge_rows: list[sqlite3.Row],
+        *,
+        edge_events: set[tuple[str, str, str, str, str, str]],
+    ) -> None:
+        seen_edges: set[tuple[str, str, str, str, str, str]] = set()
+        for er in edge_rows:
+            edge = (
+                str(er["session_id"]),
+                str(er["source_kind"]),
+                str(er["source_id"]),
+                str(er["target_kind"]),
+                str(er["target_id"]),
+                str(er["edge_use"]),
+            )
+            if edge[5] not in ("compute", "claim") or (
+                edge[1] == "literature" and edge[5] != "claim"
+            ):
+                raise ValueError(f"Invalid dependency edge invariant violated: {edge}")
+            if edge not in edge_events:
+                raise ValueError(
+                    f"Dependency edge missing chained dependency_edge_recorded event: {edge}"
+                )
+            seen_edges.add(edge)
+        if seen_edges != edge_events:
+            raise ValueError("Chained dependency_edge_recorded event missing dependency_edges row")
 
     def verify_chain(self) -> tuple[bool, int, str]:
         """Verify immutability triggers, event chain, and cross-table chained bindings."""
@@ -872,7 +1427,8 @@ class CustodyLedger:
                 "FROM plans"
             ).fetchall()
             app_rows = conn.execute(
-                "SELECT approval_id, plan_id, plan_sha256, role, signer_id, event_seq "
+                "SELECT approval_id, plan_id, plan_sha256, role, key_id, signer_id, "
+                "public_key_sha256, nonce, approval_sha256, signature, payload_json, event_seq "
                 "FROM approvals"
             ).fetchall()
             review_rows = conn.execute(
@@ -882,6 +1438,23 @@ class CustodyLedger:
             run_rows = conn.execute(
                 "SELECT run_id, session_id, plan_id, plan_sha256, status, receipt_json, "
                 "receipt_sha256, evidence_tier, clinical_release_allowed FROM runs"
+            ).fetchall()
+            artifact_rows = conn.execute(
+                "SELECT artifact_id, session_id, relative_path, sha256, format, "
+                "measurement_class, count_1_verified, tainted_noncount, privacy_class, "
+                "source_lane, metadata_json FROM artifacts"
+            ).fetchall()
+            lineage_rows = conn.execute(
+                "SELECT child_artifact_id, parent_artifact_id, relation FROM artifact_lineage"
+            ).fetchall()
+            aim_rows = conn.execute(
+                "SELECT aim_id, session_id, branch_id, kind, question, estimand, claim_type, "
+                "epistemic_state, claim_tier, disposition, definition_json, outcome_json, "
+                "clinical_release_allowed FROM aims"
+            ).fetchall()
+            edge_rows = conn.execute(
+                "SELECT session_id, source_kind, source_id, target_kind, target_id, edge_use "
+                "FROM dependency_edges"
             ).fetchall()
         finally:
             conn.close()
@@ -905,6 +1478,17 @@ class CustodyLedger:
             plan_calibrations=plan_calibrations,
             run_events=index.runs,
         )
+        artifact_sessions = self._verify_artifacts(
+            artifact_rows,
+            artifact_events=index.artifacts,
+        )
+        self._verify_artifact_lineage(
+            lineage_rows,
+            lineage_events=index.artifact_lineage,
+            artifact_sessions=artifact_sessions,
+        )
+        self._verify_aims(aim_rows, aim_states=index.aims)
+        self._verify_dependency_edges(edge_rows, edge_events=index.dependency_edges)
         return True, len(rows), head_sha
 
     def add_private_identifiers(self, identifiers: list[str]) -> int:
@@ -1018,6 +1602,8 @@ class CustodyLedger:
                 sticky_count = False
                 if measurement_class in ("continuous_normalized", "ambient_adjusted_counts"):
                     sticky_taint = True
+            metadata_str = canonical_json_str(metadata)
+            metadata_sha = sha256_bytes(metadata_str.encode("utf-8"))
             conn.execute(
                 "INSERT INTO artifacts (artifact_id, session_id, relative_path, sha256, format, "
                 "measurement_class, count_1_verified, tainted_noncount, privacy_class, "
@@ -1034,7 +1620,7 @@ class CustodyLedger:
                     int(sticky_taint),
                     sticky_privacy,
                     source_lane,
-                    canonical_json_str(metadata),
+                    metadata_str,
                     now,
                 ),
             )
@@ -1051,13 +1637,29 @@ class CustodyLedger:
                 kind="artifact_registered",
                 payload={
                     "artifact_id": artifact_id,
+                    "session_id": session_id,
+                    "relative_path": relative_path,
                     "sha256": sha256,
+                    "format": fmt,
                     "measurement_class": measurement_class,
                     "count_1_verified": sticky_count,
                     "tainted_noncount": sticky_taint,
                     "privacy_class": sticky_privacy,
+                    "source_lane": source_lane,
+                    "metadata_sha256": metadata_sha,
                 },
             )
+            for parent_id, relation in parents:
+                self.append_event(
+                    conn,
+                    session_id=session_id,
+                    kind="artifact_lineage_recorded",
+                    payload={
+                        "child_artifact_id": artifact_id,
+                        "parent_artifact_id": parent_id,
+                        "relation": relation,
+                    },
+                )
         return {
             "artifact_id": artifact_id,
             "revision": rev,

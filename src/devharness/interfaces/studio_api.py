@@ -6,10 +6,12 @@ import asyncio
 import hmac
 import io
 import json
+import math
 import os
 import queue
 import re
 import secrets
+import sqlite3
 import sys
 import threading
 import time
@@ -601,11 +603,14 @@ class _StudioHandlers:
             self.rt.ops.validate_identifier(sid, label="session_id")
         except PermissionError as exc:
             return self._err(400, "INVALID_SESSION_ID", str(exc))
-        created = self.rt.ledger.create_session(
-            session_id=sid,
-            title=str(data.get("title") or sid),
-            workspace_mode=self.rt.policy.workspace_mode,
-        )
+        try:
+            created = self.rt.ledger.create_session(
+                session_id=sid,
+                title=str(data.get("title") or sid),
+                workspace_mode=self.rt.policy.workspace_mode,
+            )
+        except sqlite3.IntegrityError:
+            return self._err(409, "SESSION_EXISTS", f"Session {sid!r} already exists")
         self.rt.push_studio_event(sid, "session_created", created)
         return JSONResponse({"ok": True, "session": created, "clinical_release_allowed": False})
 
@@ -810,7 +815,17 @@ class _StudioHandlers:
         if purpose_raw not in {"exploratory", "confirmatory", "benchmark"}:
             return self._err(400, "INVALID_PURPOSE", "Unsupported run purpose")
         purpose: Literal["exploratory", "confirmatory", "benchmark"] = purpose_raw  # type: ignore[assignment]
-        wait_sec = float(data.get("wait_sec", 30.0))
+        raw_wait = data.get("wait_sec", 30.0)
+        if isinstance(raw_wait, bool) or raw_wait is None:
+            return self._err(400, "INVALID_WAIT_SEC", "wait_sec must be a finite number")
+        try:
+            wait_sec = float(raw_wait)
+        except (TypeError, ValueError):
+            return self._err(400, "INVALID_WAIT_SEC", "wait_sec must be a finite number")
+        if not math.isfinite(wait_sec) or wait_sec < 0.0:
+            return self._err(
+                400, "INVALID_WAIT_SEC", "wait_sec must be a nonnegative finite number"
+            )
         try:
             req = ExecutionRequest(
                 session_id=sid,
@@ -869,7 +884,12 @@ class _StudioHandlers:
         if isinstance(obj, (list, tuple)):
             return [self._scrub_value(x, priv=priv) for x in obj]
         if isinstance(obj, dict):
-            return {str(k): self._scrub_value(v, priv=priv) for k, v in obj.items()}
+            return {
+                scrub_sensitive_text(
+                    str(k), workspace=self.rt.workspace, private_identifiers=priv
+                ): self._scrub_value(v, priv=priv)
+                for k, v in obj.items()
+            }
         return sanitize_finite_value(obj)
 
     async def run_detail(self, request: Request) -> Response:
@@ -909,7 +929,10 @@ class _StudioHandlers:
                 return self._err(
                     403, "RECEIPT_TAMPERED", f"Run receipt integrity check failed for {rid!r}"
                 )
-        raw_tasks = parse_strict_json(str(rrow["tasks_json"])) if rrow["tasks_json"] else []
+        try:
+            raw_tasks = parse_strict_json(str(rrow["tasks_json"])) if rrow["tasks_json"] else []
+        except ValueError:
+            return self._err(403, "RECEIPT_TAMPERED", f"Corrupt tasks JSON for {rid!r}")
         tasks_list = raw_tasks if isinstance(raw_tasks, list) else []
         priv = self.rt.ledger.list_private_identifiers()
 
@@ -998,8 +1021,17 @@ class _StudioHandlers:
         except PermissionError as exc:
             return self._err(400, "INVALID_SESSION_ID", str(exc))
         content_len = request.headers.get("content-length")
-        if content_len and int(content_len) > self.rt.max_upload_bytes:
-            return self._err(413, "PAYLOAD_TOO_LARGE", "Upload exceeds size cap")
+        if content_len is not None:
+            try:
+                parsed_len = int(content_len)
+            except ValueError:
+                return self._err(400, "INVALID_CONTENT_LENGTH", "Content-Length must be an integer")
+            if parsed_len < 0:
+                return self._err(
+                    400, "INVALID_CONTENT_LENGTH", "Content-Length must be nonnegative"
+                )
+            if parsed_len > self.rt.max_upload_bytes:
+                return self._err(413, "PAYLOAD_TOO_LARGE", "Upload exceeds size cap")
         chunks: list[bytes] = []
         total = 0
         try:
@@ -1214,7 +1246,10 @@ class _StudioHandlers:
         if isinstance(verified, JSONResponse):
             return verified
         path, _ = verified
-        limit = max(1, min(250_000, int(request.query_params.get("limit", "100000"))))
+        try:
+            limit = max(1, min(250_000, int(request.query_params.get("limit", "100000"))))
+        except ValueError:
+            return self._err(400, "INVALID_LIMIT", "limit must be an integer")
         if path.name.lower().endswith(".h5ad"):
             try:
                 emb = _extract_h5ad_embedding(
@@ -1308,11 +1343,12 @@ class _StudioHandlers:
                 "Caller cannot override server-derived epistemic header fields",
             )
         aid = str(data["artifact_id"])
-        fmt: ExportFormat = data.get("format", "svg")
-        if fmt not in {"svg", "pdf", "png"}:
+        raw_fmt = data.get("format", "svg")
+        if not isinstance(raw_fmt, str) or raw_fmt not in {"svg", "pdf", "png"}:
             return self._err(400, "BAD_FORMAT", "format must be svg, pdf, or png")
-        chart_raw = str(data.get("chart_type", "volcano"))
-        if chart_raw not in {
+        fmt: ExportFormat = raw_fmt  # type: ignore[assignment]
+        raw_chart = data.get("chart_type", "volcano")
+        if not isinstance(raw_chart, str) or raw_chart not in {
             "volcano",
             "ma",
             "violin_kde",
@@ -1323,7 +1359,7 @@ class _StudioHandlers:
             "forest_ci",
         }:
             return self._err(400, "BAD_CHART_TYPE", "Unsupported chart_type")
-        chart_type: ChartType = chart_raw  # type: ignore[assignment]
+        chart_type: ChartType = raw_chart  # type: ignore[assignment]
 
         verified = self._resolve_verified(sid, aid)
         if isinstance(verified, JSONResponse):

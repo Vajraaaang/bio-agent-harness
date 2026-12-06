@@ -7,6 +7,7 @@ import binascii
 import gzip
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -28,17 +29,23 @@ REQUIRED_SECCOMP_DENIED_SYSCALLS: frozenset[str] = frozenset(
     {
         "add_key",
         "bpf",
+        "delete_module",
+        "finit_module",
+        "init_module",
         "io_uring_enter",
         "io_uring_register",
         "io_uring_setup",
+        "kexec_file_load",
         "kexec_load",
         "keyctl",
         "mount",
         "perf_event_open",
+        "pivot_root",
         "process_vm_readv",
         "process_vm_writev",
         "ptrace",
         "request_key",
+        "setns",
         "umount2",
         "unshare",
         "userfaultfd",
@@ -54,7 +61,9 @@ _DENY_SECCOMP_ACTIONS: frozenset[str] = frozenset(
     }
 )
 _REQUIRED_CLONE_NS_MASK = 0x7E020000
+_UINT64_MAX = (1 << 64) - 1
 _ALLOWED_NS_MODES: frozenset[str] = frozenset({"", "private", "shareable"})
+_ALLOWED_USERNS_MODES: frozenset[str] = frozenset({"", "private"})
 _FORBIDDEN_SECCOMP_KEYWORDS: frozenset[str] = frozenset(
     {
         "unconfined",
@@ -70,6 +79,7 @@ _FORBIDDEN_SECCOMP_KEYWORDS: frozenset[str] = frozenset(
 )
 _TMPFS_SIZE_RE = re.compile(r"^([0-9]+)([kmg])?$")
 _MAX_TMP_TMPFS_BYTES = 64 * 1024 * 1024
+_MAX_OUTPUTS_TMPFS_MOUNT_BYTES = 512 * 1024 * 1024
 _MAX_HARVEST_BYTES = 64 * 1024 * 1024
 _MAX_CAPTURE_STDOUT_BYTES = 1024 * 1024
 _MAX_CAPTURE_STDERR_BYTES = 1024 * 1024
@@ -165,13 +175,14 @@ def _has_valid_clone_ns_mask(args: Any) -> bool:
             and val2 == 0
             and not isinstance(val, bool)
             and isinstance(val, int)
+            and 0 <= val <= _UINT64_MAX
             and (val & _REQUIRED_CLONE_NS_MASK) == _REQUIRED_CLONE_NS_MASK
         ):
             return True
     return False
 
 
-def _parse_seccomp_rule(entry: Any) -> tuple[str, list[str], Any, Any]:
+def _parse_seccomp_rule(entry: Any) -> tuple[str, list[str], Any, Any, Any, Any]:
     if not isinstance(entry, dict):
         raise OciIsolationError("Seccomp profile syscall rule must be a JSON object")
     act = entry.get("action")
@@ -180,7 +191,18 @@ def _parse_seccomp_rule(entry: Any) -> tuple[str, list[str], Any, Any]:
     raw_names = entry.get("names")
     if not isinstance(raw_names, list) or not all(isinstance(n, str) for n in raw_names):
         raise OciIsolationError("Seccomp rule 'names' must be a list of strings")
-    return act, [str(n) for n in raw_names], entry.get("args"), entry.get("errnoRet")
+    return (
+        act,
+        [str(n) for n in raw_names],
+        entry.get("args"),
+        entry.get("errnoRet"),
+        entry.get("includes"),
+        entry.get("excludes"),
+    )
+
+
+def _has_seccomp_condition(raw_cond: Any) -> bool:
+    return raw_cond is not None and (not isinstance(raw_cond, dict) or bool(raw_cond))
 
 
 def _verify_seccomp_profile_dict(parsed: Any) -> dict[str, Any]:
@@ -195,14 +217,22 @@ def _verify_seccomp_profile_dict(parsed: Any) -> dict[str, Any]:
     if not isinstance(raw_syscalls, list):
         raise OciIsolationError("Seccomp profile 'syscalls' must be a list")
 
+    mandatory_deny = REQUIRED_SECCOMP_DENIED_SYSCALLS | {"clone3"}
     non_denied: set[str] = set()
     denied: set[str] = set()
     errno_map: dict[str, tuple[str, Any]] = {}
     unsupported_actions: set[str] = set()
     for entry in raw_syscalls:
-        act, names, args, errno_ret = _parse_seccomp_rule(entry)
+        act, names, args, errno_ret, includes, excludes = _parse_seccomp_rule(entry)
+        has_inc = _has_seccomp_condition(includes)
+        has_exc = _has_seccomp_condition(excludes)
         if act in _DENY_SECCOMP_ACTIONS:
-            if not args:
+            if (has_inc or has_exc) and any(n in mandatory_deny for n in names):
+                raise OciIsolationError(
+                    "Seccomp profile mandatory deny rule must not contain conditional "
+                    "'includes' or 'excludes'"
+                )
+            if not args and not has_inc and not has_exc:
                 denied.update(names)
                 for name in names:
                     errno_map[name] = (act, errno_ret)
@@ -232,7 +262,7 @@ def _verify_seccomp_profile_dict(parsed: Any) -> dict[str, Any]:
 
 def verify_seccomp_profile(profile_path: Path = DEFAULT_SECCOMP_PROFILE) -> dict[str, Any]:
     """Validate default-deny seccomp profile explicitly blocking high-risk syscalls."""
-    if not profile_path.exists():
+    if not profile_path.is_file():
         raise OciIsolationError(f"Seccomp profile missing: {profile_path}")
     try:
         parsed = parse_strict_json(profile_path.read_bytes())
@@ -253,6 +283,14 @@ def build_create_command(
     """Build hardened OCI create/exec arguments with kernel-enforced /outputs and /tmp quotas."""
     if spec.output_quota_mb <= 0 or spec.output_quota_mb > 8192:
         raise OciIsolationError("output_quota_mb must be between 1 and 8192")
+    if spec.memory_mb <= 0:
+        raise OciIsolationError("memory_mb must be > 0")
+    if spec.pids_limit <= 0:
+        raise OciIsolationError("pids_limit must be > 0")
+    if not math.isfinite(spec.cpus) or spec.cpus <= 0.0:
+        raise OciIsolationError("cpus must be a finite positive number")
+    if not math.isfinite(spec.timeout_sec) or spec.timeout_sec <= 0.0:
+        raise OciIsolationError("timeout_sec must be a finite positive number")
     if spec.uid <= 0 or spec.gid <= 0:
         raise OciIsolationError("Container must run as non-root uid/gid")
     if not spec.allow_local_tag and "@sha256:" not in spec.image_ref:
@@ -338,22 +376,30 @@ def _verify_tmpfs_flags(
 ) -> None:
     raw_tokens = [tok.strip().lower() for tok in mount_opts.split(",") if tok.strip()]
     tokens = set(raw_tokens)
-    for forbidden in ("exec", "suid", "dev"):
-        if forbidden in tokens:
-            raise OciIsolationError(f"{path} tmpfs contains forbidden flag {forbidden!r}")
+    size_tokens: list[str] = []
+    for tok in raw_tokens:
+        key = tok.split("=", 1)[0].strip()
+        if key in {"exec", "suid", "dev"}:
+            raise OciIsolationError(f"{path} tmpfs contains forbidden flag {tok!r}")
+        if key in {"nr_blocks", "nr_inodes"}:
+            raise OciIsolationError(f"{path} tmpfs contains forbidden quota override {tok!r}")
+        if key == "size":
+            size_tokens.append(tok)
     for req_flag in required:
         if req_flag not in tokens:
             raise OciIsolationError(f"{path} tmpfs missing {req_flag!r}: {mount_opts!r}")
-    size_tokens = [tok for tok in raw_tokens if tok == "size" or tok.startswith("size=")]
     if len(size_tokens) > 1:
         raise OciIsolationError(f"{path} tmpfs contains duplicate size options: {mount_opts!r}")
     if require_size and not size_tokens:
         raise OciIsolationError(f"{path} tmpfs missing explicit size limit: {mount_opts!r}")
     if size_tokens:
         size_tok = size_tokens[0]
-        if not size_tok.startswith("size=") or len(size_tok) <= 5:
+        if "=" not in size_tok:
             raise OciIsolationError(f"{path} tmpfs has empty size limit: {mount_opts!r}")
-        size_bytes = _parse_tmpfs_size_bytes(size_tok[5:], path=path)
+        raw_size_val = size_tok.split("=", 1)[1].strip()
+        if not raw_size_val:
+            raise OciIsolationError(f"{path} tmpfs has empty size limit: {mount_opts!r}")
+        size_bytes = _parse_tmpfs_size_bytes(raw_size_val, path=path)
         if expected_size_bytes is not None and size_bytes != expected_size_bytes:
             raise OciIsolationError(
                 f"{path} tmpfs size {size_bytes} does not match expected "
@@ -363,6 +409,100 @@ def _verify_tmpfs_flags(
             raise OciIsolationError(
                 f"{path} tmpfs size {size_bytes} exceeds cap {max_size_bytes}: {mount_opts!r}"
             )
+
+
+def _verify_tmpfs_mount_options(
+    mount: Mapping[str, Any],
+    *,
+    dest: str,
+    expected_quota_mb: int,
+    require_tmpfs_options: bool,
+) -> None:
+    if dest not in {"/outputs", "/tmp"}:
+        raise OciIsolationError(f"Unexpected tmpfs mount destination: {dest!r}")
+    max_bytes = (
+        _MAX_TMP_TMPFS_BYTES
+        if dest == "/tmp"
+        else min(expected_quota_mb * 1024 * 1024, _MAX_OUTPUTS_TMPFS_MOUNT_BYTES)
+    )
+    tmpfs_opts = mount.get("TmpfsOptions")
+    if tmpfs_opts is None:
+        if require_tmpfs_options:
+            raise OciIsolationError(
+                f"HostConfig.Mounts tmpfs {dest!r} missing required TmpfsOptions"
+            )
+        raw_opts = mount.get("Options")
+        if raw_opts is not None:
+            if not isinstance(raw_opts, list) or not all(isinstance(o, str) for o in raw_opts):
+                raise OciIsolationError(f"Malformed tmpfs mount Options on {dest!r}: {raw_opts!r}")
+            _verify_tmpfs_flags(
+                ",".join(raw_opts),
+                path=dest,
+                required=("rw", "noexec", "nosuid", "nodev"),
+                require_size=False,
+                max_size_bytes=max_bytes,
+            )
+        return
+    if not isinstance(tmpfs_opts, Mapping):
+        raise OciIsolationError(
+            f"Malformed TmpfsOptions for {dest!r} mount: expected object, got {tmpfs_opts!r}"
+        )
+    size_bytes = tmpfs_opts.get("SizeBytes")
+    if isinstance(size_bytes, bool) or not isinstance(size_bytes, int) or size_bytes <= 0:
+        raise OciIsolationError(
+            f"TmpfsOptions.SizeBytes for {dest!r} must be a positive integer, got {size_bytes!r}"
+        )
+    if size_bytes > max_bytes:
+        raise OciIsolationError(
+            f"TmpfsOptions.SizeBytes for {dest!r} ({size_bytes}) exceeds cap {max_bytes}"
+        )
+    nested_opts = tmpfs_opts.get("Options")
+    if nested_opts is not None:
+        if not isinstance(nested_opts, list):
+            raise OciIsolationError(f"Malformed TmpfsOptions.Options on {dest!r}: {nested_opts!r}")
+        flat_tokens: list[str] = []
+        for item in nested_opts:
+            if isinstance(item, str):
+                flat_tokens.append(item)
+            elif isinstance(item, list) and all(isinstance(part, str) for part in item):
+                flat_tokens.append("=".join(item))
+            else:
+                raise OciIsolationError(
+                    f"Malformed TmpfsOptions.Options entry on {dest!r}: {item!r}"
+                )
+        if flat_tokens:
+            _verify_tmpfs_flags(
+                ",".join(flat_tokens),
+                path=dest,
+                required=(),
+                require_size=False,
+                max_size_bytes=max_bytes,
+            )
+
+
+def _verify_single_mount_entry(m: Any, *, expected_quota_mb: int, from_host_config: bool) -> None:
+    if not isinstance(m, dict):
+        raise OciIsolationError("Malformed container mount entry in inspect payload")
+    m_type = str(m.get("Type") or "").lower()
+    dest = str(m.get("Destination") or m.get("Target") or "")
+    if m_type == "tmpfs":
+        _verify_tmpfs_mount_options(
+            m,
+            dest=dest,
+            expected_quota_mb=expected_quota_mb,
+            require_tmpfs_options=from_host_config,
+        )
+        return
+    ro_val = m.get("ReadOnly")
+    rw_val = m.get("RW")
+    if ro_val is not None and not isinstance(ro_val, bool):
+        raise OciIsolationError(f"Malformed mount ReadOnly flag on {dest!r}: {ro_val!r}")
+    if rw_val is not None and not isinstance(rw_val, bool):
+        raise OciIsolationError(f"Malformed mount RW flag on {dest!r}: {rw_val!r}")
+    if ro_val is False or rw_val is True:
+        raise OciIsolationError(f"Writable bind mount forbidden: {dest}")
+    if ro_val is not True and rw_val is not False:
+        raise OciIsolationError(f"Writable bind mount forbidden: {dest}")
 
 
 def _verify_inspect_tmpfs_and_mounts(
@@ -402,33 +542,22 @@ def _verify_inspect_tmpfs_and_mounts(
     host_mounts = host_cfg.get("Mounts")
     if host_mounts is not None and not isinstance(host_mounts, list):
         raise OciIsolationError("Container HostConfig.Mounts must be a list")
-    combined_mounts: list[Any] = [*(mounts or ()), *(host_mounts or ())]
-    for m in combined_mounts:
-        if not isinstance(m, dict):
-            raise OciIsolationError("Malformed container mount entry in inspect payload")
-        m_type = str(m.get("Type") or "").lower()
-        dest = str(m.get("Destination") or m.get("Target") or "")
-        if m_type == "tmpfs" and dest in {"/outputs", "/tmp"}:
-            continue
-        ro_val = m.get("ReadOnly")
-        rw_val = m.get("RW")
-        if ro_val is not None and not isinstance(ro_val, bool):
-            raise OciIsolationError(f"Malformed mount ReadOnly flag on {dest!r}: {ro_val!r}")
-        if rw_val is not None and not isinstance(rw_val, bool):
-            raise OciIsolationError(f"Malformed mount RW flag on {dest!r}: {rw_val!r}")
-        if ro_val is False or rw_val is True:
-            raise OciIsolationError(f"Writable bind mount forbidden: {dest}")
-        if ro_val is not True and rw_val is not False:
-            raise OciIsolationError(f"Writable bind mount forbidden: {dest}")
+    for m in mounts or ():
+        _verify_single_mount_entry(m, expected_quota_mb=expected_quota_mb, from_host_config=False)
+    for m in host_mounts or ():
+        _verify_single_mount_entry(m, expected_quota_mb=expected_quota_mb, from_host_config=True)
     return outputs_opts, True
 
 
 def _validate_nnp_opt(stripped: str, sec_opts: tuple[str, ...]) -> None:
-    m_nnp = re.fullmatch(r"no-new-privileges(?:\s*[:=]\s*(.*))?", stripped, flags=re.IGNORECASE)
+    m_nnp = re.fullmatch(r"no-new-privileges(?:\s*([:=])\s*(.*))?", stripped, flags=re.IGNORECASE)
     if m_nnp is None:
         raise OciIsolationError(f"Malformed no-new-privileges in SecurityOpt: {sec_opts}")
-    nnp_val = "" if m_nnp.group(1) is None else m_nnp.group(1).strip().lower()
-    if nnp_val not in {"", "true", "1"}:
+    sep, raw_val = m_nnp.group(1), m_nnp.group(2)
+    if sep is None:
+        return
+    nnp_val = (raw_val or "").strip().lower()
+    if nnp_val not in {"true", "1"}:
         raise OciIsolationError(f"no-new-privileges disabled or invalid in SecurityOpt: {sec_opts}")
 
 
@@ -455,12 +584,21 @@ def _validate_seccomp_opt(
     if any(ch.isspace() for ch in val) or not val.lower().endswith(".json"):
         raise OciIsolationError(f"Unverified seccomp profile forbidden in SecurityOpt: {sec_opts}")
     cand_path = Path(val)
-    if expected_seccomp_path is not None and cand_path.resolve() != expected_seccomp_path.resolve():
+    try:
+        is_file = cand_path.is_file()
+        resolved_cand = cand_path.resolve()
+        resolved_expected = (
+            expected_seccomp_path.resolve() if expected_seccomp_path is not None else None
+        )
+    except OSError as exc:
+        raise OciIsolationError(f"Unable to resolve seccomp profile path {val!r}: {exc}") from exc
+    if not is_file:
+        raise OciIsolationError(f"Seccomp profile missing or not a file: {val!r}")
+    if resolved_expected is not None and resolved_cand != resolved_expected:
         raise OciIsolationError(
             f"Seccomp profile path mismatch: got {val!r}, expected {str(expected_seccomp_path)!r}"
         )
-    if cand_path.exists():
-        verify_seccomp_profile(cand_path)
+    verify_seccomp_profile(cand_path)
 
 
 def _verify_security_opts(
@@ -474,6 +612,8 @@ def _verify_security_opts(
     has_seccomp = False
     for opt in sec_opts:
         stripped = opt.strip()
+        if not stripped:
+            raise OciIsolationError(f"Empty option forbidden in SecurityOpt: {sec_opts}")
         low_head = stripped.lower()
         if low_head.startswith("no-new-privileges"):
             _validate_nnp_opt(stripped, sec_opts)
@@ -483,6 +623,18 @@ def _verify_security_opts(
             _validate_seccomp_opt(stripped, sec_opts, expected_seccomp_path)
             has_seccomp = True
             continue
+        if re.search(r"[:=]\s*unconfined\b", stripped, flags=re.IGNORECASE):
+            raise OciIsolationError(
+                f"Unconfined security option forbidden in SecurityOpt: {sec_opts}"
+            )
+        if re.search(r"\blabel\s*[:=]\s*disable\b", stripped, flags=re.IGNORECASE):
+            raise OciIsolationError(
+                f"Disabled MAC label option forbidden in SecurityOpt: {sec_opts}"
+            )
+        if re.search(r"\b(?:unmask\s*[:=]|mask\s*[:=]\s*none\b)", stripped, flags=re.IGNORECASE):
+            raise OciIsolationError(
+                f"Unmasking security option forbidden in SecurityOpt: {sec_opts}"
+            )
         if re.search(r"\bseccomp\s*[:=]\s*(?:unconfined|default)\b", stripped, flags=re.IGNORECASE):
             raise OciIsolationError(
                 f"Unverified or unconfined seccomp forbidden in SecurityOpt: {sec_opts}"
@@ -501,28 +653,66 @@ def _require_pos_int(host_cfg: Mapping[str, Any], key: str) -> int:
     return val
 
 
+def _require_empty_or_none_list(host_cfg: Mapping[str, Any], key: str, label: str) -> None:
+    val = host_cfg.get(key)
+    if val is not None and (not isinstance(val, list) or len(val) > 0):
+        raise OciIsolationError(f"{label}: {val!r}")
+
+
+def _verify_host_binds(host_cfg: Mapping[str, Any]) -> None:
+    if "Binds" not in host_cfg or host_cfg["Binds"] is None:
+        return
+    binds = host_cfg["Binds"]
+    if not isinstance(binds, list):
+        raise OciIsolationError("Container HostConfig.Binds must be a list")
+    for bind in binds:
+        if not isinstance(bind, str):
+            raise OciIsolationError(f"Malformed HostConfig.Binds entry: {bind!r}")
+        parts = bind.split(":")
+        if len(parts) != 3 or not parts[0].strip() or not parts[1].strip():
+            raise OciIsolationError(
+                f"Writable or malformed HostConfig.Binds spec forbidden: {bind!r}"
+            )
+        opt_tokens = [tok.strip().lower() for tok in parts[2].split(",") if tok.strip()]
+        if "ro" not in opt_tokens or "rw" in opt_tokens:
+            raise OciIsolationError(f"Writable HostConfig.Binds spec forbidden: {bind!r}")
+
+
 def _verify_namespaces_and_devices(host_cfg: Mapping[str, Any]) -> None:
     if host_cfg.get("CapAdd"):
         raise OciIsolationError(f"Container CapAdd is forbidden: {host_cfg.get('CapAdd')}")
-    devices = host_cfg.get("Devices")
-    if devices is not None and (not isinstance(devices, list) or any(d for d in devices)):
-        raise OciIsolationError("Host device passthrough forbidden")
-    dev_reqs = host_cfg.get("DeviceRequests")
-    if dev_reqs is not None and (not isinstance(dev_reqs, list) or any(d for d in dev_reqs)):
-        raise OciIsolationError("Host DeviceRequests passthrough forbidden")
+    _require_empty_or_none_list(host_cfg, "Devices", "Host device passthrough forbidden")
+    _require_empty_or_none_list(
+        host_cfg, "DeviceRequests", "Host DeviceRequests passthrough forbidden"
+    )
+    _require_empty_or_none_list(
+        host_cfg, "DeviceCgroupRules", "Container DeviceCgroupRules forbidden"
+    )
+    _require_empty_or_none_list(host_cfg, "GroupAdd", "Container GroupAdd forbidden")
+    _require_empty_or_none_list(host_cfg, "VolumesFrom", "Container VolumesFrom forbidden")
+    for path_key in ("MaskedPaths", "ReadonlyPaths"):
+        paths_val = host_cfg.get(path_key)
+        if paths_val is not None and (
+            not isinstance(paths_val, list)
+            or not any(isinstance(p, str) and p.strip() for p in paths_val)
+        ):
+            raise OciIsolationError(
+                f"Container {path_key} must not disable default protected paths: {paths_val!r}"
+            )
     for ns_key in ("PidMode", "IpcMode", "UTSMode", "CgroupnsMode"):
-        ns_val = str(host_cfg.get(ns_key) or "").strip().lower()
+        raw_ns = host_cfg.get(ns_key)
+        if raw_ns is not None and not isinstance(raw_ns, str):
+            raise OciIsolationError(f"Malformed {ns_key}: {raw_ns!r}")
+        ns_val = (raw_ns or "").strip().lower()
         if ns_val not in _ALLOWED_NS_MODES:
             raise OciIsolationError(f"Forbidden {ns_key}={ns_val!r} namespace mode")
-    if "Binds" in host_cfg and host_cfg["Binds"] is not None:
-        binds = host_cfg["Binds"]
-        if not isinstance(binds, list):
-            raise OciIsolationError("Container HostConfig.Binds must be a list")
-        for bind in binds:
-            b_str = str(bind)
-            parts = b_str.split(":")
-            if len(parts) < 3 or parts[-1].lower() != "ro":
-                raise OciIsolationError(f"Writable HostConfig.Binds spec forbidden: {b_str!r}")
+    raw_userns = host_cfg.get("UsernsMode")
+    if raw_userns is not None and not isinstance(raw_userns, str):
+        raise OciIsolationError(f"Malformed UsernsMode: {raw_userns!r}")
+    userns_val = (raw_userns or "").strip().lower()
+    if userns_val not in _ALLOWED_USERNS_MODES:
+        raise OciIsolationError(f"Forbidden UsernsMode={userns_val!r} namespace mode")
+    _verify_host_binds(host_cfg)
 
 
 def _verify_resource_and_user_limits(
@@ -573,13 +763,24 @@ def verify_container_inspect_payload(
         raise OciIsolationError("Privileged containers are forbidden")
     privileged = False
 
-    net_settings = record.get("NetworkSettings")
-    if isinstance(net_settings, Mapping):
-        nets = net_settings.get("Networks")
-        if isinstance(nets, Mapping) and any(str(k).lower() != "none" for k in nets):
+    if "NetworkSettings" in record and record["NetworkSettings"] is not None:
+        net_settings = record["NetworkSettings"]
+        if not isinstance(net_settings, Mapping):
             raise OciIsolationError(
-                f"Non-isolated NetworkSettings.Networks forbidden: {list(nets)}"
+                "Malformed container NetworkSettings must be an object, "
+                f"got {type(net_settings).__name__}"
             )
+        if "Networks" in net_settings and net_settings["Networks"] is not None:
+            nets = net_settings["Networks"]
+            if not isinstance(nets, Mapping):
+                raise OciIsolationError(
+                    "Malformed NetworkSettings.Networks must be an object, "
+                    f"got {type(nets).__name__}"
+                )
+            if any(str(k).lower() != "none" for k in nets):
+                raise OciIsolationError(
+                    f"Non-isolated NetworkSettings.Networks forbidden: {list(nets)}"
+                )
 
     raw_cap_drop = host_cfg.get("CapDrop")
     if not isinstance(raw_cap_drop, list):
@@ -916,6 +1117,7 @@ class OciEngine:
             container_id=container_id,
             expected_quota_mb=spec.output_quota_mb,
             expected_user=f"{spec.uid}:{spec.gid}",
+            expected_seccomp_path=self.seccomp_path,
         )
 
     def run(

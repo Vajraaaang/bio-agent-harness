@@ -27,7 +27,7 @@ MANIFEST_PATH = Path(__file__).resolve().parent / "calibration" / "manifests.jso
 PINNED_CALIBRATOR_PUBLIC_KEYS: dict[str, str] = {
     "devharness-ci-calibrator-v2": (
         "-----BEGIN PUBLIC KEY-----\n"
-        "MCowBQYDK2VwAyEASY6uxj1Qon1ZZIfv7VsD+LVD4TFD+PvKzbgmM9EBdMI=\n"
+        "MCowBQYDK2VwAyEA5yeZhDLMAFDfoa/iSzuKkSfwnr3edNPmzn89CJLgRaQ=\n"
         "-----END PUBLIC KEY-----\n"
     ),
 }

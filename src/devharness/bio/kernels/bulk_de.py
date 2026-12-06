@@ -321,6 +321,7 @@ def run_bulk_de(
     control_genes: Sequence[str] | None = None,
     fdr: float = 0.05,
     use_pydeseq2: bool = False,
+    count_1_verified: bool | None = None,
 ) -> dict[str, Any]:
     """Run audited bulk DE on counts, tximport expected counts, or continuous data."""
     arr = np.asarray(counts, dtype=float)
@@ -376,10 +377,27 @@ def run_bulk_de(
             "rows": rows,
         }
 
+    if measurement_class not in (
+        "raw_integer_counts",
+        "length_scaled_expected_counts",
+        "ambient_adjusted_counts",
+    ):
+        raise ValueError(f"Unsupported measurement_class: {measurement_class!r}")
     if np.any(arr < 0):
         raise ValueError("Count models require nonnegative counts")
+    if count_1_verified is False:
+        raise ValueError("Count models require COUNT-1 verified inputs")
     if measurement_class == "raw_integer_counts" and np.any(arr != np.floor(arr)):
         raise ValueError("raw_integer_counts requires exact nonnegative integers (COUNT-1)")
+    if measurement_class == "length_scaled_expected_counts" and effective_lengths is None:
+        raise ValueError("length_scaled_expected_counts requires effective_lengths (COUNT-1)")
+    if measurement_class == "ambient_adjusted_counts" and (
+        count_1_verified is not True or np.any(arr != np.floor(arr))
+    ):
+        raise ValueError(
+            "ambient_adjusted_counts requires COUNT-1 verification and exact nonnegative "
+            "integer counts before negative-binomial count modeling"
+        )
     res = _nb_de_matrix(
         arr,
         gene_ids,

@@ -388,3 +388,204 @@ def test_p1_4_all_10_literature_pii_payloads_fail_closed_and_p1_9_relative_paths
                 assert "TP53+mRNA+pre-mRNA+MRNIP+mRNA-seq" in seen_urls[0]
         finally:
             ctrl.close()
+
+
+def test_p1_a_all_25_pii_egress_bypasses_dict_keys_sha256_and_filenames() -> None:
+    """Close all 25 Stage 2 PII egress bypasses, dict-key scrubbing, d00 SHA-256, sample_counts."""
+    from unittest.mock import patch
+
+    import numpy as np
+
+    with tempfile.TemporaryDirectory(prefix="dh_p1a_25_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        sub = ws / "data" / "sub"
+        sub.mkdir(parents=True)
+        rng = np.random.default_rng(101)
+        counts = rng.negative_binomial(10.0, 10.0 / 90.0, size=(20, 6))
+        df_c = pd.DataFrame(counts, columns=[f"S{i}" for i in range(6)])
+        df_c.insert(0, "feature_id", [f"G{i:03d}" for i in range(20)])
+        df_c.to_csv(sub / "sample_counts.csv", index=False)
+        pd.DataFrame(
+            {
+                "donor_id": ["CLINIC_ALPHA_9911", "SUBJ_PRIV_42", "d00", "d01", "d02", "d03"],
+                "arm": ["ctrl"] * 3 + ["stim"] * 3,
+                "batch": ["B1", "B2"] * 3,
+            }
+        ).to_csv(sub / "meta.csv", index=False)
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            ctrl.call_tool("session_open", {"session_id": "s1", "title": "P1A25"})
+            ctrl.call_tool(
+                "design_audit",
+                {
+                    "metadata_path": "data/sub/meta.csv",
+                    "formula": "~ arm + batch",
+                    "target_column": "arm",
+                },
+            )
+
+            # Benign relative filename sample_counts.csv MUST NOT be clobbered
+            intake = json.loads(
+                ctrl.call_tool(
+                    "intake_inspect",
+                    {"session_id": "s1", "path": "data/sub/sample_counts.csv"},
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert intake["ok"] is True
+            assert intake["path"] == "data/sub/sample_counts.csv"
+
+            # Short hex donor ID "d00" MUST NOT corrupt 64-hex plan_sha256
+            ctrl.call_tool(
+                "aim_propose",
+                {
+                    "session_id": "s1",
+                    "aim_id": "a_hex",
+                    "kind": "bulk_de",
+                    "question": "Hex digest test",
+                    "estimand": "log2FC",
+                    "claim_type": "differential_expression",
+                },
+            )
+            frozen = json.loads(
+                ctrl.call_tool(
+                    "plan_freeze",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a_hex",
+                        "kernel_id": "bulk_de",
+                        "purpose": "confirmatory",
+                        "parameters": {
+                            "expression": "data/sub/sample_counts.csv",
+                            "metadata": "data/sub/meta.csv",
+                            "formula": "~ arm + batch",
+                            "target_term": "arm",
+                        },
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert frozen["ok"] is True
+            assert len(frozen["plan_sha256"]) == 64
+            assert all(ch in "0123456789abcdef" for ch in frozen["plan_sha256"])
+            digest_with_d00 = "055c3fd00762" + "a" * 52
+            assert (
+                scrub_sensitive_text(
+                    digest_with_d00, workspace=ws, private_identifiers=["d00", "CLINIC_ALPHA_9911"]
+                )
+                == digest_with_d00
+            )
+
+            # Direct scrub_sensitive_text on nested/encoded PII & space-delimited labels
+            for enc_raw, canary in (
+                ("%2522patient_id%2522%253A%2520%2522CANARY-9911%2522", "CANARY-9911"),
+                ("patient_id%2520%253D%2520CANARY-9911", "CANARY-9911"),
+                ("patient%5Fid%3DCANARY-9911", "CANARY-9911"),
+                ("CLINIC%5FALPHA%5F9911", "CLINIC_ALPHA_9911"),
+                ("TP53 donor id=SECRET_X99", "SECRET_X99"),
+                ("patient id=PT_8821", "PT_8821"),
+                ("subject id: SUBJ_42", "SUBJ_42"),
+                ("sample id=SMP_77", "SMP_77"),
+            ):
+                scrubbed = scrub_sensitive_text(
+                    enc_raw,
+                    workspace=ws,
+                    private_identifiers=["CLINIC_ALPHA_9911", "SUBJ_PRIV_42", "d00"],
+                )
+                assert canary not in scrubbed, (enc_raw, scrubbed)
+
+            # MCP _scrub_value MUST scrub dict keys as well as values
+            scrubbed_dict = ctrl._scrub_value(
+                {
+                    "DONOR_KEY_SECRET_99": "patient_id=CANARY-9911",
+                    "clinic_alpha_9911": {"patient_id=INNER-77": "ok"},
+                    "donor_count": 6,
+                }
+            )
+            serialized_dict = json.dumps(scrubbed_dict)
+            for secret_tok in (
+                "DONOR_KEY_SECRET_99",
+                "CANARY-9911",
+                "clinic_alpha_9911",
+                "INNER-77",
+            ):
+                assert secret_tok not in serialized_dict
+            assert scrubbed_dict["donor_count"] == 6
+
+            # All 25+ PII egress vectors MUST fail closed with 0 outbound HTTP calls
+            seen_urls: list[str] = []
+
+            class _FakeResp:
+                status_code = 200
+                content = b'{"resultList":{"result":[]}}'
+
+            def _fake_get(_self: Any, url: str, **_kw: Any) -> _FakeResp:
+                seen_urls.append(url)
+                return _FakeResp()
+
+            vectors_25 = [
+                "clinic_alpha_9911",
+                "subj_priv_42",
+                '{"patient_id": ["CANARY-9911"]}',
+                '{"mrn_id": ["9911-SECRET"]}',
+                '{"dob": ["1985-04-12"]}',
+                '{"patient": {"id": "CANARY-9911"}}',
+                "patient_id+CANARY-9911",
+                "MRN+9911-SECRET",
+                "patient_id+=+CANARY-9911",
+                "patient_id+%3D+CANARY-9911",
+                "dob+1985-04-12",
+                "patient_id\uff1dCANARY-9911",
+                "patient_id\uff1aCANARY-9911",
+                "dob\uff1d1985-04-12",
+                "pat\u200bient_id=CANARY-9911",
+                'patient_id="\nCANARY-9911"',
+                "patient_id%3D%22%0ACANARY-9911%22",
+                'sample_id="' + ("A" * 70) + ' CANARY-9911"',
+                "patient_id%25%253DCANARY-9911",
+                "subject 9911-SECRET",
+                "donor 9911-SECRET",
+                "date_of_birth=1985-04-12",
+                f"{ws}/my clinic/secret patient cohort.csv",
+                "~alice/secret_cohort.csv",
+                "donor id=SECRET_X99",
+                "patient id=PT_8821",
+                "subject id: SUBJ_42",
+                "sample id=SMP_77",
+                "donor%20id%3DSECRET_X99",
+            ]
+            with patch("httpx.Client.get", new=_fake_get):
+                for vec in vectors_25:
+                    resp = json.loads(
+                        ctrl.call_tool("literature_search", {"session_id": "s1", "query": vec})[
+                            0
+                        ].text  # type: ignore[union-attr]
+                    )
+                    assert resp["ok"] is False, f"Vector should have failed closed: {vec!r}"
+                assert seen_urls == [], f"Unexpected outbound HTTP calls: {seen_urls}"
+
+                # Mixed queries strip canaries cleanly while preserving gene symbol
+                for mixed_q, forbidden in (
+                    ("TP53 clinic_alpha_9911", "clinic_alpha_9911"),
+                    ("TP53 donor%20id%3DSECRET_X99", "SECRET_X99"),
+                ):
+                    r_mix = json.loads(
+                        ctrl.call_tool("literature_search", {"session_id": "s1", "query": mixed_q})[
+                            0
+                        ].text  # type: ignore[union-attr]
+                    )
+                    assert r_mix["ok"] is True
+                    assert forbidden.lower() not in seen_urls[-1].lower()
+                    assert "query=TP53&" in seen_urls[-1]
+
+                # Biological allowlist remains intact
+                r_bio = json.loads(
+                    ctrl.call_tool(
+                        "literature_search",
+                        {"session_id": "s1", "query": "TP53 mRNA pre-mRNA MRNIP"},
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert r_bio["ok"] is True
+                assert "TP53+mRNA+pre-mRNA+MRNIP" in seen_urls[-1]
+        finally:
+            ctrl.close()
