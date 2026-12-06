@@ -14,6 +14,7 @@ import pytest
 
 from devharness.custody.canonical import (
     canonical_json_bytes,
+    canonical_json_str,
     parse_strict_json,
     sha256_json,
     utc_now,
@@ -232,43 +233,138 @@ def test_ledger_immutability_triggers_and_epistemic_invalidation() -> None:
             definition={},
         )
         # Insert real DB-backed plan, Ed25519 approval, completed run, and PASS critic review
-        p1_sha = sha256_json({})
+        p1_body = {
+            "plan_id": "p1",
+            "session_id": "s1",
+            "aim_id": "aim1",
+            "branch_id": "s1:main",
+            "purpose": "confirmatory",
+            "execution_lane": "tier1_curated",
+            "kernel_id": "bulk_de",
+            "design_regime": "two_arm_independent_counts",
+        }
+        p1_sha = sha256_json(p1_body)
+        r1_receipt = {
+            "schema_version": "devharness.receipt/2",
+            "run_id": "r1",
+            "plan_id": "p1",
+            "session_id": "s1",
+            "aim_id": "aim1",
+            "execution_lane": "tier1_curated",
+            "kernel_id": "bulk_de",
+            "status": "completed",
+            "calibration_status": "calibrated_L2",
+            "evidence_tier": "L2",
+            "clinical_release_allowed": False,
+        }
+        r1_sha = sha256_json(r1_receipt)
+        rev1_report = {
+            "review_id": "rev1",
+            "verdict": "PASS",
+            "claim_tier": "L2",
+            "holds": [],
+            "clinical_release_allowed": False,
+        }
+        rev1_sha = sha256_json(rev1_report)
         with ledger.transaction() as c:
             c.execute(
                 "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
                 "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
                 "clinical_release_allowed, created_at) VALUES "
                 "('p1', 's1', 'aim1', 's1:main', 'confirmatory', 'tier1_curated', 'bulk_de', "
-                "'calibrated_L2', '{}', ?, 0, 'now')",
-                (p1_sha,),
+                "'calibrated_L2', ?, ?, 0, 'now')",
+                (canonical_json_str(p1_body), p1_sha),
+            )
+            ledger.append_event(
+                c,
+                session_id="s1",
+                kind="plan_frozen",
+                payload={
+                    "plan_id": "p1",
+                    "plan_sha256": p1_sha,
+                    "kernel_id": "bulk_de",
+                    "aim_id": "aim1",
+                    "purpose": "confirmatory",
+                    "calibration_status": "calibrated_L2",
+                },
+            )
+            a1_seq, _ = ledger.append_event(
+                c,
+                session_id="s1",
+                kind="approval_verified",
+                payload={
+                    "approval_id": "a1",
+                    "plan_id": "p1",
+                    "plan_sha256": p1_sha,
+                    "role": "author",
+                    "signer_id": "alice",
+                },
             )
             c.execute(
                 "INSERT INTO approvals (approval_id, plan_id, plan_sha256, role, key_id, "
                 "signer_id, public_key_sha256, nonce, approval_sha256, signature, payload_json, "
                 "verified_at, event_seq) VALUES ('a1', 'p1', ?, 'author', 'k1', 'alice', ?, "
-                "'nonce-1', ?, 'sig1', '{}', 'now', 1)",
-                (p1_sha, "f" * 64, "1" * 64),
+                "'nonce-1', ?, 'sig1', '{}', 'now', ?)",
+                (p1_sha, "f" * 64, "1" * 64, a1_seq),
+            )
+            a2_seq, _ = ledger.append_event(
+                c,
+                session_id="s1",
+                kind="approval_verified",
+                payload={
+                    "approval_id": "a2",
+                    "plan_id": "p1",
+                    "plan_sha256": p1_sha,
+                    "role": "reviewer",
+                    "signer_id": "bob",
+                },
             )
             c.execute(
                 "INSERT INTO approvals (approval_id, plan_id, plan_sha256, role, key_id, "
                 "signer_id, public_key_sha256, nonce, approval_sha256, signature, payload_json, "
                 "verified_at, event_seq) VALUES ('a2', 'p1', ?, 'reviewer', 'k2', 'bob', ?, "
-                "'nonce-2', ?, 'sig2', '{}', 'now', 1)",
-                (p1_sha, "2" * 64, "3" * 64),
+                "'nonce-2', ?, 'sig2', '{}', 'now', ?)",
+                (p1_sha, "2" * 64, "3" * 64, a2_seq),
             )
             c.execute(
                 "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
                 "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
                 "clinical_release_allowed, created_at, updated_at) VALUES "
-                "('r1', 's1', 'p1', ?, 'completed', 'tier1_python', '[]', '{}', ?, 'L2', "
+                "('r1', 's1', 'p1', ?, 'completed', 'tier1_python', '[]', ?, ?, 'L2', "
                 "0, 'now', 'now')",
-                (p1_sha, "c" * 64),
+                (p1_sha, canonical_json_str(r1_receipt), r1_sha),
+            )
+            ledger.append_event(
+                c,
+                session_id="s1",
+                kind="run_completed",
+                payload={
+                    "run_id": "r1",
+                    "plan_id": "p1",
+                    "plan_sha256": p1_sha,
+                    "receipt_sha256": r1_sha,
+                    "status": "completed",
+                    "evidence_tier": "L2",
+                },
             )
             c.execute(
                 "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
                 "claim_tier, stale, report_json, report_sha256, created_at) VALUES "
-                "('rev1', 's1', 'aim1', 'r1', 'PASS', 'L2', 0, '{}', ?, 'now')",
-                ("d" * 64,),
+                "('rev1', 's1', 'aim1', 'r1', 'PASS', 'L2', 0, ?, ?, 'now')",
+                (canonical_json_str(rev1_report), rev1_sha),
+            )
+            ledger.append_event(
+                c,
+                session_id="s1",
+                kind="critic_reviewed",
+                payload={
+                    "review_id": "rev1",
+                    "aim_id": "aim1",
+                    "run_id": "r1",
+                    "verdict": "PASS",
+                    "claim_tier": "L2",
+                    "report_sha256": rev1_sha,
+                },
             )
             add_dependency_edge(
                 c,
@@ -279,6 +375,7 @@ def test_ledger_immutability_triggers_and_epistemic_invalidation() -> None:
                 target_id="aim1",
                 edge_use="compute",
             )
+        assert ledger.verify_chain()[0] is True
         transition_aim(ledger, session_id="s1", aim_id="aim1", target_state="E1")
         transition_aim(ledger, session_id="s1", aim_id="aim1", target_state="E2")
         transition_aim(ledger, session_id="s1", aim_id="aim1", target_state="E5", plan_id="p1")
@@ -565,3 +662,551 @@ def test_epistemic_skip_and_l2_l3_gate_rejections() -> None:
                 review_id="rev_l1",
                 requested_tier="L2",
             )
+
+
+def _seed_chained_custody_db(db_path: Path) -> CustodyLedger:
+    """Create a valid, chained ledger containing confirmatory/exploratory plans, runs, reviews."""
+    ledger = CustodyLedger(db_path, workspace_mode="public_only")
+    ledger.create_session(session_id="s1", title="Audit", workspace_mode="public_only")
+    propose_aim(
+        ledger,
+        session_id="s1",
+        branch_id="s1:main",
+        aim_id="a1",
+        kind="bulk_de",
+        question="Primary aim",
+        estimand="log2FC",
+        claim_type="differential_expression",
+        definition={},
+    )
+    p_conf = {
+        "plan_id": "p_conf",
+        "session_id": "s1",
+        "aim_id": "a1",
+        "branch_id": "s1:main",
+        "purpose": "confirmatory",
+        "execution_lane": "tier1_curated",
+        "kernel_id": "bulk_de",
+        "design_regime": "two_arm_independent_counts",
+    }
+    p_conf_sha = sha256_json(p_conf)
+    p_exp = {
+        "plan_id": "p_exp",
+        "session_id": "s1",
+        "aim_id": None,
+        "branch_id": "s1:main",
+        "purpose": "exploratory",
+        "execution_lane": "tier1_curated",
+        "kernel_id": "bulk_de",
+        "design_regime": "uncalibrated_exploratory",
+    }
+    p_exp_sha = sha256_json(p_exp)
+    r_conf_rec = {
+        "schema_version": "devharness.receipt/2",
+        "run_id": "r_conf",
+        "plan_id": "p_conf",
+        "session_id": "s1",
+        "aim_id": "a1",
+        "status": "completed",
+        "calibration_status": "calibrated_L2",
+        "evidence_tier": "L2",
+        "clinical_release_allowed": False,
+    }
+    r_conf_sha = sha256_json(r_conf_rec)
+    r_abst_rec = {
+        "schema_version": "devharness.receipt/2",
+        "run_id": "r_abst",
+        "plan_id": "p_exp",
+        "session_id": "s1",
+        "aim_id": None,
+        "status": "abstained",
+        "calibration_status": "uncalibrated_L1",
+        "evidence_tier": "none",
+        "clinical_release_allowed": False,
+    }
+    r_abst_sha = sha256_json(r_abst_rec)
+    rev_veto = {
+        "review_id": "rev_veto",
+        "verdict": "VETO",
+        "claim_tier": "none",
+        "holds": ["L3_external_cohort_must_use_independent_expression_input"],
+        "clinical_release_allowed": False,
+    }
+    rev_veto_sha = sha256_json(rev_veto)
+
+    with ledger.transaction() as c:
+        c.execute(
+            "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
+            "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
+            "clinical_release_allowed, created_at) VALUES "
+            "('p_conf', 's1', 'a1', 's1:main', 'confirmatory', 'tier1_curated', 'bulk_de', "
+            "'calibrated_L2', ?, ?, 0, 'now')",
+            (canonical_json_str(p_conf), p_conf_sha),
+        )
+        ledger.append_event(
+            c,
+            session_id="s1",
+            kind="plan_frozen",
+            payload={
+                "plan_id": "p_conf",
+                "plan_sha256": p_conf_sha,
+                "kernel_id": "bulk_de",
+                "aim_id": "a1",
+                "purpose": "confirmatory",
+                "calibration_status": "calibrated_L2",
+            },
+        )
+        c.execute(
+            "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
+            "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
+            "clinical_release_allowed, created_at) VALUES "
+            "('p_exp', 's1', NULL, 's1:main', 'exploratory', 'tier1_curated', 'bulk_de', "
+            "'uncalibrated_L1', ?, ?, 0, 'now')",
+            (canonical_json_str(p_exp), p_exp_sha),
+        )
+        ledger.append_event(
+            c,
+            session_id="s1",
+            kind="plan_auto_recorded",
+            payload={
+                "plan_id": "p_exp",
+                "plan_sha256": p_exp_sha,
+                "aim_id": None,
+                "purpose": "exploratory",
+                "calibration_status": "uncalibrated_L1",
+            },
+        )
+        c.execute(
+            "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
+            "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
+            "clinical_release_allowed, created_at, updated_at) VALUES "
+            "('r_conf', 's1', 'p_conf', ?, 'completed', 'tier1_python', '[]', ?, ?, 'L2', "
+            "0, 'now', 'now')",
+            (p_conf_sha, canonical_json_str(r_conf_rec), r_conf_sha),
+        )
+        ledger.append_event(
+            c,
+            session_id="s1",
+            kind="run_completed",
+            payload={
+                "run_id": "r_conf",
+                "plan_id": "p_conf",
+                "plan_sha256": p_conf_sha,
+                "receipt_sha256": r_conf_sha,
+                "status": "completed",
+                "evidence_tier": "L2",
+            },
+        )
+        c.execute(
+            "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
+            "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
+            "clinical_release_allowed, created_at, updated_at) VALUES "
+            "('r_abst', 's1', 'p_exp', ?, 'failed', 'tier1_python', '[]', ?, ?, 'none', "
+            "0, 'now', 'now')",
+            (p_exp_sha, canonical_json_str(r_abst_rec), r_abst_sha),
+        )
+        ledger.append_event(
+            c,
+            session_id="s1",
+            kind="run_abstained",
+            payload={
+                "run_id": "r_abst",
+                "plan_id": "p_exp",
+                "plan_sha256": p_exp_sha,
+                "receipt_sha256": r_abst_sha,
+                "status": "abstained",
+                "evidence_tier": "none",
+            },
+        )
+        c.execute(
+            "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
+            "claim_tier, stale, report_json, report_sha256, created_at) VALUES "
+            "('rev_veto', 's1', 'a1', 'r_conf', 'VETO', 'none', 0, ?, ?, 'now')",
+            (canonical_json_str(rev_veto), rev_veto_sha),
+        )
+        ledger.append_event(
+            c,
+            session_id="s1",
+            kind="critic_reviewed",
+            payload={
+                "review_id": "rev_veto",
+                "aim_id": "a1",
+                "run_id": "r_conf",
+                "verdict": "VETO",
+                "claim_tier": "none",
+                "report_sha256": rev_veto_sha,
+            },
+        )
+    ok, _cnt, _head = ledger.verify_chain()
+    assert ok is True
+    return ledger
+
+
+def test_verify_chain_catches_all_four_offline_sqlite_tamper_vectors() -> None:
+    # 1. TAMPER-3: Offline critic_reviews VETO -> PASS/L3 with recomputed report_sha256
+    with tempfile.TemporaryDirectory(prefix="dh_t3_") as tmpdir:
+        db = Path(tmpdir).resolve() / "t3.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        forged_rep = {
+            "review_id": "rev_veto",
+            "verdict": "PASS",
+            "claim_tier": "L3",
+            "holds": [],
+            "clinical_release_allowed": False,
+        }
+        forged_sha = sha256_json(forged_rep)
+        conn = sqlite3.connect(db)
+        try:
+            trig_sql = str(
+                conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                    "AND name='critic_reviews_monotonic_stale'"
+                ).fetchone()[0]
+            )
+            with conn:
+                conn.execute("DROP TRIGGER critic_reviews_monotonic_stale")
+                conn.execute(
+                    "UPDATE critic_reviews SET verdict='PASS', claim_tier='L3', "
+                    "report_json=?, report_sha256=? WHERE review_id='rev_veto'",
+                    (canonical_json_str(forged_rep), forged_sha),
+                )
+                conn.execute(trig_sql)
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="disagrees with chained critic_reviewed event"):
+            ledger.verify_chain()
+
+    # 2. TAMPER-4: Offline runs evidence_tier='L3' + rewritten receipt_json & recomputed sha256
+    with tempfile.TemporaryDirectory(prefix="dh_t4_") as tmpdir:
+        db = Path(tmpdir).resolve() / "t4.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        conn = sqlite3.connect(db)
+        try:
+            trig_sql = str(
+                conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                    "AND name='runs_no_update_terminal'"
+                ).fetchone()[0]
+            )
+            raw_rec = parse_strict_json(
+                str(
+                    conn.execute("SELECT receipt_json FROM runs WHERE run_id='r_conf'").fetchone()[
+                        0
+                    ]
+                )
+            )
+            assert isinstance(raw_rec, dict)
+            raw_rec["evidence_tier"] = "L3"
+            forged_rec_sha = sha256_json(raw_rec)
+            with conn:
+                conn.execute("DROP TRIGGER runs_no_update_terminal")
+                conn.execute(
+                    "UPDATE runs SET evidence_tier='L3', receipt_json=?, receipt_sha256=? "
+                    "WHERE run_id='r_conf'",
+                    (canonical_json_str(raw_rec), forged_rec_sha),
+                )
+                conn.execute(trig_sql)
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="disagrees with chained run_completed event"):
+            ledger.verify_chain()
+
+    # 3. TAMPER-5: Offline plans exploratory -> confirmatory (both column-only and full rewrite)
+    with tempfile.TemporaryDirectory(prefix="dh_t5a_") as tmpdir:
+        db = Path(tmpdir).resolve() / "t5a.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        conn = sqlite3.connect(db)
+        try:
+            trig_sql = str(
+                conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='plans_no_update'"
+                ).fetchone()[0]
+            )
+            with conn:
+                conn.execute("DROP TRIGGER plans_no_update")
+                conn.execute(
+                    "UPDATE plans SET purpose='confirmatory', calibration_status='calibrated_L2', "
+                    "aim_id='a1' WHERE plan_id='p_exp'"
+                )
+                conn.execute(trig_sql)
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="Plan columns disagree with plan_json"):
+            ledger.verify_chain()
+
+    with tempfile.TemporaryDirectory(prefix="dh_t5b_") as tmpdir:
+        db = Path(tmpdir).resolve() / "t5b.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        forged_plan = {
+            "plan_id": "p_exp",
+            "session_id": "s1",
+            "aim_id": "a1",
+            "branch_id": "s1:main",
+            "purpose": "confirmatory",
+            "execution_lane": "tier1_curated",
+            "kernel_id": "bulk_de",
+            "design_regime": "two_arm_independent_counts",
+        }
+        forged_plan_sha = sha256_json(forged_plan)
+        conn = sqlite3.connect(db)
+        try:
+            trig_sql = str(
+                conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='plans_no_update'"
+                ).fetchone()[0]
+            )
+            with conn:
+                conn.execute("DROP TRIGGER plans_no_update")
+                conn.execute(
+                    "UPDATE plans SET purpose='confirmatory', calibration_status='calibrated_L2', "
+                    "aim_id='a1', plan_json=?, plan_sha256=? WHERE plan_id='p_exp'",
+                    (canonical_json_str(forged_plan), forged_plan_sha),
+                )
+                conn.execute(trig_sql)
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="Confirmatory plan missing chained plan_frozen event"):
+            ledger.verify_chain()
+
+    # 4. TAMPER-6: Forged trigger bodies (no-op SELECT 1 and comment-masked RAISE)
+    for forged_trigger in (
+        "CREATE TRIGGER events_no_delete BEFORE DELETE ON events BEGIN SELECT 1; END",
+        "CREATE TRIGGER events_no_delete BEFORE DELETE ON events "
+        "BEGIN /* SELECT RAISE(ABORT, 'append-only ledger'); */ SELECT 1; END",
+    ):
+        with tempfile.TemporaryDirectory(prefix="dh_t6_") as tmpdir:
+            db = Path(tmpdir).resolve() / "t6.sqlite3"
+            ledger = _seed_chained_custody_db(db)
+            conn = sqlite3.connect(db)
+            try:
+                with conn:
+                    conn.execute("DROP TRIGGER events_no_delete")
+                    conn.execute(forged_trigger)
+            finally:
+                conn.close()
+            with pytest.raises(ValueError, match="Tampered custody immutability trigger SQL"):
+                ledger.verify_chain()
+
+    # 5. Additional custody tampering checks: frozen calibration_status, un-invalidation,
+    # and unchained critic_reviews/runs/plans row injection.
+    with tempfile.TemporaryDirectory(prefix="dh_t_extra_") as tmpdir:
+        db = Path(tmpdir).resolve() / "extra.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        propagate_invalidation(
+            ledger,
+            session_id="s1",
+            seeds=[("critic_review", "rev_veto", "claim")],
+            reason="mark stale",
+        )
+        assert ledger.verify_chain()[0] is True
+        conn = sqlite3.connect(db)
+        try:
+            trig_sql = str(
+                conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                    "AND name='critic_reviews_monotonic_stale'"
+                ).fetchone()[0]
+            )
+            with conn:
+                conn.execute("DROP TRIGGER critic_reviews_monotonic_stale")
+                conn.execute("UPDATE critic_reviews SET stale = 0 WHERE review_id = 'rev_veto'")
+                conn.execute(trig_sql)
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="stale flag tampered"):
+            ledger.verify_chain()
+
+    with tempfile.TemporaryDirectory(prefix="dh_t_cal_") as tmpdir:
+        db = Path(tmpdir).resolve() / "cal.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        conn = sqlite3.connect(db)
+        try:
+            trig_sql = str(
+                conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='plans_no_update'"
+                ).fetchone()[0]
+            )
+            with conn:
+                conn.execute("DROP TRIGGER plans_no_update")
+                conn.execute(
+                    "UPDATE plans SET calibration_status = 'uncalibrated_L1' "
+                    "WHERE plan_id = 'p_conf'"
+                )
+                conn.execute(trig_sql)
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="calibration_status disagrees with chained event"):
+            ledger.verify_chain()
+
+    with tempfile.TemporaryDirectory(prefix="dh_t_orphan_") as tmpdir:
+        db = Path(tmpdir).resolve() / "orphan.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        rogue_rep = {
+            "review_id": "rev_rogue",
+            "verdict": "PASS",
+            "claim_tier": "L3",
+            "holds": [],
+            "clinical_release_allowed": False,
+        }
+        conn = sqlite3.connect(db)
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
+                    "claim_tier, stale, report_json, report_sha256, created_at) VALUES "
+                    "('rev_rogue', 's1', 'a1', 'r_conf', 'PASS', 'L3', 0, ?, ?, 'now')",
+                    (canonical_json_str(rogue_rep), sha256_json(rogue_rep)),
+                )
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="missing chained critic_reviewed event"):
+            ledger.verify_chain()
+
+
+def test_workspace_policy_blocks_daemon_dir_symlink_and_missing_ledger_meta_conflict() -> None:
+    # P1-2: Symlinked .devharness-daemon directory must fail closed in load_workspace_policy
+    with tempfile.TemporaryDirectory(prefix="dh_pol_sym_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        ws = base / "ws"
+        init_workspace_policy(ws, "public_only")
+        evil_dir = base / "evil_daemon_dir"
+        evil_dir.mkdir(mode=0o700)
+        CustodyLedger(evil_dir / "devharness.sqlite3", workspace_mode="public_only")
+        os.symlink(evil_dir, ws / ".devharness-daemon")
+        assert (ws / ".devharness-daemon").is_symlink()
+        assert not (ws / ".devharness-daemon" / "devharness.sqlite3").is_symlink()
+        with pytest.raises(WorkspacePolicyError, match="symlink"):
+            load_workspace_policy(ws)
+
+    # Dangling .devharness-daemon symlink and symlinked -wal sidecar also fail closed
+    with tempfile.TemporaryDirectory(prefix="dh_pol_dangling_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        ws = base / "ws"
+        init_workspace_policy(ws, "public_only")
+        os.symlink(base / "does_not_exist", ws / ".devharness-daemon")
+        with pytest.raises(WorkspacePolicyError, match="symlink"):
+            load_workspace_policy(ws)
+
+    with tempfile.TemporaryDirectory(prefix="dh_pol_wal_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        ws = base / "ws"
+        init_workspace_policy(ws, "public_only")
+        CustodyLedger(
+            ws / ".devharness-daemon" / "devharness.sqlite3", workspace_mode="public_only"
+        )
+        wal_path = ws / ".devharness-daemon" / "devharness.sqlite3-wal"
+        if wal_path.exists():
+            wal_path.unlink()
+        outside_wal = base / "outside.wal"
+        outside_wal.write_bytes(b"")
+        os.symlink(outside_wal, wal_path)
+        with pytest.raises(WorkspacePolicyError, match="symlink"):
+            load_workspace_policy(ws)
+
+    # P2-1: Missing ledger_meta table must NOT skip sessions.workspace_mode cross-check
+    with tempfile.TemporaryDirectory(prefix="dh_pol_nometa_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        daemon_dir = ws / ".devharness-daemon"
+        daemon_dir.mkdir(mode=0o700)
+        db = daemon_dir / "devharness.sqlite3"
+        conn = sqlite3.connect(db)
+        try:
+            with conn:
+                conn.execute(
+                    "CREATE TABLE sessions ("
+                    "session_id TEXT PRIMARY KEY, title TEXT NOT NULL, "
+                    "workspace_mode TEXT NOT NULL)"
+                )
+                conn.execute(
+                    "INSERT INTO sessions VALUES ('s_priv', 'Clinical', 'private_offline')"
+                )
+        finally:
+            conn.close()
+        os.chmod(db, 0o600)
+        with pytest.raises(WorkspacePolicyError, match="recorded session mode"):
+            load_workspace_policy(ws)
+
+
+def test_propagate_invalidation_preserves_e_abstain_state() -> None:
+    with tempfile.TemporaryDirectory(prefix="dh_abstain_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        ledger = CustodyLedger(
+            ws / ".devharness-daemon" / "devharness.sqlite3", workspace_mode="public_only"
+        )
+        ledger.create_session(session_id="s1", title="Abstain", workspace_mode="public_only")
+        propose_aim(
+            ledger,
+            session_id="s1",
+            branch_id="s1:main",
+            aim_id="aim_abstain",
+            kind="bulk_de",
+            question="Confounded comparison",
+            estimand="log2FC",
+            claim_type="differential_expression",
+            definition={},
+        )
+        transition_aim(
+            ledger,
+            session_id="s1",
+            aim_id="aim_abstain",
+            target_state="E_ABSTAIN",
+            outcome=calibrated_abstention(
+                reason_code="CONFOUNDED_DESIGN",
+                explanation="batch confounded with arm",
+                blocking_gates=["design_rank"],
+            ),
+            reason="confounded",
+        )
+        with ledger.transaction() as c:
+            add_dependency_edge(
+                c,
+                session_id="s1",
+                source_kind="literature",
+                source_id="pmid_12345",
+                target_kind="aim",
+                target_id="aim_abstain",
+                edge_use="claim",
+            )
+            add_dependency_edge(
+                c,
+                session_id="s1",
+                source_kind="artifact",
+                source_id="art_1",
+                target_kind="aim",
+                target_id="aim_abstain",
+                edge_use="compute",
+            )
+
+        propagate_invalidation(
+            ledger,
+            session_id="s1",
+            seeds=[("literature", "pmid_12345", "claim")],
+            reason="retracted paper",
+        )
+        with ledger.transaction() as c:
+            row_after_claim = c.execute(
+                "SELECT epistemic_state, claim_tier, disposition FROM aims "
+                "WHERE session_id = 's1' AND aim_id = 'aim_abstain'"
+            ).fetchone()
+        assert row_after_claim is not None
+        assert str(row_after_claim["epistemic_state"]) == "E_ABSTAIN"
+        assert str(row_after_claim["claim_tier"]) == "none"
+        assert str(row_after_claim["disposition"]) == "abstained"
+
+        propagate_invalidation(
+            ledger,
+            session_id="s1",
+            seeds=[("artifact", "art_1", "compute")],
+            reason="upstream artifact changed",
+        )
+        with ledger.transaction() as c:
+            row_after_compute = c.execute(
+                "SELECT epistemic_state, claim_tier, disposition FROM aims "
+                "WHERE session_id = 's1' AND aim_id = 'aim_abstain'"
+            ).fetchone()
+        assert row_after_compute is not None
+        assert str(row_after_compute["epistemic_state"]) == "E_ABSTAIN"
+        assert str(row_after_compute["claim_tier"]) == "none"
+        assert str(row_after_compute["disposition"]) == "abstained"

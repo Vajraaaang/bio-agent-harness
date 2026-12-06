@@ -7,8 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
-from scipy.special import gammaln
-from scipy.stats import chi2, f
+from scipy.stats import f
 
 
 def _solve_system(matrix: np.ndarray, rhs: np.ndarray) -> np.ndarray:
@@ -244,7 +243,7 @@ class DenseDesign:
 
 
 class NBIRLSBatch:
-    """Batched NB IRLS result providing per-gene Wald/F tests."""
+    """Batched NB IRLS result providing per-gene F tests."""
 
     def __init__(
         self,
@@ -270,7 +269,7 @@ class NBIRLSBatch:
 
 
 class NBIRLSGeneResult:
-    """Single-gene wrapper exposing covariance, log-likelihood, and Wald/F tests."""
+    """Single-gene wrapper exposing covariance and F tests."""
 
     def __init__(self, batch: NBIRLSBatch, index: int) -> None:
         self.batch = batch
@@ -289,28 +288,7 @@ class NBIRLSGeneResult:
             dtype=float,
         )
 
-    def cov_params(self) -> np.ndarray:
-        return self.covariance
-
-    @cached_property
-    def llf(self) -> float:
-        batch = self.batch
-        gene = self.index
-        off = batch.offset[gene] if batch.offset.ndim == 2 else batch.offset
-        mu = np.exp(batch.design.predict(self.params[None, :])[0] + off)
-        counts, alpha = batch.counts[gene], float(batch.alpha[gene])
-        inverse = 1.0 / alpha
-        return float(
-            np.sum(
-                counts * np.log(alpha * mu)
-                - (counts + inverse) * np.log1p(alpha * mu)
-                + gammaln(counts + inverse)
-                - gammaln(inverse)
-                - gammaln(counts + 1.0)
-            )
-        )
-
-    def _contrast_test(self, contrast: Any, *, f_reference: bool) -> SimpleNamespace:
+    def f_test(self, contrast: Any) -> SimpleNamespace:
         matrix = np.atleast_2d(np.asarray(contrast, dtype=float))
         values = matrix @ self.params
         cov = matrix @ self.covariance @ matrix.T
@@ -330,24 +308,13 @@ class NBIRLSGeneResult:
                 pvalue=1.0,
             )
         score = float(values @ np.linalg.pinv(cov) @ values)
-        if f_reference:
-            stat = score / df_num
-            return SimpleNamespace(
-                statistic=stat,
-                df_num=df_num,
-                df_denom=self.df_resid,
-                pvalue=float(f.sf(stat, df_num, self.df_resid)),
-            )
+        stat = score / df_num
         return SimpleNamespace(
-            statistic=score, df_denom=df_num, pvalue=float(chi2.sf(score, df_num))
+            statistic=stat,
+            df_num=df_num,
+            df_denom=self.df_resid,
+            pvalue=float(f.sf(stat, df_num, self.df_resid)),
         )
-
-    def wald_test(self, contrast: Any, *, scalar: bool = True) -> SimpleNamespace:
-        _ = scalar
-        return self._contrast_test(contrast, f_reference=False)
-
-    def f_test(self, contrast: Any) -> SimpleNamespace:
-        return self._contrast_test(contrast, f_reference=True)
 
 
 def _irl_step(

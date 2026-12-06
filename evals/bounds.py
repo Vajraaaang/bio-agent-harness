@@ -46,4 +46,6 @@ class EvalScorecard(FrozenContract):
     passed_cases: int
     cases: tuple[EvalCaseResult, ...]
     real_cohorts_evaluated: tuple[str, ...] = ()
+    skipped_real_cohorts: tuple[str, ...] = ()
+    real_cohorts_verified: bool = False
     clinical_release_allowed: Literal[False] = False

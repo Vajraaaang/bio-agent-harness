@@ -37,6 +37,11 @@ FORBIDDEN_V1_TOKENS = (
     "vajraaaang.github.io/bio-agent-harness",
 )
 
+FORBIDDEN_STALE_CAPABILITY_TOKENS = (
+    "python/r",
+    "apptainer",
+)
+
 
 def test_docs_skills_parity_and_v2_accuracy() -> None:
     with tempfile.TemporaryDirectory(prefix="dh_docs_") as tmpdir:
@@ -105,6 +110,9 @@ def test_docs_skills_parity_and_v2_accuracy() -> None:
     for label, content in texts_to_audit:
         for bad in FORBIDDEN_V1_TOKENS:
             assert bad not in content, f"Stale V1 token {bad!r} found in {label}"
+        low_content = content.lower()
+        for stale in FORBIDDEN_STALE_CAPABILITY_TOKENS:
+            assert stale not in low_content, f"Stale capability drift {stale!r} found in {label}"
 
     # Verify Codex plugin paths referenced by .codex-plugin/plugin.json exist
     plugin_dir = REPO_ROOT / "integrations" / "codex" / "devharness"

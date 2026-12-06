@@ -14,7 +14,6 @@ dependencies = [
   "pandas>=2.2,<3",
   "pyarrow>=18,<24",
   "scipy>=1.13,<2",
-  "scikit-learn>=1.5,<2",
   "zarr>=3,<4",
   "h5py>=3.10,<4",
   "anndata>=0.12,<0.13",
@@ -61,7 +60,7 @@ include = ["devharness*"]
 [tool.ruff]
 target-version = "py313"
 line-length = 100
-src = ["src", "tests", "evals", "examples"]
+src = ["src", "tests", "evals", "examples", "integrations/codex/devharness/scripts"]
 
 [tool.ruff.lint]
 select = ["E", "F", "B", "I", "UP", "C90"]
@@ -72,7 +71,7 @@ max-complexity = 15
 [tool.mypy]
 python_version = "3.13"
 strict = true
-files = ["src/devharness", "tests", "evals", "examples"]
+files = ["src/devharness", "tests", "evals", "examples", "integrations/codex/devharness/scripts"]
 warn_unused_ignores = true
 
 [[tool.mypy.overrides]]
@@ -95,8 +94,6 @@ module = [
   "scipy.*",
   "shapely",
   "shapely.*",
-  "sklearn",
-  "sklearn.*",
   "zarr",
   "zarr.*",
 ]

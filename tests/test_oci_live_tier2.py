@@ -25,7 +25,7 @@ def _require_live_oci_engine() -> OciEngine:
     assert all(lock_checks.values())
     probes = probe_engines()
     if not any(p.ready for p in probes):
-        msg = "No ready OCI container engine (Docker/Podman/Apptainer) available on host"
+        msg = "No ready OCI container engine (Docker/Podman) available on host"
         if os.environ.get("DEVHARNESS_REQUIRE_LIVE_OCI") == "1":
             pytest.fail(msg)
         pytest.skip(f"[unverified — {msg}]")
@@ -127,7 +127,7 @@ def test_oci_live_outputs_enospc_quota() -> None:
 
 
 @pytest.mark.oci
-def test_oci_live_harvests_outputs_tempfile_threads_and_r_execution() -> None:
+def test_oci_live_harvests_outputs_tempfile_threads_and_python_execution() -> None:
     engine = _require_live_oci_engine()
     lock = load_images_lock()
     py_img = lock.images["python-science"]

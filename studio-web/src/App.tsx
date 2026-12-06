@@ -191,10 +191,35 @@ function StudioShell() {
     }
   }
 
+  function resetSessionState() {
+    setSelectedResultArtifactId("");
+    setSelectedEmbeddingArtifactId("");
+    setSelectedAimId("");
+    setSelectedRunId("");
+    setSelectedFeature(null);
+    setTableSearch("");
+    setTableOffset(0);
+    setPlanAimId("");
+    setPlanIdInput("");
+    setTransitionAimId("");
+    setTransitionReviewId("");
+    setTransitionReason("");
+    setApprovalsJson("[]");
+    setReviewAimId("");
+    setReviewRunId("");
+    setInspectedReceipt(null);
+    setWorkflowMessage(null);
+    setExportMessage(null);
+    setUploadMessage(null);
+    setAimMessage(null);
+  }
+
   async function handleLogout() {
     await logoutSession();
     setAuthenticated(false);
     setSelectedSessionId("");
+    resetSessionState();
+    setSessionMessage(null);
     qc.clear();
   }
 
@@ -237,9 +262,7 @@ function StudioShell() {
     try {
       const created = await createSession(newSessionId.trim(), newSessionTitle.trim() || undefined);
       setSelectedSessionId(created.session.session_id);
-      setSelectedResultArtifactId("");
-      setSelectedEmbeddingArtifactId("");
-      setInspectedReceipt(null);
+      resetSessionState();
       setSessionMessage(`Created session ${created.session.session_id}`);
       setNewSessionId("");
       setNewSessionTitle("");
@@ -491,9 +514,8 @@ function StudioShell() {
                   value={selectedSessionId}
                   onChange={(e) => {
                     setSelectedSessionId(e.target.value);
-                    setSelectedResultArtifactId("");
-                    setSelectedEmbeddingArtifactId("");
-                    setInspectedReceipt(null);
+                    resetSessionState();
+                    setSessionMessage(null);
                   }}
                   className="mt-1 rounded border border-slate-700 bg-slate-950 px-2 py-1 text-slate-100"
                 >

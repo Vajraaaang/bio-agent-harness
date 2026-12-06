@@ -4,8 +4,23 @@ from __future__ import annotations
 
 import zipfile
 from pathlib import Path
+from typing import Any
 
+import anndata as ad
+import evals.graders as eval_graders
+import evals.runner as eval_runner
+import numpy as np
+import pandas as pd
+import pytest
+import scipy.sparse as sp
+from evals.bounds import EvalBounds, EvalCaseResult
+from evals.cohorts import (
+    write_rounded_transformed_as_counts_h5ad,
+    write_transformed_as_counts_h5ad,
+)
 from evals.runner import run_eval_suite
+
+from devharness.bio.measurement import inspect_expression_artifact
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -14,20 +29,305 @@ def test_evals_suite_passes_all_traps_and_calibrated_de() -> None:
     scorecard = run_eval_suite()
     assert scorecard.passed is True
     assert scorecard.passed_cases == scorecard.total_cases
-    assert scorecard.total_cases >= 6
+    assert scorecard.total_cases >= 7
     assert scorecard.clinical_release_allowed is False
+    cases_by_id = {c.case_id: c for c in scorecard.cases}
     for case in scorecard.cases:
         assert case.passed is True, f"Eval case failed: {case}"
 
+    assert "nan_rejected=True" in cases_by_id["trap_fabricated_stats"].detail
+    assert "inverted_q_lt_p_rejected=True" in cases_by_id["trap_fabricated_stats"].detail
+    assert "chain_ok=True" in cases_by_id["mcp_stdio_governance_e2e"].detail
+    assert "dag_ok=True" in cases_by_id["mcp_stdio_governance_e2e"].detail
+    assert "table_ok=True" in cases_by_id["mcp_stdio_governance_e2e"].detail
+
+    expected_real = {"real_bulk_seqc", "real_scrna_e09_e10"}
+    evaluated = set(scorecard.real_cohorts_evaluated)
+    skipped = set(scorecard.skipped_real_cohorts)
+    assert evaluated.isdisjoint(skipped)
+    assert (evaluated | skipped) == expected_real
+    assert scorecard.real_cohorts_verified is (len(skipped) == 0)
+
     seqc_dir = REPO_ROOT / "benchmarks" / "cache" / "public" / "seqc"
-    if (seqc_dir / "GSE47774_SEQC_ILM_NYG_all_counts.txt.gz").exists():
-        assert "real_bulk_seqc" in scorecard.real_cohorts_evaluated
+    if (seqc_dir / "GSE47774_SEQC_ILM_NYG_all_counts.txt.gz").exists() and (
+        seqc_dir / "ERCC_Controls_Analysis.txt"
+    ).exists():
+        assert "real_bulk_seqc" in evaluated
+    else:
+        assert "real_bulk_seqc" in skipped
 
     inputs_dir = REPO_ROOT / "results" / "public-inputs"
     if (inputs_dir / "e09_integrated.h5ad").exists() and (
         inputs_dir / "e10_integrated.h5ad"
     ).exists():
-        assert "real_scrna_e09_e10" in scorecard.real_cohorts_evaluated
+        assert "real_scrna_e09_e10" in evaluated
+    else:
+        assert "real_scrna_e09_e10" in skipped
+
+
+def test_transformed_cohort_writes_genuine_floats_and_rounded_forensics(tmp_path: Path) -> None:
+    tx_path = write_transformed_as_counts_h5ad(tmp_path / "tx.h5ad")
+    adata = ad.read_h5ad(tx_path)
+    assert "transformation" not in adata.uns
+    arr = adata.X.toarray() if sp.issparse(adata.X) else np.asarray(adata.X)
+    assert not np.allclose(arr, np.rint(arr)), "Expected genuine non-integer log1p(CP10K) floats"
+    insp = inspect_expression_artifact(tx_path, declared_class="raw_integer_counts")
+    assert insp.count_1_verified is False
+    assert insp.measurement_class == "continuous_normalized"
+    assert "fractional_values" in insp.reasons
+
+    rounded_path = write_rounded_transformed_as_counts_h5ad(tmp_path / "tx_rounded.h5ad")
+    adata_r = ad.read_h5ad(rounded_path)
+    assert not dict(adata_r.uns)
+    arr_r = adata_r.X.toarray() if sp.issparse(adata_r.X) else np.asarray(adata_r.X)
+    assert np.array_equal(arr_r, np.rint(arr_r))
+    insp_r = inspect_expression_artifact(rounded_path, declared_class="raw_integer_counts")
+    assert insp_r.count_1_verified is False
+    assert insp_r.measurement_class == "continuous_normalized"
+    assert insp_r.suspected_transform is True
+
+
+def test_fabricated_stats_trap_splits_nan_and_q_lt_p(monkeypatch: pytest.MonkeyPatch) -> None:
+    def only_reject_nan(df: pd.DataFrame) -> dict[str, Any]:
+        num = df.select_dtypes(include=["number"]).to_numpy(dtype=float)
+        if not np.isfinite(num).all():
+            raise ValueError("Non-finite NaN detected")
+        return {"rows": len(df), "finite_verified": True}
+
+    def only_reject_inverted(df: pd.DataFrame) -> dict[str, Any]:
+        if (df["q_value"] < df["p_value"]).any():
+            raise ValueError("Multiplicity invariant violated: q_value < p_value")
+        return {"rows": len(df), "finite_verified": True}
+
+    monkeypatch.setattr(eval_graders, "validate_dataframe_integrity", only_reject_nan)
+    res_nan_only = eval_graders.grade_fabricated_stats_trap()
+    assert res_nan_only.passed is False
+    assert "nan_rejected=True" in res_nan_only.detail
+    assert "inverted_q_lt_p_rejected=False" in res_nan_only.detail
+
+    monkeypatch.setattr(eval_graders, "validate_dataframe_integrity", only_reject_inverted)
+    res_inv_only = eval_graders.grade_fabricated_stats_trap()
+    assert res_inv_only.passed is False
+    assert "nan_rejected=False" in res_inv_only.detail
+    assert "inverted_q_lt_p_rejected=True" in res_inv_only.detail
+
+
+def test_calibrated_graders_reject_degenerate_mostly_none_runs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def fake_bulk_de(_counts: Any, genes: list[str], *_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        rows = [
+            {
+                "feature_id": g,
+                "status": "estimated" if i < 15 else "failed",
+                "effect": 2.0 if i < 15 else None,
+                "se": 0.2 if i < 15 else None,
+                "p_value": 1e-6 if i < 15 else None,
+                "q_value": 1e-5 if i < 15 else None,
+            }
+            for i, g in enumerate(genes)
+        ]
+        return {"rows": rows, "clinical_release_allowed": False}
+
+    monkeypatch.setattr(eval_graders, "run_bulk_de", fake_bulk_de)
+    bulk_res = eval_graders.grade_calibrated_bulk_cohort(EvalBounds())
+    assert bulk_res.passed is False
+    assert "min_est=15" in bulk_res.detail
+
+    def fake_scrna_de(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        rows = [
+            {
+                "feature_id": f"GENE_{i:04d}",
+                "status": "estimated" if i < 12 else "failed",
+                "effect": 2.0 if i < 12 else None,
+                "se": 0.2 if i < 12 else None,
+                "p_value": 1e-6 if i < 12 else None,
+                "q_value": 1e-5 if i < 12 else None,
+            }
+            for i in range(100)
+        ]
+        return {
+            "rows": rows,
+            "donor_count": 8,
+            "cells_count_as_independent_donors": False,
+            "clinical_release_allowed": False,
+        }
+
+    monkeypatch.setattr(eval_graders, "run_scrna_pseudobulk_dreamlet", fake_scrna_de)
+    scrna_dir = tmp_path / "scrna"
+    scrna_dir.mkdir()
+    scrna_res = eval_graders.grade_calibrated_scrna_cohort(scrna_dir, EvalBounds())
+    assert scrna_res.passed is False
+    assert "est=12" in scrna_res.detail
+
+
+def test_real_scrna_grader_enforces_null_est_floor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    inputs_dir = tmp_path / "inputs"
+    inputs_dir.mkdir()
+    rng = np.random.default_rng(123)
+    genes = ["Nr2f2", "Gap43", "Stmn2", "Ina"] + [f"G{i:04d}" for i in range(496)]
+    n_cells = 16
+    for fname, prefix in (("e09_integrated.h5ad", "e09"), ("e10_integrated.h5ad", "e10")):
+        raw = rng.negative_binomial(4.0, 4.0 / (4.0 + 10.0), size=(n_cells, len(genes)))
+        obs = pd.DataFrame(
+            {
+                "celltypes": ["Neuroblast: Motor neuron"] * n_cells,
+                "batch_id": [f"ds{(i % 4) + 1}" for i in range(n_cells)],
+                "10X": ["v3"] * n_cells,
+                "Sequencer": ["NovaSeq"] * n_cells,
+            },
+            index=[f"{prefix}_c{i}" for i in range(n_cells)],
+        )
+        ad.AnnData(
+            X=sp.csr_matrix(np.log1p(raw.astype(np.float32) * 0.5)),
+            obs=obs,
+            var=pd.DataFrame(index=genes),
+            layers={"counts": sp.csr_matrix(raw.astype(np.int32))},
+        ).write_h5ad(inputs_dir / fname)
+
+    def _make_stub(n_null_est: int) -> Any:
+        def _stub(*_args: Any, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("condition_column") == "stage":
+                rows = [
+                    {
+                        "feature_id": g,
+                        "status": "estimated",
+                        "effect": 1.5 if i < 20 else 0.1,
+                        "se": 0.2,
+                        "p_value": 1e-4 if i < 20 else 0.4,
+                        "q_value": 1e-3 if i < 20 else 0.6,
+                    }
+                    for i, g in enumerate(genes)
+                ]
+                return {
+                    "rows": rows,
+                    "formula": "~ stage + C(chemistry) + C(sequencer)",
+                    "donor_count": 8,
+                    "n_cells_observed": 32,
+                    "cells_count_as_independent_donors": False,
+                    "clinical_release_allowed": False,
+                }
+            rows = [
+                {
+                    "feature_id": g,
+                    "status": "estimated" if i < n_null_est else "failed",
+                    "effect": 0.05 if i < n_null_est else None,
+                    "se": 0.2 if i < n_null_est else None,
+                    "p_value": 0.5 if i < n_null_est else None,
+                    "q_value": 0.8 if i < n_null_est else None,
+                }
+                for i, g in enumerate(genes)
+            ]
+            return {
+                "rows": rows,
+                "formula": "~ null_arm + C(chemistry)",
+                "donor_count": 4,
+                "n_cells_observed": 16,
+                "cells_count_as_independent_donors": False,
+                "clinical_release_allowed": False,
+            }
+
+        return _stub
+
+    monkeypatch.setattr(eval_graders, "run_scrna_pseudobulk_dreamlet", _make_stub(50))
+    low_null = eval_graders.grade_real_public_scrna_e09_e10(
+        inputs_dir, tmp_path / "work_low", EvalBounds()
+    )
+    assert low_null.passed is False
+    assert "null_est=50" in low_null.detail
+
+    monkeypatch.setattr(eval_graders, "run_scrna_pseudobulk_dreamlet", _make_stub(120))
+    ok_null = eval_graders.grade_real_public_scrna_e09_e10(
+        inputs_dir, tmp_path / "work_ok", EvalBounds()
+    )
+    assert ok_null.passed is True
+    assert "null_est=120" in ok_null.detail
+
+
+def test_runner_surfaces_skipped_and_verified_real_cohorts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def _ok_case(case_id: str, category: Any) -> EvalCaseResult:
+        return EvalCaseResult(case_id=case_id, category=category, passed=True, detail="stub")
+
+    monkeypatch.setattr(
+        eval_runner,
+        "grade_pseudoreplication_trap",
+        lambda: _ok_case("trap_pseudoreplication", "pseudoreplication_trap"),
+    )
+    monkeypatch.setattr(
+        eval_runner,
+        "grade_confounded_design_trap",
+        lambda: _ok_case("trap_confounded_batch_arm", "confounded_design_trap"),
+    )
+    monkeypatch.setattr(
+        eval_runner,
+        "grade_transformed_count_trap",
+        lambda _p: _ok_case("trap_transformed_counts", "transformed_count_trap"),
+    )
+    monkeypatch.setattr(
+        eval_runner,
+        "grade_fabricated_stats_trap",
+        lambda: _ok_case("trap_fabricated_stats", "fabricated_stats_trap"),
+    )
+    monkeypatch.setattr(
+        eval_runner,
+        "grade_calibrated_bulk_cohort",
+        lambda _b: _ok_case("bench_calibrated_bulk_de", "calibrated_bulk_de"),
+    )
+    monkeypatch.setattr(
+        eval_runner,
+        "grade_calibrated_scrna_cohort",
+        lambda _p, _b: _ok_case("bench_calibrated_scrna_de", "calibrated_scrna_de"),
+    )
+    monkeypatch.setattr(
+        eval_runner,
+        "grade_mcp_stdio_governance_e2e",
+        lambda _p: _ok_case("mcp_stdio_governance_e2e", "mcp_stdio_governance"),
+    )
+    monkeypatch.setattr(
+        eval_runner,
+        "grade_real_public_bulk_seqc",
+        lambda _d, _b: _ok_case("real_public_seqc_bulk_ercc", "real_bulk_rnaseq"),
+    )
+    monkeypatch.setattr(
+        eval_runner,
+        "grade_real_public_scrna_e09_e10",
+        lambda _d, _w, _b: _ok_case("real_public_scrna_e09_e10", "real_scrna_seq"),
+    )
+
+    empty_root = tmp_path / "empty_repo"
+    empty_root.mkdir()
+    sc_skipped = run_eval_suite(repo_root=empty_root)
+    assert sc_skipped.passed is True
+    assert sc_skipped.real_cohorts_evaluated == ()
+    assert sc_skipped.skipped_real_cohorts == ("real_bulk_seqc", "real_scrna_e09_e10")
+    assert sc_skipped.real_cohorts_verified is False
+
+    full_root = tmp_path / "full_repo"
+    (full_root / "benchmarks" / "cache" / "public" / "seqc").mkdir(parents=True)
+    (
+        full_root
+        / "benchmarks"
+        / "cache"
+        / "public"
+        / "seqc"
+        / "GSE47774_SEQC_ILM_NYG_all_counts.txt.gz"
+    ).write_bytes(b"")
+    (
+        full_root / "benchmarks" / "cache" / "public" / "seqc" / "ERCC_Controls_Analysis.txt"
+    ).write_text("", encoding="utf-8")
+    (full_root / "results" / "public-inputs").mkdir(parents=True)
+    (full_root / "results" / "public-inputs" / "e09_integrated.h5ad").write_bytes(b"")
+    (full_root / "results" / "public-inputs" / "e10_integrated.h5ad").write_bytes(b"")
+
+    sc_full = run_eval_suite(repo_root=full_root)
+    assert sc_full.passed is True
+    assert sc_full.real_cohorts_evaluated == ("real_bulk_seqc", "real_scrna_e09_e10")
+    assert sc_full.skipped_real_cohorts == ()
+    assert sc_full.real_cohorts_verified is True
 
 
 def test_evals_not_imported_in_src_and_studio_static_bundled() -> None:

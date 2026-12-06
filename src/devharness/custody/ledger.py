@@ -9,6 +9,7 @@ import stat
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -248,6 +249,128 @@ _IMMUTABLE_TABLES: tuple[str, ...] = (
     "artifact_lineage",
 )
 
+_RUN_EVENT_KINDS: frozenset[str] = frozenset(
+    {"run_completed", "run_failed", "run_abstained", "run_cancelled"}
+)
+
+
+def _build_canonical_triggers() -> dict[str, tuple[str, str]]:
+    triggers: dict[str, tuple[str, str]] = {}
+    for table in _IMMUTABLE_TABLES:
+        for action in ("UPDATE", "DELETE"):
+            name = f"{table}_no_{action.lower()}"
+            triggers[name] = (
+                table,
+                f"BEFORE {action} ON {table} BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
+            )
+    triggers["runs_no_delete"] = (
+        "runs",
+        "BEFORE DELETE ON runs BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
+    )
+    triggers["runs_no_update_terminal"] = (
+        "runs",
+        "BEFORE UPDATE ON runs "
+        "WHEN OLD.status IN ('completed', 'failed', 'cancelled') "
+        "BEGIN SELECT RAISE(ABORT, 'terminal run is immutable'); END",
+    )
+    triggers["critic_reviews_no_delete"] = (
+        "critic_reviews",
+        "BEFORE DELETE ON critic_reviews BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
+    )
+    triggers["critic_reviews_monotonic_stale"] = (
+        "critic_reviews",
+        "BEFORE UPDATE ON critic_reviews "
+        "WHEN NOT (OLD.stale = 0 AND NEW.stale = 1 "
+        "AND NEW.review_id = OLD.review_id "
+        "AND NEW.session_id = OLD.session_id "
+        "AND NEW.aim_id = OLD.aim_id "
+        "AND NEW.run_id IS OLD.run_id "
+        "AND NEW.verdict = OLD.verdict "
+        "AND NEW.claim_tier = OLD.claim_tier "
+        "AND NEW.report_json = OLD.report_json "
+        "AND NEW.report_sha256 = OLD.report_sha256 "
+        "AND NEW.created_at = OLD.created_at) "
+        "BEGIN SELECT RAISE(ABORT, 'critic_reviews immutable except stale 0->1'); END",
+    )
+    return triggers
+
+
+_CANONICAL_TRIGGERS: dict[str, tuple[str, str]] = _build_canonical_triggers()
+
+
+def _normalize_trigger_sql(sql: str) -> str:
+    no_block = re.sub(r"/\*.*?\*/", " ", sql, flags=re.DOTALL)
+    no_line = re.sub(r"--[^\n]*", " ", no_block)
+    collapsed = re.sub(r"\s+", " ", no_line).strip().rstrip(";").strip().lower()
+    collapsed = re.sub(r"^create\s+trigger\s+if\s+not\s+exists\s+", "create trigger ", collapsed)
+    return re.sub(r"\s*([(),;])\s*", r"\1", collapsed)
+
+
+def _expected_ledger_run_status(event_status: str) -> str:
+    if event_status == "completed":
+        return "completed"
+    if event_status == "cancelled":
+        return "cancelled"
+    if event_status in ("failed", "abstained"):
+        return "failed"
+    return event_status
+
+
+@dataclass
+class _ChainedEventIndex:
+    plan_frozen: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    plan_auto: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    runs: dict[str, tuple[str, str, dict[str, Any]]] = field(default_factory=dict)
+    critic_reviews: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    approvals: dict[int, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    invalidated_reviews: set[tuple[str, str]] = field(default_factory=set)
+
+    def _record_plan(self, seq: int, sid: str, kind: str, parsed: Any) -> None:
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("plan_id"), str):
+            raise ValueError(f"Malformed {kind} event at seq={seq}")
+        pid = str(parsed["plan_id"])
+        if pid in self.plan_frozen or pid in self.plan_auto:
+            raise ValueError(f"Duplicate plan event for plan_id={pid}")
+        if kind == "plan_frozen":
+            self.plan_frozen[pid] = (sid, parsed)
+        else:
+            self.plan_auto[pid] = (sid, parsed)
+
+    def _record_invalidation(self, sid: str, parsed: Any) -> None:
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("impact"), list):
+            return
+        for item in parsed["impact"]:
+            if (
+                isinstance(item, dict)
+                and item.get("kind") == "critic_review"
+                and isinstance(item.get("id"), str)
+            ):
+                self.invalidated_reviews.add((sid, str(item["id"])))
+
+    def record(self, seq: int, sid: str, kind: str, parsed: Any) -> None:
+        if kind in ("plan_frozen", "plan_auto_recorded"):
+            self._record_plan(seq, sid, kind, parsed)
+        elif kind in _RUN_EVENT_KINDS:
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("run_id"), str):
+                raise ValueError(f"Malformed {kind} event at seq={seq}")
+            rid = str(parsed["run_id"])
+            if rid in self.runs:
+                raise ValueError(f"Duplicate run event for run_id={rid}")
+            self.runs[rid] = (sid, kind, parsed)
+        elif kind == "critic_reviewed":
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("review_id"), str):
+                raise ValueError(f"Malformed critic_reviewed event at seq={seq}")
+            rev_id = str(parsed["review_id"])
+            if rev_id in self.critic_reviews:
+                raise ValueError(f"Duplicate critic_reviewed event for review_id={rev_id}")
+            self.critic_reviews[rev_id] = (sid, parsed)
+        elif kind == "approval_verified":
+            if not isinstance(parsed, dict):
+                raise ValueError(f"Malformed approval_verified event at seq={seq}")
+            self.approvals[seq] = (sid, parsed)
+        elif kind == "epistemic_invalidation":
+            self._record_invalidation(sid, parsed)
+
 
 def require_patched_sqlite() -> tuple[int, int, int]:
     """Ensure SQLite runtime supports safe WAL concurrency (>= 3.51.3)."""
@@ -334,42 +457,8 @@ class CustodyLedger:
                     "ALTER TABLE ledger_meta ADD COLUMN workspace_mode TEXT "
                     "CHECK(workspace_mode IN ('public_only', 'private_offline'))"
                 )
-            for table in _IMMUTABLE_TABLES:
-                for action in ("UPDATE", "DELETE"):
-                    name = f"{table}_no_{action.lower()}"
-                    conn.execute(
-                        f"CREATE TRIGGER IF NOT EXISTS {name} BEFORE {action} ON {table} "
-                        "BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END"
-                    )
-            conn.execute(
-                "CREATE TRIGGER IF NOT EXISTS runs_no_delete BEFORE DELETE ON runs "
-                "BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END"
-            )
-            conn.execute(
-                "CREATE TRIGGER IF NOT EXISTS runs_no_update_terminal BEFORE UPDATE ON runs "
-                "WHEN OLD.status IN ('completed', 'failed', 'cancelled') "
-                "BEGIN SELECT RAISE(ABORT, 'terminal run is immutable'); END"
-            )
-            conn.execute(
-                "CREATE TRIGGER IF NOT EXISTS critic_reviews_no_delete "
-                "BEFORE DELETE ON critic_reviews "
-                "BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END"
-            )
-            conn.execute(
-                "CREATE TRIGGER IF NOT EXISTS critic_reviews_monotonic_stale "
-                "BEFORE UPDATE ON critic_reviews "
-                "WHEN NOT (OLD.stale = 0 AND NEW.stale = 1 "
-                "AND NEW.review_id = OLD.review_id "
-                "AND NEW.session_id = OLD.session_id "
-                "AND NEW.aim_id = OLD.aim_id "
-                "AND NEW.run_id IS OLD.run_id "
-                "AND NEW.verdict = OLD.verdict "
-                "AND NEW.claim_tier = OLD.claim_tier "
-                "AND NEW.report_json = OLD.report_json "
-                "AND NEW.report_sha256 = OLD.report_sha256 "
-                "AND NEW.created_at = OLD.created_at) "
-                "BEGIN SELECT RAISE(ABORT, 'critic_reviews immutable except stale 0->1'); END"
-            )
+            for name, (_tbl, body) in _CANONICAL_TRIGGERS.items():
+                conn.execute(f"CREATE TRIGGER IF NOT EXISTS {name} {body}")
             row = conn.execute(
                 "SELECT ledger_id, workspace_mode FROM ledger_meta WHERE singleton = 1"
             ).fetchone()
@@ -400,26 +489,6 @@ class CustodyLedger:
                     (workspace_mode, now, now),
                 )
         self._enforce_private_db_perms()
-
-    def verify_workspace_mode(self, expected_mode: str) -> None:
-        """Fail closed if stored ledger workspace_mode conflicts with expected policy mode."""
-        with self.transaction() as conn:
-            row = conn.execute(
-                "SELECT workspace_mode FROM ledger_meta WHERE singleton = 1"
-            ).fetchone()
-            if row is not None and row["workspace_mode"] is not None:
-                if str(row["workspace_mode"]) != expected_mode:
-                    raise PermissionError(
-                        f"Ledger workspace_mode {row['workspace_mode']!r} != {expected_mode!r}"
-                    )
-            s_rows = conn.execute(
-                "SELECT DISTINCT workspace_mode FROM sessions WHERE session_id != '_workspace'"
-            ).fetchall()
-            for s in s_rows:
-                if str(s["workspace_mode"]) != expected_mode:
-                    raise PermissionError(
-                        f"Session workspace_mode {s['workspace_mode']!r} != {expected_mode!r}"
-                    )
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
@@ -481,19 +550,22 @@ class CustodyLedger:
         return int(cur.lastrowid or 0), event_sha
 
     def _verify_triggers_and_meta(self, conn: sqlite3.Connection) -> None:
-        expected_triggers = {
-            f"{tbl}_no_{act.lower()}" for tbl in _IMMUTABLE_TABLES for act in ("UPDATE", "DELETE")
-        } | {
-            "runs_no_delete",
-            "runs_no_update_terminal",
-            "critic_reviews_no_delete",
-            "critic_reviews_monotonic_stale",
+        trig_rows = conn.execute(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'trigger'"
+        ).fetchall()
+        present = {
+            str(r["name"]): (str(r["tbl_name"]), str(r["sql"]) if r["sql"] is not None else "")
+            for r in trig_rows
         }
-        trig_rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
-        present = {str(r["name"]) for r in trig_rows}
-        missing = sorted(expected_triggers - present)
+        missing = sorted(set(_CANONICAL_TRIGGERS) - set(present))
         if missing:
             raise ValueError(f"Missing custody immutability triggers: {missing}")
+        for name, (expected_tbl, expected_body) in _CANONICAL_TRIGGERS.items():
+            actual_tbl, actual_sql = present[name]
+            expected_norm = _normalize_trigger_sql(f"CREATE TRIGGER {name} {expected_body}")
+            actual_norm = _normalize_trigger_sql(actual_sql)
+            if actual_tbl != expected_tbl or actual_norm != expected_norm:
+                raise ValueError(f"Tampered custody immutability trigger SQL for {name!r}")
         meta = conn.execute(
             "SELECT clinical_release_allowed FROM ledger_meta WHERE singleton = 1"
         ).fetchone()
@@ -501,90 +573,19 @@ class CustodyLedger:
             raise ValueError("ledger_meta clinical_release_allowed invariant violated")
 
     @staticmethod
-    def _verify_critic_and_run_integrity(
-        review_rows: list[sqlite3.Row], run_rows: list[sqlite3.Row]
-    ) -> None:
-        for cr in review_rows:
-            parsed_rep = parse_strict_json(str(cr["report_json"]))
-            if (
-                not isinstance(parsed_rep, dict)
-                or parsed_rep.get("clinical_release_allowed") is not False
-            ):
-                raise ValueError(
-                    f"Critic review clinical_release_allowed violated: {cr['review_id']}"
-                )
-            if str(parsed_rep.get("verdict")) != str(cr["verdict"]) or str(
-                parsed_rep.get("claim_tier")
-            ) != str(cr["claim_tier"]):
-                raise ValueError(
-                    f"Critic review columns disagree with signed report: {cr['review_id']}"
-                )
-            if sha256_json(parsed_rep) != str(cr["report_sha256"]):
-                raise ValueError(f"Critic review tamper detected for review_id={cr['review_id']}")
-        for rr in run_rows:
-            if int(rr["clinical_release_allowed"]) != 0:
-                raise ValueError(f"Run clinical_release_allowed violated: {rr['run_id']}")
-            if rr["receipt_json"] is not None or rr["receipt_sha256"] is not None:
-                if rr["receipt_json"] is None or rr["receipt_sha256"] is None:
-                    raise ValueError(f"Incomplete run receipt fields for run_id={rr['run_id']}")
-                parsed_rec = parse_strict_json(str(rr["receipt_json"]))
-                if (
-                    not isinstance(parsed_rec, dict)
-                    or parsed_rec.get("clinical_release_allowed") is not False
-                ):
-                    raise ValueError(
-                        f"Run receipt clinical_release_allowed violated: {rr['run_id']}"
-                    )
-                if sha256_json(parsed_rec) != str(rr["receipt_sha256"]):
-                    raise ValueError(f"Run receipt tamper detected for run_id={rr['run_id']}")
-
-    def verify_chain(self) -> tuple[bool, int, str]:
-        """Verify immutability triggers, event chain, plans digests, and approvals links."""
-        conn = self._connect()
-        try:
-            self._verify_triggers_and_meta(conn)
-            rows = conn.execute(
-                "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
-                "prev_sha256, event_sha256, created_at, clinical_release_allowed "
-                "FROM events ORDER BY seq ASC"
-            ).fetchall()
-            plan_rows = conn.execute(
-                "SELECT plan_id, plan_json, plan_sha256, clinical_release_allowed FROM plans"
-            ).fetchall()
-            app_rows = conn.execute(
-                "SELECT approval_id, plan_id, plan_sha256 FROM approvals"
-            ).fetchall()
-            review_rows = conn.execute(
-                "SELECT review_id, verdict, claim_tier, report_json, report_sha256 "
-                "FROM critic_reviews"
-            ).fetchall()
-            run_rows = conn.execute(
-                "SELECT run_id, receipt_json, receipt_sha256, clinical_release_allowed FROM runs"
-            ).fetchall()
-        finally:
-            conn.close()
-        plan_digests: dict[str, str] = {}
-        for pr in plan_rows:
-            if int(pr["clinical_release_allowed"]) != 0:
-                raise ValueError("plan clinical_release_allowed violated")
-            parsed_plan = parse_strict_json(str(pr["plan_json"]))
-            if sha256_json(parsed_plan) != str(pr["plan_sha256"]):
-                raise ValueError(f"Plan digest tamper detected for plan_id={pr['plan_id']}")
-            plan_digests[str(pr["plan_id"])] = str(pr["plan_sha256"])
-        for ar in app_rows:
-            pid = str(ar["plan_id"])
-            if pid not in plan_digests or plan_digests[pid] != str(ar["plan_sha256"]):
-                raise ValueError(f"Approval {ar['approval_id']} does not bind stored plan digest")
+    def _verify_events_chain(rows: list[sqlite3.Row]) -> tuple[str, _ChainedEventIndex]:
         expected_prev = GENESIS_SHA256
         expected_seq = 1
+        index = _ChainedEventIndex()
         for row in rows:
-            if int(row["seq"]) != expected_seq:
+            seq = int(row["seq"])
+            if seq != expected_seq:
                 raise ValueError(
                     f"Event sequence gap at seq={row['seq']} (expected {expected_seq})"
                 )
             if int(row["clinical_release_allowed"]) != 0:
                 raise ValueError("clinical_release_allowed violated")
-            parse_strict_json(str(row["payload_json"]))
+            parsed = parse_strict_json(str(row["payload_json"]))
             actual_payload_sha = sha256_bytes(str(row["payload_json"]).encode("utf-8"))
             if actual_payload_sha != row["payload_sha256"]:
                 raise ValueError(f"Payload tamper detected at seq={row['seq']}")
@@ -600,10 +601,311 @@ class CustodyLedger:
             )
             if row["event_sha256"] != expected_event_sha:
                 raise ValueError(f"Event digest tamper detected at seq={row['seq']}")
+            index.record(seq, str(row["session_id"]), str(row["kind"]), parsed)
             expected_prev = expected_event_sha
             expected_seq += 1
-        self._verify_critic_and_run_integrity(review_rows, run_rows)
-        return True, len(rows), expected_prev
+        return expected_prev, index
+
+    @staticmethod
+    def _verify_single_plan_event(
+        pr: sqlite3.Row,
+        *,
+        ev_frozen: tuple[str, dict[str, Any]] | None,
+        ev_auto: tuple[str, dict[str, Any]] | None,
+    ) -> None:
+        pid = str(pr["plan_id"])
+        purpose = str(pr["purpose"])
+        if purpose == "confirmatory":
+            if ev_frozen is None:
+                raise ValueError(
+                    f"Confirmatory plan missing chained plan_frozen event: plan_id={pid}"
+                )
+            ev_sid, ev_payload = ev_frozen
+        elif ev_frozen is not None:
+            ev_sid, ev_payload = ev_frozen
+        elif ev_auto is not None:
+            ev_sid, ev_payload = ev_auto
+        else:
+            raise ValueError(
+                f"Plan missing chained plan_frozen/plan_auto_recorded event: plan_id={pid}"
+            )
+        if ev_sid != str(pr["session_id"]) or str(ev_payload.get("plan_id")) != pid:
+            raise ValueError(f"Plan session/id disagrees with chained event: plan_id={pid}")
+        if str(ev_payload.get("plan_sha256")) != str(pr["plan_sha256"]):
+            raise ValueError(f"Plan digest disagrees with chained event: plan_id={pid}")
+        for key in ("kernel_id", "purpose", "calibration_status"):
+            if key in ev_payload and str(ev_payload[key]) != str(pr[key]):
+                raise ValueError(f"Plan {key} disagrees with chained event: plan_id={pid}")
+        if "aim_id" in ev_payload and ev_payload["aim_id"] != pr["aim_id"]:
+            raise ValueError(f"Plan aim_id disagrees with chained event: plan_id={pid}")
+
+    @classmethod
+    def _verify_plans(
+        cls,
+        plan_rows: list[sqlite3.Row],
+        *,
+        index: _ChainedEventIndex,
+    ) -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
+        plan_digests: dict[str, str] = {}
+        plan_sessions: dict[str, str] = {}
+        plan_calibrations: dict[str, str] = {}
+        for pr in plan_rows:
+            pid = str(pr["plan_id"])
+            if int(pr["clinical_release_allowed"]) != 0:
+                raise ValueError("plan clinical_release_allowed violated")
+            parsed_plan = parse_strict_json(str(pr["plan_json"]))
+            if not isinstance(parsed_plan, dict):
+                raise ValueError(f"Plan payload must be a JSON object for plan_id={pid}")
+            if sha256_json(parsed_plan) != str(pr["plan_sha256"]):
+                raise ValueError(f"Plan digest tamper detected for plan_id={pid}")
+            if (
+                parsed_plan.get("plan_id") != pid
+                or parsed_plan.get("session_id") != str(pr["session_id"])
+                or parsed_plan.get("aim_id") != pr["aim_id"]
+                or parsed_plan.get("branch_id") != str(pr["branch_id"])
+                or parsed_plan.get("purpose") != str(pr["purpose"])
+                or parsed_plan.get("execution_lane") != str(pr["execution_lane"])
+                or parsed_plan.get("kernel_id") != str(pr["kernel_id"])
+            ):
+                raise ValueError(f"Plan columns disagree with plan_json for plan_id={pid}")
+            cls._verify_single_plan_event(
+                pr,
+                ev_frozen=index.plan_frozen.get(pid),
+                ev_auto=index.plan_auto.get(pid),
+            )
+            plan_digests[pid] = str(pr["plan_sha256"])
+            plan_sessions[pid] = str(pr["session_id"])
+            plan_calibrations[pid] = str(pr["calibration_status"])
+        if (set(index.plan_frozen) | set(index.plan_auto)) - set(plan_digests):
+            raise ValueError("Chained plan event missing plans row")
+        return plan_digests, plan_sessions, plan_calibrations
+
+    @staticmethod
+    def _verify_approvals(
+        app_rows: list[sqlite3.Row],
+        *,
+        plan_digests: dict[str, str],
+        plan_sessions: dict[str, str],
+        approval_events: dict[int, tuple[str, dict[str, Any]]],
+    ) -> None:
+        seen_app_seqs: set[int] = set()
+        for ar in app_rows:
+            pid = str(ar["plan_id"])
+            if pid not in plan_digests or plan_digests[pid] != str(ar["plan_sha256"]):
+                raise ValueError(f"Approval {ar['approval_id']} does not bind stored plan digest")
+            ev_seq = int(ar["event_seq"])
+            ev_app = approval_events.get(ev_seq)
+            if ev_app is None or ev_seq in seen_app_seqs:
+                raise ValueError(
+                    f"Approval {ar['approval_id']} missing matching chained approval_verified event"
+                )
+            ev_sid, ev_payload = ev_app
+            if (
+                ev_sid != plan_sessions[pid]
+                or str(ev_payload.get("plan_id")) != pid
+                or str(ev_payload.get("role")) != str(ar["role"])
+                or str(ev_payload.get("signer_id")) != str(ar["signer_id"])
+                or (
+                    "plan_sha256" in ev_payload
+                    and str(ev_payload["plan_sha256"]) != str(ar["plan_sha256"])
+                )
+                or (
+                    "approval_id" in ev_payload
+                    and str(ev_payload["approval_id"]) != str(ar["approval_id"])
+                )
+            ):
+                raise ValueError(
+                    f"Approval {ar['approval_id']} disagrees with chained approval_verified event"
+                )
+            seen_app_seqs.add(ev_seq)
+        if seen_app_seqs != set(approval_events):
+            raise ValueError("Chained approval_verified event missing approvals row")
+
+    @staticmethod
+    def _verify_critic_reviews(
+        review_rows: list[sqlite3.Row],
+        *,
+        critic_events: dict[str, tuple[str, dict[str, Any]]],
+        invalidated_reviews: set[tuple[str, str]],
+    ) -> None:
+        seen_reviews: set[str] = set()
+        for cr in review_rows:
+            rev_id = str(cr["review_id"])
+            parsed_rep = parse_strict_json(str(cr["report_json"]))
+            if (
+                not isinstance(parsed_rep, dict)
+                or parsed_rep.get("clinical_release_allowed") is not False
+            ):
+                raise ValueError(f"Critic review clinical_release_allowed violated: {rev_id}")
+            if (
+                str(parsed_rep.get("verdict")) != str(cr["verdict"])
+                or str(parsed_rep.get("claim_tier")) != str(cr["claim_tier"])
+                or ("review_id" in parsed_rep and str(parsed_rep["review_id"]) != rev_id)
+                or ("aim_id" in parsed_rep and str(parsed_rep["aim_id"]) != str(cr["aim_id"]))
+                or ("run_id" in parsed_rep and parsed_rep["run_id"] != cr["run_id"])
+            ):
+                raise ValueError(f"Critic review columns disagree with signed report: {rev_id}")
+            if sha256_json(parsed_rep) != str(cr["report_sha256"]):
+                raise ValueError(f"Critic review tamper detected for review_id={rev_id}")
+            ev_cr = critic_events.get(rev_id)
+            if ev_cr is None:
+                raise ValueError(
+                    f"Critic review missing chained critic_reviewed event: review_id={rev_id}"
+                )
+            ev_sid, ev_payload = ev_cr
+            if (
+                ev_sid != str(cr["session_id"])
+                or str(ev_payload.get("review_id")) != rev_id
+                or str(ev_payload.get("aim_id")) != str(cr["aim_id"])
+                or ev_payload.get("run_id") != cr["run_id"]
+                or str(ev_payload.get("verdict")) != str(cr["verdict"])
+                or str(ev_payload.get("claim_tier")) != str(cr["claim_tier"])
+                or str(ev_payload.get("report_sha256")) != str(cr["report_sha256"])
+            ):
+                raise ValueError(
+                    "Critic review disagrees with chained critic_reviewed event: "
+                    f"review_id={rev_id}"
+                )
+            if (str(cr["session_id"]), rev_id) in invalidated_reviews and int(cr["stale"]) != 1:
+                raise ValueError(f"Invalidated critic review stale flag tampered: {rev_id}")
+            seen_reviews.add(rev_id)
+        if seen_reviews != set(critic_events):
+            raise ValueError("Chained critic_reviewed event missing critic_reviews row")
+
+    @staticmethod
+    def _verify_single_run_receipt(
+        rr: sqlite3.Row,
+        *,
+        expected_calibration: str,
+    ) -> dict[str, Any] | None:
+        rid = str(rr["run_id"])
+        if rr["receipt_json"] is None and rr["receipt_sha256"] is None:
+            return None
+        if rr["receipt_json"] is None or rr["receipt_sha256"] is None:
+            raise ValueError(f"Incomplete run receipt fields for run_id={rid}")
+        raw_rec = parse_strict_json(str(rr["receipt_json"]))
+        if not isinstance(raw_rec, dict) or raw_rec.get("clinical_release_allowed") is not False:
+            raise ValueError(f"Run receipt clinical_release_allowed violated: {rid}")
+        if sha256_json(raw_rec) != str(rr["receipt_sha256"]):
+            raise ValueError(f"Run receipt tamper detected for run_id={rid}")
+        if (
+            str(raw_rec.get("run_id")) != rid
+            or str(raw_rec.get("plan_id")) != str(rr["plan_id"])
+            or str(raw_rec.get("session_id")) != str(rr["session_id"])
+            or _expected_ledger_run_status(str(raw_rec.get("status"))) != str(rr["status"])
+            or str(raw_rec.get("evidence_tier")) != str(rr["evidence_tier"])
+            or (
+                "calibration_status" in raw_rec
+                and str(raw_rec["calibration_status"]) != expected_calibration
+            )
+        ):
+            raise ValueError(f"Run columns disagree with receipt_json for run_id={rid}")
+        return raw_rec
+
+    @classmethod
+    def _verify_runs(
+        cls,
+        run_rows: list[sqlite3.Row],
+        *,
+        plan_digests: dict[str, str],
+        plan_sessions: dict[str, str],
+        plan_calibrations: dict[str, str],
+        run_events: dict[str, tuple[str, str, dict[str, Any]]],
+    ) -> None:
+        seen_runs: set[str] = set()
+        for rr in run_rows:
+            rid = str(rr["run_id"])
+            pid = str(rr["plan_id"])
+            if int(rr["clinical_release_allowed"]) != 0:
+                raise ValueError(f"Run clinical_release_allowed violated: {rid}")
+            if (
+                pid not in plan_digests
+                or plan_digests[pid] != str(rr["plan_sha256"])
+                or plan_sessions[pid] != str(rr["session_id"])
+            ):
+                raise ValueError(f"Run {rid} does not match stored plan digest/session")
+            parsed_rec = cls._verify_single_run_receipt(
+                rr, expected_calibration=plan_calibrations[pid]
+            )
+            ev_run = run_events.get(rid)
+            if ev_run is None:
+                raise ValueError(f"Run missing chained run event: run_id={rid}")
+            ev_sid, ev_kind, ev_payload = ev_run
+            ev_status = str(ev_payload.get("status"))
+            if (
+                ev_sid != str(rr["session_id"])
+                or str(ev_payload.get("run_id")) != rid
+                or str(ev_payload.get("plan_id")) != pid
+                or ev_kind != f"run_{ev_status}"
+                or _expected_ledger_run_status(ev_status) != str(rr["status"])
+                or rr["receipt_sha256"] is None
+                or parsed_rec is None
+                or str(ev_payload.get("receipt_sha256")) != str(rr["receipt_sha256"])
+                or str(parsed_rec.get("status")) != ev_status
+                or (
+                    "plan_sha256" in ev_payload
+                    and str(ev_payload["plan_sha256"]) != str(rr["plan_sha256"])
+                )
+                or (
+                    "evidence_tier" in ev_payload
+                    and str(ev_payload["evidence_tier"]) != str(rr["evidence_tier"])
+                )
+            ):
+                raise ValueError(f"Run disagrees with chained {ev_kind} event: run_id={rid}")
+            seen_runs.add(rid)
+        if seen_runs != set(run_events):
+            raise ValueError("Chained run event missing runs row")
+
+    def verify_chain(self) -> tuple[bool, int, str]:
+        """Verify immutability triggers, event chain, and cross-table chained bindings."""
+        conn = self._connect()
+        try:
+            self._verify_triggers_and_meta(conn)
+            rows = conn.execute(
+                "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
+                "prev_sha256, event_sha256, created_at, clinical_release_allowed "
+                "FROM events ORDER BY seq ASC"
+            ).fetchall()
+            plan_rows = conn.execute(
+                "SELECT plan_id, session_id, aim_id, branch_id, purpose, execution_lane, "
+                "kernel_id, calibration_status, plan_json, plan_sha256, clinical_release_allowed "
+                "FROM plans"
+            ).fetchall()
+            app_rows = conn.execute(
+                "SELECT approval_id, plan_id, plan_sha256, role, signer_id, event_seq "
+                "FROM approvals"
+            ).fetchall()
+            review_rows = conn.execute(
+                "SELECT review_id, session_id, aim_id, run_id, verdict, claim_tier, stale, "
+                "report_json, report_sha256 FROM critic_reviews"
+            ).fetchall()
+            run_rows = conn.execute(
+                "SELECT run_id, session_id, plan_id, plan_sha256, status, receipt_json, "
+                "receipt_sha256, evidence_tier, clinical_release_allowed FROM runs"
+            ).fetchall()
+        finally:
+            conn.close()
+        head_sha, index = self._verify_events_chain(rows)
+        plan_digests, plan_sessions, plan_calibrations = self._verify_plans(plan_rows, index=index)
+        self._verify_approvals(
+            app_rows,
+            plan_digests=plan_digests,
+            plan_sessions=plan_sessions,
+            approval_events=index.approvals,
+        )
+        self._verify_critic_reviews(
+            review_rows,
+            critic_events=index.critic_reviews,
+            invalidated_reviews=index.invalidated_reviews,
+        )
+        self._verify_runs(
+            run_rows,
+            plan_digests=plan_digests,
+            plan_sessions=plan_sessions,
+            plan_calibrations=plan_calibrations,
+            run_events=index.runs,
+        )
+        return True, len(rows), head_sha
 
     def add_private_identifiers(self, identifiers: list[str]) -> int:
         """Persist workspace private donor/sample identifiers across daemon restarts."""
@@ -626,63 +928,6 @@ class CustodyLedger:
                 (int(limit),),
             ).fetchall()
         return [str(r["identifier"]) for r in rows]
-
-    def freeze_joint_family(
-        self,
-        *,
-        family_id: str,
-        session_id: str,
-        procedure: str,
-        specification: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Freeze a confirmatory joint multiplicity family specification in SQLite."""
-        spec_str = canonical_json_str(specification)
-        spec_sha = sha256_bytes(spec_str.encode("utf-8"))
-        now = utc_now_iso()
-        with self.transaction() as conn:
-            conn.execute(
-                "INSERT INTO joint_families (family_id, session_id, procedure, status, "
-                "specification_json, specification_sha256, created_at) "
-                "VALUES (?, ?, ?, 'frozen', ?, ?, ?)",
-                (family_id, session_id, procedure, spec_str, spec_sha, now),
-            )
-            self.append_event(
-                conn,
-                session_id=session_id,
-                kind="joint_family_frozen",
-                payload={"family_id": family_id, "procedure": procedure, "spec_sha256": spec_sha},
-            )
-        return {"family_id": family_id, "status": "frozen", "specification_sha256": spec_sha}
-
-    def release_joint_family(
-        self,
-        *,
-        family_id: str,
-        session_id: str,
-        release_payload: dict[str, Any],
-    ) -> dict[str, Any]:
-        """Release a frozen joint multiplicity family with bound adjusted q-values."""
-        rel_str = canonical_json_str(release_payload)
-        rel_sha = sha256_bytes(rel_str.encode("utf-8"))
-        with self.transaction() as conn:
-            row = conn.execute(
-                "SELECT status FROM joint_families WHERE family_id = ? AND session_id = ?",
-                (family_id, session_id),
-            ).fetchone()
-            if row is None or str(row["status"]) != "frozen":
-                raise ValueError(f"Joint family {family_id!r} must be frozen before release")
-            conn.execute(
-                "UPDATE joint_families SET status = 'released', release_json = ?, "
-                "release_sha256 = ? WHERE family_id = ? AND session_id = ?",
-                (rel_str, rel_sha, family_id, session_id),
-            )
-            self.append_event(
-                conn,
-                session_id=session_id,
-                kind="joint_family_released",
-                payload={"family_id": family_id, "release_sha256": rel_sha},
-            )
-        return {"family_id": family_id, "status": "released", "release_sha256": rel_sha}
 
     def create_session(
         self,

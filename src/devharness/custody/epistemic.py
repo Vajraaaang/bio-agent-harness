@@ -61,6 +61,8 @@ def add_dependency_edge(
 
 
 def _revert_target(current_state: str, incoming_use: str) -> str:
+    if current_state == "E_ABSTAIN":
+        return "E_ABSTAIN"
     if incoming_use == "claim":
         return "E3" if _REVERT_RANK.get(current_state, 3) >= 3 else current_state
     return "E1" if _REVERT_RANK.get(current_state, 3) >= 1 else current_state
@@ -93,10 +95,11 @@ def propagate_invalidation(
                     ).fetchone()
                     if row is not None:
                         reverted = _revert_target(str(row["epistemic_state"]), use)
+                        disposition = "abstained" if reverted == "E_ABSTAIN" else "invalidated"
                         conn.execute(
                             "UPDATE aims SET epistemic_state = ?, claim_tier = 'none', "
-                            "disposition = 'invalidated' WHERE session_id = ? AND aim_id = ?",
-                            (reverted, session_id, ident),
+                            "disposition = ? WHERE session_id = ? AND aim_id = ?",
+                            (reverted, disposition, session_id, ident),
                         )
                 elif kind == "critic_review":
                     conn.execute(

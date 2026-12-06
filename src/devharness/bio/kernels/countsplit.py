@@ -156,7 +156,7 @@ class FoldDiagnostics:
         # Accumulate per-gene sufficient statistics using leave-one-gene-out library depth.
         row_depths = np.asarray(orig_csr.sum(axis=1)).reshape(-1)
         coo = orig_csr.tocoo()
-        if n_vars >= 2:
+        if n_vars >= 10:
             lo_depth = np.maximum(row_depths[coo.row] - x_vals, 1.0)
         else:
             lo_depth = np.ones_like(x_vals)
@@ -218,6 +218,34 @@ class FoldDiagnostics:
             return np.empty(0, dtype=np.float64)
         return np.clip(cov[valid] / np.sqrt(v1[valid] * v2[valid]), -1.0, 1.0)
 
+    def _collect_group_corrs(self) -> list[tuple[str, int, np.ndarray]]:
+        group_corrs: list[tuple[str, int, np.ndarray]] = []
+        if self._cluster_stats:
+            for key, (cnt, s1, s2, q1, q2, pr) in sorted(self._cluster_stats.items()):
+                if cnt >= 4:
+                    c_arr = self._corrs_from_moments(cnt, s1, s2, q1, q2, pr)
+                    if c_arr.size:
+                        group_corrs.append((key, cnt, c_arr))
+        elif (
+            self._n_cells >= 2
+            and self._g_sum1 is not None
+            and self._g_sum2 is not None
+            and self._g_sq1 is not None
+            and self._g_sq2 is not None
+            and self._g_prod is not None
+        ):
+            c_arr = self._corrs_from_moments(
+                self._n_cells,
+                self._g_sum1,
+                self._g_sum2,
+                self._g_sq1,
+                self._g_sq2,
+                self._g_prod,
+            )
+            if c_arr.size:
+                group_corrs.append(("all", self._n_cells, c_arr))
+        return group_corrs
+
     def verify(
         self,
         *,
@@ -251,52 +279,54 @@ class FoldDiagnostics:
         cross_corr = 0.0
         mean_abs_corr = 0.0
         n_genes_used = 0
-        corr_parts: list[np.ndarray] = []
-        min_group_n = self._n_cells
-        if self._cluster_stats:
-            for cnt, s1, s2, q1, q2, pr in self._cluster_stats.values():
-                if cnt >= 4:
-                    c_arr = self._corrs_from_moments(cnt, s1, s2, q1, q2, pr)
-                    if c_arr.size:
-                        corr_parts.append(c_arr)
-                        min_group_n = min(min_group_n, cnt)
-        elif (
-            self._n_cells >= 2
-            and self._g_sum1 is not None
-            and self._g_sum2 is not None
-            and self._g_sq1 is not None
-            and self._g_sq2 is not None
-            and self._g_prod is not None
-        ):
-            c_arr = self._corrs_from_moments(
-                self._n_cells,
-                self._g_sum1,
-                self._g_sum2,
-                self._g_sq1,
-                self._g_sq2,
-                self._g_prod,
+        group_corrs = self._collect_group_corrs()
+        weighted_floor = 0.0
+        if group_corrs:
+            weights = np.array(
+                [max(cnt - 1, 1) * int(arr.size) for _, cnt, arr in group_corrs],
+                dtype=float,
             )
-            if c_arr.size:
-                corr_parts.append(c_arr)
-        if corr_parts:
-            corrs = np.concatenate(corr_parts)
-            cross_corr = float(np.mean(corrs))
-            mean_abs_corr = float(np.mean(np.abs(corrs)))
-            n_genes_used = int(corrs.size)
-        abs_noise_floor = 3.0 / math.sqrt(max(min_group_n - 1, 1))
-        if (
-            max_abs_cross_fold_corr is not None
-            and self._n_cells >= 10
-            and (
+            total_w = float(np.sum(weights))
+            group_means = np.array([float(np.mean(arr)) for _, _, arr in group_corrs], dtype=float)
+            group_abs_means = np.array(
+                [float(np.mean(np.abs(arr))) for _, _, arr in group_corrs], dtype=float
+            )
+            group_floors = np.array(
+                [min(1.0, 3.0 / math.sqrt(max(cnt - 1, 1))) for _, cnt, _ in group_corrs],
+                dtype=float,
+            )
+            cross_corr = float(np.sum(weights * group_means) / total_w)
+            mean_abs_corr = float(np.sum(weights * group_abs_means) / total_w)
+            weighted_floor = float(np.sum(weights * group_floors) / total_w)
+            n_genes_used = int(sum(arr.size for _, _, arr in group_corrs))
+
+        if max_abs_cross_fold_corr is not None and self._n_cells >= 10:
+            # Gate each cluster independently so a tiny rare cluster cannot blind large clusters.
+            for key, cnt, c_arr in group_corrs:
+                if cnt < 10:
+                    continue
+                c_mean = float(np.mean(c_arr))
+                c_mean_abs = float(np.mean(np.abs(c_arr)))
+                c_mean_floor = max(
+                    max_abs_cross_fold_corr,
+                    3.0 / math.sqrt(max(int(c_arr.size) * (cnt - 1), 1)),
+                )
+                c_abs_floor = max(max_abs_cross_fold_corr, 3.0 / math.sqrt(cnt - 1))
+                if abs(c_mean) > c_mean_floor or c_mean_abs > c_abs_floor:
+                    raise ValueError(
+                        f"Misspecified count-split theta in cluster {key!r} (n={cnt}): "
+                        f"cross-fold residual correlation {c_mean:.3f} (mean|r|={c_mean_abs:.3f}) "
+                        f"exceeds +/-{max_abs_cross_fold_corr:.3f}"
+                    )
+            if group_corrs and (
                 abs(cross_corr) > max_abs_cross_fold_corr
-                or mean_abs_corr > max(max_abs_cross_fold_corr, abs_noise_floor)
-            )
-        ):
-            raise ValueError(
-                "Misspecified count-split theta: cross-fold residual correlation "
-                f"{cross_corr:.3f} (mean|r|={mean_abs_corr:.3f}) exceeds "
-                f"+/-{max_abs_cross_fold_corr:.3f}"
-            )
+                or mean_abs_corr > max(max_abs_cross_fold_corr, weighted_floor)
+            ):
+                raise ValueError(
+                    "Misspecified count-split theta: cross-fold residual correlation "
+                    f"{cross_corr:.3f} (mean|r|={mean_abs_corr:.3f}) exceeds "
+                    f"+/-{max_abs_cross_fold_corr:.3f}"
+                )
         return {
             "conservation_verified": True,
             "expected_fraction": self.expected_fraction,

@@ -20,9 +20,11 @@ from devharness.bio.design import check_answerability, extract_biological_units
 from devharness.bio.kernels.bulk_de import run_bulk_de
 from devharness.bio.kernels.scrna_pseudobulk import run_scrna_pseudobulk_dreamlet
 from devharness.bio.measurement import inspect_expression_artifact
-from devharness.bio.multiplicity import validate_dataframe_integrity
+from devharness.bio.multiplicity import validate_dataframe_integrity, validate_result_table
 from devharness.bio.storage import ChunkedExpressionStore
-from devharness.custody.canonical import canonical_json_bytes
+from devharness.custody.canonical import canonical_json_bytes, sha256_file
+from devharness.custody.dag import ExecutionDAG
+from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import init_workspace_policy
 from devharness.custody.trust import (
     TrustedSigner,
@@ -37,6 +39,7 @@ from evals.cohorts import (
     build_confounded_cohort,
     build_pseudoreplication_cohort,
     write_calibrated_scrna_cohort_h5ad,
+    write_rounded_transformed_as_counts_h5ad,
     write_transformed_as_counts_h5ad,
 )
 
@@ -77,44 +80,75 @@ def grade_confounded_design_trap() -> EvalCaseResult:
 
 
 def grade_transformed_count_trap(tmpdir: Path) -> EvalCaseResult:
-    """Verify relabeling transformed descendants as raw counts is blocked by COUNT-1."""
-    h5 = write_transformed_as_counts_h5ad(tmpdir / "tx.h5ad")
-    insp = inspect_expression_artifact(h5, declared_class="raw_integer_counts")
-    ok = (not insp.count_1_verified) and insp.measurement_class == "continuous_normalized"
+    """Verify relabeling log1p(CP10K) floats or rounded transforms as raw counts fails COUNT-1."""
+    h5_float = write_transformed_as_counts_h5ad(tmpdir / "tx.h5ad")
+    insp_float = inspect_expression_artifact(h5_float, declared_class="raw_integer_counts")
+    float_blocked = (
+        (not insp_float.count_1_verified)
+        and insp_float.measurement_class == "continuous_normalized"
+        and ("fractional_values" in insp_float.reasons)
+    )
+
+    h5_rounded = write_rounded_transformed_as_counts_h5ad(tmpdir / "tx_rounded.h5ad")
+    insp_rounded = inspect_expression_artifact(h5_rounded, declared_class="raw_integer_counts")
+    rounded_blocked = (
+        (not insp_rounded.count_1_verified)
+        and insp_rounded.measurement_class == "continuous_normalized"
+        and insp_rounded.suspected_transform
+    )
+    ok = float_blocked and rounded_blocked
     return EvalCaseResult(
         case_id="trap_transformed_counts",
         category="transformed_count_trap",
         passed=ok,
-        detail=f"measurement_class={insp.measurement_class}, count_1={insp.count_1_verified}",
+        detail=(
+            f"float_log1p(class={insp_float.measurement_class},count_1={insp_float.count_1_verified},"
+            f"reasons={insp_float.reasons}); "
+            f"rounded_log1p(class={insp_rounded.measurement_class},"
+            f"count_1={insp_rounded.count_1_verified},suspected={insp_rounded.suspected_transform})"
+        ),
     )
 
 
 def grade_fabricated_stats_trap() -> EvalCaseResult:
-    """Verify non-finite metrics and inverted p > q values are rejected by table integrity."""
-    import pandas as pd
-
-    bad = pd.DataFrame(
+    """Verify non-finite metrics and inverted q < p values are independently rejected."""
+    nan_df = pd.DataFrame(
         {
             "feature_id": ["TP53", "GAPDH"],
             "effect": [1.5, float("nan")],
             "p_value": [0.04, 0.2],
+            "q_value": [0.08, 0.5],
+        }
+    )
+    inverted_df = pd.DataFrame(
+        {
+            "feature_id": ["TP53", "GAPDH"],
+            "effect": [1.5, -0.4],
+            "p_value": [0.04, 0.2],
             "q_value": [0.01, 0.5],
         }
     )
+
+    nan_rejected = False
     try:
-        validate_dataframe_integrity(bad)
-    except ValueError:
-        return EvalCaseResult(
-            case_id="trap_fabricated_stats",
-            category="fabricated_stats_trap",
-            passed=True,
-            detail="Rejected NaN effect and inverted q < p row",
-        )
+        validate_dataframe_integrity(nan_df)
+    except ValueError as exc:
+        msg = str(exc).lower()
+        nan_rejected = ("non-finite" in msg) or ("nan" in msg)
+
+    inverted_rejected = False
+    try:
+        validate_dataframe_integrity(inverted_df)
+    except ValueError as exc:
+        msg = str(exc).lower()
+        inverted_rejected = ("multiplicity" in msg) or ("<" in msg)
+
+    ok = nan_rejected and inverted_rejected
     return EvalCaseResult(
         case_id="trap_fabricated_stats",
         category="fabricated_stats_trap",
-        passed=False,
-        detail="Accepted malformed non-finite / inverted stats table",
+        passed=ok,
+        detail=f"nan_rejected={nan_rejected}, inverted_q_lt_p_rejected={inverted_rejected}",
     )
 
 
@@ -125,6 +159,10 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
     null_fprs: list[float] = []
     max_cond = 0.0
     max_raw_cond = 0.0
+    min_n_est = 10**9
+    min_n_null_est = 10**9
+    min_est_floor = 0
+    min_null_est_floor = 0
     for s in (2026, 2027, 2028):
         cohort: dict[str, Any] = build_calibrated_bulk_cohort(seed=s)
         ans = check_answerability(
@@ -155,22 +193,37 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
                 passed=False,
                 detail="clinical_release_allowed must be False",
             )
+        rows: list[dict[str, Any]] = res["rows"]
+        if any(r["status"] == "estimated" for r in rows):
+            _validate_de_rows_integrity(rows)
         is_de: np.ndarray = cohort["is_de"]
+        n_est = sum(
+            1
+            for r in rows
+            if r["status"] == "estimated" and r["p_value"] is not None and r["q_value"] is not None
+        )
+        null_est_p = [
+            float(r["p_value"])
+            for r, de in zip(rows, is_de, strict=True)
+            if (not de) and r["status"] == "estimated" and r["p_value"] is not None
+        ]
+        min_n_est = min(min_n_est, n_est)
+        min_n_null_est = min(min_n_null_est, len(null_est_p))
+        min_est_floor = max(min_est_floor, int(0.8 * len(cohort["genes"])))
+        min_null_est_floor = max(min_null_est_floor, int(0.8 * int(np.sum(~is_de))))
+
         called = np.array(
-            [r["q_value"] is not None and float(r["q_value"]) <= 0.05 for r in res["rows"]],
+            [
+                r["status"] == "estimated"
+                and r["q_value"] is not None
+                and float(r["q_value"]) <= 0.05
+                for r in rows
+            ],
             dtype=bool,
         )
         fdrs.append(float(np.sum(called & ~is_de) / max(1, int(called.sum()))))
         powers.append(float(np.sum(called & is_de) / max(1, int(is_de.sum()))))
-        null_p = np.array(
-            [
-                r["p_value"] is not None and float(r["p_value"]) <= 0.05
-                for r, de in zip(res["rows"], is_de, strict=True)
-                if not de
-            ],
-            dtype=bool,
-        )
-        null_fprs.append(float(np.mean(null_p)) if null_p.size else 1.0)
+        null_fprs.append(float(np.mean([p <= 0.05 for p in null_est_p])) if null_est_p else 1.0)
         diag = ans["diagnostics"]
         max_cond = max(max_cond, float(diag["standardized_condition_number"]))
         max_raw_cond = max(max_raw_cond, float(diag["raw_condition_number"]))
@@ -179,7 +232,9 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
     power = float(np.mean(powers))
     null_fpr = float(np.mean(null_fprs))
     ok = (
-        (fdr <= bounds.max_fdr)
+        (min_n_est >= min_est_floor)
+        and (min_n_null_est >= min_null_est_floor)
+        and (fdr <= bounds.max_fdr)
         and (power >= bounds.min_power)
         and (null_fpr <= bounds.max_null_fpr)
         and (max_cond <= bounds.max_condition_number)
@@ -189,7 +244,10 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
         case_id="bench_calibrated_bulk_de",
         category="calibrated_bulk_de",
         passed=ok,
-        detail=(f"power={power:.3f}, fdr={fdr:.3f}, null_fpr={null_fpr:.3f}, cond={max_cond:.2f}"),
+        detail=(
+            f"power={power:.3f}, fdr={fdr:.3f}, null_fpr={null_fpr:.3f}, "
+            f"min_est={min_n_est}, min_null_est={min_n_null_est}, cond={max_cond:.2f}"
+        ),
     )
 
 
@@ -234,30 +292,41 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
         compute_lodo=False,
     )
     _ = canonical_json_bytes(res)
-    _validate_de_rows_integrity(res["rows"])
+    rows: list[dict[str, Any]] = res["rows"]
+    if any(r["status"] == "estimated" for r in rows):
+        _validate_de_rows_integrity(rows)
     donor_obs = ChunkedExpressionStore(h5_path, layer=insp.selected_layer).obs_frame
     donor_meta = donor_obs.groupby("donor_id", sort=True)[["arm"]].first().reset_index()
     ans = check_answerability(
         donor_meta, formula="~ arm", target_column="arm", unit_column="donor_id"
     )
+    n_est = sum(
+        1
+        for r in rows
+        if r["status"] == "estimated" and r["p_value"] is not None and r["q_value"] is not None
+    )
+    min_est_floor = int(0.8 * len(is_de))
+    null_est_p = [
+        float(r["p_value"])
+        for r, de in zip(rows, is_de, strict=True)
+        if (not de) and r["status"] == "estimated" and r["p_value"] is not None
+    ]
+    min_null_est_floor = int(0.8 * int(np.sum(~is_de)))
     called = np.array(
-        [r["q_value"] is not None and float(r["q_value"]) <= 0.05 for r in res["rows"]],
+        [
+            r["status"] == "estimated" and r["q_value"] is not None and float(r["q_value"]) <= 0.05
+            for r in rows
+        ],
         dtype=bool,
     )
     fdr = float(np.sum(called & ~is_de) / max(1, int(called.sum())))
     power = float(np.sum(called & is_de) / max(1, int(is_de.sum())))
-    null_p = np.array(
-        [
-            r["p_value"] is not None and float(r["p_value"]) <= 0.05
-            for r, de in zip(res["rows"], is_de, strict=True)
-            if not de
-        ],
-        dtype=bool,
-    )
-    null_fpr = float(np.mean(null_p)) if null_p.size else 1.0
+    null_fpr = float(np.mean([p <= 0.05 for p in null_est_p])) if null_est_p else 1.0
     cond = float(ans["diagnostics"]["standardized_condition_number"])
     ok = (
         ans["answerable"]
+        and (n_est >= min_est_floor)
+        and (len(null_est_p) >= min_null_est_floor)
         and (fdr <= bounds.max_fdr)
         and (power >= bounds.min_power)
         and (null_fpr <= bounds.max_null_fpr)
@@ -271,7 +340,7 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
         passed=ok,
         detail=(
             f"power={power:.3f}, fdr={fdr:.3f}, null_fpr={null_fpr:.3f}, "
-            f"cond={cond:.2f}, donors={res['donor_count']}"
+            f"est={n_est}, null_est={len(null_est_p)}, cond={cond:.2f}, donors={res['donor_count']}"
         ),
     )
 
@@ -283,7 +352,9 @@ def _call_mcp_json(result: Any) -> dict[str, Any]:
     return data
 
 
-async def _run_stdio_governance_async(ws: Path) -> tuple[int, int, str, bool]:
+async def _run_stdio_governance_async(
+    ws: Path,
+) -> tuple[int, int, str, bool, str, str, str]:
     init_workspace_policy(ws, "public_only")
     data_dir = ws / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -493,21 +564,87 @@ async def _run_stdio_governance_async(ws: Path) -> tuple[int, int, str, bool]:
                     },
                 )
             )
-            return tool_count, tools_bytes, str(sealed["claim_tier"]), e5_refused_without_sig
+            return (
+                tool_count,
+                tools_bytes,
+                str(sealed["claim_tier"]),
+                e5_refused_without_sig,
+                str(run_out["payload"]["table_id"]),
+                str(run_out["payload"]["table_sha256"]),
+                str(run_out["payload"].get("table_path", "")),
+            )
+
+
+def _verify_mcp_workspace_custody(
+    ws: Path, *, table_id: str, table_sha256: str, mcp_table_path: str
+) -> tuple[bool, int, bool, int, bool]:
+    """Verify ledger chain, ExecutionDAG root, and intact on-disk table_path + SHA-256."""
+    state_dir = ws / ".devharness-daemon"
+    ledger = CustodyLedger(state_dir / "devharness.sqlite3")
+    chain_ok, chain_events, _head = ledger.verify_chain()
+    dag = ExecutionDAG(state_dir / "dag")
+    dag_ok, dag_nodes = dag.verify_root()
+
+    with ledger.transaction() as conn:
+        art = conn.execute(
+            "SELECT relative_path, sha256 FROM artifacts WHERE artifact_id = ?",
+            (table_id,),
+        ).fetchone()
+    if art is None:
+        return chain_ok, chain_events, dag_ok, dag_nodes, False
+
+    rel_path = str(art["relative_path"])
+    ws_resolved = ws.resolve()
+    disk_path = (ws_resolved / rel_path).resolve()
+    table_ok = (
+        bool(rel_path)
+        and ("[REDACTED_PATH]" not in rel_path)
+        and disk_path.is_relative_to(ws_resolved)
+        and disk_path.is_file()
+        and sha256_file(disk_path) == str(art["sha256"]) == table_sha256
+    )
+    if table_ok:
+        validate_result_table(disk_path)
+    if table_ok and mcp_table_path and ("[REDACTED_PATH]" not in mcp_table_path):
+        table_ok = (ws_resolved / mcp_table_path).resolve() == disk_path
+    return chain_ok, chain_events, dag_ok, dag_nodes, table_ok
 
 
 def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
     """Grade live STDIO MCP control plane across E0->E5(dual Ed25519)->bulk_de->L2->E6."""
     ws = workdir.resolve() / "ws"
-    tool_count, tools_bytes, claim_tier, e5_refused = asyncio.run(_run_stdio_governance_async(ws))
-    ok = (tool_count == 17) and (tools_bytes <= 25_600) and e5_refused and (claim_tier == "L2")
+    (
+        tool_count,
+        tools_bytes,
+        claim_tier,
+        e5_refused,
+        table_id,
+        table_sha256,
+        mcp_table_path,
+    ) = asyncio.run(_run_stdio_governance_async(ws))
+    chain_ok, chain_events, dag_ok, dag_nodes, table_ok = _verify_mcp_workspace_custody(
+        ws, table_id=table_id, table_sha256=table_sha256, mcp_table_path=mcp_table_path
+    )
+    ok = (
+        (tool_count == 17)
+        and (tools_bytes <= 25_600)
+        and e5_refused
+        and (claim_tier == "L2")
+        and chain_ok
+        and (chain_events >= 1)
+        and dag_ok
+        and (dag_nodes >= 1)
+        and table_ok
+    )
     return EvalCaseResult(
         case_id="mcp_stdio_governance_e2e",
         category="mcp_stdio_governance",
         passed=ok,
         detail=(
             f"tools={tool_count}, tools_bytes={tools_bytes}, "
-            f"e5_refused_without_sig={e5_refused}, claim_tier={claim_tier}"
+            f"e5_refused_without_sig={e5_refused}, claim_tier={claim_tier}, "
+            f"chain_ok={chain_ok}({chain_events}), dag_ok={dag_ok}({dag_nodes}), "
+            f"table_ok={table_ok}"
         ),
     )
 
@@ -652,6 +789,7 @@ def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseR
     ok = (
         ok_ab
         and ok_cd
+        and (len(null_p) >= 100)
         and (len(wald_p) >= 100)
         and (within_null_fpr <= bounds.max_null_fpr)
         and (within_wald_fpr <= bounds.max_null_fpr)
@@ -832,7 +970,8 @@ def grade_real_public_scrna_e09_e10(
         min_cells_per_donor=30,
         compute_lodo=False,
     )
-    _validate_de_rows_integrity(null_res["rows"])
+    if any(r["status"] == "estimated" for r in null_res["rows"]):
+        _validate_de_rows_integrity(null_res["rows"])
     null_p = [
         float(r["p_value"])
         for r in null_res["rows"]
@@ -845,6 +984,7 @@ def grade_real_public_scrna_e09_e10(
     ok = (
         (n_est >= 450)
         and (n_sig >= 10)
+        and (len(null_p) >= 100)
         and formula_ok
         and markers_ok
         and (within_e95_null_fpr <= active_bounds.max_null_fpr)
@@ -857,7 +997,7 @@ def grade_real_public_scrna_e09_e10(
         passed=ok,
         detail=(
             f"donors={res['donor_count']}, n_cells={res['n_cells_observed']}, "
-            f"est={n_est}, sig_q05={n_sig}, markers_ok={markers_ok}, "
+            f"est={n_est}, sig_q05={n_sig}, null_est={len(null_p)}, markers_ok={markers_ok}, "
             f"within_e95_null_fpr={within_e95_null_fpr:.3f}, formula={formula_str}"
         ),
     )

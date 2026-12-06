@@ -410,3 +410,155 @@ def test_multiplicity_tables_probes_and_critic() -> None:
             encoding="utf-8",
         )
         assert inspect_expression_artifact(mtx_file).count_1_verified is True
+
+
+def test_critic_nan_qvalue_and_pii_regex_regressions() -> None:
+    # 1) 60-feature null_finding with NaN / inf / out-of-range / None q_value MUST fail closed
+    valid_null = [
+        {"feature_id": f"G{i}", "effect": 0.01, "se": 0.05, "p_value": 0.85, "q_value": 0.90}
+        for i in range(60)
+    ]
+    assert (
+        corroborate_external_cohort(
+            primary_rows=valid_null, external_rows=valid_null, claim_type="null_finding"
+        )["corroborated"]
+        is True
+    )
+    all_nan_q = [
+        {"feature_id": f"G{i}", "effect": 0.01, "se": 0.05, "q_value": float("nan")}
+        for i in range(60)
+    ]
+    res_all_nan = corroborate_external_cohort(
+        primary_rows=all_nan_q, external_rows=all_nan_q, claim_type="null_finding"
+    )
+    assert res_all_nan["corroborated"] is False
+    assert res_all_nan["mode"] == "null_equivalence"
+    assert res_all_nan["invalid_q_value"] is True
+    assert res_all_nan["reason"] == "invalid_or_missing_q_value"
+
+    for bad_q in (float("nan"), float("inf"), float("-inf"), -0.05, 1.2, None):
+        mutated = [dict(r) for r in valid_null]
+        mutated[12]["q_value"] = bad_q
+        r_p = corroborate_external_cohort(
+            primary_rows=mutated, external_rows=valid_null, claim_type="null_finding"
+        )
+        r_e = corroborate_external_cohort(
+            primary_rows=valid_null, external_rows=mutated, claim_type="null_finding"
+        )
+        assert r_p["corroborated"] is False and r_p["reason"] == "invalid_or_missing_q_value"
+        assert r_e["corroborated"] is False and r_e["reason"] == "invalid_or_missing_q_value"
+
+    # Positive discovery also rejects invalid q_value / effect / non-positive se without crashing
+    prim_pos = [
+        {
+            "feature_id": f"G{i}",
+            "effect": 2.0 if i < 6 else 0.05,
+            "se": float("nan") if i == 0 else 0.2,
+            "q_value": 0.01 if i < 6 else 0.8,
+        }
+        for i in range(60)
+    ]
+    ext_pos = [
+        {
+            "feature_id": f"G{i}",
+            "effect": 1.8 if i < 6 else 0.02,
+            "se": None if i == 0 else 0.2,
+            "p_value": 0.002 if i < 6 else 0.7,
+            "q_value": 0.02 if i < 6 else 0.8,
+        }
+        for i in range(60)
+    ]
+    # Complete-separation se=None/NaN on positive discovery remains allowed
+    assert (
+        corroborate_external_cohort(
+            primary_rows=prim_pos, external_rows=ext_pos, claim_type="differential_expression"
+        )["corroborated"]
+        is True
+    )
+    bad_pos_q = [dict(r) for r in prim_pos]
+    bad_pos_q[25]["q_value"] = float("nan")
+    r_bpq = corroborate_external_cohort(
+        primary_rows=bad_pos_q, external_rows=ext_pos, claim_type="differential_expression"
+    )
+    assert r_bpq["corroborated"] is False and r_bpq["reason"] == "invalid_or_missing_q_value"
+
+    # 2) PII regex redacts JSON-quoted, spaced, [-_]id, URL-encoded, dob, and undelimited IDs
+    for payload, canary in (
+        ('{"patient_id": "CANARY-9911"}', "CANARY-9911"),
+        ('{"mrn_id": "9911-SECRET"}', "9911-SECRET"),
+        ('{"subject_id": "SUBJ-9911"}', "SUBJ-9911"),
+        ("dob=1985-04-12", "1985-04-12"),
+        ("dob: 1985-04-12", "1985-04-12"),
+        ("patient-id=CANARY-9911", "CANARY-9911"),
+        ("MRN 9911-SECRET", "9911-SECRET"),
+        ('patient_id="CANARY 9911"', "CANARY"),
+        ("patient_id%3DCANARY-9911", "CANARY-9911"),
+        ("MRN12345", "12345"),
+        ("patient001", "patient001"),
+    ):
+        scrubbed = redact_pii_preserve_genes(payload)
+        assert canary not in scrubbed, f"Leaked {canary} from {payload!r} -> {scrubbed!r}"
+
+    # Legitimate biological terms strictly preserved
+    bio_terms = "Patients with TP53 mRNA, pre-mRNA, MRNIP, and mRNA-seq profiles"
+    assert redact_pii_preserve_genes(bio_terms) == bio_terms
+
+
+def test_count_1_large_matrix_vmr_and_zero_false_positives() -> None:
+    rng = np.random.default_rng(2026)
+    with tempfile.TemporaryDirectory(prefix="dh_c1_large_") as td:
+        tp = Path(td)
+        # 1) 5000x300 rounded log1p(CPM) / log1p(CP10K) / log2(1+x) MUST FAIL COUNT-1
+        ng, ns = 5000, 300
+        mu_g = rng.uniform(5.0, 400.0, size=(ng, 1))
+        raw_bulk = rng.negative_binomial(10.0, 10.0 / (10.0 + mu_g), size=(ng, ns)).astype(np.int64)
+        lib = raw_bulk.sum(axis=0, keepdims=True)
+        transforms = {
+            "log1p_cpm": np.rint(np.log1p(raw_bulk / lib * 1e6)).astype(np.int64),
+            "log1p_cp10k": np.rint(np.log1p(raw_bulk / lib * 1e4)).astype(np.int64),
+            "log2_1p": np.rint(np.log2(1.0 + raw_bulk / lib * 1e4)).astype(np.int64),
+        }
+        for name, mat in transforms.items():
+            h5_p = tp / f"large_{name}.h5ad"
+            ad.AnnData(X=mat.T).write_h5ad(h5_p)
+            insp_h5 = inspect_expression_artifact(h5_p)
+            assert insp_h5.count_1_verified is False and insp_h5.suspected_transform is True
+
+            csv_p = tp / f"large_{name}.csv"
+            df_c = pd.DataFrame(mat, columns=[f"S{i}" for i in range(ns)])
+            df_c.insert(0, "gene", [f"G{i}" for i in range(ng)])
+            df_c.to_csv(csv_p, index=False)
+            insp_csv = inspect_expression_artifact(csv_p)
+            assert insp_csv.count_1_verified is False and insp_csv.suspected_transform is True
+
+        # 2) Strided feature sampling catches 2000 Poisson(0.5) prefix + 3000 log1p(CPM) tail
+        prefix = rng.poisson(0.5, size=(2000, 12)).astype(np.int64)
+        tail_raw = rng.negative_binomial(10.0, 10.0 / 80.0, size=(3000, 12)).astype(np.int64)
+        tail_log = np.rint(np.log1p(tail_raw / tail_raw.sum(axis=0, keepdims=True) * 1e6)).astype(
+            np.int64
+        )
+        combo_h5 = tp / "prefix_tail.h5ad"
+        ad.AnnData(X=np.vstack([prefix, tail_log]).T).write_h5ad(combo_h5)
+        insp_combo = inspect_expression_artifact(combo_h5)
+        assert insp_combo.count_1_verified is False and insp_combo.suspected_transform is True
+
+        # 3) 0 FPs on raw 5000x300 bulk NB, sparse scRNA UMI, and small-dense Poisson(6..8)
+        raw_h5 = tp / "raw_5000x300.h5ad"
+        ad.AnnData(X=raw_bulk.T).write_h5ad(raw_h5)
+        assert inspect_expression_artifact(raw_h5).count_1_verified is True
+
+        for n_cells, n_genes in ((500, 500), (2000, 1000), (100, 5000)):
+            mu_sc = rng.exponential(0.3, size=(1, n_genes))
+            lib_sc = rng.lognormal(0.0, 0.5, size=(n_cells, 1))
+            sc_mat = sp.csr_matrix(rng.poisson(mu_sc * lib_sc).astype(np.int64))
+            sc_h5 = tp / f"sc_{n_cells}x{n_genes}.h5ad"
+            ad.AnnData(X=sc_mat).write_h5ad(sc_h5)
+            assert inspect_expression_artifact(sc_h5).count_1_verified is True
+
+        for mu_p in (6.0, 7.0, 8.0):
+            for sh in ((20, 4), (50, 4), (100, 2)):
+                for seed in range(5):
+                    rp = np.random.default_rng(900 + int(mu_p * 10) + sh[0] + seed)
+                    p_h5 = tp / "pois_small.h5ad"
+                    ad.AnnData(X=rp.poisson(mu_p, size=sh).astype(np.int64)).write_h5ad(p_h5)
+                    assert inspect_expression_artifact(p_h5).count_1_verified is True

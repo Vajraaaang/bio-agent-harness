@@ -603,3 +603,232 @@ def test_phase3_exporter_all_chart_types_arrow_and_determinism() -> None:
                 data=arrow_path,
                 verify_data_sha256=True,
             )
+
+
+def test_calibration_suite_reproducible_in_memory() -> None:
+    from devharness.bio.calibration import (
+        run_nb_calibration_suite,
+        verify_calibration_manifest,
+    )
+    from devharness.bio.snapshot import collect_bio_source_snapshot
+    from devharness.custody.trust import generate_ed25519_keypair
+
+    priv, pub = generate_ed25519_keypair()
+    manifest = run_nb_calibration_suite(
+        key_id="ephemeral-test-calibrator",
+        private_key_pem=priv,
+        public_key_pem=pub,
+        seed=2026,
+    )
+    fp = verify_calibration_manifest(manifest, pinned_keys={"ephemeral-test-calibrator": pub})
+    assert len(fp) == 64
+    snap_digest = str(collect_bio_source_snapshot()["snapshot_sha256"])
+    assert {e.kernel_id for e in manifest.entries} == {"bulk_de", "scrna_pseudobulk_dreamlet"}
+    for entry in manifest.entries:
+        assert entry.runtime_digest == snap_digest
+        assert entry.null_fpr <= 0.08
+        assert entry.empirical_fdr <= 0.12
+        assert entry.empirical_power >= 0.70
+
+
+def test_countsplit_rare_cluster_and_small_n_vars_regressions() -> None:
+    rng = np.random.default_rng(314)
+    # 1) Rare 4-cell cluster alongside 496-cell cluster MUST NOT disable mean|r| cancellation check
+    n_cells = 500
+    x_over = rng.negative_binomial(0.2, 0.2 / (0.2 + 25.0), size=(n_cells, 20))
+    x_under = rng.poisson(25.0, size=(n_cells, 20))
+    mat_mix = sp.csr_matrix(np.hstack([x_over, x_under]).astype(float))
+    wrong_theta = np.concatenate([np.full(20, 100.0), np.full(20, 0.1)])
+    labels_rare = ["BIG"] * 496 + ["TINY"] * 4
+    with pytest.raises(ValueError, match="Misspecified count-split theta"):
+        run_nb_countsplit([mat_mix], wrong_theta, fraction=0.5, seed=7, cluster_labels=labels_rare)
+
+    # Valid true-theta NB with the same ["BIG"]*496 + ["TINY"]*4 split passes cleanly
+    true_nb = sp.csr_matrix(
+        rng.negative_binomial(8.0, 8.0 / (8.0 + 20.0), size=(n_cells, 40)).astype(float)
+    )
+    _, _, diag_ok = run_nb_countsplit(
+        [true_nb], np.full(40, 8.0), fraction=0.5, seed=11, cluster_labels=labels_rare
+    )
+    assert diag_ok["conservation_verified"] is True
+
+    # 2) Tiny n_vars in {2, 3} with exact true theta MUST NOT trigger spurious lo_depth rejections
+    for nv, theta_val in ((2, 8.0), (3, 2.0)):
+        for seed in range(5):
+            r_sm = np.random.default_rng(500 + nv * 10 + seed)
+            mat_sm = sp.csr_matrix(
+                r_sm.negative_binomial(
+                    theta_val, theta_val / (theta_val + 25.0), size=(120, nv)
+                ).astype(float)
+            )
+            _, _, diag_sm = run_nb_countsplit(
+                [mat_sm], np.full(nv, theta_val), fraction=0.5, seed=seed
+            )
+            assert diag_sm["conservation_verified"] is True
+
+
+def test_spatial_underlay_orientation_and_exporter_edge_cases() -> None:
+    import warnings
+
+    from matplotlib.image import imread, imsave
+
+    from devharness.bio.viz.plot_spec import SpatialImageRegistration
+
+    with tempfile.TemporaryDirectory(prefix="dh_viz_reg_") as td:
+        tp = Path(td)
+        hdr = EpistemicPlotHeader(
+            evidence_level="L1",
+            epistemic_status="exploratory",
+            biological_unit_count=1,
+            observation_count=2,
+            tested_universe_size=2,
+        )
+        # 1) RGB pixel-color spatial underlay check (top=RED py=0..4, bottom=BLUE py=15..19)
+        tissue = np.ones((20, 20, 3), dtype=np.float32)
+        tissue[0:5, :, :] = [1.0, 0.0, 0.0]
+        tissue[15:20, :, :] = [0.0, 0.0, 1.0]
+        img_p = tp / "tissue.png"
+        imsave(img_p, tissue)
+        img_sha = sha256_file(img_p)
+        spot_rgb = np.array([0.0, 0x72 / 255.0, 0xB2 / 255.0])  # Okabe-Ito[0] = #0072B2
+
+        def _nearby_tissue_rgb(
+            spot_x: float,
+            spot_y: float,
+            affine: tuple[float, float, float, float, float, float],
+            tag: str,
+        ) -> np.ndarray:
+            pq_p = tp / f"sp_{tag}.parquet"
+            pq.write_table(pa.Table.from_pandas(pd.DataFrame({"x": [spot_x], "y": [spot_y]})), pq_p)
+            spec = PlotSpecV2(
+                plot_id=f"plt-sp-{tag}",
+                chart_type="spatial_scatter",
+                title=f"Spatial {tag}",
+                data_artifact_sha256=sha256_file(pq_p),
+                x_field="x",
+                y_field="y",
+                spatial_image=SpatialImageRegistration(
+                    image_sha256=img_sha,
+                    width=20,
+                    height=20,
+                    pixel_to_data=affine,
+                    coordinate_unit="pixel",
+                ),
+                epistemic_header=hdr,
+            )
+            out_png = tp / f"sp_{tag}.png"
+            export_publication_figure(
+                spec, output_path=out_png, fmt="png", data=pq_p, dpi=100, spatial_image_path=img_p
+            )
+            rendered = imread(str(out_png))[..., :3]
+            dist = np.linalg.norm(rendered - spot_rgb, axis=-1)
+            sy, sx = np.unravel_index(int(np.argmin(dist)), dist.shape)
+            return np.asarray(rendered[sy, sx + 12], dtype=float)
+
+        # Identity transform: py=2 lands on RED, py=17 lands on BLUE
+        rgb_top_id = _nearby_tissue_rgb(10.0, 2.0, (1.0, 0.0, 0.0, 0.0, 1.0, 0.0), "id_top")
+        rgb_bot_id = _nearby_tissue_rgb(10.0, 17.0, (1.0, 0.0, 0.0, 0.0, 1.0, 0.0), "id_bot")
+        assert rgb_top_id[0] > 0.8 and rgb_top_id[2] < 0.5
+        assert rgb_bot_id[2] > 0.8 and rgb_bot_id[0] < 0.5
+
+        # Scale + translate + Y-flip: tx(10, 2)=(30, 96) -> RED; tx(10, 17)=(30, 66) -> BLUE
+        aff = (2.0, 0.0, 10.0, 0.0, -2.0, 100.0)
+        rgb_top_aff = _nearby_tissue_rgb(30.0, 96.0, aff, "aff_top")
+        rgb_bot_aff = _nearby_tissue_rgb(30.0, 66.0, aff, "aff_bot")
+        assert rgb_top_aff[0] > 0.8 and rgb_top_aff[2] < 0.5
+        assert rgb_bot_aff[2] > 0.8 and rgb_bot_aff[0] < 0.5
+
+        # Non-square (width=30, height=20) dimension validation rejects swapped (20, 30)
+        rect_p = tp / "rect.png"
+        imsave(rect_p, np.ones((20, 30, 3), dtype=np.float32))
+        pq_pt = tp / "pt.parquet"
+        pq.write_table(pa.Table.from_pandas(pd.DataFrame({"x": [5.0], "y": [5.0]})), pq_pt)
+        bad_dim_spec = PlotSpecV2(
+            plot_id="plt-bad-dim",
+            chart_type="spatial_scatter",
+            title="Bad Dim",
+            data_artifact_sha256=sha256_file(pq_pt),
+            x_field="x",
+            y_field="y",
+            spatial_image=SpatialImageRegistration(
+                image_sha256=sha256_file(rect_p),
+                width=20,
+                height=30,
+                pixel_to_data=(1.0, 0.0, 0.0, 0.0, 1.0, 0.0),
+                coordinate_unit="pixel",
+            ),
+            epistemic_header=hdr,
+        )
+        with pytest.raises(ValueError, match="dimensions"):
+            export_publication_figure(
+                bad_dim_spec,
+                output_path=tp / "bad_dim.png",
+                fmt="png",
+                data=pq_pt,
+                spatial_image_path=rect_p,
+            )
+
+        # 2) okabe_ito alias, TeX-like $...$ titles, negative/zero p_value guard, and bool heatmap
+        df_edge = pd.DataFrame(
+            {
+                "feature_id": ["G1", "G2", "G3", "G4", "G5"],
+                "effect": [2.0, -1.5, 0.5, 3.0, -2.5],
+                "p_value": [1e-4, 0.05, -5.0, 0.0, 1.5],
+                "score": [1.0, 2.0, 3.0, 4.0, 5.0],
+                "group": ["A", "B", "A", "B", "A"],
+                "flag": [True, False, True, False, True],
+            }
+        )
+        pq_edge = tp / "edge.parquet"
+        pq.write_table(pa.Table.from_pandas(df_edge), pq_edge)
+        edge_sha = sha256_file(pq_edge)
+
+        with warnings.catch_warnings(record=True) as rec:
+            warnings.simplefilter("always")
+            for pal in ("okabe_ito", "okabeito"):
+                edge_specs = (
+                    PlotSpecV2(
+                        plot_id=f"plt-edge-volcano-{pal}",
+                        chart_type="volcano",
+                        title=r"Bad $\invalidcmd$ $100 title",
+                        x_label=r"$x_\broken$",
+                        y_label=r"$y_\broken$",
+                        data_artifact_sha256=edge_sha,
+                        palette=pal,
+                        y_field="p_value",
+                        color_field="score",
+                        epistemic_header=hdr,
+                    ),
+                    PlotSpecV2(
+                        plot_id=f"plt-edge-dotplot-{pal}",
+                        chart_type="dotplot",
+                        title=r"Bad $\invalidcmd$ $100 title",
+                        x_label=r"$x_\broken$",
+                        y_label=r"$y_\broken$",
+                        data_artifact_sha256=edge_sha,
+                        palette=pal,
+                        feature_field="feature_id",
+                        group_field="group",
+                        color_field="score",
+                        epistemic_header=hdr,
+                    ),
+                    PlotSpecV2(
+                        plot_id=f"plt-edge-heatmap-{pal}",
+                        chart_type="heatmap",
+                        title=r"Bad $\invalidcmd$ $100 title",
+                        x_label=r"$x_\broken$",
+                        y_label=r"$y_\broken$",
+                        data_artifact_sha256=edge_sha,
+                        palette=pal,
+                        epistemic_header=hdr,
+                    ),
+                )
+                for spec_e in edge_specs:
+                    out_svg = tp / f"edge_{spec_e.chart_type}_{pal}.svg"
+                    export_publication_figure(spec_e, output_path=out_svg, fmt="svg", data=pq_edge)
+                    svg_txt = out_svg.read_text(encoding="utf-8")
+                    if spec_e.chart_type == "volcano":
+                        assert "300" not in svg_txt
+                    if spec_e.chart_type == "heatmap":
+                        assert ">flag<" not in svg_txt
+            assert not [w for w in rec if issubclass(w.category, RuntimeWarning)]

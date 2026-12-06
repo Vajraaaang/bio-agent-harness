@@ -752,12 +752,41 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
                 and "confirmatory_plan_required_for_L2_L3" in veto_l2["holds"]
             )
 
-            # Job status scrubs private identifiers
+            # Job status actively scrubs private identifiers, PII, and host paths
+            pii_job = ctrl.supervisor.submit(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a_ccc",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="exploratory",
+                    parameters={},
+                ),
+                wait_sec=5.0,
+                custom_runner=lambda _req: ExecutionResult(
+                    run_id="run-pii-scrub",
+                    plan_id="plan-pii-scrub",
+                    execution_lane="tier1_curated",
+                    status="completed",
+                    calibration_status="uncalibrated_L1",
+                    evidence_tier="L1",
+                    execution_receipt_sha256="a" * 64,
+                    dag_node_sha256="b" * 64,
+                    payload={
+                        "msg": (f"donor PII_DONOR_0 patient_id=CANARY-9911 at {ws}/data/secret.csv")
+                    },
+                ),
+            )
             js = parse_strict_json(
-                ctrl.call_tool("job_status", {"job_id": exp_run["job_id"]})[0].text  # type: ignore[union-attr]
+                ctrl.call_tool("job_status", {"job_id": pii_job.job_id})[0].text  # type: ignore[union-attr]
             )
             assert isinstance(js, dict) and js["ok"] is True
-            assert "PII_DONOR_" not in json.dumps(js)
+            js_raw = json.dumps(js)
+            assert "PII_DONOR_0" not in js_raw
+            assert "CANARY-9911" not in js_raw
+            assert str(ws) not in js_raw
+            assert "[REDACTED_UNIT]" in js_raw and "<WORKSPACE>" in js_raw
         finally:
             ctrl.close()
 
@@ -979,9 +1008,12 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
         primary_rows=[{"feature_id": "G1", "effect": 0.6, "q_value": 0.4, "se": 0.1}],
         external_rows=[{"feature_id": "G1", "effect": 0.1, "q_value": 0.5, "se": 0.1}],
         claim_type="null_finding",
+        min_overlap_features=1,
         null_mde_log2fc=0.25,
     )
+    assert null_corrob["mode"] == "null_equivalence"
     assert null_corrob["corroborated"] is False
+    assert float(null_corrob["max_primary_ci95_upper"]) > 0.25
 
     # CLI keygen .pub + devharness kernels + skills 3-way byte sync
     with tempfile.TemporaryDirectory(prefix="dh_cli_") as cd:
@@ -2036,9 +2068,14 @@ def test_57855e6_bio_pydeseq2_countsplit_measurement_regressions() -> None:
         primary_rows=[{"feature_id": "G1", "effect": float("nan"), "q_value": 0.4, "se": 0.1}],
         external_rows=[{"feature_id": "G1", "effect": 0.05, "q_value": 0.4, "se": 0.1}],
         claim_type="null_finding",
+        min_overlap_features=1,
         null_mde_log2fc=0.25,
     )
+    assert nan_corrob.get("reason") != "insufficient_shared_universe"
     assert nan_corrob["corroborated"] is False
+    assert nan_corrob.get("missing_or_invalid_se") is True or "invalid" in str(
+        nan_corrob.get("reason", "")
+    )
     l4_arg: Any = "L4"
     with pytest.raises(ValueError, match="Unsupported evidence tier"):
         validate_claim_scope(
@@ -2047,3 +2084,642 @@ def test_57855e6_bio_pydeseq2_countsplit_measurement_regressions() -> None:
             calibration_status="calibrated_L2",
             requested_tier=l4_arg,
         )
+
+
+def _write_sc_zarr(path: Path, *, seed: int, donor_prefix: str) -> None:
+    rng = np.random.default_rng(seed)
+    n_genes, n_donors, cells_per_donor = 60, 8, 12
+    n_cells = n_donors * cells_per_donor
+    donors = [f"{donor_prefix}{d}" for d in range(n_donors) for _ in range(cells_per_donor)]
+    arms = ["ctrl"] * (4 * cells_per_donor) + ["stim"] * (4 * cells_per_donor)
+    batches = [
+        "B1" if d % 2 == 0 else "B2" for d in range(n_donors) for _ in range(cells_per_donor)
+    ]
+    mat = rng.negative_binomial(8.0, 8.0 / 38.0, size=(n_cells, n_genes)).astype(np.int32)
+    mat[4 * cells_per_donor :, :10] *= 3
+    adata = ad.AnnData(
+        X=sp.csr_matrix(mat),
+        obs=pd.DataFrame(
+            {
+                "donor_id": donors,
+                "arm": arms,
+                "batch": batches,
+                "cell_type": ["T_cell"] * n_cells,
+            },
+            index=[f"cell_{donor_prefix}_{i}" for i in range(n_cells)],
+        ),
+        var=pd.DataFrame(index=[f"G{g:03d}" for g in range(n_genes)]),
+    )
+    adata.write_zarr(path)
+
+
+def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
+    """Close all 4 P0-1 L3 bypass vectors, P1-8 MCP elevation, and P2 MCP/critic/symlink fixes."""
+    import shutil
+
+    from devharness.custody.canonical import canonical_json_bytes
+    from devharness.interfaces.mcp_server import MAX_TOOLS_LIST_BYTES
+
+    with tempfile.TemporaryDirectory(prefix="dh_p01_all4_") as td:
+        ws = Path(td).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        (ws / "data").mkdir(parents=True, exist_ok=True)
+        n_genes, n_donors = 60, 8
+        rng_prim = np.random.default_rng(701)
+        c_prim = rng_prim.negative_binomial(12.0, 12.0 / 132.0, size=(n_genes, n_donors))
+        c_prim[:12, 4:] *= 3
+        df_prim = pd.DataFrame(c_prim, columns=[f"S{i}" for i in range(n_donors)])
+        df_prim.insert(0, "feature_id", [f"G{i:03d}" for i in range(n_genes)])
+        cp = ws / "data" / "counts.csv"
+        df_prim.to_csv(cp, index=False)
+        mp = ws / "data" / "meta.csv"
+        pd.DataFrame(
+            {
+                "donor_id": [f"PRIM_D{i}" for i in range(n_donors)],
+                "arm": ["ctrl"] * 4 + ["stim"] * 4,
+                "batch": ["B1", "B2"] * 4,
+            }
+        ).to_csv(mp, index=False)
+        counts_nl = ws / "data" / "counts_nl.csv"
+        counts_nl.write_bytes(cp.read_bytes() + b"\n")
+        counts_tsv = ws / "data" / "counts_same.tsv"
+        pd.read_csv(cp).to_csv(counts_tsv, sep="\t", index=False)
+
+        # Jittered ±2 counts with renamed donors
+        rng = np.random.default_rng(7)
+        df_c = pd.read_csv(cp)
+        num_vals = df_c.iloc[:, 1:].to_numpy(dtype=np.int64)
+        jit_vals = np.clip(num_vals + rng.integers(-2, 3, size=num_vals.shape), 0, None)
+        df_jit = pd.DataFrame(jit_vals, columns=df_c.columns[1:])
+        df_jit.insert(0, "feature_id", df_c.iloc[:, 0])
+        counts_jit = ws / "data" / "counts_jit.csv"
+        df_jit.to_csv(counts_jit, index=False)
+        meta_renamed = ws / "data" / "meta_renamed.csv"
+        pd.DataFrame(
+            {
+                "donor_id": [f"FAKE_D{i}" for i in range(n_donors)],
+                "arm": ["ctrl"] * 4 + ["stim"] * 4,
+                "batch": ["B1", "B2"] * 4,
+            }
+        ).to_csv(meta_renamed, index=False)
+
+        # Genuine independent external cohort (disjoint donors, fresh RNG counts)
+        rng_ext = np.random.default_rng(2026)
+        c_ext = rng_ext.negative_binomial(10.0, 10.0 / 130.0, size=(n_genes, n_donors))
+        c_ext[:12, 4:] *= 3
+        df_ext = pd.DataFrame(c_ext, columns=[f"S{i}" for i in range(n_donors)])
+        df_ext.insert(0, "feature_id", [f"G{i:03d}" for i in range(n_genes)])
+        (ws / "data" / "ext_counts.csv").write_text(df_ext.to_csv(index=False), encoding="utf-8")
+        pd.DataFrame(
+            {
+                "donor_id": [f"EXT_D{i}" for i in range(n_donors)],
+                "arm": ["ctrl"] * 4 + ["stim"] * 4,
+                "batch": ["B1", "B2"] * 4,
+            }
+        ).to_csv(ws / "data" / "ext_meta.csv", index=False)
+
+        # Vector 2 Zarr store & exact copytree
+        z1 = ws / "data" / "cohort1.zarr"
+        z1_copy = ws / "data" / "cohort1_copy.zarr"
+        _write_sc_zarr(z1, seed=11, donor_prefix="SC_D")
+        shutil.copytree(z1, z1_copy)
+
+        # Dummy h5ad for P2 non-tabular external_table_id check
+        dummy_h5 = ws / "data" / "dummy.h5ad"
+        ad.AnnData(
+            X=sp.csr_matrix(np.ones((4, 3), dtype=np.int32)),
+            obs=pd.DataFrame(
+                {"donor_id": ["HD0", "HD1", "HD2", "HD3"]}, index=["c0", "c1", "c2", "c3"]
+            ),
+            var=pd.DataFrame(index=["g0", "g1", "g2"]),
+        ).write_h5ad(dummy_h5)
+
+        # Multi-.. internal symlink setup
+        (ws / "sub" / "deep").mkdir(parents=True)
+        (ws / "sub" / "secret2.csv").write_text("a\n1\n", encoding="utf-8")
+        (ws / "data" / "deep_sym").symlink_to(ws / "sub" / "deep")
+
+        # Numeric-only DE CSV for MCP intake parity
+        (ws / "data" / "de_numeric.csv").write_text(
+            "feature_id,effect,se,p_value,q_value\nG0,1.2,0.2,0.01,0.02\n", encoding="utf-8"
+        )
+
+        priv_a, pub_a = generate_ed25519_keypair()
+        priv_r, pub_r = generate_ed25519_keypair()
+        sa = TrustedSigner(key_id="ka", subject_id="alice", role="author", public_key_pem=pub_a)
+        sr = TrustedSigner(key_id="kr", subject_id="bob", role="reviewer", public_key_pem=pub_r)
+        init_trust_store(ws, [sa, sr])
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            # Verify tools/list <= 25,600 B and Python-only exploratory_run schema
+            tools = ctrl.list_tools()
+            assert len(canonical_json_bytes([t.model_dump(mode="json") for t in tools])) <= (
+                MAX_TOOLS_LIST_BYTES
+            )
+            exp_tool = next(t for t in tools if t.name == "exploratory_run")
+            assert "or R" not in (exp_tool.description or "")
+            assert "Python/R" not in (exp_tool.description or "")
+            bad_r = parse_strict_json(
+                ctrl.call_tool(
+                    "exploratory_run",
+                    {"session_id": "s1", "language": "r", "inline_code": "1+1"},
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(bad_r, dict) and bad_r["ok"] is False
+
+            # Multi-.. internal symlink & plain .. rejected
+            with pytest.raises(PermissionError, match="Symbolic links"):
+                ctrl.ops.resolve_ws_path("data/nonexistent/../deep_sym/../secret2.csv")
+            with pytest.raises(PermissionError, match="Parent directory traversal"):
+                ctrl.ops.resolve_ws_path("data/sub/../counts.csv")
+
+            ctrl.call_tool("session_open", {"session_id": "s1", "title": "P0-1"})
+
+            # MCP numeric-only DE CSV -> derived_result
+            de_intake = parse_strict_json(
+                ctrl.call_tool(
+                    "intake_inspect",
+                    {"session_id": "s1", "artifact_id": "de_num_id", "path": "data/de_numeric.csv"},
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert (
+                isinstance(de_intake, dict) and de_intake["measurement_class"] == "derived_result"
+            )
+
+            # Register dummy.h5ad
+            h5_intake = parse_strict_json(
+                ctrl.call_tool(
+                    "intake_inspect",
+                    {"session_id": "s1", "artifact_id": "dummy_h5", "path": "data/dummy.h5ad"},
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(h5_intake, dict) and h5_intake["ok"] is True
+
+            def _run_confirmatory(
+                aid: str,
+                kernel_id: str,
+                params: dict[str, Any],
+                *,
+                design_regime: str = "two_arm_independent_counts",
+            ) -> dict[str, Any]:
+                ctrl.call_tool(
+                    "aim_propose",
+                    {
+                        "session_id": "s1",
+                        "aim_id": aid,
+                        "kind": kernel_id,
+                        "question": f"Q {aid}",
+                        "estimand": "log2FC",
+                        "claim_type": "differential_expression",
+                    },
+                )
+                ctrl.call_tool(
+                    "aim_transition", {"session_id": "s1", "aim_id": aid, "target_state": "E1"}
+                )
+                ctrl.call_tool(
+                    "aim_transition", {"session_id": "s1", "aim_id": aid, "target_state": "E2"}
+                )
+                frozen = parse_strict_json(
+                    ctrl.call_tool(
+                        "plan_freeze",
+                        {
+                            "session_id": "s1",
+                            "aim_id": aid,
+                            "kernel_id": kernel_id,
+                            "purpose": "confirmatory",
+                            "design_regime": design_regime,
+                            "parameters": params,
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(frozen, dict) and frozen["ok"] is True
+                srev = int(frozen["session_revision"])
+                apps = [
+                    sign_approval(
+                        build_approval_payload(
+                            plan_sha256=frozen["plan_sha256"],
+                            plan_id=frozen["plan_id"],
+                            session_id="s1",
+                            revision=srev,
+                            signer=s,
+                        ),
+                        k,
+                    ).model_dump(mode="json")
+                    for s, k in ((sa, priv_a), (sr, priv_r))
+                ]
+                e5 = parse_strict_json(
+                    ctrl.call_tool(
+                        "aim_transition",
+                        {
+                            "session_id": "s1",
+                            "aim_id": aid,
+                            "target_state": "E5",
+                            "plan_id": frozen["plan_id"],
+                            "approvals": apps,
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(e5, dict) and e5["ok"] is True
+                run_res = parse_strict_json(
+                    ctrl.call_tool(
+                        "kernel_run",
+                        {
+                            "session_id": "s1",
+                            "aim_id": aid,
+                            "plan_id": frozen["plan_id"],
+                            "kernel_id": kernel_id,
+                            "purpose": "confirmatory",
+                            "design_regime": design_regime,
+                            "parameters": params,
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(run_res, dict) and run_res["ok"] is True
+                ctrl.call_tool(
+                    "aim_transition",
+                    {
+                        "session_id": "s1",
+                        "aim_id": aid,
+                        "target_state": "E3",
+                        "run_id": run_res["run_id"],
+                    },
+                )
+                return run_res
+
+            # Primary confirmatory bulk_de run
+            prim_run = _run_confirmatory(
+                "a_prim",
+                "bulk_de",
+                {
+                    "expression": "data/counts.csv",
+                    "metadata": "data/meta.csv",
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+            )
+            prim_tid = prim_run["payload"]["table_id"]
+            prim_df = pd.read_parquet(ctrl.ops.resolve_table(prim_tid, session_id="s1"))
+
+            # Vector 1a: counts.csv + "\n" + exploratory bulk_de dropping batch
+            v1a = parse_strict_json(
+                ctrl.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s1",
+                        "kernel_id": "bulk_de",
+                        "purpose": "exploratory",
+                        "parameters": {
+                            "expression": "data/counts_nl.csv",
+                            "metadata": "data/meta.csv",
+                            "formula": "~ arm",
+                            "target_term": "arm",
+                        },
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(v1a, dict) and v1a["ok"] is True
+
+            # Vector 1b: even confirmatory dual-approved counts.csv + "\n" must VETO (same matrix)
+            v1b = _run_confirmatory(
+                "a_v1b",
+                "bulk_de",
+                {
+                    "expression": "data/counts_nl.csv",
+                    "metadata": "data/meta_renamed.csv",
+                    "formula": "~ arm",
+                    "target_term": "arm",
+                },
+            )
+
+            # Vector 3a: counts_same.tsv + exploratory continuous OLS
+            v3a = parse_strict_json(
+                ctrl.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s1",
+                        "kernel_id": "bulk_de",
+                        "purpose": "exploratory",
+                        "parameters": {
+                            "expression": "data/counts_same.tsv",
+                            "metadata": "data/meta.csv",
+                            "formula": "~ arm + batch",
+                            "target_term": "arm",
+                            "measurement_class": "continuous_normalized",
+                        },
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(v3a, dict) and v3a["ok"] is True
+
+            # Vector 3b: ±2 integer jitter (even confirmatory + renamed donors -> caught by clone)
+            v3b = _run_confirmatory(
+                "a_v3b",
+                "bulk_de",
+                {
+                    "expression": "data/counts_jit.csv",
+                    "metadata": "data/meta_renamed.csv",
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+            )
+
+            # Vector 4: synthetic continuous CSV from prim_df["effect"] via exploratory OLS
+            eff_arr = prim_df["effect"].fillna(0.0).to_numpy(dtype=float)
+            synth = np.column_stack(
+                [np.zeros((len(prim_df), 4)), np.tile(eff_arr[:, None], (1, 4))]
+            )
+            synth_df = pd.DataFrame(synth, columns=[f"S{i}" for i in range(8)])
+            synth_df.insert(0, "feature_id", prim_df["feature_id"].astype(str))
+            synth_df.to_csv(ws / "data" / "synth_cont.csv", index=False)
+            v4 = parse_strict_json(
+                ctrl.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s1",
+                        "kernel_id": "bulk_de",
+                        "purpose": "exploratory",
+                        "parameters": {
+                            "expression": "data/synth_cont.csv",
+                            "metadata": "data/meta_renamed.csv",
+                            "formula": "~ arm + batch",
+                            "target_term": "arm",
+                            "measurement_class": "continuous_normalized",
+                        },
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(v4, dict) and v4["ok"] is True
+
+            # Assert all bulk bypass vectors AND non-tabular dummy_h5 return structured VETO
+            for label, ext_tid in (
+                ("v1a_nl_exp", v1a["payload"]["table_id"]),
+                ("v1b_nl_conf", v1b["payload"]["table_id"]),
+                ("v3a_tsv_ols", v3a["payload"]["table_id"]),
+                ("v3b_jitter2_conf", v3b["payload"]["table_id"]),
+                ("v4_synth_ols", v4["payload"]["table_id"]),
+                ("p2_dummy_h5", "dummy_h5"),
+            ):
+                rev = parse_strict_json(
+                    ctrl.call_tool(
+                        "critic_review",
+                        {
+                            "session_id": "s1",
+                            "aim_id": "a_prim",
+                            "run_id": prim_run["run_id"],
+                            "table_id": prim_tid,
+                            "external_table_id": ext_tid,
+                            "claim_type": "differential_expression",
+                            "requested_tier": "L3",
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(rev, dict) and rev["ok"] is True, (label, rev)
+                assert rev["verdict"] == "VETO", (label, rev)
+                e6_fail = parse_strict_json(
+                    ctrl.call_tool(
+                        "aim_transition",
+                        {
+                            "session_id": "s1",
+                            "aim_id": "a_prim",
+                            "target_state": "E6",
+                            "run_id": prim_run["run_id"],
+                            "review_id": rev["review_id"],
+                            "requested_tier": "L3",
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(e6_fail, dict) and e6_fail["ok"] is False, label
+
+            # Vector 2: exact shutil.copytree .zarr + scrna_pseudobulk_dreamlet (exp & conf)
+            sc_prim = _run_confirmatory(
+                "a_sc_prim",
+                "scrna_pseudobulk_dreamlet",
+                {
+                    "expression": "data/cohort1.zarr",
+                    "condition_column": "arm",
+                    "numerator": "stim",
+                    "denominator": "ctrl",
+                    "unit_column": "donor_id",
+                    "cell_type_column": "cell_type",
+                    "target_cell_type": "T_cell",
+                    "covariates": ["batch"],
+                },
+                design_regime="two_arm_donor_pseudobulk",
+            )
+            sc_v2_exp = parse_strict_json(
+                ctrl.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s1",
+                        "kernel_id": "scrna_pseudobulk_dreamlet",
+                        "purpose": "exploratory",
+                        "parameters": {
+                            "expression": "data/cohort1_copy.zarr",
+                            "condition_column": "arm",
+                            "numerator": "stim",
+                            "denominator": "ctrl",
+                            "unit_column": "donor_id",
+                            "cell_type_column": "cell_type",
+                            "target_cell_type": "T_cell",
+                        },
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(sc_v2_exp, dict) and sc_v2_exp["ok"] is True
+            sc_v2_conf = _run_confirmatory(
+                "a_sc_v2_conf",
+                "scrna_pseudobulk_dreamlet",
+                {
+                    "expression": "data/cohort1_copy.zarr",
+                    "condition_column": "arm",
+                    "numerator": "stim",
+                    "denominator": "ctrl",
+                    "unit_column": "donor_id",
+                    "cell_type_column": "cell_type",
+                    "target_cell_type": "T_cell",
+                },
+                design_regime="two_arm_donor_pseudobulk",
+            )
+            for sc_lbl, sc_ext_tid in (
+                ("v2_zarr_exp", sc_v2_exp["payload"]["table_id"]),
+                ("v2_zarr_conf", sc_v2_conf["payload"]["table_id"]),
+            ):
+                sc_rev = parse_strict_json(
+                    ctrl.call_tool(
+                        "critic_review",
+                        {
+                            "session_id": "s1",
+                            "aim_id": "a_sc_prim",
+                            "run_id": sc_prim["run_id"],
+                            "external_table_id": sc_ext_tid,
+                            "claim_type": "differential_expression",
+                            "requested_tier": "L3",
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(sc_rev, dict) and sc_rev["verdict"] == "VETO", (sc_lbl, sc_rev)
+
+            # P2: partially-NaN q_value in null_finding L3 must VETO (never silently dropped)
+            ext_real = _run_confirmatory(
+                "a_ext_real",
+                "bulk_de",
+                {
+                    "expression": "data/ext_counts.csv",
+                    "metadata": "data/ext_meta.csv",
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+            )
+            nan_null_rows = [
+                {
+                    "feature_id": f"G{i:03d}",
+                    "effect": 0.01,
+                    "se": 0.05,
+                    "p_value": 0.8,
+                    "q_value": float("nan") if i == 0 else 0.9,
+                    "status": "estimated",
+                }
+                for i in range(60)
+            ]
+            with patch(
+                "devharness.interfaces.workspace_ops.run_bulk_de",
+                return_value={
+                    "model": "nb_irls",
+                    "normalization": {"method": "median_ratio"},
+                    "rows": nan_null_rows,
+                },
+            ):
+                nan_prim = _run_confirmatory(
+                    "a_null_nan",
+                    "bulk_de",
+                    {
+                        "expression": "data/counts.csv",
+                        "metadata": "data/meta.csv",
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                    },
+                )
+                nan_ext = _run_confirmatory(
+                    "a_null_nan_ext",
+                    "bulk_de",
+                    {
+                        "expression": "data/ext_counts.csv",
+                        "metadata": "data/ext_meta.csv",
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                    },
+                )
+            rev_nan_null = parse_strict_json(
+                ctrl.call_tool(
+                    "critic_review",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a_null_nan",
+                        "run_id": nan_prim["run_id"],
+                        "external_table_id": nan_ext["payload"]["table_id"],
+                        "claim_type": "null_finding",
+                        "requested_tier": "L3",
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(rev_nan_null, dict) and rev_nan_null["verdict"] == "VETO"
+            assert any("non_finite" in h for h in rev_nan_null["holds"])
+
+            # Genuine independent confirmatory cohort reaches E6/L3
+            rev_l3_ok = parse_strict_json(
+                ctrl.call_tool(
+                    "critic_review",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a_prim",
+                        "run_id": prim_run["run_id"],
+                        "table_id": prim_tid,
+                        "external_table_id": ext_real["payload"]["table_id"],
+                        "claim_type": "differential_expression",
+                        "requested_tier": "L3",
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(rev_l3_ok, dict) and rev_l3_ok["verdict"] == "PASS", rev_l3_ok
+            assert rev_l3_ok["claim_tier"] == "L3"
+            e6_ok = parse_strict_json(
+                ctrl.call_tool(
+                    "aim_transition",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a_prim",
+                        "target_state": "E6",
+                        "run_id": prim_run["run_id"],
+                        "review_id": rev_l3_ok["review_id"],
+                        "requested_tier": "L3",
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(e6_ok, dict) and e6_ok["epistemic_state"] == "E6"
+            assert e6_ok["claim_tier"] == "L3"
+
+            # P1-8 MCP: exploratory L1 run_id paired with sealed E6/L3 a_prim stays L1/exploratory
+            exp_same_aim = parse_strict_json(
+                ctrl.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a_prim",
+                        "kernel_id": "bulk_de",
+                        "purpose": "exploratory",
+                        "parameters": {
+                            "expression": "data/counts.csv",
+                            "metadata": "data/meta.csv",
+                            "formula": "~ arm + batch",
+                            "target_term": "arm",
+                        },
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(exp_same_aim, dict) and exp_same_aim["ok"] is True
+            for exp_r in (v1a, exp_same_aim):
+                p_exp = parse_strict_json(
+                    ctrl.call_tool(
+                        "plot_render",
+                        {
+                            "session_id": "s1",
+                            "aim_id": "a_prim",
+                            "run_id": exp_r["run_id"],
+                            "chart_type": "volcano",
+                            "title": "Exploratory Run Sealed Aim",
+                            "table_id": exp_r["payload"]["table_id"],
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(p_exp, dict) and p_exp["ok"] is True
+                sc_exp = parse_strict_json(
+                    (ctrl.outputs_dir / f"{p_exp['plot_id']}.png.provenance.json").read_bytes()
+                )
+                assert isinstance(sc_exp, dict)
+                assert sc_exp["epistemic_header"]["evidence_level"] == "L1"
+                assert sc_exp["epistemic_header"]["epistemic_status"] == "exploratory"
+
+            # Sealed confirmatory run_id paired with a_prim DOES elevate to L3/confirmatory
+            p_conf = parse_strict_json(
+                ctrl.call_tool(
+                    "plot_render",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a_prim",
+                        "run_id": prim_run["run_id"],
+                        "chart_type": "volcano",
+                        "title": "Confirmatory Run Sealed Aim",
+                        "table_id": prim_tid,
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(p_conf, dict) and p_conf["ok"] is True
+            sc_conf = parse_strict_json(
+                (ctrl.outputs_dir / f"{p_conf['plot_id']}.png.provenance.json").read_bytes()
+            )
+            assert isinstance(sc_conf, dict)
+            assert sc_conf["epistemic_header"]["evidence_level"] == "L3"
+            assert sc_conf["epistemic_header"]["epistemic_status"] == "confirmatory"
+        finally:
+            ctrl.close()

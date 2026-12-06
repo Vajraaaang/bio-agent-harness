@@ -24,6 +24,8 @@ SUSPECTED_TRANSFORM = "suspected_transformed_integer_counts"
 _MAX_LEVEL = 20
 _MAX_LIBRARIES = 128
 _BLOCK_ENTRIES = 65_536
+_MAX_VMR_FEATURES = 2000
+_MAX_VMR_ROWS = 4096
 
 _TRANSFORM_MARKERS = frozenset(
     {
@@ -97,56 +99,56 @@ class CountDistribution:
         self._feat_sq: np.ndarray | None = None
 
     def observe_matrix_block(self, block: Any, *, shape: tuple[int, int]) -> None:
-        """Accumulate streaming within-gene VMR statistics for bulk dense-block checks."""
+        """Accumulate streaming within-gene VMR statistics across both matrix orientations."""
         n_obs, n_vars = int(shape[0]), int(shape[1])
-        if n_obs >= 4 and n_vars >= 4:
-            if n_vars <= 250 and n_obs >= 64:
-                r_sum = np.asarray(block.sum(axis=1), dtype=float).reshape(-1)
-                r_sq = np.asarray(block.power(2).sum(axis=1), dtype=float).reshape(-1)
-                g_mean = r_sum / float(n_vars)
-                g_var = np.maximum(
-                    0.0, (r_sq - float(n_vars) * g_mean * g_mean) / float(n_vars - 1)
-                )
-                mask = g_mean >= 1.0
-                self._vmr_eligible += int(np.count_nonzero(mask))
-                self._vmr_underdispersed += int(np.count_nonzero(g_var[mask] < 0.35 * g_mean[mask]))
-            elif n_obs <= 250 and n_vars >= 64:
-                cap = min(n_vars, 2000)
-                sub = block[:, :cap]
-                if self._feat_sum is None:
-                    self._feat_sum = np.zeros(cap, dtype=np.float64)
-                    self._feat_sq = np.zeros(cap, dtype=np.float64)
-                if sub.shape[1] == self._feat_sum.size:
-                    self._feat_sum += np.asarray(sub.sum(axis=0), dtype=float).reshape(-1)
-                    assert self._feat_sq is not None
-                    self._feat_sq += np.asarray(sub.power(2).sum(axis=0), dtype=float).reshape(-1)
-                    self._feat_n_obs += int(block.shape[0])
+        if n_obs < 4 or n_vars < 4 or int(block.shape[0]) == 0:
+            return
+        row_step = max(1, n_obs // _MAX_VMR_ROWS)
+        rblock = block if row_step == 1 else block[::row_step]
+        if int(rblock.shape[0]) == 0:
+            return
+        if n_obs >= 64:
+            r_sum = np.asarray(rblock.sum(axis=1), dtype=float).reshape(-1)
+            r_sq = np.asarray(rblock.power(2).sum(axis=1), dtype=float).reshape(-1)
+            g_mean = r_sum / float(n_vars)
+            g_var = np.maximum(0.0, (r_sq - float(n_vars) * g_mean * g_mean) / float(n_vars - 1))
+            mask = g_mean >= 1.0
+            self._vmr_eligible += int(np.count_nonzero(mask))
+            self._vmr_underdispersed += int(np.count_nonzero(g_var[mask] < 0.35 * g_mean[mask]))
+        if n_vars >= 64:
+            col_step = (n_vars + _MAX_VMR_FEATURES - 1) // _MAX_VMR_FEATURES
+            sub = rblock if col_step == 1 else rblock[:, ::col_step]
+            n_sub = int(sub.shape[1])
+            if self._feat_sum is None:
+                self._feat_sum = np.zeros(n_sub, dtype=np.float64)
+                self._feat_sq = np.zeros(n_sub, dtype=np.float64)
+            if n_sub == self._feat_sum.size:
+                self._feat_sum += np.asarray(sub.sum(axis=0), dtype=float).reshape(-1)
+                assert self._feat_sq is not None
+                self._feat_sq += np.asarray(sub.power(2).sum(axis=0), dtype=float).reshape(-1)
+                self._feat_n_obs += int(sub.shape[0])
 
     def _observe_within_feature_vmr(self, block: Any) -> None:
         arr2d = np.asarray(block)
-        if arr2d.ndim != 2 or arr2d.shape[0] < 2 or arr2d.shape[1] < 2:
+        if arr2d.ndim != 2 or arr2d.shape[0] < 1 or arr2d.shape[1] < 2:
             return
-        if not self.libraries_in_rows and arr2d.shape[1] >= 4:
-            g_mean = arr2d.mean(axis=1, dtype=float)
-            g_var = arr2d.var(axis=1, ddof=1, dtype=float)
+        n_rows, n_cols = int(arr2d.shape[0]), int(arr2d.shape[1])
+        row_step = max(1, n_rows // _MAX_VMR_ROWS)
+        rblock = arr2d if row_step == 1 else arr2d[::row_step]
+        if n_cols >= 4 and (not self.libraries_in_rows or n_rows >= 64):
+            g_mean = rblock.mean(axis=1, dtype=float)
+            g_var = rblock.var(axis=1, ddof=1, dtype=float)
             mask = g_mean >= 1.0
             self._vmr_eligible += int(np.count_nonzero(mask))
             self._vmr_underdispersed += int(np.count_nonzero(g_var[mask] < 0.35 * g_mean[mask]))
-            return
-        if self.libraries_in_rows and arr2d.shape[1] <= 250 and arr2d.shape[0] >= 64:
-            g_mean = arr2d.mean(axis=1, dtype=float)
-            g_var = arr2d.var(axis=1, ddof=1, dtype=float)
-            mask = g_mean >= 1.0
-            self._vmr_eligible += int(np.count_nonzero(mask))
-            self._vmr_underdispersed += int(np.count_nonzero(g_var[mask] < 0.35 * g_mean[mask]))
-            return
-        if self.libraries_in_rows:
-            cap = min(int(arr2d.shape[1]), 2000)
-            sub = arr2d[:, :cap].astype(float, copy=False)
+        if self.libraries_in_rows and n_cols >= 64:
+            col_step = (n_cols + _MAX_VMR_FEATURES - 1) // _MAX_VMR_FEATURES
+            sub = (rblock if col_step == 1 else rblock[:, ::col_step]).astype(float, copy=False)
+            n_sub = int(sub.shape[1])
             if self._feat_sum is None:
-                self._feat_sum = np.zeros(cap, dtype=np.float64)
-                self._feat_sq = np.zeros(cap, dtype=np.float64)
-            if sub.shape[1] == self._feat_sum.size:
+                self._feat_sum = np.zeros(n_sub, dtype=np.float64)
+                self._feat_sq = np.zeros(n_sub, dtype=np.float64)
+            if n_sub == self._feat_sum.size:
                 self._feat_sum += sub.sum(axis=0)
                 assert self._feat_sq is not None
                 self._feat_sq += (sub * sub).sum(axis=0)
@@ -262,25 +264,24 @@ class CountDistribution:
     def _within_feature_underdispersed(self) -> bool:
         if not 0 < self._max <= 24:
             return False
-        eligible = self._vmr_eligible
-        under = self._vmr_underdispersed
+        if self._vmr_eligible >= 32 and (self._vmr_underdispersed / self._vmr_eligible) >= 0.70:
+            return True
         if self._feat_n_obs >= 4 and self._feat_sum is not None and self._feat_sq is not None:
             n = float(self._feat_n_obs)
             g_mean = self._feat_sum / n
             g_var = np.maximum(0.0, (self._feat_sq - n * g_mean * g_mean) / (n - 1.0))
             mask = g_mean >= 1.0
-            eligible += int(np.count_nonzero(mask))
-            under += int(np.count_nonzero(g_var[mask] < 0.35 * g_mean[mask]))
-        return eligible >= 32 and (under / eligible) >= 0.70
+            col_eligible = int(np.count_nonzero(mask))
+            col_under = int(np.count_nonzero(g_var[mask] < 0.35 * g_mean[mask]))
+            if col_eligible >= 32 and (col_under / col_eligible) >= 0.70:
+                return True
+        return False
 
     def _compressed_counts(self, size: int, depths: np.ndarray) -> bool:
         if self._within_feature_underdispersed():
             return True
         if self._max > 16:
             return False
-        if self._nonzeros >= 64 and self._min_nonzero is not None and self._min_nonzero >= 2:
-            # Integers bounded in [2..16] with zero 1s indicate rounded log1p(CP10K).
-            return True
         if self._nonzeros * 10 < 7 * size:
             return self._sparse_compressed_counts()
         bins = self._bins[: self._max]
@@ -288,6 +289,16 @@ class CountDistribution:
         values = np.arange(1, self._max + 1, dtype=float)
         mean = float(values @ bins) / size
         variance = float(values**2 @ bins) / size - mean**2
+        zeros = size - self._nonzeros
+        if (
+            self._nonzeros >= 64
+            and self._min_nonzero is not None
+            and self._min_nonzero >= 2
+            and ((zeros >= 3 and zeros * 50 >= size) or (mean > 0.0 and variance < 0.65 * mean))
+        ):
+            # Integers bounded in [2..16] with zero 1s indicate rounded log1p(CP10K)
+            # when non-trivial zeros or sub-Poisson variance rule out dense Poisson(6..8).
+            return True
         if self._nonzeros >= 64 and mean > 0.0 and variance < 0.35 * mean:
             return True
         if levels.size < 3:
@@ -310,7 +321,6 @@ class CountDistribution:
         expected_zeros = size * exp(-mean)
         expected = [expected_zeros * mean**k / factorial(k) for k in range(self._max + 1)]
         missing_tail = size - fsum(expected)
-        zeros = size - self._nonzeros
         if missing_tail < 4 or (
             missing_tail < 8 and zeros >= 0.8 * expected_zeros and variance >= 0.6 * mean
         ):

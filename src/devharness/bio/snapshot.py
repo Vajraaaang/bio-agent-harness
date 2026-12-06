@@ -1,4 +1,4 @@
-"""Dynamically track all Python kernels and R drivers in SHA-256 runtime snapshots."""
+"""Dynamically track all Python kernels in SHA-256 runtime snapshots."""
 
 from __future__ import annotations
 

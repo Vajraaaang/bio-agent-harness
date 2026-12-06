@@ -58,14 +58,14 @@ uv run devharness studio --workspace "$priv_workspace"
 - **Design Rank & Biological-Unit Gates (`bio/design.py`)** — Parses formulas strictly without `eval()`, distinguishes donor/subject biological units from repeated cells or technical lanes, rejects confounded designs and unestimable contrasts into `E_ABSTAIN`, and checks raw and RMS-standardized condition numbers (`cond <= 1000`).
 - **Epistemic Investigation Graph (`E0`–`E6`, `E_ABSTAIN`)** — Stores aims, plans, Ed25519 dual-signer approvals, runs, critic reviews, and compute/claim dependencies in a chained-SHA-256 SQLite WAL ledger with BFS transitive invalidation.
 - **Outcome-Blind Critic & Falsification Probes (`bio/critic.py`, `bio/probes.py`)** — Evaluates `FP-LODO`, `FP-AMBIENT`, `FP-DEPTH`, `FP-COMP`, and `FP-NULL`, cross-aim joint multiplicity (`BH`, `BY`, `holm`, `stageR_OFDR`), read-only literature links (`claim`-only edges), and `L3` external cohort corroboration over intersected gene universes.
-- **Unified OCI Isolation (`runtime/oci.py`)** — Runs exploratory inline Python/R code (`exploratory_run`) inside Docker, rootless Podman, or Apptainer (`--network none`, read-only rootfs, custom `SCMP_ACT_ERRNO` seccomp profile, kernel `/outputs` quotas, UID 65534, zero non-OCI fallbacks).
+- **Unified OCI Isolation (`runtime/oci.py`)** — Runs exploratory inline Python code (`exploratory_run`) inside Docker or rootless Podman using the pinned `python-science` image (`--network none`, read-only rootfs, custom `SCMP_ACT_ERRNO` seccomp profile, kernel `/outputs` quotas, UID 65534, zero non-OCI fallbacks).
 - **Deterministic Publication Figures (`bio/viz/`)** — Renders all 8 `ChartType`s (`volcano`, `ma`, `violin_kde`, `umap_scatter`, `spatial_scatter`, `dotplot`, `heatmap`, `forest_ci`) deterministically to SVG, PDF, and PNG (`>= 640px`) with `EpistemicPlotHeader` disclosures and SHA-256 `.provenance.json` sidecars.
 
 ---
 
 ## Kernels
 
-DevHarness V2 registers **9 Tier 1 Python kernels** (`devharness kernels`), backed by pinned-key multi-seed Ed25519 calibration manifests (`src/devharness/bio/calibration/manifests.json`), while exploratory Python/R scripts run isolated via `exploratory_run` inside pinned OCI containers:
+DevHarness V2 registers **9 Tier 1 Python kernels** (`devharness kernels`), backed by pinned-key multi-seed Ed25519 calibration manifests (`src/devharness/bio/calibration/manifests.json`), while exploratory Python scripts run isolated via `exploratory_run` inside the pinned `python-science` OCI container:
 
 | Kernel ID | Purpose | Calibration Status |
 | --- | --- | --- |
@@ -101,7 +101,7 @@ Strict 4-layer acyclic package layout under `src/devharness/` (`0` circular SCCs
 
 1. `custody` — canonical finite JSON, chained WAL SQLite ledger (`clinical_release_allowed = 0` check + immutability triggers), SHA-256 `ExecutionDAG`, Ed25519 trust store & dual approvals, epistemic state machine (`E0`–`E6`, `E_ABSTAIN`), loopback bootstrap handoff, immutable workspace policy.
 2. `bio` — `COUNT-1` ancestry, non-eval formula parser & rank/donor audits, 9 statistical kernels, pinned Ed25519 calibration verifier, falsification probes, outcome-blind critic + `L3` corroboration, chunked H5AD/Zarr/Parquet storage, `PlotSpecV2` + deterministic Matplotlib exporter.
-3. `runtime` — mutually exclusive daemon mode lock (`flock`), unified Docker/Podman/Apptainer OCI runner + custom seccomp profile + inspect verifier, frozen-plan `RuntimeExecutor`, `JobSupervisor` with SSE bus and subprocess cancellation.
+3. `runtime` — mutually exclusive daemon mode lock (`flock`), Docker and rootless Podman OCI runner + custom seccomp profile + inspect verifier, frozen-plan `RuntimeExecutor`, `JobSupervisor` with SSE bus and subprocess cancellation.
 4. `interfaces` — `devharness` CLI, 17-tool STDIO MCP control plane (`mcp_server.py`), privacy/path scrubber, bounded literature proxy, loopback Companion Studio Starlette/Uvicorn server (`studio_api.py`), shared `WorkspaceKernelService`, and built `studio_static/` React bundle.
 
 ---

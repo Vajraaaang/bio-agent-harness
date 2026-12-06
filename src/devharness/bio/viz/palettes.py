@@ -4,26 +4,10 @@ from __future__ import annotations
 
 import math
 import numbers
-from collections import Counter
 from collections.abc import Sequence
 from typing import Any
 
 OKABE_ITO = ("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#F0E442", "#000000")
-SHAPES = ("o", "s", "^", "D", "p", "h", "*", "P")
-PLOTLY_SHAPES = (
-    "circle",
-    "square",
-    "triangle-up",
-    "diamond",
-    "pentagon",
-    "hexagon",
-    "star",
-    "cross",
-)
-OTHER_COLOR = "#9E9E9E"
-OTHER_LABEL = "Other"
-NEUTRAL_SLATE = "#64748B"
-NEUTRAL_LIGHT = "#D1D5DB"
 
 SEQUENTIAL_PALETTES = frozenset({"viridis", "cividis", "batlow", "magma"})
 DIVERGING_PALETTES = frozenset({"vik", "roma", "RdBu_r", "coolwarm"})
@@ -2151,36 +2135,12 @@ def resolve_palette_name(name: str) -> str:
     raise ValueError("unsupported_scientific_palette")
 
 
-def is_diverging(name: str) -> bool:
-    return resolve_palette_name(name) in DIVERGING_PALETTES
-
-
-def lut(name: str) -> tuple[str, ...]:
+def resolve_continuous_palette(name: str, *, default: str = "viridis") -> str:
+    """Resolve a continuous colormap name, falling back cleanly when categorical OkabeIto is set."""
     canonical = resolve_palette_name(name)
-    if canonical not in LUT:
-        raise ValueError("unsupported_scientific_palette")
-    return LUT[canonical]
-
-
-def sample(name: str, t: float) -> str:
-    if isinstance(t, bool) or not isinstance(t, numbers.Real) or not math.isfinite(t):
-        raise ValueError("palette_coordinate_must_be_finite")
-    value = float(t)
-    if value < 0.0 or value > 1.0:
-        raise ValueError("palette_coordinate_out_of_range")
-    index = int(math.floor(min(1.0, max(0.0, value)) * 255 + 0.5))
-    return lut(name)[index]
-
-
-def palette_hex(name: str, index: int) -> str:
-    if type(index) is not int or not 0 <= index < 256:
-        raise ValueError("palette_index_out_of_range")
-    return lut(name)[index]
-
-
-def plotly_colorscale(name: str) -> list[list[float | str]]:
-    table = lut(name)
-    return [[i / 255.0, color] for i, color in enumerate(table)]
+    if canonical == "OkabeIto":
+        return resolve_palette_name(default)
+    return canonical
 
 
 def register_matplotlib_colormaps() -> None:
@@ -2207,92 +2167,6 @@ def matplotlib_colormap(name: str) -> Any:
     from matplotlib import colormaps
 
     return colormaps[canonical]
-
-
-def category(index: int) -> tuple[str, str]:
-    return OKABE_ITO[index % len(OKABE_ITO)], SHAPES[(index // len(OKABE_ITO)) % len(SHAPES)]
-
-
-def plotly_category(index: int) -> tuple[str, str]:
-    return OKABE_ITO[index % len(OKABE_ITO)], PLOTLY_SHAPES[
-        (index // len(OKABE_ITO)) % len(PLOTLY_SHAPES)
-    ]
-
-
-def collapse_categories(
-    values: Sequence[Any],
-    *,
-    max_categories: int = 8,
-    other_label: str = OTHER_LABEL,
-    priority_order: Sequence[Any] | None = None,
-) -> dict[str, Any]:
-    if type(max_categories) is not int or max_categories < 2:
-        raise ValueError("max_categories must be an integer >= 2")
-    raw = list(values)
-    present = [v for v in raw if v is not None]
-    counts = Counter(present)
-    if priority_order is not None:
-        order_index = {label: idx for idx, label in enumerate(priority_order)}
-        unique = sorted(
-            counts.keys(),
-            key=lambda label: (
-                order_index.get(label, len(order_index)),
-                -counts[label],
-                str(label),
-            ),
-        )
-    else:
-        unique = sorted(counts.keys(), key=lambda label: (-counts[label], str(label)))
-
-    if len(unique) <= max_categories:
-        color_map = {label: OKABE_ITO[i % len(OKABE_ITO)] for i, label in enumerate(unique)}
-        return {
-            "mapped_values": list(raw),
-            "color_map": color_map,
-            "kept_labels": list(unique),
-            "collapsed_labels": [],
-            "collapsed_count": 0,
-        }
-
-    keep_n = max_categories - 1
-    non_other = [u for u in unique if u != other_label]
-    kept = non_other[:keep_n]
-    kept_set = set(kept)
-    collapsed = [u for u in unique if u not in kept_set]
-    collapsed_set = set(collapsed)
-    # Keep top-7 within OKABE_ITO[:7], avoiding #000000 reserved at index 7.
-    base_colors = OKABE_ITO[:7]
-    color_map = {label: base_colors[i % len(base_colors)] for i, label in enumerate(kept)}
-    color_map[other_label] = OTHER_COLOR
-    mapped = [None if v is None else (other_label if v in collapsed_set else v) for v in raw]
-    return {
-        "mapped_values": mapped,
-        "color_map": color_map,
-        "kept_labels": kept,
-        "collapsed_labels": collapsed,
-        "collapsed_count": len(collapsed),
-    }
-
-
-categorical_top_n = collapse_categories
-
-
-def continuous_domain(palette: str, low: float, high: float) -> tuple[float, float]:
-    canonical = resolve_palette_name(palette)
-    if canonical not in PALETTES:
-        raise ValueError("unsupported_scientific_palette")
-    if any(
-        isinstance(v, bool) or not isinstance(v, numbers.Real) or not math.isfinite(v)
-        for v in (low, high)
-    ):
-        raise ValueError("continuous_domain_requires_finite_bounds")
-    lo, hi = float(low), float(high)
-    if lo > hi:
-        raise ValueError("continuous_domain_requires_ordered_bounds")
-    if is_diverging(canonical):
-        bound = max(abs(lo), abs(hi))
-        return -bound, bound
-    return lo, hi
 
 
 def diverging_bounds(

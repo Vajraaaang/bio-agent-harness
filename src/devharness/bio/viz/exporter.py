@@ -21,7 +21,7 @@ from devharness.bio.viz.palettes import (  # noqa: E402
     OKABE_ITO,
     diverging_bounds,
     matplotlib_colormap,
-    resolve_palette_name,
+    resolve_continuous_palette,
 )
 from devharness.bio.viz.plot_spec import (  # noqa: E402
     KdeViolinProfile,
@@ -42,7 +42,8 @@ def _configure_axes_rc(plot_id: str) -> None:
     matplotlib.rcParams["svg.fonttype"] = "none"
     matplotlib.rcParams["svg.hashsalt"] = plot_id
     matplotlib.rcParams["pdf.fonttype"] = 42
-    matplotlib.rcParams["text.parse_math"] = True
+    matplotlib.rcParams["text.usetex"] = False
+    matplotlib.rcParams["text.parse_math"] = False
     matplotlib.rcParams["axes.spines.top"] = False
     matplotlib.rcParams["axes.spines.right"] = False
     matplotlib.rcParams["font.size"] = 10
@@ -115,11 +116,22 @@ def _render_spatial_underlay(ax: Any, spec: PlotSpecV2, spatial_image_path: Path
             f"expected {spec.spatial_image.image_sha256}, got {actual_sha}"
         )
     arr = imread(str(img_path))
+    if (
+        arr.ndim < 2
+        or int(arr.shape[1]) != spec.spatial_image.width
+        or int(arr.shape[0]) != spec.spatial_image.height
+    ):
+        actual_w = int(arr.shape[1]) if arr.ndim >= 2 else 0
+        actual_h = int(arr.shape[0]) if arr.ndim >= 1 else 0
+        raise ValueError(
+            f"Spatial image dimensions ({actual_w}, {actual_h}) do not match registration "
+            f"({spec.spatial_image.width}, {spec.spatial_image.height})"
+        )
     a, b, c, d, e, f = spec.spatial_image.pixel_to_data
     w = float(spec.spatial_image.width)
     h = float(spec.spatial_image.height)
     tx = Affine2D.from_values(a, d, b, e, c, f) + ax.transData
-    im = ax.imshow(arr, origin="upper", extent=(0.0, w, 0.0, h), alpha=0.65, zorder=0)
+    im = ax.imshow(arr, origin="lower", extent=(0.0, w, 0.0, h), alpha=0.65, zorder=0)
     im.set_transform(tx)
     corners = np.array(
         [
@@ -159,9 +171,11 @@ def _render_volcano_or_scatter(
     x = pd.to_numeric(df[x_col], errors="coerce").to_numpy(dtype=float)
     y_raw = pd.to_numeric(df[y_col], errors="coerce").to_numpy(dtype=float)
     if spec.chart_type == "volcano" and y_col in ("p_value", "pvalue", "pval", "q_value", "qvalue"):
-        y = -np.log10(np.clip(y_raw, 1e-300, 1.0))
+        y = np.full_like(y_raw, np.nan, dtype=float)
+        valid_p = np.isfinite(y_raw) & (y_raw > 0.0) & (y_raw <= 1.0)
+        y[valid_p] = -np.log10(np.maximum(y_raw[valid_p], 1e-300))
         sym = "q" if y_col.startswith("q") else "p"
-        y_lbl = spec.y_label or rf"$-\log_{{10}}({sym})$"
+        y_lbl = spec.y_label or f"-log10({sym})"
     else:
         y = y_raw
         y_lbl = spec.y_label or y_col
@@ -172,7 +186,7 @@ def _render_volcano_or_scatter(
         c_series = df.loc[mask, spec.color_field]
         if pd.api.types.is_numeric_dtype(c_series) and not pd.api.types.is_bool_dtype(c_series):
             c_vals = pd.to_numeric(c_series, errors="coerce").to_numpy(dtype=float)
-            pal = resolve_palette_name(spec.palette if spec.palette != "OkabeIto" else "viridis")
+            pal = resolve_continuous_palette(spec.palette, default="viridis")
             cmap = matplotlib_colormap(pal)
             sc = ax.scatter(x_fin, y_fin, c=c_vals, cmap=cmap, s=8, alpha=0.8)
             fig.colorbar(sc, ax=ax, label=spec.color_field)
@@ -260,7 +274,7 @@ def _render_dotplot(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
         sizes = np.full(len(df), 80.0, dtype=float)
 
     mask = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(c_vals)
-    pal = resolve_palette_name(spec.palette if spec.palette != "OkabeIto" else "viridis")
+    pal = resolve_continuous_palette(spec.palette, default="viridis")
     sc = ax.scatter(
         xs[mask],
         ys[mask],
@@ -295,7 +309,11 @@ def _render_heatmap(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
         col_labels = [str(c) for c in piv.columns]
         mat = piv.to_numpy(dtype=float)
     else:
-        num_cols = [c for c in df.columns if pd.api.types.is_numeric_dtype(df[c])]
+        num_cols = [
+            c
+            for c in df.columns
+            if pd.api.types.is_numeric_dtype(df[c]) and not pd.api.types.is_bool_dtype(df[c])
+        ]
         if not num_cols:
             raise ValueError("Heatmap requires numeric columns or (feature, group, value) rows")
         label_col = next(
@@ -314,11 +332,11 @@ def _render_heatmap(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
     if finite.size and float(np.min(finite)) < 0.0 < float(np.max(finite)):
         db = diverging_bounds(finite.tolist())
         vmin, vmax = float(db["zmin"]), float(db["zmax"])
-        pal = resolve_palette_name(spec.palette if spec.palette != "OkabeIto" else "coolwarm")
+        pal = resolve_continuous_palette(spec.palette, default="coolwarm")
     else:
         vmin = float(np.min(finite)) if finite.size else 0.0
         vmax = float(np.max(finite)) if finite.size else 1.0
-        pal = resolve_palette_name(spec.palette if spec.palette != "OkabeIto" else "viridis")
+        pal = resolve_continuous_palette(spec.palette, default="viridis")
 
     im = ax.imshow(mat, aspect="auto", cmap=matplotlib_colormap(pal), vmin=vmin, vmax=vmax)
     fig.colorbar(im, ax=ax, label=val_col or "Value")

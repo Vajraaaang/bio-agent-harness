@@ -114,41 +114,100 @@ def init_workspace_policy(
     return policy
 
 
+def _validate_ledger_db_path(root: Path) -> Path | None:
+    daemon_dir = root / ".devharness-daemon"
+    db_path = daemon_dir / "devharness.sqlite3"
+    if daemon_dir.is_symlink() or db_path.is_symlink():
+        raise WorkspacePolicyError("Ledger database path cannot traverse or use a symlink")
+    root_fd = os.open(root, DIR_FLAGS)
+    try:
+        try:
+            dir_fd = os.open(".devharness-daemon", DIR_FLAGS, dir_fd=root_fd)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise WorkspacePolicyError(
+                f"Custody state directory cannot be a symlink or non-directory: {exc}"
+            ) from exc
+        try:
+            dir_info = os.fstat(dir_fd)
+            if dir_info.st_uid != os.getuid() or not stat.S_ISDIR(dir_info.st_mode):
+                raise WorkspacePolicyError("Custody state directory must be owner-controlled")
+            try:
+                db_fd = os.open("devharness.sqlite3", FILE_FLAGS | os.O_RDONLY, dir_fd=dir_fd)
+            except FileNotFoundError:
+                return None
+            except OSError as exc:
+                raise WorkspacePolicyError(
+                    f"Ledger database path cannot be a symlink or special file: {exc}"
+                ) from exc
+            try:
+                db_info = os.fstat(db_fd)
+                if (
+                    db_info.st_uid != os.getuid()
+                    or not stat.S_ISREG(db_info.st_mode)
+                    or db_info.st_nlink != 1
+                ):
+                    raise WorkspacePolicyError(
+                        "Ledger database must be an owner-only regular file with nlink=1"
+                    )
+                if db_info.st_size == 0:
+                    return None
+            finally:
+                os.close(db_fd)
+            for sidecar in ("devharness.sqlite3-wal", "devharness.sqlite3-shm"):
+                try:
+                    sc_info = os.stat(sidecar, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISLNK(sc_info.st_mode):
+                    raise WorkspacePolicyError("Ledger SQLite sidecar path cannot be a symlink")
+                if not stat.S_ISREG(sc_info.st_mode) or sc_info.st_uid != os.getuid():
+                    raise WorkspacePolicyError("Ledger SQLite sidecar must be an owner file")
+            return db_path
+        finally:
+            os.close(dir_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _query_optional_modes(conn: sqlite3.Connection, sql: str) -> list[str]:
+    try:
+        rows = conn.execute(sql).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "no such table" in str(exc).lower():
+            return []
+        raise WorkspacePolicyError(
+            f"Custody ledger database is unreadable or corrupted: {exc}"
+        ) from exc
+    return [str(r[0]) for r in rows if r[0] is not None]
+
+
 def _cross_check_ledger_mode(root: Path, mode: WorkspaceMode) -> None:
-    db_path = root / ".devharness-daemon" / "devharness.sqlite3"
-    if db_path.is_symlink():
-        raise WorkspacePolicyError("Ledger database path cannot be a symlink")
-    if not db_path.exists():
-        return
-    if db_path.stat().st_size == 0:
+    db_path = _validate_ledger_db_path(root)
+    if db_path is None:
         return
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(f"{db_path.as_uri()}?mode=ro", uri=True, timeout=5.0)
     except sqlite3.DatabaseError as exc:
         raise WorkspacePolicyError(
             f"Custody ledger database is unreadable or corrupted: {exc}"
         ) from exc
     try:
-        row = conn.execute("SELECT workspace_mode FROM ledger_meta WHERE singleton = 1").fetchone()
-        if row is not None and row[0] is not None and str(row[0]) != mode:
-            raise WorkspacePolicyError(
-                f"Workspace policy mode {mode!r} conflicts with custody ledger mode {row[0]!r}"
-            )
-        s_rows = conn.execute(
-            "SELECT DISTINCT workspace_mode FROM sessions WHERE session_id != '_workspace'"
-        ).fetchall()
-        for s_row in s_rows:
-            if str(s_row[0]) != mode:
+        for recorded in _query_optional_modes(
+            conn, "SELECT workspace_mode FROM ledger_meta WHERE singleton = 1"
+        ):
+            if recorded != mode:
+                raise WorkspacePolicyError(
+                    f"Workspace policy mode {mode!r} conflicts with custody ledger mode "
+                    f"{recorded!r}"
+                )
+        for recorded in _query_optional_modes(conn, "SELECT DISTINCT workspace_mode FROM sessions"):
+            if recorded != mode:
                 raise WorkspacePolicyError(
                     f"Workspace policy mode {mode!r} conflicts with recorded session mode "
-                    f"{s_row[0]!r}"
+                    f"{recorded!r}"
                 )
-    except sqlite3.OperationalError as exc:
-        if "no such table" in str(exc).lower():
-            return
-        raise WorkspacePolicyError(
-            f"Custody ledger database is unreadable or corrupted: {exc}"
-        ) from exc
     except sqlite3.DatabaseError as exc:
         raise WorkspacePolicyError(
             f"Custody ledger database is unreadable or corrupted: {exc}"

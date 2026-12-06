@@ -13,13 +13,6 @@ from scipy.optimize import minimize_scalar
 from devharness.bio.kernels.streaming_rle import streaming_median_ratio_factors
 
 
-def low_count_mask(
-    counts: np.ndarray, factors: np.ndarray, *, min_mean: float = 10.0
-) -> np.ndarray:
-    """Label-blind independent low-abundance filter."""
-    return np.asarray(np.mean(counts / factors, axis=1) < min_mean, dtype=bool)
-
-
 def retry_dispersion(
     counts: np.ndarray,
     design_matrix: np.ndarray,

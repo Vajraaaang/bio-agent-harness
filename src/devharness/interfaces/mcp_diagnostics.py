@@ -10,15 +10,38 @@ from typing import Literal
 from devharness.bio.critic import redact_pii_preserve_genes
 from devharness.custody.canonical import FrozenContract, NonemptyText
 
-_ABS_PATH_RE = re.compile(
-    r"(?:/(?:Users|home|tmp|var|private|opt|etc|srv|mnt|Volumes)"
-    r"(?:/[^\s,;\"'<>|]+(?:\s+[A-Za-z0-9._-]+)*)|(?:/[A-Za-z0-9._-]+){2,})"
+_KNOWN_ROOT_SEG = r"(?:Users|home|tmp|var|private|opt|etc|srv|mnt|Volumes)"
+_PATH_SPACE_CONT = (
+    r"(?:(?:\s+[^\s,;\"'<>|/]+){1,4}/[^\s,;\"'<>|]+"
+    r"|\s+[A-Za-z0-9._-]+\.[A-Za-z0-9]{1,8})*"
 )
+_ABS_PATH_RE = re.compile(
+    rf"file://[^\s,;\"'<>|]*{_PATH_SPACE_CONT}"
+    rf"|(?<![A-Za-z0-9._/-])~(?:/[^\s,;\"'<>|]+{_PATH_SPACE_CONT})+"
+    rf"|(?<![A-Za-z0-9._/-])/{_KNOWN_ROOT_SEG}(?:/[^\s,;\"'<>|]+{_PATH_SPACE_CONT})+"
+    r"|(?<![A-Za-z0-9._/-])(?:/[A-Za-z0-9._-]+){2,}"
+)
+_ENC_QUOTE = r"(?:['\"]|%22|%27)"
+_ENC_WS = r"(?:\s|%20)"
+_ENC_DELIM = r"(?:[:=]|%(?:25)*3[ad])"
 _QUOTED_SENSITIVE_RE = re.compile(
-    r"\b(?:donor_id|patient_id|subject_id|specimen_id|sample_id|mrn_id)"
-    r"\s*[:=\s_-]\s*['\"]?[A-Za-z0-9_.-]{2,}['\"]?"
-    r"|\b(?:donor|patient|subject|specimen|sample|mrn)"
-    r"(?:['\"]?\s*[:=]\s*['\"]?|[-_])[A-Za-z0-9_.-]{2,}['\"]?",
+    rf"{_ENC_QUOTE}?\b(?:donor|patient|subject|specimen|sample|mrn)(?:[-_]id)?{_ENC_QUOTE}?"
+    rf"{_ENC_WS}*{_ENC_DELIM}{_ENC_WS}*"
+    r"(?:'[^'\n]{1,64}'|\"[^\"\n]{1,64}\""
+    r"|%22(?:(?!%22)[^\n]){1,64}%22|%27(?:(?!%27)[^\n]){1,64}%27"
+    r"|[#A-Za-z0-9_./:%-]{2,}|\d)"
+    r"|\b(?:donor|patient|subject|specimen|sample|mrn)[-_]id"
+    r"\s+(?:'[^'\n]{1,64}'|\"[^\"\n]{1,64}\"|[#A-Za-z0-9_./:-]{2,})"
+    r"|\b(?:donor|patient|subject|specimen|sample|mrn)[-_](?!id\b)[A-Za-z0-9_.-]{2,}\b"
+    r"|\b(?:mrn|patient)\s*[-_#]?\s*\d[A-Za-z0-9_.-]*\b"
+    r"|\b(?:mrn|patient)\s+(?=[A-Za-z0-9_.-]*\d)[A-Za-z0-9_.-]{2,}\b",
+    re.IGNORECASE,
+)
+_DOB_RE = re.compile(
+    rf"{_ENC_QUOTE}?(?<![A-Za-z0-9-])dob{_ENC_QUOTE}?{_ENC_WS}*(?:"
+    rf"{_ENC_DELIM}{_ENC_WS}*(?:'[^'\n]{{1,32}}'|\"[^\"\n]{{1,32}}\"|[A-Za-z0-9_./%-]{{2,}})"
+    r"|[-_\s]\s*['\"]?(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})['\"]?"
+    r")",
     re.IGNORECASE,
 )
 _TOKEN_SECRET_RE = re.compile(
@@ -47,17 +70,19 @@ def scrub_sensitive_text(
 ) -> str:
     """Scrub PII, private sample/donor identifiers, and host filesystem prefixes."""
     cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", text)
+    cleaned = _DOB_RE.sub("[REDACTED_PII]", cleaned)
     cleaned = redact_pii_preserve_genes(cleaned, private_identifiers=private_identifiers)
     if workspace is not None:
         for ws_cand in sorted({str(workspace.resolve()), str(workspace)}, key=len, reverse=True):
             if ws_cand:
                 cleaned = re.sub(
-                    rf"{re.escape(ws_cand)}(?:/[^\s,;\"'<>|]*)?",
+                    rf"(?:file://)?{re.escape(ws_cand)}(?:/[^\s,;\"'<>|]+{_PATH_SPACE_CONT})*",
                     "<WORKSPACE>",
                     cleaned,
                 )
     cleaned = _TOKEN_SECRET_RE.sub("[REDACTED_SECRET]", cleaned)
     cleaned = _SSN_RE.sub("[REDACTED_PII]", cleaned)
+    cleaned = _DOB_RE.sub("[REDACTED_PII]", cleaned)
     cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", cleaned)
     cleaned = _ABS_PATH_RE.sub("[REDACTED_PATH]", cleaned)
     return cleaned[:400] if cleaned else "diagnostic_recorded"

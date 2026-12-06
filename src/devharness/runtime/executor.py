@@ -38,6 +38,13 @@ from devharness.runtime.oci import OciEngine, OciExecutionSpec, OciIsolationErro
 
 Tier1Callable = Callable[..., dict[str, Any]]
 _SAFE_ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MANAGED_STATE_NAMES: frozenset[str] = frozenset(
+    {
+        ".devharness-daemon",
+        ".devharness-trust",
+        ".devharness-policy.json",
+    }
+)
 _GUEST_LAUNCH_SRC = Path(__file__).resolve().parent / "guest_launch.py"
 _CURRENT_SESSION_ID: ContextVar[str] = ContextVar("_CURRENT_SESSION_ID", default="_workspace")
 
@@ -114,6 +121,7 @@ class RuntimeExecutor:
         evidence_tier: Literal["none", "L1", "L2", "L3"],
         payload: dict[str, Any],
         error: str | None,
+        auto_plan_body: dict[str, Any] | None = None,
     ) -> ExecutionResult:
         now = utc_now_iso()
         bio_count = payload.get("biological_unit_count", payload.get("donor_count"))
@@ -142,9 +150,16 @@ class RuntimeExecutor:
             "summary_table_id",
             "rank_sensitivity_table_id",
             "rank_sensitivity_table_sha256",
+            "input_matrix_sha256",
+            "input_metadata_sha256",
         ):
             if payload.get(rec_key) is not None:
                 receipt_body[rec_key] = str(payload[rec_key])
+        raw_unit_hashes = payload.get("biological_unit_hashes")
+        if isinstance(raw_unit_hashes, list):
+            receipt_body["biological_unit_hashes"] = sorted(
+                {str(x) for x in raw_unit_hashes if str(x)}
+            )
         if bio_count is not None:
             receipt_body["biological_unit_count"] = int(bio_count)
         receipt_sha = sha256_json(receipt_body)
@@ -162,8 +177,11 @@ class RuntimeExecutor:
                 "SELECT 1 FROM plans WHERE plan_id = ?", (plan_id,)
             ).fetchone()
             if existing_plan is None:
-                auto_body = request.model_dump(mode="json")
-                auto_body["plan_id"] = plan_id
+                if auto_plan_body is not None:
+                    auto_body = dict(auto_plan_body)
+                else:
+                    auto_body = request.model_dump(mode="json")
+                    auto_body["plan_id"] = plan_id
                 conn.execute(
                     "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
                     "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
@@ -182,6 +200,18 @@ class RuntimeExecutor:
                         plan_sha256,
                         now,
                     ),
+                )
+                self.ledger.append_event(
+                    conn,
+                    session_id=request.session_id,
+                    kind="plan_auto_recorded",
+                    payload={
+                        "plan_id": plan_id,
+                        "plan_sha256": plan_sha256,
+                        "aim_id": request.aim_id,
+                        "purpose": request.purpose,
+                        "calibration_status": calibration_status,
+                    },
                 )
             conn.execute(
                 "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
@@ -210,9 +240,11 @@ class RuntimeExecutor:
                 payload={
                     "run_id": run_id,
                     "plan_id": plan_id,
+                    "plan_sha256": plan_sha256,
                     "receipt_sha256": receipt_sha,
                     "dag_node_sha256": dag_node_sha,
                     "status": status,
+                    "evidence_tier": evidence_tier,
                 },
             )
         return ExecutionResult(
@@ -267,11 +299,25 @@ class RuntimeExecutor:
                 conn,
                 session_id=request.session_id,
                 kind="plan_frozen",
-                payload={"plan_id": plan_id, "plan_sha256": plan_sha, "kernel_id": spec.kernel_id},
+                payload={
+                    "plan_id": plan_id,
+                    "plan_sha256": plan_sha,
+                    "kernel_id": spec.kernel_id,
+                    "aim_id": request.aim_id,
+                    "purpose": request.purpose,
+                    "calibration_status": cal_status,
+                },
             )
         self.dag.record(
             kind="plan_frozen",
-            payload={"plan_id": plan_id, "plan_sha256": plan_sha, "kernel_id": spec.kernel_id},
+            payload={
+                "plan_id": plan_id,
+                "plan_sha256": plan_sha,
+                "kernel_id": spec.kernel_id,
+                "aim_id": request.aim_id,
+                "purpose": request.purpose,
+                "calibration_status": cal_status,
+            },
         )
         return {
             "plan_id": plan_id,
@@ -372,6 +418,7 @@ class RuntimeExecutor:
             raise ValueError("execute_tier1 requires execution_lane='tier1_curated'")
         spec = get_kernel(request.kernel_id)
         run_id = f"run-{uuid.uuid4().hex[:16]}"
+        auto_plan_body: dict[str, Any] | None = None
         if request.plan_id is not None:
             plan_id, plan_sha, exec_params, cal_status_str = self._load_and_verify_frozen_plan(
                 request
@@ -399,6 +446,7 @@ class RuntimeExecutor:
             plan_body = request.model_dump(mode="json")
             plan_body["plan_id"] = plan_id
             plan_sha = sha256_json(plan_body)
+            auto_plan_body = plan_body
             exec_params = dict(request.parameters)
 
         handler = self._tier1_handlers.get(spec.kernel_id)
@@ -414,6 +462,7 @@ class RuntimeExecutor:
                 evidence_tier="none",
                 payload={"kernel_id": spec.kernel_id},
                 error=f"No execution handler bound for kernel {spec.kernel_id!r}",
+                auto_plan_body=auto_plan_body,
             )
 
         token = _CURRENT_SESSION_ID.set(request.session_id)
@@ -432,6 +481,7 @@ class RuntimeExecutor:
                 evidence_tier="none",
                 payload={"kernel_id": spec.kernel_id},
                 error=f"{type(exc).__name__}: {exc}",
+                auto_plan_body=auto_plan_body,
             )
         finally:
             _CURRENT_SESSION_ID.reset(token)
@@ -450,21 +500,48 @@ class RuntimeExecutor:
             evidence_tier=tier,
             payload=output,
             error=None,
+            auto_plan_body=auto_plan_body,
         )
 
+    def _check_no_symlinks_under(self, base: Path, parts: tuple[str, ...], aid: str) -> None:
+        probe = base
+        for part in parts:
+            if part in ("", "."):
+                continue
+            probe = probe / part
+            if probe.is_symlink():
+                raise PermissionError(f"Symlink artifact disallowed: {aid}")
+
     def _resolve_workspace_artifact_src(self, rel_path: str, aid: str) -> Path:
+        if not rel_path or not rel_path.strip():
+            raise PermissionError(f"Empty artifact path disallowed: {aid}")
         raw = Path(rel_path)
-        candidate = raw if raw.is_absolute() else (self.workspace / raw)
+        if ".." in raw.parts:
+            raise PermissionError(f"Parent traversal ('..') disallowed in artifact path: {aid}")
+        if not raw.is_absolute():
+            self._check_no_symlinks_under(self.workspace, raw.parts, aid)
+            candidate = self.workspace / raw
+        else:
+            candidate = raw
+            if raw.is_relative_to(self.workspace):
+                self._check_no_symlinks_under(
+                    self.workspace, raw.relative_to(self.workspace).parts, aid
+                )
+            else:
+                if not raw.resolve().is_relative_to(self.workspace):
+                    raise PermissionError(f"Artifact path escapes workspace: {aid}")
+                cur = raw
+                while cur != cur.parent and cur.resolve() != self.workspace:
+                    if cur.is_symlink():
+                        raise PermissionError(f"Symlink artifact disallowed: {aid}")
+                    cur = cur.parent
         resolved = candidate.resolve()
         if not resolved.is_relative_to(self.workspace):
             raise PermissionError(f"Artifact path escapes workspace: {aid}")
-        cur = candidate
-        while True:
-            if cur.is_symlink():
-                raise PermissionError(f"Symlink artifact disallowed: {aid}")
-            if cur == self.workspace or cur.parent == cur:
-                break
-            cur = cur.parent
+        rel = resolved.relative_to(self.workspace)
+        self._check_no_symlinks_under(self.workspace, rel.parts, aid)
+        if any(part in _MANAGED_STATE_NAMES for part in rel.parts):
+            raise PermissionError(f"Managed custody or daemon state artifact disallowed: {aid}")
         return resolved
 
     def _stage_oci_inputs(
@@ -478,6 +555,7 @@ class RuntimeExecutor:
             return staged
         data_dir = staging_dir / "data"
         data_dir.mkdir(mode=0o755, exist_ok=True)
+        data_dir.chmod(0o755)
         data_root = data_dir.resolve()
         with self.ledger.transaction() as conn:
             for aid in artifact_ids:
@@ -496,13 +574,13 @@ class RuntimeExecutor:
                 dst = data_root / f"{aid}{src.suffix}"
                 if dst.parent != data_root or dst.is_symlink():
                     raise PermissionError(f"Staged path escapes staging directory: {aid}")
-                fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444)
-                try:
-                    with os.fdopen(fd, "wb") as dst_stream:
-                        with open(src, "rb") as src_stream:
-                            shutil.copyfileobj(src_stream, dst_stream)
-                except Exception:
-                    raise
+                src_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+                with os.fdopen(src_fd, "rb") as src_stream:
+                    dst_fd = os.open(
+                        dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444
+                    )
+                    with os.fdopen(dst_fd, "wb") as dst_stream:
+                        shutil.copyfileobj(src_stream, dst_stream)
                 os.chmod(dst, 0o444)
                 staged.append(dst.name)
         return staged
@@ -601,6 +679,7 @@ class RuntimeExecutor:
                     "R exploratory container image is disabled until a reproducible "
                     "hash-pinned Bioconductor lockfile is locked"
                 ),
+                auto_plan_body=plan_body,
             )
 
         try:
@@ -617,6 +696,7 @@ class RuntimeExecutor:
                 evidence_tier="none",
                 payload={"code_sha256": code_sha, "language": request.language},
                 error=str(exc),
+                auto_plan_body=plan_body,
             )
 
         images_lock = load_images_lock()
@@ -644,6 +724,7 @@ class RuntimeExecutor:
                     evidence_tier="none",
                     payload={"code_sha256": code_sha},
                     error=f"{type(exc).__name__}: {exc}",
+                    auto_plan_body=plan_body,
                 )
             script_file = in_path / f"exploratory.{ext}"
             script_file.write_text(request.inline_code, encoding="utf-8")
@@ -681,6 +762,7 @@ class RuntimeExecutor:
                     evidence_tier="none",
                     payload={"code_sha256": code_sha, "staged_inputs": staged_files},
                     error=str(exc),
+                    auto_plan_body=plan_body,
                 )
 
         ok = oci_res.returncode == 0 and not oci_res.timed_out
@@ -704,4 +786,5 @@ class RuntimeExecutor:
                 "harvested_outputs": harvested,
             },
             error=None if ok else (oci_res.stderr or f"Exit code {oci_res.returncode}"),
+            auto_plan_body=plan_body,
         )

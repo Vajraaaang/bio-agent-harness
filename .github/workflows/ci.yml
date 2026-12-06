@@ -35,6 +35,11 @@ jobs:
           assert gz_total < 350 * 1024
           "
           git diff --exit-code src/devharness/interfaces/studio_static
+          test -z "$(git status --porcelain src/devharness/interfaces/studio_static)" || {
+            echo "Untracked or dirty studio_static artifacts detected:"
+            git status --porcelain src/devharness/interfaces/studio_static
+            exit 1
+          }
 
   tier1-python-and-browser:
     needs: studio-web
@@ -48,8 +53,10 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           version: "0.11.3"
-      - name: Install Python 3.13 & dev environment
-        run: uv sync --extra dev --python 3.13
+      - name: Verify uv.lock & install Python 3.13 dev environment
+        run: |
+          uv lock --check
+          uv sync --frozen --extra dev --python 3.13
       - name: Ruff format check
         run: uv run ruff format --check src tests evals examples integrations/codex/devharness/scripts
       - name: Ruff lint
@@ -66,7 +73,21 @@ jobs:
           uv run pytest -m browser -W error::RuntimeWarning --junitxml=/tmp/browser-junit.xml -q
           python3 -c "import xml.etree.ElementTree as ET; r = ET.parse('/tmp/browser-junit.xml').getroot(); s = sum(int(ts.attrib.get('skipped', 0)) for ts in r.iter('testsuite')); assert s == 0, f'Unexpected skips: {s}'"
       - name: Run independent evals suite
-        run: uv run python -c "from evals.runner import run_eval_suite; sc = run_eval_suite(); print(sc.model_dump_json()); assert sc.passed"
+        run: |
+          uv run python -c "
+          from evals.runner import run_eval_suite
+          sc = run_eval_suite()
+          print(sc.model_dump_json(indent=2))
+          if sc.skipped_real_cohorts:
+              print(
+                  f'::notice::Skipped untracked local-only real cohorts '
+                  f'(real_cohorts_verified={sc.real_cohorts_verified}): '
+                  f'{list(sc.skipped_real_cohorts)}'
+              )
+          else:
+              print(f'All real cohorts verified: {list(sc.real_cohorts_evaluated)}')
+          assert sc.passed
+          "
       - name: Verify wheel isolation and packaged assets
         run: |
           uv build --wheel

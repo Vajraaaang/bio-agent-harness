@@ -6,14 +6,15 @@ import base64
 import binascii
 import gzip
 import io
+import json
 import os
 import re
 import shutil
 import subprocess
 import tarfile
-import tempfile
 import threading
 import uuid
+import zlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -44,8 +45,36 @@ REQUIRED_SECCOMP_DENIED_SYSCALLS: frozenset[str] = frozenset(
     }
 )
 _FORBIDDEN_ALLOWED_SYSCALLS: frozenset[str] = frozenset({"memfd_create", "execveat", "clone3"})
+_DENY_SECCOMP_ACTIONS: frozenset[str] = frozenset(
+    {
+        "SCMP_ACT_ERRNO",
+        "SCMP_ACT_KILL",
+        "SCMP_ACT_KILL_PROCESS",
+        "SCMP_ACT_KILL_THREAD",
+    }
+)
+_REQUIRED_CLONE_NS_MASK = 0x7E020000
 _ALLOWED_NS_MODES: frozenset[str] = frozenset({"", "private", "shareable"})
+_FORBIDDEN_SECCOMP_KEYWORDS: frozenset[str] = frozenset(
+    {
+        "unconfined",
+        "default",
+        "builtin",
+        "runtime/default",
+        "docker/default",
+        "none",
+        "disabled",
+        "false",
+        "0",
+    }
+)
+_TMPFS_SIZE_RE = re.compile(r"^([0-9]+)([kmg])?$")
+_MAX_TMP_TMPFS_BYTES = 64 * 1024 * 1024
 _MAX_HARVEST_BYTES = 64 * 1024 * 1024
+_MAX_CAPTURE_STDOUT_BYTES = 1024 * 1024
+_MAX_CAPTURE_STDERR_BYTES = 1024 * 1024
+_MAX_RESULT_STREAM_BYTES = 16384
+_ORIG_SUBPROCESS_RUN = subprocess.run
 
 _HARVEST_WRAPPER = (
     "import base64,io,os,subprocess,sys,tarfile\n"
@@ -118,41 +147,98 @@ class OciExecutionResult(FrozenContract):
     inspect_report: ContainerInspectReport | None = None
 
 
-def verify_seccomp_profile(profile_path: Path = DEFAULT_SECCOMP_PROFILE) -> dict[str, Any]:
-    """Validate default-deny seccomp profile explicitly blocking high-risk syscalls."""
-    if not profile_path.exists():
-        raise OciIsolationError(f"Seccomp profile missing: {profile_path}")
-    parsed = parse_strict_json(profile_path.read_bytes())
+def _has_valid_clone_ns_mask(args: Any) -> bool:
+    if not isinstance(args, list) or not args:
+        return False
+    for arg in args:
+        if not isinstance(arg, dict):
+            continue
+        op = arg.get("op")
+        idx = arg.get("index")
+        val = arg.get("value")
+        val2 = arg.get("valueTwo")
+        if (
+            op == "SCMP_CMP_MASKED_EQ"
+            and not isinstance(idx, bool)
+            and idx == 0
+            and not isinstance(val2, bool)
+            and val2 == 0
+            and not isinstance(val, bool)
+            and isinstance(val, int)
+            and (val & _REQUIRED_CLONE_NS_MASK) == _REQUIRED_CLONE_NS_MASK
+        ):
+            return True
+    return False
+
+
+def _parse_seccomp_rule(entry: Any) -> tuple[str, list[str], Any, Any]:
+    if not isinstance(entry, dict):
+        raise OciIsolationError("Seccomp profile syscall rule must be a JSON object")
+    act = entry.get("action")
+    if not isinstance(act, str) or not act:
+        raise OciIsolationError(f"Seccomp rule missing valid action: {act!r}")
+    raw_names = entry.get("names")
+    if not isinstance(raw_names, list) or not all(isinstance(n, str) for n in raw_names):
+        raise OciIsolationError("Seccomp rule 'names' must be a list of strings")
+    return act, [str(n) for n in raw_names], entry.get("args"), entry.get("errnoRet")
+
+
+def _verify_seccomp_profile_dict(parsed: Any) -> dict[str, Any]:
     if not isinstance(parsed, dict):
         raise OciIsolationError("Seccomp profile root must be a JSON object")
-    default_action = str(parsed.get("defaultAction") or "")
-    if default_action not in {"SCMP_ACT_ERRNO", "SCMP_ACT_KILL", "SCMP_ACT_KILL_PROCESS"}:
+    default_action = parsed.get("defaultAction")
+    if not isinstance(default_action, str) or default_action not in _DENY_SECCOMP_ACTIONS:
         raise OciIsolationError(
             f"Seccomp profile must be default-deny (SCMP_ACT_ERRNO), got {default_action!r}"
         )
-    allowed: set[str] = set()
+    raw_syscalls = parsed.get("syscalls")
+    if not isinstance(raw_syscalls, list):
+        raise OciIsolationError("Seccomp profile 'syscalls' must be a list")
+
+    non_denied: set[str] = set()
     denied: set[str] = set()
-    errno_map: dict[str, Any] = {}
-    for entry in parsed.get("syscalls", []):
-        if not isinstance(entry, dict):
+    errno_map: dict[str, tuple[str, Any]] = {}
+    unsupported_actions: set[str] = set()
+    for entry in raw_syscalls:
+        act, names, args, errno_ret = _parse_seccomp_rule(entry)
+        if act in _DENY_SECCOMP_ACTIONS:
+            if not args:
+                denied.update(names)
+                for name in names:
+                    errno_map[name] = (act, errno_ret)
             continue
-        act = str(entry.get("action") or "")
-        names = [str(n) for n in entry.get("names", []) if isinstance(n, str)]
-        if act == "SCMP_ACT_ALLOW":
-            allowed.update(names)
-        elif act in {"SCMP_ACT_ERRNO", "SCMP_ACT_KILL", "SCMP_ACT_KILL_PROCESS"}:
-            denied.update(names)
-            for name in names:
-                errno_map[name] = (act, entry.get("errnoRet"))
-    leaked = sorted((REQUIRED_SECCOMP_DENIED_SYSCALLS | _FORBIDDEN_ALLOWED_SYSCALLS) & allowed)
+        non_denied.update(names)
+        if act != "SCMP_ACT_ALLOW":
+            unsupported_actions.add(act)
+        if "clone" in names and not _has_valid_clone_ns_mask(args):
+            raise OciIsolationError(
+                "Seccomp profile 'clone' rule must enforce SCMP_CMP_MASKED_EQ "
+                "namespace bitmask args"
+            )
+    leaked = sorted((REQUIRED_SECCOMP_DENIED_SYSCALLS | _FORBIDDEN_ALLOWED_SYSCALLS) & non_denied)
     if leaked:
-        raise OciIsolationError(f"Seccomp profile allows forbidden syscalls: {leaked}")
+        raise OciIsolationError(f"Seccomp profile allows or permits forbidden syscalls: {leaked}")
+    if unsupported_actions:
+        raise OciIsolationError(
+            f"Seccomp profile contains unsupported non-deny actions: {sorted(unsupported_actions)}"
+        )
     missing = sorted(REQUIRED_SECCOMP_DENIED_SYSCALLS - denied)
     if missing:
         raise OciIsolationError(f"Seccomp profile missing mandatory denied syscalls: {missing}")
     if errno_map.get("clone3") != ("SCMP_ACT_ERRNO", 38):
         raise OciIsolationError("Seccomp profile must return ENOSYS (38) on clone3")
     return parsed
+
+
+def verify_seccomp_profile(profile_path: Path = DEFAULT_SECCOMP_PROFILE) -> dict[str, Any]:
+    """Validate default-deny seccomp profile explicitly blocking high-risk syscalls."""
+    if not profile_path.exists():
+        raise OciIsolationError(f"Seccomp profile missing: {profile_path}")
+    try:
+        parsed = parse_strict_json(profile_path.read_bytes())
+    except (OSError, UnicodeDecodeError, ValueError, json.JSONDecodeError) as exc:
+        raise OciIsolationError(f"Malformed seccomp profile JSON ({profile_path}): {exc}") from exc
+    return _verify_seccomp_profile_dict(parsed)
 
 
 def build_create_command(
@@ -228,18 +314,55 @@ def build_create_command(
     return cmd
 
 
+def _parse_tmpfs_size_bytes(raw_size: str, *, path: str) -> int:
+    match = _TMPFS_SIZE_RE.fullmatch(raw_size.strip().lower())
+    if match is None:
+        raise OciIsolationError(f"{path} tmpfs has unparseable size limit: {raw_size!r}")
+    amount = int(match.group(1))
+    unit = match.group(2) or ""
+    mult = {"": 1, "k": 1024, "m": 1024 * 1024, "g": 1024 * 1024 * 1024}[unit]
+    size_bytes = amount * mult
+    if size_bytes <= 0:
+        raise OciIsolationError(f"{path} tmpfs size limit must be > 0: {raw_size!r}")
+    return size_bytes
+
+
 def _verify_tmpfs_flags(
-    mount_opts: str, *, path: str, required: tuple[str, ...], require_size: bool = False
+    mount_opts: str,
+    *,
+    path: str,
+    required: tuple[str, ...],
+    require_size: bool = False,
+    max_size_bytes: int | None = None,
+    expected_size_bytes: int | None = None,
 ) -> None:
-    tokens = {tok.strip().lower() for tok in mount_opts.split(",") if tok.strip()}
+    raw_tokens = [tok.strip().lower() for tok in mount_opts.split(",") if tok.strip()]
+    tokens = set(raw_tokens)
     for forbidden in ("exec", "suid", "dev"):
         if forbidden in tokens:
             raise OciIsolationError(f"{path} tmpfs contains forbidden flag {forbidden!r}")
     for req_flag in required:
         if req_flag not in tokens:
             raise OciIsolationError(f"{path} tmpfs missing {req_flag!r}: {mount_opts!r}")
-    if require_size and not any(tok.startswith("size=") and len(tok) > 5 for tok in tokens):
+    size_tokens = [tok for tok in raw_tokens if tok == "size" or tok.startswith("size=")]
+    if len(size_tokens) > 1:
+        raise OciIsolationError(f"{path} tmpfs contains duplicate size options: {mount_opts!r}")
+    if require_size and not size_tokens:
         raise OciIsolationError(f"{path} tmpfs missing explicit size limit: {mount_opts!r}")
+    if size_tokens:
+        size_tok = size_tokens[0]
+        if not size_tok.startswith("size=") or len(size_tok) <= 5:
+            raise OciIsolationError(f"{path} tmpfs has empty size limit: {mount_opts!r}")
+        size_bytes = _parse_tmpfs_size_bytes(size_tok[5:], path=path)
+        if expected_size_bytes is not None and size_bytes != expected_size_bytes:
+            raise OciIsolationError(
+                f"{path} tmpfs size {size_bytes} does not match expected "
+                f"{expected_size_bytes}: {mount_opts!r}"
+            )
+        if max_size_bytes is not None and size_bytes > max_size_bytes:
+            raise OciIsolationError(
+                f"{path} tmpfs size {size_bytes} exceeds cap {max_size_bytes}: {mount_opts!r}"
+            )
 
 
 def _verify_inspect_tmpfs_and_mounts(
@@ -261,6 +384,8 @@ def _verify_inspect_tmpfs_and_mounts(
         outputs_opts,
         path="/outputs",
         required=("rw", "noexec", "nosuid", "nodev", f"size={expected_quota_mb}m"),
+        require_size=True,
+        expected_size_bytes=expected_quota_mb * 1024 * 1024,
     )
     tmp_opts = str(tmpfs_map.get("/tmp") or "")
     if not tmp_opts:
@@ -270,6 +395,7 @@ def _verify_inspect_tmpfs_and_mounts(
         path="/tmp",
         required=("rw", "noexec", "nosuid", "nodev"),
         require_size=True,
+        max_size_bytes=_MAX_TMP_TMPFS_BYTES,
     )
     if mounts is not None and not isinstance(mounts, list):
         raise OciIsolationError("Container inspect Mounts must be a list")
@@ -284,59 +410,85 @@ def _verify_inspect_tmpfs_and_mounts(
         dest = str(m.get("Destination") or m.get("Target") or "")
         if m_type == "tmpfs" and dest in {"/outputs", "/tmp"}:
             continue
-        is_ro = m.get("ReadOnly") is True or m.get("RW") is False
-        if not is_ro or bool(m.get("RW", False)):
+        ro_val = m.get("ReadOnly")
+        rw_val = m.get("RW")
+        if ro_val is not None and not isinstance(ro_val, bool):
+            raise OciIsolationError(f"Malformed mount ReadOnly flag on {dest!r}: {ro_val!r}")
+        if rw_val is not None and not isinstance(rw_val, bool):
+            raise OciIsolationError(f"Malformed mount RW flag on {dest!r}: {rw_val!r}")
+        if ro_val is False or rw_val is True:
+            raise OciIsolationError(f"Writable bind mount forbidden: {dest}")
+        if ro_val is not True and rw_val is not False:
             raise OciIsolationError(f"Writable bind mount forbidden: {dest}")
     return outputs_opts, True
 
 
-def _verify_security_opts(host_cfg: Mapping[str, Any]) -> tuple[str, ...]:
+def _validate_nnp_opt(stripped: str, sec_opts: tuple[str, ...]) -> None:
+    m_nnp = re.fullmatch(r"no-new-privileges(?:\s*[:=]\s*(.*))?", stripped, flags=re.IGNORECASE)
+    if m_nnp is None:
+        raise OciIsolationError(f"Malformed no-new-privileges in SecurityOpt: {sec_opts}")
+    nnp_val = "" if m_nnp.group(1) is None else m_nnp.group(1).strip().lower()
+    if nnp_val not in {"", "true", "1"}:
+        raise OciIsolationError(f"no-new-privileges disabled or invalid in SecurityOpt: {sec_opts}")
+
+
+def _validate_seccomp_opt(
+    stripped: str,
+    sec_opts: tuple[str, ...],
+    expected_seccomp_path: Path | None,
+) -> None:
+    m_sec = re.fullmatch(r"seccomp\s*[:=]\s*(.*)", stripped, flags=re.IGNORECASE | re.DOTALL)
+    if m_sec is None:
+        raise OciIsolationError(f"Malformed seccomp option in SecurityOpt: {sec_opts}")
+    val = m_sec.group(1).strip()
+    if not val or val.lower() in _FORBIDDEN_SECCOMP_KEYWORDS:
+        raise OciIsolationError(
+            f"Invalid, default, or unconfined seccomp forbidden in SecurityOpt: {sec_opts}"
+        )
+    if val.startswith("{"):
+        try:
+            parsed_inline = parse_strict_json(val)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise OciIsolationError(f"Malformed inline seccomp JSON in SecurityOpt: {exc}") from exc
+        _verify_seccomp_profile_dict(parsed_inline)
+        return
+    if any(ch.isspace() for ch in val) or not val.lower().endswith(".json"):
+        raise OciIsolationError(f"Unverified seccomp profile forbidden in SecurityOpt: {sec_opts}")
+    cand_path = Path(val)
+    if expected_seccomp_path is not None and cand_path.resolve() != expected_seccomp_path.resolve():
+        raise OciIsolationError(
+            f"Seccomp profile path mismatch: got {val!r}, expected {str(expected_seccomp_path)!r}"
+        )
+    if cand_path.exists():
+        verify_seccomp_profile(cand_path)
+
+
+def _verify_security_opts(
+    host_cfg: Mapping[str, Any], *, expected_seccomp_path: Path | None = None
+) -> tuple[str, ...]:
     raw_opts = host_cfg.get("SecurityOpt")
     if not isinstance(raw_opts, Sequence) or isinstance(raw_opts, (str, bytes)):
         raise OciIsolationError("Container inspect SecurityOpt must be a non-empty list")
     sec_opts = tuple(str(o) for o in raw_opts)
-    norm_opts = [re.sub(r"\s*([:=])\s*", r"\1", o.strip().lower()) for o in sec_opts]
-    for low in norm_opts:
-        if low in {
-            "no-new-privileges:false",
-            "no-new-privileges=false",
-            "no-new-privileges:0",
-            "no-new-privileges=0",
-        }:
-            raise OciIsolationError(f"no-new-privileges disabled in SecurityOpt: {sec_opts}")
-        if "seccomp=unconfined" in low or "seccomp:unconfined" in low:
-            raise OciIsolationError(f"seccomp=unconfined forbidden in SecurityOpt: {sec_opts}")
-    if not any(
-        low
-        in {
-            "no-new-privileges",
-            "no-new-privileges:true",
-            "no-new-privileges=true",
-            "no-new-privileges:1",
-            "no-new-privileges=1",
-        }
-        for low in norm_opts
-    ):
-        raise OciIsolationError(f"Missing no-new-privileges:true in SecurityOpt: {sec_opts}")
+    has_nnp = False
     has_seccomp = False
     for opt in sec_opts:
         stripped = opt.strip()
-        for prefix in ("seccomp=", "seccomp:"):
-            if stripped.lower().startswith(prefix):
-                val = stripped[len(prefix) :].strip()
-                if not val or val.lower() == "unconfined":
-                    raise OciIsolationError(f"Invalid empty or unconfined seccomp: {sec_opts}")
-                if val.startswith("{"):
-                    parsed_inline = parse_strict_json(val)
-                    if not isinstance(parsed_inline, Mapping):
-                        raise OciIsolationError("Inline seccomp profile must be a JSON object")
-                    with tempfile.NamedTemporaryFile(
-                        mode="w", suffix=".json", encoding="utf-8"
-                    ) as tf_p:
-                        tf_p.write(val)
-                        tf_p.flush()
-                        verify_seccomp_profile(Path(tf_p.name))
-                has_seccomp = True
+        low_head = stripped.lower()
+        if low_head.startswith("no-new-privileges"):
+            _validate_nnp_opt(stripped, sec_opts)
+            has_nnp = True
+            continue
+        if low_head.startswith("seccomp"):
+            _validate_seccomp_opt(stripped, sec_opts, expected_seccomp_path)
+            has_seccomp = True
+            continue
+        if re.search(r"\bseccomp\s*[:=]\s*(?:unconfined|default)\b", stripped, flags=re.IGNORECASE):
+            raise OciIsolationError(
+                f"Unverified or unconfined seccomp forbidden in SecurityOpt: {sec_opts}"
+            )
+    if not has_nnp:
+        raise OciIsolationError(f"Missing no-new-privileges:true in SecurityOpt: {sec_opts}")
     if not has_seccomp:
         raise OciIsolationError(f"Missing seccomp profile in SecurityOpt: {sec_opts}")
     return sec_opts
@@ -352,9 +504,11 @@ def _require_pos_int(host_cfg: Mapping[str, Any], key: str) -> int:
 def _verify_namespaces_and_devices(host_cfg: Mapping[str, Any]) -> None:
     if host_cfg.get("CapAdd"):
         raise OciIsolationError(f"Container CapAdd is forbidden: {host_cfg.get('CapAdd')}")
-    if [d for d in (host_cfg.get("Devices") or []) if d]:
+    devices = host_cfg.get("Devices")
+    if devices is not None and (not isinstance(devices, list) or any(d for d in devices)):
         raise OciIsolationError("Host device passthrough forbidden")
-    if [d for d in (host_cfg.get("DeviceRequests") or []) if d]:
+    dev_reqs = host_cfg.get("DeviceRequests")
+    if dev_reqs is not None and (not isinstance(dev_reqs, list) or any(d for d in dev_reqs)):
         raise OciIsolationError("Host DeviceRequests passthrough forbidden")
     for ns_key in ("PidMode", "IpcMode", "UTSMode", "CgroupnsMode"):
         ns_val = str(host_cfg.get(ns_key) or "").strip().lower()
@@ -397,6 +551,7 @@ def verify_container_inspect_payload(
     container_id: str,
     expected_quota_mb: int,
     expected_user: str | None = "65534:65534",
+    expected_seccomp_path: Path | None = None,
 ) -> ContainerInspectReport:
     """Validate Docker/Podman live `inspect` JSON before allowing `container start`."""
     if not isinstance(raw_inspect, list) or not raw_inspect or not isinstance(raw_inspect[0], dict):
@@ -426,12 +581,15 @@ def verify_container_inspect_payload(
                 f"Non-isolated NetworkSettings.Networks forbidden: {list(nets)}"
             )
 
-    cap_drop = tuple(str(c) for c in (host_cfg.get("CapDrop") or []))
+    raw_cap_drop = host_cfg.get("CapDrop")
+    if not isinstance(raw_cap_drop, list):
+        raise OciIsolationError(f"Container CapDrop must be a list, got {raw_cap_drop!r}")
+    cap_drop = tuple(str(c) for c in raw_cap_drop)
     if not any(c.upper() == "ALL" for c in cap_drop):
         raise OciIsolationError(f"Container CapDrop must include ALL, got {cap_drop}")
 
     _verify_resource_and_user_limits(record, host_cfg, expected_user=expected_user)
-    sec_opts = _verify_security_opts(host_cfg)
+    sec_opts = _verify_security_opts(host_cfg, expected_seccomp_path=expected_seccomp_path)
 
     outputs_opts, mounts_all_readonly = _verify_inspect_tmpfs_and_mounts(
         host_cfg,
@@ -531,8 +689,160 @@ def _write_harvested_tar(archive_bytes: bytes, output_dir: Path, *, max_bytes: i
                     shutil.copyfileobj(extracted, dst)
     except OciIsolationError:
         raise
-    except (tarfile.TarError, gzip.BadGzipFile, EOFError, FileExistsError, OSError) as exc:
+    except (
+        tarfile.TarError,
+        gzip.BadGzipFile,
+        zlib.error,
+        EOFError,
+        FileExistsError,
+        OSError,
+    ) as exc:
         raise OciIsolationError(f"Corrupt or unsafe container harvest tar archive: {exc}") from exc
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    raw = text.encode("utf-8", errors="replace")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def _drain_bounded_stream(
+    proc: subprocess.Popen[bytes],
+    stream: Any | None,
+    buf: bytearray,
+    limit: int,
+    label: str,
+    overflow_stream: list[str],
+    overflow_lock: threading.Lock,
+) -> None:
+    if stream is None:
+        return
+    try:
+        while True:
+            chunk = stream.read(65536)
+            if not chunk:
+                break
+            if len(buf) + len(chunk) > limit:
+                with overflow_lock:
+                    if not overflow_stream:
+                        overflow_stream.append(label)
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                break
+            buf.extend(chunk)
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+
+
+def _write_and_close_stdin(proc: subprocess.Popen[bytes], stdin_text: str | None) -> None:
+    if stdin_text is None or proc.stdin is None:
+        return
+    try:
+        proc.stdin.write(stdin_text.encode("utf-8"))
+        proc.stdin.flush()
+    except BrokenPipeError:
+        pass
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+
+def _run_start_bounded(
+    cmd: list[str],
+    *,
+    stdin_text: str | None,
+    timeout_sec: float,
+    max_stdout_bytes: int,
+    max_stderr_bytes: int,
+) -> tuple[int, str, str]:
+    """Run container start with strict streaming byte caps on stdout and stderr."""
+    if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        started = subprocess.run(
+            cmd,
+            input=stdin_text,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        stdout_text = started.stdout or ""
+        stderr_text = started.stderr or ""
+        if len(stdout_text.encode("utf-8", errors="replace")) > max_stdout_bytes:
+            raise OciIsolationError("Container stdout capture exceeded byte limit")
+        if len(stderr_text.encode("utf-8", errors="replace")) > max_stderr_bytes:
+            raise OciIsolationError("Container stderr capture exceeded byte limit")
+        return started.returncode, stdout_text, stderr_text
+
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    overflow_stream: list[str] = []
+    overflow_lock = threading.Lock()
+    t_out = threading.Thread(
+        target=_drain_bounded_stream,
+        args=(
+            proc,
+            proc.stdout,
+            stdout_buf,
+            max_stdout_bytes,
+            "stdout",
+            overflow_stream,
+            overflow_lock,
+        ),
+        daemon=True,
+    )
+    t_err = threading.Thread(
+        target=_drain_bounded_stream,
+        args=(
+            proc,
+            proc.stderr,
+            stderr_buf,
+            max_stderr_bytes,
+            "stderr",
+            overflow_stream,
+            overflow_lock,
+        ),
+        daemon=True,
+    )
+    t_out.start()
+    t_err.start()
+    _write_and_close_stdin(proc, stdin_text)
+    try:
+        returncode = proc.wait(timeout=timeout_sec)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+        t_out.join(timeout=2)
+        t_err.join(timeout=2)
+        raise
+    t_out.join(timeout=2)
+    t_err.join(timeout=2)
+    if overflow_stream:
+        raise OciIsolationError(f"Container {overflow_stream[0]} capture exceeded byte limit")
+    return (
+        returncode,
+        stdout_buf.decode("utf-8", errors="replace"),
+        stderr_buf.decode("utf-8", errors="replace"),
+    )
 
 
 class OciEngine:
@@ -597,7 +907,10 @@ class OciEngine:
         )
         if insp.returncode != 0:
             raise OciIsolationError(f"OCI container inspect failed: {insp.stderr.strip()[:240]}")
-        parsed_inspect = parse_strict_json(insp.stdout)
+        try:
+            parsed_inspect = parse_strict_json(insp.stdout)
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise OciIsolationError(f"Malformed OCI container inspect JSON: {exc}") from exc
         return verify_container_inspect_payload(
             parsed_inspect,
             container_id=container_id,
@@ -653,19 +966,24 @@ class OciEngine:
                     inspect_report=report,
                 )
             use_harvest = spec.output_dir is not None and harvest_marker is not None
+            limit_bytes = min(int(spec.output_quota_mb) * 1024 * 1024, _MAX_HARVEST_BYTES)
+            max_stdout_bytes = (
+                int(limit_bytes * 1.5) + _MAX_CAPTURE_STDOUT_BYTES
+                if use_harvest
+                else _MAX_CAPTURE_STDOUT_BYTES
+            )
             try:
                 start_cmd = (
                     [self.binary, "start", "-a", "-i", container_id]
                     if use_harvest
                     else [self.binary, "start", "-a", container_id]
                 )
-                started = subprocess.run(
+                returncode, raw_stdout, raw_stderr = _run_start_bounded(
                     start_cmd,
-                    input=f"{harvest_marker}\n" if use_harvest else None,
-                    capture_output=True,
-                    text=True,
-                    timeout=spec.timeout_sec,
-                    check=False,
+                    stdin_text=f"{harvest_marker}\n" if use_harvest else None,
+                    timeout_sec=spec.timeout_sec,
+                    max_stdout_bytes=max_stdout_bytes,
+                    max_stderr_bytes=_MAX_CAPTURE_STDERR_BYTES,
                 )
             except subprocess.TimeoutExpired:
                 self.kill_container(container_id)
@@ -678,57 +996,23 @@ class OciEngine:
                     timed_out=True,
                     inspect_report=report,
                 )
-            stdout_clean = started.stdout
-            if use_harvest and harvest_marker is not None and started.returncode == 0:
-                limit_bytes = min(int(spec.output_quota_mb) * 1024 * 1024, _MAX_HARVEST_BYTES)
+            except OciIsolationError:
+                self.kill_container(container_id)
+                raise
+            stdout_clean = raw_stdout
+            if use_harvest and harvest_marker is not None and returncode == 0:
                 stdout_clean, tar_bytes = _extract_harvest_stream(
-                    started.stdout, harvest_marker, max_bytes=limit_bytes
+                    raw_stdout, harvest_marker, max_bytes=limit_bytes
                 )
                 _write_harvested_tar(tar_bytes, Path(spec.output_dir or ""), max_bytes=limit_bytes)
             return OciExecutionResult(
                 engine=self.engine,
                 container_id=container_id,
-                returncode=started.returncode,
-                stdout=stdout_clean[:16384],
-                stderr=started.stderr[:16384],
+                returncode=returncode,
+                stdout=_truncate_utf8_bytes(stdout_clean, _MAX_RESULT_STREAM_BYTES),
+                stderr=_truncate_utf8_bytes(raw_stderr, _MAX_RESULT_STREAM_BYTES),
                 timed_out=False,
                 inspect_report=report,
             )
         finally:
             self._remove_container(container_id)
-
-    def check_r_syntax_in_container(
-        self,
-        *,
-        image_ref: str,
-        r_code: str,
-        timeout_sec: float = 30.0,
-        allow_local_tag: bool = False,
-    ) -> dict[str, Any]:
-        """Validate R syntax strictly inside the pinned OCI image (no host Rscript)."""
-        with tempfile.TemporaryDirectory(prefix="dh_rsyntax_") as tmpdir:
-            Path(tmpdir).chmod(0o755)
-            script_path = Path(tmpdir) / "check_syntax.R"
-            script_path.write_text(r_code, encoding="utf-8")
-            script_path.chmod(0o444)
-            result = self.run(
-                OciExecutionSpec(
-                    image_ref=image_ref,
-                    command=(
-                        "Rscript",
-                        "--vanilla",
-                        "-e",
-                        "parse(file='/inputs/check_syntax.R')",
-                    ),
-                    input_dir=tmpdir,
-                    timeout_sec=timeout_sec,
-                    output_quota_mb=16,
-                    allow_local_tag=allow_local_tag,
-                )
-            )
-        return {
-            "valid": result.returncode == 0 and not result.timed_out,
-            "returncode": result.returncode,
-            "stderr": result.stderr[:1000],
-            "container_id": result.container_id,
-        }

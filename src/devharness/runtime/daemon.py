@@ -146,24 +146,27 @@ class WorkspaceDaemon:
     def close(self) -> None:
         """Unlink mode.json while holding flock and release the lock cleanly."""
         if self._lock_fd is not None:
+            fd = self._lock_fd
             try:
-                with state_directory(self.workspace, create=False) as state_fd:
-                    try:
-                        os.unlink("mode.json", dir_fd=state_fd)
-                    except FileNotFoundError:
-                        pass
-            except (FileNotFoundError, PermissionError):
-                pass
-            try:
-                fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(self._lock_fd)
-            except OSError:
-                pass
-            self._lock_fd = None
-            _ = DIR_FLAGS
+                try:
+                    with state_directory(self.workspace, create=False) as state_fd:
+                        try:
+                            os.unlink("mode.json", dir_fd=state_fd)
+                        except FileNotFoundError:
+                            pass
+                except (FileNotFoundError, PermissionError):
+                    pass
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                self._lock_fd = None
+                _ = DIR_FLAGS
 
     def verify_session_secret(self, candidate: str) -> bool:
         """Constant-time check of the stdin-supplied daemon startup secret."""

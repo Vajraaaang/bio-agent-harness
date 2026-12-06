@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus, unquote, urlparse
 
 import httpx
 
@@ -41,6 +41,41 @@ def _default_http_get(url: str, timeout: float) -> tuple[int, bytes]:
         return int(resp.status_code), resp.content
 
 
+def _normalize_and_scrub_query(
+    query: str,
+    *,
+    workspace: Path | None,
+    private_identifiers: Sequence[str],
+) -> str:
+    if not query or not query.strip():
+        raise ValueError("Literature query must be non-empty")
+    decoded_query = query
+    for _ in range(16):
+        next_decoded = unquote(decoded_query)
+        if next_decoded == decoded_query:
+            break
+        decoded_query = next_decoded
+    else:
+        if unquote(decoded_query) != decoded_query:
+            raise ValueError("Literature query contains excessive URL-encoding nesting")
+    scrubbed_raw = scrub_sensitive_text(
+        decoded_query, workspace=workspace, private_identifiers=private_identifiers
+    )
+    if scrubbed_raw == "diagnostic_recorded" and decoded_query.strip() != "diagnostic_recorded":
+        raise ValueError("Literature query must be non-empty after PII scrubbing")
+    scrubbed_query = (
+        scrubbed_raw.replace("[REDACTED_PII]", "")
+        .replace("[REDACTED_UNIT]", "")
+        .replace("[REDACTED_PATH]", "")
+        .replace("[REDACTED_SECRET]", "")
+        .replace("<WORKSPACE>", "")
+        .strip()
+    )
+    if not scrubbed_query or not any(ch.isalnum() for ch in scrubbed_query):
+        raise ValueError("Literature query must be non-empty after PII scrubbing")
+    return scrubbed_query
+
+
 def search_public_literature(
     *,
     query: str,
@@ -56,23 +91,9 @@ def search_public_literature(
         raise PermissionError(
             "Literature broker is disabled in 'private_offline' workspaces to prevent egress"
         )
-    if not query or not query.strip():
-        raise ValueError("Literature query must be non-empty")
-    scrubbed_raw = scrub_sensitive_text(
+    scrubbed_query = _normalize_and_scrub_query(
         query, workspace=workspace, private_identifiers=private_identifiers
     )
-    if scrubbed_raw == "diagnostic_recorded" and query.strip() != "diagnostic_recorded":
-        raise ValueError("Literature query must be non-empty after PII scrubbing")
-    scrubbed_query = (
-        scrubbed_raw.replace("[REDACTED_PII]", "")
-        .replace("[REDACTED_UNIT]", "")
-        .replace("[REDACTED_PATH]", "")
-        .replace("[REDACTED_SECRET]", "")
-        .replace("<WORKSPACE>", "")
-        .strip()
-    )
-    if not scrubbed_query:
-        raise ValueError("Literature query must be non-empty after PII scrubbing")
 
     limit = max(1, min(int(max_results), 10))
     encoded = quote_plus(scrubbed_query)

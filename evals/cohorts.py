@@ -33,11 +33,23 @@ def build_confounded_cohort() -> pd.DataFrame:
 
 
 def write_transformed_as_counts_h5ad(dest: Path) -> Path:
-    """Normalized log1p dataset disguised with integer rounding & uns metadata."""
+    """Genuine log1p(CP10K) normalized float matrix with no uns metadata hint."""
     rng = np.random.default_rng(909)
-    raw = rng.poisson(2.0, size=(30, 40))
-    adata = ad.AnnData(X=sp.csr_matrix(raw.astype(np.float32)))
-    adata.uns["transformation"] = "log1p"
+    raw = rng.poisson(2.0, size=(48, 80))
+    lib = np.maximum(raw.sum(axis=1, keepdims=True).astype(np.float64), 1.0)
+    log1p_cp10k = np.log1p((raw.astype(np.float64) / lib) * 1e4).astype(np.float32)
+    adata = ad.AnnData(X=sp.csr_matrix(log1p_cp10k))
+    adata.write_h5ad(dest)
+    return dest
+
+
+def write_rounded_transformed_as_counts_h5ad(dest: Path) -> Path:
+    """Metadata-stripped rounded log1p(CP10K) integers testing empirical COUNT-1 forensics."""
+    rng = np.random.default_rng(910)
+    raw = rng.negative_binomial(5.0, 5.0 / (5.0 + 40.0), size=(120, 80))
+    lib = np.maximum(raw.sum(axis=1, keepdims=True).astype(np.float64), 1.0)
+    rounded = np.rint(np.log1p((raw.astype(np.float64) / lib) * 1e4)).astype(np.int32)
+    adata = ad.AnnData(X=sp.csr_matrix(rounded))
     adata.write_h5ad(dest)
     return dest
 

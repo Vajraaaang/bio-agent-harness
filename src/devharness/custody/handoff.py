@@ -55,14 +55,3 @@ class HandoffCodes:
                 return False
             bound_origin, expires = self._entries.pop(matched)
             return bound_origin == origin and time.monotonic() < expires
-
-    def revoke(self, code: str) -> None:
-        """Revoke an outstanding handoff code."""
-        if not _CODE_RE.fullmatch(code):
-            return
-        candidate = hashlib.sha256(code.encode("ascii")).digest()
-        with self._lock:
-            for key in list(self._entries):
-                if hmac.compare_digest(candidate, key):
-                    del self._entries[key]
-                    break

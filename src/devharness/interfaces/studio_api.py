@@ -50,6 +50,7 @@ from devharness.custody.handoff import HandoffCodes, loopback_origin
 from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text
 from devharness.interfaces.workspace_ops import (
     WorkspaceKernelService,
+    is_de_result_columns,
     read_tabular_file,
     sanitize_finite_records,
     sanitize_finite_value,
@@ -69,22 +70,48 @@ class _PayloadTooLargeError(Exception):
     pass
 
 
+class _MalformedHostHeaderError(ValueError):
+    pass
+
+
+_IPV6_HOST_RE = re.compile(r"^\[([^\[\]]+)\](?::(.*))?$")
+
+
 def _parse_host_header(host_header: str) -> tuple[str, str]:
     if not host_header or host_header != host_header.strip():
         return "", ""
     raw = host_header.lower()
-    if any(ch in raw for ch in ("@", "/", "?", "#")) or any(ch.isspace() for ch in raw):
+    if any(ch in raw for ch in ("@", "/", "?", "#", "\\")) or any(ch.isspace() for ch in raw):
         return "", ""
-    parsed = urlparse(f"http://{raw}")
+    port_str: str | None = None
+    if "[" in raw or "]" in raw:
+        m = _IPV6_HOST_RE.fullmatch(raw)
+        if m is None:
+            raise _MalformedHostHeaderError("Malformed IPv6 Host header")
+        port_str = m.group(2)
+    elif ":" in raw:
+        if raw.count(":") > 1:
+            raise _MalformedHostHeaderError("Malformed Host header")
+        _, port_str = raw.split(":", 1)
+    if port_str is not None:
+        if not port_str or not port_str.isascii() or not port_str.isdigit():
+            raise _MalformedHostHeaderError("Malformed port in Host header")
+        port_num = int(port_str)
+        if port_num < 1 or port_num > 65535:
+            raise _MalformedHostHeaderError("Port out of valid range in Host header")
     try:
+        parsed = urlparse(f"http://{raw}")
         _ = parsed.port
-    except ValueError:
-        return "", ""
+    except ValueError as exc:
+        raise _MalformedHostHeaderError("Malformed Host header") from exc
     return (parsed.hostname or "").lower(), (parsed.netloc or raw).lower()
 
 
 def _request_origin(request: Request) -> str:
-    _, netloc = _parse_host_header(request.headers.get("host") or request.url.netloc)
+    try:
+        _, netloc = _parse_host_header(request.headers.get("host") or request.url.netloc)
+    except _MalformedHostHeaderError:
+        netloc = ""
     scheme = request.url.scheme or "http"
     return f"{scheme}://{netloc}"
 
@@ -98,7 +125,10 @@ class _LoopbackSecurityMiddleware(BaseHTTPMiddleware):
         call_next: Callable[[Request], Awaitable[Response]],
     ) -> Response:
         raw_host = request.headers.get("host") or ""
-        hostname, netloc = _parse_host_header(raw_host)
+        try:
+            hostname, netloc = _parse_host_header(raw_host)
+        except _MalformedHostHeaderError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
         if hostname not in _LOOPBACK_HOSTS:
             return JSONResponse({"ok": False, "error": "Loopback Host required"}, status_code=403)
 
@@ -560,7 +590,10 @@ class _StudioHandlers:
                     ).fetchall()
                 ]
             return JSONResponse({"ok": True, "sessions": rows, "clinical_release_allowed": False})
-        data = parse_strict_json(await request.body())
+        try:
+            data = parse_strict_json(await request.body())
+        except ValueError as exc:
+            return self._err(400, "INVALID_JSON", str(exc))
         if not isinstance(data, dict) or not data.get("session_id"):
             return self._err(400, "MISSING_SESSION_ID", "session_id required")
         sid = str(data["session_id"])
@@ -664,7 +697,11 @@ class _StudioHandlers:
             return self._err(400, "MISSING_FIELDS", "aim_id and question required")
         try:
             aim_id = self.rt.ops.validate_identifier(str(data["aim_id"]), label="aim_id")
-            claim_type_raw = str(data.get("claim_type") or "differential_expression")
+            claim_type_raw = (
+                str(data["claim_type"])
+                if "claim_type" in data and data["claim_type"] is not None
+                else "differential_expression"
+            )
             if claim_type_raw not in _VALID_CLAIM_TYPES:
                 return self._err(
                     400, "INVALID_CLAIM_TYPE", f"Unsupported claim_type: {claim_type_raw!r}"
@@ -829,7 +866,7 @@ class _StudioHandlers:
     def _scrub_value(self, obj: Any, *, priv: list[str]) -> Any:
         if isinstance(obj, str):
             return scrub_sensitive_text(obj, workspace=self.rt.workspace, private_identifiers=priv)
-        if isinstance(obj, list):
+        if isinstance(obj, (list, tuple)):
             return [self._scrub_value(x, priv=priv) for x in obj]
         if isinstance(obj, dict):
             return {str(k): self._scrub_value(v, priv=priv) for k, v in obj.items()}
@@ -864,6 +901,10 @@ class _StudioHandlers:
                 receipt = parse_strict_json(str(rrow["receipt_json"]))
             except ValueError:
                 return self._err(403, "RECEIPT_TAMPERED", f"Corrupt receipt JSON for {rid!r}")
+            if not isinstance(receipt, dict):
+                return self._err(
+                    403, "RECEIPT_TAMPERED", f"Run receipt JSON must be an object for {rid!r}"
+                )
             if sha256_json(receipt) != str(rrow["receipt_sha256"]):
                 return self._err(
                     403, "RECEIPT_TAMPERED", f"Run receipt integrity check failed for {rid!r}"
@@ -970,6 +1011,8 @@ class _StudioHandlers:
         except _PayloadTooLargeError:
             return self._err(413, "PAYLOAD_TOO_LARGE", "Upload exceeds size cap")
 
+        if total == 0:
+            return self._err(400, "EMPTY_UPLOAD", "Uploaded file is empty")
         raw_name = _sanitize_upload_filename(request.headers.get("x-filename"))
         dest = (self.rt.uploads_dir / f"{uuid.uuid4().hex[:8]}_{raw_name}").resolve()
         if not dest.is_relative_to(self.rt.uploads_dir.resolve()):
@@ -979,7 +1022,11 @@ class _StudioHandlers:
             os.write(fd, b"".join(chunks))
         finally:
             os.close(fd)
-        return self._register_uploaded_file(sid, dest, raw_name, total)
+        try:
+            return self._register_uploaded_file(sid, dest, raw_name, total)
+        except Exception as exc:
+            dest.unlink(missing_ok=True)
+            return self._err(400, "UPLOAD_INVALID", str(exc))
 
     def _register_uploaded_file(
         self, sid: str, dest: Path, raw_name: str, total_bytes: int
@@ -988,33 +1035,62 @@ class _StudioHandlers:
         rel = dest.relative_to(self.rt.workspace).as_posix()
         digest = sha256_bytes(dest.read_bytes())
         low = raw_name.lower()
-        if low.endswith((".h5ad", ".csv", ".tsv", ".parquet")):
-            try:
-                insp = inspect_expression_artifact(dest)
-                meas_class: str = insp.measurement_class
-                c1 = insp.count_1_verified
-                fmt = insp.format
+        is_tab = low.endswith((".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc"))
+        if is_tab:
+            df_tab = read_tabular_file(dest)
+            if df_tab.empty or len(df_tab.columns) == 0:
+                raise ValueError("Uploaded tabular file contains no data rows")
+            if is_de_result_columns(df_tab.columns):
+                meas_class = "derived_result"
+                c1 = False
+                fmt = (
+                    "parquet"
+                    if low.endswith((".parquet", ".pq"))
+                    else (
+                        "arrow"
+                        if low.endswith((".arrow", ".ipc"))
+                        else ("tsv" if low.endswith(".tsv") else "csv")
+                    )
+                )
                 meta: dict[str, Any] = {
-                    "n_obs": insp.n_obs,
-                    "n_vars": insp.n_vars,
-                    "selected_layer": insp.selected_layer,
+                    "n_rows": int(len(df_tab)),
+                    "columns": [str(c) for c in df_tab.columns],
                 }
-            except ValueError:
-                # Sample/donor design metadata tables (e.g. design.csv) contain non-numeric columns.
-                if low.endswith((".csv", ".tsv")):
-                    df_meta = read_tabular_file(dest)
-                    meas_class = "metadata_only"
-                    c1 = False
-                    fmt = "tsv" if low.endswith(".tsv") else "csv"
+            else:
+                try:
+                    insp = inspect_expression_artifact(dest)
+                    meas_class = insp.measurement_class
+                    c1 = insp.count_1_verified
+                    fmt = insp.format
                     meta = {
-                        "n_rows": int(len(df_meta)),
-                        "columns": [str(c) for c in df_meta.columns],
+                        "n_obs": insp.n_obs,
+                        "n_vars": insp.n_vars,
+                        "selected_layer": insp.selected_layer,
                     }
-                else:
-                    meas_class = "derived_result"
-                    c1 = False
-                    fmt = raw_name.rsplit(".", 1)[-1]
-                    meta = {"bytes": total_bytes}
+                except ValueError:
+                    if low.endswith((".csv", ".tsv")):
+                        meas_class = "metadata_only"
+                        c1 = False
+                        fmt = "tsv" if low.endswith(".tsv") else "csv"
+                        meta = {
+                            "n_rows": int(len(df_tab)),
+                            "columns": [str(c) for c in df_tab.columns],
+                        }
+                    else:
+                        meas_class = "derived_result"
+                        c1 = False
+                        fmt = raw_name.rsplit(".", 1)[-1]
+                        meta = {"bytes": total_bytes}
+        elif low.endswith(".h5ad"):
+            insp = inspect_expression_artifact(dest)
+            meas_class = insp.measurement_class
+            c1 = insp.count_1_verified
+            fmt = insp.format
+            meta = {
+                "n_obs": insp.n_obs,
+                "n_vars": insp.n_vars,
+                "selected_layer": insp.selected_layer,
+            }
         else:
             meas_class = "derived_result"
             c1 = False
@@ -1253,7 +1329,10 @@ class _StudioHandlers:
         if isinstance(verified, JSONResponse):
             return verified
         src, expected_sha = verified
-        df = read_tabular_file(src)
+        try:
+            df = read_tabular_file(src)
+        except ValueError as exc:
+            return self._err(400, "UNSUPPORTED_TABLE", str(exc))
         with self.rt.ledger.transaction() as conn:
             arow = conn.execute(
                 "SELECT metadata_json FROM artifacts WHERE session_id = ? AND artifact_id = ?",
@@ -1264,6 +1343,11 @@ class _StudioHandlers:
             parsed_meta = parse_strict_json(str(arow["metadata_json"]))
             if isinstance(parsed_meta, dict):
                 art_meta = parsed_meta
+
+        x_field = str(data["x_field"]) if data.get("x_field") else None
+        y_field = str(data["y_field"]) if data.get("y_field") else None
+        if chart_type == "violin_kde" and y_field is None:
+            return self._err(400, "MISSING_REQUIRED_FIELD", "violin_kde export requires y_field")
 
         # Epistemic headers MUST be derived from verified ledger records, never request payload.
         try:
@@ -1279,27 +1363,32 @@ class _StudioHandlers:
         except PermissionError as exc:
             return self._err(403, "EXPORT_DENIED", str(exc))
         plot_id = f"plt_{uuid.uuid4().hex[:10]}"
-        spec = PlotSpecV2(
-            plot_id=plot_id,
-            chart_type=chart_type,
-            title=str(data.get("title") or "Studio Export"),
-            data_artifact_sha256=expected_sha,
-            x_field=str(data["x_field"]) if data.get("x_field") else None,
-            y_field=str(data["y_field"]) if data.get("y_field") else None,
-            feature_field=str(data["feature_field"]) if data.get("feature_field") else None,
-            group_field=str(data["group_field"]) if data.get("group_field") else None,
-            color_field=str(data["color_field"]) if data.get("color_field") else None,
-            epistemic_header=header,
-        )
-        out_path = self.rt.exports_dir / f"{spec.plot_id}.{fmt}"
-        exp = export_publication_figure(
-            spec,
-            output_path=out_path,
-            fmt=fmt,
-            data=src,
-            dpi=300,
-            verify_data_sha256=True,
-        )
+        out_path = self.rt.exports_dir / f"{plot_id}.{fmt}"
+        try:
+            spec = PlotSpecV2(
+                plot_id=plot_id,
+                chart_type=chart_type,
+                title=str(data.get("title") or "Studio Export"),
+                data_artifact_sha256=expected_sha,
+                x_field=x_field,
+                y_field=y_field,
+                feature_field=str(data["feature_field"]) if data.get("feature_field") else None,
+                group_field=str(data["group_field"]) if data.get("group_field") else None,
+                color_field=str(data["color_field"]) if data.get("color_field") else None,
+                epistemic_header=header,
+            )
+            exp = export_publication_figure(
+                spec,
+                output_path=out_path,
+                fmt=fmt,
+                data=src,
+                dpi=300,
+                verify_data_sha256=True,
+            )
+        except (KeyError, ValueError) as exc:
+            out_path.unlink(missing_ok=True)
+            out_path.with_suffix(f".{fmt}.provenance.json").unlink(missing_ok=True)
+            return self._err(400, "EXPORT_FAILED", str(exc))
         self.rt.ops.register_derived_artifact(
             artifact_id=plot_id,
             session_id=sid,

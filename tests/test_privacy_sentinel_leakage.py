@@ -238,3 +238,153 @@ def test_stdio_mcp_wire_zero_phi_bytes_and_private_offline_refusal() -> None:
             assert str(ws2) not in seen_urls[0]
         finally:
             ctrl2.close()
+
+
+def test_p1_4_all_10_literature_pii_payloads_fail_closed_and_p1_9_relative_paths() -> None:
+    """Prove all 10 PII egress payloads fail closed (0 HTTP calls) and P1-9 preserves rel paths."""
+    from unittest.mock import patch
+
+    import numpy as np
+
+    with tempfile.TemporaryDirectory(prefix="dh_p14_p19_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        nested_dir = ws / "data" / "sub"
+        nested_dir.mkdir(parents=True)
+        rng = np.random.default_rng(42)
+        n_genes, n_samples = 24, 6
+        counts = rng.negative_binomial(10.0, 10.0 / 90.0, size=(n_genes, n_samples))
+        df_c = pd.DataFrame(counts, columns=[f"S{i}" for i in range(n_samples)])
+        df_c.insert(0, "feature_id", [f"G{i:03d}" for i in range(n_genes)])
+        df_c.to_csv(nested_dir / "nested_counts.csv", index=False)
+        pd.DataFrame(
+            {
+                "donor_id": [f"D{i}" for i in range(n_samples)],
+                "arm": ["ctrl"] * 3 + ["stim"] * 3,
+                "batch": ["B1", "B2"] * 3,
+            }
+        ).to_csv(nested_dir / "nested_meta.csv", index=False)
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            ctrl.call_tool("session_open", {"session_id": "s1", "title": "P14P19"})
+
+            # P1-9: nested workspace-relative paths & daemon table_path must NOT be redacted
+            assert (
+                scrub_sensitive_text("data/sub/nested_counts.csv", workspace=ws)
+                == "data/sub/nested_counts.csv"
+            )
+            assert (
+                scrub_sensitive_text(".devharness-daemon/outputs/tbl_bulk_de_1234.parquet")
+                == ".devharness-daemon/outputs/tbl_bulk_de_1234.parquet"
+            )
+            assert "/Users/" not in scrub_sensitive_text("/Users/alice/private/raw.h5ad")
+            assert "/tmp/" not in scrub_sensitive_text("Failed at /tmp/secret/cohort.csv")
+
+            # Direct scrub_sensitive_text must redact single- and multi-encoded PII delimiters
+            for enc_raw, canary in (
+                ("patient_id%3DCANARY-9911", "CANARY-9911"),
+                ("mrn_id%3D9911-SECRET", "9911-SECRET"),
+                ("subject_id%3DSUBJ-9911", "SUBJ-9911"),
+                ("patient_id%3ACANARY-9911", "CANARY-9911"),
+                ("patient_id%25253DCANARY-9911", "CANARY-9911"),
+                ("mrn_id%25253D9911-SECRET", "9911-SECRET"),
+                ("dob%3D1985-04-12", "1985-04-12"),
+                ("dob%25253D1985-04-12", "1985-04-12"),
+            ):
+                scrubbed_enc = scrub_sensitive_text(enc_raw, workspace=ws)
+                assert canary not in scrubbed_enc, (enc_raw, scrubbed_enc)
+                assert "%3D" not in scrubbed_enc and "%3A" not in scrubbed_enc, (
+                    enc_raw,
+                    scrubbed_enc,
+                )
+
+            intake = json.loads(
+                ctrl.call_tool(
+                    "intake_inspect",
+                    {"session_id": "s1", "path": "data/sub/nested_counts.csv"},
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert intake["ok"] is True
+            assert intake["path"] == "data/sub/nested_counts.csv"
+
+            krun = json.loads(
+                ctrl.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s1",
+                        "kernel_id": "bulk_de",
+                        "purpose": "exploratory",
+                        "parameters": {
+                            "expression": "data/sub/nested_counts.csv",
+                            "metadata": "data/sub/nested_meta.csv",
+                            "formula": "~ arm + batch",
+                            "target_term": "arm",
+                        },
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert krun["ok"] is True
+            tpath = str(krun["payload"]["table_path"])
+            assert tpath.startswith(".devharness-daemon/outputs/tbl_")
+            assert "[REDACTED_PATH]" not in tpath
+
+            # P1-4: all 10 empirical PII/path payloads + punctuation remainders -> 0 HTTP calls
+            seen_urls: list[str] = []
+
+            class _FakeResp:
+                status_code = 200
+                content = b'{"resultList":{"result":[]}}'
+
+            def _fake_get(_self: Any, url: str, **_kw: Any) -> _FakeResp:
+                seen_urls.append(url)
+                return _FakeResp()
+
+            pii_payloads = [
+                '{"patient_id": "CANARY-9911"}',
+                '{"mrn_id": "9911-SECRET"}',
+                '{"subject_id": "SUBJ-9911"}',
+                "dob=1985-04-12",
+                "dob: 1985-04-12",
+                "patient-id=CANARY-9911",
+                "MRN 9911-SECRET",
+                'patient_id="CANARY 9911"',
+                "patient_id%3DCANARY-9911",
+                f"{ws}/my clinic/secret_cohort.csv",
+                # Extra variants: double/triple-encoded, undelimited, URI schemes, punctuation-only
+                "patient_id%253DCANARY-9911",
+                "patient_id%25253DCANARY-9911",
+                "mrn_id%25253D9911-SECRET",
+                "subject_id%25253DSUBJ-9911",
+                "patient_id%3ACANARY-9911",
+                "dob%25253D1985-04-12",
+                "MRN12345",
+                "patient001",
+                "mrn-id: 9911-SECRET",
+                "(patient_id=CANARY-9911)",
+                "file:///Users/a/b",
+                "file://",
+                "~/a/b",
+            ]
+            with patch("httpx.Client.get", new=_fake_get):
+                for payload in pii_payloads:
+                    resp = json.loads(
+                        ctrl.call_tool("literature_search", {"session_id": "s1", "query": payload})[
+                            0
+                        ].text  # type: ignore[union-attr]
+                    )
+                    assert resp["ok"] is False, f"Payload should have failed closed: {payload!r}"
+                assert seen_urls == [], f"Unexpected outbound HTTP calls: {seen_urls}"
+
+                # Legitimate biological terms strictly preserved
+                ok_resp = json.loads(
+                    ctrl.call_tool(
+                        "literature_search",
+                        {"session_id": "s1", "query": "TP53 mRNA pre-mRNA MRNIP mRNA-seq"},
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert ok_resp["ok"] is True
+                assert len(seen_urls) == 1
+                assert "TP53+mRNA+pre-mRNA+MRNIP+mRNA-seq" in seen_urls[0]
+        finally:
+            ctrl.close()

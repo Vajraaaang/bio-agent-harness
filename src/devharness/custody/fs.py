@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 import fcntl
-import hmac
 import os
-import pwd
-import re
 import secrets
 import stat
 from collections.abc import Iterator
@@ -16,16 +13,6 @@ from pathlib import Path
 STATE_DIR = ".devharness-daemon"
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 FILE_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-TOKEN_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-def local_actor() -> str:
-    """Identify the local operator OS user safely."""
-    uid = os.getuid()
-    try:
-        return pwd.getpwuid(uid).pw_name
-    except KeyError:
-        return str(uid)
 
 
 def canonical_workspace_path(workspace: Path) -> Path:
@@ -45,17 +32,6 @@ def verify_owner(info: os.stat_result, kind: int, mode: int) -> None:
         or (kind in {stat.S_IFREG, stat.S_IFSOCK} and info.st_nlink != 1)
     ):
         raise PermissionError("Custody state must be owner-only and unlinked elsewhere")
-
-
-@contextmanager
-def owned_directory(path: Path) -> Iterator[int]:
-    """Open an owner-only 0o700 directory safely via O_NOFOLLOW."""
-    fd = os.open(path, DIR_FLAGS)
-    try:
-        verify_owner(os.fstat(fd), stat.S_IFDIR, 0o700)
-        yield fd
-    finally:
-        os.close(fd)
 
 
 @contextmanager
@@ -124,12 +100,6 @@ def _existing_regular(directory_fd: int, name: str) -> bool:
     return True
 
 
-def remove_file_safe(directory_fd: int, name: str) -> None:
-    """Unlink an owner-only regular file if present."""
-    if _existing_regular(directory_fd, name):
-        os.unlink(name, dir_fd=directory_fd)
-
-
 def write_file_atomic(directory_fd: int, name: str, data: bytes, *, mode: int = 0o600) -> None:
     """Atomically write and fsync a file inside directory_fd."""
     if _existing_regular(directory_fd, name) and mode != 0o600:
@@ -153,19 +123,6 @@ def write_file_atomic(directory_fd: int, name: str, data: bytes, *, mode: int = 
             os.unlink(tmp, dir_fd=directory_fd)
         except FileNotFoundError:
             pass
-
-
-def valid_bearer(header_value: str | None, token: str) -> bool:
-    """Constant-time Bearer token comparison."""
-    if not header_value or not TOKEN_RE.fullmatch(token):
-        return False
-    scheme, sep, value = header_value.partition(" ")
-    return bool(
-        sep
-        and scheme.lower() == "bearer"
-        and TOKEN_RE.fullmatch(value)
-        and hmac.compare_digest(value, token)
-    )
 
 
 @contextmanager

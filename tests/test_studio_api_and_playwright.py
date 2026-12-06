@@ -502,6 +502,327 @@ def test_studio_api_mode_lock_integrity_and_private_workflow() -> None:
             rt.close()
 
 
+def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
+    """Cover P1-8 plot epistemic non-elevation and P2 Studio API hardening."""
+    import json
+    import sqlite3
+    from unittest.mock import patch
+
+    from devharness.custody.canonical import sha256_json
+    from devharness.runtime.executor import ExecutionResult
+
+    with tempfile.TemporaryDirectory(prefix="dh_st_p2_") as tmpdir:
+        tmp = Path(tmpdir).resolve()
+        rt, ws_str = _seed_studio_workspace(tmp)
+        ws = Path(ws_str)
+        try:
+            app = create_studio_app(rt)
+            client = TestClient(app, base_url="http://127.0.0.1:8765")
+
+            # Malformed IPv6 & bad port Host headers -> clean 400 (never 500); bad host -> 403
+            for bad_syntax in (
+                "[::1",
+                "[::1]extra",
+                "127.0.0.1]",
+                "127.0.0.1:",
+                "127.0.0.1:0",
+                "127.0.0.1:abc",
+                "127.0.0.1:99999",
+                "[::1]:abc",
+            ):
+                r_400 = client.get("/api/health", headers={"Host": bad_syntax})
+                assert r_400.status_code == 400, (bad_syntax, r_400.status_code)
+            for bad_host in ("evil.example:8765", "evil@localhost:8765", "127.0.0.1:8765/evil"):
+                r_403 = client.get("/api/health", headers={"Host": bad_host})
+                assert r_403.status_code == 403, (bad_host, r_403.status_code)
+
+            code = rt.issue_bootstrap_code("http://127.0.0.1:8765")
+            assert (
+                client.post(
+                    "/api/bootstrap",
+                    json={"code": code},
+                    headers={"Origin": "http://127.0.0.1:8765"},
+                ).status_code
+                == 200
+            )
+            orig_hdr = {"Origin": "http://127.0.0.1:8765"}
+
+            # Invalid JSON body in POST /api/sessions -> 400
+            r_bad_sess = client.post("/api/sessions", content=b"{invalid-json", headers=orig_hdr)
+            assert r_bad_sess.status_code == 400
+
+            # Explicit empty claim_type rejected with 400 INVALID_CLAIM_TYPE
+            r_empty_ct = client.post(
+                "/api/sessions/s_studio/aims",
+                json={"aim_id": "aim_empty_ct", "question": "Q", "claim_type": ""},
+                headers=orig_hdr,
+            )
+            assert (
+                r_empty_ct.status_code == 400
+                and r_empty_ct.json()["error_code"] == "INVALID_CLAIM_TYPE"
+            )
+
+            # Empty CSV /upload -> 400 and leaves ZERO orphan file on disk
+            before_uploads = set(rt.uploads_dir.iterdir())
+            for empty_body, fname in (
+                (b"", "zero.csv"),
+                (b"   \n", "blank.csv"),
+                (b"col1,col2\n", "header_only.csv"),
+            ):
+                r_empty = client.post(
+                    "/api/sessions/s_studio/upload",
+                    content=empty_body,
+                    headers={**orig_hdr, "x-filename": fname},
+                )
+                assert r_empty.status_code == 400, (fname, r_empty.status_code)
+            assert set(rt.uploads_dir.iterdir()) == before_uploads
+
+            # DE CSV classification parity: both numeric-only and with status -> derived_result
+            de_num_csv = b"feature_id,effect,se,p_value,q_value\nG1,1.2,0.2,0.01,0.02\n"
+            de_stat_csv = (
+                b"feature_id,effect,se,p_value,q_value,status\nG1,1.2,0.2,0.01,0.02,estimated\n"
+            )
+            for body_b, fname in ((de_num_csv, "de_num.csv"), (de_stat_csv, "de_stat.csv")):
+                r_de = client.post(
+                    "/api/sessions/s_studio/upload",
+                    content=body_b,
+                    headers={**orig_hdr, "x-filename": fname},
+                )
+                assert r_de.status_code == 200
+                assert r_de.json()["measurement_class"] == "derived_result"
+
+            # violin_kde export with y_field=None -> clean 400 (no 500)
+            v_csv = b"grp,custom_metric\nA,1.1\nA,1.4\nB,2.2\nB,2.6\n"
+            r_vup = client.post(
+                "/api/sessions/s_studio/upload",
+                content=v_csv,
+                headers={**orig_hdr, "x-filename": "violin.csv"},
+            )
+            assert r_vup.status_code == 200
+            r_vexp = client.post(
+                "/api/sessions/s_studio/export",
+                json={
+                    "artifact_id": r_vup.json()["artifact_id"],
+                    "format": "svg",
+                    "chart_type": "violin_kde",
+                    "group_field": "grp",
+                    "y_field": None,
+                },
+                headers=orig_hdr,
+            )
+            assert r_vexp.status_code == 400
+
+            # Tuple payload scrubbing in /runs
+            with patch.object(
+                rt.executor,
+                "execute_tier1",
+                return_value=ExecutionResult(
+                    run_id="run_tup_scrub",
+                    plan_id="p_tup",
+                    execution_lane="tier1_curated",
+                    status="completed",
+                    calibration_status="uncalibrated_L1",
+                    evidence_tier="L1",
+                    execution_receipt_sha256="a" * 64,
+                    dag_node_sha256="b" * 64,
+                    payload={"nested": ("patient_id=TUPLE-CANARY-333", f"{ws}/secret.csv")},
+                ),
+            ):
+                r_tup = client.post(
+                    "/api/sessions/s_studio/runs",
+                    json={
+                        "aim_id": "aim_1",
+                        "kernel_id": "bulk_de",
+                        "purpose": "exploratory",
+                        "parameters": {},
+                    },
+                    headers=orig_hdr,
+                )
+            assert r_tup.status_code == 200
+            raw_tup = json.dumps(r_tup.json())
+            assert "TUPLE-CANARY-333" not in raw_tup
+            assert str(ws) not in raw_tup
+
+            # P1-8: Seal aim_1 at E6/L2, then export exploratory L1 run_id paired with aim_1
+            rng = np.random.default_rng(77)
+            n_genes, n_donors = 30, 8
+            counts = rng.negative_binomial(12.0, 12.0 / 152.0, size=(n_genes, n_donors))
+            counts[:5, 4:] *= 3
+            df_c = pd.DataFrame(counts, columns=[f"S{i}" for i in range(n_donors)])
+            df_c.insert(0, "feature_id", [f"G{i}" for i in range(n_genes)])
+            df_c.to_csv(ws / "data" / "p18_counts.csv", index=False)
+            pd.DataFrame(
+                {
+                    "donor_id": [f"P18_D{i}" for i in range(n_donors)],
+                    "arm": ["ctrl"] * 4 + ["stim"] * 4,
+                    "batch": ["B1", "B2"] * 4,
+                }
+            ).to_csv(ws / "data" / "p18_meta.csv", index=False)
+
+            priv_a, pub_a = generate_ed25519_keypair()
+            priv_r, pub_r = generate_ed25519_keypair()
+            sa = TrustedSigner(key_id="ka18", subject_id="a18", role="author", public_key_pem=pub_a)
+            sr = TrustedSigner(
+                key_id="kr18", subject_id="r18", role="reviewer", public_key_pem=pub_r
+            )
+            add_trusted_signer(ws, sa)
+            add_trusted_signer(ws, sr)
+
+            client.post(
+                "/api/sessions/s_studio/aims/aim_1/transition",
+                json={"target_state": "E1"},
+                headers=orig_hdr,
+            )
+            client.post(
+                "/api/sessions/s_studio/aims/aim_1/transition",
+                json={"target_state": "E2"},
+                headers=orig_hdr,
+            )
+            p18_params = {
+                "expression": "data/p18_counts.csv",
+                "metadata": "data/p18_meta.csv",
+                "formula": "~ arm + batch",
+                "target_term": "arm",
+            }
+            p_res = client.post(
+                "/api/sessions/s_studio/plans",
+                json={
+                    "aim_id": "aim_1",
+                    "kernel_id": "bulk_de",
+                    "purpose": "confirmatory",
+                    "parameters": p18_params,
+                },
+                headers=orig_hdr,
+            ).json()["plan"]
+            srev = int(p_res["session_revision"])
+            apps = [
+                sign_approval(
+                    build_approval_payload(
+                        plan_sha256=p_res["plan_sha256"],
+                        plan_id=p_res["plan_id"],
+                        session_id="s_studio",
+                        revision=srev,
+                        signer=s,
+                    ),
+                    k,
+                ).model_dump(mode="json")
+                for s, k in ((sa, priv_a), (sr, priv_r))
+            ]
+            assert (
+                client.post(
+                    "/api/sessions/s_studio/aims/aim_1/transition",
+                    json={"target_state": "E5", "plan_id": p_res["plan_id"], "approvals": apps},
+                    headers=orig_hdr,
+                ).status_code
+                == 200
+            )
+            conf_run = client.post(
+                "/api/sessions/s_studio/runs",
+                json={
+                    "aim_id": "aim_1",
+                    "plan_id": p_res["plan_id"],
+                    "kernel_id": "bulk_de",
+                    "purpose": "confirmatory",
+                    "parameters": p18_params,
+                },
+                headers=orig_hdr,
+            ).json()
+            assert conf_run["status"] == "completed"
+            rev_c = client.post(
+                "/api/sessions/s_studio/reviews",
+                json={
+                    "aim_id": "aim_1",
+                    "run_id": conf_run["run_id"],
+                    "claim_type": "differential_expression",
+                    "requested_tier": "L2",
+                },
+                headers=orig_hdr,
+            ).json()["review"]
+            assert rev_c["verdict"] == "PASS"
+            assert (
+                client.post(
+                    "/api/sessions/s_studio/aims/aim_1/transition",
+                    json={
+                        "target_state": "E6",
+                        "plan_id": p_res["plan_id"],
+                        "run_id": conf_run["run_id"],
+                        "review_id": rev_c["review_id"],
+                        "requested_tier": "L2",
+                    },
+                    headers=orig_hdr,
+                ).status_code
+                == 200
+            )
+
+            # Exploratory L1 run paired with sealed E6/L2 aim_1 MUST stay L1/exploratory
+            exp_run = client.post(
+                "/api/sessions/s_studio/runs",
+                json={
+                    "aim_id": "aim_1",
+                    "kernel_id": "bulk_de",
+                    "purpose": "exploratory",
+                    "parameters": p18_params,
+                },
+                headers=orig_hdr,
+            ).json()
+            assert exp_run["status"] == "completed"
+            exp_export = client.post(
+                "/api/sessions/s_studio/export",
+                json={
+                    "artifact_id": exp_run["payload"]["table_id"],
+                    "format": "svg",
+                    "aim_id": "aim_1",
+                    "run_id": exp_run["run_id"],
+                },
+                headers=orig_hdr,
+            )
+            assert exp_export.status_code == 200
+            exp_hdr = exp_export.json()["epistemic_header"]
+            assert exp_hdr["evidence_level"] == "L1"
+            assert exp_hdr["epistemic_status"] == "exploratory"
+
+            # Genuine sealed confirmatory run gets L2/confirmatory
+            conf_export = client.post(
+                "/api/sessions/s_studio/export",
+                json={
+                    "artifact_id": conf_run["payload"]["table_id"],
+                    "format": "svg",
+                    "aim_id": "aim_1",
+                    "run_id": conf_run["run_id"],
+                },
+                headers=orig_hdr,
+            )
+            assert conf_export.status_code == 200
+            conf_hdr = conf_export.json()["epistemic_header"]
+            assert conf_hdr["evidence_level"] == "L2"
+            assert conf_hdr["epistemic_status"] == "confirmatory"
+
+            # Non-dict receipt_json ("[]") with matching sha -> 403 RECEIPT_TAMPERED
+            db_path = ws / ".devharness-daemon" / "devharness.sqlite3"
+            raw_conn = sqlite3.connect(db_path)
+            try:
+                trig_sql = str(
+                    raw_conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                        "AND name='runs_no_update_terminal'"
+                    ).fetchone()[0]
+                )
+                raw_conn.execute("DROP TRIGGER runs_no_update_terminal")
+                raw_conn.execute(
+                    "UPDATE runs SET receipt_json = ?, receipt_sha256 = ? WHERE run_id = ?",
+                    ("[]", sha256_json([]), exp_run["run_id"]),
+                )
+                raw_conn.execute(trig_sql)
+                raw_conn.commit()
+            finally:
+                raw_conn.close()
+            r_nondict = client.get(f"/api/sessions/s_studio/runs/{exp_run['run_id']}")
+            assert r_nondict.status_code == 403
+            assert r_nondict.json()["error_code"] == "RECEIPT_TAMPERED"
+        finally:
+            rt.close()
+
+
 @pytest.mark.browser
 def test_studio_playwright_live_e2e_zero_console_errors() -> None:
     import json

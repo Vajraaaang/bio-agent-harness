@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import os
 import secrets
-import shutil
 import stat
 from pathlib import Path
 from typing import Any
@@ -224,13 +223,3 @@ class ExecutionDAG:
             cur = str(node["previous"])
             count += 1
         return True, count
-
-    def copy_object_out(self, digest: str, destination: Path) -> Path:
-        """Copy an immutable object safely to destination."""
-        if not DIGEST_RE.fullmatch(digest):
-            raise ValueError("Invalid object digest")
-        src = self.objects_dir / digest
-        if not src.exists():
-            raise FileNotFoundError(digest)
-        shutil.copyfile(src, destination)
-        return destination

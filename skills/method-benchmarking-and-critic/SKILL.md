@@ -7,7 +7,7 @@ description: Compare candidate methods on frozen criteria, govern exploratory co
 
 Freeze comparison criteria (`estimand`, candidate methods, calibration bounds, primary metrics, and failure/abstention rules) before viewing results (`purpose="benchmark"` or `"exploratory"` in `plan_freeze`). Keep held-out/external validation cohorts distinct in both `table_id` and `sha256`.
 
-Use `kernel_catalog` to inspect kernel calibration status (`calibrated_L2` vs `uncalibrated_L1`) and schemas. For Tier 2 exploratory Python/R code inside pinned OCI containers (`--network none`, custom seccomp profile, kernel `/outputs` quotas), bind inline source via `exploratory_run`; arbitrary host `script_path` execution is disallowed.
+Use `kernel_catalog` to inspect kernel calibration status (`calibrated_L2` vs `uncalibrated_L1`) and schemas. For Tier 2 exploratory Python code inside the pinned `python-science` OCI container (`--network none`, custom seccomp profile, kernel `/outputs` quotas), bind inline source via `exploratory_run`; arbitrary host `script_path` execution is disallowed.
 
 Route confirmatory progression strictly through outcome-blind governance:
 1. Freeze exact parameters and inputs with `plan_freeze` (`aim_propose` -> `aim_transition` `E0` -> `E1` -> `E2`).

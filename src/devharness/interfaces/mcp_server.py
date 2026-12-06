@@ -47,7 +47,11 @@ from devharness.interfaces.mcp_diagnostics import (
 )
 from devharness.interfaces.mcp_literature import search_public_literature
 from devharness.interfaces.mcp_query import query_result_table
-from devharness.interfaces.workspace_ops import WorkspaceKernelService, read_tabular_file
+from devharness.interfaces.workspace_ops import (
+    WorkspaceKernelService,
+    is_de_result_columns,
+    read_tabular_file,
+)
 from devharness.runtime.daemon import DaemonStartupConfig, WorkspaceDaemon
 from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor
 from devharness.runtime.images import probe_engines
@@ -184,10 +188,10 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
     ),
     _tool(
         "exploratory_run",
-        "Execute inline Python or R exploratory code strictly inside pinned OCI runtime.",
+        "Execute inline Python exploratory code strictly inside pinned OCI runtime.",
         {
             "session_id": {"type": "string"},
-            "language": {"type": "string", "enum": ["python", "r"]},
+            "language": {"type": "string", "enum": ["python"]},
             "inline_code": {"type": "string"},
             "aim_id": {"type": "string"},
             "input_artifact_ids": {"type": "array", "items": {"type": "string"}},
@@ -683,6 +687,18 @@ class DevHarnessMcpController:
             if args.get("effective_lengths_path")
             else None
         )
+        is_tab = resolved.name.lower().endswith(
+            (".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc")
+        )
+        if is_tab:
+            try:
+                tab_df = read_tabular_file(resolved)
+                if is_de_result_columns(tab_df.columns):
+                    return self._register_noncount_tabular(
+                        sid=sid, aid=aid, rel=rel, resolved=resolved
+                    )
+            except Exception:
+                pass
         try:
             insp = inspect_expression_artifact(
                 resolved,
@@ -694,9 +710,7 @@ class DevHarnessMcpController:
                 sid=sid, aid=aid, rel=rel, resolved=resolved, insp=insp, layer=args.get("layer")
             )
         except ValueError:
-            if resolved.name.lower().endswith(
-                (".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc")
-            ):
+            if is_tab:
                 return self._register_noncount_tabular(sid=sid, aid=aid, rel=rel, resolved=resolved)
             raise
 
@@ -770,7 +784,7 @@ class DevHarnessMcpController:
                 else ("tsv" if low.endswith(".tsv") else "csv")
             )
         )
-        is_de_like = {"feature_id", "effect", "p_value"}.issubset(set(df.columns))
+        is_de_like = is_de_result_columns(df.columns)
         mclass: Literal["metadata_only", "derived_result"] = (
             "derived_result"
             if (is_de_like or not low.endswith((".csv", ".tsv")))
@@ -1053,7 +1067,7 @@ class DevHarnessMcpController:
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
         sid = str(args["session_id"])
         table_id = str(args["table_id"])
-        table_path, expected_sha = self.ops.resolve_artifact(table_id)
+        table_path, expected_sha = self.ops.resolve_artifact(table_id, session_id=sid)
         df = read_tabular_file(table_path)
         chart_type: Any = args["chart_type"]
         x_field = str(args["x_field"]) if args.get("x_field") else None
@@ -1061,8 +1075,10 @@ class DevHarnessMcpController:
         group_field = str(args["group_field"]) if args.get("group_field") else None
         kde_profiles: tuple[KdeViolinProfile, ...] = ()
         if chart_type == "violin_kde" and group_field:
-            if y_field or x_field:
-                val_col = str(y_field or x_field)
+            if y_field:
+                val_col = y_field
+            elif x_field and x_field != group_field:
+                val_col = x_field
             else:
                 num_cols = [
                     str(c) for c in df.select_dtypes(include=["number"]).columns if c != group_field
@@ -1177,24 +1193,19 @@ class DevHarnessMcpController:
         raw_query = str(args["query"])
         if not raw_query.strip():
             raise ValueError("Literature query must be non-empty")
-        safe_query = scrub_sensitive_text(
-            raw_query,
-            workspace=self.workspace,
-            private_identifiers=self._all_private_identifiers(),
-        )
-        if safe_query == "diagnostic_recorded" and raw_query.strip() != "diagnostic_recorded":
-            raise ValueError("Literature query must be non-empty after PII scrubbing")
         res = search_public_literature(
-            query=safe_query,
+            query=raw_query,
             workspace_mode=self.policy.workspace_mode,
             provider=str(args.get("provider", "europepmc")),
             max_results=int(args.get("max_results", 5)),
+            workspace=self.workspace,
+            private_identifiers=self._all_private_identifiers(),
         )
         sid = str(args.get("session_id") or "_workspace")
         if args.get("session_id") and args.get("aim_id"):
             with self.ledger.transaction() as conn:
                 lit_prov = res.get("provider", "literature")
-                lit_sig = sha256_json({"q": safe_query})[:12]
+                lit_sig = sha256_json({"q": str(res.get("query") or "")})[:12]
                 add_dependency_edge(
                     conn,
                     session_id=sid,
