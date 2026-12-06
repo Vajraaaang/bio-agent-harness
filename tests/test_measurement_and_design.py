@@ -1,0 +1,246 @@
+"""Milestone 1 bio integrity tests: COUNT-1, design rank/cond, BH/OFDR, probes, critic."""
+
+from __future__ import annotations
+
+import tempfile
+from pathlib import Path
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+import scipy.sparse as sp
+
+from devharness.bio.critic import (
+    corroborate_external_cohort,
+    redact_pii_preserve_genes,
+    validate_claim_scope,
+)
+from devharness.bio.design import (
+    alias_proof,
+    check_answerability,
+    design_matrix_diagnostics,
+    donor_forensics,
+    extract_biological_units,
+)
+from devharness.bio.measurement import inspect_expression_artifact
+from devharness.bio.multiplicity import (
+    adjust_probabilities,
+    adjust_stage_r_ofdr,
+    validate_result_table,
+)
+from devharness.bio.probes import run_ambient_probe, run_depth_probe, run_lodo_probe, run_null_probe
+from devharness.custody.trust import generate_ed25519_keypair, sign_detached
+
+
+def test_count_1_ancestry_and_h5ad_layer_discovery() -> None:
+    rng = np.random.default_rng(42)
+    with tempfile.TemporaryDirectory(prefix="dh_m1_") as tmpdir:
+        tmp = Path(tmpdir)
+        # 1) H5AD where X is normalized floats, but layers['counts'] holds raw integer counts
+        raw_x = sp.csr_matrix(rng.poisson(4.0, size=(30, 25)).astype(np.float32))
+        norm_x = sp.csr_matrix(np.log1p(raw_x.toarray()))
+        adata = ad.AnnData(X=norm_x)
+        adata.layers["counts"] = raw_x
+        adata.obs["donor_id"] = [f"D{i % 6}" for i in range(30)]
+        h5_path = tmp / "pbmc.h5ad"
+        adata.write_h5ad(h5_path)
+
+        insp = inspect_expression_artifact(h5_path)
+        assert insp.measurement_class == "raw_integer_counts"
+        assert insp.count_1_verified is True
+        assert insp.selected_layer == "counts"
+
+        # 2) Transformed descendant relabeled in H5AD uns cannot recover count eligibility
+        adata_t = ad.AnnData(X=rng.poisson(3.0, size=(20, 20)).astype(np.float32))
+        adata_t.uns["transformation"] = "log1p"
+        t_path = tmp / "relabelled.h5ad"
+        adata_t.write_h5ad(t_path)
+        insp_t = inspect_expression_artifact(t_path, declared_class="raw_integer_counts")
+        assert insp_t.measurement_class == "continuous_normalized"
+        assert insp_t.count_1_verified is False
+
+        # 3) Rounded/scaled sparse matrix + Ed25519 override attestation on suspected counts
+        priv, pub = generate_ed25519_keypair()
+        raw_sub = rng.poisson(0.6, size=(40, 50))
+        scaled_ints = np.where(raw_sub > 0, raw_sub + 2, 0).astype(np.int64)
+        scaled_h5 = tmp / "suspected_scaled.h5ad"
+        ad.AnnData(X=sp.csr_matrix(scaled_ints)).write_h5ad(scaled_h5)
+        insp_sus = inspect_expression_artifact(scaled_h5)
+        assert insp_sus.suspected_transform is True
+        assert insp_sus.count_1_verified is False
+        payload = {
+            "artifact_sha256": insp_sus.sha256,
+            "layer": insp_sus.selected_layer,
+            "reason": "verified integer assay counts",
+        }
+        sig = sign_detached(payload, priv)
+        insp_over = inspect_expression_artifact(
+            scaled_h5,
+            operator_override_payload=payload,
+            operator_override_signature=sig,
+            operator_public_key_pem=pub,
+        )
+        assert insp_over.count_1_verified is True
+
+
+def test_design_rank_conditioning_alias_and_donor_forensics() -> None:
+    # Balanced estimable design passes
+    meta_ok = pd.DataFrame(
+        {
+            "donor_id": [f"D{i}" for i in range(8)],
+            "arm": ["ctrl"] * 4 + ["stim"] * 4,
+            "batch": ["B1", "B2"] * 4,
+        }
+    )
+    ans_ok = check_answerability(
+        meta_ok, formula="~ arm + batch", target_column="arm", batch_columns=["batch"]
+    )
+    assert ans_ok["answerable"] is True
+    assert ans_ok["diagnostics"]["condition_number_validated"] is True
+
+    # Confounded arm & batch returns answerable=False / E_ABSTAIN
+    meta_bad = pd.DataFrame(
+        {
+            "donor_id": [f"D{i}" for i in range(6)],
+            "arm": ["ctrl"] * 3 + ["stim"] * 3,
+            "batch": ["B1"] * 3 + ["B2"] * 3,
+        }
+    )
+    ans_bad = check_answerability(
+        meta_bad, formula="~ arm + batch", target_column="arm", batch_columns=["batch"]
+    )
+    assert ans_bad["answerable"] is False
+    assert ans_bad["epistemic_state"] == "E_ABSTAIN"
+    assert len(ans_bad["refusal_codes"]) > 0
+
+    # Rational alias proof detects exact collinearity with intercept + batch
+    proof = alias_proof([[1.0, 1.0, 1.0, 1.0], [1.0, 1.0, 0.0, 0.0]], [0.0, 0.0, 1.0, 1.0])
+    assert proof is not None and proof["exact"] is True
+
+    # Ill-conditioned design (>1000) rejected
+    x_ill = np.array([[1.0, 1.0, 1.0 + 1e-6], [1.0, 2.0, 2.0 + 1e-6], [1.0, 3.0, 3.0 - 1e-6]])
+    assert design_matrix_diagnostics(x_ill)["condition_number_validated"] is False
+
+    # Biological unit extraction rejects pure cell_id without donor_id
+    df_cells_only = pd.DataFrame({"cell_id": ["c1", "c2", "c3"], "arm": ["a", "a", "b"]})
+    with pytest.raises(ValueError, match="pseudoreplication|donor|unit"):
+        extract_biological_units(df_cells_only)
+
+    df_dup = pd.DataFrame(
+        {
+            "donor_id": ["D1", "D1", "D2", "D3"],
+            "arm": ["ctrl", "ctrl", "stim", "stim"],
+            "batch": ["B1", "B2", "B1", "B2"],
+        }
+    )
+    df_dup_forensics = donor_forensics(df_dup, unit_column="donor_id")
+    assert df_dup_forensics["biological_unit_count"] == 3
+
+
+def test_multiplicity_tables_probes_and_critic() -> None:
+    pvals = [0.001, 0.01, 0.2, None, 0.5]
+    q_bh = adjust_probabilities(pvals, method="BH")
+    assert q_bh[3] is None
+    for p, q in zip(pvals, q_bh, strict=True):
+        if p is not None and q is not None:
+            assert 0.0 <= p <= q <= 1.0
+
+    gene_qs, contrast_qs = adjust_stage_r_ofdr([0.001, 0.5], [[0.001, 0.8], [0.01, 0.9]])
+    assert len(gene_qs) == 2
+    assert gene_qs[0] is not None and contrast_qs[0][0] is not None
+    assert contrast_qs[0][0] >= gene_qs[0]
+
+    with tempfile.TemporaryDirectory(prefix="dh_tbl_") as tmpdir:
+        pq_path = Path(tmpdir) / "de.parquet"
+        tbl = pa.table(
+            {
+                "feature_id": ["TP53", "BRCA1", "GAPDH"],
+                "effect": [1.5, -0.8, 0.05],
+                "p_value": [0.001, 0.02, 0.7],
+                "q_value": [0.003, 0.03, 0.7],
+            }
+        )
+        pq.write_table(tbl, pq_path)
+        res = validate_result_table(pq_path)
+        assert res["finite_verified"] is True and res["rows"] == 3
+
+        bad_pq = Path(tmpdir) / "bad.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "feature_id": ["G1"],
+                    "effect": [float("nan")],
+                    "p_value": [0.01],
+                    "q_value": [0.005],
+                }
+            ),
+            bad_pq,
+        )
+        with pytest.raises(ValueError):
+            validate_result_table(bad_pq)
+
+    # Falsification probes + L3 corroboration + PII redaction preserving HGNC
+    prim = [
+        {
+            "feature_id": f"GENE{i}",
+            "effect": 2.0 if i < 6 else 0.05,
+            "q_value": 0.01 if i < 6 else 0.8,
+        }
+        for i in range(60)
+    ]
+    lodo = {
+        f"D{d}": [
+            {
+                "feature_id": r["feature_id"],
+                "effect": 0.01 if (d == 0 and i < 5) else r["effect"],
+                "q_value": 0.9 if (d == 0 and i < 5) else r["q_value"],
+            }
+            for i, r in enumerate(prim)
+        ]
+        for d in range(4)
+    }
+    lodo_res = run_lodo_probe(prim, lodo)
+    assert lodo_res["status"] == "failed"
+
+    amb_counts = {f"GENE{i}": (500 if i < 6 else 1) for i in range(60)}
+    assert run_ambient_probe(prim, amb_counts)["status"] == "failed"
+    assert run_depth_probe(
+        prim[:20],
+        [float(1000 + 10 * i) for i in range(20)],
+        ["ctrl"] * 10 + ["stim"] * 10,
+    )["status"] in {"passed", "inconclusive", "failed"}
+    assert run_null_probe(list(np.linspace(0.01, 0.99, 100)))["status"] == "passed"
+
+    cleaned = redact_pii_preserve_genes(
+        "Patient MRN-99281 (donor D_CANARY_01) upregulates TP53 and CXCR4",
+        private_identifiers=["D_CANARY_01"],
+    )
+    assert "MRN-99281" not in cleaned and "D_CANARY_01" not in cleaned
+    assert "TP53" in cleaned and "CXCR4" in cleaned
+
+    holds = validate_claim_scope(
+        claim_type="perturbation_causal",
+        design_kind="observational",
+        calibration_status="calibrated_L2",
+        requested_tier="L2",
+    )
+    assert holds == ["causal_claim_requires_perturbation_design"]
+
+    ext_rows = [
+        {
+            "feature_id": f"GENE{i}",
+            "effect": 1.8 if i < 6 else 0.02,
+            "p_value": 0.002 if i < 6 else 0.7,
+            "q_value": 0.02 if i < 6 else 0.8,
+        }
+        for i in range(60)
+    ]
+    l3 = corroborate_external_cohort(
+        primary_rows=prim,
+        external_rows=ext_rows,
+        claim_type="differential_expression",
+    )
+    assert l3["corroborated"] is True

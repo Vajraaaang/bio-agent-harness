@@ -1,0 +1,46 @@
+{
+  "schema_version": "devharness.images/2",
+  "clinical_release_allowed": false,
+  "images": {
+    "python-science": {
+      "image_name": "python-science",
+      "repository": "ghcr.io/vajraaaang/devharness-python-science",
+      "tag": "2.0.0",
+      "digest": "sha256:4a66b4c2fffc074f7731e98206e3bfd5981d36b59aa136ec6fb2a154ec2ea270",
+      "dockerfile": "containers/exploratory-science/Dockerfile",
+      "platforms": {
+        "linux/amd64": {
+          "lockfile": "containers/exploratory-science/python-amd64.lock",
+          "lockfile_sha256": "bc87ccce907c5328840446a776656958f02cc45bf9c8a18d77e43c785d90a767"
+        },
+        "linux/arm64": {
+          "lockfile": "containers/exploratory-science/python-arm64.lock",
+          "lockfile_sha256": "e62b7c7a4094e916dc35d0df05aabba171a44f51569d173e3f4e4443020e0db7"
+        }
+      },
+      "interpreter": "python3",
+      "non_root_uid": 65534,
+      "non_root_gid": 65534
+    },
+    "r-bioconductor": {
+      "image_name": "r-bioconductor",
+      "repository": "ghcr.io/vajraaaang/devharness-r-bioconductor",
+      "tag": "2.0.0",
+      "digest": "sha256:9b7b0e2e3d06d0c0d39f49f6ad5eb243f5f65c4fa168b7cc26e81a50681f384d",
+      "dockerfile": "containers/exploratory-science/Dockerfile.r",
+      "platforms": {
+        "linux/amd64": {
+          "lockfile": "containers/exploratory-science/r-science-amd64.lock.json",
+          "lockfile_sha256": "53dc30c46ebbb726ad1153a77a7037aa11702de525101a5cae32fd8af1c52bc3"
+        },
+        "linux/arm64": {
+          "lockfile": "containers/exploratory-science/r-science-arm64.lock.json",
+          "lockfile_sha256": "aa318a23ced77057970f725bea472e65a16caea99a24b9644299bdbf74bf8c2c"
+        }
+      },
+      "interpreter": "Rscript",
+      "non_root_uid": 65534,
+      "non_root_gid": 65534
+    }
+  }
+}

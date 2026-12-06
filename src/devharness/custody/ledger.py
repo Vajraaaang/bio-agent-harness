@@ -1,0 +1,559 @@
+"""Single WAL SQLite custody ledger with row-to-row SHA-256 chain and immutability triggers."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import stat
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+from devharness.custody.canonical import (
+    canonical_json_str,
+    parse_strict_json,
+    sha256_bytes,
+    sha256_json,
+    utc_now_iso,
+)
+from devharness.custody.fs import canonical_workspace_path
+
+GENESIS_SHA256 = sha256_bytes(b"devharness.ledger.v2.genesis")
+SCHEMA_VERSION = "devharness.ledger/2"
+MIN_SQLITE_VERSION = (3, 51, 3)
+
+_DDL_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS ledger_meta (
+        singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+        schema_version TEXT NOT NULL CHECK(schema_version = 'devharness.ledger/2'),
+        ledger_id TEXT NOT NULL UNIQUE,
+        clinical_release_allowed INTEGER NOT NULL DEFAULT 0 CHECK(clinical_release_allowed = 0),
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id TEXT NOT NULL UNIQUE,
+        session_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        payload_sha256 TEXT NOT NULL,
+        prev_sha256 TEXT NOT NULL,
+        event_sha256 TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        clinical_release_allowed INTEGER NOT NULL DEFAULT 0 CHECK(clinical_release_allowed = 0)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS sessions (
+        session_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        workspace_mode TEXT NOT NULL CHECK(workspace_mode IN ('public_only', 'private_offline')),
+        revision INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS artifacts (
+        artifact_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        relative_path TEXT NOT NULL,
+        sha256 TEXT NOT NULL,
+        format TEXT NOT NULL,
+        measurement_class TEXT NOT NULL CHECK(measurement_class IN (
+            'raw_integer_counts',
+            'length_scaled_expected_counts',
+            'ambient_adjusted_counts',
+            'continuous_normalized',
+            'metadata_only',
+            'derived_result',
+            'plot_spec'
+        )),
+        count_1_verified INTEGER NOT NULL CHECK(count_1_verified IN (0, 1)),
+        tainted_noncount INTEGER NOT NULL CHECK(tainted_noncount IN (0, 1)),
+        privacy_class TEXT NOT NULL CHECK(privacy_class IN ('public', 'private')),
+        source_lane TEXT NOT NULL CHECK(source_lane IN (
+            'intake', 'tier1_curated', 'tier2_exploratory', 'export'
+        )),
+        metadata_json TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS artifact_lineage (
+        child_artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id),
+        parent_artifact_id TEXT NOT NULL REFERENCES artifacts(artifact_id),
+        relation TEXT NOT NULL,
+        PRIMARY KEY(child_artifact_id, parent_artifact_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS branches (
+        branch_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        parent_branch_id TEXT,
+        title TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('active', 'retired')),
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS aims (
+        aim_id TEXT NOT NULL,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        branch_id TEXT NOT NULL REFERENCES branches(branch_id),
+        kind TEXT NOT NULL,
+        question TEXT NOT NULL,
+        estimand TEXT NOT NULL,
+        claim_type TEXT NOT NULL,
+        epistemic_state TEXT NOT NULL CHECK(epistemic_state IN (
+            'E0', 'E1', 'E2', 'E3', 'E4', 'E5', 'E6', 'E_ABSTAIN'
+        )),
+        claim_tier TEXT NOT NULL DEFAULT 'none' CHECK(claim_tier IN ('none', 'L1', 'L2', 'L3')),
+        disposition TEXT NOT NULL DEFAULT 'active',
+        definition_json TEXT NOT NULL,
+        outcome_json TEXT,
+        clinical_release_allowed INTEGER NOT NULL DEFAULT 0 CHECK(clinical_release_allowed = 0),
+        updated_revision INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY(session_id, aim_id)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS plans (
+        plan_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        aim_id TEXT,
+        branch_id TEXT NOT NULL REFERENCES branches(branch_id),
+        purpose TEXT NOT NULL CHECK(purpose IN ('exploratory', 'confirmatory', 'benchmark')),
+        execution_lane TEXT NOT NULL CHECK(
+            execution_lane IN ('tier1_curated', 'tier2_exploratory')
+        ),
+        kernel_id TEXT NOT NULL,
+        calibration_status TEXT NOT NULL CHECK(calibration_status IN (
+            'calibrated_L2', 'uncalibrated_L1', 'operator_acknowledged_L1'
+        )),
+        plan_json TEXT NOT NULL,
+        plan_sha256 TEXT NOT NULL UNIQUE,
+        clinical_release_allowed INTEGER NOT NULL DEFAULT 0 CHECK(clinical_release_allowed = 0),
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS approvals (
+        approval_id TEXT PRIMARY KEY,
+        plan_id TEXT NOT NULL REFERENCES plans(plan_id),
+        plan_sha256 TEXT NOT NULL,
+        role TEXT NOT NULL CHECK(role IN ('author', 'reviewer', 'operator', 'calibrator')),
+        key_id TEXT NOT NULL,
+        signer_id TEXT NOT NULL,
+        public_key_sha256 TEXT NOT NULL,
+        signature TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        verified_at TEXT NOT NULL,
+        event_seq INTEGER NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS runs (
+        run_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        plan_id TEXT NOT NULL REFERENCES plans(plan_id),
+        plan_sha256 TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN (
+            'queued', 'running', 'completed', 'failed', 'cancelled'
+        )),
+        backend TEXT NOT NULL,
+        tasks_json TEXT NOT NULL,
+        receipt_json TEXT,
+        receipt_sha256 TEXT,
+        evidence_tier TEXT NOT NULL DEFAULT 'none' CHECK(evidence_tier IN (
+            'none', 'L1', 'L2', 'L3'
+        )),
+        clinical_release_allowed INTEGER NOT NULL DEFAULT 0 CHECK(clinical_release_allowed = 0),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS dependency_edges (
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        source_kind TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        target_kind TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        edge_use TEXT NOT NULL CHECK(edge_use IN ('compute', 'claim')),
+        PRIMARY KEY(session_id, source_kind, source_id, target_kind, target_id, edge_use)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS critic_reviews (
+        review_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        aim_id TEXT NOT NULL,
+        run_id TEXT REFERENCES runs(run_id),
+        verdict TEXT NOT NULL CHECK(verdict IN ('PASS', 'VETO', 'ABSTAIN')),
+        claim_tier TEXT NOT NULL CHECK(claim_tier IN ('none', 'L1', 'L2', 'L3')),
+        stale INTEGER NOT NULL DEFAULT 0 CHECK(stale IN (0, 1)),
+        report_json TEXT NOT NULL,
+        report_sha256 TEXT NOT NULL,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS joint_families (
+        family_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(session_id),
+        procedure TEXT NOT NULL CHECK(procedure IN ('BH', 'BY', 'holm', 'stageR_OFDR')),
+        status TEXT NOT NULL CHECK(status IN ('frozen', 'released', 'invalidated')),
+        specification_json TEXT NOT NULL,
+        specification_sha256 TEXT NOT NULL,
+        release_json TEXT,
+        release_sha256 TEXT,
+        created_at TEXT NOT NULL
+    )
+    """,
+)
+
+_IMMUTABLE_TABLES: tuple[str, ...] = ("ledger_meta", "events", "approvals")
+
+
+def require_patched_sqlite() -> tuple[int, int, int]:
+    """Ensure SQLite runtime supports safe WAL concurrency (>= 3.51.3)."""
+    version = sqlite3.sqlite_version_info
+    if version < MIN_SQLITE_VERSION:
+        raise RuntimeError(
+            f"SQLite >= {MIN_SQLITE_VERSION} required for WAL custody; found {version}"
+        )
+    return (int(version[0]), int(version[1]), int(version[2]))
+
+
+def _compute_event_sha256(
+    *,
+    event_id: str,
+    session_id: str,
+    kind: str,
+    payload_sha256: str,
+    prev_sha256: str,
+    created_at: str,
+) -> str:
+    return sha256_json(
+        {
+            "event_id": event_id,
+            "session_id": session_id,
+            "kind": kind,
+            "payload_sha256": payload_sha256,
+            "prev_sha256": prev_sha256,
+            "created_at": created_at,
+        }
+    )
+
+
+class CustodyLedger:
+    """Single WAL SQLite epistemic and custody ledger with append-only event chaining."""
+
+    def __init__(self, db_path: Path) -> None:
+        require_patched_sqlite()
+        resolved = canonical_workspace_path(db_path.parent) / db_path.name
+        if resolved.exists() and resolved.is_symlink():
+            raise PermissionError("Ledger database path must not be a symlink")
+        self.db_path = resolved
+        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        if self.db_path.exists():
+            info = os.stat(self.db_path, follow_symlinks=False)
+            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+                raise PermissionError("Ledger database must be an owner-only regular file")
+        conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=15.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA synchronous = FULL")
+        mode = conn.execute("PRAGMA journal_mode = WAL").fetchone()[0]
+        if str(mode).lower() != "wal":
+            conn.close()
+            raise RuntimeError(f"Expected WAL journal_mode, got {mode!r}")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self.transaction() as conn:
+            for ddl in _DDL_STATEMENTS:
+                conn.execute(ddl)
+            for table in _IMMUTABLE_TABLES:
+                for action in ("UPDATE", "DELETE"):
+                    name = f"{table}_no_{action.lower()}"
+                    conn.execute(
+                        f"CREATE TRIGGER IF NOT EXISTS {name} BEFORE {action} ON {table} "
+                        "BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END"
+                    )
+            row = conn.execute("SELECT ledger_id FROM ledger_meta WHERE singleton = 1").fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO ledger_meta (singleton, schema_version, ledger_id, "
+                    "clinical_release_allowed, created_at) VALUES (1, ?, ?, 0, ?)",
+                    (SCHEMA_VERSION, uuid.uuid4().hex, utc_now_iso()),
+                )
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Execute an immediate ACID transaction."""
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.close()
+
+    def append_event(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        session_id: str,
+        kind: str,
+        payload: dict[str, Any],
+    ) -> tuple[int, str]:
+        """Append a chained event row within an active transaction."""
+        if not conn.in_transaction:
+            raise RuntimeError("append_event requires an active transaction")
+        payload_str = canonical_json_str(payload)
+        payload_sha = sha256_bytes(payload_str.encode("utf-8"))
+        prev_row = conn.execute(
+            "SELECT event_sha256 FROM events ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        prev_sha = str(prev_row["event_sha256"]) if prev_row is not None else GENESIS_SHA256
+        event_id = f"evt-{uuid.uuid4().hex}"
+        created_at = utc_now_iso()
+        event_sha = _compute_event_sha256(
+            event_id=event_id,
+            session_id=session_id,
+            kind=kind,
+            payload_sha256=payload_sha,
+            prev_sha256=prev_sha,
+            created_at=created_at,
+        )
+        cur = conn.execute(
+            "INSERT INTO events (event_id, session_id, kind, payload_json, payload_sha256, "
+            "prev_sha256, event_sha256, created_at, clinical_release_allowed) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            (
+                event_id,
+                session_id,
+                kind,
+                payload_str,
+                payload_sha,
+                prev_sha,
+                event_sha,
+                created_at,
+            ),
+        )
+        return int(cur.lastrowid or 0), event_sha
+
+    def verify_chain(self) -> tuple[bool, int, str]:
+        """Verify every event row's payload digest, prev_sha256 link, and event_sha256."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
+                "prev_sha256, event_sha256, created_at, clinical_release_allowed "
+                "FROM events ORDER BY seq ASC"
+            ).fetchall()
+        finally:
+            conn.close()
+        expected_prev = GENESIS_SHA256
+        expected_seq = 1
+        for row in rows:
+            if int(row["seq"]) != expected_seq:
+                raise ValueError(
+                    f"Event sequence gap at seq={row['seq']} (expected {expected_seq})"
+                )
+            if int(row["clinical_release_allowed"]) != 0:
+                raise ValueError("clinical_release_allowed violated")
+            parse_strict_json(str(row["payload_json"]))
+            actual_payload_sha = sha256_bytes(str(row["payload_json"]).encode("utf-8"))
+            if actual_payload_sha != row["payload_sha256"]:
+                raise ValueError(f"Payload tamper detected at seq={row['seq']}")
+            if row["prev_sha256"] != expected_prev:
+                raise ValueError(f"Chain break at seq={row['seq']}")
+            expected_event_sha = _compute_event_sha256(
+                event_id=str(row["event_id"]),
+                session_id=str(row["session_id"]),
+                kind=str(row["kind"]),
+                payload_sha256=actual_payload_sha,
+                prev_sha256=expected_prev,
+                created_at=str(row["created_at"]),
+            )
+            if row["event_sha256"] != expected_event_sha:
+                raise ValueError(f"Event digest tamper detected at seq={row['seq']}")
+            expected_prev = expected_event_sha
+            expected_seq += 1
+        return True, len(rows), expected_prev
+
+    def create_session(
+        self,
+        *,
+        session_id: str,
+        title: str,
+        workspace_mode: str,
+    ) -> dict[str, Any]:
+        """Create an investigation session with a default 'main' branch."""
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            conn.execute(
+                "INSERT INTO sessions (session_id, title, workspace_mode, revision, "
+                "created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?)",
+                (session_id, title, workspace_mode, now, now),
+            )
+            conn.execute(
+                "INSERT INTO branches (branch_id, session_id, parent_branch_id, title, "
+                "status, created_at) VALUES (?, ?, NULL, 'main', 'active', ?)",
+                (f"{session_id}:main", session_id, now),
+            )
+            seq, head = self.append_event(
+                conn,
+                session_id=session_id,
+                kind="session_created",
+                payload={
+                    "session_id": session_id,
+                    "workspace_mode": workspace_mode,
+                    "title": title,
+                },
+            )
+        return {"session_id": session_id, "revision": 1, "event_seq": seq, "head_sha256": head}
+
+    def bump_revision(self, conn: sqlite3.Connection, session_id: str) -> int:
+        """Increment and return the session revision inside an active transaction."""
+        conn.execute(
+            "UPDATE sessions SET revision = revision + 1, updated_at = ? WHERE session_id = ?",
+            (utc_now_iso(), session_id),
+        )
+        row = conn.execute(
+            "SELECT revision FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown session {session_id}")
+        return int(row["revision"])
+
+    def register_artifact(
+        self,
+        *,
+        artifact_id: str,
+        session_id: str,
+        relative_path: str,
+        sha256: str,
+        fmt: str,
+        measurement_class: str,
+        count_1_verified: bool,
+        tainted_noncount: bool,
+        privacy_class: str,
+        source_lane: str,
+        metadata: dict[str, Any],
+        parents: tuple[tuple[str, str], ...] = (),
+    ) -> dict[str, Any]:
+        """Register an artifact and enforce sticky ancestry tainting."""
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            sticky_count = bool(count_1_verified) and not bool(tainted_noncount)
+            sticky_taint = bool(tainted_noncount)
+            sticky_privacy = privacy_class
+            if source_lane == "tier2_exploratory" and measurement_class != "derived_result":
+                sticky_count = False
+                sticky_taint = True
+            for parent_id, _relation in parents:
+                anc = self.ancestry_status(conn, parent_id)
+                if not anc["count_1_verified"] or anc["tainted_noncount"]:
+                    sticky_count = False
+                    sticky_taint = True
+                if anc["privacy_class"] == "private":
+                    sticky_privacy = "private"
+            if measurement_class in ("continuous_normalized", "ambient_adjusted_counts"):
+                sticky_count = False
+                sticky_taint = True
+            conn.execute(
+                "INSERT INTO artifacts (artifact_id, session_id, relative_path, sha256, format, "
+                "measurement_class, count_1_verified, tainted_noncount, privacy_class, "
+                "source_lane, metadata_json, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    artifact_id,
+                    session_id,
+                    relative_path,
+                    sha256,
+                    fmt,
+                    measurement_class,
+                    int(sticky_count),
+                    int(sticky_taint),
+                    sticky_privacy,
+                    source_lane,
+                    canonical_json_str(metadata),
+                    now,
+                ),
+            )
+            for parent_id, relation in parents:
+                conn.execute(
+                    "INSERT INTO artifact_lineage (child_artifact_id, parent_artifact_id, "
+                    "relation) VALUES (?, ?, ?)",
+                    (artifact_id, parent_id, relation),
+                )
+            rev = self.bump_revision(conn, session_id)
+            self.append_event(
+                conn,
+                session_id=session_id,
+                kind="artifact_registered",
+                payload={
+                    "artifact_id": artifact_id,
+                    "sha256": sha256,
+                    "measurement_class": measurement_class,
+                    "count_1_verified": sticky_count,
+                    "tainted_noncount": sticky_taint,
+                    "privacy_class": sticky_privacy,
+                },
+            )
+        return {
+            "artifact_id": artifact_id,
+            "revision": rev,
+            "count_1_verified": sticky_count,
+            "tainted_noncount": sticky_taint,
+            "privacy_class": sticky_privacy,
+        }
+
+    def ancestry_status(self, conn: sqlite3.Connection, artifact_id: str) -> dict[str, Any]:
+        """Walk the entire recursive lineage DAG for an artifact."""
+        rows = conn.execute(
+            """
+            WITH RECURSIVE anc(id) AS (
+                SELECT ?
+                UNION
+                SELECT l.parent_artifact_id
+                FROM artifact_lineage l JOIN anc ON l.child_artifact_id = anc.id
+            )
+            SELECT a.artifact_id, a.count_1_verified, a.tainted_noncount, a.privacy_class,
+                   a.measurement_class, a.source_lane
+            FROM artifacts a JOIN anc ON a.artifact_id = anc.id
+            """,
+            (artifact_id,),
+        ).fetchall()
+        if not rows:
+            raise KeyError(f"Unknown artifact {artifact_id}")
+        count_ok = all(
+            bool(r["count_1_verified"]) and not bool(r["tainted_noncount"]) for r in rows
+        )
+        tainted = any(bool(r["tainted_noncount"]) for r in rows)
+        priv = "private" if any(r["privacy_class"] == "private" for r in rows) else "public"
+        return {
+            "artifact_id": artifact_id,
+            "ancestor_count": len(rows),
+            "count_1_verified": count_ok,
+            "tainted_noncount": tainted,
+            "privacy_class": priv,
+            "ancestors": [dict(r) for r in rows],
+        }

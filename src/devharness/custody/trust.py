@@ -1,0 +1,341 @@
+"""Ed25519 key validation, dual-role approval verification, and detached signing."""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import hashlib
+import secrets
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from nacl.bindings import (
+    crypto_core_ed25519_add,
+    crypto_core_ed25519_is_valid_point,
+    crypto_scalarmult_ed25519_noclamp,
+)
+from nacl.exceptions import CryptoError
+from pydantic import field_validator, model_validator
+
+from devharness.custody.canonical import (
+    Digest,
+    FrozenContract,
+    NonemptyText,
+    canonical_json_bytes,
+    sha256_bytes,
+    utc_now,
+)
+
+_IDENTITY = b"\x01" + bytes(31)
+_ORDER_MINUS_ONE = (2**252 + 27742317777372353535851937790883648493 - 1).to_bytes(32, "little")
+
+SignerRole = Literal["author", "reviewer", "operator", "calibrator"]
+
+
+def validate_public_point(raw: bytes) -> None:
+    """Admit only canonical nonzero prime-order Ed25519 public points via libsodium."""
+    if type(raw) is not bytes or len(raw) != 32:
+        raise ValueError("Ed25519 public point must contain exactly 32 bytes")
+    try:
+        valid = bool(crypto_core_ed25519_is_valid_point(raw))
+        if valid:
+            inverse = crypto_scalarmult_ed25519_noclamp(_ORDER_MINUS_ONE, raw)
+            valid = crypto_core_ed25519_add(inverse, raw) == _IDENTITY
+    except CryptoError as error:
+        raise ValueError("Ed25519 public point validation failed") from error
+    if not valid:
+        raise ValueError("Ed25519 public key must be a canonical nonzero prime-order point")
+
+
+def load_public_key_pem(pem: str) -> Ed25519PublicKey:
+    """Load an ASCII PEM Ed25519 public key and validate its prime-order point."""
+    try:
+        key = serialization.load_pem_public_key(pem.encode("ascii"))
+    except (ValueError, TypeError, UnicodeError) as error:
+        raise ValueError("Invalid Ed25519 PEM public key") from error
+    if not isinstance(key, Ed25519PublicKey):
+        raise ValueError("Trusted key must be Ed25519")
+    raw = key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    validate_public_point(raw)
+    return key
+
+
+def load_private_key_pem(pem: str) -> Ed25519PrivateKey:
+    """Load an unencrypted ASCII PEM Ed25519 private key."""
+    try:
+        key = serialization.load_pem_private_key(pem.encode("ascii"), password=None)
+    except (ValueError, TypeError, UnicodeError) as error:
+        raise ValueError("Invalid Ed25519 PEM private key") from error
+    if not isinstance(key, Ed25519PrivateKey):
+        raise ValueError("Signing key must be Ed25519")
+    return key
+
+
+def public_key_fingerprint(pem: str) -> str:
+    """Return SHA-256 hex digest of raw 32-byte Ed25519 public key."""
+    key = load_public_key_pem(pem)
+    raw = key.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    return hashlib.sha256(raw).hexdigest()
+
+
+def generate_ed25519_keypair() -> tuple[str, str]:
+    """Generate a fresh (private_pem, public_pem) Ed25519 keypair."""
+    priv = Ed25519PrivateKey.generate()
+    priv_pem = priv.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    pub_pem = (
+        priv.public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii")
+    )
+    return priv_pem, pub_pem
+
+
+def ensure_aware_utc(value: datetime) -> datetime:
+    """Normalize a timezone-aware datetime to UTC."""
+    if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("Timestamp must have an explicit timezone")
+    return value.astimezone(UTC)
+
+
+def validate_canonical_ed25519_b64(value: str) -> str:
+    """Ensure signature is canonical base64 encoding of exactly 64 bytes."""
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error) as error:
+        raise ValueError("Signature must be canonical base64") from error
+    if len(decoded) != 64 or base64.b64encode(decoded).decode("ascii") != value:
+        raise ValueError("Signature must encode exactly 64 Ed25519 bytes as canonical base64")
+    return value
+
+
+class TrustedSigner(FrozenContract):
+    """Registered Ed25519 public key bound to an explicit subject and role."""
+
+    key_id: NonemptyText
+    subject_id: NonemptyText
+    role: SignerRole
+    public_key_pem: NonemptyText
+
+    @field_validator("public_key_pem")
+    @classmethod
+    def valid_public_key(cls, value: str) -> str:
+        load_public_key_pem(value)
+        return value
+
+
+class ApprovalPayload(FrozenContract):
+    """Cryptographically signed approval payload bound to an immutable plan."""
+
+    schema_version: Literal["devharness.approval/2"] = "devharness.approval/2"
+    algorithm: Literal["Ed25519"] = "Ed25519"
+    plan_sha256: Digest
+    plan_id: NonemptyText
+    session_id: NonemptyText
+    revision: int
+    key_id: NonemptyText
+    signer_id: NonemptyText
+    role: SignerRole
+    nonce: NonemptyText
+    issued_at: datetime
+    expires_at: datetime
+
+    @field_validator("issued_at", "expires_at")
+    @classmethod
+    def timezone_required(cls, value: datetime) -> datetime:
+        return ensure_aware_utc(value)
+
+    @model_validator(mode="after")
+    def chronological_validity(self) -> ApprovalPayload:
+        if self.expires_at <= self.issued_at:
+            raise ValueError("Approval expiry must be after issue time")
+        return self
+
+    def canonical_bytes(self) -> bytes:
+        return canonical_json_bytes(self.model_dump(mode="json"))
+
+
+class SignedApproval(FrozenContract):
+    """ApprovalPayload + canonical base64 Ed25519 signature."""
+
+    payload: ApprovalPayload
+    signature: NonemptyText
+
+    @field_validator("signature")
+    @classmethod
+    def canonical_signature(cls, value: str) -> str:
+        return validate_canonical_ed25519_b64(value)
+
+    def approval_sha256(self) -> str:
+        return sha256_bytes(canonical_json_bytes(self.model_dump(mode="json")))
+
+
+def build_approval_payload(
+    *,
+    plan_sha256: str,
+    plan_id: str,
+    session_id: str,
+    revision: int,
+    signer: TrustedSigner,
+    ttl_seconds: int = 3600,
+    now: datetime | None = None,
+) -> ApprovalPayload:
+    """Construct a fresh ApprovalPayload for signing."""
+    issued = ensure_aware_utc(now or utc_now())
+    return ApprovalPayload(
+        plan_sha256=plan_sha256,
+        plan_id=plan_id,
+        session_id=session_id,
+        revision=revision,
+        key_id=signer.key_id,
+        signer_id=signer.subject_id,
+        role=signer.role,
+        nonce=secrets.token_hex(16),
+        issued_at=issued,
+        expires_at=issued + timedelta(seconds=ttl_seconds),
+    )
+
+
+def sign_approval(payload: ApprovalPayload, private_key_pem: str) -> SignedApproval:
+    """Sign an ApprovalPayload using an Ed25519 private key."""
+    key = load_private_key_pem(private_key_pem)
+    sig = base64.b64encode(key.sign(payload.canonical_bytes())).decode("ascii")
+    return SignedApproval(payload=payload, signature=sig)
+
+
+def _index_registry(
+    signers: Sequence[TrustedSigner | Mapping[str, Any]] | Mapping[str, Any],
+) -> dict[str, tuple[TrustedSigner, Ed25519PublicKey, str]]:
+    if not signers:
+        raise ValueError("A nonempty configured signer registry is required")
+    entries = list(signers.values()) if isinstance(signers, Mapping) else list(signers)
+    registry: dict[str, tuple[TrustedSigner, Ed25519PublicKey, str]] = {}
+    fingerprints: set[str] = set()
+    for entry in entries:
+        signer = (
+            entry if isinstance(entry, TrustedSigner) else TrustedSigner.model_validate(dict(entry))
+        )
+        pub = load_public_key_pem(signer.public_key_pem)
+        fp = public_key_fingerprint(signer.public_key_pem)
+        if signer.key_id in registry or fp in fingerprints:
+            raise ValueError("Signer registry keys and public-key fingerprints must be distinct")
+        registry[signer.key_id] = (signer, pub, fp)
+        fingerprints.add(fp)
+    return registry
+
+
+def verify_approval(
+    *,
+    plan_sha256: str,
+    plan_id: str,
+    session_id: str,
+    approval: SignedApproval | Mapping[str, Any],
+    signers: Sequence[TrustedSigner | Mapping[str, Any]] | Mapping[str, Any],
+    allowed_roles: set[SignerRole] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Verify a single Ed25519 approval against a trusted signer registry."""
+    verified_at = ensure_aware_utc(now or utc_now())
+    registry = _index_registry(signers)
+    parsed = (
+        approval
+        if isinstance(approval, SignedApproval)
+        else SignedApproval.model_validate(approval)
+    )
+    payload = parsed.payload
+    if (payload.plan_sha256, payload.plan_id, payload.session_id) != (
+        plan_sha256,
+        plan_id,
+        session_id,
+    ):
+        raise ValueError("Approval does not bind the target plan")
+    if payload.issued_at > verified_at or payload.expires_at <= verified_at:
+        raise ValueError("Approval is expired or issued in the future")
+    if payload.key_id not in registry:
+        raise ValueError("Approval key is absent from the configured signer registry")
+    signer, pub, fp = registry[payload.key_id]
+    if payload.signer_id != signer.subject_id or payload.role != signer.role:
+        raise ValueError("Approval signer or role does not match registered key")
+    if allowed_roles is not None and signer.role not in allowed_roles:
+        raise ValueError(f"Signer role '{signer.role}' not permitted for this gate")
+    try:
+        pub.verify(base64.b64decode(parsed.signature, validate=True), payload.canonical_bytes())
+    except InvalidSignature as error:
+        raise ValueError("Invalid Ed25519 approval signature") from error
+    return {
+        "approval_sha256": parsed.approval_sha256(),
+        "plan_sha256": payload.plan_sha256,
+        "plan_id": payload.plan_id,
+        "session_id": payload.session_id,
+        "revision": payload.revision,
+        "key_id": payload.key_id,
+        "signer_id": payload.signer_id,
+        "role": payload.role,
+        "public_key_sha256": fp,
+        "signature": parsed.signature,
+        "payload_json": payload.canonical_bytes().decode("utf-8"),
+        "verified_at": verified_at.isoformat(),
+    }
+
+
+def verify_dual_approvals(
+    *,
+    plan_sha256: str,
+    plan_id: str,
+    session_id: str,
+    approvals: Sequence[SignedApproval | Mapping[str, Any]],
+    signers: Sequence[TrustedSigner | Mapping[str, Any]] | Mapping[str, Any],
+    required_roles: tuple[SignerRole, SignerRole] = ("author", "reviewer"),
+    now: datetime | None = None,
+) -> list[dict[str, Any]]:
+    """Verify two distinct-subject, distinct-key Ed25519 approvals covering required_roles."""
+    if len(approvals) != 2:
+        raise ValueError("Exactly two signed approvals are required")
+    receipts = [
+        verify_approval(
+            plan_sha256=plan_sha256,
+            plan_id=plan_id,
+            session_id=session_id,
+            approval=item,
+            signers=signers,
+            allowed_roles=set(required_roles),
+            now=now,
+        )
+        for item in approvals
+    ]
+    if receipts[0]["signer_id"] == receipts[1]["signer_id"]:
+        raise ValueError("Dual approval requires distinct signer subjects")
+    if receipts[0]["public_key_sha256"] == receipts[1]["public_key_sha256"]:
+        raise ValueError("Dual approval requires distinct Ed25519 public keys")
+    if {receipts[0]["role"], receipts[1]["role"]} != set(required_roles):
+        raise ValueError(f"Dual approval requires roles {required_roles}")
+    return receipts
+
+
+def sign_detached(payload: Mapping[str, Any], private_key_pem: str) -> str:
+    """Sign an arbitrary JSON-canonicalizable mapping and return canonical base64."""
+    key = load_private_key_pem(private_key_pem)
+    raw = canonical_json_bytes(dict(payload))
+    return base64.b64encode(key.sign(raw)).decode("ascii")
+
+
+def verify_detached(payload: Mapping[str, Any], signature_b64: str, public_key_pem: str) -> str:
+    """Verify a detached Ed25519 signature and return the public-key SHA-256 fingerprint."""
+    validate_canonical_ed25519_b64(signature_b64)
+    pub = load_public_key_pem(public_key_pem)
+    raw = canonical_json_bytes(dict(payload))
+    try:
+        pub.verify(base64.b64decode(signature_b64, validate=True), raw)
+    except InvalidSignature as error:
+        raise ValueError("Invalid detached Ed25519 signature") from error
+    return public_key_fingerprint(public_key_pem)

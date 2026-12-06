@@ -1,0 +1,410 @@
+"""DB-derived epistemic state machine (E0-E6/E_ABSTAIN) and BFS invalidation."""
+
+from __future__ import annotations
+
+import sqlite3
+import uuid
+from collections import deque
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from devharness.custody.canonical import canonical_json_str, parse_strict_json
+from devharness.custody.ledger import CustodyLedger
+
+EpistemicState = Literal["E0", "E1", "E2", "E3", "E4", "E5", "E6", "E_ABSTAIN"]
+ClaimTier = Literal["none", "L1", "L2", "L3"]
+
+_REVERT_RANK: dict[str, int] = {"E0": 0, "E1": 1, "E2": 2, "E3": 3}
+
+_ALLOWED_TRANSITIONS: dict[str, set[str]] = {
+    "E0": {"E1", "E2", "E4", "E5", "E_ABSTAIN"},
+    "E1": {"E2", "E4", "E5", "E_ABSTAIN"},
+    "E2": {"E3", "E4", "E5", "E_ABSTAIN"},
+    "E3": {"E2", "E4", "E5", "E6", "E_ABSTAIN"},
+    "E4": {"E2", "E3", "E5", "E6", "E_ABSTAIN"},
+    "E5": {"E2", "E3", "E6", "E_ABSTAIN"},
+    "E6": {"E_ABSTAIN"},
+    "E_ABSTAIN": {"E1", "E2"},
+}
+
+
+@dataclass(frozen=True)
+class InvalidationReport:
+    """Impact map produced by BFS dependency invalidation."""
+
+    impact: dict[tuple[str, str], str]
+    reason: str
+
+
+def add_dependency_edge(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    source_kind: str,
+    source_id: str,
+    target_kind: str,
+    target_id: str,
+    edge_use: Literal["compute", "claim"] = "compute",
+) -> None:
+    """Record a compute or claim dependency edge inside the active transaction."""
+    if not conn.in_transaction:
+        raise RuntimeError("Dependency edges require an active transaction")
+    if source_kind == "literature" and edge_use != "claim":
+        raise ValueError("Literature supports claims only, never compute edges")
+    conn.execute(
+        "INSERT OR IGNORE INTO dependency_edges "
+        "(session_id, source_kind, source_id, target_kind, target_id, edge_use) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (session_id, source_kind, source_id, target_kind, target_id, edge_use),
+    )
+
+
+def _revert_target(current_state: str, incoming_use: str) -> str:
+    if incoming_use == "claim":
+        return "E3" if _REVERT_RANK.get(current_state, 3) >= 3 else current_state
+    return "E1" if _REVERT_RANK.get(current_state, 3) >= 1 else current_state
+
+
+def propagate_invalidation(
+    ledger: CustodyLedger,
+    *,
+    session_id: str,
+    seeds: list[tuple[str, str, Literal["compute", "claim"]]],
+    reason: str,
+) -> InvalidationReport:
+    """Walk compute/claim dependency edges via BFS inside a SAVEPOINT and revert stale states."""
+    impact: dict[tuple[str, str], str] = {}
+    queue: deque[tuple[str, str, str]] = deque(seeds)
+    with ledger.transaction() as conn:
+        conn.execute("SAVEPOINT epistemic_invalidation")
+        try:
+            while queue:
+                kind, ident, use = queue.popleft()
+                key = (kind, ident)
+                prev_use = impact.get(key)
+                if prev_use == "compute" or (prev_use == "claim" and use == "claim"):
+                    continue
+                impact[key] = use
+                if kind == "aim":
+                    row = conn.execute(
+                        "SELECT epistemic_state FROM aims WHERE session_id = ? AND aim_id = ?",
+                        (session_id, ident),
+                    ).fetchone()
+                    if row is not None:
+                        reverted = _revert_target(str(row["epistemic_state"]), use)
+                        conn.execute(
+                            "UPDATE aims SET epistemic_state = ?, claim_tier = 'none', "
+                            "disposition = 'invalidated' WHERE session_id = ? AND aim_id = ?",
+                            (reverted, session_id, ident),
+                        )
+                elif kind == "critic_review":
+                    conn.execute(
+                        "UPDATE critic_reviews SET stale = 1 "
+                        "WHERE session_id = ? AND review_id = ?",
+                        (session_id, ident),
+                    )
+                elif kind == "joint_bh_family" and use == "compute":
+                    conn.execute(
+                        "UPDATE joint_families SET status = 'invalidated' "
+                        "WHERE session_id = ? AND family_id = ?",
+                        (session_id, ident),
+                    )
+                edges = conn.execute(
+                    "SELECT target_kind, target_id, edge_use FROM dependency_edges "
+                    "WHERE session_id = ? AND source_kind = ? AND source_id = ?",
+                    (session_id, kind, ident),
+                ).fetchall()
+                for edge in edges:
+                    edge_use = str(edge["edge_use"])
+                    if use == "claim" and edge_use == "compute":
+                        continue
+                    propagated = "claim" if (use == "claim" or edge_use == "claim") else "compute"
+                    queue.append((str(edge["target_kind"]), str(edge["target_id"]), propagated))
+            ledger.bump_revision(conn, session_id)
+            ledger.append_event(
+                conn,
+                session_id=session_id,
+                kind="epistemic_invalidation",
+                payload={
+                    "reason": reason,
+                    "impact": [
+                        {"kind": k, "id": ident, "use": u}
+                        for (k, ident), u in sorted(impact.items())
+                    ],
+                },
+            )
+            conn.execute("RELEASE SAVEPOINT epistemic_invalidation")
+        except Exception:
+            conn.execute("ROLLBACK TO SAVEPOINT epistemic_invalidation")
+            conn.execute("RELEASE SAVEPOINT epistemic_invalidation")
+            raise
+    return InvalidationReport(impact=impact, reason=reason)
+
+
+def _verify_e5_confirmatory(
+    conn: sqlite3.Connection, session_id: str, plan_id: str | None
+) -> ClaimTier:
+    if plan_id is None:
+        raise ValueError("E5 confirmatory transition requires a frozen confirmatory plan_id")
+    plan = conn.execute(
+        "SELECT purpose, execution_lane, calibration_status "
+        "FROM plans WHERE plan_id = ? AND session_id = ?",
+        (plan_id, session_id),
+    ).fetchone()
+    if plan is None or plan["purpose"] != "confirmatory":
+        raise ValueError("E5 transition requires a stored confirmatory plan")
+    if plan["execution_lane"] != "tier1_curated":
+        raise ValueError("E5 confirmatory plans cannot run on tier2_exploratory")
+    if plan["calibration_status"] not in ("calibrated_L2", "operator_acknowledged_L1"):
+        raise ValueError("E5 requires calibrated_L2 or operator_acknowledged_L1")
+    approvals = conn.execute("SELECT role FROM approvals WHERE plan_id = ?", (plan_id,)).fetchall()
+    if not approvals:
+        raise ValueError("E5 transition requires at least one verified Ed25519 approval")
+    return "L2" if plan["calibration_status"] == "calibrated_L2" else "L1"
+
+
+def _verify_e6_sealed(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    aim_id: str,
+    run_id: str | None,
+    review_id: str | None,
+    requested_tier: ClaimTier,
+) -> ClaimTier:
+    if review_id is None or run_id is None:
+        raise ValueError("E6 transition requires both review_id and run_id")
+    review = conn.execute(
+        "SELECT verdict, claim_tier, stale FROM critic_reviews "
+        "WHERE review_id = ? AND session_id = ? AND aim_id = ?",
+        (review_id, session_id, aim_id),
+    ).fetchone()
+    if review is None or int(review["stale"]) != 0 or review["verdict"] != "PASS":
+        raise ValueError("E6 transition requires a non-stale PASS critic review")
+    run = conn.execute(
+        "SELECT status, plan_id FROM runs WHERE run_id = ? AND session_id = ?",
+        (run_id, session_id),
+    ).fetchone()
+    if run is None or run["status"] != "completed":
+        raise ValueError("E6 transition requires a completed run record")
+    allowed_tier = str(review["claim_tier"])
+    rank = {"none": 0, "L1": 1, "L2": 2, "L3": 3}
+    if rank[requested_tier] > rank[allowed_tier]:
+        raise ValueError(
+            f"Requested tier {requested_tier} exceeds critic review tier {allowed_tier}"
+        )
+    return requested_tier
+
+
+def _verify_transition_from_db(
+    conn: sqlite3.Connection,
+    *,
+    session_id: str,
+    aim_id: str,
+    current_state: str,
+    target_state: EpistemicState,
+    plan_id: str | None,
+    run_id: str | None,
+    review_id: str | None,
+    requested_tier: ClaimTier,
+) -> ClaimTier:
+    if target_state not in _ALLOWED_TRANSITIONS.get(current_state, set()):
+        raise ValueError(f"Illegal epistemic transition {current_state} -> {target_state}")
+    if target_state == "E_ABSTAIN":
+        return "none"
+    if target_state in ("E1", "E2"):
+        return "none" if target_state == "E1" else "L1"
+    if target_state == "E3":
+        if run_id is None:
+            raise ValueError("E3 transition requires a completed run_id in SQLite")
+        run = conn.execute(
+            "SELECT status FROM runs WHERE run_id = ? AND session_id = ?",
+            (run_id, session_id),
+        ).fetchone()
+        if run is None or run["status"] != "completed":
+            raise ValueError("E3 transition requires a completed run record")
+        return "L1"
+    if target_state == "E4":
+        if plan_id is None:
+            raise ValueError("E4 benchmark transition requires a frozen benchmark plan_id")
+        plan = conn.execute(
+            "SELECT purpose FROM plans WHERE plan_id = ? AND session_id = ?",
+            (plan_id, session_id),
+        ).fetchone()
+        if plan is None or plan["purpose"] != "benchmark":
+            raise ValueError("E4 transition requires a stored benchmark plan")
+        return "L1"
+    if target_state == "E5":
+        return _verify_e5_confirmatory(conn, session_id, plan_id)
+    return _verify_e6_sealed(
+        conn,
+        session_id=session_id,
+        aim_id=aim_id,
+        run_id=run_id,
+        review_id=review_id,
+        requested_tier=requested_tier,
+    )
+
+
+def propose_aim(
+    ledger: CustodyLedger,
+    *,
+    session_id: str,
+    aim_id: str,
+    kind: str,
+    question: str,
+    estimand: str,
+    claim_type: str,
+    definition: dict[str, Any],
+    branch_id: str | None = None,
+) -> dict[str, Any]:
+    """Create a research aim in state E0."""
+    branch = branch_id or f"{session_id}:main"
+    with ledger.transaction() as conn:
+        conn.execute(
+            "INSERT INTO aims (aim_id, session_id, branch_id, kind, question, estimand, "
+            "claim_type, epistemic_state, claim_tier, disposition, definition_json, "
+            "clinical_release_allowed, updated_revision) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, 'E0', 'none', 'active', ?, 0, 0)",
+            (
+                aim_id,
+                session_id,
+                branch,
+                kind,
+                question,
+                estimand,
+                claim_type,
+                canonical_json_str(definition),
+            ),
+        )
+        rev = ledger.bump_revision(conn, session_id)
+        conn.execute(
+            "UPDATE aims SET updated_revision = ? WHERE session_id = ? AND aim_id = ?",
+            (rev, session_id, aim_id),
+        )
+        ledger.append_event(
+            conn,
+            session_id=session_id,
+            kind="aim_proposed",
+            payload={
+                "aim_id": aim_id,
+                "kind": kind,
+                "estimand": estimand,
+                "claim_type": claim_type,
+            },
+        )
+    return {"aim_id": aim_id, "epistemic_state": "E0", "claim_tier": "none", "revision": rev}
+
+
+def transition_aim(
+    ledger: CustodyLedger,
+    *,
+    session_id: str,
+    aim_id: str,
+    target_state: EpistemicState,
+    plan_id: str | None = None,
+    run_id: str | None = None,
+    review_id: str | None = None,
+    requested_tier: ClaimTier = "none",
+    outcome: dict[str, Any] | None = None,
+    reason: str = "",
+) -> dict[str, Any]:
+    """Advance an aim strictly via DB-verified epistemic guards."""
+    with ledger.transaction() as conn:
+        row = conn.execute(
+            "SELECT epistemic_state, claim_tier FROM aims WHERE session_id = ? AND aim_id = ?",
+            (session_id, aim_id),
+        ).fetchone()
+        if row is None:
+            raise KeyError(f"Unknown aim {aim_id} in session {session_id}")
+        verified_tier = _verify_transition_from_db(
+            conn,
+            session_id=session_id,
+            aim_id=aim_id,
+            current_state=str(row["epistemic_state"]),
+            target_state=target_state,
+            plan_id=plan_id,
+            run_id=run_id,
+            review_id=review_id,
+            requested_tier=requested_tier,
+        )
+        disposition = "abstained" if target_state == "E_ABSTAIN" else "active"
+        if target_state == "E6":
+            disposition = "sealed"
+        outcome_str = canonical_json_str(outcome) if outcome is not None else None
+        rev = ledger.bump_revision(conn, session_id)
+        conn.execute(
+            "UPDATE aims SET epistemic_state = ?, claim_tier = ?, disposition = ?, "
+            "outcome_json = COALESCE(?, outcome_json), updated_revision = ? "
+            "WHERE session_id = ? AND aim_id = ?",
+            (target_state, verified_tier, disposition, outcome_str, rev, session_id, aim_id),
+        )
+        ledger.append_event(
+            conn,
+            session_id=session_id,
+            kind="epistemic_transition",
+            payload={
+                "aim_id": aim_id,
+                "from_state": str(row["epistemic_state"]),
+                "to_state": target_state,
+                "claim_tier": verified_tier,
+                "plan_id": plan_id,
+                "run_id": run_id,
+                "review_id": review_id,
+                "reason": reason,
+                "transition_id": uuid.uuid4().hex,
+            },
+        )
+    return {
+        "aim_id": aim_id,
+        "epistemic_state": target_state,
+        "claim_tier": verified_tier,
+        "disposition": disposition,
+        "revision": rev,
+    }
+
+
+def calibrated_abstention(
+    *,
+    reason_code: str,
+    explanation: str,
+    blocking_gates: list[str],
+) -> dict[str, Any]:
+    """Produce a structured non-promotable abstention outcome."""
+    return {
+        "status": "E_ABSTAIN",
+        "claim_tier": "none",
+        "clinical_release_allowed": False,
+        "reason_code": reason_code,
+        "explanation": explanation,
+        "blocking_gates": list(blocking_gates),
+    }
+
+
+def evaluate_stopping(ledger: CustodyLedger, *, session_id: str) -> dict[str, Any]:
+    """Summarize whether all active aims in a session have reached a terminal state."""
+    with ledger.transaction() as conn:
+        rows = conn.execute(
+            "SELECT aim_id, epistemic_state, claim_tier, disposition, outcome_json "
+            "FROM aims WHERE session_id = ?",
+            (session_id,),
+        ).fetchall()
+    if not rows:
+        return {"ready_to_seal": False, "reason": "no_aims_registered", "aims": []}
+    aims_out = [
+        {
+            "aim_id": str(r["aim_id"]),
+            "epistemic_state": str(r["epistemic_state"]),
+            "claim_tier": str(r["claim_tier"]),
+            "disposition": str(r["disposition"]),
+            "has_outcome": r["outcome_json"] is not None
+            and bool(parse_strict_json(str(r["outcome_json"]))),
+        }
+        for r in rows
+    ]
+    terminal = all(a["epistemic_state"] in ("E6", "E_ABSTAIN") for a in aims_out)
+    return {
+        "ready_to_seal": terminal,
+        "clinical_release_allowed": False,
+        "aims": aims_out,
+    }

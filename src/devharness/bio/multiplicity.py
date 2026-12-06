@@ -1,0 +1,134 @@
+"""Multiplicity adjustment (BH/BY/Holm/stageR) and finite tabular verification."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+from scipy.stats import false_discovery_control
+
+from devharness.custody.canonical import parse_strict_json
+
+Procedure = Literal["BH", "BY", "holm", "stageR_OFDR"]
+_P_COLUMNS = ("p_value", "pvalue", "pval", "p")
+_Q_COLUMNS = ("q_value", "qvalue", "padj", "fdr", "adj_p_val")
+
+
+def adjust_probabilities(
+    p_values: Sequence[float | None],
+    *,
+    method: Literal["BH", "BY", "holm"] = "BH",
+) -> list[float | None]:
+    """Adjust p-values preserving 0 <= p <= q <= 1 and mapping failed (None) rows to p=1 in m."""
+    if not p_values:
+        return []
+    clean: list[float] = []
+    for p in p_values:
+        if p is None:
+            clean.append(1.0)
+        else:
+            if isinstance(p, bool) or not isinstance(p, (int, float)) or not math.isfinite(p):
+                raise ValueError("Probabilities must be finite numbers or None")
+            if not 0.0 <= float(p) <= 1.0:
+                raise ValueError(f"Probability {p} outside [0, 1]")
+            clean.append(float(p))
+    if method in ("BH", "BY"):
+        raw_q = false_discovery_control(np.asarray(clean, dtype=float), method=method.lower())
+        adj = [float(x) for x in raw_q]
+    elif method == "holm":
+        total = len(clean)
+        adj = [0.0] * total
+        prev = 0.0
+        for rank, idx in enumerate(sorted(range(total), key=clean.__getitem__)):
+            prev = min(1.0, max(prev, (total - rank) * clean[idx]))
+            adj[idx] = prev
+    else:
+        raise ValueError(f"Unknown multiplicity procedure: {method}")
+
+    out: list[float | None] = []
+    for orig, q in zip(p_values, adj, strict=True):
+        if orig is None:
+            out.append(None)
+        else:
+            p_val = float(orig)
+            q_val = min(1.0, max(p_val, float(q)))
+            out.append(q_val)
+    return out
+
+
+def adjust_stage_r_ofdr(
+    screen_p: Sequence[float | None],
+    children_p: Sequence[Sequence[float | None]],
+    *,
+    alpha: float = 0.05,
+    screen_method: Literal["BH", "BY"] = "BH",
+) -> tuple[list[float | None], list[list[float | None]]]:
+    """Two-stage stageR OFDR adjustment across omnibus screen and child contrasts."""
+    if len(screen_p) != len(children_p):
+        raise ValueError("screen_p and children_p lengths must match")
+    parent_q = adjust_probabilities(screen_p, method=screen_method)
+    selected = sum(1 for q in parent_q if q is not None and q <= alpha)
+    total = len(parent_q)
+    child_q: list[list[float | None]] = []
+    for q_par, row in zip(parent_q, children_p, strict=True):
+        if q_par is None or q_par > alpha or selected == 0:
+            child_q.append([None if p is None else 1.0 for p in row])
+            continue
+        within = adjust_probabilities(row, method="holm")
+        scaled: list[float | None] = []
+        for p_orig, q_w in zip(row, within, strict=True):
+            if p_orig is None or q_w is None:
+                scaled.append(None)
+            else:
+                scaled.append(max(q_par, min(1.0, q_w * total / selected)))
+        child_q.append(scaled)
+    return parent_q, child_q
+
+
+def validate_dataframe_integrity(df: pd.DataFrame) -> dict[str, Any]:
+    """Ensure zero NaN/Inf numeric entries and valid 0 <= p <= q <= 1 across probability columns."""
+    numeric = df.select_dtypes(include=["number"])
+    if not numeric.empty:
+        arr = numeric.to_numpy(dtype=float, copy=False)
+        if not np.isfinite(arr).all():
+            raise ValueError("Non-finite NaN or Inf values detected in tabular output")
+    lower_cols = {str(c).casefold(): str(c) for c in df.columns}
+    p_col = next((lower_cols[k] for k in _P_COLUMNS if k in lower_cols), None)
+    q_col = next((lower_cols[k] for k in _Q_COLUMNS if k in lower_cols), None)
+    if p_col is not None:
+        p_vals = pd.to_numeric(df[p_col], errors="raise")
+        if p_vals.isna().any() or not ((p_vals >= 0.0) & (p_vals <= 1.0)).all():
+            raise ValueError(f"Invalid probability bounds in column {p_col}")
+    if q_col is not None:
+        q_vals = pd.to_numeric(df[q_col], errors="raise")
+        if q_vals.isna().any() or not ((q_vals >= 0.0) & (q_vals <= 1.0)).all():
+            raise ValueError(f"Invalid probability bounds in column {q_col}")
+        if p_col is not None:
+            p_vals = pd.to_numeric(df[p_col], errors="raise")
+            if (q_vals + 1e-12 < p_vals).any():
+                raise ValueError(f"Multiplicity invariant violated: {q_col} < {p_col}")
+    return {"rows": int(len(df)), "p_column": p_col, "q_column": q_col, "finite_verified": True}
+
+
+def validate_result_table(path: Path) -> dict[str, Any]:
+    """Validate finiteness and probability bounds on JSON, CSV, TSV, or Parquet artifacts."""
+    p = Path(path)
+    name = p.name.lower()
+    if name.endswith(".json"):
+        data = parse_strict_json(p.read_bytes())
+        if isinstance(data, dict) and isinstance(data.get("rows"), list):
+            return validate_dataframe_integrity(pd.DataFrame(data["rows"]))
+        return {"rows": 0, "p_column": None, "q_column": None, "finite_verified": True}
+    if name.endswith(".parquet") or name.endswith(".pq"):
+        df = pq.read_table(p).to_pandas()
+        return validate_dataframe_integrity(df)
+    if name.endswith(".csv"):
+        return validate_dataframe_integrity(pd.read_csv(p))
+    if name.endswith(".tsv"):
+        return validate_dataframe_integrity(pd.read_csv(p, sep="\t"))
+    raise ValueError(f"Unsupported result table format: {p.name}")

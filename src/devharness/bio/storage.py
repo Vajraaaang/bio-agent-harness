@@ -1,0 +1,463 @@
+"""Bounded out-of-core expression storage across H5AD, Zarr v3, Parquet, CSV/TSV, and 10x MTX."""
+
+from __future__ import annotations
+
+import csv
+import gzip
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, Literal
+
+import h5py
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+import zarr
+from scipy import sparse
+
+from devharness.custody.canonical import sha256_file
+
+ExpressionFormat = Literal["h5ad", "zarr", "parquet", "csv", "tsv", "mtx"]
+_MAX_AXIS_BYTES = 64 * 1024 * 1024
+_BLOCK_ROWS = 2048
+
+
+def detect_expression_format(path: Path) -> ExpressionFormat:
+    """Detect supported expression container or table format from path."""
+    p = Path(path)
+    if p.is_dir():
+        if (p / "zarr.json").exists() or (p / ".zgroup").exists() or (p / "X").exists():
+            return "zarr"
+        if (p / "matrix.mtx").exists() or (p / "matrix.mtx.gz").exists():
+            return "mtx"
+        raise ValueError(f"Unsupported directory expression format: {p.name}")
+    name = p.name.lower()
+    if name.endswith(".h5ad"):
+        return "h5ad"
+    if name.endswith(".parquet") or name.endswith(".pq"):
+        return "parquet"
+    if name.endswith(".tsv") or name.endswith(".tsv.gz"):
+        return "tsv"
+    if name.endswith(".csv") or name.endswith(".csv.gz"):
+        return "csv"
+    if name.endswith(".mtx") or name.endswith(".mtx.gz"):
+        return "mtx"
+    raise ValueError(f"Unsupported expression file suffix: {p.name}")
+
+
+def _read_h5_index(frame: h5py.Group, size: int) -> list[str]:
+    idx_attr = frame.attrs.get("_index", "_index")
+    idx_name = idx_attr.decode("utf-8") if isinstance(idx_attr, bytes) else str(idx_attr)
+    ds = frame[idx_name]
+    if not isinstance(ds, h5py.Dataset) or ds.shape != (size,):
+        raise ValueError("H5AD axis index shape mismatch")
+    out: list[str] = []
+    total_bytes = 0
+    for start in range(0, size, 1024):
+        chunk = ds.asstr()[start : start + 1024].tolist()
+        total_bytes += sum(len(str(x).encode("utf-8")) for x in chunk)
+        if total_bytes > _MAX_AXIS_BYTES:
+            raise ValueError("H5AD axis index exceeds metadata budget")
+        out.extend(str(x) for x in chunk)
+    return out
+
+
+def _read_h5_dataframe(frame: h5py.Group, size: int) -> pd.DataFrame:
+    index_vals = _read_h5_index(frame, size)
+    idx_attr = frame.attrs.get("_index", "_index")
+    idx_name = idx_attr.decode("utf-8") if isinstance(idx_attr, bytes) else str(idx_attr)
+    cols: dict[str, Any] = {}
+    for key in frame:
+        if key == idx_name:
+            continue
+        node = frame[key]
+        if isinstance(node, h5py.Dataset) and node.shape == (size,):
+            if h5py.check_string_dtype(node.dtype) or node.dtype.kind in ("S", "O"):
+                cols[key] = [str(v) for v in node.asstr()[:].tolist()]
+            else:
+                cols[key] = np.asarray(node[:])
+        elif isinstance(node, h5py.Group) and "categories" in node and "codes" in node:
+            cats = [str(v) for v in node["categories"].asstr()[:].tolist()]
+            codes = np.asarray(node["codes"][:], dtype=np.int64)
+            cols[key] = [cats[c] if 0 <= c < len(cats) else "" for c in codes]
+    return pd.DataFrame(cols, index=pd.Index(index_vals, name=idx_name))
+
+
+def list_h5ad_layers(path: Path) -> list[str]:
+    """Return available layer names inside an H5AD file."""
+    with h5py.File(path, "r") as handle:
+        if "layers" not in handle or not isinstance(handle["layers"], h5py.Group):
+            return []
+        return sorted(str(k) for k in handle["layers"].keys())
+
+
+def _open_h5_matrix_node(handle: h5py.File, layer: str | None) -> h5py.Dataset | h5py.Group:
+    if layer is None or layer == "X":
+        node = handle["X"]
+    else:
+        layers = handle.get("layers")
+        if not isinstance(layers, h5py.Group) or layer not in layers:
+            raise KeyError(f"H5AD layer '{layer}' not found")
+        node = layers[layer]
+    if not isinstance(node, (h5py.Dataset, h5py.Group)):
+        raise ValueError("H5AD matrix node must be a Dataset or sparse Group")
+    return node
+
+
+def _h5_matrix_attrs(handle: h5py.File, layer: str | None) -> dict[str, Any]:
+    node = _open_h5_matrix_node(handle, layer)
+    attrs: dict[str, Any] = {str(k): _decode_attr(v) for k, v in node.attrs.items()}
+    if "uns" in handle and isinstance(handle["uns"], h5py.Group):
+        uns_grp = handle["uns"]
+        attrs["uns_keys"] = sorted(str(k) for k in uns_grp.keys())
+        if layer is None or layer == "X":
+            for marker_key in ("transformation", "representation"):
+                if marker_key not in attrs and marker_key in uns_grp:
+                    sub_node = uns_grp[marker_key]
+                    if isinstance(sub_node, h5py.Dataset) and sub_node.ndim == 0:
+                        attrs[marker_key] = _decode_attr(sub_node[()])
+    else:
+        attrs["uns_keys"] = []
+    # Scope log1p flag strictly to X; a raw layer in layers/counts is not log1p-normalized.
+    attrs["log1p_applies_to_selected"] = (layer is None or layer == "X") and (
+        "log1p" in attrs["uns_keys"]
+    )
+    return attrs
+
+
+def _decode_attr(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    if isinstance(value, np.generic):
+        return value.item()
+    return value
+
+
+def _read_zarr_axis(group: zarr.Group, name: str) -> tuple[list[str], pd.DataFrame]:
+    sub = group[name]
+    if not isinstance(sub, zarr.Group):
+        raise ValueError(f"Zarr '{name}' must be a group")
+    idx_attr = sub.attrs.get("_index", "_index")
+    idx_name = str(idx_attr)
+    idx_node = sub[idx_name]
+    if not isinstance(idx_node, zarr.Array):
+        raise ValueError(f"Zarr '{name}/{idx_name}' must be an array")
+    idx_arr = np.asarray(idx_node[:])
+    idx_vals = [str(v.decode("utf-8") if isinstance(v, bytes) else v) for v in idx_arr.tolist()]
+    cols: dict[str, Any] = {}
+    for key in sub.keys():
+        if key == idx_name:
+            continue
+        item = sub[key]
+        if isinstance(item, zarr.Array):
+            vals = np.asarray(item[:])
+            if vals.dtype.kind in ("S", "O", "U"):
+                cols[key] = [
+                    str(v.decode("utf-8") if isinstance(v, bytes) else v) for v in vals.tolist()
+                ]
+            else:
+                cols[key] = vals
+        elif isinstance(item, zarr.Group) and "categories" in item and "codes" in item:
+            cats_node = item["categories"]
+            codes_node = item["codes"]
+            if not isinstance(cats_node, zarr.Array) or not isinstance(codes_node, zarr.Array):
+                raise ValueError("Zarr categorical axis must contain arrays")
+            cats_raw = np.asarray(cats_node[:])
+            cats = [
+                str(v.decode("utf-8") if isinstance(v, bytes) else v) for v in cats_raw.tolist()
+            ]
+            codes = np.asarray(codes_node[:], dtype=np.int64)
+            cols[key] = [cats[c] if 0 <= c < len(cats) else "" for c in codes]
+    return idx_vals, pd.DataFrame(cols, index=pd.Index(idx_vals, name=idx_name))
+
+
+class ChunkedExpressionStore:
+    """Bounded streaming reader for H5AD, Zarr v3/v2, Parquet, CSV/TSV, and 10x MTX."""
+
+    def __init__(self, path: Path, *, layer: str | None = None) -> None:
+        self.path = Path(path)
+        self.format = detect_expression_format(self.path)
+        self.layer = layer
+        self.obs_names: list[str] = []
+        self.var_names: list[str] = []
+        self.obs_frame: pd.DataFrame = pd.DataFrame()
+        self.var_frame: pd.DataFrame = pd.DataFrame()
+        self.matrix_attrs: dict[str, Any] = {}
+        self._samples_are_columns = False
+        self._load_metadata()
+
+    @property
+    def n_obs(self) -> int:
+        return len(self.obs_names)
+
+    @property
+    def n_vars(self) -> int:
+        return len(self.var_names)
+
+    def available_layers(self) -> list[str]:
+        if self.format == "h5ad":
+            return list_h5ad_layers(self.path)
+        if self.format == "zarr":
+            grp = zarr.open_group(str(self.path), mode="r")
+            if "layers" in grp and isinstance(grp["layers"], zarr.Group):
+                return sorted(str(k) for k in grp["layers"].keys())
+        return []
+
+    def content_sha256(self) -> str:
+        """Compute deterministic content digest for file or directory store."""
+        if self.path.is_file():
+            return sha256_file(self.path)
+        files = sorted(p for p in self.path.rglob("*") if p.is_file())
+        from hashlib import sha256
+
+        h = sha256()
+        for f in files:
+            h.update(str(f.relative_to(self.path)).encode("utf-8"))
+            h.update(b"\0")
+            h.update(sha256_file(f).encode("ascii"))
+        return h.hexdigest()
+
+    def _load_metadata(self) -> None:
+        if self.format == "h5ad":
+            with h5py.File(self.path, "r") as handle:
+                obs_group = handle["obs"]
+                var_group = handle["var"]
+                if not isinstance(obs_group, h5py.Group) or not isinstance(var_group, h5py.Group):
+                    raise ValueError("H5AD obs and var must be groups")
+                node = _open_h5_matrix_node(handle, self.layer)
+                shape = _h5_shape(node)
+                n_obs, n_vars = int(shape[0]), int(shape[1])
+                self.obs_frame = _read_h5_dataframe(obs_group, n_obs)
+                self.var_frame = _read_h5_dataframe(var_group, n_vars)
+                self.obs_names = [str(x) for x in self.obs_frame.index.tolist()]
+                self.var_names = [str(x) for x in self.var_frame.index.tolist()]
+                self.matrix_attrs = _h5_matrix_attrs(handle, self.layer)
+                return
+        if self.format == "zarr":
+            grp = zarr.open_group(str(self.path), mode="r")
+            obs_names, obs_df = _read_zarr_axis(grp, "obs")
+            var_names, var_df = _read_zarr_axis(grp, "var")
+            self.obs_names = obs_names
+            self.var_names = var_names
+            self.obs_frame = obs_df
+            self.var_frame = var_df
+            if self.layer is None or self.layer == "X":
+                mat = grp["X"]
+            else:
+                layers_grp = grp["layers"]
+                if not isinstance(layers_grp, zarr.Group):
+                    raise ValueError("Zarr 'layers' must be a group")
+                mat = layers_grp[self.layer]
+            if not isinstance(mat, (zarr.Array, zarr.Group)):
+                raise ValueError("Zarr matrix node must be an Array or Group")
+            self.matrix_attrs = {str(k): _decode_attr(v) for k, v in mat.attrs.items()}
+            uns_grp = grp["uns"] if "uns" in grp else None
+            self.matrix_attrs["log1p_applies_to_selected"] = (
+                (self.layer is None or self.layer == "X")
+                and isinstance(uns_grp, zarr.Group)
+                and ("log1p" in uns_grp)
+            )
+            return
+        if self.format in ("csv", "tsv", "parquet"):
+            self._samples_are_columns = True
+            df = self._read_table_head_or_all()
+            if df.shape[1] < 2:
+                raise ValueError("Expression matrix table requires feature column and >=1 sample")
+            feature_col = str(df.columns[0])
+            self.var_names = [str(v) for v in df[feature_col].tolist()]
+            self.obs_names = [str(c) for c in df.columns[1:]]
+            self.var_frame = pd.DataFrame(index=pd.Index(self.var_names, name=feature_col))
+            self.obs_frame = pd.DataFrame(index=pd.Index(self.obs_names, name="sample_id"))
+            return
+        # 10x MTX directory
+        mtx_file, barcodes, features = _resolve_mtx_files(self.path)
+        self.obs_names = barcodes
+        self.var_names = features
+        self.obs_frame = pd.DataFrame(index=pd.Index(barcodes, name="barcode"))
+        self.var_frame = pd.DataFrame(index=pd.Index(features, name="feature_id"))
+        self.matrix_attrs = {"mtx_file": mtx_file.name}
+
+    def _read_table_head_or_all(self) -> pd.DataFrame:
+        if self.format == "parquet":
+            return pq.read_table(self.path).to_pandas()
+        sep = "\t" if self.format == "tsv" else ","
+        return pd.read_csv(self.path, sep=sep)
+
+    def iter_csr_blocks(self, *, block_rows: int = _BLOCK_ROWS) -> Iterator[sparse.csr_matrix]:
+        """Yield observation-by-feature sparse CSR chunks bounded in memory."""
+        if self.format == "h5ad":
+            yield from _iter_h5ad_csr(self.path, self.layer, self.n_obs, self.n_vars, block_rows)
+            return
+        if self.format == "zarr":
+            yield from _iter_zarr_csr(self.path, self.layer, self.n_obs, self.n_vars, block_rows)
+            return
+        if self.format == "mtx":
+            mat = _read_mtx_csr(self.path, self.n_obs, self.n_vars)
+            for start in range(0, mat.shape[0], block_rows):
+                yield mat[start : start + block_rows]
+            return
+        # Tabular gene-by-sample -> transpose chunks to observation-by-feature
+        df = self._read_table_head_or_all()
+        vals = df.iloc[:, 1:].to_numpy(dtype=np.float64, copy=False).T
+        mat = sparse.csr_matrix(vals)
+        for start in range(0, mat.shape[0], block_rows):
+            yield mat[start : start + block_rows]
+
+
+def _h5_shape(node: h5py.Dataset | h5py.Group) -> tuple[int, int]:
+    if isinstance(node, h5py.Dataset):
+        if len(node.shape) != 2:
+            raise ValueError("Dense H5AD matrix must be 2D")
+        return (int(node.shape[0]), int(node.shape[1]))
+    raw_shape = node.attrs.get("shape")
+    if raw_shape is None or len(raw_shape) != 2:
+        raise ValueError("Sparse H5AD group missing 2D shape attribute")
+    return (int(raw_shape[0]), int(raw_shape[1]))
+
+
+def _iter_h5ad_csr(
+    path: Path, layer: str | None, n_obs: int, n_vars: int, block_rows: int
+) -> Iterator[sparse.csr_matrix]:
+    with h5py.File(path, "r") as handle:
+        node = _open_h5_matrix_node(handle, layer)
+        if isinstance(node, h5py.Dataset):
+            for start in range(0, n_obs, block_rows):
+                end = min(n_obs, start + block_rows)
+                yield sparse.csr_matrix(np.asarray(node[start:end, :]))
+            return
+        enc_raw = node.attrs.get("encoding-type", "csr_matrix")
+        enc = enc_raw.decode("utf-8") if isinstance(enc_raw, bytes) else str(enc_raw)
+        indptr = node["indptr"]
+        indices = node["indices"]
+        data = node["data"]
+        if "csr" in enc:
+            for start in range(0, n_obs, block_rows):
+                end = min(n_obs, start + block_rows)
+                ptr = np.asarray(indptr[start : end + 1], dtype=np.int64)
+                p0, p1 = int(ptr[0]), int(ptr[-1])
+                cols = np.asarray(indices[p0:p1], dtype=np.int32)
+                vals = np.asarray(data[p0:p1])
+                yield sparse.csr_matrix((vals, cols, ptr - p0), shape=(end - start, n_vars))
+        else:
+            # CSC matrix: assemble CSC then slice row blocks.
+            full_ptr = np.asarray(indptr[:], dtype=np.int64)
+            full_idx = np.asarray(indices[:], dtype=np.int32)
+            full_dat = np.asarray(data[:])
+            csc = sparse.csc_matrix((full_dat, full_idx, full_ptr), shape=(n_obs, n_vars))
+            csr = csc.tocsr()
+            for start in range(0, n_obs, block_rows):
+                yield csr[start : start + block_rows]
+
+
+def _iter_zarr_csr(
+    path: Path, layer: str | None, n_obs: int, n_vars: int, block_rows: int
+) -> Iterator[sparse.csr_matrix]:
+    grp = zarr.open_group(str(path), mode="r")
+    if layer is None or layer == "X":
+        node = grp["X"]
+    else:
+        layers_grp = grp["layers"]
+        if not isinstance(layers_grp, zarr.Group):
+            raise ValueError("Zarr 'layers' must be a group")
+        node = layers_grp[layer]
+    if isinstance(node, zarr.Array):
+        for start in range(0, n_obs, block_rows):
+            end = min(n_obs, start + block_rows)
+            yield sparse.csr_matrix(np.asarray(node[start:end, :]))
+        return
+    if not isinstance(node, zarr.Group):
+        raise ValueError("Invalid Zarr matrix node")
+    enc = str(node.attrs.get("encoding-type", "csr_matrix"))
+    indptr = node["indptr"]
+    indices = node["indices"]
+    data = node["data"]
+    if (
+        not isinstance(indptr, zarr.Array)
+        or not isinstance(indices, zarr.Array)
+        or not isinstance(data, zarr.Array)
+    ):
+        raise ValueError("Sparse Zarr matrix requires Array indptr/indices/data")
+    if "csr" in enc:
+        for start in range(0, n_obs, block_rows):
+            end = min(n_obs, start + block_rows)
+            ptr = np.asarray(indptr[start : end + 1], dtype=np.int64)
+            p0, p1 = int(ptr[0]), int(ptr[-1])
+            cols = np.asarray(indices[p0:p1], dtype=np.int32)
+            vals = np.asarray(data[p0:p1])
+            yield sparse.csr_matrix((vals, cols, ptr - p0), shape=(end - start, n_vars))
+    else:
+        csc = sparse.csc_matrix(
+            (np.asarray(data[:]), np.asarray(indices[:]), np.asarray(indptr[:])),
+            shape=(n_obs, n_vars),
+        )
+        csr = csc.tocsr()
+        for start in range(0, n_obs, block_rows):
+            yield csr[start : start + block_rows]
+
+
+def _resolve_mtx_files(directory: Path) -> tuple[Path, list[str], list[str]]:
+    mtx = (
+        directory / "matrix.mtx.gz"
+        if (directory / "matrix.mtx.gz").exists()
+        else directory / "matrix.mtx"
+    )
+    if not mtx.exists():
+        raise FileNotFoundError(f"Missing matrix.mtx(.gz) in {directory}")
+    barcodes_path = (
+        directory / "barcodes.tsv.gz"
+        if (directory / "barcodes.tsv.gz").exists()
+        else directory / "barcodes.tsv"
+    )
+    features_path = next(
+        (
+            directory / name
+            for name in ("features.tsv.gz", "features.tsv", "genes.tsv.gz", "genes.tsv")
+            if (directory / name).exists()
+        ),
+        None,
+    )
+    if not barcodes_path.exists() or features_path is None:
+        raise FileNotFoundError(f"Missing 10x barcodes/features TSV in {directory}")
+    barcodes = _read_10x_tsv_col(barcodes_path, 0)
+    features = _read_10x_tsv_col(features_path, 0)
+    return mtx, barcodes, features
+
+
+def _read_10x_tsv_col(path: Path, col: int) -> list[str]:
+    opener = gzip.open if path.name.endswith(".gz") else open
+    out: list[str] = []
+    with opener(path, "rt", encoding="utf-8") as handle:
+        reader = csv.reader(handle, delimiter="\t")
+        for row in reader:
+            if row:
+                out.append(row[col])
+    return out
+
+
+def _read_mtx_csr(directory: Path, n_obs: int, n_vars: int) -> sparse.csr_matrix:
+    mtx, _, _ = _resolve_mtx_files(directory)
+    opener = gzip.open if mtx.name.endswith(".gz") else open
+    rows: list[int] = []
+    cols: list[int] = []
+    vals: list[float] = []
+    with opener(mtx, "rt", encoding="utf-8") as handle:
+        header = handle.readline()
+        if not header.startswith("%%MatrixMarket"):
+            raise ValueError("Invalid MatrixMarket header")
+        dims_seen = False
+        for line in handle:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("%"):
+                continue
+            parts = stripped.split()
+            if not dims_seen:
+                dims_seen = True
+                continue
+            # MatrixMarket 10x MTX is gene (row, 1-based) x barcode (col, 1-based)
+            g_idx = int(parts[0]) - 1
+            b_idx = int(parts[1]) - 1
+            val = float(parts[2])
+            rows.append(b_idx)
+            cols.append(g_idx)
+            vals.append(val)
+    return sparse.coo_matrix((vals, (rows, cols)), shape=(n_obs, n_vars)).tocsr()

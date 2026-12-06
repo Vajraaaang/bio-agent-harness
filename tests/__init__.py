@@ -1,1 +1,0 @@
-"""Offline synthetic verification suite."""
