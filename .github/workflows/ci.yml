@@ -2,9 +2,9 @@ name: DevHarness V2 Tier 1 + Studio CI
 
 on:
   push:
-    branches: [v2-clean-slate, main]
+    branches: [main]
   pull_request:
-    branches: [v2-clean-slate, main]
+    branches: [main]
 
 permissions:
   contents: read
