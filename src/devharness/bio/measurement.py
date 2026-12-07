@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from scipy.stats import chi2
 
 from devharness.bio.storage import ChunkedExpressionStore, list_h5ad_layers
 from devharness.custody.trust import TrustedSigner, verify_detached
@@ -61,6 +62,151 @@ def declares_count_transform(representation: Any, transformation: Any) -> bool:
     )
 
 
+def _ztp_min_vmr(nz_mean: float) -> float:
+    """Exact theoretical minimum Var(X|X>=1)/E[X|X>=1] for a zero-truncated Poisson(mu)."""
+    if nz_mean <= 1.0001:
+        return 0.0
+    mu = nz_mean
+    for _ in range(12):
+        e = exp(-min(mu, 50.0))
+        denom = max(1.0 - e, 1e-12)
+        f_val = mu / denom - nz_mean
+        df_val = (denom - mu * e) / (denom * denom)
+        step = f_val / max(df_val, 1e-12)
+        mu = max(1e-6, mu - step)
+        if abs(step) < 1e-9:
+            break
+    return max(0.0, 1.0 + mu - nz_mean)
+
+
+def _is_underdispersed_counts(
+    n_eligible: int,
+    n_vmr_lt50: int,
+    n_disp_lt50: int,
+    n_disp_lt75: int,
+    n_samples: int,
+) -> bool:
+    """Chi-square-calibrated within-feature underdispersion test (0-FP on Poisson/NB)."""
+    if n_eligible < 32 or n_samples < 4:
+        return False
+    df = float(n_samples - 1)
+    p50 = float(chi2.cdf(0.50 * df, df))
+    se50 = sqrt(max(p50 * (1.0 - p50), 1e-6) / float(n_eligible))
+    req50 = max(0.50 if n_samples >= 10 else 0.70, p50 + 6.0 * se50)
+    if (n_vmr_lt50 / n_eligible) >= req50 or (n_disp_lt50 / n_eligible) >= req50:
+        return True
+    if n_samples >= 10:
+        p75 = float(chi2.cdf(0.75 * df, df))
+        se75 = sqrt(max(p75 * (1.0 - p75), 1e-6) / float(n_eligible))
+        req75 = p75 + max(0.18, 6.0 * se75)
+        if (n_disp_lt75 / n_eligible) >= req75:
+            return True
+    return False
+
+
+def _refine_lattice_candidate(
+    uniq: np.ndarray,
+    diffs: np.ndarray,
+    shifted: np.ndarray,
+    base: float,
+) -> float | None:
+    if base < 3.0:
+        return None
+    small_u = diffs[diffs <= 5.5 * base]
+    if small_u.size < 15:
+        return None
+    s_grid = np.linspace(max(3.0, base - 0.6), base + 0.6, 81)
+    m_mat = np.rint(small_u[None, :] / s_grid[:, None])
+    errs = np.mean(np.abs(small_u[None, :] - s_grid[:, None] * m_mat), axis=1)
+    best_i = int(np.argmin(errs))
+    if float(errs[best_i]) > 0.65:
+        return None
+    s_cur = float(s_grid[best_i])
+    for mult_cap in (5.5, 12.0, 25.0):
+        sub_d = diffs[diffs <= mult_cap * s_cur]
+        if sub_d.size >= 10:
+            k_d = np.rint(sub_d / s_cur)
+            valid = k_d >= 1
+            if np.count_nonzero(valid) >= 10:
+                s_cur = float(np.dot(k_d[valid], sub_d[valid]) / np.dot(k_d[valid], k_d[valid]))
+    idx = 4
+    while idx < shifted.size:
+        idx = min(shifted.size, idx * 2)
+        sub_s = shifted[1:idx]
+        k_sub = np.rint(sub_s / s_cur)
+        if np.any(k_sub < 1):
+            break
+        s_cur = float(np.dot(k_sub, sub_s) / np.dot(k_sub, k_sub))
+    if s_cur < 3.0:
+        return None
+    k_all = np.rint(uniq / s_cur)
+    if np.any(k_all < 1):
+        return None
+    s_final = float(np.dot(k_all, uniq) / np.dot(k_all, k_all))
+    if s_final < 3.0:
+        return None
+    resid = np.abs(uniq - s_final * np.rint(uniq / s_final))
+    if float(np.mean(resid <= 0.55)) >= 0.98 and float(np.max(resid)) <= 0.65:
+        return s_final
+    return None
+
+
+def _fit_lattice_step(uniq: np.ndarray) -> float | None:
+    """Detect y_i = round(s * k_i) multiplicative lattice scaling with real step s >= 3.0."""
+    g = int(np.gcd.reduce(uniq.astype(np.int64)))
+    if g >= 3:
+        return float(g)
+    diffs = np.diff(uniq)
+    if diffs.size < 15:
+        return None
+    k_small = max(5, diffs.size // 4)
+    small = np.sort(diffs)[:k_small]
+    s_med = float(np.median(small))
+    if s_med < 3.0:
+        return None
+    lo_d = float(np.percentile(small, 10))
+    shifted = uniq - uniq[0]
+    for base in (lo_d, s_med, s_med / 2.0):
+        step = _refine_lattice_candidate(uniq, diffs, shifted, base)
+        if step is not None:
+            return step
+    return None
+
+
+def _has_scaled_integer_lattice(samples: list[np.ndarray]) -> bool:
+    tested = 0
+    hits = 0
+    for vec in samples:
+        nz = vec[vec > 0]
+        if nz.size < 40:
+            continue
+        uniq = np.unique(nz)
+        if uniq.size < 30:
+            continue
+        tested += 1
+        if _fit_lattice_step(uniq) is not None:
+            hits += 1
+    return tested >= 4 and (hits / tested) >= 0.75
+
+
+def _depths_are_constant_sum(depths: np.ndarray, *, min_median: float = 100.0) -> bool:
+    """Detect constant-sum normalized library depths (e.g. CPM/TPM/CP10K) at float or int scale."""
+    if depths.size < 4:
+        return False
+    pos = depths[depths > 0.0]
+    if pos.size < 4:
+        return False
+    median = float(np.median(pos))
+    if median < min_median:
+        return False
+    if median < 1_000.0 and pos.size < 8:
+        return False
+    mean = float(pos.mean())
+    if mean <= 0.0:
+        return False
+    return float(pos.std()) < min(0.002 * mean, 0.25 * sqrt(mean))
+
+
 class CountDistribution:
     """Streaming empirical forensics for COUNT-1 integrity across dense and sparse matrices."""
 
@@ -94,14 +240,44 @@ class CountDistribution:
         self._min_nonzero: int | None = None
         self._vmr_eligible = 0
         self._vmr_underdispersed = 0
+        self._vmr_disp_lt50 = 0
+        self._vmr_disp_lt75 = 0
         self._vmr_n_samples = 0
         self._feat_n_obs = 0
+        self._feat_n_pos = 0
+        self._feat_total_l = 0.0
         self._feat_sum: np.ndarray | None = None
         self._feat_sq: np.ndarray | None = None
-        self._feat_max: np.ndarray | None = None
+        self._feat_q: np.ndarray | None = None
+        self._lattice_row_samples: list[np.ndarray] = []
+        self._lattice_col_samples: list[np.ndarray] = []
+
+    def _record_lattice_samples_sparse(self, rblock_f: Any, *, n_obs: int, n_vars: int) -> None:
+        if n_vars >= 40 and len(self._lattice_row_samples) < 16:
+            need = 16 - len(self._lattice_row_samples)
+            step = max(1, int(rblock_f.shape[0]) // need)
+            for row_i in range(0, int(rblock_f.shape[0]), step):
+                if len(self._lattice_row_samples) >= 16:
+                    break
+                row_data = np.asarray(rblock_f.getrow(row_i).data, dtype=np.float64)
+                if row_data.size >= 40:
+                    if row_data.size > 1024:
+                        row_data = row_data[:: max(1, row_data.size // 1024)]
+                    self._lattice_row_samples.append(row_data)
+        if n_obs >= 40 and n_vars >= 4 and not self._lattice_col_samples:
+            csc = rblock_f.tocsc()
+            c_step = max(1, n_vars // 16)
+            for col_j in range(0, n_vars, c_step):
+                if len(self._lattice_col_samples) >= 16:
+                    break
+                col_data = np.asarray(csc.getcol(col_j).data, dtype=np.float64)
+                if col_data.size >= 40:
+                    if col_data.size > 1024:
+                        col_data = col_data[:: max(1, col_data.size // 1024)]
+                    self._lattice_col_samples.append(col_data)
 
     def observe_matrix_block(self, block: Any, *, shape: tuple[int, int]) -> None:
-        """Accumulate streaming within-gene VMR statistics across both matrix orientations."""
+        """Accumulate streaming within-gene VMR & Pearson dispersion across both orientations."""
         n_obs, n_vars = int(shape[0]), int(shape[1])
         if n_obs < 4 or n_vars < 4 or int(block.shape[0]) == 0:
             return
@@ -111,18 +287,31 @@ class CountDistribution:
             return
         # Cast to float64 before squaring so int8/uint8/int16 sparse blocks never overflow.
         rblock_f = rblock if rblock.dtype == np.float64 else rblock.astype(np.float64)
+        self._record_lattice_samples_sparse(rblock_f, n_obs=n_obs, n_vars=n_vars)
         if n_obs >= 64:
-            self._vmr_n_samples = n_vars
             r_sum = np.asarray(rblock_f.sum(axis=1), dtype=float).reshape(-1)
-            r_sq = np.asarray(rblock_f.power(2).sum(axis=1), dtype=float).reshape(-1)
-            r_max = np.asarray(rblock_f.max(axis=1).toarray(), dtype=float).reshape(-1)
+            r_sq_block = rblock_f.power(2)
+            r_sq = np.asarray(r_sq_block.sum(axis=1), dtype=float).reshape(-1)
             g_mean = r_sum / float(n_vars)
             g_var = np.maximum(0.0, (r_sq - float(n_vars) * g_mean * g_mean) / float(n_vars - 1))
             mask = g_mean >= 1.0
+            self._vmr_n_samples = n_vars
             self._vmr_eligible += int(np.count_nonzero(mask))
-            self._vmr_underdispersed += int(
-                np.count_nonzero(mask & (r_max <= 24.0) & (g_var < 0.35 * g_mean))
-            )
+            self._vmr_underdispersed += int(np.count_nonzero(mask & (g_var < 0.50 * g_mean)))
+            # Library-adjusted Pearson dispersion across columns when features are rows.
+            col_l = np.asarray(rblock_f.sum(axis=0), dtype=float).reshape(-1)
+            pos_c = col_l > 0.0
+            n_pos_c = int(np.count_nonzero(pos_c))
+            tot_l = float(col_l.sum())
+            if n_pos_c >= 4 and tot_l > 0.0 and np.any(mask):
+                inv_col = np.where(pos_c, 1.0 / np.maximum(col_l, 1e-12), 0.0)
+                q_row = np.asarray(r_sq_block @ inv_col, dtype=float).reshape(-1)
+                s_m = r_sum[mask]
+                p_m = s_m / tot_l
+                chi2_m = np.maximum(0.0, (tot_l / np.maximum(s_m, 1e-12)) * q_row[mask] - s_m)
+                disp_m = chi2_m / (float(n_pos_c - 1) * np.maximum(1.0 - p_m, 1e-6))
+                self._vmr_disp_lt50 += int(np.count_nonzero(disp_m < 0.50))
+                self._vmr_disp_lt75 += int(np.count_nonzero(disp_m < 0.75))
         if n_vars >= 64:
             col_step = (n_vars + _MAX_VMR_FEATURES - 1) // _MAX_VMR_FEATURES
             sub = rblock_f if col_step == 1 else rblock_f[:, ::col_step]
@@ -130,14 +319,41 @@ class CountDistribution:
             if self._feat_sum is None:
                 self._feat_sum = np.zeros(n_sub, dtype=np.float64)
                 self._feat_sq = np.zeros(n_sub, dtype=np.float64)
-                self._feat_max = np.zeros(n_sub, dtype=np.float64)
+                self._feat_q = np.zeros(n_sub, dtype=np.float64)
             if n_sub == self._feat_sum.size:
+                assert self._feat_sq is not None and self._feat_q is not None
                 self._feat_sum += np.asarray(sub.sum(axis=0), dtype=float).reshape(-1)
-                assert self._feat_sq is not None and self._feat_max is not None
-                self._feat_sq += np.asarray(sub.power(2).sum(axis=0), dtype=float).reshape(-1)
-                sub_max = np.asarray(sub.max(axis=0).toarray(), dtype=float).reshape(-1)
-                self._feat_max = np.maximum(self._feat_max, sub_max)
+                sub_sq = sub.power(2)
+                self._feat_sq += np.asarray(sub_sq.sum(axis=0), dtype=float).reshape(-1)
+                row_l = np.asarray(sub.sum(axis=1), dtype=float).reshape(-1)
+                pos_r = row_l > 0.0
+                if np.any(pos_r):
+                    inv_l = np.where(pos_r, 1.0 / np.maximum(row_l, 1e-12), 0.0)
+                    self._feat_q += np.asarray(inv_l @ sub_sq, dtype=float).reshape(-1)
+                    self._feat_total_l += float(row_l[pos_r].sum())
+                    self._feat_n_pos += int(np.count_nonzero(pos_r))
                 self._feat_n_obs += int(sub.shape[0])
+
+    def _record_lattice_samples_dense(
+        self, rblock: np.ndarray, *, n_rows: int, n_cols: int
+    ) -> None:
+        if n_cols >= 40 and len(self._lattice_row_samples) < 16:
+            need = 16 - len(self._lattice_row_samples)
+            s_step = max(1, int(rblock.shape[0]) // need)
+            for row_i in range(0, int(rblock.shape[0]), s_step):
+                if len(self._lattice_row_samples) >= 16:
+                    break
+                nz = rblock[row_i][rblock[row_i] > 0.0]
+                if nz.size >= 40:
+                    self._lattice_row_samples.append(nz[:1024])
+        if n_rows >= 40 and n_cols >= 4 and not self._lattice_col_samples:
+            c_step = max(1, n_cols // 16)
+            for col_j in range(0, n_cols, c_step):
+                if len(self._lattice_col_samples) >= 16:
+                    break
+                nz = rblock[:, col_j][rblock[:, col_j] > 0.0]
+                if nz.size >= 40:
+                    self._lattice_col_samples.append(nz[:1024])
 
     def _observe_within_feature_vmr(self, block: Any) -> None:
         arr2d = np.asarray(block)
@@ -145,30 +361,48 @@ class CountDistribution:
             return
         n_rows, n_cols = int(arr2d.shape[0]), int(arr2d.shape[1])
         row_step = max(1, n_rows // _MAX_VMR_ROWS)
-        rblock = arr2d if row_step == 1 else arr2d[::row_step]
+        rblock = (arr2d if row_step == 1 else arr2d[::row_step]).astype(np.float64, copy=False)
+        self._record_lattice_samples_dense(rblock, n_rows=n_rows, n_cols=n_cols)
         if n_cols >= 4 and (not self.libraries_in_rows or n_rows >= 64):
             self._vmr_n_samples = n_cols
             g_mean = rblock.mean(axis=1, dtype=float)
             g_var = rblock.var(axis=1, ddof=1, dtype=float)
-            r_max = np.asarray(rblock.max(axis=1), dtype=float).reshape(-1)
             mask = g_mean >= 1.0
             self._vmr_eligible += int(np.count_nonzero(mask))
-            self._vmr_underdispersed += int(
-                np.count_nonzero(mask & (r_max <= 24.0) & (g_var < 0.35 * g_mean))
-            )
+            self._vmr_underdispersed += int(np.count_nonzero(mask & (g_var < 0.50 * g_mean)))
+            col_l = rblock.sum(axis=0, dtype=float)
+            pos_c = col_l > 0.0
+            n_pos_c = int(np.count_nonzero(pos_c))
+            tot_l = float(col_l.sum())
+            if n_pos_c >= 4 and tot_l > 0.0 and np.any(mask):
+                inv_col = np.where(pos_c, 1.0 / np.maximum(col_l, 1e-12), 0.0)
+                r_sum = rblock[mask].sum(axis=1, dtype=float)
+                q_row = (rblock[mask] ** 2) @ inv_col
+                p_m = r_sum / tot_l
+                chi2_m = np.maximum(0.0, (tot_l / np.maximum(r_sum, 1e-12)) * q_row - r_sum)
+                disp_m = chi2_m / (float(n_pos_c - 1) * np.maximum(1.0 - p_m, 1e-6))
+                self._vmr_disp_lt50 += int(np.count_nonzero(disp_m < 0.50))
+                self._vmr_disp_lt75 += int(np.count_nonzero(disp_m < 0.75))
         if self.libraries_in_rows and n_cols >= 64:
             col_step = (n_cols + _MAX_VMR_FEATURES - 1) // _MAX_VMR_FEATURES
-            sub = (rblock if col_step == 1 else rblock[:, ::col_step]).astype(float, copy=False)
+            sub = rblock if col_step == 1 else rblock[:, ::col_step]
             n_sub = int(sub.shape[1])
             if self._feat_sum is None:
                 self._feat_sum = np.zeros(n_sub, dtype=np.float64)
                 self._feat_sq = np.zeros(n_sub, dtype=np.float64)
-                self._feat_max = np.zeros(n_sub, dtype=np.float64)
+                self._feat_q = np.zeros(n_sub, dtype=np.float64)
             if n_sub == self._feat_sum.size:
+                assert self._feat_sq is not None and self._feat_q is not None
                 self._feat_sum += sub.sum(axis=0)
-                assert self._feat_sq is not None and self._feat_max is not None
-                self._feat_sq += (sub * sub).sum(axis=0)
-                self._feat_max = np.maximum(self._feat_max, sub.max(axis=0))
+                sub_sq = sub * sub
+                self._feat_sq += sub_sq.sum(axis=0)
+                row_l = sub.sum(axis=1)
+                pos_r = row_l > 0.0
+                if np.any(pos_r):
+                    inv_l = np.where(pos_r, 1.0 / np.maximum(row_l, 1e-12), 0.0)
+                    self._feat_q += inv_l @ sub_sq
+                    self._feat_total_l += float(row_l[pos_r].sum())
+                    self._feat_n_pos += int(np.count_nonzero(pos_r))
                 self._feat_n_obs += int(sub.shape[0])
 
     def observe(self, block: Any, *, library_indices: Any = None) -> None:
@@ -251,73 +485,81 @@ class CountDistribution:
 
     def _normalized_depths(self, depths: np.ndarray) -> bool:
         """Detect constant-sum normalized matrices rounded to integers at any scale."""
-        if depths.size < 4 or not 100 <= self._max < 2**53:
+        if not 5 <= self._max < 2**53:
             return False
-        median = float(np.median(depths))
-        if median < 1_000:
-            return False
-        mean = float(depths.mean())
-        return float(depths.std()) < min(0.002 * mean, 0.25 * sqrt(mean))
+        return _depths_are_constant_sum(depths, min_median=200.0)
 
     def _sparse_compressed_counts(self) -> bool:
         """Detect rounded log1p / log2(1+x) / log1p(CP10K) inside sparse scRNA matrices."""
         if self._nonzeros < 64:
             return False
         if self._max > 16:
-            bins16 = self._bins[:16]
-            small16 = int(bins16.sum())
-            if small16 * 50 < 49 * self._nonzeros:
+            bins = self._bins[:16]
+            n_in = int(bins.sum())
+            if n_in * 10 < 9 * self._nonzeros:
                 return False
-            if int(bins16[0]) == 0:
-                return True
-            vals16 = np.arange(1, 17, dtype=float)
-            nz_mean_16 = float(vals16 @ bins16) / small16
-            nz_var_16 = float(vals16**2 @ bins16) / small16 - nz_mean_16**2
-            return (
-                (int(bins16[1]) > int(bins16[0]) or int(bins16[2]) > int(bins16[0]))
-                and nz_mean_16 >= 2.0
-                and nz_var_16 < 0.65 * nz_mean_16
-            )
-        if self._min_nonzero is not None and self._min_nonzero >= 2:
-            # Sparse integer matrix with max<=16 and zero occurrences of count=1 is log/scaled.
+        else:
+            bins = self._bins[: self._max]
+            n_in = self._nonzeros
+        if n_in < 64:
+            return False
+        values = np.arange(1, bins.size + 1, dtype=float)
+        nz_mean = float(values @ bins) / float(n_in)
+        nz_var = max(0.0, float(values**2 @ bins) / float(n_in) - nz_mean**2)
+        min_vmr = _ztp_min_vmr(nz_mean)
+        if min_vmr <= 0.0:
+            return False
+        # Genuine zero-inflated Poisson(2..10) & NB(3,10) obey nz_var >= min_vmr * nz_mean
+        # (even when P(X=2) > P(X=1)), whereas rounded log1p/log2/shifted transforms compress
+        # nz_var far below the zero-truncated Poisson floor.
+        if nz_mean >= 1.5 and nz_var < 0.55 * min_vmr * nz_mean:
             return True
-        bins = self._bins[: self._max]
-        # In raw sparse NB/Poisson UMI counts with max<=16, count=1 dominates.
-        # In rounded log2(1+x) or log1p(CP10K), count=2 or 3 absorbs wide intervals.
-        if self._max >= 2 and int(bins[1]) > int(bins[0]):
-            return True
-        if self._max >= 3 and int(bins[2]) > int(bins[0]):
-            return True
-        values = np.arange(1, self._max + 1, dtype=float)
-        nz_mean = float(values @ bins) / self._nonzeros
-        nz_var = float(values**2 @ bins) / self._nonzeros - nz_mean**2
-        return self._max <= 10 and nz_mean >= 2.0 and nz_var < 0.65 * nz_mean
+        return bool(
+            int(bins[0]) == 0 and 1.8 <= nz_mean <= 6.0 and nz_var < 0.72 * min_vmr * nz_mean
+        )
 
     def _within_feature_underdispersed(self) -> bool:
-        row_frac_req = 0.50 if self._vmr_n_samples >= 10 else 0.70
-        if (
-            self._vmr_eligible >= 32
-            and (self._vmr_underdispersed / self._vmr_eligible) >= row_frac_req
+        if _is_underdispersed_counts(
+            self._vmr_eligible,
+            self._vmr_underdispersed,
+            self._vmr_disp_lt50,
+            self._vmr_disp_lt75,
+            self._vmr_n_samples,
         ):
             return True
         if (
             self._feat_n_obs >= 4
             and self._feat_sum is not None
             and self._feat_sq is not None
-            and self._feat_max is not None
+            and self._feat_q is not None
         ):
             n = float(self._feat_n_obs)
             g_mean = self._feat_sum / n
             g_var = np.maximum(0.0, (self._feat_sq - n * g_mean * g_mean) / (n - 1.0))
             mask = g_mean >= 1.0
             col_eligible = int(np.count_nonzero(mask))
-            col_under = int(
-                np.count_nonzero(mask & (self._feat_max <= 24.0) & (g_var < 0.35 * g_mean))
-            )
-            col_frac_req = 0.50 if self._feat_n_obs >= 10 else 0.70
-            if col_eligible >= 32 and (col_under / col_eligible) >= col_frac_req:
+            col_vmr_lt50 = int(np.count_nonzero(mask & (g_var < 0.50 * g_mean)))
+            col_disp_lt50 = 0
+            col_disp_lt75 = 0
+            n_eff = self._feat_n_obs
+            if self._feat_n_pos >= 4 and self._feat_total_l > 0.0 and col_eligible > 0:
+                s_m = self._feat_sum[mask]
+                p_m = s_m / self._feat_total_l
+                chi2_m = np.maximum(
+                    0.0,
+                    (self._feat_total_l / np.maximum(s_m, 1e-12)) * self._feat_q[mask] - s_m,
+                )
+                disp_m = chi2_m / (float(self._feat_n_pos - 1) * np.maximum(1.0 - p_m, 1e-6))
+                col_disp_lt50 = int(np.count_nonzero(disp_m < 0.50))
+                col_disp_lt75 = int(np.count_nonzero(disp_m < 0.75))
+                n_eff = self._feat_n_pos
+            if _is_underdispersed_counts(
+                col_eligible, col_vmr_lt50, col_disp_lt50, col_disp_lt75, n_eff
+            ):
                 return True
-        return False
+        return _has_scaled_integer_lattice(
+            self._lattice_row_samples
+        ) or _has_scaled_integer_lattice(self._lattice_col_samples)
 
     def _compressed_counts(self, size: int, depths: np.ndarray) -> bool:
         if self._within_feature_underdispersed():
@@ -458,18 +700,27 @@ def resolve_h5ad_layer(path: Path, requested_layer: str | None) -> str:
     return "X"
 
 
-def _scan_expression_store(store: ChunkedExpressionStore) -> tuple[bool, bool, bool]:
+def _scan_expression_store(store: ChunkedExpressionStore) -> tuple[bool, bool, bool, bool]:
     total_entries = store.n_obs * store.n_vars
     dist = CountDistribution(
         total_values=total_entries, major_width=store.n_vars, libraries_in_rows=True
     )
     all_nonneg = True
     all_int = True
+    row_depths = np.zeros(store.n_obs, dtype=np.float64)
+    track_col_depths = store.format in ("h5ad", "zarr") and store.n_obs > store.n_vars >= 4
+    col_depths = np.zeros(store.n_vars, dtype=np.float64) if track_col_depths else None
     row_offset = 0
     for block in store.iter_csr_blocks():
         nonneg, is_int, int_vals = check_nonnegative_integers(block.data)
         if not nonneg:
-            return False, False, False
+            return False, False, False, False
+        n_rows = int(block.shape[0])
+        row_depths[row_offset : row_offset + n_rows] = np.asarray(
+            block.sum(axis=1), dtype=np.float64
+        ).reshape(-1)
+        if col_depths is not None:
+            col_depths += np.asarray(block.sum(axis=0), dtype=np.float64).reshape(-1)
         if not is_int:
             all_int = False
         if is_int:
@@ -477,8 +728,11 @@ def _scan_expression_store(store: ChunkedExpressionStore) -> tuple[bool, bool, b
         if is_int and int_vals.size > 0:
             coo = block.tocoo()
             dist.observe(int_vals, library_indices=coo.row.astype(np.int64) + row_offset)
-        row_offset += block.shape[0]
-    return all_nonneg, all_int, (all_int and dist.suspected_transform)
+        row_offset += n_rows
+    const_sum_depths = _depths_are_constant_sum(row_depths, min_median=1_000.0) or (
+        col_depths is not None and _depths_are_constant_sum(col_depths, min_median=1_000.0)
+    )
+    return all_nonneg, all_int, (all_int and dist.suspected_transform), const_sum_depths
 
 
 def _validate_effective_lengths_matrix(path: Path, *, n_obs: int, n_vars: int) -> None:
@@ -548,7 +802,7 @@ def inspect_expression_artifact(
         resolve_h5ad_layer(p, layer) if p.name.lower().endswith(".h5ad") else (layer or "X")
     )
     store = ChunkedExpressionStore(p, layer=selected_layer)
-    all_nonneg, all_int, suspected = _scan_expression_store(store)
+    all_nonneg, all_int, suspected, const_sum_depths = _scan_expression_store(store)
 
     reasons: list[str] = []
     rep_attr = store.matrix_attrs.get("representation")
@@ -575,6 +829,22 @@ def inspect_expression_artifact(
         _validate_effective_lengths_matrix(
             Path(effective_lengths_path), n_obs=store.n_obs, n_vars=store.n_vars
         )
+        if const_sum_depths:
+            return ExpressionInspection(
+                path=str(p),
+                sha256=store.content_sha256(),
+                format=store.format,
+                selected_layer=selected_layer,
+                available_layers=tuple(store.available_layers()),
+                n_obs=store.n_obs,
+                n_vars=store.n_vars,
+                measurement_class="continuous_normalized",
+                count_1_verified=False,
+                suspected_transform=True,
+                requires_effective_lengths=False,
+                requires_ambient_concordance=False,
+                reasons=("constant_sum_normalized_depths", SUSPECTED_TRANSFORM),
+            )
         return ExpressionInspection(
             path=str(p),
             sha256=store.content_sha256(),

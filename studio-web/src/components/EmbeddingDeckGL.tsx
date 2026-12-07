@@ -23,30 +23,47 @@ interface IndexedDatum {
   clusterCode: number;
 }
 
+function clearCanvas2D(canvas: HTMLCanvasElement): void {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const width = canvas.width || 800;
+  const height = canvas.height || 320;
+  ctx.clearRect(0, 0, width, height);
+}
+
 function drawCanvas2D(canvas: HTMLCanvasElement, payload: EmbeddingPayload): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const width = canvas.width || 800;
   const height = canvas.height || 320;
   ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = "#020617";
-  ctx.fillRect(0, 0, width, height);
 
-  const n = payload.x.length;
+  const xArr = Array.isArray(payload.x) ? payload.x : [];
+  const yArr = Array.isArray(payload.y) ? payload.y : [];
+  const clusterCodes = Array.isArray(payload.cluster_codes) ? payload.cluster_codes : [];
+  const n = Math.min(xArr.length, yArr.length);
   if (n === 0) return;
 
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
   let maxY = -Infinity;
+  const validIndices: number[] = [];
   for (let i = 0; i < n; i += 1) {
-    const xv = payload.x[i];
-    const yv = payload.y[i];
+    const xv = xArr[i];
+    const yv = yArr[i];
+    if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
+    validIndices.push(i);
     if (xv < minX) minX = xv;
     if (xv > maxX) maxX = xv;
     if (yv < minY) minY = yv;
     if (yv > maxY) maxY = yv;
   }
+  if (validIndices.length === 0) return;
+
+  ctx.fillStyle = "#020617";
+  ctx.fillRect(0, 0, width, height);
+
   const spanX = Math.max(1e-6, maxX - minX);
   const spanY = Math.max(1e-6, maxY - minY);
   const pad = 16;
@@ -54,8 +71,10 @@ function drawCanvas2D(canvas: HTMLCanvasElement, payload: EmbeddingPayload): voi
   const plotH = Math.max(1, height - 2 * pad);
 
   const buckets = new Map<number, number[]>();
-  for (let i = 0; i < n; i += 1) {
-    const code = (payload.cluster_codes[i] ?? 0) % CLUSTER_COLORS.length;
+  for (const i of validIndices) {
+    const rawCode = clusterCodes[i] ?? 0;
+    const code =
+      ((rawCode % CLUSTER_COLORS.length) + CLUSTER_COLORS.length) % CLUSTER_COLORS.length;
     let arr = buckets.get(code);
     if (!arr) {
       arr = [];
@@ -67,8 +86,8 @@ function drawCanvas2D(canvas: HTMLCanvasElement, payload: EmbeddingPayload): voi
     const [r, g, b] = CLUSTER_COLORS[code] ?? [148, 163, 184];
     ctx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.78)`;
     for (const idx of indices) {
-      const px = pad + ((payload.x[idx] - minX) / spanX) * plotW;
-      const py = height - pad - ((payload.y[idx] - minY) / spanY) * plotH;
+      const px = pad + ((xArr[idx] - minX) / spanX) * plotW;
+      const py = height - pad - ((yArr[idx] - minY) / spanY) * plotH;
       ctx.fillRect(px, py, 2, 2);
     }
   }
@@ -79,11 +98,22 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
   const [rendererMode, setRendererMode] = useState<"webgl2" | "canvas2d">("webgl2");
 
   const { points, viewCenter, initialZoom } = useMemo(() => {
-    if (!payload || payload.x.length === 0) {
-      return { points: [] as IndexedDatum[], viewCenter: [0, 0, 0] as [number, number, number], initialZoom: 4 };
+    if (
+      !payload ||
+      !Array.isArray(payload.x) ||
+      !Array.isArray(payload.y) ||
+      payload.x.length === 0 ||
+      payload.y.length === 0
+    ) {
+      return {
+        points: [] as IndexedDatum[],
+        viewCenter: [0, 0, 0] as [number, number, number],
+        initialZoom: 4,
+      };
     }
-    const n = payload.x.length;
-    const out: IndexedDatum[] = new Array(n);
+    const n = Math.min(payload.x.length, payload.y.length);
+    const clusterCodes = Array.isArray(payload.cluster_codes) ? payload.cluster_codes : [];
+    const out: IndexedDatum[] = [];
     let minX = Infinity;
     let maxX = -Infinity;
     let minY = Infinity;
@@ -91,11 +121,19 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
     for (let i = 0; i < n; i += 1) {
       const xv = payload.x[i];
       const yv = payload.y[i];
+      if (!Number.isFinite(xv) || !Number.isFinite(yv)) continue;
       if (xv < minX) minX = xv;
       if (xv > maxX) maxX = xv;
       if (yv < minY) minY = yv;
       if (yv > maxY) maxY = yv;
-      out[i] = { x: xv, y: yv, clusterCode: payload.cluster_codes[i] ?? 0 };
+      out.push({ x: xv, y: yv, clusterCode: clusterCodes[i] ?? 0 });
+    }
+    if (out.length === 0) {
+      return {
+        points: [] as IndexedDatum[],
+        viewCenter: [0, 0, 0] as [number, number, number],
+        initialZoom: 4,
+      };
     }
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
@@ -105,7 +143,18 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
   }, [payload]);
 
   useEffect(() => {
-    if (!payload || points.length === 0) return;
+    const canvas = canvasRef.current;
+    if (
+      !payload ||
+      !Array.isArray(payload.x) ||
+      !Array.isArray(payload.y) ||
+      points.length === 0
+    ) {
+      if (canvas) {
+        clearCanvas2D(canvas);
+      }
+      return;
+    }
     let deckInstance: { finalize: () => void } | null = null;
     let cancelled = false;
 
@@ -138,7 +187,10 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
             data: points,
             getPosition: (d) => [d.x, d.y],
             getFillColor: (d) =>
-              CLUSTER_COLORS[d.clusterCode % CLUSTER_COLORS.length] ?? [148, 163, 184],
+              CLUSTER_COLORS[
+                ((d.clusterCode % CLUSTER_COLORS.length) + CLUSTER_COLORS.length) %
+                  CLUSTER_COLORS.length
+              ] ?? [148, 163, 184],
             getRadius: 0.04,
             radiusMinPixels: 1.5,
           }),
@@ -158,7 +210,9 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
     };
   }, [payload, points, viewCenter, initialZoom]);
 
-  const pointCount = payload?.returned_rows ?? 0;
+  const pointCount =
+    payload && typeof payload.returned_rows === "number" ? payload.returned_rows : points.length;
+  const clusters = payload && Array.isArray(payload.clusters) ? payload.clusters : [];
 
   return (
     <div className="space-y-2 rounded-lg border border-slate-700 bg-slate-900 p-4">
@@ -167,7 +221,7 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
           {loading
             ? "Loading embedding..."
             : payload
-              ? `Embedding / Spatial Scatter (${pointCount.toLocaleString()} points · ${payload.x_col} vs ${payload.y_col})`
+              ? `Embedding / Spatial Scatter (${pointCount.toLocaleString()} points · ${payload.x_col ?? "x"} vs ${payload.y_col ?? "y"})`
               : "No embedding artifact in session"}
         </span>
         <span data-testid="embedding-renderer">Renderer: {rendererMode}</span>
@@ -177,12 +231,12 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
           {error}
         </p>
       )}
-      {payload && payload.clusters.length > 0 && (
+      {clusters.length > 0 && (
         <div className="flex flex-wrap gap-2 text-[11px] text-slate-300">
-          {payload.clusters.slice(0, 10).map((label, idx) => {
+          {clusters.slice(0, 10).map((label, idx) => {
             const [r, g, b] = CLUSTER_COLORS[idx % CLUSTER_COLORS.length] ?? [148, 163, 184];
             return (
-              <span key={label} className="inline-flex items-center gap-1 rounded bg-slate-950 px-2 py-0.5">
+              <span key={`${label}-${idx}`} className="inline-flex items-center gap-1 rounded bg-slate-950 px-2 py-0.5">
                 <span
                   className="inline-block h-2 w-2 rounded-full"
                   style={{ backgroundColor: `rgb(${r}, ${g}, ${b})` }}

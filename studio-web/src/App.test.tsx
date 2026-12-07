@@ -84,6 +84,71 @@ describe("Companion Research Studio", () => {
     expect(screen.getByText("No embedding artifact in session")).toBeInTheDocument();
   });
 
+  it("clears Canvas2D when payload transitions to null or empty and guards missing arrays", () => {
+    const clearRect = vi.fn();
+    const fillRect = vi.fn();
+    HTMLCanvasElement.prototype.getContext = ((kind: string) =>
+      kind === "2d"
+        ? {
+            clearRect,
+            fillRect,
+            fillStyle: "",
+          }
+        : null) as unknown as typeof HTMLCanvasElement.prototype.getContext;
+
+    const populated: EmbeddingPayload = {
+      ok: true,
+      artifact_id: "art_umap_s1",
+      total_rows: 2,
+      returned_rows: 2,
+      x_col: "umap_1",
+      y_col: "umap_2",
+      color_col: "cluster",
+      clusters: ["T_cell"],
+      x: [0.1, 1.2],
+      y: [-0.4, 0.7],
+      cluster_codes: [0, 0],
+      clinical_release_allowed: false,
+    };
+
+    const { rerender } = render(<EmbeddingDeckGL payload={populated} />);
+    expect(fillRect).toHaveBeenCalled();
+
+    // Switching payload -> null must clear Canvas2D without drawing points
+    clearRect.mockClear();
+    fillRect.mockClear();
+    rerender(<EmbeddingDeckGL payload={null} />);
+    expect(clearRect).toHaveBeenCalledWith(0, 0, 800, 320);
+    expect(fillRect).not.toHaveBeenCalled();
+
+    // Switching back to populated then to empty x: [] must clear Canvas2D
+    rerender(<EmbeddingDeckGL payload={populated} />);
+    clearRect.mockClear();
+    fillRect.mockClear();
+    rerender(
+      <EmbeddingDeckGL
+        payload={{ ...populated, total_rows: 0, returned_rows: 0, x: [], y: [], cluster_codes: [] }}
+      />,
+    );
+    expect(clearRect).toHaveBeenCalledWith(0, 0, 800, 320);
+    expect(fillRect).not.toHaveBeenCalled();
+
+    // Malformed payload with missing x/y/clusters/cluster_codes must not throw and must clear Canvas2D
+    clearRect.mockClear();
+    const malformed = {
+      ok: true,
+      artifact_id: "art_bad",
+      total_rows: 1,
+      returned_rows: 0,
+      x_col: "umap_1",
+      y_col: "umap_2",
+      color_col: null,
+      clinical_release_allowed: false,
+    } as unknown as EmbeddingPayload;
+    expect(() => rerender(<EmbeddingDeckGL payload={malformed} />)).not.toThrow();
+    expect(clearRect).toHaveBeenCalledWith(0, 0, 800, 320);
+  });
+
   it("supports server-backed sorting and pagination callbacks in ResultsTable", () => {
     const onSortChange = vi.fn();
     const onPageChange = vi.fn();

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any, Literal
 
@@ -23,41 +24,67 @@ ClaimType = Literal[
     "null_finding",
 ]
 
+_INVISIBLE_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\u034f\u00ad\ufeff"
+    r"\x00-\x08\x0b\x0c\x0e-\x1f\x7f]"
+)
+_PCT_INVISIBLE_RE = re.compile(
+    r"%(?:25)*(?:0[0-8bce]|1[0-9a-f]|7f|c2%(?:25)*ad|cd%(?:25)*8f|d8%(?:25)*9c"
+    r"|e2%(?:25)*80%(?:25)*(?:8[b-f]|a[a-e])|e2%(?:25)*81%(?:25)*a[0-9]"
+    r"|ef%(?:25)*bb%(?:25)*bf)",
+    re.IGNORECASE,
+)
+
 _ENC_QUOTE = r"(?:['\"]|%(?:25)*(?:22|27))"
 _ENC_WS = r"(?:\s|%(?:25)*20)"
 _ENC_DELIM = r"(?:[:=]|%(?:25)*3[ad])"
 _KEY_SEP = r"(?:[-_\s]|%(?:25)*(?:20|5f))"
-_ENTITY_CORE = rf"(?:mrn|patient|subject|donor|specimen|sample)(?:{_KEY_SEP}+id)?"
-_ENTITY_ID_CORE = rf"(?:mrn|patient|subject|donor|specimen|sample){_KEY_SEP}+id"
-_DOB_CORE = rf"(?:dob|date{_KEY_SEP}+of{_KEY_SEP}+birth)"
+_KEY_SEP_DELIM = r"(?:[-_\s+]|%(?:25)*(?:20|5f))"
+_ENTITY_ROOT = r"(?:mrns?|patients?|subjects?|donors?|specimens?|samples?)"
+_ENTITY_CORE = rf"{_ENTITY_ROOT}(?:{_KEY_SEP_DELIM}+(?:ids?|names?))?"
+_ENTITY_ID_CORE = rf"{_ENTITY_ROOT}{_KEY_SEP}+ids?"
+_ENTITY_NAME_CORE = rf"{_ENTITY_ROOT}{_KEY_SEP_DELIM}+names?"
+_DOB_CORE = rf"(?:dob|date{_KEY_SEP_DELIM}+of{_KEY_SEP_DELIM}+birth)"
+_QUOTED_VAL = r"(?:\"(?:\\[\s\S]|[^\"\\]){1,512}\"|'(?:\\[\s\S]|[^'\\]){1,512}')"
+_YAML_LIST_VAL = r"(?:[ \t]*\r?\n[ \t]*-[ \t]+[^\r\n]+)+"
+_NAME_UNQUOTED_VAL = r"[A-Za-z][A-Za-z0-9_.'-]*(?:[ \t]+[A-Za-z][A-Za-z0-9_.'-]*(?![ \t]*[:=]))*"
 _VAL_ATOM = (
-    r"(?:\"[^\"]{1,256}\"|'[^']{1,256}'"
+    rf"(?:{_QUOTED_VAL}"
     r"|%(?:25)*22(?:(?!%(?:25)*22).){1,256}%(?:25)*22"
     r"|%(?:25)*27(?:(?!%(?:25)*27).){1,256}%(?:25)*27"
     r"|\[[^\]]{1,256}\]"
     r"|\{[^{}]{1,256}\}"
-    r"|(?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2}){2,}|\d)"
+    r"|(?:[A-Za-z0-9_.-]|%[0-9A-Fa-f]{2}|(?<=[A-Za-z0-9])\+(?=[A-Za-z0-9])){2,}|\d)"
 )
 _DOB_VAL = (
-    r"(?:\"[^\"]{1,256}\"|'[^']{1,256}'"
+    rf"(?:{_QUOTED_VAL}"
     r"|%(?:25)*22(?:(?!%(?:25)*22).){1,256}%(?:25)*22"
     r"|%(?:25)*27(?:(?!%(?:25)*27).){1,256}%(?:25)*27"
     r"|\[[^\]]{1,256}\]"
     r"|(?:[A-Za-z0-9_./-]|%[0-9A-Fa-f]{2}){2,})"
 )
 
+_CONTAINER_START_RE = re.compile(
+    rf"(?:{_ENC_QUOTE}(?:{_ENTITY_CORE}|{_DOB_CORE}){_ENC_QUOTE}"
+    rf"|\b(?:{_ENTITY_CORE}|{_DOB_CORE})\b)"
+    rf"{_ENC_WS}*{_ENC_DELIM}{_ENC_WS}*(?=[{{\[])",
+    re.IGNORECASE,
+)
+
 _PII_PATTERN = re.compile(
-    rf"(?:{_ENC_QUOTE}{_ENTITY_CORE}{_ENC_QUOTE}|\b{_ENTITY_CORE}\b)"
-    rf"{_ENC_WS}*{_ENC_DELIM}{_ENC_WS}*{_VAL_ATOM}"
+    rf"(?:{_ENC_QUOTE}{_ENTITY_NAME_CORE}{_ENC_QUOTE}|\b{_ENTITY_NAME_CORE}\b)"
+    rf"{_ENC_WS}*{_ENC_DELIM}(?:{_YAML_LIST_VAL}|{_ENC_WS}*(?:{_QUOTED_VAL}|{_NAME_UNQUOTED_VAL}))"
+    rf"|(?:{_ENC_QUOTE}{_ENTITY_CORE}{_ENC_QUOTE}|\b{_ENTITY_CORE}\b)"
+    rf"{_ENC_WS}*{_ENC_DELIM}(?:{_YAML_LIST_VAL}|{_ENC_WS}*{_VAL_ATOM})"
     rf"|(?:{_ENC_QUOTE}{_ENTITY_ID_CORE}{_ENC_QUOTE}|\b{_ENTITY_ID_CORE}\b)"
     rf"{_ENC_WS}+{_VAL_ATOM}"
-    r"|\bmrn\s+(?:\"[^\"]{1,256}\"|'[^']{1,256}'|[A-Za-z0-9_.-]{2,})"
+    rf"|\bmrn\s+(?:{_QUOTED_VAL}|[A-Za-z0-9_.-]{{2,}})"
     r"|\b(?:patient|subject|donor)\s+"
-    r"(?:\"[^\"]{1,256}\"|'[^']{1,256}'|(?=[A-Za-z0-9_.-]*\d)[A-Za-z0-9_.-]{2,})\b"
-    r"|\b(?:mrn|patient|subject)[-_](?!id\b)[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*\b"
+    rf"(?:{_QUOTED_VAL}|(?=[A-Za-z0-9_.-]*\d)[A-Za-z0-9_.-]{{2,}})\b"
+    r"|\b(?:mrn|patient|subject)[-_](?!ids?\b|names?\b)[A-Za-z0-9]+(?:[-_.][A-Za-z0-9]+)*\b"
     r"|\b(?:mrn|patient|subject)\d+[A-Za-z0-9_.-]*\b"
     rf"|(?:{_ENC_QUOTE}{_DOB_CORE}{_ENC_QUOTE}|\b{_DOB_CORE}\b)"
-    rf"{_ENC_WS}*{_ENC_DELIM}{_ENC_WS}*{_DOB_VAL}"
+    rf"{_ENC_WS}*{_ENC_DELIM}(?:{_YAML_LIST_VAL}|{_ENC_WS}*{_DOB_VAL})"
     rf"|\b{_DOB_CORE}\s+['\"]?"
     r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})['\"]?"
     r"|\bdob[-_:]?\d{4}[-/]\d{2}[-/]\d{2}\b"
@@ -65,6 +92,61 @@ _PII_PATTERN = re.compile(
     r"|[\w.+-]+@[\w-]+\.[\w.-]+",
     re.IGNORECASE,
 )
+
+
+def _normalize_for_pii(text: str) -> str:
+    stripped_pct = _PCT_INVISIBLE_RE.sub("", text)
+    normalized = unicodedata.normalize("NFKC", stripped_pct)
+    return _INVISIBLE_RE.sub("", normalized)
+
+
+def _redact_nested_containers(text: str) -> str:
+    """Redact arbitrarily nested JSON/array values attached to sensitive PII keys."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        match = _CONTAINER_START_RE.search(text, pos)
+        if match is None:
+            out.append(text[pos:])
+            break
+        start, open_idx = match.start(), match.end()
+        if open_idx >= n or text[open_idx] not in "{[":
+            out.append(text[pos : open_idx + 1])
+            pos = open_idx + 1
+            continue
+        depth = 0
+        quote: str | None = None
+        escaped = False
+        scan_limit = min(n, open_idx + 8192)
+        end_idx = -1
+        for i in range(open_idx, scan_limit):
+            ch = text[i]
+            if quote is not None:
+                if escaped:
+                    escaped = False
+                elif ch == "\\":
+                    escaped = True
+                elif ch == quote:
+                    quote = None
+                continue
+            if ch in "\"'":
+                quote = ch
+            elif ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    end_idx = i + 1
+                    break
+        if end_idx != -1:
+            out.append(text[pos:start])
+            out.append("[REDACTED_PII]")
+            pos = end_idx
+        else:
+            out.append(text[pos : open_idx + 1])
+            pos = open_idx + 1
+    return "".join(out)
 
 
 def _finite_float(val: Any) -> float | None:
@@ -79,8 +161,13 @@ def _finite_float(val: Any) -> float | None:
 
 def redact_pii_preserve_genes(text: str, *, private_identifiers: Sequence[str] = ()) -> str:
     """Redact donor/patient PII and private sample IDs while keeping public gene symbols."""
-    cleaned = _PII_PATTERN.sub("[REDACTED_PII]", text)
-    for ident in sorted({str(x) for x in private_identifiers if str(x)}, key=len, reverse=True):
+    normalized = _normalize_for_pii(text)
+    cleaned = _redact_nested_containers(normalized)
+    cleaned = _PII_PATTERN.sub("[REDACTED_PII]", cleaned)
+    norm_idents = {
+        _normalize_for_pii(str(x).strip()) for x in private_identifiers if str(x).strip()
+    }
+    for ident in sorted({i for i in norm_idents if i}, key=len, reverse=True):
         pat = re.escape(ident).replace("_", r"(?:_|%(?:25)*5f)")
         cleaned = re.sub(
             rf"(?<![A-Za-z0-9]){pat}(?![A-Za-z0-9])",
@@ -117,12 +204,20 @@ def validate_claim_scope(
 
 def estimate_storey_pi1(p_values: Sequence[float], *, lam: float = 0.5) -> float:
     """Conservative Storey pi_1 = 1 - min(1, mean(p > lam) / (1 - lam)) on shared features."""
+    if (
+        isinstance(lam, bool)
+        or not isinstance(lam, (int, float))
+        or not math.isfinite(lam)
+        or not (0.0 < float(lam) < 1.0)
+    ):
+        raise ValueError("Storey pi_1 requires finite lam strictly in (0, 1)")
     if not p_values:
         return 0.0
     arr = np.asarray(p_values, dtype=float)
-    if not np.all(np.isfinite(arr)):
-        raise ValueError("Storey pi_1 requires finite p-values")
-    pi0 = min(1.0, float(np.mean(arr > lam)) / (1.0 - lam))
+    if not np.all(np.isfinite(arr)) or np.any((arr < 0.0) | (arr > 1.0)):
+        raise ValueError("Storey pi_1 requires finite p-values in [0, 1]")
+    lam_f = float(lam)
+    pi0 = min(1.0, float(np.mean(arr > lam_f)) / (1.0 - lam_f))
     return max(0.0, 1.0 - pi0)
 
 
@@ -142,11 +237,13 @@ def _has_invalid_explicit_se(row: Mapping[str, Any]) -> bool:
     return (not math.isfinite(se_f)) or se_f <= 0.0
 
 
-def _has_invalid_explicit_p(row: Mapping[str, Any]) -> bool:
+def _has_invalid_explicit_p(row: Mapping[str, Any], q_val: float | None = None) -> bool:
     if "p_value" not in row:
         return False
     p_f = _finite_float(row.get("p_value"))
-    return p_f is None or not (0.0 <= p_f <= 1.0)
+    if p_f is None or not (0.0 <= p_f <= 1.0):
+        return True
+    return q_val is not None and p_f > q_val + 1e-12
 
 
 def _extract_shared_metrics(
@@ -174,12 +271,16 @@ def _extract_shared_metrics(
     for fid in shared_ids:
         qp = _finite_float(prim[fid].get("q_value"))
         qe = _finite_float(ext[fid].get("q_value"))
-        if qp is None or qe is None or not (0.0 <= qp <= 1.0) or not (0.0 <= qe <= 1.0):
+        qp_valid: float | None = qp if (qp is not None and 0.0 <= qp <= 1.0) else None
+        qe_valid: float | None = qe if (qe is not None and 0.0 <= qe <= 1.0) else None
+        if qp_valid is None or qe_valid is None:
             invalid_q = True
         else:
-            prim_q[fid] = qp
-            ext_q[fid] = qe
-        if _has_invalid_explicit_p(prim[fid]) or _has_invalid_explicit_p(ext[fid]):
+            prim_q[fid] = qp_valid
+            ext_q[fid] = qe_valid
+        if _has_invalid_explicit_p(prim[fid], qp_valid) or _has_invalid_explicit_p(
+            ext[fid], qe_valid
+        ):
             invalid_p = True
         ep = _finite_float(prim[fid].get("effect"))
         ee = _finite_float(ext[fid].get("effect"))

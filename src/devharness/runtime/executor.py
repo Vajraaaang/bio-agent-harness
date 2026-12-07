@@ -32,7 +32,11 @@ from devharness.custody.canonical import (
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import WorkspacePolicy
-from devharness.custody.trust import has_valid_dual_approval_pair
+from devharness.custody.trust import (
+    has_valid_dual_approval_pair,
+    load_trust_store,
+    public_key_fingerprint,
+)
 from devharness.runtime.images import load_images_lock
 from devharness.runtime.oci import OciEngine, OciExecutionSpec, OciIsolationError
 
@@ -44,6 +48,9 @@ _MANAGED_STATE_NAMES: frozenset[str] = frozenset(
         ".devharness-trust",
         ".devharness-policy.json",
     }
+)
+_MANAGED_STATE_NAMES_FOLDED: frozenset[str] = frozenset(
+    name.casefold() for name in _MANAGED_STATE_NAMES
 )
 _GUEST_LAUNCH_SRC = Path(__file__).resolve().parent / "guest_launch.py"
 _CURRENT_SESSION_ID: ContextVar[str] = ContextVar("_CURRENT_SESSION_ID", default="_workspace")
@@ -200,6 +207,10 @@ class RuntimeExecutor:
             receipt_body["biological_unit_hashes"] = sorted(
                 {str(x) for x in raw_unit_hashes if str(x)}
             )
+        for sketch_key in ("input_matrix_feature_sketch", "input_matrix_sample_sketch"):
+            raw_sketch = payload.get(sketch_key)
+            if isinstance(raw_sketch, (list, tuple)):
+                receipt_body[sketch_key] = sorted({str(x) for x in raw_sketch if str(x)})
         if bio_count is not None:
             receipt_body["biological_unit_count"] = int(bio_count)
         receipt_sha = sha256_json(receipt_body)
@@ -318,6 +329,13 @@ class RuntimeExecutor:
         plan_sha = sha256_json(body)
         now = utc_now_iso()
         with self.ledger.transaction() as conn:
+            if request.aim_id is not None:
+                aim_row = conn.execute(
+                    "SELECT 1 FROM aims WHERE session_id = ? AND aim_id = ?",
+                    (request.session_id, request.aim_id),
+                ).fetchone()
+                if aim_row is None:
+                    raise ValueError(f"Unknown aim_id for session: {request.aim_id}")
             conn.execute(
                 "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
                 "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
@@ -406,18 +424,52 @@ class RuntimeExecutor:
                 or str(prow["purpose"]) != request.purpose
             ):
                 raise PermissionError("Execution request diverges from frozen plan purpose/regime")
+            if bool(parsed_plan.get("operator_acknowledged_l1", False)) != bool(
+                request.operator_acknowledged_l1
+            ):
+                raise PermissionError(
+                    "Execution request operator_acknowledged_l1 diverges from frozen plan"
+                )
             frozen_params = dict(parsed_plan.get("parameters") or {})
             if request.parameters and request.parameters != frozen_params:
                 raise PermissionError("Frozen plan parameter mutation rejected")
             if request.purpose == "confirmatory":
                 app_rows = conn.execute(
-                    "SELECT role, signer_id, public_key_sha256 FROM approvals "
+                    "SELECT key_id, role, signer_id, public_key_sha256 FROM approvals "
                     "WHERE plan_id = ? AND plan_sha256 = ?",
                     (request.plan_id, stored_sha),
                 ).fetchall()
-                if not has_valid_dual_approval_pair(app_rows):
+                try:
+                    trust_store = load_trust_store(self.workspace, required=False)
+                except (ValueError, ValidationError, OSError) as exc:
+                    raise PermissionError(f"Workspace Ed25519 trust store invalid: {exc}") from exc
+                if trust_store:
+                    active_signers = {
+                        (
+                            signer.key_id,
+                            signer.subject_id,
+                            signer.role,
+                            public_key_fingerprint(signer.public_key_pem),
+                        )
+                        for signer in trust_store.values()
+                    }
+                    active_rows = [
+                        row
+                        for row in app_rows
+                        if (
+                            str(row["key_id"]),
+                            str(row["signer_id"]),
+                            str(row["role"]),
+                            str(row["public_key_sha256"]),
+                        )
+                        in active_signers
+                    ]
+                else:
+                    active_rows = list(app_rows)
+                if not has_valid_dual_approval_pair(active_rows):
                     raise PermissionError(
-                        "Confirmatory execution requires dual verified Ed25519 approvals"
+                        "Confirmatory execution requires dual verified Ed25519 approvals "
+                        "from active trusted signers"
                     )
         return request.plan_id, stored_sha, frozen_params, str(prow["calibration_status"])
 
@@ -583,8 +635,8 @@ class RuntimeExecutor:
                 raise PermissionError(f"Symlink artifact disallowed: {aid}")
 
     def _resolve_workspace_artifact_src(self, rel_path: str, aid: str) -> Path:
-        if not rel_path or not rel_path.strip():
-            raise PermissionError(f"Empty artifact path disallowed: {aid}")
+        if not rel_path or not rel_path.strip() or "\x00" in rel_path:
+            raise PermissionError(f"Empty or invalid artifact path disallowed: {aid}")
         raw = Path(rel_path)
         if ".." in raw.parts:
             raise PermissionError(f"Parent traversal ('..') disallowed in artifact path: {aid}")
@@ -610,7 +662,7 @@ class RuntimeExecutor:
             raise PermissionError(f"Artifact path escapes workspace: {aid}")
         rel = resolved.relative_to(self.workspace)
         self._check_no_symlinks_under(self.workspace, rel.parts, aid)
-        if any(part in _MANAGED_STATE_NAMES for part in rel.parts):
+        if any(part.casefold() in _MANAGED_STATE_NAMES_FOLDED for part in rel.parts):
             raise PermissionError(f"Managed custody or daemon state artifact disallowed: {aid}")
         return resolved
 

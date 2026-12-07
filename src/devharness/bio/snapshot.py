@@ -8,11 +8,23 @@ from typing import Any
 from devharness.custody.canonical import sha256_file, sha256_json
 
 BIO_DIR = Path(__file__).resolve().parent
+# Core statistical & I/O helpers directly imported by calibrated kernels; explicitly excludes
+# calibration.py so updating PINNED_CALIBRATOR_PUBLIC_KEYS does not invalidate snapshot_sha256.
+_CORE_BIO_MODULES: tuple[str, ...] = (
+    "design.py",
+    "measurement.py",
+    "multiplicity.py",
+    "storage.py",
+)
 
 
 def collect_bio_source_snapshot() -> dict[str, Any]:
-    """Hash every live Python kernel module under src/devharness/bio/kernels/ dynamically."""
+    """Hash live bio kernel modules and core statistical helpers dynamically."""
     files: dict[str, str] = {}
+    for rel_name in _CORE_BIO_MODULES:
+        core_path = BIO_DIR / rel_name
+        if core_path.is_file():
+            files[rel_name] = sha256_file(core_path)
     base = BIO_DIR / "kernels"
     if base.exists():
         for path in sorted(base.rglob("*.py")):

@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import datetime
+import decimal
 import hmac
 import io
 import json
@@ -15,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -66,6 +70,143 @@ COOKIE_NAME = "dh_studio_session"
 DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _VALID_CLAIM_TYPES = frozenset(get_args(ClaimType))
+_INVISIBLE_KEY_RE = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\u034f\u00ad\ufeff\x00-\x1f\x7f]"
+)
+_SENSITIVE_FIELD_KEYS = frozenset(
+    {
+        "mrn",
+        "mrnid",
+        "mrns",
+        "patient",
+        "patients",
+        "patientid",
+        "patientids",
+        "patientname",
+        "patientnames",
+        "donor",
+        "donors",
+        "donorid",
+        "donorids",
+        "subject",
+        "subjects",
+        "subjectid",
+        "subjectids",
+        "dob",
+        "dateofbirth",
+        "specimen",
+        "specimens",
+        "specimenid",
+        "specimenids",
+        "sampleid",
+        "sampleids",
+        "biologicalunitid",
+        "biologicalunitids",
+        "ssn",
+        "email",
+        "phone",
+    }
+)
+
+
+def _put_event_nowait(q: asyncio.Queue[dict[str, Any]], evt: dict[str, Any]) -> None:
+    try:
+        q.put_nowait(evt)
+    except asyncio.QueueFull:
+        pass
+
+
+def _is_sensitive_field_key(key: str) -> bool:
+    cleaned = _INVISIBLE_KEY_RE.sub("", unicodedata.normalize("NFKC", key))
+    compact = re.sub(r"[-_\s]+", "", cleaned.strip().casefold())
+    return compact in _SENSITIVE_FIELD_KEYS
+
+
+def _build_numeric_priv_tokens(priv: list[str]) -> frozenset[str]:
+    tokens: set[str] = set()
+    for item in priv:
+        cleaned = _INVISIBLE_KEY_RE.sub("", unicodedata.normalize("NFKC", str(item))).strip()
+        if len(cleaned) < 3:
+            continue
+        tokens.add(cleaned)
+        if cleaned.endswith(".0") and len(cleaned) >= 5 and cleaned[:-2].lstrip("+-").isdigit():
+            tokens.add(cleaned[:-2])
+    return frozenset(tokens)
+
+
+def _matches_private_numeric(val: int | float, priv_tokens: frozenset[str]) -> bool:
+    if not priv_tokens:
+        return False
+    if isinstance(val, int):
+        s = str(val)
+        return len(s) >= 3 and (s in priv_tokens or f"{s}.0" in priv_tokens)
+    if not math.isfinite(val):
+        return False
+    cands = {str(val), f"{val:g}"}
+    if val.is_integer() and abs(val) < 1e18:
+        iv = str(int(val))
+        cands.add(iv)
+        cands.add(f"{iv}.0")
+    return any(len(c) >= 3 and c in priv_tokens for c in cands)
+
+
+def _decode_bytes_json(raw: bytes | bytearray | memoryview) -> str:
+    data = bytes(raw)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "base64:" + base64.b64encode(data).decode("ascii")
+
+
+def _sanitize_temporal_json(val: Any) -> tuple[bool, Any]:
+    if isinstance(val, np.datetime64):
+        ts = pd.Timestamp(val)
+        return True, (None if (ts is pd.NaT or pd.isna(ts)) else ts.isoformat())
+    if isinstance(val, (pd.Timestamp, datetime.datetime, datetime.date, datetime.time)):
+        if isinstance(val, pd.Timestamp) and pd.isna(val):
+            return True, None
+        return True, val.isoformat()
+    if isinstance(val, (pd.Timedelta, datetime.timedelta, np.timedelta64)):
+        return True, (None if pd.isna(val) else str(val))
+    return False, None
+
+
+def _sanitize_scalar_json(val: Any) -> Any:
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    if isinstance(val, str):
+        return val
+    if isinstance(val, (int, np.integer)):
+        return int(val)
+    if isinstance(val, (float, np.floating)):
+        fval = float(val)
+        return fval if math.isfinite(fval) else None
+    if isinstance(val, decimal.Decimal):
+        fval = float(val) if val.is_finite() else math.nan
+        return fval if math.isfinite(fval) else None
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        return _decode_bytes_json(val)
+    is_temp, temp_out = _sanitize_temporal_json(val)
+    if is_temp:
+        return temp_out
+    try:
+        if pd.isna(val):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return str(val)
+
+
+def _sanitize_json_value(val: Any) -> Any:
+    if val is None or val is pd.NA or val is pd.NaT:
+        return None
+    if isinstance(val, np.ndarray):
+        return [_sanitize_json_value(x) for x in val.tolist()]
+    if isinstance(val, (list, tuple, set)):
+        return [_sanitize_json_value(x) for x in val]
+    if isinstance(val, dict):
+        return {str(k): _sanitize_json_value(v) for k, v in val.items()}
+    return _sanitize_scalar_json(val)
 
 
 class _PayloadTooLargeError(Exception):
@@ -152,6 +293,29 @@ class _LoopbackSecurityMiddleware(BaseHTTPMiddleware):
                 return JSONResponse(
                     {"ok": False, "error": "Cross-site request blocked"}, status_code=403
                 )
+            referer = request.headers.get("referer")
+            if origin is None and referer is not None:
+                try:
+                    parsed_ref = urlparse(referer)
+                    _ = parsed_ref.port
+                except ValueError:
+                    return JSONResponse(
+                        {"ok": False, "error": "Malformed Referer rejected"}, status_code=403
+                    )
+                ref_origin = (
+                    f"{parsed_ref.scheme.lower()}://{parsed_ref.netloc.lower()}"
+                    if parsed_ref.scheme and parsed_ref.netloc
+                    else ""
+                )
+                if not loopback_origin(ref_origin):
+                    return JSONResponse(
+                        {"ok": False, "error": "Non-loopback Referer rejected"}, status_code=403
+                    )
+                if parsed_ref.netloc.lower() != netloc:
+                    return JSONResponse(
+                        {"ok": False, "error": "Cross-origin Referer port/host mismatch rejected"},
+                        status_code=403,
+                    )
 
         nonce = secrets.token_urlsafe(18)
         request.state.csp_nonce = nonce
@@ -228,7 +392,10 @@ class StudioRuntime:
         self.session_ttl_seconds = float(session_ttl_seconds)
         self.max_upload_bytes = int(max_upload_bytes)
         self._sessions: dict[str, tuple[float, str]] = {}
-        self._local_events: list[asyncio.Queue[dict[str, Any]]] = []
+        self._events_lock = threading.Lock()
+        self._local_events: list[
+            tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]
+        ] = []
 
         self._close_lock = threading.Lock()
         self._closed_flag = False
@@ -275,15 +442,19 @@ class StudioRuntime:
         self.supervisor.shutdown(wait=True)
 
     def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
-        """Register an async queue for SSE events."""
+        """Register an async queue bound to the active event loop for SSE events."""
+        loop = asyncio.get_running_loop()
         q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=128)
-        self._local_events.append(q)
+        with self._events_lock:
+            self._local_events.append((loop, q))
         return q
 
     def unsubscribe_events(self, q: asyncio.Queue[dict[str, Any]]) -> None:
         """Remove an SSE subscriber queue cleanly."""
-        if q in self._local_events:
-            self._local_events.remove(q)
+        with self._events_lock:
+            self._local_events = [
+                (loop, sub_q) for loop, sub_q in self._local_events if sub_q is not q
+            ]
 
     def issue_bootstrap_code(self, origin: str) -> str:
         """Issue a 30s single-use origin-bound bootstrap handoff code (never in URL #token)."""
@@ -300,14 +471,20 @@ class StudioRuntime:
         raw = request.cookies.get(COOKIE_NAME)
         if not raw:
             return None
-        req_origin = _request_origin(request).lower()
+        try:
+            raw_bytes = raw.encode("utf-8")
+            req_origin_bytes = _request_origin(request).lower().encode("utf-8")
+        except UnicodeEncodeError:
+            return None
         now = time.monotonic()
         matched: str | None = None
         for tok, (exp, bound_origin) in list(self._sessions.items()):
             if exp <= now:
                 self._sessions.pop(tok, None)
                 continue
-            if hmac.compare_digest(raw, tok) and hmac.compare_digest(req_origin, bound_origin):
+            if hmac.compare_digest(raw_bytes, tok.encode("utf-8")) and hmac.compare_digest(
+                req_origin_bytes, bound_origin.encode("utf-8")
+            ):
                 matched = tok
         return matched
 
@@ -315,8 +492,12 @@ class StudioRuntime:
         """Invalidate an active session cookie on /api/logout."""
         if not token:
             return
+        try:
+            token_bytes = token.encode("utf-8")
+        except UnicodeEncodeError:
+            return
         for tok in list(self._sessions):
-            if hmac.compare_digest(token, tok):
+            if hmac.compare_digest(token_bytes, tok.encode("utf-8")):
                 self._sessions.pop(tok, None)
 
     def push_studio_event(self, session_id: str, kind: str, payload: dict[str, Any]) -> None:
@@ -329,11 +510,93 @@ class StudioRuntime:
             "clinical_release_allowed": False,
             "timestamp": utc_now_iso(),
         }
-        for q in list(self._local_events):
-            try:
-                q.put_nowait(evt)
-            except asyncio.QueueFull:
+        with self._events_lock:
+            subscribers = list(self._local_events)
+        for loop, q in subscribers:
+            if loop.is_closed():
                 continue
+            try:
+                loop.call_soon_threadsafe(_put_event_nowait, q, evt)
+            except RuntimeError:
+                continue
+
+    def _validate_session_upload_path(self, raw_value: str, *, session_id: str) -> None:
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return
+        if cleaned.startswith("file://"):
+            cleaned = cleaned[len("file://") :]
+        if "\x00" in cleaned:
+            raise PermissionError("NUL byte disallowed in parameter path")
+        p = Path(cleaned)
+        ws_real = self.workspace.resolve()
+        uploads_real = self.uploads_dir.resolve()
+        uploads_parts_folded = tuple(part.casefold() for part in uploads_real.parts)
+        own_dir = (uploads_real / session_id).resolve()
+        own_parts_exact = own_dir.parts
+
+        candidate = p if p.is_absolute() else (ws_real / p)
+        candidates: list[Path] = [Path(os.path.normpath(str(candidate)))]
+        try:
+            candidates.append(candidate.resolve())
+        except (OSError, ValueError):
+            pass
+
+        for cand in candidates:
+            c_parts = cand.parts
+            c_folded = tuple(part.casefold() for part in c_parts)
+            if (
+                len(c_folded) >= len(uploads_parts_folded)
+                and c_folded[: len(uploads_parts_folded)] == uploads_parts_folded
+            ):
+                if ".." in p.parts:
+                    raise PermissionError(
+                        "Parent directory traversal ('..') is disallowed in upload paths"
+                    )
+                if (
+                    len(c_parts) <= len(own_parts_exact)
+                    or c_parts[: len(own_parts_exact)] != own_parts_exact
+                ):
+                    raise PermissionError(
+                        f"Cross-session upload path access denied for session {session_id!r}"
+                    )
+
+        raw_parts_folded = tuple(part.casefold() for part in p.parts)
+        for idx, part in enumerate(raw_parts_folded):
+            if part == "studio_uploads":
+                if ".." in p.parts:
+                    raise PermissionError(
+                        "Parent directory traversal ('..') is disallowed in upload paths"
+                    )
+                if idx + 2 >= len(p.parts) or p.parts[idx + 1] != session_id:
+                    raise PermissionError(
+                        f"Cross-session upload path access denied for session {session_id!r}"
+                    )
+
+    def _validate_session_upload_params(self, session_id: str, value: Any) -> None:
+        if isinstance(value, str):
+            self._validate_session_upload_path(value, session_id=session_id)
+        elif isinstance(value, dict):
+            for v in value.values():
+                self._validate_session_upload_params(session_id, v)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                self._validate_session_upload_params(session_id, item)
+
+    def _validate_frozen_plan_upload_params(self, session_id: str, plan_id: str) -> None:
+        with self.ledger.transaction() as conn:
+            prow = conn.execute(
+                "SELECT plan_json FROM plans WHERE session_id = ? AND plan_id = ?",
+                (session_id, plan_id),
+            ).fetchone()
+        if prow is None or not prow["plan_json"]:
+            return
+        try:
+            parsed = parse_strict_json(str(prow["plan_json"]))
+        except ValueError:
+            return
+        if isinstance(parsed, dict) and "parameters" in parsed:
+            self._validate_session_upload_params(session_id, parsed["parameters"])
 
 
 def _sanitize_upload_filename(raw_header: str | None) -> str:
@@ -473,9 +736,23 @@ class _StudioHandlers:
             return self._err(401, "UNAUTHORIZED", "Valid studio session cookie required")
         return None
 
+    def _validate_session_id(self, sid: str) -> str:
+        self.rt.ops.validate_identifier(sid, label="session_id")
+        if sid.casefold() == "_workspace":
+            raise PermissionError("Reserved session_id '_workspace' is not accessible")
+        return sid
+
+    def _session_exists(self, sid: str) -> bool:
+        with self.rt.ledger.transaction() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ? AND session_id != '_workspace'",
+                (sid,),
+            ).fetchone()
+        return row is not None
+
     def _resolve_verified(self, sid: str, aid: str) -> tuple[Path, str] | JSONResponse:
         try:
-            self.rt.ops.validate_identifier(sid, label="session_id")
+            self._validate_session_id(sid)
             self.rt.ops.validate_identifier(aid, label="artifact_id")
         except PermissionError as exc:
             return self._err(400, "INVALID_IDENTIFIER", str(exc))
@@ -600,7 +877,7 @@ class _StudioHandlers:
             return self._err(400, "MISSING_SESSION_ID", "session_id required")
         sid = str(data["session_id"])
         try:
-            self.rt.ops.validate_identifier(sid, label="session_id")
+            self._validate_session_id(sid)
         except PermissionError as exc:
             return self._err(400, "INVALID_SESSION_ID", str(exc))
         try:
@@ -619,13 +896,13 @@ class _StudioHandlers:
             return err
         sid = request.path_params["session_id"]
         try:
-            self.rt.ops.validate_identifier(sid, label="session_id")
+            self._validate_session_id(sid)
         except PermissionError as exc:
             return self._err(400, "INVALID_SESSION_ID", str(exc))
         with self.rt.ledger.transaction() as conn:
             srow = conn.execute(
                 "SELECT session_id, title, workspace_mode, revision FROM sessions "
-                "WHERE session_id = ?",
+                "WHERE session_id = ? AND session_id != '_workspace'",
                 (sid,),
             ).fetchone()
             if srow is None:
@@ -694,7 +971,7 @@ class _StudioHandlers:
             return err
         sid = request.path_params["session_id"]
         try:
-            self.rt.ops.validate_identifier(sid, label="session_id")
+            self._validate_session_id(sid)
             data = parse_strict_json(await request.body())
         except (PermissionError, ValueError) as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
@@ -734,7 +1011,7 @@ class _StudioHandlers:
             return err
         sid = request.path_params["session_id"]
         try:
-            self.rt.ops.validate_identifier(sid, label="session_id")
+            self._validate_session_id(sid)
             data = parse_strict_json(await request.body())
         except (PermissionError, ValueError) as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
@@ -744,7 +1021,12 @@ class _StudioHandlers:
         if purpose_raw not in {"exploratory", "confirmatory", "benchmark"}:
             return self._err(400, "INVALID_PURPOSE", "Unsupported plan purpose")
         purpose: Literal["exploratory", "confirmatory", "benchmark"] = purpose_raw  # type: ignore[assignment]
+        raw_params = data.get("parameters") or {}
+        if not isinstance(raw_params, dict):
+            return self._err(400, "INVALID_PARAMETERS", "parameters must be a JSON object")
+        params = dict(raw_params)
         try:
+            self.rt._validate_session_upload_params(sid, params)
             req = ExecutionRequest(
                 session_id=sid,
                 branch_id=str(data.get("branch_id") or f"{sid}:main"),
@@ -754,7 +1036,7 @@ class _StudioHandlers:
                 purpose=purpose,
                 design_regime=str(data.get("design_regime", "two_arm_independent_counts")),
                 operator_acknowledged_l1=bool(data.get("operator_acknowledged_l1", False)),
-                parameters=dict(data.get("parameters") or {}),
+                parameters=params,
             )
             frozen = self.rt.executor.freeze_plan(req)
             with self.rt.ledger.transaction() as conn:
@@ -762,6 +1044,8 @@ class _StudioHandlers:
                     "SELECT revision FROM sessions WHERE session_id = ?", (sid,)
                 ).fetchone()
                 frozen["session_revision"] = int(srow["revision"]) if srow is not None else 1
+        except PermissionError as exc:
+            return self._err(403, "PLAN_DENIED", str(exc))
         except Exception as exc:
             return self._err(400, "PLAN_FREEZE_FAILED", str(exc))
         self.rt.push_studio_event(sid, "plan_frozen", frozen)
@@ -773,7 +1057,7 @@ class _StudioHandlers:
         sid = request.path_params["session_id"]
         aim_id = request.path_params["aim_id"]
         try:
-            self.rt.ops.validate_identifier(sid, label="session_id")
+            self._validate_session_id(sid)
             self.rt.ops.validate_identifier(aim_id, label="aim_id")
             data = parse_strict_json(await request.body())
         except (PermissionError, ValueError) as exc:
@@ -805,7 +1089,7 @@ class _StudioHandlers:
             return err
         sid = request.path_params["session_id"]
         try:
-            self.rt.ops.validate_identifier(sid, label="session_id")
+            self._validate_session_id(sid)
             data = parse_strict_json(await request.body())
         except (PermissionError, ValueError) as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
@@ -826,18 +1110,26 @@ class _StudioHandlers:
             return self._err(
                 400, "INVALID_WAIT_SEC", "wait_sec must be a nonnegative finite number"
             )
+        raw_params = data.get("parameters") or {}
+        if not isinstance(raw_params, dict):
+            return self._err(400, "INVALID_PARAMETERS", "parameters must be a JSON object")
+        params = dict(raw_params)
+        plan_id_val = str(data["plan_id"]) if data.get("plan_id") else None
         try:
+            self.rt._validate_session_upload_params(sid, params)
+            if plan_id_val:
+                self.rt._validate_frozen_plan_upload_params(sid, plan_id_val)
             req = ExecutionRequest(
                 session_id=sid,
                 branch_id=str(data.get("branch_id") or f"{sid}:main"),
                 aim_id=str(data["aim_id"]) if data.get("aim_id") else None,
-                plan_id=str(data["plan_id"]) if data.get("plan_id") else None,
+                plan_id=plan_id_val,
                 execution_lane="tier1_curated",
                 kernel_id=str(data["kernel_id"]),
                 purpose=purpose,
                 design_regime=str(data.get("design_regime", "two_arm_independent_counts")),
                 operator_acknowledged_l1=bool(data.get("operator_acknowledged_l1", False)),
-                parameters=dict(data.get("parameters") or {}),
+                parameters=params,
             )
             job = self.rt.supervisor.submit(req, wait_sec=wait_sec)
         except PermissionError as exc:
@@ -878,19 +1170,79 @@ class _StudioHandlers:
             media_type="application/json",
         )
 
-    def _scrub_value(self, obj: Any, *, priv: list[str]) -> Any:
+    def _redact_sensitive_field_value(self, val: Any, *, priv: list[str]) -> Any:
+        if val is None:
+            return None
+        if isinstance(val, (list, tuple)):
+            return [self._redact_sensitive_field_value(x, priv=priv) for x in val]
+        if isinstance(val, np.ndarray):
+            return [self._redact_sensitive_field_value(x, priv=priv) for x in val.tolist()]
+        if isinstance(val, dict):
+            out: dict[str, Any] = {}
+            for k, v in val.items():
+                ks = str(k)
+                safe_k = (
+                    scrub_sensitive_text(ks, workspace=self.rt.workspace, private_identifiers=priv)
+                    if ks
+                    else ""
+                )
+                out[safe_k] = self._redact_sensitive_field_value(v, priv=priv)
+            return out
+        return "[REDACTED_PII]"
+
+    def _scrub_scalar(self, obj: Any, *, priv: list[str], priv_tokens: frozenset[str]) -> Any:
         if isinstance(obj, str):
-            return scrub_sensitive_text(obj, workspace=self.rt.workspace, private_identifiers=priv)
+            return (
+                scrub_sensitive_text(obj, workspace=self.rt.workspace, private_identifiers=priv)
+                if obj
+                else ""
+            )
+        if isinstance(obj, (bytes, bytearray, memoryview)):
+            decoded = _decode_bytes_json(obj)
+            return (
+                scrub_sensitive_text(decoded, workspace=self.rt.workspace, private_identifiers=priv)
+                if decoded
+                else ""
+            )
+        if isinstance(obj, (int, np.integer)):
+            iv = int(obj)
+            return "[REDACTED_UNIT]" if _matches_private_numeric(iv, priv_tokens) else iv
+        if isinstance(obj, (float, np.floating, decimal.Decimal)):
+            fv = float(obj) if not isinstance(obj, decimal.Decimal) or obj.is_finite() else math.nan
+            if not math.isfinite(fv):
+                return None
+            return "[REDACTED_UNIT]" if _matches_private_numeric(fv, priv_tokens) else fv
+        return sanitize_finite_value(_sanitize_json_value(obj))
+
+    def _scrub_value(
+        self, obj: Any, *, priv: list[str], _priv_tokens: frozenset[str] | None = None
+    ) -> Any:
+        priv_tokens = _build_numeric_priv_tokens(priv) if _priv_tokens is None else _priv_tokens
+        if obj is None or obj is pd.NA or obj is pd.NaT:
+            return None
+        if isinstance(obj, (bool, np.bool_)):
+            return bool(obj)
+        if isinstance(obj, np.ndarray):
+            return [self._scrub_value(x, priv=priv, _priv_tokens=priv_tokens) for x in obj.tolist()]
         if isinstance(obj, (list, tuple)):
-            return [self._scrub_value(x, priv=priv) for x in obj]
+            return [self._scrub_value(x, priv=priv, _priv_tokens=priv_tokens) for x in obj]
         if isinstance(obj, dict):
-            return {
-                scrub_sensitive_text(
-                    str(k), workspace=self.rt.workspace, private_identifiers=priv
-                ): self._scrub_value(v, priv=priv)
-                for k, v in obj.items()
-            }
-        return sanitize_finite_value(obj)
+            out: dict[str, Any] = {}
+            for k, v in obj.items():
+                raw_k = str(k)
+                safe_k = (
+                    scrub_sensitive_text(
+                        raw_k, workspace=self.rt.workspace, private_identifiers=priv
+                    )
+                    if raw_k
+                    else ""
+                )
+                if _is_sensitive_field_key(raw_k):
+                    out[safe_k] = self._redact_sensitive_field_value(v, priv=priv)
+                else:
+                    out[safe_k] = self._scrub_value(v, priv=priv, _priv_tokens=priv_tokens)
+            return out
+        return self._scrub_scalar(obj, priv=priv, priv_tokens=priv_tokens)
 
     async def run_detail(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -898,7 +1250,7 @@ class _StudioHandlers:
         sid = request.path_params["session_id"]
         rid = request.path_params["run_id"]
         try:
-            self.rt.ops.validate_identifier(sid, label="session_id")
+            self._validate_session_id(sid)
             self.rt.ops.validate_identifier(rid, label="run_id")
         except PermissionError as exc:
             return self._err(400, "INVALID_IDENTIFIER", str(exc))
@@ -961,7 +1313,7 @@ class _StudioHandlers:
             return err
         sid = request.path_params["session_id"]
         try:
-            self.rt.ops.validate_identifier(sid, label="session_id")
+            self._validate_session_id(sid)
             data = parse_strict_json(await request.body())
         except (PermissionError, ValueError) as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
@@ -1012,14 +1364,29 @@ class _StudioHandlers:
         self.rt.push_studio_event(sid, "critic_reviewed", report)
         return JSONResponse({"ok": True, "review": report, "clinical_release_allowed": False})
 
-    async def upload_artifact(self, request: Request) -> Response:
-        if (err := self._require_auth(request)) is not None:
-            return err
-        sid = request.path_params["session_id"]
-        try:
-            self.rt.ops.validate_identifier(sid, label="session_id")
-        except PermissionError as exc:
-            return self._err(400, "INVALID_SESSION_ID", str(exc))
+    def _prepare_session_upload_dest(
+        self, sid: str, raw_name: str
+    ) -> tuple[Path, Path, bool] | JSONResponse:
+        uploads_root = self.rt.uploads_dir.resolve()
+        session_dir = self.rt.uploads_dir / sid
+        if session_dir.is_symlink():
+            return self._err(
+                400, "INVALID_UPLOAD_DIR", "Session upload directory cannot be a symlink"
+            )
+        created_session_dir = not session_dir.exists()
+        session_dir.mkdir(mode=0o700, parents=False, exist_ok=True)
+        os.chmod(session_dir, 0o700)
+        session_dir_resolved = session_dir.resolve()
+        if session_dir_resolved.parent != uploads_root:
+            return self._err(
+                400, "INVALID_SESSION_ID", "Session upload directory escapes upload vault"
+            )
+        dest = (session_dir_resolved / f"{uuid.uuid4().hex[:8]}_{raw_name}").resolve()
+        if dest.parent != session_dir_resolved or not dest.is_relative_to(session_dir_resolved):
+            return self._err(400, "INVALID_FILENAME", "Upload path escapes upload vault")
+        return session_dir, dest, created_session_dir
+
+    async def _read_bounded_upload_body(self, request: Request) -> bytes | JSONResponse:
         content_len = request.headers.get("content-length")
         if content_len is not None:
             try:
@@ -1042,22 +1409,42 @@ class _StudioHandlers:
                 chunks.append(chunk)
         except _PayloadTooLargeError:
             return self._err(413, "PAYLOAD_TOO_LARGE", "Upload exceeds size cap")
-
         if total == 0:
             return self._err(400, "EMPTY_UPLOAD", "Uploaded file is empty")
+        return b"".join(chunks)
+
+    async def upload_artifact(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        try:
+            self._validate_session_id(sid)
+        except PermissionError as exc:
+            return self._err(400, "INVALID_SESSION_ID", str(exc))
+        if not self._session_exists(sid):
+            return self._err(404, "NOT_FOUND", "Unknown session")
+        body = await self._read_bounded_upload_body(request)
+        if isinstance(body, JSONResponse):
+            return body
         raw_name = _sanitize_upload_filename(request.headers.get("x-filename"))
-        dest = (self.rt.uploads_dir / f"{uuid.uuid4().hex[:8]}_{raw_name}").resolve()
-        if not dest.is_relative_to(self.rt.uploads_dir.resolve()):
-            return self._err(400, "INVALID_FILENAME", "Upload path escapes upload vault")
+        prep = self._prepare_session_upload_dest(sid, raw_name)
+        if isinstance(prep, JSONResponse):
+            return prep
+        session_dir, dest, created_session_dir = prep
         fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, b"".join(chunks))
+            os.write(fd, body)
         finally:
             os.close(fd)
         try:
-            return self._register_uploaded_file(sid, dest, raw_name, total)
+            return self._register_uploaded_file(sid, dest, raw_name, len(body))
         except Exception as exc:
             dest.unlink(missing_ok=True)
+            if created_session_dir:
+                try:
+                    session_dir.rmdir()
+                except OSError:
+                    pass
             return self._err(400, "UPLOAD_INVALID", str(exc))
 
     def _register_uploaded_file(
@@ -1179,29 +1566,35 @@ class _StudioHandlers:
             df_loaded = read_tabular_file(path)
         except ValueError:
             return self._err(400, "UNSUPPORTED_TABLE", "Artifact is not tabular")
-        table = pa.Table.from_pandas(df_loaded, preserve_index=False)
+        total_rows = int(len(df_loaded))
 
         want_fmt = request.query_params.get("format", "")
         want_arrow = want_fmt == "arrow" or "application/vnd.apache.arrow.stream" in (
             request.headers.get("accept") or ""
         )
         if want_arrow:
+            try:
+                table = pa.Table.from_pandas(df_loaded, preserve_index=False)
+            except (pa.ArrowInvalid, pa.ArrowTypeError, TypeError, ValueError) as exc:
+                return self._err(400, "UNSUPPORTED_TABLE", str(exc))
             buf = io.BytesIO()
             with pa_ipc.new_stream(buf, table.schema) as writer:
                 writer.write_table(table)
             return Response(buf.getvalue(), media_type="application/vnd.apache.arrow.stream")
 
         if want_fmt == "volcano_columns":
-            capped = table.slice(0, 50_000)
+            df_capped = df_loaded.iloc[:50_000]
             cols_out: dict[str, Any] = {
                 "ok": True,
-                "total_rows": table.num_rows,
-                "returned_rows": capped.num_rows,
+                "total_rows": total_rows,
+                "returned_rows": int(len(df_capped)),
                 "clinical_release_allowed": False,
             }
             for cname in ("feature_id", "effect", "p_value", "q_value"):
-                if cname in capped.column_names:
-                    cols_out[cname] = sanitize_finite_value(capped[cname].to_pylist())
+                if cname in df_capped.columns:
+                    cols_out[cname] = sanitize_finite_value(
+                        _sanitize_json_value(df_capped[cname].tolist())
+                    )
             return Response(canonical_json_bytes(cols_out), media_type="application/json")
 
         df_view = df_loaded.copy()
@@ -1213,7 +1606,12 @@ class _StudioHandlers:
         order_by = request.query_params.get("order_by")
         if order_by and order_by in df_view.columns:
             desc = request.query_params.get("desc", "false").lower() == "true"
-            df_view = df_view.sort_values(by=order_by, ascending=not desc, na_position="last")
+            try:
+                df_view = df_view.sort_values(by=order_by, ascending=not desc, na_position="last")
+            except (TypeError, ValueError) as exc:
+                return self._err(
+                    400, "UNSORTABLE_COLUMN", f"Cannot sort by column {order_by!r}: {exc}"
+                )
 
         try:
             offset = max(0, int(request.query_params.get("offset", "0")))
@@ -1221,12 +1619,14 @@ class _StudioHandlers:
         except ValueError:
             return self._err(400, "INVALID_PAGINATION", "offset and limit must be integers")
         raw_rows = df_view.iloc[offset : offset + limit].to_dict(orient="records")
-        sliced_rows = sanitize_finite_records([{str(k): v for k, v in r.items()} for r in raw_rows])
+        sliced_rows = sanitize_finite_records(
+            [{str(k): _sanitize_json_value(v) for k, v in r.items()} for r in raw_rows]
+        )
         return Response(
             canonical_json_bytes(
                 {
                     "ok": True,
-                    "total_rows": table.num_rows,
+                    "total_rows": total_rows,
                     "matched_rows": int(len(df_view)),
                     "offset": offset,
                     "limit": limit,
@@ -1330,7 +1730,7 @@ class _StudioHandlers:
             return err
         sid = request.path_params["session_id"]
         try:
-            self.rt.ops.validate_identifier(sid, label="session_id")
+            self._validate_session_id(sid)
             data = parse_strict_json(await request.body())
         except (PermissionError, ValueError) as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
@@ -1421,7 +1821,7 @@ class _StudioHandlers:
                 dpi=300,
                 verify_data_sha256=True,
             )
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, TypeError) as exc:
             out_path.unlink(missing_ok=True)
             out_path.with_suffix(f".{fmt}.provenance.json").unlink(missing_ok=True)
             return self._err(400, "EXPORT_FAILED", str(exc))
@@ -1457,6 +1857,12 @@ class _StudioHandlers:
         if (err := self._require_auth(request)) is not None:
             return err
         sid = request.path_params["session_id"]
+        try:
+            self._validate_session_id(sid)
+        except PermissionError as exc:
+            return self._err(400, "INVALID_SESSION_ID", str(exc))
+        if not self._session_exists(sid):
+            return self._err(404, "NOT_FOUND", "Unknown session")
         q = self.rt.subscribe_events()
 
         async def _stream() -> AsyncIterator[bytes]:

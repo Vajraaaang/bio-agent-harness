@@ -9,24 +9,17 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from devharness.custody.canonical import canonical_json_str, parse_strict_json, sha256_bytes
-from devharness.custody.ledger import CustodyLedger, append_ledger_event
+from devharness.custody.ledger import (
+    ALLOWED_EPISTEMIC_TRANSITIONS,
+    CustodyLedger,
+    append_ledger_event,
+)
 from devharness.custody.trust import has_valid_dual_approval_pair
 
 EpistemicState = Literal["E0", "E1", "E2", "E3", "E4", "E5", "E6", "E_ABSTAIN"]
 ClaimTier = Literal["none", "L1", "L2", "L3"]
 
 _REVERT_RANK: dict[str, int] = {"E0": 0, "E1": 1, "E2": 2, "E3": 3}
-
-_ALLOWED_TRANSITIONS: dict[str, set[str]] = {
-    "E0": {"E1", "E_ABSTAIN"},
-    "E1": {"E2", "E4", "E5", "E_ABSTAIN"},
-    "E2": {"E3", "E4", "E5", "E_ABSTAIN"},
-    "E3": {"E2", "E4", "E5", "E6", "E_ABSTAIN"},
-    "E4": {"E2", "E3", "E5", "E6", "E_ABSTAIN"},
-    "E5": {"E2", "E3", "E6", "E_ABSTAIN"},
-    "E6": {"E_ABSTAIN"},
-    "E_ABSTAIN": {"E1", "E2"},
-}
 
 
 @dataclass(frozen=True)
@@ -273,7 +266,7 @@ def _verify_transition_from_db(
     review_id: str | None,
     requested_tier: ClaimTier,
 ) -> ClaimTier:
-    if target_state not in _ALLOWED_TRANSITIONS.get(current_state, set()):
+    if target_state not in ALLOWED_EPISTEMIC_TRANSITIONS.get(current_state, frozenset()):
         raise ValueError(f"Illegal epistemic transition {current_state} -> {target_state}")
     if target_state == "E_ABSTAIN":
         return "none"
@@ -367,7 +360,8 @@ def propose_aim(
     return {"aim_id": aim_id, "epistemic_state": "E0", "claim_tier": "none", "revision": rev}
 
 
-def transition_aim(
+def _transition_aim_in_conn(
+    conn: sqlite3.Connection,
     ledger: CustodyLedger,
     *,
     session_id: str,
@@ -380,73 +374,71 @@ def transition_aim(
     outcome: dict[str, Any] | None = None,
     reason: str = "",
 ) -> dict[str, Any]:
-    """Advance an aim strictly via DB-verified epistemic guards."""
-    with ledger.transaction() as conn:
-        row = conn.execute(
-            "SELECT epistemic_state, claim_tier FROM aims WHERE session_id = ? AND aim_id = ?",
+    row = conn.execute(
+        "SELECT epistemic_state, claim_tier FROM aims WHERE session_id = ? AND aim_id = ?",
+        (session_id, aim_id),
+    ).fetchone()
+    if row is None:
+        raise KeyError(f"Unknown aim {aim_id} in session {session_id}")
+    verified_tier = _verify_transition_from_db(
+        conn,
+        session_id=session_id,
+        aim_id=aim_id,
+        current_state=str(row["epistemic_state"]),
+        target_state=target_state,
+        plan_id=plan_id,
+        run_id=run_id,
+        review_id=review_id,
+        requested_tier=requested_tier,
+    )
+    disposition = "abstained" if target_state == "E_ABSTAIN" else "active"
+    if target_state == "E6":
+        disposition = "sealed"
+    outcome_str = canonical_json_str(outcome) if outcome is not None else None
+    staled_review_ids: list[str] = []
+    if target_state == "E_ABSTAIN":
+        rev_rows = conn.execute(
+            "SELECT review_id FROM critic_reviews "
+            "WHERE session_id = ? AND aim_id = ? AND stale = 0 "
+            "ORDER BY review_id ASC",
             (session_id, aim_id),
-        ).fetchone()
-        if row is None:
-            raise KeyError(f"Unknown aim {aim_id} in session {session_id}")
-        verified_tier = _verify_transition_from_db(
-            conn,
-            session_id=session_id,
-            aim_id=aim_id,
-            current_state=str(row["epistemic_state"]),
-            target_state=target_state,
-            plan_id=plan_id,
-            run_id=run_id,
-            review_id=review_id,
-            requested_tier=requested_tier,
-        )
-        disposition = "abstained" if target_state == "E_ABSTAIN" else "active"
-        if target_state == "E6":
-            disposition = "sealed"
-        outcome_str = canonical_json_str(outcome) if outcome is not None else None
-        staled_review_ids: list[str] = []
-        if target_state == "E_ABSTAIN":
-            rev_rows = conn.execute(
-                "SELECT review_id FROM critic_reviews "
-                "WHERE session_id = ? AND aim_id = ? AND stale = 0 "
-                "ORDER BY review_id ASC",
+        ).fetchall()
+        if rev_rows:
+            conn.execute(
+                "UPDATE critic_reviews SET stale = 1 "
+                "WHERE session_id = ? AND aim_id = ? AND stale = 0",
                 (session_id, aim_id),
-            ).fetchall()
-            if rev_rows:
-                conn.execute(
-                    "UPDATE critic_reviews SET stale = 1 "
-                    "WHERE session_id = ? AND aim_id = ? AND stale = 0",
-                    (session_id, aim_id),
-                )
-                staled_review_ids = [str(rr["review_id"]) for rr in rev_rows]
-        rev = ledger.bump_revision(conn, session_id)
-        conn.execute(
-            "UPDATE aims SET epistemic_state = ?, claim_tier = ?, disposition = ?, "
-            "outcome_json = COALESCE(?, outcome_json), updated_revision = ? "
-            "WHERE session_id = ? AND aim_id = ?",
-            (target_state, verified_tier, disposition, outcome_str, rev, session_id, aim_id),
-        )
-        event_payload: dict[str, Any] = {
-            "aim_id": aim_id,
-            "from_state": str(row["epistemic_state"]),
-            "to_state": target_state,
-            "claim_tier": verified_tier,
-            "disposition": disposition,
-            "plan_id": plan_id,
-            "run_id": run_id,
-            "review_id": review_id,
-            "reason": reason,
-            "transition_id": uuid.uuid4().hex,
-        }
-        if outcome_str is not None:
-            event_payload["outcome_sha256"] = sha256_bytes(outcome_str.encode("utf-8"))
-        if staled_review_ids:
-            event_payload["staled_review_ids"] = staled_review_ids
-        ledger.append_event(
-            conn,
-            session_id=session_id,
-            kind="epistemic_transition",
-            payload=event_payload,
-        )
+            )
+            staled_review_ids = [str(rr["review_id"]) for rr in rev_rows]
+    rev = ledger.bump_revision(conn, session_id)
+    conn.execute(
+        "UPDATE aims SET epistemic_state = ?, claim_tier = ?, disposition = ?, "
+        "outcome_json = COALESCE(?, outcome_json), updated_revision = ? "
+        "WHERE session_id = ? AND aim_id = ?",
+        (target_state, verified_tier, disposition, outcome_str, rev, session_id, aim_id),
+    )
+    event_payload: dict[str, Any] = {
+        "aim_id": aim_id,
+        "from_state": str(row["epistemic_state"]),
+        "to_state": target_state,
+        "claim_tier": verified_tier,
+        "disposition": disposition,
+        "plan_id": plan_id,
+        "run_id": run_id,
+        "review_id": review_id,
+        "reason": reason,
+        "transition_id": uuid.uuid4().hex,
+    }
+    if outcome_str is not None:
+        event_payload["outcome_sha256"] = sha256_bytes(outcome_str.encode("utf-8"))
+    if staled_review_ids:
+        event_payload["staled_review_ids"] = staled_review_ids
+    ledger.append_event(
+        conn,
+        session_id=session_id,
+        kind="epistemic_transition",
+        payload=event_payload,
+    )
     return {
         "aim_id": aim_id,
         "epistemic_state": target_state,
@@ -454,6 +446,53 @@ def transition_aim(
         "disposition": disposition,
         "revision": rev,
     }
+
+
+def transition_aim(
+    ledger: CustodyLedger,
+    *,
+    session_id: str,
+    aim_id: str,
+    target_state: EpistemicState,
+    plan_id: str | None = None,
+    run_id: str | None = None,
+    review_id: str | None = None,
+    requested_tier: ClaimTier = "none",
+    outcome: dict[str, Any] | None = None,
+    reason: str = "",
+    conn: sqlite3.Connection | None = None,
+) -> dict[str, Any]:
+    """Advance an aim strictly via DB-verified epistemic guards."""
+    if conn is not None:
+        if not conn.in_transaction:
+            raise RuntimeError("transition_aim with explicit conn requires an active transaction")
+        return _transition_aim_in_conn(
+            conn,
+            ledger,
+            session_id=session_id,
+            aim_id=aim_id,
+            target_state=target_state,
+            plan_id=plan_id,
+            run_id=run_id,
+            review_id=review_id,
+            requested_tier=requested_tier,
+            outcome=outcome,
+            reason=reason,
+        )
+    with ledger.transaction() as tx_conn:
+        return _transition_aim_in_conn(
+            tx_conn,
+            ledger,
+            session_id=session_id,
+            aim_id=aim_id,
+            target_state=target_state,
+            plan_id=plan_id,
+            run_id=run_id,
+            review_id=review_id,
+            requested_tier=requested_tier,
+            outcome=outcome,
+            reason=reason,
+        )
 
 
 def calibrated_abstention(

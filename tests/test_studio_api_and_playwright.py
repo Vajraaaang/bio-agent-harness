@@ -983,6 +983,426 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
             rt.close()
 
 
+def test_studio_stage2_pii_vault_sse_cookie_table_workspace_referer() -> None:
+    """Cover Stage 2 confirmed fixes: P0 #6.1, P1-2, P1 #5.3, P1 #6.4, P2-1, P2-3, P2-4."""
+    import asyncio
+    import json
+    from unittest.mock import patch
+
+    from devharness.runtime.executor import ExecutionResult
+
+    with tempfile.TemporaryDirectory(prefix="dh_st_s2_") as tmpdir:
+        tmp = Path(tmpdir).resolve()
+        rt, ws_str = _seed_studio_workspace(tmp, max_upload_bytes=1024 * 1024)
+        ws = Path(ws_str)
+        try:
+            app = create_studio_app(rt)
+            client = TestClient(app, base_url="http://127.0.0.1:8765")
+            orig_hdr = {"Origin": "http://127.0.0.1:8765"}
+
+            code = rt.issue_bootstrap_code("http://127.0.0.1:8765")
+            r_boot = client.post("/api/bootstrap", json={"code": code}, headers=orig_hdr)
+            assert r_boot.status_code == 200
+            valid_cookie = r_boot.cookies[COOKIE_NAME]
+
+            # 1) P0 #6.1: _scrub_value scrubs registered numeric IDs + sensitive PII keys
+            rt.ledger.add_private_identifiers(["10042", "776655", "99887766", "12"])
+            pii_payload = {
+                "dob": "1980-05-12",
+                "donor_id": 10042,
+                "mrn": 99887766,
+                "patient_id": 776655,
+                "Patient_ID": "PAT_CAPS_991",
+                "MRN": 55443322,
+                "specimen_id": "SPEC_771",
+                "Date-of-Birth": "1979-03-15",
+                "patient_name": "Jane Doe",
+                "donors": ["DNR_X1", 10042],
+                "patient_ids": ["PT_ALPHA1", 776655],
+                "patient": {"a": {"b": {"id": "DEEP_PT_42"}}},
+                "ssn": "123-45-6789",
+                "email": "alice@clinic.org",
+                "phone": "555-0199",
+                "subject_id": "SUBJ_44",
+                "sample_id": "SAMP_88",
+                "unlabeled_int": 99887766,
+                "unlabeled_float": 10042.0,
+                "unlabeled_list": [776655, 42],
+                "feature_id": "TP53",
+                "effect": 1.5,
+                "se": 0.2,
+                "p_value": 0.001,
+                "q_value": 0.004,
+                "status": "estimated",
+                "flag": True,
+                "zero": 0,
+                "short_val": 12,
+                "empty_note": "",
+            }
+            with patch.object(
+                rt.executor,
+                "execute_tier1",
+                return_value=ExecutionResult(
+                    run_id="run_pii_s2",
+                    plan_id="plan_pii_s2",
+                    execution_lane="tier1_curated",
+                    status="completed",
+                    calibration_status="uncalibrated_L1",
+                    evidence_tier="L1",
+                    execution_receipt_sha256="a" * 64,
+                    dag_node_sha256="b" * 64,
+                    payload=pii_payload,
+                ),
+            ):
+                r_pii = client.post(
+                    "/api/sessions/s_studio/runs",
+                    json={"kernel_id": "bulk_de", "purpose": "exploratory", "parameters": {}},
+                    headers=orig_hdr,
+                )
+            assert r_pii.status_code == 200
+            body_pii = r_pii.json()
+            raw_pii = json.dumps(body_pii)
+            for forbidden in (
+                "1980-05-12",
+                "10042",
+                "99887766",
+                "776655",
+                "PAT_CAPS_991",
+                "55443322",
+                "SPEC_771",
+                "1979-03-15",
+                "Jane Doe",
+                "DNR_X1",
+                "PT_ALPHA1",
+                "DEEP_PT_42",
+                "123-45-6789",
+                "alice@clinic.org",
+                "555-0199",
+                "SUBJ_44",
+                "SAMP_88",
+            ):
+                assert forbidden not in raw_pii, f"Leaked PII token: {forbidden}"
+            pl = body_pii["payload"]
+            assert pl["feature_id"] == "TP53"
+            assert pl["effect"] == 1.5
+            assert pl["se"] == 0.2
+            assert pl["p_value"] == 0.001
+            assert pl["q_value"] == 0.004
+            assert pl["status"] == "estimated"
+            assert pl["flag"] is True
+            assert pl["zero"] == 0
+            assert pl["short_val"] == 12
+            assert pl["unlabeled_list"][1] == 42
+            assert pl["empty_note"] == ""
+            assert pl["dob"] == "[REDACTED_PII]"
+            assert pl["donor_id"] == "[REDACTED_PII]"
+            assert pl["mrn"] == "[REDACTED_PII]"
+            assert pl["Patient_ID"] == "[REDACTED_PII]"
+            assert pl["MRN"] == "[REDACTED_PII]"
+            assert pl["specimen_id"] == "[REDACTED_PII]"
+            assert pl["unlabeled_int"] == "[REDACTED_UNIT]"
+            assert pl["unlabeled_float"] == "[REDACTED_UNIT]"
+            assert pl["unlabeled_list"][0] == "[REDACTED_UNIT]"
+
+            # 2) P1-2: Per-session upload vault isolation (0o700 dir, cross-session blocked)
+            assert (
+                client.post(
+                    "/api/sessions", json={"session_id": "s_a", "title": "A"}, headers=orig_hdr
+                ).status_code
+                == 200
+            )
+            assert (
+                client.post(
+                    "/api/sessions", json={"session_id": "s_b", "title": "B"}, headers=orig_hdr
+                ).status_code
+                == 200
+            )
+            counts_csv = b"feature_id,S1,S2,S3,S4\nG1,10,12,25,28\nG2,15,18,5,4\n"
+            r_up_a = client.post(
+                "/api/sessions/s_a/upload",
+                content=counts_csv,
+                headers={**orig_hdr, "x-filename": "secret_counts_a.csv"},
+            )
+            assert r_up_a.status_code == 200
+            rel_a = r_up_a.json()["relative_path"]
+            assert rel_a.startswith(".devharness-daemon/studio_uploads/s_a/")
+            assert stat.S_IMODE((rt.uploads_dir / "s_a").stat().st_mode) == 0o700
+            assert stat.S_IMODE((ws / rel_a).stat().st_mode) == 0o600
+
+            # Same-session kernel run succeeds on own upload
+            r_own = client.post(
+                "/api/sessions/s_a/runs",
+                json={
+                    "kernel_id": "matrix_audit",
+                    "purpose": "exploratory",
+                    "parameters": {"expression": rel_a},
+                },
+                headers=orig_hdr,
+            )
+            assert r_own.status_code == 200 and r_own.json()["status"] == "completed"
+
+            # Cross-session s_b attempts (relative, uppercase APFS, traversal, absolute) -> 403
+            rel_name_a = Path(rel_a).name
+            for bad_path in (
+                rel_a,
+                f".DEVHARNESS-DAEMON/STUDIO_UPLOADS/s_a/{rel_name_a}",
+                f".devharness-daemon/studio_uploads/s_b/../s_a/{rel_name_a}",
+                str(ws / rel_a),
+            ):
+                r_xrun = client.post(
+                    "/api/sessions/s_b/runs",
+                    json={
+                        "kernel_id": "matrix_audit",
+                        "purpose": "exploratory",
+                        "parameters": {"expression": bad_path},
+                    },
+                    headers=orig_hdr,
+                )
+                assert r_xrun.status_code == 403, (bad_path, r_xrun.status_code, r_xrun.text)
+                r_xplan = client.post(
+                    "/api/sessions/s_b/plans",
+                    json={
+                        "kernel_id": "matrix_audit",
+                        "purpose": "exploratory",
+                        "parameters": {"expression": bad_path},
+                    },
+                    headers=orig_hdr,
+                )
+                assert r_xplan.status_code == 403, (bad_path, r_xplan.status_code, r_xplan.text)
+
+            # 3) P1 #5.3: Thread-safe SSE relay under debug=True + immediate delivery (zero stall)
+            async def _verify_sse_thread_safety() -> None:
+                q = rt.subscribe_events()
+                try:
+                    t_start = time.monotonic()
+
+                    def _bg_push() -> None:
+                        time.sleep(0.05)
+                        rt.push_studio_event("s_a", "bg_ping", {"ok": True})
+
+                    th = threading.Thread(target=_bg_push, daemon=True)
+                    th.start()
+                    evt = await asyncio.wait_for(q.get(), timeout=1.0)
+                    elapsed = time.monotonic() - t_start
+                    th.join(timeout=1.0)
+                    assert evt["kind"] == "bg_ping"
+                    assert elapsed < 0.6, f"SSE event stalled: {elapsed:.3f}s"
+
+                    # Also verify real supervisor -> dh-studio-sse-relay delivery under debug=True
+                    from devharness.custody.canonical import utc_now_iso
+                    from devharness.runtime.supervisor import SupervisorEvent
+
+                    t_sup = time.monotonic()
+                    rt._sup_queue.put_nowait(
+                        SupervisorEvent(
+                            event_id="ev-debug-1",
+                            job_id="job-debug-1",
+                            session_id="s_a",
+                            status="completed",
+                            step="finished",
+                            timestamp=utc_now_iso(),
+                        )
+                    )
+                    relayed = await asyncio.wait_for(q.get(), timeout=1.5)
+                    sup_elapsed = time.monotonic() - t_sup
+                    assert relayed["kind"] == "job_status"
+                    assert relayed["payload"]["job_id"] == "job-debug-1"
+                    assert sup_elapsed < 1.0, f"Supervisor relay stalled: {sup_elapsed:.3f}s"
+                    assert rt._relay_thread.is_alive()
+                finally:
+                    rt.unsubscribe_events(q)
+
+            asyncio.run(_verify_sse_thread_safety(), debug=True)
+
+            # Closed loop must not raise RuntimeError on subsequent push_studio_event
+            closed_loop = asyncio.new_event_loop()
+            closed_q: asyncio.Queue[dict[str, object]] = asyncio.Queue(maxsize=4)
+            with rt._events_lock:
+                rt._local_events.append((closed_loop, closed_q))
+            closed_loop.close()
+            try:
+                rt.push_studio_event("s_a", "after_close", {"x": 1})
+            finally:
+                rt.unsubscribe_events(closed_q)
+
+            # 4) P1 #6.4: Non-ASCII cookie (caf\xe9) -> clean 401/200, never HTTP 500
+            from collections.abc import MutableMapping
+            from typing import Any
+
+            async def _raw_asgi_call(
+                method: str, path: str, cookie_bytes: bytes
+            ) -> tuple[int, bytes]:
+                status_out = 0
+                body_chunks: list[bytes] = []
+                scope: MutableMapping[str, Any] = {
+                    "type": "http",
+                    "asgi": {"version": "3.0"},
+                    "http_version": "1.1",
+                    "method": method,
+                    "scheme": "http",
+                    "path": path,
+                    "raw_path": path.encode("ascii"),
+                    "query_string": b"",
+                    "headers": [
+                        (b"host", b"127.0.0.1:8765"),
+                        (b"origin", b"http://127.0.0.1:8765"),
+                        (b"cookie", cookie_bytes),
+                    ],
+                    "client": ("127.0.0.1", 54321),
+                    "server": ("127.0.0.1", 8765),
+                }
+
+                async def _receive() -> MutableMapping[str, Any]:
+                    return {"type": "http.request", "body": b"", "more_body": False}
+
+                async def _send(msg: MutableMapping[str, Any]) -> None:
+                    nonlocal status_out
+                    if msg["type"] == "http.response.start":
+                        status_out = int(str(msg["status"]))
+                    elif msg["type"] == "http.response.body":
+                        chunk = msg.get("body", b"")
+                        if isinstance(chunk, bytes):
+                            body_chunks.append(chunk)
+
+                await app(scope, _receive, _send)
+                return status_out, b"".join(body_chunks)
+
+            non_ascii_cookie = f"{COOKIE_NAME}=caf".encode("ascii") + b"\xe9"
+            st_ws, _ = asyncio.run(_raw_asgi_call("GET", "/api/workspace", non_ascii_cookie))
+            assert st_ws == 401
+            st_h, body_h = asyncio.run(_raw_asgi_call("GET", "/api/health", non_ascii_cookie))
+            assert st_h == 200 and json.loads(body_h)["authenticated"] is False
+            st_lo, _ = asyncio.run(_raw_asgi_call("POST", "/api/logout", non_ascii_cookie))
+            assert st_lo == 200
+            # Existing valid cookie must remain active
+            st_ok, _ = asyncio.run(
+                _raw_asgi_call("GET", "/api/workspace", f"{COOKIE_NAME}={valid_cookie}".encode())
+            )
+            assert st_ok == 200
+
+            # 5) P2-1: /table with ndarray/list, Timestamp/NaT, bytes + /export non-numeric heatmap
+            pq_complex = tmp / "complex.parquet"
+            pd.DataFrame(
+                {
+                    "feature_id": [b"G1", b"G2"],
+                    "effect": [1.2, -0.8],
+                    "p_value": [0.01, 0.2],
+                    "q_value": [0.02, 0.4],
+                    "tags": [["a", "b"], ["c", "d"]],
+                    "ts": [pd.Timestamp("2025-06-01T12:00:00Z"), pd.NaT],
+                    "raw_bin": [b"\xff\xfe", b"hello"],
+                }
+            ).to_parquet(pq_complex, index=False)
+            r_pq_up = client.post(
+                "/api/sessions/s_a/upload",
+                content=pq_complex.read_bytes(),
+                headers={**orig_hdr, "x-filename": "complex.parquet"},
+            )
+            assert r_pq_up.status_code == 200
+            pq_aid = r_pq_up.json()["artifact_id"]
+
+            r_tbl = client.get(f"/api/sessions/s_a/table/{pq_aid}")
+            assert r_tbl.status_code == 200
+            rows = r_tbl.json()["rows"]
+            assert len(rows) == 2
+            assert rows[0]["feature_id"] == "G1"
+            assert rows[0]["tags"] == ["a", "b"]
+            assert rows[0]["ts"].startswith("2025-06-01T12:00:00")
+            assert rows[1]["ts"] is None
+            assert rows[0]["raw_bin"].startswith("base64:")
+            assert rows[1]["raw_bin"] == "hello"
+
+            r_volc = client.get(f"/api/sessions/s_a/table/{pq_aid}?format=volcano_columns")
+            assert r_volc.status_code == 200
+            assert r_volc.json()["feature_id"] == ["G1", "G2"]
+
+            r_arr = client.get(f"/api/sessions/s_a/table/{pq_aid}?format=arrow")
+            assert r_arr.status_code == 200
+
+            r_sort_bad = client.get(f"/api/sessions/s_a/table/{pq_aid}?order_by=tags")
+            assert r_sort_bad.status_code == 400
+            assert r_sort_bad.json()["error_code"] == "UNSORTABLE_COLUMN"
+
+            r_hm_up = client.post(
+                "/api/sessions/s_a/upload",
+                content=b"feature_id,group,value\nG1,A,not_numeric\nG2,B,still_text\n",
+                headers={**orig_hdr, "x-filename": "bad_heatmap.csv"},
+            )
+            assert r_hm_up.status_code == 200
+            r_hm_exp = client.post(
+                "/api/sessions/s_a/export",
+                json={
+                    "artifact_id": r_hm_up.json()["artifact_id"],
+                    "format": "svg",
+                    "chart_type": "heatmap",
+                },
+                headers=orig_hdr,
+            )
+            assert r_hm_exp.status_code == 400
+            assert r_hm_exp.json()["error_code"] == "EXPORT_FAILED"
+
+            # 6) P2-3: _workspace blocked everywhere & /events validates sid + checks existence
+            assert client.get("/api/sessions/_workspace").status_code == 400
+            assert client.get("/api/sessions/_WORKSPACE").status_code == 400
+            assert client.get("/api/sessions/_workspace/events").status_code == 400
+            assert (
+                client.post(
+                    "/api/sessions/_workspace/upload",
+                    content=b"a,b\n1,2\n",
+                    headers={**orig_hdr, "x-filename": "w.csv"},
+                ).status_code
+                == 400
+            )
+            assert (
+                client.post(
+                    "/api/sessions", json={"session_id": "_workspace"}, headers=orig_hdr
+                ).status_code
+                == 400
+            )
+            assert (
+                client.post(
+                    "/api/sessions/_workspace/runs",
+                    json={"kernel_id": "bulk_de", "purpose": "exploratory", "parameters": {}},
+                    headers=orig_hdr,
+                ).status_code
+                == 400
+            )
+            assert client.get("/api/sessions/bad%20sid!!/events").status_code == 400
+            assert client.get("/api/sessions/nonexistent_sid/events").status_code == 404
+            assert (
+                client.post(
+                    "/api/sessions/nonexistent_sid/upload",
+                    content=b"a,b\n1,2\n",
+                    headers={**orig_hdr, "x-filename": "x.csv"},
+                ).status_code
+                == 404
+            )
+
+            # 7) P2-4: Referer fallback check on mutating requests when Origin/Sec-Fetch-Site absent
+            for bad_ref in (
+                "https://evil.example/csrf",
+                "http://127.0.0.1:3000/page",
+                "http://localhost:8765/page",
+                "https://127.0.0.1:8765/page",
+                "",
+            ):
+                r_ref = client.post(
+                    "/api/sessions",
+                    json={"session_id": "s_ref_blocked"},
+                    headers={"Referer": bad_ref},
+                )
+                assert r_ref.status_code == 403, (bad_ref, r_ref.status_code)
+
+            r_ref_ok = client.post(
+                "/api/sessions",
+                json={"session_id": "s_ref_ok", "title": "Ref OK"},
+                headers={"Referer": "http://127.0.0.1:8765/dashboard"},
+            )
+            assert r_ref_ok.status_code == 200
+        finally:
+            rt.close()
+
+
 @pytest.mark.browser
 def test_studio_playwright_live_e2e_zero_console_errors() -> None:
     import json

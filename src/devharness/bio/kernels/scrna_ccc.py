@@ -9,11 +9,130 @@ from typing import Any, Literal
 
 import numpy as np
 from scipy import sparse
+from scipy.stats import t as t_dist
 
 from devharness.bio.design import extract_biological_units
 from devharness.bio.measurement import inspect_expression_artifact
 from devharness.bio.multiplicity import adjust_probabilities
 from devharness.bio.storage import ChunkedExpressionStore
+
+
+def _donor_lr_score(lig_val: float, rec_val: float) -> float | None:
+    """Compute geometric mean LR score only when both ligand and receptor means are finite."""
+    if not (math.isfinite(lig_val) and math.isfinite(rec_val)):
+        return None
+    return math.sqrt(max(0.0, lig_val) * max(0.0, rec_val))
+
+
+def _safe_welch_p(a: Sequence[float], b: Sequence[float]) -> float | None:
+    arr_a = np.asarray(a, dtype=float)
+    arr_b = np.asarray(b, dtype=float)
+    n_a, n_b = int(arr_a.size), int(arr_b.size)
+    if n_a < 2 or n_b < 2:
+        return None
+    mean_a = float(np.mean(arr_a))
+    mean_b = float(np.mean(arr_b))
+    var_a = float(np.sum((arr_a - mean_a) ** 2)) / float(n_a - 1)
+    var_b = float(np.sum((arr_b - mean_b) ** 2)) / float(n_b - 1)
+    tol = 1e-24 * max(1.0, mean_a * mean_a + mean_b * mean_b)
+    if var_a <= tol:
+        var_a = 0.0
+    if var_b <= tol:
+        var_b = 0.0
+    vn_a = var_a / float(n_a)
+    vn_b = var_b / float(n_b)
+    se_sq = vn_a + vn_b
+    if se_sq <= 0.0 or not math.isfinite(se_sq):
+        return None
+    denom = (vn_a * vn_a) / float(n_a - 1) + (vn_b * vn_b) / float(n_b - 1)
+    if denom <= 0.0 or not math.isfinite(denom):
+        return None
+    df = (se_sq * se_sq) / denom
+    if df <= 0.0 or not math.isfinite(df):
+        return None
+    p_val = float(2.0 * t_dist.sf(abs(mean_a - mean_b) / math.sqrt(se_sq), df=df))
+    return float(min(1.0, max(0.0, p_val))) if math.isfinite(p_val) else None
+
+
+def _collect_finite_lr_scores(
+    donors: Sequence[str],
+    means: dict[tuple[str, str], np.ndarray],
+    sender: str,
+    receiver: str,
+    li: int,
+    ri: int,
+) -> list[float]:
+    scores: list[float] = []
+    for d in donors:
+        sc = _donor_lr_score(float(means[(d, sender)][li]), float(means[(d, receiver)][ri]))
+        if sc is not None:
+            scores.append(sc)
+    return scores
+
+
+def _score_ccc_interactions(
+    lr_pairs: Sequence[tuple[str, str]],
+    rel_pos: dict[str, int],
+    cell_types: Sequence[str],
+    donors_num: Sequence[str],
+    donors_den: Sequence[str],
+    means: dict[tuple[str, str], np.ndarray],
+    pcts: dict[tuple[str, str], np.ndarray],
+    min_pct_expressed: float,
+) -> tuple[list[dict[str, Any]], list[float | None]]:
+    rows: list[dict[str, Any]] = []
+    p_vals: list[float | None] = []
+    for lig, rec in lr_pairs:
+        if lig not in rel_pos or rec not in rel_pos:
+            continue
+        li, ri = rel_pos[lig], rel_pos[rec]
+        for sender in cell_types:
+            for receiver in cell_types:
+                num_pairs = [
+                    d for d in donors_num if (d, sender) in means and (d, receiver) in means
+                ]
+                den_pairs = [
+                    d for d in donors_den if (d, sender) in means and (d, receiver) in means
+                ]
+                if len(num_pairs) < 2 or len(den_pairs) < 2:
+                    continue
+                lig_pct_ok = (
+                    max(
+                        float(np.mean([pcts[(d, sender)][li] for d in num_pairs])),
+                        float(np.mean([pcts[(d, sender)][li] for d in den_pairs])),
+                    )
+                    >= min_pct_expressed
+                )
+                rec_pct_ok = (
+                    max(
+                        float(np.mean([pcts[(d, receiver)][ri] for d in num_pairs])),
+                        float(np.mean([pcts[(d, receiver)][ri] for d in den_pairs])),
+                    )
+                    >= min_pct_expressed
+                )
+                if not (lig_pct_ok and rec_pct_ok):
+                    continue
+                num_scores = _collect_finite_lr_scores(num_pairs, means, sender, receiver, li, ri)
+                den_scores = _collect_finite_lr_scores(den_pairs, means, sender, receiver, li, ri)
+                if len(num_scores) < 2 or len(den_scores) < 2:
+                    continue
+                eff = float(np.mean(num_scores) - np.mean(den_scores))
+                p_val = _safe_welch_p(num_scores, den_scores)
+                rows.append(
+                    {
+                        "ligand": lig,
+                        "receptor": rec,
+                        "sender": sender,
+                        "receiver": receiver,
+                        "status": "estimated" if p_val is not None else "failed",
+                        "effect": eff if p_val is not None else None,
+                        "direction": ("up" if eff >= 0 else "down") if p_val is not None else None,
+                        "p_value": p_val,
+                        "q_value": None,
+                    }
+                )
+                p_vals.append(p_val)
+    return rows, p_vals
 
 
 def normalize_library_size_log1p(
@@ -112,72 +231,9 @@ def run_scrna_ccc(
     if min(len(donors_num), len(donors_den)) < 2:
         raise ValueError("CCC contrast requires >= 2 biological units per arm")
 
-    from scipy.stats import ttest_ind
-
-    rows: list[dict[str, Any]] = []
-    p_vals: list[float | None] = []
-    for lig, rec in lr_pairs:
-        if lig not in rel_pos or rec not in rel_pos:
-            continue
-        li, ri = rel_pos[lig], rel_pos[rec]
-        for sender in cell_types:
-            for receiver in cell_types:
-                num_pairs = [
-                    d for d in donors_num if (d, sender) in means and (d, receiver) in means
-                ]
-                den_pairs = [
-                    d for d in donors_den if (d, sender) in means and (d, receiver) in means
-                ]
-                if len(num_pairs) < 2 or len(den_pairs) < 2:
-                    continue
-                all_pairs = num_pairs + den_pairs
-                lig_pct_ok = (
-                    max(
-                        float(np.mean([pcts[(d, sender)][li] for d in num_pairs])),
-                        float(np.mean([pcts[(d, sender)][li] for d in den_pairs])),
-                    )
-                    >= min_pct_expressed
-                )
-                rec_pct_ok = (
-                    max(
-                        float(np.mean([pcts[(d, receiver)][ri] for d in num_pairs])),
-                        float(np.mean([pcts[(d, receiver)][ri] for d in den_pairs])),
-                    )
-                    >= min_pct_expressed
-                )
-                if not (lig_pct_ok and rec_pct_ok):
-                    continue
-                _ = all_pairs
-                num_scores = [
-                    math.sqrt(
-                        max(0.0, float(means[(d, sender)][li]))
-                        * max(0.0, float(means[(d, receiver)][ri]))
-                    )
-                    for d in num_pairs
-                ]
-                den_scores = [
-                    math.sqrt(
-                        max(0.0, float(means[(d, sender)][li]))
-                        * max(0.0, float(means[(d, receiver)][ri]))
-                    )
-                    for d in den_pairs
-                ]
-                eff = float(np.mean(num_scores) - np.mean(den_scores))
-                _, p = ttest_ind(num_scores, den_scores, equal_var=False)
-                p_val = float(p) if np.isfinite(p) else None
-                rows.append(
-                    {
-                        "ligand": lig,
-                        "receptor": rec,
-                        "sender": sender,
-                        "receiver": receiver,
-                        "effect": eff,
-                        "direction": "up" if eff >= 0 else "down",
-                        "p_value": p_val,
-                        "q_value": None,
-                    }
-                )
-                p_vals.append(p_val)
+    rows, p_vals = _score_ccc_interactions(
+        lr_pairs, rel_pos, cell_types, donors_num, donors_den, means, pcts, min_pct_expressed
+    )
     q_vals = adjust_probabilities(p_vals, method="BH")
     for r, q in zip(rows, q_vals, strict=True):
         r["q_value"] = q

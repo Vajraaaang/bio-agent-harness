@@ -29,7 +29,9 @@ def _estimate_mom_dispersions(
     """Design-conditioned residual Pearson MoM dispersions with empirical-Bayes shrinkage."""
     n_genes, n_samples = counts.shape
     n_params = design_mat.shape[1]
-    df_resid = max(1, n_samples - n_params)
+    df_resid = n_samples - n_params
+    if df_resid <= 0:
+        raise ValueError("Negative-binomial dispersion estimation requires positive residual df")
     # Initial Poisson-regime IRLS pass gives design-adjusted mu without arm-pooling inflation.
     init_fit = fit_statsmodels_nb(design, counts, np.full(n_genes, 1e-3), offset)
     off_2d = offset if offset.ndim == 2 else offset[None, :]
@@ -146,6 +148,9 @@ def _nb_de_matrix(
 ) -> dict[str, Any]:
     design_mat = np.asarray(design_df, dtype=float)
     require_design_condition(design_mat)
+    df_resid = int(design_mat.shape[0] - design_mat.shape[1])
+    if df_resid <= 0:
+        raise ValueError("Negative-binomial DE requires positive residual degrees of freedom")
     cols = list(design_df.columns)
     target_idx = cols.index(target_col)
     contrast = np.zeros(len(cols), dtype=float)

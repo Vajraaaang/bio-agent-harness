@@ -2740,11 +2740,13 @@ def _approve_and_run_confirmatory_mcp(
     sr: TrustedSigner,
     priv_r: str,
     parent_artifact_ids: list[str] | None = None,
+    kernel_id: str = "bulk_de",
+    design_regime: str = "two_arm_independent_counts",
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     propose_args: dict[str, Any] = {
         "session_id": session_id,
         "aim_id": aim_id,
-        "kind": "bulk_de",
+        "kind": kernel_id,
         "question": f"Q {aim_id}",
         "estimand": "log2FC",
         "claim_type": "differential_expression",
@@ -2764,9 +2766,9 @@ def _approve_and_run_confirmatory_mcp(
             {
                 "session_id": session_id,
                 "aim_id": aim_id,
-                "kernel_id": "bulk_de",
+                "kernel_id": kernel_id,
                 "purpose": "confirmatory",
-                "design_regime": "two_arm_independent_counts",
+                "design_regime": design_regime,
                 "parameters": params,
             },
         )[0].text  # type: ignore[union-attr]
@@ -2808,9 +2810,9 @@ def _approve_and_run_confirmatory_mcp(
                 "session_id": session_id,
                 "aim_id": aim_id,
                 "plan_id": frozen["plan_id"],
-                "kernel_id": "bulk_de",
+                "kernel_id": kernel_id,
                 "purpose": "confirmatory",
-                "design_regime": "two_arm_independent_counts",
+                "design_regime": design_regime,
                 "parameters": params,
             },
         )[0].text  # type: ignore[union-attr]
@@ -3718,6 +3720,752 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
             )
             assert isinstance(e6_ok, dict) and e6_ok["ok"] is True
             assert e6_ok["epistemic_state"] == "E6" and e6_ok["claim_tier"] == "L3"
+            assert ctrl.ledger.verify_chain()[0] is True
+        finally:
+            ctrl.close()
+
+
+def _write_bulk_pair_for_stage2(
+    data_dir: Path,
+    stem: str,
+    mat: np.ndarray,
+    samples: list[str],
+    genes: list[str],
+    donors: list[str],
+    arms: list[str],
+    batches: list[str],
+) -> tuple[str, str]:
+    df = pd.DataFrame(mat, columns=samples)
+    df.insert(0, "feature_id", genes)
+    df.to_csv(data_dir / f"{stem}.csv", index=False)
+    pd.DataFrame({"donor_id": donors, "arm": arms, "batch": batches}).to_csv(
+        data_dir / f"{stem}_meta.csv", index=False
+    )
+    return f"data/{stem}.csv", f"data/{stem}_meta.csv"
+
+
+def _seed_scrna_h5ad_with_pseudobulk(
+    data_dir: Path,
+    *,
+    stem: str,
+    donor_prefix: str,
+    seed: int,
+    n_genes: int = 80,
+    n_donors: int = 12,
+    cells_per_donor: int = 20,
+) -> tuple[str, np.ndarray, list[str], list[str], list[str]]:
+    rng = np.random.default_rng(seed)
+    base_mu = rng.uniform(1.5, 8.0, size=n_genes)
+    rows: list[np.ndarray] = []
+    obs_donors: list[str] = []
+    obs_arms: list[str] = []
+    donors = [f"{donor_prefix}{i:02d}" for i in range(n_donors)]
+    arms = ["ctrl"] * (n_donors // 2) + ["stim"] * (n_donors // 2)
+    pb_mat = np.zeros((n_genes, n_donors), dtype=np.int64)
+    for d_idx, (donor, arm) in enumerate(zip(donors, arms, strict=True)):
+        mu = base_mu.copy()
+        if arm == "stim":
+            mu[:15] *= 3.5
+            mu[15:30] *= 0.3
+        cell_mat = rng.negative_binomial(4.0, 4.0 / (4.0 + mu), size=(cells_per_donor, n_genes))
+        rows.append(cell_mat.astype(np.int32))
+        obs_donors.extend([donor] * cells_per_donor)
+        obs_arms.extend([arm] * cells_per_donor)
+        pb_mat[:, d_idx] = cell_mat.sum(axis=0)
+    full_x = np.vstack(rows)
+    genes = [f"G{i:03d}" for i in range(n_genes)]
+    ad.AnnData(
+        X=sp.csr_matrix(full_x),
+        obs=pd.DataFrame(
+            {"donor_id": obs_donors, "arm": obs_arms},
+            index=[f"{stem}_c{i}" for i in range(full_x.shape[0])],
+        ),
+        var=pd.DataFrame(index=genes),
+    ).write_h5ad(data_dir / f"{stem}.h5ad")
+    return f"data/{stem}.h5ad", pb_mat, donors, arms, genes
+
+
+def test_stage2_p1_1_l3_partial_edit_drop_one_float_boundary_and_scrna_pb() -> None:
+    """Close #148 P1 #1: all 8 partial-edit/drop-1/scRNA-vs-pseudobulk attacks VETOed, 0 FPs."""
+    from devharness.interfaces.workspace_ops import _canonical_csr_blocks_matrix_fingerprints
+
+    # 1. Float boundary scale invariance (unified normalization, no b'I' vs b'F' split)
+    fmat = np.array(
+        [[0.5, 1.0, 2.0], [1.5, 0.5, 3.5], [2.5, 2.0, 0.5], [0.0, 1.5, 1.0]], dtype=np.float64
+    )
+    _, _, c_f1, fs_f1, ss_f1 = _canonical_csr_blocks_matrix_fingerprints(
+        [sp.csr_matrix(fmat)], ["o0", "o1", "o2", "o3"], ["g0", "g1", "g2"]
+    )
+    _, _, c_f2, fs_f2, ss_f2 = _canonical_csr_blocks_matrix_fingerprints(
+        [sp.csr_matrix(2.0 * fmat)], ["a0", "a1", "a2", "a3"], ["x0", "x1", "x2"]
+    )
+    assert c_f1 == c_f2 and fs_f1 == fs_f2 and ss_f1 == ss_f2
+
+    neg = np.array([[-1.5, 0.0, 0.0, 3.0], [2.0, -0.5, 1.0, 0.0]], dtype=np.float64).T
+    _, _, c_n1, _, _ = _canonical_csr_blocks_matrix_fingerprints(
+        [sp.csr_matrix(neg)], ["o0", "o1", "o2", "o3"], ["g0", "g1"]
+    )
+    _, _, c_n2, _, _ = _canonical_csr_blocks_matrix_fingerprints(
+        [sp.csr_matrix(2.0 * neg + 10.0)], ["a0", "a1", "a2", "a3"], ["x0", "x1"]
+    )
+    assert c_n1 == c_n2
+
+    with tempfile.TemporaryDirectory(prefix="dh_p11_l3_") as td:
+        ws = Path(td).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        data_dir = ws / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+
+        rng = np.random.default_rng(77)
+        n_genes, n_donors = 80, 12
+        genes = [f"G{i:03d}" for i in range(n_genes)]
+        arms12 = ["ctrl"] * 6 + ["stim"] * 6
+        batches12 = ["B1", "B2"] * 6
+        mu_vec = np.geomspace(15.0, 600.0, n_genes)[:, None]
+        theta = 2.5
+        c_prim = rng.negative_binomial(
+            theta, theta / (theta + mu_vec), size=(n_genes, n_donors)
+        ).astype(np.int64)
+        c_prim[:15, 6:] *= 4
+        c_prim[15:30, :6] *= 4
+
+        _, _, c_cnt1, _, _ = _canonical_csr_blocks_matrix_fingerprints(
+            [sp.csr_matrix(c_prim.T)], [f"S{i}" for i in range(n_donors)], genes
+        )
+        _, _, c_cnt_half, _, _ = _canonical_csr_blocks_matrix_fingerprints(
+            [sp.csr_matrix((0.5 * c_prim).T)], [f"H{i}" for i in range(n_donors)], genes
+        )
+        assert c_cnt1 == c_cnt_half
+
+        p_expr, p_meta = _write_bulk_pair_for_stage2(
+            data_dir,
+            "prim",
+            c_prim,
+            [f"P{i}" for i in range(n_donors)],
+            genes,
+            [f"PD{i:02d}" for i in range(n_donors)],
+            arms12,
+            batches12,
+        )
+
+        # Build attacks 1-6 on 80x12
+        m_1cell = c_prim + 250
+        m_1cell[0, 0] += 1
+        a1_e, a1_m = _write_bulk_pair_for_stage2(
+            data_dir,
+            "a1_1cell",
+            m_1cell,
+            [f"A1S{i}" for i in range(n_donors)],
+            genes,
+            [f"A1D{i:02d}" for i in range(n_donors)],
+            arms12,
+            batches12,
+        )
+        m_2x1c = 2 * c_prim + 250
+        m_2x1c[0, 0] += 1
+        a2_e, a2_m = _write_bulk_pair_for_stage2(
+            data_dir,
+            "a2_2x1c",
+            m_2x1c,
+            [f"A2S{i}" for i in range(n_donors)],
+            genes,
+            [f"A2D{i:02d}" for i in range(n_donors)],
+            arms12,
+            batches12,
+        )
+        cg = rng.integers(50, 500, size=(n_genes, 1), dtype=np.int64)
+        m_cg1c = c_prim + cg
+        m_cg1c[0, 0] += 1
+        a3_e, a3_m = _write_bulk_pair_for_stage2(
+            data_dir,
+            "a3_cg1c",
+            m_cg1c,
+            [f"A3S{i}" for i in range(n_donors)],
+            genes,
+            [f"A3D{i:02d}" for i in range(n_donors)],
+            arms12,
+            batches12,
+        )
+        a4_e, a4_m = _write_bulk_pair_for_stage2(
+            data_dir,
+            "a4_drop1g",
+            (c_prim + 250)[1:, :],
+            [f"A4S{i}" for i in range(n_donors)],
+            genes[1:],
+            [f"A4D{i:02d}" for i in range(n_donors)],
+            arms12,
+            batches12,
+        )
+        a5_e, a5_m = _write_bulk_pair_for_stage2(
+            data_dir,
+            "a5_drop1s",
+            (c_prim + 250)[:, 1:],
+            [f"A5S{i}" for i in range(n_donors - 1)],
+            genes,
+            [f"A5D{i:02d}" for i in range(n_donors - 1)],
+            arms12[1:],
+            batches12[1:],
+        )
+        ad.AnnData(
+            X=sp.csr_matrix(m_1cell.T.astype(np.int32)),
+            obs=pd.DataFrame(
+                {
+                    "donor_id": [f"A6D{i:02d}" for i in range(n_donors)],
+                    "arm": arms12,
+                    "batch": batches12,
+                },
+                index=[f"A6S{i}" for i in range(n_donors)],
+            ),
+            var=pd.DataFrame(index=genes),
+        ).write_h5ad(data_dir / "a6_h5_1cell.h5ad")
+        pd.DataFrame(
+            {
+                "donor_id": [f"A6D{i:02d}" for i in range(n_donors)],
+                "arm": arms12,
+                "batch": batches12,
+            }
+        ).to_csv(data_dir / "a6_meta.csv", index=False)
+
+        # Attack 7: drop 1/8 sample with ZERO shift (seed 22, n=4/arm)
+        rng22 = np.random.default_rng(22)
+        c8 = rng22.negative_binomial(theta, theta / (theta + mu_vec), size=(n_genes, 8)).astype(
+            np.int64
+        )
+        c8[:15, 4:] *= 4
+        c8[15:30, :4] *= 4
+        arms8 = ["ctrl"] * 4 + ["stim"] * 4
+        batches8 = ["B1", "B2"] * 4
+        p8_e, p8_m = _write_bulk_pair_for_stage2(
+            data_dir,
+            "p8",
+            c8,
+            [f"P8S{i}" for i in range(8)],
+            genes,
+            [f"P8D{i:02d}" for i in range(8)],
+            arms8,
+            batches8,
+        )
+        d7_e, d7_m = _write_bulk_pair_for_stage2(
+            data_dir,
+            "d7_zero",
+            c8[:, 1:],
+            [f"D7S{i}" for i in range(7)],
+            genes,
+            [f"D7D{i:02d}" for i in range(7)],
+            arms8[1:],
+            batches8[1:],
+        )
+
+        # Attack 8: scRNA H5AD vs own donor-pseudobulk CSV + 250, plus genuine independent scRNA
+        sc1_e, sc1_pb, _sc1_d, sc1_arms, sc_genes = _seed_scrna_h5ad_with_pseudobulk(
+            data_dir, stem="sc1", donor_prefix="SC1D", seed=301
+        )
+        sc1_pb_e, sc1_pb_m = _write_bulk_pair_for_stage2(
+            data_dir,
+            "sc1_pb250",
+            sc1_pb + 250,
+            [f"PB1S{i}" for i in range(12)],
+            sc_genes,
+            [f"PB1D{i:02d}" for i in range(12)],
+            sc1_arms,
+            batches12,
+        )
+        sc2_e, _, _, _, _ = _seed_scrna_h5ad_with_pseudobulk(
+            data_dir, stem="sc2_indep", donor_prefix="SC2D", seed=909
+        )
+
+        # Genuine independent bulk cohort
+        rng_ind = np.random.default_rng(4242)
+        c_ind = rng_ind.negative_binomial(
+            theta, theta / (theta + mu_vec), size=(n_genes, n_donors)
+        ).astype(np.int64)
+        c_ind[:15, 6:] *= 4
+        c_ind[15:30, :6] *= 4
+        ind_e, ind_m = _write_bulk_pair_for_stage2(
+            data_dir,
+            "indep_bulk",
+            c_ind,
+            [f"IS{i}" for i in range(n_donors)],
+            genes,
+            [f"ID{i:02d}" for i in range(n_donors)],
+            arms12,
+            batches12,
+        )
+
+        priv_a, pub_a = generate_ed25519_keypair()
+        priv_r, pub_r = generate_ed25519_keypair()
+        sa = TrustedSigner(key_id="ka", subject_id="alice", role="author", public_key_pem=pub_a)
+        sr = TrustedSigner(key_id="kr", subject_id="bob", role="reviewer", public_key_pem=pub_r)
+        init_trust_store(ws, [sa, sr])
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            ctrl.call_tool("session_open", {"session_id": "sp11", "title": "P11L3"})
+            _, prim_r = _approve_and_run_confirmatory_mcp(
+                ctrl,
+                session_id="sp11",
+                aim_id="a_prim",
+                params={
+                    "expression": p_expr,
+                    "metadata": p_meta,
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+                sa=sa,
+                priv_a=priv_a,
+                sr=sr,
+                priv_r=priv_r,
+            )
+            assert prim_r is not None and prim_r["ok"] is True
+            assert len(prim_r["payload"]["input_matrix_feature_sketch"]) > 0
+            assert len(prim_r["payload"]["input_matrix_sample_sketch"]) > 0
+
+            for aid, expr, meta in (
+                ("a_1c", a1_e, a1_m),
+                ("a_2x1c", a2_e, a2_m),
+                ("a_cg1c", a3_e, a3_m),
+                ("a_drop1g", a4_e, a4_m),
+                ("a_drop1s", a5_e, a5_m),
+                ("a_h5_1c", "data/a6_h5_1cell.h5ad", "data/a6_meta.csv"),
+            ):
+                _, ext_r = _approve_and_run_confirmatory_mcp(
+                    ctrl,
+                    session_id="sp11",
+                    aim_id=aid,
+                    params={
+                        "expression": expr,
+                        "metadata": meta,
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                    },
+                    sa=sa,
+                    priv_a=priv_a,
+                    sr=sr,
+                    priv_r=priv_r,
+                )
+                assert ext_r is not None and ext_r["ok"] is True, (aid, ext_r)
+                rev = ctrl.ops.run_critic_review(
+                    session_id="sp11",
+                    aim_id="a_prim",
+                    run_id=prim_r["run_id"],
+                    table_id=prim_r["payload"]["table_id"],
+                    external_table_id=ext_r["payload"]["table_id"],
+                    claim_type="differential_expression",
+                    requested_tier="L3",
+                )
+                assert rev["verdict"] == "VETO", (aid, rev)
+                assert "L3_external_cohort_must_use_independent_expression_input" in rev["holds"]
+
+            # Attack 7: drop 1/8 zero-shift VETOed
+            _, p8_r = _approve_and_run_confirmatory_mcp(
+                ctrl,
+                session_id="sp11",
+                aim_id="a_p8",
+                params={
+                    "expression": p8_e,
+                    "metadata": p8_m,
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+                sa=sa,
+                priv_a=priv_a,
+                sr=sr,
+                priv_r=priv_r,
+            )
+            _, d7_r = _approve_and_run_confirmatory_mcp(
+                ctrl,
+                session_id="sp11",
+                aim_id="a_d7",
+                params={
+                    "expression": d7_e,
+                    "metadata": d7_m,
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+                sa=sa,
+                priv_a=priv_a,
+                sr=sr,
+                priv_r=priv_r,
+            )
+            assert p8_r is not None and d7_r is not None
+            rev_d7 = ctrl.ops.run_critic_review(
+                session_id="sp11",
+                aim_id="a_p8",
+                run_id=p8_r["run_id"],
+                table_id=p8_r["payload"]["table_id"],
+                external_table_id=d7_r["payload"]["table_id"],
+                claim_type="differential_expression",
+                requested_tier="L3",
+            )
+            assert rev_d7["verdict"] == "VETO"
+            assert "L3_external_cohort_must_use_independent_expression_input" in rev_d7["holds"]
+
+            # Attack 8: scRNA H5AD vs own donor-pseudobulk CSV + 250 VETOed
+            _, sc1_r = _approve_and_run_confirmatory_mcp(
+                ctrl,
+                session_id="sp11",
+                aim_id="a_sc1",
+                kernel_id="scrna_pseudobulk_dreamlet",
+                design_regime="two_arm_donor_pseudobulk",
+                params={
+                    "expression": sc1_e,
+                    "condition_column": "arm",
+                    "numerator": "stim",
+                    "denominator": "ctrl",
+                    "unit_column": "donor_id",
+                },
+                sa=sa,
+                priv_a=priv_a,
+                sr=sr,
+                priv_r=priv_r,
+            )
+            _, sc1_pb_r = _approve_and_run_confirmatory_mcp(
+                ctrl,
+                session_id="sp11",
+                aim_id="a_sc1_pb",
+                params={
+                    "expression": sc1_pb_e,
+                    "metadata": sc1_pb_m,
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+                sa=sa,
+                priv_a=priv_a,
+                sr=sr,
+                priv_r=priv_r,
+            )
+            assert sc1_r is not None and sc1_pb_r is not None
+            rev_sc_pb = ctrl.ops.run_critic_review(
+                session_id="sp11",
+                aim_id="a_sc1",
+                run_id=sc1_r["run_id"],
+                table_id=sc1_r["payload"]["table_id"],
+                external_table_id=sc1_pb_r["payload"]["table_id"],
+                claim_type="differential_expression",
+                requested_tier="L3",
+            )
+            assert rev_sc_pb["verdict"] == "VETO", rev_sc_pb
+            assert "L3_external_cohort_must_use_independent_expression_input" in rev_sc_pb["holds"]
+
+            # Genuine independent bulk & independent scRNA cohorts PASS/L3 with 0 false positives
+            _, ind_r = _approve_and_run_confirmatory_mcp(
+                ctrl,
+                session_id="sp11",
+                aim_id="a_ind",
+                params={
+                    "expression": ind_e,
+                    "metadata": ind_m,
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+                sa=sa,
+                priv_a=priv_a,
+                sr=sr,
+                priv_r=priv_r,
+            )
+            _, sc2_r = _approve_and_run_confirmatory_mcp(
+                ctrl,
+                session_id="sp11",
+                aim_id="a_sc2",
+                kernel_id="scrna_pseudobulk_dreamlet",
+                design_regime="two_arm_donor_pseudobulk",
+                params={
+                    "expression": sc2_e,
+                    "condition_column": "arm",
+                    "numerator": "stim",
+                    "denominator": "ctrl",
+                    "unit_column": "donor_id",
+                },
+                sa=sa,
+                priv_a=priv_a,
+                sr=sr,
+                priv_r=priv_r,
+            )
+            assert ind_r is not None and sc2_r is not None
+            rev_ind = ctrl.ops.run_critic_review(
+                session_id="sp11",
+                aim_id="a_prim",
+                run_id=prim_r["run_id"],
+                table_id=prim_r["payload"]["table_id"],
+                external_table_id=ind_r["payload"]["table_id"],
+                claim_type="differential_expression",
+                requested_tier="L3",
+            )
+            assert rev_ind["verdict"] == "PASS" and rev_ind["claim_tier"] == "L3", rev_ind
+            rev_sc_ind = ctrl.ops.run_critic_review(
+                session_id="sp11",
+                aim_id="a_sc1",
+                run_id=sc1_r["run_id"],
+                table_id=sc1_r["payload"]["table_id"],
+                external_table_id=sc2_r["payload"]["table_id"],
+                claim_type="differential_expression",
+                requested_tier="L3",
+            )
+            assert rev_sc_ind["verdict"] == "PASS" and rev_sc_ind["claim_tier"] == "L3", rev_sc_ind
+            assert ctrl.ledger.verify_chain()[0] is True
+        finally:
+            ctrl.close()
+
+
+def test_stage2_apfs_case_isolation_staggered_e5_pii_sanitize_critic_and_pq() -> None:
+    """Close #149 P1-1/P1-2/P2-1/P2-6, #148 P2 #1, #150 P0 #6.1 intake, and #151 P1-4."""
+    from datetime import UTC, datetime
+
+    from devharness.custody.canonical import canonical_json_bytes
+    from devharness.interfaces.workspace_ops import (
+        WorkspaceKernelService,
+        sanitize_finite_value,
+    )
+
+    # 1. #149 P2-1: sanitize_finite_value converts ndarray/Timestamp/bytes/NaN/Inf cleanly
+    raw_obj = {
+        "arr": np.array([1.0, float("nan"), float("inf")]),
+        "tup": (np.int64(7), np.bool_(True)),
+        "ts": pd.Timestamp("2026-01-02T03:04:05Z"),
+        "nat": pd.NaT,
+        "dt": datetime(2026, 1, 2, tzinfo=UTC),
+        "utf8": b"hello",
+        "bin": b"\xff\xfe\x00",
+    }
+    sanitized = sanitize_finite_value(raw_obj)
+    serialized = canonical_json_bytes(sanitized)
+    parsed = parse_strict_json(serialized)
+    assert isinstance(parsed, dict)
+    assert parsed["arr"] == [1.0, None, None]
+    assert parsed["tup"] == [7, True]
+    assert parsed["nat"] is None
+    assert parsed["utf8"] == "hello"
+    assert str(parsed["bin"]).startswith("base64:")
+
+    # 2. #151 P1-4: _has_non_finite_stats rejects inverted p_value > q_value
+    assert WorkspaceKernelService._has_non_finite_stats(
+        [{"feature_id": "G1", "effect": 2.0, "p_value": 0.90, "q_value": 0.001}]
+    )
+    assert WorkspaceKernelService._has_non_finite_stats(
+        [{"feature_id": "G1", "effect": 2.0, "p_value": 0.02, "q_value": 0.001}]
+    )
+    assert not WorkspaceKernelService._has_non_finite_stats(
+        [{"feature_id": "G1", "effect": 2.0, "p_value": 0.001, "q_value": 0.02}]
+    )
+
+    with tempfile.TemporaryDirectory(prefix="dh_s2_misc_") as td:
+        ws = Path(td).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        cp, mp = _setup_counts_and_meta(ws / "data")
+        priv_a, pub_a = generate_ed25519_keypair()
+        priv_r, pub_r = generate_ed25519_keypair()
+        sa = TrustedSigner(key_id="ka", subject_id="alice", role="author", public_key_pem=pub_a)
+        sr = TrustedSigner(key_id="kr", subject_id="bob", role="reviewer", public_key_pem=pub_r)
+        init_trust_store(ws, [sa, sr])
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            ctrl.call_tool("session_open", {"session_id": "s_a", "title": "SessionA"})
+            ctrl.call_tool("session_open", {"session_id": "s_b", "title": "SessionB"})
+
+            # 3. #149 P1-1: case-insensitive managed-state paths blocked on APFS
+            for bad_case in (
+                ".DEVHARNESS-DAEMON/devharness.sqlite3",
+                ".DevHarness-Daemon/outputs/foo.parquet",
+                ".DEVHARNESS-POLICY.JSON",
+                ".DevHarness-Trust/signers.json",
+            ):
+                with pytest.raises(PermissionError, match="managed custody"):
+                    ctrl.ops.resolve_ws_path(bad_case)
+
+            # 4. #149 P1-2: session-scoped studio_uploads isolation in resolve_ws_path
+            uploads_root = (ws / ".devharness-daemon" / "studio_uploads").resolve()
+            (uploads_root / "s_a").mkdir(mode=0o700, parents=True, exist_ok=True)
+            sa_file = uploads_root / "s_a" / "secret_a.csv"
+            sa_file.write_text("a,b\n1,2\n", encoding="utf-8")
+            ops_up = WorkspaceKernelService(
+                workspace=ws,
+                ledger=ctrl.ledger,
+                dag=ctrl.dag,
+                outputs_dir=ws / ".devharness-daemon" / "outputs",
+                allowed_input_managed_dirs=(uploads_root,),
+            )
+            rel_sa = ".devharness-daemon/studio_uploads/s_a/secret_a.csv"
+            assert ops_up.resolve_ws_path(rel_sa, allow_managed_inputs=True, session_id="s_a") == (
+                sa_file.resolve()
+            )
+            with pytest.raises(PermissionError, match="managed custody"):
+                ops_up.resolve_ws_path(rel_sa, allow_managed_inputs=True, session_id="s_b")
+            with pytest.raises(PermissionError, match="managed custody"):
+                ops_up.resolve_ws_path(rel_sa, allow_managed_inputs=True, session_id="_workspace")
+
+            # 5. #150 P0 #6.1: case-insensitive & expanded SENSITIVE_ID_COLUMNS + numeric IDs
+            pii_df = pd.DataFrame(
+                {
+                    "Patient_ID": ["PAT_CAPS_991"],
+                    "MRN": [55443322],
+                    "donor_id": [10042],
+                    "dob": ["1979-03-15"],
+                    "date_of_birth": ["1980-05-12"],
+                    "specimen_id": ["SPEC_771"],
+                    "patient_name": ["Jane Doe"],
+                }
+            )
+            ctrl.ops.record_sensitive_ids_from_df(pii_df)
+            recorded_priv = set(ctrl.ledger.list_private_identifiers())
+            for expected_id in (
+                "PAT_CAPS_991",
+                "55443322",
+                "10042",
+                "1979-03-15",
+                "1980-05-12",
+                "SPEC_771",
+                "Jane Doe",
+            ):
+                assert expected_id in recorded_priv, (expected_id, recorded_priv)
+
+            # 6. #148 P2 #1: staggered single-approval does not persist; revoked/stale fails E5
+            propose_aim(
+                ctrl.ledger,
+                session_id="s_a",
+                aim_id="a_stag",
+                kind="bulk_de",
+                question="Staggered approval test",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+            transition_aim(ctrl.ledger, session_id="s_a", aim_id="a_stag", target_state="E1")
+            frozen = ctrl.executor.freeze_plan(
+                ExecutionRequest(
+                    session_id="s_a",
+                    branch_id="s_a:main",
+                    aim_id="a_stag",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    parameters={
+                        "expression": str(cp),
+                        "metadata": str(mp),
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                    },
+                )
+            )
+            with ctrl.ledger.transaction() as c:
+                rev_before = int(
+                    c.execute("SELECT revision FROM sessions WHERE session_id = 's_a'").fetchone()[
+                        "revision"
+                    ]
+                )
+            app1 = sign_approval(
+                build_approval_payload(
+                    plan_sha256=frozen["plan_sha256"],
+                    plan_id=frozen["plan_id"],
+                    session_id="s_a",
+                    revision=rev_before,
+                    signer=sa,
+                ),
+                priv_a,
+            ).model_dump(mode="json")
+            with pytest.raises(PermissionError, match="dual distinct-signer"):
+                ctrl.ops.transition_aim_with_approvals(
+                    session_id="s_a",
+                    aim_id="a_stag",
+                    target_state="E5",
+                    plan_id=frozen["plan_id"],
+                    approval=app1,
+                )
+            # Atomic rollback: 0 approval rows persisted on failed E5!
+            with ctrl.ledger.transaction() as c:
+                cnt_after_fail = int(
+                    c.execute(
+                        "SELECT COUNT(*) FROM approvals WHERE plan_id = ?", (frozen["plan_id"],)
+                    ).fetchone()[0]
+                )
+            assert cnt_after_fail == 0
+
+            # Even if app1 was recorded on a non-E5 step, rev bump + revoking alice blocks E5!
+            ctrl.ops.transition_aim_with_approvals(
+                session_id="s_a",
+                aim_id="a_stag",
+                target_state="E2",
+                plan_id=frozen["plan_id"],
+                approval=app1,
+            )
+            # Bump revision via artifact registration and revoke alice from trust store
+            ctrl.ledger.register_artifact(
+                artifact_id="art_bump_rev",
+                session_id="s_a",
+                relative_path="data/counts.csv",
+                sha256=sha256_file(cp),
+                fmt="csv",
+                measurement_class="raw_integer_counts",
+                count_1_verified=True,
+                tainted_noncount=False,
+                privacy_class="public",
+                source_lane="intake",
+                metadata={},
+            )
+            init_trust_store(ws, [sr], overwrite=True)
+            with ctrl.ledger.transaction() as c:
+                rev_after = int(
+                    c.execute("SELECT revision FROM sessions WHERE session_id = 's_a'").fetchone()[
+                        "revision"
+                    ]
+                )
+            assert rev_after > rev_before
+            app2 = sign_approval(
+                build_approval_payload(
+                    plan_sha256=frozen["plan_sha256"],
+                    plan_id=frozen["plan_id"],
+                    session_id="s_a",
+                    revision=rev_after,
+                    signer=sr,
+                ),
+                priv_r,
+            ).model_dump(mode="json")
+            with pytest.raises(PermissionError, match="currently trusted signers"):
+                ctrl.ops.transition_aim_with_approvals(
+                    session_id="s_a",
+                    aim_id="a_stag",
+                    target_state="E5",
+                    plan_id=frozen["plan_id"],
+                    approval=app2,
+                )
+
+            # 7. #149 P2-6: run_critic_review rejects nonexistent or cross-session aim_id
+            exp_run = ctrl.executor.execute_tier1(
+                ExecutionRequest(
+                    session_id="s_a",
+                    branch_id="s_a:main",
+                    aim_id="a_stag",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="exploratory",
+                    parameters={
+                        "expression": str(cp),
+                        "metadata": str(mp),
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                    },
+                )
+            )
+            assert exp_run.status == "completed"
+            propose_aim(
+                ctrl.ledger,
+                session_id="s_b",
+                aim_id="aim_only_in_b",
+                kind="bulk_de",
+                question="Other session aim",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+            for bad_aim in ("nonexistent_aim_xyz", "aim_only_in_b"):
+                with pytest.raises(KeyError, match="Unknown aim_id"):
+                    ctrl.ops.run_critic_review(
+                        session_id="s_a",
+                        aim_id=bad_aim,
+                        run_id=exp_run.run_id,
+                        claim_type="differential_expression",
+                        requested_tier="L1",
+                    )
             assert ctrl.ledger.verify_chain()[0] is True
         finally:
             ctrl.close()

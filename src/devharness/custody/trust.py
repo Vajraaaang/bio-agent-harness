@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import hashlib
 import os
 import secrets
@@ -404,15 +405,26 @@ def init_trust_store(
     ordered = tuple(sorted(signers, key=lambda s: s.key_id))
     store = TrustStore(signers=ordered, store_sha256=_trust_store_digest(ordered))
     trust_dir = root / TRUST_DIRNAME
+    if trust_dir.is_symlink():
+        raise PermissionError("Trust store directory cannot be a symlink")
     trust_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     parent_fd = os.open(root, DIR_FLAGS)
     try:
-        dir_fd = os.open(TRUST_DIRNAME, DIR_FLAGS, dir_fd=parent_fd)
+        try:
+            dir_fd = os.open(TRUST_DIRNAME, DIR_FLAGS, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise PermissionError(
+                    "Trust store directory cannot be a symlink or non-directory"
+                ) from exc
+            raise PermissionError(f"Trust store directory cannot be opened safely: {exc}") from exc
         try:
             target = trust_dir / TRUST_FILENAME
             if (target.exists() or target.is_symlink()) and not overwrite:
                 raise PermissionError("Trust store already exists; use add_trusted_signer")
-            if target.exists() and not target.is_symlink():
+            if target.is_symlink():
+                raise PermissionError("Trust store file cannot be a symlink")
+            if target.exists():
                 os.chmod(target, 0o600)
             write_file_atomic(
                 dir_fd,
@@ -438,7 +450,12 @@ def add_trusted_signer(workspace: Path, signer: TrustedSigner) -> TrustStore:
 def load_trust_store(workspace: Path, *, required: bool = True) -> dict[str, TrustedSigner]:
     """Load and cryptographically validate the persistent workspace Ed25519 trust store."""
     root = canonical_workspace_path(workspace)
-    trust_path = root / TRUST_DIRNAME / TRUST_FILENAME
+    trust_dir = root / TRUST_DIRNAME
+    trust_path = trust_dir / TRUST_FILENAME
+    if trust_dir.is_symlink() or trust_path.is_symlink():
+        raise PermissionError("Trust store path cannot be a symlink")
+    if trust_dir.exists() and not trust_dir.is_dir():
+        raise PermissionError("Trust store directory must be a directory")
     if not trust_path.exists():
         if required:
             raise PermissionError(
@@ -447,12 +464,24 @@ def load_trust_store(workspace: Path, *, required: bool = True) -> dict[str, Tru
         return {}
     parent_fd = os.open(root, DIR_FLAGS)
     try:
-        tdir_fd = os.open(TRUST_DIRNAME, DIR_FLAGS, dir_fd=parent_fd)
+        try:
+            tdir_fd = os.open(TRUST_DIRNAME, DIR_FLAGS, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise PermissionError(
+                    "Trust store directory cannot be a symlink or non-directory"
+                ) from exc
+            raise PermissionError(f"Trust store directory cannot be opened safely: {exc}") from exc
         try:
             dir_info = os.fstat(tdir_fd)
             if dir_info.st_uid != os.getuid() or (stat.S_IMODE(dir_info.st_mode) & 0o077) != 0:
                 raise PermissionError("Trust store directory must be owner-only")
-            fd = os.open(TRUST_FILENAME, FILE_FLAGS | os.O_RDONLY, dir_fd=tdir_fd)
+            try:
+                fd = os.open(TRUST_FILENAME, FILE_FLAGS | os.O_RDONLY, dir_fd=tdir_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise PermissionError("Trust store file cannot be a symlink") from exc
+                raise PermissionError(f"Trust store file cannot be opened safely: {exc}") from exc
             with os.fdopen(fd, "rb") as stream:
                 info = os.fstat(fd)
                 if (

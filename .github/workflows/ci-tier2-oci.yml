@@ -5,6 +5,9 @@ on:
     - cron: "0 7 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   tier2-oci:
     runs-on: ubuntu-latest
@@ -13,8 +16,10 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with:
           version: "0.11.3"
-      - name: Install Python 3.13 & dev environment
-        run: uv sync --extra dev --python 3.13
+      - name: Verify uv.lock & install Python 3.13 dev environment
+        run: |
+          uv lock --check
+          uv sync --frozen --extra dev --python 3.13
       - name: Probe OCI runtime and build Python science image
         run: |
           uv run devharness runtime probe
@@ -25,4 +30,6 @@ jobs:
       - name: Verify lockfiles & run Tier 2 OCI isolation suite (0 skips allowed)
         env:
           DEVHARNESS_REQUIRE_LIVE_OCI: "1"
-        run: uv run pytest -m oci -rs -v
+        run: |
+          uv run pytest -m oci -W error::RuntimeWarning --junitxml=/tmp/junit-oci.xml -rs -v
+          python3 -c "import xml.etree.ElementTree as ET; r = ET.parse('/tmp/junit-oci.xml').getroot(); suites = list(r.iter('testsuite')); total_tests = sum(int(ts.attrib.get('tests', 0)) for ts in suites); skipped = sum(int(ts.attrib.get('skipped', 0)) for ts in suites); assert total_tests > 0, f'No OCI tests executed: {total_tests}'; assert skipped == 0, f'Unexpected OCI skips: {skipped}'"

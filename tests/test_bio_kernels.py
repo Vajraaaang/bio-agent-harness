@@ -926,3 +926,281 @@ def test_stage2_bulk_de_ambient_count1_and_countsplit_tiny_cluster_regressions()
                 [mat_sm], np.full(n_vars, 8.0), fraction=0.5, seed=seed
             )
             assert diag_sm["conservation_verified"] is True
+
+
+def test_stage2_p1_and_p2_kernel_viz_snapshot_regressions() -> None:
+    import warnings
+
+    from devharness.bio.kernels.perturbation_multimodal import run_scrna_propeller
+    from devharness.bio.kernels.rank_sensitivity import (
+        prepare_rank_sensitivity,
+        run_rank_sensitivity,
+    )
+    from devharness.bio.snapshot import collect_bio_source_snapshot
+    from devharness.custody.canonical import canonical_json_bytes
+
+    rng = np.random.default_rng(202613)
+
+    # 1) P1-2: rank_sensitivity Freedman-Lane & Wilcoxon mark NaN, Inf, and constant rows failed
+    plan_fl = prepare_rank_sensitivity(
+        ["ctrl", "stim"] * 5,
+        [f"U{i}" for i in range(10)],
+        numerator="stim",
+        denominator="ctrl",
+        covariates=np.arange(10, dtype=float),
+        permutations=99,
+        seed=7,
+    )
+    mat_rs = np.array(
+        [
+            [1.0, 2.0, np.nan, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+            [1.0, 2.0, np.inf, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0],
+            [7.0] * 10,
+            [1.0, 5.0, 2.0, 6.0, 1.5, 5.5, 2.5, 6.5, 1.2, 5.8],
+        ]
+    )
+    rows_fl = run_rank_sensitivity(plan_fl, mat_rs, ["HAS_NAN", "HAS_INF", "CONST", "GOOD"])
+    for r_bad in rows_fl[:3]:
+        assert r_bad["status"] == "failed"
+        assert r_bad["effect"] is None and r_bad["p_value"] is None and r_bad["q_value"] is None
+    assert rows_fl[3]["status"] == "estimated" and rows_fl[3]["p_value"] is not None
+
+    plan_w = prepare_rank_sensitivity(
+        ["ctrl", "stim"] * 5, [f"U{i}" for i in range(10)], numerator="stim", denominator="ctrl"
+    )
+    rows_w = run_rank_sensitivity(plan_w, mat_rs, ["HAS_NAN", "HAS_INF", "CONST", "GOOD"])
+    assert all(r["status"] == "failed" and r["p_value"] is None for r in rows_w[:3])
+    assert rows_w[3]["status"] == "estimated"
+
+    # 2) P1-3: spatial constant gene with isolated spot and section_ids NEVER gets moran_i=1.0
+    coords_iso = np.array(
+        [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [0.0, 1.0], [1.0, 1.0], [2.0, 1.0], [100.0, 100.0]]
+    )
+    secs_iso = ["S1"] * 7
+    graph_iso = build_tissue_graph(coords_iso, secs_iso, mode="radius", radius=1.5)
+    counts_iso = sp.csr_matrix(
+        np.array([[10, 10], [10, 10], [10, 10], [10, 10], [10, 10], [10, 10], [0, 0]], dtype=float)
+    )
+    svg_iso = run_sparse_spatial_svg(
+        counts_iso, graph_iso, ["G_CONST", "G_OTHER"], section_ids=secs_iso
+    )
+    g_const = svg_iso["rows"][0]
+    assert g_const["status"] != "estimated"
+    assert g_const["moran_i"] is None and g_const["p_value"] is None and g_const["q_value"] is None
+
+    # 3) P2 #1: bulk_de rejects saturated df_resid == 0
+    sat_meta = pd.DataFrame(
+        {
+            "donor_id": ["D0", "D1", "D2", "D3"],
+            "arm": [0, 0, 1, 1],
+            "sex": [0, 1, 0, 1],
+            "age": [1.0, 2.0, 3.0, 1.0],
+        }
+    )
+    sat_cnt = rng.negative_binomial(10.0, 10.0 / 110.0, size=(20, 4)).astype(float)
+    with pytest.raises(ValueError, match="zero_residual_df|residual"):
+        run_bulk_de(
+            sat_cnt,
+            [f"G{i}" for i in range(20)],
+            sat_meta,
+            formula="~ arm + sex + age",
+            target_term="arm",
+        )
+
+    # 4) P2 #3..#9 inside temporary workspace
+    with tempfile.TemporaryDirectory(prefix="dh_stage2_p2_") as td:
+        tp = Path(td)
+
+        # P2 #3: scrna_pseudobulk LODO drops constant numeric covariate cleanly
+        n_cells = 60
+        donors = [f"D{i % 6}" for i in range(n_cells)]
+        arms = ["ctrl" if (i % 6) < 3 else "stim" for i in range(n_cells)]
+        num_cov = [1.0 if d == "D0" else 0.0 for d in donors]
+        pb_h5 = tp / "lodo_num_cov.h5ad"
+        ad.AnnData(
+            X=sp.csr_matrix(rng.poisson(15.0, size=(n_cells, 20)).astype(np.float32)),
+            obs=pd.DataFrame(
+                {"donor_id": donors, "arm": arms, "num_cov": num_cov},
+                index=[f"c{i}" for i in range(n_cells)],
+            ),
+            var=pd.DataFrame(index=[f"G{i}" for i in range(20)]),
+        ).write_h5ad(pb_h5)
+        pb_lodo = run_scrna_pseudobulk_dreamlet(
+            pb_h5,
+            condition_column="arm",
+            numerator="stim",
+            denominator="ctrl",
+            covariates=["num_cov"],
+            compute_lodo=True,
+        )
+        assert "D0" in pb_lodo["lodo_fits"]
+
+        # P2 #4: propeller & compositional domains reject negative counts, handle NaN & const arms
+        with pytest.raises(ValueError, match="nonnegative"):
+            run_scrna_propeller(
+                np.array([[-1.0, 10.0], [5.0, 10.0], [5.0, 10.0], [5.0, 10.0]]),
+                ["A", "B"],
+                ["c", "c", "t", "t"],
+                numerator="t",
+                denominator="c",
+            )
+        with warnings.catch_warnings(record=True) as rec_prop:
+            warnings.simplefilter("always")
+            prop_const = run_scrna_propeller(
+                np.array([[10.0, 10.0], [10.0, 10.0], [20.0, 20.0], [20.0, 20.0]]),
+                ["A", "B"],
+                ["c", "c", "t", "t"],
+                numerator="t",
+                denominator="c",
+            )
+            prop_nan = run_scrna_propeller(
+                np.array([[np.nan, 10.0], [5.0, 10.0], [5.0, 10.0], [8.0, 12.0]]),
+                ["A", "B"],
+                ["c", "c", "t", "t"],
+                numerator="t",
+                denominator="c",
+            )
+            assert not [w for w in rec_prop if issubclass(w.category, RuntimeWarning)]
+        assert all(r["status"] == "failed" and r["p_value"] is None for r in prop_const["rows"])
+        assert all(r["status"] == "failed" and r["effect"] is None for r in prop_nan["rows"])
+        _ = canonical_json_bytes(prop_const)
+        _ = canonical_json_bytes(prop_nan)
+
+        dom_neg = pd.DataFrame(
+            {"A": [-1.0, 5.0, 5.0, 5.0], "B": [10.0, 10.0, 10.0, 10.0]},
+            index=["D0", "D1", "D2", "D3"],
+        )
+        dom_arms = pd.Series(["c", "c", "t", "t"], index=dom_neg.index)
+        with pytest.raises(ValueError, match="nonnegative"):
+            analyze_compositional_domains(dom_neg, dom_arms, numerator="t", denominator="c")
+        dom_nan = pd.DataFrame(
+            {"A": [np.nan, 5.0, 5.0, 8.0], "B": [10.0, 10.0, 10.0, 12.0]},
+            index=["D0", "D1", "D2", "D3"],
+        )
+        dom_res = analyze_compositional_domains(dom_nan, dom_arms, numerator="t", denominator="c")
+        assert all(r["status"] == "failed" and r["clr_effect"] is None for r in dom_res["rows"])
+        _ = canonical_json_bytes(dom_res)
+
+        # P2 #5: scrna_ccc never coerces NaN donor means to 0.0 under already_normalized
+        obs_ccc = pd.DataFrame(
+            {
+                "donor_id": [f"D{i % 4}" for i in range(40)],
+                "cell_type": ["S", "R"] * 20,
+                "arm": ["ctrl", "ctrl", "stim", "stim"] * 10,
+            },
+            index=[f"c{i}" for i in range(40)],
+        )
+        x_ccc = np.full((40, 4), 2.0, dtype=np.float32)
+        x_ccc[0, 0] = np.nan
+        p_ccc = tp / "ccc_nan.h5ad"
+        ad.AnnData(
+            X=sp.csr_matrix(x_ccc),
+            obs=obs_ccc,
+            var=pd.DataFrame(index=["LIG1", "REC1", "G3", "G4"]),
+        ).write_h5ad(p_ccc)
+        ccc_nan = run_scrna_ccc(
+            p_ccc,
+            [("LIG1", "REC1")],
+            cell_type_column="cell_type",
+            condition_column="arm",
+            numerator="stim",
+            denominator="ctrl",
+            unit_column="donor_id",
+            normalization="already_normalized",
+            min_cells_per_donor_type=2,
+        )
+        assert all(not (r["sender"] == "S" and r["ligand"] == "LIG1") for r in ccc_nan["rows"])
+
+        # P2 #6: meta_analysis guards underflowing/overflowing se cleanly
+        with warnings.catch_warnings(record=True) as rec_ma:
+            warnings.simplefilter("always")
+            for bad_se in ([1e-170, 1e-170], [1e-170, 0.2, 0.2], [1e200, 1e200]):
+                with pytest.raises(ValueError):
+                    pool_effects([1.0] * len(bad_se), bad_se)
+            ma_rows = meta_analyze_genes(
+                [{"G1": (1.0, 1e-170)}, {"G1": (2.0, 1e-170)}], gene_universe=["G1"]
+            )
+            assert not [w for w in rec_ma if issubclass(w.category, RuntimeWarning)]
+        assert ma_rows[0]["status"] == "failed" and ma_rows[0]["p_value"] is None
+
+        # P2 #7: pathways_network scale invariance & NaN rejection + countsplit len & 15% guard
+        y_ulm = np.array([1.2, -0.5, 0.8, 0.1, -0.3, 0.4, 0.9, -0.2])
+        g_ulm = [f"G{i}" for i in range(8)]
+        w_base = {"TF1": {"G0": 1.0, "G1": -0.5, "G2": 0.8, "G3": 0.2}}
+        w_big = {"TF1": {k: v * 1e9 for k, v in w_base["TF1"].items()}}
+        ulm1 = pathway_ulm_activity(y_ulm, g_ulm, w_base)[0]
+        ulm2 = pathway_ulm_activity(y_ulm, g_ulm, w_big)[0]
+        assert abs(ulm1["activity_score"] - ulm2["activity_score"]) < 1e-12
+        assert abs(ulm1["p_value"] - ulm2["p_value"]) < 1e-12
+        with pytest.raises(ValueError, match="non-finite"):
+            pathway_ulm_activity(y_ulm, g_ulm, {"TF1": {"G0": float("nan"), "G1": 1.0, "G2": 1.0}})
+
+        mat_cs = sp.csr_matrix(rng.negative_binomial(8.0, 8.0 / 28.0, size=(100, 20)).astype(float))
+        with pytest.raises(ValueError, match="cluster_labels length"):
+            run_nb_countsplit([mat_cs], np.full(20, 8.0), cluster_labels=["A"] * 120)
+
+        x_bad15 = rng.negative_binomial(0.2, 0.2 / 25.2, size=(300, 6))
+        x_ok85 = rng.negative_binomial(8.0, 8.0 / 28.0, size=(300, 34))
+        mat_15 = sp.csr_matrix(np.hstack([x_bad15, x_ok85]).astype(float))
+        with pytest.raises(ValueError, match="Misspecified count-split theta"):
+            run_nb_countsplit(
+                [mat_15],
+                np.concatenate([np.full(6, 100.0), np.full(34, 8.0)]),
+                fraction=0.5,
+                seed=3,
+            )
+
+        # P2 #8 & #9: exporter all-NaN KDE fallback & empty categorical scatter legend (0 warnings)
+        hdr = EpistemicPlotHeader(
+            evidence_level="L1",
+            epistemic_status="exploratory",
+            biological_unit_count=1,
+            observation_count=2,
+            tested_universe_size=2,
+        )
+        df_nan = pd.DataFrame(
+            {
+                "group": ["A", "B"],
+                "value": [float("nan"), float("nan")],
+                "effect": [float("nan"), float("nan")],
+                "p_value": [float("nan"), float("nan")],
+            }
+        )
+        pq_nan = tp / "all_nan.parquet"
+        pq.write_table(pa.Table.from_pandas(df_nan), pq_nan)
+        nan_sha = sha256_file(pq_nan)
+        with warnings.catch_warnings(record=True) as rec_viz:
+            warnings.simplefilter("always")
+            spec_kde = PlotSpecV2(
+                plot_id="plt-kde-nan",
+                chart_type="violin_kde",
+                title="All NaN KDE",
+                data_artifact_sha256=nan_sha,
+                group_field="group",
+                y_field="value",
+                epistemic_header=hdr,
+            )
+            out_kde = tp / "kde_nan.svg"
+            export_publication_figure(spec_kde, output_path=out_kde, fmt="svg", data=pq_nan)
+            assert "No KDE violin profiles available" in out_kde.read_text(encoding="utf-8")
+
+            spec_empty_cat = PlotSpecV2(
+                plot_id="plt-empty-cat",
+                chart_type="volcano",
+                title="Empty Cat Scatter",
+                data_artifact_sha256=nan_sha,
+                x_field="effect",
+                y_field="p_value",
+                color_field="group",
+                epistemic_header=hdr,
+            )
+            out_cat = tp / "empty_cat.svg"
+            export_publication_figure(spec_empty_cat, output_path=out_cat, fmt="svg", data=pq_nan)
+            assert not [w for w in rec_viz if issubclass(w.category, UserWarning)]
+
+    # 5) P2 #10: snapshot includes core bio helpers and excludes calibration.py
+    snap = collect_bio_source_snapshot()
+    for core_mod in ("design.py", "measurement.py", "multiplicity.py", "storage.py"):
+        assert core_mod in snap["files"]
+    assert "calibration.py" not in snap["files"]
+    assert snap["file_count"] >= 19

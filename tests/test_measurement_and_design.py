@@ -685,3 +685,287 @@ def test_stage2_measurement_outlier_hybrid_int8_and_critic_pii_regressions() -> 
         primary_rows=dup_prim, external_rows=base_null, claim_type="null_finding"
     )
     assert res_dup["corroborated"] is False and res_dup["reason"] == "duplicate_feature_id"
+
+
+def test_stage2_p1_multiplicity_critic_measurement_and_design_regressions() -> None:
+    from devharness.bio.critic import estimate_storey_pi1
+    from devharness.bio.design import require_design_condition
+    from devharness.bio.kernels.bulk_de import run_bulk_de
+    from devharness.bio.multiplicity import validate_dataframe_integrity
+    from devharness.interfaces.mcp_query import query_result_table
+
+    rng = np.random.default_rng(202612)
+
+    with tempfile.TemporaryDirectory(prefix="dh_stage2_p1_") as td:
+        tp = Path(td)
+
+        # 1) P1-1: Completely separated bulk_de gene -> Parquet -> validate & query succeed;
+        #    NaN in core columns (effect/p/q/moran_i/activity_score) & Inf in se still fail!
+        counts_sep = rng.negative_binomial(10.0, 10.0 / 110.0, size=(16, 8)).astype(float)
+        counts_sep[0, :4] = 0.0
+        counts_sep[0, 4:] = [120.0, 140.0, 130.0, 150.0]
+        meta_sep = pd.DataFrame(
+            {"donor_id": [f"D{i}" for i in range(8)], "arm": [0, 0, 0, 0, 1, 1, 1, 1]}
+        )
+        res_sep = run_bulk_de(
+            counts_sep,
+            [f"G{i}" for i in range(16)],
+            meta_sep,
+            formula="~ arm",
+            target_term="arm",
+        )
+        assert res_sep["rows"][0]["status"] == "estimated" and res_sep["rows"][0]["se"] is None
+        sep_pq = tp / "separated.parquet"
+        pq.write_table(pa.Table.from_pandas(pd.DataFrame(res_sep["rows"])), sep_pq)
+        val_sep = validate_result_table(sep_pq)
+        assert val_sep["finite_verified"] is True and val_sep["rows"] == 16
+        queried = query_result_table(sep_pq, limit=5)
+        assert queried["total_rows"] == 16 and len(queried["rows"]) == 5
+
+        for bad_df in (
+            pd.DataFrame(
+                {
+                    "feature_id": ["G0"],
+                    "status": ["estimated"],
+                    "effect": [float("nan")],
+                    "p_value": [0.01],
+                    "q_value": [0.05],
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "feature_id": ["G0"],
+                    "status": ["estimated"],
+                    "effect": [1.5],
+                    "se": [float("inf")],
+                    "p_value": [0.01],
+                    "q_value": [0.05],
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "feature_id": ["G0"],
+                    "status": ["estimated"],
+                    "moran_i": [float("nan")],
+                    "p_value": [0.01],
+                    "q_value": [0.05],
+                }
+            ),
+            pd.DataFrame(
+                {
+                    "feature_id": ["TF1"],
+                    "status": ["estimated"],
+                    "activity_score": [float("nan")],
+                    "p_value": [0.01],
+                    "q_value": [0.05],
+                }
+            ),
+        ):
+            with pytest.raises(ValueError):
+                validate_dataframe_integrity(bad_df)
+
+        # 2) P1-4 + #150 P1 #6.2/#6.3 + P2 #7: critic p <= q, NFKC/Bidi/JSON/YAML PII, Storey pi1
+        prim_inv = [
+            {
+                "feature_id": f"G{i}",
+                "effect": 2.0 if i < 6 else 0.05,
+                "p_value": 0.90 if i < 6 else 0.7,
+                "q_value": 0.001 if i < 6 else 0.8,
+            }
+            for i in range(60)
+        ]
+        ext_inv = [
+            {
+                "feature_id": f"G{i}",
+                "effect": 1.8 if i < 6 else 0.02,
+                "p_value": 0.02 if i < 6 else 0.7,
+                "q_value": 0.001 if i < 6 else 0.8,
+            }
+            for i in range(60)
+        ]
+        res_pos_inv = corroborate_external_cohort(
+            primary_rows=prim_inv, external_rows=ext_inv, claim_type="differential_expression"
+        )
+        assert res_pos_inv["corroborated"] is False
+        assert res_pos_inv["reason"] == "invalid_or_missing_p_value"
+
+        null_inv = [
+            {"feature_id": f"G{i}", "effect": 0.01, "se": 0.05, "p_value": 0.90, "q_value": 0.10}
+            for i in range(60)
+        ]
+        res_null_inv = corroborate_external_cohort(
+            primary_rows=null_inv, external_rows=null_inv, claim_type="null_finding"
+        )
+        assert res_null_inv["corroborated"] is False
+        assert res_null_inv["reason"] == "invalid_or_missing_p_value"
+
+        for bad_lam in (0.0, 1.0, -0.2, 1.5, float("nan")):
+            with pytest.raises(ValueError, match="lam"):
+                estimate_storey_pi1([0.1, 0.2, 0.8], lam=bad_lam)
+        for bad_pvals in ([-0.01, 0.5], [0.2, 1.05], [0.1, float("nan")]):
+            with pytest.raises(ValueError, match="p-values"):
+                estimate_storey_pi1(bad_pvals, lam=0.5)
+
+        for payload, canary, pids in (
+            ("\uff4d\uff52\uff4e\uff1d\uff11\uff12\uff13\uff14\uff15\uff16", "123456", ()),
+            ("mr\u200bn=123456", "123456", ()),
+            ("mr\u202en=123456", "123456", ()),
+            ("p\u202eatient_id=PT_LIT99", "PT_LIT99", ()),
+            ("123-\u202e45-6789", "45-6789", ()),
+            ("mr%00n=998877", "998877", ()),
+            ("mr%E2%80%AEn=99887766", "99887766", ()),
+            ("pa\u034ftient_id=PT_66666", "PT_66666", ()),
+            ("DNR\u202e_SECRET_42", "SECRET_42", ("DNR_SECRET_42",)),
+            ('{"donors": ["DNR_X1", "DNR_X2"]}', "DNR_X1", ()),
+            ('{"patient_ids": ["PT_ALPHA1", "PT_BETA2"]}', "PT_BETA2", ()),
+            ('{"patient": {"a": {"b": {"id": "DEEP_PT_42"}}}}', "DEEP_PT_42", ()),
+            ('{"patient": "O\\"Brien, SecretName"}', "SecretName", ()),
+            ("patient_id:\n  - PT_YAML_01\n  - PT_YAML_02", "PT_YAML_01", ()),
+            ("patient_name: Jane Doe", "Doe", ()),
+            ("patient+id=PT_PLUS99", "PT_PLUS99", ()),
+            ("patient_id=PT+PLUS88", "PLUS88", ()),
+        ):
+            scrubbed = redact_pii_preserve_genes(payload, private_identifiers=pids)
+            assert canary not in scrubbed, f"Leaked {canary!r} from {payload!r} -> {scrubbed!r}"
+        for benign in (
+            "Patients with TP53 mRNA, pre-mRNA, MRNIP, and mRNA-seq profiles",
+            "plan_sha256",
+            "data/sub/sample_counts.csv",
+            "formula ~ arm + donor + batch",
+        ):
+            assert redact_pii_preserve_genes(benign) == benign
+
+        # 3) P1-5: COUNT-1 bypasses closed AND 10/10 sparse Poisson(3) / NB(3, 10) 0-FP
+        ng, ns = 500, 24
+        mu = rng.uniform(10.0, 400.0, size=(ng, 1))
+        lib_m = rng.lognormal(0.0, 0.3, size=(1, ns))
+        raw_nb = rng.negative_binomial(10.0, 10.0 / (10.0 + mu * lib_m), size=(ng, ns)).astype(
+            np.int64
+        )
+        lib = raw_nb.sum(axis=0, keepdims=True)
+
+        # 5/5 seeds of sqrt & Anscombe transforms caught
+        for seed in range(5):
+            rs_tx = np.random.default_rng(7100 + seed)
+            mu_s = rs_tx.uniform(10.0, 400.0, size=(400, 1))
+            lm_s = rs_tx.lognormal(0.0, 0.3, size=(1, 20))
+            rb_s = rs_tx.negative_binomial(10.0, 10.0 / (10.0 + mu_s * lm_s), size=(400, 20))
+            for tag, tx_mat in (
+                ("sqrt", np.rint(np.sqrt(rb_s)).astype(np.int64)),
+                ("anscombe", np.rint(2.0 * np.sqrt(rb_s + 3.0 / 8.0)).astype(np.int64)),
+            ):
+                p_tx = tp / f"{tag}_{seed}.h5ad"
+                ad.AnnData(X=tx_mat.T).write_h5ad(p_tx)
+                insp_tx = inspect_expression_artifact(p_tx)
+                assert insp_tx.count_1_verified is False and insp_tx.suspected_transform is True
+
+        cpm_int = np.rint(raw_nb / lib * 1e6).astype(np.int64)
+        bypass_mats = {
+            "3log2": np.rint(3.0 * np.log2(1.0 + raw_nb)).astype(np.int64),
+            "10log2": np.rint(10.0 * np.log2(1.0 + raw_nb)).astype(np.int64),
+            "10log1p_cp10k": np.rint(10.0 * np.log1p(raw_nb / lib * 1e4)).astype(np.int64),
+            "log2_plus25": np.rint(np.log2(1.0 + raw_nb) + 25.0).astype(np.int64),
+            "cp500": np.rint(raw_nb / lib * 500.0).astype(np.int64),
+            "hvg_cpm": cpm_int[np.argsort(cpm_int.var(axis=1))[-200:]],
+        }
+        for name, mat_b in bypass_mats.items():
+            p_b = tp / f"byp_{name}.h5ad"
+            ad.AnnData(X=mat_b.T).write_h5ad(p_b)
+            insp_b = inspect_expression_artifact(p_b)
+            assert insp_b.count_1_verified is False and insp_b.suspected_transform is True, name
+
+        # CSV path for round(10*log2(1+x))
+        p_10log2_csv = tp / "byp_10log2.csv"
+        df_10log2 = pd.DataFrame(bypass_mats["10log2"], columns=[f"S{i}" for i in range(ns)])
+        df_10log2.insert(0, "gene", [f"G{i}" for i in range(ng)])
+        df_10log2.to_csv(p_10log2_csv, index=False)
+        insp_10csv = inspect_expression_artifact(p_10log2_csv)
+        assert insp_10csv.count_1_verified is False and insp_10csv.suspected_transform is True
+
+        # Sparse hybrid 97% round(log1p(CP10K)) + 3% entries=30
+        sc_raw = rng.poisson(
+            rng.exponential(0.3, size=(1, 1000)) * rng.lognormal(0.0, 0.5, size=(500, 1))
+        ).astype(np.int64)
+        sc_log = np.rint(
+            np.log1p(sc_raw / np.maximum(sc_raw.sum(axis=1, keepdims=True), 1) * 1e4)
+        ).astype(np.int64)
+        nz_coords = np.argwhere(sc_log > 0)
+        chosen = nz_coords[
+            rng.choice(len(nz_coords), size=int(len(nz_coords) * 0.03), replace=False)
+        ]
+        sc_log[chosen[:, 0], chosen[:, 1]] = 30
+        p_sc_hyb = tp / "sc_hyb97.h5ad"
+        ad.AnnData(X=sp.csr_matrix(sc_log)).write_h5ad(p_sc_hyb)
+        insp_hyb = inspect_expression_artifact(p_sc_hyb)
+        assert insp_hyb.count_1_verified is False and insp_hyb.suspected_transform is True
+
+        # Constant-sum float CPM declared length_scaled_expected_counts with constant 1000 lengths
+        p_cpm_f = tp / "cpm_float.csv"
+        df_cpm_f = pd.DataFrame(
+            (raw_nb / lib * 1e6).astype(float), columns=[f"S{i}" for i in range(ns)]
+        )
+        df_cpm_f.insert(0, "gene", [f"G{i}" for i in range(ng)])
+        df_cpm_f.to_csv(p_cpm_f, index=False)
+        p_const_len = tp / "const_len.csv"
+        pd.DataFrame(np.full((ng, ns), 1000.0)).to_csv(p_const_len, index=False)
+        insp_cpm_tx = inspect_expression_artifact(
+            p_cpm_f,
+            declared_class="length_scaled_expected_counts",
+            effective_lengths_path=p_const_len,
+        )
+        assert insp_cpm_tx.count_1_verified is False and insp_cpm_tx.suspected_transform is True
+
+        # 10/10 seeds of genuine 50%-zero Poisson(3) and 45%-zero NB(3, 10) pass with 0 FPs
+        for seed in range(10):
+            rs_fp = np.random.default_rng(8200 + seed)
+            m_p3 = np.where(rs_fp.random((200, 200)) < 0.50, 0, rs_fp.poisson(3.0, (200, 200)))
+            p_p3 = tp / f"raw_z50_p3_{seed}.h5ad"
+            ad.AnnData(X=sp.csr_matrix(m_p3.astype(np.int32))).write_h5ad(p_p3)
+            assert inspect_expression_artifact(p_p3).count_1_verified is True
+
+            m_nb3 = np.where(
+                rs_fp.random((200, 200)) < 0.45,
+                0,
+                rs_fp.negative_binomial(10.0, 10.0 / 13.0, (200, 200)),
+            )
+            p_nb3 = tp / f"raw_z45_nb3_{seed}.h5ad"
+            ad.AnnData(X=sp.csr_matrix(m_nb3.astype(np.int32))).write_h5ad(p_nb3)
+            assert inspect_expression_artifact(p_nb3).count_1_verified is True
+
+    # 4) P2 #1 & #2: require_design_condition rejects saturated I_4; check_answerability rejects
+    #    4 donors x 5 tech reps with 4 donor-level params + within-unit lane as pseudoreplicated
+    with pytest.raises(ValueError, match="zero_residual_df"):
+        require_design_condition(np.eye(4))
+
+    rep_rows = [
+        {
+            "donor_id": f"D{d_i}",
+            "arm": "ctrl" if d_i < 2 else "stim",
+            "sex": "F" if d_i % 2 == 0 else "M",
+            "age": float([1.0, 2.0, 3.0, 1.0][d_i]),
+            "lane": f"L{l_i}",
+        }
+        for d_i in range(4)
+        for l_i in range(5)
+    ]
+    ans_pseudo = check_answerability(
+        pd.DataFrame(rep_rows), formula="~ arm + sex + age + lane", target_column="arm"
+    )
+    assert ans_pseudo["answerable"] is False
+    assert ans_pseudo["epistemic_state"] == "E_ABSTAIN"
+    assert "pseudoreplicated_zero_unit_residual_df" in ans_pseudo["refusal_codes"]
+
+    ok_rep_rows = [
+        {
+            "donor_id": f"D{d_i}",
+            "arm": "ctrl" if d_i < 4 else "stim",
+            "lane": f"L{l_i}",
+        }
+        for d_i in range(8)
+        for l_i in range(5)
+    ]
+    ans_rep_ok = check_answerability(
+        pd.DataFrame(ok_rep_rows), formula="~ arm + lane", target_column="arm"
+    )
+    assert ans_rep_ok["answerable"] is True
+    assert ans_rep_ok["diagnostics"]["unit_residual_df"] == 6

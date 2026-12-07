@@ -11,7 +11,8 @@ import pandas as pd
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import Delaunay, cKDTree
-from scipy.stats import norm, ttest_ind
+from scipy.stats import norm
+from scipy.stats import t as t_dist
 from shapely.geometry import LineString, MultiPolygon, Polygon
 from shapely.ops import unary_union
 
@@ -135,6 +136,28 @@ def build_tissue_graph(
     return mat
 
 
+def _resolve_active_section_groups(
+    w_norm: sparse.spmatrix,
+    active_mask: np.ndarray,
+    section_ids: Sequence[str] | None,
+    n_spots: int,
+) -> list[np.ndarray]:
+    if section_ids is not None:
+        if len(section_ids) != n_spots:
+            raise ValueError("section_ids length must match n_spots")
+        sec_arr = np.asarray([str(s) for s in section_ids])
+        return [
+            grp
+            for s in sorted(set(sec_arr.tolist()))
+            if (grp := np.flatnonzero((sec_arr == s) & active_mask)).size > 0
+        ]
+    _, comp_labels = connected_components(w_norm > 0, directed=False)
+    active_spots = np.flatnonzero(active_mask)
+    return [
+        active_spots[comp_labels[active_spots] == c] for c in np.unique(comp_labels[active_spots])
+    ]
+
+
 def run_sparse_spatial_svg(
     counts_csr: sparse.csr_matrix,
     graph: sparse.csr_matrix,
@@ -151,6 +174,10 @@ def run_sparse_spatial_svg(
         raise ValueError("gene_ids length must match counts columns")
     if graph.shape != (n_spots, n_spots):
         raise ValueError("Spatial graph shape must match spot count")
+    if counts_csr.data.size and (
+        not np.all(np.isfinite(counts_csr.data)) or np.any(counts_csr.data < 0.0)
+    ):
+        raise ValueError("Spatial SVG counts must be finite and nonnegative")
 
     # Row-normalize spatial weight matrix W and isolate active connected spots.
     row_sums = np.asarray(graph.sum(axis=1)).reshape(-1)
@@ -160,22 +187,12 @@ def run_sparse_spatial_svg(
     if s0 <= 0.0:
         raise ValueError("Spatial graph has zero edge weight")
 
-    if section_ids is not None:
-        if len(section_ids) != n_spots:
-            raise ValueError("section_ids length must match n_spots")
-        sec_arr = np.asarray([str(s) for s in section_ids])
-        sec_groups = [np.flatnonzero(sec_arr == s) for s in sorted(set(sec_arr.tolist()))]
-    else:
-        _, comp_labels = connected_components(w_norm > 0, directed=False)
-        active_spots = np.flatnonzero(row_sums > 0.0)
-        sec_groups = [
-            active_spots[comp_labels[active_spots] == c]
-            for c in np.unique(comp_labels[active_spots])
-        ]
     active_mask = row_sums > 0.0
     n_active = float(np.sum(active_mask))
     if n_active < 4.0:
         raise ValueError("Spatial Moran's I requires >= 4 connected spots")
+
+    sec_groups = _resolve_active_section_groups(w_norm, active_mask, section_ids, n_spots)
 
     w_sym = 0.5 * (w_norm + w_norm.T)
     s1 = float(2.0 * w_sym.multiply(w_sym).sum())
@@ -270,6 +287,38 @@ def run_sparse_spatial_svg(
     }
 
 
+def _safe_welch_ttest(a: np.ndarray, b: np.ndarray) -> tuple[float | None, float | None]:
+    """Warning-free Welch t-test returning (None, None) when both arms have zero variance."""
+    n_a, n_b = int(a.size), int(b.size)
+    if n_a < 2 or n_b < 2:
+        return None, None
+    mean_a = float(np.mean(a))
+    mean_b = float(np.mean(b))
+    var_a = float(np.sum((a - mean_a) ** 2)) / float(n_a - 1)
+    var_b = float(np.sum((b - mean_b) ** 2)) / float(n_b - 1)
+    tol = 1e-24 * max(1.0, mean_a * mean_a + mean_b * mean_b)
+    if var_a <= tol:
+        var_a = 0.0
+    if var_b <= tol:
+        var_b = 0.0
+    vn_a = var_a / float(n_a)
+    vn_b = var_b / float(n_b)
+    se_sq = vn_a + vn_b
+    if se_sq <= 0.0 or not math.isfinite(se_sq):
+        return None, None
+    denom = (vn_a * vn_a) / float(n_a - 1) + (vn_b * vn_b) / float(n_b - 1)
+    if denom <= 0.0 or not math.isfinite(denom):
+        return None, None
+    df = (se_sq * se_sq) / denom
+    if df <= 0.0 or not math.isfinite(df):
+        return None, None
+    t_val = (mean_a - mean_b) / math.sqrt(se_sq)
+    p_val = float(2.0 * t_dist.sf(abs(t_val), df=df))
+    if not (math.isfinite(t_val) and math.isfinite(p_val)):
+        return None, None
+    return float(t_val), float(min(1.0, max(0.0, p_val)))
+
+
 def analyze_compositional_domains(
     donor_domain_counts: pd.DataFrame,
     donor_arms: pd.Series,
@@ -282,34 +331,52 @@ def analyze_compositional_domains(
         raise ValueError("donor_domain_counts index must align with donor_arms")
     # Multiplicative zero replacement + CLR respects the simplex compositional closure.
     raw = donor_domain_counts.to_numpy(dtype=float)
-    row_tot = np.maximum(raw.sum(axis=1, keepdims=True), 1.0)
-    prop = raw / row_tot
-    eps = min(1e-3, 0.5 / max(2, prop.shape[1]))
-    zero_mask = prop <= 0.0
-    n_zeros = zero_mask.sum(axis=1, keepdims=True)
-    prop = np.where(zero_mask, eps, prop * (1.0 - n_zeros * eps))
-    prop = prop / prop.sum(axis=1, keepdims=True)
-    log_p = np.log(prop)
-    clr = log_p - log_p.mean(axis=1, keepdims=True)
+    if np.any(np.isinf(raw)):
+        raise ValueError("donor_domain_counts cannot contain infinite values")
+    finite_entries = np.isfinite(raw)
+    if np.any(raw[finite_entries] < 0.0):
+        raise ValueError("donor_domain_counts must be nonnegative")
 
     mask_num = donor_arms.astype(str).to_numpy() == numerator
     mask_den = donor_arms.astype(str).to_numpy() == denominator
     if min(int(mask_num.sum()), int(mask_den.sum())) < 2:
         raise ValueError("Need >= 2 donors per arm for compositional domain contrast")
 
+    row_valid = np.all(finite_entries, axis=1)
+    clr = np.full_like(raw, np.nan, dtype=float)
+    if np.any(row_valid):
+        valid_raw = raw[row_valid]
+        row_tot = np.maximum(valid_raw.sum(axis=1, keepdims=True), 1.0)
+        prop = valid_raw / row_tot
+        eps = min(1e-3, 0.5 / max(2, prop.shape[1]))
+        zero_mask = prop <= 0.0
+        n_zeros = zero_mask.sum(axis=1, keepdims=True)
+        prop = np.where(zero_mask, eps, prop * (1.0 - n_zeros * eps))
+        prop = prop / prop.sum(axis=1, keepdims=True)
+        log_p = np.log(prop)
+        clr[row_valid] = log_p - log_p.mean(axis=1, keepdims=True)
+
     rows: list[dict[str, Any]] = []
     p_vals: list[float | None] = []
     for col_idx, dom in enumerate(donor_domain_counts.columns):
-        a = clr[mask_num, col_idx]
-        b = clr[mask_den, col_idx]
-        stat, p = ttest_ind(a, b, equal_var=False)
-        eff = float(a.mean() - b.mean())
-        p_val = float(p) if np.isfinite(p) else None
+        a = clr[mask_num & row_valid, col_idx]
+        b = clr[mask_den & row_valid, col_idx]
+        stat, p_val = _safe_welch_ttest(a, b)
+        eff = (
+            float(a.mean() - b.mean())
+            if (p_val is not None and a.size > 0 and b.size > 0)
+            else None
+        )
+        if eff is not None and not math.isfinite(eff):
+            eff = None
+            stat = None
+            p_val = None
         rows.append(
             {
                 "domain": str(dom),
+                "status": "estimated" if p_val is not None else "failed",
                 "clr_effect": eff,
-                "t_stat": float(stat) if np.isfinite(stat) else None,
+                "t_stat": stat,
                 "p_value": p_val,
                 "q_value": None,
             }

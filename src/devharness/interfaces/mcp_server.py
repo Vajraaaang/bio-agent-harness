@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import math
+import re
 import secrets
+import unicodedata
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -58,6 +61,63 @@ from devharness.runtime.images import probe_engines
 from devharness.runtime.supervisor import JobSupervisor
 
 MAX_TOOLS_LIST_BYTES = 25_600
+_SUPPORTED_OCI_ENGINES: frozenset[str] = frozenset({"docker", "podman"})
+_KEY_NORM_RE = re.compile(r"[-_\s]+")
+_INVISIBLE_OR_CTRL_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e"
+    r"\u2060-\u2069\ufe00-\ufe0f\ufeff]"
+)
+_SENSITIVE_PII_KEYS: frozenset[str] = frozenset(
+    {
+        "biologicalunitid",
+        "biologicalunitids",
+        "mrn",
+        "mrns",
+        "mrnid",
+        "mrnids",
+        "patient",
+        "patients",
+        "patientid",
+        "patientids",
+        "patientname",
+        "patientnames",
+        "donor",
+        "donors",
+        "donorid",
+        "donorids",
+        "donorname",
+        "donornames",
+        "subject",
+        "subjects",
+        "subjectid",
+        "subjectids",
+        "subjectname",
+        "subjectnames",
+        "dob",
+        "dobs",
+        "dateofbirth",
+        "birthdate",
+        "specimen",
+        "specimens",
+        "specimenid",
+        "specimenids",
+        "specimenname",
+        "specimennames",
+        "sample",
+        "samples",
+        "sampleid",
+        "sampleids",
+        "ssn",
+        "socialsecuritynumber",
+        "email",
+        "emails",
+        "emailaddress",
+        "phone",
+        "phones",
+        "phonenumber",
+    }
+)
 _CLAIM_TYPES: list[str] = list(get_args(ClaimType))
 _BASE_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -69,6 +129,64 @@ _BASE_OUTPUT_SCHEMA: dict[str, Any] = {
     "required": ["ok", "clinical_release_allowed", "execution_receipt_sha256"],
     "additionalProperties": True,
 }
+
+
+def _strip_invisible_and_nfkc(text: str) -> str:
+    cleaned = _INVISIBLE_OR_CTRL_RE.sub("", unicodedata.normalize("NFKC", text))
+    if any(
+        unicodedata.category(ch) == "Cf"
+        or (unicodedata.category(ch) == "Cc" and ch not in ("\t", "\n", "\r"))
+        for ch in cleaned
+    ):
+        cleaned = "".join(
+            ch
+            for ch in cleaned
+            if unicodedata.category(ch) != "Cf"
+            and (unicodedata.category(ch) != "Cc" or ch in ("\t", "\n", "\r"))
+        )
+    return cleaned
+
+
+def _is_sensitive_pii_key(raw_key: Any) -> bool:
+    norm = _KEY_NORM_RE.sub("", _strip_invisible_and_nfkc(str(raw_key)).strip().casefold())
+    return norm in _SENSITIVE_PII_KEYS
+
+
+def _build_private_numeric_set(priv: list[str]) -> frozenset[str]:
+    out: set[str] = set()
+    for item in priv:
+        cleaned = _strip_invisible_and_nfkc(str(item)).strip()
+        if len(cleaned) >= 3:
+            out.add(cleaned)
+            try:
+                fval = float(cleaned)
+            except ValueError:
+                continue
+            if math.isfinite(fval):
+                out.add(str(fval))
+                if fval.is_integer():
+                    ival_s = str(int(fval))
+                    if len(ival_s) >= 3:
+                        out.add(ival_s)
+    return frozenset(out)
+
+
+def _matches_private_numeric(value: int | float, priv_numeric: frozenset[str]) -> bool:
+    if not priv_numeric:
+        return False
+    if isinstance(value, int):
+        s = str(value)
+        return len(s) >= 3 and s in priv_numeric
+    if not math.isfinite(value):
+        return False
+    s = str(value)
+    if len(s) >= 3 and s in priv_numeric:
+        return True
+    if value.is_integer():
+        ival_s = str(int(value))
+        if len(ival_s) >= 3 and ival_s in priv_numeric:
+            return True
+    return False
 
 
 def _tool(
@@ -380,21 +498,64 @@ class DevHarnessMcpController:
                 seen.add(item)
         return list(self._private_identifiers)
 
-    def _scrub_value(self, value: Any) -> Any:
-        return self._scrub_value_with_priv(value, priv=self._all_private_identifiers())
+    def _scrub_key(self, key: Any, *, priv: list[str]) -> str:
+        skey = str(key)
+        if skey == "":
+            return ""
+        return scrub_sensitive_text(skey, workspace=self.workspace, private_identifiers=priv)
 
-    def _scrub_value_with_priv(self, value: Any, *, priv: list[str]) -> Any:
-        if isinstance(value, str):
-            return scrub_sensitive_text(value, workspace=self.workspace, private_identifiers=priv)
+    def _redact_sensitive_pii_value(self, value: Any, *, priv: list[str]) -> Any:
+        if value is None:
+            return None
         if isinstance(value, (list, tuple)):
-            return [self._scrub_value_with_priv(v, priv=priv) for v in value]
+            return [self._redact_sensitive_pii_value(v, priv=priv) for v in value]
         if isinstance(value, dict):
             return {
-                scrub_sensitive_text(
-                    str(k), workspace=self.workspace, private_identifiers=priv
-                ): self._scrub_value_with_priv(v, priv=priv)
+                self._scrub_key(k, priv=priv): self._redact_sensitive_pii_value(v, priv=priv)
                 for k, v in value.items()
             }
+        return "[REDACTED_PII]"
+
+    def _scrub_value(self, value: Any) -> Any:
+        priv = self._all_private_identifiers()
+        return self._scrub_value_with_priv(
+            value, priv=priv, priv_numeric=_build_private_numeric_set(priv)
+        )
+
+    def _scrub_value_with_priv(
+        self,
+        value: Any,
+        *,
+        priv: list[str],
+        priv_numeric: frozenset[str] | None = None,
+    ) -> Any:
+        if priv_numeric is None:
+            priv_numeric = _build_private_numeric_set(priv)
+        if isinstance(value, str):
+            if value == "":
+                return ""
+            return scrub_sensitive_text(value, workspace=self.workspace, private_identifiers=priv)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            if _matches_private_numeric(value, priv_numeric):
+                return "[REDACTED_UNIT]"
+            return value
+        if isinstance(value, (list, tuple)):
+            return [
+                self._scrub_value_with_priv(v, priv=priv, priv_numeric=priv_numeric) for v in value
+            ]
+        if isinstance(value, dict):
+            out: dict[str, Any] = {}
+            for k, v in value.items():
+                scrubbed_k = self._scrub_key(k, priv=priv)
+                if _is_sensitive_pii_key(k):
+                    out[scrubbed_k] = self._redact_sensitive_pii_value(v, priv=priv)
+                else:
+                    out[scrubbed_k] = self._scrub_value_with_priv(
+                        v, priv=priv, priv_numeric=priv_numeric
+                    )
+            return out
         return value
 
     def _emit_receipt(self, session_id: str, kind: str, payload: dict[str, Any]) -> str:
@@ -536,6 +697,8 @@ class DevHarnessMcpController:
         ok_dag, n_nodes = self.dag.verify_root()
         engines: list[dict[str, Any]] = []
         for probe in probe_engines():
+            if probe.engine not in _SUPPORTED_OCI_ENGINES:
+                continue
             dumped = probe.model_dump(mode="json")
             dumped.pop("binary_path", None)
             engines.append(self._scrub_value(dumped))
@@ -856,7 +1019,7 @@ class DevHarnessMcpController:
     def _tool_kernel_catalog(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        oci_ready = any(p.ready for p in probe_engines())
+        oci_ready = any(p.ready for p in probe_engines() if p.engine in _SUPPORTED_OCI_ENGINES)
         kid = args.get("kernel_id")
         if kid:
             spec = get_kernel(str(kid))

@@ -203,7 +203,7 @@ def _render_volcano_or_scatter(
                     alpha=0.8,
                     label=cat if len(cats) <= 12 else None,
                 )
-            if len(cats) <= 12:
+            if 0 < len(cats) <= 12:
                 ax.legend(frameon=False, fontsize=8, loc="upper right")
     else:
         ax.scatter(x_fin, y_fin, c=OKABE_ITO[0], s=8, alpha=0.75)
@@ -224,7 +224,12 @@ def _render_kde_violins(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None
     if not profiles and not df.empty:
         grp_col = _pick_col(df, spec.group_field, ("group", "cluster", "cell_type"))
         val_col = _pick_col(df, spec.y_field, ("value", "expression", "effect", "score"))
-        profiles = compute_kde_violin_profiles(df, group_col=grp_col, value_col=val_col)
+        try:
+            profiles = compute_kde_violin_profiles(df, group_col=grp_col, value_col=val_col)
+        except ValueError as exc:
+            if "No valid groups found for KDE violin profiles" not in str(exc):
+                raise
+            profiles = ()
     if not profiles:
         ax.text(0.5, 0.5, "No KDE violin profiles available", ha="center", va="center")
         return

@@ -264,12 +264,11 @@ def _encode_factor_columns(
     return out
 
 
-def build_design_matrix(formula: str, df: pd.DataFrame) -> pd.DataFrame:
-    """Safely construct a finite design DataFrame without eval() or Patsy dmatrix()."""
-    if df.empty:
-        raise ValueError("Metadata DataFrame cannot be empty")
-    cols = [str(c) for c in df.columns]
-    has_intercept, terms = parse_safe_formula(formula, cols)
+def _build_design_from_parsed(
+    has_intercept: bool,
+    terms: Sequence[tuple[_FormulaFactor, ...]],
+    df: pd.DataFrame,
+) -> pd.DataFrame:
     out_cols: dict[str, np.ndarray] = {}
     if has_intercept:
         out_cols["Intercept"] = np.ones(len(df), dtype=float)
@@ -304,15 +303,26 @@ def build_design_matrix(formula: str, df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(out_cols, index=df.index)
 
 
+def build_design_matrix(formula: str, df: pd.DataFrame) -> pd.DataFrame:
+    """Safely construct a finite design DataFrame without eval() or Patsy dmatrix()."""
+    if df.empty:
+        raise ValueError("Metadata DataFrame cannot be empty")
+    cols = [str(c) for c in df.columns]
+    has_intercept, terms = parse_safe_formula(formula, cols)
+    return _build_design_from_parsed(has_intercept, terms, df)
+
+
 def require_design_condition(
     matrix: Any,
     *,
     condition_number_limit: float = DESIGN_CONDITION_NUMBER_LIMIT,
 ) -> dict[str, Any]:
-    """Fail closed if design is rank-deficient or ill-conditioned."""
+    """Fail closed if design is rank-deficient, saturated, or ill-conditioned."""
     diag = design_matrix_diagnostics(matrix, condition_number_limit=condition_number_limit)
     if diag["rank"] != diag["column_count"] or diag["standardized_rank"] != diag["column_count"]:
         raise ValueError("rank_deficient_design")
+    if diag["residual_df"] <= 0:
+        raise ValueError("zero_residual_df")
     if not diag["condition_number_validated"]:
         raise ValueError(
             f"ill_conditioned_design: raw={diag['raw_condition_number']}, "
@@ -428,6 +438,56 @@ def _unit_level_counts(df: pd.DataFrame, units: list[str], target_column: str) -
     }
 
 
+def _audit_unit_level_between_design(
+    df: pd.DataFrame,
+    units: list[str],
+    model_cols: Sequence[str],
+    *,
+    full_formula: str,
+    target_column: str,
+    condition_number_limit: float,
+    diag: dict[str, Any],
+    refusal_codes: list[str],
+    alias_witness: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Enforce unit-level residual df & rank for between-unit targets with repeated measures."""
+    tagged = df.copy()
+    tagged["_unit_tmp"] = units
+    col_max_nu = (
+        tagged.groupby("_unit_tmp", sort=False)[list(model_cols)].nunique(dropna=False).max()
+    )
+    if int(col_max_nu[target_column]) > 1:
+        return alias_witness
+    unit_inv_cols = {c for c in model_cols if int(col_max_nu[c]) <= 1}
+    has_int_u, parsed_terms = parse_safe_formula(full_formula, [str(c) for c in df.columns])
+    unit_terms = [t for t in parsed_terms if all(f.column in unit_inv_cols for f in t)]
+    if not (has_int_u or unit_terms):
+        return alias_witness
+    unit_df = tagged.groupby("_unit_tmp", sort=False, as_index=False).first()
+    unit_design_df = _build_design_from_parsed(has_int_u, unit_terms, unit_df)
+    unit_diag = design_matrix_diagnostics(
+        np.asarray(unit_design_df, dtype=float),
+        condition_number_limit=condition_number_limit,
+    )
+    diag["unit_residual_df"] = unit_diag["residual_df"]
+    if (
+        unit_diag["rank"] != unit_diag["column_count"]
+        or unit_diag["standardized_rank"] != unit_diag["column_count"]
+    ):
+        if "rank_deficient_or_confounded_design" not in refusal_codes:
+            refusal_codes.append("rank_deficient_or_confounded_design")
+        if alias_witness is None:
+            alias_witness = _target_alias_witness(unit_design_df, target_column)
+    elif not unit_diag["condition_number_validated"]:
+        if "ill_conditioned_design" not in refusal_codes:
+            refusal_codes.append("ill_conditioned_design")
+    if unit_diag["residual_df"] <= 0:
+        if "zero_residual_df" not in refusal_codes:
+            refusal_codes.append("zero_residual_df")
+        refusal_codes.append("pseudoreplicated_zero_unit_residual_df")
+    return alias_witness
+
+
 def check_answerability(
     metadata: Path | pd.DataFrame,
     *,
@@ -485,6 +545,19 @@ def check_answerability(
     if diag["residual_df"] <= 0:
         refusal_codes.append("zero_residual_df")
 
+    if len(unique_units) < len(df) and len(eval_df) == len(df) and model_cols:
+        alias_witness = _audit_unit_level_between_design(
+            df,
+            units,
+            model_cols,
+            full_formula=full_formula,
+            target_column=target_column,
+            condition_number_limit=condition_number_limit,
+            diag=diag,
+            refusal_codes=refusal_codes,
+            alias_witness=alias_witness,
+        )
+
     level_unit_counts = _unit_level_counts(df, units, target_column)
     is_numeric_target = (
         pd.api.types.is_numeric_dtype(df[target_column])
@@ -505,6 +578,7 @@ def check_answerability(
         "rank_deficient_or_confounded_design",
         "ill_conditioned_design",
         "zero_residual_df",
+        "pseudoreplicated_zero_unit_residual_df",
         "insufficient_biological_units_per_arm",
         "insufficient_total_biological_units",
     }

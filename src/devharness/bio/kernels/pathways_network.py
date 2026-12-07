@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -66,34 +67,52 @@ def pathway_ulm_activity(
     if n < 5:
         raise ValueError("At least 5 genes required for pathway linear regression")
 
+    y_centered = y - float(np.mean(y))
+    y_var_scale = max(1.0, float(np.dot(y_centered, y_centered)) / float(n - 2))
     rows: list[dict[str, Any]] = []
     p_vals: list[float | None] = []
     for source in sorted(regulon_weights):
         weights_map = regulon_weights[source]
         w = np.zeros(n, dtype=float)
         for g, weight in weights_map.items():
+            if isinstance(weight, bool):
+                raise ValueError(f"Regulon '{source}' contains non-numeric weight for '{g}'")
+            w_val = float(weight)
+            if not math.isfinite(w_val):
+                raise ValueError(f"Regulon '{source}' contains non-finite weight for '{g}'")
             if g in gene_idx:
-                w[gene_idx[g]] = float(weight)
+                w[gene_idx[g]] = w_val
         if np.count_nonzero(w) < max(1, int(min_set_size)) or np.ptp(w) == 0.0:
             continue
-        x = np.column_stack((np.ones(n, dtype=float), w))
-        # Use QR / lstsq rather than unstable normal-equation matrix inversion inv(X.T @ X).
+        # Center and unit-norm w before QR so regression and variance floor are strictly
+        # scale-invariant across arbitrary positive rescalings of regulon weights.
+        w_centered = w - float(np.mean(w))
+        w_scale = float(np.linalg.norm(w_centered))
+        if not math.isfinite(w_scale) or w_scale <= 0.0:
+            continue
+        w_unit = w_centered / w_scale
+        x = np.column_stack((np.ones(n, dtype=float), w_unit))
         q, r = np.linalg.qr(x, mode="reduced")
         if np.linalg.matrix_rank(x) < 2:
             continue
-        beta = np.linalg.solve(r, q.T @ y)
-        resid = y - x @ beta
+        beta_u = np.linalg.solve(r, q.T @ y)
+        resid = y - x @ beta_u
         df = n - 2
         s2 = float(np.dot(resid, resid)) / df
         r_inv = np.linalg.solve(r, np.eye(2))
-        se_slope = float(np.sqrt(max(1e-18, s2 * float(np.dot(r_inv[1], r_inv[1])))))
-        t_stat = float(beta[1] / se_slope)
+        var_u = s2 * float(np.dot(r_inv[1], r_inv[1]))
+        se_u = float(np.sqrt(max(1e-30 * y_var_scale, var_u)))
+        slope = float(beta_u[1]) / w_scale
+        se_slope = se_u / w_scale
+        if not (math.isfinite(slope) and math.isfinite(se_slope) and se_slope > 0.0):
+            continue
+        t_stat = float(beta_u[1] / se_u)
         p = float(2.0 * t_dist.sf(abs(t_stat), df=df))
         rows.append(
             {
                 "source": source,
                 "activity_score": float(t_stat),
-                "slope": float(beta[1]),
+                "slope": slope,
                 "se": se_slope,
                 "p_value": p,
                 "q_value": None,

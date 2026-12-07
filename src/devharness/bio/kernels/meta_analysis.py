@@ -54,41 +54,69 @@ def pool_effects(
         raise ValueError("Effects must be finite and standard errors strictly positive")
 
     k = len(y)
-    v = np.square(se)
-    w = 1.0 / v
-    fx = float(np.average(y, weights=w))
-    q = float(w @ (y - fx) ** 2)
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        v = np.square(se)
+        w = 1.0 / v
+    if (
+        not np.all(np.isfinite(v))
+        or np.any(v <= 0.0)
+        or not np.all(np.isfinite(w))
+        or not math.isfinite(float(w.sum()))
+        or float(w.sum()) <= 0.0
+    ):
+        raise ValueError("Standard errors produce non-finite or underflowing inverse variances")
+    w_sum = float(w.sum())
+    w_norm = w / float(w.max())
+    fx = float(np.average(y, weights=w_norm))
+    with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+        q = float(w @ (y - fx) ** 2)
+    if not math.isfinite(q):
+        raise ValueError("Heterogeneity statistic Q overflowed to non-finite value")
     warning: str | None = None
     if k == 2:
         used_method = "fixed_effect"
         tau = 0.0
         mu = fx
-        sd = 1.0 / math.sqrt(float(w.sum()))
+        sd = 1.0 / math.sqrt(w_sum)
         dist: Any = norm
         warning = "Only two cohorts; fixed-effect sensitivity only."
         interval_method = "normal"
     else:
         used_method = method
         if method == "DL":
-            c = float(2.0 * np.sum(w[1:] * np.cumsum(w[:-1])) / w.sum())
+            with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+                c = float(2.0 * np.sum(w[1:] * np.cumsum(w[:-1])) / w_sum)
+            if not math.isfinite(c) or c <= 0.0:
+                raise ValueError("DerSimonian-Laird denominator overflowed or vanished")
             tau = max(0.0, float((q - (k - 1)) / c))
         else:
             tau = _reml_tau2(y, v)
-        wr = 1.0 / (v + tau)
-        mu = float(np.average(y, weights=wr))
-        raw_scale = float(wr @ (y - mu) ** 2) / (k - 1)
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            wr = 1.0 / (v + tau)
+        wr_sum = float(wr.sum())
+        if not np.all(np.isfinite(wr)) or not math.isfinite(wr_sum) or wr_sum <= 0.0:
+            raise ValueError("Random-effects inverse variances are non-finite or zero")
+        mu = float(np.average(y, weights=wr / float(wr.max())))
+        with np.errstate(over="ignore", under="ignore", divide="ignore", invalid="ignore"):
+            raw_scale = float(wr @ (y - mu) ** 2) / (k - 1)
+        if not math.isfinite(raw_scale):
+            raise ValueError("Random-effects scale factor overflowed to non-finite value")
         # Röver-Knapp-Friede (2015) modified HKSJ prevents anti-conservative small-k CIs.
         if raw_scale < 1.0:
             scale = 1.0
             warning = "Modified HKSJ floor applied (scale < 1.0) to prevent small-k narrowing."
         else:
             scale = raw_scale
-        sd = math.sqrt(scale / float(wr.sum()))
+        sd = math.sqrt(scale / wr_sum)
         dist = t(df=k - 1)
         interval_method = "modified_HKSJ"
 
+    if not math.isfinite(sd) or sd <= 0.0 or not math.isfinite(mu):
+        raise ValueError("Pooled meta-analysis estimate or standard error is non-finite")
     radius = float(dist.ppf(0.975)) * sd
     p = float(2.0 * dist.sf(abs(mu) / sd))
+    if not math.isfinite(p):
+        raise ValueError("Pooled meta-analysis p-value is non-finite")
     return {
         "method": used_method,
         "k": k,
@@ -123,8 +151,10 @@ def meta_analyze_genes(
             if gene in tab:
                 e_val, s_val = tab[gene]
                 if math.isfinite(e_val) and math.isfinite(s_val) and s_val > 0:
-                    effs.append(float(e_val))
-                    ses.append(float(s_val))
+                    v_val = float(s_val) * float(s_val)
+                    if v_val > 0.0 and math.isfinite(v_val) and math.isfinite(1.0 / v_val):
+                        effs.append(float(e_val))
+                        ses.append(float(s_val))
         if len(effs) < 2:
             rows.append(
                 {
@@ -141,7 +171,24 @@ def meta_analyze_genes(
             )
             raw_p.append(None)
         else:
-            res = pool_effects(effs, ses, method=method)
+            try:
+                res = pool_effects(effs, ses, method=method)
+            except ValueError:
+                rows.append(
+                    {
+                        "feature_id": gene,
+                        "status": "failed",
+                        "k": len(effs),
+                        "pooled_effect": None,
+                        "se": None,
+                        "ci_low": None,
+                        "ci_high": None,
+                        "p_value": None,
+                        "q_value": None,
+                    }
+                )
+                raw_p.append(None)
+                continue
             rows.append(
                 {
                     "feature_id": gene,

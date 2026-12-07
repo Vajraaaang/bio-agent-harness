@@ -161,7 +161,11 @@ def _validate_ledger_db_path(root: Path) -> Path | None:
             ) from exc
         try:
             dir_info = os.fstat(dir_fd)
-            if dir_info.st_uid != os.getuid() or not stat.S_ISDIR(dir_info.st_mode):
+            if (
+                dir_info.st_uid != os.getuid()
+                or not stat.S_ISDIR(dir_info.st_mode)
+                or (stat.S_IMODE(dir_info.st_mode) & 0o022) != 0
+            ):
                 raise WorkspacePolicyError("Custody state directory must be owner-controlled")
             _validate_ledger_sidecars(dir_fd)
             try:
@@ -230,6 +234,31 @@ def _cross_check_ledger_mode(root: Path, mode: WorkspaceMode) -> None:
                     f"Workspace policy mode {mode!r} conflicts with recorded session mode "
                     f"{recorded!r}"
                 )
+        if mode == "public_only" and _query_optional_modes(
+            conn, "SELECT privacy_class FROM artifacts WHERE privacy_class = 'private' LIMIT 1"
+        ):
+            raise WorkspacePolicyError(
+                "Workspace policy mode 'public_only' conflicts with private artifacts "
+                "in custody ledger"
+            )
+        for raw_payload in _query_optional_modes(
+            conn,
+            "SELECT payload_json FROM events "
+            "WHERE kind IN ('session_created', 'private_identifier_recorded')",
+        ):
+            try:
+                ev_obj = parse_strict_json(raw_payload)
+            except ValueError as exc:
+                raise WorkspacePolicyError(
+                    f"Custody ledger event payload is corrupted: {exc}"
+                ) from exc
+            if isinstance(ev_obj, dict):
+                ev_mode = ev_obj.get("workspace_mode")
+                if ev_mode is not None and str(ev_mode) != mode:
+                    raise WorkspacePolicyError(
+                        f"Workspace policy mode {mode!r} conflicts with chained event mode "
+                        f"{ev_mode!r}"
+                    )
     except sqlite3.DatabaseError as exc:
         raise WorkspacePolicyError(
             f"Custody ledger database is unreadable or corrupted: {exc}"

@@ -7,7 +7,7 @@ import unicodedata
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote_plus, unquote_plus, urlparse
+from urllib.parse import quote_plus, unquote, unquote_plus, urlparse
 
 import httpx
 
@@ -15,7 +15,11 @@ from devharness.custody.canonical import parse_strict_json
 from devharness.custody.policy import WorkspaceMode
 from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text
 
-_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff\u00ad]")
+_INVISIBLE_OR_CTRL_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
+    r"\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e"
+    r"\u2060-\u2069\ufe00-\ufe0f\ufeff]"
+)
 _WS_RUN_RE = re.compile(r"\s+")
 
 ALLOWED_LITERATURE_HOSTS: frozenset[str] = frozenset(
@@ -46,6 +50,43 @@ def _default_http_get(url: str, timeout: float) -> tuple[int, bytes]:
         return int(resp.status_code), resp.content
 
 
+def _strip_invisible_chars(text: str) -> str:
+    cleaned = _INVISIBLE_OR_CTRL_RE.sub("", text)
+    if any(
+        unicodedata.category(ch) == "Cf"
+        or (unicodedata.category(ch) == "Cc" and ch not in ("\t", "\n", "\r"))
+        for ch in cleaned
+    ):
+        cleaned = "".join(
+            ch
+            for ch in cleaned
+            if unicodedata.category(ch) != "Cf"
+            and (unicodedata.category(ch) != "Cc" or ch in ("\t", "\n", "\r"))
+        )
+    return cleaned
+
+
+def _strip_invisible_and_nfkc(text: str) -> str:
+    return _strip_invisible_chars(unicodedata.normalize("NFKC", _strip_invisible_chars(text)))
+
+
+def _decode_fixed_point(text: str, decoder: Callable[[str], str]) -> str:
+    decoded = _strip_invisible_and_nfkc(text)
+    if "%%" in decoded:
+        raise ValueError("Literature query contains malformed percent-encoding")
+    for _ in range(16):
+        next_decoded = _strip_invisible_and_nfkc(decoder(decoded))
+        if "%%" in next_decoded:
+            raise ValueError("Literature query contains malformed percent-encoding")
+        if next_decoded == decoded:
+            break
+        decoded = next_decoded
+    else:
+        if _strip_invisible_and_nfkc(decoder(decoded)) != decoded:
+            raise ValueError("Literature query contains excessive URL-encoding nesting")
+    return decoded
+
+
 def _normalize_and_scrub_query(
     query: str,
     *,
@@ -54,37 +95,20 @@ def _normalize_and_scrub_query(
 ) -> str:
     if not query or not query.strip():
         raise ValueError("Literature query must be non-empty")
-    decoded_query = _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", query))
-    if "%%" in decoded_query:
-        raise ValueError("Literature query contains malformed percent-encoding")
-    for _ in range(16):
-        next_decoded = _ZERO_WIDTH_RE.sub(
-            "", unicodedata.normalize("NFKC", unquote_plus(decoded_query))
-        )
-        if "%%" in next_decoded:
-            raise ValueError("Literature query contains malformed percent-encoding")
-        if next_decoded == decoded_query:
-            break
-        decoded_query = next_decoded
-    else:
-        if _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", unquote_plus(decoded_query))) != (
-            decoded_query
-        ):
-            raise ValueError("Literature query contains excessive URL-encoding nesting")
-    decoded_query = _WS_RUN_RE.sub(" ", decoded_query).strip()
-    if not decoded_query:
+    decoded_raw = _decode_fixed_point(query, unquote)
+    if not decoded_raw.strip():
         raise ValueError("Literature query must be non-empty")
-    scrubbed_raw = scrub_sensitive_text(
-        decoded_query, workspace=workspace, private_identifiers=private_identifiers
+    scrubbed_pass1 = scrub_sensitive_text(
+        decoded_raw, workspace=workspace, private_identifiers=private_identifiers
     )
-    if scrubbed_raw == "diagnostic_recorded" and decoded_query != "diagnostic_recorded":
+    decoded_plus = _decode_fixed_point(scrubbed_pass1, unquote_plus)
+    scrubbed_raw = scrub_sensitive_text(
+        decoded_plus, workspace=workspace, private_identifiers=private_identifiers
+    )
+    if not scrubbed_raw.strip():
         raise ValueError("Literature query must be non-empty after PII scrubbing")
     for ident in sorted(
-        {
-            _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", str(x).strip()))
-            for x in private_identifiers
-            if str(x).strip()
-        },
+        {_strip_invisible_and_nfkc(str(x).strip()) for x in private_identifiers if str(x).strip()},
         key=len,
         reverse=True,
     ):

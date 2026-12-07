@@ -17,6 +17,7 @@ from devharness.custody.canonical import parse_strict_json
 Procedure = Literal["BH", "BY", "holm", "stageR_OFDR"]
 _P_COLUMNS = ("p_value", "pvalue", "pval", "p")
 _Q_COLUMNS = ("q_value", "qvalue", "padj", "fdr", "adj_p_val")
+_OPTIONAL_WALD_COLUMNS = frozenset({"se", "lower", "upper", "t_stat", "wald_stat"})
 
 
 def adjust_probabilities(
@@ -110,9 +111,17 @@ def validate_dataframe_integrity(df: pd.DataFrame) -> dict[str, Any]:
     est_df = df.loc[est_mask]
     numeric_est = est_df.select_dtypes(include=["number"])
     if not numeric_est.empty:
-        arr_est = numeric_est.to_numpy(dtype=float, copy=False)
-        if not np.isfinite(arr_est).all():
-            raise ValueError("Non-finite NaN or Inf values detected in estimated tabular rows")
+        # Complete-separation LRT rows emit valid finite effect/p/q with unavailable Wald
+        # uncertainty columns (se/lower/upper/t_stat/wald_stat = None -> NaN in Parquet).
+        # Inf is already rejected across every column above; NaN remains forbidden in all
+        # core estimate/probability/score columns.
+        required_cols = [
+            c for c in numeric_est.columns if str(c).casefold() not in _OPTIONAL_WALD_COLUMNS
+        ]
+        if required_cols:
+            arr_est = numeric_est[required_cols].to_numpy(dtype=float, copy=False)
+            if not np.isfinite(arr_est).all():
+                raise ValueError("Non-finite NaN or Inf values detected in estimated tabular rows")
 
     if p_col is not None and not est_df.empty:
         p_vals = pd.to_numeric(est_df[p_col], errors="raise")

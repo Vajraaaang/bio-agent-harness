@@ -10,6 +10,7 @@ import logging
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -30,6 +31,7 @@ from devharness.custody.trust import (
     TrustedSigner,
     build_approval_payload,
     generate_ed25519_keypair,
+    init_trust_store,
     sign_approval,
 )
 from devharness.runtime.daemon import (
@@ -1162,8 +1164,22 @@ def test_p1_c_all_13_oci_inspect_bypasses_and_command_bounds() -> None:
     valid_extra[0]["HostConfig"]["MaskedPaths"] = ["/proc/kcore", "/proc/keys"]
     valid_extra[0]["HostConfig"]["UsernsMode"] = "private"
     valid_extra[0]["HostConfig"]["Mounts"] = [
-        {"Type": "tmpfs", "Target": "/outputs", "TmpfsOptions": {"SizeBytes": 256 * 1024 * 1024}},
-        {"Type": "tmpfs", "Target": "/tmp", "TmpfsOptions": {"SizeBytes": 64 * 1024 * 1024}},
+        {
+            "Type": "tmpfs",
+            "Target": "/outputs",
+            "TmpfsOptions": {
+                "SizeBytes": 256 * 1024 * 1024,
+                "Options": [["noexec"], ["nosuid"], ["nodev"]],
+            },
+        },
+        {
+            "Type": "tmpfs",
+            "Target": "/tmp",
+            "TmpfsOptions": {
+                "SizeBytes": 64 * 1024 * 1024,
+                "Options": [["noexec"], ["nosuid"], ["nodev"]],
+            },
+        },
     ]
     verify_container_inspect_payload(
         valid_extra,
@@ -1465,13 +1481,43 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
             assert abstained_ols.evidence_tier == "none"
             assert "negative_binomial_irls_lrt" in (abstained_ols.error or "")
 
-            # With operator_acknowledged_l1=True, cap strictly at operator_acknowledged_L1 / L1
+            # Replaying a plan frozen with operator_acknowledged_l1=False using True MUST fail
+            with pytest.raises(PermissionError, match="operator_acknowledged_l1"):
+                executor.execute_tier1(
+                    ExecutionRequest(
+                        session_id="s1",
+                        branch_id="s1:main",
+                        aim_id="a1",
+                        plan_id=str(f_omitted["plan_id"]),
+                        execution_lane="tier1_curated",
+                        kernel_id="bulk_de",
+                        purpose="confirmatory",
+                        design_regime="two_arm_independent_counts",
+                        operator_acknowledged_l1=True,
+                    )
+                )
+
+            # A separately frozen & dual-approved operator_acknowledged_l1=True plan caps at L1
+            f_ack = executor.freeze_plan(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    design_regime="two_arm_independent_counts",
+                    operator_acknowledged_l1=True,
+                    parameters={},
+                )
+            )
+            _approve_plan(str(f_ack["plan_id"]), str(f_ack["plan_sha256"]))
             ack_ols = executor.execute_tier1(
                 ExecutionRequest(
                     session_id="s1",
                     branch_id="s1:main",
                     aim_id="a1",
-                    plan_id=str(f_omitted["plan_id"]),
+                    plan_id=str(f_ack["plan_id"]),
                     execution_lane="tier1_curated",
                     kernel_id="bulk_de",
                     purpose="confirmatory",
@@ -1789,3 +1835,652 @@ def test_p2_a_supervisor_100_round_cancel_vs_start_stress() -> None:
     finally:
         sup.unsubscribe(q)
         sup.shutdown(wait=True)
+
+
+def _base_valid_inspect_payload(
+    *,
+    quota_mb: int = 256,
+    user: str = "65534:65534",
+    seccomp_opt: str | None = None,
+) -> list[dict[str, object]]:
+    return [
+        {
+            "Config": {"User": user},
+            "HostConfig": {
+                "NetworkMode": "none",
+                "ReadonlyRootfs": True,
+                "Privileged": False,
+                "Memory": 2147483648,
+                "PidsLimit": 256,
+                "NanoCpus": 2_000_000_000,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": [
+                    "no-new-privileges:true",
+                    seccomp_opt or f"seccomp={DEFAULT_SECCOMP_PROFILE}",
+                ],
+                "Tmpfs": {
+                    "/outputs": f"rw,noexec,nosuid,nodev,size={quota_mb}m",
+                    "/tmp": "rw,noexec,nosuid,nodev,size=64m",
+                },
+            },
+            "Mounts": [{"Destination": "/inputs", "RW": False}],
+        }
+    ]
+
+
+def test_stage2_p1_5_1_oci_tmpfs_options_and_destination_target_shadowing() -> None:
+    # Positive control: matching Destination/Target + explicit noexec,nosuid,nodev passes
+    ok_payload = _base_valid_inspect_payload()
+    hc_ok = ok_payload[0]["HostConfig"]
+    assert isinstance(hc_ok, dict)
+    hc_ok["Mounts"] = [
+        {
+            "Type": "tmpfs",
+            "Destination": "/outputs",
+            "Target": "/outputs",
+            "Options": ["rw", "noexec", "nosuid", "nodev"],
+            "TmpfsOptions": {
+                "SizeBytes": 256 * 1024 * 1024,
+                "Options": [["noexec"], ["nosuid"], ["nodev"], ["mode", "1777"]],
+            },
+        }
+    ]
+    verify_container_inspect_payload(
+        ok_payload,
+        container_id="cid-tmpfs-ok",
+        expected_quota_mb=256,
+        expected_seccomp_path=DEFAULT_SECCOMP_PROFILE,
+    )
+
+    # All 5 P1 #5.1 bypass vectors MUST fail closed with OciIsolationError
+    p1_5_1_cases: list[tuple[str, str, list[dict[str, object]]]] = [
+        # 1) TmpfsOptions without Options key
+        (
+            "tmpfs_opts_no_options",
+            "HostConfig",
+            [
+                {
+                    "Type": "tmpfs",
+                    "Target": "/outputs",
+                    "TmpfsOptions": {"SizeBytes": 256 * 1024 * 1024},
+                }
+            ],
+        ),
+        # 2) TmpfsOptions with empty Options list
+        (
+            "tmpfs_opts_empty_options",
+            "HostConfig",
+            [
+                {
+                    "Type": "tmpfs",
+                    "Target": "/outputs",
+                    "TmpfsOptions": {"SizeBytes": 256 * 1024 * 1024, "Options": []},
+                }
+            ],
+        ),
+        # 3) TmpfsOptions.Options missing noexec,nosuid,nodev (only mode=1777)
+        (
+            "tmpfs_opts_only_mode",
+            "HostConfig",
+            [
+                {
+                    "Type": "tmpfs",
+                    "Target": "/outputs",
+                    "TmpfsOptions": {
+                        "SizeBytes": 256 * 1024 * 1024,
+                        "Options": [["mode", "1777"]],
+                    },
+                }
+            ],
+        ),
+        # 4a) HostConfig.Mounts top-level Options=["rw","exec","suid","dev"] with valid TmpfsOptions
+        (
+            "host_top_level_exec_with_tmpfs_opts",
+            "HostConfig",
+            [
+                {
+                    "Type": "tmpfs",
+                    "Target": "/outputs",
+                    "Options": ["rw", "exec", "suid", "dev"],
+                    "TmpfsOptions": {
+                        "SizeBytes": 256 * 1024 * 1024,
+                        "Options": [["noexec"], ["nosuid"], ["nodev"]],
+                    },
+                }
+            ],
+        ),
+        # 4b) Top-level Mounts entry with exec/suid/dev Options alongside valid TmpfsOptions
+        (
+            "mounts_top_level_exec_with_tmpfs_opts",
+            "Mounts",
+            [
+                {
+                    "Type": "tmpfs",
+                    "Destination": "/outputs",
+                    "Options": ["rw", "exec", "suid", "dev"],
+                    "TmpfsOptions": {
+                        "SizeBytes": 256 * 1024 * 1024,
+                        "Options": [["noexec"], ["nosuid"], ["nodev"]],
+                    },
+                }
+            ],
+        ),
+        # 5a) Destination="/outputs" shadowing Target="/etc" on tmpfs mount
+        (
+            "dest_shadows_target_tmpfs",
+            "HostConfig",
+            [
+                {
+                    "Type": "tmpfs",
+                    "Destination": "/outputs",
+                    "Target": "/etc",
+                    "TmpfsOptions": {
+                        "SizeBytes": 256 * 1024 * 1024,
+                        "Options": [["noexec"], ["nosuid"], ["nodev"]],
+                    },
+                }
+            ],
+        ),
+        # 5b) Destination shadowing Target on bind mount
+        (
+            "dest_shadows_target_bind",
+            "Mounts",
+            [{"Type": "bind", "Destination": "/inputs", "Target": "/etc", "RW": False}],
+        ),
+    ]
+    for label, section, bad_mounts in p1_5_1_cases:
+        mutated = _base_valid_inspect_payload()
+        if section == "HostConfig":
+            hc = mutated[0]["HostConfig"]
+            assert isinstance(hc, dict)
+            hc["Mounts"] = bad_mounts
+        else:
+            mutated[0]["Mounts"] = bad_mounts
+        with pytest.raises(OciIsolationError):
+            verify_container_inspect_payload(
+                mutated,
+                container_id=f"cid-{label}",
+                expected_quota_mb=256,
+                expected_seccomp_path=DEFAULT_SECCOMP_PROFILE,
+            )
+
+
+def test_stage2_p2_2_oci_tar_mount_user_and_quota_edge_cases() -> None:
+    digest_ref = "ghcr.io/vajraaaang/devharness-python-science@sha256:" + ("a" * 64)
+
+    # (a) _write_harvested_tar: embedded NUL in PAX path raises OciIsolationError
+    pax_body = b" path=foo\x00bar.txt\n"
+    pax_len = len(pax_body) + len(str(len(pax_body)))
+    if len(str(pax_len)) != len(str(len(pax_body))):
+        pax_len = len(pax_body) + len(str(pax_len))
+    pax_record = f"{pax_len}".encode("ascii") + pax_body
+    tar_buf = io.BytesIO()
+    with tarfile.open(fileobj=tar_buf, mode="w:gz", format=tarfile.PAX_FORMAT) as tf:
+        pax_info = tarfile.TarInfo("PaxHeaders.0/nul")
+        pax_info.type = tarfile.XHDTYPE
+        pax_info.size = len(pax_record)
+        tf.addfile(pax_info, io.BytesIO(pax_record))
+        file_info = tarfile.TarInfo("safe.txt")
+        file_info.size = 2
+        tf.addfile(file_info, io.BytesIO(b"ok"))
+    with tempfile.TemporaryDirectory(prefix="dh_pax_nul_") as tmpdir:
+        with pytest.raises(OciIsolationError):
+            _write_harvested_tar(tar_buf.getvalue(), Path(tmpdir) / "out", max_bytes=1024 * 1024)
+
+    # (b) build_create_command rejects comma, newline, CR, NUL, and empty input_dir
+    for bad_in in ("/tmp/in,readonly=false", "/tmp/a\nb", "/tmp/a\rb", "/tmp/a\x00b", ""):
+        with pytest.raises(OciIsolationError, match="input_dir"):
+            build_create_command(
+                engine="docker",
+                binary="/usr/bin/docker",
+                spec=OciExecutionSpec(
+                    image_ref=digest_ref,
+                    command=("python3", "-c", "1"),
+                    input_dir=bad_in,
+                ),
+                container_name="dh-bad-in",
+                seccomp_path=DEFAULT_SECCOMP_PROFILE,
+            )
+
+    # (d) expected_user without ':' rejects root/zero/mismatched UID/GID forms
+    for good_u in ("65534", "65534:65534", "65534:1000"):
+        verify_container_inspect_payload(
+            _base_valid_inspect_payload(user=good_u),
+            container_id="cid-u-ok",
+            expected_quota_mb=256,
+            expected_user="65534",
+            expected_seccomp_path=DEFAULT_SECCOMP_PROFILE,
+        )
+    for bad_u in (
+        "",
+        "0",
+        "root",
+        "root:root",
+        "root:65534",
+        "65534:root",
+        "0:65534",
+        "65534:0",
+        "00:65534",
+        "65534:00",
+        "1000:65534",
+        "65534:",
+        ":65534",
+        "65534:65534:0",
+    ):
+        with pytest.raises(OciIsolationError, match="non-root"):
+            verify_container_inspect_payload(
+                _base_valid_inspect_payload(user=bad_u),
+                container_id="cid-u-bad",
+                expected_quota_mb=256,
+                expected_user="65534",
+                expected_seccomp_path=DEFAULT_SECCOMP_PROFILE,
+            )
+
+    # (e) Aligned output_quota_mb <= 512 cap in build_create_command & inspect
+    cmd_512 = build_create_command(
+        engine="docker",
+        binary="/usr/bin/docker",
+        spec=OciExecutionSpec(
+            image_ref=digest_ref, command=("python3", "-c", "1"), output_quota_mb=512
+        ),
+        container_name="dh-q-512",
+        seccomp_path=DEFAULT_SECCOMP_PROFILE,
+    )
+    assert "/outputs:rw,noexec,nosuid,nodev,size=512m" in " ".join(cmd_512)
+    for over_quota in (513, 8192):
+        with pytest.raises(OciIsolationError, match="512"):
+            build_create_command(
+                engine="docker",
+                binary="/usr/bin/docker",
+                spec=OciExecutionSpec(
+                    image_ref=digest_ref,
+                    command=("python3", "-c", "1"),
+                    output_quota_mb=over_quota,
+                ),
+                container_name="dh-q-over",
+                seccomp_path=DEFAULT_SECCOMP_PROFILE,
+            )
+    with pytest.raises(OciIsolationError, match="512"):
+        verify_container_inspect_payload(
+            _base_valid_inspect_payload(quota_mb=513),
+            container_id="cid-q-513",
+            expected_quota_mb=513,
+            expected_seccomp_path=DEFAULT_SECCOMP_PROFILE,
+        )
+
+
+def test_stage2_p2_2_oci_seccomp_profile_and_spaced_path_edge_cases() -> None:
+    # (c) _validate_seccomp_opt supports valid seccomp_path containing spaces cleanly
+    with tempfile.TemporaryDirectory(prefix="dh_seccomp_space_") as tmpdir:
+        spaced_dir = Path(tmpdir).resolve() / "my seccomp dir"
+        spaced_dir.mkdir(parents=True, exist_ok=True)
+        spaced_prof = spaced_dir / "minimal-compute.json"
+        spaced_prof.write_text(
+            DEFAULT_SECCOMP_PROFILE.read_text(encoding="utf-8"), encoding="utf-8"
+        )
+        for sep in ("=", ":"):
+            payload_space = _base_valid_inspect_payload(seccomp_opt=f"seccomp{sep}{spaced_prof}")
+            verify_container_inspect_payload(
+                payload_space,
+                container_id="cid-space-ok",
+                expected_quota_mb=256,
+                expected_seccomp_path=spaced_prof,
+            )
+        for bad_ctrl_opt in (
+            f"seccomp={spaced_prof}\n",
+            f"seccomp={spaced_dir / 'bad\t.json'}",
+        ):
+            bad_ctrl_payload = _base_valid_inspect_payload(seccomp_opt=bad_ctrl_opt)
+            with pytest.raises(OciIsolationError):
+                verify_container_inspect_payload(
+                    bad_ctrl_payload,
+                    container_id="cid-space-ctrl",
+                    expected_quota_mb=256,
+                    expected_seccomp_path=spaced_prof,
+                )
+
+    # (f) clone3 exact int, conflicting clone3, dup clone idx 0, non-empty arches
+    base_profile = json.loads(DEFAULT_SECCOMP_PROFILE.read_text(encoding="utf-8"))
+    with tempfile.TemporaryDirectory(prefix="dh_seccomp_p2_") as tmpdir:
+        tp = Path(tmpdir).resolve()
+
+        # Float 38.0 and bool True on clone3 errnoRet
+        for tag, bad_errno in (("float38", 38.0), ("bool_true", True)):
+            prof = json.loads(json.dumps(base_profile))
+            for rule in prof["syscalls"]:
+                if "clone3" in rule.get("names", []):
+                    rule["errnoRet"] = bad_errno
+            p = tp / f"clone3_{tag}.json"
+            p.write_text(json.dumps(prof), encoding="utf-8")
+            with pytest.raises(OciIsolationError):
+                verify_seccomp_profile(p)
+
+        # Conflicting clone3 rules (errnoRet=1 before 38, and 1 after 38)
+        for tag, prepend in (("before", True), ("after", False)):
+            prof = json.loads(json.dumps(base_profile))
+            bad_rule = {"names": ["clone3"], "action": "SCMP_ACT_ERRNO", "errnoRet": 1}
+            if prepend:
+                prof["syscalls"].insert(0, bad_rule)
+            else:
+                prof["syscalls"].append(bad_rule)
+            p = tp / f"clone3_conflict_{tag}.json"
+            p.write_text(json.dumps(prof), encoding="utf-8")
+            with pytest.raises(OciIsolationError, match="clone3"):
+                verify_seccomp_profile(p)
+
+        # Duplicate index: 0 args on clone rule (OR-ed in OCI runtime!)
+        prof_dup_clone = json.loads(json.dumps(base_profile))
+        for rule in prof_dup_clone["syscalls"]:
+            if "clone" in rule.get("names", []):
+                rule["args"].append({"index": 0, "value": 0, "op": "SCMP_CMP_GE"})
+        p_dup = tp / "dup_clone_idx0.json"
+        p_dup.write_text(json.dumps(prof_dup_clone), encoding="utf-8")
+        with pytest.raises(OciIsolationError, match="clone"):
+            verify_seccomp_profile(p_dup)
+
+        # Empty or missing architectures
+        for tag, arches_val in (("empty", []), ("missing", None)):
+            prof_arch = json.loads(json.dumps(base_profile))
+            if arches_val is None:
+                prof_arch.pop("architectures", None)
+            else:
+                prof_arch["architectures"] = arches_val
+            p_arch = tp / f"arch_{tag}.json"
+            p_arch.write_text(json.dumps(prof_arch), encoding="utf-8")
+            with pytest.raises(OciIsolationError, match="architectures"):
+                verify_seccomp_profile(p_arch)
+
+
+def test_stage2_p1_5_2_and_custody_executor_regressions() -> None:
+    with tempfile.TemporaryDirectory(prefix="dh_stage2_exec_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        cfg = DaemonStartupConfig(mode="mcp_public", session_secret="m" * 32)
+        daemon = WorkspaceDaemon(workspace=ws, mode="mcp_public", startup_config=cfg)
+        try:
+            daemon.ledger.create_session(session_id="s1", title="S1", workspace_mode="public_only")
+            daemon.ledger.create_session(session_id="s2", title="S2", workspace_mode="public_only")
+            propose_aim(
+                daemon.ledger,
+                session_id="s1",
+                aim_id="a1",
+                kind="bulk_de",
+                question="Q1",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+            propose_aim(
+                daemon.ledger,
+                session_id="s2",
+                aim_id="aim_only_in_s2",
+                kind="bulk_de",
+                question="Q2",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+
+            priv_a, pub_a = generate_ed25519_keypair()
+            priv_r, pub_r = generate_ed25519_keypair()
+            sa = TrustedSigner(
+                key_id="op1", subject_id="alice", role="operator", public_key_pem=pub_a
+            )
+            sr = TrustedSigner(
+                key_id="rev1", subject_id="bob", role="reviewer", public_key_pem=pub_r
+            )
+            init_trust_store(ws, [sa, sr])
+            trusted = {"op1": sa, "rev1": sr}
+
+            payload_box: dict[str, object] = {
+                "model": "negative_binomial_irls_lrt",
+                "measurement_class": "raw_integer_counts",
+                "count_1_verified": True,
+                "input_matrix_centered_sha256": "c" * 64,
+                "input_matrix_feature_sketch": [
+                    "f00998877665",
+                    "f00112233445",
+                    "f00112233445",
+                    "",
+                ],
+                "input_matrix_sample_sketch": [
+                    "s00998877665",
+                    "s00112233445",
+                    "s00998877665",
+                ],
+            }
+
+            executor = RuntimeExecutor(
+                workspace=ws,
+                ledger=daemon.ledger,
+                dag=daemon.dag,
+                policy=daemon.policy,
+                tier1_handlers={"bulk_de": lambda **_kw: dict(payload_box)},
+            )
+
+            # #149 P2-6: freeze_plan MUST reject nonexistent or cross-session aim_id
+            for bad_aim in ("nonexistent_aim_xyz", "aim_only_in_s2"):
+                for purpose in ("confirmatory", "exploratory"):
+                    with pytest.raises(ValueError, match="Unknown aim_id for session"):
+                        executor.freeze_plan(
+                            ExecutionRequest(
+                                session_id="s1",
+                                branch_id="s1:main",
+                                aim_id=bad_aim,
+                                execution_lane="tier1_curated",
+                                kernel_id="bulk_de",
+                                purpose=purpose,
+                            )
+                        )
+            with daemon.ledger.transaction() as conn:
+                cnt = conn.execute(
+                    "SELECT COUNT(*) AS c FROM plans WHERE session_id = 's1'"
+                ).fetchone()
+                assert cnt is not None and int(cnt["c"]) == 0
+
+            # #149 P1-1: case-insensitive managed state blocking (macOS APFS protection)
+            for upper_managed in (
+                ".DEVHARNESS-POLICY.JSON",
+                ".DevHarness-Policy.json",
+                ".DEVHARNESS-DAEMON/devharness.sqlite3",
+                ".DevHarness-Daemon/mode.lock",
+                ".DEVHARNESS-TRUST/signers.json",
+            ):
+                with pytest.raises(PermissionError, match="Managed custody"):
+                    executor._resolve_workspace_artifact_src(upper_managed, "aid_upper")
+
+            # #150 P1 #5.2: uncalibrated plan frozen with operator_acknowledged_l1=False
+            # cannot be replayed with operator_acknowledged_l1=True
+            f_unack = executor.freeze_plan(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    design_regime="two_arm_independent_counts",
+                    operator_acknowledged_l1=False,
+                    parameters={"measurement_class": "continuous_normalized"},
+                )
+            )
+            assert f_unack["calibration_status"] == "uncalibrated_L1"
+            for priv, signer in ((priv_a, sa), (priv_r, sr)):
+                app = sign_approval(
+                    build_approval_payload(
+                        plan_sha256=str(f_unack["plan_sha256"]),
+                        plan_id=str(f_unack["plan_id"]),
+                        session_id="s1",
+                        revision=1,
+                        signer=signer,
+                    ),
+                    priv,
+                )
+                daemon.record_signed_approval(
+                    session_id="s1",
+                    plan_id=str(f_unack["plan_id"]),
+                    plan_sha256=str(f_unack["plan_sha256"]),
+                    approval=app,
+                    trusted_signers=trusted,
+                )
+            with pytest.raises(PermissionError, match="operator_acknowledged_l1"):
+                executor.execute_tier1(
+                    ExecutionRequest(
+                        session_id="s1",
+                        branch_id="s1:main",
+                        aim_id="a1",
+                        plan_id=str(f_unack["plan_id"]),
+                        execution_lane="tier1_curated",
+                        kernel_id="bulk_de",
+                        purpose="confirmatory",
+                        design_regime="two_arm_independent_counts",
+                        operator_acknowledged_l1=True,
+                        parameters={"measurement_class": "continuous_normalized"},
+                    )
+                )
+
+            # #148 P2 #1 + sketch persistence: valid dual-approved plan runs while signers trusted
+            # and persists input_matrix_feature_sketch & input_matrix_sample_sketch in receipt_json
+            f_ok = executor.freeze_plan(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                    design_regime="two_arm_independent_counts",
+                    parameters={"measurement_class": "raw_integer_counts"},
+                )
+            )
+            for priv, signer in ((priv_a, sa), (priv_r, sr)):
+                app = sign_approval(
+                    build_approval_payload(
+                        plan_sha256=str(f_ok["plan_sha256"]),
+                        plan_id=str(f_ok["plan_id"]),
+                        session_id="s1",
+                        revision=1,
+                        signer=signer,
+                    ),
+                    priv,
+                )
+                daemon.record_signed_approval(
+                    session_id="s1",
+                    plan_id=str(f_ok["plan_id"]),
+                    plan_sha256=str(f_ok["plan_sha256"]),
+                    approval=app,
+                    trusted_signers=trusted,
+                )
+            exec_req_ok = ExecutionRequest(
+                session_id="s1",
+                branch_id="s1:main",
+                aim_id="a1",
+                plan_id=str(f_ok["plan_id"]),
+                execution_lane="tier1_curated",
+                kernel_id="bulk_de",
+                purpose="confirmatory",
+                design_regime="two_arm_independent_counts",
+                parameters={"measurement_class": "raw_integer_counts"},
+            )
+            res_ok = executor.execute_tier1(exec_req_ok)
+            assert res_ok.status == "completed" and res_ok.evidence_tier == "L2"
+            with daemon.ledger.transaction() as conn:
+                rrow = conn.execute(
+                    "SELECT receipt_json, receipt_sha256 FROM runs WHERE run_id = ?",
+                    (res_ok.run_id,),
+                ).fetchone()
+                assert rrow is not None
+                rec = parse_strict_json(str(rrow["receipt_json"]))
+                assert isinstance(rec, dict)
+                assert rec["input_matrix_feature_sketch"] == ["f00112233445", "f00998877665"]
+                assert rec["input_matrix_sample_sketch"] == ["s00112233445", "s00998877665"]
+                assert sha256_json(rec) == str(rrow["receipt_sha256"])
+
+            # Revoke alice from workspace trust store -> re-executing the plan MUST fail closed
+            init_trust_store(ws, [sr], overwrite=True)
+            with pytest.raises(PermissionError, match="active trusted signers"):
+                executor.execute_tier1(exec_req_ok)
+        finally:
+            daemon.close()
+
+
+def test_stage2_p2_1_daemon_non_ascii_secret_and_mode_lock_hardening() -> None:
+    with tempfile.TemporaryDirectory(prefix="dh_stage2_daemon_") as tmpdir:
+        base = Path(tmpdir).resolve()
+
+        # Non-ASCII candidate against ASCII secret & non-ASCII secret matching without TypeError
+        ws_ascii = base / "ws_ascii"
+        init_workspace_policy(ws_ascii, "public_only")
+        d_ascii = WorkspaceDaemon(
+            workspace=ws_ascii,
+            mode="mcp_public",
+            startup_config=DaemonStartupConfig(mode="mcp_public", session_secret="a" * 32),
+        )
+        try:
+            assert d_ascii.verify_session_secret("café" * 8) is False
+            assert d_ascii.verify_session_secret("a" * 32) is True
+            lock_stat = (ws_ascii / ".devharness-daemon" / "mode.lock").stat()
+            assert lock_stat.st_nlink == 1
+            assert (lock_stat.st_mode & 0o777) == 0o600
+        finally:
+            d_ascii.close()
+
+        ws_utf8 = base / "ws_utf8"
+        init_workspace_policy(ws_utf8, "public_only")
+        utf8_secret = "clé-secrète-東京-" * 3
+        d_utf8 = WorkspaceDaemon(
+            workspace=ws_utf8,
+            mode="mcp_public",
+            startup_config=DaemonStartupConfig(mode="mcp_public", session_secret=utf8_secret),
+        )
+        try:
+            assert d_utf8.verify_session_secret(utf8_secret) is True
+            assert d_utf8.verify_session_secret("x" * 32) is False
+            assert d_utf8.verify_session_secret("clé-autre-東京-" * 3) is False
+        finally:
+            d_utf8.close()
+
+        # Hardlinked mode.lock MUST be rejected with PermissionError
+        ws_hl = base / "ws_hardlink"
+        init_workspace_policy(ws_hl, "public_only")
+        state_hl = ws_hl / ".devharness-daemon"
+        state_hl.mkdir(mode=0o700, parents=True, exist_ok=True)
+        outside = base / "outside.lock"
+        outside.write_text("ext", encoding="utf-8")
+        outside.chmod(0o600)
+        os.link(outside, state_hl / "mode.lock")
+        with pytest.raises(PermissionError, match="mode lockfile"):
+            WorkspaceDaemon(
+                workspace=ws_hl,
+                mode="mcp_public",
+                startup_config=DaemonStartupConfig(mode="mcp_public", session_secret="h" * 32),
+            )
+
+        # Group/world-readable mode.lock (0o644 and 0o640) MUST be rejected with PermissionError
+        for bad_mode in (0o644, 0o640):
+            ws_perm = base / f"ws_perm_{bad_mode:o}"
+            init_workspace_policy(ws_perm, "public_only")
+            state_perm = ws_perm / ".devharness-daemon"
+            state_perm.mkdir(mode=0o700, parents=True, exist_ok=True)
+            lock_p = state_perm / "mode.lock"
+            lock_p.write_text("", encoding="utf-8")
+            lock_p.chmod(bad_mode)
+            with pytest.raises(PermissionError, match="mode lockfile"):
+                WorkspaceDaemon(
+                    workspace=ws_perm,
+                    mode="mcp_public",
+                    startup_config=DaemonStartupConfig(mode="mcp_public", session_secret="p" * 32),
+                )
+
+        # Symlink mode.lock MUST be rejected with PermissionError
+        ws_sym = base / "ws_symlink"
+        init_workspace_policy(ws_sym, "public_only")
+        state_sym = ws_sym / ".devharness-daemon"
+        state_sym.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (state_sym / "mode.lock").symlink_to(outside)
+        with pytest.raises(PermissionError, match="symlink"):
+            WorkspaceDaemon(
+                workspace=ws_sym,
+                mode="mcp_public",
+                startup_config=DaemonStartupConfig(mode="mcp_public", session_secret="s" * 32),
+            )

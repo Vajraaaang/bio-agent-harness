@@ -1476,8 +1476,8 @@ def test_p0_2_trigger_lexer_comment_injection_and_table_ddl_hardening() -> None:
 def test_p0_3_artifacts_and_lineage_tamper_detection() -> None:
     with tempfile.TemporaryDirectory(prefix="dh_p03_") as tmpdir:
         db = Path(tmpdir).resolve() / "p03.sqlite3"
-        ledger = CustodyLedger(db, workspace_mode="public_only")
-        ledger.create_session(session_id="s1", title="Artifacts", workspace_mode="public_only")
+        ledger = CustodyLedger(db, workspace_mode="private_offline")
+        ledger.create_session(session_id="s1", title="Artifacts", workspace_mode="private_offline")
         ledger.register_artifact(
             artifact_id="art_parent",
             session_id="s1",
@@ -2301,3 +2301,396 @@ def test_p2_policy_sidecars_hardlinks_preplanted_and_symlink_eloop() -> None:
             load_workspace_policy(ws_dangling)
         with pytest.raises(WorkspacePolicyError, match="symlink"):
             init_workspace_policy(ws_dangling, "public_only")
+
+
+def test_stage2_p1_2_private_downgrade_and_all_ledger_tables_verified() -> None:
+    """Close #148 P1 #2: private_offline->public_only downgrade & unverified tables fail closed."""
+    with tempfile.TemporaryDirectory(prefix="dh_p12_down_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        ws = base / "ws"
+        init_workspace_policy(ws, "private_offline")
+        db = ws / ".devharness-daemon" / "devharness.sqlite3"
+        ledger = CustodyLedger(db, workspace_mode="private_offline")
+        ledger.create_session(
+            session_id="s_priv", title="Clinical Study", workspace_mode="private_offline"
+        )
+        ledger.register_artifact(
+            artifact_id="art_priv",
+            session_id="s_priv",
+            relative_path="data/counts.csv",
+            sha256="a" * 64,
+            fmt="csv",
+            measurement_class="raw_integer_counts",
+            count_1_verified=True,
+            tainted_noncount=False,
+            privacy_class="private",
+            source_lane="intake",
+            metadata={"cohort": "clinical"},
+        )
+        ledger.add_private_identifiers(["PATIENT_SECRET_001", "MRN_99887766"])
+        assert ledger.verify_chain()[0] is True
+
+        # Ensure raw private identifiers are NOT leaked into events.payload_json
+        raw_conn = sqlite3.connect(db)
+        try:
+            ev_texts = [
+                str(r[0]) for r in raw_conn.execute("SELECT payload_json FROM events").fetchall()
+            ]
+        finally:
+            raw_conn.close()
+        assert all("PATIENT_SECRET_001" not in t and "MRN_99887766" not in t for t in ev_texts)
+
+        # Live immutability triggers block DELETE/UPDATE on private_identifiers, branches, sessions
+        conn = sqlite3.connect(db)
+        try:
+            with pytest.raises(sqlite3.DatabaseError, match="append-only ledger"):
+                with conn:
+                    conn.execute("DELETE FROM private_identifiers")
+            with pytest.raises(sqlite3.DatabaseError, match="append-only ledger"):
+                with conn:
+                    conn.execute("UPDATE branches SET status = 'retired'")
+            with pytest.raises(sqlite3.DatabaseError, match="immutable"):
+                with conn:
+                    conn.execute("UPDATE sessions SET revision = 1 WHERE session_id = 's_priv'")
+            with pytest.raises(sqlite3.DatabaseError, match="immutable"):
+                with conn:
+                    conn.execute(
+                        "UPDATE sessions SET workspace_mode = 'public_only' "
+                        "WHERE session_id = 's_priv'"
+                    )
+        finally:
+            conn.close()
+
+        # Offline full private_offline -> public_only downgrade attack (preserving all triggers!)
+        conn = sqlite3.connect(db)
+        try:
+            trigs = {
+                str(r[0]): str(r[1])
+                for r in conn.execute(
+                    "SELECT name, sql FROM sqlite_master WHERE type = 'trigger'"
+                ).fetchall()
+            }
+            with conn:
+                for tname in (
+                    "ledger_meta_no_update",
+                    "sessions_monotonic_revision",
+                    "private_identifiers_no_delete",
+                ):
+                    conn.execute(f'DROP TRIGGER "{tname}"')
+                conn.execute("UPDATE ledger_meta SET workspace_mode = 'public_only'")
+                conn.execute("UPDATE sessions SET workspace_mode = 'public_only'")
+                conn.execute("DELETE FROM private_identifiers")
+                for tname in (
+                    "ledger_meta_no_update",
+                    "sessions_monotonic_revision",
+                    "private_identifiers_no_delete",
+                ):
+                    conn.execute(trigs[tname])
+        finally:
+            conn.close()
+
+        # Replace .devharness-policy.json with public_only policy
+        pol_path = ws / ".devharness-policy.json"
+        os.chmod(pol_path, 0o600)
+        pol_path.unlink()
+        init_workspace_policy(ws, "public_only")
+
+        with pytest.raises(WorkspacePolicyError, match="conflicts"):
+            load_workspace_policy(ws)
+        with pytest.raises(ValueError, match="workspace_mode|Conflicting"):
+            ledger.verify_chain()
+
+
+def test_stage2_p1_2_unverified_tables_and_unchained_mutations_caught() -> None:
+    """Catch shadow tables, session/branch/joint_family/private_id/stale tamper in verify_chain."""
+    # 1. CREATE TABLE shadow_evil fails verify_chain()
+    with tempfile.TemporaryDirectory(prefix="dh_p12_shadow_") as tmpdir:
+        db = Path(tmpdir).resolve() / "shadow.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        conn = sqlite3.connect(db)
+        try:
+            with conn:
+                conn.execute("CREATE TABLE shadow_evil (id INTEGER PRIMARY KEY, secret TEXT)")
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="Unexpected non-canonical custody tables"):
+            ledger.verify_chain()
+
+    # 2. Offline UPDATE sessions SET revision = 1 fails verify_chain()
+    with tempfile.TemporaryDirectory(prefix="dh_p12_srev_") as tmpdir:
+        db = Path(tmpdir).resolve() / "srev.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        conn = sqlite3.connect(db)
+        try:
+            trig = str(
+                conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                    "AND name='sessions_monotonic_revision'"
+                ).fetchone()[0]
+            )
+            with conn:
+                conn.execute("DROP TRIGGER sessions_monotonic_revision")
+                conn.execute("UPDATE sessions SET revision = 1 WHERE session_id = 's1'")
+                conn.execute(trig)
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="Session revision"):
+            ledger.verify_chain()
+
+    # 3. Offline UPDATE branches SET status='retired' fails verify_chain()
+    with tempfile.TemporaryDirectory(prefix="dh_p12_br_") as tmpdir:
+        db = Path(tmpdir).resolve() / "br.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        conn = sqlite3.connect(db)
+        try:
+            trig = str(
+                conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                    "AND name='branches_no_update'"
+                ).fetchone()[0]
+            )
+            with conn:
+                conn.execute("DROP TRIGGER branches_no_update")
+                conn.execute("UPDATE branches SET status = 'retired' WHERE branch_id = 's1:main'")
+                conn.execute(trig)
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="Branch disagrees with chained events"):
+            ledger.verify_chain()
+
+    # 4. Unchained joint_families row and forged release fail live trigger & verify_chain()
+    with tempfile.TemporaryDirectory(prefix="dh_p12_jf_") as tmpdir:
+        db = Path(tmpdir).resolve() / "jf.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        spec_json = canonical_json_str({"alpha": 0.05})
+        spec_sha = sha256_json({"alpha": 0.05})
+        conn = sqlite3.connect(db)
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO joint_families (family_id, session_id, procedure, status, "
+                    "specification_json, specification_sha256, created_at) "
+                    "VALUES ('jf1', 's1', 'BH', 'frozen', ?, ?, 'now')",
+                    (spec_json, spec_sha),
+                )
+            with pytest.raises(sqlite3.DatabaseError, match="joint_families immutable"):
+                with conn:
+                    conn.execute(
+                        "UPDATE joint_families SET status='released', "
+                        "release_json='{\"forged\":true}' WHERE family_id='jf1'"
+                    )
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="Joint family missing chained joint_family_frozen"):
+            ledger.verify_chain()
+
+    # 5. Unchained UPDATE critic_reviews SET stale = 1 (without invalidation/abstention) fails
+    with tempfile.TemporaryDirectory(prefix="dh_p12_stale_") as tmpdir:
+        db = Path(tmpdir).resolve() / "stale.sqlite3"
+        ledger = _seed_chained_custody_db(db)
+        conn = sqlite3.connect(db)
+        try:
+            with conn:
+                conn.execute("UPDATE critic_reviews SET stale = 1 WHERE review_id = 'rev_veto'")
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="stale flag tampered"):
+            ledger.verify_chain()
+
+
+def test_stage2_p1_3_ledger_connect_rejects_sidecars_without_external_write() -> None:
+    """Close #148 P1 #3: CustodyLedger._connect() validates sidecars before sqlite3.connect."""
+    import subprocess
+    import sys
+
+    for suffix, attack in (
+        ("-wal", "hardlink"),
+        ("-shm", "hardlink"),
+        ("-journal", "hardlink"),
+        ("-journal", "symlink"),
+        ("-wal", "dangling_symlink"),
+    ):
+        with tempfile.TemporaryDirectory(prefix="dh_p13_sc_") as tmpdir:
+            base = Path(tmpdir).resolve()
+            ws = base / "ws"
+            init_workspace_policy(ws, "public_only")
+            db = ws / ".devharness-daemon" / "devharness.sqlite3"
+            ledger = CustodyLedger(db, workspace_mode="public_only")
+            ledger.create_session(session_id="s1", title="SC", workspace_mode="public_only")
+            assert ledger.verify_chain()[0] is True
+
+            sc_path = Path(f"{db}{suffix}")
+            if sc_path.exists() or sc_path.is_symlink():
+                sc_path.unlink()
+            outside = base / f"outside{suffix}"
+            if attack == "hardlink":
+                outside.write_bytes(b"")
+                os.link(outside, sc_path)
+                assert os.lstat(sc_path).st_nlink == 2
+            elif attack == "symlink":
+                outside.write_bytes(b"")
+                os.symlink(outside, sc_path)
+            else:
+                os.symlink(base / "nonexistent_target", sc_path)
+
+            with pytest.raises(PermissionError, match="symlink|nlink=1"):
+                ledger.verify_chain()
+            with pytest.raises(PermissionError, match="symlink|nlink=1"):
+                CustodyLedger(db)
+
+            if suffix == "-shm" and attack == "hardlink":
+                # Zero bytes written outside (closed the 32 KiB SQLite WAL-index write!)
+                assert outside.stat().st_size == 0
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "devharness.interfaces.cli",
+                        "verify",
+                        "ledger",
+                        "--workspace",
+                        str(ws),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                assert proc.returncode != 0
+                assert outside.stat().st_size == 0
+
+
+def test_stage2_p2_2_daemon_dir_perms_and_trust_store_symlinks() -> None:
+    """Close #148 P2 #2: group/world-writable .devharness-daemon & trust.py symlink handling."""
+    from devharness.custody.trust import init_trust_store, load_trust_store
+
+    # 1. Group/world-writable .devharness-daemon rejected by load_workspace_policy
+    for bad_mode in (0o777, 0o770, 0o757):
+        with tempfile.TemporaryDirectory(prefix="dh_p22_perm_") as tmpdir:
+            ws = Path(tmpdir).resolve() / "ws"
+            init_workspace_policy(ws, "public_only")
+            daemon_dir = ws / ".devharness-daemon"
+            daemon_dir.mkdir(mode=0o700)
+            os.chmod(daemon_dir, bad_mode)
+            with pytest.raises(WorkspacePolicyError, match="owner-controlled"):
+                load_workspace_policy(ws)
+
+    # 2. trust.py: dangling symlink rejected even with required=False; valid symlinks -> PermError
+    with tempfile.TemporaryDirectory(prefix="dh_p22_trust_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        ws_other = base / "ws_other"
+        ws_other.mkdir(mode=0o700)
+        _priv, pub = generate_ed25519_keypair()
+        init_trust_store(
+            ws_other,
+            [TrustedSigner(key_id="k1", subject_id="alice", role="author", public_key_pem=pub)],
+        )
+
+        # Dangling signers.json symlink with required=False -> PermissionError (never {})
+        ws_dang = base / "ws_dang"
+        (ws_dang / ".devharness-trust").mkdir(mode=0o700, parents=True)
+        os.symlink(base / "missing_signers.json", ws_dang / ".devharness-trust" / "signers.json")
+        with pytest.raises(PermissionError, match="symlink"):
+            load_trust_store(ws_dang, required=False)
+
+        # Valid signers.json symlink -> PermissionError (never raw OSError(ELOOP))
+        ws_sym_file = base / "ws_sym_file"
+        (ws_sym_file / ".devharness-trust").mkdir(mode=0o700, parents=True)
+        os.symlink(
+            ws_other / ".devharness-trust" / "signers.json",
+            ws_sym_file / ".devharness-trust" / "signers.json",
+        )
+        with pytest.raises(PermissionError, match="symlink"):
+            load_trust_store(ws_sym_file, required=False)
+
+        # Valid .devharness-trust directory symlink -> PermissionError (never NotADirectoryError)
+        ws_sym_dir = base / "ws_sym_dir"
+        ws_sym_dir.mkdir(mode=0o700)
+        os.symlink(ws_other / ".devharness-trust", ws_sym_dir / ".devharness-trust")
+        with pytest.raises(PermissionError, match="symlink"):
+            load_trust_store(ws_sym_dir, required=False)
+
+
+def test_stage2_p2_3_verify_chain_rejects_illegal_epistemic_transition_replay() -> None:
+    """Close #148 P2 #3: standalone verify_chain() enforces transition legality & evidence."""
+    # 1. Re-chained forged E0 -> E6 (L3) jump with plan_id=run_id=review_id=None fails
+    with tempfile.TemporaryDirectory(prefix="dh_p23_jump_") as tmpdir:
+        db = Path(tmpdir).resolve() / "jump.sqlite3"
+        ledger = CustodyLedger(db, workspace_mode="public_only")
+        ledger.create_session(session_id="s1", title="Jump", workspace_mode="public_only")
+        propose_aim(
+            ledger,
+            session_id="s1",
+            branch_id="s1:main",
+            aim_id="a1",
+            kind="bulk_de",
+            question="Q",
+            estimand="log2FC",
+            claim_type="differential_expression",
+            definition={},
+        )
+        with ledger.transaction() as c:
+            rev = ledger.bump_revision(c, "s1")
+            c.execute(
+                "UPDATE aims SET epistemic_state='E6', claim_tier='L3', disposition='sealed', "
+                "updated_revision=? WHERE session_id='s1' AND aim_id='a1'",
+                (rev,),
+            )
+            ledger.append_event(
+                c,
+                session_id="s1",
+                kind="epistemic_transition",
+                payload={
+                    "aim_id": "a1",
+                    "from_state": "E0",
+                    "to_state": "E6",
+                    "claim_tier": "L3",
+                    "disposition": "sealed",
+                    "plan_id": None,
+                    "run_id": None,
+                    "review_id": None,
+                },
+            )
+        with pytest.raises(ValueError, match="Illegal epistemic_transition E0 -> E6"):
+            ledger.verify_chain()
+
+    # 2. Legal edge E0 -> E1 -> E5 without frozen plan_id / dual approvals fails replay
+    with tempfile.TemporaryDirectory(prefix="dh_p23_e5_") as tmpdir:
+        db = Path(tmpdir).resolve() / "e5.sqlite3"
+        ledger = CustodyLedger(db, workspace_mode="public_only")
+        ledger.create_session(session_id="s1", title="E5", workspace_mode="public_only")
+        propose_aim(
+            ledger,
+            session_id="s1",
+            branch_id="s1:main",
+            aim_id="a1",
+            kind="bulk_de",
+            question="Q",
+            estimand="log2FC",
+            claim_type="differential_expression",
+            definition={},
+        )
+        transition_aim(ledger, session_id="s1", aim_id="a1", target_state="E1")
+        with ledger.transaction() as c:
+            rev = ledger.bump_revision(c, "s1")
+            c.execute(
+                "UPDATE aims SET epistemic_state='E5', claim_tier='L2', disposition='active', "
+                "updated_revision=? WHERE session_id='s1' AND aim_id='a1'",
+                (rev,),
+            )
+            ledger.append_event(
+                c,
+                session_id="s1",
+                kind="epistemic_transition",
+                payload={
+                    "aim_id": "a1",
+                    "from_state": "E1",
+                    "to_state": "E5",
+                    "claim_tier": "L2",
+                    "disposition": "active",
+                    "plan_id": None,
+                    "run_id": None,
+                    "review_id": None,
+                },
+            )
+        with pytest.raises(ValueError, match="E5 epistemic_transition lacks frozen plan_id"):
+            ledger.verify_chain()

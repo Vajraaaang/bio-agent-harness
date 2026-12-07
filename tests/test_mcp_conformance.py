@@ -44,6 +44,10 @@ def test_mcp_tools_list_count_size_and_typed_ports() -> None:
             assert len(by_id["bulk_de"]["input_ports"]) >= 2
             assert "de_table" in by_id["bulk_de"]["output_ports"]
             assert by_id["bulk_de"]["calibration_status"] == "calibrated_L2"
+
+            ws_stat = json.loads(ctrl.call_tool("workspace_status", {})[0].text)  # type: ignore[union-attr]
+            assert ws_stat["ok"] is True
+            assert {e["engine"] for e in ws_stat["oci_engines"]} == {"docker", "podman"}
         finally:
             ctrl.supervisor.shutdown(wait=True)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import math
 import os
@@ -9,6 +10,8 @@ import re
 import struct
 import uuid
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -31,7 +34,10 @@ from devharness.bio.kernels.pathways_network import pathway_ulm_activity
 from devharness.bio.kernels.perturbation_multimodal import run_scrna_propeller
 from devharness.bio.kernels.rank_sensitivity import prepare_rank_sensitivity, run_rank_sensitivity
 from devharness.bio.kernels.scrna_ccc import run_scrna_ccc
-from devharness.bio.kernels.scrna_pseudobulk import run_scrna_pseudobulk_dreamlet
+from devharness.bio.kernels.scrna_pseudobulk import (
+    aggregate_donor_pseudobulk,
+    run_scrna_pseudobulk_dreamlet,
+)
 from devharness.bio.kernels.spatial import build_tissue_graph, run_sparse_spatial_svg
 from devharness.bio.measurement import inspect_expression_artifact
 from devharness.bio.probes import (
@@ -74,30 +80,70 @@ SENSITIVE_ID_COLUMNS = (
     "biological_unit_id",
     "donor_id",
     "donor",
+    "donors",
     "subject_id",
+    "subject",
+    "subjects",
     "patient_id",
-    "sample_id",
+    "patient_ids",
     "patient",
+    "patient_name",
+    "sample_id",
+    "specimen_id",
+    "specimen",
     "mrn",
+    "mrn_id",
+    "mrns",
+    "dob",
+    "date_of_birth",
+    "ssn",
+    "email",
+    "phone",
 )
+_SENSITIVE_ID_COLUMNS_FOLDED = frozenset(c.strip().casefold() for c in SENSITIVE_ID_COLUMNS)
+
+
+def _sanitize_scalar_fallback(val: Any) -> Any:
+    if val is pd.NA or val is pd.NaT:
+        return None
+    if isinstance(val, (bytes, bytearray, memoryview)):
+        raw = bytes(val)
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return f"base64:{base64.b64encode(raw).decode('ascii')}"
+    if isinstance(val, pd.Timestamp):
+        return None if pd.isna(val) else val.isoformat()
+    if isinstance(val, (datetime, date)):
+        return val.isoformat()
+    if isinstance(val, str):
+        return val
+    try:
+        if bool(pd.isna(val)):
+            return None
+    except (TypeError, ValueError):
+        pass
+    return str(val)
 
 
 def sanitize_finite_value(val: Any) -> Any:
-    """Recursively replace non-finite floats (NaN/±Inf) with None for finite JSON serialization."""
-    if isinstance(val, float):
-        return val if math.isfinite(val) else None
-    if isinstance(val, (np.floating,)):
+    """Recursively convert values into finite JSON-serializable primitives."""
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, (np.bool_,)):
+        return bool(val)
+    if isinstance(val, (float, np.floating)):
         fval = float(val)
         return fval if math.isfinite(fval) else None
-    if isinstance(val, (np.integer,)):
+    if isinstance(val, (int, np.integer)):
         return int(val)
-    if isinstance(val, list):
-        return [sanitize_finite_value(x) for x in val]
-    if isinstance(val, tuple):
+    if isinstance(val, np.ndarray):
+        return [sanitize_finite_value(x) for x in val.tolist()]
+    if isinstance(val, (list, tuple)):
         return [sanitize_finite_value(x) for x in val]
     if isinstance(val, dict):
         return {str(k): sanitize_finite_value(v) for k, v in val.items()}
-    return val
+    return _sanitize_scalar_fallback(val)
 
 
 def sanitize_finite_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -150,27 +196,56 @@ def _hash_biological_units(units: Sequence[str]) -> list[str]:
     )
 
 
-_CohortProvenance = tuple[str | None, str | None, str | None, str | None, list[str] | None, bool]
+@dataclass(frozen=True)
+class _CohortProvenance:
+    matrix_sha256: str | None
+    values_sha256: str | None
+    centered_sha256: str | None
+    metadata_sha256: str | None
+    biological_unit_hashes: list[str] | None
+    feature_sketch: list[str] | None
+    sample_sketch: list[str] | None
+    consistent: bool
 
 
-def _centered_feature_digest(col_vals: np.ndarray, n_obs: int) -> bytes:
-    """Return shift-, scale-, and permutation-invariant SHA-256 digest for one feature vector."""
-    n_zeros = max(0, n_obs - int(col_vals.size))
-    nan_mask = np.isnan(col_vals)
+_FEATURE_SKETCH_LIMIT = 128
+_SAMPLE_SKETCH_LIMIT = 64
+_SKETCH_HEX_LEN = 12
+
+
+def _is_coarse_small_lattice(scaled_vals: Sequence[int]) -> bool:
+    for denom in (2, 3, 4, 5, 6):
+        if all(
+            abs(v - round(round(v * denom / 1_000_000.0) * 1_000_000.0 / denom)) <= 2
+            for v in scaled_vals
+        ):
+            return True
+    return False
+
+
+def _centered_vector_digest(
+    vec_vals: np.ndarray,
+    n_obs: int,
+    *,
+    domain: bytes = b"feat\0",
+) -> tuple[bytes, bool]:
+    """Return unified shift-, scale-, and permutation-invariant SHA-256 digest & informativity."""
+    n_zeros = max(0, n_obs - int(vec_vals.size))
+    nan_mask = np.isnan(vec_vals)
     n_nan = int(np.count_nonzero(nan_mask))
-    finite_vals = col_vals[~nan_mask]
+    finite_vals = vec_vals[~nan_mask]
     inf_pos = int(np.count_nonzero(np.isposinf(finite_vals)))
     inf_neg = int(np.count_nonzero(np.isneginf(finite_vals)))
     if inf_pos or inf_neg:
         finite_vals = finite_vals[np.isfinite(finite_vals)]
 
     fh = hashlib.sha256()
-    fh.update(b"feat\0")
+    fh.update(domain)
     fh.update(struct.pack("<QQQQ", n_obs, n_nan, inf_neg, inf_pos))
 
     if finite_vals.size == 0:
         fh.update(b"C")
-        return fh.digest()
+        return fh.digest(), False
 
     min_val = float(np.min(finite_vals))
     if n_zeros > 0 and 0.0 < min_val:
@@ -182,7 +257,7 @@ def _centered_feature_digest(col_vals: np.ndarray, n_obs: int) -> bytes:
 
     if pos_explicit.size == 0 and zero_shifted <= 0.0:
         fh.update(b"C")
-        return fh.digest()
+        return fh.digest(), False
 
     if pos_explicit.size > 0:
         u_vals, u_counts = np.unique(pos_explicit, return_counts=True)
@@ -198,67 +273,52 @@ def _centered_feature_digest(col_vals: np.ndarray, n_obs: int) -> bytes:
             u_vals = np.insert(u_vals, idx, zero_shifted)
             u_counts = np.insert(u_counts, idx, n_zeros)
 
-    rounded = np.rint(u_vals)
-    is_int = bool(
-        u_vals.size > 0
-        and float(u_vals[0]) >= 0.5
-        and float(u_vals[-1]) <= 9_007_199_254_740_992.0
-        and np.all(np.abs(u_vals - rounded) <= 1e-9)
-    )
-    if is_int:
-        raw_ints = [int(v) for v in rounded.astype(np.int64).tolist()]
-        raw_cnts = [int(c) for c in u_counts.tolist()]
-        g = math.gcd(*raw_ints)
-        norm_ints = [v // g for v in raw_ints] if g > 1 else raw_ints
-        merged_iv: list[int] = []
-        merged_ic: list[int] = []
-        for v_i, c_i in zip(norm_ints, raw_cnts, strict=True):
-            if merged_iv and merged_iv[-1] == v_i:
-                merged_ic[-1] += c_i
-            else:
-                merged_iv.append(v_i)
-                merged_ic.append(c_i)
-        int_arr = np.asarray(merged_iv, dtype="<i8")
-        cnt_arr = np.asarray(merged_ic, dtype="<i8")
-        fh.update(b"I")
-        fh.update(struct.pack("<Q", int(int_arr.size)))
-        fh.update(int_arr.tobytes())
-        fh.update(cnt_arr.tobytes())
-        return fh.digest()
-
     max_val = float(u_vals[-1])
-    norm_vals = np.round(u_vals / max_val, 9)
-    keep = norm_vals > 0.0
-    norm_vals = norm_vals[keep]
+    scaled = np.rint((u_vals / max_val) * 1_000_000.0).astype(np.int64)
+    keep = scaled > 0
+    scaled = scaled[keep]
     norm_counts = u_counts[keep]
-    if norm_vals.size == 0:
+    if scaled.size == 0:
         fh.update(b"C")
-        return fh.digest()
-    merged_fv: list[float] = []
-    merged_fc: list[int] = []
-    for v_f, c_f in zip(norm_vals.tolist(), norm_counts.tolist(), strict=True):
-        fv = float(v_f)
-        cf = int(c_f)
-        if merged_fv and merged_fv[-1] == fv:
-            merged_fc[-1] += cf
+        return fh.digest(), False
+
+    merged_v: list[int] = []
+    merged_c: list[int] = []
+    for sv, sc in zip(scaled.tolist(), norm_counts.tolist(), strict=True):
+        iv = int(sv)
+        ic = int(sc)
+        if merged_v and merged_v[-1] == iv:
+            merged_c[-1] += ic
         else:
-            merged_fv.append(fv)
-            merged_fc.append(cf)
-    flt_arr = np.asarray(merged_fv, dtype="<f8")
-    cnt_arr_f = np.asarray(merged_fc, dtype="<i8")
-    fh.update(b"F")
-    fh.update(struct.pack("<Q", int(flt_arr.size)))
-    fh.update(flt_arr.tobytes())
-    fh.update(cnt_arr_f.tobytes())
-    return fh.digest()
+            merged_v.append(iv)
+            merged_c.append(ic)
+
+    val_arr = np.asarray(merged_v, dtype="<i8")
+    cnt_arr = np.asarray(merged_c, dtype="<i8")
+    fh.update(b"N")
+    fh.update(struct.pack("<Q", int(val_arr.size)))
+    fh.update(val_arr.tobytes())
+    fh.update(cnt_arr.tobytes())
+
+    n_distinct_pos = len(merged_v)
+    informative = n_distinct_pos >= 6 or (
+        n_distinct_pos >= 3 and (not _is_coarse_small_lattice(merged_v) or sum(merged_c) >= 40)
+    )
+    return fh.digest(), informative
 
 
-def _canonical_csr_blocks_matrix_digests(
+def _centered_feature_digest(col_vals: np.ndarray, n_obs: int) -> bytes:
+    """Return shift-, scale-, and permutation-invariant SHA-256 digest for one feature vector."""
+    digest, _ = _centered_vector_digest(col_vals, n_obs, domain=b"feat\0")
+    return digest
+
+
+def _canonical_csr_blocks_matrix_fingerprints(
     blocks: Iterable[Any],
     obs_names: Sequence[str],
     var_names: Sequence[str],
-) -> tuple[str, str, str]:
-    """Return (axis+value, values-only, shift/scale/perm-invariant) matrix SHA-256 digests."""
+) -> tuple[str, str, str, list[str], list[str]]:
+    """Return (axis+val, values-only, centered, feature_sketch, sample_sketch) fingerprints."""
     n_obs = len(obs_names)
     n_vars = len(var_names)
     h = hashlib.sha256()
@@ -273,6 +333,7 @@ def _canonical_csr_blocks_matrix_digests(
     h_indices = hashlib.sha256()
     h_data = hashlib.sha256()
     row_digests: list[bytes] = []
+    sample_sketch_set: set[str] = set()
     clean_blocks: list[sp.csr_matrix] = []
     total_rows = 0
     for blk in blocks:
@@ -291,15 +352,22 @@ def _canonical_csr_blocks_matrix_digests(
         h_indices.update(col_idx.tobytes())
         h_data.update(vals.tobytes())
         indptr = csr.indptr
+        n_cols_blk = int(csr.shape[1]) if csr.shape[1] else n_vars
         for r_idx in range(csr.shape[0]):
             start = int(indptr[r_idx])
             end = int(indptr[r_idx + 1])
-            row_vals = np.sort(vals[start:end]) if end > start else np.empty(0, dtype="<f8")
+            slice_vals = vals[start:end] if end > start else np.empty(0, dtype="<f8")
+            row_vals = np.sort(slice_vals) if slice_vals.size else slice_vals
             rh = hashlib.sha256()
             rh.update(b"row\0")
             rh.update(struct.pack("<I", int(row_vals.size)))
             rh.update(row_vals.astype("<f8", copy=False).tobytes())
             row_digests.append(rh.digest())
+            sd, s_inf = _centered_vector_digest(
+                slice_vals.astype(np.float64, copy=False), n_cols_blk, domain=b"samp\0"
+            )
+            if s_inf:
+                sample_sketch_set.add(sd.hex()[:_SKETCH_HEX_LEN])
         total_rows += int(csr.shape[0])
         clean_blocks.append(csr)
     h.update(h_counts.digest())
@@ -322,19 +390,38 @@ def _canonical_csr_blocks_matrix_digests(
     n_features = int(csc.shape[1]) if clean_blocks else n_vars
     csc_indptr = csc.indptr
     csc_data = np.asarray(csc.data, dtype=np.float64)
-    feature_digests = [
-        _centered_feature_digest(
-            csc_data[int(csc_indptr[f_idx]) : int(csc_indptr[f_idx + 1])], n_samples
+    feature_digests: list[bytes] = []
+    feature_sketch_set: set[str] = set()
+    for f_idx in range(n_features):
+        fd, f_inf = _centered_vector_digest(
+            csc_data[int(csc_indptr[f_idx]) : int(csc_indptr[f_idx + 1])],
+            n_samples,
+            domain=b"feat\0",
         )
-        for f_idx in range(n_features)
-    ]
+        feature_digests.append(fd)
+        if f_inf:
+            feature_sketch_set.add(fd.hex()[:_SKETCH_HEX_LEN])
     feature_digests.sort()
     hc = hashlib.sha256()
     hc.update(b"devharness.matrix_centered.v1\0")
     hc.update(f"{n_features}x{n_samples}\0".encode("ascii"))
     for fd in feature_digests:
         hc.update(fd)
-    return h.hexdigest(), hv.hexdigest(), hc.hexdigest()
+    feature_sketch = sorted(feature_sketch_set)[:_FEATURE_SKETCH_LIMIT]
+    sample_sketch = sorted(sample_sketch_set)[:_SAMPLE_SKETCH_LIMIT]
+    return h.hexdigest(), hv.hexdigest(), hc.hexdigest(), feature_sketch, sample_sketch
+
+
+def _canonical_csr_blocks_matrix_digests(
+    blocks: Iterable[Any],
+    obs_names: Sequence[str],
+    var_names: Sequence[str],
+) -> tuple[str, str, str]:
+    """Return (axis+value, values-only, shift/scale/perm-invariant) matrix SHA-256 digests."""
+    mat_sha, val_sha, centered_sha, _, _ = _canonical_csr_blocks_matrix_fingerprints(
+        blocks, obs_names, var_names
+    )
+    return mat_sha, val_sha, centered_sha
 
 
 def _canonical_metadata_sha256(df: pd.DataFrame) -> str:
@@ -429,6 +516,7 @@ class WorkspaceKernelService:
             ".devharness-policy.json",
         }
     )
+    _MANAGED_STATE_NAMES_FOLDED = frozenset(name.casefold() for name in _MANAGED_STATE_NAMES)
 
     def validate_identifier(self, ident: str, *, label: str = "identifier") -> str:
         """Require safe regex ^[A-Za-z0-9_-]{1,64}$ on IDs used in DB/path lookups."""
@@ -466,12 +554,42 @@ class WorkspaceKernelService:
                     raise PermissionError("Symbolic links are disallowed in workspace paths")
                 cur = cur.parent
 
+    def _is_allowed_managed_input(
+        self, resolved: Path, rel: Path, *, session_id: str | None = None
+    ) -> bool:
+        active_sid = session_id if session_id is not None else current_execution_session_id()
+        valid_sid = bool(
+            active_sid and active_sid != "_workspace" and SAFE_ID_RE.fullmatch(active_sid)
+        )
+        for d in self._allowed_input_managed_dirs:
+            if not resolved.is_relative_to(d):
+                continue
+            scoped_dir = (d / active_sid).resolve() if valid_sid else None
+            if d.name == "studio_uploads" or (scoped_dir is not None and scoped_dir.is_dir()):
+                if not valid_sid or scoped_dir is None:
+                    continue
+                if resolved.is_relative_to(scoped_dir):
+                    return True
+                # Pre-merge legacy flat file directly inside studio_uploads/: enforce DB ownership
+                if resolved.parent == d:
+                    with self.ledger.transaction() as conn:
+                        owned = conn.execute(
+                            "SELECT 1 FROM artifacts WHERE session_id = ? AND relative_path = ?",
+                            (active_sid, rel.as_posix()),
+                        ).fetchone()
+                    if owned is not None:
+                        return True
+                continue
+            return True
+        return False
+
     def resolve_ws_path(
         self,
         raw_path: str,
         *,
         allow_managed_state: bool = False,
         allow_managed_inputs: bool = False,
+        session_id: str | None = None,
     ) -> Path:
         """Resolve a workspace-relative path safely with symlink and boundary checks."""
         p = Path(raw_path)
@@ -491,13 +609,13 @@ class WorkspaceKernelService:
             probe = probe / part
             if probe.is_symlink():
                 raise PermissionError("Symbolic links are disallowed in workspace paths")
-        if any(part in self._MANAGED_STATE_NAMES for part in rel.parts):
+        if any(part.casefold() in self._MANAGED_STATE_NAMES_FOLDED for part in rel.parts):
             allowed_output = (
                 allow_managed_state
                 and any(resolved.is_relative_to(d) for d in self._allowed_managed_dirs)
             ) or (
                 allow_managed_inputs
-                and any(resolved.is_relative_to(d) for d in self._allowed_input_managed_dirs)
+                and self._is_allowed_managed_input(resolved, rel, session_id=session_id)
             )
             if not allowed_output:
                 raise PermissionError("Access to managed custody or daemon state is disallowed")
@@ -547,18 +665,27 @@ class WorkspaceKernelService:
         self, df: pd.DataFrame, *, unit_column: str | None = None
     ) -> None:
         """Persist sensitive biological/donor identifiers for diagnostic redaction."""
-        cols = list(SENSITIVE_ID_COLUMNS)
-        if unit_column and unit_column not in cols:
-            cols.append(unit_column)
+        target_folded = set(_SENSITIVE_ID_COLUMNS_FOLDED)
+        if unit_column and unit_column.strip():
+            target_folded.add(unit_column.strip().casefold())
         found: list[str] = []
-        for col in cols:
-            if col in df.columns:
-                vals = [
-                    str(v).strip()
-                    for v in df[col].dropna().tolist()
-                    if str(v).strip() and len(str(v).strip()) >= 3
-                ]
-                found.extend(vals)
+        for col in df.columns:
+            if str(col).strip().casefold() not in target_folded:
+                continue
+            for v in df[col].dropna().tolist():
+                if isinstance(v, bool):
+                    continue
+                if isinstance(v, (int, np.integer)):
+                    sval = str(int(v))
+                elif isinstance(v, (float, np.floating)):
+                    fval = float(v)
+                    if not math.isfinite(fval):
+                        continue
+                    sval = str(int(fval)) if fval.is_integer() else str(fval)
+                else:
+                    sval = str(v).strip()
+                if len(sval) >= 3:
+                    found.append(sval)
         deduped = list(dict.fromkeys(found))[:5000]
         if deduped:
             self.ledger.add_private_identifiers(deduped)
@@ -731,7 +858,11 @@ class WorkspaceKernelService:
                 input_matrix_sha256,
                 input_matrix_values_sha256,
                 input_matrix_centered_sha256,
-            ) = _canonical_csr_blocks_matrix_digests([sp.csr_matrix(mat.T)], sample_ids, gene_ids)
+                input_matrix_feature_sketch,
+                input_matrix_sample_sketch,
+            ) = _canonical_csr_blocks_matrix_fingerprints(
+                [sp.csr_matrix(mat.T)], sample_ids, gene_ids
+            )
         else:
             store = ChunkedExpressionStore(expr_path, layer=insp.selected_layer)
             gene_ids = store.var_names
@@ -740,7 +871,11 @@ class WorkspaceKernelService:
                 input_matrix_sha256,
                 input_matrix_values_sha256,
                 input_matrix_centered_sha256,
-            ) = _canonical_csr_blocks_matrix_digests(csr_blocks, store.obs_names, store.var_names)
+                input_matrix_feature_sketch,
+                input_matrix_sample_sketch,
+            ) = _canonical_csr_blocks_matrix_fingerprints(
+                csr_blocks, store.obs_names, store.var_names
+            )
             blocks = [b.toarray() for b in csr_blocks]
             mat = np.vstack(blocks).T if blocks else np.zeros((len(gene_ids), len(meta_df)))
         ans = check_answerability(
@@ -757,6 +892,8 @@ class WorkspaceKernelService:
             "input_matrix_sha256": input_matrix_sha256,
             "input_matrix_values_sha256": input_matrix_values_sha256,
             "input_matrix_centered_sha256": input_matrix_centered_sha256,
+            "input_matrix_feature_sketch": input_matrix_feature_sketch,
+            "input_matrix_sample_sketch": input_matrix_sample_sketch,
             "input_metadata_sha256": _canonical_metadata_sha256(meta_df),
             "biological_unit_hashes": _hash_biological_units(units_bulk),
         }
@@ -848,13 +985,51 @@ class WorkspaceKernelService:
         pb_units = [
             u for u, keep in zip(pb_units_all, pb_mask.tolist(), strict=True) if keep
         ] or pb_units_all
-        pb_mat_sha, pb_mat_val_sha, pb_mat_centered_sha = _canonical_csr_blocks_matrix_digests(
+        (
+            pb_mat_sha,
+            pb_mat_val_sha,
+            pb_mat_centered_sha,
+            pb_raw_feat_sketch,
+            pb_raw_samp_sketch,
+        ) = _canonical_csr_blocks_matrix_fingerprints(
             pb_store.iter_csr_blocks(), pb_store.obs_names, pb_store.var_names
+        )
+        agg_counts, agg_meta = aggregate_donor_pseudobulk(
+            pb_store,
+            condition_column=cond_col,
+            unit_column=kwargs.get("unit_column"),
+            cell_type_column=ct_col,
+            target_cell_type=target_ct,
+            covariates=tuple(str(c) for c in (kwargs.get("covariates") or ())),
+            min_cells_per_donor=int(kwargs.get("min_cells_per_donor", 5)),
+        )
+        agg_keep = (
+            agg_meta[cond_col]
+            .isin([str(kwargs["denominator"]), str(kwargs["numerator"])])
+            .to_numpy()
+        )
+        if not np.all(agg_keep):
+            agg_counts = agg_counts[:, agg_keep]
+            agg_meta = agg_meta.iloc[agg_keep].copy()
+        _, _, _, pb_agg_feat_sketch, pb_agg_samp_sketch = _canonical_csr_blocks_matrix_fingerprints(
+            [sp.csr_matrix(agg_counts.T)],
+            [str(d) for d in agg_meta.index.tolist()],
+            pb_store.var_names,
+        )
+        pb_feat_sketch = sorted(
+            set(pb_raw_feat_sketch[: _FEATURE_SKETCH_LIMIT // 2])
+            | set(pb_agg_feat_sketch[: _FEATURE_SKETCH_LIMIT // 2])
+        )
+        pb_samp_sketch = sorted(
+            set(pb_raw_samp_sketch[: _SAMPLE_SKETCH_LIMIT // 2])
+            | set(pb_agg_samp_sketch[: _SAMPLE_SKETCH_LIMIT // 2])
         )
         cohort_prov: dict[str, Any] = {
             "input_matrix_sha256": pb_mat_sha,
             "input_matrix_values_sha256": pb_mat_val_sha,
             "input_matrix_centered_sha256": pb_mat_centered_sha,
+            "input_matrix_feature_sketch": pb_feat_sketch,
+            "input_matrix_sample_sketch": pb_samp_sketch,
             "input_metadata_sha256": _canonical_metadata_sha256(pb_obs),
             "biological_unit_hashes": _hash_biological_units(pb_units),
         }
@@ -912,13 +1087,21 @@ class WorkspaceKernelService:
             sp_units, _ = extract_biological_units(adata.obs, unit_column=kwargs.get("unit_column"))
         except (ValueError, KeyError):
             sp_units = sections
-        sp_mat_sha, sp_mat_val_sha, sp_mat_centered_sha = _canonical_csr_blocks_matrix_digests(
+        (
+            sp_mat_sha,
+            sp_mat_val_sha,
+            sp_mat_centered_sha,
+            sp_feat_sketch,
+            sp_samp_sketch,
+        ) = _canonical_csr_blocks_matrix_fingerprints(
             [mat], [str(x) for x in adata.obs_names], [str(g) for g in adata.var_names]
         )
         cohort_prov: dict[str, Any] = {
             "input_matrix_sha256": sp_mat_sha,
             "input_matrix_values_sha256": sp_mat_val_sha,
             "input_matrix_centered_sha256": sp_mat_centered_sha,
+            "input_matrix_feature_sketch": sp_feat_sketch,
+            "input_matrix_sample_sketch": sp_samp_sketch,
             "input_metadata_sha256": _canonical_metadata_sha256(adata.obs),
             "biological_unit_hashes": _hash_biological_units(sp_units),
         }
@@ -984,13 +1167,21 @@ class WorkspaceKernelService:
         ccc_units, _ = extract_biological_units(
             ccc_store.obs_frame, unit_column=kwargs.get("unit_column")
         )
-        ccc_mat_sha, ccc_mat_val_sha, ccc_mat_centered_sha = _canonical_csr_blocks_matrix_digests(
+        (
+            ccc_mat_sha,
+            ccc_mat_val_sha,
+            ccc_mat_centered_sha,
+            ccc_feat_sketch,
+            ccc_samp_sketch,
+        ) = _canonical_csr_blocks_matrix_fingerprints(
             ccc_store.iter_csr_blocks(), ccc_store.obs_names, ccc_store.var_names
         )
         cohort_prov: dict[str, Any] = {
             "input_matrix_sha256": ccc_mat_sha,
             "input_matrix_values_sha256": ccc_mat_val_sha,
             "input_matrix_centered_sha256": ccc_mat_centered_sha,
+            "input_matrix_feature_sketch": ccc_feat_sketch,
+            "input_matrix_sample_sketch": ccc_samp_sketch,
             "input_metadata_sha256": _canonical_metadata_sha256(ccc_store.obs_frame),
             "biological_unit_hashes": _hash_biological_units(ccc_units),
         }
@@ -1112,17 +1303,23 @@ class WorkspaceKernelService:
                 if non_num
                 else [str(i) for i in df.index.tolist()]
             )
-        prop_mat_sha, prop_mat_val_sha, prop_mat_centered_sha = (
-            _canonical_csr_blocks_matrix_digests(
-                [sp.csr_matrix(mat_prop)],
-                [str(u) for u in prop_units],
-                [str(c) for c in numeric_cols],
-            )
+        (
+            prop_mat_sha,
+            prop_mat_val_sha,
+            prop_mat_centered_sha,
+            prop_feat_sketch,
+            prop_samp_sketch,
+        ) = _canonical_csr_blocks_matrix_fingerprints(
+            [sp.csr_matrix(mat_prop)],
+            [str(u) for u in prop_units],
+            [str(c) for c in numeric_cols],
         )
         cohort_prov: dict[str, Any] = {
             "input_matrix_sha256": prop_mat_sha,
             "input_matrix_values_sha256": prop_mat_val_sha,
             "input_matrix_centered_sha256": prop_mat_centered_sha,
+            "input_matrix_feature_sketch": prop_feat_sketch,
+            "input_matrix_sample_sketch": prop_samp_sketch,
             "input_metadata_sha256": _canonical_metadata_sha256(df),
             "biological_unit_hashes": _hash_biological_units(prop_units),
         }
@@ -1322,10 +1519,24 @@ class WorkspaceKernelService:
         approval: Any | None = None,
         reason: str = "",
     ) -> dict[str, Any]:
-        """Verify Ed25519 signed approvals against trust store and transition an aim."""
-        if plan_id and (approvals or approval):
-            trust_store = load_trust_store(self.workspace, required=True)
-            with self.ledger.transaction() as conn:
+        """Verify Ed25519 signed approvals against trust store and transition an aim atomically."""
+        if target_state == "E5" and not plan_id:
+            raise PermissionError("Transition to E5 requires a frozen plan_id")
+        need_trust = bool(target_state == "E5" or (plan_id and (approvals or approval)))
+        trust_store = load_trust_store(self.workspace, required=True) if need_trust else None
+
+        outcome: dict[str, Any] | None = None
+        if target_state == "E_ABSTAIN":
+            outcome = calibrated_abstention(
+                reason_code="OPERATOR_OR_GATE_ABSTENTION",
+                explanation=reason or "Abstained due to unmet validity gate",
+                blocking_gates=[reason or "validity_gate"],
+            )
+
+        with self.ledger.transaction() as conn:
+            plan_sha: str | None = None
+            expected_rev: int | None = None
+            if plan_id and (target_state == "E5" or approvals or approval):
                 prow = conn.execute(
                     "SELECT plan_sha256 FROM plans WHERE plan_id = ? AND session_id = ?",
                     (str(plan_id), session_id),
@@ -1337,6 +1548,9 @@ class WorkspaceKernelService:
                 ).fetchone()
                 expected_rev = int(srow["revision"]) if srow is not None else 1
                 plan_sha = str(prow["plan_sha256"])
+
+            if plan_id and (approvals or approval):
+                assert trust_store is not None and plan_sha is not None
                 if approvals is not None:
                     recs = verify_dual_approvals(
                         plan_sha256=plan_sha,
@@ -1359,6 +1573,8 @@ class WorkspaceKernelService:
                             expected_revision=expected_rev,
                         )
                     ]
+                else:
+                    recs = []
                 for rec in recs:
                     approval_id = f"app-{uuid.uuid4().hex[:12]}"
                     seq, _ = self.ledger.append_event(
@@ -1400,39 +1616,50 @@ class WorkspaceKernelService:
                         ),
                     )
 
-        if target_state == "E5":
-            if not plan_id:
-                raise PermissionError("Transition to E5 requires a frozen plan_id")
-            with self.ledger.transaction() as conn:
+            if target_state == "E5":
+                assert trust_store is not None and plan_sha is not None
                 arows = conn.execute(
-                    "SELECT role, signer_id, public_key_sha256 FROM approvals WHERE plan_id = ?",
-                    (str(plan_id),),
+                    "SELECT role, signer_id, public_key_sha256, signature, payload_json "
+                    "FROM approvals WHERE plan_id = ? AND plan_sha256 = ?",
+                    (str(plan_id), plan_sha),
                 ).fetchall()
-            if not has_valid_dual_approval_pair(arows):
-                raise PermissionError(
-                    "Transition to E5 requires dual distinct-signer Ed25519 approvals "
-                    "from trusted signers"
-                )
+                fresh_valid_rows: list[dict[str, Any]] = []
+                for ar in arows:
+                    try:
+                        parsed_pay = parse_strict_json(str(ar["payload_json"]))
+                        if not isinstance(parsed_pay, dict):
+                            continue
+                        reverified = verify_approval(
+                            plan_sha256=plan_sha,
+                            plan_id=str(plan_id),
+                            session_id=session_id,
+                            approval={"payload": parsed_pay, "signature": str(ar["signature"])},
+                            signers=trust_store,
+                            allowed_roles={"author", "reviewer", "operator"},
+                            expected_revision=expected_rev,
+                        )
+                    except (ValueError, KeyError):
+                        continue
+                    fresh_valid_rows.append(reverified)
+                if not has_valid_dual_approval_pair(fresh_valid_rows):
+                    raise PermissionError(
+                        "Transition to E5 requires dual distinct-signer Ed25519 approvals "
+                        "from currently trusted signers matching the active session revision"
+                    )
 
-        outcome: dict[str, Any] | None = None
-        if target_state == "E_ABSTAIN":
-            outcome = calibrated_abstention(
-                reason_code="OPERATOR_OR_GATE_ABSTENTION",
-                explanation=reason or "Abstained due to unmet validity gate",
-                blocking_gates=[reason or "validity_gate"],
+            return transition_aim(
+                self.ledger,
+                session_id=session_id,
+                aim_id=aim_id,
+                target_state=target_state,
+                plan_id=str(plan_id) if plan_id else None,
+                run_id=str(run_id) if run_id else None,
+                review_id=str(review_id) if review_id else None,
+                requested_tier=requested_tier,
+                outcome=outcome,
+                reason=reason,
+                conn=conn,
             )
-        return transition_aim(
-            self.ledger,
-            session_id=session_id,
-            aim_id=aim_id,
-            target_state=target_state,
-            plan_id=str(plan_id) if plan_id else None,
-            run_id=str(run_id) if run_id else None,
-            review_id=str(review_id) if review_id else None,
-            requested_tier=requested_tier,
-            outcome=outcome,
-            reason=reason,
-        )
 
     @staticmethod
     def _effective_calibration_status(
@@ -1484,6 +1711,21 @@ class WorkspaceKernelService:
         eff_c1 = rec_c1 if rec_c1 is not None else meta_c1
         return eff_c1 is True
 
+    def _load_artifact_metadata(
+        self, *, session_id: str, artifact_id: str | None
+    ) -> dict[str, Any]:
+        if artifact_id is None:
+            return {}
+        with self.ledger.transaction() as conn:
+            art_row = conn.execute(
+                "SELECT metadata_json FROM artifacts WHERE artifact_id = ? AND session_id = ?",
+                (artifact_id, session_id),
+            ).fetchone()
+        if art_row is None or not art_row["metadata_json"]:
+            return {}
+        parsed_meta = parse_strict_json(str(art_row["metadata_json"]))
+        return parsed_meta if isinstance(parsed_meta, dict) else {}
+
     def _load_run_for_critic(
         self,
         *,
@@ -1492,7 +1734,14 @@ class WorkspaceKernelService:
         run_id: str,
         table_id: str | None,
     ) -> tuple[str, str, Path | None, str | None]:
+        self.validate_identifier(aim_id, label="aim_id")
         with self.ledger.transaction() as conn:
+            aim_row = conn.execute(
+                "SELECT 1 FROM aims WHERE session_id = ? AND aim_id = ?",
+                (session_id, aim_id),
+            ).fetchone()
+            if aim_row is None:
+                raise KeyError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
             row = conn.execute(
                 "SELECT r.status, r.plan_id, r.receipt_json, r.receipt_sha256, "
                 "r.evidence_tier, p.calibration_status, p.purpose, p.aim_id AS plan_aim_id, "
@@ -1527,17 +1776,7 @@ class WorkspaceKernelService:
         prim_path = self.resolve_table(eff_tid, session_id=session_id) if eff_tid else None
         if prim_path is not None and rec_sha and sha256_file(prim_path) != str(rec_sha):
             raise PermissionError("Table digest disagrees with run receipt table_sha256")
-        prim_meta: dict[str, Any] = {}
-        if eff_tid is not None:
-            with self.ledger.transaction() as conn:
-                art_row = conn.execute(
-                    "SELECT metadata_json FROM artifacts WHERE artifact_id = ? AND session_id = ?",
-                    (eff_tid, session_id),
-                ).fetchone()
-            if art_row is not None and art_row["metadata_json"]:
-                parsed_meta = parse_strict_json(str(art_row["metadata_json"]))
-                if isinstance(parsed_meta, dict):
-                    prim_meta = parsed_meta
+        prim_meta = self._load_artifact_metadata(session_id=session_id, artifact_id=eff_tid)
         plan_obj_raw = parse_strict_json(str(row["plan_json"])) if row["plan_json"] else {}
         plan_obj = plan_obj_raw if isinstance(plan_obj_raw, dict) else {}
         eff_cal = self._effective_calibration_status(str(row["calibration_status"]), receipt)
@@ -1603,38 +1842,68 @@ class WorkspaceKernelService:
         return probes, holds
 
     @staticmethod
-    def _has_non_finite_stats(rows: list[dict[str, Any]], *, require_se: bool = False) -> bool:
-        for r in rows:
-            if "effect" in r:
-                eff = r.get("effect")
-                if eff is None or isinstance(eff, bool) or not math.isfinite(float(eff)):
-                    return True
-            if "q_value" in r:
-                qv = r.get("q_value")
-                if qv is None or isinstance(qv, bool):
-                    return True
-                qval = float(qv)
-                if not math.isfinite(qval) or qval < 0.0 or qval > 1.0:
-                    return True
-            if require_se:
-                sv = r.get("se")
-                if sv is None or isinstance(sv, bool):
-                    return True
-                sval = float(sv)
-                if not math.isfinite(sval) or sval <= 0.0:
-                    return True
+    def _parse_finite_float(val: Any) -> float | None:
+        if val is None or isinstance(val, bool):
+            return None
+        try:
+            fval = float(val)
+        except (TypeError, ValueError):
+            return None
+        return fval if math.isfinite(fval) else None
+
+    @classmethod
+    def _row_has_invalid_stats(cls, row: dict[str, Any], *, require_se: bool) -> bool:
+        if "effect" in row and cls._parse_finite_float(row.get("effect")) is None:
+            return True
+        pval: float | None = None
+        if "p_value" in row and row.get("p_value") is not None:
+            pval = cls._parse_finite_float(row.get("p_value"))
+            if pval is None or pval < 0.0 or pval > 1.0:
+                return True
+        qval: float | None = None
+        if "q_value" in row:
+            qval = cls._parse_finite_float(row.get("q_value"))
+            if qval is None or qval < 0.0 or qval > 1.0:
+                return True
+        if pval is not None and qval is not None and pval > qval + 1e-12:
+            return True
+        if require_se:
+            sval = cls._parse_finite_float(row.get("se"))
+            if sval is None or sval <= 0.0:
+                return True
         return False
 
+    @classmethod
+    def _has_non_finite_stats(cls, rows: list[dict[str, Any]], *, require_se: bool = False) -> bool:
+        return any(cls._row_has_invalid_stats(r, require_se=require_se) for r in rows)
+
     @staticmethod
+    def _merge_str_list_field(
+        rec: dict[str, Any], art_meta: dict[str, Any], key: str
+    ) -> tuple[list[str] | None, bool]:
+        rec_raw = rec.get(key)
+        meta_raw = art_meta.get(key)
+        rec_val = sorted({str(x) for x in rec_raw if str(x)}) if isinstance(rec_raw, list) else None
+        meta_val = (
+            sorted({str(x) for x in meta_raw if str(x)}) if isinstance(meta_raw, list) else None
+        )
+        if rec_val is not None and meta_val is not None and rec_val != meta_val:
+            return None, False
+        return (rec_val if rec_val is not None else meta_val), True
+
+    @classmethod
     def _extract_cohort_provenance(
-        rec: dict[str, Any], art_meta: dict[str, Any]
+        cls, rec: dict[str, Any], art_meta: dict[str, Any]
     ) -> _CohortProvenance:
+        def _bad() -> _CohortProvenance:
+            return _CohortProvenance(None, None, None, None, None, None, None, False)
+
         mat_rec = str(rec["input_matrix_sha256"]) if rec.get("input_matrix_sha256") else None
         mat_meta = (
             str(art_meta["input_matrix_sha256"]) if art_meta.get("input_matrix_sha256") else None
         )
         if mat_rec and mat_meta and mat_rec != mat_meta:
-            return None, None, None, None, None, False
+            return _bad()
         val_rec = (
             str(rec["input_matrix_values_sha256"])
             if rec.get("input_matrix_values_sha256")
@@ -1646,7 +1915,7 @@ class WorkspaceKernelService:
             else None
         )
         if val_rec and val_meta and val_rec != val_meta:
-            return None, None, None, None, None, False
+            return _bad()
         cent_rec = (
             str(rec["input_matrix_centered_sha256"])
             if rec.get("input_matrix_centered_sha256")
@@ -1658,7 +1927,7 @@ class WorkspaceKernelService:
             else None
         )
         if cent_rec and cent_meta and cent_rec != cent_meta:
-            return None, None, None, None, None, False
+            return _bad()
         meta_rec = str(rec["input_metadata_sha256"]) if rec.get("input_metadata_sha256") else None
         meta_meta = (
             str(art_meta["input_metadata_sha256"])
@@ -1666,24 +1935,21 @@ class WorkspaceKernelService:
             else None
         )
         if meta_rec and meta_meta and meta_rec != meta_meta:
-            return None, None, None, None, None, False
-        u_rec_raw = rec.get("biological_unit_hashes")
-        u_meta_raw = art_meta.get("biological_unit_hashes")
-        u_rec = (
-            sorted({str(x) for x in u_rec_raw if str(x)}) if isinstance(u_rec_raw, list) else None
-        )
-        u_meta = (
-            sorted({str(x) for x in u_meta_raw if str(x)}) if isinstance(u_meta_raw, list) else None
-        )
-        if u_rec is not None and u_meta is not None and u_rec != u_meta:
-            return None, None, None, None, None, False
-        return (
-            mat_rec or mat_meta,
-            val_rec or val_meta,
-            cent_rec or cent_meta,
-            meta_rec or meta_meta,
-            u_rec if u_rec is not None else u_meta,
-            True,
+            return _bad()
+        units, units_ok = cls._merge_str_list_field(rec, art_meta, "biological_unit_hashes")
+        feat_sk, feat_ok = cls._merge_str_list_field(rec, art_meta, "input_matrix_feature_sketch")
+        samp_sk, samp_ok = cls._merge_str_list_field(rec, art_meta, "input_matrix_sample_sketch")
+        if not (units_ok and feat_ok and samp_ok):
+            return _bad()
+        return _CohortProvenance(
+            matrix_sha256=mat_rec or mat_meta,
+            values_sha256=val_rec or val_meta,
+            centered_sha256=cent_rec or cent_meta,
+            metadata_sha256=meta_rec or meta_meta,
+            biological_unit_hashes=units,
+            feature_sketch=feat_sk,
+            sample_sketch=samp_sk,
+            consistent=True,
         )
 
     @staticmethod
@@ -1758,7 +2024,7 @@ class WorkspaceKernelService:
                     return True
         return False
 
-    def _plan_input_fingerprints(self, plan: Any) -> set[str]:
+    def _plan_input_fingerprints(self, plan: Any, *, session_id: str | None = None) -> set[str]:
         """Collect resolved content hashes for expression/metadata inputs declared in a plan."""
         fps: set[str] = set()
         if not isinstance(plan, dict):
@@ -1771,7 +2037,7 @@ class WorkspaceKernelService:
             if not isinstance(val, str) or not val.strip():
                 continue
             try:
-                p = self.resolve_ws_path(val, allow_managed_inputs=True)
+                p = self.resolve_ws_path(val, allow_managed_inputs=True, session_id=session_id)
             except Exception:
                 fps.add(f"raw:{val}")
                 continue
@@ -1782,38 +2048,51 @@ class WorkspaceKernelService:
         return fps
 
     @staticmethod
+    def _sketches_overlap(prim: Sequence[str] | None, ext: Sequence[str] | None) -> bool:
+        if not prim or not ext:
+            return False
+        sa = set(prim)
+        sb = set(ext)
+        denom = min(len(sa), len(sb))
+        if denom < 3:
+            return False
+        common = len(sa & sb)
+        return common >= 3 and (common / denom) >= 0.25
+
+    @classmethod
     def _compare_cohort_provenance(
+        cls,
         prim_prov: _CohortProvenance,
         ext_prov: _CohortProvenance,
     ) -> tuple[bool, str | None]:
-        prim_mat_sha, prim_val_sha, prim_centered_sha, prim_meta_sha, prim_units, prim_ok = (
-            prim_prov
-        )
-        ext_mat_sha, ext_val_sha, ext_centered_sha, ext_meta_sha, ext_units, ext_ok = ext_prov
-        if not prim_ok or not ext_ok:
+        if not prim_prov.consistent or not ext_prov.consistent:
             return False, "L3_cohort_provenance_mismatch"
-        if not prim_units or not ext_units:
+        if not prim_prov.biological_unit_hashes or not ext_prov.biological_unit_hashes:
             return False, "L3_external_cohort_requires_biological_unit_provenance"
-        if not set(prim_units).isdisjoint(set(ext_units)):
+        if not set(prim_prov.biological_unit_hashes).isdisjoint(
+            set(ext_prov.biological_unit_hashes)
+        ):
             return False, "L3_external_cohort_must_have_disjoint_biological_units"
         if (
-            not prim_mat_sha
-            or not ext_mat_sha
-            or not prim_val_sha
-            or not ext_val_sha
-            or not prim_centered_sha
-            or not ext_centered_sha
+            not prim_prov.matrix_sha256
+            or not ext_prov.matrix_sha256
+            or not prim_prov.values_sha256
+            or not ext_prov.values_sha256
+            or not prim_prov.centered_sha256
+            or not ext_prov.centered_sha256
         ):
             return False, "L3_external_cohort_requires_input_matrix_digest"
         if (
-            prim_mat_sha == ext_mat_sha
-            or prim_val_sha == ext_val_sha
-            or prim_centered_sha == ext_centered_sha
+            prim_prov.matrix_sha256 == ext_prov.matrix_sha256
+            or prim_prov.values_sha256 == ext_prov.values_sha256
+            or prim_prov.centered_sha256 == ext_prov.centered_sha256
+            or cls._sketches_overlap(prim_prov.feature_sketch, ext_prov.feature_sketch)
+            or cls._sketches_overlap(prim_prov.sample_sketch, ext_prov.sample_sketch)
         ):
             return False, "L3_external_cohort_must_use_independent_expression_input"
-        if not prim_meta_sha or not ext_meta_sha:
+        if not prim_prov.metadata_sha256 or not ext_prov.metadata_sha256:
             return False, "L3_external_cohort_requires_input_metadata_digest"
-        if prim_meta_sha == ext_meta_sha:
+        if prim_prov.metadata_sha256 == ext_prov.metadata_sha256:
             return False, "L3_external_cohort_must_use_independent_metadata_input"
         return True, None
 
@@ -1866,7 +2145,8 @@ class WorkspaceKernelService:
         prov_ok, prov_err = self._compare_cohort_provenance(prim_prov, ext_prov)
         if not prov_ok:
             return False, prov_err, None
-        ext_fps = self._plan_input_fingerprints(eplan)
+        ext_sid = str(eplan["session_id"]) if eplan.get("session_id") else None
+        ext_fps = self._plan_input_fingerprints(eplan, session_id=ext_sid)
         if prim_fps and ext_fps and (prim_fps & ext_fps):
             return False, "L3_external_cohort_must_use_independent_expression_input", None
         return True, None, rec_tsha
@@ -1943,7 +2223,7 @@ class WorkspaceKernelService:
                 else {}
             )
             prim_rec = prim_rec_raw if isinstance(prim_rec_raw, dict) else {}
-            prim_fps = self._plan_input_fingerprints(prim_plan)
+            prim_fps = self._plan_input_fingerprints(prim_plan, session_id=session_id)
             prim_prov = self._extract_cohort_provenance(prim_rec, prim_meta)
 
             for er in ext_runs:

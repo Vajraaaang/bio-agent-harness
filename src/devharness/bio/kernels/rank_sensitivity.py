@@ -165,50 +165,70 @@ def run_rank_sensitivity(
     if vals.shape != (len(gene_ids), plan.n_units):
         raise ValueError("Matrix shape must match (len(gene_ids), n_units)")
 
-    if plan.method in ("wilcoxon", "van_elteren"):
-        score = np.zeros(len(gene_ids), dtype=float)
-        variance = np.zeros(len(gene_ids), dtype=float)
+    n_genes = len(gene_ids)
+    p_arr = np.full(n_genes, np.nan, dtype=float)
+    eff_arr = np.full(n_genes, np.nan, dtype=float)
+
+    row_finite = np.all(np.isfinite(vals), axis=1)
+    row_nonconst = np.zeros(n_genes, dtype=bool)
+    if np.any(row_finite):
+        fin_vals = vals[row_finite]
+        row_nonconst[row_finite] = np.any(fin_vals != fin_vals[:, :1], axis=1)
+    valid_idx = np.flatnonzero(row_finite & row_nonconst)
+
+    if valid_idx.size > 0 and plan.method in ("wilcoxon", "van_elteren"):
+        sub_vals = vals[valid_idx]
+        score = np.zeros(valid_idx.size, dtype=float)
+        variance = np.zeros(valid_idx.size, dtype=float)
         weighted_pairs = 0.0
         for indices in plan.groups:
             t_mask = plan.target[indices]
             total = len(indices)
             pairs = float(t_mask.sum() * (~t_mask).sum())
             weight = 1.0 / (total + 1.0) if plan.method == "van_elteren" else 1.0
-            centered = stats.rankdata(vals[:, indices], axis=1) - (total + 1.0) / 2.0
+            centered = stats.rankdata(sub_vals[:, indices], axis=1) - (total + 1.0) / 2.0
             score += weight * centered[:, t_mask].sum(axis=1)
             variance += (
                 weight**2 * pairs / (total * max(1, total - 1)) * np.sum(centered**2, axis=1)
             )
             weighted_pairs += weight * pairs
         valid = variance > 0.0
-        p_arr = np.full(len(gene_ids), np.nan)
         continuity = 0.5 if plan.method == "wilcoxon" else 0.0
         abs_score = np.maximum(np.abs(score[valid]) - continuity, 0.0)
-        p_arr[valid] = 2.0 * stats.norm.sf(abs_score / np.sqrt(variance[valid]))
-        eff_arr = np.where(valid, score / weighted_pairs - 0.5 * 0.0, np.nan)
-    else:
+        p_sub = np.full(valid_idx.size, np.nan, dtype=float)
+        p_sub[valid] = 2.0 * stats.norm.sf(abs_score / np.sqrt(variance[valid]))
+        eff_sub = np.where(valid, score / weighted_pairs, np.nan)
+        p_arr[valid_idx] = p_sub
+        eff_arr[valid_idx] = eff_sub
+    elif valid_idx.size > 0:
         assert plan.q_nuisance is not None
         assert plan.contrast is not None
         assert plan.perm_indices is not None
-        ranks = stats.rankdata(vals, axis=1)
+        sub_vals = vals[valid_idx]
+        ranks = stats.rankdata(sub_vals, axis=1)
         resid = ranks - (ranks @ plan.q_nuisance) @ plan.q_nuisance.T
         contrast_norm2 = float(np.sum(plan.contrast**2))
         resid_norm2 = np.sum(resid**2, axis=1)
-        obs = resid @ plan.contrast
-        df_res = max(1, plan.n_units - plan.q_nuisance.shape[1] - 1)
-        rss = np.maximum(1e-12, resid_norm2 - (obs**2) / contrast_norm2)
-        t_obs = np.abs(obs) / np.sqrt(rss / df_res)
-        exceed = np.zeros(len(gene_ids), dtype=np.int64)
-        for perm_row in plan.perm_indices:
-            p_resid = resid[:, perm_row]
-            proj_q = p_resid @ plan.q_nuisance
-            mz_pe_norm2 = np.maximum(1e-12, resid_norm2 - np.sum(proj_q**2, axis=1))
-            perm_num = p_resid @ plan.contrast
-            rss_perm = np.maximum(1e-12, mz_pe_norm2 - (perm_num**2) / contrast_norm2)
-            t_perm = np.abs(perm_num) / np.sqrt(rss_perm / df_res)
-            exceed += (t_perm >= (t_obs - 1e-10)).astype(np.int64)
-        p_arr = (exceed + 1.0) / (plan.permutations + 1.0)
-        eff_arr = obs / (contrast_norm2 * plan.n_units)
+        non_degen = resid_norm2 > 1e-12
+        if np.any(non_degen):
+            active_idx = valid_idx[non_degen]
+            resid_a = resid[non_degen]
+            resid_norm2_a = resid_norm2[non_degen]
+            obs = resid_a @ plan.contrast
+            df_res = max(1, plan.n_units - plan.q_nuisance.shape[1] - 1)
+            rss = np.maximum(1e-12, resid_norm2_a - (obs**2) / contrast_norm2)
+            t_obs = np.abs(obs) / np.sqrt(rss / df_res)
+            exceed = np.zeros(active_idx.size, dtype=np.int64)
+            for perm_row in plan.perm_indices:
+                p_resid = resid_a[:, perm_row]
+                proj_q = p_resid @ plan.q_nuisance
+                mz_pe_norm2 = np.maximum(1e-12, resid_norm2_a - np.sum(proj_q**2, axis=1))
+                perm_num = p_resid @ plan.contrast
+                rss_perm = np.maximum(1e-12, mz_pe_norm2 - (perm_num**2) / contrast_norm2)
+                t_perm = np.abs(perm_num) / np.sqrt(rss_perm / df_res)
+                exceed += (t_perm >= (t_obs - 1e-10)).astype(np.int64)
+            p_arr[active_idx] = (exceed + 1.0) / (plan.permutations + 1.0)
+            eff_arr[active_idx] = obs / (contrast_norm2 * plan.n_units)
 
     p_list: list[float | None] = [float(p) if np.isfinite(p) else None for p in p_arr]
     q_list = adjust_probabilities(p_list, method="BH")

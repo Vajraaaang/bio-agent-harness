@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import sqlite3
@@ -21,8 +22,11 @@ from devharness.custody.canonical import (
     sha256_json,
     utc_now_iso,
 )
-from devharness.custody.fs import canonical_workspace_path
-from devharness.custody.trust import validate_canonical_ed25519_b64
+from devharness.custody.fs import DIR_FLAGS, FILE_FLAGS, canonical_workspace_path
+from devharness.custody.trust import (
+    has_valid_dual_approval_pair,
+    validate_canonical_ed25519_b64,
+)
 
 GENESIS_SHA256 = sha256_bytes(b"devharness.ledger.v2.genesis")
 SCHEMA_VERSION = "devharness.ledger/2"
@@ -250,16 +254,31 @@ _IMMUTABLE_TABLES: tuple[str, ...] = (
     "artifacts",
     "artifact_lineage",
     "dependency_edges",
+    "branches",
+    "private_identifiers",
 )
 
 _RUN_EVENT_KINDS: frozenset[str] = frozenset(
     {"run_completed", "run_failed", "run_abstained", "run_cancelled"}
 )
+_VALID_WORKSPACE_MODES: frozenset[str] = frozenset({"public_only", "private_offline"})
 _VALID_EPISTEMIC_STATES: frozenset[str] = frozenset(
     {"E0", "E1", "E2", "E3", "E4", "E5", "E6", "E_ABSTAIN"}
 )
+ALLOWED_EPISTEMIC_TRANSITIONS: dict[str, frozenset[str]] = {
+    "E0": frozenset({"E1", "E_ABSTAIN"}),
+    "E1": frozenset({"E2", "E4", "E5", "E_ABSTAIN"}),
+    "E2": frozenset({"E3", "E4", "E5", "E_ABSTAIN"}),
+    "E3": frozenset({"E2", "E4", "E5", "E6", "E_ABSTAIN"}),
+    "E4": frozenset({"E2", "E3", "E5", "E6", "E_ABSTAIN"}),
+    "E5": frozenset({"E2", "E3", "E6", "E_ABSTAIN"}),
+    "E6": frozenset({"E_ABSTAIN"}),
+    "E_ABSTAIN": frozenset({"E1", "E2"}),
+}
 _VALID_CLAIM_TIERS: frozenset[str] = frozenset({"none", "L1", "L2", "L3"})
+_CLAIM_TIER_RANK: dict[str, int] = {"none": 0, "L1": 1, "L2": 2, "L3": 3}
 _VALID_APPROVAL_ROLES: frozenset[str] = frozenset({"author", "reviewer", "operator", "calibrator"})
+_VALID_JOINT_PROCEDURES: frozenset[str] = frozenset({"BH", "BY", "holm", "stageR_OFDR"})
 _REVERT_RANK: dict[str, int] = {"E0": 0, "E1": 1, "E2": 2, "E3": 3}
 _CREATE_TABLE_NAME_RE = re.compile(r"^create\s+table\s+([a-z_][a-z0-9_]*)\s*\(")
 
@@ -316,6 +335,42 @@ def _build_canonical_triggers() -> dict[str, tuple[str, str]]:
         "AND NEW.report_sha256 = OLD.report_sha256 "
         "AND NEW.created_at = OLD.created_at) "
         "BEGIN SELECT RAISE(ABORT, 'critic_reviews immutable except stale 0->1'); END",
+    )
+    triggers["sessions_no_delete"] = (
+        "sessions",
+        "BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
+    )
+    triggers["sessions_monotonic_revision"] = (
+        "sessions",
+        "BEFORE UPDATE ON sessions "
+        "WHEN NOT (NEW.session_id = OLD.session_id "
+        "AND NEW.title = OLD.title "
+        "AND NEW.workspace_mode = OLD.workspace_mode "
+        "AND NEW.created_at = OLD.created_at "
+        "AND NEW.revision >= OLD.revision) "
+        "BEGIN SELECT RAISE(ABORT, 'sessions immutable except monotonic revision'); END",
+    )
+    triggers["joint_families_no_delete"] = (
+        "joint_families",
+        "BEFORE DELETE ON joint_families BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
+    )
+    triggers["joint_families_monotonic_status"] = (
+        "joint_families",
+        "BEFORE UPDATE ON joint_families "
+        "WHEN NOT (NEW.family_id = OLD.family_id "
+        "AND NEW.session_id = OLD.session_id "
+        "AND NEW.procedure = OLD.procedure "
+        "AND NEW.specification_json = OLD.specification_json "
+        "AND NEW.specification_sha256 = OLD.specification_sha256 "
+        "AND NEW.created_at = OLD.created_at "
+        "AND ((OLD.status = 'frozen' AND NEW.status = 'released' "
+        "AND NEW.release_json IS NOT NULL AND NEW.release_sha256 IS NOT NULL) "
+        "OR (OLD.status = 'frozen' AND NEW.status = 'invalidated' "
+        "AND NEW.release_json IS NULL AND NEW.release_sha256 IS NULL) "
+        "OR (OLD.status = 'released' AND NEW.status = 'invalidated' "
+        "AND NEW.release_json IS OLD.release_json "
+        "AND NEW.release_sha256 IS OLD.release_sha256))) "
+        "BEGIN SELECT RAISE(ABORT, 'joint_families immutable except valid status transition'); END",
     )
     return triggers
 
@@ -435,12 +490,42 @@ class _AimReplayState:
 
 
 @dataclass
+class _SessionReplayState:
+    workspace_mode: str
+    title: str | None = None
+
+
+@dataclass
+class _BranchReplayState:
+    session_id: str
+    parent_branch_id: str | None
+    title: str
+    status: str = "active"
+
+
+@dataclass
+class _JointFamilyReplayState:
+    session_id: str
+    procedure: str
+    specification_sha256: str
+    status: str = "frozen"
+    release_sha256: str | None = None
+
+
+@dataclass
 class _ChainedEventIndex:
+    sessions: dict[str, _SessionReplayState] = field(default_factory=dict)
+    session_rev_bumps: dict[str, int] = field(default_factory=dict)
+    branches: dict[str, _BranchReplayState] = field(default_factory=dict)
+    joint_families: dict[str, _JointFamilyReplayState] = field(default_factory=dict)
+    private_identifier_hashes: set[str] = field(default_factory=set)
+    private_identifier_modes: set[str] = field(default_factory=set)
     plan_frozen: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
     plan_auto: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
     runs: dict[str, tuple[str, str, dict[str, Any]]] = field(default_factory=dict)
     critic_reviews: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
     approvals: dict[int, tuple[str, dict[str, Any]]] = field(default_factory=dict)
+    approvals_by_plan: dict[str, list[tuple[str, dict[str, Any]]]] = field(default_factory=dict)
     artifacts: dict[str, tuple[str, dict[str, Any]]] = field(default_factory=dict)
     artifact_lineage: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
     aims: dict[tuple[str, str], _AimReplayState] = field(default_factory=dict)
@@ -456,6 +541,122 @@ class _ChainedEventIndex:
         self.invalidated_reviews.add((sid, rev_id))
         for active in self.active_reviews_by_aim.values():
             active.discard(rev_id)
+
+    def _record_session_created(self, seq: int, sid: str, parsed: Any) -> None:
+        if not isinstance(parsed, dict) or str(parsed.get("session_id")) != sid:
+            raise ValueError(f"Malformed session_created event at seq={seq}")
+        ws_mode = parsed.get("workspace_mode")
+        if not isinstance(ws_mode, str) or ws_mode not in _VALID_WORKSPACE_MODES:
+            raise ValueError(f"Invalid session_created workspace_mode at seq={seq}")
+        if sid in self.sessions:
+            raise ValueError(f"Duplicate session_created event for session_id={sid}")
+        title_raw = parsed.get("title")
+        self.sessions[sid] = _SessionReplayState(
+            workspace_mode=ws_mode,
+            title=str(title_raw) if isinstance(title_raw, str) else None,
+        )
+        main_branch = f"{sid}:main"
+        if main_branch in self.branches:
+            raise ValueError(f"Duplicate main branch for session_id={sid}")
+        self.branches[main_branch] = _BranchReplayState(
+            session_id=sid,
+            parent_branch_id=None,
+            title="main",
+            status="active",
+        )
+
+    def _record_branch_created(self, seq: int, sid: str, parsed: Any) -> None:
+        if (
+            not isinstance(parsed, dict)
+            or not isinstance(parsed.get("branch_id"), str)
+            or not isinstance(parsed.get("title"), str)
+        ):
+            raise ValueError(f"Malformed branch_created event at seq={seq}")
+        bid = str(parsed["branch_id"])
+        if bid in self.branches:
+            raise ValueError(f"Duplicate branch_created event for branch_id={bid}")
+        parent_bid = parsed.get("parent_branch_id")
+        self.branches[bid] = _BranchReplayState(
+            session_id=sid,
+            parent_branch_id=str(parent_bid) if isinstance(parent_bid, str) else None,
+            title=str(parsed["title"]),
+            status="active",
+        )
+
+    def _record_branch_retired(self, seq: int, sid: str, parsed: Any) -> None:
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("branch_id"), str):
+            raise ValueError(f"Malformed branch_retired event at seq={seq}")
+        bid = str(parsed["branch_id"])
+        br = self.branches.get(bid)
+        if br is None or br.session_id != sid:
+            raise ValueError(f"branch_retired references unknown branch {bid} at seq={seq}")
+        br.status = "retired"
+
+    def _record_private_identifiers(self, seq: int, parsed: Any) -> None:
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Malformed private_identifier_recorded event at seq={seq}")
+        raw_hashes = parsed.get("identifier_sha256s")
+        raw_idents = parsed.get("identifiers")
+        if raw_hashes is None and raw_idents is None:
+            raise ValueError(f"private_identifier_recorded missing identifiers at seq={seq}")
+        if raw_hashes is not None:
+            if not isinstance(raw_hashes, list):
+                raise ValueError(f"Malformed identifier_sha256s at seq={seq}")
+            for h in raw_hashes:
+                if not isinstance(h, str) or not DIGEST_RE.fullmatch(h):
+                    raise ValueError(f"Invalid identifier_sha256 at seq={seq}")
+                self.private_identifier_hashes.add(h)
+        if raw_idents is not None:
+            if not isinstance(raw_idents, list):
+                raise ValueError(f"Malformed identifiers list at seq={seq}")
+            for ident in raw_idents:
+                if not isinstance(ident, str) or not ident.strip():
+                    raise ValueError(f"Invalid private identifier at seq={seq}")
+                self.private_identifier_hashes.add(sha256_bytes(ident.strip().encode("utf-8")))
+        ws_mode = parsed.get("workspace_mode")
+        if ws_mode is not None:
+            if not isinstance(ws_mode, str) or ws_mode not in _VALID_WORKSPACE_MODES:
+                raise ValueError(f"Invalid workspace_mode on private_identifier_recorded seq={seq}")
+            self.private_identifier_modes.add(ws_mode)
+
+    def _record_joint_family_frozen(self, seq: int, sid: str, parsed: Any) -> None:
+        if (
+            not isinstance(parsed, dict)
+            or not isinstance(parsed.get("family_id"), str)
+            or not isinstance(parsed.get("procedure"), str)
+            or not isinstance(parsed.get("specification_sha256"), str)
+        ):
+            raise ValueError(f"Malformed joint_family_frozen event at seq={seq}")
+        fid = str(parsed["family_id"])
+        proc = str(parsed["procedure"])
+        spec_sha = str(parsed["specification_sha256"])
+        if proc not in _VALID_JOINT_PROCEDURES or not DIGEST_RE.fullmatch(spec_sha):
+            raise ValueError(f"Invalid joint_family_frozen fields at seq={seq}")
+        if fid in self.joint_families:
+            raise ValueError(f"Duplicate joint_family_frozen event for family_id={fid}")
+        self.joint_families[fid] = _JointFamilyReplayState(
+            session_id=sid,
+            procedure=proc,
+            specification_sha256=spec_sha,
+            status="frozen",
+        )
+
+    def _record_joint_family_released(self, seq: int, sid: str, parsed: Any) -> None:
+        if (
+            not isinstance(parsed, dict)
+            or not isinstance(parsed.get("family_id"), str)
+            or not isinstance(parsed.get("release_sha256"), str)
+        ):
+            raise ValueError(f"Malformed joint_family_released event at seq={seq}")
+        fid = str(parsed["family_id"])
+        rel_sha = str(parsed["release_sha256"])
+        if not DIGEST_RE.fullmatch(rel_sha):
+            raise ValueError(f"Invalid joint_family_released digest at seq={seq}")
+        fam = self.joint_families.get(fid)
+        if fam is None or fam.session_id != sid or fam.status != "frozen":
+            raise ValueError(f"Illegal joint_family_released for family_id={fid} at seq={seq}")
+        fam.status = "released"
+        fam.release_sha256 = rel_sha
 
     def _record_plan(self, seq: int, sid: str, kind: str, parsed: Any) -> None:
         if not isinstance(parsed, dict) or not isinstance(parsed.get("plan_id"), str):
@@ -475,6 +676,7 @@ class _ChainedEventIndex:
         if aid in self.artifacts:
             raise ValueError(f"Duplicate artifact_registered event for artifact_id={aid}")
         self.artifacts[aid] = (sid, parsed)
+        self.session_rev_bumps[sid] = self.session_rev_bumps.get(sid, 0) + 1
 
     def _record_artifact_lineage(self, seq: int, sid: str, parsed: Any) -> None:
         if (
@@ -533,6 +735,154 @@ class _ChainedEventIndex:
             question_sha256=str(q_sha) if isinstance(q_sha, str) else None,
             definition_sha256=str(def_sha) if isinstance(def_sha, str) else None,
         )
+        self.session_rev_bumps[sid] = self.session_rev_bumps.get(sid, 0) + 1
+
+    def _plan_dual_approvals_for_replay(
+        self, sid: str, plan_id: str, plan_sha256: str | None
+    ) -> list[dict[str, Any]]:
+        matched: list[dict[str, Any]] = []
+        for ev_sid, pay in self.approvals_by_plan.get(plan_id, ()):
+            if ev_sid != sid:
+                continue
+            if (
+                plan_sha256 is not None
+                and "plan_sha256" in pay
+                and str(pay["plan_sha256"]) != plan_sha256
+            ):
+                continue
+            if all(
+                isinstance(pay.get(k), str) and str(pay[k])
+                for k in ("role", "signer_id", "public_key_sha256")
+            ):
+                matched.append(pay)
+        return matched
+
+    def _validate_e5_transition_replay(
+        self, seq: int, sid: str, aim_id: str, claim_tier: str, parsed: dict[str, Any]
+    ) -> None:
+        plan_id = parsed.get("plan_id")
+        ev_plan = self.plan_frozen.get(plan_id) if isinstance(plan_id, str) else None
+        if ev_plan is None or ev_plan[0] != sid:
+            raise ValueError(f"E5 epistemic_transition lacks frozen plan_id at seq={seq}")
+        p_pay = ev_plan[1]
+        cal = str(p_pay.get("calibration_status", ""))
+        if (
+            p_pay.get("purpose") != "confirmatory"
+            or p_pay.get("aim_id") != aim_id
+            or cal not in ("calibrated_L2", "operator_acknowledged_L1")
+        ):
+            raise ValueError(f"E5 epistemic_transition plan invariant violated at seq={seq}")
+        expected_tier = "L2" if cal == "calibrated_L2" else "L1"
+        if claim_tier != expected_tier:
+            raise ValueError(
+                f"E5 epistemic_transition tier {claim_tier!r} != {expected_tier!r} at seq={seq}"
+            )
+        p_sha = str(p_pay["plan_sha256"]) if isinstance(p_pay.get("plan_sha256"), str) else None
+        if not has_valid_dual_approval_pair(
+            self._plan_dual_approvals_for_replay(sid, str(plan_id), p_sha)
+        ):
+            raise ValueError(f"E5 epistemic_transition lacks dual approvals at seq={seq}")
+
+    def _validate_e6_transition_replay(
+        self, seq: int, sid: str, aim_id: str, claim_tier: str, parsed: dict[str, Any]
+    ) -> None:
+        run_id = parsed.get("run_id")
+        review_id = parsed.get("review_id")
+        if not isinstance(run_id, str) or not isinstance(review_id, str):
+            raise ValueError(f"E6 epistemic_transition requires run_id and review_id at seq={seq}")
+        ev_run = self.runs.get(run_id)
+        ev_rev = self.critic_reviews.get(review_id)
+        if ev_run is None or ev_run[0] != sid or ev_run[1] != "run_completed":
+            raise ValueError(f"E6 epistemic_transition lacks completed run_id at seq={seq}")
+        if (
+            ev_rev is None
+            or ev_rev[0] != sid
+            or ev_rev[1].get("aim_id") != aim_id
+            or ev_rev[1].get("verdict") != "PASS"
+            or (sid, review_id) in self.invalidated_reviews
+        ):
+            raise ValueError(f"E6 epistemic_transition lacks non-stale PASS review at seq={seq}")
+        if ev_rev[1].get("run_id") is not None and str(ev_rev[1]["run_id"]) != run_id:
+            raise ValueError(f"E6 epistemic_transition review run_id mismatch at seq={seq}")
+        rev_tier = str(ev_rev[1].get("claim_tier", "none"))
+        if _CLAIM_TIER_RANK.get(claim_tier, 99) > _CLAIM_TIER_RANK.get(rev_tier, -1):
+            raise ValueError(f"E6 epistemic_transition exceeds critic review tier at seq={seq}")
+        run_plan_id = str(ev_run[2].get("plan_id") or "")
+        ev_plan = self.plan_frozen.get(run_plan_id) or self.plan_auto.get(run_plan_id)
+        if ev_plan is None or ev_plan[0] != sid:
+            raise ValueError(f"E6 epistemic_transition run lacks chained plan at seq={seq}")
+        p_pay = ev_plan[1]
+        if p_pay.get("aim_id") is not None and str(p_pay["aim_id"]) != aim_id:
+            raise ValueError(f"E6 epistemic_transition run belongs to different aim at seq={seq}")
+        if claim_tier in ("L2", "L3"):
+            if (
+                run_plan_id not in self.plan_frozen
+                or p_pay.get("aim_id") != aim_id
+                or p_pay.get("purpose") != "confirmatory"
+                or p_pay.get("calibration_status") != "calibrated_L2"
+                or str(ev_run[2].get("evidence_tier")) != "L2"
+            ):
+                raise ValueError(f"E6 L2/L3 epistemic_transition lacks calibrated run at seq={seq}")
+            if (
+                "calibration_status" in ev_run[2]
+                and str(ev_run[2]["calibration_status"]) != "calibrated_L2"
+            ):
+                raise ValueError(
+                    f"E6 L2/L3 epistemic_transition run calibration downgraded at seq={seq}"
+                )
+            p_sha = str(p_pay["plan_sha256"]) if isinstance(p_pay.get("plan_sha256"), str) else None
+            if not has_valid_dual_approval_pair(
+                self._plan_dual_approvals_for_replay(sid, run_plan_id, p_sha)
+            ):
+                raise ValueError(f"E6 L2/L3 epistemic_transition lacks dual approvals at seq={seq}")
+
+    def _validate_transition_evidence_replay(
+        self,
+        seq: int,
+        sid: str,
+        aim_id: str,
+        to_state: str,
+        claim_tier: str,
+        parsed: dict[str, Any],
+    ) -> None:
+        if to_state in ("E_ABSTAIN", "E1"):
+            if claim_tier != "none":
+                raise ValueError(f"Invalid claim_tier {claim_tier!r} for {to_state} at seq={seq}")
+            return
+        if to_state == "E2":
+            if claim_tier != "L1":
+                raise ValueError(f"Invalid claim_tier {claim_tier!r} for E2 at seq={seq}")
+            return
+        if to_state == "E3":
+            run_id = parsed.get("run_id")
+            ev_run = self.runs.get(run_id) if isinstance(run_id, str) else None
+            if (
+                claim_tier != "L1"
+                or ev_run is None
+                or ev_run[0] != sid
+                or ev_run[1] != "run_completed"
+            ):
+                raise ValueError(f"E3 epistemic_transition lacks completed run_id at seq={seq}")
+            return
+        if to_state == "E4":
+            plan_id = parsed.get("plan_id")
+            ev_plan = (
+                self.plan_frozen.get(plan_id) or self.plan_auto.get(plan_id)
+                if isinstance(plan_id, str)
+                else None
+            )
+            if (
+                claim_tier != "L1"
+                or ev_plan is None
+                or ev_plan[0] != sid
+                or ev_plan[1].get("purpose") != "benchmark"
+            ):
+                raise ValueError(f"E4 epistemic_transition lacks benchmark plan_id at seq={seq}")
+            return
+        if to_state == "E5":
+            self._validate_e5_transition_replay(seq, sid, aim_id, claim_tier, parsed)
+            return
+        self._validate_e6_transition_replay(seq, sid, aim_id, claim_tier, parsed)
 
     def _record_aim_transition(self, seq: int, sid: str, parsed: Any) -> None:
         if not isinstance(parsed, dict) or not isinstance(parsed.get("aim_id"), str):
@@ -552,6 +902,11 @@ class _ChainedEventIndex:
                 f"Discontinuous epistemic_transition for {key} at seq={seq}: "
                 f"expected from_state={cur.epistemic_state!r}, got {from_state!r}"
             )
+        if to_state not in ALLOWED_EPISTEMIC_TRANSITIONS.get(from_state, frozenset()):
+            raise ValueError(
+                f"Illegal epistemic_transition {from_state} -> {to_state} for {key} at seq={seq}"
+            )
+        self._validate_transition_evidence_replay(seq, sid, aim_id, to_state, claim_tier, parsed)
         expected_disp = (
             "abstained" if to_state == "E_ABSTAIN" else ("sealed" if to_state == "E6" else "active")
         )
@@ -569,8 +924,10 @@ class _ChainedEventIndex:
             for rev_id in staled:
                 if isinstance(rev_id, str):
                     self._mark_review_stale(sid, rev_id)
+        self.session_rev_bumps[sid] = self.session_rev_bumps.get(sid, 0) + 1
 
     def _record_invalidation(self, sid: str, parsed: Any) -> None:
+        self.session_rev_bumps[sid] = self.session_rev_bumps.get(sid, 0) + 1
         if not isinstance(parsed, dict):
             return
         impact = parsed.get("impact")
@@ -580,14 +937,17 @@ class _ChainedEventIndex:
                     continue
                 item_kind = item.get("kind")
                 item_id = str(item["id"])
+                item_use = str(item.get("use", "compute"))
                 if item_kind == "critic_review":
                     self._mark_review_stale(sid, item_id)
+                elif item_kind == "joint_bh_family" and item_use == "compute":
+                    fam = self.joint_families.get(item_id)
+                    if fam is not None and fam.session_id == sid:
+                        fam.status = "invalidated"
                 elif item_kind == "aim":
                     cur = self.aims.get((sid, item_id))
                     if cur is not None:
-                        reverted = _replay_revert_target(
-                            cur.epistemic_state, str(item.get("use", "compute"))
-                        )
+                        reverted = _replay_revert_target(cur.epistemic_state, item_use)
                         cur.epistemic_state = reverted
                         cur.claim_tier = "none"
                         cur.disposition = "abstained" if reverted == "E_ABSTAIN" else "invalidated"
@@ -608,34 +968,48 @@ class _ChainedEventIndex:
         if isinstance(parsed.get("aim_id"), str):
             self.active_reviews_by_aim.setdefault((sid, str(parsed["aim_id"])), set()).add(rev_id)
 
+    def _record_run_event(self, seq: int, sid: str, kind: str, parsed: Any) -> None:
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("run_id"), str):
+            raise ValueError(f"Malformed {kind} event at seq={seq}")
+        rid = str(parsed["run_id"])
+        if rid in self.runs:
+            raise ValueError(f"Duplicate run event for run_id={rid}")
+        self.runs[rid] = (sid, kind, parsed)
+
+    def _record_approval_verified(self, seq: int, sid: str, parsed: Any) -> None:
+        if not isinstance(parsed, dict):
+            raise ValueError(f"Malformed approval_verified event at seq={seq}")
+        self.approvals[seq] = (sid, parsed)
+        pid = parsed.get("plan_id")
+        if isinstance(pid, str) and pid:
+            self.approvals_by_plan.setdefault(pid, []).append((sid, parsed))
+
     def record(self, seq: int, sid: str, kind: str, parsed: Any) -> None:
         if kind in ("plan_frozen", "plan_auto_recorded"):
             self._record_plan(seq, sid, kind, parsed)
-        elif kind in _RUN_EVENT_KINDS:
-            if not isinstance(parsed, dict) or not isinstance(parsed.get("run_id"), str):
-                raise ValueError(f"Malformed {kind} event at seq={seq}")
-            rid = str(parsed["run_id"])
-            if rid in self.runs:
-                raise ValueError(f"Duplicate run event for run_id={rid}")
-            self.runs[rid] = (sid, kind, parsed)
-        elif kind == "critic_reviewed":
-            self._record_critic_review(seq, sid, parsed)
-        elif kind == "approval_verified":
-            if not isinstance(parsed, dict):
-                raise ValueError(f"Malformed approval_verified event at seq={seq}")
-            self.approvals[seq] = (sid, parsed)
-        elif kind == "artifact_registered":
-            self._record_artifact(seq, sid, parsed)
-        elif kind == "artifact_lineage_recorded":
-            self._record_artifact_lineage(seq, sid, parsed)
-        elif kind == "dependency_edge_recorded":
-            self._record_dependency_edge(seq, sid, parsed)
-        elif kind == "aim_proposed":
-            self._record_aim_proposed(seq, sid, parsed)
-        elif kind == "epistemic_transition":
-            self._record_aim_transition(seq, sid, parsed)
-        elif kind == "epistemic_invalidation":
-            self._record_invalidation(sid, parsed)
+            return
+        if kind in _RUN_EVENT_KINDS:
+            self._record_run_event(seq, sid, kind, parsed)
+            return
+        handlers = {
+            "session_created": lambda: self._record_session_created(seq, sid, parsed),
+            "branch_created": lambda: self._record_branch_created(seq, sid, parsed),
+            "branch_retired": lambda: self._record_branch_retired(seq, sid, parsed),
+            "private_identifier_recorded": lambda: self._record_private_identifiers(seq, parsed),
+            "joint_family_frozen": lambda: self._record_joint_family_frozen(seq, sid, parsed),
+            "joint_family_released": lambda: self._record_joint_family_released(seq, sid, parsed),
+            "critic_reviewed": lambda: self._record_critic_review(seq, sid, parsed),
+            "approval_verified": lambda: self._record_approval_verified(seq, sid, parsed),
+            "artifact_registered": lambda: self._record_artifact(seq, sid, parsed),
+            "artifact_lineage_recorded": lambda: self._record_artifact_lineage(seq, sid, parsed),
+            "dependency_edge_recorded": lambda: self._record_dependency_edge(seq, sid, parsed),
+            "aim_proposed": lambda: self._record_aim_proposed(seq, sid, parsed),
+            "epistemic_transition": lambda: self._record_aim_transition(seq, sid, parsed),
+            "epistemic_invalidation": lambda: self._record_invalidation(sid, parsed),
+        }
+        fn = handlers.get(kind)
+        if fn is not None:
+            fn()
 
 
 def require_patched_sqlite() -> tuple[int, int, int]:
@@ -716,6 +1090,8 @@ class CustodyLedger:
 
     def __init__(self, db_path: Path, *, workspace_mode: str | None = None) -> None:
         require_patched_sqlite()
+        if db_path.parent.is_symlink() or db_path.is_symlink():
+            raise PermissionError("Ledger database path must not be a symlink")
         resolved = canonical_workspace_path(db_path.parent) / db_path.name
         if resolved.is_symlink():
             raise PermissionError("Ledger database path must not be a symlink")
@@ -723,25 +1099,74 @@ class CustodyLedger:
         self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         self._init_schema(workspace_mode=workspace_mode)
 
+    def _validate_db_and_sidecars(self, *, fix_perms: bool = False) -> None:
+        parent = self.db_path.parent
+        if parent.is_symlink():
+            raise PermissionError("Ledger directory must not be a symlink")
+        try:
+            dir_fd = os.open(parent, DIR_FLAGS)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                raise PermissionError(
+                    "Ledger directory cannot be a symlink or non-directory"
+                ) from exc
+            raise PermissionError(f"Ledger directory cannot be opened safely: {exc}") from exc
+        try:
+            dir_info = os.fstat(dir_fd)
+            if (
+                dir_info.st_uid != os.getuid()
+                or not stat.S_ISDIR(dir_info.st_mode)
+                or (stat.S_IMODE(dir_info.st_mode) & 0o022) != 0
+            ):
+                raise PermissionError("Ledger directory must be owner-controlled")
+            for suffix in ("", "-wal", "-shm", "-journal"):
+                fname = f"{self.db_path.name}{suffix}"
+                try:
+                    info = os.stat(fname, dir_fd=dir_fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    raise PermissionError(
+                        f"Ledger SQLite file cannot be verified safely: {exc}"
+                    ) from exc
+                if stat.S_ISLNK(info.st_mode):
+                    raise PermissionError("Ledger SQLite file must not be a symlink")
+                if (
+                    info.st_uid != os.getuid()
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                ):
+                    raise PermissionError(
+                        "Ledger SQLite file must be an owner-only regular file with nlink=1"
+                    )
+                if fix_perms and (stat.S_IMODE(info.st_mode) & 0o077) != 0:
+                    try:
+                        fd = os.open(fname, FILE_FLAGS | os.O_RDONLY, dir_fd=dir_fd)
+                    except OSError as exc:
+                        raise PermissionError(
+                            f"Ledger SQLite file cannot be tightened safely: {exc}"
+                        ) from exc
+                    try:
+                        finfo = os.fstat(fd)
+                        if (
+                            finfo.st_uid != os.getuid()
+                            or not stat.S_ISREG(finfo.st_mode)
+                            or finfo.st_nlink != 1
+                        ):
+                            raise PermissionError(
+                                "Ledger SQLite file must be an owner-only regular file with nlink=1"
+                            )
+                        os.fchmod(fd, 0o600)
+                    finally:
+                        os.close(fd)
+        finally:
+            os.close(dir_fd)
+
     def _enforce_private_db_perms(self) -> None:
-        for suffix in ("", "-wal", "-shm"):
-            p = Path(f"{self.db_path}{suffix}")
-            if p.is_symlink():
-                raise PermissionError("Ledger SQLite file must not be a symlink")
-            if p.exists():
-                info = os.stat(p, follow_symlinks=False)
-                if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
-                    raise PermissionError("Ledger file must be an owner regular file")
-                if (stat.S_IMODE(info.st_mode) & 0o077) != 0:
-                    os.chmod(p, 0o600)
+        self._validate_db_and_sidecars(fix_perms=True)
 
     def _connect(self) -> sqlite3.Connection:
-        if self.db_path.is_symlink():
-            raise PermissionError("Ledger database path must not be a symlink")
-        if self.db_path.exists():
-            info = os.stat(self.db_path, follow_symlinks=False)
-            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise PermissionError("Ledger database must be an owner-only regular file")
+        self._validate_db_and_sidecars(fix_perms=False)
         conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
@@ -824,7 +1249,7 @@ class CustodyLedger:
         """Append a chained event row within an active transaction."""
         return append_ledger_event(conn, session_id=session_id, kind=kind, payload=payload)
 
-    def _verify_triggers_and_meta(self, conn: sqlite3.Connection) -> None:
+    def _verify_triggers_and_meta(self, conn: sqlite3.Connection) -> str | None:
         table_rows = conn.execute(
             "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
         ).fetchall()
@@ -832,6 +1257,15 @@ class CustodyLedger:
         missing_tables = sorted(set(_CANONICAL_TABLE_DDLS) - set(tables))
         if missing_tables:
             raise ValueError(f"Missing custody ledger tables: {missing_tables}")
+        extra_tables = sorted(set(tables) - set(_CANONICAL_TABLE_DDLS))
+        if extra_tables:
+            raise ValueError(f"Unexpected non-canonical custody tables: {extra_tables}")
+        sys_rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'sqlite_%'"
+        ).fetchall()
+        extra_sys = sorted({str(r["name"]) for r in sys_rows} - {"sqlite_sequence"})
+        if extra_sys:
+            raise ValueError(f"Unexpected sqlite internal tables: {extra_sys}")
         for tbl_name, allowed_norms in _CANONICAL_TABLE_DDLS.items():
             try:
                 actual_tbl_norm = _normalize_canonical_sql(tables[tbl_name], kind="table")
@@ -866,7 +1300,8 @@ class CustodyLedger:
             if actual_tbl != expected_tbl or actual_norm != expected_norm:
                 raise ValueError(f"Tampered custody immutability trigger SQL for {name!r}")
         meta = conn.execute(
-            "SELECT schema_version, clinical_release_allowed FROM ledger_meta WHERE singleton = 1"
+            "SELECT schema_version, workspace_mode, clinical_release_allowed "
+            "FROM ledger_meta WHERE singleton = 1"
         ).fetchone()
         if (
             meta is None
@@ -874,6 +1309,10 @@ class CustodyLedger:
             or int(meta["clinical_release_allowed"]) != 0
         ):
             raise ValueError("ledger_meta clinical_release_allowed invariant violated")
+        raw_mode = meta["workspace_mode"]
+        if raw_mode is not None and str(raw_mode) not in _VALID_WORKSPACE_MODES:
+            raise ValueError(f"Invalid ledger_meta workspace_mode: {raw_mode!r}")
+        return str(raw_mode) if raw_mode is not None else None
 
     @staticmethod
     def _verify_events_chain(rows: list[sqlite3.Row]) -> tuple[str, _ChainedEventIndex]:
@@ -1127,7 +1566,8 @@ class CustodyLedger:
                     "Critic review disagrees with chained critic_reviewed event: "
                     f"review_id={rev_id}"
                 )
-            if (str(cr["session_id"]), rev_id) in invalidated_reviews and int(cr["stale"]) != 1:
+            expected_stale = 1 if (str(cr["session_id"]), rev_id) in invalidated_reviews else 0
+            if int(cr["stale"]) != expected_stale:
                 raise ValueError(f"Invalidated critic review stale flag tampered: {rev_id}")
             seen_reviews.add(rev_id)
         if seen_reviews != set(critic_events):
@@ -1411,15 +1851,170 @@ class CustodyLedger:
         if seen_edges != edge_events:
             raise ValueError("Chained dependency_edge_recorded event missing dependency_edges row")
 
+    @staticmethod
+    def _verify_sessions_and_mode(
+        session_rows: list[sqlite3.Row],
+        *,
+        meta_workspace_mode: str | None,
+        session_events: dict[str, _SessionReplayState],
+        rev_bumps: dict[str, int],
+        artifact_rows: list[sqlite3.Row],
+        private_identifier_modes: set[str],
+    ) -> None:
+        observed_modes: set[str] = set()
+        if meta_workspace_mode is not None:
+            observed_modes.add(meta_workspace_mode)
+        observed_modes.update(private_identifier_modes)
+        for ev_sess in session_events.values():
+            observed_modes.add(ev_sess.workspace_mode)
+        seen_user_sessions: set[str] = set()
+        for sr in session_rows:
+            sid = str(sr["session_id"])
+            smode = str(sr["workspace_mode"])
+            if smode not in _VALID_WORKSPACE_MODES:
+                raise ValueError(f"Invalid session workspace_mode {smode!r} for session_id={sid}")
+            observed_modes.add(smode)
+            srev = int(sr["revision"])
+            if sid == "_workspace":
+                if str(sr["title"]) != "Workspace Control":
+                    raise ValueError("Workspace control session title tampered")
+                expected_ws_rev = rev_bumps.get("_workspace", 0)
+                if srev != expected_ws_rev:
+                    raise ValueError(
+                        f"Workspace session revision {srev} != expected {expected_ws_rev}"
+                    )
+                continue
+            ev_s = session_events.get(sid)
+            if ev_s is None:
+                raise ValueError(f"Session missing chained session_created event: session_id={sid}")
+            if smode != ev_s.workspace_mode:
+                raise ValueError(
+                    f"Session workspace_mode {smode!r} disagrees with chained "
+                    f"session_created mode {ev_s.workspace_mode!r}: session_id={sid}"
+                )
+            if ev_s.title is not None and str(sr["title"]) != ev_s.title:
+                raise ValueError(
+                    f"Session title disagrees with chained session_created event: session_id={sid}"
+                )
+            expected_rev = 1 + rev_bumps.get(sid, 0)
+            if srev != expected_rev:
+                raise ValueError(
+                    f"Session revision {srev} disagrees with chained events "
+                    f"(expected {expected_rev}): session_id={sid}"
+                )
+            seen_user_sessions.add(sid)
+        if seen_user_sessions != set(session_events):
+            raise ValueError("Chained session_created event missing sessions row")
+        if len(observed_modes) > 1:
+            raise ValueError(
+                f"Conflicting workspace_mode values in custody ledger: {sorted(observed_modes)}"
+            )
+        has_private_artifact = any(str(ar["privacy_class"]) == "private" for ar in artifact_rows)
+        if has_private_artifact and "public_only" in observed_modes:
+            raise ValueError(
+                "Workspace mode 'public_only' conflicts with private artifacts in custody ledger"
+            )
+
+    @staticmethod
+    def _verify_branches(
+        branch_rows: list[sqlite3.Row],
+        *,
+        expected_branches: dict[str, _BranchReplayState],
+    ) -> None:
+        seen_branches: set[str] = set()
+        for br in branch_rows:
+            bid = str(br["branch_id"])
+            expected = expected_branches.get(bid)
+            if expected is None:
+                raise ValueError(f"Branch missing chained creation event: branch_id={bid}")
+            if (
+                str(br["session_id"]) != expected.session_id
+                or br["parent_branch_id"] != expected.parent_branch_id
+                or str(br["title"]) != expected.title
+                or str(br["status"]) != expected.status
+            ):
+                raise ValueError(f"Branch disagrees with chained events: branch_id={bid}")
+            seen_branches.add(bid)
+        if seen_branches != set(expected_branches):
+            raise ValueError("Chained branch event missing branches row")
+
+    @staticmethod
+    def _verify_private_identifiers(
+        priv_rows: list[sqlite3.Row],
+        *,
+        expected_hashes: set[str],
+    ) -> None:
+        actual_hashes = {sha256_bytes(str(r["identifier"]).encode("utf-8")) for r in priv_rows}
+        if actual_hashes != expected_hashes:
+            raise ValueError(
+                "private_identifiers table disagrees with chained "
+                "private_identifier_recorded events"
+            )
+
+    @staticmethod
+    def _verify_joint_families(
+        family_rows: list[sqlite3.Row],
+        *,
+        expected_families: dict[str, _JointFamilyReplayState],
+    ) -> None:
+        seen_families: set[str] = set()
+        for fr in family_rows:
+            fid = str(fr["family_id"])
+            expected = expected_families.get(fid)
+            if expected is None:
+                raise ValueError(
+                    f"Joint family missing chained joint_family_frozen event: family_id={fid}"
+                )
+            parsed_spec = parse_strict_json(str(fr["specification_json"]))
+            if not isinstance(parsed_spec, dict) or sha256_json(parsed_spec) != str(
+                fr["specification_sha256"]
+            ):
+                raise ValueError(f"Joint family specification tamper detected: family_id={fid}")
+            if (
+                str(fr["session_id"]) != expected.session_id
+                or str(fr["procedure"]) != expected.procedure
+                or str(fr["status"]) != expected.status
+                or str(fr["specification_sha256"]) != expected.specification_sha256
+            ):
+                raise ValueError(f"Joint family disagrees with chained events: family_id={fid}")
+            if (fr["release_json"] is None) != (fr["release_sha256"] is None):
+                raise ValueError(f"Incomplete joint family release fields: family_id={fid}")
+            if expected.release_sha256 is not None:
+                if fr["release_json"] is None or fr["release_sha256"] is None:
+                    raise ValueError(f"Joint family missing chained release: family_id={fid}")
+                parsed_rel = parse_strict_json(str(fr["release_json"]))
+                if (
+                    not isinstance(parsed_rel, dict)
+                    or sha256_json(parsed_rel) != str(fr["release_sha256"])
+                    or str(fr["release_sha256"]) != expected.release_sha256
+                ):
+                    raise ValueError(f"Joint family release tamper detected: family_id={fid}")
+            elif fr["release_json"] is not None or fr["release_sha256"] is not None:
+                raise ValueError(f"Joint family has unchained release payload: family_id={fid}")
+            seen_families.add(fid)
+        if seen_families != set(expected_families):
+            raise ValueError("Chained joint_family_frozen event missing joint_families row")
+
     def verify_chain(self) -> tuple[bool, int, str]:
         """Verify immutability triggers, event chain, and cross-table chained bindings."""
         conn = self._connect()
         try:
-            self._verify_triggers_and_meta(conn)
+            meta_workspace_mode = self._verify_triggers_and_meta(conn)
             rows = conn.execute(
                 "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
                 "prev_sha256, event_sha256, created_at, clinical_release_allowed "
                 "FROM events ORDER BY seq ASC"
+            ).fetchall()
+            session_rows = conn.execute(
+                "SELECT session_id, title, workspace_mode, revision FROM sessions"
+            ).fetchall()
+            branch_rows = conn.execute(
+                "SELECT branch_id, session_id, parent_branch_id, title, status FROM branches"
+            ).fetchall()
+            priv_rows = conn.execute("SELECT identifier FROM private_identifiers").fetchall()
+            family_rows = conn.execute(
+                "SELECT family_id, session_id, procedure, status, specification_json, "
+                "specification_sha256, release_json, release_sha256 FROM joint_families"
             ).fetchall()
             plan_rows = conn.execute(
                 "SELECT plan_id, session_id, aim_id, branch_id, purpose, execution_lane, "
@@ -1459,6 +2054,17 @@ class CustodyLedger:
         finally:
             conn.close()
         head_sha, index = self._verify_events_chain(rows)
+        self._verify_sessions_and_mode(
+            session_rows,
+            meta_workspace_mode=meta_workspace_mode,
+            session_events=index.sessions,
+            rev_bumps=index.session_rev_bumps,
+            artifact_rows=artifact_rows,
+            private_identifier_modes=index.private_identifier_modes,
+        )
+        self._verify_branches(branch_rows, expected_branches=index.branches)
+        self._verify_private_identifiers(priv_rows, expected_hashes=index.private_identifier_hashes)
+        self._verify_joint_families(family_rows, expected_families=index.joint_families)
         plan_digests, plan_sessions, plan_calibrations = self._verify_plans(plan_rows, index=index)
         self._verify_approvals(
             app_rows,
@@ -1498,10 +2104,38 @@ class CustodyLedger:
             return 0
         now = utc_now_iso()
         with self.transaction() as conn:
-            conn.executemany(
-                "INSERT OR IGNORE INTO private_identifiers (identifier, recorded_at) VALUES (?, ?)",
-                [(ident, now) for ident in cleaned],
-            )
+            inserted: list[str] = []
+            for ident in cleaned:
+                cur = conn.execute(
+                    "INSERT OR IGNORE INTO private_identifiers (identifier, recorded_at) "
+                    "VALUES (?, ?)",
+                    (ident, now),
+                )
+                if cur.rowcount > 0:
+                    inserted.append(ident)
+            if inserted:
+                meta_row = conn.execute(
+                    "SELECT workspace_mode FROM ledger_meta WHERE singleton = 1"
+                ).fetchone()
+                ws_mode = (
+                    str(meta_row["workspace_mode"])
+                    if meta_row is not None and meta_row["workspace_mode"] is not None
+                    else None
+                )
+                payload: dict[str, Any] = {
+                    "identifier_sha256s": sorted(
+                        sha256_bytes(ident.encode("utf-8")) for ident in inserted
+                    ),
+                    "count": len(inserted),
+                }
+                if ws_mode is not None:
+                    payload["workspace_mode"] = ws_mode
+                self.append_event(
+                    conn,
+                    session_id="_workspace",
+                    kind="private_identifier_recorded",
+                    payload=payload,
+                )
         return len(cleaned)
 
     def list_private_identifiers(self, *, limit: int = 5000) -> list[str]:

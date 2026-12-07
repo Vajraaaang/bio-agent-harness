@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import hmac
 import os
@@ -93,15 +94,27 @@ class WorkspaceDaemon:
         fd: int | None = None
         try:
             with state_directory(self.workspace, create=True) as state_fd:
-                fd = os.open(
-                    "mode.lock",
-                    os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    0o600,
-                    dir_fd=state_fd,
-                )
+                try:
+                    fd = os.open(
+                        "mode.lock",
+                        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                        0o600,
+                        dir_fd=state_fd,
+                    )
+                except OSError as exc:
+                    if exc.errno == errno.ELOOP:
+                        raise PermissionError("Daemon mode lockfile must not be a symlink") from exc
+                    raise
                 info = os.fstat(fd)
-                if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
-                    raise PermissionError("Daemon mode lockfile must be owner regular file")
+                if (
+                    info.st_uid != os.getuid()
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600
+                ):
+                    raise PermissionError(
+                        "Daemon mode lockfile must be an owner-only (0600) unlinked regular file"
+                    )
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as exc:
@@ -170,7 +183,10 @@ class WorkspaceDaemon:
 
     def verify_session_secret(self, candidate: str) -> bool:
         """Constant-time check of the stdin-supplied daemon startup secret."""
-        return hmac.compare_digest(self._session_secret, candidate)
+        return hmac.compare_digest(
+            self._session_secret.encode("utf-8"),
+            candidate.encode("utf-8"),
+        )
 
     def record_signed_approval(
         self,

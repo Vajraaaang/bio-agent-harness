@@ -589,3 +589,328 @@ def test_p1_a_all_25_pii_egress_bypasses_dict_keys_sha256_and_filenames() -> Non
                 assert "TP53+mRNA+pre-mRNA+MRNIP" in seen_urls[-1]
         finally:
             ctrl.close()
+
+
+def test_stage2_p0_6_1_numeric_and_keyed_pii_egress_blocked_via_mcp_query_table() -> None:
+    """P0 #6.1: numeric private IDs and sensitive PII keys (any case/type) redacted in MCP."""
+    with tempfile.TemporaryDirectory(prefix="dh_p061_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        (ws / "data").mkdir(parents=True)
+
+        # Numeric PII table matching exact #150/#153 reproduction + unlabeled numeric private IDs
+        pd.DataFrame(
+            [
+                {
+                    "feature_id": "TP53",
+                    "effect": 1.5,
+                    "se": 0.25,
+                    "p_value": 0.001,
+                    "q_value": 0.002,
+                    "status": "estimated",
+                    "donor_count": 6,
+                    "sample_count": 12,
+                    "donor_id": 10042,
+                    "mrn": 99887766,
+                    "patient_id": 776655,
+                    "dob": "1980-05-12",
+                    "other_int_col": 99887766,
+                    "other_float_col": 10042.0,
+                    "small_zero": 0,
+                    "small_one": 1,
+                }
+            ]
+        ).to_csv(ws / "data" / "numeric_pii.csv", index=False)
+
+        # Capitalized columns not registered in lowercase-only SENSITIVE_ID_COLUMNS
+        pd.DataFrame(
+            [
+                {
+                    "feature_id": "BRCA1",
+                    "effect": -1.25,
+                    "p_value": 0.004,
+                    "q_value": 0.008,
+                    "Patient_ID": "PAT_CAPS_991",
+                    "MRN": 55443322,
+                    "dob": "1979-03-15",
+                    "specimen_id": "SPEC_771",
+                }
+            ]
+        ).to_csv(ws / "data" / "clinical_meta.csv", index=False)
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            ctrl.call_tool("session_open", {"session_id": "s_pii", "title": "P061"})
+            ctrl.call_tool(
+                "intake_inspect",
+                {"session_id": "s_pii", "artifact_id": "num_tbl", "path": "data/numeric_pii.csv"},
+            )
+            ctrl.call_tool(
+                "intake_inspect",
+                {"session_id": "s_pii", "artifact_id": "cap_tbl", "path": "data/clinical_meta.csv"},
+            )
+
+            q_num = json.loads(
+                ctrl.call_tool("query_table", {"session_id": "s_pii", "table_id": "num_tbl"})[
+                    0
+                ].text  # type: ignore[union-attr]
+            )
+            assert q_num["ok"] is True
+            raw_num = json.dumps(q_num)
+            for forbidden in ("10042", "99887766", "776655", "1980-05-12"):
+                assert forbidden not in raw_num, f"Leaked {forbidden!r} in query_table output"
+            row = q_num["rows"][0]
+            assert row["donor_id"] == "[REDACTED_PII]"
+            assert row["mrn"] == "[REDACTED_PII]"
+            assert row["patient_id"] == "[REDACTED_PII]"
+            assert row["dob"] == "[REDACTED_PII]"
+            assert row["other_int_col"] == "[REDACTED_UNIT]"
+            assert row["other_float_col"] == "[REDACTED_UNIT]"
+            # Legitimate biological stats and small numbers stay intact
+            assert row["feature_id"] == "TP53"
+            assert row["effect"] == 1.5
+            assert row["se"] == 0.25
+            assert row["p_value"] == 0.001
+            assert row["q_value"] == 0.002
+            assert row["status"] == "estimated"
+            assert row["donor_count"] == 6
+            assert row["sample_count"] == 12
+            assert row["small_zero"] == 0
+            assert row["small_one"] == 1
+
+            q_cap = json.loads(
+                ctrl.call_tool("query_table", {"session_id": "s_pii", "table_id": "cap_tbl"})[
+                    0
+                ].text  # type: ignore[union-attr]
+            )
+            assert q_cap["ok"] is True
+            raw_cap = json.dumps(q_cap)
+            for forbidden in ("PAT_CAPS_991", "55443322", "1979-03-15", "SPEC_771"):
+                assert forbidden not in raw_cap, f"Leaked {forbidden!r} in capitalized query_table"
+            cap_row = q_cap["rows"][0]
+            assert cap_row["Patient_ID"] == "[REDACTED_PII]"
+            assert cap_row["MRN"] == "[REDACTED_PII]"
+            assert cap_row["dob"] == "[REDACTED_PII]"
+            assert cap_row["specimen_id"] == "[REDACTED_PII]"
+            assert cap_row["feature_id"] == "BRCA1"
+            assert cap_row["effect"] == -1.25
+
+            # Nested dicts/lists under sensitive keys & non-bool numeric protection
+            nested_scrubbed = ctrl._scrub_value(
+                {
+                    "donors": ["DNR_X1", "DNR_X2"],
+                    "patient_ids": ["PT_ALPHA1", "PT_BETA2"],
+                    "patient": {"a": {"b": {"id": "DEEP_PT_42"}}},
+                    "date_of_birth": "1980-05-12",
+                    "mrns": [99887766, 11223344],
+                    "subjects": ["SUBJ_A"],
+                    "email": "clinic@hospital.org",
+                    "phone": "555-0199",
+                    "ssn": "123-45-6789",
+                    "flag_true": True,
+                    "flag_false": False,
+                    "feature_id": "TP53",
+                    "donor_count": 6,
+                    "sample_count": 12,
+                }
+            )
+            nested_raw = json.dumps(nested_scrubbed)
+            for forbidden in (
+                "DNR_X1",
+                "DNR_X2",
+                "PT_ALPHA1",
+                "PT_BETA2",
+                "DEEP_PT_42",
+                "1980-05-12",
+                "99887766",
+                "11223344",
+                "SUBJ_A",
+                "clinic@hospital.org",
+                "555-0199",
+                "123-45-6789",
+            ):
+                assert forbidden not in nested_raw
+            assert nested_scrubbed["donors"] == ["[REDACTED_PII]", "[REDACTED_PII]"]
+            assert nested_scrubbed["patient"] == {"a": {"b": {"id": "[REDACTED_PII]"}}}
+            assert nested_scrubbed["flag_true"] is True
+            assert nested_scrubbed["flag_false"] is False
+            assert nested_scrubbed["feature_id"] == "TP53"
+            assert nested_scrubbed["donor_count"] == 6
+            assert nested_scrubbed["sample_count"] == 12
+        finally:
+            ctrl.close()
+
+
+def test_stage2_p1_6_2_p1_6_3_and_p2_3_4_bidi_sibling_json_yaml_oci_empty_string() -> None:
+    """Close P1 #6.2 (Bidi/CGJ/ctrl), P1 #6.3 (sibling/JSON/YAML/+/path), and P2 #3/#4."""
+    from unittest.mock import patch
+
+    from devharness.bio.kernels.registry import list_kernels
+    from devharness.runtime.images import EngineProbe
+
+    with tempfile.TemporaryDirectory(prefix="dh_s2_priv_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        (ws / "data" / "sub").mkdir(parents=True)
+        pd.DataFrame(
+            {
+                "donor_id": ["DNR_SECRET_42", "d00"],
+                "arm": ["ctrl", "stim"],
+            }
+        ).to_csv(ws / "data" / "sub" / "meta.csv", index=False)
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            ctrl.call_tool("session_open", {"session_id": "s2", "title": "Stage2"})
+            ctrl.call_tool(
+                "design_audit",
+                {
+                    "metadata_path": "data/sub/meta.csv",
+                    "formula": "~ arm",
+                    "target_column": "arm",
+                },
+            )
+            priv = ["DNR_SECRET_42", "d00"]
+
+            # P1 #6.2: all 6 Bidi/CGJ/control/percent-encoded bypasses + extra variants
+            p1_62_cases = [
+                ("p\u202eatient_id=PT_LIT99", "PT_LIT99"),
+                ("123-\u202e45-6789", "6789"),
+                ("mr%00n=998877", "998877"),
+                ("mr%E2%80%AEn=99887766", "99887766"),
+                ("pa\u034ftient_id=PT_66666", "PT_66666"),
+                ("DNR\u202e_SECRET_42", "SECRET_42"),
+                ("mr%2500n=998877", "998877"),
+                ("mr%25E2%2580%25AEn=99887766", "99887766"),
+                ("p\u2066atient_id=PT_LRI1", "PT_LRI1"),
+                ("p\u061catient_id=PT_ALM1", "PT_ALM1"),
+                ("p\x07atient_id=PT_BEL1", "PT_BEL1"),
+            ]
+            # P1 #6.3: sibling workspace prefix, plural/nested JSON, escaped quote, YAML, +, path
+            p1_63_cases = [
+                (f"{ws}_patient_smith/records.csv", "patient_smith"),
+                (f"{ws}_secret_cohort/data.csv", "_secret_cohort"),
+                (f"{ws}-patient_smith/records.csv", "patient_smith"),
+                ('{"donors": ["DNR_X1", "DNR_X2"]}', "DNR_X1"),
+                ('{"donors": ["DNR_X1", "DNR_X2"]}', "DNR_X2"),
+                ('{"patient_ids": ["PT_ALPHA1", "PT_BETA2"]}', "PT_ALPHA1"),
+                ('{"patient_ids": ["PT_ALPHA1", "PT_BETA2"]}', "PT_BETA2"),
+                ('{"patient": {"a": {"b": {"id": "DEEP_PT_42"}}}}', "DEEP_PT_42"),
+                ('{"patient": "O\\"Brien, SecretName"}', "SecretName"),
+                ('{"patient": "O\\"Brien, SecretName"}', "Brien"),
+                ("patient_id:\n  - PT_YAML_01", "PT_YAML_01"),
+                ("patient_name: Jane Doe", "Jane"),
+                ("patient_name: Jane Doe", "Doe"),
+                ("patient+id=PT_PLUS99", "PT_PLUS99"),
+                ("patient_id=PT+PLUS88", "PLUS88"),
+                ("/Users/alice/Patient Study/secret cohort notes", "cohort"),
+                ("/Users/alice/Patient Study/secret cohort notes", "notes"),
+            ]
+
+            for raw, canary in [*p1_62_cases, *p1_63_cases]:
+                scrubbed = scrub_sensitive_text(raw, workspace=ws, private_identifiers=priv)
+                assert canary not in scrubbed, (raw, scrubbed)
+                assert "<WORKSPACE>_" not in scrubbed, (raw, scrubbed)
+                assert "<WORKSPACE>-" not in scrubbed, (raw, scrubbed)
+
+            seen_urls: list[str] = []
+
+            def _fake_http_get(url: str, _timeout: float) -> tuple[int, bytes]:
+                seen_urls.append(url)
+                return (
+                    200,
+                    b'{"resultList":{"result":[{"title":"TP53","pmid":"123","doi":"","pubYear":"2024"}]}}',
+                )
+
+            with patch(
+                "devharness.interfaces.mcp_literature._default_http_get",
+                side_effect=_fake_http_get,
+            ):
+                for raw, _canary in [*p1_62_cases, *p1_63_cases]:
+                    resp = json.loads(
+                        ctrl.call_tool("literature_search", {"session_id": "s2", "query": raw})[
+                            0
+                        ].text  # type: ignore[union-attr]
+                    )
+                    assert resp["ok"] is False, f"Expected fail-closed for {raw!r}, got {resp}"
+                assert seen_urls == [], f"Unexpected HTTP calls: {seen_urls}"
+
+                # Mixed queries strip all P1 #6.2 / #6.3 payloads and keep only TP53
+                for mixed_q, forbidden in (
+                    ("TP53 p\u202eatient_id=PT_LIT99", "PT_LIT99"),
+                    ("TP53 DNR\u202e_SECRET_42", "SECRET_42"),
+                    (f"TP53 {ws}_secret_cohort/data.csv", "_secret_cohort"),
+                    ("TP53 patient_id=PT+PLUS88", "PLUS88"),
+                    ('TP53 {"donors": ["DNR_LIT1"]}', "DNR_LIT1"),
+                ):
+                    r_mix = json.loads(
+                        ctrl.call_tool("literature_search", {"session_id": "s2", "query": mixed_q})[
+                            0
+                        ].text  # type: ignore[union-attr]
+                    )
+                    assert r_mix["ok"] is True
+                    assert forbidden.lower() not in seen_urls[-1].lower(), (mixed_q, seen_urls[-1])
+                    # P2 #4: empty string {"doi": ""} MUST NOT become "diagnostic_recorded"
+                    assert r_mix["results"][0]["doi"] == ""
+
+                # Biological & custody allowlist strictly preserved
+                r_bio = json.loads(
+                    ctrl.call_tool(
+                        "literature_search",
+                        {"session_id": "s2", "query": "TP53 mRNA pre-mRNA MRNIP mRNA-seq"},
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert r_bio["ok"] is True
+                assert "TP53+mRNA+pre-mRNA+MRNIP+mRNA-seq" in seen_urls[-1]
+                assert r_bio["results"][0]["doi"] == ""
+
+            # Benign strings, formulas, SHA-256 containing d00, relative path, and "" preserved
+            digest_d00 = "055c3fd00762" + "a" * 52
+            for benign in (
+                "mRNA",
+                "pre-mRNA",
+                "MRNIP",
+                "mRNA-seq",
+                digest_d00,
+                "data/sub/sample_counts.csv",
+                "~ arm + batch",
+                "C++",
+                "x+1",
+                "",
+            ):
+                assert (
+                    scrub_sensitive_text(benign, workspace=ws, private_identifiers=priv) == benign
+                )
+            assert build_diagnostic(error_code="EMPTY", message="").message == "diagnostic_recorded"
+
+            # P2 #3: workspace_status & kernel_catalog filter out apptainer (docker/podman only)
+            fake_probes = [
+                EngineProbe(
+                    engine="docker", binary_path=None, ready=False, rootless=False, detail="absent"
+                ),
+                EngineProbe(
+                    engine="podman", binary_path=None, ready=False, rootless=True, detail="absent"
+                ),
+                EngineProbe(
+                    engine="apptainer",
+                    binary_path="/usr/bin/apptainer",
+                    ready=True,
+                    rootless=True,
+                    detail="apptainer 1.3",
+                ),
+            ]
+            with (
+                patch("devharness.interfaces.mcp_server.probe_engines", return_value=fake_probes),
+                patch(
+                    "devharness.interfaces.mcp_server.list_kernels", wraps=list_kernels
+                ) as mock_lk,
+            ):
+                ws_stat = json.loads(ctrl.call_tool("workspace_status", {})[0].text)  # type: ignore[union-attr]
+                assert ws_stat["ok"] is True
+                assert {e["engine"] for e in ws_stat["oci_engines"]} == {"docker", "podman"}
+                assert "apptainer" not in json.dumps(ws_stat)
+                kcat = json.loads(ctrl.call_tool("kernel_catalog", {})[0].text)  # type: ignore[union-attr]
+                assert kcat["ok"] is True
+                mock_lk.assert_called_once_with(oci_available=False)
+        finally:
+            ctrl.close()

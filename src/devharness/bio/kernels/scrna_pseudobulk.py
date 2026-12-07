@@ -162,9 +162,11 @@ def run_scrna_pseudobulk_dreamlet(
 
     cov_terms: list[str] = []
     for cov in covariates:
+        if pb_meta[cov].nunique(dropna=True) < 2:
+            continue
         if pd.api.types.is_numeric_dtype(pb_meta[cov]):
             cov_terms.append(cov)
-        elif pb_meta[cov].nunique() >= 2:
+        else:
             cov_terms.append(f"C({cov})")
     pb_formula = "~ _arm" + ("".join(f" + {t}" for t in cov_terms))
 
@@ -186,9 +188,11 @@ def run_scrna_pseudobulk_dreamlet(
                 continue
             sub_cov_terms: list[str] = []
             for cov in covariates:
+                if sub_meta[cov].nunique(dropna=True) < 2:
+                    continue
                 if pd.api.types.is_numeric_dtype(sub_meta[cov]):
                     sub_cov_terms.append(cov)
-                elif sub_meta[cov].nunique() >= 2:
+                else:
                     sub_cov_terms.append(f"C({cov})")
             sub_formula = "~ _arm" + ("".join(f" + {t}" for t in sub_cov_terms))
             sub_counts = np.delete(pb_counts, idx, axis=1)

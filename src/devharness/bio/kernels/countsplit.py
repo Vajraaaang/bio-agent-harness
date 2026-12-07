@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 from scipy import sparse
+from scipy.stats import norm
 
 _MAX_COUNT = 2**31 - 1
 _ClusterMoment = tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
@@ -17,6 +18,30 @@ def _expected_abs_corr(df: float) -> float:
     """Exact null E[|r|] for Pearson correlation with df degrees of freedom."""
     d = max(float(df), 1.0)
     return math.exp(math.lgamma(0.5 * d) - math.lgamma(0.5 * (d + 1.0))) / math.sqrt(math.pi)
+
+
+def _check_top_decile_corr(
+    corrs: np.ndarray,
+    *,
+    df: float,
+    max_abs_cross_fold_corr: float,
+    context: str,
+) -> None:
+    """Catch subset gene-level theta misspecification diluted in genome-wide mean |r|."""
+    n_genes = int(corrs.size)
+    if n_genes < 10 or df < 20.0:
+        return
+    k_top = max(2, int(math.ceil(0.10 * n_genes)))
+    p_frac = k_top / float(n_genes)
+    z_cut = float(norm.isf(0.5 * p_frac))
+    mu_top = float(2.0 * norm.pdf(z_cut) / p_frac) / math.sqrt(df)
+    top_mean = float(np.mean(np.sort(np.abs(corrs))[-k_top:]))
+    top_floor = mu_top + max(max_abs_cross_fold_corr, 4.5 / math.sqrt(float(k_top) * df))
+    if top_mean > top_floor:
+        raise ValueError(
+            f"Misspecified count-split theta ({context}): top-decile cross-fold |r|="
+            f"{top_mean:.3f} exceeds {top_floor:.3f}"
+        )
 
 
 def _fold_block(template: sparse.csr_matrix, values: np.ndarray) -> sparse.csr_matrix:
@@ -415,6 +440,12 @@ class FoldDiagnostics:
                         f"cross-fold residual correlation {c_mean:.3f} (mean|r|={c_mean_abs:.3f}) "
                         f"exceeds +/-{max_abs_cross_fold_corr:.3f}"
                     )
+                _check_top_decile_corr(
+                    c_arr,
+                    df=df_c,
+                    max_abs_cross_fold_corr=max_abs_cross_fold_corr,
+                    context=f"cluster {key!r}, n={cnt}",
+                )
             if group_corrs:
                 agg_mean_floor = max(
                     max_abs_cross_fold_corr,
@@ -464,6 +495,12 @@ class FoldDiagnostics:
                         f"expected_null={p_mu_mean:.3f}) "
                         f"exceeds +/-{max_abs_cross_fold_corr:.3f}"
                     )
+                _check_top_decile_corr(
+                    pooled_corrs,
+                    df=float(np.median(pooled_eff_df)),
+                    max_abs_cross_fold_corr=max_abs_cross_fold_corr,
+                    context="pooled within-cluster",
+                )
         return {
             "conservation_verified": True,
             "expected_fraction": self.expected_fraction,
@@ -503,5 +540,10 @@ def run_nb_countsplit(
         diag.observe_block(csr, b1, b2, theta, cluster_labels=block_clusters)
         f1_parts.append(b1)
         f2_parts.append(b2)
+    if cluster_labels is not None and len(cluster_labels) != offset:
+        raise ValueError(
+            f"cluster_labels length ({len(cluster_labels)}) "
+            f"must match total observations ({offset})"
+        )
     summary = diag.verify(max_abs_cross_fold_corr=max_abs_cross_fold_corr)
     return sparse.vstack(f1_parts, format="csr"), sparse.vstack(f2_parts, format="csr"), summary
