@@ -1088,16 +1088,28 @@ def append_ledger_event(
 class CustodyLedger:
     """Single WAL SQLite epistemic and custody ledger with append-only event chaining."""
 
-    def __init__(self, db_path: Path, *, workspace_mode: str | None = None) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        workspace_mode: str | None = None,
+        read_only: bool = False,
+    ) -> None:
         require_patched_sqlite()
+        self.read_only = bool(read_only)
         if db_path.parent.is_symlink() or db_path.is_symlink():
             raise PermissionError("Ledger database path must not be a symlink")
         resolved = canonical_workspace_path(db_path.parent) / db_path.name
         if resolved.is_symlink():
             raise PermissionError("Ledger database path must not be a symlink")
         self.db_path = resolved
-        self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self._init_schema(workspace_mode=workspace_mode)
+        if self.read_only:
+            if not self.db_path.exists():
+                raise FileNotFoundError(f"Custody ledger not found: {self.db_path}")
+            self._validate_db_and_sidecars(fix_perms=False)
+        else:
+            self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self._init_schema(workspace_mode=workspace_mode)
 
     def _validate_db_and_sidecars(self, *, fix_perms: bool = False) -> None:
         parent = self.db_path.parent
@@ -1167,6 +1179,16 @@ class CustodyLedger:
 
     def _connect(self) -> sqlite3.Connection:
         self._validate_db_and_sidecars(fix_perms=False)
+        if self.read_only:
+            conn = sqlite3.connect(
+                f"{self.db_path.as_uri()}?mode=ro",
+                uri=True,
+                isolation_level=None,
+                timeout=15.0,
+            )
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only = ON")
+            return conn
         conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
@@ -1225,10 +1247,10 @@ class CustodyLedger:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Execute an immediate ACID transaction."""
+        """Execute an immediate ACID transaction (or deferred read snapshot when read_only)."""
         conn = self._connect()
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("BEGIN" if self.read_only else "BEGIN IMMEDIATE")
             yield conn
             conn.execute("COMMIT")
         except Exception:

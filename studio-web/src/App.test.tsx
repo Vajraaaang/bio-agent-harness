@@ -315,6 +315,173 @@ describe("Companion Research Studio", () => {
           rows: [{ feature_id: "TP53", effect: 2.1, p_value: 0.0005, q_value: 0.001 }],
         });
       }
+      if (url.endsWith("/report")) {
+        const sid = decodeURIComponent(url.replace("/api/sessions/", "").split("/")[0]);
+        const found = sessions.find((s) => s.session_id === sid) ?? sessions[0];
+        return jsonResp({
+          ok: true,
+          read_only: false,
+          workspace_mode: "private_offline",
+          workspace_id: "ws_test",
+          session: found,
+          headline: `Question for ${sid}`,
+          subtitle_datasets: [`counts_${sid}.h5ad`],
+          kpis: {
+            outcome: "Completed",
+            evidence_tier: "L2",
+            evidence_label: "L2 · Calibrated",
+            evidence_provisional: false,
+            datasets: 1,
+            completed_analyses: 1,
+            figures: 1,
+            verified_citations: 1,
+          },
+          data_and_design: {
+            datasets: [
+              {
+                artifact_id: `art_in_${sid}`,
+                name: `counts_${sid}.h5ad`,
+                format: "H5AD",
+                n_obs: 1200,
+                n_vars: 2000,
+                representation: "Raw integer counts (COUNT-1)",
+                measurement_class: "raw_integer_counts",
+                count_1_verified: true,
+                size_bytes: 2048,
+                sha256: "c".repeat(64),
+              },
+            ],
+            design_and_estimand: "Two-arm log2FC across biological donors.",
+            artifact_inventory: [
+              {
+                artifact_id: `art_in_${sid}`,
+                name: `counts_${sid}.h5ad`,
+                relative_path: `data/counts_${sid}.h5ad`,
+                format: "h5ad",
+                measurement_class: "raw_integer_counts",
+                count_1_verified: true,
+                source_lane: "intake",
+                size_bytes: 2048,
+                sha256: "c".repeat(64),
+                created_at: "2026-12-07T00:00:00Z",
+              },
+            ],
+          },
+          questions: [
+            {
+              aim_id: "aim_1",
+              kind: "bulk_de",
+              question: `Question for ${sid}`,
+              estimand: "log2FC",
+              claim_type: "differential_expression",
+              epistemic_state: "E6",
+              claim_tier: "L2",
+              disposition: "sealed",
+              blocking_gates: [],
+            },
+          ],
+          methods: [
+            {
+              plan_id: "plan-1",
+              aim_id: "aim_1",
+              kernel_id: "bulk_de",
+              purpose: "confirmatory",
+              execution_lane: "tier1_curated",
+              calibration_status: "calibrated_L2",
+              plan_sha256: "d".repeat(64),
+              code_sha256: null,
+              parameters: { formula: "~ arm + batch" },
+              created_at: "2026-12-07T00:00:00Z",
+            },
+          ],
+          findings_and_figures: {
+            runs: [
+              {
+                run_id: "run-1",
+                plan_id: "plan-1",
+                status: "completed",
+                backend: "local_tier1",
+                evidence_tier: "L2",
+                receipt_sha256: "e".repeat(64),
+                error: null,
+                created_at: "2026-12-07T00:00:00Z",
+                updated_at: "2026-12-07T00:00:00Z",
+              },
+            ],
+            figures: [
+              {
+                artifact_id: "plt_1",
+                plot_id: "plt_1",
+                title: "DE Volcano Summary",
+                chart_type: "volcano",
+                format: "png",
+                universe: 2000,
+                unit: 8,
+                evidence_level: "L2",
+                epistemic_status: "confirmatory",
+                figure_sha256: "f".repeat(64),
+                provenance_sha256: "a".repeat(64),
+                url: `/api/sessions/${sid}/figures/plt_1`,
+              },
+            ],
+            tables: [],
+            table_previews: [
+              {
+                artifact_id: `art_de_${sid}`,
+                name: `de_${sid}.parquet`,
+                total_rows: 1,
+                total_columns: 4,
+                columns: ["feature_id", "effect", "p_value", "q_value"],
+                rows: [{ feature_id: "TP53", effect: 2.1, p_value: 0.0005, q_value: 0.001 }],
+              },
+            ],
+          },
+          conclusions_and_uncertainty: {
+            highest_evidence_tier: "L2",
+            evidence_label: "L2 · Calibrated",
+            evidence_provisional: false,
+            stopping: { recommended: "seal_e6", reasons: [] },
+            abstained_aims: [],
+            reviews: [
+              {
+                review_id: "rev-1",
+                aim_id: "aim_1",
+                run_id: "run-1",
+                verdict: "PASS",
+                claim_tier: "L2",
+                stale: false,
+                holds: [],
+                report_sha256: "1".repeat(64),
+                created_at: "2026-12-07T00:00:00Z",
+              },
+            ],
+            unmet_gates: [],
+            clinical_release_allowed: false,
+          },
+          references: {
+            citations: [
+              {
+                title: "Motor Neuron Reference Atlas",
+                authors: "Doe et al.",
+                year: "2024",
+                journal: "Nature",
+                identifier: "10.1000/mn",
+                url: "https://doi.org/10.1000/mn",
+                provider: "europepmc",
+              },
+            ],
+            custody: {
+              ledger_verified: true,
+              ledger_events: 4,
+              ledger_head_sha256: "a".repeat(64),
+              dag_verified: true,
+              dag_nodes: 2,
+              approvals: [],
+            },
+          },
+          clinical_release_allowed: false,
+        });
+      }
       if (url.startsWith("/api/sessions/")) {
         const sid = decodeURIComponent(url.replace("/api/sessions/", "").split("/")[0]);
         const found = sessions.find((s) => s.session_id === sid) ?? sessions[0];
@@ -342,13 +509,41 @@ describe("Companion Research Studio", () => {
       return jsonResp({ error: `Unhandled ${method} ${url}` }, 404);
     });
 
-    render(<App />);
+    const { container } = render(<App />);
 
+    // Default Overview loads report-first with KPI cards, datasets table, Export Package (.zip), and Appearance
+    expect(await screen.findByTestId("report-overview")).toBeInTheDocument();
+    expect(screen.getByTestId("kpi-outcome")).toHaveTextContent("Completed");
+    expect(screen.getByTestId("kpi-evidence")).toHaveTextContent("L2 · Calibrated");
+    expect(screen.getByRole("rowheader", { name: "counts_s_1.h5ad" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Export Package (.zip)" })).toHaveAttribute(
+      "href",
+      "/api/sessions/s_1/package.zip",
+    );
+
+    // Accessibility check in dark and light Appearance modes
+    const appearanceSelect = screen.getByLabelText("Appearance");
+    fireEvent.change(appearanceSelect, { target: { value: "dark" } });
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    const darkAxe = await axe.run(container);
+    expect(darkAxe.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
+
+    fireEvent.change(appearanceSelect, { target: { value: "light" } });
+    expect(document.documentElement.dataset.theme).toBe("light");
+    const lightAxe = await axe.run(container);
+    expect(lightAxe.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
+
+    // Open Sessions drawer and Workflows tab
+    fireEvent.click(screen.getByRole("button", { name: /Sessions/ }));
     const sessionSelect = await screen.findByLabelText("Active Session");
     await waitFor(() => expect(sessionSelect).toHaveValue("s_1"));
 
+    const workflowsTab = screen.getByRole("tab", { name: "Workflows" });
+    fireEvent.mouseDown(workflowsTab, { button: 0 });
+    fireEvent.click(workflowsTab);
+
     // Populate session-scoped inputs on s_1
-    fireEvent.change(screen.getByLabelText("Parameters JSON"), {
+    fireEvent.change(await screen.findByLabelText("Parameters JSON"), {
       target: { value: '{"expression":"data/s1_private.csv"}' },
     });
     fireEvent.change(screen.getByLabelText("Aim ID"), {
@@ -358,10 +553,10 @@ describe("Companion Research Studio", () => {
       target: { value: "Private s1 question?" },
     });
 
-    // Switch to Volcano & Results tab and change table sort order to effect DESC
-    const volcanoTab = screen.getByRole("tab", { name: "Volcano & Results" });
-    fireEvent.mouseDown(volcanoTab, { button: 0 });
-    fireEvent.click(volcanoTab);
+    // Switch to Findings tab and change table sort order to effect DESC
+    const findingsTab = screen.getByRole("tab", { name: "Findings" });
+    fireEvent.mouseDown(findingsTab, { button: 0 });
+    fireEvent.click(findingsTab);
     const sortBtn = await screen.findByRole("button", { name: "log2FC" });
     fireEvent.click(sortBtn);
 
@@ -389,9 +584,8 @@ describe("Companion Research Studio", () => {
       ).toBe(true);
     });
 
-    const epistemicTab = screen.getByRole("tab", { name: "Epistemic & Intake" });
-    fireEvent.mouseDown(epistemicTab, { button: 0 });
-    fireEvent.click(epistemicTab);
+    fireEvent.mouseDown(workflowsTab, { button: 0 });
+    fireEvent.click(workflowsTab);
     expect(await screen.findByLabelText("Parameters JSON")).toHaveValue("{}");
     expect(screen.getByLabelText("Aim ID")).toHaveValue("");
     expect(screen.getByLabelText("Research Question")).toHaveValue("");
@@ -430,6 +624,10 @@ describe("Companion Research Studio", () => {
     fireEvent.change(codeInput, { target: { value: "boot-123" } });
     fireEvent.click(screen.getByRole("button", { name: "Verify & Open Studio" }));
 
+    await screen.findByTestId("report-overview");
+    const workflowsTabAfterLogin = screen.getByRole("tab", { name: "Workflows" });
+    fireEvent.mouseDown(workflowsTabAfterLogin, { button: 0 });
+    fireEvent.click(workflowsTabAfterLogin);
     expect(await screen.findByLabelText("Parameters JSON")).toHaveValue("{}");
     expect(screen.getByLabelText("Aim ID")).toHaveValue("");
     expect(screen.getByLabelText("Research Question")).toHaveValue("");

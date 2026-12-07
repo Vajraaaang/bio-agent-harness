@@ -15,6 +15,7 @@ interface Props {
   payload: EmbeddingPayload | null;
   loading?: boolean;
   error?: string | null;
+  resolvedTheme?: "dark" | "light";
 }
 
 interface IndexedDatum {
@@ -31,7 +32,11 @@ function clearCanvas2D(canvas: HTMLCanvasElement): void {
   ctx.clearRect(0, 0, width, height);
 }
 
-function drawCanvas2D(canvas: HTMLCanvasElement, payload: EmbeddingPayload): void {
+function drawCanvas2D(
+  canvas: HTMLCanvasElement,
+  payload: EmbeddingPayload,
+  resolvedTheme: "dark" | "light",
+): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const width = canvas.width || 800;
@@ -61,7 +66,7 @@ function drawCanvas2D(canvas: HTMLCanvasElement, payload: EmbeddingPayload): voi
   }
   if (validIndices.length === 0) return;
 
-  ctx.fillStyle = "#020617";
+  ctx.fillStyle = resolvedTheme === "light" ? "#f7f7f6" : "#141414";
   ctx.fillRect(0, 0, width, height);
 
   const spanX = Math.max(1e-6, maxX - minX);
@@ -93,8 +98,14 @@ function drawCanvas2D(canvas: HTMLCanvasElement, payload: EmbeddingPayload): voi
   }
 }
 
-export default function EmbeddingDeckGL({ payload, loading = false, error = null }: Props) {
+export default function EmbeddingDeckGL({
+  payload,
+  loading = false,
+  error = null,
+  resolvedTheme = "dark",
+}: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const hasCanvas2dRef = useRef(false);
   const [rendererMode, setRendererMode] = useState<"webgl2" | "canvas2d">("webgl2");
 
   const { points, viewCenter, initialZoom } = useMemo(() => {
@@ -150,7 +161,7 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
       !Array.isArray(payload.y) ||
       points.length === 0
     ) {
-      if (canvas) {
+      if (canvas && hasCanvas2dRef.current) {
         clearCanvas2D(canvas);
       }
       return;
@@ -165,7 +176,8 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
       const gl = probeCanvas.getContext("webgl2");
       if (!gl) {
         setRendererMode("canvas2d");
-        drawCanvas2D(canvas, payload);
+        hasCanvas2dRef.current = true;
+        drawCanvas2D(canvas, payload, resolvedTheme);
         return;
       }
       const [{ Deck, OrthographicView }, { ScatterplotLayer }] = await Promise.all([
@@ -201,22 +213,23 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
     void initRenderer().catch(() => {
       if (!cancelled && canvasRef.current && payload) {
         setRendererMode("canvas2d");
-        drawCanvas2D(canvasRef.current, payload);
+        hasCanvas2dRef.current = true;
+        drawCanvas2D(canvasRef.current, payload, resolvedTheme);
       }
     });
     return () => {
       cancelled = true;
       deckInstance?.finalize();
     };
-  }, [payload, points, viewCenter, initialZoom]);
+  }, [payload, points, viewCenter, initialZoom, resolvedTheme]);
 
   const pointCount =
     payload && typeof payload.returned_rows === "number" ? payload.returned_rows : points.length;
   const clusters = payload && Array.isArray(payload.clusters) ? payload.clusters : [];
 
   return (
-    <div className="space-y-2 rounded-lg border border-slate-700 bg-slate-900 p-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
+    <div className="studio-card space-y-2 p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted)]">
         <span>
           {loading
             ? "Loading embedding..."
@@ -227,16 +240,19 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
         <span data-testid="embedding-renderer">Renderer: {rendererMode}</span>
       </div>
       {error && (
-        <p role="alert" className="text-xs text-rose-300">
+        <p role="alert" className="text-xs text-[var(--bad)]">
           {error}
         </p>
       )}
       {clusters.length > 0 && (
-        <div className="flex flex-wrap gap-2 text-[11px] text-slate-300">
+        <div className="flex flex-wrap gap-2 text-[11px] text-[var(--body)]">
           {clusters.slice(0, 10).map((label, idx) => {
             const [r, g, b] = CLUSTER_COLORS[idx % CLUSTER_COLORS.length] ?? [148, 163, 184];
             return (
-              <span key={`${label}-${idx}`} className="inline-flex items-center gap-1 rounded bg-slate-950 px-2 py-0.5">
+              <span
+                key={`${label}-${idx}`}
+                className="studio-raised inline-flex items-center gap-1 px-2 py-0.5"
+              >
                 <span
                   className="inline-block h-2 w-2 rounded-full"
                   style={{ backgroundColor: `rgb(${r}, ${g}, ${b})` }}
@@ -253,7 +269,7 @@ export default function EmbeddingDeckGL({ payload, loading = false, error = null
         aria-label="Single-cell WebGL2 embedding scatter plot"
         width={800}
         height={320}
-        className="h-80 w-full rounded bg-slate-950"
+        className="h-80 w-full rounded border border-[var(--border)] bg-[var(--paper)]"
       />
     </div>
   );

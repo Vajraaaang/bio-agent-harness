@@ -1502,6 +1502,17 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 assert page.get_by_test_id("clinical-banner").inner_text() == (
                     "clinical_release_allowed=false"
                 )
+                # Default Overview tab renders KPIs, Package export, and Appearance
+                page.get_by_test_id("report-overview").wait_for(timeout=10_000)
+                kpi_text = page.get_by_test_id("kpi-outcome").inner_text()
+                assert any(tok in kpi_text for tok in ("In Progress", "Completed", "Abstained"))
+                page.get_by_label("Appearance").select_option("light")
+                assert page.evaluate("document.documentElement.dataset.theme") == "light"
+                page.get_by_label("Appearance").select_option("dark")
+                assert page.evaluate("document.documentElement.dataset.theme") == "dark"
+
+                # Switch to Workflows tab & open Sessions drawer
+                page.get_by_role("tab", name="Workflows").click()
                 page.get_by_text("aim_1").wait_for(timeout=10_000)
 
                 # Exercise UI file upload in s_studio
@@ -1594,7 +1605,8 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 page.get_by_role("button", name="Transition Aim").click()
                 page.get_by_text("E6 / L2").wait_for(timeout=10_000)
 
-                # Exercise Create Session + Propose Aim + Switch Back cleanly via UI controls
+                # Exercise Sessions drawer: Create Session + Propose Aim + Switch Back reset check
+                page.get_by_role("button", name="← Sessions").click()
                 page.get_by_label("New Session ID").fill("s_pw_ui")
                 page.get_by_label("Title").fill("PW UI Session")
                 page.get_by_role("button", name="Create Session").click()
@@ -1612,8 +1624,8 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 assert page.locator("#new-aim-question").input_value() == ""
                 assert page.locator("#plan-params-json").input_value() == "{}"
 
-                # Switch to Volcano & Results tab: 30k-gene volcano <-> table linking + SVG/PDF/PNG
-                page.get_by_role("tab", name="Volcano & Results").click()
+                # Switch to Findings tab: 30k-gene volcano <-> table + SVG/PDF/PNG + 100k embedding
+                page.get_by_role("tab", name="Findings").click()
                 page.get_by_test_id("volcano-count").wait_for(timeout=10_000)
                 assert "30,000" in page.get_by_test_id("volcano-count").inner_text()
                 page.get_by_test_id("table-total-count").wait_for(timeout=10_000)
@@ -1637,10 +1649,26 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                     assert files, f"Missing exported {ext} artifact"
                     assert files[0].with_suffix(ext + ".provenance.json").exists()
 
-                # Switch to WebGL2 Embedding tab: fetches real 100k embedding from backend API
-                page.get_by_role("tab", name="WebGL2 Embedding").click()
                 page.get_by_test_id("deckgl-canvas").wait_for(timeout=10_000)
                 page.get_by_text("100,000 points").wait_for(timeout=10_000)
+
+                # Exercise Figures, Code, Evidence, and back to Overview + Package ZIP download
+                page.get_by_role("tab", name="Figures").click()
+                page.get_by_role(
+                    "img", name="Studio Differential Expression Volcano"
+                ).first.wait_for(timeout=10_000)
+                page.get_by_role("tab", name="Code").click()
+                page.get_by_text("bulk_de", exact=True).first.wait_for(timeout=10_000)
+                page.get_by_role("tab", name="Evidence").click()
+                page.get_by_text("Ed25519 Plan Approvals").wait_for(timeout=10_000)
+                page.get_by_role("tab", name="Overview").click()
+                page.get_by_test_id("report-overview").wait_for(timeout=10_000)
+                assert "Completed" in page.get_by_test_id("kpi-outcome").inner_text()
+                assert "L2 · Calibrated" in page.get_by_test_id("kpi-evidence").inner_text()
+
+                pkg_resp = page.request.get(f"{url}/api/sessions/s_studio/package.zip")
+                assert pkg_resp.status == 200
+                assert "application/zip" in pkg_resp.headers.get("content-type", "")
 
                 # Verify live HTTP 413 oversized upload check on authenticated Studio API
                 up_413 = page.request.post(
@@ -1660,4 +1688,272 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
         finally:
             server.should_exit = True
             thread.join(timeout=5)
+            rt.close()
+
+
+def test_studio_read_only_public_report_figures_and_package_zip() -> None:
+    """Verify public_only read_only Studio serves /report, /figures, and /package.zip."""
+    import io
+    import json
+    import zipfile
+
+    from devharness.bio.viz.exporter import export_publication_figure
+    from devharness.bio.viz.plot_spec import EpistemicPlotHeader, PlotSpecV2
+    from devharness.custody.canonical import sha256_bytes
+    from devharness.custody.dag import ExecutionDAG
+    from devharness.custody.epistemic import propose_aim, transition_aim
+    from devharness.custody.ledger import CustodyLedger
+    from devharness.interfaces.workspace_ops import WorkspaceKernelService
+
+    with tempfile.TemporaryDirectory(prefix="dh_st_pub_") as tmpdir:
+        tmp = Path(tmpdir).resolve()
+        ws = tmp / "pub_ws"
+        init_workspace_policy(ws, "public_only")
+        (ws / "data").mkdir(parents=True, exist_ok=True)
+
+        # Default read_only=False still rejects public_only workspaces
+        with pytest.raises(PermissionError, match="public_only"):
+            StudioRuntime(workspace=ws)
+
+        state = ws / ".devharness-daemon"
+        ledger = CustodyLedger(state / "devharness.sqlite3", workspace_mode="public_only")
+        dag = ExecutionDAG(state / "dag")
+        ops = WorkspaceKernelService(
+            workspace=ws,
+            ledger=ledger,
+            dag=dag,
+            outputs_dir=state / "outputs",
+            privacy_class="public",
+        )
+        ledger.create_session(
+            session_id="s_pub",
+            title="Public Motor Neuron Study",
+            workspace_mode="public_only",
+        )
+        in_csv = ws / "data" / "intake_counts.csv"
+        in_csv.write_text("feature_id,S1,S2\nG1,10,12\nG2,4,8\n", encoding="utf-8")
+        ledger.register_artifact(
+            artifact_id="in_1",
+            session_id="s_pub",
+            relative_path="data/intake_counts.csv",
+            sha256=sha256_bytes(in_csv.read_bytes()),
+            fmt="csv",
+            measurement_class="raw_integer_counts",
+            count_1_verified=True,
+            tainted_noncount=False,
+            privacy_class="public",
+            source_lane="intake",
+            metadata={"n_obs": 2, "n_vars": 2},
+        )
+        summary_csv = state / "outputs" / "stage_summary.csv"
+        summary_csv.write_text("stage,fraction\nE9,0.15\nE10,0.30\nE11,0.63\n", encoding="utf-8")
+        ledger.register_artifact(
+            artifact_id="tbl_sum",
+            session_id="s_pub",
+            relative_path=".devharness-daemon/outputs/stage_summary.csv",
+            sha256=sha256_bytes(summary_csv.read_bytes()),
+            fmt="csv",
+            measurement_class="derived_result",
+            count_1_verified=False,
+            tainted_noncount=True,
+            privacy_class="public",
+            source_lane="tier2_exploratory",
+            metadata={
+                "bytes": summary_csv.stat().st_size,
+                "n_obs": 3,
+                "columns": ["stage", "fraction"],
+            },
+        )
+
+        # Derived DE table + exported PNG & SVG figures with provenance sidecars
+        de_csv = state / "outputs" / "de_pub.csv"
+        de_csv.write_text(
+            "feature_id,effect,p_value,q_value\nChat,1.8,0.001,0.005\nIsl1,-1.1,0.02,0.04\n",
+            encoding="utf-8",
+        )
+        de_sha = sha256_bytes(de_csv.read_bytes())
+        ledger.register_artifact(
+            artifact_id="tbl_de",
+            session_id="s_pub",
+            relative_path=".devharness-daemon/outputs/de_pub.csv",
+            sha256=de_sha,
+            fmt="csv",
+            measurement_class="derived_result",
+            count_1_verified=False,
+            tainted_noncount=True,
+            privacy_class="public",
+            source_lane="export",
+            metadata={"bytes": de_csv.stat().st_size},
+        )
+        hdr = EpistemicPlotHeader(
+            evidence_level="L1",
+            epistemic_status="exploratory",
+            biological_unit_count=3,
+            observation_count=6,
+            tested_universe_size=2,
+            n_failed=0,
+            clinical_release_allowed=False,
+        )
+        for fmt in ("png", "svg"):
+            fig_path = state / "outputs" / f"plt_pub.{fmt}"
+            spec = PlotSpecV2(
+                plot_id=f"plt_pub_{fmt}",
+                chart_type="volcano",
+                title="Public Volcano",
+                data_artifact_sha256=de_sha,
+                epistemic_header=hdr,
+            )
+            export_publication_figure(
+                spec, output_path=fig_path, fmt=fmt, data=de_csv, dpi=150, verify_data_sha256=True
+            )
+            ops.register_derived_artifact(
+                artifact_id=f"plt_{fmt}",
+                session_id="s_pub",
+                path=fig_path,
+                fmt=fmt,
+                source_lane="export",
+                measurement_class="plot_spec",
+                metadata={"chart_type": "volcano", "title": f"Public Volcano ({fmt})"},
+            )
+
+        propose_aim(
+            ledger,
+            session_id="s_pub",
+            aim_id="aim_abstain",
+            kind="confirmatory",
+            question="Confirmatory test?",
+            estimand="log2FC",
+            claim_type="differential_expression",
+            definition={},
+        )
+        transition_aim(
+            ledger,
+            session_id="s_pub",
+            aim_id="aim_abstain",
+            target_state="E_ABSTAIN",
+            outcome={"blocking_gates": ["Embryo identifiers unavailable"]},
+        )
+
+        # Record a verified literature citation event in the ledger
+        with ledger.transaction() as conn:
+            ledger.append_event(
+                conn,
+                session_id="s_pub",
+                kind="literature_search",
+                payload={
+                    "provider": "europepmc",
+                    "query": "motor neuron",
+                    "results": [
+                        {
+                            "title": "Mouse Motor Neuron Atlas",
+                            "doi": "10.1000/atlas",
+                            "year": "2024",
+                        }
+                    ],
+                },
+            )
+
+        # Open read-only StudioRuntime (must not acquire mode.lock or write DB)
+        assert not (state / "mode.lock").exists()
+        rt = StudioRuntime(workspace=ws, read_only=True)
+        assert rt.read_only is True
+        assert not (state / "mode.lock").exists()
+        try:
+            app = create_studio_app(rt)
+            client = TestClient(app, base_url="http://127.0.0.1:8765")
+            orig = {"Origin": "http://127.0.0.1:8765"}
+
+            # Unauthenticated access blocked
+            assert client.get("/api/sessions/s_pub/report").status_code == 401
+            assert client.get("/api/sessions/s_pub/figures/plt_png").status_code == 401
+            assert client.get("/api/sessions/s_pub/package.zip").status_code == 401
+
+            code = rt.issue_bootstrap_code("http://127.0.0.1:8765")
+            r_boot = client.post("/api/bootstrap", json={"code": code}, headers=orig)
+            assert r_boot.status_code == 200 and r_boot.json()["read_only"] is True
+            assert client.get("/api/workspace").json()["read_only"] is True
+
+            # All mutating routes blocked with 403 READ_ONLY_STUDIO
+            for path, payload in (
+                ("/api/sessions", {"session_id": "s_new"}),
+                ("/api/sessions/s_pub/aims", {"aim_id": "a2", "question": "Q"}),
+                ("/api/sessions/s_pub/plans", {"kernel_id": "bulk_de", "parameters": {}}),
+                ("/api/sessions/s_pub/runs", {"kernel_id": "bulk_de", "parameters": {}}),
+                (
+                    "/api/sessions/s_pub/aims/aim_abstain/transition",
+                    {"target_state": "E1"},
+                ),
+                (
+                    "/api/sessions/s_pub/reviews",
+                    {
+                        "aim_id": "aim_abstain",
+                        "run_id": "r1",
+                        "claim_type": "differential_expression",
+                        "requested_tier": "L1",
+                    },
+                ),
+                ("/api/sessions/s_pub/export", {"artifact_id": "tbl_de", "format": "png"}),
+            ):
+                r_mut = client.post(path, json=payload, headers=orig)
+                assert r_mut.status_code == 403 and r_mut.json()["error_code"] == "READ_ONLY_STUDIO"
+            r_up = client.post(
+                "/api/sessions/s_pub/upload",
+                content=b"a,b\n1,2\n",
+                headers={**orig, "x-filename": "x.csv"},
+            )
+            assert r_up.status_code == 403 and r_up.json()["error_code"] == "READ_ONLY_STUDIO"
+
+            # Verify /report payload accuracy
+            r_rep = client.get("/api/sessions/s_pub/report")
+            assert r_rep.status_code == 200
+            rep = r_rep.json()
+            assert rep["read_only"] is True
+            assert rep["clinical_release_allowed"] is False
+            assert rep["kpis"]["outcome"] == "Abstained"
+            assert rep["kpis"]["datasets"] == 1
+            assert rep["kpis"]["figures"] == 2
+            assert rep["kpis"]["verified_citations"] == 1
+            assert rep["data_and_design"]["datasets"][0]["name"] == "intake_counts.csv"
+            assert any(
+                "Embryo identifiers unavailable" in g
+                for g in rep["conclusions_and_uncertainty"]["unmet_gates"]
+            )
+            assert any(
+                tp["name"] == "stage_summary.csv"
+                for tp in rep["findings_and_figures"]["table_previews"]
+            )
+
+            # Verify /figures/{aid} headers and CSP sandbox on SVG
+            r_png = client.get("/api/sessions/s_pub/figures/plt_png")
+            assert r_png.status_code == 200 and r_png.headers["content-type"] == "image/png"
+            r_svg = client.get("/api/sessions/s_pub/figures/plt_svg")
+            assert r_svg.status_code == 200
+            assert "image/svg+xml" in r_svg.headers["content-type"]
+            assert "sandbox" in r_svg.headers.get("content-security-policy", "")
+            assert client.get("/api/sessions/s_pub/figures/tbl_de").status_code == 400
+
+            # Verify /package.zip contents and custody SHA256SUMS
+            r_pkg = client.get("/api/sessions/s_pub/package.zip")
+            assert r_pkg.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(r_pkg.content)) as zf:
+                names = set(zf.namelist())
+                assert "report.json" in names
+                assert "custody_verification.json" in names
+                assert "MANIFEST.json" in names
+                assert "SHA256SUMS.json" in names
+                assert not any("sqlite3" in n for n in names)
+                assert any(n.startswith("figures/plt_png_") for n in names)
+                assert any(n.endswith(".provenance.json") for n in names)
+                sums = json.loads(zf.read("SHA256SUMS.json"))["files"]
+                for member, digest in sums.items():
+                    assert sha256_bytes(zf.read(member)) == digest
+                manifest = json.loads(zf.read("MANIFEST.json"))
+                assert manifest["clinical_release_allowed"] is False
+                assert manifest["referenced_inputs"][0]["artifact_id"] == "in_1"
+
+            # Tamper registered artifact on disk -> 409 on both /figures and /package.zip
+            (state / "outputs" / "plt_pub.png").write_bytes(b"tampered")
+            assert client.get("/api/sessions/s_pub/figures/plt_png").status_code == 409
+            assert client.get("/api/sessions/s_pub/package.zip").status_code == 409
+        finally:
             rt.close()

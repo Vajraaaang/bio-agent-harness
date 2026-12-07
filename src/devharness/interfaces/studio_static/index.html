@@ -3,11 +3,24 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <title>DevHarness Companion Research Studio</title>
-    <script type="module" crossorigin src="/assets/index-Bajkt9R2.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-BO7DpBDm.css">
+    <script id="dh-theme-init">
+      (function () {
+        try {
+          var v = localStorage.getItem("dh-studio-theme");
+          if (v === "dark" || v === "light") {
+            var m = document.querySelector('meta[name="color-scheme"]');
+            if (m) m.setAttribute("content", v);
+            document.documentElement.dataset.theme = v;
+          }
+        } catch (e) {}
+      })();
+    </script>
+    <script type="module" crossorigin src="/assets/index-BBLibiKu.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-C2sA5HNZ.css">
   </head>
-  <body class="bg-slate-950 text-slate-100 antialiased">
+  <body class="antialiased">
     <div id="root"></div>
   </body>
 </html>

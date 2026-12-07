@@ -108,11 +108,12 @@ Strict 4-layer acyclic package layout under `src/devharness/` (`0` circular SCCs
 
 ## Companion Studio
 
-`devharness studio` binds strictly to loopback (`127.0.0.1` / `localhost` / `[::1]`):
+`devharness studio` binds strictly to loopback (`127.0.0.1` / `localhost` / `[::1]`) and opens directly into the report-first Companion Research Studio view (`/?session_id=<sid>&view=overview` across `Overview` · `Findings` · `Workflows` · `Figures` · `Code` · `Evidence`):
 
-- Prints a **30-second single-use bootstrap code** (`POST /api/bootstrap` -> HttpOnly `SameSite=Strict` origin-scoped session cookie; zero tokens in URL fragments or CLI arguments).
-- Enforces non-eval strict nonce CSP (`style-src 'self'; style-src-attr 'unsafe-inline'; object-src 'none'`), cross-port `Origin` rejection, and `413` streaming upload caps.
-- Streams Arrow IPC, volcano columns, server-paginated results, and `100k+` embedding coordinates (`/api/sessions/{sid}/embedding/{aid}`) rendered with ECharts, TanStack Table, and Deck.gl (`Canvas2D` fallback), plus live SSE updates and `private_offline` plan/run/review/transition endpoints.
+- **Dual Workspace Support (`public_only` Read-Only vs. `private_offline` Interactive):** Auto-enables read-only report mode (`--read-only`) on `public_only` workspaces (opening custody ledgers read-only with `PRAGMA query_only = ON` and blocking mutations with `403 READ_ONLY_STUDIO`) while running full offline interactive workflows on `private_offline` workspaces.
+- **Hardened Loopback Auth & CSP:** Prints a **30-second single-use bootstrap code** (`POST /api/bootstrap` -> HttpOnly `SameSite=Strict` origin-scoped session cookie; zero tokens in URL fragments or CLI arguments), enforces non-eval strict nonce CSP (`style-src 'self'; style-src-attr 'unsafe-inline'; object-src 'none'`), cross-port `Origin` rejection, and `413` streaming upload caps.
+- **Custody-Verified Report, Figures & Package Export:** Serves structured ledger-verified summaries (`GET /api/sessions/{sid}/report`), SHA-256-verified figure assets (`GET /api/sessions/{sid}/figures/{aid}` with sandboxed CSP on SVG/PDF), deterministic `Print / Save PDF`, `Match Codex` / `Dark` / `Light` appearance switching, and verified research archive downloads (`GET /api/sessions/{sid}/package.zip` with `MANIFEST.json` + `SHA256SUMS.json`).
+- **Interactive Findings & Workflows:** Streams Arrow IPC, volcano columns, server-paginated results, and `100k+` embedding coordinates (`/api/sessions/{sid}/embedding/{aid}`) rendered with ECharts, TanStack Table, and Deck.gl (`Canvas2D` fallback), plus live SSE updates and `private_offline` plan/run/review/transition endpoints.
 
 ---
 

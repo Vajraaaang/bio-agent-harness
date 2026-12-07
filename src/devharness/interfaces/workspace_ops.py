@@ -491,12 +491,14 @@ class WorkspaceKernelService:
         allowed_input_managed_dirs: tuple[Path, ...] = (),
         privacy_class: Literal["public", "private"] = "public",
         private_identifiers_cache: list[str] | None = None,
+        create_dirs: bool = True,
     ) -> None:
         self.workspace = workspace.resolve()
         self.ledger = ledger
         self.dag = dag
         self.outputs_dir = outputs_dir.resolve()
-        self.outputs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if create_dirs:
+            self.outputs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         tier2_dir = (self.workspace / ".devharness-daemon" / "tier2_outputs").resolve()
         self._allowed_managed_dirs: tuple[Path, ...] = (
             self.outputs_dir,

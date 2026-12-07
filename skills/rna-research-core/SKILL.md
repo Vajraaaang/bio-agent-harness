@@ -23,7 +23,8 @@ Workspaces enforce immutable data classification in `.devharness-policy.json` (`
    - Run post-fit falsification probes (`FP-LODO`, `FP-AMBIENT`, `FP-DEPTH`, `FP-COMP`, `FP-NULL`) and optional `L3` external-cohort corroboration (`external_table_id` distinct in ID and SHA-256) via `critic_review`, then seal into `E6` with `aim_transition`.
    - Query public literature only in `public_only` workspaces via `literature_search` (binds strictly as `claim` dependency edges).
 
-## Non-Negotiable Reporting Invariants
+## Non-Negotiable Reporting & Presentation Invariants
 
+- Always launch or direct the user to native Companion Research Studio (`uv run devharness studio --workspace <ws>`, opening directly to `Overview` at `/?session_id=<sid>&view=overview` and offering native `Export Package (.zip)`) — do not build ad-hoc unauthenticated wrapper servers for research reports.
 - Always report the returned `execution_receipt_sha256`, strongest supported evidence tier (`L1`, `L2`, or `L3` — `L4` is structurally unrepresentable), and keep `clinical_release_allowed = false`.
 - Keep all returned identifiers, paths, and error diagnostics free of sample/donor PII and host filesystem paths.

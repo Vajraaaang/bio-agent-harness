@@ -5,6 +5,7 @@ import type {
   ResultRow,
   RunReceiptDetail,
   SessionDetail,
+  SessionReportPayload,
   SessionSummary,
   VolcanoColumns,
   WorkspaceStatus,
@@ -66,6 +67,23 @@ export async function createSession(
 
 export async function fetchSessionDetail(sessionId: string): Promise<SessionDetail> {
   return jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+}
+
+export async function fetchSessionReport(sessionId: string): Promise<SessionReportPayload> {
+  return jsonFetch(`/api/sessions/${encodeURIComponent(sessionId)}/report`);
+}
+
+export function getFigureUrl(
+  sessionId: string,
+  artifactId: string,
+  download = false,
+): string {
+  const base = `/api/sessions/${encodeURIComponent(sessionId)}/figures/${encodeURIComponent(artifactId)}`;
+  return download ? `${base}?download=1` : base;
+}
+
+export function getPackageDownloadUrl(sessionId: string): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/package.zip`;
 }
 
 export async function fetchRunReceipt(

@@ -5,6 +5,7 @@ interface Props {
   columns: Partial<VolcanoColumns> | null;
   selectedFeature: string | null;
   onSelectFeature: (featureId: string) => void;
+  resolvedTheme?: "dark" | "light";
 }
 
 export function escapeHtml(raw: string): string {
@@ -33,7 +34,12 @@ type EChartsInstance = {
   dispose: () => void;
 };
 
-export default function VolcanoECharts({ columns, selectedFeature, onSelectFeature }: Props) {
+export default function VolcanoECharts({
+  columns,
+  selectedFeature,
+  onSelectFeature,
+  resolvedTheme = "dark",
+}: Props) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const chartRef = useRef<EChartsInstance | null>(null);
   const onSelectRef = useRef(onSelectFeature);
@@ -103,14 +109,15 @@ export default function VolcanoECharts({ columns, selectedFeature, onSelectFeatu
     const selectedPoint = selectedFeature
       ? points.filter((p) => p[2] === selectedFeature)
       : [];
+    const isLight = resolvedTheme === "light";
     chart.setOption({
-      backgroundColor: "#0f172a",
+      backgroundColor: isLight ? "#ffffff" : "#141414",
       tooltip: {
         trigger: "item",
         formatter: formatVolcanoTooltip,
       },
-      xAxis: { name: "log2FC", type: "value", axisLabel: { color: "#cbd5e1" } },
-      yAxis: { name: "-log10(q)", type: "value", axisLabel: { color: "#cbd5e1" } },
+      xAxis: { name: "log2FC", type: "value", axisLabel: { color: isLight ? "#444444" : "#cbd5e1" } },
+      yAxis: { name: "-log10(q)", type: "value", axisLabel: { color: isLight ? "#444444" : "#cbd5e1" } },
       series: [
         {
           type: "scatter",
@@ -119,7 +126,7 @@ export default function VolcanoECharts({ columns, selectedFeature, onSelectFeatu
           progressive: 4000,
           symbolSize: 5,
           data: points,
-          itemStyle: { color: "#38bdf8", opacity: 0.72 },
+          itemStyle: { color: isLight ? "#0284c7" : "#38bdf8", opacity: 0.72 },
         },
         {
           type: "scatter",
@@ -130,15 +137,15 @@ export default function VolcanoECharts({ columns, selectedFeature, onSelectFeatu
         },
       ],
     });
-  }, [chartReady, points, selectedFeature]);
+  }, [chartReady, points, selectedFeature, resolvedTheme]);
 
   return (
     <div className="space-y-1.5">
-      <div className="flex items-center justify-between text-xs text-slate-300">
+      <div className="flex items-center justify-between text-xs text-[var(--muted)]">
         <span data-testid="volcano-count">
           Plotted genes: {points.length.toLocaleString()}
         </span>
-        <span data-testid="selected-feature" className="font-mono text-amber-300">
+        <span data-testid="selected-feature" className="font-mono text-[var(--ink)]">
           Selected: {selectedFeature ?? "none"}
         </span>
       </div>
@@ -146,7 +153,7 @@ export default function VolcanoECharts({ columns, selectedFeature, onSelectFeatu
         ref={hostRef}
         data-testid="echarts-volcano"
         aria-label="Differential expression volcano plot"
-        className="h-80 w-full rounded-lg border border-slate-700 bg-slate-900"
+        className="h-80 w-full rounded-lg border border-[var(--border)] bg-[var(--surface)]"
       />
     </div>
   );

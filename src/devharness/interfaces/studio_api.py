@@ -50,10 +50,14 @@ from devharness.custody.canonical import (
     sha256_json,
     utc_now_iso,
 )
+from devharness.custody.dag import ExecutionDAG
 from devharness.custody.epistemic import evaluate_stopping, propose_aim
 from devharness.custody.fs import canonical_workspace_path
 from devharness.custody.handoff import HandoffCodes, loopback_origin
+from devharness.custody.ledger import CustodyLedger
+from devharness.custody.policy import WorkspacePolicy, load_workspace_policy
 from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text
+from devharness.interfaces.studio_report import build_session_package_zip, build_session_report
 from devharness.interfaces.workspace_ops import (
     WorkspaceKernelService,
     is_de_result_columns,
@@ -324,19 +328,20 @@ class _LoopbackSecurityMiddleware(BaseHTTPMiddleware):
         response.headers["Referrer-Policy"] = "no-referrer"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Cache-Control"] = "no-store"
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; "
-            f"script-src 'nonce-{nonce}' 'strict-dynamic'; "
-            "style-src 'self'; "
-            "style-src-attr 'unsafe-inline'; "
-            "img-src 'self' blob:; "
-            "connect-src 'self'; "
-            "worker-src 'self' blob:; "
-            "child-src 'self' blob:; "
-            "object-src 'none'; "
-            "base-uri 'none'; "
-            "frame-ancestors 'none'"
-        )
+        if "Content-Security-Policy" not in response.headers:
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'self'; "
+                f"script-src 'nonce-{nonce}' 'strict-dynamic'; "
+                "style-src 'self'; "
+                "style-src-attr 'unsafe-inline'; "
+                "img-src 'self' blob:; "
+                "connect-src 'self'; "
+                "worker-src 'self' blob:; "
+                "child-src 'self' blob:; "
+                "object-src 'none'; "
+                "base-uri 'none'; "
+                "frame-ancestors 'none'"
+            )
         return response
 
 
@@ -350,8 +355,51 @@ class StudioRuntime:
         session_ttl_seconds: float = 3600.0,
         max_upload_bytes: int = DEFAULT_MAX_UPLOAD_BYTES,
         handoff_ttl_seconds: float = 30.0,
+        read_only: bool = False,
     ) -> None:
         self.workspace = canonical_workspace_path(workspace)
+        self.read_only = bool(read_only)
+        state_root = self.workspace / ".devharness-daemon"
+        self.uploads_dir = state_root / "studio_uploads"
+        self.exports_dir = state_root / "studio_exports"
+        self.handoff_codes = HandoffCodes(ttl_seconds=handoff_ttl_seconds)
+        self.session_ttl_seconds = float(session_ttl_seconds)
+        self.max_upload_bytes = int(max_upload_bytes)
+        self._sessions: dict[str, tuple[float, str]] = {}
+        self._events_lock = threading.Lock()
+        self._local_events: list[
+            tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]
+        ] = []
+
+        self._daemon: WorkspaceDaemon | None = None
+        self.policy: WorkspacePolicy
+        self.ledger: CustodyLedger
+        self.dag: ExecutionDAG
+        self.executor: RuntimeExecutor | None = None
+        self.supervisor: JobSupervisor | None = None
+
+        if self.read_only:
+            self.policy = load_workspace_policy(self.workspace)
+            self.ledger = CustodyLedger(
+                state_root / "devharness.sqlite3",
+                workspace_mode=self.policy.workspace_mode,
+                read_only=True,
+            )
+            self.dag = ExecutionDAG(state_root / "dag", read_only=True)
+            self.ops = WorkspaceKernelService(
+                workspace=self.workspace,
+                ledger=self.ledger,
+                dag=self.dag,
+                outputs_dir=state_root / "outputs",
+                allowed_managed_dirs=(self.uploads_dir, self.exports_dir),
+                allowed_input_managed_dirs=(),
+                privacy_class=(
+                    "private" if self.policy.workspace_mode == "private_offline" else "public"
+                ),
+                create_dirs=False,
+            )
+            return
+
         self._daemon = WorkspaceDaemon(
             workspace=self.workspace,
             mode="studio_offline_private",
@@ -365,10 +413,7 @@ class StudioRuntime:
         self.ledger = self._daemon.ledger
         self.dag = self._daemon.dag
 
-        state_root = self.workspace / ".devharness-daemon"
-        self.uploads_dir = state_root / "studio_uploads"
         self.uploads_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        self.exports_dir = state_root / "studio_exports"
         self.exports_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
         self.ops = WorkspaceKernelService(
@@ -387,20 +432,13 @@ class StudioRuntime:
             policy=self.policy,
             tier1_handlers=self.ops.build_handlers(),
         )
-        self.supervisor = JobSupervisor(self.executor, max_workers=2)
-        self.handoff_codes = HandoffCodes(ttl_seconds=handoff_ttl_seconds)
-        self.session_ttl_seconds = float(session_ttl_seconds)
-        self.max_upload_bytes = int(max_upload_bytes)
-        self._sessions: dict[str, tuple[float, str]] = {}
-        self._events_lock = threading.Lock()
-        self._local_events: list[
-            tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]
-        ] = []
+        supervisor = JobSupervisor(self.executor, max_workers=2)
+        self.supervisor = supervisor
 
         self._close_lock = threading.Lock()
         self._closed_flag = False
         self._stop_relay = threading.Event()
-        self._sup_queue: queue.Queue[SupervisorEvent] = self.supervisor.subscribe()
+        self._sup_queue: queue.Queue[SupervisorEvent] = supervisor.subscribe()
         self._relay_thread = threading.Thread(
             target=self._relay_supervisor_events,
             name="dh-studio-sse-relay",
@@ -408,7 +446,8 @@ class StudioRuntime:
         )
         self._relay_thread.start()
 
-        orig_shutdown = self.supervisor.shutdown
+        orig_shutdown = supervisor.shutdown
+        daemon = self._daemon
 
         def _shutdown_and_unlock(*, wait: bool = True) -> None:
             with self._close_lock:
@@ -417,7 +456,7 @@ class StudioRuntime:
                 self._closed_flag = True
             if not already_closed:
                 try:
-                    self.supervisor.unsubscribe(self._sup_queue)
+                    supervisor.unsubscribe(self._sup_queue)
                 except Exception:
                     pass
                 if self._relay_thread.is_alive():
@@ -425,9 +464,9 @@ class StudioRuntime:
                 try:
                     orig_shutdown(wait=wait)
                 finally:
-                    self._daemon.close()
+                    daemon.close()
 
-        self.supervisor.shutdown = _shutdown_and_unlock  # type: ignore[method-assign]
+        supervisor.shutdown = _shutdown_and_unlock  # type: ignore[method-assign]
 
     def _relay_supervisor_events(self) -> None:
         while not self._stop_relay.is_set():
@@ -439,7 +478,8 @@ class StudioRuntime:
 
     def close(self) -> None:
         """Idempotently shut down worker pool, SSE relay, and daemon mode lock."""
-        self.supervisor.shutdown(wait=True)
+        if self.supervisor is not None:
+            self.supervisor.shutdown(wait=True)
 
     def subscribe_events(self) -> asyncio.Queue[dict[str, Any]]:
         """Register an async queue bound to the active event loop for SSE events."""
@@ -736,6 +776,11 @@ class _StudioHandlers:
             return self._err(401, "UNAUTHORIZED", "Valid studio session cookie required")
         return None
 
+    def _require_writable(self) -> Response | None:
+        if self.rt.read_only:
+            return self._err(403, "READ_ONLY_STUDIO", "Studio is running in read-only report mode")
+        return None
+
     def _validate_session_id(self, sid: str) -> str:
         self.rt.ops.validate_identifier(sid, label="session_id")
         if sid.casefold() == "_workspace":
@@ -784,6 +829,7 @@ class _StudioHandlers:
                 "status": "healthy",
                 "authenticated": self.rt.authenticate(request) is not None,
                 "workspace_mode": self.rt.policy.workspace_mode,
+                "read_only": self.rt.read_only,
                 "clinical_release_allowed": False,
             }
         )
@@ -815,6 +861,7 @@ class _StudioHandlers:
                 "ok": True,
                 "authenticated": True,
                 "workspace_mode": self.rt.policy.workspace_mode,
+                "read_only": self.rt.read_only,
                 "ttl_seconds": self.rt.session_ttl_seconds,
                 "clinical_release_allowed": False,
             }
@@ -846,6 +893,7 @@ class _StudioHandlers:
                 "ok": True,
                 "workspace_id": self.rt.policy.workspace_id,
                 "workspace_mode": self.rt.policy.workspace_mode,
+                "read_only": self.rt.read_only,
                 "ledger_verified": ok_chain,
                 "ledger_events": n_events,
                 "ledger_head_sha256": head,
@@ -869,6 +917,8 @@ class _StudioHandlers:
                     ).fetchall()
                 ]
             return JSONResponse({"ok": True, "sessions": rows, "clinical_release_allowed": False})
+        if (ro_err := self._require_writable()) is not None:
+            return ro_err
         try:
             data = parse_strict_json(await request.body())
         except ValueError as exc:
@@ -966,9 +1016,97 @@ class _StudioHandlers:
             }
         )
 
+    async def session_report(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        try:
+            self._validate_session_id(sid)
+        except PermissionError as exc:
+            return self._err(400, "INVALID_SESSION_ID", str(exc))
+        priv = self.rt.ledger.list_private_identifiers()
+        try:
+            report = build_session_report(
+                policy=self.rt.policy,
+                ledger=self.rt.ledger,
+                dag=self.rt.dag,
+                ops=self.rt.ops,
+                session_id=sid,
+                read_only=self.rt.read_only,
+                scrub_fn=lambda v: self._scrub_value(v, priv=priv),
+            )
+        except KeyError:
+            return self._err(404, "NOT_FOUND", "Unknown session")
+        return Response(canonical_json_bytes(report), media_type="application/json")
+
+    async def figure_asset(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        aid = request.path_params["artifact_id"]
+        verified = self._resolve_verified(sid, aid)
+        if isinstance(verified, JSONResponse):
+            return verified
+        path, _ = verified
+        ext = path.suffix.lower()
+        media_map = {
+            ".png": "image/png",
+            ".svg": "image/svg+xml",
+            ".pdf": "application/pdf",
+        }
+        if ext not in media_map:
+            return self._err(400, "UNSUPPORTED_FIGURE_FORMAT", f"Not a figure artifact: {ext!r}")
+        disp = "attachment" if request.query_params.get("download") == "1" else "inline"
+        safe_name = _sanitize_upload_filename(path.name)
+        headers: dict[str, str] = {
+            "Content-Disposition": f'{disp}; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+        }
+        if ext in {".svg", ".pdf"}:
+            headers["Content-Security-Policy"] = "default-src 'none'; sandbox"
+        return Response(path.read_bytes(), media_type=media_map[ext], headers=headers)
+
+    async def session_package(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        try:
+            self._validate_session_id(sid)
+        except PermissionError as exc:
+            return self._err(400, "INVALID_SESSION_ID", str(exc))
+        priv = self.rt.ledger.list_private_identifiers()
+        try:
+            report = build_session_report(
+                policy=self.rt.policy,
+                ledger=self.rt.ledger,
+                dag=self.rt.dag,
+                ops=self.rt.ops,
+                session_id=sid,
+                read_only=self.rt.read_only,
+                scrub_fn=lambda v: self._scrub_value(v, priv=priv),
+            )
+            zip_bytes, filename = build_session_package_zip(
+                report=report,
+                ops=self.rt.ops,
+                session_id=sid,
+            )
+        except KeyError:
+            return self._err(404, "NOT_FOUND", "Unknown session")
+        except FileNotFoundError as exc:
+            return self._err(404, "MISSING_FILE", str(exc))
+        except PermissionError as exc:
+            return self._err(409, "INTEGRITY_ERROR", str(exc))
+        return Response(
+            zip_bytes,
+            media_type="application/zip",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
     async def aims_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
+        if (ro_err := self._require_writable()) is not None:
+            return ro_err
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
@@ -1009,6 +1147,8 @@ class _StudioHandlers:
     async def plans_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
+        if (ro_err := self._require_writable()) is not None or self.rt.executor is None:
+            return ro_err or self._err(403, "READ_ONLY_STUDIO", "Studio is read-only")
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
@@ -1054,6 +1194,8 @@ class _StudioHandlers:
     async def aim_transition_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
+        if (ro_err := self._require_writable()) is not None:
+            return ro_err
         sid = request.path_params["session_id"]
         aim_id = request.path_params["aim_id"]
         try:
@@ -1087,6 +1229,8 @@ class _StudioHandlers:
     async def runs_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
+        if (ro_err := self._require_writable()) is not None or self.rt.supervisor is None:
+            return ro_err or self._err(403, "READ_ONLY_STUDIO", "Studio is read-only")
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
@@ -1311,6 +1455,8 @@ class _StudioHandlers:
     async def reviews_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
+        if (ro_err := self._require_writable()) is not None:
+            return ro_err
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
@@ -1416,6 +1562,8 @@ class _StudioHandlers:
     async def upload_artifact(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
+        if (ro_err := self._require_writable()) is not None:
+            return ro_err
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
@@ -1728,6 +1876,8 @@ class _StudioHandlers:
     async def export_figure(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
+        if (ro_err := self._require_writable()) is not None:
+            return ro_err
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
@@ -1834,6 +1984,7 @@ class _StudioHandlers:
             measurement_class="plot_spec",
             metadata={
                 "source_artifact_id": aid,
+                "title": spec.title,
                 "chart_type": chart_type,
                 "evidence_level": header.evidence_level,
                 "epistemic_status": header.epistemic_status,
@@ -1901,6 +2052,9 @@ def create_studio_app(
         Route("/api/workspace", h.workspace_info, methods=["GET"]),
         Route("/api/sessions", h.sessions_endpoint, methods=["GET", "POST"]),
         Route("/api/sessions/{session_id}", h.session_detail, methods=["GET"]),
+        Route("/api/sessions/{session_id}/report", h.session_report, methods=["GET"]),
+        Route("/api/sessions/{session_id}/figures/{artifact_id}", h.figure_asset, methods=["GET"]),
+        Route("/api/sessions/{session_id}/package.zip", h.session_package, methods=["GET"]),
         Route("/api/sessions/{session_id}/aims", h.aims_endpoint, methods=["POST"]),
         Route(
             "/api/sessions/{session_id}/aims/{aim_id}/transition",
@@ -1942,25 +2096,39 @@ def serve_studio(
     workspace: Path,
     host: str = "127.0.0.1",
     port: int = 8765,
+    read_only: bool | None = None,
 ) -> None:
     """Launch Companion Research Studio strictly bound to loopback interface."""
     if host not in _LOOPBACK_HOSTS:
         raise ValueError("Companion Research Studio can ONLY bind loopback addresses")
-    runtime = StudioRuntime(workspace=workspace)
+    ws = canonical_workspace_path(workspace)
+    policy = load_workspace_policy(ws)
+    effective_read_only = (
+        (policy.workspace_mode == "public_only") if read_only is None else bool(read_only)
+    )
+    runtime = StudioRuntime(workspace=ws, read_only=effective_read_only)
     origin = f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
     try:
         code = runtime.issue_bootstrap_code(origin)
-        sys.stdout.write(
-            json.dumps(
-                {
-                    "studio_url": origin,
-                    "bootstrap_code": code,
-                    "workspace_mode": runtime.policy.workspace_mode,
-                    "clinical_release_allowed": False,
-                }
-            )
-            + "\n"
-        )
+        default_sid: str | None = None
+        with runtime.ledger.transaction() as conn:
+            srow = conn.execute(
+                "SELECT session_id FROM sessions WHERE session_id != '_workspace' "
+                "ORDER BY created_at DESC LIMIT 1"
+            ).fetchone()
+            if srow is not None:
+                default_sid = str(srow["session_id"])
+        startup_info: dict[str, Any] = {
+            "studio_url": origin,
+            "bootstrap_code": code,
+            "workspace_mode": runtime.policy.workspace_mode,
+            "read_only": runtime.read_only,
+            "clinical_release_allowed": False,
+        }
+        if default_sid:
+            startup_info["default_session_id"] = default_sid
+            startup_info["report_url"] = f"{origin}/?session_id={default_sid}&view=overview"
+        sys.stdout.write(json.dumps(startup_info) + "\n")
         sys.stdout.flush()
         app = create_studio_app(runtime)
         uvicorn.run(app, host=host, port=port, log_level="warning")

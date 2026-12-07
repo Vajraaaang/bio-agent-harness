@@ -91,14 +91,16 @@ def _copy_to_object(source: Path, dest: Path, expected_sha256: str) -> None:
 class ExecutionDAG:
     """Append-only content-addressed local SHA-256 execution graph."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, read_only: bool = False) -> None:
+        self.read_only = bool(read_only)
         self.root = canonical_workspace_path(root)
         self.nodes_dir = self.root / "nodes"
         self.objects_dir = self.root / "objects"
         self.root_file = self.root / "root.sha256"
         self.lock_file = self.root / "dag.lock"
-        for directory in (self.root, self.nodes_dir, self.objects_dir):
-            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not self.read_only:
+            for directory in (self.root, self.nodes_dir, self.objects_dir):
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
     def _read_regular_bounded(self, dir_path: Path, name: str, *, limit: int) -> bytes:
         d_fd = os.open(dir_path, DIR_FLAGS)
@@ -193,6 +195,8 @@ class ExecutionDAG:
 
     def verify_root(self) -> tuple[bool, int]:
         """Walk the entire chain from head back to EMPTY_ROOT and verify every digest/object."""
+        if self.read_only and not self.root.exists():
+            return True, 0
         cur = self.head()
         count = 0
         seen: set[str] = set()

@@ -249,7 +249,12 @@ def _cmd_verify(args: argparse.Namespace) -> int:
 
 def _cmd_studio(args: argparse.Namespace) -> int:
     ws = canonical_workspace_path(Path(args.workspace).resolve())
-    serve_studio(workspace=ws, host=args.host, port=args.port)
+    serve_studio(
+        workspace=ws,
+        host=args.host,
+        port=args.port,
+        read_only=True if getattr(args, "read_only", False) else None,
+    )
     return 0
 
 
@@ -319,10 +324,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_ver_app.add_argument("--session-id", required=True)
     p_ver_app.set_defaults(func=_cmd_approve)
 
-    p_studio = sub.add_parser("studio", help="Launch offline Companion Research Studio")
+    p_studio = sub.add_parser(
+        "studio",
+        help="Launch Companion Research Studio (offline interactive or read-only public report)",
+    )
     p_studio.add_argument("--workspace", required=True)
     p_studio.add_argument("--host", default="127.0.0.1")
     p_studio.add_argument("--port", type=int, default=8765)
+    p_studio.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Launch in read-only report mode (auto-enabled for public_only workspaces)",
+    )
     p_studio.set_defaults(func=_cmd_studio)
 
     p_kernels = sub.add_parser("kernels", help="List Tier 1 biological kernels and calibration")

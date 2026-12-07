@@ -8,6 +8,7 @@ import {
 } from "@tanstack/react-table";
 import { useMemo } from "react";
 import type { ResultRow } from "../types";
+import { formatCellValue } from "./format";
 
 const columnHelper = createColumnHelper<ResultRow>();
 
@@ -47,24 +48,38 @@ export default function ResultsTable({
     [orderBy, desc],
   );
 
-  const columns = useMemo(
-    () => [
-      columnHelper.accessor("feature_id", { header: "Feature" }),
-      columnHelper.accessor("effect", {
-        header: "log2FC",
-        cell: (info) => (info.getValue() != null ? Number(info.getValue()).toFixed(3) : "—"),
+  const columns = useMemo(() => {
+    const first = rows[0] as unknown as Record<string, unknown> | undefined;
+    const isDeShape =
+      !first ||
+      ("feature_id" in first && ("effect" in first || "q_value" in first || "p_value" in first));
+    if (isDeShape) {
+      return [
+        columnHelper.accessor("feature_id", { header: "Feature" }),
+        columnHelper.accessor("effect", {
+          header: "log2FC",
+          cell: (info) => (info.getValue() != null ? Number(info.getValue()).toFixed(3) : "—"),
+        }),
+        columnHelper.accessor("p_value", {
+          header: "p-value",
+          cell: (info) =>
+            info.getValue() != null ? Number(info.getValue()).toExponential(2) : "—",
+        }),
+        columnHelper.accessor("q_value", {
+          header: "q-value (BH)",
+          cell: (info) =>
+            info.getValue() != null ? Number(info.getValue()).toExponential(2) : "—",
+        }),
+      ];
+    }
+    return Object.keys(first).map((key) =>
+      columnHelper.accessor((row) => (row as unknown as Record<string, unknown>)[key], {
+        id: key,
+        header: key,
+        cell: (info) => formatCellValue(info.getValue()),
       }),
-      columnHelper.accessor("p_value", {
-        header: "p-value",
-        cell: (info) => (info.getValue() != null ? Number(info.getValue()).toExponential(2) : "—"),
-      }),
-      columnHelper.accessor("q_value", {
-        header: "q-value (BH)",
-        cell: (info) => (info.getValue() != null ? Number(info.getValue()).toExponential(2) : "—"),
-      }),
-    ],
-    [],
-  );
+    );
+  }, [rows]);
 
   function handleSortingChange(updater: Updater<SortingState>) {
     const next = typeof updater === "function" ? updater(sorting) : updater;
@@ -88,13 +103,13 @@ export default function ResultsTable({
   const canNext = offset + limit < matchedRows;
 
   return (
-    <div className="space-y-2 rounded-lg border border-slate-700 bg-slate-900 p-4">
+    <div className="studio-card space-y-2 p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <span data-testid="table-total-count" className="text-xs text-slate-300">
+        <span data-testid="table-total-count" className="text-xs text-[var(--muted)]">
           Universe: {totalRows.toLocaleString()} genes ({matchedRows.toLocaleString()} matched)
         </span>
         <div className="flex items-center gap-2">
-          <label htmlFor="gene-filter" className="text-xs font-medium text-slate-300">
+          <label htmlFor="gene-filter" className="text-xs font-medium text-[var(--muted)]">
             Filter gene symbol
           </label>
           <input
@@ -102,23 +117,23 @@ export default function ResultsTable({
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
             placeholder="e.g. TP53"
-            className="rounded border border-slate-600 bg-slate-950 px-2 py-1 text-sm text-slate-100"
+            className="studio-input text-sm"
           />
         </div>
       </div>
-      <div className="max-h-72 overflow-auto">
-        <table className="w-full text-left text-xs text-slate-200">
-          <thead className="sticky top-0 bg-slate-800 text-slate-300">
+      <div className="max-h-72 overflow-auto rounded border border-[var(--border)]">
+        <table className="report-table text-left text-xs">
+          <thead>
             {table.getHeaderGroups().map((hg) => (
               <tr key={hg.id}>
                 {hg.headers.map((header) => {
                   const sorted = header.column.getIsSorted();
                   return (
-                    <th key={header.id} className="px-2 py-2">
+                    <th key={header.id}>
                       <button
                         type="button"
                         onClick={header.column.getToggleSortingHandler()}
-                        className="font-semibold hover:text-sky-300"
+                        className="font-semibold text-[var(--ink)] hover:opacity-80"
                       >
                         {flexRender(header.column.columnDef.header, header.getContext())}
                         {sorted === "asc" ? " ↑" : sorted === "desc" ? " ↓" : ""}
@@ -131,18 +146,19 @@ export default function ResultsTable({
           </thead>
           <tbody>
             {table.getRowModel().rows.map((row) => {
-              const fid = row.original.feature_id;
-              const isSelected = fid === selectedFeature;
+              const rawRow = row.original as unknown as Record<string, unknown>;
+              const fid = String(row.original.feature_id ?? Object.values(rawRow)[0] ?? row.id);
+              const isSelected = Boolean(selectedFeature) && fid === selectedFeature;
               return (
                 <tr
                   key={row.id}
                   onClick={() => onSelectFeature(fid)}
-                  className={`cursor-pointer border-t border-slate-800 ${
-                    isSelected ? "bg-amber-950/60" : "hover:bg-slate-800/60"
+                  className={`cursor-pointer ${
+                    isSelected ? "bg-[var(--warn-soft)]" : "hover:bg-[var(--soft)]"
                   }`}
                 >
                   {row.getVisibleCells().map((cell) => (
-                    <td key={cell.id} className="px-2 py-1.5">
+                    <td key={cell.id} className="tabular-num">
                       {flexRender(cell.column.columnDef.cell, cell.getContext())}
                     </td>
                   ))}
@@ -152,7 +168,7 @@ export default function ResultsTable({
           </tbody>
         </table>
       </div>
-      <div className="flex items-center justify-between text-xs text-slate-300">
+      <div className="flex items-center justify-between text-xs text-[var(--muted)]">
         <span>
           Showing {matchedRows === 0 ? 0 : offset + 1}–{Math.min(matchedRows, offset + rows.length)} of{" "}
           {matchedRows.toLocaleString()}
@@ -162,7 +178,7 @@ export default function ResultsTable({
             type="button"
             disabled={!canPrev}
             onClick={() => onPageChange(Math.max(0, offset - limit))}
-            className="rounded border border-slate-600 px-2 py-1 hover:bg-slate-800 disabled:opacity-40"
+            className="studio-btn px-2 py-1"
           >
             Previous
           </button>
@@ -170,7 +186,7 @@ export default function ResultsTable({
             type="button"
             disabled={!canNext}
             onClick={() => onPageChange(offset + limit)}
-            className="rounded border border-slate-600 px-2 py-1 hover:bg-slate-800 disabled:opacity-40"
+            className="studio-btn px-2 py-1"
           >
             Next
           </button>
