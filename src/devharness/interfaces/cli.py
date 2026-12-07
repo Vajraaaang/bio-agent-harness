@@ -40,6 +40,8 @@ from devharness.runtime.images import (
     verify_image,
 )
 
+_SUPPORTED_OCI_ENGINES: frozenset[str] = frozenset({"docker", "podman"})
+
 
 def _print_json(payload: Any) -> None:
     sys.stdout.write(canonical_json_str(payload) + "\n")
@@ -192,7 +194,15 @@ def _cmd_approve(args: argparse.Namespace) -> int:
 
 def _cmd_runtime(args: argparse.Namespace) -> int:
     if args.runtime_cmd == "probe":
-        _print_json({"engines": [p.model_dump(mode="json") for p in probe_engines()]})
+        _print_json(
+            {
+                "engines": [
+                    p.model_dump(mode="json")
+                    for p in probe_engines()
+                    if p.engine in _SUPPORTED_OCI_ENGINES
+                ]
+            }
+        )
         return 0
     lock = load_images_lock()
     image = lock.images[args.image]
@@ -244,7 +254,7 @@ def _cmd_studio(args: argparse.Namespace) -> int:
 
 
 def _cmd_kernels(args: argparse.Namespace) -> int:
-    oci_ready = any(p.ready for p in probe_engines())
+    oci_ready = any(p.ready for p in probe_engines() if p.engine in _SUPPORTED_OCI_ENGINES)
     if args.kernel_id:
         kernels = [get_kernel(str(args.kernel_id)).to_catalog_entry(oci_available=oci_ready)]
     else:
@@ -324,7 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub_rt.add_parser("probe", help="Probe available OCI engines").set_defaults(func=_cmd_runtime)
     for rt_sub in ("pull", "build", "verify"):
         p_sub = sub_rt.add_parser(rt_sub, help=f"{rt_sub.title()} pinned OCI image")
-        p_sub.add_argument("--engine", default="docker", choices=["docker", "podman", "apptainer"])
+        p_sub.add_argument("--engine", default="docker", choices=["docker", "podman"])
         p_sub.add_argument("--image", default="python-science", choices=["python-science"])
         p_sub.set_defaults(func=_cmd_runtime)
 

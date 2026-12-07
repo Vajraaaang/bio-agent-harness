@@ -2937,6 +2937,26 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
             assert prim_run["payload"]["measurement_class"] == "raw_integer_counts"
             assert prim_run["payload"]["count_1_verified"] is True
             assert len(prim_run["payload"]["input_matrix_values_sha256"]) == 64
+            assert len(prim_run["payload"]["input_matrix_centered_sha256"]) == 64
+            with ctrl.ledger.transaction() as conn:
+                prim_rrow = conn.execute(
+                    "SELECT receipt_json FROM runs WHERE run_id = ?", (prim_run["run_id"],)
+                ).fetchone()
+                prim_arow = conn.execute(
+                    "SELECT metadata_json FROM artifacts WHERE artifact_id = ?", (prim_tid,)
+                ).fetchone()
+            assert prim_rrow is not None and prim_arow is not None
+            prim_rec_obj = parse_strict_json(str(prim_rrow["receipt_json"]))
+            prim_art_meta = parse_strict_json(str(prim_arow["metadata_json"]))
+            assert isinstance(prim_rec_obj, dict) and isinstance(prim_art_meta, dict)
+            assert (
+                prim_rec_obj["input_matrix_centered_sha256"]
+                == prim_run["payload"]["input_matrix_centered_sha256"]
+            )
+            assert (
+                prim_art_meta["input_matrix_centered_sha256"]
+                == prim_run["payload"]["input_matrix_centered_sha256"]
+            )
 
             # P1 #5: approval_verified event binds ALL cryptographic approval fields
             with ctrl.ledger.transaction() as conn:
@@ -3073,7 +3093,7 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                     "a_offset",
                     "data/offset_counts.csv",
                     "data/offset_meta.csv",
-                    "L3_external_cohort_must_be_distinct_from_primary",
+                    "L3_external_cohort_must_use_independent_expression_input",
                 ),
             ):
                 _, ext_r = _approve_and_run_confirmatory_mcp(
@@ -3100,6 +3120,19 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                     assert (
                         ext_r["payload"]["input_matrix_values_sha256"]
                         == prim_run["payload"]["input_matrix_values_sha256"]
+                    )
+                    assert (
+                        ext_r["payload"]["input_matrix_centered_sha256"]
+                        == prim_run["payload"]["input_matrix_centered_sha256"]
+                    )
+                if aid == "a_offset":
+                    assert (
+                        ext_r["payload"]["input_matrix_values_sha256"]
+                        != prim_run["payload"]["input_matrix_values_sha256"]
+                    )
+                    assert (
+                        ext_r["payload"]["input_matrix_centered_sha256"]
+                        == prim_run["payload"]["input_matrix_centered_sha256"]
                     )
                 rev_veto = ctrl.ops.run_critic_review(
                     session_id="s1",
@@ -3443,5 +3476,248 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
                 ctrl.call_tool("query_table", {"session_id": "s1", "table_id": s1_tid})[0].text  # type: ignore[union-attr]
             )
             assert isinstance(qt_same, dict) and qt_same["ok"] is True
+        finally:
+            ctrl.close()
+
+
+def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> None:
+    """Close P1 #6(c): heterogeneous lognormal counts +250/+500/+c_g/2x+250 VETO L3 cleanly."""
+    from devharness.interfaces.workspace_ops import _canonical_csr_blocks_matrix_digests
+
+    with tempfile.TemporaryDirectory(prefix="dh_p1_6c_") as td:
+        ws = Path(td).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        (ws / "data").mkdir(parents=True, exist_ok=True)
+
+        n_genes, n_donors = 80, 8
+        rng = np.random.default_rng(202606)
+        mu = rng.lognormal(4.0, 1.2, size=n_genes)
+        theta = 15.0
+        probs = theta / (theta + mu[:, None])
+        c_prim = rng.negative_binomial(theta, probs, size=(n_genes, n_donors)).astype(np.int64)
+        c_prim[:10, 4:] *= 4
+        c_prim[10:20, :4] *= 4
+
+        genes = [f"HG{i:03d}" for i in range(n_genes)]
+        samples = [f"HS{i}" for i in range(n_donors)]
+        arms = ["ctrl"] * 4 + ["stim"] * 4
+        batches = ["B1", "B2"] * 4
+
+        def _write_csv(name: str, arr: np.ndarray, cols: list[str], gids: list[str]) -> None:
+            df = pd.DataFrame(arr, columns=cols)
+            df.insert(0, "feature_id", gids)
+            df.to_csv(ws / "data" / name, index=False)
+
+        def _write_meta(name: str, donors: list[str], arm_l: list[str], bat_l: list[str]) -> None:
+            pd.DataFrame({"donor_id": donors, "arm": arm_l, "batch": bat_l}).to_csv(
+                ws / "data" / name, index=False
+            )
+
+        _write_csv("prim.csv", c_prim, samples, genes)
+        _write_meta("prim_meta.csv", [f"p{i:02d}" for i in range(n_donors)], arms, batches)
+
+        # Attack 1: global +250 with renamed donors
+        _write_csv("shift250.csv", c_prim + 250, [f"A{i}" for i in range(n_donors)], genes)
+        _write_meta("shift250_meta.csv", [f"A_D{i:02d}" for i in range(n_donors)], arms, batches)
+
+        # Attack 2: global +500 with renamed donors
+        _write_csv("shift500.csv", c_prim + 500, [f"B{i}" for i in range(n_donors)], genes)
+        _write_meta("shift500_meta.csv", [f"B_D{i:02d}" for i in range(n_donors)], arms, batches)
+
+        # Attack 3: per-gene +c_g with renamed donors
+        cg = rng.integers(5, 600, size=(n_genes, 1), dtype=np.int64)
+        _write_csv("per_gene.csv", c_prim + cg, [f"C{i}" for i in range(n_donors)], genes)
+        _write_meta("per_gene_meta.csv", [f"C_D{i:02d}" for i in range(n_donors)], arms, batches)
+
+        # Attack 4: integer scale + shift (2 * counts + 250) + row/col permutation + renamed donors
+        g_perm = np.arange(n_genes)[::-1]
+        s_perm = [6, 1, 7, 0, 5, 2, 4, 3]
+        _write_csv(
+            "scale_shift_perm.csv",
+            (2 * c_prim + 250)[np.ix_(g_perm, s_perm)],
+            [f"D{i}" for i in range(n_donors)],
+            [genes[i] for i in g_perm],
+        )
+        _write_meta(
+            "scale_shift_perm_meta.csv",
+            [f"D_D{i:02d}" for i in range(n_donors)],
+            [arms[i] for i in s_perm],
+            [batches[i] for i in s_perm],
+        )
+
+        # Attack 5: AnnData H5AD (obs x vars) with per-gene +c_g and renamed donors
+        h5_path = ws / "data" / "per_gene.h5ad"
+        ad.AnnData(
+            X=sp.csr_matrix((c_prim + cg).T.astype(np.int32)),
+            obs=pd.DataFrame(
+                {
+                    "donor_id": [f"H5_D{i:02d}" for i in range(n_donors)],
+                    "arm": arms,
+                    "batch": batches,
+                },
+                index=[f"H5S{i}" for i in range(n_donors)],
+            ),
+            var=pd.DataFrame(index=genes),
+        ).write_h5ad(h5_path)
+        _write_meta("h5_meta.csv", [f"H5_D{i:02d}" for i in range(n_donors)], arms, batches)
+
+        # Genuine independent heterogeneous biological cohort (fresh RNG draw, same biology)
+        rng_ind = np.random.default_rng(999111)
+        c_ind = rng_ind.negative_binomial(theta, probs, size=(n_genes, n_donors)).astype(np.int64)
+        c_ind[:10, 4:] *= 4
+        c_ind[10:20, :4] *= 4
+        _write_csv("indep.csv", c_ind, [f"I{i}" for i in range(n_donors)], genes)
+        _write_meta("indep_meta.csv", [f"IND_D{i:02d}" for i in range(n_donors)], arms, batches)
+
+        # Direct digest invariants across chunked CSR, per-gene shifts, scales, and signed floats
+        _, _, c_base = _canonical_csr_blocks_matrix_digests(
+            [sp.csr_matrix(c_prim.T)], samples, genes
+        )
+        # Split AnnData (obs x vars) across two CSR blocks
+        c_shifted_t = sp.csr_matrix((2 * c_prim + cg).T)
+        _, _, c_chunked = _canonical_csr_blocks_matrix_digests(
+            [c_shifted_t[:3, :], c_shifted_t[3:, :]],
+            [f"X{i}" for i in range(n_donors)],
+            [f"Y{i}" for i in range(n_genes)],
+        )
+        assert c_chunked == c_base
+
+        flt_mat = np.array(
+            [[-2.5, 0.0, 1.25], [0.0, 4.0, 0.0], [0.0, 2.0, -0.75], [1.5, 0.0, 3.25]],
+            dtype=np.float64,
+        )
+        _, _, f_base = _canonical_csr_blocks_matrix_digests(
+            [sp.csr_matrix(flt_mat)], ["o0", "o1", "o2", "o3"], ["g0", "g1", "g2"]
+        )
+        _, _, f_affine = _canonical_csr_blocks_matrix_digests(
+            [sp.csr_matrix(3.5 * flt_mat + np.array([10.0, -7.25, 100.5]))],
+            ["z0", "z1", "z2", "z3"],
+            ["f0", "f1", "f2"],
+        )
+        assert f_affine == f_base
+
+        priv_a, pub_a = generate_ed25519_keypair()
+        priv_r, pub_r = generate_ed25519_keypair()
+        sa = TrustedSigner(key_id="ka", subject_id="alice", role="author", public_key_pem=pub_a)
+        sr = TrustedSigner(key_id="kr", subject_id="bob", role="reviewer", public_key_pem=pub_r)
+        init_trust_store(ws, [sa, sr])
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            ctrl.call_tool("session_open", {"session_id": "sh", "title": "HetL3"})
+            _, prim_run = _approve_and_run_confirmatory_mcp(
+                ctrl,
+                session_id="sh",
+                aim_id="a_prim",
+                params={
+                    "expression": "data/prim.csv",
+                    "metadata": "data/prim_meta.csv",
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+                sa=sa,
+                priv_a=priv_a,
+                sr=sr,
+                priv_r=priv_r,
+            )
+            assert prim_run is not None and prim_run["ok"] is True
+            prim_tid = prim_run["payload"]["table_id"]
+            prim_centered = prim_run["payload"]["input_matrix_centered_sha256"]
+            assert prim_centered == c_base
+
+            for aid, expr, meta in (
+                ("a_s250", "data/shift250.csv", "data/shift250_meta.csv"),
+                ("a_s500", "data/shift500.csv", "data/shift500_meta.csv"),
+                ("a_cg", "data/per_gene.csv", "data/per_gene_meta.csv"),
+                ("a_2x250", "data/scale_shift_perm.csv", "data/scale_shift_perm_meta.csv"),
+                ("a_h5cg", "data/per_gene.h5ad", "data/h5_meta.csv"),
+            ):
+                _, ext_r = _approve_and_run_confirmatory_mcp(
+                    ctrl,
+                    session_id="sh",
+                    aim_id=aid,
+                    params={
+                        "expression": expr,
+                        "metadata": meta,
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                    },
+                    sa=sa,
+                    priv_a=priv_a,
+                    sr=sr,
+                    priv_r=priv_r,
+                )
+                assert ext_r is not None and ext_r["ok"] is True, (aid, ext_r)
+                assert ext_r["payload"]["input_matrix_centered_sha256"] == prim_centered, aid
+                rev = ctrl.ops.run_critic_review(
+                    session_id="sh",
+                    aim_id="a_prim",
+                    run_id=prim_run["run_id"],
+                    table_id=prim_tid,
+                    external_table_id=ext_r["payload"]["table_id"],
+                    claim_type="differential_expression",
+                    requested_tier="L3",
+                )
+                assert rev["verdict"] == "VETO", (aid, rev)
+                assert "L3_external_cohort_must_use_independent_expression_input" in rev["holds"]
+                e6_refuse = parse_strict_json(
+                    ctrl.call_tool(
+                        "aim_transition",
+                        {
+                            "session_id": "sh",
+                            "aim_id": "a_prim",
+                            "target_state": "E6",
+                            "run_id": prim_run["run_id"],
+                            "review_id": rev["review_id"],
+                            "requested_tier": "L3",
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(e6_refuse, dict) and e6_refuse["ok"] is False, (aid, e6_refuse)
+
+            # Genuinely independent heterogeneous biological cohort seals E6/L3 cleanly
+            _, ind_r = _approve_and_run_confirmatory_mcp(
+                ctrl,
+                session_id="sh",
+                aim_id="a_indep",
+                params={
+                    "expression": "data/indep.csv",
+                    "metadata": "data/indep_meta.csv",
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+                sa=sa,
+                priv_a=priv_a,
+                sr=sr,
+                priv_r=priv_r,
+            )
+            assert ind_r is not None and ind_r["ok"] is True
+            assert ind_r["payload"]["input_matrix_centered_sha256"] != prim_centered
+            rev_pass = ctrl.ops.run_critic_review(
+                session_id="sh",
+                aim_id="a_prim",
+                run_id=prim_run["run_id"],
+                table_id=prim_tid,
+                external_table_id=ind_r["payload"]["table_id"],
+                claim_type="differential_expression",
+                requested_tier="L3",
+            )
+            assert rev_pass["verdict"] == "PASS" and rev_pass["claim_tier"] == "L3", rev_pass
+            e6_ok = parse_strict_json(
+                ctrl.call_tool(
+                    "aim_transition",
+                    {
+                        "session_id": "sh",
+                        "aim_id": "a_prim",
+                        "target_state": "E6",
+                        "run_id": prim_run["run_id"],
+                        "review_id": rev_pass["review_id"],
+                        "requested_tier": "L3",
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(e6_ok, dict) and e6_ok["ok"] is True
+            assert e6_ok["epistemic_state"] == "E6" and e6_ok["claim_tier"] == "L3"
+            assert ctrl.ledger.verify_chain()[0] is True
         finally:
             ctrl.close()

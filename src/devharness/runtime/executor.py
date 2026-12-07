@@ -186,6 +186,7 @@ class RuntimeExecutor:
             "rank_sensitivity_table_sha256",
             "input_matrix_sha256",
             "input_matrix_values_sha256",
+            "input_matrix_centered_sha256",
             "input_metadata_sha256",
             "model",
             "measurement_class",

@@ -198,15 +198,27 @@ function StudioShell() {
     setSelectedRunId("");
     setSelectedFeature(null);
     setTableSearch("");
+    setTableOrderBy("q_value");
+    setTableDesc(false);
     setTableOffset(0);
+    setNewAimId("");
+    setNewAimQuestion("");
+    setNewAimClaimType("differential_expression");
     setPlanAimId("");
+    setPlanKernelId("bulk_de");
+    setPlanPurpose("confirmatory");
+    setPlanParamsJson("{}");
     setPlanIdInput("");
     setTransitionAimId("");
+    setTransitionTarget("E5");
+    setTransitionTier("L2");
     setTransitionReviewId("");
     setTransitionReason("");
     setApprovalsJson("[]");
     setReviewAimId("");
     setReviewRunId("");
+    setReviewTier("L2");
+    setReviewClaimType("differential_expression");
     setInspectedReceipt(null);
     setWorkflowMessage(null);
     setExportMessage(null);
@@ -218,6 +230,8 @@ function StudioShell() {
     await logoutSession();
     setAuthenticated(false);
     setSelectedSessionId("");
+    setNewSessionId("");
+    setNewSessionTitle("");
     resetSessionState();
     setSessionMessage(null);
     qc.clear();
@@ -1128,9 +1142,8 @@ function StudioShell() {
   );
 }
 
-const queryClient = new QueryClient();
-
 export default function App() {
+  const [queryClient] = useState(() => new QueryClient());
   return (
     <QueryClientProvider client={queryClient}>
       <StudioShell />

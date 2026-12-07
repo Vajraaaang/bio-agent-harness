@@ -2212,3 +2212,92 @@ def test_e_abstain_and_aim_invalidation_stale_critic_reviews_and_runtime_downgra
             conn.close()
         with pytest.raises(ValueError, match="stale flag tampered"):
             ledger.verify_chain()
+
+
+def test_p2_policy_sidecars_hardlinks_preplanted_and_symlink_eloop() -> None:
+    # 1. Hardlinked -wal / -shm / -journal sidecars (nlink=2) fail closed
+    for sidecar in (
+        "devharness.sqlite3-wal",
+        "devharness.sqlite3-shm",
+        "devharness.sqlite3-journal",
+    ):
+        with tempfile.TemporaryDirectory(prefix="dh_pol_hlink_") as tmpdir:
+            base = Path(tmpdir).resolve()
+            ws = base / "ws"
+            init_workspace_policy(ws, "public_only")
+            CustodyLedger(
+                ws / ".devharness-daemon" / "devharness.sqlite3", workspace_mode="public_only"
+            )
+            sc_path = ws / ".devharness-daemon" / sidecar
+            if sc_path.exists() or sc_path.is_symlink():
+                sc_path.unlink()
+            outside = base / f"outside_{sidecar}"
+            outside.write_bytes(b"sidecar")
+            os.link(outside, sc_path)
+            assert os.lstat(sc_path).st_nlink == 2
+            with pytest.raises(WorkspacePolicyError, match="nlink=1"):
+                load_workspace_policy(ws)
+
+    # 2. Symlinked -journal sidecar fails closed alongside -wal and -shm
+    with tempfile.TemporaryDirectory(prefix="dh_pol_jrn_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        ws = base / "ws"
+        init_workspace_policy(ws, "public_only")
+        CustodyLedger(
+            ws / ".devharness-daemon" / "devharness.sqlite3", workspace_mode="public_only"
+        )
+        outside_jrn = base / "outside.journal"
+        outside_jrn.write_bytes(b"")
+        os.symlink(outside_jrn, ws / ".devharness-daemon" / "devharness.sqlite3-journal")
+        with pytest.raises(WorkspacePolicyError, match="symlink"):
+            load_workspace_policy(ws)
+
+    # 3. Pre-planted sidecar symlinks and hardlinks fail closed when DB is absent or 0 bytes
+    for db_state in ("absent", "empty"):
+        for kind in ("wal_symlink", "journal_symlink", "wal_hardlink"):
+            with tempfile.TemporaryDirectory(prefix="dh_pol_pre_") as tmpdir:
+                base = Path(tmpdir).resolve()
+                ws = base / "ws"
+                init_workspace_policy(ws, "public_only")
+                daemon_dir = ws / ".devharness-daemon"
+                daemon_dir.mkdir(mode=0o700)
+                if db_state == "empty":
+                    empty_db = daemon_dir / "devharness.sqlite3"
+                    empty_db.write_bytes(b"")
+                    os.chmod(empty_db, 0o600)
+                outside = base / "outside_preplanted"
+                outside.write_bytes(b"x")
+                if kind == "wal_symlink":
+                    os.symlink(outside, daemon_dir / "devharness.sqlite3-wal")
+                    match = "symlink"
+                elif kind == "journal_symlink":
+                    os.symlink(outside, daemon_dir / "devharness.sqlite3-journal")
+                    match = "symlink"
+                else:
+                    os.link(outside, daemon_dir / "devharness.sqlite3-wal")
+                    match = "nlink=1"
+                with pytest.raises(WorkspacePolicyError, match=match):
+                    load_workspace_policy(ws)
+
+    # 4. Symlinked .devharness-policy.json (target-present and dangling) raises
+    # WorkspacePolicyError cleanly instead of raw OSError(ELOOP)
+    with tempfile.TemporaryDirectory(prefix="dh_pol_eloop_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        ws_other = base / "ws_other"
+        init_workspace_policy(ws_other, "public_only")
+
+        ws_sym = base / "ws_sym"
+        ws_sym.mkdir(mode=0o700)
+        os.symlink(ws_other / ".devharness-policy.json", ws_sym / ".devharness-policy.json")
+        with pytest.raises(WorkspacePolicyError, match="symlink"):
+            load_workspace_policy(ws_sym)
+        with pytest.raises(WorkspacePolicyError, match="symlink"):
+            init_workspace_policy(ws_sym, "public_only")
+
+        ws_dangling = base / "ws_dangling"
+        ws_dangling.mkdir(mode=0o700)
+        os.symlink(base / "nonexistent_policy.json", ws_dangling / ".devharness-policy.json")
+        with pytest.raises(WorkspacePolicyError, match="symlink"):
+            load_workspace_policy(ws_dangling)
+        with pytest.raises(WorkspacePolicyError, match="symlink"):
+            init_workspace_policy(ws_dangling, "public_only")

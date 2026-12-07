@@ -2,9 +2,28 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { VolcanoColumns } from "../types";
 
 interface Props {
-  columns: VolcanoColumns | null;
+  columns: Partial<VolcanoColumns> | null;
   selectedFeature: string | null;
   onSelectFeature: (featureId: string) => void;
+}
+
+export function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+export function formatVolcanoTooltip(params: { data?: [number, number, string] }): string {
+  if (!Array.isArray(params.data) || params.data.length < 3) {
+    return "";
+  }
+  const [eff, negLogQ, featureId] = params.data;
+  const effStr = typeof eff === "number" && Number.isFinite(eff) ? eff.toFixed(2) : "NA";
+  const qStr = typeof negLogQ === "number" && Number.isFinite(negLogQ) ? negLogQ.toFixed(2) : "NA";
+  return `${escapeHtml(String(featureId))}<br/>log2FC: ${escapeHtml(effStr)}<br/>-log10(q): ${escapeHtml(qStr)}`;
 }
 
 type EChartsInstance = {
@@ -22,15 +41,29 @@ export default function VolcanoECharts({ columns, selectedFeature, onSelectFeatu
   const [chartReady, setChartReady] = useState(false);
 
   const points = useMemo(() => {
-    if (!columns) return [] as [number, number, string][];
+    if (
+      !columns ||
+      !Array.isArray(columns.feature_id) ||
+      !Array.isArray(columns.effect) ||
+      !Array.isArray(columns.q_value)
+    ) {
+      return [] as [number, number, string][];
+    }
     const out: [number, number, string][] = [];
-    const n = columns.feature_id.length;
+    const n = Math.min(columns.feature_id.length, columns.effect.length, columns.q_value.length);
     for (let i = 0; i < n; i += 1) {
       const eff = columns.effect[i];
       const qv = columns.q_value[i];
-      if (typeof eff === "number" && typeof qv === "number") {
+      const fid = columns.feature_id[i];
+      if (
+        typeof eff === "number" &&
+        Number.isFinite(eff) &&
+        typeof qv === "number" &&
+        Number.isFinite(qv) &&
+        fid != null
+      ) {
         const clampedQ = Math.max(qv, 1e-12);
-        out.push([eff, -Math.log10(clampedQ), columns.feature_id[i]]);
+        out.push([eff, -Math.log10(clampedQ), String(fid)]);
       }
     }
     return out;
@@ -74,10 +107,7 @@ export default function VolcanoECharts({ columns, selectedFeature, onSelectFeatu
       backgroundColor: "#0f172a",
       tooltip: {
         trigger: "item",
-        formatter: (params: { data?: [number, number, string] }) =>
-          params.data
-            ? `${params.data[2]}<br/>log2FC: ${params.data[0].toFixed(2)}<br/>-log10(q): ${params.data[1].toFixed(2)}`
-            : "",
+        formatter: formatVolcanoTooltip,
       },
       xAxis: { name: "log2FC", type: "value", axisLabel: { color: "#cbd5e1" } },
       yAxis: { name: "-log10(q)", type: "value", axisLabel: { color: "#cbd5e1" } },

@@ -596,17 +596,23 @@ def _verify_mcp_workspace_custody(
     rel_path = str(art["relative_path"])
     ws_resolved = ws.resolve()
     disk_path = (ws_resolved / rel_path).resolve()
+    mcp_path_ok = (
+        bool(mcp_table_path.strip())
+        and ("[REDACTED_PATH]" not in mcp_table_path)
+        and (not Path(mcp_table_path).is_absolute())
+        and ((ws_resolved / mcp_table_path).resolve() == disk_path)
+    )
     table_ok = (
         bool(rel_path)
         and ("[REDACTED_PATH]" not in rel_path)
+        and (not Path(rel_path).is_absolute())
         and disk_path.is_relative_to(ws_resolved)
         and disk_path.is_file()
         and sha256_file(disk_path) == str(art["sha256"]) == table_sha256
+        and mcp_path_ok
     )
     if table_ok:
         validate_result_table(disk_path)
-    if table_ok and mcp_table_path and ("[REDACTED_PATH]" not in mcp_table_path):
-        table_ok = (ws_resolved / mcp_table_path).resolve() == disk_path
     return chain_ok, chain_events, dag_ok, dag_nodes, table_ok
 
 

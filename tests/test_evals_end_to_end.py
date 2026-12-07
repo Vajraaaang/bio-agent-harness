@@ -330,6 +330,73 @@ def test_runner_surfaces_skipped_and_verified_real_cohorts(
     assert sc_full.real_cohorts_verified is True
 
 
+def test_verify_mcp_workspace_custody_requires_valid_mcp_table_path(tmp_path: Path) -> None:
+    from devharness.custody.canonical import sha256_file
+    from devharness.custody.dag import ExecutionDAG
+    from devharness.custody.ledger import CustodyLedger
+
+    ws = tmp_path.resolve() / "ws_custody"
+    state_dir = ws / ".devharness-daemon"
+    out_dir = state_dir / "outputs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tbl_path = out_dir / "tbl_bulk_de_test.parquet"
+    pd.DataFrame(
+        {
+            "feature_id": ["G1", "G2"],
+            "effect": [1.25, -0.8],
+            "p_value": [0.01, 0.2],
+            "q_value": [0.02, 0.2],
+        }
+    ).to_parquet(tbl_path, index=False)
+    tbl_sha = sha256_file(tbl_path)
+    rel = ".devharness-daemon/outputs/tbl_bulk_de_test.parquet"
+
+    ledger = CustodyLedger(state_dir / "devharness.sqlite3")
+    ledger.create_session(session_id="s_eval", title="Eval", workspace_mode="public_only")
+    ledger.register_artifact(
+        artifact_id="tbl_1",
+        session_id="s_eval",
+        relative_path=rel,
+        sha256=tbl_sha,
+        fmt="parquet",
+        measurement_class="derived_result",
+        count_1_verified=False,
+        tainted_noncount=False,
+        privacy_class="public",
+        source_lane="tier1_curated",
+        metadata={},
+    )
+    dag = ExecutionDAG(state_dir / "dag")
+    stored_sha = dag.store_file(tbl_path)
+    dag.record(
+        kind="run",
+        payload={"session_id": "s_eval", "table_id": "tbl_1"},
+        object_digests=(stored_sha,),
+    )
+
+    chain_ok, _n_ev, dag_ok, _n_nodes, table_ok = eval_graders._verify_mcp_workspace_custody(
+        ws, table_id="tbl_1", table_sha256=tbl_sha, mcp_table_path=rel
+    )
+    assert chain_ok is True
+    assert dag_ok is True
+    assert table_ok is True
+
+    other_path = out_dir / "other.parquet"
+    other_path.write_bytes(tbl_path.read_bytes())
+    for bad_path in (
+        "",
+        "   ",
+        "[REDACTED_PATH]/tbl_bulk_de_test.parquet",
+        str(tbl_path),
+        ".devharness-daemon/outputs/other.parquet",
+        ".devharness-daemon/outputs/missing.parquet",
+    ):
+        _c, _ne, _d, _nn, bad_ok = eval_graders._verify_mcp_workspace_custody(
+            ws, table_id="tbl_1", table_sha256=tbl_sha, mcp_table_path=bad_path
+        )
+        assert bad_ok is False, f"Expected failure for mcp_table_path={bad_path!r}"
+
+
 def test_evals_not_imported_in_src_and_studio_static_bundled() -> None:
     import shutil
     import subprocess

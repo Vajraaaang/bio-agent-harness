@@ -11,16 +11,21 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from jsonschema import Draft202012Validator  # type: ignore[import-untyped]
 
+from devharness.bio.kernels.registry import list_kernels
 from devharness.custody.canonical import canonical_json_str
+from devharness.interfaces.cli import build_parser
 from devharness.interfaces.cli import main as cli_main
+from devharness.runtime.images import EngineProbe
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def test_cli_init_runtime_probe_verify_and_codex_manifests(capsys: object) -> None:
-    _ = capsys
+def test_cli_init_runtime_probe_verify_and_codex_manifests(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
     help_proc = subprocess.run(
         [sys.executable, "-m", "devharness.interfaces.cli", "--help"],
         capture_output=True,
@@ -32,12 +37,51 @@ def test_cli_init_runtime_probe_verify_and_codex_manifests(capsys: object) -> No
     for cmd_name in ("init", "mcp", "daemon", "approve", "studio", "runtime", "verify"):
         assert cmd_name in help_proc.stdout
 
+    # CLI runtime choices exclude unsupported Apptainer while accepting docker/podman
+    parser = build_parser()
+    for rt_cmd in ("pull", "build", "verify"):
+        assert parser.parse_args(["runtime", rt_cmd, "--engine", "docker"]).engine == "docker"
+        assert parser.parse_args(["runtime", rt_cmd, "--engine", "podman"]).engine == "podman"
+        with pytest.raises(SystemExit) as exc_info:
+            parser.parse_args(["runtime", rt_cmd, "--engine", "apptainer"])
+        assert exc_info.value.code != 0
+
     with tempfile.TemporaryDirectory(prefix="dh_cli_") as tmpdir:
         base = Path(tmpdir).resolve()
         ws = base / "ws"
         assert cli_main(["init", "--workspace", str(ws), "--mode", "public_only"]) == 0
+        capsys.readouterr()
         assert cli_main(["runtime", "probe"]) == 0
+        probe_out = json.loads(capsys.readouterr().out)
+        assert {e["engine"] for e in probe_out["engines"]} == {"docker", "podman"}
         assert cli_main(["verify", "manifest"]) == 0
+        capsys.readouterr()
+
+        # `devharness kernels` ignores apptainer readiness and checks docker/podman only
+        fake_probes = [
+            EngineProbe(
+                engine="docker", binary_path=None, ready=False, rootless=False, detail="absent"
+            ),
+            EngineProbe(
+                engine="podman", binary_path=None, ready=False, rootless=True, detail="absent"
+            ),
+            EngineProbe(
+                engine="apptainer",
+                binary_path="/usr/bin/apptainer",
+                ready=True,
+                rootless=True,
+                detail="apptainer 1.3",
+            ),
+        ]
+        with (
+            patch("devharness.interfaces.cli.probe_engines", return_value=fake_probes),
+            patch("devharness.interfaces.cli.list_kernels", wraps=list_kernels) as mock_lk,
+        ):
+            assert cli_main(["kernels"]) == 0
+            mock_lk.assert_called_once_with(oci_available=False)
+        kernels_out = json.loads(capsys.readouterr().out)
+        assert kernels_out["ok"] is True
+        assert len(kernels_out["kernels"]) == 9
 
         # Daemon CLI reads startup secret strictly from stdin
         cfg_json = canonical_json_str({"mode": "mcp_public", "session_secret": "s" * 32})

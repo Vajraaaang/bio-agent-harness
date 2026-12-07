@@ -1179,12 +1179,18 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 page.get_by_label("Title").fill("PW UI Session")
                 page.get_by_role("button", name="Create Session").click()
                 page.get_by_text("Created session s_pw_ui").wait_for(timeout=10_000)
+                assert page.locator("#plan-params-json").input_value() == "{}"
                 page.get_by_label("Aim ID", exact=True).fill("aim_pw")
                 page.get_by_label("Research Question").fill("UI proposed offline aim?")
                 page.get_by_role("button", name="Propose Aim").click()
                 page.get_by_text("Proposed aim aim_pw in E0").wait_for(timeout=10_000)
+                page.get_by_label("Aim ID", exact=True).fill("aim_unsaved_leak")
+                page.get_by_label("Research Question").fill("Unsaved question leak")
                 page.get_by_label("Active Session").select_option("s_studio")
                 page.get_by_text("aim_1", exact=True).wait_for(timeout=10_000)
+                assert page.locator("#new-aim-id").input_value() == ""
+                assert page.locator("#new-aim-question").input_value() == ""
+                assert page.locator("#plan-params-json").input_value() == "{}"
 
                 # Switch to Volcano & Results tab: 30k-gene volcano <-> table linking + SVG/PDF/PNG
                 page.get_by_role("tab", name="Volcano & Results").click()

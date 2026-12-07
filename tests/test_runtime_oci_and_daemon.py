@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import gzip
 import io
 import json
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1597,3 +1599,193 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
             assert staged == ["a_dup.csv"]
         finally:
             daemon.close()
+
+
+def _mk_supervisor_result(run_id: str) -> ExecutionResult:
+    return ExecutionResult(
+        run_id=run_id,
+        plan_id="plan-p2a",
+        execution_lane="tier1_curated",
+        status="completed",
+        calibration_status="uncalibrated_L1",
+        evidence_tier="L1",
+        execution_receipt_sha256="a" * 64,
+        dag_node_sha256="b" * 64,
+        payload={},
+    )
+
+
+def test_p2_a_supervisor_sse_deterministic_barriers_never_emit_running_after_cancelled() -> None:
+    req = ExecutionRequest(
+        session_id="s1",
+        branch_id="s1:main",
+        execution_lane="tier1_curated",
+        kernel_id="bulk_de",
+        purpose="exploratory",
+    )
+
+    # Barrier 1: cancel() races while worker emits "running" under self._lock ->
+    # cancel() serializes after "running" so SSE order is queued -> running -> cancelled
+    sup1 = JobSupervisor(MagicMock(), max_workers=1)
+    q1 = sup1.subscribe()
+    try:
+        orig_emit_locked = sup1._emit_locked
+        running_entered = threading.Event()
+        cancel_ready = threading.Event()
+        runner_release = threading.Event()
+        cancel_err: list[BaseException] = []
+
+        def _hook_emit_locked(
+            *,
+            job_id: str,
+            session_id: str,
+            status: str,
+            step: str,
+            receipt_sha256: str | None = None,
+        ) -> None:
+            if status == "running":
+                running_entered.set()
+                cancel_ready.wait(timeout=2.0)
+                time.sleep(0.03)
+            orig_emit_locked(
+                job_id=job_id,
+                session_id=session_id,
+                status=status,  # type: ignore[arg-type]
+                step=step,
+                receipt_sha256=receipt_sha256,
+            )
+
+        def _slow_runner(_r: ExecutionRequest) -> ExecutionResult:
+            runner_release.wait(timeout=2.0)
+            return _mk_supervisor_result("run-b1")
+
+        with patch.object(sup1, "_emit_locked", side_effect=_hook_emit_locked):
+            job1 = sup1.submit(req, custom_runner=_slow_runner)
+
+            def _do_cancel() -> None:
+                try:
+                    assert running_entered.wait(timeout=2.0)
+                    cancel_ready.set()
+                    sup1.cancel(job1.job_id)
+                except BaseException as exc:  # pragma: no cover - surfaced below
+                    cancel_err.append(exc)
+
+            t_cancel = threading.Thread(target=_do_cancel)
+            t_cancel.start()
+            t_cancel.join(timeout=3.0)
+            assert not t_cancel.is_alive()
+            assert not cancel_err
+            runner_release.set()
+            sup1.shutdown(wait=True)
+
+        evts1 = []
+        while not q1.empty():
+            ev = q1.get_nowait()
+            if ev.job_id == job1.job_id:
+                evts1.append(ev.status)
+        assert evts1 == ["queued", "running", "cancelled"]
+        assert sup1.status(job1.job_id).status == "cancelled"
+    finally:
+        sup1.unsubscribe(q1)
+        sup1.shutdown(wait=True)
+
+    # Barrier 2: cancel() completes after worker enters _run_slot_worker but before _begin_slot
+    # acquires self._lock -> worker must NEVER emit "running" or a duplicate "cancelled"
+    sup2 = JobSupervisor(MagicMock(), max_workers=1)
+    q2 = sup2.subscribe()
+    try:
+        orig_begin_slot = sup2._begin_slot
+        worker_entered = threading.Event()
+        cancel_finished = threading.Event()
+
+        def _hook_begin_slot(slot: object, kernel_id: str) -> None:
+            worker_entered.set()
+            assert cancel_finished.wait(timeout=2.0)
+            orig_begin_slot(slot, kernel_id)  # type: ignore[arg-type]
+
+        with patch.object(sup2, "_begin_slot", side_effect=_hook_begin_slot):
+            job2 = sup2.submit(req, custom_runner=lambda _r: _mk_supervisor_result("run-b2"))
+            assert worker_entered.wait(timeout=2.0)
+            cancelled2 = sup2.cancel(job2.job_id)
+            assert cancelled2.status == "cancelled"
+            cancel_finished.set()
+            sup2.shutdown(wait=True)
+
+        evts2 = []
+        while not q2.empty():
+            ev = q2.get_nowait()
+            if ev.job_id == job2.job_id:
+                evts2.append(ev.status)
+        assert evts2 == ["queued", "cancelled"]
+        assert sup2.status(job2.job_id).status == "cancelled"
+    finally:
+        sup2.unsubscribe(q2)
+        sup2.shutdown(wait=True)
+
+
+def test_p2_a_supervisor_100_round_cancel_vs_start_stress() -> None:
+    req = ExecutionRequest(
+        session_id="s1",
+        branch_id="s1:main",
+        execution_lane="tier1_curated",
+        kernel_id="bulk_de",
+        purpose="exploratory",
+    )
+    terminal_states = {"completed", "failed", "abstained", "cancelled"}
+    valid_sequences = (
+        ["queued", "cancelled"],
+        ["queued", "running", "cancelled"],
+        ["queued", "running", "completed"],
+    )
+    sup = JobSupervisor(MagicMock(), max_workers=2)
+    q = sup.subscribe()
+    out_of_order = 0
+    terminal_count_errors = 0
+    try:
+        for idx in range(100):
+
+            def _fast_runner(_r: ExecutionRequest, round_idx: int = idx) -> ExecutionResult:
+                if round_idx % 2 == 1:
+                    time.sleep(0.0005)
+                return _mk_supervisor_result(f"run-stress-{round_idx}")
+
+            job = sup.submit(req, custom_runner=_fast_runner)
+            if idx % 2 == 0:
+                sup.cancel(job.job_id)
+            else:
+                canceller = threading.Thread(target=sup.cancel, args=(job.job_id,))
+                canceller.start()
+                canceller.join(timeout=3.0)
+                assert not canceller.is_alive()
+
+            slot = sup._jobs[job.job_id]
+            assert slot.done_event.wait(timeout=3.0)
+            if slot.future is not None:
+                concurrent.futures.wait([slot.future], timeout=3.0)
+
+            statuses: list[str] = []
+            while not q.empty():
+                ev = q.get_nowait()
+                if ev.job_id == job.job_id:
+                    statuses.append(ev.status)
+
+            terminals = [s for s in statuses if s in terminal_states]
+            if len(terminals) != 1:
+                terminal_count_errors += 1
+            if (
+                not statuses
+                or statuses[-1] not in terminal_states
+                or (
+                    "cancelled" in statuses
+                    and "running" in statuses[statuses.index("cancelled") + 1 :]
+                )
+            ):
+                out_of_order += 1
+            assert statuses in valid_sequences, f"round={idx} statuses={statuses}"
+            assert sup.status(job.job_id).status == terminals[0]
+
+        assert out_of_order == 0
+        assert terminal_count_errors == 0
+    finally:
+        sup.unsubscribe(q)
+        sup.shutdown(wait=True)

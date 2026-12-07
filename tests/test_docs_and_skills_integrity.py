@@ -99,12 +99,15 @@ def test_docs_skills_parity_and_v2_accuracy() -> None:
 
     for skill in EXPECTED_SKILLS:
         canonical_bytes = (skill_roots[0] / skill / "SKILL.md").read_bytes()
-        texts_to_audit.append((f"skills/{skill}/SKILL.md", canonical_bytes.decode("utf-8")))
-        for mirror_root in skill_roots[1:]:
-            mirror_file = mirror_root / skill / "SKILL.md"
-            assert mirror_file.exists(), f"Missing mirrored skill: {mirror_file}"
-            assert mirror_file.read_bytes() == canonical_bytes, (
-                f"Skill drift between skills/ and {mirror_file}"
+        canonical_text = canonical_bytes.decode("utf-8")
+        texts_to_audit.append((f"skills/{skill}/SKILL.md", canonical_text))
+        for tree_root in skill_roots:
+            skill_file = tree_root / skill / "SKILL.md"
+            assert skill_file.exists(), f"Missing mirrored skill: {skill_file}"
+            skill_bytes = skill_file.read_bytes()
+            assert skill_bytes == canonical_bytes, f"Skill drift between skills/ and {skill_file}"
+            assert "operator_acknowledged_L1" not in skill_bytes.decode("utf-8"), (
+                f"Uppercase MCP parameter typo 'operator_acknowledged_L1' found in {skill_file}"
             )
 
     for label, content in texts_to_audit:

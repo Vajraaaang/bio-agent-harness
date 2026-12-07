@@ -150,24 +150,131 @@ def _hash_biological_units(units: Sequence[str]) -> list[str]:
     )
 
 
+_CohortProvenance = tuple[str | None, str | None, str | None, str | None, list[str] | None, bool]
+
+
+def _centered_feature_digest(col_vals: np.ndarray, n_obs: int) -> bytes:
+    """Return shift-, scale-, and permutation-invariant SHA-256 digest for one feature vector."""
+    n_zeros = max(0, n_obs - int(col_vals.size))
+    nan_mask = np.isnan(col_vals)
+    n_nan = int(np.count_nonzero(nan_mask))
+    finite_vals = col_vals[~nan_mask]
+    inf_pos = int(np.count_nonzero(np.isposinf(finite_vals)))
+    inf_neg = int(np.count_nonzero(np.isneginf(finite_vals)))
+    if inf_pos or inf_neg:
+        finite_vals = finite_vals[np.isfinite(finite_vals)]
+
+    fh = hashlib.sha256()
+    fh.update(b"feat\0")
+    fh.update(struct.pack("<QQQQ", n_obs, n_nan, inf_neg, inf_pos))
+
+    if finite_vals.size == 0:
+        fh.update(b"C")
+        return fh.digest()
+
+    min_val = float(np.min(finite_vals))
+    if n_zeros > 0 and 0.0 < min_val:
+        min_val = 0.0
+
+    shifted_explicit = finite_vals - min_val
+    pos_explicit = shifted_explicit[shifted_explicit > 0.0]
+    zero_shifted = -min_val if (n_zeros > 0 and min_val < 0.0) else 0.0
+
+    if pos_explicit.size == 0 and zero_shifted <= 0.0:
+        fh.update(b"C")
+        return fh.digest()
+
+    if pos_explicit.size > 0:
+        u_vals, u_counts = np.unique(pos_explicit, return_counts=True)
+    else:
+        u_vals = np.empty(0, dtype=np.float64)
+        u_counts = np.empty(0, dtype=np.int64)
+
+    if zero_shifted > 0.0:
+        idx = int(np.searchsorted(u_vals, zero_shifted))
+        if idx < u_vals.size and float(u_vals[idx]) == zero_shifted:
+            u_counts[idx] += n_zeros
+        else:
+            u_vals = np.insert(u_vals, idx, zero_shifted)
+            u_counts = np.insert(u_counts, idx, n_zeros)
+
+    rounded = np.rint(u_vals)
+    is_int = bool(
+        u_vals.size > 0
+        and float(u_vals[0]) >= 0.5
+        and float(u_vals[-1]) <= 9_007_199_254_740_992.0
+        and np.all(np.abs(u_vals - rounded) <= 1e-9)
+    )
+    if is_int:
+        raw_ints = [int(v) for v in rounded.astype(np.int64).tolist()]
+        raw_cnts = [int(c) for c in u_counts.tolist()]
+        g = math.gcd(*raw_ints)
+        norm_ints = [v // g for v in raw_ints] if g > 1 else raw_ints
+        merged_iv: list[int] = []
+        merged_ic: list[int] = []
+        for v_i, c_i in zip(norm_ints, raw_cnts, strict=True):
+            if merged_iv and merged_iv[-1] == v_i:
+                merged_ic[-1] += c_i
+            else:
+                merged_iv.append(v_i)
+                merged_ic.append(c_i)
+        int_arr = np.asarray(merged_iv, dtype="<i8")
+        cnt_arr = np.asarray(merged_ic, dtype="<i8")
+        fh.update(b"I")
+        fh.update(struct.pack("<Q", int(int_arr.size)))
+        fh.update(int_arr.tobytes())
+        fh.update(cnt_arr.tobytes())
+        return fh.digest()
+
+    max_val = float(u_vals[-1])
+    norm_vals = np.round(u_vals / max_val, 9)
+    keep = norm_vals > 0.0
+    norm_vals = norm_vals[keep]
+    norm_counts = u_counts[keep]
+    if norm_vals.size == 0:
+        fh.update(b"C")
+        return fh.digest()
+    merged_fv: list[float] = []
+    merged_fc: list[int] = []
+    for v_f, c_f in zip(norm_vals.tolist(), norm_counts.tolist(), strict=True):
+        fv = float(v_f)
+        cf = int(c_f)
+        if merged_fv and merged_fv[-1] == fv:
+            merged_fc[-1] += cf
+        else:
+            merged_fv.append(fv)
+            merged_fc.append(cf)
+    flt_arr = np.asarray(merged_fv, dtype="<f8")
+    cnt_arr_f = np.asarray(merged_fc, dtype="<i8")
+    fh.update(b"F")
+    fh.update(struct.pack("<Q", int(flt_arr.size)))
+    fh.update(flt_arr.tobytes())
+    fh.update(cnt_arr_f.tobytes())
+    return fh.digest()
+
+
 def _canonical_csr_blocks_matrix_digests(
     blocks: Iterable[Any],
     obs_names: Sequence[str],
     var_names: Sequence[str],
-) -> tuple[str, str]:
-    """Return (axis+value SHA-256, label/permutation-invariant numeric values SHA-256)."""
+) -> tuple[str, str, str]:
+    """Return (axis+value, values-only, shift/scale/perm-invariant) matrix SHA-256 digests."""
+    n_obs = len(obs_names)
+    n_vars = len(var_names)
     h = hashlib.sha256()
     h.update(b"devharness.matrix.v1\0")
     h.update(canonical_json_bytes([str(x) for x in obs_names]))
     h.update(b"\0")
     h.update(canonical_json_bytes([str(x) for x in var_names]))
     h.update(b"\0")
-    shape_tag = f"{len(obs_names)}x{len(var_names)}\0".encode("ascii")
+    shape_tag = f"{n_obs}x{n_vars}\0".encode("ascii")
     h.update(shape_tag)
     h_counts = hashlib.sha256()
     h_indices = hashlib.sha256()
     h_data = hashlib.sha256()
     row_digests: list[bytes] = []
+    clean_blocks: list[sp.csr_matrix] = []
+    total_rows = 0
     for blk in blocks:
         csr = blk.tocsr().astype(np.float64, copy=True)
         csr.eliminate_zeros()
@@ -179,6 +286,7 @@ def _canonical_csr_blocks_matrix_digests(
             vals = np.where(vals == 0.0, 0.0, vals).astype("<f8", copy=False)
             if np.isnan(vals).any():
                 vals = np.where(np.isnan(vals), np.nan, vals).astype("<f8", copy=False)
+            csr.data = vals.astype(np.float64, copy=False)
         h_counts.update(row_nnz.tobytes())
         h_indices.update(col_idx.tobytes())
         h_data.update(vals.tobytes())
@@ -192,6 +300,8 @@ def _canonical_csr_blocks_matrix_digests(
             rh.update(struct.pack("<I", int(row_vals.size)))
             rh.update(row_vals.astype("<f8", copy=False).tobytes())
             row_digests.append(rh.digest())
+        total_rows += int(csr.shape[0])
+        clean_blocks.append(csr)
     h.update(h_counts.digest())
     h.update(h_indices.digest())
     h.update(h_data.digest())
@@ -201,7 +311,30 @@ def _canonical_csr_blocks_matrix_digests(
     row_digests.sort()
     for rd in row_digests:
         hv.update(rd)
-    return h.hexdigest(), hv.hexdigest()
+
+    n_samples = total_rows if clean_blocks else n_obs
+    if len(clean_blocks) == 1:
+        csc = clean_blocks[0].tocsc()
+    elif len(clean_blocks) > 1:
+        csc = sp.vstack(clean_blocks, format="csc")
+    else:
+        csc = sp.csc_matrix((0, n_vars), dtype=np.float64)
+    n_features = int(csc.shape[1]) if clean_blocks else n_vars
+    csc_indptr = csc.indptr
+    csc_data = np.asarray(csc.data, dtype=np.float64)
+    feature_digests = [
+        _centered_feature_digest(
+            csc_data[int(csc_indptr[f_idx]) : int(csc_indptr[f_idx + 1])], n_samples
+        )
+        for f_idx in range(n_features)
+    ]
+    feature_digests.sort()
+    hc = hashlib.sha256()
+    hc.update(b"devharness.matrix_centered.v1\0")
+    hc.update(f"{n_features}x{n_samples}\0".encode("ascii"))
+    for fd in feature_digests:
+        hc.update(fd)
+    return h.hexdigest(), hv.hexdigest(), hc.hexdigest()
 
 
 def _canonical_metadata_sha256(df: pd.DataFrame) -> str:
@@ -594,16 +727,20 @@ class WorkspaceKernelService:
             gene_ids = df[id_col].astype(str).tolist()
             sample_ids = [str(c) for c in df.columns[1:]]
             mat = np.asarray(df.iloc[:, 1:], dtype=float)
-            input_matrix_sha256, input_matrix_values_sha256 = _canonical_csr_blocks_matrix_digests(
-                [sp.csr_matrix(mat.T)], sample_ids, gene_ids
-            )
+            (
+                input_matrix_sha256,
+                input_matrix_values_sha256,
+                input_matrix_centered_sha256,
+            ) = _canonical_csr_blocks_matrix_digests([sp.csr_matrix(mat.T)], sample_ids, gene_ids)
         else:
             store = ChunkedExpressionStore(expr_path, layer=insp.selected_layer)
             gene_ids = store.var_names
             csr_blocks = list(store.iter_csr_blocks())
-            input_matrix_sha256, input_matrix_values_sha256 = _canonical_csr_blocks_matrix_digests(
-                csr_blocks, store.obs_names, store.var_names
-            )
+            (
+                input_matrix_sha256,
+                input_matrix_values_sha256,
+                input_matrix_centered_sha256,
+            ) = _canonical_csr_blocks_matrix_digests(csr_blocks, store.obs_names, store.var_names)
             blocks = [b.toarray() for b in csr_blocks]
             mat = np.vstack(blocks).T if blocks else np.zeros((len(gene_ids), len(meta_df)))
         ans = check_answerability(
@@ -619,6 +756,7 @@ class WorkspaceKernelService:
         cohort_prov: dict[str, Any] = {
             "input_matrix_sha256": input_matrix_sha256,
             "input_matrix_values_sha256": input_matrix_values_sha256,
+            "input_matrix_centered_sha256": input_matrix_centered_sha256,
             "input_metadata_sha256": _canonical_metadata_sha256(meta_df),
             "biological_unit_hashes": _hash_biological_units(units_bulk),
         }
@@ -710,12 +848,13 @@ class WorkspaceKernelService:
         pb_units = [
             u for u, keep in zip(pb_units_all, pb_mask.tolist(), strict=True) if keep
         ] or pb_units_all
-        pb_mat_sha, pb_mat_val_sha = _canonical_csr_blocks_matrix_digests(
+        pb_mat_sha, pb_mat_val_sha, pb_mat_centered_sha = _canonical_csr_blocks_matrix_digests(
             pb_store.iter_csr_blocks(), pb_store.obs_names, pb_store.var_names
         )
         cohort_prov: dict[str, Any] = {
             "input_matrix_sha256": pb_mat_sha,
             "input_matrix_values_sha256": pb_mat_val_sha,
+            "input_matrix_centered_sha256": pb_mat_centered_sha,
             "input_metadata_sha256": _canonical_metadata_sha256(pb_obs),
             "biological_unit_hashes": _hash_biological_units(pb_units),
         }
@@ -773,12 +912,13 @@ class WorkspaceKernelService:
             sp_units, _ = extract_biological_units(adata.obs, unit_column=kwargs.get("unit_column"))
         except (ValueError, KeyError):
             sp_units = sections
-        sp_mat_sha, sp_mat_val_sha = _canonical_csr_blocks_matrix_digests(
+        sp_mat_sha, sp_mat_val_sha, sp_mat_centered_sha = _canonical_csr_blocks_matrix_digests(
             [mat], [str(x) for x in adata.obs_names], [str(g) for g in adata.var_names]
         )
         cohort_prov: dict[str, Any] = {
             "input_matrix_sha256": sp_mat_sha,
             "input_matrix_values_sha256": sp_mat_val_sha,
+            "input_matrix_centered_sha256": sp_mat_centered_sha,
             "input_metadata_sha256": _canonical_metadata_sha256(adata.obs),
             "biological_unit_hashes": _hash_biological_units(sp_units),
         }
@@ -844,12 +984,13 @@ class WorkspaceKernelService:
         ccc_units, _ = extract_biological_units(
             ccc_store.obs_frame, unit_column=kwargs.get("unit_column")
         )
-        ccc_mat_sha, ccc_mat_val_sha = _canonical_csr_blocks_matrix_digests(
+        ccc_mat_sha, ccc_mat_val_sha, ccc_mat_centered_sha = _canonical_csr_blocks_matrix_digests(
             ccc_store.iter_csr_blocks(), ccc_store.obs_names, ccc_store.var_names
         )
         cohort_prov: dict[str, Any] = {
             "input_matrix_sha256": ccc_mat_sha,
             "input_matrix_values_sha256": ccc_mat_val_sha,
+            "input_matrix_centered_sha256": ccc_mat_centered_sha,
             "input_metadata_sha256": _canonical_metadata_sha256(ccc_store.obs_frame),
             "biological_unit_hashes": _hash_biological_units(ccc_units),
         }
@@ -971,14 +1112,17 @@ class WorkspaceKernelService:
                 if non_num
                 else [str(i) for i in df.index.tolist()]
             )
-        prop_mat_sha, prop_mat_val_sha = _canonical_csr_blocks_matrix_digests(
-            [sp.csr_matrix(mat_prop)],
-            [str(u) for u in prop_units],
-            [str(c) for c in numeric_cols],
+        prop_mat_sha, prop_mat_val_sha, prop_mat_centered_sha = (
+            _canonical_csr_blocks_matrix_digests(
+                [sp.csr_matrix(mat_prop)],
+                [str(u) for u in prop_units],
+                [str(c) for c in numeric_cols],
+            )
         )
         cohort_prov: dict[str, Any] = {
             "input_matrix_sha256": prop_mat_sha,
             "input_matrix_values_sha256": prop_mat_val_sha,
+            "input_matrix_centered_sha256": prop_mat_centered_sha,
             "input_metadata_sha256": _canonical_metadata_sha256(df),
             "biological_unit_hashes": _hash_biological_units(prop_units),
         }
@@ -1484,13 +1628,13 @@ class WorkspaceKernelService:
     @staticmethod
     def _extract_cohort_provenance(
         rec: dict[str, Any], art_meta: dict[str, Any]
-    ) -> tuple[str | None, str | None, str | None, list[str] | None, bool]:
+    ) -> _CohortProvenance:
         mat_rec = str(rec["input_matrix_sha256"]) if rec.get("input_matrix_sha256") else None
         mat_meta = (
             str(art_meta["input_matrix_sha256"]) if art_meta.get("input_matrix_sha256") else None
         )
         if mat_rec and mat_meta and mat_rec != mat_meta:
-            return None, None, None, None, False
+            return None, None, None, None, None, False
         val_rec = (
             str(rec["input_matrix_values_sha256"])
             if rec.get("input_matrix_values_sha256")
@@ -1502,7 +1646,19 @@ class WorkspaceKernelService:
             else None
         )
         if val_rec and val_meta and val_rec != val_meta:
-            return None, None, None, None, False
+            return None, None, None, None, None, False
+        cent_rec = (
+            str(rec["input_matrix_centered_sha256"])
+            if rec.get("input_matrix_centered_sha256")
+            else None
+        )
+        cent_meta = (
+            str(art_meta["input_matrix_centered_sha256"])
+            if art_meta.get("input_matrix_centered_sha256")
+            else None
+        )
+        if cent_rec and cent_meta and cent_rec != cent_meta:
+            return None, None, None, None, None, False
         meta_rec = str(rec["input_metadata_sha256"]) if rec.get("input_metadata_sha256") else None
         meta_meta = (
             str(art_meta["input_metadata_sha256"])
@@ -1510,7 +1666,7 @@ class WorkspaceKernelService:
             else None
         )
         if meta_rec and meta_meta and meta_rec != meta_meta:
-            return None, None, None, None, False
+            return None, None, None, None, None, False
         u_rec_raw = rec.get("biological_unit_hashes")
         u_meta_raw = art_meta.get("biological_unit_hashes")
         u_rec = (
@@ -1520,10 +1676,11 @@ class WorkspaceKernelService:
             sorted({str(x) for x in u_meta_raw if str(x)}) if isinstance(u_meta_raw, list) else None
         )
         if u_rec is not None and u_meta is not None and u_rec != u_meta:
-            return None, None, None, None, False
+            return None, None, None, None, None, False
         return (
             mat_rec or mat_meta,
             val_rec or val_meta,
+            cent_rec or cent_meta,
             meta_rec or meta_meta,
             u_rec if u_rec is not None else u_meta,
             True,
@@ -1626,20 +1783,33 @@ class WorkspaceKernelService:
 
     @staticmethod
     def _compare_cohort_provenance(
-        prim_prov: tuple[str | None, str | None, str | None, list[str] | None, bool],
-        ext_prov: tuple[str | None, str | None, str | None, list[str] | None, bool],
+        prim_prov: _CohortProvenance,
+        ext_prov: _CohortProvenance,
     ) -> tuple[bool, str | None]:
-        prim_mat_sha, prim_val_sha, prim_meta_sha, prim_units, prim_ok = prim_prov
-        ext_mat_sha, ext_val_sha, ext_meta_sha, ext_units, ext_ok = ext_prov
+        prim_mat_sha, prim_val_sha, prim_centered_sha, prim_meta_sha, prim_units, prim_ok = (
+            prim_prov
+        )
+        ext_mat_sha, ext_val_sha, ext_centered_sha, ext_meta_sha, ext_units, ext_ok = ext_prov
         if not prim_ok or not ext_ok:
             return False, "L3_cohort_provenance_mismatch"
         if not prim_units or not ext_units:
             return False, "L3_external_cohort_requires_biological_unit_provenance"
         if not set(prim_units).isdisjoint(set(ext_units)):
             return False, "L3_external_cohort_must_have_disjoint_biological_units"
-        if not prim_mat_sha or not ext_mat_sha or not prim_val_sha or not ext_val_sha:
+        if (
+            not prim_mat_sha
+            or not ext_mat_sha
+            or not prim_val_sha
+            or not ext_val_sha
+            or not prim_centered_sha
+            or not ext_centered_sha
+        ):
             return False, "L3_external_cohort_requires_input_matrix_digest"
-        if prim_mat_sha == ext_mat_sha or prim_val_sha == ext_val_sha:
+        if (
+            prim_mat_sha == ext_mat_sha
+            or prim_val_sha == ext_val_sha
+            or prim_centered_sha == ext_centered_sha
+        ):
             return False, "L3_external_cohort_must_use_independent_expression_input"
         if not prim_meta_sha or not ext_meta_sha:
             return False, "L3_external_cohort_requires_input_metadata_digest"
@@ -1655,7 +1825,7 @@ class WorkspaceKernelService:
         rec: dict[str, Any],
         primary_run_id: str,
         frozen_events: Sequence[Any],
-        prim_prov: tuple[str | None, str | None, str | None, list[str] | None, bool],
+        prim_prov: _CohortProvenance,
         prim_fps: set[str],
         ext_meta: dict[str, Any],
     ) -> tuple[bool, str | None, str | None]:

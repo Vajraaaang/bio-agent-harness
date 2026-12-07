@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [v2-clean-slate, main]
 
+permissions:
+  contents: read
+
 jobs:
   studio-web:
     runs-on: ubuntu-latest
@@ -30,6 +33,7 @@ jobs:
           static = Path('src/devharness/interfaces/studio_static')
           html = (static / 'index.html').read_text(encoding='utf-8')
           assets = re.findall(r'(?:src|href)=\"(/assets/[^\"]+)\"', html)
+          assert assets, 'No initial shell /assets/ references found in index.html'
           gz_total = sum(len(gzip.compress((static / a.lstrip('/')).read_bytes())) for a in assets)
           print(f'Studio initial shell gzipped bytes: {gz_total}')
           assert gz_total < 350 * 1024
@@ -66,12 +70,12 @@ jobs:
       - name: Run Tier 1 pytest (0 unexpected skips)
         run: |
           uv run pytest -m "not oci and not browser" -W error::RuntimeWarning --junitxml=/tmp/tier1-junit.xml -q
-          python3 -c "import xml.etree.ElementTree as ET; r = ET.parse('/tmp/tier1-junit.xml').getroot(); s = sum(int(ts.attrib.get('skipped', 0)) for ts in r.iter('testsuite')); assert s == 0, f'Unexpected skips: {s}'"
+          python3 -c "import xml.etree.ElementTree as ET; r = ET.parse('/tmp/tier1-junit.xml').getroot(); suites = list(r.iter('testsuite')); total_tests = sum(int(ts.attrib.get('tests', 0)) for ts in suites); skipped = sum(int(ts.attrib.get('skipped', 0)) for ts in suites); assert total_tests > 0, f'No tests executed: {total_tests}'; assert skipped == 0, f'Unexpected skips: {skipped}'"
       - name: Install Chromium & run Studio Playwright browser E2E
         run: |
           uv run playwright install chromium
           uv run pytest -m browser -W error::RuntimeWarning --junitxml=/tmp/browser-junit.xml -q
-          python3 -c "import xml.etree.ElementTree as ET; r = ET.parse('/tmp/browser-junit.xml').getroot(); s = sum(int(ts.attrib.get('skipped', 0)) for ts in r.iter('testsuite')); assert s == 0, f'Unexpected skips: {s}'"
+          python3 -c "import xml.etree.ElementTree as ET; r = ET.parse('/tmp/browser-junit.xml').getroot(); suites = list(r.iter('testsuite')); total_tests = sum(int(ts.attrib.get('tests', 0)) for ts in suites); skipped = sum(int(ts.attrib.get('skipped', 0)) for ts in suites); assert total_tests > 0, f'No tests executed: {total_tests}'; assert skipped == 0, f'Unexpected skips: {skipped}'"
       - name: Run independent evals suite
         run: |
           uv run python -c "

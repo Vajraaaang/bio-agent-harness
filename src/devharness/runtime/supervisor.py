@@ -82,7 +82,7 @@ class JobSupervisor:
             if q in self._subscribers:
                 self._subscribers.remove(q)
 
-    def _emit(
+    def _emit_locked(
         self,
         *,
         job_id: str,
@@ -91,6 +91,7 @@ class JobSupervisor:
         step: str,
         receipt_sha256: str | None = None,
     ) -> None:
+        """Enqueue an SSE event while holding self._lock for strict causal ordering."""
         evt = SupervisorEvent(
             event_id=f"evt-{uuid.uuid4().hex[:12]}",
             job_id=job_id,
@@ -100,9 +101,7 @@ class JobSupervisor:
             receipt_sha256=receipt_sha256,
             timestamp=utc_now_iso(),
         )
-        with self._lock:
-            subs = list(self._subscribers)
-        for q in subs:
+        for q in self._subscribers:
             try:
                 q.put_nowait(evt)
             except queue.Full:
@@ -135,23 +134,67 @@ class JobSupervisor:
             return True
         return False
 
-    def _emit_terminal_and_signal(
-        self,
-        slot: _JobSlot,
-        *,
-        status: JobStatus,
-        receipt_sha256: str | None = None,
-    ) -> None:
+    def _begin_slot(self, slot: _JobSlot, kernel_id: str) -> None:
+        cancelled_before_start = False
+        signal_done = False
         try:
-            self._emit(
-                job_id=slot.job_id,
-                session_id=slot.session_id,
-                status=status,
-                step=status,
-                receipt_sha256=receipt_sha256,
-            )
+            with self._lock:
+                if slot.cancel_event.is_set() or slot.status != "queued" or slot.terminal_emitted:
+                    cancelled_before_start = True
+                    if self._mark_cancelled_locked(slot):
+                        signal_done = True
+                        self._emit_locked(
+                            job_id=slot.job_id,
+                            session_id=slot.session_id,
+                            status="cancelled",
+                            step="cancelled",
+                        )
+                else:
+                    slot.status = "running"
+                    slot.tasks = [{"step": kernel_id, "status": "running"}]
+                    self._emit_locked(
+                        job_id=slot.job_id,
+                        session_id=slot.session_id,
+                        status="running",
+                        step="running",
+                    )
         finally:
-            slot.done_event.set()
+            if signal_done:
+                slot.done_event.set()
+        if cancelled_before_start:
+            raise RuntimeError("Job cancelled before start")
+
+    def _finish_slot(self, slot: _JobSlot, kernel_id: str, res: ExecutionResult) -> None:
+        signal_done = False
+        try:
+            with self._lock:
+                if slot.cancel_event.is_set() or slot.status == "cancelled":
+                    if self._mark_cancelled_locked(slot):
+                        signal_done = True
+                        self._emit_locked(
+                            job_id=slot.job_id,
+                            session_id=slot.session_id,
+                            status="cancelled",
+                            step="cancelled",
+                        )
+                elif slot.status in {"queued", "running"}:
+                    slot.result = res
+                    slot.status = res.status
+                    slot.error = res.error
+                    slot.tasks = [{"step": kernel_id, "status": slot.status}]
+                    if not slot.terminal_emitted:
+                        slot.terminal_emitted = True
+                        signal_done = True
+                        self._emit_locked(
+                            job_id=slot.job_id,
+                            session_id=slot.session_id,
+                            status=slot.status,
+                            step=slot.status,
+                            receipt_sha256=res.execution_receipt_sha256,
+                        )
+        finally:
+            if signal_done:
+                slot.done_event.set()
 
     def _run_slot_worker(
         self,
@@ -159,25 +202,7 @@ class JobSupervisor:
         request: ExecutionRequest,
         custom_runner: Callable[[ExecutionRequest], ExecutionResult] | None,
     ) -> ExecutionResult:
-        cancelled_before_start = False
-        emit_cancelled = False
-        with self._lock:
-            if slot.cancel_event.is_set() or slot.status == "cancelled":
-                cancelled_before_start = True
-                emit_cancelled = self._mark_cancelled_locked(slot)
-            else:
-                slot.status = "running"
-                slot.tasks = [{"step": request.kernel_id, "status": "running"}]
-        if cancelled_before_start:
-            if emit_cancelled:
-                self._emit_terminal_and_signal(slot, status="cancelled")
-            raise RuntimeError("Job cancelled before start")
-        self._emit(
-            job_id=slot.job_id,
-            session_id=slot.session_id,
-            status="running",
-            step="running",
-        )
+        self._begin_slot(slot, request.kernel_id)
         if custom_runner is not None:
             res = custom_runner(request)
         elif request.execution_lane == "tier1_curated":
@@ -190,27 +215,7 @@ class JobSupervisor:
                 ),
                 cancel_event=slot.cancel_event,
             )
-        emit_status: JobStatus | None = None
-        emit_receipt: str | None = None
-        with self._lock:
-            if slot.cancel_event.is_set() or slot.status == "cancelled":
-                if self._mark_cancelled_locked(slot):
-                    emit_status = "cancelled"
-            elif slot.status in {"queued", "running"}:
-                slot.result = res
-                slot.status = res.status
-                slot.error = res.error
-                slot.tasks = [{"step": request.kernel_id, "status": slot.status}]
-                if not slot.terminal_emitted:
-                    slot.terminal_emitted = True
-                    emit_status = slot.status
-                    emit_receipt = res.execution_receipt_sha256
-        if emit_status is not None:
-            self._emit_terminal_and_signal(
-                slot,
-                status=emit_status,
-                receipt_sha256=emit_receipt,
-            )
+        self._finish_slot(slot, request.kernel_id, res)
         return res
 
     def _on_future_done(self, slot: _JobSlot, fut: Future[ExecutionResult]) -> None:
@@ -219,17 +224,25 @@ class JobSupervisor:
         exc = fut.exception()
         if exc is None:
             return
-        emit_status: JobStatus | None = None
-        with self._lock:
-            if slot.status in {"queued", "running"}:
-                slot.status = "cancelled" if slot.cancel_event.is_set() else "failed"
-                slot.error = str(exc)
-                slot.tasks = [{"step": slot.kernel_id, "status": slot.status}]
-            if not slot.terminal_emitted:
-                slot.terminal_emitted = True
-                emit_status = slot.status
-        if emit_status is not None:
-            self._emit_terminal_and_signal(slot, status=emit_status)
+        signal_done = False
+        try:
+            with self._lock:
+                if slot.status in {"queued", "running"}:
+                    slot.status = "cancelled" if slot.cancel_event.is_set() else "failed"
+                    slot.error = str(exc)
+                    slot.tasks = [{"step": slot.kernel_id, "status": slot.status}]
+                if not slot.terminal_emitted:
+                    slot.terminal_emitted = True
+                    signal_done = True
+                    self._emit_locked(
+                        job_id=slot.job_id,
+                        session_id=slot.session_id,
+                        status=slot.status,
+                        step=slot.status,
+                    )
+        finally:
+            if signal_done:
+                slot.done_event.set()
 
     def submit(
         self,
@@ -249,12 +262,12 @@ class JobSupervisor:
         )
         with self._lock:
             self._jobs[job_id] = slot
-        self._emit(
-            job_id=slot.job_id,
-            session_id=slot.session_id,
-            status="queued",
-            step="queued",
-        )
+            self._emit_locked(
+                job_id=slot.job_id,
+                session_id=slot.session_id,
+                status="queued",
+                step="queued",
+            )
         fut = self._pool.submit(self._run_slot_worker, slot, request, custom_runner)
         cancel_immediately = False
         with self._lock:
@@ -290,11 +303,21 @@ class JobSupervisor:
             fut.cancel()
         for binary, cid in containers:
             self._kill_container_safe(binary, cid)
-        with self._lock:
-            emit_cancelled = self._mark_cancelled_locked(slot)
-            snap = self._snapshot_locked(slot)
-        if emit_cancelled:
-            self._emit_terminal_and_signal(slot, status="cancelled")
+        signal_done = False
+        try:
+            with self._lock:
+                if self._mark_cancelled_locked(slot):
+                    signal_done = True
+                    self._emit_locked(
+                        job_id=slot.job_id,
+                        session_id=slot.session_id,
+                        status="cancelled",
+                        step="cancelled",
+                    )
+                snap = self._snapshot_locked(slot)
+        finally:
+            if signal_done:
+                slot.done_event.set()
         return snap
 
     def _snapshot_locked(self, slot: _JobSlot) -> JobRecord:

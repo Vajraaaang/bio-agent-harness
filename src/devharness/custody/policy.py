@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import sqlite3
 import stat
@@ -114,6 +115,35 @@ def init_workspace_policy(
     return policy
 
 
+_LEDGER_SIDECARS = (
+    "devharness.sqlite3-wal",
+    "devharness.sqlite3-shm",
+    "devharness.sqlite3-journal",
+)
+
+
+def _validate_ledger_sidecars(dir_fd: int) -> None:
+    for sidecar in _LEDGER_SIDECARS:
+        try:
+            sc_info = os.stat(sidecar, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise WorkspacePolicyError(
+                f"Ledger SQLite sidecar cannot be verified safely: {exc}"
+            ) from exc
+        if stat.S_ISLNK(sc_info.st_mode):
+            raise WorkspacePolicyError("Ledger SQLite sidecar path cannot be a symlink")
+        if (
+            not stat.S_ISREG(sc_info.st_mode)
+            or sc_info.st_uid != os.getuid()
+            or sc_info.st_nlink != 1
+        ):
+            raise WorkspacePolicyError(
+                "Ledger SQLite sidecar must be an owner-only regular file with nlink=1"
+            )
+
+
 def _validate_ledger_db_path(root: Path) -> Path | None:
     daemon_dir = root / ".devharness-daemon"
     db_path = daemon_dir / "devharness.sqlite3"
@@ -133,6 +163,7 @@ def _validate_ledger_db_path(root: Path) -> Path | None:
             dir_info = os.fstat(dir_fd)
             if dir_info.st_uid != os.getuid() or not stat.S_ISDIR(dir_info.st_mode):
                 raise WorkspacePolicyError("Custody state directory must be owner-controlled")
+            _validate_ledger_sidecars(dir_fd)
             try:
                 db_fd = os.open("devharness.sqlite3", FILE_FLAGS | os.O_RDONLY, dir_fd=dir_fd)
             except FileNotFoundError:
@@ -155,15 +186,6 @@ def _validate_ledger_db_path(root: Path) -> Path | None:
                     return None
             finally:
                 os.close(db_fd)
-            for sidecar in ("devharness.sqlite3-wal", "devharness.sqlite3-shm"):
-                try:
-                    sc_info = os.stat(sidecar, dir_fd=dir_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                if stat.S_ISLNK(sc_info.st_mode):
-                    raise WorkspacePolicyError("Ledger SQLite sidecar path cannot be a symlink")
-                if not stat.S_ISREG(sc_info.st_mode) or sc_info.st_uid != os.getuid():
-                    raise WorkspacePolicyError("Ledger SQLite sidecar must be an owner file")
             return db_path
         finally:
             os.close(dir_fd)
@@ -220,7 +242,7 @@ def load_workspace_policy(workspace: Path) -> WorkspacePolicy:
     """Load and verify the workspace policy manifest; fail closed if absent or altered."""
     root = canonical_workspace_path(workspace)
     policy_path = root / POLICY_FILENAME
-    if not policy_path.exists():
+    if not policy_path.exists() and not policy_path.is_symlink():
         raise WorkspacePolicyError(
             "Workspace policy missing; run 'devharness init --mode public_only|private_offline'"
         )
@@ -229,7 +251,18 @@ def load_workspace_policy(workspace: Path) -> WorkspacePolicy:
         dir_info = os.fstat(parent_fd)
         if dir_info.st_uid != os.getuid() or (stat.S_IMODE(dir_info.st_mode) & 0o022) != 0:
             raise WorkspacePolicyError("Workspace directory must be owner-controlled")
-        fd = os.open(POLICY_FILENAME, FILE_FLAGS | os.O_RDONLY, dir_fd=parent_fd)
+        try:
+            fd = os.open(POLICY_FILENAME, FILE_FLAGS | os.O_RDONLY, dir_fd=parent_fd)
+        except FileNotFoundError as exc:
+            raise WorkspacePolicyError(
+                "Workspace policy missing; run 'devharness init --mode public_only|private_offline'"
+            ) from exc
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise WorkspacePolicyError("Workspace policy file cannot be a symlink") from exc
+            raise WorkspacePolicyError(
+                f"Workspace policy file cannot be opened safely: {exc}"
+            ) from exc
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(fd)
             if (
