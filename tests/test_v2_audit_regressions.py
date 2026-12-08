@@ -626,7 +626,7 @@ def test_p0_6_p0_7_countsplit_duplicates_and_default_misspecification() -> None:
 
 def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
     tools_json_size = len(json.dumps([t.model_dump(mode="json") for t in TOOLS]).encode("utf-8"))
-    assert len(TOOLS) == 17 and tools_json_size <= MAX_TOOLS_LIST_BYTES
+    assert len(TOOLS) == 18 and tools_json_size <= MAX_TOOLS_LIST_BYTES
     assert not any(attr.startswith("_handle_") for attr in dir(DevHarnessMcpController))
 
     with tempfile.TemporaryDirectory(prefix="dh_p1_") as tmpdir:

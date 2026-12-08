@@ -2346,9 +2346,12 @@ def test_stage2_p1_2_private_downgrade_and_all_ledger_tables_verified() -> None:
             with pytest.raises(sqlite3.DatabaseError, match="append-only ledger"):
                 with conn:
                     conn.execute("DELETE FROM private_identifiers")
+            with pytest.raises(sqlite3.DatabaseError, match="branches immutable"):
+                with conn:
+                    conn.execute("UPDATE branches SET title = 'tampered'")
             with pytest.raises(sqlite3.DatabaseError, match="append-only ledger"):
                 with conn:
-                    conn.execute("UPDATE branches SET status = 'retired'")
+                    conn.execute("DELETE FROM branches")
             with pytest.raises(sqlite3.DatabaseError, match="immutable"):
                 with conn:
                     conn.execute("UPDATE sessions SET revision = 1 WHERE session_id = 's_priv'")
@@ -2437,22 +2440,20 @@ def test_stage2_p1_2_unverified_tables_and_unchained_mutations_caught() -> None:
         with pytest.raises(ValueError, match="Session revision"):
             ledger.verify_chain()
 
-    # 3. Offline UPDATE branches SET status='retired' fails verify_chain()
+    # 3. Unchained UPDATE branches SET status='retired' fails verify_chain() and
+    #    re-activating a retired branch is blocked by branches_monotonic_status trigger
     with tempfile.TemporaryDirectory(prefix="dh_p12_br_") as tmpdir:
         db = Path(tmpdir).resolve() / "br.sqlite3"
         ledger = _seed_chained_custody_db(db)
         conn = sqlite3.connect(db)
         try:
-            trig = str(
-                conn.execute(
-                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
-                    "AND name='branches_no_update'"
-                ).fetchone()[0]
-            )
             with conn:
-                conn.execute("DROP TRIGGER branches_no_update")
                 conn.execute("UPDATE branches SET status = 'retired' WHERE branch_id = 's1:main'")
-                conn.execute(trig)
+            with pytest.raises(sqlite3.DatabaseError, match="branches immutable"):
+                with conn:
+                    conn.execute(
+                        "UPDATE branches SET status = 'active' WHERE branch_id = 's1:main'"
+                    )
         finally:
             conn.close()
         with pytest.raises(ValueError, match="Branch disagrees with chained events"):

@@ -1,8 +1,11 @@
 import type {
   AimRecord,
+  ArtifactTextPayload,
   EmbeddingPayload,
   HealthStatus,
-  ResultRow,
+  PlotlySpecPayload,
+  ResultTableResponse,
+  RunCodePayload,
   RunReceiptDetail,
   SessionDetail,
   SessionReportPayload,
@@ -82,8 +85,30 @@ export function getFigureUrl(
   return download ? `${base}?download=1` : base;
 }
 
+export function getFigurePlotlyUrl(
+  sessionId: string,
+  artifactId: string,
+  theme: "light" | "dark" = "light",
+): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/figures/${encodeURIComponent(artifactId)}/plotly?theme=${theme}`;
+}
+
+export function getTableCsvUrl(sessionId: string, artifactId: string): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/table/${encodeURIComponent(artifactId)}?format=csv`;
+}
+
 export function getPackageDownloadUrl(sessionId: string): string {
   return `/api/sessions/${encodeURIComponent(sessionId)}/package.zip`;
+}
+
+export async function fetchPlotlySpec(
+  sessionId: string,
+  artifactId: string,
+  theme: "light" | "dark" = "light",
+): Promise<PlotlySpecPayload> {
+  return jsonFetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/figures/${encodeURIComponent(artifactId)}/plotly-spec?theme=${theme}`,
+  );
 }
 
 export async function fetchRunReceipt(
@@ -92,6 +117,24 @@ export async function fetchRunReceipt(
 ): Promise<RunReceiptDetail> {
   return jsonFetch(
     `/api/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}`,
+  );
+}
+
+export async function fetchRunCode(
+  sessionId: string,
+  runId: string,
+): Promise<RunCodePayload> {
+  return jsonFetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/runs/${encodeURIComponent(runId)}/code`,
+  );
+}
+
+export async function fetchArtifactText(
+  sessionId: string,
+  artifactId: string,
+): Promise<ArtifactTextPayload> {
+  return jsonFetch(
+    `/api/sessions/${encodeURIComponent(sessionId)}/artifacts/${encodeURIComponent(artifactId)}/text`,
   );
 }
 
@@ -159,7 +202,7 @@ export async function fetchResultTable(
   sessionId: string,
   artifactId: string,
   opts: { limit?: number; offset?: number; search?: string; orderBy?: string; desc?: boolean } = {},
-): Promise<{ total_rows: number; matched_rows?: number; rows: ResultRow[] }> {
+): Promise<ResultTableResponse> {
   const qs = new URLSearchParams();
   qs.set("limit", String(opts.limit ?? 100));
   qs.set("offset", String(opts.offset ?? 0));
@@ -184,9 +227,14 @@ export async function fetchEmbeddingPayload(
   sessionId: string,
   artifactId: string,
   limit = 100_000,
+  opts?: { colorCol?: string; obsmKey?: string },
 ): Promise<EmbeddingPayload> {
+  const qs = new URLSearchParams();
+  qs.set("limit", String(limit));
+  if (opts?.colorCol) qs.set("color_col", opts.colorCol);
+  if (opts?.obsmKey) qs.set("obsm_key", opts.obsmKey);
   return jsonFetch(
-    `/api/sessions/${encodeURIComponent(sessionId)}/embedding/${encodeURIComponent(artifactId)}?limit=${limit}`,
+    `/api/sessions/${encodeURIComponent(sessionId)}/embedding/${encodeURIComponent(artifactId)}?${qs.toString()}`,
   );
 }
 

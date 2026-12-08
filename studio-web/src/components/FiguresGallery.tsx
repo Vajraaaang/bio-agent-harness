@@ -1,24 +1,42 @@
-import { getFigureUrl } from "../api";
+import { useMemo, useState } from "react";
 import type { ReportFigureCard } from "../types";
-import { shortSha } from "./format";
+import PlotlyFigureCard from "./PlotlyFigureCard";
 
 interface Props {
   sessionId: string;
   figures: ReportFigureCard[];
   readOnly: boolean;
+  resolvedTheme: "light" | "dark";
   resultArtifactId: string;
   onExport: (fmt: "svg" | "pdf" | "png") => Promise<void>;
   exportMessage: string | null;
+  onOpenTableInFindings?: (artifactId: string) => void;
 }
 
 export default function FiguresGallery({
   sessionId,
   figures,
   readOnly,
+  resolvedTheme,
   resultArtifactId,
   onExport,
   exportMessage,
+  onOpenTableInFindings,
 }: Props) {
+  const [filterText, setFilterText] = useState("");
+  const [fullWidth, setFullWidth] = useState(false);
+
+  const filtered = useMemo(() => {
+    const q = filterText.trim().toLowerCase();
+    if (!q) return figures;
+    return figures.filter(
+      (fig) =>
+        fig.title.toLowerCase().includes(q) ||
+        (fig.caption ?? "").toLowerCase().includes(q) ||
+        fig.chart_type.toLowerCase().includes(q),
+    );
+  }, [figures, filterText]);
+
   return (
     <div className="space-y-4">
       {!readOnly && (
@@ -57,55 +75,72 @@ export default function FiguresGallery({
         </div>
       )}
 
+      {figures.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            {figures.length >= 2 && (
+              <>
+                <label htmlFor="figures-filter" className="sr-only">
+                  Filter figures
+                </label>
+                <input
+                  id="figures-filter"
+                  type="search"
+                  value={filterText}
+                  onChange={(e) => setFilterText(e.target.value)}
+                  placeholder={`Filter ${figures.length} figures...`}
+                  className="studio-input w-56 text-xs"
+                />
+              </>
+            )}
+            <span className="text-xs text-[var(--muted)]">
+              {filterText.trim()
+                ? `Showing ${filtered.length} of ${figures.length} figures`
+                : `${figures.length} verified ${figures.length === 1 ? "figure" : "figures"}`}
+            </span>
+          </div>
+
+          {figures.length >= 2 && (
+            <div className="flex items-center gap-1.5 text-xs">
+              <button
+                type="button"
+                aria-pressed={!fullWidth}
+                onClick={() => setFullWidth(false)}
+                className={`studio-btn px-2.5 py-1 text-[11px] ${!fullWidth ? "border-[var(--accent)] font-semibold" : ""}`}
+              >
+                2-column grid
+              </button>
+              <button
+                type="button"
+                aria-pressed={fullWidth}
+                onClick={() => setFullWidth(true)}
+                className={`studio-btn px-2.5 py-1 text-[11px] ${fullWidth ? "border-[var(--accent)] font-semibold" : ""}`}
+              >
+                Full width
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       {figures.length === 0 ? (
         <div className="studio-card p-6 text-center text-sm text-[var(--muted)]">
           No figure artifacts registered in this session yet.
         </div>
+      ) : filtered.length === 0 ? (
+        <div className="studio-card p-6 text-center text-sm text-[var(--muted)]">
+          No figures match “{filterText}”.
+        </div>
       ) : (
-        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-          {figures.map((fig) => (
-            <figure key={fig.artifact_id} className="studio-card space-y-3 p-4">
-              <figcaption className="flex flex-wrap items-start justify-between gap-2">
-                <div>
-                  <h2 className="text-sm font-semibold text-[var(--ink)]">{fig.title}</h2>
-                  <p className="mt-0.5 font-mono text-xs text-[var(--muted)]">
-                    {fig.chart_type} · {fig.format.toUpperCase()} · universe={fig.universe ?? "—"} ·
-                    unit={fig.unit ?? "—"}
-                    {fig.evidence_level ? ` · ${fig.evidence_level}` : ""}
-                  </p>
-                </div>
-                <a
-                  href={getFigureUrl(sessionId, fig.artifact_id, true)}
-                  download
-                  className="studio-btn"
-                >
-                  Download
-                </a>
-              </figcaption>
-
-              {fig.format === "png" || fig.format === "svg" ? (
-                <div className="overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--paper)]">
-                  <img
-                    src={getFigureUrl(sessionId, fig.artifact_id)}
-                    alt={fig.title}
-                    loading="lazy"
-                    className="mx-auto max-h-96 w-full object-contain"
-                  />
-                </div>
-              ) : (
-                <div className="studio-raised p-4 text-xs text-[var(--muted)]">
-                  Deterministic PDF figure ready for download ({fig.plot_id}).
-                </div>
-              )}
-
-              <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-[var(--muted)]">
-                <span>artifact: {fig.artifact_id}</span>
-                <span>sha256: {shortSha(fig.figure_sha256, 16)}</span>
-                {fig.provenance_sha256 && (
-                  <span>provenance: {shortSha(fig.provenance_sha256, 16)}</span>
-                )}
-              </div>
-            </figure>
+        <div className={`grid grid-cols-1 gap-4 ${fullWidth ? "" : "xl:grid-cols-2"}`}>
+          {filtered.map((fig) => (
+            <PlotlyFigureCard
+              key={fig.artifact_id}
+              sessionId={sessionId}
+              figure={fig}
+              resolvedTheme={resolvedTheme}
+              onOpenTableInFindings={onOpenTableInFindings}
+            />
           ))}
         </div>
       )}

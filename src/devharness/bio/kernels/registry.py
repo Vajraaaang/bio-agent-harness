@@ -107,6 +107,36 @@ class PathwayULMParams(BaseModel):
     min_set_size: int = Field(default=3, ge=1, description="Minimum genes per regulon")
 
 
+class DatasetTransformParams(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    operation: Literal["qc_filter", "merge_cohorts", "normalize_log1p"] = Field(
+        description="Declarative dataset transformation operation"
+    )
+    min_genes: int | None = Field(default=None, ge=0, description="Min nonzero genes per obs")
+    max_genes: int | None = Field(default=None, ge=1, description="Max nonzero genes per obs")
+    min_counts: float | None = Field(default=None, ge=0.0, description="Min total counts per obs")
+    max_counts: float | None = Field(default=None, gt=0.0, description="Max total counts per obs")
+    max_pct_mito: float | None = Field(default=None, gt=0.0, le=100.0, description="Max mito %")
+    obs_in: dict[str, list[str]] | None = Field(default=None, description="Obs allowlist filter")
+    obs_not_in: dict[str, list[str]] | None = Field(default=None, description="Obs denylist filter")
+    min_cells_per_gene: int | None = Field(default=None, ge=1, description="Min cells per gene")
+    min_gene_counts: float | None = Field(default=None, ge=0.0, description="Min counts per gene")
+    group_column: str | None = Field(default=None, description="Summary grouping obs column")
+    cohort_labels: list[str] | None = Field(default=None, description="Cohort labels for merge")
+    cohort_column: str = Field(default="cohort", description="Obs column storing cohort label")
+    gene_id_column: str | None = Field(default=None, description="Stable var gene ID column")
+    target_sum: float = Field(default=10_000.0, gt=0.0, description="Target sum for normalize")
+
+
+class PseudobulkAggregateParams(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+    condition_column: str = Field(default="condition", description="Metadata condition column")
+    unit_column: str | None = Field(default=None, description="Donor / biological unit column")
+    cell_type_column: str | None = Field(default=None, description="Cell type annotation column")
+    target_cell_type: str | None = Field(default=None, description="Optional cell type subset")
+    min_cells_per_donor: int = Field(default=5, ge=1, description="Minimum cells per donor")
+
+
 @dataclass(frozen=True)
 class KernelSpec:
     """Single source of truth for kernel metadata, ports, parameters, and execution capability."""
@@ -333,6 +363,58 @@ _KERNELS: tuple[KernelSpec, ...] = (
         ),
         output_ports=("ulm_table",),
         parameter_model=PathwayULMParams,
+        supported_backends=("local_python",),
+        supports_confirmatory=False,
+    ),
+    KernelSpec(
+        kernel_id="dataset_transform",
+        title="Count-Ancestry-Preserving Dataset Transform (QC Filter / Merge / Normalize)",
+        assay="bulk_or_scrna",
+        design_regime="dataset_transformation",
+        input_ports=(
+            PortSpec(
+                name="expression",
+                required=False,
+                formats=("h5ad", "zarr", "mtx", "csv", "tsv", "parquet"),
+                measurement_classes=(
+                    "raw_integer_counts",
+                    "length_scaled_expected_counts",
+                    "ambient_adjusted_counts",
+                    "continuous_normalized",
+                ),
+                description="Primary input expression artifact_id or path",
+            ),
+            PortSpec(
+                name="expressions",
+                required=False,
+                formats=("h5ad", "zarr"),
+                measurement_classes=(
+                    "raw_integer_counts",
+                    "continuous_normalized",
+                ),
+                description="List of input expression artifact_ids or paths for merge_cohorts",
+            ),
+        ),
+        output_ports=("transformed_dataset", "transform_summary"),
+        parameter_model=DatasetTransformParams,
+        supported_backends=("local_python",),
+        supports_confirmatory=False,
+    ),
+    KernelSpec(
+        kernel_id="pseudobulk_aggregate",
+        title="Count-Preserving Single-Cell Donor Pseudobulk Aggregation",
+        assay="scrna_seq",
+        design_regime="pseudobulk_aggregation",
+        input_ports=(
+            PortSpec(
+                name="expression",
+                formats=("h5ad", "zarr", "mtx"),
+                measurement_classes=("raw_integer_counts",),
+                description="Raw integer single-cell count artifact_id or path",
+            ),
+        ),
+        output_ports=("pseudobulk_counts", "pseudobulk_metadata", "cell_counts_table"),
+        parameter_model=PseudobulkAggregateParams,
         supported_backends=("local_python",),
         supports_confirmatory=False,
     ),

@@ -53,7 +53,7 @@ def test_docs_skills_parity_and_v2_accuracy() -> None:
         finally:
             ctrl.close()
 
-    assert len(tool_names) == 17
+    assert len(tool_names) == 18
 
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     for name in tool_names:

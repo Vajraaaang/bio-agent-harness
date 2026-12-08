@@ -56,23 +56,25 @@ uv run devharness studio --workspace "$priv_workspace"
 
 - **4-Class `COUNT-1` Measurement Ancestry (`bio/measurement.py`)** — Audits matrix lineage back to raw nonnegative integer counts (`raw_integer_counts`, `length_scaled_expected_counts` with `effective_lengths`, `ambient_adjusted_counts`, `continuous_normalized`), auto-discovers H5AD `layers/counts` and Zarr/MatrixMarket/chunked CSV/Parquet inputs, and refuses relabeled transformed descendants.
 - **Design Rank & Biological-Unit Gates (`bio/design.py`)** — Parses formulas strictly without `eval()`, distinguishes donor/subject biological units from repeated cells or technical lanes, rejects confounded designs and unestimable contrasts into `E_ABSTAIN`, and checks raw and RMS-standardized condition numbers (`cond <= 1000`).
-- **Epistemic Investigation Graph (`E0`–`E6`, `E_ABSTAIN`)** — Stores aims, plans, Ed25519 dual-signer approvals, runs, critic reviews, and compute/claim dependencies in a chained-SHA-256 SQLite WAL ledger with BFS transitive invalidation.
+- **Epistemic Investigation Graph (`E0`–`E6`, `E_ABSTAIN`) & Backtracking** — Stores branches (with explicit backtrack/retirement via `branch_manage`), aims, plans, Ed25519 dual-signer approvals, runs, critic reviews, and compute/claim dependencies in a chained-SHA-256 SQLite WAL ledger with BFS transitive invalidation.
 - **Outcome-Blind Critic & Falsification Probes (`bio/critic.py`, `bio/probes.py`)** — Evaluates `FP-LODO`, `FP-AMBIENT`, `FP-DEPTH`, `FP-COMP`, and `FP-NULL`, cross-aim joint multiplicity (`BH`, `BY`, `holm`, `stageR_OFDR`), read-only literature links (`claim`-only edges), and `L3` external cohort corroboration over intersected gene universes.
-- **Unified OCI Isolation (`runtime/oci.py`)** — Runs exploratory inline Python code (`exploratory_run`) inside Docker or rootless Podman using the pinned `python-science` image (`--network none`, read-only rootfs, custom `SCMP_ACT_ERRNO` seccomp profile, kernel `/outputs` quotas, UID 65534, zero non-OCI fallbacks).
-- **Deterministic Publication Figures (`bio/viz/`)** — Renders all 8 `ChartType`s (`volcano`, `ma`, `violin_kde`, `umap_scatter`, `spatial_scatter`, `dotplot`, `heatmap`, `forest_ci`) deterministically to SVG, PDF, and PNG (`>= 640px`) with `EpistemicPlotHeader` disclosures and SHA-256 `.provenance.json` sidecars.
+- **Unified OCI Isolation (`runtime/oci.py`)** — Runs exploratory inline Python code (`exploratory_run`) inside Docker or rootless Podman using the pinned `python-science` image (`--network none`, read-only rootfs, custom `SCMP_ACT_ERRNO` seccomp profile, kernel `/outputs` quotas, UID 65534, zero non-OCI fallbacks), staging `/inputs/manifest.json` + verified derived artifacts and harvesting CSV/Parquet/H5AD + validated `*.plotly.json` outputs with full lineage.
+- **Interactive Plotly & Deterministic Publication Figures (`bio/viz/`)** — Renders all 13 `ChartType`s (`volcano`, `ma`, `violin_kde`, `umap_scatter`, `spatial_scatter`, `dotplot`, `heatmap`, `forest_ci`, `line`, `bar`, `grouped_bar`, `scatter`, `box`) deterministically to validated interactive Plotly JSON specs (with rich hover tooltips and trimmed modebar) plus SVG, PDF, and PNG (`>= 640px`), all stamped with `EpistemicPlotHeader` disclosures and SHA-256 `.provenance.json` sidecars.
 
 ---
 
 ## Kernels
 
-DevHarness V2 registers **9 Tier 1 Python kernels** (`devharness kernels`), backed by pinned-key multi-seed Ed25519 calibration manifests (`src/devharness/bio/calibration/manifests.json`), while exploratory Python scripts run isolated via `exploratory_run` inside the pinned `python-science` OCI container:
+DevHarness V2 registers **11 Tier 1 Python kernels** (`devharness kernels`), backed by pinned-key multi-seed Ed25519 calibration manifests (`src/devharness/bio/calibration/manifests.json`), while exploratory Python scripts run isolated via `exploratory_run` inside the pinned `python-science` OCI container:
 
 | Kernel ID | Purpose | Calibration Status |
 | --- | --- | --- |
 | `bulk_de` | Bulk negative-binomial LRT / Wald differential expression (spike-in RLE, library offsets, ridge separation fit) | `calibrated_L2` |
 | `scrna_pseudobulk_dreamlet` | Donor-level sparse pseudobulk DE with covariate adjustment and LODO fits | `calibrated_L2` |
 | `matrix_audit` | 4-class `COUNT-1` ancestry and design answerability preflight | `uncalibrated_L1` |
-| `scrna_nb_countsplit` | Sparse Negative-Binomial count splitting with cross-fold correlation diagnostics | `uncalibrated_L1` |
+| `dataset_transform` | Multistep `qc_filter`, `merge_cohorts`, and `normalize_log1p` with sticky `COUNT-1` lineage | `uncalibrated_L1` |
+| `pseudobulk_aggregate` | Count-preserving donor pseudobulk H5AD + metadata + donor-by-cell-type cell counts table | `uncalibrated_L1` |
+| `scrna_nb_countsplit` | Sparse Negative-Binomial count splitting with preserved `obs`/`var` metadata and cross-fold correlation diagnostics | `uncalibrated_L1` |
 | `spatial_svg` | Section/component-aware tissue graphs, Moran's I, and multiplicative CLR SVG | `uncalibrated_L1` |
 | `scrna_ccc` | Dual L&R percentage gating (`sqrt(L * R)`) cell-cell communication with double-norm guard | `uncalibrated_L1` |
 | `scrna_propeller` | Donor-level cell-type compositional testing (`logit` / `asin` variance stabilization) | `uncalibrated_L1` |
@@ -83,13 +85,13 @@ DevHarness V2 registers **9 Tier 1 Python kernels** (`devharness kernels`), back
 
 ## MCP Tools
 
-`devharness mcp` serves **17 typed tools** (`tools/list <= 25 KiB`) with strict `additionalProperties: False` schemas, structured `clinical_release_allowed: false` outputs, and read-only annotations:
+`devharness mcp` serves **18 typed tools** (`tools/list <= 25 KiB`) with strict `additionalProperties: False` schemas, structured `clinical_release_allowed: false` outputs, and read-only annotations:
 
 | Stage | Tools | Role |
 | --- | --- | --- |
-| **Workspace & Intake** | `workspace_status`, `session_open`, `session_state`, `intake_inspect`, `design_audit`, `kernel_catalog` | Inspect policy/ledger/DAG, resume sessions, verify `COUNT-1`, audit design rank, inspect kernel calibration |
-| **Freeze & Execution** | `plan_freeze`, `kernel_run`, `exploratory_run`, `job_status`, `run_receipt` | Freeze immutable `plan_sha256`, run Tier 1 or OCI Tier 2 scripts, monitor jobs, verify SHA-256 receipts |
-| **Epistemic, Review & Viz** | `aim_propose`, `aim_transition`, `query_table`, `plot_render`, `critic_review`, `literature_search` | Propose `E0` aims, enforce dual-signer Ed25519 `E5` gates, paginate tables (`<= 100` rows), export plots, run critic probes & `L3` corroboration |
+| **Workspace, Branching & Intake** | `workspace_status`, `session_open`, `session_state`, `branch_manage`, `intake_inspect`, `design_audit`, `kernel_catalog` | Inspect policy/ledger/DAG, resume sessions, create/backtrack/retire branches, verify `COUNT-1`, audit design rank, inspect kernel calibration |
+| **Freeze & Execution** | `plan_freeze`, `kernel_run`, `exploratory_run`, `job_status`, `run_receipt` | Freeze immutable `plan_sha256`, chain multistep Tier 1 or OCI Tier 2 runs (`parent_run_id`, `step_name`), monitor jobs, verify SHA-256 receipts |
+| **Epistemic, Review & Viz** | `aim_propose`, `aim_transition`, `query_table`, `plot_render`, `critic_review`, `literature_search` | Propose `E0` aims, enforce dual-signer Ed25519 `E5` gates, paginate tables (`<= 100` rows), export interactive Plotly + PNG plots, run critic probes & `L3` corroboration |
 
 Eight modular research skills in [`skills/`](skills/) (mirrored identically in [`.agents/skills/`](.agents/skills/) and [`integrations/codex/devharness/skills/`](integrations/codex/devharness/skills/)) guide MCP clients through `E0`–`E6` workflows and private-data handoffs.
 
@@ -100,9 +102,9 @@ Eight modular research skills in [`skills/`](skills/) (mirrored identically in [
 Strict 4-layer acyclic package layout under `src/devharness/` (`0` circular SCCs, `0` upward imports):
 
 1. `custody` — canonical finite JSON, chained WAL SQLite ledger (`clinical_release_allowed = 0` check + immutability triggers), SHA-256 `ExecutionDAG`, Ed25519 trust store & dual approvals, epistemic state machine (`E0`–`E6`, `E_ABSTAIN`), loopback bootstrap handoff, immutable workspace policy.
-2. `bio` — `COUNT-1` ancestry, non-eval formula parser & rank/donor audits, 9 statistical kernels, pinned Ed25519 calibration verifier, falsification probes, outcome-blind critic + `L3` corroboration, chunked H5AD/Zarr/Parquet storage, `PlotSpecV2` + deterministic Matplotlib exporter.
-3. `runtime` — mutually exclusive daemon mode lock (`flock`), Docker and rootless Podman OCI runner + custom seccomp profile + inspect verifier, frozen-plan `RuntimeExecutor`, `JobSupervisor` with SSE bus and subprocess cancellation.
-4. `interfaces` — `devharness` CLI, 17-tool STDIO MCP control plane (`mcp_server.py`), privacy/path scrubber, bounded literature proxy, loopback Companion Studio Starlette/Uvicorn server (`studio_api.py`), shared `WorkspaceKernelService`, and built `studio_static/` React bundle.
+2. `bio` — `COUNT-1` ancestry, non-eval formula parser & rank/donor audits, 11 statistical & transformation kernels, pinned Ed25519 calibration verifier, falsification probes, outcome-blind critic + `L3` corroboration, chunked H5AD/Zarr/Parquet storage, `PlotSpecV2` + interactive Plotly builder & deterministic Matplotlib exporter.
+3. `runtime` — mutually exclusive daemon mode lock (`flock`), Docker and rootless Podman OCI runner + custom seccomp profile + inspect verifier, frozen-plan `RuntimeExecutor` with multistep DAG parent chaining, `/inputs/manifest.json` staging, and validated `*.plotly.json` harvesting, `JobSupervisor` with SSE bus and subprocess cancellation.
+4. `interfaces` — `devharness` CLI, 18-tool STDIO MCP control plane (`mcp_server.py`), privacy/path scrubber, bounded literature proxy, loopback Companion Studio Starlette/Uvicorn server (`studio_api.py`), shared `WorkspaceKernelService`, and built `studio_static/` React + offline Plotly.js bundle.
 
 ---
 

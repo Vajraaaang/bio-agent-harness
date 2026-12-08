@@ -2,13 +2,16 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { EmbeddingPayload } from "../types";
 
 const CLUSTER_COLORS: [number, number, number][] = [
-  [56, 189, 248],
-  [230, 159, 0],
-  [0, 158, 115],
-  [204, 121, 167],
-  [240, 228, 66],
-  [0, 114, 178],
-  [213, 94, 0],
+  [14, 116, 144],
+  [217, 119, 6],
+  [5, 150, 105],
+  [147, 51, 234],
+  [225, 29, 72],
+  [37, 99, 235],
+  [202, 138, 4],
+  [15, 118, 110],
+  [190, 24, 93],
+  [79, 70, 229],
 ];
 
 interface Props {
@@ -16,6 +19,12 @@ interface Props {
   loading?: boolean;
   error?: string | null;
   resolvedTheme?: "dark" | "light";
+  colorCol?: string;
+  onColorColChange?: (next: string) => void;
+  obsmKey?: string;
+  onObsmKeyChange?: (next: string) => void;
+  deferredLabel?: string | null;
+  onRequestLoad?: () => void;
 }
 
 interface IndexedDatum {
@@ -66,7 +75,7 @@ function drawCanvas2D(
   }
   if (validIndices.length === 0) return;
 
-  ctx.fillStyle = resolvedTheme === "light" ? "#f7f7f6" : "#141414";
+  ctx.fillStyle = resolvedTheme === "light" ? "#f6f8f7" : "#121616";
   ctx.fillRect(0, 0, width, height);
 
   const spanX = Math.max(1e-6, maxX - minX);
@@ -103,10 +112,33 @@ export default function EmbeddingDeckGL({
   loading = false,
   error = null,
   resolvedTheme = "dark",
+  colorCol = "",
+  onColorColChange,
+  obsmKey = "",
+  onObsmKeyChange,
+  deferredLabel = null,
+  onRequestLoad,
 }: Props) {
+  const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hasCanvas2dRef = useRef(false);
   const [rendererMode, setRendererMode] = useState<"webgl2" | "canvas2d">("webgl2");
+  const [stageWidth, setStageWidth] = useState<number>(800);
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || typeof ResizeObserver === "undefined") return;
+    const update = () => {
+      const rect = stage.getBoundingClientRect();
+      if (rect.width > 0) {
+        setStageWidth(Math.round(rect.width));
+      }
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(stage);
+    return () => ro.disconnect();
+  }, [deferredLabel]);
 
   const { points, viewCenter, initialZoom } = useMemo(() => {
     if (
@@ -170,26 +202,30 @@ export default function EmbeddingDeckGL({
     let cancelled = false;
 
     async function initRenderer() {
-      const canvas = canvasRef.current;
-      if (!canvas || !payload) return;
+      const canvasEl = canvasRef.current;
+      if (!canvasEl || !payload) return;
       const probeCanvas = document.createElement("canvas");
       const gl = probeCanvas.getContext("webgl2");
       if (!gl) {
         setRendererMode("canvas2d");
         hasCanvas2dRef.current = true;
-        drawCanvas2D(canvas, payload, resolvedTheme);
+        drawCanvas2D(canvasEl, payload, resolvedTheme);
         return;
       }
       const [{ Deck, OrthographicView }, { ScatterplotLayer }] = await Promise.all([
         import("@deck.gl/core"),
         import("@deck.gl/layers"),
       ]);
-      if (cancelled) return;
+      if (cancelled || !canvasRef.current) return;
       setRendererMode("webgl2");
+      const rect = stageRef.current?.getBoundingClientRect();
+      const boxW = Math.max(240, Math.round(rect?.width || stageWidth || 800));
+      const boxH = Math.max(240, Math.round(rect?.height || 352));
       deckInstance = new Deck({
-        canvas,
-        width: "100%",
-        height: 320,
+        canvas: canvasRef.current,
+        width: boxW,
+        height: boxH,
+        style: { position: "relative", width: "100%", height: "100%" },
         views: new OrthographicView({ id: "ortho" }),
         initialViewState: { target: viewCenter, zoom: initialZoom },
         controller: true,
@@ -221,23 +257,81 @@ export default function EmbeddingDeckGL({
       cancelled = true;
       deckInstance?.finalize();
     };
-  }, [payload, points, viewCenter, initialZoom, resolvedTheme]);
+  }, [payload, points, viewCenter, initialZoom, resolvedTheme, stageWidth]);
+
+  if (deferredLabel && !payload && !loading) {
+    return (
+      <div className="studio-card flex flex-wrap items-center justify-between gap-3 p-4">
+        <div className="space-y-0.5 text-xs">
+          <div className="font-semibold text-[var(--ink)]">Single-cell embedding preview</div>
+          <p className="text-[var(--muted)]">
+            On-demand streaming for large dataset ({deferredLabel}) keeps Findings responsive.
+          </p>
+        </div>
+        {onRequestLoad && (
+          <button type="button" onClick={onRequestLoad} className="studio-btn-primary">
+            Load Embedding Scatter
+          </button>
+        )}
+      </div>
+    );
+  }
 
   const pointCount =
     payload && typeof payload.returned_rows === "number" ? payload.returned_rows : points.length;
   const clusters = payload && Array.isArray(payload.clusters) ? payload.clusters : [];
+  const availableColors = payload?.available_color_cols ?? [];
+  const availableObsm = payload?.available_obsm_keys ?? [];
 
   return (
-    <div className="studio-card space-y-2 p-4">
+    <div className="studio-card space-y-2.5 p-4">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--muted)]">
-        <span>
+        <span className="font-medium text-[var(--ink)]">
           {loading
             ? "Loading embedding..."
             : payload
               ? `Embedding / Spatial Scatter (${pointCount.toLocaleString()} points · ${payload.x_col ?? "x"} vs ${payload.y_col ?? "y"})`
               : "No embedding artifact in session"}
         </span>
-        <span data-testid="embedding-renderer">Renderer: {rendererMode}</span>
+        <div className="flex flex-wrap items-center gap-2">
+          {availableObsm.length > 1 && onObsmKeyChange && (
+            <label className="inline-flex items-center gap-1 text-[11px]">
+              <span>Basis:</span>
+              <select
+                aria-label="Embedding basis"
+                value={obsmKey || payload?.obsm_key || availableObsm[0]}
+                onChange={(e) => onObsmKeyChange(e.target.value)}
+                className="studio-input py-0.5 text-[11px]"
+              >
+                {availableObsm.map((k) => (
+                  <option key={k} value={k}>
+                    {k}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {availableColors.length > 0 && onColorColChange && (
+            <label className="inline-flex items-center gap-1 text-[11px]">
+              <span>Color by:</span>
+              <select
+                aria-label="Color cells by"
+                value={colorCol || payload?.color_col || availableColors[0]}
+                onChange={(e) => onColorColChange(e.target.value)}
+                className="studio-input py-0.5 text-[11px]"
+              >
+                {availableColors.map((c) => (
+                  <option key={c} value={c}>
+                    {c}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <span data-testid="embedding-renderer" className="studio-badge font-mono">
+            Renderer: {rendererMode}
+          </span>
+        </div>
       </div>
       {error && (
         <p role="alert" className="text-xs text-[var(--bad)]">
@@ -245,32 +339,36 @@ export default function EmbeddingDeckGL({
         </p>
       )}
       {clusters.length > 0 && (
-        <div className="flex flex-wrap gap-2 text-[11px] text-[var(--body)]">
-          {clusters.slice(0, 10).map((label, idx) => {
+        <div className="flex flex-wrap gap-1.5 text-[11px] text-[var(--body)]">
+          {clusters.slice(0, 12).map((label, idx) => {
             const [r, g, b] = CLUSTER_COLORS[idx % CLUSTER_COLORS.length] ?? [148, 163, 184];
             return (
               <span
                 key={`${label}-${idx}`}
-                className="studio-raised inline-flex items-center gap-1 px-2 py-0.5"
+                className="studio-raised inline-flex items-center gap-1.5 px-2 py-0.5"
               >
                 <span
-                  className="inline-block h-2 w-2 rounded-full"
+                  className="inline-block h-2 w-2 shrink-0 rounded-full"
                   style={{ backgroundColor: `rgb(${r}, ${g}, ${b})` }}
                 />
                 {label}
               </span>
             );
           })}
+          {clusters.length > 12 && (
+            <span className="studio-badge">+{clusters.length - 12} more</span>
+          )}
         </div>
       )}
-      <canvas
-        ref={canvasRef}
-        data-testid="deckgl-canvas"
-        aria-label="Single-cell WebGL2 embedding scatter plot"
-        width={800}
-        height={320}
-        className="h-80 w-full rounded border border-[var(--border)] bg-[var(--paper)]"
-      />
+      <div ref={stageRef} className="studio-deck-stage">
+        <canvas
+          ref={canvasRef}
+          data-testid="deckgl-canvas"
+          aria-label="Single-cell WebGL2 embedding scatter plot"
+          width={800}
+          height={320}
+        />
+      </div>
     </div>
   );
 }

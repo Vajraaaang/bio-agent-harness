@@ -55,7 +55,7 @@ include = ["devharness*"]
 "devharness" = ["py.typed"]
 "devharness.bio" = ["calibration/*.json"]
 "devharness.runtime" = ["seccomp/*.json", "images.lock.json"]
-"devharness.interfaces" = ["studio_static/*", "studio_static/**/*"]
+"devharness.interfaces" = ["studio_static/*", "studio_static/**/*", "studio_vendor/*"]
 
 [tool.ruff]
 target-version = "py313"

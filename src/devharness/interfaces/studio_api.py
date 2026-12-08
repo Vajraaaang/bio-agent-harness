@@ -27,6 +27,7 @@ from typing import Any, Literal, get_args
 from urllib.parse import urlparse
 
 import anndata as ad
+import anyio
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -51,13 +52,20 @@ from devharness.custody.canonical import (
     utc_now_iso,
 )
 from devharness.custody.dag import ExecutionDAG
-from devharness.custody.epistemic import evaluate_stopping, propose_aim
+from devharness.custody.epistemic import backtrack_branch, evaluate_stopping, propose_aim
 from devharness.custody.fs import canonical_workspace_path
 from devharness.custody.handoff import HandoffCodes, loopback_origin
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import WorkspacePolicy, load_workspace_policy
 from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text
-from devharness.interfaces.studio_report import build_session_package_zip, build_session_report
+from devharness.interfaces.studio_report import (
+    build_plotly_spec_for_artifact,
+    build_session_package_zip,
+    build_session_report,
+    load_vendored_plotly_bytes,
+    render_plotly_iframe_html,
+    sort_dataframe_naturally,
+)
 from devharness.interfaces.workspace_ops import (
     WorkspaceKernelService,
     is_de_result_columns,
@@ -74,6 +82,12 @@ COOKIE_NAME = "dh_studio_session"
 DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MiB
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _VALID_CLAIM_TYPES = frozenset(get_args(ClaimType))
+_VALID_CHART_TYPES = frozenset(get_args(ChartType))
+_SAFE_BRANCH_ID_RE = re.compile(r"^[A-Za-z0-9_:-]{1,96}$")
+_TEXT_ARTIFACT_EXTS = frozenset(
+    {".py", ".r", ".sh", ".json", ".md", ".txt", ".csv", ".tsv", ".yml", ".yaml"}
+)
+_MAX_TEXT_PREVIEW_BYTES = 256 * 1024
 _INVISIBLE_KEY_RE = re.compile(
     r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\u034f\u00ad\ufeff\x00-\x1f\x7f]"
 )
@@ -326,8 +340,10 @@ class _LoopbackSecurityMiddleware(BaseHTTPMiddleware):
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Cache-Control"] = "no-store"
+        if "X-Frame-Options" not in response.headers:
+            response.headers["X-Frame-Options"] = "DENY"
+        if "Cache-Control" not in response.headers:
+            response.headers["Cache-Control"] = "no-store"
         if "Content-Security-Policy" not in response.headers:
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; "
@@ -338,6 +354,7 @@ class _LoopbackSecurityMiddleware(BaseHTTPMiddleware):
                 "connect-src 'self'; "
                 "worker-src 'self' blob:; "
                 "child-src 'self' blob:; "
+                "frame-src 'self'; "
                 "object-src 'none'; "
                 "base-uri 'none'; "
                 "frame-ancestors 'none'"
@@ -685,20 +702,94 @@ def _pick_embedding_columns(
     return x_col, y_col, color_col
 
 
+_H5AD_COLOR_PRIORITY = (
+    "celltypes",
+    "cell_type",
+    "predicted_labels",
+    "cluster",
+    "leiden",
+    "louvain",
+    "age",
+    "stage",
+    "condition",
+    "arm",
+    "batch",
+)
+
+
+def _available_categorical_cols(df: pd.DataFrame, *, exclude: set[str] | None = None) -> list[str]:
+    excl = exclude or set()
+    prioritized: list[str] = []
+    other: list[str] = []
+    for col in df.columns:
+        cname = str(col)
+        if cname in excl:
+            continue
+        series = df[col]
+        is_cat = (
+            isinstance(series.dtype, pd.CategoricalDtype)
+            or pd.api.types.is_object_dtype(series)
+            or pd.api.types.is_string_dtype(series)
+            or pd.api.types.is_bool_dtype(series)
+        )
+        if not is_cat:
+            continue
+        try:
+            nunique = int(series.nunique(dropna=True))
+        except Exception:
+            continue
+        if nunique < 1 or nunique > 64:
+            continue
+        if cname in _H5AD_COLOR_PRIORITY:
+            prioritized.append(cname)
+        else:
+            other.append(cname)
+    prio_sorted = sorted(
+        prioritized,
+        key=lambda c: _H5AD_COLOR_PRIORITY.index(c) if c in _H5AD_COLOR_PRIORITY else 999,
+    )
+    return (prio_sorted + sorted(other))[:24]
+
+
+def _ordered_json_bytes(value: Any) -> bytes:
+    """Serialize finite JSON while preserving dict insertion order (e.g. CSV column order)."""
+    cleaned = sanitize_finite_value(value)
+    return json.dumps(cleaned, allow_nan=False, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
+
+
 def _extract_h5ad_embedding(
-    path: Path, *, limit: int, color_override: str | None
+    path: Path,
+    *,
+    limit: int,
+    color_override: str | None,
+    obsm_key_override: str | None = None,
 ) -> dict[str, Any]:
     adata = ad.read_h5ad(path, backed="r")
     try:
         total_rows = int(adata.n_obs)
-        obsm_keys = list(adata.obsm.keys())
-        chosen_key: str | None = None
-        for cand in ("X_umap", "umap", "X_spatial", "spatial", "X_tsne", "X_pca"):
-            if cand in obsm_keys:
-                chosen_key = cand
-                break
-        if chosen_key is None and obsm_keys:
-            chosen_key = str(obsm_keys[0])
+        obsm_keys = [str(k) for k in adata.obsm.keys()]
+        available_obsm: list[str] = []
+        for k in obsm_keys:
+            try:
+                shape = getattr(adata.obsm[k], "shape", None)
+                if shape is not None and len(shape) == 2 and int(shape[1]) >= 2:
+                    available_obsm.append(k)
+            except Exception:
+                continue
+        chosen_key: str | None = (
+            obsm_key_override
+            if obsm_key_override and obsm_key_override in available_obsm
+            else None
+        )
+        if chosen_key is None:
+            for cand in ("X_umap", "umap", "X_spatial", "spatial", "X_tsne", "X_pca"):
+                if cand in available_obsm:
+                    chosen_key = cand
+                    break
+        if chosen_key is None and available_obsm:
+            chosen_key = available_obsm[0]
         if chosen_key is None:
             raise ValueError("H5AD artifact has no obsm embedding coordinates")
         coords = np.asarray(adata.obsm[chosen_key][:limit], dtype=float)
@@ -708,16 +799,21 @@ def _extract_h5ad_embedding(
         y_vals = coords[:, 1]
         finite_mask = np.isfinite(x_vals) & np.isfinite(y_vals)
         obs_df = adata.obs.iloc[: len(x_vals)]
+        available_colors = _available_categorical_cols(obs_df)
         color_col: str | None = None
         if color_override and color_override in obs_df.columns:
             color_col = color_override
         else:
-            for cand in ("cell_type", "cluster", "leiden", "louvain", "condition", "arm"):
+            for cand in _H5AD_COLOR_PRIORITY:
                 if cand in obs_df.columns:
                     color_col = cand
                     break
+            if color_col is None and available_colors:
+                color_col = available_colors[0]
         if color_col is not None:
-            cats = pd.Categorical(obs_df.loc[finite_mask, color_col].astype(str))
+            raw_series = obs_df.loc[finite_mask, color_col]
+            filled = raw_series.astype(object).where(raw_series.notna(), "unassigned").astype(str)
+            cats = pd.Categorical(filled)
             clusters = [str(c) for c in cats.categories]
             cluster_codes = [int(c) if int(c) >= 0 else 0 for c in cats.codes]
         else:
@@ -725,6 +821,9 @@ def _extract_h5ad_embedding(
             cluster_codes = [0] * int(finite_mask.sum())
         return {
             "total_rows": total_rows,
+            "obsm_key": chosen_key,
+            "available_obsm_keys": available_obsm,
+            "available_color_cols": available_colors,
             "x_col": f"{chosen_key}[0]",
             "y_col": f"{chosen_key}[1]",
             "color_col": color_col,
@@ -748,6 +847,19 @@ _FORBIDDEN_EXPORT_HEADER_KEYS = frozenset(
         "clinical_release_allowed",
     }
 )
+
+
+def _filter_table_search(df_view: pd.DataFrame, search: str) -> pd.DataFrame:
+    if not search:
+        return df_view
+    if "feature_id" in df_view.columns:
+        return df_view[
+            df_view["feature_id"].astype(str).str.lower().str.contains(search, regex=False)
+        ]
+    mask = pd.Series(False, index=df_view.index)
+    for col in df_view.columns:
+        mask = mask | df_view[col].astype(str).str.lower().str.contains(search, regex=False)
+    return df_view[mask]
 
 
 class _StudioHandlers:
@@ -1033,11 +1145,353 @@ class _StudioHandlers:
                 ops=self.rt.ops,
                 session_id=sid,
                 read_only=self.rt.read_only,
-                scrub_fn=lambda v: self._scrub_value(v, priv=priv),
+                scrub_fn=lambda v: self._scrub_value(
+                    v, priv=priv, max_length=None, preserve_api_routes=True
+                ),
             )
         except KeyError:
             return self._err(404, "NOT_FOUND", "Unknown session")
-        return Response(canonical_json_bytes(report), media_type="application/json")
+        return Response(_ordered_json_bytes(report), media_type="application/json")
+
+    async def vendor_plotly_js(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        try:
+            gz_bytes, plain_bytes = load_vendored_plotly_bytes()
+        except (FileNotFoundError, RuntimeError) as exc:
+            return self._err(500, "PLOTLY_VENDOR_UNAVAILABLE", str(exc))
+        accept_enc = (request.headers.get("accept-encoding") or "").lower()
+        headers = {
+            "Cache-Control": "private, max-age=3600",
+            "Vary": "Accept-Encoding",
+        }
+        if "gzip" in accept_enc:
+            headers["Content-Encoding"] = "gzip"
+            return Response(
+                gz_bytes, media_type="application/javascript; charset=utf-8", headers=headers
+            )
+        return Response(
+            plain_bytes, media_type="application/javascript; charset=utf-8", headers=headers
+        )
+
+    def _build_plotly_iframe_payload(
+        self, *, sid: str, aid: str, theme: str, nonce: str
+    ) -> str:
+        spec_bundle = build_plotly_spec_for_artifact(
+            ops=self.rt.ops,
+            ledger=self.rt.ledger,
+            session_id=sid,
+            artifact_id=aid,
+            theme=theme,
+        )
+        priv = self.rt.ledger.list_private_identifiers()
+        scrubbed_fig = self._scrub_value(
+            spec_bundle["figure"], priv=priv, max_length=None, preserve_api_routes=True
+        )
+        scrubbed_title = str(
+            self._scrub_value(
+                spec_bundle["title"], priv=priv, max_length=None, preserve_api_routes=True
+            )
+        )
+        return render_plotly_iframe_html(
+            scrubbed_fig if isinstance(scrubbed_fig, dict) else spec_bundle["figure"],
+            theme=theme,
+            nonce=nonce,
+            title=scrubbed_title,
+        )
+
+    async def figure_plotly_iframe(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        aid = request.path_params["artifact_id"]
+        verified = self._resolve_verified(sid, aid)
+        if isinstance(verified, JSONResponse):
+            return verified
+        theme = "dark" if request.query_params.get("theme") == "dark" else "light"
+        nonce = str(getattr(request.state, "csp_nonce", "") or secrets.token_urlsafe(18))
+        try:
+            html_body = await anyio.to_thread.run_sync(
+                lambda: self._build_plotly_iframe_payload(
+                    sid=sid, aid=aid, theme=theme, nonce=nonce
+                )
+            )
+        except KeyError as exc:
+            return self._err(404, "NOT_FOUND", str(exc))
+        except ValueError as exc:
+            return self._err(400, "PLOTLY_UNAVAILABLE", str(exc))
+        headers = {
+            "X-Frame-Options": "SAMEORIGIN",
+            "Content-Security-Policy": (
+                "default-src 'none'; "
+                f"script-src 'nonce-{nonce}' 'self'; "
+                "style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data: blob:; "
+                "font-src 'self' data:; "
+                "connect-src 'none'; "
+                "frame-ancestors 'self'; "
+                "base-uri 'none'; "
+                "object-src 'none'"
+            ),
+        }
+        return Response(html_body, media_type="text/html; charset=utf-8", headers=headers)
+
+    def _build_plotly_spec_payload(self, *, sid: str, aid: str, theme: str) -> bytes:
+        spec_bundle = build_plotly_spec_for_artifact(
+            ops=self.rt.ops,
+            ledger=self.rt.ledger,
+            session_id=sid,
+            artifact_id=aid,
+            theme=theme,
+        )
+        priv = self.rt.ledger.list_private_identifiers()
+        scrubbed = self._scrub_value(
+            spec_bundle, priv=priv, max_length=None, preserve_api_routes=True
+        )
+        if isinstance(scrubbed, dict):
+            scrubbed["clinical_release_allowed"] = False
+        return _ordered_json_bytes(scrubbed)
+
+    async def figure_plotly_spec(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        aid = request.path_params["artifact_id"]
+        verified = self._resolve_verified(sid, aid)
+        if isinstance(verified, JSONResponse):
+            return verified
+        theme = "dark" if request.query_params.get("theme") == "dark" else "light"
+        try:
+            body_bytes = await anyio.to_thread.run_sync(
+                lambda: self._build_plotly_spec_payload(sid=sid, aid=aid, theme=theme)
+            )
+        except KeyError as exc:
+            return self._err(404, "NOT_FOUND", str(exc))
+        except ValueError as exc:
+            return self._err(400, "PLOTLY_UNAVAILABLE", str(exc))
+        return Response(body_bytes, media_type="application/json")
+
+    async def artifact_text(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        aid = request.path_params["artifact_id"]
+        verified = self._resolve_verified(sid, aid)
+        if isinstance(verified, JSONResponse):
+            return verified
+        path, expected_sha = verified
+        ext = path.suffix.lower()
+        if ext not in _TEXT_ARTIFACT_EXTS:
+            return self._err(
+                400, "UNSUPPORTED_TEXT_ARTIFACT", f"Artifact format {ext!r} is not text-previewable"
+            )
+        size_bytes = int(path.stat().st_size)
+        with path.open("rb") as fh:
+            raw = fh.read(_MAX_TEXT_PREVIEW_BYTES + 1)
+        truncated = len(raw) > _MAX_TEXT_PREVIEW_BYTES
+        text_raw = raw[:_MAX_TEXT_PREVIEW_BYTES].decode("utf-8", errors="replace")
+        priv = self.rt.ledger.list_private_identifiers()
+        scrubbed_text = scrub_sensitive_text(
+            text_raw,
+            workspace=self.rt.workspace,
+            private_identifiers=priv,
+            max_length=None,
+            preserve_api_routes=True,
+        )
+        return Response(
+            canonical_json_bytes(
+                {
+                    "ok": True,
+                    "artifact_id": aid,
+                    "name": path.name,
+                    "format": ext.lstrip("."),
+                    "sha256": expected_sha,
+                    "size_bytes": size_bytes,
+                    "truncated": truncated,
+                    "content": scrubbed_text,
+                    "clinical_release_allowed": False,
+                }
+            ),
+            media_type="application/json",
+        )
+
+    async def run_code(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        sid = request.path_params["session_id"]
+        rid = request.path_params["run_id"]
+        try:
+            self._validate_session_id(sid)
+            self.rt.ops.validate_identifier(rid, label="run_id")
+        except PermissionError as exc:
+            return self._err(400, "INVALID_IDENTIFIER", str(exc))
+        with self.rt.ledger.transaction() as conn:
+            row = conn.execute(
+                "SELECT r.run_id, r.plan_id, r.plan_sha256, r.status, p.kernel_id, "
+                "p.execution_lane, p.plan_json "
+                "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+                "WHERE r.session_id = ? AND r.run_id = ?",
+                (sid, rid),
+            ).fetchone()
+            if row is None:
+                return self._err(404, "RUN_NOT_FOUND", f"Unknown run_id {rid!r}")
+            art_rows = conn.execute(
+                "SELECT artifact_id, relative_path, sha256, format, metadata_json "
+                "FROM artifacts WHERE session_id = ? ORDER BY created_at ASC",
+                (sid,),
+            ).fetchall()
+        plan_obj: dict[str, Any] = {}
+        try:
+            parsed = parse_strict_json(str(row["plan_json"]))
+            if isinstance(parsed, dict):
+                plan_obj = parsed
+        except ValueError:
+            pass
+        output_arts: list[dict[str, Any]] = []
+        fallback_code_aid: str | None = None
+        for ar in art_rows:
+            ameta: dict[str, Any] = {}
+            try:
+                p_m = parse_strict_json(str(ar["metadata_json"]))
+                if isinstance(p_m, dict):
+                    ameta = p_m
+            except ValueError:
+                pass
+            if ameta.get("run_id") == rid:
+                name = Path(str(ar["relative_path"])).name
+                fmt_l = str(ar["format"]).lower()
+                output_arts.append(
+                    {
+                        "artifact_id": str(ar["artifact_id"]),
+                        "name": name,
+                        "format": fmt_l,
+                        "sha256": str(ar["sha256"]),
+                        "size_bytes": ameta.get("bytes"),
+                    }
+                )
+                if fmt_l == "py" and fallback_code_aid is None:
+                    fallback_code_aid = str(ar["artifact_id"])
+        raw_code = plan_obj.get("inline_code")
+        code_str = str(raw_code) if isinstance(raw_code, str) and raw_code.strip() else ""
+        if not code_str and fallback_code_aid is not None:
+            try:
+                cpath, _ = self.rt.ops.resolve_artifact(fallback_code_aid, session_id=sid)
+                code_str = cpath.read_bytes()[: _MAX_TEXT_PREVIEW_BYTES + 1].decode(
+                    "utf-8", errors="replace"
+                )
+            except Exception:
+                code_str = ""
+        truncated = len(code_str) > _MAX_TEXT_PREVIEW_BYTES
+        code_str = code_str[:_MAX_TEXT_PREVIEW_BYTES]
+        priv = self.rt.ledger.list_private_identifiers()
+        payload_out = self._scrub_value(
+            {
+                "ok": True,
+                "run_id": str(row["run_id"]),
+                "plan_id": str(row["plan_id"]),
+                "step_name": str(plan_obj.get("step_name") or row["kernel_id"]),
+                "kernel_id": str(row["kernel_id"]),
+                "execution_lane": str(row["execution_lane"]),
+                "language": str(plan_obj.get("language") or "python"),
+                "code_sha256": plan_obj.get("code_sha256"),
+                "plan_sha256": str(row["plan_sha256"]),
+                "inline_code": code_str or None,
+                "code_truncated": truncated,
+                "parameters": (
+                    plan_obj["parameters"] if isinstance(plan_obj.get("parameters"), dict) else {}
+                ),
+                "input_artifact_ids": (
+                    [str(x) for x in plan_obj["input_artifact_ids"]]
+                    if isinstance(plan_obj.get("input_artifact_ids"), list)
+                    else []
+                ),
+                "output_artifacts": output_arts,
+                "replay_hint": (
+                    "devharness verify ledger --workspace <WORKSPACE> && "
+                    "devharness verify dag --workspace <WORKSPACE>"
+                ),
+                "clinical_release_allowed": False,
+            },
+            priv=priv,
+            max_length=None,
+            preserve_api_routes=True,
+        )
+        if isinstance(payload_out, dict):
+            payload_out["clinical_release_allowed"] = False
+        return Response(canonical_json_bytes(payload_out), media_type="application/json")
+
+    async def branches_endpoint(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        if (ro_err := self._require_writable()) is not None:
+            return ro_err
+        sid = request.path_params["session_id"]
+        try:
+            self._validate_session_id(sid)
+            data = parse_strict_json(await request.body())
+        except (PermissionError, ValueError) as exc:
+            return self._err(400, "INVALID_REQUEST", str(exc))
+        if not isinstance(data, dict) or not str(data.get("title") or "").strip():
+            return self._err(400, "MISSING_TITLE", "Branch title required")
+        bid = str(data.get("branch_id") or f"{sid}:branch-{uuid.uuid4().hex[:8]}")
+        if not _SAFE_BRANCH_ID_RE.fullmatch(bid):
+            return self._err(400, "INVALID_BRANCH_ID", f"Invalid branch_id: {bid!r}")
+        parent_bid = str(data["parent_branch_id"]) if data.get("parent_branch_id") else None
+        if parent_bid is not None and not _SAFE_BRANCH_ID_RE.fullmatch(parent_bid):
+            return self._err(400, "INVALID_BRANCH_ID", f"Invalid parent_branch_id: {parent_bid!r}")
+        try:
+            res = self.rt.ledger.create_branch(
+                session_id=sid,
+                branch_id=bid,
+                title=str(data["title"]).strip(),
+                parent_branch_id=parent_bid,
+                fork_from_run_id=str(data["fork_from_run_id"])
+                if data.get("fork_from_run_id")
+                else None,
+                reason=str(data.get("reason") or ""),
+            )
+        except Exception as exc:
+            return self._err(400, "BRANCH_CREATE_FAILED", str(exc))
+        self.rt.push_studio_event(sid, "branch_created", res)
+        return JSONResponse({"ok": True, "branch": res, "clinical_release_allowed": False})
+
+    async def branch_backtrack_endpoint(self, request: Request) -> Response:
+        if (err := self._require_auth(request)) is not None:
+            return err
+        if (ro_err := self._require_writable()) is not None:
+            return ro_err
+        sid = request.path_params["session_id"]
+        src_bid = str(request.path_params["branch_id"])
+        try:
+            self._validate_session_id(sid)
+            if not _SAFE_BRANCH_ID_RE.fullmatch(src_bid):
+                raise PermissionError(f"Invalid branch_id: {src_bid!r}")
+            data = parse_strict_json(await request.body())
+        except (PermissionError, ValueError) as exc:
+            return self._err(400, "INVALID_REQUEST", str(exc))
+        if not isinstance(data, dict) or not str(data.get("title") or "").strip():
+            return self._err(400, "MISSING_FIELDS", "title and reason required")
+        new_bid = str(data.get("new_branch_id") or f"{sid}:backtrack-{uuid.uuid4().hex[:8]}")
+        if not _SAFE_BRANCH_ID_RE.fullmatch(new_bid):
+            return self._err(400, "INVALID_BRANCH_ID", f"Invalid new_branch_id: {new_bid!r}")
+        try:
+            res = backtrack_branch(
+                self.rt.ledger,
+                self.rt.dag,
+                session_id=sid,
+                source_branch_id=src_bid,
+                new_branch_id=new_bid,
+                title=str(data["title"]).strip(),
+                reason=str(data.get("reason") or "Operator backtrack from Studio"),
+                from_run_id=str(data["from_run_id"]) if data.get("from_run_id") else None,
+                from_artifact_ids=tuple(str(x) for x in (data.get("from_artifact_ids") or ())),
+                retire_source=bool(data.get("retire_source", True)),
+                invalidate_aim_ids=tuple(str(x) for x in (data.get("invalidate_aim_ids") or ())),
+            )
+        except Exception as exc:
+            return self._err(400, "BACKTRACK_FAILED", str(exc))
+        self.rt.push_studio_event(sid, "branch_backtracked", res)
+        return JSONResponse({"ok": True, "backtrack": res, "clinical_release_allowed": False})
 
     async def figure_asset(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -1083,12 +1537,15 @@ class _StudioHandlers:
                 ops=self.rt.ops,
                 session_id=sid,
                 read_only=self.rt.read_only,
-                scrub_fn=lambda v: self._scrub_value(v, priv=priv),
+                scrub_fn=lambda v: self._scrub_value(
+                    v, priv=priv, max_length=None, preserve_api_routes=True
+                ),
             )
             zip_bytes, filename = build_session_package_zip(
                 report=report,
                 ops=self.rt.ops,
                 session_id=sid,
+                ledger=self.rt.ledger,
             )
         except KeyError:
             return self._err(404, "NOT_FOUND", "Unknown session")
@@ -1334,17 +1791,109 @@ class _StudioHandlers:
             return out
         return "[REDACTED_PII]"
 
-    def _scrub_scalar(self, obj: Any, *, priv: list[str], priv_tokens: frozenset[str]) -> Any:
+    def _scrub_str_cached(
+        self,
+        text: str,
+        *,
+        priv: list[str],
+        max_length: int | None,
+        preserve_api_routes: bool,
+        str_cache: dict[str, str],
+    ) -> str:
+        if not text:
+            return ""
+        hit = str_cache.get(text)
+        if hit is not None:
+            return hit
+        cleaned = scrub_sensitive_text(
+            text,
+            workspace=self.rt.workspace,
+            private_identifiers=priv,
+            max_length=max_length,
+            preserve_api_routes=preserve_api_routes,
+        )
+        str_cache[text] = cleaned
+        return cleaned
+
+    def _scrub_str_list_batch(
+        self,
+        items: list[str],
+        *,
+        priv: list[str],
+        preserve_api_routes: bool,
+        str_cache: dict[str, str],
+    ) -> list[str]:
+        out: list[str] = []
+        chunk_size = 400
+        for start in range(0, len(items), chunk_size):
+            chunk = items[start : start + chunk_size]
+            missing = [s for s in chunk if s and s not in str_cache]
+            if missing and all("\n" not in s and "\r" not in s for s in missing):
+                uniq = list(dict.fromkeys(missing))
+                joined = "\n".join(uniq)
+                scrubbed_joined = scrub_sensitive_text(
+                    joined,
+                    workspace=self.rt.workspace,
+                    private_identifiers=priv,
+                    max_length=None,
+                    preserve_api_routes=preserve_api_routes,
+                )
+                parts = scrubbed_joined.split("\n")
+                if len(parts) == len(uniq):
+                    for raw_s, clean_s in zip(uniq, parts, strict=True):
+                        str_cache[raw_s] = clean_s
+            for s in chunk:
+                out.append(
+                    self._scrub_str_cached(
+                        s,
+                        priv=priv,
+                        max_length=None,
+                        preserve_api_routes=preserve_api_routes,
+                        str_cache=str_cache,
+                    )
+                )
+        return out
+
+    def _scrub_scalar(
+        self,
+        obj: Any,
+        *,
+        priv: list[str],
+        priv_tokens: frozenset[str],
+        max_length: int | None = 400,
+        preserve_api_routes: bool = False,
+        str_cache: dict[str, str] | None = None,
+    ) -> Any:
         if isinstance(obj, str):
+            if str_cache is not None:
+                return self._scrub_str_cached(
+                    obj,
+                    priv=priv,
+                    max_length=max_length,
+                    preserve_api_routes=preserve_api_routes,
+                    str_cache=str_cache,
+                )
             return (
-                scrub_sensitive_text(obj, workspace=self.rt.workspace, private_identifiers=priv)
+                scrub_sensitive_text(
+                    obj,
+                    workspace=self.rt.workspace,
+                    private_identifiers=priv,
+                    max_length=max_length,
+                    preserve_api_routes=preserve_api_routes,
+                )
                 if obj
                 else ""
             )
         if isinstance(obj, (bytes, bytearray, memoryview)):
             decoded = _decode_bytes_json(obj)
             return (
-                scrub_sensitive_text(decoded, workspace=self.rt.workspace, private_identifiers=priv)
+                scrub_sensitive_text(
+                    decoded,
+                    workspace=self.rt.workspace,
+                    private_identifiers=priv,
+                    max_length=max_length,
+                    preserve_api_routes=preserve_api_routes,
+                )
                 if decoded
                 else ""
             )
@@ -1358,35 +1907,106 @@ class _StudioHandlers:
             return "[REDACTED_UNIT]" if _matches_private_numeric(fv, priv_tokens) else fv
         return sanitize_finite_value(_sanitize_json_value(obj))
 
+    def _scrub_list(
+        self,
+        seq: list[Any] | tuple[Any, ...],
+        *,
+        priv: list[str],
+        priv_tokens: frozenset[str],
+        max_length: int | None,
+        preserve_api_routes: bool,
+        str_cache: dict[str, str],
+    ) -> list[Any]:
+        if seq and not priv_tokens and all(type(x) is float or type(x) is int for x in seq):
+            return [x if (type(x) is int or math.isfinite(x)) else None for x in seq]
+        if (
+            max_length is None
+            and len(seq) >= 32
+            and all(type(x) is str for x in seq)
+        ):
+            return self._scrub_str_list_batch(
+                list(seq),
+                priv=priv,
+                preserve_api_routes=preserve_api_routes,
+                str_cache=str_cache,
+            )
+        return [
+            self._scrub_value(
+                x,
+                priv=priv,
+                _priv_tokens=priv_tokens,
+                _str_cache=str_cache,
+                max_length=max_length,
+                preserve_api_routes=preserve_api_routes,
+            )
+            for x in seq
+        ]
+
     def _scrub_value(
-        self, obj: Any, *, priv: list[str], _priv_tokens: frozenset[str] | None = None
+        self,
+        obj: Any,
+        *,
+        priv: list[str],
+        _priv_tokens: frozenset[str] | None = None,
+        _str_cache: dict[str, str] | None = None,
+        max_length: int | None = 400,
+        preserve_api_routes: bool = False,
     ) -> Any:
         priv_tokens = _build_numeric_priv_tokens(priv) if _priv_tokens is None else _priv_tokens
+        str_cache = {} if _str_cache is None else _str_cache
         if obj is None or obj is pd.NA or obj is pd.NaT:
             return None
         if isinstance(obj, (bool, np.bool_)):
             return bool(obj)
         if isinstance(obj, np.ndarray):
-            return [self._scrub_value(x, priv=priv, _priv_tokens=priv_tokens) for x in obj.tolist()]
+            return self._scrub_list(
+                obj.tolist(),
+                priv=priv,
+                priv_tokens=priv_tokens,
+                max_length=max_length,
+                preserve_api_routes=preserve_api_routes,
+                str_cache=str_cache,
+            )
         if isinstance(obj, (list, tuple)):
-            return [self._scrub_value(x, priv=priv, _priv_tokens=priv_tokens) for x in obj]
+            return self._scrub_list(
+                obj,
+                priv=priv,
+                priv_tokens=priv_tokens,
+                max_length=max_length,
+                preserve_api_routes=preserve_api_routes,
+                str_cache=str_cache,
+            )
         if isinstance(obj, dict):
             out: dict[str, Any] = {}
             for k, v in obj.items():
                 raw_k = str(k)
-                safe_k = (
-                    scrub_sensitive_text(
-                        raw_k, workspace=self.rt.workspace, private_identifiers=priv
-                    )
-                    if raw_k
-                    else ""
+                safe_k = self._scrub_str_cached(
+                    raw_k,
+                    priv=priv,
+                    max_length=max_length,
+                    preserve_api_routes=preserve_api_routes,
+                    str_cache=str_cache,
                 )
                 if _is_sensitive_field_key(raw_k):
                     out[safe_k] = self._redact_sensitive_field_value(v, priv=priv)
                 else:
-                    out[safe_k] = self._scrub_value(v, priv=priv, _priv_tokens=priv_tokens)
+                    out[safe_k] = self._scrub_value(
+                        v,
+                        priv=priv,
+                        _priv_tokens=priv_tokens,
+                        _str_cache=str_cache,
+                        max_length=max_length,
+                        preserve_api_routes=preserve_api_routes,
+                    )
             return out
-        return self._scrub_scalar(obj, priv=priv, priv_tokens=priv_tokens)
+        return self._scrub_scalar(
+            obj,
+            priv=priv,
+            priv_tokens=priv_tokens,
+            max_length=max_length,
+            preserve_api_routes=preserve_api_routes,
+            str_cache=str_cache,
+        )
 
     async def run_detail(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -1717,6 +2337,13 @@ class _StudioHandlers:
         total_rows = int(len(df_loaded))
 
         want_fmt = request.query_params.get("format", "")
+        if want_fmt == "csv":
+            csv_name = _sanitize_upload_filename(f"{path.stem}.csv")
+            return Response(
+                df_loaded.to_csv(index=False).encode("utf-8"),
+                media_type="text/csv; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="{csv_name}"'},
+            )
         want_arrow = want_fmt == "arrow" or "application/vnd.apache.arrow.stream" in (
             request.headers.get("accept") or ""
         )
@@ -1730,10 +2357,12 @@ class _StudioHandlers:
                 writer.write_table(table)
             return Response(buf.getvalue(), media_type="application/vnd.apache.arrow.stream")
 
+        is_de = is_de_result_columns(df_loaded.columns)
         if want_fmt == "volcano_columns":
             df_capped = df_loaded.iloc[:50_000]
             cols_out: dict[str, Any] = {
                 "ok": True,
+                "is_de_table": is_de,
                 "total_rows": total_rows,
                 "returned_rows": int(len(df_capped)),
                 "clinical_release_allowed": False,
@@ -1745,13 +2374,14 @@ class _StudioHandlers:
                     )
             return Response(canonical_json_bytes(cols_out), media_type="application/json")
 
-        df_view = df_loaded.copy()
-        search = (request.query_params.get("search") or "").strip().lower()
-        if search and "feature_id" in df_view.columns:
-            df_view = df_view[
-                df_view["feature_id"].astype(str).str.lower().str.contains(search, regex=False)
-            ]
         order_by = request.query_params.get("order_by")
+        df_view = (
+            sort_dataframe_naturally(df_loaded)
+            if not (order_by and order_by in df_loaded.columns)
+            else df_loaded.copy()
+        )
+        search = (request.query_params.get("search") or "").strip().lower()
+        df_view = _filter_table_search(df_view, search)
         if order_by and order_by in df_view.columns:
             desc = request.query_params.get("desc", "false").lower() == "true"
             try:
@@ -1771,9 +2401,11 @@ class _StudioHandlers:
             [{str(k): _sanitize_json_value(v) for k, v in r.items()} for r in raw_rows]
         )
         return Response(
-            canonical_json_bytes(
+            _ordered_json_bytes(
                 {
                     "ok": True,
+                    "is_de_table": is_de,
+                    "columns": [str(c) for c in df_loaded.columns],
                     "total_rows": total_rows,
                     "matched_rows": int(len(df_view)),
                     "offset": offset,
@@ -1801,7 +2433,10 @@ class _StudioHandlers:
         if path.name.lower().endswith(".h5ad"):
             try:
                 emb = _extract_h5ad_embedding(
-                    path, limit=limit, color_override=request.query_params.get("color_col")
+                    path,
+                    limit=limit,
+                    color_override=request.query_params.get("color_col"),
+                    obsm_key_override=request.query_params.get("obsm_key"),
                 )
             except ValueError as exc:
                 return self._err(400, "INVALID_EMBEDDING", str(exc))
@@ -1812,6 +2447,9 @@ class _StudioHandlers:
                         "artifact_id": aid,
                         "total_rows": emb["total_rows"],
                         "returned_rows": len(emb["x_list"]),
+                        "obsm_key": emb["obsm_key"],
+                        "available_obsm_keys": emb["available_obsm_keys"],
+                        "available_color_cols": emb["available_color_cols"],
                         "x_col": emb["x_col"],
                         "y_col": emb["y_col"],
                         "color_col": emb["color_col"],
@@ -1837,6 +2475,7 @@ class _StudioHandlers:
 
         total_rows = int(len(df))
         sliced = df.iloc[:limit]
+        available_colors = _available_categorical_cols(sliced, exclude={x_col, y_col})
         x_vals = pd.to_numeric(sliced[x_col], errors="coerce").to_numpy(dtype=float)
         y_vals = pd.to_numeric(sliced[y_col], errors="coerce").to_numpy(dtype=float)
         finite_mask = np.isfinite(x_vals) & np.isfinite(y_vals)
@@ -1860,6 +2499,9 @@ class _StudioHandlers:
                     "artifact_id": aid,
                     "total_rows": total_rows,
                     "returned_rows": len(x_list),
+                    "obsm_key": None,
+                    "available_obsm_keys": [],
+                    "available_color_cols": available_colors,
                     "x_col": x_col,
                     "y_col": y_col,
                     "color_col": color_col,
@@ -1898,16 +2540,7 @@ class _StudioHandlers:
             return self._err(400, "BAD_FORMAT", "format must be svg, pdf, or png")
         fmt: ExportFormat = raw_fmt  # type: ignore[assignment]
         raw_chart = data.get("chart_type", "volcano")
-        if not isinstance(raw_chart, str) or raw_chart not in {
-            "volcano",
-            "ma",
-            "violin_kde",
-            "umap_scatter",
-            "spatial_scatter",
-            "dotplot",
-            "heatmap",
-            "forest_ci",
-        }:
+        if not isinstance(raw_chart, str) or raw_chart not in _VALID_CHART_TYPES:
             return self._err(400, "BAD_CHART_TYPE", "Unsupported chart_type")
         chart_type: ChartType = raw_chart  # type: ignore[assignment]
 
@@ -2050,11 +2683,33 @@ def create_studio_app(
         Route("/api/bootstrap", h.bootstrap, methods=["POST"]),
         Route("/api/logout", h.logout, methods=["POST"]),
         Route("/api/workspace", h.workspace_info, methods=["GET"]),
+        Route("/api/studio/vendor/plotly.js", h.vendor_plotly_js, methods=["GET"]),
         Route("/api/sessions", h.sessions_endpoint, methods=["GET", "POST"]),
         Route("/api/sessions/{session_id}", h.session_detail, methods=["GET"]),
         Route("/api/sessions/{session_id}/report", h.session_report, methods=["GET"]),
         Route("/api/sessions/{session_id}/figures/{artifact_id}", h.figure_asset, methods=["GET"]),
+        Route(
+            "/api/sessions/{session_id}/figures/{artifact_id}/plotly",
+            h.figure_plotly_iframe,
+            methods=["GET"],
+        ),
+        Route(
+            "/api/sessions/{session_id}/figures/{artifact_id}/plotly-spec",
+            h.figure_plotly_spec,
+            methods=["GET"],
+        ),
+        Route(
+            "/api/sessions/{session_id}/artifacts/{artifact_id}/text",
+            h.artifact_text,
+            methods=["GET"],
+        ),
         Route("/api/sessions/{session_id}/package.zip", h.session_package, methods=["GET"]),
+        Route("/api/sessions/{session_id}/branches", h.branches_endpoint, methods=["POST"]),
+        Route(
+            "/api/sessions/{session_id}/branches/{branch_id}/backtrack",
+            h.branch_backtrack_endpoint,
+            methods=["POST"],
+        ),
         Route("/api/sessions/{session_id}/aims", h.aims_endpoint, methods=["POST"]),
         Route(
             "/api/sessions/{session_id}/aims/{aim_id}/transition",
@@ -2064,6 +2719,7 @@ def create_studio_app(
         Route("/api/sessions/{session_id}/plans", h.plans_endpoint, methods=["POST"]),
         Route("/api/sessions/{session_id}/runs", h.runs_endpoint, methods=["POST"]),
         Route("/api/sessions/{session_id}/runs/{run_id}", h.run_detail, methods=["GET"]),
+        Route("/api/sessions/{session_id}/runs/{run_id}/code", h.run_code, methods=["GET"]),
         Route("/api/sessions/{session_id}/reviews", h.reviews_endpoint, methods=["POST"]),
         Route("/api/sessions/{session_id}/upload", h.upload_artifact, methods=["POST"]),
         Route("/api/sessions/{session_id}/table/{artifact_id}", h.table_stream, methods=["GET"]),

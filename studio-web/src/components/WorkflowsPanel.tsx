@@ -1,8 +1,20 @@
 import type React from "react";
-import type { RunReceiptDetail, SessionDetail } from "../types";
+import { useEffect, useMemo } from "react";
+import type {
+  ReportArtifactRow,
+  ReportBranchItem,
+  ReportWorkflowGraph,
+  RunReceiptDetail,
+  SessionDetail,
+} from "../types";
+import { basename, formatBytes, formatIsoShort, naturalCompare, shortSha } from "./format";
+import WorkflowGraph from "./WorkflowGraph";
 
 interface Props {
   detail: SessionDetail | null;
+  inventory?: ReportArtifactRow[];
+  workflowGraph?: ReportWorkflowGraph | null;
+  branches?: ReportBranchItem[];
   readOnly: boolean;
   workspaceMode: string;
   uploadMessage: string | null;
@@ -52,11 +64,15 @@ interface Props {
   workflowMessage: string | null;
   onInspectReceipt: (runId: string) => Promise<void>;
   inspectedReceipt: RunReceiptDetail | null;
+  onCloseReceipt?: () => void;
 }
 
 export default function WorkflowsPanel(props: Props) {
   const {
     detail,
+    inventory = [],
+    workflowGraph,
+    branches = [],
     readOnly,
     workspaceMode,
     uploadMessage,
@@ -106,20 +122,71 @@ export default function WorkflowsPanel(props: Props) {
     workflowMessage,
     onInspectReceipt,
     inspectedReceipt,
+    onCloseReceipt,
   } = props;
 
+  useEffect(() => {
+    if (!inspectedReceipt || !onCloseReceipt) return;
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") onCloseReceipt();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [inspectedReceipt, onCloseReceipt]);
+
+  const inventoryMap = useMemo(() => {
+    const m = new Map<string, ReportArtifactRow>();
+    for (const item of inventory) m.set(item.artifact_id, item);
+    return m;
+  }, [inventory]);
+
+  const groupedArtifacts = useMemo(() => {
+    const groups: Record<string, Array<{ id: string; name: string; meta: string; size?: number | null }>> = {
+      Inputs: [],
+      Tables: [],
+      Figures: [],
+      "Scripts & Metadata": [],
+    };
+    for (const art of detail?.artifacts ?? []) {
+      const inv = inventoryMap.get(art.artifact_id);
+      const name = inv?.name || basename(art.relative_path) || art.artifact_id;
+      const role = inv?.role;
+      const fmt = art.format.toLowerCase();
+      const entry = {
+        id: art.artifact_id,
+        name,
+        meta: `${art.measurement_class} · ${fmt}`,
+        size: inv?.size_bytes ?? null,
+      };
+      if (role === "input" || art.source_lane === "intake") {
+        groups.Inputs.push(entry);
+      } else if (role === "figure" || art.measurement_class === "plot_spec" || ["png", "svg", "pdf", "plotly_json"].includes(fmt)) {
+        groups.Figures.push(entry);
+      } else if (role === "table" || ["csv", "tsv", "parquet", "pq", "arrow", "ipc"].includes(fmt)) {
+        groups.Tables.push(entry);
+      } else {
+        groups["Scripts & Metadata"].push(entry);
+      }
+    }
+    groups.Inputs.sort((a, b) => naturalCompare(a.name, b.name));
+    return groups;
+  }, [detail?.artifacts, inventoryMap]);
+
+  const runs = detail?.runs ?? [];
+
   return (
-    <div className="space-y-4">
+    <div className="space-y-5">
       {readOnly && (
         <div data-testid="read-only-notice" className="studio-callout text-xs">
-          <strong className="font-semibold text-[var(--ink)]">Read-only report view</strong>{" "}
+          <strong className="font-semibold text-[var(--ink)]">Read-only report workspace</strong>{" "}
           <span>
-            ({workspaceMode} workspace) — workflow inspection and receipt verification are active;
-            mutations are blocked with 403 READ_ONLY_STUDIO.
+            ({workspaceMode}) — multistep workflow lineage, branch history, and cryptographic run
+            receipts are live for inspection while write actions remain disabled.
           </span>
         </div>
       )}
 
+      {/* Aims (E0–E6) & Intake */}
       <div className="studio-card p-4">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-semibold text-[var(--ink)]">Aims (E0–E6) &amp; Intake</h2>
@@ -142,12 +209,26 @@ export default function WorkflowsPanel(props: Props) {
           {(detail?.aims ?? []).map((aim) => (
             <li
               key={aim.aim_id}
-              className="studio-raised flex items-center justify-between gap-2 px-3 py-2"
+              className="studio-raised flex flex-wrap items-start justify-between gap-2 px-3.5 py-2.5"
             >
-              <span>
-                <strong className="text-[var(--ink)]">{aim.aim_id}</strong>: {aim.question}
-              </span>
-              <span className="studio-badge font-mono shrink-0">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div>
+                  <strong className="font-mono text-[var(--ink)]">{aim.aim_id}</strong>:{" "}
+                  <span className="text-[var(--body)]">{aim.question}</span>
+                </div>
+                {aim.estimand && (
+                  <div className="text-[11px] text-[var(--muted)]">Estimand: {aim.estimand}</div>
+                )}
+              </div>
+              <span
+                className={`studio-badge shrink-0 font-mono ${
+                  aim.epistemic_state === "E6"
+                    ? "studio-badge-good"
+                    : aim.epistemic_state === "E_ABSTAIN"
+                      ? "studio-badge-warn"
+                      : ""
+                }`}
+              >
                 {aim.epistemic_state} / {aim.claim_tier}
               </span>
             </li>
@@ -211,336 +292,444 @@ export default function WorkflowsPanel(props: Props) {
         {aimMessage && <p className="mt-2 text-xs text-[var(--ink)]">{aimMessage}</p>}
       </div>
 
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <div className="studio-card p-4 text-xs">
-          <h3 className="mb-2 font-semibold text-[var(--ink)]">
-            Registered Artifacts ({detail?.artifacts.length ?? 0})
-          </h3>
-          <ul className="space-y-1.5">
-            {(detail?.artifacts ?? []).map((art) => (
-              <li
-                key={art.artifact_id}
-                className="studio-raised flex items-center justify-between gap-2 px-2.5 py-1.5"
-              >
-                <span className="font-mono text-[var(--ink)]">{art.artifact_id}</span>
-                <span className="text-[var(--muted)]">
-                  {art.measurement_class} · {art.format}
-                </span>
-              </li>
-            ))}
-          </ul>
-        </div>
+      {/* Full Multistep Analysis, Data Transformation & Backtracking Tree */}
+      <WorkflowGraph
+        graph={workflowGraph}
+        branches={branches}
+        inventory={inventory}
+        onInspectReceipt={(runId) => void onInspectReceipt(runId)}
+      />
 
-        <div className="studio-card space-y-3 p-4 text-xs">
-          <h3 className="font-semibold text-[var(--ink)]">Plans, Runs &amp; Critic Reviews</h3>
-          <p className="text-[var(--muted)]">
-            Frozen Plans: {detail?.plans?.length ?? 0} · Runs: {detail?.runs?.length ?? 0} ·
-            Reviews: {detail?.reviews?.length ?? 0}
-          </p>
+      {/* Interactive Controls (private_offline) OR Balanced Grouped Artifact Directory (read_only) */}
+      {!readOnly ? (
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <div className="studio-card space-y-3 p-4 text-xs">
+            <h3 className="font-semibold text-[var(--ink)]">
+              Registered Artifacts ({detail?.artifacts.length ?? 0})
+            </h3>
+            {Object.entries(groupedArtifacts).map(([groupName, items]) =>
+              items.length > 0 ? (
+                <div key={groupName} className="space-y-1">
+                  <div className="text-[11px] font-semibold text-[var(--muted)]">
+                    {groupName} ({items.length})
+                  </div>
+                  <ul className="space-y-1">
+                    {items.map((art) => (
+                      <li
+                        key={art.id}
+                        className="studio-raised flex items-center justify-between gap-2 px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-[var(--ink)]">{art.name}</div>
+                          {art.name !== art.id && (
+                            <div className="font-mono text-[10px] text-[var(--subtle)]">{art.id}</div>
+                          )}
+                        </div>
+                        <span className="shrink-0 text-[11px] text-[var(--muted)]">{art.meta}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null,
+            )}
+          </div>
 
-          {!readOnly && (
-            <>
-              <form
-                onSubmit={(e) => void onFreezePlan(e)}
-                className="space-y-2 border-t border-[var(--border)] pt-2"
-              >
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label htmlFor="plan-aim-id" className="block text-[var(--muted)]">
-                      Plan Aim ID
-                    </label>
-                    <input
-                      id="plan-aim-id"
-                      value={planAimId}
-                      onChange={(e) => setPlanAimId(e.target.value)}
-                      placeholder="aim_1"
-                      className="studio-input mt-1 w-full"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="plan-kernel-id" className="block text-[var(--muted)]">
-                      Kernel
-                    </label>
-                    <select
-                      id="plan-kernel-id"
-                      value={planKernelId}
-                      onChange={(e) => setPlanKernelId(e.target.value)}
-                      className="studio-input mt-1 w-full"
-                    >
-                      <option value="bulk_de">bulk_de</option>
-                      <option value="matrix_audit">matrix_audit</option>
-                      <option value="scrna_pseudobulk_dreamlet">scrna_pseudobulk_dreamlet</option>
-                      <option value="scrna_nb_countsplit">scrna_nb_countsplit</option>
-                      <option value="spatial_svg">spatial_svg</option>
-                      <option value="scrna_ccc">scrna_ccc</option>
-                      <option value="scrna_propeller">scrna_propeller</option>
-                      <option value="meta_analysis">meta_analysis</option>
-                      <option value="pathways_ulm">pathways_ulm</option>
-                    </select>
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label htmlFor="plan-purpose" className="block text-[var(--muted)]">
-                      Purpose
-                    </label>
-                    <select
-                      id="plan-purpose"
-                      value={planPurpose}
-                      onChange={(e) =>
-                        setPlanPurpose(e.target.value as "confirmatory" | "exploratory" | "benchmark")
-                      }
-                      className="studio-input mt-1 w-full"
-                    >
-                      <option value="confirmatory">confirmatory</option>
-                      <option value="exploratory">exploratory</option>
-                      <option value="benchmark">benchmark</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label htmlFor="plan-id-input" className="block text-[var(--muted)]">
-                      Plan ID (for run)
-                    </label>
-                    <input
-                      id="plan-id-input"
-                      value={planIdInput}
-                      onChange={(e) => setPlanIdInput(e.target.value)}
-                      placeholder="pln_..."
-                      className="studio-input mt-1 w-full"
-                    />
-                  </div>
-                </div>
+          <div className="studio-card space-y-3 p-4 text-xs">
+            <h3 className="font-semibold text-[var(--ink)]">Plans, Runs &amp; Critic Reviews</h3>
+            <p className="text-[var(--muted)]">
+              Frozen Plans: {detail?.plans?.length ?? 0} · Runs: {runs.length} · Reviews:{" "}
+              {detail?.reviews?.length ?? 0}
+            </p>
+
+            <form
+              onSubmit={(e) => void onFreezePlan(e)}
+              className="space-y-2 border-t border-[var(--border)] pt-2"
+            >
+              <div className="grid grid-cols-2 gap-2">
                 <div>
-                  <label htmlFor="plan-params-json" className="block text-[var(--muted)]">
-                    Parameters JSON
+                  <label htmlFor="plan-aim-id" className="block text-[var(--muted)]">
+                    Plan Aim ID
                   </label>
-                  <textarea
-                    id="plan-params-json"
-                    rows={2}
-                    value={planParamsJson}
-                    onChange={(e) => setPlanParamsJson(e.target.value)}
-                    className="studio-input mt-1 w-full font-mono"
+                  <input
+                    id="plan-aim-id"
+                    value={planAimId}
+                    onChange={(e) => setPlanAimId(e.target.value)}
+                    placeholder="aim_1"
+                    className="studio-input mt-1 w-full"
                   />
                 </div>
-                <div className="flex flex-wrap gap-2">
-                  <button type="submit" className="studio-btn">
-                    Freeze Plan
-                  </button>
-                  <button
-                    type="button"
-                    onClick={(e) => void onSubmitRun(e)}
-                    className="studio-btn-primary"
+                <div>
+                  <label htmlFor="plan-kernel-id" className="block text-[var(--muted)]">
+                    Kernel
+                  </label>
+                  <select
+                    id="plan-kernel-id"
+                    value={planKernelId}
+                    onChange={(e) => setPlanKernelId(e.target.value)}
+                    className="studio-input mt-1 w-full"
                   >
-                    Submit Kernel Run
-                  </button>
+                    <option value="bulk_de">bulk_de</option>
+                    <option value="matrix_audit">matrix_audit</option>
+                    <option value="dataset_transform">dataset_transform</option>
+                    <option value="pseudobulk_aggregate">pseudobulk_aggregate</option>
+                    <option value="scrna_pseudobulk_dreamlet">scrna_pseudobulk_dreamlet</option>
+                    <option value="scrna_nb_countsplit">scrna_nb_countsplit</option>
+                    <option value="spatial_svg">spatial_svg</option>
+                    <option value="scrna_ccc">scrna_ccc</option>
+                    <option value="scrna_propeller">scrna_propeller</option>
+                    <option value="meta_analysis">meta_analysis</option>
+                    <option value="pathways_ulm">pathways_ulm</option>
+                  </select>
                 </div>
-              </form>
-
-              <form
-                onSubmit={(e) => void onTransitionAim(e)}
-                className="space-y-2 border-t border-[var(--border)] pt-2"
-              >
-                <div className="grid grid-cols-3 gap-2">
-                  <div>
-                    <label htmlFor="trans-aim-id" className="block text-[var(--muted)]">
-                      Transition Aim
-                    </label>
-                    <input
-                      id="trans-aim-id"
-                      value={transitionAimId}
-                      onChange={(e) => setTransitionAimId(e.target.value)}
-                      placeholder="aim_1"
-                      className="studio-input mt-1 w-full"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="trans-state" className="block text-[var(--muted)]">
-                      Target State
-                    </label>
-                    <select
-                      id="trans-state"
-                      value={transitionTarget}
-                      onChange={(e) => setTransitionTarget(e.target.value)}
-                      className="studio-input mt-1 w-full"
-                    >
-                      <option value="E1">E1</option>
-                      <option value="E2">E2</option>
-                      <option value="E5">E5</option>
-                      <option value="E3">E3</option>
-                      <option value="E4">E4</option>
-                      <option value="E6">E6</option>
-                      <option value="E_ABSTAIN">E_ABSTAIN</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label htmlFor="trans-tier" className="block text-[var(--muted)]">
-                      Tier
-                    </label>
-                    <select
-                      id="trans-tier"
-                      value={transitionTier}
-                      onChange={(e) =>
-                        setTransitionTier(e.target.value as "none" | "L1" | "L2" | "L3")
-                      }
-                      className="studio-input mt-1 w-full"
-                    >
-                      <option value="none">none</option>
-                      <option value="L1">L1</option>
-                      <option value="L2">L2</option>
-                      <option value="L3">L3</option>
-                    </select>
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <div>
-                    <label htmlFor="trans-review-id" className="block text-[var(--muted)]">
-                      Review ID (for E6)
-                    </label>
-                    <input
-                      id="trans-review-id"
-                      value={transitionReviewId}
-                      onChange={(e) => setTransitionReviewId(e.target.value)}
-                      placeholder="rev-..."
-                      className="studio-input mt-1 w-full"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="trans-reason" className="block text-[var(--muted)]">
-                      Reason
-                    </label>
-                    <input
-                      id="trans-reason"
-                      value={transitionReason}
-                      onChange={(e) => setTransitionReason(e.target.value)}
-                      placeholder="Optional transition rationale"
-                      className="studio-input mt-1 w-full"
-                    />
-                  </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label htmlFor="plan-purpose" className="block text-[var(--muted)]">
+                    Purpose
+                  </label>
+                  <select
+                    id="plan-purpose"
+                    value={planPurpose}
+                    onChange={(e) =>
+                      setPlanPurpose(e.target.value as "confirmatory" | "exploratory" | "benchmark")
+                    }
+                    className="studio-input mt-1 w-full"
+                  >
+                    <option value="confirmatory">confirmatory</option>
+                    <option value="exploratory">exploratory</option>
+                    <option value="benchmark">benchmark</option>
+                  </select>
                 </div>
                 <div>
-                  <label htmlFor="approvals-json" className="block text-[var(--muted)]">
-                    Ed25519 Approvals JSON
+                  <label htmlFor="plan-id-input" className="block text-[var(--muted)]">
+                    Plan ID (for run)
                   </label>
-                  <textarea
-                    id="approvals-json"
-                    rows={2}
-                    value={approvalsJson}
-                    onChange={(e) => setApprovalsJson(e.target.value)}
-                    className="studio-input mt-1 w-full font-mono"
+                  <input
+                    id="plan-id-input"
+                    value={planIdInput}
+                    onChange={(e) => setPlanIdInput(e.target.value)}
+                    placeholder="pln_..."
+                    className="studio-input mt-1 w-full"
                   />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="plan-params-json" className="block text-[var(--muted)]">
+                  Parameters JSON
+                </label>
+                <textarea
+                  id="plan-params-json"
+                  rows={2}
+                  value={planParamsJson}
+                  onChange={(e) => setPlanParamsJson(e.target.value)}
+                  className="studio-input mt-1 w-full font-mono"
+                />
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button type="submit" className="studio-btn">
+                  Freeze Plan
+                </button>
+                <button
+                  type="button"
+                  onClick={(e) => void onSubmitRun(e)}
+                  className="studio-btn-primary"
+                >
+                  Submit Kernel Run
+                </button>
+              </div>
+            </form>
+
+            <form
+              onSubmit={(e) => void onTransitionAim(e)}
+              className="space-y-2 border-t border-[var(--border)] pt-2"
+            >
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label htmlFor="trans-aim-id" className="block text-[var(--muted)]">
+                    Transition Aim
+                  </label>
+                  <input
+                    id="trans-aim-id"
+                    value={transitionAimId}
+                    onChange={(e) => setTransitionAimId(e.target.value)}
+                    placeholder="aim_1"
+                    className="studio-input mt-1 w-full"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="trans-state" className="block text-[var(--muted)]">
+                    Target State
+                  </label>
+                  <select
+                    id="trans-state"
+                    value={transitionTarget}
+                    onChange={(e) => setTransitionTarget(e.target.value)}
+                    className="studio-input mt-1 w-full"
+                  >
+                    <option value="E1">E1</option>
+                    <option value="E2">E2</option>
+                    <option value="E5">E5</option>
+                    <option value="E3">E3</option>
+                    <option value="E4">E4</option>
+                    <option value="E6">E6</option>
+                    <option value="E_ABSTAIN">E_ABSTAIN</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="trans-tier" className="block text-[var(--muted)]">
+                    Tier
+                  </label>
+                  <select
+                    id="trans-tier"
+                    value={transitionTier}
+                    onChange={(e) =>
+                      setTransitionTier(e.target.value as "none" | "L1" | "L2" | "L3")
+                    }
+                    className="studio-input mt-1 w-full"
+                  >
+                    <option value="none">none</option>
+                    <option value="L1">L1</option>
+                    <option value="L2">L2</option>
+                    <option value="L3">L3</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label htmlFor="trans-review-id" className="block text-[var(--muted)]">
+                    Review ID (for E6)
+                  </label>
+                  <input
+                    id="trans-review-id"
+                    value={transitionReviewId}
+                    onChange={(e) => setTransitionReviewId(e.target.value)}
+                    placeholder="rev-..."
+                    className="studio-input mt-1 w-full"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="trans-reason" className="block text-[var(--muted)]">
+                    Reason
+                  </label>
+                  <input
+                    id="trans-reason"
+                    value={transitionReason}
+                    onChange={(e) => setTransitionReason(e.target.value)}
+                    placeholder="Optional transition rationale"
+                    className="studio-input mt-1 w-full"
+                  />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="approvals-json" className="block text-[var(--muted)]">
+                  Ed25519 Approvals JSON
+                </label>
+                <textarea
+                  id="approvals-json"
+                  rows={2}
+                  value={approvalsJson}
+                  onChange={(e) => setApprovalsJson(e.target.value)}
+                  className="studio-input mt-1 w-full font-mono"
+                />
+              </div>
+              <button type="submit" className="studio-btn">
+                Transition Aim
+              </button>
+            </form>
+
+            <form
+              onSubmit={(e) => void onSubmitReview(e)}
+              className="space-y-2 border-t border-[var(--border)] pt-2"
+            >
+              <div className="grid grid-cols-3 gap-2">
+                <div>
+                  <label htmlFor="rev-aim-id" className="block text-[var(--muted)]">
+                    Review Aim
+                  </label>
+                  <input
+                    id="rev-aim-id"
+                    value={reviewAimId}
+                    onChange={(e) => setReviewAimId(e.target.value)}
+                    placeholder="aim_1"
+                    className="studio-input mt-1 w-full"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="rev-run-id" className="block text-[var(--muted)]">
+                    Run ID
+                  </label>
+                  <input
+                    id="rev-run-id"
+                    value={reviewRunId}
+                    onChange={(e) => setReviewRunId(e.target.value)}
+                    placeholder="run_..."
+                    className="studio-input mt-1 w-full"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="rev-tier" className="block text-[var(--muted)]">
+                    Requested Tier
+                  </label>
+                  <select
+                    id="rev-tier"
+                    value={reviewTier}
+                    onChange={(e) => setReviewTier(e.target.value as "L1" | "L2" | "L3")}
+                    className="studio-input mt-1 w-full"
+                  >
+                    <option value="L1">L1</option>
+                    <option value="L2">L2</option>
+                    <option value="L3">L3</option>
+                  </select>
+                </div>
+              </div>
+              <div className="flex items-end gap-2">
+                <div className="flex-1">
+                  <label htmlFor="rev-claim-type" className="block text-[var(--muted)]">
+                    Review Claim Type
+                  </label>
+                  <select
+                    id="rev-claim-type"
+                    value={reviewClaimType}
+                    onChange={(e) => setReviewClaimType(e.target.value)}
+                    className="studio-input mt-1 w-full"
+                  >
+                    <option value="differential_expression">differential_expression</option>
+                    <option value="correlative_program">correlative_program</option>
+                    <option value="inferred_pseudotime">inferred_pseudotime</option>
+                    <option value="perturbation_causal">perturbation_causal</option>
+                    <option value="composition_shift">composition_shift</option>
+                    <option value="spatial_pattern">spatial_pattern</option>
+                    <option value="cell_communication">cell_communication</option>
+                    <option value="null_finding">null_finding</option>
+                  </select>
                 </div>
                 <button type="submit" className="studio-btn">
-                  Transition Aim
+                  Run Critic Review
                 </button>
-              </form>
+              </div>
+            </form>
 
-              <form
-                onSubmit={(e) => void onSubmitReview(e)}
-                className="space-y-2 border-t border-[var(--border)] pt-2"
-              >
-                <div className="grid grid-cols-3 gap-2">
-                  <div>
-                    <label htmlFor="rev-aim-id" className="block text-[var(--muted)]">
-                      Review Aim
-                    </label>
-                    <input
-                      id="rev-aim-id"
-                      value={reviewAimId}
-                      onChange={(e) => setReviewAimId(e.target.value)}
-                      placeholder="aim_1"
-                      className="studio-input mt-1 w-full"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rev-run-id" className="block text-[var(--muted)]">
-                      Run ID
-                    </label>
-                    <input
-                      id="rev-run-id"
-                      value={reviewRunId}
-                      onChange={(e) => setReviewRunId(e.target.value)}
-                      placeholder="run_..."
-                      className="studio-input mt-1 w-full"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="rev-tier" className="block text-[var(--muted)]">
-                      Requested Tier
-                    </label>
-                    <select
-                      id="rev-tier"
-                      value={reviewTier}
-                      onChange={(e) => setReviewTier(e.target.value as "L1" | "L2" | "L3")}
-                      className="studio-input mt-1 w-full"
-                    >
-                      <option value="L1">L1</option>
-                      <option value="L2">L2</option>
-                      <option value="L3">L3</option>
-                    </select>
-                  </div>
-                </div>
-                <div className="flex items-end gap-2">
-                  <div className="flex-1">
-                    <label htmlFor="rev-claim-type" className="block text-[var(--muted)]">
-                      Review Claim Type
-                    </label>
-                    <select
-                      id="rev-claim-type"
-                      value={reviewClaimType}
-                      onChange={(e) => setReviewClaimType(e.target.value)}
-                      className="studio-input mt-1 w-full"
-                    >
-                      <option value="differential_expression">differential_expression</option>
-                      <option value="correlative_program">correlative_program</option>
-                      <option value="inferred_pseudotime">inferred_pseudotime</option>
-                      <option value="perturbation_causal">perturbation_causal</option>
-                      <option value="composition_shift">composition_shift</option>
-                      <option value="spatial_pattern">spatial_pattern</option>
-                      <option value="cell_communication">cell_communication</option>
-                      <option value="null_finding">null_finding</option>
-                    </select>
-                  </div>
-                  <button type="submit" className="studio-btn">
-                    Run Critic Review
-                  </button>
-                </div>
-              </form>
-            </>
-          )}
-
-          {(detail?.runs ?? []).length > 0 && (
-            <ul className="space-y-1.5 border-t border-[var(--border)] pt-2">
-              {(detail?.runs ?? []).map((r) => (
-                <li
-                  key={r.run_id}
-                  className="studio-raised flex items-center justify-between gap-2 px-2.5 py-1.5"
-                >
-                  <span className="font-mono text-[var(--ink)]">
-                    {r.run_id} · {r.status} ({r.evidence_tier})
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => void onInspectReceipt(r.run_id)}
-                    className="studio-btn px-2 py-0.5 text-[11px]"
+            {runs.length > 0 && (
+              <ul className="space-y-1.5 border-t border-[var(--border)] pt-2">
+                {runs.map((r) => (
+                  <li
+                    key={r.run_id}
+                    className="studio-raised flex items-center justify-between gap-2 px-2.5 py-1.5"
                   >
-                    Inspect Receipt
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
+                    <span className="font-mono text-[var(--ink)]">
+                      {r.run_id} · {r.status} ({r.evidence_tier})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void onInspectReceipt(r.run_id)}
+                      className="studio-btn px-2 py-0.5 text-[11px]"
+                    >
+                      Inspect Receipt
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
 
-          {workflowMessage && <p className="text-[var(--ink)]">{workflowMessage}</p>}
-          {inspectedReceipt && (
-            <pre
-              data-testid="run-receipt-viewer"
-              className="studio-raised max-h-48 overflow-auto p-2.5 font-mono text-[11px] text-[var(--ink)]"
-            >
-              {JSON.stringify(inspectedReceipt, null, 2)}
-            </pre>
-          )}
+            {workflowMessage && <p className="text-[var(--ink)]">{workflowMessage}</p>}
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="studio-card space-y-3 p-4 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-[var(--ink)]">
+              Session Artifacts by Role ({detail?.artifacts.length ?? 0})
+            </h3>
+            <span className="text-[var(--muted)]">
+              Plans: {detail?.plans?.length ?? 0} · Runs: {runs.length} · Reviews:{" "}
+              {detail?.reviews?.length ?? 0}
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+            {Object.entries(groupedArtifacts).map(([groupName, items]) =>
+              items.length > 0 ? (
+                <div key={groupName} className="space-y-1.5">
+                  <div className="text-xs font-semibold text-[var(--ink)]">
+                    {groupName} ({items.length})
+                  </div>
+                  <ul className="max-h-64 space-y-1 overflow-auto pr-1">
+                    {items.map((art) => (
+                      <li
+                        key={art.id}
+                        className="studio-raised flex items-center justify-between gap-2 px-2.5 py-1.5"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate font-medium text-[var(--ink)]">{art.name}</div>
+                          <div className="font-mono text-[10px] text-[var(--subtle)]">{art.id}</div>
+                        </div>
+                        <span className="shrink-0 tabular-num text-[11px] text-[var(--muted)]">
+                          {art.size != null ? formatBytes(art.size) : art.meta}
+                        </span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : null,
+            )}
+          </div>
+          {workflowMessage && <p className="text-[var(--ink)]">{workflowMessage}</p>}
+        </div>
+      )}
+
+      {/* Slide-over Receipt Inspector Drawer */}
+      {inspectedReceipt && (
+        <div
+          role="dialog"
+          aria-label={`Execution receipt for ${inspectedReceipt.run.run_id}`}
+          className="fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-[1px]"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) onCloseReceipt?.();
+          }}
+        >
+          <div className="flex h-full w-full max-w-xl flex-col border-l border-[var(--border-strong)] bg-[var(--surface)] shadow-2xl">
+            <div className="flex items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-3.5">
+              <div className="min-w-0">
+                <h3 className="truncate text-sm font-semibold text-[var(--ink)]">
+                  Execution Receipt · {inspectedReceipt.run.run_id}
+                </h3>
+                <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
+                  {inspectedReceipt.run.status} ({inspectedReceipt.run.evidence_tier}) ·{" "}
+                  {inspectedReceipt.run.backend} · {formatIsoShort(inspectedReceipt.run.created_at)}
+                </div>
+              </div>
+              {onCloseReceipt && (
+                <button type="button" onClick={onCloseReceipt} className="studio-btn">
+                  Close
+                </button>
+              )}
+            </div>
+
+            <div className="flex-1 space-y-3 overflow-auto p-5 text-xs">
+              <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <div className="studio-raised p-2.5">
+                  <dt className="text-[11px] text-[var(--muted)]">Plan SHA-256</dt>
+                  <dd className="mt-0.5 break-all font-mono text-[11px] text-[var(--ink)]">
+                    {shortSha(inspectedReceipt.run.plan_sha256, 28)}
+                  </dd>
+                </div>
+                <div className="studio-raised p-2.5">
+                  <dt className="text-[11px] text-[var(--muted)]">Receipt SHA-256</dt>
+                  <dd className="mt-0.5 break-all font-mono text-[11px] text-[var(--ink)]">
+                    {shortSha(inspectedReceipt.run.receipt_sha256, 28)}
+                  </dd>
+                </div>
+              </dl>
+
+              <pre
+                data-testid="run-receipt-viewer"
+                className="studio-code-block max-h-[65vh]"
+              >
+                {JSON.stringify(inspectedReceipt, null, 2)}
+              </pre>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

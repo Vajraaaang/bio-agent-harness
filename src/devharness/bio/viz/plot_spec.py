@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Literal
 
 import numpy as np
@@ -26,7 +27,29 @@ ChartType = Literal[
     "dotplot",
     "heatmap",
     "forest_ci",
+    "line",
+    "bar",
+    "grouped_bar",
+    "scatter",
+    "box",
 ]
+
+_NAT_SORT_TOKEN_RE = re.compile(r"(\d+)")
+
+
+def natural_sort_key(value: Any) -> tuple[tuple[int, int | str], ...]:
+    """Chronological/natural sort key so E9 < E10 < E11 and cluster_2 < cluster_10."""
+    text = str(value).strip()
+    parts = _NAT_SORT_TOKEN_RE.split(text)
+    out: list[tuple[int, int | str]] = []
+    for part in parts:
+        if not part:
+            continue
+        if part.isdigit():
+            out.append((0, int(part)))
+        else:
+            out.append((1, part.casefold()))
+    return tuple(out)
 
 
 class EpistemicPlotHeader(FrozenContract):
@@ -106,6 +129,14 @@ class PlotSpecV2(FrozenContract):
     palette: str = "OkabeIto"
     x_label: str = ""
     y_label: str = ""
+    subtitle: str = ""
+    caption: str = ""
+    hover_fields: tuple[str, ...] = ()
+    facet_field: str | None = None
+    error_low_field: str | None = None
+    error_high_field: str | None = None
+    sort_x: Literal["auto", "natural", "as_is"] = "natural"
+    source_artifact_id: str | None = None
     epistemic_header: EpistemicPlotHeader
     kde_profiles: tuple[KdeViolinProfile, ...] = ()
     spatial_image: SpatialImageRegistration | None = None

@@ -27,7 +27,9 @@ from devharness.bio.viz.plot_spec import (  # noqa: E402
     KdeViolinProfile,
     PlotSpecV2,
     compute_kde_violin_profiles,
+    natural_sort_key,
 )
+from devharness.bio.viz.plotly_builder import build_plotly_figure  # noqa: E402
 from devharness.custody.canonical import (  # noqa: E402
     canonical_json_bytes,
     sha256_file,
@@ -330,8 +332,12 @@ def _render_heatmap(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
             if label_col is not None
             else [str(i) for i in range(len(df))]
         )
-        col_labels = [str(c) for c in num_cols]
-        mat = df[num_cols].to_numpy(dtype=float)
+        col_labels = (
+            sorted([str(c) for c in num_cols], key=natural_sort_key)
+            if spec.sort_x != "as_is"
+            else [str(c) for c in num_cols]
+        )
+        mat = df[col_labels].to_numpy(dtype=float)
 
     finite = mat[np.isfinite(mat)]
     if finite.size and float(np.min(finite)) < 0.0 < float(np.max(finite)):
@@ -345,12 +351,217 @@ def _render_heatmap(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
 
     im = ax.imshow(mat, aspect="auto", cmap=matplotlib_colormap(pal), vmin=vmin, vmax=vmax)
     fig.colorbar(im, ax=ax, label=val_col or "Value")
+    if len(row_labels) <= 18 and len(col_labels) <= 10:
+        span = max(vmax - vmin, 1e-9)
+        for ri in range(mat.shape[0]):
+            for ci in range(mat.shape[1]):
+                val = float(mat[ri, ci])
+                if not np.isfinite(val):
+                    continue
+                norm_v = (val - vmin) / span
+                txt_color = "#ffffff" if (norm_v < 0.35 or norm_v > 0.78) else "#111111"
+                ax.text(ci, ri, f"{val:.1f}", ha="center", va="center", fontsize=7, color=txt_color)
     ax.set_xticks(range(len(col_labels)))
     ax.set_xticklabels(col_labels, rotation=35, ha="right", fontsize=8)
     ax.set_yticks(range(len(row_labels)))
     ax.set_yticklabels(row_labels, fontsize=8)
     ax.set_xlabel(spec.x_label or (grp_col or ""))
     ax.set_ylabel(spec.y_label or (feat_col or ""))
+
+
+def _wide_cols(df: pd.DataFrame) -> tuple[str | None, list[str]]:
+    non_num = [str(c) for c in df.columns if not pd.api.types.is_numeric_dtype(df[c])]
+    label_col = next(
+        (c for c in ("feature_id", "feature", "gene", "program", "stage", "group") if c in non_num),
+        non_num[0] if non_num else None,
+    )
+    num_cols = [
+        str(c)
+        for c in df.columns
+        if c != label_col
+        and pd.api.types.is_numeric_dtype(df[c])
+        and not pd.api.types.is_bool_dtype(df[c])
+    ]
+    return label_col, num_cols
+
+
+def _render_line(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
+    ax = fig.add_subplot(111)
+    label_col, num_cols = _wide_cols(df)
+    if (
+        spec.x_field is None
+        and spec.y_field is None
+        and label_col is not None
+        and len(num_cols) >= 2
+    ):
+        x_cats = (
+            sorted(num_cols, key=natural_sort_key) if spec.sort_x != "as_is" else list(num_cols)
+        )
+        xs = np.arange(len(x_cats), dtype=float)
+        for idx, (_, row) in enumerate(df.iterrows()):
+            ys = pd.to_numeric(pd.Series([row[c] for c in x_cats]), errors="coerce").to_numpy(
+                dtype=float
+            )
+            ax.plot(
+                xs,
+                ys,
+                marker="o",
+                linewidth=2.0,
+                color=OKABE_ITO[idx % len(OKABE_ITO)],
+                label=str(row[label_col]),
+            )
+        ax.set_xticks(xs)
+        ax.set_xticklabels(x_cats, fontsize=8)
+        ax.set_xlabel(spec.x_label or "Stage")
+        ax.set_ylabel(spec.y_label or "Value")
+        if 0 < len(df) <= 12:
+            ax.legend(frameon=False, fontsize=8, loc="best")
+        return
+
+    x_col = _pick_col(df, spec.x_field, ("stage", "age", "time", "x", str(df.columns[0])))
+    y_col = _pick_col(
+        df,
+        spec.y_field,
+        tuple(c for c in num_cols if c != x_col) or (str(df.columns[-1]),),
+    )
+    grp_col = spec.group_field or spec.color_field or spec.feature_field
+    x_is_num = pd.api.types.is_numeric_dtype(df[x_col]) and not pd.api.types.is_bool_dtype(
+        df[x_col]
+    )
+    if x_is_num:
+        x_cats = []
+    else:
+        raw_cats = list(dict.fromkeys(df[x_col].astype(str).tolist()))
+        x_cats = sorted(raw_cats, key=natural_sort_key) if spec.sort_x != "as_is" else raw_cats
+        cat_pos = {c: i for i, c in enumerate(x_cats)}
+    if grp_col and grp_col in df.columns:
+        groups = sorted(df[grp_col].astype(str).unique().tolist(), key=natural_sort_key)
+        for idx, gname in enumerate(groups):
+            sub = df.loc[df[grp_col].astype(str) == gname]
+            xs_arr = (
+                pd.to_numeric(sub[x_col], errors="coerce").to_numpy(dtype=float)
+                if x_is_num
+                else np.asarray([cat_pos[s] for s in sub[x_col].astype(str)], dtype=float)
+            )
+            ys_arr = pd.to_numeric(sub[y_col], errors="coerce").to_numpy(dtype=float)
+            order = np.argsort(xs_arr)
+            ax.plot(
+                xs_arr[order],
+                ys_arr[order],
+                marker="o",
+                linewidth=2.0,
+                color=OKABE_ITO[idx % len(OKABE_ITO)],
+                label=gname if len(groups) <= 12 else None,
+            )
+        if 0 < len(groups) <= 12:
+            ax.legend(frameon=False, fontsize=8, loc="best")
+    else:
+        xs_arr = (
+            pd.to_numeric(df[x_col], errors="coerce").to_numpy(dtype=float)
+            if x_is_num
+            else np.asarray([cat_pos[s] for s in df[x_col].astype(str)], dtype=float)
+        )
+        ys_arr = pd.to_numeric(df[y_col], errors="coerce").to_numpy(dtype=float)
+        order = np.argsort(xs_arr)
+        ax.plot(xs_arr[order], ys_arr[order], marker="o", linewidth=2.0, color=OKABE_ITO[0])
+    if x_cats:
+        ax.set_xticks(range(len(x_cats)))
+        ax.set_xticklabels(x_cats, rotation=30, ha="right", fontsize=8)
+    ax.set_xlabel(spec.x_label or x_col)
+    ax.set_ylabel(spec.y_label or y_col)
+
+
+def _render_bar_or_grouped(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
+    ax = fig.add_subplot(111)
+    label_col, num_cols = _wide_cols(df)
+    if (
+        spec.chart_type == "grouped_bar"
+        and spec.x_field is None
+        and spec.y_field is None
+        and label_col is not None
+        and len(num_cols) >= 2
+    ):
+        cats = df[label_col].astype(str).tolist()
+        xs = np.arange(len(cats), dtype=float)
+        n_ser = len(num_cols)
+        width = 0.78 / max(1, n_ser)
+        for idx, col in enumerate(num_cols):
+            vals = pd.to_numeric(df[col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
+            offset = (idx - (n_ser - 1) / 2.0) * width
+            ax.bar(xs + offset, vals, width=width, color=OKABE_ITO[idx % len(OKABE_ITO)], label=col)
+        ax.axhline(0.0, color="#666666", linewidth=0.8)
+        ax.set_xticks(xs)
+        ax.set_xticklabels(cats, rotation=30, ha="right", fontsize=8)
+        ax.set_xlabel(spec.x_label or label_col)
+        ax.set_ylabel(spec.y_label or "Value")
+        ax.legend(frameon=False, fontsize=8, loc="best")
+        return
+
+    x_col = _pick_col(df, spec.x_field, (label_col or str(df.columns[0]),))
+    y_col = _pick_col(
+        df,
+        spec.y_field,
+        tuple(c for c in num_cols if c != x_col) or (str(df.columns[-1]),),
+    )
+    grp_col = spec.group_field or spec.color_field
+    raw_cats = list(dict.fromkeys(df[x_col].astype(str).tolist()))
+    cats = sorted(raw_cats, key=natural_sort_key) if spec.sort_x != "as_is" else raw_cats
+    xs = np.arange(len(cats), dtype=float)
+    if grp_col and grp_col in df.columns and grp_col != x_col:
+        groups = sorted(df[grp_col].astype(str).unique().tolist(), key=natural_sort_key)
+        width = 0.78 / max(1, len(groups))
+        for idx, gname in enumerate(groups):
+            sub = df.loc[df[grp_col].astype(str) == gname]
+            val_map = {
+                str(r[x_col]): float(pd.to_numeric(r[y_col], errors="coerce"))
+                for _, r in sub.iterrows()
+                if pd.notna(pd.to_numeric(r[y_col], errors="coerce"))
+            }
+            vals = np.asarray([val_map.get(c, 0.0) for c in cats], dtype=float)
+            offset = (idx - (len(groups) - 1) / 2.0) * width
+            ax.bar(
+                xs + offset,
+                vals,
+                width=width,
+                color=OKABE_ITO[idx % len(OKABE_ITO)],
+                label=gname,
+            )
+        if 0 < len(groups) <= 12:
+            ax.legend(frameon=False, fontsize=8, loc="best")
+    else:
+        val_map = {
+            str(r[x_col]): float(pd.to_numeric(r[y_col], errors="coerce"))
+            for _, r in df.iterrows()
+            if pd.notna(pd.to_numeric(r[y_col], errors="coerce"))
+        }
+        vals = np.asarray([val_map.get(c, 0.0) for c in cats], dtype=float)
+        ax.bar(xs, vals, color=OKABE_ITO[0])
+    ax.set_xticks(xs)
+    ax.set_xticklabels(cats, rotation=30, ha="right", fontsize=8)
+    ax.set_xlabel(spec.x_label or x_col)
+    ax.set_ylabel(spec.y_label or y_col)
+
+
+def _render_box(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
+    ax = fig.add_subplot(111)
+    grp_col = _pick_col(df, spec.group_field or spec.x_field, ("group", "stage", "cell_type"))
+    val_col = _pick_col(df, spec.y_field, ("value", "expression", "effect", "score"))
+    raw_cats = list(dict.fromkeys(df[grp_col].astype(str).tolist()))
+    cats = sorted(raw_cats, key=natural_sort_key) if spec.sort_x != "as_is" else raw_cats
+    series = [
+        pd.to_numeric(df.loc[df[grp_col].astype(str) == c, val_col], errors="coerce")
+        .dropna()
+        .to_numpy(dtype=float)
+        for c in cats
+    ]
+    non_empty = [(c, s) for c, s in zip(cats, series, strict=True) if s.size > 0]
+    if not non_empty:
+        ax.text(0.5, 0.5, "No boxplot data available", ha="center", va="center")
+        return
+    ax.boxplot([s for _, s in non_empty], tick_labels=[c for c, _ in non_empty])
+    ax.tick_params(axis="x", rotation=30, labelsize=8)
+    ax.set_xlabel(spec.x_label or grp_col)
+    ax.set_ylabel(spec.y_label or val_col)
 
 
 def _render_forest_ci(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
@@ -444,8 +655,14 @@ def export_publication_figure(
         elif df.empty:
             ax = fig.add_subplot(111)
             ax.text(0.5, 0.5, "No plot rows available", ha="center", va="center")
-        elif spec.chart_type in ("volcano", "ma", "umap_scatter", "spatial_scatter"):
+        elif spec.chart_type in ("volcano", "ma", "umap_scatter", "spatial_scatter", "scatter"):
             _render_volcano_or_scatter(fig, spec, df, spatial_image_path=spatial_image_path)
+        elif spec.chart_type == "line":
+            _render_line(fig, spec, df)
+        elif spec.chart_type in ("bar", "grouped_bar"):
+            _render_bar_or_grouped(fig, spec, df)
+        elif spec.chart_type == "box":
+            _render_box(fig, spec, df)
         elif spec.chart_type == "dotplot":
             _render_dotplot(fig, spec, df)
         elif spec.chart_type == "heatmap":
@@ -470,12 +687,27 @@ def export_publication_figure(
         fig.savefig(out, **save_kwargs)
 
     fig_sha = sha256_file(out)
+    plotly_spec = build_plotly_figure(spec, df, theme="light")
+    plotly_bytes = canonical_json_bytes(plotly_spec)
+    plotly_path = out.with_suffix(".plotly.json")
+    plotly_path.write_bytes(plotly_bytes)
+    plotly_sha = sha256_file(plotly_path)
     provenance_core = {
         "schema_version": "devharness.figure-provenance/2",
         "plot_id": spec.plot_id,
+        "title": spec.title,
+        "caption": spec.caption,
         "chart_type": spec.chart_type,
         "format": fmt,
+        "x_field": spec.x_field,
+        "y_field": spec.y_field,
+        "group_field": spec.group_field,
+        "color_field": spec.color_field,
+        "x_label": spec.x_label,
+        "y_label": spec.y_label,
+        "source_artifact_id": spec.source_artifact_id,
         "figure_sha256": fig_sha,
+        "plotly_spec_sha256": plotly_sha,
         "spec_sha256": sha256_json(spec.model_dump(mode="json", exclude={"inline_rows"})),
         "data_artifact_sha256": spec.data_artifact_sha256,
         "spatial_image_sha256": spec.spatial_image.image_sha256 if spec.spatial_image else None,
@@ -489,7 +721,9 @@ def export_publication_figure(
     return {
         "output_path": str(out),
         "sidecar_path": str(sidecar_path),
+        "plotly_path": str(plotly_path),
         "figure_sha256": fig_sha,
+        "plotly_sha256": plotly_sha,
         "provenance_sha256": provenance_sha,
         "format": fmt,
         "clinical_release_allowed": False,

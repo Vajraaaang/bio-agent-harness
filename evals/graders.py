@@ -632,7 +632,7 @@ def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
         ws, table_id=table_id, table_sha256=table_sha256, mcp_table_path=mcp_table_path
     )
     ok = (
-        (tool_count == 17)
+        (tool_count == 18)
         and (tools_bytes <= 25_600)
         and e5_refused
         and (claim_tier == "L2")

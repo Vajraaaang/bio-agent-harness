@@ -1592,6 +1592,9 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 page.get_by_role("button", name="Inspect Receipt").first.click()
                 page.get_by_test_id("run-receipt-viewer").wait_for(timeout=10_000)
                 assert "receipt_sha256" in page.get_by_test_id("run-receipt-viewer").inner_text()
+                receipt_dialog = page.get_by_role("dialog")
+                if receipt_dialog.count() > 0:
+                    receipt_dialog.get_by_role("button", name="Close").click()
 
                 page.locator("#rev-aim-id").fill("aim_1")
                 page.locator("#rev-tier").select_option("L2")
@@ -1619,14 +1622,17 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 page.get_by_label("Aim ID", exact=True).fill("aim_unsaved_leak")
                 page.get_by_label("Research Question").fill("Unsaved question leak")
                 page.get_by_label("Active Session").select_option("s_studio")
-                page.get_by_text("aim_1", exact=True).wait_for(timeout=10_000)
+                page.get_by_text("aim_1", exact=True).first.wait_for(timeout=10_000)
                 assert page.locator("#new-aim-id").input_value() == ""
                 assert page.locator("#new-aim-question").input_value() == ""
                 assert page.locator("#plan-params-json").input_value() == "{}"
 
                 # Switch to Findings tab: 30k-gene volcano <-> table + SVG/PDF/PNG + 100k embedding
                 page.get_by_role("tab", name="Findings").click()
+                page.locator("#result-artifact-select").wait_for(timeout=10_000)
+                page.locator("#result-artifact-select").select_option("art_de")
                 page.get_by_test_id("volcano-count").wait_for(timeout=10_000)
+                page.get_by_text("Plotted genes: 30,000").wait_for(timeout=10_000)
                 assert "30,000" in page.get_by_test_id("volcano-count").inner_text()
                 page.get_by_test_id("table-total-count").wait_for(timeout=10_000)
                 assert "30,000" in page.get_by_test_id("table-total-count").inner_text()
@@ -1649,13 +1655,19 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                     assert files, f"Missing exported {ext} artifact"
                     assert files[0].with_suffix(ext + ".provenance.json").exists()
 
+                page.locator("#embedding-artifact-select").select_option("art_umap")
                 page.get_by_test_id("deckgl-canvas").wait_for(timeout=10_000)
                 page.get_by_text("100,000 points").wait_for(timeout=10_000)
 
-                # Exercise Figures, Code, Evidence, and back to Overview + Package ZIP download
+                # Exercise Figures (interactive Plotly + static toggle), Code, Evidence, Overview
                 page.get_by_role("tab", name="Figures").click()
-                page.get_by_role(
-                    "img", name="Studio Differential Expression Volcano"
+                figures_panel = page.get_by_role("tabpanel", name="Figures")
+                figures_panel.get_by_text("Studio Differential Expression Volcano").first.wait_for(
+                    timeout=10_000
+                )
+                figures_panel.get_by_role("button", name="Static PNG").first.click()
+                figures_panel.locator(
+                    'img[alt="Studio Differential Expression Volcano"]:visible'
                 ).first.wait_for(timeout=10_000)
                 page.get_by_role("tab", name="Code").click()
                 page.get_by_text("bulk_de", exact=True).first.wait_for(timeout=10_000)

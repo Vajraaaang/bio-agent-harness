@@ -18,7 +18,7 @@ def configure_codex_workspace(
     mode: WorkspaceMode = "public_only",
     devharness_executable: str = "devharness",
 ) -> dict[str, Any]:
-    """Initialize workspace policy and emit Codex MCP server configuration."""
+    """Initialize workspace policy and emit Codex MCP and Studio launch configuration."""
     ws = Path(workspace).resolve()
     ws.mkdir(mode=0o700, parents=True, exist_ok=True)
     policy_file = ws / ".devharness-policy.json"
@@ -49,6 +49,7 @@ def configure_codex_workspace(
         "workspace_mode": policy.workspace_mode,
         "clinical_release_allowed": False,
         "mcp_config": mcp_cfg,
+        "studio_command": [devharness_executable, "studio", "--workspace", str(ws)],
     }
 
 

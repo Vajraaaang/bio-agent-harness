@@ -124,6 +124,24 @@ _TOKEN_SECRET_RE = re.compile(
     re.IGNORECASE,
 )
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_SAFE_STUDIO_API_ROUTE_RE = re.compile(
+    r"^(?:/api/(?:sessions/[A-Za-z0-9_-]{1,64}(?:/[A-Za-z0-9_.-]{1,128})*"
+    r"|studio/[A-Za-z0-9_.-]{1,128}(?:/[A-Za-z0-9_.-]{1,128})*)"
+    r"|/(?:inputs|outputs)(?:/[A-Za-z0-9_.-]{1,128})*)$"
+)
+
+
+def _scrub_abs_paths(text: str, *, preserve_api_routes: bool = False) -> str:
+    if not preserve_api_routes:
+        return _ABS_PATH_RE.sub("[REDACTED_PATH]", text)
+
+    def _replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        if ".." not in token and _SAFE_STUDIO_API_ROUTE_RE.fullmatch(token):
+            return token
+        return "[REDACTED_PATH]"
+
+    return _ABS_PATH_RE.sub(_replace, text)
 
 
 def _strip_invisible_chars(text: str) -> str:
@@ -323,6 +341,8 @@ def scrub_sensitive_text(
     *,
     workspace: Path | None = None,
     private_identifiers: Sequence[str] = (),
+    max_length: int | None = 400,
+    preserve_api_routes: bool = False,
 ) -> str:
     """Scrub PII, private sample/donor identifiers, and host filesystem prefixes."""
     if text == "":
@@ -331,7 +351,7 @@ def scrub_sensitive_text(
     if cleaned == "":
         return ""
     cleaned = _scrub_workspace_paths(cleaned, workspace)
-    cleaned = _ABS_PATH_RE.sub("[REDACTED_PATH]", cleaned)
+    cleaned = _scrub_abs_paths(cleaned, preserve_api_routes=preserve_api_routes)
     cleaned = _scrub_structured_sensitive(cleaned)
     cleaned = _PATIENT_NAME_RE.sub("[REDACTED_PII]", cleaned)
     cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", cleaned)
@@ -346,8 +366,10 @@ def scrub_sensitive_text(
     cleaned = _scrub_structured_sensitive(cleaned)
     cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", cleaned)
     cleaned = _redact_private_identifiers(cleaned, private_identifiers)
-    cleaned = _ABS_PATH_RE.sub("[REDACTED_PATH]", cleaned)
-    return cleaned[:400]
+    cleaned = _scrub_abs_paths(cleaned, preserve_api_routes=preserve_api_routes)
+    if max_length is not None:
+        return cleaned[:max_length]
+    return cleaned
 
 
 def to_opaque_workspace_path(path: Path, workspace: Path) -> str:

@@ -3,13 +3,24 @@ import "@testing-library/jest-dom/vitest";
 import axe from "axe-core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
+import CodePanel from "./components/CodePanel";
 import EmbeddingDeckGL from "./components/EmbeddingDeckGL";
+import EvidencePanel from "./components/EvidencePanel";
+import PlotlyFigureCard from "./components/PlotlyFigureCard";
+import ReportOverview from "./components/ReportOverview";
 import ResultsTable from "./components/ResultsTable";
 import VolcanoECharts, {
   escapeHtml,
   formatVolcanoTooltip,
 } from "./components/VolcanoECharts";
-import type { EmbeddingPayload, VolcanoColumns } from "./types";
+import WorkflowGraph from "./components/WorkflowGraph";
+import type {
+  EmbeddingPayload,
+  ReportFigureCard,
+  ReportMethodItem,
+  SessionReportPayload,
+  VolcanoColumns,
+} from "./types";
 
 const mockSetOption = vi.fn();
 const mockOn = vi.fn();
@@ -631,5 +642,598 @@ describe("Companion Research Studio", () => {
     expect(await screen.findByLabelText("Parameters JSON")).toHaveValue("{}");
     expect(screen.getByLabelText("Aim ID")).toHaveValue("");
     expect(screen.getByLabelText("Research Question")).toHaveValue("");
+  });
+
+  it("renders ReportOverview with key findings, natural stage sorting, percentages, Plotly figures, trajectory, clickable DOIs, and zero axe violations", async () => {
+    const richReport: SessionReportPayload = {
+      ok: true,
+      read_only: true,
+      workspace_mode: "public_only",
+      workspace_id: "ws_mn",
+      session: {
+        session_id: "mouse-motor-neuron-e09-e11",
+        title: "Mouse motor-neuron transcription across E9, E10 and E11",
+        workspace_mode: "public_only",
+        revision: 41,
+      },
+      headline: "How does detected transcription in mouse motor-neuron lineage cells change across E9, E10 and E11?",
+      subtitle_datasets: ["e10_integrated.h5ad", "e09_integrated.h5ad", "e11_integrated.h5ad"],
+      executive_summary: {
+        lead: "Cholinergic and synaptic marker detection rose across E9, E10, and E11 while early differentiation declined.",
+        scope_note: "Exploratory L1 descriptive execution evidence only; embryo identities were unavailable.",
+        specification_note: "User supplied three public H5ADs and E9/E10/E11 question.",
+        seal_summary: "Sealed at E6/L1 after independent critic pass.",
+      },
+      key_findings: [
+        {
+          id: "kf-1",
+          label: "Cholinergic machinery",
+          headline_value: "15.0% → 30.1% → 62.9%",
+          detail: "Capture-weighted positive detection of Chat, Slc18a3, and Slc5a7.",
+          category: "primary",
+          evidence_level: "L1",
+          source_artifact_id: "t2_findings",
+        },
+        {
+          id: "kf-2",
+          label: "E10 to E11 matched neuroblasts",
+          headline_value: "+14.6 pp cholinergic",
+          detail: "2 E10 and 2 E11 captures overlap in chemistry, flowcell, and depth strata.",
+          category: "sensitivity",
+          evidence_level: "L1",
+          source_artifact_id: "t2_findings",
+        },
+      ],
+      verification_checks: [
+        {
+          check: "Stage marker crosswalk",
+          outcome: "PASS",
+          detail: "All 15 markers matched unique Ensembl IDs across E9, E10, and E11.",
+          source_artifact_id: "t2_verif",
+        },
+      ],
+      branches: [
+        {
+          branch_id: "mouse-motor-neuron-e09-e11:main",
+          parent_branch_id: null,
+          title: "Main descriptive trajectory",
+          status: "active",
+          created_at: "2026-12-08T04:08:41Z",
+          is_main: true,
+          aim_ids: ["motor-neuron-stage-detection"],
+          run_ids: ["run-1"],
+        },
+        {
+          branch_id: "mouse-motor-neuron-e09-e11:embryo-de",
+          parent_branch_id: "mouse-motor-neuron-e09-e11:main",
+          title: "Embryo-level DE attempt",
+          status: "retired",
+          created_at: "2026-12-08T04:09:00Z",
+          is_main: false,
+          aim_ids: ["motor-neuron-embryo-level-de"],
+          run_ids: [],
+        },
+      ],
+      workflow_graph: {
+        steps: [
+          {
+            step_index: 1,
+            run_id: "run-1",
+            plan_id: "plan-1",
+            step_name: "Stage marker detection",
+            branch_id: "mouse-motor-neuron-e09-e11:main",
+            parent_run_id: null,
+            aim_id: "motor-neuron-stage-detection",
+            kernel_id: "exploratory_python",
+            execution_lane: "tier2_exploratory",
+            purpose: "exploratory",
+            status: "completed",
+            evidence_tier: "L1",
+            is_failed_attempt: false,
+            input_artifact_ids: ["motor_e09", "motor_e10", "motor_e11"],
+            output_artifact_ids: ["t2_stage"],
+            code_sha256: "a".repeat(64),
+            receipt_sha256: "b".repeat(64),
+            error: null,
+            created_at: "2026-12-08T04:10:15Z",
+          },
+          {
+            step_index: 2,
+            run_id: "run-fail",
+            plan_id: "plan-fail",
+            step_name: "Failed retry",
+            branch_id: "mouse-motor-neuron-e09-e11:main",
+            parent_run_id: "run-1",
+            aim_id: null,
+            kernel_id: "exploratory_python",
+            execution_lane: "tier2_exploratory",
+            purpose: "exploratory",
+            status: "failed",
+            evidence_tier: "none",
+            is_failed_attempt: true,
+            input_artifact_ids: ["t2_stage"],
+            output_artifact_ids: [],
+            code_sha256: "c".repeat(64),
+            receipt_sha256: "d".repeat(64),
+            error: "PermissionError: blocked",
+            created_at: "2026-12-08T04:11:00Z",
+          },
+        ],
+        lineage_edges: [
+          {
+            parent_artifact_id: "motor_e09",
+            child_artifact_id: "t2_stage",
+            relation: "derived_from",
+            count_1_verified: false,
+          },
+        ],
+        dependency_edges: [],
+        transitions: [
+          {
+            seq: 10,
+            aim_id: "motor-neuron-stage-detection",
+            from_state: "E2",
+            to_state: "E6",
+            claim_tier: "L1",
+            disposition: "sealed",
+            reason: "Critic passed L1 scope",
+            run_id: "run-1",
+            review_id: "rev-1",
+            created_at: "2026-12-08T04:11:37Z",
+          },
+        ],
+        backtracks: [
+          {
+            branch_id: "mouse-motor-neuron-e09-e11:embryo-de",
+            parent_branch_id: "mouse-motor-neuron-e09-e11:main",
+            title: "Embryo-level DE attempt",
+            reason: "Stage-plus-capture design rank deficient (27/29)",
+            created_at: "2026-12-08T04:09:10Z",
+          },
+        ],
+      },
+      kpis: {
+        outcome: "Completed",
+        evidence_tier: "L1",
+        evidence_label: "L1 · Execution verified",
+        evidence_tier_label: "Exploratory (L1 of 4)",
+        evidence_provisional: false,
+        datasets: 3,
+        completed_analyses: 1,
+        failed_runs: 1,
+        branches: 2,
+        backtracks: 1,
+        figures: 1,
+        verified_citations: 1,
+      },
+      data_and_design: {
+        datasets: [
+          {
+            artifact_id: "motor_e10",
+            name: "e10_integrated.h5ad",
+            format: "H5AD",
+            n_obs: 29409,
+            n_vars: 27295,
+            representation: "Stored counts layer (unverified ancestry)",
+            selected_layer: "layers/counts",
+            measurement_class: "continuous_normalized",
+            count_1_verified: false,
+            size_bytes: 3258819518,
+            sha256: "1".repeat(64),
+          },
+          {
+            artifact_id: "motor_e09",
+            name: "e09_integrated.h5ad",
+            format: "H5AD",
+            n_obs: 20821,
+            n_vars: 27027,
+            representation: "Stored counts layer (unverified ancestry)",
+            selected_layer: "layers/counts",
+            measurement_class: "continuous_normalized",
+            count_1_verified: false,
+            size_bytes: 2232964761,
+            sha256: "2".repeat(64),
+          },
+        ],
+        design_and_estimand: "Full untruncated design note covering capture weighting and sensitivity rules.",
+        artifact_inventory: [
+          {
+            artifact_id: "motor_e09",
+            name: "e09_integrated.h5ad",
+            relative_path: "public_motor_neuron/e09_integrated.h5ad",
+            format: "h5ad",
+            measurement_class: "continuous_normalized",
+            count_1_verified: false,
+            source_lane: "intake",
+            role: "input",
+            size_bytes: 2232964761,
+            sha256: "2".repeat(64),
+            created_at: "2026-12-08T04:08:51Z",
+          },
+          {
+            artifact_id: "t2_stage",
+            name: "stage_summary.csv",
+            relative_path: ".devharness-daemon/tier2_outputs/run-1/stage_summary.csv",
+            format: "csv",
+            measurement_class: "derived_result",
+            count_1_verified: false,
+            source_lane: "tier2_exploratory",
+            role: "table",
+            size_bytes: 920,
+            sha256: "3".repeat(64),
+            created_at: "2026-12-08T04:10:15Z",
+          },
+        ],
+      },
+      questions: [
+        {
+          aim_id: "motor-neuron-stage-detection",
+          kind: "descriptive",
+          question: "How does detected transcription change across E9, E10 and E11?",
+          estimand: "Capture-weighted marker panel detection.",
+          claim_type: "correlative_program",
+          epistemic_state: "E6",
+          claim_tier: "L1",
+          disposition: "sealed",
+          blocking_gates: [],
+        },
+      ],
+      methods: [
+        {
+          plan_id: "plan-1",
+          aim_id: "motor-neuron-stage-detection",
+          kernel_id: "exploratory_python",
+          step_index: 1,
+          step_name: "Stage marker detection",
+          purpose: "exploratory",
+          execution_lane: "tier2_exploratory",
+          calibration_status: "uncalibrated_L1",
+          plan_sha256: "a".repeat(64),
+          code_sha256: "b".repeat(64),
+          parameters: {},
+          inline_code_preview: "import pandas as pd\nprint('hello stage summary')\n",
+          inline_code_truncated: false,
+          run_id: "run-1",
+          run_status: "completed",
+          is_failed_attempt: false,
+          created_at: "2026-12-08T04:10:15Z",
+        },
+      ],
+      findings_and_figures: {
+        runs: [],
+        primary_runs: [],
+        execution_diagnostics: [
+          {
+            run_id: "run-fail",
+            plan_id: "plan-fail",
+            status: "failed",
+            backend: "oci:docker",
+            evidence_tier: "none",
+            receipt_sha256: null,
+            error: "PermissionError: blocked",
+            is_failed_attempt: true,
+            created_at: "2026-12-08T04:11:00Z",
+            updated_at: "2026-12-08T04:11:00Z",
+          },
+        ],
+        figures: [
+          {
+            artifact_id: "plt_stage",
+            plot_id: "plt_stage",
+            title: "Marker panel detection by stage (%)",
+            caption: "Equal-capture mean detection across E9, E10, and E11.",
+            chart_type: "line",
+            format: "png",
+            universe: 4,
+            unit: 26,
+            unit_label: "26 technical captures",
+            evidence_level: "L1",
+            epistemic_status: "exploratory",
+            figure_sha256: "4".repeat(64),
+            provenance_sha256: "5".repeat(64),
+            url: "/api/sessions/mouse-motor-neuron-e09-e11/figures/plt_stage",
+            plotly_url: "/api/sessions/mouse-motor-neuron-e09-e11/figures/plt_stage/plotly?theme=light",
+            has_interactive_plotly: true,
+            source_artifact_id: "t2_stage",
+            source_table_name: "stage_summary.csv",
+            csv_url: "/api/sessions/mouse-motor-neuron-e09-e11/table/t2_stage?format=csv",
+            source_table_preview: {
+              artifact_id: "t2_stage",
+              name: "stage_summary.csv",
+              total_rows: 3,
+              total_columns: 2,
+              columns: ["stage", "Cholinergic machinery"],
+              rows: [
+                { stage: "E11", "Cholinergic machinery": 0.6286 },
+                { stage: "E9", "Cholinergic machinery": 0.1505 },
+                { stage: "E10", "Cholinergic machinery": 0.3015 },
+              ],
+            },
+          },
+        ],
+        tables: [],
+        table_previews: [
+          {
+            artifact_id: "t2_stage",
+            name: "stage_summary.csv",
+            title: "Stage marker summary",
+            total_rows: 3,
+            total_columns: 2,
+            columns: ["stage", "Cholinergic machinery"],
+            rows: [
+              { stage: "E11", "Cholinergic machinery": 0.6286 },
+              { stage: "E9", "Cholinergic machinery": 0.1505 },
+              { stage: "E10", "Cholinergic machinery": 0.3015 },
+            ],
+          },
+        ],
+      },
+      conclusions_and_uncertainty: {
+        highest_evidence_tier: "L1",
+        evidence_label: "L1 · Execution verified",
+        evidence_tier_label: "Exploratory (L1 of 4)",
+        evidence_provisional: false,
+        conclusions_summary: "Detected cholinergic and synaptic markers increased across developmental stages.",
+        competing_explanations: ["Technical capture nested within developmental stage."],
+        stopping: { ready_to_seal: true, aims: [] },
+        abstained_aims: [],
+        reviews: [
+          {
+            review_id: "rev-1",
+            aim_id: "motor-neuron-stage-detection",
+            run_id: "run-1",
+            verdict: "PASS",
+            claim_tier: "L1",
+            stale: false,
+            holds: [],
+            report_sha256: "6".repeat(64),
+            created_at: "2026-12-08T04:11:37Z",
+          },
+        ],
+        unmet_gates: ["Embryo identities unavailable."],
+        clinical_release_allowed: false,
+      },
+      references: {
+        citations: [
+          {
+            title: "Single cell transcriptomics reveals spatial and temporal dynamics of gene expression in the developing mouse spinal cord",
+            authors: "Delile et al.",
+            year: "2019",
+            journal: "Development",
+            identifier: "10.1242/dev.173807",
+            url: "https://doi.org/10.1242/dev.173807",
+            provider: "openalex",
+          },
+        ],
+        custody: {
+          ledger_verified: true,
+          ledger_events: 112,
+          ledger_head_sha256: "7".repeat(64),
+          dag_verified: true,
+          dag_nodes: 55,
+          approvals: [],
+        },
+      },
+      clinical_release_allowed: false,
+    };
+
+    const { container } = render(
+      <ReportOverview
+        report={richReport}
+        sessionId="mouse-motor-neuron-e09-e11"
+        resolvedTheme="light"
+        onNavigateTab={vi.fn()}
+        onOpenTableInFindings={vi.fn()}
+      />,
+    );
+
+    // Key biological finding card & executive summary rendered
+    expect(screen.getByText("15.0% → 30.1% → 62.9%")).toBeInTheDocument();
+    expect(screen.getByText(/Cholinergic and synaptic marker detection rose/)).toBeInTheDocument();
+    // Natural dataset sorting puts e09 before e10
+    const rowHeaders = screen.getAllByRole("rowheader");
+    const e09Idx = rowHeaders.findIndex((el) => el.textContent === "e09_integrated.h5ad");
+    const e10Idx = rowHeaders.findIndex((el) => el.textContent === "e10_integrated.h5ad");
+    expect(e09Idx).toBeGreaterThanOrEqual(0);
+    expect(e09Idx).toBeLessThan(e10Idx);
+    // Percentage formatting on proportion column (0.1505 -> 15.0%, 0.6286 -> 62.9%)
+    expect(screen.getAllByText("15.0%").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("62.9%").length).toBeGreaterThan(0);
+    // Interactive Plotly iframe mounted with human title
+    const iframe = screen.getByTestId("plotly-iframe-plt_stage");
+    expect(iframe).toHaveAttribute(
+      "src",
+      "/api/sessions/mouse-motor-neuron-e09-e11/figures/plt_stage/plotly?theme=light",
+    );
+    // Clickable DOI citation link
+    const doiLink = screen.getByRole("link", {
+      name: /Single cell transcriptomics reveals spatial and temporal dynamics/,
+    });
+    expect(doiLink).toHaveAttribute("href", "https://doi.org/10.1242/dev.173807");
+    // Compact trajectory & backtrack visible
+    expect(screen.getByTestId("workflow-trajectory-compact")).toHaveTextContent(
+      "Backtracked Embryo-level DE attempt",
+    );
+
+    const axeRes = await axe.run(container, { iframes: false });
+    expect(axeRes.violations.filter((v) => v.impact === "serious" || v.impact === "critical")).toEqual([]);
+  });
+
+  it("renders PlotlyFigureCard theme switch, CodePanel actual scripts, WorkflowGraph, EvidencePanel, and non-DE ResultsTable", async () => {
+    const fig: ReportFigureCard = {
+      artifact_id: "plt_1",
+      plot_id: "plt_1",
+      title: "Stage trajectory",
+      caption: "Hover for stage values.",
+      chart_type: "line",
+      format: "png",
+      universe: 4,
+      unit: 26,
+      unit_label: "26 captures",
+      evidence_level: "L1",
+      epistemic_status: "exploratory",
+      figure_sha256: "a".repeat(64),
+      provenance_sha256: "b".repeat(64),
+      url: "/api/sessions/s1/figures/plt_1",
+      plotly_url: "/api/sessions/s1/figures/plt_1/plotly?theme=light",
+      has_interactive_plotly: true,
+    };
+    const { rerender } = render(
+      <PlotlyFigureCard sessionId="s1" figure={fig} resolvedTheme="light" />,
+    );
+    expect(screen.getByTestId("plotly-iframe-plt_1")).toHaveAttribute(
+      "src",
+      "/api/sessions/s1/figures/plt_1/plotly?theme=light",
+    );
+    rerender(<PlotlyFigureCard sessionId="s1" figure={fig} resolvedTheme="dark" />);
+    expect(screen.getByTestId("plotly-iframe-plt_1")).toHaveAttribute(
+      "src",
+      "/api/sessions/s1/figures/plt_1/plotly?theme=dark",
+    );
+
+    // CodePanel renders actual script source (never empty {})
+    const methods: ReportMethodItem[] = [
+      {
+        plan_id: "p1",
+        aim_id: "aim_1",
+        kernel_id: "exploratory_python",
+        step_index: 1,
+        step_name: "Compute panel summaries",
+        purpose: "exploratory",
+        execution_lane: "tier2_exploratory",
+        calibration_status: "uncalibrated_L1",
+        plan_sha256: "c".repeat(64),
+        code_sha256: "d".repeat(64),
+        parameters: {},
+        inline_code_preview: "def summarize_panels(df):\n    return df.mean()\n",
+        inline_code_truncated: false,
+        run_id: "run_1",
+        run_status: "completed",
+        is_failed_attempt: false,
+        created_at: "2026-12-08T04:10:15Z",
+      },
+    ];
+    render(<CodePanel sessionId="s1" methods={methods} />);
+    expect(screen.getByTestId("code-source-p1")).toHaveTextContent("def summarize_panels(df):");
+
+    // Non-DE ResultsTable uses "rows" copy and preserves explicit CSV column order over sorted JSON keys
+    render(
+      <ResultsTable
+        rows={[{ Chat: 0.113, "Cholinergic machinery": 0.15, stage: "E9" } as unknown as never]}
+        columns={["stage", "Cholinergic machinery", "Chat"]}
+        totalRows={3}
+        matchedRows={3}
+        offset={0}
+        limit={100}
+        orderBy=""
+        desc={false}
+        search=""
+        isDeTable={false}
+        tableName="stage_summary.csv"
+        onSearchChange={vi.fn()}
+        onSortChange={vi.fn()}
+        onPageChange={vi.fn()}
+        selectedFeature={null}
+        onSelectFeature={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("3 rows (3 matched)")).toBeInTheDocument();
+    expect(screen.getByLabelText("Filter rows")).toBeInTheDocument();
+    const tableHeaders = screen.getAllByRole("columnheader").map((el) => el.textContent?.trim());
+    expect(tableHeaders).toEqual(["stage", "Cholinergic machinery", "Chat"]);
+
+    // Deferred large H5AD card avoids blocking Findings load
+    const onLoad = vi.fn();
+    render(
+      <EmbeddingDeckGL
+        payload={null}
+        deferredLabel="e09_integrated.h5ad · 2.08 GB"
+        onRequestLoad={onLoad}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Load Embedding Scatter" }));
+    expect(onLoad).toHaveBeenCalledTimes(1);
+
+    // WorkflowGraph full mode & EvidencePanel render cleanly without throwing
+    render(
+      <WorkflowGraph
+        graph={{
+          steps: [],
+          lineage_edges: [],
+          dependency_edges: [],
+          transitions: [],
+          backtracks: [
+            {
+              branch_id: "b2",
+              parent_branch_id: "b1",
+              title: "Alt branch",
+              reason: "Confounded batch",
+              created_at: "2026-12-08T04:10:00Z",
+            },
+          ],
+        }}
+        branches={[
+          {
+            branch_id: "b1",
+            parent_branch_id: null,
+            title: "Main",
+            status: "active",
+            created_at: "2026-12-08T04:08:00Z",
+            is_main: true,
+            aim_ids: [],
+            run_ids: [],
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByText(/Confounded batch/)).toBeInTheDocument();
+
+    const minimalReport: SessionReportPayload = {
+      ok: true,
+      read_only: true,
+      workspace_mode: "public_only",
+      workspace_id: "ws1",
+      session: { session_id: "s1", title: "S1", workspace_mode: "public_only", revision: 1 },
+      headline: "H",
+      subtitle_datasets: [],
+      kpis: {
+        outcome: "Completed",
+        evidence_tier: "L1",
+        evidence_label: "L1 · Execution verified",
+        evidence_provisional: false,
+        datasets: 0,
+        completed_analyses: 0,
+        figures: 0,
+        verified_citations: 0,
+      },
+      data_and_design: { datasets: [], design_and_estimand: null, artifact_inventory: [] },
+      questions: [],
+      methods: [],
+      findings_and_figures: { runs: [], figures: [], tables: [], table_previews: [] },
+      conclusions_and_uncertainty: {
+        highest_evidence_tier: "L1",
+        evidence_label: "L1 · Execution verified",
+        evidence_provisional: false,
+        stopping: { ready_to_seal: true, aims: [] },
+        abstained_aims: [],
+        reviews: [],
+        unmet_gates: [],
+        clinical_release_allowed: false,
+      },
+      references: {
+        citations: [],
+        custody: {
+          ledger_verified: true,
+          ledger_events: 1,
+          ledger_head_sha256: "a".repeat(64),
+          dag_verified: true,
+          dag_nodes: 1,
+          approvals: [],
+        },
+      },
+      clinical_release_allowed: false,
+    };
+    render(<EvidencePanel report={minimalReport} />);
+    expect(screen.getByText("Ready to seal")).toBeInTheDocument();
   });
 });

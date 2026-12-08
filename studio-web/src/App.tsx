@@ -15,7 +15,9 @@ import {
   fetchVolcanoColumns,
   fetchWorkspaceStatus,
   freezeSessionPlan,
+  getFigurePlotlyUrl,
   getPackageDownloadUrl,
+  getTableCsvUrl,
   logoutSession,
   proposeSessionAim,
   submitSessionReview,
@@ -26,6 +28,7 @@ import {
 import CodePanel from "./components/CodePanel";
 import EvidencePanel from "./components/EvidencePanel";
 import FiguresGallery from "./components/FiguresGallery";
+import { basename, formatBytes, naturalCompare } from "./components/format";
 import ReportOverview from "./components/ReportOverview";
 import ResultsTable from "./components/ResultsTable";
 import WorkflowsPanel from "./components/WorkflowsPanel";
@@ -43,6 +46,7 @@ const VALID_VIEWS: ReadonlySet<StudioView> = new Set([
   "evidence",
 ]);
 const THEME_STORAGE_KEY = "dh-studio-theme";
+const LARGE_H5AD_DEFER_BYTES = 50 * 1024 * 1024; // 50 MB
 
 function readInitialParams(): { initialSessionId: string; initialView: StudioView } {
   if (typeof window === "undefined") {
@@ -86,6 +90,28 @@ function applyAppearanceToDom(pref: AppearancePreference): void {
   }
 }
 
+function isTabFmt(fmt: string, path: string): boolean {
+  return (
+    ["parquet", "pq", "csv", "tsv", "arrow", "ipc"].includes(fmt.toLowerCase()) ||
+    /\.(parquet|pq|csv|tsv|arrow|ipc)$/i.test(path)
+  );
+}
+
+function isEmbArtifact(a: {
+  artifact_id: string;
+  relative_path: string;
+  format: string;
+  metadata_json?: string;
+}): boolean {
+  return (
+    a.format.toLowerCase() === "h5ad" ||
+    a.artifact_id.includes("umap") ||
+    a.relative_path.toLowerCase().includes("umap") ||
+    a.relative_path.toLowerCase().includes("embedding") ||
+    (a.metadata_json ?? "").includes('"embedding"')
+  );
+}
+
 function StudioShell() {
   const qc = useQueryClient();
   const initial = useMemo(() => readInitialParams(), []);
@@ -100,7 +126,7 @@ function StudioShell() {
 
   const [selectedFeature, setSelectedFeature] = useState<string | null>(null);
   const [tableSearch, setTableSearch] = useState("");
-  const [tableOrderBy, setTableOrderBy] = useState("q_value");
+  const [tableOrderBy, setTableOrderBy] = useState<string | null>(null);
   const [tableDesc, setTableDesc] = useState(false);
   const [tableOffset, setTableOffset] = useState(0);
   const tableLimit = 100;
@@ -116,6 +142,10 @@ function StudioShell() {
   const [sessionMessage, setSessionMessage] = useState<string | null>(null);
   const [selectedResultArtifactId, setSelectedResultArtifactId] = useState("");
   const [selectedEmbeddingArtifactId, setSelectedEmbeddingArtifactId] = useState("");
+  const [embeddingColorCol, setEmbeddingColorCol] = useState("");
+  const [embeddingObsmKey, setEmbeddingObsmKey] = useState("");
+  const [embeddingLoadApproved, setEmbeddingLoadApproved] = useState<Record<string, boolean>>({});
+  const [showTablePlotly, setShowTablePlotly] = useState(true);
   const [selectedAimId, setSelectedAimId] = useState("");
   const [selectedRunId, setSelectedRunId] = useState("");
   const [planAimId, setPlanAimId] = useState("");
@@ -240,33 +270,113 @@ function StudioShell() {
     healthQuery.data?.workspace_mode ??
     "private_offline";
 
-  const { resultArtifactId, embeddingArtifactId } = useMemo(() => {
-    const arts = detailQuery.data?.artifacts ?? [];
-    const isEmb = (a: (typeof arts)[number]) =>
-      a.artifact_id.includes("umap") ||
-      a.relative_path.toLowerCase().includes("umap") ||
-      a.relative_path.toLowerCase().includes("embedding") ||
-      (a.metadata_json ?? "").includes('"embedding"');
-    const isTabFmt = (fmt: string, path: string) =>
-      ["parquet", "pq", "csv", "tsv", "arrow", "ipc"].includes(fmt.toLowerCase()) ||
-      /\.(parquet|pq|csv|tsv|arrow|ipc)$/i.test(path);
-    const pqHit = arts.find(
-      (a) => !isEmb(a) && (a.format === "parquet" || a.relative_path.endsWith(".parquet")),
+  const inventoryById = useMemo(() => {
+    const m = new Map<string, NonNullable<typeof reportQuery.data>["data_and_design"]["artifact_inventory"][number]>();
+    for (const item of reportQuery.data?.data_and_design.artifact_inventory ?? []) {
+      m.set(item.artifact_id, item);
+    }
+    return m;
+  }, [reportQuery.data]);
+
+  const reportTablesById = useMemo(() => {
+    const m = new Map<string, NonNullable<typeof reportQuery.data>["findings_and_figures"]["tables"][number]>();
+    for (const t of reportQuery.data?.findings_and_figures.tables ?? []) {
+      m.set(t.artifact_id, t);
+    }
+    return m;
+  }, [reportQuery.data]);
+
+  const { tabularArtifacts, embeddingArtifacts, resultArtifactId, embeddingArtifactId } =
+    useMemo(() => {
+      const arts = detailQuery.data?.artifacts ?? [];
+      const tabCandidates = arts
+        .filter(
+          (a) =>
+            !isEmbArtifact(a) &&
+            a.source_lane !== "intake" &&
+            a.measurement_class !== "plot_spec" &&
+            isTabFmt(a.format, a.relative_path),
+        )
+        .map((a) => {
+          const rt = reportTablesById.get(a.artifact_id);
+          const inv = inventoryById.get(a.artifact_id);
+          const name = rt?.name || inv?.name || basename(a.relative_path) || a.artifact_id;
+          return {
+            artifact_id: a.artifact_id,
+            name,
+            format: a.format,
+            n_rows: rt?.n_rows ?? null,
+            is_de_table: rt?.is_de_table,
+            csv_url: rt?.csv_url ?? null,
+          };
+        });
+
+      const embCandidates = arts
+        .filter((a) => isEmbArtifact(a))
+        .map((a) => {
+          const inv = inventoryById.get(a.artifact_id);
+          const name = inv?.name || basename(a.relative_path) || a.artifact_id;
+          return {
+            artifact_id: a.artifact_id,
+            name,
+            format: a.format,
+            size_bytes: inv?.size_bytes ?? null,
+          };
+        })
+        .sort((a, b) => naturalCompare(a.name, b.name));
+
+      const preferredPreviewId =
+        reportQuery.data?.findings_and_figures.table_previews?.[0]?.artifact_id;
+      const pqHit = tabCandidates.find(
+        (a) => a.format === "parquet" || a.name.toLowerCase().endsWith(".parquet"),
+      );
+      const previewHit = preferredPreviewId
+        ? tabCandidates.find((a) => a.artifact_id === preferredPreviewId)
+        : undefined;
+      const defaultRes = previewHit ?? pqHit ?? tabCandidates[0];
+      const defaultEmb = embCandidates[0];
+
+      return {
+        tabularArtifacts: tabCandidates,
+        embeddingArtifacts: embCandidates,
+        resultArtifactId: selectedResultArtifactId || defaultRes?.artifact_id || "",
+        embeddingArtifactId: selectedEmbeddingArtifactId || defaultEmb?.artifact_id || "",
+      };
+    }, [
+      detailQuery.data,
+      reportQuery.data,
+      reportTablesById,
+      inventoryById,
+      selectedResultArtifactId,
+      selectedEmbeddingArtifactId,
+    ]);
+
+  const activeTableMeta = useMemo(
+    () => tabularArtifacts.find((t) => t.artifact_id === resultArtifactId) ?? null,
+    [tabularArtifacts, resultArtifactId],
+  );
+
+  const activeEmbeddingMeta = useMemo(
+    () => embeddingArtifacts.find((e) => e.artifact_id === embeddingArtifactId) ?? null,
+    [embeddingArtifacts, embeddingArtifactId],
+  );
+
+  const shouldDeferEmbedding = useMemo(() => {
+    if (!activeEmbeddingMeta) return false;
+    if (embeddingLoadApproved[activeEmbeddingMeta.artifact_id]) return false;
+    return (
+      activeEmbeddingMeta.format.toLowerCase() === "h5ad" &&
+      typeof activeEmbeddingMeta.size_bytes === "number" &&
+      activeEmbeddingMeta.size_bytes > LARGE_H5AD_DEFER_BYTES
     );
-    const derivedTabHit = arts.find(
-      (a) =>
-        !isEmb(a) &&
-        a.source_lane !== "intake" &&
-        a.measurement_class !== "plot_spec" &&
-        isTabFmt(a.format, a.relative_path),
-    );
-    const resHit = pqHit ?? derivedTabHit;
-    const embHit = arts.find((a) => isEmb(a) || a.format === "h5ad");
-    return {
-      resultArtifactId: selectedResultArtifactId || resHit?.artifact_id || "",
-      embeddingArtifactId: selectedEmbeddingArtifactId || embHit?.artifact_id || "",
-    };
-  }, [detailQuery.data, selectedResultArtifactId, selectedEmbeddingArtifactId]);
+  }, [activeEmbeddingMeta, embeddingLoadApproved]);
+
+  const effectiveOrderBy =
+    tableOrderBy !== null
+      ? tableOrderBy
+      : activeTableMeta?.is_de_table === false
+        ? ""
+        : "q_value";
 
   const tableQuery = useQuery({
     queryKey: [
@@ -274,7 +384,7 @@ function StudioShell() {
       selectedSessionId,
       resultArtifactId,
       tableSearch,
-      tableOrderBy,
+      effectiveOrderBy,
       tableDesc,
       tableOffset,
     ],
@@ -283,7 +393,7 @@ function StudioShell() {
         limit: tableLimit,
         offset: tableOffset,
         search: tableSearch,
-        orderBy: tableOrderBy,
+        orderBy: effectiveOrderBy || undefined,
         desc: tableDesc,
       }),
     enabled:
@@ -293,6 +403,22 @@ function StudioShell() {
       activeTab === "findings",
   });
 
+  const isDeTable = useMemo(() => {
+    if (typeof tableQuery.data?.is_de_table === "boolean") return tableQuery.data.is_de_table;
+    if (typeof activeTableMeta?.is_de_table === "boolean") return activeTableMeta.is_de_table;
+    const first = tableQuery.data?.rows?.[0] as unknown as Record<string, unknown> | undefined;
+    if (!first) return true;
+    return "feature_id" in first && ("effect" in first || "q_value" in first || "p_value" in first);
+  }, [tableQuery.data, activeTableMeta]);
+
+  const hasNumericColumns = useMemo(() => {
+    const rows = (tableQuery.data?.rows ?? []) as unknown as Array<Record<string, unknown>>;
+    if (rows.length === 0) return false;
+    return rows.slice(0, 10).some((row) =>
+      Object.values(row).some((v) => typeof v === "number" && Number.isFinite(v)),
+    );
+  }, [tableQuery.data]);
+
   const volcanoQuery = useQuery({
     queryKey: ["volcano-columns", selectedSessionId, resultArtifactId],
     queryFn: () => fetchVolcanoColumns(selectedSessionId, resultArtifactId),
@@ -300,17 +426,29 @@ function StudioShell() {
       authenticated &&
       Boolean(selectedSessionId) &&
       Boolean(resultArtifactId) &&
-      activeTab === "findings",
+      activeTab === "findings" &&
+      isDeTable,
   });
 
   const embeddingQuery = useQuery({
-    queryKey: ["embedding", selectedSessionId, embeddingArtifactId],
-    queryFn: () => fetchEmbeddingPayload(selectedSessionId, embeddingArtifactId, 100_000),
+    queryKey: [
+      "embedding",
+      selectedSessionId,
+      embeddingArtifactId,
+      embeddingColorCol,
+      embeddingObsmKey,
+    ],
+    queryFn: () =>
+      fetchEmbeddingPayload(selectedSessionId, embeddingArtifactId, 100_000, {
+        colorCol: embeddingColorCol || undefined,
+        obsmKey: embeddingObsmKey || undefined,
+      }),
     enabled:
       authenticated &&
       Boolean(selectedSessionId) &&
       Boolean(embeddingArtifactId) &&
-      activeTab === "findings",
+      activeTab === "findings" &&
+      !shouldDeferEmbedding,
   });
 
   useEffect(() => {
@@ -350,11 +488,14 @@ function StudioShell() {
   function resetSessionState() {
     setSelectedResultArtifactId("");
     setSelectedEmbeddingArtifactId("");
+    setEmbeddingColorCol("");
+    setEmbeddingObsmKey("");
+    setEmbeddingLoadApproved({});
     setSelectedAimId("");
     setSelectedRunId("");
     setSelectedFeature(null);
     setTableSearch("");
-    setTableOrderBy("q_value");
+    setTableOrderBy(null);
     setTableDesc(false);
     setTableOffset(0);
     setNewAimId("");
@@ -604,26 +745,26 @@ function StudioShell() {
 
   const activeSession = (sessionsQuery.data ?? []).find((s) => s.session_id === selectedSessionId);
   const headerTitle = authenticated
-    ? reportQuery.data?.headline || activeSession?.title || "DevHarness Companion Research Studio"
+    ? activeSession?.title || reportQuery.data?.headline || "DevHarness Companion Research Studio"
     : "DevHarness V2 Companion Research Studio";
-  const subtitleDatasets = reportQuery.data?.subtitle_datasets ?? [];
+  const subtitleDatasets = useMemo(
+    () => [...(reportQuery.data?.subtitle_datasets ?? [])].sort(naturalCompare),
+    [reportQuery.data?.subtitle_datasets],
+  );
 
   return (
     <div className="studio-shell">
-      <header className="studio-header px-6 py-4">
-        <div className="mx-auto flex max-w-6xl flex-col gap-3 md:flex-row md:items-start md:justify-between">
-          <div className="min-w-0 flex-1 space-y-1.5">
-            <h1 className="text-xl font-semibold tracking-tight text-[var(--ink)] sm:text-2xl">
+      <header className="studio-header px-5 py-3.5 sm:px-6">
+        <div className="mx-auto flex max-w-6xl flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+          <div className="min-w-0 flex-1 space-y-1">
+            <h1 className="text-lg font-semibold leading-snug tracking-tight text-[var(--ink)] sm:text-xl">
               {headerTitle}
             </h1>
-            <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[var(--muted)]">
               {authenticated && subtitleDatasets.length > 0 ? (
-                <span className="font-mono">{subtitleDatasets.join(" · ")}</span>
+                <span className="font-mono text-[11px]">{subtitleDatasets.join(" · ")}</span>
               ) : (
-                <span>
-                  Offline Loopback Workbench · Single-use Bootstrap Cookie · Custody-Bound
-                  Visualization
-                </span>
+                <span>Offline Loopback Workbench · Custody-Bound Visualization</span>
               )}
               {authenticated && (
                 <>
@@ -637,72 +778,80 @@ function StudioShell() {
             </div>
           </div>
 
-          <div className="no-print flex shrink-0 flex-col items-start gap-2 md:items-end">
-            <div className="flex flex-wrap items-center gap-2">
-              {authenticated && (
-                <>
-                  <button
-                    type="button"
-                    aria-expanded={sessionsDrawerOpen}
-                    onClick={() => setSessionsDrawerOpen((prev) => !prev)}
-                    className="studio-btn"
+          <div className="no-print flex shrink-0 flex-wrap items-center gap-2">
+            {authenticated && (
+              <>
+                <button
+                  type="button"
+                  aria-expanded={sessionsDrawerOpen}
+                  onClick={() => setSessionsDrawerOpen((prev) => !prev)}
+                  className="studio-btn"
+                >
+                  &larr; Sessions
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRefresh()}
+                  className="studio-btn"
+                >
+                  Refresh
+                </button>
+                {selectedSessionId && (
+                  <a
+                    href={getPackageDownloadUrl(selectedSessionId)}
+                    download
+                    className="studio-btn-primary"
                   >
-                    &larr; Sessions
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleRefresh()}
-                    className="studio-btn"
-                  >
-                    Refresh
-                  </button>
-                  {selectedSessionId && (
-                    <a
-                      href={getPackageDownloadUrl(selectedSessionId)}
-                      download
-                      className="studio-btn-primary"
-                    >
-                      Export Package (.zip)
-                    </a>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => void handleLogout()}
-                    className="studio-btn"
-                  >
-                    Logout
-                  </button>
-                </>
-              )}
-            </div>
+                    Export Package (.zip)
+                  </a>
+                )}
+              </>
+            )}
 
-            <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--muted)]">
-              <label htmlFor="appearance-select">Appearance</label>
-              <select
-                id="appearance-select"
-                value={appearance}
-                onChange={(e) => handleAppearanceChange(e.target.value as AppearancePreference)}
-                className="studio-input py-0.5 text-xs"
-              >
-                <option value="system">Match Codex</option>
-                <option value="dark">Dark</option>
-                <option value="light">Light</option>
-              </select>
-              {authenticated && (
-                <span data-testid="sse-status" className="studio-badge font-mono">
+            <label htmlFor="appearance-select" className="sr-only">
+              Appearance
+            </label>
+            <select
+              id="appearance-select"
+              aria-label="Appearance"
+              value={appearance}
+              onChange={(e) => handleAppearanceChange(e.target.value as AppearancePreference)}
+              className="studio-input py-1 text-xs"
+            >
+              <option value="system">Match Codex</option>
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+            </select>
+
+            {authenticated && (
+              <>
+                <span
+                  data-testid="sse-status"
+                  title={`Live event stream: ${sseStatus}`}
+                  className={`studio-badge font-mono ${
+                    sseStatus === "connected" ? "studio-badge-good" : ""
+                  }`}
+                >
                   SSE: {sseStatus}
                 </span>
-              )}
-            </div>
+                <button
+                  type="button"
+                  onClick={() => void handleLogout()}
+                  className="studio-btn"
+                >
+                  Logout
+                </button>
+              </>
+            )}
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl px-6 py-5">
+      <main className="mx-auto max-w-6xl px-5 py-4 sm:px-6">
         {!authenticated ? (
           <section
             aria-label="Session Bootstrap"
-            className="studio-card mx-auto mt-6 max-w-md p-6"
+            className="studio-card mx-auto mt-8 max-w-md p-6"
           >
             <h2 className="mb-2 text-base font-semibold text-[var(--ink)]">Unlock Local Studio</h2>
             <p className="mb-4 text-xs text-[var(--muted)]">
@@ -731,7 +880,7 @@ function StudioShell() {
             </form>
           </section>
         ) : (
-          <div className="space-y-5">
+          <div className="space-y-4">
             {sessionsDrawerOpen && (
               <section
                 aria-label="Session Selector"
@@ -800,38 +949,48 @@ function StudioShell() {
 
             <Tabs.Root
               value={activeTab}
-              onValueChange={(val) => setActiveTab(val as StudioView)}
-              className="space-y-5"
+              onValueChange={(val) => {
+                setActiveTab(val as StudioView);
+                if (typeof window !== "undefined" && window.scrollY > 120) {
+                  window.scrollTo({ top: 0 });
+                }
+              }}
             >
-              <Tabs.List aria-label="Studio investigation panels" className="no-print studio-tabs">
-                <Tabs.Trigger value="overview" className="studio-tab">
-                  Overview
-                </Tabs.Trigger>
-                <Tabs.Trigger value="findings" className="studio-tab">
-                  Findings
-                </Tabs.Trigger>
-                <Tabs.Trigger value="workflows" className="studio-tab">
-                  Workflows
-                </Tabs.Trigger>
-                <Tabs.Trigger value="figures" className="studio-tab">
-                  Figures
-                </Tabs.Trigger>
-                <Tabs.Trigger value="code" className="studio-tab">
-                  Code
-                </Tabs.Trigger>
-                <Tabs.Trigger value="evidence" className="studio-tab">
-                  Evidence
-                </Tabs.Trigger>
-              </Tabs.List>
+              <div className="no-print studio-tabs-bar">
+                <Tabs.List aria-label="Studio investigation panels" className="studio-tabs">
+                  <Tabs.Trigger value="overview" className="studio-tab">
+                    Overview
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="findings" className="studio-tab">
+                    Findings
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="workflows" className="studio-tab">
+                    Workflows
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="figures" className="studio-tab">
+                    Figures
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="code" className="studio-tab">
+                    Code
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="evidence" className="studio-tab">
+                    Evidence
+                  </Tabs.Trigger>
+                </Tabs.List>
+              </div>
 
               <Tabs.Content value="overview">
                 {reportQuery.data ? (
                   <ReportOverview
                     report={reportQuery.data}
                     sessionId={selectedSessionId}
+                    resolvedTheme={resolvedTheme}
                     onNavigateTab={setActiveTab}
                     onOpenTableInFindings={(aid) => {
                       setSelectedResultArtifactId(aid);
+                      setTableOrderBy(null);
+                      setTableSearch("");
+                      setTableOffset(0);
                       setActiveTab("findings");
                     }}
                   />
@@ -847,28 +1006,49 @@ function StudioShell() {
               </Tabs.Content>
 
               <Tabs.Content value="findings" className="space-y-4">
-                <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <label htmlFor="result-artifact-select" className="text-[var(--muted)]">
-                    Table:
-                  </label>
-                  <select
-                    id="result-artifact-select"
-                    value={resultArtifactId}
-                    onChange={(e) => {
-                      setSelectedResultArtifactId(e.target.value);
-                      setSelectedRunId("");
-                    }}
-                    className="studio-input"
-                  >
-                    {(detailQuery.data?.artifacts ?? []).map((a) => (
-                      <option key={a.artifact_id} value={a.artifact_id}>
-                        {a.artifact_id} ({a.format})
-                      </option>
-                    ))}
-                  </select>
+                <div className="studio-card flex flex-wrap items-center justify-between gap-2 p-3 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label htmlFor="result-artifact-select" className="font-medium text-[var(--muted)]">
+                      Result table:
+                    </label>
+                    <select
+                      id="result-artifact-select"
+                      value={resultArtifactId}
+                      onChange={(e) => {
+                        setSelectedResultArtifactId(e.target.value);
+                        setSelectedRunId("");
+                        setSelectedFeature(null);
+                        setTableSearch("");
+                        setTableOrderBy(null);
+                        setTableDesc(false);
+                        setTableOffset(0);
+                      }}
+                      className="studio-input"
+                    >
+                      {tabularArtifacts.length === 0 ? (
+                        <option value="">No derived tables</option>
+                      ) : (
+                        tabularArtifacts.map((a) => (
+                          <option key={a.artifact_id} value={a.artifact_id}>
+                            {a.name}
+                            {a.n_rows != null ? ` (${a.n_rows.toLocaleString()} rows)` : ` (${a.format})`}
+                          </option>
+                        ))
+                      )}
+                    </select>
+                    {!isDeTable && resultArtifactId && hasNumericColumns && (
+                      <button
+                        type="button"
+                        onClick={() => setShowTablePlotly((prev) => !prev)}
+                        className="studio-btn py-1 text-[11px]"
+                      >
+                        {showTablePlotly ? "Hide Interactive Chart" : "Show Interactive Chart"}
+                      </button>
+                    )}
+                  </div>
 
                   {!readOnly && (
-                    <>
+                    <div className="flex flex-wrap items-center gap-2">
                       <label htmlFor="export-aim-select" className="text-[var(--muted)]">
                         Aim:
                       </label>
@@ -925,8 +1105,9 @@ function StudioShell() {
                       >
                         Export 300 DPI PNG
                       </button>
-                    </>
+                    </div>
                   )}
+
                   {exportMessage && (
                     <span data-testid="export-status" className="text-xs text-[var(--good)]">
                       {exportMessage}
@@ -936,32 +1117,67 @@ function StudioShell() {
 
                 {activeTab === "findings" && (
                   <>
-                    <Suspense
-                      fallback={
-                        <div className="p-4 text-xs text-[var(--muted)]">Loading chart...</div>
-                      }
-                    >
-                      <VolcanoECharts
-                        columns={volcanoQuery.data ?? null}
-                        selectedFeature={selectedFeature}
-                        resolvedTheme={resolvedTheme}
-                        onSelectFeature={(fid) => {
-                          setSelectedFeature(fid);
-                          setTableSearch(fid);
-                          setTableOffset(0);
-                        }}
-                      />
-                    </Suspense>
+                    {isDeTable ? (
+                      <Suspense
+                        fallback={
+                          <div className="studio-card p-4 text-xs text-[var(--muted)]">
+                            Loading volcano chart...
+                          </div>
+                        }
+                      >
+                        <VolcanoECharts
+                          columns={volcanoQuery.data ?? null}
+                          selectedFeature={selectedFeature}
+                          resolvedTheme={resolvedTheme}
+                          onSelectFeature={(fid) => {
+                            setSelectedFeature(fid);
+                            setTableSearch(fid);
+                            setTableOffset(0);
+                          }}
+                        />
+                      </Suspense>
+                    ) : (
+                      showTablePlotly &&
+                      hasNumericColumns &&
+                      resultArtifactId && (
+                        <div className="studio-card space-y-2 p-4">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-semibold text-[var(--ink)]">
+                              Interactive Plotly view · {activeTableMeta?.name || resultArtifactId}
+                            </span>
+                            <span className="studio-badge studio-badge-info">
+                              Hover points for values
+                            </span>
+                          </div>
+                          <iframe
+                            key={`findings-plotly-${resultArtifactId}-${resolvedTheme}`}
+                            src={getFigurePlotlyUrl(selectedSessionId, resultArtifactId, resolvedTheme)}
+                            title={`Interactive chart for ${activeTableMeta?.name || resultArtifactId}`}
+                            sandbox="allow-scripts allow-same-origin"
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            className="studio-plotly-frame"
+                          />
+                        </div>
+                      )
+                    )}
 
                     <ResultsTable
                       rows={tableQuery.data?.rows ?? []}
+                      columns={tableQuery.data?.columns}
                       totalRows={tableQuery.data?.total_rows ?? 0}
                       matchedRows={tableQuery.data?.matched_rows ?? tableQuery.data?.total_rows ?? 0}
                       offset={tableOffset}
                       limit={tableLimit}
-                      orderBy={tableOrderBy}
+                      orderBy={effectiveOrderBy}
                       desc={tableDesc}
                       search={tableSearch}
+                      isDeTable={isDeTable}
+                      tableName={activeTableMeta?.name}
+                      csvUrl={
+                        activeTableMeta?.csv_url ||
+                        (resultArtifactId ? getTableCsvUrl(selectedSessionId, resultArtifactId) : null)
+                      }
                       onSearchChange={(next) => {
                         setTableSearch(next);
                         setTableOffset(0);
@@ -976,43 +1192,72 @@ function StudioShell() {
                       onSelectFeature={setSelectedFeature}
                     />
 
-                    <div className="space-y-3 border-t border-[var(--border)] pt-4">
-                      <div className="flex items-center gap-2 text-xs">
-                        <label htmlFor="embedding-artifact-select" className="text-[var(--muted)]">
-                          Embedding Artifact:
-                        </label>
-                        <select
-                          id="embedding-artifact-select"
-                          value={embeddingArtifactId}
-                          onChange={(e) => setSelectedEmbeddingArtifactId(e.target.value)}
-                          className="studio-input"
-                        >
-                          {(detailQuery.data?.artifacts ?? []).map((a) => (
-                            <option key={a.artifact_id} value={a.artifact_id}>
-                              {a.artifact_id} ({a.format})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                      <Suspense
-                        fallback={
-                          <div className="p-4 text-xs text-[var(--muted)]">
-                            Loading WebGL2 view...
-                          </div>
-                        }
-                      >
-                        <EmbeddingDeckGL
-                          payload={embeddingQuery.data ?? null}
-                          loading={embeddingQuery.isLoading}
-                          resolvedTheme={resolvedTheme}
-                          error={
-                            embeddingQuery.error instanceof Error
-                              ? embeddingQuery.error.message
-                              : null
+                    {embeddingArtifacts.length > 0 && (
+                      <div className="space-y-3 border-t border-[var(--border)] pt-4">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <label
+                            htmlFor="embedding-artifact-select"
+                            className="font-medium text-[var(--muted)]"
+                          >
+                            Embedding Dataset:
+                          </label>
+                          <select
+                            id="embedding-artifact-select"
+                            value={embeddingArtifactId}
+                            onChange={(e) => {
+                              setSelectedEmbeddingArtifactId(e.target.value);
+                              setEmbeddingColorCol("");
+                              setEmbeddingObsmKey("");
+                            }}
+                            className="studio-input"
+                          >
+                            {embeddingArtifacts.map((a) => (
+                              <option key={a.artifact_id} value={a.artifact_id}>
+                                {a.name}
+                                {a.size_bytes != null
+                                  ? ` (${formatBytes(a.size_bytes)})`
+                                  : ` (${a.format})`}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <Suspense
+                          fallback={
+                            <div className="studio-card p-4 text-xs text-[var(--muted)]">
+                              Loading WebGL2 view...
+                            </div>
                           }
-                        />
-                      </Suspense>
-                    </div>
+                        >
+                          <EmbeddingDeckGL
+                            payload={shouldDeferEmbedding ? null : (embeddingQuery.data ?? null)}
+                            loading={!shouldDeferEmbedding && embeddingQuery.isLoading}
+                            resolvedTheme={resolvedTheme}
+                            colorCol={embeddingColorCol}
+                            onColorColChange={setEmbeddingColorCol}
+                            obsmKey={embeddingObsmKey}
+                            onObsmKeyChange={setEmbeddingObsmKey}
+                            deferredLabel={
+                              shouldDeferEmbedding && activeEmbeddingMeta
+                                ? `${activeEmbeddingMeta.name} · ${formatBytes(activeEmbeddingMeta.size_bytes)}`
+                                : null
+                            }
+                            onRequestLoad={() => {
+                              if (activeEmbeddingMeta) {
+                                setEmbeddingLoadApproved((prev) => ({
+                                  ...prev,
+                                  [activeEmbeddingMeta.artifact_id]: true,
+                                }));
+                              }
+                            }}
+                            error={
+                              embeddingQuery.error instanceof Error
+                                ? embeddingQuery.error.message
+                                : null
+                            }
+                          />
+                        </Suspense>
+                      </div>
+                    )}
                   </>
                 )}
               </Tabs.Content>
@@ -1020,6 +1265,9 @@ function StudioShell() {
               <Tabs.Content value="workflows">
                 <WorkflowsPanel
                   detail={detailQuery.data ?? null}
+                  inventory={reportQuery.data?.data_and_design.artifact_inventory ?? []}
+                  workflowGraph={reportQuery.data?.workflow_graph}
+                  branches={reportQuery.data?.branches ?? []}
                   readOnly={readOnly}
                   workspaceMode={workspaceMode}
                   uploadMessage={uploadMessage}
@@ -1069,6 +1317,7 @@ function StudioShell() {
                   workflowMessage={workflowMessage}
                   onInspectReceipt={handleInspectReceipt}
                   inspectedReceipt={inspectedReceipt}
+                  onCloseReceipt={() => setInspectedReceipt(null)}
                 />
               </Tabs.Content>
 
@@ -1077,14 +1326,26 @@ function StudioShell() {
                   sessionId={selectedSessionId}
                   figures={reportQuery.data?.findings_and_figures.figures ?? []}
                   readOnly={readOnly}
+                  resolvedTheme={resolvedTheme}
                   resultArtifactId={resultArtifactId}
                   onExport={handleExport}
                   exportMessage={exportMessage}
+                  onOpenTableInFindings={(aid) => {
+                    setSelectedResultArtifactId(aid);
+                    setTableOrderBy(null);
+                    setTableSearch("");
+                    setTableOffset(0);
+                    setActiveTab("findings");
+                  }}
                 />
               </Tabs.Content>
 
               <Tabs.Content value="code">
-                <CodePanel methods={reportQuery.data?.methods ?? []} />
+                <CodePanel
+                  sessionId={selectedSessionId}
+                  methods={reportQuery.data?.methods ?? []}
+                  inventory={reportQuery.data?.data_and_design.artifact_inventory ?? []}
+                />
               </Tabs.Content>
 
               <Tabs.Content value="evidence">

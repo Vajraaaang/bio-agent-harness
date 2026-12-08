@@ -35,6 +35,96 @@ HttpGetter = Callable[[str, float], tuple[int, bytes]]
 
 
 MAX_LITERATURE_BYTES = 524_288
+DEFAULT_LITERATURE_TIMEOUT_SEC = 20.0
+
+
+def _build_provider_url(provider: str, encoded_query: str, limit: int) -> str:
+    if provider == "europepmc":
+        return (
+            "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+            f"?query={encoded_query}&format=json&resultType=lite&pageSize={limit}"
+        )
+    if provider == "openalex":
+        return (
+            f"https://api.openalex.org/works?search={encoded_query}"
+            f"&select=id,title,doi,publication_year,authorships,primary_location"
+            f"&per-page={limit}"
+        )
+    raise ValueError(f"Unsupported literature provider: {provider!r}")
+
+
+def _format_openalex_authors(authorships: Any) -> str:
+    if not isinstance(authorships, list):
+        return ""
+    names: list[str] = []
+    for entry in authorships:
+        if not isinstance(entry, dict):
+            continue
+        author = entry.get("author")
+        if isinstance(author, dict) and author.get("display_name"):
+            names.append(str(author["display_name"]).strip())
+        if len(names) >= 5:
+            break
+    if not names:
+        return ""
+    suffix = " et al." if len(authorships) > 5 else ""
+    return (", ".join(names) + suffix)[:200]
+
+
+def _parse_literature_results(provider: str, payload: Any, limit: int) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    if not isinstance(payload, dict):
+        return items
+    if provider == "europepmc":
+        raw_list = payload.get("resultList", {}).get("result", [])
+        for r in raw_list[:limit]:
+            if not isinstance(r, dict):
+                continue
+            pmid = str(r.get("pmid", "")).strip()
+            doi = str(r.get("doi", "")).strip()
+            url = (
+                f"https://doi.org/{doi}"
+                if doi
+                else (f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else "")
+            )
+            items.append(
+                {
+                    "title": str(r.get("title", ""))[:240],
+                    "authors": str(r.get("authorString", ""))[:200],
+                    "journal": str(r.get("journalTitle", ""))[:120],
+                    "pmid": pmid,
+                    "doi": doi,
+                    "year": str(r.get("pubYear", "")),
+                    "url": url,
+                }
+            )
+    elif provider == "openalex":
+        for r in payload.get("results", [])[:limit]:
+            if not isinstance(r, dict):
+                continue
+            raw_doi = str(r.get("doi") or "").strip()
+            doi_clean = raw_doi.replace("https://doi.org/", "").replace("http://doi.org/", "")
+            primary_loc = r.get("primary_location")
+            source = primary_loc.get("source") if isinstance(primary_loc, dict) else None
+            journal = (
+                str(source.get("display_name", ""))[:120] if isinstance(source, dict) else ""
+            )
+            url = (
+                raw_doi
+                if raw_doi.startswith("https://")
+                else (f"https://doi.org/{doi_clean}" if doi_clean else str(r.get("id", "")))
+            )
+            items.append(
+                {
+                    "title": str(r.get("title", ""))[:240],
+                    "authors": _format_openalex_authors(r.get("authorships")),
+                    "journal": journal,
+                    "doi": raw_doi,
+                    "year": str(r.get("publication_year", "")),
+                    "url": url,
+                }
+            )
+    return items
 
 
 def _default_http_get(url: str, timeout: float) -> tuple[int, bytes]:
@@ -153,57 +243,42 @@ def search_public_literature(
 
     limit = max(1, min(int(max_results), 10))
     encoded = quote_plus(scrubbed_query)
-    if provider == "europepmc":
-        url = (
-            "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
-            f"?query={encoded}&format=json&resultType=lite&pageSize={limit}"
-        )
-    elif provider == "openalex":
-        url = (
-            f"https://api.openalex.org/works?search={encoded}"
-            f"&select=id,title,doi,publication_year&per-page={limit}"
-        )
-    else:
-        raise ValueError(f"Unsupported literature provider: {provider!r}")
-
+    effective_provider = provider
+    fallback_from: str | None = None
+    url = _build_provider_url(effective_provider, encoded, limit)
     parsed_url = urlparse(url)
     if parsed_url.scheme != "https" or parsed_url.netloc.lower() not in ALLOWED_LITERATURE_HOSTS:
         raise PermissionError(f"Blocked non-allowlisted host: {parsed_url.netloc}")
 
     getter = http_get or _default_http_get
-    status_code, body = getter(url, 10.0)
+    try:
+        status_code, body = getter(url, DEFAULT_LITERATURE_TIMEOUT_SEC)
+    except (httpx.TimeoutException, httpx.TransportError, TimeoutError):
+        if effective_provider != "europepmc":
+            raise
+        fallback_from = effective_provider
+        effective_provider = "openalex"
+        fb_url = _build_provider_url(effective_provider, encoded, limit)
+        fb_parsed = urlparse(fb_url)
+        if fb_parsed.scheme != "https" or fb_parsed.netloc.lower() not in ALLOWED_LITERATURE_HOSTS:
+            raise PermissionError(f"Blocked non-allowlisted host: {fb_parsed.netloc}") from None
+        status_code, body = getter(fb_url, DEFAULT_LITERATURE_TIMEOUT_SEC)
+
     if status_code != 200:
         raise RuntimeError(f"Literature provider returned HTTP {status_code}")
 
     if len(body) > MAX_LITERATURE_BYTES:
         raise RuntimeError(f"Literature response exceeds bounded {MAX_LITERATURE_BYTES} byte limit")
     payload = parse_strict_json(body)
-    items: list[dict[str, str]] = []
-    if provider == "europepmc" and isinstance(payload, dict):
-        raw_list = payload.get("resultList", {}).get("result", [])
-        for r in raw_list[:limit]:
-            items.append(
-                {
-                    "title": str(r.get("title", ""))[:240],
-                    "pmid": str(r.get("pmid", "")),
-                    "doi": str(r.get("doi", "")),
-                    "year": str(r.get("pubYear", "")),
-                }
-            )
-    elif provider == "openalex" and isinstance(payload, dict):
-        for r in payload.get("results", [])[:limit]:
-            items.append(
-                {
-                    "title": str(r.get("title", ""))[:240],
-                    "doi": str(r.get("doi", "")),
-                    "year": str(r.get("publication_year", "")),
-                }
-            )
+    items = _parse_literature_results(effective_provider, payload, limit)
 
-    return {
-        "provider": provider,
+    out: dict[str, Any] = {
+        "provider": effective_provider,
         "query": scrubbed_query,
         "edge_use_policy": "claim_only",
         "results": items,
         "clinical_release_allowed": False,
     }
+    if fallback_from is not None:
+        out["fallback_from"] = fallback_from
+    return out

@@ -227,3 +227,33 @@ class ExecutionDAG:
             cur = str(node["previous"])
             count += 1
         return True, count
+
+    def read_node(self, node_sha: str) -> dict[str, Any]:
+        """Read and verify a single DAG node JSON by its SHA-256 digest."""
+        if not DIGEST_RE.fullmatch(node_sha):
+            raise ValueError(f"Invalid DAG node digest: {node_sha!r}")
+        raw = self._read_regular_bounded(self.nodes_dir, f"{node_sha}.json", limit=1_048_576)
+        if sha256_bytes(raw) != node_sha:
+            raise ValueError(f"Hash mismatch for DAG node {node_sha}")
+        node = parse_strict_json(raw)
+        if not isinstance(node, dict):
+            raise ValueError(f"Corrupt DAG node payload for {node_sha}")
+        return {"node_sha256": node_sha, **node}
+
+    def list_chain(self, *, limit: int = 500) -> list[dict[str, Any]]:
+        """Return up to `limit` verified DAG nodes in chronological (oldest-first) order."""
+        if self.read_only and not self.root.exists():
+            return []
+        cap = max(1, min(int(limit), 2000))
+        cur = self.head()
+        seen: set[str] = set()
+        nodes: list[dict[str, Any]] = []
+        while cur != EMPTY_ROOT and len(nodes) < cap:
+            if cur in seen:
+                raise ValueError("Cycle detected in ExecutionDAG")
+            seen.add(cur)
+            entry = self.read_node(cur)
+            nodes.append(entry)
+            cur = str(entry.get("previous") or EMPTY_ROOT)
+        nodes.reverse()
+        return nodes

@@ -1,4 +1,4 @@
-"""Single typed STDIO MCP control plane (17 focused tools, <= 25 KiB tools/list)."""
+"""Single typed STDIO MCP control plane (18 focused tools, <= 25 KiB tools/list)."""
 
 from __future__ import annotations
 
@@ -38,6 +38,7 @@ from devharness.custody.canonical import (
 )
 from devharness.custody.epistemic import (
     add_dependency_edge,
+    backtrack_branch,
     evaluate_stopping,
     propose_aim,
 )
@@ -236,10 +237,27 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
     ),
     _tool(
         "session_state",
-        "Read aims, plans, runs, reviews, and stopping state for a session.",
+        "Read branches, artifacts, lineage, aims, plans, runs, reviews, and stopping state.",
         {"session_id": {"type": "string"}},
         ["session_id"],
         read_only=True,
+    ),
+    _tool(
+        "branch_manage",
+        "Create, backtrack, retire, or list analysis branches with DAG custody.",
+        {
+            "session_id": {"type": "string"},
+            "action": {"type": "string", "enum": ["create", "backtrack", "retire", "list"]},
+            "branch_id": {"type": "string"},
+            "parent_branch_id": {"type": "string"},
+            "title": {"type": "string"},
+            "reason": {"type": "string"},
+            "from_run_id": {"type": "string"},
+            "from_artifact_ids": {"type": "array", "items": {"type": "string"}},
+            "retire_source": {"type": "boolean"},
+            "invalidate_aim_ids": {"type": "array", "items": {"type": "string"}},
+        },
+        ["session_id", "action"],
     ),
     _tool(
         "intake_inspect",
@@ -263,6 +281,7 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
             "target_column": {"type": "string"},
             "batch_columns": {"type": "array", "items": {"type": "string"}},
             "unit_column": {"type": "string"},
+            "session_id": {"type": "string"},
         },
         ["metadata_path", "formula", "target_column"],
         read_only=True,
@@ -279,7 +298,10 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
         "Freeze an immutable Tier 1 plan (plan_id + plan_sha256) prior to approval and execution.",
         {
             "session_id": {"type": "string"},
+            "branch_id": {"type": "string"},
             "aim_id": {"type": "string"},
+            "parent_run_id": {"type": "string"},
+            "step_name": {"type": "string"},
             "kernel_id": {"type": "string"},
             "purpose": {"type": "string", "enum": ["exploratory", "confirmatory", "benchmark"]},
             "design_regime": {"type": "string"},
@@ -293,9 +315,12 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
         "Run a Tier 1 curated biological kernel via the single job supervisor.",
         {
             "session_id": {"type": "string"},
+            "branch_id": {"type": "string"},
             "kernel_id": {"type": "string"},
             "aim_id": {"type": "string"},
             "plan_id": {"type": "string"},
+            "parent_run_id": {"type": "string"},
+            "step_name": {"type": "string"},
             "purpose": {"type": "string", "enum": ["exploratory", "confirmatory", "benchmark"]},
             "design_regime": {"type": "string"},
             "operator_acknowledged_l1": {"type": "boolean"},
@@ -309,9 +334,12 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
         "Execute inline Python exploratory code strictly inside pinned OCI runtime.",
         {
             "session_id": {"type": "string"},
+            "branch_id": {"type": "string"},
             "language": {"type": "string", "enum": ["python"]},
             "inline_code": {"type": "string"},
             "aim_id": {"type": "string"},
+            "parent_run_id": {"type": "string"},
+            "step_name": {"type": "string"},
             "input_artifact_ids": {"type": "array", "items": {"type": "string"}},
             "wait_sec": {"type": "number"},
         },
@@ -335,6 +363,7 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
         "Register an investigation aim in state E0 with explicit claim_type and edges.",
         {
             "session_id": {"type": "string"},
+            "branch_id": {"type": "string"},
             "aim_id": {"type": "string"},
             "kind": {"type": "string"},
             "question": {"type": "string"},
@@ -381,7 +410,7 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
     ),
     _tool(
         "plot_render",
-        "Render a receipt-bound PlotSpecV2 figure (>=640px PNG ImageContent + metadata).",
+        "Render a receipt-bound PlotSpecV2 figure (PNG ImageContent + interactive Plotly JSON).",
         {
             "session_id": {"type": "string"},
             "chart_type": {"type": "string"},
@@ -392,6 +421,16 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
             "x_field": {"type": "string"},
             "y_field": {"type": "string"},
             "group_field": {"type": "string"},
+            "color_field": {"type": "string"},
+            "feature_field": {"type": "string"},
+            "x_label": {"type": "string"},
+            "y_label": {"type": "string"},
+            "caption": {"type": "string"},
+            "palette": {"type": "string"},
+            "hover_fields": {"type": "array", "items": {"type": "string"}},
+            "error_low_field": {"type": "string"},
+            "error_high_field": {"type": "string"},
+            "sort_x": {"type": "string", "enum": ["natural", "preserve", "alpha", "value"]},
         },
         ["session_id", "chart_type", "title", "table_id"],
     ),
@@ -582,7 +621,7 @@ class DevHarnessMcpController:
         return receipt_sha
 
     def list_tools(self) -> list[mcp_types.Tool]:
-        """Return all 17 MCP Tool descriptors (total JSON size <= 25 KiB)."""
+        """Return all 18 MCP Tool descriptors (total JSON size <= 25 KiB)."""
         return list(TOOLS)
 
     def _error_response(
@@ -631,6 +670,7 @@ class DevHarnessMcpController:
                 "workspace_status": self._tool_workspace_status,
                 "session_open": self._tool_session_open,
                 "session_state": self._tool_session_state,
+                "branch_manage": self._tool_branch_manage,
                 "intake_inspect": self._tool_intake_inspect,
                 "design_audit": self._tool_design_audit,
                 "kernel_catalog": self._tool_kernel_catalog,
@@ -733,16 +773,16 @@ class DevHarnessMcpController:
             aims = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT aim_id, kind, claim_type, epistemic_state, claim_tier, disposition, "
-                    "updated_revision FROM aims WHERE session_id = ? ORDER BY aim_id",
+                    "SELECT aim_id, branch_id, kind, claim_type, epistemic_state, claim_tier, "
+                    "disposition, updated_revision FROM aims WHERE session_id = ? ORDER BY aim_id",
                     (sid,),
                 ).fetchall()
             ]
             plans = [
                 dict(r)
                 for r in conn.execute(
-                    "SELECT plan_id, aim_id, kernel_id, purpose, calibration_status, plan_sha256 "
-                    "FROM plans WHERE session_id = ? ORDER BY created_at",
+                    "SELECT plan_id, branch_id, aim_id, kernel_id, purpose, calibration_status, "
+                    "plan_sha256 FROM plans WHERE session_id = ? ORDER BY created_at",
                     (sid,),
                 ).fetchall()
             ]
@@ -762,6 +802,27 @@ class DevHarnessMcpController:
                     (sid,),
                 ).fetchall()
             ]
+            artifacts = [
+                {
+                    "artifact_id": str(r["artifact_id"]),
+                    "format": str(r["format"]),
+                    "measurement_class": str(r["measurement_class"]),
+                    "count_1_verified": bool(r["count_1_verified"]),
+                    "tainted_noncount": bool(r["tainted_noncount"]),
+                    "source_lane": str(r["source_lane"]),
+                    "sha256": str(r["sha256"]),
+                    "created_at": str(r["created_at"]),
+                }
+                for r in conn.execute(
+                    "SELECT artifact_id, format, measurement_class, count_1_verified, "
+                    "tainted_noncount, source_lane, sha256, created_at FROM artifacts "
+                    "WHERE session_id = ? ORDER BY created_at",
+                    (sid,),
+                ).fetchall()
+            ]
+        branches = self.ledger.list_branches(sid)
+        lineage = self.ledger.list_artifact_lineage(sid)
+        edges = self.ledger.list_dependency_edges(sid)
         stop = evaluate_stopping(self.ledger, session_id=sid)
         return list(
             self._ok(
@@ -769,6 +830,10 @@ class DevHarnessMcpController:
                 "session_state",
                 {
                     "session": dict(srow),
+                    "branches": branches,
+                    "artifacts": artifacts,
+                    "artifact_lineage": lineage,
+                    "dependency_edges": edges,
                     "aims": aims,
                     "plans": plans,
                     "runs": runs,
@@ -777,6 +842,65 @@ class DevHarnessMcpController:
                 },
             )
         )
+
+    def _tool_branch_manage(
+        self, args: dict[str, Any]
+    ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
+        sid = self.ops.validate_identifier(str(args["session_id"]), label="session_id")
+        action = str(args["action"])
+        if action == "list":
+            return list(
+                self._ok(sid, "branch_list", {"branches": self.ledger.list_branches(sid)})
+            )
+        if action == "create":
+            bid = str(args.get("branch_id") or "").strip()
+            if not bid:
+                raise ValueError("branch_manage(action='create') requires 'branch_id'")
+            parent_bid = str(args.get("parent_branch_id") or f"{sid}:main")
+            res = self.ledger.create_branch(
+                session_id=sid,
+                branch_id=bid,
+                title=str(args.get("title") or bid),
+                parent_branch_id=parent_bid,
+                fork_from_run_id=(
+                    str(args["from_run_id"]) if args.get("from_run_id") else None
+                ),
+                reason=str(args.get("reason") or ""),
+            )
+            return list(self._ok(sid, "branch_manage_create", res))
+        if action == "retire":
+            bid = str(args.get("branch_id") or "").strip()
+            if not bid:
+                raise ValueError("branch_manage(action='retire') requires 'branch_id'")
+            res = self.ledger.retire_branch(
+                session_id=sid,
+                branch_id=bid,
+                reason=str(args.get("reason") or "Branch retired"),
+            )
+            return list(self._ok(sid, "branch_manage_retire", res))
+        if action == "backtrack":
+            bid = str(args.get("branch_id") or "").strip()
+            if not bid:
+                raise ValueError("branch_manage(action='backtrack') requires new 'branch_id'")
+            reason = str(args.get("reason") or "").strip()
+            if not reason:
+                raise ValueError("branch_manage(action='backtrack') requires non-empty 'reason'")
+            src_bid = str(args.get("parent_branch_id") or f"{sid}:main")
+            res = backtrack_branch(
+                self.ledger,
+                self.dag,
+                session_id=sid,
+                source_branch_id=src_bid,
+                new_branch_id=bid,
+                title=str(args.get("title") or bid),
+                reason=reason,
+                from_run_id=str(args["from_run_id"]) if args.get("from_run_id") else None,
+                from_artifact_ids=tuple(str(x) for x in (args.get("from_artifact_ids") or ())),
+                retire_source=bool(args.get("retire_source", True)),
+                invalidate_aim_ids=tuple(str(x) for x in (args.get("invalidate_aim_ids") or ())),
+            )
+            return list(self._ok(sid, "branch_manage_backtrack", res))
+        raise ValueError(f"Unsupported branch_manage action: {action!r}")
 
     def _tool_run_receipt(
         self, args: dict[str, Any]
@@ -997,7 +1121,11 @@ class DevHarnessMcpController:
     def _tool_design_audit(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        meta_df = read_tabular_file(self.ops.resolve_ws_path(str(args["metadata_path"])))
+        sid = str(args["session_id"]) if args.get("session_id") else None
+        meta_path, _, _ = self.ops.resolve_input_artifact(
+            str(args["metadata_path"]), session_id=sid
+        )
+        meta_df = read_tabular_file(meta_path)
         unit_col = args.get("unit_column")
         self.ops.record_sensitive_ids_from_df(meta_df, unit_column=unit_col)
         res = check_answerability(
@@ -1010,7 +1138,7 @@ class DevHarnessMcpController:
         forensics = donor_forensics(meta_df, unit_column=unit_col)
         return list(
             self._ok(
-                "_workspace",
+                sid or "_workspace",
                 "design_audit",
                 {"answerability": res, "donor_forensics": forensics},
             )
@@ -1037,8 +1165,10 @@ class DevHarnessMcpController:
         )
         req = ExecutionRequest(
             session_id=sid,
-            branch_id=f"{sid}:main",
+            branch_id=str(args.get("branch_id") or f"{sid}:main"),
             aim_id=args.get("aim_id"),
+            parent_run_id=args.get("parent_run_id"),
+            step_name=str(args["step_name"]) if args.get("step_name") else None,
             execution_lane="tier1_curated",
             kernel_id=str(args["kernel_id"]),
             purpose=purpose,
@@ -1064,9 +1194,11 @@ class DevHarnessMcpController:
         )
         req = ExecutionRequest(
             session_id=sid,
-            branch_id=f"{sid}:main",
+            branch_id=str(args.get("branch_id") or f"{sid}:main"),
             aim_id=args.get("aim_id"),
             plan_id=args.get("plan_id"),
+            parent_run_id=args.get("parent_run_id"),
+            step_name=str(args["step_name"]) if args.get("step_name") else None,
             execution_lane="tier1_curated",
             kernel_id=str(args["kernel_id"]),
             purpose=purpose,
@@ -1119,8 +1251,10 @@ class DevHarnessMcpController:
         sid = str(args["session_id"])
         req = ExecutionRequest(
             session_id=sid,
-            branch_id=f"{sid}:main",
+            branch_id=str(args.get("branch_id") or f"{sid}:main"),
             aim_id=args.get("aim_id"),
+            parent_run_id=args.get("parent_run_id"),
+            step_name=str(args["step_name"]) if args.get("step_name") else None,
             execution_lane="tier2_exploratory",
             kernel_id=f"exploratory_{args['language']}",
             purpose="exploratory",
@@ -1181,6 +1315,7 @@ class DevHarnessMcpController:
             estimand=str(args["estimand"]),
             claim_type=str(args["claim_type"]),
             definition=dict(args.get("definition") or {}),
+            branch_id=str(args["branch_id"]) if args.get("branch_id") else None,
         )
         parent_ids = list(args.get("parent_artifact_ids") or ())
         if parent_ids:
@@ -1251,10 +1386,26 @@ class DevHarnessMcpController:
         table_id = str(args["table_id"])
         table_path, expected_sha = self.ops.resolve_artifact(table_id, session_id=sid)
         df = read_tabular_file(table_path)
+        table_meta: dict[str, Any] = {}
+        with self.ledger.transaction() as conn:
+            arow = conn.execute(
+                "SELECT metadata_json FROM artifacts WHERE session_id = ? AND artifact_id = ?",
+                (sid, table_id),
+            ).fetchone()
+            if arow is not None and arow["metadata_json"]:
+                parsed_meta = parse_strict_json(str(arow["metadata_json"]))
+                if isinstance(parsed_meta, dict):
+                    table_meta = parsed_meta
         chart_type: Any = args["chart_type"]
         x_field = str(args["x_field"]) if args.get("x_field") else None
         y_field = str(args["y_field"]) if args.get("y_field") else None
         group_field = str(args["group_field"]) if args.get("group_field") else None
+        color_field = str(args["color_field"]) if args.get("color_field") else None
+        feature_field = (
+            str(args["feature_field"])
+            if args.get("feature_field")
+            else ("feature_id" if "feature_id" in df.columns else None)
+        )
         kde_profiles: tuple[KdeViolinProfile, ...] = ()
         if chart_type == "violin_kde" and group_field:
             if y_field:
@@ -1277,21 +1428,41 @@ class DevHarnessMcpController:
             aim_id=str(args["aim_id"]) if args.get("aim_id") else None,
             run_id=str(args["run_id"]) if args.get("run_id") else None,
             df=df,
+            artifact_metadata=table_meta,
             artifact_id=table_id,
             artifact_sha256=expected_sha,
         )
-        spec = PlotSpecV2(
-            plot_id=plot_id,
-            chart_type=chart_type,
-            title=str(args["title"]),
-            data_artifact_sha256=expected_sha,
-            x_field=x_field,
-            y_field=y_field,
-            group_field=group_field,
-            feature_field="feature_id" if "feature_id" in df.columns else None,
-            epistemic_header=header,
-            kde_profiles=kde_profiles,
-        )
+        spec_kwargs: dict[str, Any] = {
+            "plot_id": plot_id,
+            "chart_type": chart_type,
+            "title": str(args["title"]),
+            "data_artifact_sha256": expected_sha,
+            "source_artifact_id": table_id,
+            "x_field": x_field,
+            "y_field": y_field,
+            "group_field": group_field,
+            "color_field": color_field,
+            "feature_field": feature_field,
+            "epistemic_header": header,
+            "kde_profiles": kde_profiles,
+        }
+        if args.get("x_label"):
+            spec_kwargs["x_label"] = str(args["x_label"])
+        if args.get("y_label"):
+            spec_kwargs["y_label"] = str(args["y_label"])
+        if args.get("caption"):
+            spec_kwargs["caption"] = str(args["caption"])
+        if args.get("palette"):
+            spec_kwargs["palette"] = str(args["palette"])
+        if args.get("hover_fields"):
+            spec_kwargs["hover_fields"] = tuple(str(f) for f in args["hover_fields"])
+        if args.get("error_low_field"):
+            spec_kwargs["error_low_field"] = str(args["error_low_field"])
+        if args.get("error_high_field"):
+            spec_kwargs["error_high_field"] = str(args["error_high_field"])
+        if args.get("sort_x"):
+            spec_kwargs["sort_x"] = str(args["sort_x"])
+        spec = PlotSpecV2(**spec_kwargs)
         png_path = self.outputs_dir / f"{plot_id}.png"
         exp = export_publication_figure(
             spec,
@@ -1302,6 +1473,11 @@ class DevHarnessMcpController:
             dpi=150,
         )
         b64_png = base64.b64encode(png_path.read_bytes()).decode("ascii")
+        plotly_rel = (
+            to_opaque_workspace_path(Path(exp["plotly_path"]), self.workspace)
+            if exp.get("plotly_path")
+            else None
+        )
         self.ops.register_derived_artifact(
             artifact_id=plot_id,
             session_id=sid,
@@ -1309,7 +1485,20 @@ class DevHarnessMcpController:
             fmt="png",
             source_lane="export",
             measurement_class="plot_spec",
-            metadata={"chart_type": str(chart_type), "figure_sha256": exp["figure_sha256"]},
+            parents=((table_id, "plot_source"),),
+            metadata={
+                "title": str(args["title"]),
+                "caption": str(args.get("caption") or ""),
+                "chart_type": str(chart_type),
+                "source_artifact_id": table_id,
+                "run_id": str(args["run_id"]) if args.get("run_id") else None,
+                "aim_id": str(args["aim_id"]) if args.get("aim_id") else None,
+                "evidence_level": header.evidence_level,
+                "epistemic_status": header.epistemic_status,
+                "figure_sha256": exp["figure_sha256"],
+                "plotly_path": plotly_rel,
+                "plotly_sha256": exp.get("plotly_sha256"),
+            },
         )
 
         receipt = self._emit_receipt(
@@ -1319,15 +1508,19 @@ class DevHarnessMcpController:
                 "plot_id": plot_id,
                 "chart_type": str(chart_type),
                 "figure_sha256": exp["figure_sha256"],
+                "plotly_sha256": exp.get("plotly_sha256", ""),
                 "provenance_sha256": exp.get("provenance_sha256", ""),
             },
         )
-        meta = {
+        meta: dict[str, Any] = {
             "ok": True,
             "plot_id": plot_id,
             "chart_type": chart_type,
             "figure_sha256": exp["figure_sha256"],
             "figure_path": to_opaque_workspace_path(png_path, self.workspace),
+            "plotly_path": plotly_rel,
+            "plotly_sha256": exp.get("plotly_sha256"),
+            "interactive_plotly": bool(plotly_rel),
             "clinical_release_allowed": False,
             "execution_receipt_sha256": receipt,
         }

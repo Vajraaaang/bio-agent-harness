@@ -10,6 +10,13 @@ from devharness.bio.viz.plot_spec import (
     PlotSpecV2,
     SpatialImageRegistration,
     compute_kde_violin_profiles,
+    natural_sort_key,
+)
+from devharness.bio.viz.plotly_builder import (
+    TRIMMED_PLOTLY_CONFIG,
+    build_plotly_figure,
+    synthesize_plotly_from_table,
+    validate_plotly_figure,
 )
 
 __all__ = [
@@ -19,6 +26,11 @@ __all__ = [
     "KdeViolinProfile",
     "PlotSpecV2",
     "SpatialImageRegistration",
+    "TRIMMED_PLOTLY_CONFIG",
+    "build_plotly_figure",
     "compute_kde_violin_profiles",
     "export_publication_figure",
+    "natural_sort_key",
+    "synthesize_plotly_from_table",
+    "validate_plotly_figure",
 ]

@@ -5,10 +5,12 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from devharness.custody.canonical import canonical_json_str, parse_strict_json, sha256_bytes
+from devharness.custody.dag import ExecutionDAG
 from devharness.custody.ledger import (
     ALLOWED_EPISTEMIC_TRANSITIONS,
     CustodyLedger,
@@ -538,4 +540,163 @@ def evaluate_stopping(ledger: CustodyLedger, *, session_id: str) -> dict[str, An
         "ready_to_seal": terminal,
         "clinical_release_allowed": False,
         "aims": aims_out,
+    }
+
+
+def backtrack_branch(
+    ledger: CustodyLedger,
+    dag: ExecutionDAG,
+    *,
+    session_id: str,
+    source_branch_id: str,
+    new_branch_id: str,
+    title: str,
+    reason: str,
+    from_run_id: str | None = None,
+    from_artifact_ids: Sequence[str] = (),
+    retire_source: bool = True,
+    invalidate_aim_ids: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Fork a new branch from a run/artifact checkpoint, optionally retiring & invalidating."""
+    clean_reason = reason.strip() or "backtrack_to_checkpoint"
+    artifact_ids = tuple(dict.fromkeys(str(a) for a in from_artifact_ids if str(a).strip()))
+    aim_ids = tuple(dict.fromkeys(str(a) for a in invalidate_aim_ids if str(a).strip()))
+
+    from_dag_node: str | None = None
+    source_is_active = False
+    with ledger.transaction() as conn:
+        src_row = conn.execute(
+            "SELECT status FROM branches WHERE session_id = ? AND branch_id = ?",
+            (session_id, source_branch_id),
+        ).fetchone()
+        if src_row is None:
+            raise KeyError(
+                f"Unknown source_branch_id {source_branch_id!r} in session {session_id!r}"
+            )
+        source_is_active = str(src_row["status"]) == "active"
+
+        if from_run_id is not None:
+            rrow = conn.execute(
+                "SELECT 1 FROM runs WHERE session_id = ? AND run_id = ?",
+                (session_id, from_run_id),
+            ).fetchone()
+            if rrow is None:
+                raise KeyError(f"Unknown from_run_id {from_run_id!r} in session {session_id!r}")
+            ev_rows = conn.execute(
+                "SELECT payload_json FROM events WHERE session_id = ? "
+                "AND kind IN ('run_completed', 'run_failed', 'run_abstained', 'run_cancelled') "
+                "ORDER BY seq DESC",
+                (session_id,),
+            ).fetchall()
+            for er in ev_rows:
+                parsed = parse_strict_json(str(er["payload_json"]))
+                if isinstance(parsed, dict) and parsed.get("run_id") == from_run_id:
+                    cand = parsed.get("dag_node_sha256")
+                    if isinstance(cand, str) and len(cand) == 64:
+                        from_dag_node = cand
+                    break
+
+        for aid in artifact_ids:
+            arow = conn.execute(
+                "SELECT 1 FROM artifacts WHERE session_id = ? AND artifact_id = ?",
+                (session_id, aid),
+            ).fetchone()
+            if arow is None:
+                raise KeyError(f"Unknown checkpoint artifact_id {aid!r} in session {session_id!r}")
+
+        for aim_id in aim_ids:
+            aim_row = conn.execute(
+                "SELECT 1 FROM aims WHERE session_id = ? AND aim_id = ?",
+                (session_id, aim_id),
+            ).fetchone()
+            if aim_row is None:
+                raise KeyError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
+
+    created = ledger.create_branch(
+        session_id=session_id,
+        branch_id=new_branch_id,
+        parent_branch_id=source_branch_id,
+        title=title,
+        fork_from_run_id=from_run_id,
+        fork_from_dag_node=from_dag_node,
+        reason=clean_reason,
+    )
+
+    retired: dict[str, Any] | None = None
+    if retire_source and source_is_active:
+        retired = ledger.retire_branch(
+            session_id=session_id,
+            branch_id=source_branch_id,
+            reason=clean_reason,
+            superseded_by_branch_id=new_branch_id,
+        )
+
+    with ledger.transaction() as conn:
+        add_dependency_edge(
+            conn,
+            session_id=session_id,
+            source_kind="branch",
+            source_id=source_branch_id,
+            target_kind="branch",
+            target_id=new_branch_id,
+            edge_use="compute",
+        )
+        if from_run_id is not None:
+            add_dependency_edge(
+                conn,
+                session_id=session_id,
+                source_kind="run",
+                source_id=from_run_id,
+                target_kind="branch",
+                target_id=new_branch_id,
+                edge_use="compute",
+            )
+        for aid in artifact_ids:
+            add_dependency_edge(
+                conn,
+                session_id=session_id,
+                source_kind="artifact",
+                source_id=aid,
+                target_kind="branch",
+                target_id=new_branch_id,
+                edge_use="compute",
+            )
+
+    dag_parents = (from_dag_node,) if from_dag_node is not None else ()
+    dag_node_sha = dag.record(
+        kind="branch_backtrack",
+        payload={
+            "session_id": session_id,
+            "source_branch_id": source_branch_id,
+            "new_branch_id": new_branch_id,
+            "from_run_id": from_run_id,
+            "from_artifact_ids": list(artifact_ids),
+            "retire_source": bool(retired is not None),
+            "reason": clean_reason,
+            "clinical_release_allowed": False,
+        },
+        parents=dag_parents,
+    )
+
+    invalidation_impact: list[dict[str, str]] = []
+    if aim_ids:
+        rep = propagate_invalidation(
+            ledger,
+            session_id=session_id,
+            seeds=[("aim", aim_id, "compute") for aim_id in aim_ids],
+            reason=f"backtrack:{new_branch_id}:{clean_reason}",
+        )
+        invalidation_impact = [
+            {"kind": k, "id": ident, "use": use} for (k, ident), use in sorted(rep.impact.items())
+        ]
+
+    return {
+        "branch": created,
+        "retired_source": retired,
+        "from_run_id": from_run_id,
+        "from_dag_node": from_dag_node,
+        "from_artifact_ids": list(artifact_ids),
+        "dag_node_sha256": dag_node_sha,
+        "invalidation_impact": invalidation_impact,
+        "clinical_release_allowed": False,
     }

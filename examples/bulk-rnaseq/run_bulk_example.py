@@ -77,7 +77,7 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                 tools_bytes = canonical_json_bytes(
                     [t.model_dump(mode="json") for t in listed.tools]
                 )
-                assert len(listed.tools) == 17 and len(tools_bytes) <= 25_600
+                assert len(listed.tools) == 18 and len(tools_bytes) <= 25_600
 
                 await session.call_tool(
                     "session_open", {"session_id": "bulk-ex", "title": "Bulk STDIO Example"}

@@ -81,7 +81,7 @@ def test_cli_init_runtime_probe_verify_and_codex_manifests(
             mock_lk.assert_called_once_with(oci_available=False)
         kernels_out = json.loads(capsys.readouterr().out)
         assert kernels_out["ok"] is True
-        assert len(kernels_out["kernels"]) == 9
+        assert len(kernels_out["kernels"]) == 11
 
         # Daemon CLI reads startup secret strictly from stdin
         cfg_json = canonical_json_str({"mode": "mcp_public", "session_secret": "s" * 32})
@@ -118,6 +118,44 @@ def test_cli_init_runtime_probe_verify_and_codex_manifests(
     ):
         assert (REPO_ROOT / "skills" / skill / "SKILL.md").exists()
         assert (REPO_ROOT / ".agents" / "skills" / skill / "SKILL.md").exists()
+
+
+@pytest.mark.parametrize("mode", ["public_only", "private_offline"])
+def test_codex_configure_emits_native_studio_command(tmp_path: Path, mode: str) -> None:
+    script = REPO_ROOT / "integrations" / "codex" / "devharness" / "scripts" / "configure.py"
+    workspace = tmp_path.resolve() / "investigation workspace"
+    executable = str(tmp_path.resolve() / "venv with spaces" / "bin" / "devharness")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(script),
+            "--workspace",
+            str(workspace),
+            "--mode",
+            mode,
+            "--executable",
+            executable,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    config = json.loads(proc.stdout)
+    assert config["studio_command"] == [executable, "studio", "--workspace", str(workspace)]
+    assert config["workspace_mode"] == mode
+    assert config["clinical_release_allowed"] is False
+    assert config["mcp_config"]["mcpServers"] == (
+        {
+            "devharness": {
+                "type": "stdio",
+                "command": executable,
+                "args": ["mcp", "--workspace", str(workspace)],
+            }
+        }
+        if mode == "public_only"
+        else {}
+    )
 
 
 def test_mcp_native_examples_run_end_to_end() -> None:

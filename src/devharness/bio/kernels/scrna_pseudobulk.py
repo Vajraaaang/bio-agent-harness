@@ -221,3 +221,78 @@ def run_scrna_pseudobulk_dreamlet(
         "rows": primary["rows"],
         "lodo_fits": lodo_results,
     }
+
+
+def run_pseudobulk_aggregate(
+    expression_path: Path,
+    *,
+    output_h5ad_path: Path,
+    condition_column: str,
+    unit_column: str | None = None,
+    cell_type_column: str | None = None,
+    target_cell_type: str | None = None,
+    covariates: Sequence[str] = (),
+    layer: str | None = None,
+    min_cells_per_donor: int = 5,
+) -> dict[str, Any]:
+    """Aggregate raw integer scRNA counts into a count-preserving donor pseudobulk H5AD + tables."""
+    import anndata as ad
+
+    insp = inspect_expression_artifact(expression_path, layer=layer)
+    if not insp.count_1_verified:
+        raise PermissionError(
+            f"COUNT-1 verification failed for pseudobulk_aggregate: {insp.reasons}"
+        )
+    store = ChunkedExpressionStore(expression_path, layer=insp.selected_layer)
+    pb_counts, pb_meta = aggregate_donor_pseudobulk(
+        store,
+        condition_column=condition_column,
+        unit_column=unit_column,
+        cell_type_column=cell_type_column,
+        target_cell_type=target_cell_type,
+        covariates=covariates,
+        min_cells_per_donor=min_cells_per_donor,
+    )
+    int_counts = np.rint(pb_counts).astype(np.int64)
+    pb_meta_out = pb_meta.copy()
+    pb_meta_out["total_counts"] = int_counts.sum(axis=0).astype(np.int64)
+    pb_mat = sparse.csr_matrix(int_counts.T)
+    out_ad = ad.AnnData(
+        X=pb_mat,
+        obs=pb_meta_out,
+        var=pd.DataFrame(index=pd.Index([str(g) for g in store.var_names])),
+        layers={"counts": pb_mat.copy()},
+    )
+    output_h5ad_path.parent.mkdir(parents=True, exist_ok=True)
+    out_ad.write_h5ad(output_h5ad_path)
+
+    cell_count_rows: list[dict[str, Any]] = []
+    if cell_type_column and cell_type_column in store.obs_frame.columns:
+        obs_all = store.obs_frame.copy()
+        units_all, resolved_ucol = extract_biological_units(obs_all, unit_column=unit_column)
+        obs_all["_unit_id"] = units_all
+        ct_tab = pd.crosstab(obs_all["_unit_id"], obs_all[cell_type_column].astype(str))
+        cond_by_unit = obs_all.groupby("_unit_id")[condition_column].first().astype(str).to_dict()
+        for uid in sorted(ct_tab.index.tolist()):
+            row_c: dict[str, Any] = {
+                resolved_ucol: str(uid),
+                condition_column: str(cond_by_unit.get(uid, "")),
+            }
+            for col in sorted(ct_tab.columns.tolist()):
+                row_c[str(col)] = int(ct_tab.loc[uid, col])
+            cell_count_rows.append(row_c)
+
+    return {
+        "kernel_id": "pseudobulk_aggregate",
+        "output_h5ad_path": str(output_h5ad_path),
+        "selected_layer": insp.selected_layer,
+        "n_cells_observed": int(store.n_obs),
+        "n_genes": int(store.n_vars),
+        "donor_count": int(len(pb_meta_out)),
+        "biological_unit_count": int(len(pb_meta_out)),
+        "metadata_rows": pb_meta_out.reset_index(drop=True).to_dict(orient="records"),
+        "cell_count_rows": cell_count_rows,
+        "count_1_verified": True,
+        "measurement_class": "raw_integer_counts",
+        "clinical_release_allowed": False,
+    }

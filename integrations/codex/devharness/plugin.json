@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "devharness",
   "version": "2.0.0",
-  "description": "Governed local single-cell, spatial, and bulk RNA-seq research platform (V2).",
+  "description": "Governed local single-cell, spatial, and bulk RNA-seq research (V2) with native report-first Companion Research Studio, read-only public reports, and custody-verified ZIP export.",
   "author": {
     "name": "DevHarness contributors"
   },
@@ -18,7 +18,7 @@
       "interface": {
         "displayName": "DevHarness RNA Research",
         "shortDescription": "Inspect RNA datasets, verify COUNT-1 and donor replication, and run governed Tier 1/OCI workflows.",
-        "longDescription": "Enforce strict measurement ancestry, design identifiability, Ed25519 custody receipts, and offline Companion Studio visualization.",
+        "longDescription": "Audit measurement ancestry and design identifiability, and verify Ed25519 custody receipts. Open native report-first Companion Research Studio with `devharness studio --workspace <ws>`. Public reports open read-only in Overview · Findings · Workflows · Figures · Code · Evidence. Use Export Package (.zip) to download the custody-verified research package.",
         "developerName": "DevHarness contributors",
         "category": "Education & Research",
         "capabilities": [
@@ -26,9 +26,9 @@
           "Write"
         ],
         "defaultPrompt": [
-          "Inspect my expression H5AD and verify COUNT-1 and biological units.",
-          "Audit design rank and run donor-level differential expression with LODO checks.",
-          "Inspect the PlotSpecV2 volcano output and run critic corroboration."
+          "Inspect my expression H5AD, verify COUNT-1 and biological units, and run multistep QC/pseudobulk analysis with backtracking if any gate fails.",
+          "Render interactive Plotly figures with hover tooltips and run critic falsification probes across donor replicates.",
+          "Open the custody-verified report in native Companion Research Studio (`devharness studio --workspace <ws>`) and export the research package."
         ]
       }
     }

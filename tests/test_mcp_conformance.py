@@ -28,7 +28,7 @@ def test_mcp_tools_list_count_size_and_typed_ports() -> None:
         try:
             assert server.name == "devharness"
             tools = ctrl.list_tools()
-            assert len(tools) == 17
+            assert len(tools) == 18
             raw = canonical_json_bytes([t.model_dump(mode="json") for t in tools])
             assert len(raw) <= MAX_TOOLS_LIST_BYTES
             for tool in tools:

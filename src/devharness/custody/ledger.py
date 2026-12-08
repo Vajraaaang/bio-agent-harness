@@ -32,6 +32,7 @@ GENESIS_SHA256 = sha256_bytes(b"devharness.ledger.v2.genesis")
 SCHEMA_VERSION = "devharness.ledger/2"
 MIN_SQLITE_VERSION = (3, 51, 3)
 SAFE_ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SAFE_BRANCH_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,128}$")
 
 _DDL_STATEMENTS: tuple[str, ...] = (
     """
@@ -254,7 +255,6 @@ _IMMUTABLE_TABLES: tuple[str, ...] = (
     "artifacts",
     "artifact_lineage",
     "dependency_edges",
-    "branches",
     "private_identifiers",
 )
 
@@ -303,6 +303,21 @@ def _build_canonical_triggers() -> dict[str, tuple[str, str]]:
                 table,
                 f"BEFORE {action} ON {table} BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
             )
+    triggers["branches_no_delete"] = (
+        "branches",
+        "BEFORE DELETE ON branches BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
+    )
+    triggers["branches_monotonic_status"] = (
+        "branches",
+        "BEFORE UPDATE ON branches "
+        "WHEN NOT (OLD.status = 'active' AND NEW.status = 'retired' "
+        "AND NEW.branch_id = OLD.branch_id "
+        "AND NEW.session_id = OLD.session_id "
+        "AND NEW.parent_branch_id IS OLD.parent_branch_id "
+        "AND NEW.title = OLD.title "
+        "AND NEW.created_at = OLD.created_at) "
+        "BEGIN SELECT RAISE(ABORT, 'branches immutable except active->retired'); END",
+    )
     triggers["aims_no_delete"] = (
         "aims",
         "BEFORE DELETE ON aims BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
@@ -376,6 +391,13 @@ def _build_canonical_triggers() -> dict[str, tuple[str, str]]:
 
 
 _CANONICAL_TRIGGERS: dict[str, tuple[str, str]] = _build_canonical_triggers()
+_LEGACY_TRIGGER_EQUIVALENTS: dict[str, tuple[str, str, str]] = {
+    "branches_monotonic_status": (
+        "branches_no_update",
+        "branches",
+        "BEFORE UPDATE ON branches BEGIN SELECT RAISE(ABORT, 'append-only ledger'); END",
+    ),
+}
 
 
 def _normalize_unquoted_sql(chunk: str) -> str:
@@ -590,6 +612,8 @@ class _ChainedEventIndex:
         br = self.branches.get(bid)
         if br is None or br.session_id != sid:
             raise ValueError(f"branch_retired references unknown branch {bid} at seq={seq}")
+        if br.status != "active":
+            raise ValueError(f"branch_retired already retired branch {bid} at seq={seq}")
         br.status = "retired"
 
     def _record_private_identifiers(self, seq: int, parsed: Any) -> None:
@@ -1085,6 +1109,19 @@ def append_ledger_event(
     return int(cur.lastrowid or 0), event_sha
 
 
+def _resolve_expected_triggers(
+    present: dict[str, tuple[str, str]],
+) -> dict[str, tuple[str, str]]:
+    expected: dict[str, tuple[str, str]] = {}
+    for name, spec in _CANONICAL_TRIGGERS.items():
+        legacy = _LEGACY_TRIGGER_EQUIVALENTS.get(name)
+        if name not in present and legacy is not None and legacy[0] in present:
+            expected[legacy[0]] = (legacy[1], legacy[2])
+        else:
+            expected[name] = spec
+    return expected
+
+
 class CustodyLedger:
     """Single WAL SQLite epistemic and custody ledger with append-only event chaining."""
 
@@ -1212,6 +1249,14 @@ class CustodyLedger:
                     "ALTER TABLE ledger_meta ADD COLUMN workspace_mode TEXT "
                     "CHECK(workspace_mode IN ('public_only', 'private_offline'))"
                 )
+            existing_trigs = {
+                str(r["name"])
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+                ).fetchall()
+            }
+            if "branches_no_update" in existing_trigs:
+                conn.execute("DROP TRIGGER branches_no_update")
             for name, (_tbl, body) in _CANONICAL_TRIGGERS.items():
                 conn.execute(f"CREATE TRIGGER IF NOT EXISTS {name} {body}")
             row = conn.execute(
@@ -1302,13 +1347,14 @@ class CustodyLedger:
             str(r["name"]): (str(r["tbl_name"]), str(r["sql"]) if r["sql"] is not None else "")
             for r in trig_rows
         }
-        missing = sorted(set(_CANONICAL_TRIGGERS) - set(present))
+        expected_trigs = _resolve_expected_triggers(present)
+        missing = sorted(set(expected_trigs) - set(present))
         if missing:
             raise ValueError(f"Missing custody immutability triggers: {missing}")
-        extra = sorted(set(present) - set(_CANONICAL_TRIGGERS))
+        extra = sorted(set(present) - set(expected_trigs))
         if extra:
             raise ValueError(f"Unexpected non-canonical custody triggers: {extra}")
-        for name, (expected_tbl, expected_body) in _CANONICAL_TRIGGERS.items():
+        for name, (expected_tbl, expected_body) in expected_trigs.items():
             actual_tbl, actual_sql = present[name]
             expected_norm = _normalize_canonical_sql(
                 f"CREATE TRIGGER {name} {expected_body}", kind="trigger"
@@ -2200,6 +2246,228 @@ class CustodyLedger:
                 },
             )
         return {"session_id": session_id, "revision": 1, "event_seq": seq, "head_sha256": head}
+
+    def create_branch(
+        self,
+        *,
+        session_id: str,
+        branch_id: str,
+        title: str,
+        parent_branch_id: str | None = None,
+        fork_from_run_id: str | None = None,
+        fork_from_dag_node: str | None = None,
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Create a new active branch chained to an existing session and optional parent branch."""
+        if not SAFE_BRANCH_ID_RE.fullmatch(branch_id):
+            raise PermissionError(f"Invalid branch_id format: {branch_id!r}")
+        clean_title = title.strip() or branch_id
+        now = utc_now_iso()
+        with self.transaction() as conn:
+            srow = conn.execute(
+                "SELECT 1 FROM sessions WHERE session_id = ? AND session_id != '_workspace'",
+                (session_id,),
+            ).fetchone()
+            if srow is None:
+                raise KeyError(f"Unknown session_id: {session_id}")
+            if parent_branch_id is not None:
+                prow = conn.execute(
+                    "SELECT 1 FROM branches WHERE session_id = ? AND branch_id = ?",
+                    (session_id, parent_branch_id),
+                ).fetchone()
+                if prow is None:
+                    raise KeyError(
+                        f"Unknown parent_branch_id {parent_branch_id!r} in session {session_id!r}"
+                    )
+            conn.execute(
+                "INSERT INTO branches (branch_id, session_id, parent_branch_id, title, "
+                "status, created_at) VALUES (?, ?, ?, ?, 'active', ?)",
+                (branch_id, session_id, parent_branch_id, clean_title, now),
+            )
+            ev_payload: dict[str, Any] = {
+                "branch_id": branch_id,
+                "parent_branch_id": parent_branch_id,
+                "title": clean_title,
+            }
+            if fork_from_run_id:
+                ev_payload["fork_from_run_id"] = fork_from_run_id
+            if fork_from_dag_node:
+                ev_payload["fork_from_dag_node"] = fork_from_dag_node
+            if reason:
+                ev_payload["reason"] = reason
+            seq, head = self.append_event(
+                conn,
+                session_id=session_id,
+                kind="branch_created",
+                payload=ev_payload,
+            )
+        return {
+            "branch_id": branch_id,
+            "session_id": session_id,
+            "parent_branch_id": parent_branch_id,
+            "title": clean_title,
+            "status": "active",
+            "fork_from_run_id": fork_from_run_id,
+            "fork_from_dag_node": fork_from_dag_node,
+            "reason": reason,
+            "created_at": now,
+            "event_seq": seq,
+            "head_sha256": head,
+        }
+
+    def retire_branch(
+        self,
+        *,
+        session_id: str,
+        branch_id: str,
+        reason: str = "",
+        superseded_by_branch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Monotonically retire an active branch while keeping all custody history intact."""
+        with self.transaction() as conn:
+            brow = conn.execute(
+                "SELECT branch_id, parent_branch_id, title, status, created_at "
+                "FROM branches WHERE session_id = ? AND branch_id = ?",
+                (session_id, branch_id),
+            ).fetchone()
+            if brow is None:
+                raise KeyError(f"Unknown branch_id {branch_id!r} in session {session_id!r}")
+            if str(brow["status"]) != "active":
+                raise ValueError(f"Branch {branch_id!r} is already retired")
+            if superseded_by_branch_id is not None:
+                srow = conn.execute(
+                    "SELECT 1 FROM branches WHERE session_id = ? AND branch_id = ?",
+                    (session_id, superseded_by_branch_id),
+                ).fetchone()
+                if srow is None:
+                    raise KeyError(
+                        f"Unknown superseded_by_branch_id {superseded_by_branch_id!r} "
+                        f"in session {session_id!r}"
+                    )
+            conn.execute(
+                "UPDATE branches SET status = 'retired' "
+                "WHERE session_id = ? AND branch_id = ? AND status = 'active'",
+                (session_id, branch_id),
+            )
+            ev_payload: dict[str, Any] = {"branch_id": branch_id}
+            if reason:
+                ev_payload["reason"] = reason
+            if superseded_by_branch_id:
+                ev_payload["superseded_by_branch_id"] = superseded_by_branch_id
+            seq, head = self.append_event(
+                conn,
+                session_id=session_id,
+                kind="branch_retired",
+                payload=ev_payload,
+            )
+        return {
+            "branch_id": branch_id,
+            "session_id": session_id,
+            "parent_branch_id": brow["parent_branch_id"],
+            "title": str(brow["title"]),
+            "status": "retired",
+            "reason": reason,
+            "superseded_by_branch_id": superseded_by_branch_id,
+            "event_seq": seq,
+            "head_sha256": head,
+        }
+
+    def list_branches(self, session_id: str) -> list[dict[str, Any]]:
+        """List all branches in a session with chained fork/retirement metadata."""
+        with self.transaction() as conn:
+            brows = conn.execute(
+                "SELECT branch_id, session_id, parent_branch_id, title, status, created_at "
+                "FROM branches WHERE session_id = ? ORDER BY created_at ASC, branch_id ASC",
+                (session_id,),
+            ).fetchall()
+            ev_rows = conn.execute(
+                "SELECT kind, payload_json, created_at FROM events "
+                "WHERE session_id = ? AND kind IN ('branch_created', 'branch_retired') "
+                "ORDER BY seq ASC",
+                (session_id,),
+            ).fetchall()
+        created_meta: dict[str, dict[str, Any]] = {}
+        retired_meta: dict[str, dict[str, Any]] = {}
+        for er in ev_rows:
+            parsed = parse_strict_json(str(er["payload_json"]))
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("branch_id"), str):
+                continue
+            bid = str(parsed["branch_id"])
+            if str(er["kind"]) == "branch_created":
+                created_meta[bid] = parsed
+            else:
+                retired_meta[bid] = {**parsed, "retired_at": str(er["created_at"])}
+        out: list[dict[str, Any]] = []
+        for br in brows:
+            bid = str(br["branch_id"])
+            cmeta = created_meta.get(bid, {})
+            rmeta = retired_meta.get(bid, {})
+            out.append(
+                {
+                    "branch_id": bid,
+                    "session_id": str(br["session_id"]),
+                    "parent_branch_id": br["parent_branch_id"],
+                    "title": str(br["title"]),
+                    "status": str(br["status"]),
+                    "created_at": str(br["created_at"]),
+                    "fork_from_run_id": cmeta.get("fork_from_run_id"),
+                    "fork_from_dag_node": cmeta.get("fork_from_dag_node"),
+                    "reason": cmeta.get("reason") or "",
+                    "retired_reason": rmeta.get("reason") or None,
+                    "retired_at": rmeta.get("retired_at"),
+                    "superseded_by_branch_id": rmeta.get("superseded_by_branch_id"),
+                }
+            )
+        return out
+
+    def list_artifact_lineage(self, session_id: str) -> list[dict[str, Any]]:
+        """List all recorded child<-parent artifact lineage edges within a session."""
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT l.child_artifact_id, l.parent_artifact_id, l.relation, "
+                "c.measurement_class AS child_measurement_class, "
+                "c.count_1_verified AS child_count_1_verified, "
+                "p.measurement_class AS parent_measurement_class, "
+                "p.count_1_verified AS parent_count_1_verified "
+                "FROM artifact_lineage l "
+                "JOIN artifacts c ON l.child_artifact_id = c.artifact_id "
+                "JOIN artifacts p ON l.parent_artifact_id = p.artifact_id "
+                "WHERE c.session_id = ? "
+                "ORDER BY c.created_at ASC, l.child_artifact_id ASC, l.parent_artifact_id ASC",
+                (session_id,),
+            ).fetchall()
+        return [
+            {
+                "child_artifact_id": str(r["child_artifact_id"]),
+                "parent_artifact_id": str(r["parent_artifact_id"]),
+                "relation": str(r["relation"]),
+                "child_measurement_class": str(r["child_measurement_class"]),
+                "child_count_1_verified": bool(int(r["child_count_1_verified"])),
+                "parent_measurement_class": str(r["parent_measurement_class"]),
+                "parent_count_1_verified": bool(int(r["parent_count_1_verified"])),
+            }
+            for r in rows
+        ]
+
+    def list_dependency_edges(self, session_id: str) -> list[dict[str, Any]]:
+        """List all recorded compute and claim dependency edges within a session."""
+        with self.transaction() as conn:
+            rows = conn.execute(
+                "SELECT source_kind, source_id, target_kind, target_id, edge_use "
+                "FROM dependency_edges WHERE session_id = ? "
+                "ORDER BY source_kind, source_id, target_kind, target_id, edge_use",
+                (session_id,),
+            ).fetchall()
+        return [
+            {
+                "source_kind": str(r["source_kind"]),
+                "source_id": str(r["source_id"]),
+                "target_kind": str(r["target_kind"]),
+                "target_id": str(r["target_id"]),
+                "edge_use": str(r["edge_use"]),
+            }
+            for r in rows
+        ]
 
     def bump_revision(self, conn: sqlite3.Connection, session_id: str) -> int:
         """Increment and return the session revision inside an active transaction."""

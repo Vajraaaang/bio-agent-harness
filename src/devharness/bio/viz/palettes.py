@@ -2169,6 +2169,22 @@ def matplotlib_colormap(name: str) -> Any:
     return colormaps[canonical]
 
 
+def plotly_colorscale(name: str, *, n_stops: int = 16) -> list[list[Any]]:
+    """Build a bounded Plotly [[pos, hex], ...] colorscale from the canonical scientific LUT."""
+    canonical = resolve_continuous_palette(name, default="viridis")
+    colors = LUT.get(canonical)
+    if not colors:
+        raise ValueError("unsupported_scientific_palette")
+    stops = max(2, min(int(n_stops), len(colors)))
+    last = len(colors) - 1
+    out: list[list[Any]] = []
+    for i in range(stops):
+        frac = i / float(stops - 1)
+        idx = round(frac * last)
+        out.append([round(frac, 4), colors[idx]])
+    return out
+
+
 def diverging_bounds(
     values: Sequence[Any], *, symmetric_cap: float | None = None
 ) -> dict[str, Any]:

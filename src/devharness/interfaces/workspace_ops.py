@@ -28,6 +28,7 @@ from devharness.bio.critic import ClaimType, corroborate_external_cohort, valida
 from devharness.bio.design import check_answerability, extract_biological_units
 from devharness.bio.kernels.bulk_de import run_bulk_de
 from devharness.bio.kernels.countsplit import run_nb_countsplit
+from devharness.bio.kernels.dataset_transform import run_dataset_transform
 from devharness.bio.kernels.matrix_audit import run_matrix_audit
 from devharness.bio.kernels.meta_analysis import meta_analyze_genes
 from devharness.bio.kernels.pathways_network import pathway_ulm_activity
@@ -36,6 +37,7 @@ from devharness.bio.kernels.rank_sensitivity import prepare_rank_sensitivity, ru
 from devharness.bio.kernels.scrna_ccc import run_scrna_ccc
 from devharness.bio.kernels.scrna_pseudobulk import (
     aggregate_donor_pseudobulk,
+    run_pseudobulk_aggregate,
     run_scrna_pseudobulk_dreamlet,
 )
 from devharness.bio.kernels.spatial import build_tissue_graph, run_sparse_spatial_svg
@@ -647,16 +649,100 @@ class WorkspaceKernelService:
                 ).fetchone()
         if row is None:
             raise KeyError(f"Unknown table_id or artifact_id: {artifact_id}")
-        resolved = self.resolve_ws_path(str(row["relative_path"]), allow_managed_state=True)
-        if not resolved.exists() or not resolved.is_file():
+        resolved = self.resolve_ws_path(
+            str(row["relative_path"]),
+            allow_managed_state=True,
+            allow_managed_inputs=True,
+            session_id=session_id,
+        )
+        if not resolved.exists() or (not resolved.is_file() and not resolved.is_dir()):
             raise FileNotFoundError(f"Artifact file missing on disk: {artifact_id}")
         expected_sha = str(row["sha256"])
-        actual_sha = sha256_file(resolved)
+        actual_sha = _dir_tree_sha256(resolved) if resolved.is_dir() else sha256_file(resolved)
         if actual_sha != expected_sha:
             raise PermissionError(
                 f"Artifact integrity check failed for {artifact_id!r}: SHA-256 mismatch"
             )
         return resolved, expected_sha
+
+    def resolve_input_artifact(
+        self,
+        raw_ref: str,
+        *,
+        session_id: str | None = None,
+    ) -> tuple[Path, str | None, str]:
+        """Resolve an artifact_id OR workspace path into (path, artifact_id, sha256)."""
+        ref = str(raw_ref).strip()
+        if not ref:
+            raise ValueError("Empty input artifact reference")
+        active_sid = session_id if session_id is not None else current_execution_session_id()
+        valid_sid = bool(
+            active_sid and active_sid != "_workspace" and SAFE_ID_RE.fullmatch(active_sid)
+        )
+        if SAFE_ID_RE.fullmatch(ref):
+            with self.ledger.transaction() as conn:
+                if valid_sid:
+                    row = conn.execute(
+                        "SELECT artifact_id FROM artifacts "
+                        "WHERE session_id = ? AND artifact_id = ?",
+                        (active_sid, ref),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT artifact_id FROM artifacts WHERE artifact_id = ?",
+                        (ref,),
+                    ).fetchone()
+            if row is not None:
+                resolved, expected_sha = self.resolve_artifact(
+                    ref, session_id=(active_sid if valid_sid else None)
+                )
+                return resolved, ref, expected_sha
+        resolved = self.resolve_ws_path(ref, allow_managed_inputs=True, session_id=active_sid)
+        rel_str = resolved.relative_to(self.workspace).as_posix()
+        found_aid: str | None = None
+        with self.ledger.transaction() as conn:
+            if valid_sid:
+                arow = conn.execute(
+                    "SELECT artifact_id FROM artifacts "
+                    "WHERE session_id = ? AND relative_path = ? ORDER BY rowid DESC LIMIT 1",
+                    (active_sid, rel_str),
+                ).fetchone()
+            else:
+                arow = conn.execute(
+                    "SELECT artifact_id FROM artifacts "
+                    "WHERE relative_path = ? ORDER BY rowid DESC LIMIT 1",
+                    (rel_str,),
+                ).fetchone()
+            if arow is not None:
+                found_aid = str(arow["artifact_id"])
+        digest = _dir_tree_sha256(resolved) if resolved.is_dir() else sha256_file(resolved)
+        return resolved, found_aid, digest
+
+    def _assert_count_1_ancestry(
+        self, artifact_ids: Sequence[str | None], *, context: str
+    ) -> None:
+        aids = [aid for aid in artifact_ids if aid]
+        if not aids:
+            return
+        with self.ledger.transaction() as conn:
+            for aid in aids:
+                anc = self.ledger.ancestry_status(conn, aid)
+                if not anc["count_1_verified"] or anc["tainted_noncount"]:
+                    raise PermissionError(
+                        f"COUNT-1 ancestry check failed for {context}: "
+                        f"artifact {aid!r} has non-count or tainted lineage"
+                    )
+
+    def _ancestry_count_1_ok(self, artifact_ids: Sequence[str | None]) -> bool:
+        aids = [aid for aid in artifact_ids if aid]
+        if not aids:
+            return True
+        with self.ledger.transaction() as conn:
+            for aid in aids:
+                anc = self.ledger.ancestry_status(conn, aid)
+                if not anc["count_1_verified"] or anc["tainted_noncount"]:
+                    return False
+        return True
 
     def resolve_table(self, table_id: str, *, session_id: str | None = None) -> Path:
         """Resolve a verified tabular artifact path."""
@@ -704,12 +790,29 @@ class WorkspaceKernelService:
         path: Path,
         fmt: str,
         source_lane: Literal["intake", "tier1_curated", "tier2_exploratory", "export"],
-        measurement_class: Literal["derived_result", "plot_spec"] = "derived_result",
+        measurement_class: Literal[
+            "raw_integer_counts",
+            "length_scaled_expected_counts",
+            "ambient_adjusted_counts",
+            "continuous_normalized",
+            "metadata_only",
+            "derived_result",
+            "plot_spec",
+        ] = "derived_result",
+        count_1_verified: bool = False,
+        tainted_noncount: bool = True,
+        parents: tuple[tuple[str, str], ...] = (),
         metadata: dict[str, Any],
     ) -> str:
-        """Register a derived artifact or figure in the immutable ledger."""
-        digest = sha256_file(path)
+        """Register a derived artifact or figure in the immutable ledger with lineage."""
+        digest = _dir_tree_sha256(path) if path.is_dir() else sha256_file(path)
         rel = to_opaque_workspace_path(path, self.workspace)
+        clean_parents: list[tuple[str, str]] = []
+        seen_pids: set[str] = set()
+        for pid, rel_name in parents:
+            if pid and pid not in seen_pids:
+                seen_pids.add(pid)
+                clean_parents.append((pid, rel_name))
         with self.ledger.transaction() as conn:
             row = conn.execute(
                 "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
@@ -722,11 +825,12 @@ class WorkspaceKernelService:
             sha256=digest,
             fmt=fmt,
             measurement_class=measurement_class,
-            count_1_verified=False,
-            tainted_noncount=True,
+            count_1_verified=count_1_verified,
+            tainted_noncount=tainted_noncount,
             privacy_class=self.privacy_class,
             source_lane=source_lane,
             metadata=metadata,
+            parents=tuple(clean_parents),
         )
         return digest
 
@@ -737,6 +841,7 @@ class WorkspaceKernelService:
         *,
         session_id: str | None = None,
         extra_metadata: dict[str, Any] | None = None,
+        parents: tuple[tuple[str, str], ...] = (),
     ) -> tuple[str, Path, str]:
         """Write a derived Parquet result table and register its SHA-256 digest."""
         tid = f"tbl_{prefix}_{uuid.uuid4().hex[:10]}"
@@ -754,23 +859,24 @@ class WorkspaceKernelService:
             fmt="parquet",
             source_lane="tier1_curated",
             metadata=meta,
+            parents=parents,
         )
         return tid, out_path, digest
 
     def _read_metadata(self, rel_path: str) -> pd.DataFrame:
-        return read_tabular_file(self.resolve_ws_path(rel_path, allow_managed_inputs=True))
+        meta_path, _, _ = self.resolve_input_artifact(rel_path)
+        return read_tabular_file(meta_path)
 
     def handle_matrix_audit(self, **kwargs: Any) -> dict[str, Any]:
-        expr_path = self.resolve_ws_path(str(kwargs["expression"]), allow_managed_inputs=True)
-        meta_path = (
-            self.resolve_ws_path(str(kwargs["metadata"]), allow_managed_inputs=True)
-            if kwargs.get("metadata")
-            else None
-        )
+        expr_path, expr_aid, _ = self.resolve_input_artifact(str(kwargs["expression"]))
+        meta_path: Path | None = None
+        meta_aid: str | None = None
+        if kwargs.get("metadata"):
+            meta_path, meta_aid, _ = self.resolve_input_artifact(str(kwargs["metadata"]))
         if meta_path is not None:
             meta_df = read_tabular_file(meta_path)
             self.record_sensitive_ids_from_df(meta_df, unit_column=kwargs.get("unit_column"))
-        return run_matrix_audit(
+        out = run_matrix_audit(
             expr_path,
             meta_path,
             formula=str(kwargs.get("formula", "~ condition")),
@@ -779,6 +885,10 @@ class WorkspaceKernelService:
             unit_column=kwargs.get("unit_column"),
             layer=kwargs.get("layer"),
         )
+        in_aids = [aid for aid in (expr_aid, meta_aid) if aid]
+        if in_aids:
+            out["input_artifact_ids"] = in_aids
+        return out
 
     def _run_optional_rank_sensitivity(
         self,
@@ -825,14 +935,14 @@ class WorkspaceKernelService:
         }
 
     def handle_bulk_de(self, **kwargs: Any) -> dict[str, Any]:
-        expr_path = self.resolve_ws_path(str(kwargs["expression"]), allow_managed_inputs=True)
-        meta_df = self._read_metadata(str(kwargs["metadata"]))
+        expr_path, expr_aid, _ = self.resolve_input_artifact(str(kwargs["expression"]))
+        meta_path, meta_aid, _ = self.resolve_input_artifact(str(kwargs["metadata"]))
+        meta_df = read_tabular_file(meta_path)
         self.record_sensitive_ids_from_df(meta_df, unit_column=kwargs.get("unit_column"))
-        eff_path = (
-            self.resolve_ws_path(str(kwargs["effective_lengths"]), allow_managed_inputs=True)
-            if kwargs.get("effective_lengths")
-            else None
-        )
+        eff_path: Path | None = None
+        eff_aid: str | None = None
+        if kwargs.get("effective_lengths"):
+            eff_path, eff_aid, _ = self.resolve_input_artifact(str(kwargs["effective_lengths"]))
         eff_lengths: np.ndarray | None = None
         if eff_path is not None:
             eff_df = read_tabular_file(eff_path)
@@ -848,8 +958,10 @@ class WorkspaceKernelService:
             "raw_integer_counts",
             "length_scaled_expected_counts",
             "ambient_adjusted_counts",
-        ) and (not insp.count_1_verified):
-            raise PermissionError(f"COUNT-1 verification failed: {insp.reasons}")
+        ):
+            if not insp.count_1_verified:
+                raise PermissionError(f"COUNT-1 verification failed: {insp.reasons}")
+            self._assert_count_1_ancestry([expr_aid], context="bulk_de")
         if expr_path.name.lower().endswith((".csv", ".tsv", ".parquet", ".arrow", ".ipc")):
             df = read_tabular_file(expr_path)
             id_col = df.columns[0]
@@ -919,8 +1031,10 @@ class WorkspaceKernelService:
             "measurement_class": meas_class,
             "count_1_verified": bool(insp.count_1_verified),
         }
+        in_aids = [aid for aid in (expr_aid, meta_aid, eff_aid) if aid]
+        parents = tuple((aid, "bulk_de_input") for aid in in_aids)
         tid, out_path, digest = self.save_result_table(
-            "bulk_de", res["rows"], extra_metadata=table_meta
+            "bulk_de", res["rows"], extra_metadata=table_meta, parents=parents
         )
         out: dict[str, Any] = {
             "kernel_id": "bulk_de",
@@ -935,6 +1049,8 @@ class WorkspaceKernelService:
             "biological_unit_count": ans["biological_unit_count"],
             **cohort_prov,
         }
+        if in_aids:
+            out["input_artifact_ids"] = in_aids
         if kwargs.get("rank_sensitivity"):
             out.update(
                 self._run_optional_rank_sensitivity(
@@ -952,12 +1068,13 @@ class WorkspaceKernelService:
         return out
 
     def handle_scrna_pseudobulk(self, **kwargs: Any) -> dict[str, Any]:
-        expr_path = self.resolve_ws_path(str(kwargs["expression"]), allow_managed_inputs=True)
+        expr_path, expr_aid, _ = self.resolve_input_artifact(str(kwargs["expression"]))
         insp = inspect_expression_artifact(expr_path, layer=kwargs.get("layer"))
         if not insp.count_1_verified:
             raise PermissionError(
                 f"COUNT-1 verification failed for scRNA pseudobulk: {insp.reasons}"
             )
+        self._assert_count_1_ancestry([expr_aid], context="scrna_pseudobulk_dreamlet")
         res = run_scrna_pseudobulk_dreamlet(
             expr_path,
             condition_column=str(kwargs["condition_column"]),
@@ -1035,20 +1152,23 @@ class WorkspaceKernelService:
             "input_metadata_sha256": _canonical_metadata_sha256(pb_obs),
             "biological_unit_hashes": _hash_biological_units(pb_units),
         }
+        pb_parents = ((expr_aid, "pseudobulk_de_input"),) if expr_aid else ()
         tid, out_path, digest = self.save_result_table(
-            "pb_de", res["rows"], extra_metadata=cohort_prov
+            "pb_de", res["rows"], extra_metadata=cohort_prov, parents=pb_parents
         )
         lodo_rows: list[dict[str, Any]] = []
         raw_lodo = dict(res.get("lodo_fits") or {})
         for donor_id, drows in raw_lodo.items():
             for idx, r in enumerate(drows):
                 lodo_rows.append({"lodo_fold": str(donor_id), "row_index": idx, **dict(r)})
-        lodo_tid, _, lodo_sha = self.save_result_table("pb_lodo", lodo_rows)
+        lodo_tid, _, lodo_sha = self.save_result_table(
+            "pb_lodo", lodo_rows, parents=pb_parents
+        )
         if raw_lodo:
             self.ledger.add_private_identifiers([str(k) for k in raw_lodo])
             if self._private_identifiers_cache is not None:
                 self._private_identifiers_cache.extend([str(k) for k in raw_lodo])
-        return {
+        out: dict[str, Any] = {
             "kernel_id": "scrna_pseudobulk_dreamlet",
             "table_id": tid,
             "table_path": to_opaque_workspace_path(out_path, self.workspace),
@@ -1062,9 +1182,12 @@ class WorkspaceKernelService:
             "lodo_leaveout_count": len(raw_lodo),
             **cohort_prov,
         }
+        if expr_aid:
+            out["input_artifact_ids"] = [expr_aid]
+        return out
 
     def handle_spatial_svg(self, **kwargs: Any) -> dict[str, Any]:
-        expr_path = self.resolve_ws_path(str(kwargs["expression"]), allow_managed_inputs=True)
+        expr_path, expr_aid, _ = self.resolve_input_artifact(str(kwargs["expression"]))
         adata = (
             ad.read_zarr(expr_path)
             if (expr_path.suffix.lower() == ".zarr" or expr_path.is_dir())
@@ -1107,10 +1230,11 @@ class WorkspaceKernelService:
             "input_metadata_sha256": _canonical_metadata_sha256(adata.obs),
             "biological_unit_hashes": _hash_biological_units(sp_units),
         }
+        svg_parents = ((expr_aid, "spatial_svg_input"),) if expr_aid else ()
         tid, out_path, digest = self.save_result_table(
-            "svg", res["rows"], extra_metadata=cohort_prov
+            "svg", res["rows"], extra_metadata=cohort_prov, parents=svg_parents
         )
-        return {
+        out: dict[str, Any] = {
             "kernel_id": "spatial_svg",
             "table_id": tid,
             "table_path": to_opaque_workspace_path(out_path, self.workspace),
@@ -1118,6 +1242,9 @@ class WorkspaceKernelService:
             "n_spots": res["n_spots"],
             **cohort_prov,
         }
+        if expr_aid:
+            out["input_artifact_ids"] = [expr_aid]
+        return out
 
     def handle_meta_analysis(self, **kwargs: Any) -> dict[str, Any]:
         study_tables_in = list(kwargs.get("study_tables") or kwargs.get("study_table_ids") or ())
@@ -1135,8 +1262,9 @@ class WorkspaceKernelService:
             studies.append(tbl)
         method: Literal["REML", "DL"] = "DL" if kwargs.get("method") == "DL" else "REML"
         rows = meta_analyze_genes(studies, gene_universe=sorted(universe), method=method)
-        tid, out_path, digest = self.save_result_table("meta", rows)
-        return {
+        meta_parents = tuple((str(t), "meta_study_input") for t in study_tables_in)
+        tid, out_path, digest = self.save_result_table("meta", rows, parents=meta_parents)
+        out: dict[str, Any] = {
             "kernel_id": "meta_analysis",
             "table_id": tid,
             "table_path": to_opaque_workspace_path(out_path, self.workspace),
@@ -1144,9 +1272,12 @@ class WorkspaceKernelService:
             "method": method,
             "n_rows": len(rows),
         }
+        if study_tables_in:
+            out["input_artifact_ids"] = [str(t) for t in study_tables_in]
+        return out
 
     def handle_scrna_ccc(self, **kwargs: Any) -> dict[str, Any]:
-        expr_path = self.resolve_ws_path(str(kwargs["expression"]), allow_managed_inputs=True)
+        expr_path, expr_aid, _ = self.resolve_input_artifact(str(kwargs["expression"]))
         pairs = [tuple(p) for p in kwargs["lr_pairs"]]
         norm: Literal["library_size_log1p", "already_normalized"] = (
             "already_normalized"
@@ -1187,10 +1318,11 @@ class WorkspaceKernelService:
             "input_metadata_sha256": _canonical_metadata_sha256(ccc_store.obs_frame),
             "biological_unit_hashes": _hash_biological_units(ccc_units),
         }
+        ccc_parents = ((expr_aid, "scrna_ccc_input"),) if expr_aid else ()
         tid, out_path, digest = self.save_result_table(
-            "ccc", res["rows"], extra_metadata=cohort_prov
+            "ccc", res["rows"], extra_metadata=cohort_prov, parents=ccc_parents
         )
-        return {
+        out: dict[str, Any] = {
             "kernel_id": "scrna_ccc",
             "table_id": tid,
             "table_path": to_opaque_workspace_path(out_path, self.workspace),
@@ -1198,10 +1330,14 @@ class WorkspaceKernelService:
             "n_rows": len(res["rows"]),
             **cohort_prov,
         }
+        if expr_aid:
+            out["input_artifact_ids"] = [expr_aid]
+        return out
 
     def handle_pathways_ulm(self, **kwargs: Any) -> dict[str, Any]:
+        src_tid = str(kwargs["table_id"])
         df = read_tabular_file(
-            self.resolve_table(str(kwargs["table_id"]), session_id=current_execution_session_id())
+            self.resolve_table(src_tid, session_id=current_execution_session_id())
         )
         df_valid = df.dropna(subset=["effect"])
         rows = pathway_ulm_activity(
@@ -1210,20 +1346,24 @@ class WorkspaceKernelService:
             dict(kwargs["regulon_weights"]),
             min_set_size=int(kwargs.get("min_set_size", 3)),
         )
-        tid, out_path, digest = self.save_result_table("ulm", rows)
+        tid, out_path, digest = self.save_result_table(
+            "ulm", rows, parents=((src_tid, "ulm_input"),)
+        )
         return {
             "kernel_id": "pathways_ulm",
             "table_id": tid,
             "table_path": to_opaque_workspace_path(out_path, self.workspace),
             "table_sha256": digest,
             "n_rows": len(rows),
+            "input_artifact_ids": [src_tid],
         }
 
     def handle_scrna_nb_countsplit(self, **kwargs: Any) -> dict[str, Any]:
-        expr_path = self.resolve_ws_path(str(kwargs["expression"]), allow_managed_inputs=True)
+        expr_path, expr_aid, _ = self.resolve_input_artifact(str(kwargs["expression"]))
         insp = inspect_expression_artifact(expr_path, layer=kwargs.get("layer"))
         if not insp.count_1_verified:
             raise PermissionError(f"COUNT-1 check failed for countsplit: {insp.reasons}")
+        self._assert_count_1_ancestry([expr_aid], context="scrna_nb_countsplit")
         store = ChunkedExpressionStore(expr_path, layer=insp.selected_layer)
         theta = np.full(store.n_vars, float(kwargs.get("theta", 10.0)), dtype=float)
         max_corr = kwargs.get("max_abs_cross_fold_corr", 0.25)
@@ -1235,49 +1375,67 @@ class WorkspaceKernelService:
             max_abs_cross_fold_corr=float(max_corr) if max_corr is not None else None,
         )
         sid = current_execution_session_id()
+        obs_df = store.obs_frame.copy()
+        obs_df.index = pd.Index([str(x) for x in store.obs_names], name=obs_df.index.name)
+        var_df = store.var_frame.copy()
+        var_df.index = pd.Index([str(x) for x in store.var_names], name=var_df.index.name)
+        cs_parents = ((expr_aid, "countsplit_fold"),) if expr_aid else ()
         fold_ids: list[str] = []
+        fold_shas: list[str] = []
         for idx, mat in ((1, f1), (2, f2)):
             fid = f"tbl_cs_fold{idx}_{uuid.uuid4().hex[:10]}"
             out_h5ad = self.outputs_dir / f"{fid}.h5ad"
             ad.AnnData(
                 X=mat,
-                obs=pd.DataFrame(index=store.obs_names),
-                var=pd.DataFrame(index=store.var_names),
+                obs=obs_df.copy(),
+                var=var_df.copy(),
+                layers={"counts": mat.copy()},
             ).write_h5ad(out_h5ad)
-            self.register_derived_artifact(
+            fsha = self.register_derived_artifact(
                 artifact_id=fid,
                 session_id=sid,
                 path=out_h5ad,
                 fmt="h5ad",
                 source_lane="tier1_curated",
-                metadata={"fold": idx, "n_obs": int(store.n_obs), "n_vars": int(store.n_vars)},
+                measurement_class="raw_integer_counts",
+                count_1_verified=True,
+                tainted_noncount=False,
+                parents=cs_parents,
+                metadata={
+                    "fold": idx,
+                    "n_obs": int(store.n_obs),
+                    "n_vars": int(store.n_vars),
+                    "obs_columns": [str(c) for c in obs_df.columns[:64]],
+                },
             )
             fold_ids.append(fid)
-        sum_tid, sum_path, sum_sha = self.save_result_table("cs_diag", [dict(summary)])
-        return {
+            fold_shas.append(fsha)
+        sum_tid, sum_path, sum_sha = self.save_result_table(
+            "cs_diag", [dict(summary)], parents=cs_parents
+        )
+        out: dict[str, Any] = {
             "kernel_id": "scrna_nb_countsplit",
             "fold_1_table_id": fold_ids[0],
+            "fold_1_table_sha256": fold_shas[0],
             "fold_2_table_id": fold_ids[1],
+            "fold_2_table_sha256": fold_shas[1],
             "summary_table_id": sum_tid,
             "table_path": to_opaque_workspace_path(sum_path, self.workspace),
             "table_sha256": sum_sha,
+            "count_1_verified": True,
+            "measurement_class": "raw_integer_counts",
             "summary": dict(summary),
         }
+        if expr_aid:
+            out["input_artifact_ids"] = [expr_aid]
+        return out
 
     def handle_scrna_propeller(self, **kwargs: Any) -> dict[str, Any]:
         raw_tbl = kwargs.get("counts_table") or kwargs.get("table_id")
         if raw_tbl is None:
             raise ValueError("scrna_propeller requires 'counts_table' path or table_id")
-        tbl_str = str(raw_tbl)
-        is_tbl_id = bool(
-            SAFE_ID_RE.fullmatch(tbl_str) and not tbl_str.endswith((".csv", ".tsv", ".parquet"))
-        )
-        sid = current_execution_session_id()
-        df = (
-            read_tabular_file(self.resolve_table(tbl_str, session_id=sid))
-            if is_tbl_id
-            else self._read_metadata(tbl_str)
-        )
+        tbl_path, tbl_aid, _ = self.resolve_input_artifact(str(raw_tbl))
+        df = read_tabular_file(tbl_path)
         arm_col = str(kwargs.get("arm_column", "condition"))
         if arm_col not in df.columns:
             arm_col = "arm" if "arm" in df.columns else str(df.columns[1])
@@ -1325,10 +1483,11 @@ class WorkspaceKernelService:
             "input_metadata_sha256": _canonical_metadata_sha256(df),
             "biological_unit_hashes": _hash_biological_units(prop_units),
         }
+        prop_parents = ((tbl_aid, "propeller_input"),) if tbl_aid else ()
         tid, out_path, digest = self.save_result_table(
-            "propeller", res["rows"], extra_metadata=cohort_prov
+            "propeller", res["rows"], extra_metadata=cohort_prov, parents=prop_parents
         )
-        return {
+        out: dict[str, Any] = {
             "kernel_id": "scrna_propeller",
             "table_id": tid,
             "table_path": to_opaque_workspace_path(out_path, self.workspace),
@@ -1338,6 +1497,209 @@ class WorkspaceKernelService:
             "biological_unit_count": len(donor_arms),
             **cohort_prov,
         }
+        if tbl_aid:
+            out["input_artifact_ids"] = [tbl_aid]
+        return out
+
+    def handle_dataset_transform(self, **kwargs: Any) -> dict[str, Any]:
+        operation = str(kwargs["operation"])
+        if operation not in ("qc_filter", "merge_cohorts", "normalize_log1p"):
+            raise ValueError(f"Unsupported dataset_transform operation: {operation!r}")
+        raw_exprs = kwargs.get("expressions")
+        expr_path: Path | None = None
+        expr_paths: list[Path] = []
+        input_aids: list[str] = []
+        if raw_exprs:
+            for item in list(raw_exprs):
+                p, aid, _ = self.resolve_input_artifact(str(item))
+                expr_paths.append(p)
+                if aid and aid not in input_aids:
+                    input_aids.append(aid)
+        if kwargs.get("expression"):
+            p, aid, _ = self.resolve_input_artifact(str(kwargs["expression"]))
+            expr_path = p
+            if not expr_paths:
+                expr_paths.append(p)
+            if aid and aid not in input_aids:
+                input_aids.append(aid)
+        if not expr_paths and expr_path is None:
+            raise ValueError("dataset_transform requires 'expression' or 'expressions'")
+
+        ancestry_c1_ok = self._ancestry_count_1_ok(input_aids)
+        sid = current_execution_session_id()
+        out_aid = f"t1_ds_{uuid.uuid4().hex[:10]}"
+        out_h5ad = self.outputs_dir / f"{out_aid}.h5ad"
+        res = run_dataset_transform(
+            operation=operation,  # type: ignore[arg-type]
+            output_path=out_h5ad,
+            expression_path=expr_path,
+            expression_paths=expr_paths,
+            layer=kwargs.get("layer"),
+            min_genes=kwargs.get("min_genes"),
+            max_genes=kwargs.get("max_genes"),
+            min_counts=kwargs.get("min_counts"),
+            max_counts=kwargs.get("max_counts"),
+            max_pct_mito=kwargs.get("max_pct_mito"),
+            obs_in=kwargs.get("obs_in"),
+            obs_not_in=kwargs.get("obs_not_in"),
+            min_cells_per_gene=kwargs.get("min_cells_per_gene"),
+            min_gene_counts=kwargs.get("min_gene_counts"),
+            group_column=kwargs.get("group_column"),
+            cohort_labels=kwargs.get("cohort_labels"),
+            cohort_column=str(kwargs.get("cohort_column", "cohort")),
+            gene_id_column=kwargs.get("gene_id_column"),
+            target_sum=float(kwargs.get("target_sum", 10_000.0)),
+        )
+        effective_c1 = bool(res["count_1_verified"]) and ancestry_c1_ok
+        meas_class: Literal["raw_integer_counts", "continuous_normalized"] = (
+            "raw_integer_counts" if effective_c1 else "continuous_normalized"
+        )
+        parents = tuple((aid, f"transform_{operation}") for aid in input_aids)
+        ds_sha = self.register_derived_artifact(
+            artifact_id=out_aid,
+            session_id=sid,
+            path=out_h5ad,
+            fmt="h5ad",
+            source_lane="tier1_curated",
+            measurement_class=meas_class,
+            count_1_verified=effective_c1,
+            tainted_noncount=not effective_c1,
+            parents=parents,
+            metadata={
+                "operation": operation,
+                "n_obs_before": int(res["n_obs_before"]),
+                "n_obs_after": int(res["n_obs_after"]),
+                "n_vars_before": int(res["n_vars_before"]),
+                "n_vars_after": int(res["n_vars_after"]),
+                "count_preserving": bool(res["count_preserving"]),
+                "measurement_class": meas_class,
+                "count_1_verified": effective_c1,
+            },
+        )
+        sum_rows = list(res.get("summary_rows") or ())
+        sum_tid, sum_path, sum_sha = self.save_result_table(
+            "transform_summary",
+            sum_rows,
+            extra_metadata={"operation": operation, "transformed_dataset_id": out_aid},
+            parents=((out_aid, "transform_summary"),),
+        )
+        out: dict[str, Any] = {
+            "kernel_id": "dataset_transform",
+            "operation": operation,
+            "transformed_dataset_id": out_aid,
+            "transformed_dataset_path": to_opaque_workspace_path(out_h5ad, self.workspace),
+            "transformed_dataset_sha256": ds_sha,
+            "transform_summary_table_id": sum_tid,
+            "transform_summary_table_path": to_opaque_workspace_path(sum_path, self.workspace),
+            "transform_summary_table_sha256": sum_sha,
+            "table_id": sum_tid,
+            "table_sha256": sum_sha,
+            "n_obs_before": int(res["n_obs_before"]),
+            "n_obs_after": int(res["n_obs_after"]),
+            "n_vars_before": int(res["n_vars_before"]),
+            "n_vars_after": int(res["n_vars_after"]),
+            "retained_obs_fraction": float(res["retained_obs_fraction"]),
+            "retained_vars_fraction": float(res["retained_vars_fraction"]),
+            "count_preserving": bool(res["count_preserving"]),
+            "measurement_class": meas_class,
+            "count_1_verified": effective_c1,
+        }
+        if input_aids:
+            out["input_artifact_ids"] = input_aids
+        return out
+
+    def handle_pseudobulk_aggregate(self, **kwargs: Any) -> dict[str, Any]:
+        expr_path, expr_aid, _ = self.resolve_input_artifact(str(kwargs["expression"]))
+        insp = inspect_expression_artifact(expr_path, layer=kwargs.get("layer"))
+        if not insp.count_1_verified:
+            raise PermissionError(
+                f"COUNT-1 verification failed for pseudobulk_aggregate: {insp.reasons}"
+            )
+        self._assert_count_1_ancestry([expr_aid], context="pseudobulk_aggregate")
+        sid = current_execution_session_id()
+        pb_aid = f"t1_pb_{uuid.uuid4().hex[:10]}"
+        pb_h5ad = self.outputs_dir / f"{pb_aid}.h5ad"
+        res = run_pseudobulk_aggregate(
+            expr_path,
+            output_h5ad_path=pb_h5ad,
+            condition_column=str(kwargs.get("condition_column", "condition")),
+            unit_column=kwargs.get("unit_column"),
+            cell_type_column=kwargs.get("cell_type_column"),
+            target_cell_type=kwargs.get("target_cell_type"),
+            covariates=tuple(str(c) for c in (kwargs.get("covariates") or ())),
+            layer=insp.selected_layer,
+            min_cells_per_donor=int(kwargs.get("min_cells_per_donor", 5)),
+        )
+        pb_parents = ((expr_aid, "pseudobulk_aggregate"),) if expr_aid else ()
+        pb_sha = self.register_derived_artifact(
+            artifact_id=pb_aid,
+            session_id=sid,
+            path=pb_h5ad,
+            fmt="h5ad",
+            source_lane="tier1_curated",
+            measurement_class="raw_integer_counts",
+            count_1_verified=True,
+            tainted_noncount=False,
+            parents=pb_parents,
+            metadata={
+                "donor_count": int(res["donor_count"]),
+                "biological_unit_count": int(res["biological_unit_count"]),
+                "n_cells_observed": int(res["n_cells_observed"]),
+                "n_genes": int(res["n_genes"]),
+                "measurement_class": "raw_integer_counts",
+                "count_1_verified": True,
+            },
+        )
+        meta_rows = list(res.get("metadata_rows") or ())
+        meta_df = pd.DataFrame(meta_rows)
+        self.record_sensitive_ids_from_df(meta_df, unit_column=kwargs.get("unit_column"))
+        meta_tid = f"tbl_pb_meta_{uuid.uuid4().hex[:10]}"
+        meta_path = self.outputs_dir / f"{meta_tid}.parquet"
+        pq.write_table(pa.Table.from_pandas(meta_df), meta_path)
+        meta_sha = self.register_derived_artifact(
+            artifact_id=meta_tid,
+            session_id=sid,
+            path=meta_path,
+            fmt="parquet",
+            source_lane="tier1_curated",
+            measurement_class="metadata_only",
+            count_1_verified=False,
+            tainted_noncount=True,
+            parents=((pb_aid, "pseudobulk_metadata"),),
+            metadata={"n_rows": len(meta_rows), "biological_unit_count": int(res["donor_count"])},
+        )
+        cell_rows = list(res.get("cell_count_rows") or ())
+        if not cell_rows:
+            cell_rows = meta_rows
+        cell_tid, cell_path, cell_sha = self.save_result_table(
+            "pb_cells",
+            cell_rows,
+            extra_metadata={"biological_unit_count": int(res["donor_count"])},
+            parents=pb_parents,
+        )
+        out: dict[str, Any] = {
+            "kernel_id": "pseudobulk_aggregate",
+            "pseudobulk_counts_id": pb_aid,
+            "pseudobulk_counts_path": to_opaque_workspace_path(pb_h5ad, self.workspace),
+            "pseudobulk_counts_sha256": pb_sha,
+            "pseudobulk_metadata_id": meta_tid,
+            "pseudobulk_metadata_path": to_opaque_workspace_path(meta_path, self.workspace),
+            "pseudobulk_metadata_sha256": meta_sha,
+            "cell_counts_table_id": cell_tid,
+            "cell_counts_table_path": to_opaque_workspace_path(cell_path, self.workspace),
+            "cell_counts_table_sha256": cell_sha,
+            "table_id": cell_tid,
+            "table_sha256": cell_sha,
+            "donor_count": int(res["donor_count"]),
+            "biological_unit_count": int(res["biological_unit_count"]),
+            "n_cells_observed": int(res["n_cells_observed"]),
+            "n_genes": int(res["n_genes"]),
+            "measurement_class": "raw_integer_counts",
+            "count_1_verified": True,
+        }
+        if expr_aid:
+            out["input_artifact_ids"] = [expr_aid]
+        return out
 
     def build_handlers(self) -> dict[str, Callable[..., dict[str, Any]]]:
         """Return the complete Tier 1 Python handler map for RuntimeExecutor."""
@@ -1351,6 +1713,8 @@ class WorkspaceKernelService:
             "scrna_propeller": self.handle_scrna_propeller,
             "meta_analysis": self.handle_meta_analysis,
             "pathways_ulm": self.handle_pathways_ulm,
+            "dataset_transform": self.handle_dataset_transform,
+            "pseudobulk_aggregate": self.handle_pseudobulk_aggregate,
         }
 
     @staticmethod
@@ -1494,7 +1858,26 @@ class WorkspaceKernelService:
                 rec_obj.get("rank_sensitivity_table_id"),
                 rec_obj.get("rank_sensitivity_table_sha256"),
             ),
+            (
+                rec_obj.get("transform_summary_table_id"),
+                rec_obj.get("transform_summary_table_sha256"),
+            ),
+            (
+                rec_obj.get("pseudobulk_metadata_id"),
+                rec_obj.get("pseudobulk_metadata_sha256"),
+            ),
+            (
+                rec_obj.get("cell_counts_table_id"),
+                rec_obj.get("cell_counts_table_sha256"),
+            ),
         ]
+        raw_harvested = rec_obj.get("harvested_outputs")
+        if isinstance(raw_harvested, list):
+            for entry in raw_harvested:
+                if isinstance(entry, dict) and entry.get("artifact_id"):
+                    candidates.append(
+                        (str(entry["artifact_id"]), str(entry.get("sha256") or "") or None)
+                    )
         matched = [
             (str(tid), sha)
             for tid, sha in candidates
