@@ -1,6 +1,7 @@
 {
   "name": "devharness-studio-web",
   "version": "2.0.0",
+  "description": "Offline React, Vite, Plotly, ECharts, and Deck.gl frontend for DevHarness V2 Companion Research Studio",
   "private": true,
   "type": "module",
   "scripts": {

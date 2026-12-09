@@ -1,4 +1,4 @@
-"""Tests for Track B Studio report projection, offline Plotly, branches, and package export."""
+"""Studio report projection, offline Plotly, branch backtracking, and package export tests."""
 
 from __future__ import annotations
 
@@ -424,9 +424,7 @@ def _seed_rich_session(
         spec_b, output_path=fig_b_path, fmt="png", data=de_csv, dpi=120, verify_data_sha256=True
     )
     plotly_b_doc = build_plotly_figure(spec_b, de_df)
-    fig_b_path.with_suffix(".plotly.json").write_text(
-        json.dumps(plotly_b_doc), encoding="utf-8"
-    )
+    fig_b_path.with_suffix(".plotly.json").write_text(json.dumps(plotly_b_doc), encoding="utf-8")
     ops.register_derived_artifact(
         artifact_id="plt_volcano_fig",
         session_id=session_id,
@@ -759,10 +757,11 @@ def test_offline_plotly_vendor_iframe_csp_and_spec_synthesis() -> None:
             fig_a = spec_a["figure"]
             assert len(fig_a["data"]) >= 2
             trace_names = [t.get("name") for t in fig_a["data"]]
-            assert (
-                fig_a["data"][0]["x"] == ["E9", "E10", "E11"]
-                or trace_names == ["E9", "E10", "E11"]
-            )
+            assert fig_a["data"][0]["x"] == ["E9", "E10", "E11"] or trace_names == [
+                "E9",
+                "E10",
+                "E11",
+            ]
             assert "hovertemplate" in fig_a["data"][0]
             assert fig_a["config"]["displaylogo"] is False
             assert "lasso2d" in fig_a["config"]["modeBarButtonsToRemove"]

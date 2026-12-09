@@ -65,7 +65,7 @@ jobs:
         run: uv run ruff format --check src tests evals examples integrations/codex/devharness/scripts
       - name: Ruff lint
         run: uv run ruff check src tests evals examples integrations/codex/devharness/scripts
-      - name: Mypy strict check (100% src + tests + evals + examples)
+      - name: Mypy strict check (100% src + tests + evals + examples + scripts)
         run: uv run mypy --strict src/devharness tests evals examples integrations/codex/devharness/scripts
       - name: Run Tier 1 pytest (0 unexpected skips)
         run: |

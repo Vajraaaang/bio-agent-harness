@@ -779,9 +779,7 @@ def _extract_h5ad_embedding(
             except Exception:
                 continue
         chosen_key: str | None = (
-            obsm_key_override
-            if obsm_key_override and obsm_key_override in available_obsm
-            else None
+            obsm_key_override if obsm_key_override and obsm_key_override in available_obsm else None
         )
         if chosen_key is None:
             for cand in ("X_umap", "umap", "X_spatial", "spatial", "X_tsne", "X_pca"):
@@ -1174,9 +1172,7 @@ class _StudioHandlers:
             plain_bytes, media_type="application/javascript; charset=utf-8", headers=headers
         )
 
-    def _build_plotly_iframe_payload(
-        self, *, sid: str, aid: str, theme: str, nonce: str
-    ) -> str:
+    def _build_plotly_iframe_payload(self, *, sid: str, aid: str, theme: str, nonce: str) -> str:
         spec_bundle = build_plotly_spec_for_artifact(
             ops=self.rt.ops,
             ledger=self.rt.ledger,
@@ -1919,11 +1915,7 @@ class _StudioHandlers:
     ) -> list[Any]:
         if seq and not priv_tokens and all(type(x) is float or type(x) is int for x in seq):
             return [x if (type(x) is int or math.isfinite(x)) else None for x in seq]
-        if (
-            max_length is None
-            and len(seq) >= 32
-            and all(type(x) is str for x in seq)
-        ):
+        if max_length is None and len(seq) >= 32 and all(type(x) is str for x in seq):
             return self._scrub_str_list_batch(
                 list(seq),
                 priv=priv,

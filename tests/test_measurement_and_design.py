@@ -1,4 +1,4 @@
-"""Milestone 1 bio integrity tests: COUNT-1, design rank/cond, BH/OFDR, probes, critic."""
+"""Bio integrity tests: COUNT-1 ancestry, design rank/cond, BH/OFDR, probes, and critic."""
 
 from __future__ import annotations
 

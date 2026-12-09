@@ -849,9 +849,7 @@ class DevHarnessMcpController:
         sid = self.ops.validate_identifier(str(args["session_id"]), label="session_id")
         action = str(args["action"])
         if action == "list":
-            return list(
-                self._ok(sid, "branch_list", {"branches": self.ledger.list_branches(sid)})
-            )
+            return list(self._ok(sid, "branch_list", {"branches": self.ledger.list_branches(sid)}))
         if action == "create":
             bid = str(args.get("branch_id") or "").strip()
             if not bid:
@@ -862,9 +860,7 @@ class DevHarnessMcpController:
                 branch_id=bid,
                 title=str(args.get("title") or bid),
                 parent_branch_id=parent_bid,
-                fork_from_run_id=(
-                    str(args["from_run_id"]) if args.get("from_run_id") else None
-                ),
+                fork_from_run_id=(str(args["from_run_id"]) if args.get("from_run_id") else None),
                 reason=str(args.get("reason") or ""),
             )
             return list(self._ok(sid, "branch_manage_create", res))

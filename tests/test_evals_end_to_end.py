@@ -1,4 +1,4 @@
-"""Milestone 3 standalone evals suite tests & wheel isolation check."""
+"""Standalone evaluation suite tests and wheel isolation checks."""
 
 from __future__ import annotations
 

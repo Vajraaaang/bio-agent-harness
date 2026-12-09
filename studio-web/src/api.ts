@@ -3,7 +3,6 @@ import type {
   ArtifactTextPayload,
   EmbeddingPayload,
   HealthStatus,
-  PlotlySpecPayload,
   ResultTableResponse,
   RunCodePayload,
   RunReceiptDetail,
@@ -99,16 +98,6 @@ export function getTableCsvUrl(sessionId: string, artifactId: string): string {
 
 export function getPackageDownloadUrl(sessionId: string): string {
   return `/api/sessions/${encodeURIComponent(sessionId)}/package.zip`;
-}
-
-export async function fetchPlotlySpec(
-  sessionId: string,
-  artifactId: string,
-  theme: "light" | "dark" = "light",
-): Promise<PlotlySpecPayload> {
-  return jsonFetch(
-    `/api/sessions/${encodeURIComponent(sessionId)}/figures/${encodeURIComponent(artifactId)}/plotly-spec?theme=${theme}`,
-  );
 }
 
 export async function fetchRunReceipt(

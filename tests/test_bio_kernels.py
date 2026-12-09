@@ -1,4 +1,4 @@
-"""Milestone 1 biological kernel, scaling, statistical validity, and PlotSpecV2 tests."""
+"""Biological kernel, scaling, statistical validity, and PlotSpecV2 contract tests."""
 
 from __future__ import annotations
 

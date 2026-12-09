@@ -581,8 +581,7 @@ def _build_scatter_or_embedding(
             "y": ys,
             "marker": {"color": palette[0], "size": 7, "opacity": 0.82},
             "hovertemplate": (
-                f"{_esc(x_label)}: %{{x}}<br>{_esc(y_label)}: %{{y:.4g}}"
-                f"{extra_tpl}<extra></extra>"
+                f"{_esc(x_label)}: %{{x}}<br>{_esc(y_label)}: %{{y:.4g}}{extra_tpl}<extra></extra>"
             ),
         }
         if cd:
@@ -821,11 +820,7 @@ def _build_bar_or_grouped(
         )
         layout["barmode"] = "group"
         layout["xaxis"].update(type="category", categoryorder="array", categoryarray=cats)
-        if any(
-            v is not None and v < 0
-            for tr in traces
-            for v in tr["y"]
-        ):
+        if any(v is not None and v < 0 for tr in traces for v in tr["y"]):
             layout["shapes"].append(
                 {
                     "type": "line",
@@ -1425,8 +1420,10 @@ def _infer_chart_type(df: pd.DataFrame, chart_hint: str | None) -> ChartType:
     }
     cols = {str(c) for c in df.columns}
     label_col, num_cols = _wide_matrix_columns(df)
-    all_stage_cols = bool(num_cols) and len(num_cols) >= 2 and all(
-        _STAGE_LIKE_RE.fullmatch(c.strip()) for c in num_cols
+    all_stage_cols = (
+        bool(num_cols)
+        and len(num_cols) >= 2
+        and all(_STAGE_LIKE_RE.fullmatch(c.strip()) for c in num_cols)
     )
     tidy_stage_col = _detect_tidy_stage_column(df)
     # Upgrade legacy generic heatmaps when the table is clearly a small stage progression or

@@ -907,9 +907,7 @@ def _collect_artifact_sections(
         if size_bytes is not None and size_bytes > _MAX_PREVIEW_TABLE_BYTES:
             continue
         t_role = str(id_to_table[aid]["role"])
-        prev = _read_table_preview(
-            ops=ops, session_id=session_id, aid=aid, name=name, role=t_role
-        )
+        prev = _read_table_preview(ops=ops, session_id=session_id, aid=aid, name=name, role=t_role)
         if prev is not None:
             table_previews.append(prev)
 
@@ -1082,9 +1080,7 @@ def _process_plans_and_runs(
             inline_str, str(r["kernel_id"])
         )
         branch_id = str(r["branch_id"]) if "branch_id" in r.keys() else f"{session_id}:main"
-        parent_run_id = (
-            str(plan_obj["parent_run_id"]) if plan_obj.get("parent_run_id") else None
-        )
+        parent_run_id = str(plan_obj["parent_run_id"]) if plan_obj.get("parent_run_id") else None
         rrow = run_by_plan.get(pid)
         run_id = str(rrow["run_id"]) if rrow is not None else None
         run_status = str(rrow["status"]) if rrow is not None else None
@@ -1160,9 +1156,7 @@ def _process_plans_and_runs(
             "error": err_line,
             "is_failed_attempt": is_failed,
             "input_artifact_ids": list(pmeta.get("input_artifact_ids") or []),
-            "output_artifact_ids": [
-                str(o["artifact_id"]) for o in outputs_by_run.get(rid, [])
-            ],
+            "output_artifact_ids": [str(o["artifact_id"]) for o in outputs_by_run.get(rid, [])],
             "created_at": str(r["created_at"]),
             "updated_at": str(r["updated_at"]),
         }
@@ -1335,7 +1329,6 @@ def _build_workflow_structures(
     runs: list[dict[str, Any]],
     inventory: list[dict[str, Any]],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-
     aims_by_branch: dict[str, list[str]] = {}
     for aim in aims:
         bid = str(aim.get("branch_id") or f"{session_id}:main")
@@ -1659,8 +1652,8 @@ def build_session_report(
             conn, session_id
         )
 
-    aims, abstained_aims, unmet_gates, design_summary, headline, design_details = (
-        _process_aim_rows(aim_rows, session_title=str(srow["title"] or session_id))
+    aims, abstained_aims, unmet_gates, design_summary, headline, design_details = _process_aim_rows(
+        aim_rows, session_title=str(srow["title"] or session_id)
     )
     (
         datasets,
@@ -2115,7 +2108,8 @@ def build_plotly_spec_for_artifact(
         "chart_type": chart_type,
         "source_artifact_id": src_aid,
         "source_table_name": src_name,
-        "epistemic_header": hdr_obj or {
+        "epistemic_header": hdr_obj
+        or {
             "evidence_level": ev_level,
             "epistemic_status": ep_status,
             "clinical_release_allowed": False,
@@ -2234,8 +2228,7 @@ def _render_summary_markdown(report: Mapping[str, Any]) -> str:
         )
         for f in findings:
             lines.append(
-                f"| {f.get('label', '')} | {f.get('headline_value', '')} | "
-                f"{f.get('detail', '')} |"
+                f"| {f.get('label', '')} | {f.get('headline_value', '')} | {f.get('detail', '')} |"
             )
         lines.append("")
     datasets = (report.get("data_and_design") or {}).get("datasets") or []
@@ -2373,7 +2366,9 @@ def _render_standalone_report_html(
                 f"<figcaption>{fcaption}</figcaption></figure>"
             )
         else:
-            fig_blocks.append(f"<figure><h3>{ftitle}</h3><figcaption>{fcaption}</figcaption></figure>")
+            fig_blocks.append(
+                f"<figure><h3>{ftitle}</h3><figcaption>{fcaption}</figcaption></figure>"
+            )
 
     plotly_script = ""
     if fig_data_map:

@@ -219,9 +219,7 @@ def _resolve_unique_gene_map(
     if gene_id_column not in adata.var.columns:
         raise KeyError(f"gene_id_column {gene_id_column!r} missing from var")
     raw_ids = [str(x).strip() for x in adata.var[gene_id_column].tolist()]
-    valid_ids = [
-        gid for gid in raw_ids if gid and gid.lower() not in {"nan", "none", "na", "null"}
-    ]
+    valid_ids = [gid for gid in raw_ids if gid and gid.lower() not in {"nan", "none", "na", "null"}]
     counts = Counter(valid_ids)
     out: dict[str, tuple[int, str]] = {}
     for idx, (gid, sym) in enumerate(zip(raw_ids, symbols, strict=True)):

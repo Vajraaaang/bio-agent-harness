@@ -106,9 +106,7 @@ def _parse_literature_results(provider: str, payload: Any, limit: int) -> list[d
             doi_clean = raw_doi.replace("https://doi.org/", "").replace("http://doi.org/", "")
             primary_loc = r.get("primary_location")
             source = primary_loc.get("source") if isinstance(primary_loc, dict) else None
-            journal = (
-                str(source.get("display_name", ""))[:120] if isinstance(source, dict) else ""
-            )
+            journal = str(source.get("display_name", ""))[:120] if isinstance(source, dict) else ""
             url = (
                 raw_doi
                 if raw_doi.startswith("https://")

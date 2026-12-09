@@ -1,4 +1,4 @@
-"""Milestone 2 E2E confirmatory tests strictly via STDIO MCP: E0->E5->E3->E6 (L2 & L3)."""
+"""End-to-end confirmatory tests strictly via STDIO MCP: E0->E5->E3->E6 (L2 & L3)."""
 
 from __future__ import annotations
 

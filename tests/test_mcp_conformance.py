@@ -1,4 +1,4 @@
-"""Milestone 2 MCP conformance tests: 15 tools <=25 KiB, typed ports, receipts, images."""
+"""STDIO MCP conformance tests: 18 tools <=25 KiB, typed ports, receipts, and image checks."""
 
 from __future__ import annotations
 

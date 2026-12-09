@@ -1,4 +1,4 @@
-"""Milestone 3 Tier 2 live OCI integration test (ci-tier2-oci.yml or local Docker/Podman)."""
+"""Tier 2 live OCI container integration tests (ci-tier2-oci.yml or local Docker/Podman)."""
 
 from __future__ import annotations
 

@@ -256,7 +256,6 @@ body {
 .studio-btn:focus-visible,
 .studio-btn-primary:focus-visible,
 .studio-tab:focus-visible,
-.studio-pill-link:focus-visible,
 .report-disclosure > summary:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
@@ -311,25 +310,6 @@ body {
   inset-inline: 0.5rem;
   inset-block-end: 0;
   border-bottom: 2px solid var(--accent);
-}
-
-.studio-pill-link {
-  display: inline-flex;
-  align-items: center;
-  border-radius: 9999px;
-  border: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--body);
-  font-size: 0.75rem;
-  font-weight: 500;
-  padding: 0.28rem 0.75rem;
-  text-decoration: none;
-  white-space: nowrap;
-}
-
-.studio-pill-link:hover {
-  background: var(--soft);
-  color: var(--ink);
 }
 
 .studio-badge {
@@ -532,27 +512,6 @@ body {
 }
 
 .studio-dialog::backdrop {
-  background: var(--scrim);
-  backdrop-filter: blur(2px);
-}
-
-.studio-drawer {
-  position: fixed;
-  inset: 0 0 0 auto;
-  margin: 0;
-  width: min(94vw, 560px);
-  height: 100dvh;
-  max-height: 100dvh;
-  padding: 0;
-  border: 0;
-  border-left: 1px solid var(--border-strong);
-  background: var(--surface);
-  color: var(--body);
-  box-shadow: -8px 0 36px var(--scrim);
-  overflow: auto;
-}
-
-.studio-drawer::backdrop {
   background: var(--scrim);
   backdrop-filter: blur(2px);
 }

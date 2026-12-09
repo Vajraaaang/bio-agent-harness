@@ -1,4 +1,4 @@
-"""Milestone 1 Layer 2 runtime tests: seccomp, inspect, OCI fail-closed, daemon, supervisor."""
+"""Layer 2 runtime tests: seccomp, container inspect, OCI fail-closed, daemon, and supervisor."""
 
 from __future__ import annotations
 

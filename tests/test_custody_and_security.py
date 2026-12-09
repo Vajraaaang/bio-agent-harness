@@ -1,4 +1,4 @@
-"""Milestone 1 security & custody tests: JSON, POSIX fd, Ed25519, DAG, SQLite WAL, epistemic."""
+"""Security & custody tests: finite JSON, POSIX fd, Ed25519, DAG, SQLite WAL, and epistemic."""
 
 from __future__ import annotations
 

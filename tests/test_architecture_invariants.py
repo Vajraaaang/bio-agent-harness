@@ -1,4 +1,4 @@
-"""Milestone 1 invariant tests: 4-layer DAG, zero private cross-imports, zero L4/clinical."""
+"""Architecture invariants: 4-layer DAG, zero private cross-imports, and zero L4/clinical."""
 
 from __future__ import annotations
 

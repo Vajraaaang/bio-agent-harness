@@ -129,9 +129,7 @@ def _inspect_harvested_file_schema(path: Path, fmt: str, size: int) -> dict[str,
                     meta["n_vars"] = int(shape[1])
                 obs_grp = handle.get("obs")
                 if isinstance(obs_grp, h5py.Group):
-                    obs_cols = sorted(
-                        str(k) for k in obs_grp.keys() if not str(k).startswith("_")
-                    )
+                    obs_cols = sorted(str(k) for k in obs_grp.keys() if not str(k).startswith("_"))
                     meta["obs_columns"] = obs_cols[:_MAX_SCHEMA_COLUMNS]
                 layers_grp = handle.get("layers")
                 if isinstance(layers_grp, h5py.Group):

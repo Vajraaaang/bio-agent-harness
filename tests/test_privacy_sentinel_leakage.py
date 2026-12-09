@@ -1,4 +1,4 @@
-"""Milestone 2 privacy tests: wire sentinel capture on STDIO MCP & private_offline isolation."""
+"""Privacy isolation tests: wire sentinel capture on STDIO MCP and private_offline enforcement."""
 
 from __future__ import annotations
 

@@ -177,12 +177,14 @@ def test_multistep_tier1_transform_pseudobulk_de_and_sticky_count1() -> None:
             # Verify DAG parent link from r2 -> r1
             chain = ctrl.dag.list_chain()
             r1_node = next(
-                n for n in chain if n["kind"] == "run_completed"
-                and n["payload"].get("run_id") == r1["run_id"]
+                n
+                for n in chain
+                if n["kind"] == "run_completed" and n["payload"].get("run_id") == r1["run_id"]
             )
             r2_node = next(
-                n for n in chain if n["kind"] == "run_completed"
-                and n["payload"].get("run_id") == r2["run_id"]
+                n
+                for n in chain
+                if n["kind"] == "run_completed" and n["payload"].get("run_id") == r2["run_id"]
             )
             assert r1_node["node_sha256"] in r2_node["parents"]
 
@@ -321,9 +323,9 @@ def test_countsplit_preserves_obs_var_and_chains_to_pseudobulk() -> None:
         mat = rng.poisson(18.0, size=(n_cells, len(genes))).astype(np.int64)
         donors = [f"D{i // cells_per}" for i in range(n_cells)]
         conds = ["ctrl" if (i // cells_per) < 3 else "stim" for i in range(n_cells)]
-        mat[np.array(conds) == "stim", :3] = rng.poisson(
-            55.0, size=(n_cells // 2, 3)
-        ).astype(np.int64)
+        mat[np.array(conds) == "stim", :3] = rng.poisson(55.0, size=(n_cells // 2, 3)).astype(
+            np.int64
+        )
         h5_path = ws / "raw_sc.h5ad"
         ad.AnnData(
             X=sp.csr_matrix(mat.astype(np.float32)),
@@ -414,15 +416,24 @@ def test_tier2_derived_staging_manifest_plotly_harvest_and_security() -> None:
             up_s1.parent.mkdir(parents=True, exist_ok=True)
             up_s1.write_text("x,y\n1,2\n", encoding="utf-8")
 
-            assert ctrl.executor._resolve_workspace_artifact_src(
-                ".devharness-daemon/outputs/derived_step1.csv", "a1", session_id=sid
-            ) == out_file.resolve()
-            assert ctrl.executor._resolve_workspace_artifact_src(
-                ".devharness-daemon/tier2_outputs/run-prev/step2.csv", "a2", session_id=sid
-            ) == t2_file.resolve()
-            assert ctrl.executor._resolve_workspace_artifact_src(
-                f".devharness-daemon/studio_uploads/{sid}/u.csv", "a3", session_id=sid
-            ) == up_s1.resolve()
+            assert (
+                ctrl.executor._resolve_workspace_artifact_src(
+                    ".devharness-daemon/outputs/derived_step1.csv", "a1", session_id=sid
+                )
+                == out_file.resolve()
+            )
+            assert (
+                ctrl.executor._resolve_workspace_artifact_src(
+                    ".devharness-daemon/tier2_outputs/run-prev/step2.csv", "a2", session_id=sid
+                )
+                == t2_file.resolve()
+            )
+            assert (
+                ctrl.executor._resolve_workspace_artifact_src(
+                    f".devharness-daemon/studio_uploads/{sid}/u.csv", "a3", session_id=sid
+                )
+                == up_s1.resolve()
+            )
 
             for blocked in (
                 ".devharness-daemon/devharness.sqlite3",
@@ -758,9 +769,7 @@ def test_plotly_pipeline_all_13_charts_validation_and_table_synthesis() -> None:
             pd.DataFrame(
                 {
                     "group": ["E9"] * 12 + ["E11"] * 12,
-                    "value": np.concatenate(
-                        [np.linspace(1.0, 4.0, 12), np.linspace(3.0, 7.0, 12)]
-                    ),
+                    "value": np.concatenate([np.linspace(1.0, 4.0, 12), np.linspace(3.0, 7.0, 12)]),
                 }
             ),
             {"group_field": "group", "y_field": "value"},
@@ -776,9 +785,7 @@ def test_plotly_pipeline_all_13_charts_validation_and_table_synthesis() -> None:
             {"x_field": "umap_1", "y_field": "umap_2", "group_field": "cell_type"},
         ),
         "spatial_scatter": (
-            pd.DataFrame(
-                {"x": [0.0, 1.0, 2.0], "y": [0.0, 1.5, 0.5], "value": [1.2, 3.4, 2.1]}
-            ),
+            pd.DataFrame({"x": [0.0, 1.0, 2.0], "y": [0.0, 1.5, 0.5], "value": [1.2, 3.4, 2.1]}),
             {"x_field": "x", "y_field": "y", "color_field": "value"},
         ),
         "dotplot": (
@@ -843,9 +850,7 @@ def test_plotly_pipeline_all_13_charts_validation_and_table_synthesis() -> None:
             {"x_field": "depth", "y_field": "genes"},
         ),
         "box": (
-            pd.DataFrame(
-                {"stage": ["E9", "E9", "E11", "E11"], "score": [1.0, 2.0, 4.0, 5.5]}
-            ),
+            pd.DataFrame({"stage": ["E9", "E9", "E11", "E11"], "score": [1.0, 2.0, 4.0, 5.5]}),
             {"group_field": "stage", "y_field": "score"},
         ),
     }

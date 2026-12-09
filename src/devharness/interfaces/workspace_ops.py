@@ -309,12 +309,6 @@ def _centered_vector_digest(
     return fh.digest(), informative
 
 
-def _centered_feature_digest(col_vals: np.ndarray, n_obs: int) -> bytes:
-    """Return shift-, scale-, and permutation-invariant SHA-256 digest for one feature vector."""
-    digest, _ = _centered_vector_digest(col_vals, n_obs, domain=b"feat\0")
-    return digest
-
-
 def _canonical_csr_blocks_matrix_fingerprints(
     blocks: Iterable[Any],
     obs_names: Sequence[str],
@@ -718,9 +712,7 @@ class WorkspaceKernelService:
         digest = _dir_tree_sha256(resolved) if resolved.is_dir() else sha256_file(resolved)
         return resolved, found_aid, digest
 
-    def _assert_count_1_ancestry(
-        self, artifact_ids: Sequence[str | None], *, context: str
-    ) -> None:
+    def _assert_count_1_ancestry(self, artifact_ids: Sequence[str | None], *, context: str) -> None:
         aids = [aid for aid in artifact_ids if aid]
         if not aids:
             return
@@ -862,10 +854,6 @@ class WorkspaceKernelService:
             parents=parents,
         )
         return tid, out_path, digest
-
-    def _read_metadata(self, rel_path: str) -> pd.DataFrame:
-        meta_path, _, _ = self.resolve_input_artifact(rel_path)
-        return read_tabular_file(meta_path)
 
     def handle_matrix_audit(self, **kwargs: Any) -> dict[str, Any]:
         expr_path, expr_aid, _ = self.resolve_input_artifact(str(kwargs["expression"]))
@@ -1161,9 +1149,7 @@ class WorkspaceKernelService:
         for donor_id, drows in raw_lodo.items():
             for idx, r in enumerate(drows):
                 lodo_rows.append({"lodo_fold": str(donor_id), "row_index": idx, **dict(r)})
-        lodo_tid, _, lodo_sha = self.save_result_table(
-            "pb_lodo", lodo_rows, parents=pb_parents
-        )
+        lodo_tid, _, lodo_sha = self.save_result_table("pb_lodo", lodo_rows, parents=pb_parents)
         if raw_lodo:
             self.ledger.add_private_identifiers([str(k) for k in raw_lodo])
             if self._private_identifiers_cache is not None:

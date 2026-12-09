@@ -538,27 +538,3 @@ export interface ArtifactTextPayload {
   content: string;
   clinical_release_allowed: false;
 }
-
-export interface PlotlySpecPayload {
-  ok: boolean;
-  artifact_id: string;
-  title: string;
-  caption: string | null;
-  chart_type: string;
-  source_artifact_id: string | null;
-  source_table_name: string | null;
-  epistemic_header: Record<string, unknown>;
-  figure: {
-    data: Array<Record<string, unknown>>;
-    layout: Record<string, unknown>;
-    config?: Record<string, unknown>;
-  };
-  sidecar_table: {
-    columns: string[];
-    rows: Array<Record<string, unknown>>;
-    total_rows: number;
-    total_columns: number;
-  } | null;
-  csv_url: string | null;
-  clinical_release_allowed: false;
-}

@@ -1,4 +1,4 @@
-"""Milestone 2 CLI, Codex plugin manifest schema validation, and runnable examples tests."""
+"""CLI command, Codex plugin manifest schema validation, and runnable examples tests."""
 
 from __future__ import annotations
 

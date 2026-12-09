@@ -1,4 +1,4 @@
-"""Milestone 3 Studio API security tests and Playwright Chromium E2E test."""
+"""Companion Studio API security tests and headless Playwright Chromium E2E tests."""
 
 from __future__ import annotations
 
