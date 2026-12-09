@@ -139,7 +139,7 @@ Eight modular research skills in [`skills/`](skills/README.md) (mirrored byte-id
 | **Adversarial Traps (`4` cases)** | Cell-level pseudoreplication, confounded `batch + arm`, metadata-stripped rounded `log1p` counts, NaN/inverted `q < p` stats | All `4/4` refused / forced to `E_ABSTAIN` before fitting |
 | **Calibrated Synthetic (`2` cases)** | `bulk_de` & `scrna_pseudobulk_dreamlet` power, FDR, and null FPR bounds (`>= 0.70` power, `<= 0.12` FDR, `<= 0.08` null FPR) | Bulk `power=0.933, fdr=0.000, null_fpr=0.063`; scRNA `power=1.000, fdr=0.000, null_fpr=0.057` |
 | **Real Public Cohorts (`2` cases)** | SEQC `GSE47774` bulk ERCC spike-ins + held-out null Subgroup B; mouse E9.5/E10.5 scRNA motor-neuron pseudobulk (`~ _arm + C(chemistry) + C(sequencer)`) | SEQC `AB rho=0.9258, fprB=0.000` & `CD rho=0.9286, fprB=0.000`; scRNA `16` donors / `15,286` cells, `null_fpr=0.036` |
-- **Zero-Compromise CI Gates ([`.github/workflows/`](.github/README.md)):** Enforces `0` circular SCCs and `0` upward imports across the 4-layer DAG, SQLite `CHECK` + immutability triggers blocking `L4` and `clinical_release_allowed = 1`, `ruff` format/lint + complexity checks, `mypy --strict`, `pytest -W error::RuntimeWarning` (`0` unexpected skips across Tier 1, Playwright Chromium E2E, and scheduled live OCI isolation tests), `studio-web` Vitest + `axe-core` accessibility + shell budget, and clean wheel isolation:
+- **Zero-Compromise CI Gates ([`.github/workflows/`](.github/workflows/README.md)):** Enforces `0` circular SCCs and `0` upward imports across the 4-layer DAG, SQLite `CHECK` + immutability triggers blocking `L4` and `clinical_release_allowed = 1`, `ruff` format/lint + complexity checks, `mypy --strict`, `pytest -W error::RuntimeWarning` (`0` unexpected skips across Tier 1, Playwright Chromium E2E, and scheduled live OCI isolation tests), `studio-web` Vitest + `axe-core` accessibility + shell budget, and clean wheel isolation:
 
 ```sh
 uv run ruff format --check src tests evals examples integrations/codex/devharness/scripts
@@ -177,7 +177,7 @@ Strict 4-layer acyclic package layout under [`src/devharness/`](src/devharness/R
 | [`examples/`](examples/README.md) | Runnable bulk and single-cell RNA-seq walkthroughs driven strictly over STDIO MCP |
 | [`tests/`](tests/README.md) | Unit, architecture, security, MCP conformance, Studio API/Playwright, and live OCI test suites |
 | [`docs/`](docs/README.md) | Light and dark animated DevHarness V2 workflow map GIF/PNG assets embedded in documentation |
-| [`.github/`](.github/README.md) | GitHub Actions CI workflows for Studio builds, Tier 1 Python/browser gates, and scheduled Tier 2 OCI checks |
+| [`.github/workflows/`](.github/workflows/README.md) | GitHub Actions CI workflows for Studio builds, Tier 1 Python/browser gates, and scheduled Tier 2 OCI checks |
 
 ---
 
