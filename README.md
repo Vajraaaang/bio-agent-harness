@@ -4,29 +4,47 @@
 
 **A review-gated MCP control plane, Ed25519 custody ledger, and offline Companion Studio for trustworthy AI-assisted RNA-seq.**
 
-Give Codex, Claude Code, Cursor, or any STDIO MCP client bounded tools to inspect local expression data, audit experimental design and biological units, freeze immutable analysis plans, and verify SHA-256 execution receipts.
+Give Codex, Claude Code, Cursor, or any STDIO MCP client deterministic gates to audit `COUNT-1` measurement ancestry and biological-unit rank, freeze immutable `plan_sha256` contracts, isolate exploratory Python in hardened OCI containers, and verify SHA-256 execution receipts.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/Vajraaaang/bio-agent-harness/ci.yml?branch=main&style=flat-square&label=CI&labelColor=0a0a0a)](https://github.com/Vajraaaang/bio-agent-harness/actions/workflows/ci.yml)
 [![Python 3.13+](https://img.shields.io/badge/Python-3.13%2B-262626?style=flat-square&labelColor=0a0a0a)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-262626?style=flat-square&labelColor=0a0a0a)](LICENSE)
 [![Scope: Research Only](https://img.shields.io/badge/Scope-Computational%20Research-525252?style=flat-square&labelColor=0a0a0a)](AGENTS.md)
 
-[Quickstart](#quickstart) · [Capabilities](#capabilities) · [Kernels](#kernels) · [MCP Tools](#mcp-tools) · [Architecture](#architecture) · [Companion Studio](#companion-studio) · [Evaluation](#evaluation) · [Structure](#repository-structure) · [Examples](examples/README.md)
+[Why DevHarness](#why-devharness) · [Quickstart](#quickstart) · [Kernels & Calibration](#kernels--pinned-calibration) · [MCP Control Plane](#mcp-control-plane--skills) · [Companion Studio](#companion-research-studio) · [Evals & Rigor](#adversarial-evals--engineering-rigor) · [Architecture](#architecture) · [Structure](#repository-structure)
 
 <br />
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/harness-lifecycle-dark.svg" />
-  <img alt="Animated DevHarness V2 lifecycle showing E0 Intake, E1 Design Audit, E2 Multistep Transforms, E3/E4 Critic Gate, Backtrack and Fork via branch_manage, E5 Sign-Off, and E6 Custody-Sealed Report" src="docs/assets/harness-lifecycle-light.svg" width="100%" />
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-map-dark.gif" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-map.gif" />
+  <img alt="Animated DevHarness V2 Epistemic Investigation Graph (E0 Scope through E6 Sealed Synthesis) showing E1 Intake & DAG, dual E2 Exploratory OCI and E4 Calibrated Plan lanes, Outcome-Blind Design Critic Gate 1, Ed25519 Dual-Signer E5 Confirmatory execution, E3 Post-Fit Falsification probes, Claim Critic Gate 2, E6 Sealed Synthesis, E_ABSTAIN scientific refusal branch, and SQLite WAL backtracking & atomic transitive invalidation loop." src="docs/assets/workflow-map.gif" width="100%" />
 </picture>
+
+<sub>Static maps: [Light PNG](docs/assets/workflow-map.png) · [Dark PNG](docs/assets/workflow-map-dark.png)</sub>
 
 </div>
 
 ---
 
+## Why DevHarness
+
+Prompting an LLM to "be statistically careful" does not stop silent pseudoreplication, fitting negative-binomial models on normalized floats, moving goalposts after peeking at results, running untrusted code on the host, or leaking private cohorts to external model APIs. DevHarness replaces prompt-only reminders with deterministic, cryptographically auditable harness invariants:
+
+| Agent Failure Mode | Deterministic Harness Guarantee |
+| --- | --- |
+| **Count models run on normalized, imputed, or rounded matrices** | **4-Class `COUNT-1` Ancestry ([`bio/measurement.py`](src/devharness/bio/measurement.py))** — Traces matrix lineage back to `raw_integer_counts`, `length_scaled_expected_counts` (with `effective_lengths`), `ambient_adjusted_counts`, or `continuous_normalized`, auto-discovers H5AD `layers/counts`, and runs empirical integer/compression forensics to reject relabeled transformed descendants. |
+| **Cell-level pseudoreplication & confounded covariates** | **Non-Eval Design & Donor Audit ([`bio/design.py`](src/devharness/bio/design.py))** — Parses formulas strictly without `eval()`, distinguishes donor/subject biological units from repeated cells or technical lanes, and forces unestimable contrasts or poorly conditioned designs (`cond > 1000`) into structured `E_ABSTAIN`. |
+| **Post-hoc p-hacking, silent plan drift, or unlogged retries** | **Immutable `plan_sha256` & Dual-Signer Custody ([`custody/`](src/devharness/custody/README.md))** — Freezes parameters before execution, requires distinct-signer `author` + `reviewer` Ed25519 signatures to enter confirmatory `E5`, tracks compute/claim dependencies in a chained-SHA-256 SQLite WAL ledger with BFS transitive invalidation, and retires dead ends via `branch_manage`. |
+| **Overclaiming exploratory outputs or single-study artifacts** | **Epistemic Tiers (`E0`–`E6`, `L1`–`L3`) & Outcome-Blind Critic ([`bio/critic.py`](src/devharness/bio/critic.py), [`bio/probes.py`](src/devharness/bio/probes.py))** — Separates `L1` execution custody from Ed25519-pinned `L2` calibration and `L3` external-cohort corroboration; enforces `FP-LODO`, `FP-AMBIENT`, `FP-DEPTH`, `FP-COMP`, and `FP-NULL` probes plus joint multiplicity (`BH`, `BY`, `holm`, `stageR_OFDR`); keeps `L4` structurally unrepresentable and `clinical_release_allowed = false`. |
+| **Arbitrary exploratory Python escaping the sandbox** | **Fail-Closed OCI Isolation ([`runtime/oci.py`](src/devharness/runtime/oci.py))** — Executes `exploratory_run` only inside Docker or rootless Podman using pinned `python-science` (`--network none`, `--read-only`, `UID 65534`, custom `SCMP_ACT_ERRNO` seccomp, kernel `/outputs` tmpfs quota, inspect verifier, zero host fallback), staging `/inputs/manifest.json` and harvesting validated outputs with full lineage. |
+| **Private or clinical data exfiltration to cloud LLMs** | **Immutable Policy Split & Wire Scrubber ([`custody/policy.py`](src/devharness/custody/policy.py), [`interfaces/mcp_diagnostics.py`](src/devharness/interfaces/mcp_diagnostics.py))** — Locks `.devharness-policy.json` to `public_only` or `private_offline`; `devharness mcp` and `literature_search` fail closed on `private_offline` workspaces while wire scrubbers redact host paths and PII. |
+
+---
+
 ## Quickstart
 
-**1. Install** — Provision the Python 3.13 environment with `uv`:
+**1. Install** — Provision Python 3.13 with `uv`:
 
 ```sh
 uv sync --extra dev --python 3.13
@@ -38,7 +56,7 @@ uv sync --extra dev --python 3.13
 workspace="$(pwd -P)/results/mcp-quickstart"
 uv run devharness init --workspace "$workspace" --mode public_only
 
-# Generate Ed25519 keypairs for dual-signer confirmatory approvals (author + reviewer)
+# Provision distinct author + reviewer Ed25519 keypairs for confirmatory E5 approvals
 uv run devharness approve keygen --out "$workspace/.keys/author.pem"
 uv run devharness approve trust-add --workspace "$workspace" \
   --key-id k-author --signer-id dr-author --role author \
@@ -51,7 +69,7 @@ uv run devharness approve trust-add --workspace "$workspace" \
 codex mcp add devharness -- "$(pwd -P)/.venv/bin/devharness" mcp --workspace "$workspace"
 ```
 
-**4. Private or clinical data** — Never attach `devharness mcp` to private workspaces. Initialize with `--mode private_offline` and open the offline loopback workbench:
+**4. Private or clinical research data** — Never attach `devharness mcp` to private data. Initialize with `--mode private_offline` and open the loopback-only offline workbench:
 
 ```sh
 uv run devharness studio --workspace "$priv_workspace"
@@ -59,20 +77,9 @@ uv run devharness studio --workspace "$priv_workspace"
 
 ---
 
-## Capabilities
+## Kernels & Pinned Calibration
 
-- **4-Class `COUNT-1` Measurement Ancestry (`bio/measurement.py`)** — Audits matrix lineage back to raw nonnegative integer counts (`raw_integer_counts`, `length_scaled_expected_counts` with `effective_lengths`, `ambient_adjusted_counts`, `continuous_normalized`), auto-discovers H5AD `layers/counts` and Zarr/MatrixMarket/chunked CSV/Parquet inputs, and refuses relabeled transformed descendants.
-- **Design Rank & Biological-Unit Gates (`bio/design.py`)** — Parses formulas strictly without `eval()`, distinguishes donor/subject biological units from repeated cells or technical lanes, rejects confounded designs and unestimable contrasts into `E_ABSTAIN`, and checks raw and RMS-standardized condition numbers (`cond <= 1000`).
-- **Epistemic Investigation Graph (`E0`–`E6`, `E_ABSTAIN`) & Backtracking** — Stores branches (with explicit backtrack/retirement via `branch_manage`), aims, plans, Ed25519 dual-signer approvals, runs, critic reviews, and compute/claim dependencies in a chained-SHA-256 SQLite WAL ledger with BFS transitive invalidation.
-- **Outcome-Blind Critic & Falsification Probes (`bio/critic.py`, `bio/probes.py`)** — Evaluates `FP-LODO`, `FP-AMBIENT`, `FP-DEPTH`, `FP-COMP`, and `FP-NULL`, cross-aim joint multiplicity (`BH`, `BY`, `holm`, `stageR_OFDR`), read-only literature links (`claim`-only edges), and `L3` external cohort corroboration over intersected gene universes.
-- **Unified OCI Isolation (`runtime/oci.py`)** — Runs exploratory inline Python code (`exploratory_run`) inside Docker or rootless Podman using the pinned `python-science` image (`--network none`, read-only rootfs, custom `SCMP_ACT_ERRNO` seccomp profile, kernel `/outputs` quotas, UID 65534, zero non-OCI fallbacks), staging `/inputs/manifest.json` + verified derived artifacts and harvesting CSV/Parquet/H5AD + validated `*.plotly.json` outputs with full lineage.
-- **Interactive Plotly & Deterministic Publication Figures (`bio/viz/`)** — Renders all 13 `ChartType`s (`volcano`, `ma`, `violin_kde`, `umap_scatter`, `spatial_scatter`, `dotplot`, `heatmap`, `forest_ci`, `line`, `bar`, `grouped_bar`, `scatter`, `box`) deterministically to validated interactive Plotly JSON specs (with rich hover tooltips and trimmed modebar) plus SVG, PDF, and PNG (`>= 640px`), all stamped with `EpistemicPlotHeader` disclosures and SHA-256 `.provenance.json` sidecars.
-
----
-
-## Kernels
-
-DevHarness V2 registers **11 Tier 1 Python kernels** (`devharness kernels`), backed by pinned-key multi-seed Ed25519 calibration manifests (`src/devharness/bio/calibration/manifests.json`), while exploratory Python scripts run isolated via `exploratory_run` inside the pinned `python-science` OCI container:
+DevHarness V2 registers **11 Tier 1 Python kernels** (`devharness kernels`), while ad-hoc exploratory Python runs isolated via `exploratory_run` inside the pinned `python-science` OCI container:
 
 | Kernel ID | Purpose | Calibration Status |
 | --- | --- | --- |
@@ -81,18 +88,27 @@ DevHarness V2 registers **11 Tier 1 Python kernels** (`devharness kernels`), bac
 | `matrix_audit` | 4-class `COUNT-1` ancestry and design answerability preflight | `uncalibrated_L1` |
 | `dataset_transform` | Multistep `qc_filter`, `merge_cohorts`, and `normalize_log1p` with sticky `COUNT-1` lineage | `uncalibrated_L1` |
 | `pseudobulk_aggregate` | Count-preserving donor pseudobulk H5AD + metadata + donor-by-cell-type cell counts table | `uncalibrated_L1` |
-| `scrna_nb_countsplit` | Sparse Negative-Binomial count splitting with preserved `obs`/`var` metadata and cross-fold correlation diagnostics | `uncalibrated_L1` |
+| `scrna_nb_countsplit` | Sparse Negative-Binomial count splitting with preserved `obs`/`var` metadata and cross-fold diagnostics | `uncalibrated_L1` |
 | `spatial_svg` | Section/component-aware tissue graphs, Moran's I, and multiplicative CLR SVG | `uncalibrated_L1` |
 | `scrna_ccc` | Dual L&R percentage gating (`sqrt(L * R)`) cell-cell communication with double-norm guard | `uncalibrated_L1` |
 | `scrna_propeller` | Donor-level cell-type compositional testing (`logit` / `asin` variance stabilization) | `uncalibrated_L1` |
 | `meta_analysis` | Random-effects REML + Hartung-Knapp-Sidik-Jonkman (HKSJ) pooling | `uncalibrated_L1` |
 | `pathways_ulm` | Univariate linear model (ULM) transcription factor / pathway activity inference | `uncalibrated_L1` |
 
+### Code-Bound Ed25519 L2 Calibration
+
+[`src/devharness/bio/calibration.py`](src/devharness/bio/calibration.py) verifies pinned Ed25519 signatures on [`manifests.json`](src/devharness/bio/calibration/manifests.json) against [`collect_bio_source_snapshot()`](src/devharness/bio/snapshot.py) at runtime—any uncalibrated edit to `src/devharness/bio/kernels/` or core bio modules automatically revokes `calibrated_L2` until the calibration suite passes and re-signs:
+
+| Kernel ID | Regime | Null FPR (`<= 0.08`) | Empirical FDR (`<= 0.12`) | Empirical Power (`>= 0.70`) |
+| --- | --- | --- | --- | --- |
+| `bulk_de` | `two_arm_independent_counts` (`10` donors, `160` genes, `seed=2026`) | `0.040` | `0.037` | `1.000` |
+| `scrna_pseudobulk_dreamlet` | `two_arm_donor_pseudobulk` (`10` donors, `120` genes, `seed=2126`) | `0.017` | `0.000` | `1.000` |
+
 ---
 
-## MCP Tools
+## MCP Control Plane & Skills
 
-`devharness mcp` serves **18 typed tools** (`tools/list <= 25 KiB`) with strict `additionalProperties: False` schemas, structured `clinical_release_allowed: false` outputs, and read-only annotations:
+`devharness mcp` is engineered for tight agent context budgets and strict schema hygiene: **18 typed tools** fitting within **`<= 25 KiB`** total `tools/list` payload, `additionalProperties: false` parameter schemas, server-paginated table inspection (`<= 100` rows per call), and structured `clinical_release_allowed: false` receipts:
 
 | Stage | Tools | Role |
 | --- | --- | --- |
@@ -100,7 +116,39 @@ DevHarness V2 registers **11 Tier 1 Python kernels** (`devharness kernels`), bac
 | **Freeze & Execution** | `plan_freeze`, `kernel_run`, `exploratory_run`, `job_status`, `run_receipt` | Freeze immutable `plan_sha256`, chain multistep Tier 1 or OCI Tier 2 runs (`parent_run_id`, `step_name`), monitor jobs, verify SHA-256 receipts |
 | **Epistemic, Review & Viz** | `aim_propose`, `aim_transition`, `query_table`, `plot_render`, `critic_review`, `literature_search` | Propose `E0` aims, enforce dual-signer Ed25519 `E5` gates, paginate tables (`<= 100` rows), export interactive Plotly + PNG plots, run critic probes & `L3` corroboration |
 
-Eight modular research skills in [`skills/`](skills/) (mirrored identically in [`.agents/skills/`](.agents/skills/) and [`integrations/codex/devharness/skills/`](integrations/codex/devharness/skills/)) guide MCP clients through `E0`–`E6` workflows and private-data handoffs.
+Eight modular research skills in [`skills/`](skills/README.md) (mirrored byte-identically in [`.agents/skills/`](.agents/README.md) and [`integrations/codex/devharness/skills/`](integrations/codex/README.md)) guide MCP clients through `E0`–`E6` workflows and private-data handoffs.
+
+---
+
+## Companion Research Studio
+
+`devharness studio` binds strictly to loopback (`127.0.0.1` / `localhost` / `[::1]`) and opens directly into the report-first Companion Research Studio view (`/?session_id=<sid>&view=overview` across `Overview` · `Findings` · `Workflows` · `Figures` · `Code` · `Evidence`):
+
+- **Dual Workspace Support (`public_only` Read-Only vs. `private_offline` Interactive):** Auto-enables read-only report mode (`--read-only`) on `public_only` workspaces (opening custody ledgers read-only with `PRAGMA query_only = ON` and blocking mutations with `403 READ_ONLY_STUDIO`) while running full offline interactive workflows on `private_offline` workspaces.
+- **Hardened Loopback Auth & CSP:** Prints a **30-second single-use bootstrap code** (`POST /api/bootstrap` -> HttpOnly `SameSite=Strict` origin-scoped session cookie; zero tokens in URL fragments or CLI arguments), enforces non-eval strict nonce CSP (`style-src 'self'; style-src-attr 'unsafe-inline'; object-src 'none'`), cross-port `Origin` rejection, and `413` streaming upload caps.
+- **Interactive Visualization & Custody-Verified Export:** Streams Arrow IPC, volcano columns, and `100k+` embedding coordinates rendered with ECharts, TanStack Table, Deck.gl (`Canvas2D` fallback), and offline Plotly.js across all 13 `ChartType`s (`volcano`, `ma`, `violin_kde`, `umap_scatter`, `spatial_scatter`, `dotplot`, `heatmap`, `forest_ci`, `line`, `bar`, `grouped_bar`, `scatter`, `box`) with `EpistemicPlotHeader` disclosures and SHA-256 `.provenance.json` sidecars. Exports deterministic `Print / Save PDF` and verified research archives (`GET /api/sessions/{sid}/package.zip` with `MANIFEST.json` + `SHA256SUMS.json`) inside a **`< 350 KiB`** gzipped initial shell (`~145 KiB`).
+
+---
+
+## Adversarial Evals & Engineering Rigor
+
+- **Standalone Benchmark & Trap Suite ([`evals/`](evals/README.md)):** Evaluates **9 cases** (`9/9` passing) across 4 adversarial traps, 2 calibrated synthetic suites, 1 live STDIO MCP governance E2E grader (`18` tools, `17,144 B` `tools/list`, `E5` refusal without dual signature), and 2 real biological cohorts:
+
+| Eval Category | What It Verifies | Observed Gate / Result |
+| --- | --- | --- |
+| **Adversarial Traps (`4` cases)** | Cell-level pseudoreplication, confounded `batch + arm`, metadata-stripped rounded `log1p` counts, NaN/inverted `q < p` stats | All `4/4` refused / forced to `E_ABSTAIN` before fitting |
+| **Calibrated Synthetic (`2` cases)** | `bulk_de` & `scrna_pseudobulk_dreamlet` power, FDR, and null FPR bounds (`>= 0.70` power, `<= 0.12` FDR, `<= 0.08` null FPR) | Bulk `power=0.933, fdr=0.000, null_fpr=0.063`; scRNA `power=1.000, fdr=0.000, null_fpr=0.057` |
+| **Real Public Cohorts (`2` cases)** | SEQC `GSE47774` bulk ERCC spike-ins + held-out null Subgroup B; mouse E9.5/E10.5 scRNA motor-neuron pseudobulk (`~ _arm + C(chemistry) + C(sequencer)`) | SEQC `AB rho=0.9258, fprB=0.000` & `CD rho=0.9286, fprB=0.000`; scRNA `16` donors / `15,286` cells, `null_fpr=0.036` |
+- **Zero-Compromise CI Gates ([`.github/workflows/`](.github/README.md)):** Enforces `0` circular SCCs and `0` upward imports across the 4-layer DAG, SQLite `CHECK` + immutability triggers blocking `L4` and `clinical_release_allowed = 1`, `ruff` format/lint + complexity checks, `mypy --strict`, `pytest -W error::RuntimeWarning` (`0` unexpected skips across Tier 1, Playwright Chromium E2E, and scheduled live OCI isolation tests), `studio-web` Vitest + `axe-core` accessibility + shell budget, and clean wheel isolation:
+
+```sh
+uv run ruff format --check src tests evals examples integrations/codex/devharness/scripts
+uv run ruff check src tests evals examples integrations/codex/devharness/scripts
+uv run mypy --strict src/devharness tests evals examples integrations/codex/devharness/scripts
+uv run pytest -m "not oci and not browser" -W error::RuntimeWarning
+uv run pytest -m browser -W error::RuntimeWarning
+uv run python -c "from evals.runner import run_eval_suite; sc = run_eval_suite(); print(sc.model_dump_json(indent=2)); assert sc.passed"
+```
 
 ---
 
@@ -112,24 +160,6 @@ Strict 4-layer acyclic package layout under [`src/devharness/`](src/devharness/R
 2. [`bio`](src/devharness/bio/README.md) — `COUNT-1` ancestry, non-eval formula parser & rank/donor audits, 11 statistical & transformation kernels, pinned Ed25519 calibration verifier, falsification probes, outcome-blind critic + `L3` corroboration, chunked H5AD/Zarr/Parquet storage, `PlotSpecV2` + interactive Plotly builder & deterministic Matplotlib exporter.
 3. [`runtime`](src/devharness/runtime/README.md) — mutually exclusive daemon mode lock (`flock`), Docker and rootless Podman OCI runner + custom seccomp profile + inspect verifier, frozen-plan `RuntimeExecutor` with multistep DAG parent chaining, `/inputs/manifest.json` staging, and validated `*.plotly.json` harvesting, `JobSupervisor` with SSE bus and subprocess cancellation.
 4. [`interfaces`](src/devharness/interfaces/README.md) — `devharness` CLI, 18-tool STDIO MCP control plane (`mcp_server.py`), privacy/path scrubber, bounded literature proxy, loopback Companion Studio Starlette/Uvicorn server (`studio_api.py`), shared `WorkspaceKernelService`, and built `studio_static/` React + offline Plotly.js bundle (built from [`studio-web/`](studio-web/README.md)).
-
----
-
-## Companion Studio
-
-`devharness studio` binds strictly to loopback (`127.0.0.1` / `localhost` / `[::1]`) and opens directly into the report-first Companion Research Studio view (`/?session_id=<sid>&view=overview` across `Overview` · `Findings` · `Workflows` · `Figures` · `Code` · `Evidence`):
-
-- **Dual Workspace Support (`public_only` Read-Only vs. `private_offline` Interactive):** Auto-enables read-only report mode (`--read-only`) on `public_only` workspaces (opening custody ledgers read-only with `PRAGMA query_only = ON` and blocking mutations with `403 READ_ONLY_STUDIO`) while running full offline interactive workflows on `private_offline` workspaces.
-- **Hardened Loopback Auth & CSP:** Prints a **30-second single-use bootstrap code** (`POST /api/bootstrap` -> HttpOnly `SameSite=Strict` origin-scoped session cookie; zero tokens in URL fragments or CLI arguments), enforces non-eval strict nonce CSP (`style-src 'self'; style-src-attr 'unsafe-inline'; object-src 'none'`), cross-port `Origin` rejection, and `413` streaming upload caps.
-- **Custody-Verified Report, Figures & Package Export:** Serves structured ledger-verified summaries (`GET /api/sessions/{sid}/report`), SHA-256-verified figure assets (`GET /api/sessions/{sid}/figures/{aid}` with sandboxed CSP on SVG/PDF), deterministic `Print / Save PDF`, `Match Codex` / `Dark` / `Light` appearance switching, and verified research archive downloads (`GET /api/sessions/{sid}/package.zip` with `MANIFEST.json` + `SHA256SUMS.json`).
-- **Interactive Findings, Animated Lifecycle & Workflows:** Streams Arrow IPC, volcano columns, server-paginated results, and `100k+` embedding coordinates (`/api/sessions/{sid}/embedding/{aid}`) rendered with ECharts, TanStack Table, and Deck.gl (`Canvas2D` fallback), pairs with an interactive animated stages & `branch_manage` backtracking diagram across Overview, Workflows, and bootstrap views, and supports live SSE updates and `private_offline` plan/run/review/transition endpoints.
-
----
-
-## Evaluation
-
-- **Independent Benchmark & Trap Suite ([`evals/`](evals/README.md))** — Tests pseudoreplication refusal, confounded batch+arm -> `E_ABSTAIN`, transformed-as-counts `COUNT-1` refusal, fabricated/NaN stats refusal, calibrated bulk & scRNA power/FDR (`min_power >= 0.70`, `max_fdr <= 0.12`), live STDIO MCP governance end-to-end (`grade_mcp_stdio_governance_e2e`), real public SEQC bulk counts (`ERCC` correlation + held-out Subgroup B null `FPR <= 0.08`), and real mouse E9.5/E10.5 scRNA motor-neuron pseudobulk DE with `chemistry` + `sequencer` covariates.
-- **Evidence Boundaries (`L1`–`L3`)** — `L1` establishes execution & custody; `L2` requires pinned Ed25519 calibration (`bulk_de`, `scrna_pseudobulk_dreamlet`); `L3` requires independent external-cohort corroboration; **`L4` is structurally unrepresentable and `clinical_release_allowed = false` permanently.**
 
 ---
 
@@ -146,11 +176,12 @@ Strict 4-layer acyclic package layout under [`src/devharness/`](src/devharness/R
 | [`evals/`](evals/README.md) | Independent adversarial trap checks, calibrated bulk/scRNA graders, STDIO MCP E2E grader, and real-cohort hooks |
 | [`examples/`](examples/README.md) | Runnable bulk and single-cell RNA-seq walkthroughs driven strictly over STDIO MCP |
 | [`tests/`](tests/README.md) | Unit, architecture, security, MCP conformance, Studio API/Playwright, and live OCI test suites |
-| [`docs/`](docs/README.md) | Light and dark animated DevHarness V2 lifecycle SVG assets embedded in documentation |
+| [`docs/`](docs/README.md) | Light and dark animated DevHarness V2 workflow map GIF/PNG assets embedded in documentation |
 | [`.github/`](.github/README.md) | GitHub Actions CI workflows for Studio builds, Tier 1 Python/browser gates, and scheduled Tier 2 OCI checks |
 
 ---
 
-## License & Scope
+## License & Research Scope
 
-DevHarness is built strictly for **computational RNA-seq research**. Original code is [MIT licensed](LICENSE); see [NOTICE.md](NOTICE.md) for third-party notices.
+- **Evidence Boundaries (`L1`–`L3`)** — `L1` documents execution & custody; `L2` requires pinned Ed25519 calibration (`bulk_de`, `scrna_pseudobulk_dreamlet`); `L3` requires independent external-cohort corroboration; **`L4` (clinical validation) is structurally unrepresentable and `clinical_release_allowed = false` permanently.**
+- DevHarness is built strictly for **computational RNA-seq research**. Original code is [MIT licensed](LICENSE); see [NOTICE.md](NOTICE.md) for third-party notices.

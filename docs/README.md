@@ -2,22 +2,27 @@
 
 Visual documentation assets for DevHarness V2, stored in [`assets/`](assets/).
 
-## Animated Lifecycle Diagrams
+## Animated Epistemic Workflow Maps
 
 | File | Theme | Purpose |
 | --- | --- | --- |
-| [`assets/harness-lifecycle-light.svg`](assets/harness-lifecycle-light.svg) | Light | Animated DevHarness V2 architectural flow across `E0` Intake (`COUNT-1`), `E1` Design Audit, `E2` Multistep Transforms, `E3`/`E4` Critic Gate, Backtrack & Fork recovery loop via `branch_manage`, `E5` Dual-Signer Sign-Off, and `E6` Custody-Sealed Report (`clinical_release_allowed = false`). |
-| [`assets/harness-lifecycle-dark.svg`](assets/harness-lifecycle-dark.svg) | Dark | Dark-mode counterpart with matching layout and `prefers-color-scheme: dark` palette. |
+| [`assets/workflow-map.gif`](assets/workflow-map.gif) | Light | Monochrome animated DevHarness V2 Epistemic Investigation Graph from `E0` Scope (`design_audit`) and `E1` Intake & DAG (`COUNT-1`, `intake_inspect`) through `E2` Isolated OCI Sandbox / `E4` Calibrated Plan (`plan_freeze`), `GATE 1` Outcome-Blind Design Critic, `E5` Ed25519 Dual-Signer Confirmatory (`kernel_run`), `E3` Falsification probes (`FP-LODO`, `FP-DEPTH`, `FP-NULL`, `FP-AMBIENT`, `FP-COMP`), `GATE 2` Claim Critic + `L3`, `E6` Sealed Synthesis (`package.zip`), `E_ABSTAIN` scientific refusal, and SQLite WAL backtracking (`branch_manage`) & atomic transitive invalidation. |
+| [`assets/workflow-map-dark.gif`](assets/workflow-map-dark.gif) | Dark | Dark-mode animated counterpart with identical geometry and timing. |
+| [`assets/workflow-map.png`](assets/workflow-map.png) | Light | High-DPI static snapshot of the light workflow map. |
+| [`assets/workflow-map-dark.png`](assets/workflow-map-dark.png) | Dark | High-DPI static snapshot of the dark workflow map. |
 
 ## Embedding in `README.md`
 
-The root [`README.md`](../README.md) renders both assets via a theme-aware `<picture>` element so GitHub automatically selects the light or dark SVG based on the viewer's color scheme:
+The root [`README.md`](../README.md) embeds both animated GIFs via a theme-aware `<picture>` element with fallback links to the static PNGs:
 
 ```html
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/harness-lifecycle-dark.svg" />
-  <img alt="Animated DevHarness V2 lifecycle ..." src="docs/assets/harness-lifecycle-light.svg" width="100%" />
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-map-dark.gif" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-map.gif" />
+  <img alt="Animated DevHarness V2 Epistemic Investigation Graph ..." src="docs/assets/workflow-map.gif" width="100%" />
 </picture>
+
+<sub>Static maps: [Light PNG](docs/assets/workflow-map.png) · [Dark PNG](docs/assets/workflow-map-dark.png)</sub>
 ```
 
-Companion Research Studio renders an interactive React counterpart of this workflow in [`studio-web/src/components/HarnessLifecycleVisual.tsx`](../studio-web/src/components/HarnessLifecycleVisual.tsx).
+Companion Research Studio also renders an interactive React lifecycle & branch backtracking view in [`studio-web/src/components/HarnessLifecycleVisual.tsx`](../studio-web/src/components/HarnessLifecycleVisual.tsx).
