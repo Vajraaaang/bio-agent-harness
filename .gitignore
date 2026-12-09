@@ -9,8 +9,6 @@ dist/
 .coverage
 .env*
 tmp/
-.devbench-codex-auth/
-.devbench-daemon/
 .devharness-daemon/
 /benchmarks/
 *.token
