@@ -50,8 +50,8 @@ Confirmatory progression into `E5` requires dual distinct-signer Ed25519 approva
 
 ## Packaged Assets & Skills
 
-- `.codex-plugin/plugin.json` references `./skills/` and `./.mcp.json`.
-- `skills/` bundles all eight canonical RNA research skills (`rna-research-core`, `scrna-snrna-qc-integration`, `pseudobulk-and-de`, `composition-and-da`, `trajectory-and-programs`, `spatial-and-ccc`, `method-benchmarking-and-critic`, `private-data-studio`).
-- `scripts/configure.py` initializes `.devharness-policy.json` and emits the MCP config and native Studio launch command.
+- [`.codex-plugin/plugin.json`](.codex-plugin/plugin.json) (and [`plugin.json`](plugin.json)) references [`./skills/`](skills/) and [`./.mcp.json`](.mcp.json) (mirrored in [`mcp.json`](mcp.json)).
+- [`skills/`](skills/) bundles all eight canonical RNA research skills (`rna-research-core`, `scrna-snrna-qc-integration`, `pseudobulk-and-de`, `composition-and-da`, `trajectory-and-programs`, `spatial-and-ccc`, `method-benchmarking-and-critic`, `private-data-studio`), kept byte-identical to the top-level `skills/` tree.
+- [`scripts/configure.py`](scripts/configure.py) initializes `.devharness-policy.json` and emits the MCP config and native Studio launch command.
 
 All outputs keep `clinical_release_allowed = false` permanently; `L4` is structurally unrepresentable.

@@ -11,7 +11,7 @@ Give Codex, Claude Code, Cursor, or any STDIO MCP client bounded tools to inspec
 [![License: MIT](https://img.shields.io/badge/License-MIT-262626?style=flat-square&labelColor=0a0a0a)](LICENSE)
 [![Scope: Research Only](https://img.shields.io/badge/Scope-Computational%20Research-525252?style=flat-square&labelColor=0a0a0a)](AGENTS.md)
 
-[Quickstart](#quickstart) · [Capabilities](#capabilities) · [Kernels](#kernels) · [MCP Tools](#mcp-tools) · [Architecture](#architecture) · [Companion Studio](#companion-studio) · [Evaluation](#evaluation) · [Examples](examples/bulk-rnaseq/README.md)
+[Quickstart](#quickstart) · [Capabilities](#capabilities) · [Kernels](#kernels) · [MCP Tools](#mcp-tools) · [Architecture](#architecture) · [Companion Studio](#companion-studio) · [Evaluation](#evaluation) · [Structure](#repository-structure) · [Examples](examples/README.md)
 
 <br />
 
@@ -106,12 +106,12 @@ Eight modular research skills in [`skills/`](skills/) (mirrored identically in [
 
 ## Architecture
 
-Strict 4-layer acyclic package layout under `src/devharness/` (`0` circular SCCs, `0` upward imports):
+Strict 4-layer acyclic package layout under [`src/devharness/`](src/devharness/README.md) (`0` circular SCCs, `0` upward imports):
 
-1. `custody` — canonical finite JSON, chained WAL SQLite ledger (`clinical_release_allowed = 0` check + immutability triggers), SHA-256 `ExecutionDAG`, Ed25519 trust store & dual approvals, epistemic state machine (`E0`–`E6`, `E_ABSTAIN`), loopback bootstrap handoff, immutable workspace policy.
-2. `bio` — `COUNT-1` ancestry, non-eval formula parser & rank/donor audits, 11 statistical & transformation kernels, pinned Ed25519 calibration verifier, falsification probes, outcome-blind critic + `L3` corroboration, chunked H5AD/Zarr/Parquet storage, `PlotSpecV2` + interactive Plotly builder & deterministic Matplotlib exporter.
-3. `runtime` — mutually exclusive daemon mode lock (`flock`), Docker and rootless Podman OCI runner + custom seccomp profile + inspect verifier, frozen-plan `RuntimeExecutor` with multistep DAG parent chaining, `/inputs/manifest.json` staging, and validated `*.plotly.json` harvesting, `JobSupervisor` with SSE bus and subprocess cancellation.
-4. `interfaces` — `devharness` CLI, 18-tool STDIO MCP control plane (`mcp_server.py`), privacy/path scrubber, bounded literature proxy, loopback Companion Studio Starlette/Uvicorn server (`studio_api.py`), shared `WorkspaceKernelService`, and built `studio_static/` React + offline Plotly.js bundle.
+1. [`custody`](src/devharness/custody/README.md) — canonical finite JSON, chained WAL SQLite ledger (`clinical_release_allowed = 0` check + immutability triggers), SHA-256 `ExecutionDAG`, Ed25519 trust store & dual approvals, epistemic state machine (`E0`–`E6`, `E_ABSTAIN`), loopback bootstrap handoff, immutable workspace policy.
+2. [`bio`](src/devharness/bio/README.md) — `COUNT-1` ancestry, non-eval formula parser & rank/donor audits, 11 statistical & transformation kernels, pinned Ed25519 calibration verifier, falsification probes, outcome-blind critic + `L3` corroboration, chunked H5AD/Zarr/Parquet storage, `PlotSpecV2` + interactive Plotly builder & deterministic Matplotlib exporter.
+3. [`runtime`](src/devharness/runtime/README.md) — mutually exclusive daemon mode lock (`flock`), Docker and rootless Podman OCI runner + custom seccomp profile + inspect verifier, frozen-plan `RuntimeExecutor` with multistep DAG parent chaining, `/inputs/manifest.json` staging, and validated `*.plotly.json` harvesting, `JobSupervisor` with SSE bus and subprocess cancellation.
+4. [`interfaces`](src/devharness/interfaces/README.md) — `devharness` CLI, 18-tool STDIO MCP control plane (`mcp_server.py`), privacy/path scrubber, bounded literature proxy, loopback Companion Studio Starlette/Uvicorn server (`studio_api.py`), shared `WorkspaceKernelService`, and built `studio_static/` React + offline Plotly.js bundle (built from [`studio-web/`](studio-web/README.md)).
 
 ---
 
@@ -128,8 +128,26 @@ Strict 4-layer acyclic package layout under `src/devharness/` (`0` circular SCCs
 
 ## Evaluation
 
-- **Independent Benchmark & Trap Suite (`evals/`)** — Tests pseudoreplication refusal, confounded batch+arm -> `E_ABSTAIN`, transformed-as-counts `COUNT-1` refusal, fabricated/NaN stats refusal, calibrated bulk & scRNA power/FDR (`min_power >= 0.70`, `max_fdr <= 0.12`), live STDIO MCP governance end-to-end (`grade_mcp_stdio_governance_e2e`), real public SEQC bulk counts (`ERCC` correlation + held-out Subgroup B null `FPR <= 0.08`), and real mouse E9.5/E10.5 scRNA motor-neuron pseudobulk DE with `chemistry` + `sequencer` covariates.
+- **Independent Benchmark & Trap Suite ([`evals/`](evals/README.md))** — Tests pseudoreplication refusal, confounded batch+arm -> `E_ABSTAIN`, transformed-as-counts `COUNT-1` refusal, fabricated/NaN stats refusal, calibrated bulk & scRNA power/FDR (`min_power >= 0.70`, `max_fdr <= 0.12`), live STDIO MCP governance end-to-end (`grade_mcp_stdio_governance_e2e`), real public SEQC bulk counts (`ERCC` correlation + held-out Subgroup B null `FPR <= 0.08`), and real mouse E9.5/E10.5 scRNA motor-neuron pseudobulk DE with `chemistry` + `sequencer` covariates.
 - **Evidence Boundaries (`L1`–`L3`)** — `L1` establishes execution & custody; `L2` requires pinned Ed25519 calibration (`bulk_de`, `scrna_pseudobulk_dreamlet`); `L3` requires independent external-cohort corroboration; **`L4` is structurally unrepresentable and `clinical_release_allowed = false` permanently.**
+
+---
+
+## Repository Structure
+
+| Directory | Purpose |
+| --- | --- |
+| [`src/`](src/README.md) | Core Python 3.13 package (`devharness`) enforcing the 4-layer acyclic architecture (`custody` -> `bio` -> `runtime` -> `interfaces`) |
+| [`studio-web/`](studio-web/README.md) | React, Vite, Tailwind, ECharts, Deck.gl, and offline Plotly frontend compiled into `src/devharness/interfaces/studio_static/` |
+| [`skills/`](skills/README.md) | Canonical 8 modular RNA-seq agent skills (`E0`–`E6`, privacy handoff) and `skills/AGENTS.md` |
+| [`.agents/`](.agents/README.md) | Byte-identical mirror of `skills/` at `.agents/skills/` for standard agent skill discovery |
+| [`integrations/`](integrations/README.md) | Client plugins, including the Codex plugin and its mirrored skill bundle (`integrations/codex/devharness/`) |
+| [`containers/`](containers/README.md) | Digest-pinned, non-root `python-science` OCI container build definition and multi-arch lockfiles |
+| [`evals/`](evals/README.md) | Independent adversarial trap checks, calibrated bulk/scRNA graders, STDIO MCP E2E grader, and real-cohort hooks |
+| [`examples/`](examples/README.md) | Runnable bulk and single-cell RNA-seq walkthroughs driven strictly over STDIO MCP |
+| [`tests/`](tests/README.md) | Unit, architecture, security, MCP conformance, Studio API/Playwright, and live OCI test suites |
+| [`docs/`](docs/README.md) | Light and dark animated DevHarness V2 lifecycle SVG assets embedded in documentation |
+| [`.github/`](.github/README.md) | GitHub Actions CI workflows for Studio builds, Tier 1 Python/browser gates, and scheduled Tier 2 OCI checks |
 
 ---
 

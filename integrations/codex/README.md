@@ -31,4 +31,4 @@ Run `devharness studio --workspace <ws>` using the configured executable.
 
 The native report has **Overview**, **Findings**, **Workflows**, **Figures**, **Code**, and **Evidence** tabs, with **Export Package (.zip)** for the custody-verified archive. Exchange the single-use bootstrap code at `POST /api/bootstrap` for the Studio session cookie. The native `GET /api/sessions/{sid}/report`, `GET /api/sessions/{sid}/figures/{aid}`, and `GET /api/sessions/{sid}/package.zip` endpoints require that cookie. Never attach unauthenticated custom HTML report routes to Studio or serve the report from a standalone HTML wrapper.
 
-See [the plugin guide](devharness/README.md) and [`examples/bulk-rnaseq/README.md`](../../examples/bulk-rnaseq/README.md).
+See [the plugin guide](devharness/README.md), [`tests/schemas/`](tests/schemas/), and [`examples/bulk-rnaseq/README.md`](../../examples/bulk-rnaseq/README.md).

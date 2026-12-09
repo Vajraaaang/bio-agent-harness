@@ -5,9 +5,19 @@ All Tier 2 exploratory Python workloads execute inside digest-pinned, non-root (
 > [!NOTE]
 > `r-bioconductor` is currently disabled (`language="r"` fails closed) pending complete immutable SHA-256-pinned Bioconductor lockfiles built on a live container host.
 
-## Image Lock (`containers/images.lock.json`)
+## Image Lock ([`images.lock.json`](images.lock.json))
 
 - `python-science` (`ghcr.io/vajraaaang/devharness-python-science:2.0.0`)
+
+## Build Definition (`exploratory-science/`)
+
+| File | Purpose |
+| --- | --- |
+| [`exploratory-science/Dockerfile`](exploratory-science/Dockerfile) | Multi-arch Python 3.13 OCI build running as non-root `65534:65534` with `/inputs` and `/outputs`. |
+| [`exploratory-science/requirements.in`](exploratory-science/requirements.in) | Top-level exploratory scientific Python dependencies. |
+| [`exploratory-science/python-amd64.lock`](exploratory-science/python-amd64.lock) | Hash-pinned `pip` lockfile for `linux/amd64`. |
+| [`exploratory-science/python-arm64.lock`](exploratory-science/python-arm64.lock) | Hash-pinned `pip` lockfile for `linux/arm64`. |
+| [`exploratory-science/verify_python.py`](exploratory-science/verify_python.py) | Build-time import and environment verification script. |
 
 ## Commands
 
