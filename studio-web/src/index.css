@@ -589,6 +589,394 @@ body {
   opacity: 0.82;
 }
 
+/* Harness Lifecycle & Backtracking Animated Visual */
+.harness-stage-shell {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--card-shadow);
+  overflow: hidden;
+}
+
+.harness-stage-canvas {
+  background-color: var(--raised);
+  background-image: radial-gradient(var(--border) 1px, transparent 1px);
+  background-size: 16px 16px;
+}
+
+.harness-stage-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 310px;
+}
+
+.harness-stage-compact .harness-stage-svg {
+  max-height: 248px;
+}
+
+.harness-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 26px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  padding: 0.18rem 0.55rem;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  background: transparent;
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+.harness-mode-btn:hover {
+  color: var(--ink);
+}
+
+.harness-mode-btn.is-selected {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--border-strong);
+  font-weight: 600;
+}
+
+.harness-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  min-height: 28px;
+  border: 1px solid var(--border);
+  border-radius: 9999px;
+  padding: 0.2rem 0.65rem;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  background: var(--raised);
+  cursor: pointer;
+  transition: color 120ms ease, background-color 120ms ease, border-color 120ms ease;
+}
+
+.harness-step-pill:hover {
+  color: var(--ink);
+  border-color: var(--border-strong);
+}
+
+.harness-step-pill.is-current-info {
+  background: var(--info-soft);
+  color: var(--info);
+  border-color: var(--info);
+  font-weight: 600;
+}
+
+.harness-step-pill.is-current-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border-color: var(--warn);
+  font-weight: 600;
+}
+
+.harness-step-pill.is-current-good {
+  background: var(--good-soft);
+  color: var(--good);
+  border-color: var(--good);
+  font-weight: 600;
+}
+
+.harness-mode-btn:focus-visible,
+.harness-step-pill:focus-visible,
+.harness-node-interactive:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.harness-node-interactive {
+  cursor: pointer;
+}
+
+.harness-node-box {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+  stroke-width: 1.5;
+  transition: stroke 160ms ease, fill 160ms ease;
+}
+
+.harness-node-done {
+  fill: var(--good-soft);
+  stroke: var(--good);
+  stroke-width: 1.7;
+}
+
+.harness-node-active {
+  fill: var(--info-soft);
+  stroke: var(--info);
+  stroke-width: 2;
+}
+
+.harness-node-warn {
+  fill: var(--warn-soft);
+  stroke: var(--warn);
+  stroke-width: 2;
+}
+
+.harness-node-idle {
+  fill: var(--surface);
+  stroke: var(--border-strong);
+}
+
+.harness-node-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  fill: var(--muted);
+}
+
+.harness-node-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  fill: var(--ink);
+}
+
+.harness-node-sub {
+  font-size: 10px;
+  fill: var(--muted);
+}
+
+.harness-hub-warn {
+  fill: var(--surface);
+  stroke: var(--warn);
+  stroke-width: 1.5;
+}
+
+.harness-hub-warn-active {
+  fill: var(--warn-soft);
+  stroke: var(--warn);
+  stroke-width: 2.2;
+}
+
+.harness-hub-retired {
+  fill: var(--soft);
+  stroke: var(--border-strong);
+  stroke-width: 1.3;
+  stroke-dasharray: 4 3;
+}
+
+.harness-pill-revised {
+  fill: var(--good-soft);
+  stroke: var(--good);
+  stroke-width: 1.2;
+}
+
+.harness-pill-text-good {
+  font-size: 10.5px;
+  font-weight: 600;
+  fill: var(--good);
+}
+
+.harness-track-base {
+  stroke: var(--border-strong);
+}
+
+.harness-track-active {
+  stroke: var(--info);
+}
+
+.harness-track-revised {
+  stroke: var(--good);
+}
+
+.harness-track-backtrack {
+  stroke: var(--warn);
+}
+
+.harness-track-retired {
+  stroke: var(--muted);
+}
+
+.harness-branch-idle,
+.harness-backtrack-dim {
+  opacity: 0.42;
+  transition: opacity 220ms ease;
+}
+
+.harness-branch-active,
+.harness-backtrack-lit {
+  opacity: 1;
+  transition: opacity 220ms ease;
+}
+
+.harness-retired-muted {
+  opacity: 0.45;
+  transition: opacity 220ms ease;
+}
+
+.harness-retired-visible {
+  opacity: 0.9;
+  transition: opacity 220ms ease;
+}
+
+.harness-marker-info {
+  fill: var(--info);
+}
+
+.harness-marker-warn {
+  fill: var(--warn);
+}
+
+.harness-marker-good {
+  fill: var(--good);
+}
+
+.harness-marker-muted {
+  fill: var(--muted);
+}
+
+.harness-glyph-good-bg {
+  fill: var(--good);
+}
+
+.harness-glyph-warn-bg {
+  fill: var(--warn);
+}
+
+.harness-glyph-info-bg {
+  fill: var(--info);
+}
+
+.harness-glyph-muted-bg {
+  fill: var(--soft);
+  stroke: var(--border-strong);
+  stroke-width: 1;
+}
+
+.harness-glyph-fg {
+  stroke: var(--surface);
+}
+
+.harness-glyph-fg-fill {
+  fill: var(--surface);
+}
+
+.harness-glyph-muted-fg {
+  stroke: var(--muted);
+}
+
+.harness-halo-info {
+  fill: none;
+  stroke: var(--info);
+  stroke-width: 2;
+  opacity: 0.48;
+}
+
+.harness-halo-warn {
+  fill: none;
+  stroke: var(--warn);
+  stroke-width: 2.2;
+  opacity: 0.62;
+}
+
+.harness-flow-packet {
+  stroke-dasharray: 7 9;
+  stroke-linecap: round;
+  opacity: 0.92;
+}
+
+.harness-packet-info {
+  stroke: var(--info);
+}
+
+.harness-packet-good {
+  stroke: var(--good);
+}
+
+.harness-backtrack-packet {
+  stroke: var(--warn);
+  stroke-dasharray: 8 10;
+  stroke-linecap: round;
+  opacity: 0.96;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  @keyframes harness-dash-forward {
+    from {
+      stroke-dashoffset: 32;
+    }
+    to {
+      stroke-dashoffset: 0;
+    }
+  }
+
+  @keyframes harness-halo-pulse {
+    0%,
+    100% {
+      opacity: 0.32;
+    }
+    50% {
+      opacity: 0.85;
+    }
+  }
+
+  .harness-flow-packet {
+    animation: harness-dash-forward 1.4s linear infinite;
+  }
+
+  .harness-backtrack-packet {
+    animation: harness-dash-forward 1.15s linear infinite;
+  }
+
+  .harness-halo-info,
+  .harness-halo-warn {
+    animation: harness-halo-pulse 2.2s ease-in-out infinite;
+  }
+
+  [data-playing="false"] .harness-anim {
+    animation-play-state: paused;
+  }
+}
+
+@media (forced-colors: active) {
+  .harness-stage-canvas {
+    background-image: none;
+    background-color: Canvas;
+  }
+
+  .harness-node-box,
+  .harness-hub-warn,
+  .harness-hub-warn-active,
+  .harness-hub-retired,
+  .harness-pill-revised {
+    fill: Canvas;
+    stroke: CanvasText;
+  }
+
+  .harness-node-active,
+  .harness-node-warn {
+    stroke: Highlight;
+  }
+
+  .harness-node-title,
+  .harness-node-code,
+  .harness-node-sub,
+  .harness-pill-text-good {
+    fill: CanvasText;
+  }
+
+  .harness-track-base,
+  .harness-track-active,
+  .harness-track-revised,
+  .harness-track-backtrack,
+  .harness-track-retired {
+    stroke: CanvasText;
+  }
+
+  .harness-step-pill[aria-current="step"],
+  .harness-mode-btn.is-selected {
+    border-color: Highlight;
+    color: HighlightText;
+    background: Highlight;
+  }
+}
+
 @media print {
   :root,
   :root[data-theme="dark"],

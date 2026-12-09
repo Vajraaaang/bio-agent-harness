@@ -6,6 +6,7 @@ import App from "./App";
 import CodePanel from "./components/CodePanel";
 import EmbeddingDeckGL from "./components/EmbeddingDeckGL";
 import EvidencePanel from "./components/EvidencePanel";
+import HarnessLifecycleVisual from "./components/HarnessLifecycleVisual";
 import PlotlyFigureCard from "./components/PlotlyFigureCard";
 import ReportOverview from "./components/ReportOverview";
 import ResultsTable from "./components/ResultsTable";
@@ -1235,5 +1236,157 @@ describe("Companion Research Studio", () => {
     };
     render(<EvidencePanel report={minimalReport} />);
     expect(screen.getByText("Ready to seal")).toBeInTheDocument();
+  });
+
+  it("animates harness stages & backtracking, respects reduced motion, and passes axe-core", async () => {
+    const { container } = render(
+      <HarnessLifecycleVisual
+        defaultMode="demo"
+        datasetsCount={3}
+        figuresCount={4}
+        verificationCount={7}
+        evidenceTier="L1"
+        aims={[
+          {
+            aim_id: "aim-embryo",
+            kind: "primary",
+            question: "Embryo DE",
+            estimand: "stage",
+            claim_type: "differential_expression",
+            epistemic_state: "E_ABSTAIN",
+            claim_tier: "none",
+            disposition: "abstained",
+          },
+          {
+            aim_id: "aim-stage",
+            kind: "primary",
+            question: "Stage markers",
+            estimand: "equal capture",
+            claim_type: "correlative_program",
+            epistemic_state: "E6",
+            claim_tier: "L1",
+            disposition: "accepted",
+          },
+        ]}
+        branches={[
+          {
+            branch_id: "s1:main",
+            parent_branch_id: null,
+            title: "main",
+            status: "retired",
+            created_at: "2026-12-08T04:08:00Z",
+            is_main: true,
+            aim_ids: ["aim-embryo"],
+            run_ids: ["run-1"],
+          },
+          {
+            branch_id: "s1:revised",
+            parent_branch_id: "s1:main",
+            title: "Revised capture-matched branch",
+            status: "active",
+            created_at: "2026-12-08T04:10:00Z",
+            is_main: false,
+            aim_ids: ["aim-stage"],
+            run_ids: ["run-2"],
+          },
+        ]}
+        graph={{
+          steps: [
+            {
+              step_index: 1,
+              run_id: "run-2",
+              plan_id: "p-2",
+              step_name: "Descriptive stage contrasts",
+              branch_id: "s1:revised",
+              parent_run_id: null,
+              aim_id: "aim-stage",
+              kernel_id: "exploratory_python",
+              execution_lane: "tier2_exploratory",
+              purpose: "exploratory",
+              status: "completed",
+              evidence_tier: "L1",
+              is_failed_attempt: false,
+              input_artifact_ids: ["in-1"],
+              output_artifact_ids: ["out-1"],
+              code_sha256: null,
+              receipt_sha256: null,
+              error: null,
+              created_at: "2026-12-08T04:10:15Z",
+            },
+          ],
+          lineage_edges: [
+            {
+              parent_artifact_id: "in-1",
+              child_artifact_id: "out-1",
+              relation: "tier2_input",
+              count_1_verified: false,
+            },
+          ],
+          dependency_edges: [],
+          transitions: [],
+          backtracks: [
+            {
+              branch_id: "s1:revised",
+              parent_branch_id: "s1:main",
+              title: "Revised capture-matched branch",
+              reason: "Embryo ID unavailable; pivoted to equal-capture contrast",
+              created_at: "2026-12-08T04:10:00Z",
+            },
+          ],
+        }}
+      />,
+    );
+
+    const visual = screen.getByTestId("harness-lifecycle-visual");
+    expect(visual).toHaveAttribute("data-playing", "true");
+    const playToggle = screen.getByTestId("harness-play-toggle");
+    expect(playToggle).toHaveTextContent("Pause");
+    expect(playToggle).not.toHaveAttribute("aria-pressed");
+
+    // Click Backtrack & Fork step pill
+    fireEvent.click(screen.getByRole("button", { name: /Backtrack & Fork/i }));
+    expect(visual).toHaveAttribute("data-beat", "backtrack");
+    expect(visual).toHaveAttribute("data-playing", "false");
+    expect(playToggle).toHaveTextContent("Play");
+    expect(screen.getByTestId("harness-lifecycle-narration")).toHaveTextContent(
+      /propagate_invalidation/,
+    );
+
+    // Switch to This Session mode and inspect recorded backtrack narration
+    fireEvent.click(screen.getByRole("button", { name: "This Session" }));
+    expect(screen.getByTestId("harness-lifecycle-narration")).toHaveTextContent(
+      /Embryo ID unavailable; pivoted to equal-capture contrast/,
+    );
+
+    // Verify Pause/Play toggles cleanly
+    fireEvent.click(playToggle);
+    expect(visual).toHaveAttribute("data-playing", "true");
+    expect(playToggle).toHaveTextContent("Pause");
+
+    // Verify axe-core accessibility (0 serious/critical)
+    const axeLight = await axe.run(container);
+    expect(
+      axeLight.violations.filter((v) => v.impact === "serious" || v.impact === "critical"),
+    ).toEqual([]);
+
+    // Verify reduced-motion preference starts paused and allows manual stepping
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      onchange: null,
+      addListener: vi.fn(),
+      removeListener: vi.fn(),
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      dispatchEvent: vi.fn(),
+    }));
+    try {
+      const { container: reducedContainer } = render(<HarnessLifecycleVisual defaultMode="demo" />);
+      const reducedToggle = reducedContainer.querySelector('[data-testid="harness-play-toggle"]');
+      expect(reducedToggle).toHaveTextContent("Play");
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 });

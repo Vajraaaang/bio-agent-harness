@@ -13,6 +13,13 @@ Give Codex, Claude Code, Cursor, or any STDIO MCP client bounded tools to inspec
 
 [Quickstart](#quickstart) · [Capabilities](#capabilities) · [Kernels](#kernels) · [MCP Tools](#mcp-tools) · [Architecture](#architecture) · [Companion Studio](#companion-studio) · [Evaluation](#evaluation) · [Examples](examples/bulk-rnaseq/README.md)
 
+<br />
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/harness-lifecycle-dark.svg" />
+  <img alt="Animated DevHarness V2 lifecycle showing E0 Intake, E1 Design Audit, E2 Multistep Transforms, E3/E4 Critic Gate, Backtrack and Fork via branch_manage, E5 Sign-Off, and E6 Custody-Sealed Report" src="docs/assets/harness-lifecycle-light.svg" width="100%" />
+</picture>
+
 </div>
 
 ---
@@ -115,7 +122,7 @@ Strict 4-layer acyclic package layout under `src/devharness/` (`0` circular SCCs
 - **Dual Workspace Support (`public_only` Read-Only vs. `private_offline` Interactive):** Auto-enables read-only report mode (`--read-only`) on `public_only` workspaces (opening custody ledgers read-only with `PRAGMA query_only = ON` and blocking mutations with `403 READ_ONLY_STUDIO`) while running full offline interactive workflows on `private_offline` workspaces.
 - **Hardened Loopback Auth & CSP:** Prints a **30-second single-use bootstrap code** (`POST /api/bootstrap` -> HttpOnly `SameSite=Strict` origin-scoped session cookie; zero tokens in URL fragments or CLI arguments), enforces non-eval strict nonce CSP (`style-src 'self'; style-src-attr 'unsafe-inline'; object-src 'none'`), cross-port `Origin` rejection, and `413` streaming upload caps.
 - **Custody-Verified Report, Figures & Package Export:** Serves structured ledger-verified summaries (`GET /api/sessions/{sid}/report`), SHA-256-verified figure assets (`GET /api/sessions/{sid}/figures/{aid}` with sandboxed CSP on SVG/PDF), deterministic `Print / Save PDF`, `Match Codex` / `Dark` / `Light` appearance switching, and verified research archive downloads (`GET /api/sessions/{sid}/package.zip` with `MANIFEST.json` + `SHA256SUMS.json`).
-- **Interactive Findings & Workflows:** Streams Arrow IPC, volcano columns, server-paginated results, and `100k+` embedding coordinates (`/api/sessions/{sid}/embedding/{aid}`) rendered with ECharts, TanStack Table, and Deck.gl (`Canvas2D` fallback), plus live SSE updates and `private_offline` plan/run/review/transition endpoints.
+- **Interactive Findings, Animated Lifecycle & Workflows:** Streams Arrow IPC, volcano columns, server-paginated results, and `100k+` embedding coordinates (`/api/sessions/{sid}/embedding/{aid}`) rendered with ECharts, TanStack Table, and Deck.gl (`Canvas2D` fallback), pairs with an interactive animated stages & `branch_manage` backtracking diagram across Overview, Workflows, and bootstrap views, and supports live SSE updates and `private_offline` plan/run/review/transition endpoints.
 
 ---
 

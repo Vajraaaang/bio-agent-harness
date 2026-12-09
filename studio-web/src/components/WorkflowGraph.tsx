@@ -1,15 +1,22 @@
 import { useMemo } from "react";
 import type {
+  AimRecord,
   ReportArtifactRow,
   ReportBranchItem,
   ReportWorkflowGraph,
 } from "../types";
 import { formatIsoShort, humanizeFilename, shortSha } from "./format";
+import HarnessLifecycleVisual from "./HarnessLifecycleVisual";
 
 interface Props {
   graph: ReportWorkflowGraph | null | undefined;
   branches?: ReportBranchItem[];
   inventory?: ReportArtifactRow[];
+  aims?: AimRecord[];
+  datasetsCount?: number;
+  figuresCount?: number;
+  verificationCount?: number;
+  evidenceTier?: string;
   compact?: boolean;
   onInspectReceipt?: (runId: string) => void;
   onNavigateWorkflows?: () => void;
@@ -19,6 +26,11 @@ export default function WorkflowGraph({
   graph,
   branches = [],
   inventory = [],
+  aims = [],
+  datasetsCount = 0,
+  figuresCount = 0,
+  verificationCount = 0,
+  evidenceTier,
   compact = false,
   onInspectReceipt,
   onNavigateWorkflows,
@@ -84,6 +96,18 @@ export default function WorkflowGraph({
           )}
         </div>
 
+        <HarnessLifecycleVisual
+          graph={graph}
+          branches={branches}
+          aims={aims}
+          datasetsCount={datasetsCount}
+          figuresCount={figuresCount}
+          verificationCount={verificationCount}
+          evidenceTier={evidenceTier}
+          compact
+          headingLevel="h4"
+        />
+
         {primarySteps.length > 0 && (
           <ol className="flex flex-wrap items-center gap-2">
             {primarySteps.map((step, idx) => (
@@ -140,6 +164,17 @@ export default function WorkflowGraph({
 
   return (
     <div data-testid="workflow-graph-full" className="space-y-4">
+      <HarnessLifecycleVisual
+        graph={graph}
+        branches={branches}
+        aims={aims}
+        datasetsCount={datasetsCount}
+        figuresCount={figuresCount}
+        verificationCount={verificationCount}
+        evidenceTier={evidenceTier}
+        headingLevel="h3"
+      />
+
       {branches.length > 0 && (
         <div className="studio-card space-y-2.5 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">

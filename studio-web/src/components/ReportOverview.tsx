@@ -420,6 +420,11 @@ export default function ReportOverview({
           graph={report.workflow_graph}
           branches={report.branches}
           inventory={inventory}
+          aims={questions}
+          datasetsCount={datasets.length}
+          figuresCount={figures.length}
+          verificationCount={verificationChecks.length}
+          evidenceTier={kpis.evidence_tier}
           compact
           onNavigateWorkflows={() => onNavigateTab("workflows")}
         />

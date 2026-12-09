@@ -29,6 +29,7 @@ import CodePanel from "./components/CodePanel";
 import EvidencePanel from "./components/EvidencePanel";
 import FiguresGallery from "./components/FiguresGallery";
 import { basename, formatBytes, naturalCompare } from "./components/format";
+import HarnessLifecycleVisual from "./components/HarnessLifecycleVisual";
 import ReportOverview from "./components/ReportOverview";
 import ResultsTable from "./components/ResultsTable";
 import WorkflowsPanel from "./components/WorkflowsPanel";
@@ -849,36 +850,39 @@ function StudioShell() {
 
       <main className="mx-auto max-w-6xl px-5 py-4 sm:px-6">
         {!authenticated ? (
-          <section
-            aria-label="Session Bootstrap"
-            className="studio-card mx-auto mt-8 max-w-md p-6"
-          >
-            <h2 className="mb-2 text-base font-semibold text-[var(--ink)]">Unlock Local Studio</h2>
-            <p className="mb-4 text-xs text-[var(--muted)]">
-              Enter the single-use 30s bootstrap code printed by <code>devharness studio</code>.
-            </p>
-            <form onSubmit={(e) => void handleBootstrap(e)} className="space-y-3">
-              <label htmlFor="bootstrap-code" className="block text-xs font-medium text-[var(--body)]">
-                Bootstrap Code
-              </label>
-              <input
-                id="bootstrap-code"
-                type="password"
-                value={bootstrapInput}
-                onChange={(e) => setBootstrapInput(e.target.value)}
-                required
-                className="studio-input w-full py-2 text-sm"
-              />
-              {authError && (
-                <p role="alert" className="text-xs text-[var(--bad)]">
-                  {authError}
-                </p>
-              )}
-              <button type="submit" className="studio-btn-primary w-full py-2 text-sm">
-                Verify &amp; Open Studio
-              </button>
-            </form>
-          </section>
+          <div className="mx-auto mt-6 grid max-w-6xl grid-cols-1 items-start gap-5 lg:grid-cols-[22rem_1fr]">
+            <section
+              aria-label="Session Bootstrap"
+              className="studio-card p-6"
+            >
+              <h2 className="mb-2 text-base font-semibold text-[var(--ink)]">Unlock Local Studio</h2>
+              <p className="mb-4 text-xs text-[var(--muted)]">
+                Enter the single-use 30s bootstrap code printed by <code>devharness studio</code>.
+              </p>
+              <form onSubmit={(e) => void handleBootstrap(e)} className="space-y-3">
+                <label htmlFor="bootstrap-code" className="block text-xs font-medium text-[var(--body)]">
+                  Bootstrap Code
+                </label>
+                <input
+                  id="bootstrap-code"
+                  type="password"
+                  value={bootstrapInput}
+                  onChange={(e) => setBootstrapInput(e.target.value)}
+                  required
+                  className="studio-input w-full py-2 text-sm"
+                />
+                {authError && (
+                  <p role="alert" className="text-xs text-[var(--bad)]">
+                    {authError}
+                  </p>
+                )}
+                <button type="submit" className="studio-btn-primary w-full py-2 text-sm">
+                  Verify &amp; Open Studio
+                </button>
+              </form>
+            </section>
+            <HarnessLifecycleVisual defaultMode="demo" compact headingLevel="h2" />
+          </div>
         ) : (
           <div className="space-y-4">
             {sessionsDrawerOpen && (

@@ -297,6 +297,9 @@ export default function WorkflowsPanel(props: Props) {
         graph={workflowGraph}
         branches={branches}
         inventory={inventory}
+        aims={detail?.aims}
+        datasetsCount={groupedArtifacts.Inputs.length}
+        figuresCount={groupedArtifacts.Figures.length}
         onInspectReceipt={(runId) => void onInspectReceipt(runId)}
       />
 
