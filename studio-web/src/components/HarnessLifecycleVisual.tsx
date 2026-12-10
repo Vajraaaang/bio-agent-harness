@@ -97,7 +97,7 @@ const DEMO_BEATS: LifecycleBeat[] = [
     stageBadge: "E4/E5 · Revised Branch Passes",
     title: "Forked branch passes critic review with clean sensitivity",
     description:
-      "The revised estimand or stratified transform runs on the active emerald branch, clears independent verification, and gates confirmatory E5.",
+      "The revised estimand or stratified transform runs on the active revised branch, clears independent verification, and gates confirmatory E5.",
     toolCue: "critic_review(PASS) · Ed25519 (E5)",
     tone: "good",
   },

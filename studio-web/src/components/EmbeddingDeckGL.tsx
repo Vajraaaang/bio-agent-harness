@@ -75,7 +75,7 @@ function drawCanvas2D(
   }
   if (validIndices.length === 0) return;
 
-  ctx.fillStyle = resolvedTheme === "light" ? "#f6f8f7" : "#121616";
+  ctx.fillStyle = resolvedTheme === "light" ? "#f7f7f6" : "#141414";
   ctx.fillRect(0, 0, width, height);
 
   const spanX = Math.max(1e-6, maxX - minX);
