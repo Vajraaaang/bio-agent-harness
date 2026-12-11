@@ -11,6 +11,7 @@ from typing import Any, Literal
 import numpy as np
 from scipy import stats
 
+from devharness.bio.forking_paths import HOLD_EXTERNAL_COHORT_PEEKING, ForkingPathsAudit
 from devharness.bio.kernels.meta_analysis import pool_effects
 
 ClaimType = Literal[
@@ -178,12 +179,38 @@ def redact_pii_preserve_genes(text: str, *, private_identifiers: Sequence[str] =
     return cleaned
 
 
+def evaluate_forking_paths_holds(
+    *,
+    primary_audit: ForkingPathsAudit | None,
+    external_audit: ForkingPathsAudit | None = None,
+    requested_tier: Literal["L1", "L2", "L3"],
+) -> list[str]:
+    """Evaluate G5 forking-paths selection-bias holds for primary and optional L3 external runs."""
+    if requested_tier not in ("L1", "L2", "L3"):
+        raise ValueError(f"Unsupported evidence tier: {requested_tier!r}")
+    if requested_tier == "L1":
+        return []
+    holds: list[str] = []
+    if primary_audit is not None:
+        holds.extend(primary_audit.holds_for_tier(requested_tier))
+    if (
+        requested_tier == "L3"
+        and external_audit is not None
+        and external_audit.requires_l1_cap
+        and HOLD_EXTERNAL_COHORT_PEEKING not in holds
+    ):
+        holds.append(HOLD_EXTERNAL_COHORT_PEEKING)
+    return holds
+
+
 def validate_claim_scope(
     *,
     claim_type: ClaimType,
     design_kind: str,
     calibration_status: str,
     requested_tier: Literal["L1", "L2", "L3"],
+    forking_paths_audit: ForkingPathsAudit | None = None,
+    external_forking_paths_audit: ForkingPathsAudit | None = None,
 ) -> list[str]:
     """Structurally gate causal/trajectory claims without brittle English regex heuristics."""
     if requested_tier not in ("L1", "L2", "L3"):
@@ -199,6 +226,13 @@ def validate_claim_scope(
         holds.append("pseudotime_design_mismatch")
     if requested_tier in ("L2", "L3") and calibration_status != "calibrated_L2":
         holds.append("uncalibrated_kernel_cannot_support_L2_or_L3")
+    holds.extend(
+        evaluate_forking_paths_holds(
+            primary_audit=forking_paths_audit,
+            external_audit=external_forking_paths_audit,
+            requested_tier=requested_tier,
+        )
+    )
     return holds
 
 
