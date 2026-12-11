@@ -269,6 +269,8 @@ def _classify_table_role(name: str, is_de: bool) -> tuple[str, int]:
         return "summary", 20
     if any(k in low for k in ("dataset_summary", "cohort_summary", "study_summary")):
         return "summary", 25
+    if any(k in low for k in ("tbl_cmp_", "branch_compare")):
+        return "sensitivity", 28
     if any(k in low for k in ("composition_decomposition", "contrast_sensitivity", "sensitivity")):
         return "sensitivity", 30
     if any(k in low for k in ("within_label_detection", "marker_detection", "within_label_sum")):
@@ -1316,7 +1318,7 @@ def _fetch_workflow_rows(
     bt_rows = conn.execute(
         "SELECT kind, payload_json, created_at FROM events "
         "WHERE session_id = ? AND kind IN ('branch_created', 'branch_retired', "
-        "'branch_backtracked', 'epistemic_invalidation') ORDER BY seq ASC",
+        "'branch_backtrack', 'branch_backtracked', 'epistemic_invalidation') ORDER BY seq ASC",
         (session_id,),
     ).fetchall()
     return branch_rows, lineage_rows, dep_rows, trans_rows, bt_rows
@@ -1334,6 +1336,7 @@ def _build_workflow_structures(
     methods: list[dict[str, Any]],
     runs: list[dict[str, Any]],
     inventory: list[dict[str, Any]],
+    dead_ends: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     aims_by_branch: dict[str, list[str]] = {}
     for aim in aims:
@@ -1384,7 +1387,7 @@ def _build_workflow_structures(
         pay = _parse_json_obj(ev["payload_json"])
         kind = str(ev["kind"])
         entry: dict[str, Any] | None = None
-        if kind == "branch_backtracked":
+        if kind in {"branch_backtrack", "branch_backtracked"}:
             src_bid = str(pay.get("source_branch_id") or pay.get("parent_branch_id") or "") or None
             new_bid = str(pay.get("new_branch_id") or pay.get("branch_id") or "")
             entry = {
@@ -1395,6 +1398,11 @@ def _build_workflow_structures(
                 "title": str(pay.get("title") or "Branch backtrack"),
                 "reason": str(pay.get("reason") or "Backtracked investigation path"),
                 "from_run_id": str(pay["from_run_id"]) if pay.get("from_run_id") else None,
+                "backtrack_trigger": (
+                    str(pay["backtrack_trigger"]) if pay.get("backtrack_trigger") else None
+                ),
+                "failed_run_id": str(pay["failed_run_id"]) if pay.get("failed_run_id") else None,
+                "defect_code": str(pay["defect_code"]) if pay.get("defect_code") else None,
                 "created_at": str(ev["created_at"]),
             }
         elif kind == "branch_retired" and pay.get("superseded_by_branch_id"):
@@ -1436,7 +1444,7 @@ def _build_workflow_structures(
         if entry is not None:
             pair = (entry.get("source_branch_id"), str(entry.get("new_branch_id") or ""))
             if pair in seen_bt_pairs:
-                if kind in {"branch_backtracked", "branch_retired"}:
+                if kind in {"branch_backtrack", "branch_backtracked", "branch_retired"}:
                     prev_entry = backtracks[seen_bt_pairs[pair]]
                     if entry.get("from_run_id") is None and prev_entry.get("from_run_id"):
                         entry["from_run_id"] = prev_entry["from_run_id"]
@@ -1509,6 +1517,7 @@ def _build_workflow_structures(
         "dependency_edges": dependency_edges,
         "transitions": transitions,
         "backtracks": backtracks,
+        "dead_ends": dead_ends,
     }
     return branches, workflow_graph
 
@@ -1679,6 +1688,8 @@ def build_session_report(
     methods, runs, primary_runs, execution_diagnostics = _process_plans_and_runs(
         plan_rows, run_rows, outputs_by_run, session_id
     )
+    forking_paths_audit = ops.audit_forking_paths(session_id)
+    dead_ends = ops.project_dead_ends(session_id)
     branches, workflow_graph = _build_workflow_structures(
         session_id=session_id,
         branch_rows=branch_rows,
@@ -1690,6 +1701,7 @@ def build_session_report(
         methods=methods,
         runs=runs,
         inventory=inventory,
+        dead_ends=dead_ends,
     )
 
     stopping = evaluate_stopping(ledger, session_id=session_id)
@@ -1751,6 +1763,7 @@ def build_session_report(
         "verification_checks": verification_checks,
         "branches": branches,
         "workflow_graph": workflow_graph,
+        "forking_paths_audit": forking_paths_audit,
         "kpis": {
             "outcome": outcome,
             "evidence_tier": best_tier,
@@ -2318,6 +2331,25 @@ def _render_methods_markdown(report: Mapping[str, Any]) -> str:
                 f"`{m.get('kernel_id')}` (`{m.get('execution_lane')}`, "
                 f"`plan_sha256={str(m.get('plan_sha256') or '')[:16]}`)"
             )
+        lines.append("")
+    fp_audit = report.get("forking_paths_audit")
+    if isinstance(fp_audit, Mapping) and fp_audit:
+        lines.extend(
+            [
+                "## Forking-Paths Audit",
+                (
+                    f"- Total runs: `{fp_audit.get('total_runs', 0)}` "
+                    f"(completed: `{fp_audit.get('completed_runs', 0)}`, "
+                    f"outcome-revealing: `{fp_audit.get('outcome_revealing_runs', 0)}`)"
+                ),
+                f"- Any L1 cap active: `{bool(fp_audit.get('any_l1_cap_active', False))}`",
+            ]
+        )
+        flagged = fp_audit.get("flagged_confirmatory_run_ids") or []
+        if flagged:
+            lines.append(f"- L1-capped confirmatory runs: `{', '.join(str(x) for x in flagged)}`")
+        if fp_audit.get("disclosure"):
+            lines.append(f"- Disclosure: {fp_audit['disclosure']}")
         lines.append("")
     custody = (report.get("references") or {}).get("custody") or {}
     head_sha = custody.get("ledger_head_sha256", "")

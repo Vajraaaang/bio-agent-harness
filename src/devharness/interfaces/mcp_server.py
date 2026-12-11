@@ -37,7 +37,6 @@ from devharness.custody.canonical import (
 )
 from devharness.custody.epistemic import (
     add_dependency_edge,
-    backtrack_branch,
     evaluate_stopping,
     fork_branch,
     retire_branch_with_invalidation,
@@ -169,17 +168,30 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
     ),
     _tool(
         "session_state",
-        "Read branches, artifacts, lineage, aims, plans, runs, reviews, and stopping state.",
+        (
+            "Read branches, artifacts, lineage, aims, plans, runs, reviews, "
+            "audits, dead ends, and stopping."
+        ),
         {"session_id": {"type": "string"}},
         ["session_id"],
         read_only=True,
     ),
     _tool(
         "branch_manage",
-        "Create, backtrack, retire, or list analysis branches with DAG custody.",
+        "Create, backtrack, retire, list, compare, or recommend checkpoints on branches.",
         {
             "session_id": {"type": "string"},
-            "action": {"type": "string", "enum": ["create", "backtrack", "retire", "list"]},
+            "action": {
+                "type": "string",
+                "enum": [
+                    "create",
+                    "backtrack",
+                    "retire",
+                    "list",
+                    "compare",
+                    "recommend_checkpoint",
+                ],
+            },
             "branch_id": {"type": "string"},
             "parent_branch_id": {"type": "string"},
             "title": {"type": "string"},
@@ -188,6 +200,23 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
             "from_artifact_ids": {"type": "array", "items": {"type": "string"}},
             "retire_source": {"type": "boolean"},
             "invalidate_aim_ids": {"type": "array", "items": {"type": "string"}},
+            "run_ids": {"type": "array", "items": {"type": "string"}},
+            "compare_branch_ids": {"type": "array", "items": {"type": "string"}},
+            "top_k": {"type": "integer", "minimum": 1},
+            "backtrack_trigger": {
+                "type": "string",
+                "enum": [
+                    "probe_failure",
+                    "design_confounded",
+                    "count1_tainted",
+                    "sensitivity_instability",
+                    "runtime_error",
+                    "hypothesis_pivot",
+                ],
+            },
+            "failed_run_id": {"type": "string"},
+            "defect_code": {"type": "string"},
+            "tainted_artifact_id": {"type": "string"},
         },
         ["session_id", "action"],
     ),
@@ -258,6 +287,8 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
             "operator_acknowledged_l1": {"type": "boolean"},
             "parameters": {"type": "object"},
             "wait_sec": {"type": "number"},
+            "use_cache": {"type": "boolean"},
+            "force_retry_reason": {"type": "string"},
         },
         ["session_id", "kernel_id", "parameters"],
     ),
@@ -368,7 +399,7 @@ TOOLS: tuple[mcp_types.Tool, ...] = (
     ),
     _tool(
         "critic_review",
-        "Run falsification probes, claim scope checks, and optional L3 external corroboration.",
+        "Run falsification probes, forking-paths audit, scope checks, and L3 corroboration.",
         {
             "session_id": {"type": "string"},
             "aim_id": {"type": "string"},
@@ -762,6 +793,8 @@ class DevHarnessMcpController:
         lineage = self.ledger.list_artifact_lineage(sid)
         edges = self.ledger.list_dependency_edges(sid)
         stop = evaluate_stopping(self.ledger, session_id=sid)
+        fp_audit = self.ops.audit_forking_paths(sid)
+        dead_ends = self.ops.project_dead_ends(sid)
         return list(
             self._ok(
                 sid,
@@ -776,10 +809,106 @@ class DevHarnessMcpController:
                     "plans": plans,
                     "runs": runs,
                     "reviews": reviews,
+                    "forking_paths_audit": fp_audit,
+                    "dead_ends": dead_ends,
                     "stopping": stop,
                 },
             )
         )
+
+    def _branch_create(
+        self, sid: str, args: dict[str, Any]
+    ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
+        bid = str(args.get("branch_id") or "").strip()
+        if not bid:
+            raise ValueError("branch_manage(action='create') requires 'branch_id'")
+        parent_bid = str(args.get("parent_branch_id") or f"{sid}:main")
+        res = fork_branch(
+            self.ledger,
+            self.dag,
+            session_id=sid,
+            branch_id=bid,
+            title=str(args.get("title") or bid),
+            parent_branch_id=parent_bid,
+            from_run_id=(str(args["from_run_id"]) if args.get("from_run_id") else None),
+            from_artifact_ids=tuple(str(x) for x in (args.get("from_artifact_ids") or ())),
+            reason=str(args.get("reason") or ""),
+        )
+        return list(self._ok(sid, "branch_manage_create", res))
+
+    def _branch_retire(
+        self, sid: str, args: dict[str, Any]
+    ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
+        bid = str(args.get("branch_id") or "").strip()
+        if not bid:
+            raise ValueError("branch_manage(action='retire') requires 'branch_id'")
+        res = retire_branch_with_invalidation(
+            self.ledger,
+            self.dag,
+            session_id=sid,
+            branch_id=bid,
+            reason=str(args.get("reason") or "Branch retired"),
+            invalidate_aim_ids=tuple(str(x) for x in (args.get("invalidate_aim_ids") or ())),
+        )
+        return list(self._ok(sid, "branch_manage_retire", res))
+
+    def _branch_backtrack(
+        self, sid: str, args: dict[str, Any]
+    ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
+        bid = str(args.get("branch_id") or "").strip()
+        if not bid:
+            raise ValueError("branch_manage(action='backtrack') requires new 'branch_id'")
+        reason = str(args.get("reason") or "").strip()
+        if not reason:
+            raise ValueError("branch_manage(action='backtrack') requires non-empty 'reason'")
+        src_bid = str(args.get("parent_branch_id") or f"{sid}:main")
+        res = self.ops.backtrack_branch(
+            session_id=sid,
+            source_branch_id=src_bid,
+            new_branch_id=bid,
+            title=str(args.get("title") or bid),
+            reason=reason,
+            from_run_id=str(args["from_run_id"]) if args.get("from_run_id") else None,
+            from_artifact_ids=tuple(str(x) for x in (args.get("from_artifact_ids") or ())),
+            retire_source=bool(args.get("retire_source", True)),
+            invalidate_aim_ids=tuple(str(x) for x in (args.get("invalidate_aim_ids") or ())),
+            backtrack_trigger=args.get("backtrack_trigger"),
+            failed_run_id=str(args["failed_run_id"]) if args.get("failed_run_id") else None,
+            defect_code=str(args["defect_code"]) if args.get("defect_code") else None,
+        )
+        return list(self._ok(sid, "branch_manage_backtrack", res))
+
+    def _branch_compare(
+        self, sid: str, args: dict[str, Any]
+    ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
+        run_ids = [str(x) for x in args["run_ids"]] if args.get("run_ids") is not None else None
+        cmp_bids = (
+            [str(x) for x in args["compare_branch_ids"]]
+            if args.get("compare_branch_ids") is not None
+            else None
+        )
+        top_k = int(args["top_k"]) if args.get("top_k") is not None else None
+        res = self.ops.compare_branches(
+            session_id=sid,
+            run_ids=run_ids,
+            compare_branch_ids=cmp_bids,
+            top_k=top_k,
+        )
+        return list(self._ok(sid, "branch_manage_compare", res))
+
+    def _branch_recommend_checkpoint(
+        self, sid: str, args: dict[str, Any]
+    ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
+        res = self.ops.recommend_backtrack_checkpoint(
+            session_id=sid,
+            branch_id=str(args["branch_id"]) if args.get("branch_id") else None,
+            failed_run_id=str(args["failed_run_id"]) if args.get("failed_run_id") else None,
+            tainted_artifact_id=(
+                str(args["tainted_artifact_id"]) if args.get("tainted_artifact_id") else None
+            ),
+            backtrack_trigger=args.get("backtrack_trigger"),
+        )
+        return list(self._ok(sid, "branch_manage_recommend_checkpoint", res))
 
     def _tool_branch_manage(
         self, args: dict[str, Any]
@@ -788,59 +917,17 @@ class DevHarnessMcpController:
         action = str(args["action"])
         if action == "list":
             return list(self._ok(sid, "branch_list", {"branches": self.ledger.list_branches(sid)}))
-        if action == "create":
-            bid = str(args.get("branch_id") or "").strip()
-            if not bid:
-                raise ValueError("branch_manage(action='create') requires 'branch_id'")
-            parent_bid = str(args.get("parent_branch_id") or f"{sid}:main")
-            res = fork_branch(
-                self.ledger,
-                self.dag,
-                session_id=sid,
-                branch_id=bid,
-                title=str(args.get("title") or bid),
-                parent_branch_id=parent_bid,
-                from_run_id=(str(args["from_run_id"]) if args.get("from_run_id") else None),
-                from_artifact_ids=tuple(str(x) for x in (args.get("from_artifact_ids") or ())),
-                reason=str(args.get("reason") or ""),
-            )
-            return list(self._ok(sid, "branch_manage_create", res))
-        if action == "retire":
-            bid = str(args.get("branch_id") or "").strip()
-            if not bid:
-                raise ValueError("branch_manage(action='retire') requires 'branch_id'")
-            res = retire_branch_with_invalidation(
-                self.ledger,
-                self.dag,
-                session_id=sid,
-                branch_id=bid,
-                reason=str(args.get("reason") or "Branch retired"),
-                invalidate_aim_ids=tuple(str(x) for x in (args.get("invalidate_aim_ids") or ())),
-            )
-            return list(self._ok(sid, "branch_manage_retire", res))
-        if action == "backtrack":
-            bid = str(args.get("branch_id") or "").strip()
-            if not bid:
-                raise ValueError("branch_manage(action='backtrack') requires new 'branch_id'")
-            reason = str(args.get("reason") or "").strip()
-            if not reason:
-                raise ValueError("branch_manage(action='backtrack') requires non-empty 'reason'")
-            src_bid = str(args.get("parent_branch_id") or f"{sid}:main")
-            res = backtrack_branch(
-                self.ledger,
-                self.dag,
-                session_id=sid,
-                source_branch_id=src_bid,
-                new_branch_id=bid,
-                title=str(args.get("title") or bid),
-                reason=reason,
-                from_run_id=str(args["from_run_id"]) if args.get("from_run_id") else None,
-                from_artifact_ids=tuple(str(x) for x in (args.get("from_artifact_ids") or ())),
-                retire_source=bool(args.get("retire_source", True)),
-                invalidate_aim_ids=tuple(str(x) for x in (args.get("invalidate_aim_ids") or ())),
-            )
-            return list(self._ok(sid, "branch_manage_backtrack", res))
-        raise ValueError(f"Unsupported branch_manage action: {action!r}")
+        dispatch = {
+            "create": self._branch_create,
+            "retire": self._branch_retire,
+            "backtrack": self._branch_backtrack,
+            "compare": self._branch_compare,
+            "recommend_checkpoint": self._branch_recommend_checkpoint,
+        }
+        fn = dispatch.get(action)
+        if fn is None:
+            raise ValueError(f"Unsupported branch_manage action: {action!r}")
+        return fn(sid, args)
 
     def _tool_run_receipt(
         self, args: dict[str, Any]
@@ -1136,6 +1223,11 @@ class DevHarnessMcpController:
         purpose: Literal["exploratory", "confirmatory", "benchmark"] = args.get(
             "purpose", "confirmatory"
         )
+        use_cache = bool(args.get("use_cache", False))
+        if use_cache and purpose == "confirmatory":
+            raise PermissionError("use_cache=True is forbidden for confirmatory execution")
+        raw_retry = args.get("force_retry_reason")
+        force_retry_reason = str(raw_retry) if raw_retry is not None else None
         req = ExecutionRequest(
             session_id=sid,
             branch_id=str(args.get("branch_id") or f"{sid}:main"),
@@ -1149,6 +1241,8 @@ class DevHarnessMcpController:
             design_regime=str(args.get("design_regime", "two_arm_independent_counts")),
             operator_acknowledged_l1=bool(args.get("operator_acknowledged_l1", False)),
             parameters=dict(args["parameters"]),
+            use_cache=use_cache,
+            force_retry_reason=force_retry_reason,
         )
         job = self.supervisor.submit(req, wait_sec=wait_sec)
         res = job.result
@@ -1172,6 +1266,8 @@ class DevHarnessMcpController:
                     "plan_id": res.plan_id,
                     "calibration_status": res.calibration_status,
                     "evidence_tier": res.evidence_tier,
+                    "cache_hit": res.cache_hit,
+                    "cache_source_run_id": res.cache_source_run_id,
                     "payload": self._scrub_value(res.payload),
                     "error": self._scrub_value(res.error),
                 }

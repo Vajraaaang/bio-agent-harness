@@ -24,8 +24,33 @@ import pyarrow.parquet as pq
 import scipy.sparse as sp
 from scipy import stats as sp_stats
 
-from devharness.bio.critic import ClaimType, corroborate_external_cohort, validate_claim_scope
+from devharness.bio.branch_compare import (
+    DEFAULT_TOP_K,
+    BranchComparisonInput,
+    BranchRunCandidate,
+    select_comparable_branch_runs,
+    summarize_branch_probes,
+)
+from devharness.bio.branch_compare import compare_branches as bio_compare_branches
+from devharness.bio.critic import (
+    ClaimType,
+    corroborate_external_cohort,
+    evaluate_forking_paths_holds,
+    validate_claim_scope,
+)
 from devharness.bio.design import check_answerability, extract_biological_units
+from devharness.bio.forking_paths import (
+    ArtifactNode,
+    BranchSummary,
+    EpistemicTransitionSummary,
+    ForkingPathsAudit,
+    ForkingPathsInput,
+    LineageEdge,
+    PlanSummary,
+    RunAuditRecord,
+    audit_run_forking_paths,
+    summarize_session_forking_paths,
+)
 from devharness.bio.kernels.bulk_de import run_bulk_de
 from devharness.bio.kernels.countsplit import run_nb_countsplit
 from devharness.bio.kernels.dataset_transform import run_dataset_transform
@@ -62,9 +87,17 @@ from devharness.custody.canonical import (
 )
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.epistemic import (
+    BacktrackTrigger,
     add_dependency_edge,
     calibrated_abstention,
     transition_aim,
+)
+from devharness.custody.epistemic import backtrack_branch as custody_backtrack_branch
+from devharness.custody.failure_memory import (
+    project_dead_ends as custody_project_dead_ends,
+)
+from devharness.custody.failure_memory import (
+    recommend_checkpoint as custody_recommend_checkpoint,
 )
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.trust import (
@@ -2840,7 +2873,7 @@ class WorkspaceKernelService:
         primary_run_id: str,
         primary_table_id: str,
         external_table_id: str,
-    ) -> tuple[bool, str | None, str | None]:
+    ) -> tuple[bool, str | None, str | None, str | None]:
         """Require independent confirmatory calibrated_L2 cohort provenance for L3."""
         with self.ledger.transaction() as conn:
             ext_art = conn.execute(
@@ -2849,9 +2882,9 @@ class WorkspaceKernelService:
                 (external_table_id, session_id),
             ).fetchone()
             if ext_art is None:
-                return False, "L3_external_cohort_must_be_registered_artifact", None
+                return False, "L3_external_cohort_must_be_registered_artifact", None, None
             if str(ext_art["measurement_class"]) == "metadata_only":
-                return False, "L3_external_cohort_cannot_be_metadata_only", None
+                return False, "L3_external_cohort_cannot_be_metadata_only", None, None
             lineage_same = conn.execute(
                 "SELECT 1 FROM artifact_lineage "
                 "WHERE (parent_artifact_id = ? AND child_artifact_id = ?) "
@@ -2859,7 +2892,7 @@ class WorkspaceKernelService:
                 (primary_table_id, external_table_id, external_table_id, primary_table_id),
             ).fetchone()
             if lineage_same is not None:
-                return False, "L3_external_cohort_must_be_distinct_from_primary", None
+                return False, "L3_external_cohort_must_be_distinct_from_primary", None, None
             prim_art = conn.execute(
                 "SELECT metadata_json FROM artifacts WHERE artifact_id = ? AND session_id = ?",
                 (primary_table_id, session_id),
@@ -2875,7 +2908,7 @@ class WorkspaceKernelService:
             )
             prim_meta = prim_meta_raw if isinstance(prim_meta_raw, dict) else {}
             if ext_meta.get("run_id") == primary_run_id:
-                return False, "L3_external_cohort_must_be_distinct_from_primary", None
+                return False, "L3_external_cohort_must_be_distinct_from_primary", None, None
             prim_row = conn.execute(
                 "SELECT r.receipt_json, r.receipt_sha256, p.plan_json "
                 "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
@@ -2922,14 +2955,14 @@ class WorkspaceKernelService:
                 if not isinstance(rec, dict) or rec.get("table_id") != external_table_id:
                     continue
                 if str(er["run_branch_status"]) != "active":
-                    return False, "L3_external_cohort_from_retired_branch", None
+                    return False, "L3_external_cohort_from_retired_branch", None, None
                 if visible_runs is not None and str(er["run_id"]) not in visible_runs:
-                    return False, "L3_external_cohort_not_visible_on_aim_branch", None
+                    return False, "L3_external_cohort_not_visible_on_aim_branch", None, None
                 if aim_branch_id is not None and not self.ledger.is_artifact_visible_on_branch(
                     session_id, aim_branch_id, external_table_id, conn=conn
                 ):
-                    return False, "L3_external_cohort_not_visible_on_aim_branch", None
-                return self._validate_external_l3_candidate(
+                    return False, "L3_external_cohort_not_visible_on_aim_branch", None, None
+                ok_cand, err_cand, rec_tsha = self._validate_external_l3_candidate(
                     conn,
                     er=er,
                     rec=rec,
@@ -2939,7 +2972,8 @@ class WorkspaceKernelService:
                     prim_fps=prim_fps,
                     ext_meta=ext_meta,
                 )
-        return False, "L3_external_cohort_requires_independent_completed_run", None
+                return ok_cand, err_cand, rec_tsha, (str(er["run_id"]) if ok_cand else None)
+        return False, "L3_external_cohort_requires_independent_completed_run", None, None
 
     def _load_critic_table_rows(
         self, path: Path, *, claim_type: ClaimType
@@ -2957,6 +2991,70 @@ class WorkspaceKernelService:
             rows = df.dropna(subset=["effect", "q_value"]).to_dict(orient="records")
             return rows, self._has_non_finite_stats(rows)
         return df.to_dict(orient="records"), False
+
+    def _evaluate_l3_corroboration(
+        self,
+        *,
+        session_id: str,
+        aim_branch_id: str,
+        run_id: str,
+        claim_type: ClaimType,
+        prim_path: Path | None,
+        eff_tid: str | None,
+        external_table_id: str | None,
+        primary_rows: list[dict[str, Any]],
+        primary_nonfinite: bool,
+        fp_input: ForkingPathsInput,
+        holds: list[str],
+    ) -> tuple[dict[str, Any] | None, ForkingPathsAudit | None]:
+        if not external_table_id or not primary_rows or prim_path is None or eff_tid is None:
+            holds.append("L3_requires_external_cohort_table")
+            return None, None
+        prov_ok, prov_reason, ext_rec_sha, ext_run_id = self._external_l3_provenance_valid(
+            session_id=session_id,
+            aim_branch_id=aim_branch_id,
+            primary_run_id=run_id,
+            primary_table_id=eff_tid,
+            external_table_id=external_table_id,
+        )
+        external_fp_audit: ForkingPathsAudit | None = None
+        if ext_run_id is not None:
+            external_fp_audit = audit_run_forking_paths(fp_input, target_run_id=ext_run_id)
+            holds.extend(
+                evaluate_forking_paths_holds(
+                    primary_audit=None,
+                    external_audit=external_fp_audit,
+                    requested_tier="L3",
+                )
+            )
+        if not prov_ok and prov_reason is not None:
+            holds.append(prov_reason)
+            return None, external_fp_audit
+        ext_path = self.resolve_table(external_table_id, session_id=session_id)
+        if not ext_rec_sha or sha256_file(ext_path) != ext_rec_sha:
+            raise PermissionError("External table digest disagrees with run receipt table_sha256")
+        ext_rows, ext_nonfinite = self._load_critic_table_rows(ext_path, claim_type=claim_type)
+        if primary_nonfinite or ext_nonfinite:
+            holds.append("L3_corroboration_failed:non_finite_or_invalid_stats")
+            return None, external_fp_audit
+        if self._is_external_clone(
+            external_table_id=external_table_id,
+            eff_tid=eff_tid,
+            ext_path=ext_path,
+            prim_path=prim_path,
+            primary_rows=primary_rows,
+            ext_rows=ext_rows,
+        ):
+            holds.append("L3_external_cohort_must_be_distinct_from_primary")
+            return None, external_fp_audit
+        corrob = corroborate_external_cohort(
+            primary_rows=primary_rows,
+            external_rows=ext_rows,
+            claim_type=claim_type,
+        )
+        if not corrob["corroborated"]:
+            holds.append(f"L3_corroboration_failed:{corrob.get('reason', 'discordant')}")
+        return corrob, external_fp_audit
 
     def run_critic_review(
         self,
@@ -2984,11 +3082,14 @@ class WorkspaceKernelService:
             run_id=run_id,
             table_id=table_id,
         )
+        fp_input = self._load_forking_paths_input(session_id)
+        primary_fp_audit = audit_run_forking_paths(fp_input, target_run_id=run_id)
         holds = validate_claim_scope(
             claim_type=claim_type,
             design_kind=design_kind,
             calibration_status=cal_status,
             requested_tier=requested_tier,
+            forking_paths_audit=primary_fp_audit,
         )
         if requested_tier in ("L2", "L3") and plan_purpose != "confirmatory":
             holds.append("confirmatory_plan_required_for_L2_L3")
@@ -3018,62 +3119,37 @@ class WorkspaceKernelService:
         holds.extend(probe_holds)
 
         corrob: dict[str, Any] | None = None
+        external_fp_audit: ForkingPathsAudit | None = None
         if requested_tier == "L3":
-            if not external_table_id or not primary_rows or prim_path is None or eff_tid is None:
-                holds.append("L3_requires_external_cohort_table")
-            else:
-                prov_ok, prov_reason, ext_rec_sha = self._external_l3_provenance_valid(
-                    session_id=session_id,
-                    aim_branch_id=aim_branch_id,
-                    primary_run_id=run_id,
-                    primary_table_id=eff_tid,
-                    external_table_id=external_table_id,
-                )
-                if not prov_ok and prov_reason is not None:
-                    holds.append(prov_reason)
-                else:
-                    ext_path = self.resolve_table(external_table_id, session_id=session_id)
-                    if not ext_rec_sha or sha256_file(ext_path) != ext_rec_sha:
-                        raise PermissionError(
-                            "External table digest disagrees with run receipt table_sha256"
-                        )
-                    ext_rows, ext_nonfinite = self._load_critic_table_rows(
-                        ext_path, claim_type=claim_type
-                    )
-                    if primary_nonfinite or ext_nonfinite:
-                        holds.append("L3_corroboration_failed:non_finite_or_invalid_stats")
-                    elif self._is_external_clone(
-                        external_table_id=external_table_id,
-                        eff_tid=eff_tid,
-                        ext_path=ext_path,
-                        prim_path=prim_path,
-                        primary_rows=primary_rows,
-                        ext_rows=ext_rows,
-                    ):
-                        holds.append("L3_external_cohort_must_be_distinct_from_primary")
-                    else:
-                        corrob = corroborate_external_cohort(
-                            primary_rows=primary_rows,
-                            external_rows=ext_rows,
-                            claim_type=claim_type,
-                        )
-                        if not corrob["corroborated"]:
-                            holds.append(
-                                f"L3_corroboration_failed:{corrob.get('reason', 'discordant')}"
-                            )
+            corrob, external_fp_audit = self._evaluate_l3_corroboration(
+                session_id=session_id,
+                aim_branch_id=aim_branch_id,
+                run_id=run_id,
+                claim_type=claim_type,
+                prim_path=prim_path,
+                eff_tid=eff_tid,
+                external_table_id=external_table_id,
+                primary_rows=primary_rows,
+                primary_nonfinite=primary_nonfinite,
+                fp_input=fp_input,
+                holds=holds,
+            )
 
         verdict = "VETO" if holds else "PASS"
         tier_granted = "none" if holds else requested_tier
         review_id = f"rev-{uuid.uuid4().hex[:14]}"
-        report = {
+        report: dict[str, Any] = {
             "review_id": review_id,
             "verdict": verdict,
             "claim_tier": tier_granted,
             "holds": sorted(set(holds)),
             "probes": probes,
             "corroboration": corrob,
+            "forking_paths_audit": primary_fp_audit.to_report_dict(),
             "clinical_release_allowed": False,
         }
+        if external_fp_audit is not None:
+            report["external_forking_paths_audit"] = external_fp_audit.to_report_dict()
         report_sha = sha256_json(report)
         with self.ledger.transaction() as conn:
             conn.execute(
@@ -3141,3 +3217,631 @@ class WorkspaceKernelService:
                         edge_use="claim",
                     )
         return report
+
+    @staticmethod
+    def _safe_dict_json(raw: Any) -> dict[str, Any]:
+        if not raw:
+            return {}
+        parsed = parse_strict_json(str(raw))
+        return parsed if isinstance(parsed, dict) else {}
+
+    @staticmethod
+    def _str_tuple_field(mapping: dict[str, Any], key: str) -> tuple[str, ...]:
+        raw = mapping.get(key)
+        if not isinstance(raw, list):
+            return ()
+        return tuple(str(x) for x in raw if str(x))
+
+    def _safe_plan_input_file_shas(
+        self, plan_obj: dict[str, Any], *, session_id: str
+    ) -> tuple[str, ...]:
+        params = plan_obj.get("parameters")
+        if not isinstance(params, dict):
+            return ()
+        out: list[str] = []
+        for key in ("expression", "h5ad", "spatial_h5ad", "adata", "counts", "input", "metadata"):
+            val = params.get(key)
+            if not isinstance(val, str) or not val.strip():
+                continue
+            try:
+                p = self.resolve_ws_path(val, allow_managed_inputs=True, session_id=session_id)
+                if p.is_file():
+                    out.append(sha256_file(p))
+                elif p.is_dir():
+                    out.append(_dir_tree_sha256(p))
+            except Exception:
+                continue
+        return tuple(dict.fromkeys(out))
+
+    @staticmethod
+    def _collect_event_maps(
+        ev_rows: Sequence[Any],
+    ) -> tuple[
+        dict[str, tuple[str | None, int | None]],
+        dict[str, int],
+        dict[str, int],
+        dict[str, int],
+        list[EpistemicTransitionSummary],
+    ]:
+        branch_forks: dict[str, tuple[str | None, int | None]] = {}
+        branch_retired: dict[str, int] = {}
+        plan_frozen_seqs: dict[str, int] = {}
+        run_seqs: dict[str, int] = {}
+        transitions: list[EpistemicTransitionSummary] = []
+        for ev in ev_rows:
+            seq = int(ev["seq"])
+            kind = str(ev["kind"])
+            pay = WorkspaceKernelService._safe_dict_json(ev["payload_json"])
+            if kind == "branch_created":
+                bid = str(pay.get("branch_id") or "")
+                fork_rid = pay.get("fork_from_run_id") or pay.get("from_run_id")
+                if bid:
+                    branch_forks[bid] = (str(fork_rid) if fork_rid else None, seq)
+            elif kind == "branch_retired":
+                bid = str(pay.get("branch_id") or "")
+                if bid:
+                    branch_retired[bid] = seq
+            elif kind == "plan_frozen":
+                pid = str(pay.get("plan_id") or "")
+                if pid:
+                    plan_frozen_seqs[pid] = seq
+            elif kind in ("run_completed", "run_failed", "run_abstained", "run_cancelled"):
+                rid = str(pay.get("run_id") or "")
+                if rid:
+                    run_seqs[rid] = seq
+            elif kind == "run_started":
+                rid = str(pay.get("run_id") or "")
+                if rid and rid not in run_seqs:
+                    run_seqs[rid] = seq
+            elif kind == "epistemic_transition":
+                aim_id = str(pay.get("aim_id") or "")
+                if aim_id:
+                    transitions.append(
+                        EpistemicTransitionSummary(
+                            aim_id=aim_id,
+                            from_state=str(pay.get("from_state") or ""),
+                            to_state=str(pay.get("to_state") or ""),
+                            plan_id=str(pay["plan_id"]) if pay.get("plan_id") else None,
+                            run_id=str(pay["run_id"]) if pay.get("run_id") else None,
+                            event_seq=seq,
+                        )
+                    )
+        return branch_forks, branch_retired, plan_frozen_seqs, run_seqs, transitions
+
+    def _build_audit_run_record(
+        self,
+        row: Any,
+        *,
+        session_id: str,
+        run_seqs: dict[str, int],
+        edge_inputs: dict[str, list[str]],
+        edge_outputs: dict[str, list[str]],
+    ) -> RunAuditRecord:
+        rid = str(row["run_id"])
+        rec = self._safe_dict_json(row["receipt_json"])
+        plan_obj = self._safe_dict_json(row["plan_json"])
+        in_aids = list(edge_inputs.get(rid, ()))
+        for aid in self._str_tuple_field(rec, "input_artifact_ids"):
+            if aid not in in_aids:
+                in_aids.append(aid)
+        out_aids = list(edge_outputs.get(rid, ()))
+        for k in (
+            "table_id",
+            "lodo_table_id",
+            "summary_table_id",
+            "rank_sensitivity_table_id",
+            "transformed_dataset_id",
+            "transform_summary_table_id",
+            "pseudobulk_counts_id",
+            "pseudobulk_metadata_id",
+            "cell_counts_table_id",
+            "fold_1_table_id",
+            "fold_2_table_id",
+        ):
+            val = rec.get(k)
+            if isinstance(val, str) and val and val not in out_aids:
+                out_aids.append(val)
+        harvested = rec.get("harvested_outputs")
+        if isinstance(harvested, list):
+            for item in harvested:
+                if isinstance(item, dict) and item.get("artifact_id"):
+                    haid = str(item["artifact_id"])
+                    if haid not in out_aids:
+                        out_aids.append(haid)
+        file_shas = self._safe_plan_input_file_shas(plan_obj, session_id=session_id)
+        aim_val = rec.get("aim_id") or row["aim_id"]
+        return RunAuditRecord(
+            run_id=rid,
+            plan_id=str(row["plan_id"]),
+            branch_id=str(row["branch_id"]),
+            aim_id=str(aim_val) if aim_val else None,
+            kernel_id=str(row["kernel_id"]),
+            execution_lane=row["execution_lane"],
+            purpose=row["purpose"],
+            status=row["status"],
+            evidence_tier=row["evidence_tier"],
+            event_seq=run_seqs.get(rid),
+            created_at=str(row["created_at"]),
+            input_artifact_ids=tuple(in_aids),
+            output_artifact_ids=tuple(out_aids),
+            input_file_sha256s=file_shas,
+            input_matrix_sha256=(
+                str(rec["input_matrix_sha256"]) if rec.get("input_matrix_sha256") else None
+            ),
+            input_matrix_values_sha256=(
+                str(rec["input_matrix_values_sha256"])
+                if rec.get("input_matrix_values_sha256")
+                else None
+            ),
+            input_matrix_centered_sha256=(
+                str(rec["input_matrix_centered_sha256"])
+                if rec.get("input_matrix_centered_sha256")
+                else None
+            ),
+            input_matrix_feature_sketch=self._str_tuple_field(rec, "input_matrix_feature_sketch"),
+            input_matrix_sample_sketch=self._str_tuple_field(rec, "input_matrix_sample_sketch"),
+            biological_unit_hashes=self._str_tuple_field(rec, "biological_unit_hashes"),
+            fold_1_artifact_id=(
+                str(rec["fold_1_table_id"]) if rec.get("fold_1_table_id") else None
+            ),
+            fold_2_artifact_id=(
+                str(rec["fold_2_table_id"]) if rec.get("fold_2_table_id") else None
+            ),
+            fold_1_sha256=(
+                str(rec["fold_1_table_sha256"]) if rec.get("fold_1_table_sha256") else None
+            ),
+            fold_2_sha256=(
+                str(rec["fold_2_table_sha256"]) if rec.get("fold_2_table_sha256") else None
+            ),
+        )
+
+    def _load_forking_paths_input(self, session_id: str) -> ForkingPathsInput:
+        self.validate_identifier(session_id, label="session_id")
+        with self.ledger.transaction() as conn:
+            ev_rows = conn.execute(
+                "SELECT seq, kind, payload_json FROM events WHERE session_id = ? "
+                "AND kind IN ('branch_created', 'branch_retired', 'plan_frozen', "
+                "'run_started', 'run_completed', 'run_failed', 'run_abstained', "
+                "'run_cancelled', 'epistemic_transition') ORDER BY seq ASC",
+                (session_id,),
+            ).fetchall()
+            branch_rows = conn.execute(
+                "SELECT branch_id, parent_branch_id, status FROM branches "
+                "WHERE session_id = ? ORDER BY created_at ASC, branch_id ASC",
+                (session_id,),
+            ).fetchall()
+            plan_rows = conn.execute(
+                "SELECT plan_id, branch_id, aim_id, purpose, execution_lane, kernel_id, "
+                "calibration_status FROM plans WHERE session_id = ? ORDER BY created_at ASC",
+                (session_id,),
+            ).fetchall()
+            art_rows = conn.execute(
+                "SELECT artifact_id, sha256, source_lane, measurement_class, "
+                "count_1_verified, metadata_json FROM artifacts WHERE session_id = ?",
+                (session_id,),
+            ).fetchall()
+            lin_rows = conn.execute(
+                "SELECT l.child_artifact_id, l.parent_artifact_id, l.relation "
+                "FROM artifact_lineage l JOIN artifacts a ON l.child_artifact_id = a.artifact_id "
+                "WHERE a.session_id = ?",
+                (session_id,),
+            ).fetchall()
+            dep_rows = conn.execute(
+                "SELECT source_kind, source_id, target_kind, target_id FROM dependency_edges "
+                "WHERE session_id = ? AND edge_use = 'compute'",
+                (session_id,),
+            ).fetchall()
+            run_rows = conn.execute(
+                "SELECT r.run_id, r.plan_id, r.status, r.evidence_tier, r.receipt_json, "
+                "r.created_at, p.branch_id, p.aim_id, p.purpose, p.execution_lane, "
+                "p.kernel_id, p.plan_json "
+                "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+                "WHERE r.session_id = ? ORDER BY r.created_at ASC, r.rowid ASC",
+                (session_id,),
+            ).fetchall()
+
+        branch_forks, branch_retired, plan_frozen_seqs, run_seqs, transitions = (
+            self._collect_event_maps(ev_rows)
+        )
+        branches = tuple(
+            BranchSummary(
+                branch_id=str(br["branch_id"]),
+                parent_branch_id=(
+                    str(br["parent_branch_id"]) if br["parent_branch_id"] is not None else None
+                ),
+                status=br["status"],
+                fork_from_run_id=branch_forks.get(str(br["branch_id"]), (None, None))[0],
+                created_seq=branch_forks.get(str(br["branch_id"]), (None, None))[1],
+                retired_seq=branch_retired.get(str(br["branch_id"])),
+            )
+            for br in branch_rows
+        )
+        plans = tuple(
+            PlanSummary(
+                plan_id=str(pr["plan_id"]),
+                branch_id=str(pr["branch_id"]),
+                aim_id=str(pr["aim_id"]) if pr["aim_id"] is not None else None,
+                purpose=pr["purpose"],
+                execution_lane=pr["execution_lane"],
+                kernel_id=str(pr["kernel_id"]),
+                calibration_status=pr["calibration_status"],
+                frozen_event_seq=plan_frozen_seqs.get(str(pr["plan_id"])),
+            )
+            for pr in plan_rows
+        )
+        artifacts: list[ArtifactNode] = []
+        for ar in art_rows:
+            meta = self._safe_dict_json(ar["metadata_json"])
+            fold_raw = meta.get("fold") if meta.get("fold") in (1, 2) else meta.get("fold_index")
+            fold_idx: Literal[1, 2] | None = (
+                int(fold_raw)  # type: ignore[assignment]
+                if fold_raw in (1, 2) and not isinstance(fold_raw, bool)
+                else None
+            )
+            op = meta.get("operation") or meta.get("transform_operation")
+            artifacts.append(
+                ArtifactNode(
+                    artifact_id=str(ar["artifact_id"]),
+                    sha256=str(ar["sha256"]),
+                    source_lane=ar["source_lane"],
+                    measurement_class=str(ar["measurement_class"]),
+                    count_1_verified=bool(int(ar["count_1_verified"])),
+                    fold_index=fold_idx,
+                    input_matrix_sha256=(
+                        str(meta["input_matrix_sha256"])
+                        if meta.get("input_matrix_sha256")
+                        else None
+                    ),
+                    input_matrix_values_sha256=(
+                        str(meta["input_matrix_values_sha256"])
+                        if meta.get("input_matrix_values_sha256")
+                        else None
+                    ),
+                    input_matrix_centered_sha256=(
+                        str(meta["input_matrix_centered_sha256"])
+                        if meta.get("input_matrix_centered_sha256")
+                        else None
+                    ),
+                    input_matrix_feature_sketch=self._str_tuple_field(
+                        meta, "input_matrix_feature_sketch"
+                    ),
+                    input_matrix_sample_sketch=self._str_tuple_field(
+                        meta, "input_matrix_sample_sketch"
+                    ),
+                    biological_unit_hashes=self._str_tuple_field(meta, "biological_unit_hashes"),
+                    transform_operation=str(op) if op else None,
+                )
+            )
+        lineage = tuple(
+            LineageEdge(
+                child_artifact_id=str(lr["child_artifact_id"]),
+                parent_artifact_id=str(lr["parent_artifact_id"]),
+                relation=str(lr["relation"]),
+            )
+            for lr in lin_rows
+        )
+        edge_inputs: dict[str, list[str]] = {}
+        edge_outputs: dict[str, list[str]] = {}
+        for dr in dep_rows:
+            if str(dr["source_kind"]) == "artifact" and str(dr["target_kind"]) == "run":
+                edge_inputs.setdefault(str(dr["target_id"]), []).append(str(dr["source_id"]))
+            elif str(dr["source_kind"]) == "run" and str(dr["target_kind"]) == "artifact":
+                edge_outputs.setdefault(str(dr["source_id"]), []).append(str(dr["target_id"]))
+        runs = tuple(
+            self._build_audit_run_record(
+                r,
+                session_id=session_id,
+                run_seqs=run_seqs,
+                edge_inputs=edge_inputs,
+                edge_outputs=edge_outputs,
+            )
+            for r in run_rows
+        )
+        return ForkingPathsInput(
+            session_id=session_id,
+            branches=branches,
+            plans=plans,
+            runs=runs,
+            artifacts=tuple(artifacts),
+            artifact_lineage=lineage,
+            transitions=tuple(transitions),
+        )
+
+    def audit_forking_paths(
+        self,
+        session_id: str,
+        *,
+        target_run_id: str | None = None,
+        target_aim_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Run a read-only G5 forking-paths audit for a run, aim, or session."""
+        fp_input = self._load_forking_paths_input(session_id)
+        if target_run_id is not None:
+            return audit_run_forking_paths(fp_input, target_run_id=target_run_id).to_report_dict()
+        if target_aim_id is not None:
+            matching = [
+                r for r in fp_input.runs if r.aim_id == target_aim_id and r.status == "completed"
+            ]
+            conf_matching = [r for r in matching if r.purpose == "confirmatory"]
+            chosen = (conf_matching or matching)[-1] if (conf_matching or matching) else None
+            if chosen is not None:
+                return audit_run_forking_paths(
+                    fp_input, target_run_id=chosen.run_id
+                ).to_report_dict()
+        return summarize_session_forking_paths(fp_input).to_report_dict()
+
+    def compare_branches(
+        self,
+        *,
+        session_id: str,
+        run_ids: Sequence[str] | None = None,
+        compare_branch_ids: Sequence[str] | None = None,
+        top_k: int | None = None,
+    ) -> dict[str, Any]:
+        """Run G6 deterministic cross-branch comparison and register a derived export table."""
+        self.validate_identifier(session_id, label="session_id")
+        with self.ledger.transaction() as conn:
+            run_rows = conn.execute(
+                "SELECT r.run_id, r.status, r.evidence_tier, r.receipt_json, r.created_at, "
+                "p.branch_id, p.kernel_id, p.purpose, p.calibration_status, "
+                "b.status AS branch_status "
+                "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+                "JOIN branches b ON p.session_id = b.session_id AND p.branch_id = b.branch_id "
+                "WHERE r.session_id = ? ORDER BY r.created_at ASC, r.rowid ASC",
+                (session_id,),
+            ).fetchall()
+            ev_rows = conn.execute(
+                "SELECT seq, kind, payload_json FROM events WHERE session_id = ? "
+                "AND kind IN ('run_completed', 'run_failed', 'run_abstained', 'run_cancelled', "
+                "'run_started') ORDER BY seq ASC",
+                (session_id,),
+            ).fetchall()
+            rev_rows = conn.execute(
+                "SELECT run_id, verdict, report_json FROM critic_reviews "
+                "WHERE session_id = ? AND stale = 0 ORDER BY created_at ASC, rowid ASC",
+                (session_id,),
+            ).fetchall()
+
+        _, _, _, run_seqs, _ = self._collect_event_maps(ev_rows)
+        review_by_run: dict[str, tuple[str, dict[str, Any]]] = {}
+        for rv in rev_rows:
+            rv_rid = rv["run_id"]
+            if rv_rid:
+                review_by_run[str(rv_rid)] = (
+                    str(rv["verdict"]),
+                    self._safe_dict_json(rv["report_json"]),
+                )
+
+        candidates: list[BranchRunCandidate] = []
+        rec_by_run: dict[str, dict[str, Any]] = {}
+        for rr in run_rows:
+            rid = str(rr["run_id"])
+            rec = self._safe_dict_json(rr["receipt_json"])
+            rec_by_run[rid] = rec
+            tid = rec.get("table_id")
+            tsha = rec.get("table_sha256")
+            bio_cnt = rec.get("biological_unit_count")
+            obs_cnt = rec.get("n_rows") or rec.get("n_obs") or rec.get("n_spots")
+            c1 = rec.get("count_1_verified")
+            candidates.append(
+                BranchRunCandidate(
+                    branch_id=str(rr["branch_id"]),
+                    run_id=rid,
+                    branch_status=rr["branch_status"],
+                    kernel_id=str(rr["kernel_id"]),
+                    run_status=rr["status"],
+                    purpose=rr["purpose"],
+                    table_id=str(tid) if isinstance(tid, str) and tid else None,
+                    table_sha256=str(tsha) if isinstance(tsha, str) and tsha else None,
+                    created_at=str(rr["created_at"]),
+                    event_seq=run_seqs.get(rid),
+                    calibration_status=rr["calibration_status"],
+                    evidence_tier=rr["evidence_tier"],
+                    biological_unit_count=int(bio_cnt) if bio_cnt is not None else None,
+                    observation_count=int(obs_cnt) if obs_cnt is not None else None,
+                    measurement_class=(
+                        str(rec["measurement_class"]) if rec.get("measurement_class") else None
+                    ),
+                    model=str(rec["model"]) if rec.get("model") else None,
+                    count_1_verified=c1 if isinstance(c1, bool) else None,
+                )
+            )
+
+        selected = select_comparable_branch_runs(
+            candidates,
+            compare_branch_ids=compare_branch_ids,
+            run_ids=run_ids,
+        )
+        inputs: list[BranchComparisonInput] = []
+        source_table_ids: list[str] = []
+        for cand in selected:
+            assert cand.table_id is not None
+            tpath = self.resolve_table(cand.table_id, session_id=session_id)
+            if cand.table_sha256 and sha256_file(tpath) != cand.table_sha256:
+                raise PermissionError(f"Source table digest mismatch for {cand.table_id!r}")
+            df = read_tabular_file(tpath)
+            source_table_ids.append(cand.table_id)
+            rev_info = review_by_run.get(cand.run_id)
+            verdict = rev_info[0] if rev_info else "not_reviewed"
+            rev_report = rev_info[1] if rev_info else {}
+            raw_holds_val = rev_report.get("holds")
+            raw_holds: list[Any] = raw_holds_val if isinstance(raw_holds_val, list) else []
+            raw_probes = (
+                rev_report.get("probes") if isinstance(rev_report.get("probes"), dict) else None
+            )
+            probes = summarize_branch_probes(
+                raw_probes,
+                critic_verdict=verdict,  # type: ignore[arg-type]
+                critic_holds=tuple(str(h) for h in raw_holds),
+            )
+            inputs.append(
+                BranchComparisonInput(
+                    branch_id=cand.branch_id,
+                    run_id=cand.run_id,
+                    table=df,
+                    branch_status=cand.branch_status,
+                    kernel_id=cand.kernel_id,
+                    purpose=cand.purpose,
+                    table_id=cand.table_id,
+                    table_sha256=cand.table_sha256,
+                    calibration_status=cand.calibration_status,
+                    evidence_tier=cand.evidence_tier,
+                    biological_unit_count=cand.biological_unit_count,
+                    observation_count=cand.observation_count,
+                    measurement_class=cand.measurement_class,
+                    model=cand.model,
+                    count_1_verified=cand.count_1_verified,
+                    probes=probes,
+                    critic_verdict=verdict,  # type: ignore[arg-type]
+                    critic_holds=tuple(str(h) for h in raw_holds),
+                )
+            )
+
+        result = bio_compare_branches(
+            inputs,
+            top_k=top_k if top_k is not None else DEFAULT_TOP_K,
+        )
+        cmp_tid = f"tbl_cmp_{uuid.uuid4().hex[:10]}"
+        out_path = self.outputs_dir / f"{cmp_tid}.parquet"
+        pq.write_table(pa.Table.from_pandas(result.feature_table, preserve_index=False), out_path)
+        parents = tuple((tid, "branch_compare_source") for tid in dict.fromkeys(source_table_ids))
+        summary_dict = result.to_json_dict()
+        cmp_sha = self.register_derived_artifact(
+            artifact_id=cmp_tid,
+            session_id=session_id,
+            path=out_path,
+            fmt="parquet",
+            source_lane="export",
+            measurement_class="derived_result",
+            count_1_verified=False,
+            tainted_noncount=True,
+            parents=parents,
+            metadata={
+                "kind": "branch_comparison",
+                "compared_branch_ids": [c.branch_id for c in selected],
+                "compared_run_ids": [c.run_id for c in selected],
+                "source_table_ids": list(dict.fromkeys(source_table_ids)),
+                "branch_column_map": summary_dict["branch_column_map"],
+                "n_rows": int(len(result.feature_table)),
+            },
+        )
+        obj_sha = self.dag.store_file(out_path)
+        dag_payload: dict[str, Any] = {
+            "session_id": session_id,
+            "table_id": cmp_tid,
+            "table_sha256": cmp_sha,
+            "compared_branch_ids": [c.branch_id for c in selected],
+            "compared_run_ids": [c.run_id for c in selected],
+            "source_table_ids": list(dict.fromkeys(source_table_ids)),
+            "clinical_release_allowed": False,
+        }
+        dag_node_sha = self.dag.record(
+            kind="branch_comparison",
+            payload=dag_payload,
+            object_digests=(obj_sha,),
+        )
+        with self.ledger.transaction() as conn:
+            self.ledger.append_event(
+                conn,
+                session_id=session_id,
+                kind="branch_compared",
+                payload={**dag_payload, "dag_node_sha256": dag_node_sha},
+            )
+        return {
+            "table_id": cmp_tid,
+            "table_path": to_opaque_workspace_path(out_path, self.workspace),
+            "table_sha256": cmp_sha,
+            "dag_node_sha256": dag_node_sha,
+            "compared_branch_ids": [c.branch_id for c in selected],
+            "compared_run_ids": [c.run_id for c in selected],
+            "source_table_ids": list(dict.fromkeys(source_table_ids)),
+            **summary_dict,
+        }
+
+    def recommend_backtrack_checkpoint(
+        self,
+        *,
+        session_id: str,
+        branch_id: str | None = None,
+        failed_run_id: str | None = None,
+        tainted_artifact_id: str | None = None,
+        backtrack_trigger: BacktrackTrigger | None = None,
+        require_count_1: bool | None = None,
+    ) -> dict[str, Any]:
+        """Delegate G8 checkpoint recommendation, inferring branch_id from failed_run_id."""
+        self.validate_identifier(session_id, label="session_id")
+        resolved_branch = branch_id
+        if not resolved_branch:
+            if failed_run_id:
+                with self.ledger.transaction() as conn:
+                    rrow = conn.execute(
+                        "SELECT p.branch_id FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+                        "WHERE r.session_id = ? AND r.run_id = ?",
+                        (session_id, failed_run_id),
+                    ).fetchone()
+                if rrow is None:
+                    raise KeyError(
+                        f"Unknown failed_run_id {failed_run_id!r} in session {session_id!r}"
+                    )
+                resolved_branch = str(rrow["branch_id"])
+            else:
+                resolved_branch = f"{session_id}:main"
+        return custody_recommend_checkpoint(
+            self.ledger,
+            session_id=session_id,
+            branch_id=resolved_branch,
+            failed_run_id=failed_run_id,
+            tainted_artifact_id=tainted_artifact_id,
+            backtrack_trigger=backtrack_trigger,
+            require_count_1=require_count_1,
+        ).model_dump(mode="json")
+
+    def project_dead_ends(
+        self,
+        session_id: str,
+        *,
+        branch_id: str | None = None,
+        limit: int = 200,
+    ) -> dict[str, Any]:
+        """Delegate G8 dead-end memory projection to Layer 0 failure_memory."""
+        self.validate_identifier(session_id, label="session_id")
+        return custody_project_dead_ends(
+            self.ledger,
+            session_id=session_id,
+            branch_id=branch_id,
+            limit=limit,
+        ).model_dump(mode="json")
+
+    def backtrack_branch(
+        self,
+        *,
+        session_id: str,
+        source_branch_id: str,
+        new_branch_id: str,
+        title: str,
+        reason: str,
+        from_run_id: str | None = None,
+        from_artifact_ids: Sequence[str] = (),
+        retire_source: bool = True,
+        invalidate_aim_ids: Sequence[str] = (),
+        backtrack_trigger: BacktrackTrigger | None = None,
+        failed_run_id: str | None = None,
+        defect_code: str | None = None,
+    ) -> dict[str, Any]:
+        """Forward typed G8 backtrack call to Layer 0 epistemic.backtrack_branch."""
+        return custody_backtrack_branch(
+            self.ledger,
+            self.dag,
+            session_id=session_id,
+            source_branch_id=source_branch_id,
+            new_branch_id=new_branch_id,
+            title=title,
+            reason=reason,
+            from_run_id=from_run_id,
+            from_artifact_ids=from_artifact_ids,
+            retire_source=retire_source,
+            invalidate_aim_ids=invalidate_aim_ids,
+            backtrack_trigger=backtrack_trigger,
+            failed_run_id=failed_run_id,
+            defect_code=defect_code,
+        )
