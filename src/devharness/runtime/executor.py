@@ -7,6 +7,8 @@ import hashlib
 import os
 import re
 import shutil
+import sqlite3
+import stat
 import tempfile
 import threading
 import uuid
@@ -30,11 +32,10 @@ from devharness.custody.canonical import (
     canonical_json_bytes,
     canonical_json_str,
     parse_strict_json,
-    sha256_file,
     sha256_json,
     utc_now_iso,
 )
-from devharness.custody.dag import ExecutionDAG
+from devharness.custody.dag import ExecutionDAG, StagedDagRecord
 from devharness.custody.epistemic import add_dependency_edge
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import WorkspacePolicy
@@ -60,9 +61,25 @@ _MANAGED_STATE_NAMES_FOLDED: frozenset[str] = frozenset(
 )
 _GUEST_LAUNCH_SRC = Path(__file__).resolve().parent / "guest_launch.py"
 _CURRENT_SESSION_ID: ContextVar[str] = ContextVar("_CURRENT_SESSION_ID", default="_workspace")
+_CURRENT_BRANCH_ID: ContextVar[str | None] = ContextVar("_CURRENT_BRANCH_ID", default=None)
 _ALLOWED_MANAGED_ARTIFACT_SUBDIRS: frozenset[str] = frozenset({"outputs", "tier2_outputs"})
 _MAX_INSPECT_TABLE_BYTES = 16 * 1024 * 1024
 _MAX_SCHEMA_COLUMNS = 64
+_MAX_HARVEST_BYTES = 64 * 1024 * 1024
+_MAX_HARVEST_FILES = 256
+_MAX_HARVEST_DEPTH = 16
+_ARTIFACT_BINDING_PARAM_KEYS: frozenset[str] = frozenset(
+    {
+        "expression",
+        "expressions",
+        "metadata",
+        "effective_lengths",
+        "table_id",
+        "counts_table",
+        "study_tables",
+        "study_table_ids",
+    }
+)
 _TIER1_OUTPUT_ID_KEYS: tuple[str, ...] = (
     "table_id",
     "lodo_table_id",
@@ -184,6 +201,11 @@ def current_execution_session_id() -> str:
     return _CURRENT_SESSION_ID.get()
 
 
+def current_execution_branch_id() -> str | None:
+    """Return the active execution branch ID inside a Tier 1 worker invocation, if set."""
+    return _CURRENT_BRANCH_ID.get()
+
+
 def _resolve_plan_calibration_status(
     *,
     kernel_id: str,
@@ -274,16 +296,159 @@ class RuntimeExecutor:
         self._tier1_handlers = dict(tier1_handlers or {})
         self._oci_engine_factory = oci_engine_factory or OciEngine.auto_detect
 
-    def _assert_branch_active(self, session_id: str, branch_id: str) -> None:
-        with self.ledger.transaction() as conn:
-            row = conn.execute(
+    def _assert_branch_active(
+        self, session_id: str, branch_id: str, *, conn: sqlite3.Connection | None = None
+    ) -> None:
+        def _check(tx_conn: sqlite3.Connection) -> None:
+            row = tx_conn.execute(
                 "SELECT status FROM branches WHERE session_id = ? AND branch_id = ?",
                 (session_id, branch_id),
             ).fetchone()
-        if row is not None and str(row["status"]) == "retired":
-            raise ValueError(
-                f"Branch {branch_id!r} is retired; switch to or create an active branch"
+            if row is None:
+                raise ValueError(f"Unknown branch {branch_id!r} for session {session_id!r}")
+            if str(row["status"]) != "active":
+                raise ValueError(
+                    f"Branch {branch_id!r} is not active (status={str(row['status'])!r}); "
+                    "switch to or create an active branch"
+                )
+
+        if conn is not None:
+            _check(conn)
+        else:
+            with self.ledger.transaction() as tx_conn:
+                _check(tx_conn)
+
+    @staticmethod
+    def _assert_aim_exists(conn: sqlite3.Connection, session_id: str, aim_id: str | None) -> None:
+        if aim_id is None:
+            return
+        aim_row = conn.execute(
+            "SELECT 1 FROM aims WHERE session_id = ? AND aim_id = ?",
+            (session_id, aim_id),
+        ).fetchone()
+        if aim_row is None:
+            raise ValueError(f"Unknown aim_id for session: {aim_id}")
+
+    def _validate_param_artifact_ref(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        session_id: str,
+        branch_id: str,
+        raw_ref: str,
+    ) -> None:
+        ref = raw_ref.strip()
+        if not ref:
+            return
+        if _SAFE_ARTIFACT_ID_RE.fullmatch(ref):
+            arow = conn.execute(
+                "SELECT 1 FROM artifacts WHERE artifact_id = ?",
+                (ref,),
+            ).fetchone()
+            if arow is not None:
+                if not self.ledger.is_artifact_visible_on_branch(
+                    session_id, branch_id, ref, conn=conn
+                ):
+                    raise PermissionError(
+                        f"Artifact {ref!r} is not visible on branch {branch_id!r} "
+                        f"in session {session_id!r}"
+                    )
+                return
+        if "\x00" in ref:
+            return
+        try:
+            raw_path = Path(ref)
+            candidate = raw_path if raw_path.is_absolute() else (self.workspace / raw_path)
+            resolved = candidate.resolve()
+        except OSError:
+            return
+        if not resolved.is_relative_to(self.workspace):
+            return
+        rel_str = resolved.relative_to(self.workspace).as_posix()
+        path_rows = conn.execute(
+            "SELECT session_id, artifact_id FROM artifacts WHERE relative_path = ?",
+            (rel_str,),
+        ).fetchall()
+        if not path_rows:
+            return
+        if not any(
+            str(pr["session_id"]) == session_id
+            and self.ledger.is_artifact_visible_on_branch(
+                session_id, branch_id, str(pr["artifact_id"]), conn=conn
             )
+            for pr in path_rows
+        ):
+            raise PermissionError(
+                f"Artifact path {rel_str!r} is not visible on branch {branch_id!r} "
+                f"in session {session_id!r}"
+            )
+
+    def _collect_param_artifact_refs(self, request: ExecutionRequest) -> list[str]:
+        keys = set(_ARTIFACT_BINDING_PARAM_KEYS)
+        if request.execution_lane == "tier1_curated":
+            try:
+                spec = get_kernel(request.kernel_id)
+                keys.update(p.name for p in spec.input_ports)
+            except KeyError:
+                pass
+        refs: list[str] = []
+        for key in sorted(keys):
+            val = request.parameters.get(key)
+            if isinstance(val, str):
+                refs.append(val)
+            elif isinstance(val, (list, tuple)):
+                for item in val:
+                    if isinstance(item, str):
+                        refs.append(item)
+        return refs
+
+    def _validate_branch_execution_inputs(
+        self,
+        request: ExecutionRequest,
+        *,
+        check_aim: bool = True,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        def _validate(tx_conn: sqlite3.Connection) -> None:
+            self._assert_branch_active(request.session_id, request.branch_id, conn=tx_conn)
+            if check_aim:
+                self._assert_aim_exists(tx_conn, request.session_id, request.aim_id)
+            if request.parent_run_id is not None:
+                run_row = tx_conn.execute(
+                    "SELECT 1 FROM runs WHERE session_id = ? AND run_id = ?",
+                    (request.session_id, request.parent_run_id),
+                ).fetchone()
+                visible_runs = self.ledger.branch_visible_run_ids(
+                    request.session_id, request.branch_id, conn=tx_conn
+                )
+                if run_row is None or request.parent_run_id not in visible_runs:
+                    raise PermissionError(
+                        f"parent_run_id {request.parent_run_id!r} is not visible on branch "
+                        f"{request.branch_id!r} in session {request.session_id!r}"
+                    )
+            for aid in request.input_artifact_ids:
+                if not aid or not _SAFE_ARTIFACT_ID_RE.fullmatch(aid):
+                    raise PermissionError(f"Invalid artifact_id format: {aid!r}")
+                if not self.ledger.is_artifact_visible_on_branch(
+                    request.session_id, request.branch_id, aid, conn=tx_conn
+                ):
+                    raise PermissionError(
+                        f"Artifact {aid!r} is not visible on branch {request.branch_id!r} "
+                        f"in session {request.session_id!r}"
+                    )
+            for raw_ref in self._collect_param_artifact_refs(request):
+                self._validate_param_artifact_ref(
+                    tx_conn,
+                    session_id=request.session_id,
+                    branch_id=request.branch_id,
+                    raw_ref=raw_ref,
+                )
+
+        if conn is not None:
+            _validate(conn)
+        else:
+            with self.ledger.transaction() as tx_conn:
+                _validate(tx_conn)
 
     def _collect_run_input_artifact_ids(
         self, request: ExecutionRequest, payload: dict[str, Any]
@@ -321,45 +486,71 @@ class RuntimeExecutor:
                         ordered.append(aid)
         return tuple(ordered)
 
-    def _resolve_parent_dag_nodes(
-        self, *, session_id: str, parent_run_id: str | None, input_aids: tuple[str, ...]
-    ) -> tuple[str, ...]:
-        target_run_ids: list[str] = []
-        if parent_run_id:
-            target_run_ids.append(parent_run_id)
-        with self.ledger.transaction() as conn:
-            if input_aids:
-                placeholders = ",".join("?" for _ in input_aids)
-                edge_rows = conn.execute(
-                    f"SELECT DISTINCT source_id FROM dependency_edges "
-                    f"WHERE session_id = ? AND source_kind = 'run' "
-                    f"AND target_kind = 'artifact' AND target_id IN ({placeholders})",
-                    (session_id, *input_aids),
-                ).fetchall()
-                for er in edge_rows:
-                    rid = str(er["source_id"])
-                    if rid and rid not in target_run_ids:
-                        target_run_ids.append(rid)
-            if not target_run_ids:
-                return ()
-            run_events = conn.execute(
-                "SELECT payload_json FROM events WHERE session_id = ? "
-                "AND kind IN ('run_completed', 'run_failed', 'run_abstained', 'run_cancelled') "
-                "ORDER BY seq ASC",
-                (session_id,),
-            ).fetchall()
+    @staticmethod
+    def _build_run_to_dag_map(conn: sqlite3.Connection, session_id: str) -> dict[str, str]:
+        run_events = conn.execute(
+            "SELECT payload_json FROM events WHERE session_id = ? "
+            "AND kind IN ('run_completed', 'run_failed', 'run_abstained', 'run_cancelled') "
+            "ORDER BY seq ASC",
+            (session_id,),
+        ).fetchall()
         run_to_dag: dict[str, str] = {}
         for row in run_events:
             try:
                 parsed = parse_strict_json(str(row["payload_json"]))
-            except Exception:
-                continue
+            except Exception as exc:
+                raise ValueError(
+                    f"Corrupt run event payload_json in custody ledger: {exc}"
+                ) from exc
             if not isinstance(parsed, dict):
-                continue
+                raise ValueError(
+                    "Corrupt run event payload_json in custody ledger: expected JSON object"
+                )
             ev_rid = parsed.get("run_id")
             node = parsed.get("dag_node_sha256")
             if isinstance(ev_rid, str) and isinstance(node, str) and DIGEST_RE.fullmatch(node):
                 run_to_dag[ev_rid] = node
+        return run_to_dag
+
+    def _resolve_parent_dag_nodes_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        session_id: str,
+        parent_run_id: str | None,
+        input_aids: tuple[str, ...],
+        branch_id: str | None,
+    ) -> tuple[str, ...]:
+        visible_runs = (
+            self.ledger.branch_visible_run_ids(session_id, branch_id, conn=conn)
+            if branch_id is not None
+            else None
+        )
+        target_run_ids: list[str] = []
+        if parent_run_id:
+            if visible_runs is not None and parent_run_id not in visible_runs:
+                raise PermissionError(
+                    f"parent_run_id {parent_run_id!r} is not visible on branch {branch_id!r}"
+                )
+            target_run_ids.append(parent_run_id)
+        if input_aids:
+            placeholders = ",".join("?" for _ in input_aids)
+            edge_rows = conn.execute(
+                f"SELECT DISTINCT source_id FROM dependency_edges "
+                f"WHERE session_id = ? AND source_kind = 'run' "
+                f"AND target_kind = 'artifact' AND target_id IN ({placeholders})",
+                (session_id, *input_aids),
+            ).fetchall()
+            for er in edge_rows:
+                rid = str(er["source_id"])
+                if not rid or rid in target_run_ids:
+                    continue
+                if visible_runs is not None and rid not in visible_runs:
+                    continue
+                target_run_ids.append(rid)
+        if not target_run_ids:
+            return ()
+        run_to_dag = self._build_run_to_dag_map(conn, session_id)
         parents: list[str] = []
         for rid in target_run_ids:
             node = run_to_dag.get(rid)
@@ -370,6 +561,32 @@ class RuntimeExecutor:
             ):
                 parents.append(node)
         return tuple(parents)
+
+    def _resolve_parent_dag_nodes(
+        self,
+        *,
+        session_id: str,
+        parent_run_id: str | None,
+        input_aids: tuple[str, ...],
+        branch_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> tuple[str, ...]:
+        if conn is not None:
+            return self._resolve_parent_dag_nodes_in_conn(
+                conn,
+                session_id=session_id,
+                parent_run_id=parent_run_id,
+                input_aids=input_aids,
+                branch_id=branch_id,
+            )
+        with self.ledger.transaction() as tx_conn:
+            return self._resolve_parent_dag_nodes_in_conn(
+                tx_conn,
+                session_id=session_id,
+                parent_run_id=parent_run_id,
+                input_aids=input_aids,
+                branch_id=branch_id,
+            )
 
     def _build_receipt_body(
         self,
@@ -553,116 +770,126 @@ class RuntimeExecutor:
         ledger_status = "completed" if status == "completed" else "failed"
         if status == "cancelled":
             ledger_status = "cancelled"
-        parent_dag_nodes = self._resolve_parent_dag_nodes(
-            session_id=request.session_id,
-            parent_run_id=request.parent_run_id,
-            input_aids=all_input_aids,
-        )
         obj_digest = self.dag.store_bytes(canonical_json_bytes(payload))
-        dag_node_sha = self.dag.record(
-            kind=f"run_{status}",
-            payload=receipt_body,
-            parents=parent_dag_nodes,
-            object_digests=(obj_digest,),
-        )
-        with self.ledger.transaction() as conn:
-            existing_plan = conn.execute(
-                "SELECT 1 FROM plans WHERE plan_id = ?", (plan_id,)
-            ).fetchone()
-            if existing_plan is None:
-                auto_body = (
-                    dict(auto_plan_body)
-                    if auto_plan_body is not None
-                    else {**request.model_dump(mode="json"), "plan_id": plan_id}
+        staged: StagedDagRecord | None = None
+        try:
+            with self.ledger.transaction() as conn:
+                parent_dag_nodes = self._resolve_parent_dag_nodes(
+                    session_id=request.session_id,
+                    parent_run_id=request.parent_run_id,
+                    input_aids=all_input_aids,
+                    branch_id=request.branch_id,
+                    conn=conn,
                 )
+                existing_plan = conn.execute(
+                    "SELECT 1 FROM plans WHERE plan_id = ?", (plan_id,)
+                ).fetchone()
+                if existing_plan is None:
+                    auto_body = (
+                        dict(auto_plan_body)
+                        if auto_plan_body is not None
+                        else {**request.model_dump(mode="json"), "plan_id": plan_id}
+                    )
+                    conn.execute(
+                        "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
+                        "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
+                        "clinical_release_allowed, created_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                        (
+                            plan_id,
+                            request.session_id,
+                            request.aim_id,
+                            request.branch_id,
+                            request.purpose,
+                            request.execution_lane,
+                            request.kernel_id,
+                            calibration_status,
+                            canonical_json_str(auto_body),
+                            plan_sha256,
+                            now,
+                        ),
+                    )
+                    self.ledger.append_event(
+                        conn,
+                        session_id=request.session_id,
+                        kind="plan_auto_recorded",
+                        payload={
+                            "plan_id": plan_id,
+                            "plan_sha256": plan_sha256,
+                            "aim_id": request.aim_id,
+                            "branch_id": request.branch_id,
+                            "purpose": request.purpose,
+                            "calibration_status": calibration_status,
+                        },
+                    )
                 conn.execute(
-                    "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-                    "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-                    "clinical_release_allowed, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                    "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
+                    "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
+                    "clinical_release_allowed, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
                     (
-                        plan_id,
+                        run_id,
                         request.session_id,
-                        request.aim_id,
-                        request.branch_id,
-                        request.purpose,
-                        request.execution_lane,
-                        request.kernel_id,
-                        calibration_status,
-                        canonical_json_str(auto_body),
+                        plan_id,
                         plan_sha256,
+                        ledger_status,
+                        backend,
+                        canonical_json_str(
+                            [
+                                {
+                                    "step": request.step_name or request.kernel_id,
+                                    "kernel_id": request.kernel_id,
+                                    "status": status,
+                                }
+                            ]
+                        ),
+                        canonical_json_str(receipt_body),
+                        receipt_sha,
+                        evidence_tier,
+                        now,
                         now,
                     ),
                 )
+                staged = self.dag.begin_staged_record(
+                    kind=f"run_{status}",
+                    payload=receipt_body,
+                    parents=parent_dag_nodes,
+                    object_digests=(obj_digest,),
+                )
+                dag_node_sha = staged.node_sha
+                run_event_payload: dict[str, Any] = {
+                    "run_id": run_id,
+                    "plan_id": plan_id,
+                    "plan_sha256": plan_sha256,
+                    "branch_id": request.branch_id,
+                    "receipt_sha256": receipt_sha,
+                    "dag_node_sha256": dag_node_sha,
+                    "status": status,
+                    "evidence_tier": evidence_tier,
+                    "calibration_status": calibration_status,
+                }
+                if request.parent_run_id:
+                    run_event_payload["parent_run_id"] = request.parent_run_id
+                if request.step_name:
+                    run_event_payload["step_name"] = request.step_name
                 self.ledger.append_event(
                     conn,
                     session_id=request.session_id,
-                    kind="plan_auto_recorded",
-                    payload={
-                        "plan_id": plan_id,
-                        "plan_sha256": plan_sha256,
-                        "aim_id": request.aim_id,
-                        "branch_id": request.branch_id,
-                        "purpose": request.purpose,
-                        "calibration_status": calibration_status,
-                    },
+                    kind=f"run_{status}",
+                    payload=run_event_payload,
                 )
-            conn.execute(
-                "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
-                "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
-                "clinical_release_allowed, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
-                (
-                    run_id,
-                    request.session_id,
-                    plan_id,
-                    plan_sha256,
-                    ledger_status,
-                    backend,
-                    canonical_json_str(
-                        [
-                            {
-                                "step": request.step_name or request.kernel_id,
-                                "kernel_id": request.kernel_id,
-                                "status": status,
-                            }
-                        ]
-                    ),
-                    canonical_json_str(receipt_body),
-                    receipt_sha,
-                    evidence_tier,
-                    now,
-                    now,
-                ),
-            )
-            run_event_payload: dict[str, Any] = {
-                "run_id": run_id,
-                "plan_id": plan_id,
-                "plan_sha256": plan_sha256,
-                "branch_id": request.branch_id,
-                "receipt_sha256": receipt_sha,
-                "dag_node_sha256": dag_node_sha,
-                "status": status,
-                "evidence_tier": evidence_tier,
-                "calibration_status": calibration_status,
-            }
-            if request.parent_run_id:
-                run_event_payload["parent_run_id"] = request.parent_run_id
-            if request.step_name:
-                run_event_payload["step_name"] = request.step_name
-            self.ledger.append_event(
-                conn,
-                session_id=request.session_id,
-                kind=f"run_{status}",
-                payload=run_event_payload,
-            )
-            self._record_run_dependency_edges(
-                conn,
-                request=request,
-                run_id=run_id,
-                all_input_aids=all_input_aids,
-                all_output_aids=all_output_aids,
-            )
+                self._record_run_dependency_edges(
+                    conn,
+                    request=request,
+                    run_id=run_id,
+                    all_input_aids=all_input_aids,
+                    all_output_aids=all_output_aids,
+                )
+            dag_node_sha = staged.commit()
+        except Exception:
+            if staged is not None:
+                staged.abort()
+            raise
         return ExecutionResult(
             run_id=run_id,
             plan_id=plan_id,
@@ -678,9 +905,10 @@ class RuntimeExecutor:
 
     def freeze_plan(self, request: ExecutionRequest) -> dict[str, Any]:
         """Freeze an immutable execution plan in SQLite + DAG prior to approval/fit."""
+        if request.execution_lane != "tier1_curated":
+            raise ValueError("freeze_plan requires execution_lane='tier1_curated'")
         if request.purpose == "confirmatory" and not request.aim_id:
             raise ValueError("Confirmatory plan freeze requires a non-null aim_id")
-        self._assert_branch_active(request.session_id, request.branch_id)
         spec = get_kernel(request.kernel_id)
         cal_status = _resolve_plan_calibration_status(
             kernel_id=spec.kernel_id,
@@ -693,57 +921,60 @@ class RuntimeExecutor:
         body["plan_id"] = plan_id
         plan_sha = sha256_json(body)
         now = utc_now_iso()
-        with self.ledger.transaction() as conn:
-            if request.aim_id is not None:
-                aim_row = conn.execute(
-                    "SELECT 1 FROM aims WHERE session_id = ? AND aim_id = ?",
-                    (request.session_id, request.aim_id),
-                ).fetchone()
-                if aim_row is None:
-                    raise ValueError(f"Unknown aim_id for session: {request.aim_id}")
-            conn.execute(
-                "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-                "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-                "clinical_release_allowed, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-                (
-                    plan_id,
-                    request.session_id,
-                    request.aim_id,
-                    request.branch_id,
-                    request.purpose,
-                    request.execution_lane,
-                    request.kernel_id,
-                    cal_status,
-                    canonical_json_str(body),
-                    plan_sha,
-                    now,
-                ),
-            )
-            self.ledger.append_event(
-                conn,
-                session_id=request.session_id,
-                kind="plan_frozen",
-                payload={
-                    "plan_id": plan_id,
-                    "plan_sha256": plan_sha,
-                    "kernel_id": spec.kernel_id,
-                    "aim_id": request.aim_id,
-                    "purpose": request.purpose,
-                    "calibration_status": cal_status,
-                },
-            )
-        self.dag.record(
-            kind="plan_frozen",
-            payload={
-                "plan_id": plan_id,
-                "plan_sha256": plan_sha,
-                "kernel_id": spec.kernel_id,
-                "aim_id": request.aim_id,
-                "purpose": request.purpose,
-                "calibration_status": cal_status,
-            },
-        )
+        staged: StagedDagRecord | None = None
+        try:
+            with self.ledger.transaction() as conn:
+                self._validate_branch_execution_inputs(request, check_aim=True, conn=conn)
+                conn.execute(
+                    "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
+                    "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
+                    "clinical_release_allowed, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                    (
+                        plan_id,
+                        request.session_id,
+                        request.aim_id,
+                        request.branch_id,
+                        request.purpose,
+                        request.execution_lane,
+                        request.kernel_id,
+                        cal_status,
+                        canonical_json_str(body),
+                        plan_sha,
+                        now,
+                    ),
+                )
+                self.ledger.append_event(
+                    conn,
+                    session_id=request.session_id,
+                    kind="plan_frozen",
+                    payload={
+                        "plan_id": plan_id,
+                        "plan_sha256": plan_sha,
+                        "kernel_id": spec.kernel_id,
+                        "aim_id": request.aim_id,
+                        "branch_id": request.branch_id,
+                        "purpose": request.purpose,
+                        "calibration_status": cal_status,
+                    },
+                )
+                staged = self.dag.begin_staged_record(
+                    kind="plan_frozen",
+                    payload={
+                        "plan_id": plan_id,
+                        "plan_sha256": plan_sha,
+                        "kernel_id": spec.kernel_id,
+                        "aim_id": request.aim_id,
+                        "branch_id": request.branch_id,
+                        "purpose": request.purpose,
+                        "calibration_status": cal_status,
+                    },
+                )
+            staged.commit()
+        except Exception:
+            if staged is not None:
+                staged.abort()
+            raise
         return {
             "plan_id": plan_id,
             "plan_sha256": plan_sha,
@@ -752,6 +983,94 @@ class RuntimeExecutor:
             "clinical_release_allowed": False,
         }
 
+    def _verify_frozen_plan_fields(
+        self, prow: sqlite3.Row, parsed_plan: dict[str, Any], request: ExecutionRequest
+    ) -> tuple[str, dict[str, Any]]:
+        if str(prow["kernel_id"]) != request.kernel_id or (
+            str(prow["session_id"]) != request.session_id
+        ):
+            raise ValueError("Frozen plan_id does not match requested session/kernel")
+        if str(prow["branch_id"]) != request.branch_id:
+            raise PermissionError("Frozen plan_id belongs to a different branch_id")
+        if str(prow["execution_lane"]) != request.execution_lane:
+            raise PermissionError("Frozen plan_id belongs to a different execution_lane")
+        if str(prow["purpose"]) == "confirmatory" and (
+            prow["aim_id"] is None or request.aim_id is None
+        ):
+            raise PermissionError("Confirmatory execution requires a plan bound to aim_id")
+        if (prow["aim_id"] is None) != (request.aim_id is None) or (
+            prow["aim_id"] is not None and str(prow["aim_id"]) != str(request.aim_id)
+        ):
+            raise PermissionError("Frozen plan_id belongs to a different aim_id")
+        stored_sha = str(prow["plan_sha256"])
+        if sha256_json(parsed_plan) != stored_sha:
+            raise PermissionError("Stored plan_json digest mismatch")
+        if (
+            parsed_plan.get("branch_id") != request.branch_id
+            or parsed_plan.get("execution_lane") != request.execution_lane
+        ):
+            raise PermissionError("Execution request diverges from frozen plan branch/lane")
+        if (
+            parsed_plan.get("design_regime") != request.design_regime
+            or str(prow["purpose"]) != request.purpose
+        ):
+            raise PermissionError("Execution request diverges from frozen plan purpose/regime")
+        if bool(parsed_plan.get("operator_acknowledged_l1", False)) != bool(
+            request.operator_acknowledged_l1
+        ):
+            raise PermissionError(
+                "Execution request operator_acknowledged_l1 diverges from frozen plan"
+            )
+        if parsed_plan.get("parent_run_id") != request.parent_run_id:
+            raise PermissionError("Frozen plan parent_run_id mutation rejected")
+        if tuple(parsed_plan.get("input_artifact_ids") or ()) != tuple(request.input_artifact_ids):
+            raise PermissionError("Frozen plan input_artifact_ids mutation rejected")
+        frozen_params = dict(parsed_plan.get("parameters") or {})
+        if request.parameters and request.parameters != frozen_params:
+            raise PermissionError("Frozen plan parameter mutation rejected")
+        return stored_sha, frozen_params
+
+    def _verify_frozen_plan_approvals(
+        self, conn: sqlite3.Connection, *, plan_id: str, stored_sha: str
+    ) -> None:
+        app_rows = conn.execute(
+            "SELECT key_id, role, signer_id, public_key_sha256 FROM approvals "
+            "WHERE plan_id = ? AND plan_sha256 = ?",
+            (plan_id, stored_sha),
+        ).fetchall()
+        try:
+            trust_store = load_trust_store(self.workspace, required=False)
+        except (ValueError, ValidationError, OSError) as exc:
+            raise PermissionError(f"Workspace Ed25519 trust store invalid: {exc}") from exc
+        if trust_store:
+            active_signers = {
+                (
+                    signer.key_id,
+                    signer.subject_id,
+                    signer.role,
+                    public_key_fingerprint(signer.public_key_pem),
+                )
+                for signer in trust_store.values()
+            }
+            active_rows = [
+                row
+                for row in app_rows
+                if (
+                    str(row["key_id"]),
+                    str(row["signer_id"]),
+                    str(row["role"]),
+                    str(row["public_key_sha256"]),
+                )
+                in active_signers
+            ]
+        else:
+            active_rows = list(app_rows)
+        if not has_valid_dual_approval_pair(active_rows):
+            raise PermissionError(
+                "Confirmatory execution requires dual verified Ed25519 approvals "
+                "from active trusted signers"
+            )
+
     def _load_and_verify_frozen_plan(
         self, request: ExecutionRequest
     ) -> tuple[str, str, dict[str, Any], str]:
@@ -759,83 +1078,20 @@ class RuntimeExecutor:
             raise PermissionError("Confirmatory execution requires a frozen plan_id")
         with self.ledger.transaction() as conn:
             prow = conn.execute(
-                "SELECT plan_sha256, kernel_id, session_id, aim_id, purpose, "
-                "calibration_status, plan_json FROM plans WHERE plan_id = ?",
+                "SELECT plan_sha256, kernel_id, session_id, branch_id, execution_lane, "
+                "aim_id, purpose, calibration_status, plan_json FROM plans WHERE plan_id = ?",
                 (request.plan_id,),
             ).fetchone()
             if prow is None:
                 raise ValueError(f"Unknown frozen plan_id: {request.plan_id}")
-            if (
-                str(prow["kernel_id"]) != request.kernel_id
-                or str(prow["session_id"]) != request.session_id
-            ):
-                raise ValueError("Frozen plan_id does not match requested session/kernel")
-            if str(prow["purpose"]) == "confirmatory" and (
-                prow["aim_id"] is None or request.aim_id is None
-            ):
-                raise PermissionError("Confirmatory execution requires a plan bound to aim_id")
-            if (prow["aim_id"] is None) != (request.aim_id is None) or (
-                prow["aim_id"] is not None and str(prow["aim_id"]) != str(request.aim_id)
-            ):
-                raise PermissionError("Frozen plan_id belongs to a different aim_id")
             parsed_plan = parse_strict_json(str(prow["plan_json"]))
             if not isinstance(parsed_plan, dict):
                 raise ValueError("Corrupt stored plan_json")
-            stored_sha = str(prow["plan_sha256"])
-            if sha256_json(parsed_plan) != stored_sha:
-                raise PermissionError("Stored plan_json digest mismatch")
-            if (
-                parsed_plan.get("design_regime") != request.design_regime
-                or str(prow["purpose"]) != request.purpose
-            ):
-                raise PermissionError("Execution request diverges from frozen plan purpose/regime")
-            if bool(parsed_plan.get("operator_acknowledged_l1", False)) != bool(
-                request.operator_acknowledged_l1
-            ):
-                raise PermissionError(
-                    "Execution request operator_acknowledged_l1 diverges from frozen plan"
-                )
-            frozen_params = dict(parsed_plan.get("parameters") or {})
-            if request.parameters and request.parameters != frozen_params:
-                raise PermissionError("Frozen plan parameter mutation rejected")
+            stored_sha, frozen_params = self._verify_frozen_plan_fields(prow, parsed_plan, request)
             if request.purpose == "confirmatory":
-                app_rows = conn.execute(
-                    "SELECT key_id, role, signer_id, public_key_sha256 FROM approvals "
-                    "WHERE plan_id = ? AND plan_sha256 = ?",
-                    (request.plan_id, stored_sha),
-                ).fetchall()
-                try:
-                    trust_store = load_trust_store(self.workspace, required=False)
-                except (ValueError, ValidationError, OSError) as exc:
-                    raise PermissionError(f"Workspace Ed25519 trust store invalid: {exc}") from exc
-                if trust_store:
-                    active_signers = {
-                        (
-                            signer.key_id,
-                            signer.subject_id,
-                            signer.role,
-                            public_key_fingerprint(signer.public_key_pem),
-                        )
-                        for signer in trust_store.values()
-                    }
-                    active_rows = [
-                        row
-                        for row in app_rows
-                        if (
-                            str(row["key_id"]),
-                            str(row["signer_id"]),
-                            str(row["role"]),
-                            str(row["public_key_sha256"]),
-                        )
-                        in active_signers
-                    ]
-                else:
-                    active_rows = list(app_rows)
-                if not has_valid_dual_approval_pair(active_rows):
-                    raise PermissionError(
-                        "Confirmatory execution requires dual verified Ed25519 approvals "
-                        "from active trusted signers"
-                    )
+                self._verify_frozen_plan_approvals(
+                    conn, plan_id=request.plan_id, stored_sha=stored_sha
+                )
         return request.plan_id, stored_sha, frozen_params, str(prow["calibration_status"])
 
     _BINDING_KEYS = frozenset(
@@ -852,6 +1108,7 @@ class RuntimeExecutor:
             "arm_column",
             "donor_column",
             "counts_table",
+            "study_tables",
             "study_table_ids",
             "table_id",
             "regulon_weights",
@@ -872,11 +1129,32 @@ class RuntimeExecutor:
         except ValidationError as exc:
             raise ValueError(f"Invalid parameters for kernel {kernel_id!r}: {exc}") from exc
 
+    def _verify_payload_input_artifacts(
+        self, *, session_id: str, branch_id: str, payload: dict[str, Any]
+    ) -> None:
+        raw_payload_inputs = payload.get("input_artifact_ids")
+        if not isinstance(raw_payload_inputs, (list, tuple)) or not raw_payload_inputs:
+            return
+        with self.ledger.transaction() as conn:
+            for item in raw_payload_inputs:
+                aid = str(item).strip()
+                if not aid:
+                    continue
+                if not _SAFE_ARTIFACT_ID_RE.fullmatch(aid):
+                    raise PermissionError(f"Invalid artifact_id format: {aid!r}")
+                if not self.ledger.is_artifact_visible_on_branch(
+                    session_id, branch_id, aid, conn=conn
+                ):
+                    raise PermissionError(
+                        f"Output-bound input artifact {aid!r} is not visible on branch "
+                        f"{branch_id!r} in session {session_id!r}"
+                    )
+
     def execute_tier1(self, request: ExecutionRequest) -> ExecutionResult:
         """Execute a Tier 1 curated kernel and record receipt + DAG regardless of outcome."""
         if request.execution_lane != "tier1_curated":
             raise ValueError("execute_tier1 requires execution_lane='tier1_curated'")
-        self._assert_branch_active(request.session_id, request.branch_id)
+        self._validate_branch_execution_inputs(request, check_aim=(request.plan_id is None))
         spec = get_kernel(request.kernel_id)
         run_id = f"run-{uuid.uuid4().hex[:16]}"
         auto_plan_body: dict[str, Any] | None = None
@@ -893,6 +1171,10 @@ class RuntimeExecutor:
                     else "uncalibrated_L1"
                 )
             )
+            # Re-validate frozen plan parameters on the current branch state too
+            if exec_params:
+                frozen_exec_req = request.model_copy(update={"parameters": exec_params})
+                self._validate_branch_execution_inputs(frozen_exec_req, check_aim=False)
         else:
             if request.purpose == "confirmatory":
                 raise PermissionError(
@@ -928,6 +1210,7 @@ class RuntimeExecutor:
             )
 
         token = _CURRENT_SESSION_ID.set(request.session_id)
+        branch_token = _CURRENT_BRANCH_ID.set(request.branch_id)
         try:
             self._validate_kernel_parameters(spec.kernel_id, exec_params)
             output = handler(**exec_params)
@@ -946,7 +1229,12 @@ class RuntimeExecutor:
                 auto_plan_body=auto_plan_body,
             )
         finally:
+            _CURRENT_BRANCH_ID.reset(branch_token)
             _CURRENT_SESSION_ID.reset(token)
+
+        self._verify_payload_input_artifacts(
+            session_id=request.session_id, branch_id=request.branch_id, payload=output
+        )
 
         if _is_bulk_de_uncalibrated_execution(
             kernel_id=spec.kernel_id,
@@ -1037,71 +1325,231 @@ class RuntimeExecutor:
             raise PermissionError(f"Managed custody or daemon state artifact disallowed: {aid}")
         return resolved
 
+    def _fetch_staged_artifact_rows(
+        self,
+        session_id: str,
+        artifact_ids: tuple[str, ...],
+        *,
+        branch_id: str | None = None,
+    ) -> list[tuple[str, dict[str, Any]]]:
+        ordered: list[str] = []
+        seen_aids: set[str] = set()
+        for aid in artifact_ids:
+            if aid in seen_aids:
+                continue
+            seen_aids.add(aid)
+            if not _SAFE_ARTIFACT_ID_RE.fullmatch(aid):
+                raise PermissionError(f"Invalid artifact_id format: {aid!r}")
+            ordered.append(aid)
+        if not ordered:
+            return []
+        fetched: list[tuple[str, dict[str, Any]]] = []
+        with self.ledger.transaction() as conn:
+            for aid in ordered:
+                if branch_id is not None and not self.ledger.is_artifact_visible_on_branch(
+                    session_id, branch_id, aid, conn=conn
+                ):
+                    raise PermissionError(
+                        f"Artifact {aid!r} is not visible on branch {branch_id!r} "
+                        f"in session {session_id!r}"
+                    )
+                row = conn.execute(
+                    "SELECT relative_path, sha256, format, measurement_class, "
+                    "count_1_verified, source_lane FROM artifacts "
+                    "WHERE session_id = ? AND artifact_id = ?",
+                    (session_id, aid),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Unknown artifact {aid!r} in session {session_id!r}")
+                fetched.append((aid, dict(row)))
+        return fetched
+
+    @staticmethod
+    def _copy_verified_staged_file(src: Path, dst: Path, *, expected_sha256: str, aid: str) -> None:
+        src_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        opened_src = False
+        try:
+            st = os.fstat(src_fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise PermissionError(f"Artifact source must be a regular file: {aid}")
+            with os.fdopen(src_fd, "rb") as src_stream:
+                opened_src = True
+                dst_fd = os.open(
+                    dst,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o444,
+                )
+                opened_dst = False
+                digest = hashlib.sha256()
+                try:
+                    with os.fdopen(dst_fd, "wb") as dst_stream:
+                        opened_dst = True
+                        while chunk := src_stream.read(1024 * 1024):
+                            digest.update(chunk)
+                            dst_stream.write(chunk)
+                    if digest.hexdigest() != expected_sha256:
+                        raise PermissionError(f"Artifact custody digest mismatch: {aid}")
+                except Exception:
+                    if not opened_dst:
+                        os.close(dst_fd)
+                    try:
+                        os.unlink(dst)
+                    except OSError:
+                        pass
+                    raise
+        finally:
+            if not opened_src:
+                os.close(src_fd)
+        os.chmod(dst, 0o444)
+
     def _stage_oci_inputs(
-        self, staging_dir: Path, session_id: str, artifact_ids: tuple[str, ...]
+        self,
+        staging_dir: Path,
+        session_id: str,
+        artifact_ids: tuple[str, ...],
+        *,
+        branch_id: str | None = None,
     ) -> list[str]:
         staging_dir.chmod(0o755)
         shutil.copy2(_GUEST_LAUNCH_SRC, staging_dir / "_guest_launch.py")
         (staging_dir / "_guest_launch.py").chmod(0o444)
         staged: list[str] = []
         manifest_entries: list[dict[str, Any]] = []
-        if artifact_ids:
+        rows = self._fetch_staged_artifact_rows(session_id, artifact_ids, branch_id=branch_id)
+        if rows:
             data_dir = staging_dir / "data"
             data_dir.mkdir(mode=0o755, exist_ok=True)
             data_dir.chmod(0o755)
             data_root = data_dir.resolve()
-            seen_aids: set[str] = set()
-            with self.ledger.transaction() as conn:
-                for aid in artifact_ids:
-                    if aid in seen_aids:
-                        continue
-                    seen_aids.add(aid)
-                    if not _SAFE_ARTIFACT_ID_RE.fullmatch(aid):
-                        raise PermissionError(f"Invalid artifact_id format: {aid!r}")
-                    row = conn.execute(
-                        "SELECT relative_path, sha256, format, measurement_class, "
-                        "count_1_verified, source_lane FROM artifacts "
-                        "WHERE session_id = ? AND artifact_id = ?",
-                        (session_id, aid),
-                    ).fetchone()
-                    if row is None:
-                        raise KeyError(f"Unknown artifact {aid!r} in session {session_id!r}")
-                    src = self._resolve_workspace_artifact_src(
-                        str(row["relative_path"]), aid, session_id=session_id
-                    )
-                    if sha256_file(src) != str(row["sha256"]):
-                        raise PermissionError(f"Artifact custody digest mismatch: {aid}")
-                    dst = data_root / f"{aid}{src.suffix}"
-                    if dst.parent != data_root or dst.is_symlink():
-                        raise PermissionError(f"Staged path escapes staging directory: {aid}")
-                    src_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
-                    with os.fdopen(src_fd, "rb") as src_stream:
-                        dst_fd = os.open(
-                            dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o444
-                        )
-                        with os.fdopen(dst_fd, "wb") as dst_stream:
-                            shutil.copyfileobj(src_stream, dst_stream)
-                    os.chmod(dst, 0o444)
-                    staged.append(dst.name)
-                    manifest_entries.append(
-                        {
-                            "artifact_id": aid,
-                            "staged_filename": dst.name,
-                            "staged_path": f"/inputs/data/{dst.name}",
-                            "original_name": Path(str(row["relative_path"])).name,
-                            "format": str(row["format"]),
-                            "measurement_class": str(row["measurement_class"]),
-                            "count_1_verified": bool(row["count_1_verified"]),
-                            "sha256": str(row["sha256"]),
-                            "source_lane": str(row["source_lane"]),
-                        }
-                    )
+            for aid, row_meta in rows:
+                src = self._resolve_workspace_artifact_src(
+                    str(row_meta["relative_path"]), aid, session_id=session_id
+                )
+                dst = data_root / f"{aid}{src.suffix}"
+                if dst.parent != data_root or dst.is_symlink():
+                    raise PermissionError(f"Staged path escapes staging directory: {aid}")
+                self._copy_verified_staged_file(
+                    src, dst, expected_sha256=str(row_meta["sha256"]), aid=aid
+                )
+                staged.append(dst.name)
+                manifest_entries.append(
+                    {
+                        "artifact_id": aid,
+                        "staged_filename": dst.name,
+                        "staged_path": f"/inputs/data/{dst.name}",
+                        "original_name": Path(str(row_meta["relative_path"])).name,
+                        "format": str(row_meta["format"]),
+                        "measurement_class": str(row_meta["measurement_class"]),
+                        "count_1_verified": bool(row_meta["count_1_verified"]),
+                        "sha256": str(row_meta["sha256"]),
+                        "source_lane": str(row_meta["source_lane"]),
+                    }
+                )
         manifest_path = staging_dir / "manifest.json"
         manifest_path.write_bytes(
             canonical_json_bytes({"session_id": session_id, "inputs": manifest_entries})
         )
         manifest_path.chmod(0o444)
         return staged
+
+    def _prepare_harvested_outputs(
+        self,
+        *,
+        run_id: str,
+        harvest_dir: Path,
+        dest_root: Path,
+        branch_id: str | None,
+        aim_id: str | None,
+    ) -> list[dict[str, Any]]:
+        harvest_resolved = harvest_dir.resolve()
+        dest_resolved = dest_root.resolve()
+        prepared: list[dict[str, Any]] = []
+        total_bytes = 0
+        file_count = 0
+        for item in sorted(harvest_dir.rglob("*")):
+            if item.is_symlink() or not item.is_file():
+                continue
+            file_count += 1
+            if file_count > _MAX_HARVEST_FILES:
+                raise ValueError(f"Harvested Tier 2 outputs exceed {_MAX_HARVEST_FILES} file limit")
+            rel_sub = item.relative_to(harvest_dir)
+            if len(rel_sub.parts) > _MAX_HARVEST_DEPTH:
+                raise PermissionError("Harvested output path exceeds maximum directory depth")
+            self._check_no_symlinks_under(harvest_resolved, rel_sub.parts, rel_sub.as_posix())
+            target = (dest_resolved / rel_sub).resolve()
+            if not target.is_relative_to(dest_resolved):
+                raise PermissionError("Harvested output path escapes output sandbox")
+            raw_size = item.stat().st_size
+            if total_bytes + raw_size > _MAX_HARVEST_BYTES:
+                raise ValueError("Harvested Tier 2 outputs exceed 64 MiB custody limit")
+            metadata: dict[str, Any] = {
+                "run_id": run_id,
+                "filename": rel_sub.as_posix(),
+                "bytes": raw_size,
+            }
+            if branch_id:
+                metadata["branch_id"] = branch_id
+            if aim_id:
+                metadata["aim_id"] = aim_id
+            canonical_bytes: bytes | None = None
+            if item.name.endswith(".plotly.json"):
+                try:
+                    raw_fig = parse_strict_json(item.read_bytes())
+                    if not isinstance(raw_fig, dict):
+                        raise ValueError("Plotly spec root must be a JSON object")
+                    validated = validate_plotly_figure(raw_fig)
+                    stamped = _stamp_tier2_plotly_epistemic_header(
+                        validated, run_id=run_id, branch_id=branch_id, aim_id=aim_id
+                    )
+                    canonical_bytes = canonical_json_bytes(stamped)
+                except Exception as exc:
+                    raise ValueError(
+                        f"Invalid harvested Plotly figure {rel_sub.as_posix()}: {exc}"
+                    ) from exc
+                final_size = len(canonical_bytes)
+                total_bytes += final_size
+                if total_bytes > _MAX_HARVEST_BYTES:
+                    raise ValueError("Harvested Tier 2 outputs exceed 64 MiB custody limit")
+                fmt = "plotly_json"
+                measurement_class = "plot_spec"
+                title_obj = (stamped.get("layout") or {}).get("title")
+                title_text = (
+                    str(title_obj.get("text", "")).split("<br>", 1)[0]
+                    if isinstance(title_obj, dict)
+                    else str(title_obj or rel_sub.stem)
+                )
+                metadata.update(
+                    {
+                        "bytes": final_size,
+                        "title": title_text,
+                        "evidence_level": "L1",
+                        "epistemic_status": "exploratory",
+                        "clinical_release_allowed": False,
+                    }
+                )
+            else:
+                final_size = raw_size
+                total_bytes += final_size
+                if total_bytes > _MAX_HARVEST_BYTES:
+                    raise ValueError("Harvested Tier 2 outputs exceed 64 MiB custody limit")
+                fmt = item.suffix.lstrip(".").lower() or "bin"
+                measurement_class = "derived_result"
+                schema_meta = _inspect_harvested_file_schema(item, fmt, final_size)
+                if schema_meta:
+                    metadata.update(schema_meta)
+            prepared.append(
+                {
+                    "source": item,
+                    "rel_sub": rel_sub,
+                    "target": target,
+                    "canonical_bytes": canonical_bytes,
+                    "size": final_size,
+                    "fmt": fmt,
+                    "measurement_class": measurement_class,
+                    "metadata": metadata,
+                }
+            )
+        return prepared
 
     def _register_harvested_outputs(
         self,
@@ -1116,102 +1564,66 @@ class RuntimeExecutor:
         if not harvest_dir.exists():
             return []
         dest_root = self.workspace / ".devharness-daemon" / "tier2_outputs" / run_id
+        # Phase 1: validate all paths, entry count, Plotly specs/stamping, and post-stamping size
+        prepared = self._prepare_harvested_outputs(
+            run_id=run_id,
+            harvest_dir=harvest_dir,
+            dest_root=dest_root,
+            branch_id=branch_id,
+            aim_id=aim_id,
+        )
+        if not prepared:
+            return []
+
+        # Phase 2: write validated outputs to dest_root and stage in DAG before ledger registration
+        staged_writes: list[dict[str, Any]] = []
         dest_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            for entry in prepared:
+                target = Path(entry["target"])
+                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                canonical_bytes: bytes | None = entry["canonical_bytes"]
+                if canonical_bytes is not None:
+                    target.write_bytes(canonical_bytes)
+                else:
+                    shutil.copyfile(Path(entry["source"]), target)
+                target.chmod(0o600)
+                digest = self.dag.store_file(target)
+                aid = f"t2_{uuid.uuid4().hex[:12]}"
+                staged_writes.append({**entry, "artifact_id": aid, "digest": digest})
+        except Exception:
+            shutil.rmtree(dest_root, ignore_errors=True)
+            raise
+
         parents = tuple((aid, "tier2_input") for aid in dict.fromkeys(input_artifact_ids) if aid)
         out_records: list[dict[str, Any]] = []
-        total_bytes = 0
-        for item in sorted(harvest_dir.rglob("*")):
-            if not item.is_file() or item.is_symlink():
-                continue
-            size = item.stat().st_size
-            total_bytes += size
-            if total_bytes > 64 * 1024 * 1024:
-                raise ValueError("Harvested Tier 2 outputs exceed 64 MiB custody limit")
-            rel_sub = item.relative_to(harvest_dir)
-            target = (dest_root / rel_sub).resolve()
-            if not target.is_relative_to(dest_root):
-                raise PermissionError("Harvested output path escapes output sandbox")
-            target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            shutil.copyfile(item, target)
-            target.chmod(0o600)
-
-            metadata: dict[str, Any] = {
-                "run_id": run_id,
-                "filename": rel_sub.as_posix(),
-                "bytes": size,
-            }
-            if branch_id:
-                metadata["branch_id"] = branch_id
-            if aim_id:
-                metadata["aim_id"] = aim_id
-
-            if target.name.endswith(".plotly.json"):
-                try:
-                    raw_fig = parse_strict_json(target.read_bytes())
-                    if not isinstance(raw_fig, dict):
-                        raise ValueError("Plotly spec root must be a JSON object")
-                    validated = validate_plotly_figure(raw_fig)
-                    stamped = _stamp_tier2_plotly_epistemic_header(
-                        validated, run_id=run_id, branch_id=branch_id, aim_id=aim_id
-                    )
-                    canonical_bytes = canonical_json_bytes(stamped)
-                except Exception as exc:
-                    raise ValueError(
-                        f"Invalid harvested Plotly figure {rel_sub.as_posix()}: {exc}"
-                    ) from exc
-                target.write_bytes(canonical_bytes)
-                target.chmod(0o600)
-                size = len(canonical_bytes)
-                fmt = "plotly_json"
-                measurement_class = "plot_spec"
-                title_obj = (stamped.get("layout") or {}).get("title")
-                title_text = (
-                    str(title_obj.get("text", "")).split("<br>", 1)[0]
-                    if isinstance(title_obj, dict)
-                    else str(title_obj or rel_sub.stem)
-                )
-                metadata.update(
-                    {
-                        "bytes": size,
-                        "title": title_text,
-                        "evidence_level": "L1",
-                        "epistemic_status": "exploratory",
-                        "clinical_release_allowed": False,
-                    }
-                )
-            else:
-                fmt = target.suffix.lstrip(".").lower() or "bin"
-                measurement_class = "derived_result"
-                schema_meta = _inspect_harvested_file_schema(target, fmt, size)
-                if schema_meta:
-                    metadata.update(schema_meta)
-
-            digest = self.dag.store_file(target)
-            aid = f"t2_{uuid.uuid4().hex[:12]}"
+        privacy_class = "private" if self.policy.workspace_mode == "private_offline" else "public"
+        for entry in staged_writes:
+            target = Path(entry["target"])
+            aid = str(entry["artifact_id"])
+            digest = str(entry["digest"])
             self.ledger.register_artifact(
                 artifact_id=aid,
                 session_id=session_id,
                 relative_path=target.relative_to(self.workspace).as_posix(),
                 sha256=digest,
-                fmt=fmt,
-                measurement_class=measurement_class,
+                fmt=str(entry["fmt"]),
+                measurement_class=str(entry["measurement_class"]),
                 count_1_verified=False,
                 tainted_noncount=True,
-                privacy_class=(
-                    "private" if self.policy.workspace_mode == "private_offline" else "public"
-                ),
+                privacy_class=privacy_class,
                 source_lane="tier2_exploratory",
-                metadata=metadata,
+                metadata=dict(entry["metadata"]),
                 parents=parents,
             )
             out_records.append(
                 {
                     "artifact_id": aid,
-                    "filename": rel_sub.as_posix(),
+                    "filename": Path(entry["rel_sub"]).as_posix(),
                     "sha256": digest,
-                    "bytes": size,
-                    "format": fmt,
-                    "measurement_class": measurement_class,
+                    "bytes": int(entry["size"]),
+                    "format": str(entry["fmt"]),
+                    "measurement_class": str(entry["measurement_class"]),
                 }
             )
         return out_records
@@ -1226,7 +1638,7 @@ class RuntimeExecutor:
         """Execute exploratory inline code strictly inside a hardened OCI container."""
         if request.execution_lane != "tier2_exploratory":
             raise ValueError("execute_tier2_oci requires execution_lane='tier2_exploratory'")
-        self._assert_branch_active(request.session_id, request.branch_id)
+        self._validate_branch_execution_inputs(request, check_aim=True)
         if "script_path" in request.parameters:
             raise ValueError(
                 "Passing arbitrary workspace script_path is disallowed; supply inline_code"
@@ -1244,6 +1656,21 @@ class RuntimeExecutor:
         cal_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"] = (
             "operator_acknowledged_L1" if request.operator_acknowledged_l1 else "uncalibrated_L1"
         )
+
+        if cancel_event is not None and cancel_event.is_set():
+            return self._record_run(
+                request=request,
+                run_id=run_id,
+                plan_id=plan_id,
+                plan_sha256=plan_sha,
+                calibration_status=cal_status,
+                status="cancelled",
+                backend="oci_cancelled",
+                evidence_tier="none",
+                payload={"code_sha256": code_sha},
+                error="Job cancelled",
+                auto_plan_body=plan_body,
+            )
 
         if request.language == "r":
             return self._record_run(
@@ -1291,7 +1718,10 @@ class RuntimeExecutor:
             in_path = Path(tmpdir)
             try:
                 staged_files = self._stage_oci_inputs(
-                    in_path, request.session_id, request.input_artifact_ids
+                    in_path,
+                    request.session_id,
+                    request.input_artifact_ids,
+                    branch_id=request.branch_id,
                 )
             except Exception as exc:
                 return self._record_run(
@@ -1324,6 +1754,7 @@ class RuntimeExecutor:
                     on_container_created=on_container_created,
                     cancel_event=cancel_event,
                 )
+                is_cancelled = cancel_event is not None and cancel_event.is_set()
                 harvested = (
                     self._register_harvested_outputs(
                         run_id=run_id,
@@ -1333,23 +1764,48 @@ class RuntimeExecutor:
                         branch_id=request.branch_id,
                         aim_id=request.aim_id,
                     )
-                    if oci_res.returncode == 0 and not oci_res.timed_out
+                    if not is_cancelled and oci_res.returncode == 0 and not oci_res.timed_out
                     else []
                 )
             except Exception as exc:
+                is_cancelled = cancel_event is not None and cancel_event.is_set()
                 return self._record_run(
                     request=request,
                     run_id=run_id,
                     plan_id=plan_id,
                     plan_sha256=plan_sha,
                     calibration_status=cal_status,
-                    status="failed",
+                    status="cancelled" if is_cancelled else "failed",
                     backend=f"oci:{engine.engine}",
                     evidence_tier="none",
                     payload={"code_sha256": code_sha, "staged_inputs": staged_files},
-                    error=str(exc),
+                    error="Job cancelled" if is_cancelled else str(exc),
                     auto_plan_body=plan_body,
                 )
+
+        if is_cancelled:
+            return self._record_run(
+                request=request,
+                run_id=run_id,
+                plan_id=plan_id,
+                plan_sha256=plan_sha,
+                calibration_status=cal_status,
+                status="cancelled",
+                backend=f"oci:{engine.engine}",
+                evidence_tier="none",
+                payload={
+                    "container_id": oci_res.container_id,
+                    "returncode": oci_res.returncode,
+                    "stdout": oci_res.stdout,
+                    "stderr": oci_res.stderr,
+                    "timed_out": oci_res.timed_out,
+                    "pinned_image": image.pinned_ref,
+                    "staged_inputs": staged_files,
+                    "harvested_outputs": [],
+                },
+                error=oci_res.stderr or "Job cancelled",
+                auto_plan_body=plan_body,
+            )
 
         ok = oci_res.returncode == 0 and not oci_res.timed_out
         return self._record_run(

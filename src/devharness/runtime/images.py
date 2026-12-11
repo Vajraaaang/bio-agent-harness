@@ -161,11 +161,12 @@ def probe_engines() -> list[EngineProbe]:
 def verify_lockfile_hashes(repo_root: Path, lock: ImagesLock | None = None) -> dict[str, bool]:
     """Verify on-disk Dockerfile/lockfiles referenced by images.lock.json match digests."""
     resolved = lock or load_images_lock()
+    root_resolved = repo_root.resolve()
     results: dict[str, bool] = {}
     for name, spec in resolved.images.items():
         for plat, plock in spec.platforms.items():
-            path = (repo_root / plock.lockfile).resolve()
-            if not path.exists():
+            path = (root_resolved / plock.lockfile).resolve()
+            if not path.is_relative_to(root_resolved) or not path.is_file():
                 results[f"{name}:{plat}"] = False
             else:
                 results[f"{name}:{plat}"] = sha256_file(path) == plock.lockfile_sha256
@@ -201,7 +202,20 @@ def build_image(
     """Reproducibly build a digest-locked OCI image from its repo Dockerfile."""
     if engine == "apptainer":
         raise RuntimeError("Apptainer pulls OCI images; build with docker or podman")
-    dockerfile = (repo_root / image.dockerfile).resolve()
+    root_resolved = repo_root.resolve()
+    dockerfile = (root_resolved / image.dockerfile).resolve()
+    if not dockerfile.is_relative_to(root_resolved):
+        raise RuntimeError(f"Dockerfile path escapes repo_root: {image.dockerfile!r}")
+    if not dockerfile.is_file():
+        raise RuntimeError(f"Dockerfile missing: {dockerfile}")
+    for plat, plock in image.platforms.items():
+        lock_path = (root_resolved / plock.lockfile).resolve()
+        if not lock_path.is_relative_to(root_resolved):
+            raise RuntimeError(f"Lockfile path escapes repo_root for {plat}: {plock.lockfile!r}")
+        if not lock_path.is_file():
+            raise RuntimeError(f"Missing lockfile for {plat}: {lock_path}")
+        if sha256_file(lock_path) != plock.lockfile_sha256:
+            raise RuntimeError(f"Lockfile SHA-256 mismatch for {plat}: {plock.lockfile!r}")
     context = dockerfile.parent
     local_tag = f"{image.repository}:{image.tag}"
     arch_raw = (

@@ -16,7 +16,7 @@ import threading
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import anndata as ad
 import numpy as np
@@ -53,7 +53,7 @@ from devharness.custody.canonical import (
     sha256_json,
 )
 from devharness.custody.dag import ExecutionDAG
-from devharness.custody.epistemic import propose_aim, transition_aim
+from devharness.custody.epistemic import backtrack_branch, fork_branch, propose_aim, transition_aim
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import (
     WorkspacePolicyError,
@@ -4467,5 +4467,366 @@ def test_stage2_apfs_case_isolation_staggered_e5_pii_sanitize_critic_and_pq() ->
                         requested_tier="L1",
                     )
             assert ctrl.ledger.verify_chain()[0] is True
+        finally:
+            ctrl.close()
+
+
+def test_audit_g3_cross_branch_isolation_and_twophase_harvest() -> None:
+    """Retired-tail/sibling run & artifact isolation (Tier 1 & Tier 2) and two-phase harvest."""
+    with tempfile.TemporaryDirectory(prefix="dh_g3_cross_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        cp, mp = _setup_counts_and_meta(ws)
+
+        def _register_out_handler(
+            *,
+            aid: str,
+            rel_name: str,
+            parent_aid: str | None = None,
+            extra_inputs: list[str] | None = None,
+        ) -> dict[str, Any]:
+            out_dir = ws / ".devharness-daemon" / "outputs"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_p = out_dir / rel_name
+            out_p.write_text("gene,s1\nG1,10\n", encoding="utf-8")
+            ctrl.ledger.register_artifact(
+                artifact_id=aid,
+                session_id="s1",
+                relative_path=f".devharness-daemon/outputs/{rel_name}",
+                sha256=sha256_file(out_p),
+                fmt="csv",
+                measurement_class="derived_result",
+                count_1_verified=False,
+                tainted_noncount=True,
+                privacy_class="public",
+                source_lane="tier1_curated",
+                metadata={"n_rows": 1},
+                parents=((parent_aid, "derived"),) if parent_aid else (),
+            )
+            res: dict[str, Any] = {"table_id": aid}
+            if extra_inputs is not None:
+                res["input_artifact_ids"] = extra_inputs
+            elif parent_aid is not None:
+                res["input_artifact_ids"] = [parent_aid]
+            return res
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            sid = "s1"
+            ctrl.ledger.create_session(
+                session_id=sid, title="G3 Cross", workspace_mode="public_only"
+            )
+            ctrl.ledger.register_artifact(
+                artifact_id="intake_cnt",
+                session_id=sid,
+                relative_path="data/counts.csv",
+                sha256=sha256_file(cp),
+                fmt="csv",
+                measurement_class="raw_integer_counts",
+                count_1_verified=True,
+                tainted_noncount=False,
+                privacy_class="public",
+                source_lane="intake",
+                metadata={},
+            )
+            ctrl.ledger.register_artifact(
+                artifact_id="intake_meta",
+                session_id=sid,
+                relative_path="data/meta.csv",
+                sha256=sha256_file(mp),
+                fmt="csv",
+                measurement_class="metadata_only",
+                count_1_verified=False,
+                tainted_noncount=True,
+                privacy_class="public",
+                source_lane="intake",
+                metadata={},
+            )
+
+            mode_box: dict[str, Any] = {"step": "r1"}
+
+            def _t1_handler(**_kw: object) -> dict[str, Any]:
+                step = str(mode_box["step"])
+                if step == "r1":
+                    return _register_out_handler(
+                        aid="a1", rel_name="a1.csv", parent_aid="intake_cnt"
+                    )
+                if step == "r2":
+                    return _register_out_handler(aid="a2", rel_name="a2.csv", parent_aid="a1")
+                if step == "rsib":
+                    return _register_out_handler(
+                        aid="a_sib", rel_name="a_sib.csv", parent_aid="intake_cnt"
+                    )
+                if step == "return_bad_input":
+                    return {"table_id": "t_bad", "input_artifact_ids": ["a2"]}
+                return {"ok": True, "input_artifact_ids": ["a1"]}
+
+            mock_oci = MagicMock(spec=OciEngine)
+            mock_oci.engine = "docker"
+            executor = RuntimeExecutor(
+                workspace=ws,
+                ledger=ctrl.ledger,
+                dag=ctrl.dag,
+                policy=ctrl.policy,
+                tier1_handlers={"bulk_de": _t1_handler, "meta_analysis": _t1_handler},
+                oci_engine_factory=lambda: mock_oci,
+            )
+
+            # r1(a1) -> r2(a2) on s1:main; also sibling s1:sib with r_sib(a_sib)
+            r1 = executor.execute_tier1(
+                ExecutionRequest(
+                    session_id=sid,
+                    branch_id=f"{sid}:main",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="exploratory",
+                    input_artifact_ids=("intake_cnt",),
+                )
+            )
+            assert r1.status == "completed"
+            mode_box["step"] = "r2"
+            r2 = executor.execute_tier1(
+                ExecutionRequest(
+                    session_id=sid,
+                    branch_id=f"{sid}:main",
+                    parent_run_id=r1.run_id,
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="exploratory",
+                    input_artifact_ids=("a1",),
+                    parameters={"expression": "a1"},
+                )
+            )
+            assert r2.status == "completed"
+
+            fork_branch(
+                ctrl.ledger,
+                ctrl.dag,
+                session_id=sid,
+                branch_id=f"{sid}:sib",
+                parent_branch_id=f"{sid}:main",
+                title="Sibling",
+                from_run_id=r1.run_id,
+                from_artifact_ids=("a1",),
+                reason="sibling explore",
+            )
+            mode_box["step"] = "rsib"
+            r_sib = executor.execute_tier1(
+                ExecutionRequest(
+                    session_id=sid,
+                    branch_id=f"{sid}:sib",
+                    parent_run_id=r1.run_id,
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="exploratory",
+                    input_artifact_ids=("intake_cnt",),
+                )
+            )
+            assert r_sib.status == "completed"
+
+            # Backtrack s1:main at (r1, [a1]) -> s1:clean (retiring s1:main)
+            backtrack_branch(
+                ctrl.ledger,
+                ctrl.dag,
+                session_id=sid,
+                source_branch_id=f"{sid}:main",
+                new_branch_id=f"{sid}:clean",
+                title="Clean branch",
+                from_run_id=r1.run_id,
+                from_artifact_ids=("a1",),
+                retire_source=True,
+                reason="drop r2",
+            )
+
+            # Allowed on s1:clean: r1 / a1 / intake_cnt
+            mode_box["step"] = "clean_ok"
+            propose_aim(
+                ctrl.ledger,
+                session_id=sid,
+                aim_id="a_clean",
+                kind="bulk_de",
+                question="Clean",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+                branch_id=f"{sid}:clean",
+            )
+            ok_clean = executor.execute_tier1(
+                ExecutionRequest(
+                    session_id=sid,
+                    branch_id=f"{sid}:clean",
+                    aim_id="a_clean",
+                    parent_run_id=r1.run_id,
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="exploratory",
+                    input_artifact_ids=("a1", "intake_cnt"),
+                    parameters={"expression": "a1", "metadata": "intake_meta"},
+                )
+            )
+            assert ok_clean.status == "completed"
+
+            # Rejected on s1:clean: r2, r_sib, bogus run_id across freeze_plan, tier1, tier2
+            for bad_run in (r2.run_id, r_sib.run_id, "run-nonexistent"):
+                req_bad_run = ExecutionRequest(
+                    session_id=sid,
+                    branch_id=f"{sid}:clean",
+                    aim_id="a_clean",
+                    parent_run_id=bad_run,
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="exploratory",
+                )
+                with pytest.raises(PermissionError, match="not visible"):
+                    executor.freeze_plan(req_bad_run)
+                with pytest.raises(PermissionError, match="not visible"):
+                    executor.execute_tier1(req_bad_run)
+                with pytest.raises(PermissionError, match="not visible"):
+                    executor.execute_tier2_oci(
+                        ExecutionRequest(
+                            session_id=sid,
+                            branch_id=f"{sid}:clean",
+                            parent_run_id=bad_run,
+                            execution_lane="tier2_exploratory",
+                            kernel_id="exploratory_python",
+                            purpose="exploratory",
+                            inline_code="print(1)",
+                        )
+                    )
+
+            # Rejected on s1:clean: a2 (retired tail) and a_sib (sibling) via inputs & params
+            for bad_aid in ("a2", "a_sib"):
+                with pytest.raises(PermissionError, match="not visible"):
+                    executor.freeze_plan(
+                        ExecutionRequest(
+                            session_id=sid,
+                            branch_id=f"{sid}:clean",
+                            aim_id="a_clean",
+                            execution_lane="tier1_curated",
+                            kernel_id="bulk_de",
+                            purpose="exploratory",
+                            input_artifact_ids=(bad_aid,),
+                        )
+                    )
+                with pytest.raises(PermissionError, match="not visible"):
+                    executor.execute_tier1(
+                        ExecutionRequest(
+                            session_id=sid,
+                            branch_id=f"{sid}:clean",
+                            execution_lane="tier1_curated",
+                            kernel_id="bulk_de",
+                            purpose="exploratory",
+                            parameters={"expression": bad_aid},
+                        )
+                    )
+                with pytest.raises(PermissionError, match="not visible"):
+                    executor.execute_tier1(
+                        ExecutionRequest(
+                            session_id=sid,
+                            branch_id=f"{sid}:clean",
+                            execution_lane="tier1_curated",
+                            kernel_id="meta_analysis",
+                            purpose="exploratory",
+                            parameters={"study_tables": [bad_aid]},
+                        )
+                    )
+                with pytest.raises(PermissionError, match="not visible"):
+                    executor.execute_tier1(
+                        ExecutionRequest(
+                            session_id=sid,
+                            branch_id=f"{sid}:clean",
+                            execution_lane="tier1_curated",
+                            kernel_id="bulk_de",
+                            purpose="exploratory",
+                            parameters={"expression": f".devharness-daemon/outputs/{bad_aid}.csv"},
+                        )
+                    )
+                with pytest.raises(PermissionError, match="not visible"):
+                    executor.execute_tier2_oci(
+                        ExecutionRequest(
+                            session_id=sid,
+                            branch_id=f"{sid}:clean",
+                            execution_lane="tier2_exploratory",
+                            kernel_id="exploratory_python",
+                            purpose="exploratory",
+                            input_artifact_ids=(bad_aid,),
+                            inline_code="print(1)",
+                        )
+                    )
+
+            # Handler returning invisible input_artifact_ids in payload fails BEFORE _record_run
+            mode_box["step"] = "return_bad_input"
+            dag_head_before = ctrl.dag.head()
+            with pytest.raises(PermissionError, match="not visible"):
+                executor.execute_tier1(
+                    ExecutionRequest(
+                        session_id=sid,
+                        branch_id=f"{sid}:clean",
+                        execution_lane="tier1_curated",
+                        kernel_id="bulk_de",
+                        purpose="exploratory",
+                    )
+                )
+            assert ctrl.dag.head() == dag_head_before
+
+            # Two-phase harvest: a_ok.csv + z_evil.plotly.json leaves 0 files & 0 artifacts rows
+            with ctrl.ledger.transaction() as conn:
+                art_count_before = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM artifacts WHERE session_id = ?", (sid,)
+                    ).fetchone()[0]
+                )
+            with tempfile.TemporaryDirectory(prefix="dh_harv_2ph_") as hdir:
+                hp = Path(hdir)
+                (hp / "a_ok.csv").write_text("col\n1\n", encoding="utf-8")
+                (hp / "z_evil.plotly.json").write_text(
+                    json.dumps(
+                        {
+                            "data": [
+                                {
+                                    "type": "scatter",
+                                    "x": [1],
+                                    "y": [2],
+                                    "hovertemplate": "<script>alert(1)</script>",
+                                }
+                            ],
+                            "layout": {"title": {"text": "Bad"}},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                bad_run_id = "run-harv-atomic-1"
+                with pytest.raises(ValueError, match="Invalid harvested Plotly"):
+                    executor._register_harvested_outputs(
+                        run_id=bad_run_id,
+                        session_id=sid,
+                        harvest_dir=hp,
+                        branch_id=f"{sid}:clean",
+                    )
+                assert not (ws / ".devharness-daemon" / "tier2_outputs" / bad_run_id).exists()
+
+            with tempfile.TemporaryDirectory(prefix="dh_harv_many_") as hdir_many:
+                hp_many = Path(hdir_many)
+                for idx in range(257):
+                    (hp_many / f"f_{idx:03d}.txt").write_text("x", encoding="utf-8")
+                many_run_id = "run-harv-many-1"
+                with pytest.raises(ValueError, match="256 file limit"):
+                    executor._register_harvested_outputs(
+                        run_id=many_run_id,
+                        session_id=sid,
+                        harvest_dir=hp_many,
+                        branch_id=f"{sid}:clean",
+                    )
+                assert not (ws / ".devharness-daemon" / "tier2_outputs" / many_run_id).exists()
+
+            with ctrl.ledger.transaction() as conn:
+                art_count_after = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM artifacts WHERE session_id = ?", (sid,)
+                    ).fetchone()[0]
+                )
+            assert art_count_after == art_count_before
+            assert ctrl.ledger.verify_chain()[0] is True
+            assert ctrl.dag.verify_root()[0] is True
         finally:
             ctrl.close()

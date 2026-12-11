@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import concurrent.futures
+import fcntl
 import gzip
 import io
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -25,7 +27,7 @@ from devharness.custody.canonical import (
     sha256_file,
     sha256_json,
 )
-from devharness.custody.epistemic import propose_aim
+from devharness.custody.epistemic import backtrack_branch, propose_aim
 from devharness.custody.policy import init_workspace_policy
 from devharness.custody.trust import (
     TrustedSigner,
@@ -39,8 +41,20 @@ from devharness.runtime.daemon import (
     WorkspaceDaemon,
     parse_stdin_startup_config,
 )
-from devharness.runtime.executor import ExecutionRequest, ExecutionResult, RuntimeExecutor
-from devharness.runtime.images import load_images_lock, probe_engines
+from devharness.runtime.executor import (
+    ExecutionRequest,
+    ExecutionResult,
+    RuntimeExecutor,
+    current_execution_branch_id,
+)
+from devharness.runtime.images import (
+    ImageSpec,
+    PlatformImageLock,
+    build_image,
+    load_images_lock,
+    probe_engines,
+    verify_lockfile_hashes,
+)
 from devharness.runtime.oci import (
     DEFAULT_SECCOMP_PROFILE,
     REQUIRED_SECCOMP_DENIED_SYSCALLS,
@@ -2484,3 +2498,710 @@ def test_stage2_p2_1_daemon_non_ascii_secret_and_mode_lock_hardening() -> None:
                 mode="mcp_public",
                 startup_config=DaemonStartupConfig(mode="mcp_public", session_secret="s" * 32),
             )
+
+
+def _mk_tar_gz(entries: list[tuple[str, bytes]]) -> bytes:
+    buf = io.BytesIO()
+    with gzip.GzipFile(fileobj=buf, mode="wb") as gz:
+        with tarfile.open(fileobj=gz, mode="w:") as tf:
+            for name, content in entries:
+                info = tarfile.TarInfo(name=name)
+                info.size = len(content)
+                tf.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+
+def test_audit_g3_runtime_branch_and_frozen_plan_isolation() -> None:
+    """Unknown/cross-session branch rejection, frozen-plan immutability, aim_id, and DAG ctx."""
+    with tempfile.TemporaryDirectory(prefix="dh_g3_rt_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        cfg = DaemonStartupConfig(mode="mcp_public", session_secret="g" * 32)
+        daemon = WorkspaceDaemon(workspace=ws, mode="mcp_public", startup_config=cfg)
+        try:
+            daemon.ledger.create_session(session_id="s1", title="S1", workspace_mode="public_only")
+            daemon.ledger.create_session(session_id="s2", title="S2", workspace_mode="public_only")
+            propose_aim(
+                daemon.ledger,
+                session_id="s1",
+                aim_id="a1",
+                kind="bulk_de",
+                question="Q1",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+            propose_aim(
+                daemon.ledger,
+                session_id="s2",
+                aim_id="a_s2",
+                kind="bulk_de",
+                question="Q2",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+            seen_branches: list[str | None] = []
+            handler_calls = 0
+
+            def _handler(**_kw: object) -> dict[str, object]:
+                nonlocal handler_calls
+                handler_calls += 1
+                seen_branches.append(current_execution_branch_id())
+                return {
+                    "model": "negative_binomial_irls_lrt",
+                    "measurement_class": "raw_integer_counts",
+                    "count_1_verified": True,
+                }
+
+            executor = RuntimeExecutor(
+                workspace=ws,
+                ledger=daemon.ledger,
+                dag=daemon.dag,
+                policy=daemon.policy,
+                tier1_handlers={"bulk_de": _handler},
+                oci_engine_factory=lambda: (_ for _ in ()).throw(
+                    AssertionError("OCI should not be called")
+                ),
+            )
+            assert current_execution_branch_id() is None
+
+            # 1) Unknown and cross-session active/retired branches fail BEFORE handler/OCI/DAG
+            daemon.ledger.create_branch(session_id="s2", branch_id="s2:ret", title="S2 Ret")
+            daemon.ledger.retire_branch(session_id="s2", branch_id="s2:ret", reason="done")
+            dag_head_before = daemon.dag.head()
+            for bad_branch in ("s1:missing", "s2:main", "s2:ret"):
+                t1_req = ExecutionRequest(
+                    session_id="s1",
+                    branch_id=bad_branch,
+                    aim_id="a1",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="exploratory",
+                )
+                with pytest.raises(ValueError, match="Unknown branch|not active"):
+                    executor.freeze_plan(t1_req)
+                with pytest.raises(ValueError, match="Unknown branch|not active"):
+                    executor.execute_tier1(t1_req)
+                with pytest.raises(ValueError, match="Unknown branch|not active"):
+                    executor.execute_tier2_oci(
+                        ExecutionRequest(
+                            session_id="s1",
+                            branch_id=bad_branch,
+                            execution_lane="tier2_exploratory",
+                            kernel_id="exploratory_python",
+                            purpose="exploratory",
+                            inline_code="print(1)",
+                        )
+                    )
+            assert handler_calls == 0
+            assert daemon.dag.head() == dag_head_before
+
+            # 2) Invalid/cross-session aim_id rejected on Tier 1 exploratory & Tier 2
+            for bad_aim in ("nonexistent_aim", "a_s2"):
+                with pytest.raises(ValueError, match="Unknown aim_id"):
+                    executor.execute_tier1(
+                        ExecutionRequest(
+                            session_id="s1",
+                            branch_id="s1:main",
+                            aim_id=bad_aim,
+                            execution_lane="tier1_curated",
+                            kernel_id="bulk_de",
+                            purpose="exploratory",
+                        )
+                    )
+                with pytest.raises(ValueError, match="Unknown aim_id"):
+                    executor.execute_tier2_oci(
+                        ExecutionRequest(
+                            session_id="s1",
+                            branch_id="s1:main",
+                            aim_id=bad_aim,
+                            execution_lane="tier2_exploratory",
+                            kernel_id="exploratory_python",
+                            purpose="exploratory",
+                            inline_code="print(1)",
+                        )
+                    )
+            assert handler_calls == 0
+            assert daemon.dag.head() == dag_head_before
+
+            # 3) freeze_plan rejects tier2_exploratory
+            with pytest.raises(ValueError, match="tier1_curated"):
+                executor.freeze_plan(
+                    ExecutionRequest(
+                        session_id="s1",
+                        branch_id="s1:main",
+                        aim_id="a1",
+                        execution_lane="tier2_exploratory",
+                        kernel_id="bulk_de",
+                        purpose="exploratory",
+                        inline_code="print(1)",
+                    )
+                )
+
+            # 4) ContextVar current_execution_branch_id set during handler and reset after
+            r1 = executor.execute_tier1(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="exploratory",
+                )
+            )
+            assert r1.status == "completed"
+            assert seen_branches == ["s1:main"]
+            assert current_execution_branch_id() is None
+
+            # 5) Frozen-plan branch_id/parent_run_id/input_artifact_ids immutability
+            (ws / "data").mkdir(parents=True, exist_ok=True)
+            in_csv = ws / "data" / "in.csv"
+            in_csv.write_text("g,s1\nG1,10\n", encoding="utf-8")
+            daemon.ledger.register_artifact(
+                artifact_id="art_in",
+                session_id="s1",
+                relative_path="data/in.csv",
+                sha256=sha256_file(in_csv),
+                fmt="csv",
+                measurement_class="raw_integer_counts",
+                count_1_verified=True,
+                tainted_noncount=False,
+                privacy_class="public",
+                source_lane="intake",
+                metadata={},
+            )
+            plan_req = ExecutionRequest(
+                session_id="s1",
+                branch_id="s1:main",
+                aim_id="a1",
+                parent_run_id=r1.run_id,
+                execution_lane="tier1_curated",
+                kernel_id="bulk_de",
+                purpose="confirmatory",
+                design_regime="two_arm_independent_counts",
+                input_artifact_ids=("art_in",),
+            )
+            frozen = executor.freeze_plan(plan_req)
+            pid = str(frozen["plan_id"])
+            psha = str(frozen["plan_sha256"])
+
+            priv_a, pub_a = generate_ed25519_keypair()
+            priv_r, pub_r = generate_ed25519_keypair()
+            sa = TrustedSigner(key_id="op1", subject_id="op", role="author", public_key_pem=pub_a)
+            sr = TrustedSigner(
+                key_id="rev1", subject_id="rev", role="reviewer", public_key_pem=pub_r
+            )
+            init_trust_store(ws, [sa, sr], overwrite=True)
+            a1_sig = sign_approval(
+                build_approval_payload(
+                    plan_sha256=psha, plan_id=pid, session_id="s1", revision=1, signer=sa
+                ),
+                priv_a,
+            )
+            a2_sig = sign_approval(
+                build_approval_payload(
+                    plan_sha256=psha, plan_id=pid, session_id="s1", revision=1, signer=sr
+                ),
+                priv_r,
+            )
+            daemon.record_signed_approval(
+                session_id="s1",
+                plan_id=pid,
+                plan_sha256=psha,
+                approval=a1_sig,
+                secondary_approval=a2_sig,
+                trusted_signers={"op1": sa, "rev1": sr},
+            )
+
+            # Mutating parent_run_id or input_artifact_ids raises PermissionError
+            with pytest.raises(PermissionError, match="parent_run_id"):
+                executor.execute_tier1(
+                    plan_req.model_copy(update={"plan_id": pid, "parent_run_id": None})
+                )
+            with pytest.raises(PermissionError, match="input_artifact_ids"):
+                executor.execute_tier1(
+                    plan_req.model_copy(update={"plan_id": pid, "input_artifact_ids": ()})
+                )
+
+            # Backtrack/retire s1:main -> s1:clean; replaying s1:main frozen plan on s1:clean fails
+            backtrack_branch(
+                daemon.ledger,
+                daemon.dag,
+                session_id="s1",
+                source_branch_id="s1:main",
+                new_branch_id="s1:clean",
+                title="Clean",
+                from_run_id=r1.run_id,
+                from_artifact_ids=("art_in",),
+                retire_source=True,
+                reason="re-branch",
+            )
+            with pytest.raises(PermissionError, match="different branch_id"):
+                executor.execute_tier1(
+                    plan_req.model_copy(update={"plan_id": pid, "branch_id": "s1:clean"})
+                )
+        finally:
+            daemon.close()
+
+
+def test_audit_custody_rollback_zero_orphan_dag_and_corrupt_event() -> None:
+    """SQLite rollbacks in _record_run/record_signed_approval leave 0 orphan DAG nodes."""
+    with tempfile.TemporaryDirectory(prefix="dh_dag_atom_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        cfg = DaemonStartupConfig(mode="mcp_public", session_secret="d" * 32)
+        daemon = WorkspaceDaemon(workspace=ws, mode="mcp_public", startup_config=cfg)
+        try:
+            daemon.ledger.create_session(session_id="s1", title="S1", workspace_mode="public_only")
+            daemon.ledger.create_session(session_id="s2", title="S2", workspace_mode="public_only")
+            propose_aim(
+                daemon.ledger,
+                session_id="s1",
+                aim_id="a1",
+                kind="bulk_de",
+                question="Q1",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+            executor = RuntimeExecutor(
+                workspace=ws,
+                ledger=daemon.ledger,
+                dag=daemon.dag,
+                policy=daemon.policy,
+                tier1_handlers={"bulk_de": lambda: {"ok": True}},
+            )
+            frozen = executor.freeze_plan(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                )
+            )
+            pid = str(frozen["plan_id"])
+            psha = str(frozen["plan_sha256"])
+
+            priv_a, pub_a = generate_ed25519_keypair()
+            priv_r, pub_r = generate_ed25519_keypair()
+            sa = TrustedSigner(key_id="op1", subject_id="op", role="author", public_key_pem=pub_a)
+            sr = TrustedSigner(
+                key_id="rev1", subject_id="rev", role="reviewer", public_key_pem=pub_r
+            )
+            trusted = {"op1": sa, "rev1": sr}
+
+            # Mismatched plan_sha256 or cross-session plan_id rejected cleanly
+            bad_app = sign_approval(
+                build_approval_payload(
+                    plan_sha256="f" * 64, plan_id=pid, session_id="s1", revision=1, signer=sa
+                ),
+                priv_a,
+            )
+            with pytest.raises(PermissionError, match="plan_sha256 mismatch"):
+                daemon.record_signed_approval(
+                    session_id="s1",
+                    plan_id=pid,
+                    plan_sha256="f" * 64,
+                    approval=bad_app,
+                    trusted_signers=trusted,
+                )
+            bad_sess_app = sign_approval(
+                build_approval_payload(
+                    plan_sha256=psha, plan_id=pid, session_id="s2", revision=1, signer=sa
+                ),
+                priv_a,
+            )
+            with pytest.raises(PermissionError, match="belongs to session"):
+                daemon.record_signed_approval(
+                    session_id="s2",
+                    plan_id=pid,
+                    plan_sha256=psha,
+                    approval=bad_sess_app,
+                    trusted_signers=trusted,
+                )
+
+            # Dual approval with replayed nonce on 2nd approval rolls back BOTH SQLite & DAG
+            frozen_other = executor.freeze_plan(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    aim_id="a1",
+                    execution_lane="tier1_curated",
+                    kernel_id="bulk_de",
+                    purpose="confirmatory",
+                )
+            )
+            replayed_nonce = "replayed-nonce-001"
+            prior_app = sign_approval(
+                build_approval_payload(
+                    plan_sha256=str(frozen_other["plan_sha256"]),
+                    plan_id=str(frozen_other["plan_id"]),
+                    session_id="s1",
+                    revision=1,
+                    signer=sa,
+                ).model_copy(update={"nonce": replayed_nonce}),
+                priv_a,
+            )
+            daemon.record_signed_approval(
+                session_id="s1",
+                plan_id=str(frozen_other["plan_id"]),
+                plan_sha256=str(frozen_other["plan_sha256"]),
+                approval=prior_app,
+                trusted_signers=trusted,
+            )
+
+            app1 = sign_approval(
+                build_approval_payload(
+                    plan_sha256=psha,
+                    plan_id=pid,
+                    session_id="s1",
+                    revision=1,
+                    signer=sa,
+                ).model_copy(update={"nonce": "fresh-nonce-001"}),
+                priv_a,
+            )
+            app2 = sign_approval(
+                build_approval_payload(
+                    plan_sha256=psha,
+                    plan_id=pid,
+                    session_id="s1",
+                    revision=1,
+                    signer=sr,
+                ).model_copy(update={"nonce": replayed_nonce}),
+                priv_r,
+            )
+            dag_before = daemon.dag.list_chain()
+            head_before = daemon.dag.head()
+            with pytest.raises(sqlite3.IntegrityError):
+                daemon.record_signed_approval(
+                    session_id="s1",
+                    plan_id=pid,
+                    plan_sha256=psha,
+                    approval=app1,
+                    secondary_approval=app2,
+                    trusted_signers=trusted,
+                )
+            assert daemon.dag.head() == head_before
+            assert len(daemon.dag.list_chain()) == len(dag_before)
+            with daemon.ledger.transaction() as conn:
+                assert (
+                    conn.execute(
+                        "SELECT COUNT(*) FROM approvals WHERE plan_id = ?", (pid,)
+                    ).fetchone()[0]
+                    == 0
+                )
+
+            # _record_run SQLite failure (e.g., duplicate run_id) leaves 0 orphan DAG nodes
+            req_exp = ExecutionRequest(
+                session_id="s1",
+                branch_id="s1:main",
+                execution_lane="tier1_curated",
+                kernel_id="bulk_de",
+                purpose="exploratory",
+            )
+            ok_res = executor.execute_tier1(req_exp)
+            head_ok = daemon.dag.head()
+            chain_ok = len(daemon.dag.list_chain())
+            with pytest.raises(sqlite3.IntegrityError):
+                executor._record_run(
+                    request=req_exp,
+                    run_id=ok_res.run_id,
+                    plan_id="plan-dup-test",
+                    plan_sha256="a" * 64,
+                    calibration_status="uncalibrated_L1",
+                    status="completed",
+                    backend="tier1_python",
+                    evidence_tier="L1",
+                    payload={"ok": True},
+                    error=None,
+                )
+            assert daemon.dag.head() == head_ok
+            assert len(daemon.dag.list_chain()) == chain_ok
+            assert daemon.ledger.verify_chain()[0] is True
+            assert daemon.dag.verify_root()[0] is True
+
+            # Corrupt run event payload_json raises ValueError in _resolve_parent_dag_nodes
+            with daemon.ledger.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO events (event_id, session_id, kind, payload_json, "
+                    "payload_sha256, prev_sha256, event_sha256, created_at) "
+                    "VALUES (?, ?, 'run_completed', '{bad', ?, '', ?, 'now')",
+                    ("evt-corrupt-1", "s1", "d" * 64, "c" * 64),
+                )
+            with pytest.raises(ValueError, match="Corrupt run event"):
+                executor._resolve_parent_dag_nodes(
+                    session_id="s1",
+                    parent_run_id=ok_res.run_id,
+                    input_aids=(),
+                )
+            with pytest.raises(ValueError):
+                executor._resolve_parent_dag_nodes(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    parent_run_id=ok_res.run_id,
+                    input_aids=(),
+                )
+        finally:
+            daemon.close()
+
+
+def test_audit_oci_tar_bounds_image_ref_cancel_staging_lock_and_supervisor() -> None:
+    """Tar entry/backslash bounds, image_ref regex, cancel mid-run, FIFO, flock race, shutdown."""
+    # 1) >256 tar entries and mid-path backslash rejected without extracting any files
+    with tempfile.TemporaryDirectory(prefix="dh_tar_bounds_") as tmpdir:
+        tp = Path(tmpdir).resolve()
+        many_gz = _mk_tar_gz([(f"f_{i:03d}.txt", b"") for i in range(257)])
+        out_many = tp / "out_many"
+        with pytest.raises(OciIsolationError, match="256 file limit"):
+            _write_harvested_tar(many_gz, out_many, max_bytes=1024 * 1024)
+        assert not any(out_many.rglob("*"))
+
+        bs_gz = _mk_tar_gz([(r"a\..\b.txt", b"evil")])
+        out_bs = tp / "out_bs"
+        with pytest.raises(OciIsolationError, match="Illegal harvested output path"):
+            _write_harvested_tar(bs_gz, out_bs, max_bytes=1024 * 1024)
+        assert not any(out_bs.rglob("*"))
+
+        deep_gz = _mk_tar_gz([("/".join([f"d{i}" for i in range(17)]) + "/x.txt", b"deep")])
+        out_deep = tp / "out_deep"
+        with pytest.raises(OciIsolationError, match="Illegal harvested output path"):
+            _write_harvested_tar(deep_gz, out_deep, max_bytes=1024 * 1024)
+        assert not any(out_deep.rglob("*"))
+
+    # 2) Strict regex on spec.image_ref
+    for bad_ref in (
+        "evil/img@sha256:bad",
+        "evil/img@sha256:" + ("a" * 63),
+        "-flag@sha256:" + ("a" * 64),
+        "evil/img name@sha256:" + ("a" * 64),
+        "evil/img\n@sha256:" + ("a" * 64),
+    ):
+        with pytest.raises(OciIsolationError, match="image_ref|@sha256"):
+            build_create_command(
+                engine="docker",
+                binary="/usr/bin/docker",
+                spec=OciExecutionSpec(
+                    image_ref=bad_ref,
+                    command=("python3", "-c", "print(1)"),
+                    allow_local_tag=False,
+                ),
+                container_name="dh-bad-ref",
+                seccomp_path=DEFAULT_SECCOMP_PROFILE,
+            )
+
+    # 3) _run_start_bounded cancels promptly on cancel_event
+    cancel_evt = threading.Event()
+    cancel_calls: list[str] = []
+
+    def _trigger_cancel() -> None:
+        time.sleep(0.1)
+        cancel_evt.set()
+
+    t = threading.Thread(target=_trigger_cancel, daemon=True)
+    t.start()
+    t0 = time.monotonic()
+    rc, _, _ = _run_start_bounded(
+        [sys.executable, "-c", "import time; time.sleep(10)"],
+        stdin_text=None,
+        timeout_sec=10.0,
+        max_stdout_bytes=4096,
+        max_stderr_bytes=4096,
+        cancel_event=cancel_evt,
+        on_cancel=lambda: cancel_calls.append("killed"),
+    )
+    elapsed = time.monotonic() - t0
+    t.join(timeout=2)
+    assert rc == 130
+    assert cancel_calls == ["killed"]
+    assert elapsed < 3.0
+
+    # 4) execute_tier2_oci with cancel_event records status="cancelled" and zero harvested files
+    with tempfile.TemporaryDirectory(prefix="dh_t2_cancel_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        cfg = DaemonStartupConfig(mode="mcp_public", session_secret="c" * 32)
+        daemon = WorkspaceDaemon(workspace=ws, mode="mcp_public", startup_config=cfg)
+        try:
+            daemon.ledger.create_session(session_id="s1", title="C1", workspace_mode="public_only")
+            mock_engine = MagicMock(spec=OciEngine)
+            mock_engine.engine = "docker"
+            executor = RuntimeExecutor(
+                workspace=ws,
+                ledger=daemon.ledger,
+                dag=daemon.dag,
+                policy=daemon.policy,
+                oci_engine_factory=lambda: mock_engine,
+            )
+            pre_cancel = threading.Event()
+            pre_cancel.set()
+            res_c = executor.execute_tier2_oci(
+                ExecutionRequest(
+                    session_id="s1",
+                    branch_id="s1:main",
+                    execution_lane="tier2_exploratory",
+                    kernel_id="exploratory_python",
+                    purpose="exploratory",
+                    inline_code="print('should not run')",
+                ),
+                cancel_event=pre_cancel,
+            )
+            assert res_c.status == "cancelled"
+            assert res_c.evidence_tier == "none"
+            assert mock_engine.run.call_count == 0
+            with daemon.ledger.transaction() as conn:
+                rrow = conn.execute(
+                    "SELECT status FROM runs WHERE run_id = ?", (res_c.run_id,)
+                ).fetchone()
+                evrow = conn.execute(
+                    "SELECT kind FROM events WHERE session_id = 's1' AND kind = 'run_cancelled'"
+                ).fetchone()
+            assert rrow is not None and str(rrow["status"]) == "cancelled"
+            assert evrow is not None
+        finally:
+            daemon.close()
+
+    # 5) _stage_oci_inputs rejects FIFO and cleans up dst on digest mismatch
+    with tempfile.TemporaryDirectory(prefix="dh_stage_fifo_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        ws = base / "ws"
+        init_workspace_policy(ws, "public_only")
+        cfg = DaemonStartupConfig(mode="mcp_public", session_secret="f" * 32)
+        daemon = WorkspaceDaemon(workspace=ws, mode="mcp_public", startup_config=cfg)
+        try:
+            daemon.ledger.create_session(session_id="s1", title="F1", workspace_mode="public_only")
+            (ws / "data").mkdir(parents=True, exist_ok=True)
+            fifo_p = ws / "data" / "pipe.csv"
+            os.mkfifo(fifo_p)
+            daemon.ledger.register_artifact(
+                artifact_id="art_fifo",
+                session_id="s1",
+                relative_path="data/pipe.csv",
+                sha256="a" * 64,
+                fmt="csv",
+                measurement_class="raw_integer_counts",
+                count_1_verified=True,
+                tainted_noncount=False,
+                privacy_class="public",
+                source_lane="intake",
+                metadata={},
+            )
+            reg_p = ws / "data" / "reg.csv"
+            reg_p.write_text("gene,s1\nTP53,10\n", encoding="utf-8")
+            daemon.ledger.register_artifact(
+                artifact_id="art_bad_sha",
+                session_id="s1",
+                relative_path="data/reg.csv",
+                sha256="b" * 64,
+                fmt="csv",
+                measurement_class="raw_integer_counts",
+                count_1_verified=True,
+                tainted_noncount=False,
+                privacy_class="public",
+                source_lane="intake",
+                metadata={},
+            )
+            executor = RuntimeExecutor(
+                workspace=ws, ledger=daemon.ledger, dag=daemon.dag, policy=daemon.policy
+            )
+            st_dir = base / "stage"
+            st_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with pytest.raises(PermissionError, match="regular file"):
+                executor._stage_oci_inputs(st_dir, "s1", ("art_fifo",))
+            st_dir_bad = base / "stage_bad_sha"
+            st_dir_bad.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with pytest.raises(PermissionError, match="digest mismatch"):
+                executor._stage_oci_inputs(st_dir_bad, "s1", ("art_bad_sha",))
+            assert not (st_dir_bad / "data" / "art_bad_sha.csv").exists()
+        finally:
+            daemon.close()
+
+    # 6) BlockingIOError missing/corrupt mode.json -> PermissionError("Daemon mode lock conflict")
+    with tempfile.TemporaryDirectory(prefix="dh_flock_race_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        state_dir = ws / ".devharness-daemon"
+        state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        lock_file = state_dir / "mode.lock"
+        fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+        os.chmod(lock_file, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Case A: mode.json missing
+            with pytest.raises(PermissionError, match="Daemon mode lock conflict"):
+                WorkspaceDaemon(
+                    workspace=ws,
+                    mode="mcp_public",
+                    startup_config=DaemonStartupConfig(mode="mcp_public", session_secret="r" * 32),
+                )
+            # Case B: mode.json corrupt
+            (state_dir / "mode.json").write_text("{corrupt", encoding="utf-8")
+            with pytest.raises(PermissionError, match="Daemon mode lock conflict"):
+                WorkspaceDaemon(
+                    workspace=ws,
+                    mode="mcp_public",
+                    startup_config=DaemonStartupConfig(mode="mcp_public", session_secret="r" * 32),
+                )
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    # 7) Post-shutdown JobSupervisor.submit raises and leaves zero zombie "queued" slots
+    sup = JobSupervisor(MagicMock(), max_workers=1)
+    sup.shutdown(wait=True)
+    req_sup = ExecutionRequest(
+        session_id="s1",
+        branch_id="s1:main",
+        execution_lane="tier1_curated",
+        kernel_id="bulk_de",
+        purpose="exploratory",
+    )
+    with pytest.raises(RuntimeError, match="shutdown"):
+        sup.submit(req_sup)
+    assert all(slot.status != "queued" for slot in sup._jobs.values())
+
+    # 8) images.py build_image rejects tampered lockfile SHA-256 and escaping paths
+    with tempfile.TemporaryDirectory(prefix="dh_img_build_") as tmpdir:
+        repo = Path(tmpdir).resolve()
+        (repo / "sub").mkdir(parents=True, exist_ok=True)
+        df_p = repo / "sub" / "Dockerfile"
+        df_p.write_text("FROM scratch\n", encoding="utf-8")
+        lf_p = repo / "sub" / "reqs.lock"
+        lf_p.write_text("numpy==2.0.0\n", encoding="utf-8")
+        spec_bad_sha = ImageSpec(
+            image_name="test-img",
+            repository="ghcr.io/example/test",
+            tag="1.0.0",
+            dockerfile="sub/Dockerfile",
+            platforms={
+                "linux/amd64": PlatformImageLock(
+                    lockfile="sub/reqs.lock",
+                    lockfile_sha256="0" * 64,
+                )
+            },
+            interpreter="python3",
+        )
+        with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+            build_image("docker", "/usr/bin/docker", spec_bad_sha, repo_root=repo)
+
+        spec_escape = ImageSpec(
+            image_name="test-img",
+            repository="ghcr.io/example/test",
+            tag="1.0.0",
+            dockerfile="sub/Dockerfile",
+            platforms={
+                "linux/amd64": PlatformImageLock(
+                    lockfile="../outside.lock",
+                    lockfile_sha256="0" * 64,
+                )
+            },
+            interpreter="python3",
+        )
+        with pytest.raises(RuntimeError, match="escapes repo_root"):
+            build_image("docker", "/usr/bin/docker", spec_escape, repo_root=repo)
+        assert verify_lockfile_hashes(
+            repo,
+            load_images_lock().model_copy(update={"images": {"test-img": spec_escape}}),
+        ) == {"test-img:linux/amd64": False}

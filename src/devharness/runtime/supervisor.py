@@ -68,6 +68,7 @@ class JobSupervisor:
         self._lock = threading.Lock()
         self._jobs: dict[str, _JobSlot] = {}
         self._subscribers: list[queue.Queue[SupervisorEvent]] = []
+        self._shutdown = False
 
     def subscribe(self) -> queue.Queue[SupervisorEvent]:
         """Register a listener queue for real-time job state events (SSE push)."""
@@ -261,6 +262,8 @@ class JobSupervisor:
             tasks=[{"step": request.kernel_id, "status": "queued"}],
         )
         with self._lock:
+            if self._shutdown:
+                raise RuntimeError("cannot schedule new futures after shutdown")
             self._jobs[job_id] = slot
             self._emit_locked(
                 job_id=slot.job_id,
@@ -268,7 +271,24 @@ class JobSupervisor:
                 status="queued",
                 step="queued",
             )
-        fut = self._pool.submit(self._run_slot_worker, slot, request, custom_runner)
+        try:
+            fut = self._pool.submit(self._run_slot_worker, slot, request, custom_runner)
+        except Exception as exc:
+            with self._lock:
+                if slot.status in {"queued", "running"}:
+                    slot.status = "failed"
+                    slot.error = str(exc)
+                    slot.tasks = [{"step": slot.kernel_id, "status": "failed"}]
+                if not slot.terminal_emitted:
+                    slot.terminal_emitted = True
+                    self._emit_locked(
+                        job_id=slot.job_id,
+                        session_id=slot.session_id,
+                        status="failed",
+                        step="failed",
+                    )
+            slot.done_event.set()
+            raise
         cancel_immediately = False
         with self._lock:
             slot.future = fut
@@ -333,4 +353,6 @@ class JobSupervisor:
 
     def shutdown(self, *, wait: bool = True) -> None:
         """Cleanly shut down the supervisor thread pool."""
+        with self._lock:
+            self._shutdown = True
         self._pool.shutdown(wait=wait)

@@ -10,6 +10,7 @@ from devharness.runtime.executor import (
     ExecutionRequest,
     ExecutionResult,
     RuntimeExecutor,
+    current_execution_branch_id,
 )
 from devharness.runtime.images import (
     EngineProbe,
@@ -53,6 +54,7 @@ __all__ = [
     "SupervisorEvent",
     "WorkspaceDaemon",
     "build_image",
+    "current_execution_branch_id",
     "load_images_lock",
     "parse_stdin_startup_config",
     "probe_engines",

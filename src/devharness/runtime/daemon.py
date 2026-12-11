@@ -118,13 +118,15 @@ class WorkspaceDaemon:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as exc:
-                    active = "unknown"
-                    if (self.workspace / ".devharness-daemon" / "mode.json").exists():
+                    active = "active"
+                    try:
                         existing = parse_strict_json(
                             read_file_bounded(state_fd, "mode.json", limit=16384)
                         )
                         if isinstance(existing, dict):
                             active = str(existing.get("mode") or "active")
+                    except (FileNotFoundError, OSError, PermissionError, ValueError):
+                        active = "active"
                     raise PermissionError(
                         f"Daemon mode lock conflict: active {active!r} vs {self.mode!r}"
                     ) from exc
@@ -221,7 +223,21 @@ class WorkspaceDaemon:
 
         now = utc_now_iso()
         approval_ids: list[str] = []
+        dag_entries: list[dict[str, Any]] = []
         with self.ledger.transaction() as conn:
+            prow = conn.execute(
+                "SELECT session_id, plan_sha256 FROM plans WHERE plan_id = ?",
+                (plan_id,),
+            ).fetchone()
+            if prow is None:
+                raise ValueError(f"Unknown plan_id: {plan_id}")
+            if str(prow["session_id"]) != session_id:
+                raise PermissionError(
+                    f"plan_id {plan_id!r} belongs to session {prow['session_id']!r}, "
+                    f"expected {session_id!r}"
+                )
+            if str(prow["plan_sha256"]) != plan_sha256:
+                raise PermissionError(f"plan_sha256 mismatch for plan_id {plan_id!r}")
             for receipt in verified_receipts:
                 approval_id = f"app-{uuid.uuid4().hex[:16]}"
                 approval_ids.append(approval_id)
@@ -260,15 +276,16 @@ class WorkspaceDaemon:
                         seq,
                     ),
                 )
-                self.dag.record(
-                    kind="approval_verified",
-                    payload={
+                dag_entries.append(
+                    {
                         "approval_id": approval_id,
                         "plan_id": plan_id,
                         "role": receipt["role"],
                         "event_sha256": event_sha,
-                    },
+                    }
                 )
+        for dag_payload in dag_entries:
+            self.dag.record(kind="approval_verified", payload=dag_payload)
         return {
             "approval_ids": approval_ids,
             "plan_id": plan_id,

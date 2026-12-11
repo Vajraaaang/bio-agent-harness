@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import errno
 import gzip
 import io
 import json
@@ -14,9 +15,10 @@ import shutil
 import subprocess
 import tarfile
 import threading
+import time
 import uuid
 import zlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -82,9 +84,13 @@ _MAX_TMP_TMPFS_BYTES = 64 * 1024 * 1024
 _MAX_OUTPUT_QUOTA_MB = 512
 _MAX_OUTPUTS_TMPFS_MOUNT_BYTES = _MAX_OUTPUT_QUOTA_MB * 1024 * 1024
 _MAX_HARVEST_BYTES = 64 * 1024 * 1024
+_MAX_HARVEST_FILES = 256
+_MAX_HARVEST_DEPTH = 16
 _MAX_CAPTURE_STDOUT_BYTES = 1024 * 1024
 _MAX_CAPTURE_STDERR_BYTES = 1024 * 1024
 _MAX_RESULT_STREAM_BYTES = 16384
+_IMAGE_REF_GENERAL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]*$")
+_IMAGE_REF_DIGEST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@-]*@sha256:[0-9a-f]{64}$")
 _ORIG_SUBPROCESS_RUN = subprocess.run
 
 _HARVEST_WRAPPER = (
@@ -94,15 +100,19 @@ _HARVEST_WRAPPER = (
     "limit=int(sys.argv[1])\n"
     "proc=subprocess.run(sys.argv[2:],stdin=subprocess.DEVNULL)\n"
     "if proc.returncode==0:\n"
-    " buf=io.BytesIO();tot=0\n"
+    " buf=io.BytesIO();tot=0;cnt=0\n"
     " with tarfile.open(fileobj=buf,mode='w:gz') as tf:\n"
     "  for dp,_,fns in sorted(os.walk('/outputs',followlinks=False)):\n"
     "   for fn in sorted(fns):\n"
     "    p=os.path.join(dp,fn)\n"
     "    if os.path.islink(p) or not os.path.isfile(p): continue\n"
+    "    rel=os.path.relpath(p,'/outputs')\n"
+    "    if len(rel.split('/'))>16: raise RuntimeError('outputs exceed depth limit')\n"
+    "    cnt+=1\n"
+    "    if cnt>256: raise RuntimeError('outputs exceed file limit')\n"
     "    sz=os.path.getsize(p);tot+=sz\n"
     "    if tot>limit: raise RuntimeError('outputs exceed limit')\n"
-    "    tf.add(p,arcname=os.path.relpath(p,'/outputs'),recursive=False)\n"
+    "    tf.add(p,arcname=rel,recursive=False)\n"
     " sys.stdout.flush();sys.stderr.flush()\n"
     " b64=base64.b64encode(buf.getvalue()).decode('ascii')\n"
     " sys.stdout.write('\\n'+marker+':BEGIN\\n'+b64+'\\n'+marker+':END\\n')\n"
@@ -331,9 +341,16 @@ def build_create_command(
         raise OciIsolationError("timeout_sec must be a finite positive number")
     if spec.uid <= 0 or spec.gid <= 0:
         raise OciIsolationError("Container must run as non-root uid/gid")
-    if not spec.allow_local_tag and "@sha256:" not in spec.image_ref:
+    if (
+        not spec.image_ref
+        or spec.image_ref.startswith("-")
+        or any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in spec.image_ref)
+        or _IMAGE_REF_GENERAL_RE.fullmatch(spec.image_ref) is None
+    ):
+        raise OciIsolationError(f"Invalid container image_ref: {spec.image_ref!r}")
+    if not spec.allow_local_tag and _IMAGE_REF_DIGEST_RE.fullmatch(spec.image_ref) is None:
         raise OciIsolationError(
-            "Container image_ref must be pinned to an immutable @sha256: digest"
+            "Container image_ref must be pinned to an immutable @sha256:<64-hex> digest"
         )
     if engine == "apptainer":
         raise OciIsolationError(
@@ -942,6 +959,54 @@ def _decompress_gzip_bounded(archive_bytes: bytes, *, max_raw_bytes: int) -> byt
     return bytes(out)
 
 
+def _validate_harvest_member(member: tarfile.TarInfo) -> tuple[str, ...]:
+    if not member.isreg():
+        raise OciIsolationError(f"Harvest archive contains non-regular entry: {member.name!r}")
+    if "\x00" in member.name or "\\" in member.name:
+        raise OciIsolationError(f"Illegal harvested output path: {member.name!r}")
+    raw_posix = PurePosixPath(member.name)
+    if (
+        raw_posix.is_absolute()
+        or ".." in raw_posix.parts
+        or member.name.startswith(("/", "\\", "~"))
+    ):
+        raise OciIsolationError(f"Illegal harvested output path: {member.name!r}")
+    rel_parts = tuple(p for p in raw_posix.parts if p not in ("", "."))
+    if not rel_parts or len(rel_parts) > _MAX_HARVEST_DEPTH or any(p == ".." for p in rel_parts):
+        raise OciIsolationError(f"Illegal harvested output path: {member.name!r}")
+    return rel_parts
+
+
+def _open_harvest_dir_fd(out_root: Path, rel_dirs: tuple[str, ...]) -> int:
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        cur_fd = os.open(out_root, dir_flags)
+    except OSError as exc:
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise OciIsolationError("Symlink component disallowed in output directory") from exc
+        raise
+    try:
+        for part in rel_dirs:
+            try:
+                os.mkdir(part, mode=0o700, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            try:
+                next_fd = os.open(part, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise OciIsolationError(
+                        "Symlink component disallowed in output directory"
+                    ) from exc
+                raise
+            os.close(cur_fd)
+            cur_fd = next_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+    return cur_fd
+
+
 def _write_harvested_tar(archive_bytes: bytes, output_dir: Path, *, max_bytes: int) -> None:
     if len(archive_bytes) > max_bytes + 65536:
         raise OciIsolationError("Compressed harvest tar stream exceeds byte limit")
@@ -952,40 +1017,34 @@ def _write_harvested_tar(archive_bytes: bytes, output_dir: Path, *, max_bytes: i
     try:
         raw_tar = _decompress_gzip_bounded(archive_bytes, max_raw_bytes=decomp_cap)
         with tarfile.open(fileobj=io.BytesIO(raw_tar), mode="r:") as tf:
-            for member in tf.getmembers():
-                if not member.isreg():
-                    raise OciIsolationError(
-                        f"Harvest archive contains non-regular entry: {member.name!r}"
-                    )
-                if "\x00" in member.name:
-                    raise OciIsolationError(f"Illegal harvested output path: {member.name!r}")
-                raw_posix = PurePosixPath(member.name)
-                if (
-                    raw_posix.is_absolute()
-                    or ".." in raw_posix.parts
-                    or member.name.startswith(("/", "\\", "~"))
-                ):
-                    raise OciIsolationError(f"Illegal harvested output path: {member.name!r}")
-                rel_parts = tuple(p for p in raw_posix.parts if p not in ("", "."))
-                if not rel_parts or any(p == ".." for p in rel_parts):
-                    raise OciIsolationError(f"Illegal harvested output path: {member.name!r}")
-                rel = PurePosixPath(*rel_parts)
+            members = tf.getmembers()
+            if len(members) > _MAX_HARVEST_FILES:
+                raise OciIsolationError(f"Harvest archive exceeds {_MAX_HARVEST_FILES} file limit")
+            for member in members:
+                rel_parts = _validate_harvest_member(member)
                 total_bytes += int(member.size)
                 if total_bytes > max_bytes:
                     raise OciIsolationError("Harvested container outputs exceed byte limit")
-                target = out_root.joinpath(*rel.parts)
-                probe = out_root
-                for part in rel.parts[:-1]:
-                    probe = probe / part
-                    if probe.is_symlink():
-                        raise OciIsolationError("Symlink component disallowed in output directory")
-                target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                if target.is_symlink():
-                    raise OciIsolationError("Target output path must not be a symlink")
                 extracted = tf.extractfile(member)
                 if extracted is None:
                     raise OciIsolationError(f"Unable to read tar member: {member.name!r}")
-                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                dir_fd = _open_harvest_dir_fd(out_root, rel_parts[:-1])
+                try:
+                    try:
+                        fd = os.open(
+                            rel_parts[-1],
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            0o600,
+                            dir_fd=dir_fd,
+                        )
+                    except OSError as exc:
+                        if exc.errno == errno.ELOOP:
+                            raise OciIsolationError(
+                                "Target output path must not be a symlink"
+                            ) from exc
+                        raise
+                finally:
+                    os.close(dir_fd)
                 with extracted, os.fdopen(fd, "wb") as dst:
                     shutil.copyfileobj(extracted, dst)
     except OciIsolationError:
@@ -1057,6 +1116,48 @@ def _write_and_close_stdin(proc: subprocess.Popen[bytes], stdin_text: str | None
             pass
 
 
+def _kill_proc_on_cancel(
+    proc: subprocess.Popen[bytes], on_cancel: Callable[[], None] | None
+) -> None:
+    if on_cancel is not None:
+        try:
+            on_cancel()
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except OSError:
+        pass
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _wait_bounded_process(
+    proc: subprocess.Popen[bytes],
+    cmd: list[str],
+    *,
+    timeout_sec: float,
+    cancel_event: threading.Event | None,
+    on_cancel: Callable[[], None] | None,
+) -> tuple[int, bool]:
+    if cancel_event is None:
+        return proc.wait(timeout=timeout_sec), False
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            return rc, False
+        if cancel_event.is_set():
+            _kill_proc_on_cancel(proc, on_cancel)
+            return 130, True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(cmd, timeout_sec)
+        cancel_event.wait(timeout=min(0.05, remaining))
+
+
 def _run_start_bounded(
     cmd: list[str],
     *,
@@ -1064,9 +1165,15 @@ def _run_start_bounded(
     timeout_sec: float,
     max_stdout_bytes: int,
     max_stderr_bytes: int,
+    cancel_event: threading.Event | None = None,
+    on_cancel: Callable[[], None] | None = None,
 ) -> tuple[int, str, str]:
     """Run container start with strict streaming byte caps on stdout and stderr."""
     if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+        if cancel_event is not None and cancel_event.is_set():
+            if on_cancel is not None:
+                on_cancel()
+            return 130, "", "Container execution cancelled"
         started = subprocess.run(
             cmd,
             input=stdin_text,
@@ -1122,8 +1229,15 @@ def _run_start_bounded(
     t_out.start()
     t_err.start()
     _write_and_close_stdin(proc, stdin_text)
+    cancelled = False
     try:
-        returncode = proc.wait(timeout=timeout_sec)
+        returncode, cancelled = _wait_bounded_process(
+            proc,
+            cmd,
+            timeout_sec=timeout_sec,
+            cancel_event=cancel_event,
+            on_cancel=on_cancel,
+        )
     except subprocess.TimeoutExpired:
         try:
             proc.kill()
@@ -1138,6 +1252,8 @@ def _run_start_bounded(
         raise
     t_out.join(timeout=2)
     t_err.join(timeout=2)
+    if cancelled:
+        return 130, "", "Container execution cancelled"
     if overflow_stream:
         raise OciIsolationError(f"Container {overflow_stream[0]} capture exceeded byte limit")
     return (
@@ -1239,6 +1355,16 @@ class OciEngine:
             seccomp_path=self.seccomp_path,
             harvest_marker=harvest_marker,
         )
+        if cancel_event is not None and cancel_event.is_set():
+            return OciExecutionResult(
+                engine=self.engine,
+                container_id="",
+                returncode=130,
+                stdout="",
+                stderr="Container execution cancelled before create",
+                timed_out=False,
+                inspect_report=None,
+            )
         created = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
         if created.returncode != 0:
             raise OciIsolationError(f"OCI container create failed: {created.stderr.strip()[:300]}")
@@ -1287,6 +1413,8 @@ class OciEngine:
                     timeout_sec=spec.timeout_sec,
                     max_stdout_bytes=max_stdout_bytes,
                     max_stderr_bytes=_MAX_CAPTURE_STDERR_BYTES,
+                    cancel_event=cancel_event,
+                    on_cancel=lambda: self.kill_container(container_id),
                 )
             except subprocess.TimeoutExpired:
                 self.kill_container(container_id)
@@ -1302,6 +1430,16 @@ class OciEngine:
             except OciIsolationError:
                 self.kill_container(container_id)
                 raise
+            if cancel_event is not None and cancel_event.is_set():
+                return OciExecutionResult(
+                    engine=self.engine,
+                    container_id=container_id,
+                    returncode=130,
+                    stdout="",
+                    stderr="Container execution cancelled",
+                    timed_out=False,
+                    inspect_report=report,
+                )
             stdout_clean = raw_stdout
             if use_harvest and harvest_marker is not None and returncode == 0:
                 stdout_clean, tar_bytes = _extract_harvest_stream(
