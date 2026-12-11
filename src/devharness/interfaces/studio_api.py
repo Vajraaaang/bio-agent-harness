@@ -711,6 +711,8 @@ class StudioRuntime:
                 evt = self._sup_queue.get(timeout=0.25)
             except queue.Empty:
                 continue
+            if self._stop_relay.is_set():
+                break
             self.push_studio_event(evt.session_id, "job_status", evt.model_dump(mode="json"))
 
     def close(self) -> None:

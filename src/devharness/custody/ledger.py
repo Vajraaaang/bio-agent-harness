@@ -1182,47 +1182,55 @@ class CustodyLedger:
             ):
                 raise PermissionError("Ledger directory must be owner-controlled")
             for suffix in ("", "-wal", "-shm", "-journal"):
-                fname = f"{self.db_path.name}{suffix}"
-                try:
-                    info = os.stat(fname, dir_fd=dir_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    continue
-                except OSError as exc:
-                    raise PermissionError(
-                        f"Ledger SQLite file cannot be verified safely: {exc}"
-                    ) from exc
-                if stat.S_ISLNK(info.st_mode):
-                    raise PermissionError("Ledger SQLite file must not be a symlink")
-                if (
-                    info.st_uid != os.getuid()
-                    or not stat.S_ISREG(info.st_mode)
-                    or info.st_nlink != 1
-                ):
-                    raise PermissionError(
-                        "Ledger SQLite file must be an owner-only regular file with nlink=1"
-                    )
-                if fix_perms and (stat.S_IMODE(info.st_mode) & 0o077) != 0:
-                    try:
-                        fd = os.open(fname, FILE_FLAGS | os.O_RDONLY, dir_fd=dir_fd)
-                    except OSError as exc:
-                        raise PermissionError(
-                            f"Ledger SQLite file cannot be tightened safely: {exc}"
-                        ) from exc
-                    try:
-                        finfo = os.fstat(fd)
-                        if (
-                            finfo.st_uid != os.getuid()
-                            or not stat.S_ISREG(finfo.st_mode)
-                            or finfo.st_nlink != 1
-                        ):
-                            raise PermissionError(
-                                "Ledger SQLite file must be an owner-only regular file with nlink=1"
-                            )
-                        os.fchmod(fd, 0o600)
-                    finally:
-                        os.close(fd)
+                self._validate_db_entry(dir_fd, suffix, fix_perms=fix_perms)
         finally:
             os.close(dir_fd)
+
+    def _validate_db_entry(self, dir_fd: int, suffix: str, *, fix_perms: bool) -> None:
+        fname = f"{self.db_path.name}{suffix}"
+        is_sidecar = suffix != ""
+        try:
+            info = os.stat(fname, dir_fd=dir_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            raise PermissionError(f"Ledger SQLite file cannot be verified safely: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode):
+            raise PermissionError("Ledger SQLite file must not be a symlink")
+        if is_sidecar and info.st_nlink == 0:
+            return
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise PermissionError(
+                "Ledger SQLite file must be an owner-only regular file with nlink=1"
+            )
+        if fix_perms and (stat.S_IMODE(info.st_mode) & 0o077) != 0:
+            self._tighten_db_file_perms(dir_fd, fname, is_sidecar=is_sidecar)
+
+    @staticmethod
+    def _tighten_db_file_perms(dir_fd: int, fname: str, *, is_sidecar: bool) -> None:
+        try:
+            fd = os.open(fname, FILE_FLAGS | os.O_RDONLY, dir_fd=dir_fd)
+        except FileNotFoundError as exc:
+            if is_sidecar:
+                return
+            raise PermissionError(f"Ledger SQLite file cannot be tightened safely: {exc}") from exc
+        except OSError as exc:
+            raise PermissionError(f"Ledger SQLite file cannot be tightened safely: {exc}") from exc
+        try:
+            finfo = os.fstat(fd)
+            if is_sidecar and finfo.st_nlink == 0:
+                return
+            if (
+                finfo.st_uid != os.getuid()
+                or not stat.S_ISREG(finfo.st_mode)
+                or finfo.st_nlink != 1
+            ):
+                raise PermissionError(
+                    "Ledger SQLite file must be an owner-only regular file with nlink=1"
+                )
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
 
     def _enforce_private_db_perms(self) -> None:
         self._validate_db_and_sidecars(fix_perms=True)

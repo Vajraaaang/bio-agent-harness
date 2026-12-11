@@ -3835,3 +3835,110 @@ def test_aim_branch_guards_lineage_session_retire_and_trust_hardlink() -> None:
         with pytest.raises(PermissionError, match="nlink=1"):
             init_trust_store(ws, [signer], overwrite=True)
         assert (ext_link.stat().st_mode & 0o777) == 0o400
+
+
+def _stat_with_nlink(st: os.stat_result, nlink: int, mode: int | None = None) -> os.stat_result:
+    return os.stat_result(
+        (
+            st.st_mode if mode is None else mode,
+            st.st_ino,
+            st.st_dev,
+            nlink,
+            st.st_uid,
+            st.st_gid,
+            st.st_size,
+            int(st.st_atime),
+            int(st.st_mtime),
+            int(st.st_ctime),
+        )
+    )
+
+
+def test_validate_db_and_sidecars_transient_unlinked_wal_shm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Tolerate transient st_nlink==0 on sidecars while rejecting hardlinks and main DB nlink!=1."""
+    import stat as stat_mod
+
+    with tempfile.TemporaryDirectory(prefix="dh_wal_race_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        ws = base / "ws"
+        init_workspace_policy(ws, "public_only")
+        db = ws / ".devharness-daemon" / "devharness.sqlite3"
+        ledger = CustodyLedger(db, workspace_mode="public_only")
+        ledger.create_session(session_id="s1", title="Race", workspace_mode="public_only")
+        for suffix in ("-wal", "-shm"):
+            Path(f"{db}{suffix}").write_bytes(b"")
+
+        orig_stat = os.stat
+        orig_open = os.open
+        orig_fstat = os.fstat
+
+        def _patch_stat(
+            target_suffixes: tuple[str, ...],
+            nlink: int,
+            mode: int | None = None,
+            *,
+            exact_name: str | None = None,
+        ) -> None:
+            def _wrapped(
+                path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+                *,
+                dir_fd: int | None = None,
+                follow_symlinks: bool = True,
+            ) -> os.stat_result:
+                res = orig_stat(path, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+                if isinstance(path, str) and (
+                    (exact_name is not None and path == exact_name)
+                    or (target_suffixes and path.endswith(target_suffixes))
+                ):
+                    return _stat_with_nlink(res, nlink, mode=mode)
+                return res
+
+            monkeypatch.setattr(os, "stat", _wrapped)
+
+        # 1. Transient st_nlink == 0 on -wal and -shm is tolerated (fix_perms=False & True)
+        _patch_stat(("-wal", "-shm"), 0)
+        ledger._validate_db_and_sidecars(fix_perms=False)
+        ledger._validate_db_and_sidecars(fix_perms=True)
+        monkeypatch.undo()
+
+        # 2. In fix_perms=True, FileNotFoundError on os.open (-wal) and finfo.st_nlink == 0 (-shm)
+        #    continue cleanly.
+        _patch_stat(("-wal", "-shm"), 1, mode=stat_mod.S_IFREG | 0o644)
+
+        def _open_wal_gone(
+            path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            flags: int,
+            mode: int = 0o777,
+            *,
+            dir_fd: int | None = None,
+        ) -> int:
+            if isinstance(path, str) and path.endswith("-wal"):
+                raise FileNotFoundError(path)
+            return orig_open(path, flags, mode, dir_fd=dir_fd)
+
+        def _fstat_shm_zero(fd: int) -> os.stat_result:
+            res = orig_fstat(fd)
+            if stat_mod.S_ISREG(res.st_mode):
+                return _stat_with_nlink(res, 0)
+            return res
+
+        monkeypatch.setattr(os, "open", _open_wal_gone)
+        monkeypatch.setattr(os, "fstat", _fstat_shm_zero)
+        ledger._validate_db_and_sidecars(fix_perms=True)
+        monkeypatch.undo()
+
+        # 3. Hardlink (st_nlink > 1) on -wal / -shm is still rejected
+        for suffix in ("-wal", "-shm"):
+            _patch_stat((suffix,), 2)
+            with pytest.raises(PermissionError, match="nlink=1"):
+                ledger._validate_db_and_sidecars(fix_perms=False)
+            monkeypatch.undo()
+
+        # 4. Main DB file strictly enforces st_nlink == 1 (rejects both 0 and 2)
+        for bad_nlink in (0, 2):
+            _patch_stat((), bad_nlink, exact_name=db.name)
+            with pytest.raises(PermissionError, match="nlink=1"):
+                ledger._validate_db_and_sidecars(fix_perms=False)
+            monkeypatch.undo()
