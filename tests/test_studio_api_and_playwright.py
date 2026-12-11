@@ -1969,3 +1969,233 @@ def test_studio_read_only_public_report_figures_and_package_zip() -> None:
             assert client.get("/api/sessions/s_pub/package.zip").status_code == 409
         finally:
             rt.close()
+
+
+def test_studio_api_branch_parity_lineage_pii_scrub_and_bounded_posts() -> None:
+    """Verify Studio G2 branch parity, aim/plan/run/export lineage, PII scrub, and 1 MiB cap."""
+    import asyncio
+    import json
+    import sqlite3
+    from typing import Any
+
+    with tempfile.TemporaryDirectory(prefix="dh_st_hard_") as tmpdir:
+        rt, _ = _seed_studio_workspace(Path(tmpdir).resolve())
+        try:
+            rt.ledger.add_private_identifiers(["DONOR_SECRET_99", "MRN-99887766"])
+            app = create_studio_app(rt)
+            client = TestClient(app, base_url="http://127.0.0.1:8765")
+            orig = {"Origin": "http://127.0.0.1:8765"}
+            code = rt.issue_bootstrap_code("http://127.0.0.1:8765")
+            assert (
+                client.post("/api/bootstrap", json={"code": code}, headers=orig).status_code == 200
+            )
+
+            # Upload counts & metadata to s_studio
+            counts_csv = b"feature_id,S1,S2,S3,S4\nG1,10,12,40,42\nG2,20,22,8,9\n"
+            r_up_c = client.post(
+                "/api/sessions/s_studio/upload",
+                content=counts_csv,
+                headers={**orig, "x-filename": "counts.csv"},
+            )
+            assert r_up_c.status_code == 200
+            c_aid = r_up_c.json()["artifact_id"]
+
+            # 1) Create a Studio branch without parent_branch_id -> defaults to s_studio:main
+            #    and rejects bogus from_run_id / non-list from_artifact_ids
+            r_bad_run = client.post(
+                "/api/sessions/s_studio/branches",
+                json={"branch_id": "s_studio:b_bad", "title": "Bad", "from_run_id": "run-FAKE"},
+                headers=orig,
+            )
+            assert r_bad_run.status_code == 400
+            r_bad_list = client.post(
+                "/api/sessions/s_studio/branches",
+                json={"branch_id": "s_studio:b_bad2", "title": "Bad", "from_artifact_ids": "in_1"},
+                headers=orig,
+            )
+            assert r_bad_list.status_code == 400
+
+            r_br = client.post(
+                "/api/sessions/s_studio/branches",
+                json={
+                    "branch_id": "s_studio:b_good",
+                    "title": "Good Branch",
+                    "from_artifact_ids": [c_aid],
+                    "reason": "Explore alternative model",
+                },
+                headers=orig,
+            )
+            assert r_br.status_code == 200
+            br_data = r_br.json()["branch"]
+            assert br_data["parent_branch_id"] == "s_studio:main"
+            assert br_data["from_artifact_ids"] == [c_aid]
+            assert len(br_data["dag_node_sha256"]) == 64
+
+            # Backtrack requires non-empty reason and list types
+            r_bt_no_reason = client.post(
+                "/api/sessions/s_studio/branches/s_studio:b_good/backtrack",
+                json={"title": "BT"},
+                headers=orig,
+            )
+            assert r_bt_no_reason.status_code == 400
+            r_bt_bad_list = client.post(
+                "/api/sessions/s_studio/branches/s_studio:b_good/backtrack",
+                json={"title": "BT", "reason": "Why", "invalidate_aim_ids": "aim_1"},
+                headers=orig,
+            )
+            assert r_bt_bad_list.status_code == 400
+
+            # 2) aims_endpoint validates & forwards branch_id + parent_artifact_ids edges
+            r_aim = client.post(
+                "/api/sessions/s_studio/aims",
+                json={
+                    "aim_id": "aim_branch",
+                    "branch_id": "s_studio:b_good",
+                    "question": "What happens for DONOR_SECRET_99 at /Users/secretuser/x.h5ad?",
+                    "parent_artifact_ids": [c_aid],
+                },
+                headers=orig,
+            )
+            assert r_aim.status_code == 200
+            assert r_aim.json()["aim"]["branch_id"] == "s_studio:b_good"
+            edges = rt.ledger.list_dependency_edges("s_studio")
+            assert any(
+                e["source_kind"] == "artifact"
+                and e["source_id"] == c_aid
+                and e["target_kind"] == "aim"
+                and e["target_id"] == "aim_branch"
+                for e in edges
+            )
+
+            # 3) runs_endpoint and plans_endpoint forward step_name & parent_run_id
+            r_run1 = client.post(
+                "/api/sessions/s_studio/runs",
+                json={
+                    "kernel_id": "matrix_audit",
+                    "branch_id": "s_studio:b_good",
+                    "purpose": "exploratory",
+                    "step_name": "step_one_audit",
+                    "parameters": {"expression": c_aid},
+                },
+                headers=orig,
+            )
+            assert r_run1.status_code == 200
+            rid1 = r_run1.json()["run_id"]
+            r_plan2 = client.post(
+                "/api/sessions/s_studio/plans",
+                json={
+                    "kernel_id": "matrix_audit",
+                    "branch_id": "s_studio:b_good",
+                    "aim_id": "aim_branch",
+                    "parent_run_id": rid1,
+                    "step_name": "step_two_plan",
+                    "purpose": "exploratory",
+                    "parameters": {"expression": c_aid},
+                },
+                headers=orig,
+            )
+            assert r_plan2.status_code == 200
+            with rt.ledger.transaction() as conn:
+                prow = conn.execute(
+                    "SELECT plan_json FROM plans WHERE plan_id = ?",
+                    (r_plan2.json()["plan"]["plan_id"],),
+                ).fetchone()
+                p_obj = json.loads(str(prow["plan_json"]))
+                assert p_obj["parent_run_id"] == rid1
+                assert p_obj["step_name"] == "step_two_plan"
+
+            # 4) export_figure records plot_source parent edge
+            de_csv = b"feature_id,effect,p_value,q_value\nG1,1.5,0.001,0.01\nG2,-1.2,0.01,0.05\n"
+            r_up_de = client.post(
+                "/api/sessions/s_studio/upload",
+                content=de_csv,
+                headers={**orig, "x-filename": "de.csv"},
+            )
+            assert r_up_de.status_code == 200
+            de_aid = r_up_de.json()["artifact_id"]
+            r_exp = client.post(
+                "/api/sessions/s_studio/export",
+                json={"artifact_id": de_aid, "format": "png", "chart_type": "volcano"},
+                headers=orig,
+            )
+            assert r_exp.status_code == 200
+            plt_aid = r_exp.json()["artifact_id"]
+            lineage = rt.ledger.list_artifact_lineage("s_studio")
+            assert any(
+                ln["parent_artifact_id"] == de_aid
+                and ln["child_artifact_id"] == plt_aid
+                and ln["relation"] == "plot_source"
+                for ln in lineage
+            )
+
+            # 5) session_detail & sessions_endpoint scrub PII, host paths, & expanded PII keys
+            r_sess_post = client.post(
+                "/api/sessions",
+                json={
+                    "session_id": "s_pii",
+                    "title": "DONOR_SECRET_99 MRN-99887766 /Users/secretuser/raw.h5ad",
+                },
+                headers=orig,
+            )
+            assert r_sess_post.status_code == 200
+            s_post_txt = r_sess_post.text
+            for tok in ("DONOR_SECRET_99", "MRN-99887766", "/Users/secretuser"):
+                assert tok not in s_post_txt
+            assert "DONOR_SECRET_99" not in client.get("/api/sessions").text
+            det_txt = client.get("/api/sessions/s_studio").text
+            for tok in ("DONOR_SECRET_99", "/Users/secretuser"):
+                assert tok not in det_txt
+
+            # push_studio_event scrubs payload (including expanded keys like subjectname)
+            async def _capture_sse() -> dict[str, Any]:
+                q = rt.subscribe_events()
+                try:
+                    rt.push_studio_event(
+                        "s_studio",
+                        "test_evt",
+                        {
+                            "subjectname": "Alice Secret",
+                            "birthdate": "1990-01-01",
+                            "phonenumber": "555-0199",
+                            "note": "DONOR_SECRET_99 /Users/secretuser/raw.h5ad",
+                        },
+                    )
+                    return await q.get()
+                finally:
+                    rt.unsubscribe_events(q)
+
+            evt = asyncio.run(_capture_sse())
+            evt_str = json.dumps(evt)
+            for forbidden in (
+                "Alice Secret",
+                "1990-01-01",
+                "555-0199",
+                "DONOR_SECRET_99",
+                "/Users/secretuser",
+            ):
+                assert forbidden not in evt_str
+
+            # 6) Bounded JSON POST (> 1 MiB) -> 413
+            big_body = json.dumps({"title": "A" * (1024 * 1024 + 64)}).encode("utf-8")
+            r_big = client.post(
+                "/api/sessions/s_studio/branches",
+                content=big_body,
+                headers={**orig, "content-type": "application/json"},
+            )
+            assert r_big.status_code == 413
+
+            # 7) Corrupt plan_json in run_code returns 409 instead of silently passing
+            conn = sqlite3.connect(rt.ledger.db_path)
+            try:
+                with conn:
+                    conn.execute("DROP TRIGGER plans_no_update")
+                    conn.execute(
+                        "UPDATE plans SET plan_json = '{bad-json' WHERE plan_id = ?",
+                        (r_run1.json()["plan_id"],),
+                    )
+            finally:
+                conn.close()
+            r_rc = client.get(f"/api/sessions/s_studio/runs/{rid1}/code")
+            assert r_rc.status_code == 409
+        finally:
+            rt.close()

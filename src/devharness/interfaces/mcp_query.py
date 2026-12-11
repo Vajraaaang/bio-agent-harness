@@ -84,14 +84,14 @@ def query_result_table(
 
         where_sql = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         count_row = conn.execute(
-            f"SELECT COUNT(*) AS cnt FROM tbl {where_sql}",  # noqa: S608
+            f"SELECT COUNT(*) AS cnt FROM tbl {where_sql}",
             params,
         ).fetchone()
         matched_rows = int(count_row["cnt"]) if count_row is not None else 0
 
         col_list_sql = ", ".join(f'"{c}"' for c in selected_cols)
         query_sql = (
-            f'SELECT {col_list_sql} FROM tbl {where_sql} ORDER BY "{sort_col}" {sort_dir} '  # noqa: S608
+            f'SELECT {col_list_sql} FROM tbl {where_sql} ORDER BY "{sort_col}" {sort_dir} '
             "LIMIT ? OFFSET ?"
         )
         cur = conn.execute(query_sql, [*params, bounded_limit, bounded_offset])

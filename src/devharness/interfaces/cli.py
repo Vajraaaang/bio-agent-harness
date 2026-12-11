@@ -239,12 +239,18 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     ws = canonical_workspace_path(Path(args.workspace).resolve())
     state = ws / ".devharness-daemon"
     if args.verify_cmd == "ledger":
-        ok, count, head = CustodyLedger(state / "devharness.sqlite3").verify_chain()
+        db_path = state / "devharness.sqlite3"
+        if not db_path.is_file():
+            raise FileNotFoundError(f"Custody ledger not found: {db_path}")
+        ok, count, head = CustodyLedger(db_path, read_only=True).verify_chain()
         _print_json({"verified": ok, "events": count, "head_sha256": head})
-        return 0
-    ok_dag, nodes = ExecutionDAG(state / "dag").verify_root()
+        return 0 if ok else 1
+    dag_dir = state / "dag"
+    if not dag_dir.is_dir():
+        raise FileNotFoundError(f"ExecutionDAG directory not found: {dag_dir}")
+    ok_dag, nodes = ExecutionDAG(dag_dir, read_only=True).verify_root()
     _print_json({"verified": ok_dag, "nodes": nodes})
-    return 0
+    return 0 if ok_dag else 1
 
 
 def _cmd_studio(args: argparse.Namespace) -> int:
@@ -368,7 +374,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     """CLI entrypoint (`devharness`)."""
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    return int(args.func(args))
+    try:
+        return int(args.func(args))
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        sys.stderr.write(f"{exc}\n")
+        return 1
 
 
 if __name__ == "__main__":

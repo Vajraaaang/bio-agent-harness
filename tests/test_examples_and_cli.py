@@ -170,3 +170,61 @@ def test_mcp_native_examples_run_end_to_end() -> None:
         spec.loader.exec_module(mod)
         summary = mod.run_walkthrough()
         assert summary["clinical_release_allowed"] is False
+
+
+def test_cli_verify_readonly_missing_and_tampered_exit_nonzero(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """`devharness verify ledger|dag` must be strictly read-only and exit non-zero on gaps."""
+    import sqlite3
+
+    with tempfile.TemporaryDirectory(prefix="dh_cli_ro_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        assert cli_main(["init", "--workspace", str(ws), "--mode", "public_only"]) == 0
+        capsys.readouterr()
+
+        state = ws / ".devharness-daemon"
+        db_path = state / "devharness.sqlite3"
+        dag_dir = state / "dag"
+        assert not db_path.exists()
+        assert not dag_dir.exists()
+
+        # Uninitialized workspace -> exit 1 without creating DB or DAG files
+        assert cli_main(["verify", "ledger", "--workspace", str(ws)]) == 1
+        err_l = capsys.readouterr().err
+        assert err_l.strip()
+        assert not db_path.exists()
+
+        assert cli_main(["verify", "dag", "--workspace", str(ws)]) == 1
+        err_d = capsys.readouterr().err
+        assert err_d.strip()
+        assert not dag_dir.exists()
+
+        # Initialize ledger + DAG via daemon --oneshot, then verify read-only mtime/size stability
+        cfg_json = canonical_json_str({"mode": "mcp_public", "session_secret": "s" * 32})
+        with patch.object(sys, "stdin", io.StringIO(cfg_json)):
+            assert (
+                cli_main(["daemon", "--workspace", str(ws), "--mode", "mcp_public", "--oneshot"])
+                == 0
+            )
+        capsys.readouterr()
+        stat_before = (db_path.stat().st_mtime_ns, db_path.stat().st_size)
+        assert cli_main(["verify", "ledger", "--workspace", str(ws)]) == 0
+        capsys.readouterr()
+        assert (db_path.stat().st_mtime_ns, db_path.stat().st_size) == stat_before
+
+        # Tamper ledger event chain -> verify ledger exits 1
+        conn = sqlite3.connect(db_path)
+        try:
+            with conn:
+                conn.execute("DROP TRIGGER events_no_update")
+                conn.execute("UPDATE events SET event_sha256 = 'deadbeef' WHERE seq = 1")
+        finally:
+            conn.close()
+        assert cli_main(["verify", "ledger", "--workspace", str(ws)]) == 1
+        capsys.readouterr()
+
+        # Tamper DAG root digest -> verify dag exits 1
+        (dag_dir / "root.sha256").write_text("0" * 64 + "\n", encoding="utf-8")
+        assert cli_main(["verify", "dag", "--workspace", str(ws)]) == 1
+        capsys.readouterr()

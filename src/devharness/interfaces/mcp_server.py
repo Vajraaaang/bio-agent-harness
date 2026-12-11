@@ -40,7 +40,8 @@ from devharness.custody.epistemic import (
     add_dependency_edge,
     backtrack_branch,
     evaluate_stopping,
-    propose_aim,
+    fork_branch,
+    retire_branch_with_invalidation,
 )
 from devharness.custody.fs import canonical_workspace_path
 from devharness.custody.policy import load_workspace_policy
@@ -52,6 +53,7 @@ from devharness.interfaces.mcp_diagnostics import (
 from devharness.interfaces.mcp_literature import search_public_literature
 from devharness.interfaces.mcp_query import query_result_table
 from devharness.interfaces.workspace_ops import (
+    SENSITIVE_PII_KEYS,
     WorkspaceKernelService,
     is_de_result_columns,
     read_tabular_file,
@@ -69,56 +71,7 @@ _INVISIBLE_OR_CTRL_RE = re.compile(
     r"\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e"
     r"\u2060-\u2069\ufe00-\ufe0f\ufeff]"
 )
-_SENSITIVE_PII_KEYS: frozenset[str] = frozenset(
-    {
-        "biologicalunitid",
-        "biologicalunitids",
-        "mrn",
-        "mrns",
-        "mrnid",
-        "mrnids",
-        "patient",
-        "patients",
-        "patientid",
-        "patientids",
-        "patientname",
-        "patientnames",
-        "donor",
-        "donors",
-        "donorid",
-        "donorids",
-        "donorname",
-        "donornames",
-        "subject",
-        "subjects",
-        "subjectid",
-        "subjectids",
-        "subjectname",
-        "subjectnames",
-        "dob",
-        "dobs",
-        "dateofbirth",
-        "birthdate",
-        "specimen",
-        "specimens",
-        "specimenid",
-        "specimenids",
-        "specimenname",
-        "specimennames",
-        "sample",
-        "samples",
-        "sampleid",
-        "sampleids",
-        "ssn",
-        "socialsecuritynumber",
-        "email",
-        "emails",
-        "emailaddress",
-        "phone",
-        "phones",
-        "phonenumber",
-    }
-)
+_SENSITIVE_PII_KEYS: frozenset[str] = SENSITIVE_PII_KEYS
 _CLAIM_TYPES: list[str] = list(get_args(ClaimType))
 _BASE_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -758,10 +711,16 @@ class DevHarnessMcpController:
             )
         )
 
+    def _validate_user_session_id(self, raw_session_id: Any) -> str:
+        sid = self.ops.validate_identifier(str(raw_session_id), label="session_id")
+        if sid.casefold() == "_workspace":
+            raise PermissionError("Reserved session_id '_workspace' cannot be accessed directly")
+        return sid
+
     def _tool_session_state(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = str(args["session_id"])
+        sid = self._validate_user_session_id(args["session_id"])
         with self.ledger.transaction() as conn:
             srow = conn.execute(
                 "SELECT session_id, title, workspace_mode, revision, created_at FROM sessions "
@@ -846,7 +805,7 @@ class DevHarnessMcpController:
     def _tool_branch_manage(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = self.ops.validate_identifier(str(args["session_id"]), label="session_id")
+        sid = self._validate_user_session_id(args["session_id"])
         action = str(args["action"])
         if action == "list":
             return list(self._ok(sid, "branch_list", {"branches": self.ledger.list_branches(sid)}))
@@ -855,12 +814,15 @@ class DevHarnessMcpController:
             if not bid:
                 raise ValueError("branch_manage(action='create') requires 'branch_id'")
             parent_bid = str(args.get("parent_branch_id") or f"{sid}:main")
-            res = self.ledger.create_branch(
+            res = fork_branch(
+                self.ledger,
+                self.dag,
                 session_id=sid,
                 branch_id=bid,
                 title=str(args.get("title") or bid),
                 parent_branch_id=parent_bid,
-                fork_from_run_id=(str(args["from_run_id"]) if args.get("from_run_id") else None),
+                from_run_id=(str(args["from_run_id"]) if args.get("from_run_id") else None),
+                from_artifact_ids=tuple(str(x) for x in (args.get("from_artifact_ids") or ())),
                 reason=str(args.get("reason") or ""),
             )
             return list(self._ok(sid, "branch_manage_create", res))
@@ -868,10 +830,13 @@ class DevHarnessMcpController:
             bid = str(args.get("branch_id") or "").strip()
             if not bid:
                 raise ValueError("branch_manage(action='retire') requires 'branch_id'")
-            res = self.ledger.retire_branch(
+            res = retire_branch_with_invalidation(
+                self.ledger,
+                self.dag,
                 session_id=sid,
                 branch_id=bid,
                 reason=str(args.get("reason") or "Branch retired"),
+                invalidate_aim_ids=tuple(str(x) for x in (args.get("invalidate_aim_ids") or ())),
             )
             return list(self._ok(sid, "branch_manage_retire", res))
         if action == "backtrack":
@@ -901,7 +866,7 @@ class DevHarnessMcpController:
     def _tool_run_receipt(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = str(args["session_id"])
+        sid = self._validate_user_session_id(args["session_id"])
         run_id = str(args["run_id"])
         with self.ledger.transaction() as conn:
             row = conn.execute(
@@ -943,7 +908,7 @@ class DevHarnessMcpController:
     def _tool_session_open(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = self.ops.validate_identifier(str(args["session_id"]), label="session_id")
+        sid = self._validate_user_session_id(args["session_id"])
         title = str(args.get("title") or sid)
         with self.ledger.transaction() as conn:
             row = conn.execute(
@@ -963,7 +928,7 @@ class DevHarnessMcpController:
     def _tool_intake_inspect(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = str(args["session_id"])
+        sid = self._validate_user_session_id(args["session_id"])
         aid = (
             self.ops.validate_identifier(str(args["artifact_id"]), label="artifact_id")
             if args.get("artifact_id") is not None
@@ -980,14 +945,14 @@ class DevHarnessMcpController:
             (".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc")
         )
         if is_tab:
+            is_de_tab = False
             try:
                 tab_df = read_tabular_file(resolved)
-                if is_de_result_columns(tab_df.columns):
-                    return self._register_noncount_tabular(
-                        sid=sid, aid=aid, rel=rel, resolved=resolved
-                    )
-            except Exception:
-                pass
+                is_de_tab = is_de_result_columns(tab_df.columns)
+            except (OSError, ValueError, UnicodeDecodeError):
+                is_de_tab = False
+            if is_de_tab:
+                return self._register_noncount_tabular(sid=sid, aid=aid, rel=rel, resolved=resolved)
         try:
             insp = inspect_expression_artifact(
                 resolved,
@@ -1117,7 +1082,11 @@ class DevHarnessMcpController:
     def _tool_design_audit(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = str(args["session_id"]) if args.get("session_id") else None
+        sid = (
+            self._validate_user_session_id(args["session_id"])
+            if args.get("session_id") is not None
+            else None
+        )
         meta_path, _, _ = self.ops.resolve_input_artifact(
             str(args["metadata_path"]), session_id=sid
         )
@@ -1155,7 +1124,7 @@ class DevHarnessMcpController:
     def _tool_plan_freeze(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = str(args["session_id"])
+        sid = self._validate_user_session_id(args["session_id"])
         purpose: Literal["exploratory", "confirmatory", "benchmark"] = args.get(
             "purpose", "confirmatory"
         )
@@ -1183,7 +1152,7 @@ class DevHarnessMcpController:
     def _tool_kernel_run(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = str(args["session_id"])
+        sid = self._validate_user_session_id(args["session_id"])
         wait_sec = float(args.get("wait_sec", 30.0))
         purpose: Literal["exploratory", "confirmatory", "benchmark"] = args.get(
             "purpose", "confirmatory"
@@ -1213,7 +1182,7 @@ class DevHarnessMcpController:
             "ok": job.status == "completed",
             "job_id": job.job_id,
             "status": job.status,
-            "tasks": job.tasks,
+            "tasks": self._scrub_value(job.tasks),
             "clinical_release_allowed": False,
             "execution_receipt_sha256": receipt,
         }
@@ -1244,7 +1213,7 @@ class DevHarnessMcpController:
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
         if "script_path" in args:
             raise ValueError("Arbitrary script_path execution is disallowed; supply inline_code")
-        sid = str(args["session_id"])
+        sid = self._validate_user_session_id(args["session_id"])
         req = ExecutionRequest(
             session_id=sid,
             branch_id=str(args.get("branch_id") or f"{sid}:main"),
@@ -1269,7 +1238,7 @@ class DevHarnessMcpController:
             "ok": job.status == "completed",
             "job_id": job.job_id,
             "status": job.status,
-            "tasks": job.tasks,
+            "tasks": self._scrub_value(job.tasks),
             "clinical_release_allowed": False,
             "execution_receipt_sha256": receipt,
             "run_id": res.run_id if res else None,
@@ -1301,9 +1270,8 @@ class DevHarnessMcpController:
     def _tool_aim_propose(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = str(args["session_id"])
-        res = propose_aim(
-            self.ledger,
+        sid = self._validate_user_session_id(args["session_id"])
+        res = self.ops.propose_aim_with_parents(
             session_id=sid,
             aim_id=str(args["aim_id"]),
             kind=str(args["kind"]),
@@ -1312,26 +1280,14 @@ class DevHarnessMcpController:
             claim_type=str(args["claim_type"]),
             definition=dict(args.get("definition") or {}),
             branch_id=str(args["branch_id"]) if args.get("branch_id") else None,
+            parent_artifact_ids=tuple(str(aid) for aid in (args.get("parent_artifact_ids") or ())),
         )
-        parent_ids = list(args.get("parent_artifact_ids") or ())
-        if parent_ids:
-            with self.ledger.transaction() as conn:
-                for aid in parent_ids:
-                    add_dependency_edge(
-                        conn,
-                        session_id=sid,
-                        source_kind="artifact",
-                        source_id=str(aid),
-                        target_kind="aim",
-                        target_id=str(args["aim_id"]),
-                        edge_use="compute",
-                    )
         return list(self._ok(sid, "aim_propose", res))
 
     def _tool_aim_transition(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = str(args["session_id"])
+        sid = self._validate_user_session_id(args["session_id"])
         res = self.ops.transition_aim_with_approvals(
             session_id=sid,
             aim_id=str(args["aim_id"]),
@@ -1351,7 +1307,7 @@ class DevHarnessMcpController:
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
         raw_sid = args.get("session_id")
         if raw_sid is not None:
-            sid = self.ops.validate_identifier(str(raw_sid), label="session_id")
+            sid = self._validate_user_session_id(raw_sid)
         else:
             with self.ledger.transaction() as conn:
                 user_sids = conn.execute(
@@ -1378,7 +1334,7 @@ class DevHarnessMcpController:
     def _tool_plot_render(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = str(args["session_id"])
+        sid = self._validate_user_session_id(args["session_id"])
         table_id = str(args["table_id"])
         table_path, expected_sha = self.ops.resolve_artifact(table_id, session_id=sid)
         df = read_tabular_file(table_path)
@@ -1528,7 +1484,7 @@ class DevHarnessMcpController:
     def _tool_critic_review(
         self, args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        sid = str(args["session_id"])
+        sid = self._validate_user_session_id(args["session_id"])
         report = self.ops.run_critic_review(
             session_id=sid,
             aim_id=str(args["aim_id"]),
@@ -1572,8 +1528,13 @@ class DevHarnessMcpController:
             workspace=self.workspace,
             private_identifiers=self._all_private_identifiers(),
         )
-        sid = str(args.get("session_id") or "_workspace")
-        if args.get("session_id") and args.get("aim_id"):
+        sid = (
+            self._validate_user_session_id(args["session_id"])
+            if args.get("session_id") is not None
+            else "_workspace"
+        )
+        if args.get("session_id") is not None and args.get("aim_id"):
+            aim_id = self.ops.validate_identifier(str(args["aim_id"]), label="aim_id")
             with self.ledger.transaction() as conn:
                 lit_prov = res.get("provider", "literature")
                 lit_sig = sha256_json({"q": str(res.get("query") or "")})[:12]
@@ -1583,7 +1544,7 @@ class DevHarnessMcpController:
                     source_kind="literature",
                     source_id=f"{lit_prov}:{lit_sig}",
                     target_kind="aim",
-                    target_id=str(args["aim_id"]),
+                    target_id=aim_id,
                     edge_use="claim",
                 )
         return list(self._ok(sid, "literature_search", res))

@@ -75,9 +75,60 @@ from devharness.custody.trust import (
     verify_dual_approvals,
 )
 from devharness.interfaces.mcp_diagnostics import to_opaque_workspace_path
+from devharness.runtime import current_execution_branch_id
 from devharness.runtime.executor import current_execution_session_id
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+SENSITIVE_PII_KEYS: frozenset[str] = frozenset(
+    {
+        "biologicalunitid",
+        "biologicalunitids",
+        "mrn",
+        "mrns",
+        "mrnid",
+        "mrnids",
+        "patient",
+        "patients",
+        "patientid",
+        "patientids",
+        "patientname",
+        "patientnames",
+        "donor",
+        "donors",
+        "donorid",
+        "donorids",
+        "donorname",
+        "donornames",
+        "subject",
+        "subjects",
+        "subjectid",
+        "subjectids",
+        "subjectname",
+        "subjectnames",
+        "dob",
+        "dobs",
+        "dateofbirth",
+        "birthdate",
+        "specimen",
+        "specimens",
+        "specimenid",
+        "specimenids",
+        "specimenname",
+        "specimennames",
+        "sample",
+        "samples",
+        "sampleid",
+        "sampleids",
+        "ssn",
+        "socialsecuritynumber",
+        "email",
+        "emails",
+        "emailaddress",
+        "phone",
+        "phones",
+        "phonenumber",
+    }
+)
 SENSITIVE_ID_COLUMNS = (
     "biological_unit_id",
     "donor_id",
@@ -670,6 +721,7 @@ class WorkspaceKernelService:
         if not ref:
             raise ValueError("Empty input artifact reference")
         active_sid = session_id if session_id is not None else current_execution_session_id()
+        active_bid = current_execution_branch_id()
         valid_sid = bool(
             active_sid and active_sid != "_workspace" and SAFE_ID_RE.fullmatch(active_sid)
         )
@@ -687,6 +739,11 @@ class WorkspaceKernelService:
                         (ref,),
                     ).fetchone()
             if row is not None:
+                if active_bid is not None and valid_sid and active_sid is not None:
+                    if not self.ledger.is_artifact_visible_on_branch(active_sid, active_bid, ref):
+                        raise PermissionError(
+                            f"Artifact {ref!r} is not visible on active branch {active_bid!r}"
+                        )
                 resolved, expected_sha = self.resolve_artifact(
                     ref, session_id=(active_sid if valid_sid else None)
                 )
@@ -696,19 +753,32 @@ class WorkspaceKernelService:
         found_aid: str | None = None
         with self.ledger.transaction() as conn:
             if valid_sid:
-                arow = conn.execute(
+                arows = conn.execute(
                     "SELECT artifact_id FROM artifacts "
-                    "WHERE session_id = ? AND relative_path = ? ORDER BY rowid DESC LIMIT 1",
+                    "WHERE session_id = ? AND relative_path = ? ORDER BY rowid DESC",
                     (active_sid, rel_str),
-                ).fetchone()
+                ).fetchall()
             else:
-                arow = conn.execute(
-                    "SELECT artifact_id FROM artifacts "
-                    "WHERE relative_path = ? ORDER BY rowid DESC LIMIT 1",
+                arows = conn.execute(
+                    "SELECT artifact_id FROM artifacts WHERE relative_path = ? ORDER BY rowid DESC",
                     (rel_str,),
-                ).fetchone()
-            if arow is not None:
-                found_aid = str(arow["artifact_id"])
+                ).fetchall()
+            if arows:
+                if active_bid is not None and valid_sid and active_sid is not None:
+                    for ar in arows:
+                        cand_aid = str(ar["artifact_id"])
+                        if self.ledger.is_artifact_visible_on_branch(
+                            active_sid, active_bid, cand_aid, conn=conn
+                        ):
+                            found_aid = cand_aid
+                            break
+                    if found_aid is None:
+                        raise PermissionError(
+                            f"Artifact path {rel_str!r} is not visible on active branch "
+                            f"{active_bid!r}"
+                        )
+                else:
+                    found_aid = str(arows[0]["artifact_id"])
         digest = _dir_tree_sha256(resolved) if resolved.is_dir() else sha256_file(resolved)
         return resolved, found_aid, digest
 
@@ -739,6 +809,14 @@ class WorkspaceKernelService:
     def resolve_table(self, table_id: str, *, session_id: str | None = None) -> Path:
         """Resolve a verified tabular artifact path."""
         path, _ = self.resolve_artifact(table_id, session_id=session_id)
+        active_bid = current_execution_branch_id()
+        eff_sid = session_id if session_id is not None else current_execution_session_id()
+        valid_sid = bool(eff_sid and eff_sid != "_workspace" and SAFE_ID_RE.fullmatch(eff_sid))
+        if active_bid is not None and valid_sid and eff_sid is not None:
+            if not self.ledger.is_artifact_visible_on_branch(eff_sid, active_bid, table_id):
+                raise PermissionError(
+                    f"Artifact {table_id!r} is not visible on active branch {active_bid!r}"
+                )
         return path
 
     def record_sensitive_ids_from_df(
@@ -950,7 +1028,7 @@ class WorkspaceKernelService:
             if not insp.count_1_verified:
                 raise PermissionError(f"COUNT-1 verification failed: {insp.reasons}")
             self._assert_count_1_ancestry([expr_aid], context="bulk_de")
-        if expr_path.name.lower().endswith((".csv", ".tsv", ".parquet", ".arrow", ".ipc")):
+        if expr_path.name.lower().endswith((".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc")):
             df = read_tabular_file(expr_path)
             id_col = df.columns[0]
             gene_ids = df[id_col].astype(str).tolist()
@@ -1703,8 +1781,8 @@ class WorkspaceKernelService:
             "pseudobulk_aggregate": self.handle_pseudobulk_aggregate,
         }
 
-    @staticmethod
     def _resolve_reviewed_plot_tier(
+        self,
         conn: Any,
         *,
         session_id: str,
@@ -1721,12 +1799,19 @@ class WorkspaceKernelService:
             or str(rrow["evidence_tier"]) not in ("L2", "L3")
             or rrow["plan_aim_id"] is None
             or str(rrow["plan_aim_id"]) != aim_id
+            or str(rrow["run_branch_status"]) != "active"
+            or str(arow["aim_branch_status"]) != "active"
         ):
             return None
         if str(arow["epistemic_state"]) != "E6" or str(arow["disposition"]) != "sealed":
             return None
         aim_tier = str(arow["claim_tier"])
         if aim_tier not in ("L2", "L3"):
+            return None
+        visible_runs = self.ledger.branch_visible_run_ids(
+            session_id, str(arow["aim_branch_id"]), conn=conn
+        )
+        if run_id not in visible_runs:
             return None
         rev_rows = conn.execute(
             "SELECT claim_tier FROM critic_reviews "
@@ -1764,8 +1849,11 @@ class WorkspaceKernelService:
             if run_id:
                 rrow = conn.execute(
                     "SELECT r.status, r.evidence_tier, r.receipt_json, r.receipt_sha256, "
-                    "p.purpose, p.aim_id AS plan_aim_id "
+                    "p.purpose, p.aim_id AS plan_aim_id, p.branch_id AS run_branch_id, "
+                    "rb.status AS run_branch_status "
                     "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+                    "JOIN branches rb ON p.session_id = rb.session_id "
+                    "AND p.branch_id = rb.branch_id "
                     "WHERE r.run_id = ? AND r.session_id = ?",
                     (run_id, session_id),
                 ).fetchone()
@@ -1795,8 +1883,11 @@ class WorkspaceKernelService:
                     bio_units = max(bio_units, int(rec_obj["biological_unit_count"]))
             if aim_id:
                 arow = conn.execute(
-                    "SELECT epistemic_state, claim_tier, disposition FROM aims "
-                    "WHERE session_id = ? AND aim_id = ?",
+                    "SELECT a.epistemic_state, a.claim_tier, a.disposition, "
+                    "a.branch_id AS aim_branch_id, ab.status AS aim_branch_status "
+                    "FROM aims a JOIN branches ab "
+                    "ON a.session_id = ab.session_id AND a.branch_id = ab.branch_id "
+                    "WHERE a.session_id = ? AND a.aim_id = ?",
                     (session_id, aim_id),
                 ).fetchone()
                 if arow is None:
@@ -1876,6 +1967,158 @@ class WorkspaceKernelService:
                 if expected_sha is not None and str(expected_sha) != artifact_sha256:
                     raise PermissionError("Table digest disagrees with run receipt table_sha256")
 
+    def propose_aim_with_parents(
+        self,
+        *,
+        session_id: str,
+        aim_id: str,
+        kind: str,
+        question: str,
+        estimand: str,
+        claim_type: str,
+        definition: dict[str, Any],
+        branch_id: str | None = None,
+        parent_artifact_ids: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        """Atomically validate active branch + parent artifacts, propose aim, and link edges."""
+        self.validate_identifier(session_id, label="session_id")
+        if session_id == "_workspace":
+            raise PermissionError("Reserved session_id '_workspace' cannot be modified directly")
+        self.validate_identifier(aim_id, label="aim_id")
+        parent_ids = tuple(
+            dict.fromkeys(
+                self.validate_identifier(str(aid), label="parent_artifact_id")
+                for aid in parent_artifact_ids
+            )
+        )
+        branch = (branch_id.strip() if branch_id is not None else "") or f"{session_id}:main"
+        definition_str = canonical_json_str(definition)
+        definition_sha = sha256_bytes(definition_str.encode("utf-8"))
+        question_sha = sha256_bytes(question.encode("utf-8"))
+        with self.ledger.transaction() as conn:
+            brow = conn.execute(
+                "SELECT status FROM branches WHERE session_id = ? AND branch_id = ?",
+                (session_id, branch),
+            ).fetchone()
+            if brow is None:
+                raise KeyError(f"Unknown branch_id {branch!r} in session {session_id!r}")
+            if str(brow["status"]) != "active":
+                raise ValueError(f"Cannot propose aim on retired branch {branch!r}")
+            for aid in parent_ids:
+                arow = conn.execute(
+                    "SELECT 1 FROM artifacts WHERE session_id = ? AND artifact_id = ?",
+                    (session_id, aid),
+                ).fetchone()
+                if arow is None:
+                    raise KeyError(f"Unknown parent_artifact_id {aid!r} in session {session_id!r}")
+                if not self.ledger.is_artifact_visible_on_branch(
+                    session_id, branch, aid, conn=conn
+                ):
+                    raise PermissionError(
+                        f"parent_artifact_id {aid!r} is not visible on branch {branch!r}"
+                    )
+            conn.execute(
+                "INSERT INTO aims (aim_id, session_id, branch_id, kind, question, estimand, "
+                "claim_type, epistemic_state, claim_tier, disposition, definition_json, "
+                "clinical_release_allowed, updated_revision) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'E0', 'none', 'active', ?, 0, 0)",
+                (
+                    aim_id,
+                    session_id,
+                    branch,
+                    kind,
+                    question,
+                    estimand,
+                    claim_type,
+                    definition_str,
+                ),
+            )
+            rev = self.ledger.bump_revision(conn, session_id)
+            conn.execute(
+                "UPDATE aims SET updated_revision = ? WHERE session_id = ? AND aim_id = ?",
+                (rev, session_id, aim_id),
+            )
+            self.ledger.append_event(
+                conn,
+                session_id=session_id,
+                kind="aim_proposed",
+                payload={
+                    "aim_id": aim_id,
+                    "branch_id": branch,
+                    "kind": kind,
+                    "estimand": estimand,
+                    "claim_type": claim_type,
+                    "question_sha256": question_sha,
+                    "definition_sha256": definition_sha,
+                },
+            )
+            for aid in parent_ids:
+                add_dependency_edge(
+                    conn,
+                    session_id=session_id,
+                    source_kind="artifact",
+                    source_id=aid,
+                    target_kind="aim",
+                    target_id=aim_id,
+                    edge_use="compute",
+                )
+        return {
+            "aim_id": aim_id,
+            "branch_id": branch,
+            "epistemic_state": "E0",
+            "claim_tier": "none",
+            "revision": rev,
+        }
+
+    def _assert_aim_transition_branch_ok(
+        self,
+        conn: Any,
+        *,
+        session_id: str,
+        aim_id: str,
+        target_state: str,
+        plan_id: str | None,
+        check_plan: bool,
+    ) -> tuple[str | None, int | None]:
+        aim_row = conn.execute(
+            "SELECT a.branch_id, b.status AS branch_status "
+            "FROM aims a JOIN branches b "
+            "ON a.session_id = b.session_id AND a.branch_id = b.branch_id "
+            "WHERE a.session_id = ? AND a.aim_id = ?",
+            (session_id, aim_id),
+        ).fetchone()
+        if aim_row is None:
+            raise KeyError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
+        aim_branch_id = str(aim_row["branch_id"])
+        if target_state != "E_ABSTAIN" and str(aim_row["branch_status"]) != "active":
+            raise ValueError(f"Cannot advance aim {aim_id!r} on retired branch {aim_branch_id!r}")
+        if not (plan_id and check_plan):
+            return None, None
+        prow = conn.execute(
+            "SELECT p.plan_sha256, p.branch_id, pb.status AS branch_status "
+            "FROM plans p JOIN branches pb "
+            "ON p.session_id = pb.session_id AND p.branch_id = pb.branch_id "
+            "WHERE p.plan_id = ? AND p.session_id = ?",
+            (str(plan_id), session_id),
+        ).fetchone()
+        if prow is None:
+            raise ValueError(f"Unknown plan_id: {plan_id}")
+        anc_ids = {
+            str(b["branch_id"])
+            for b in self.ledger.branch_ancestry(session_id, aim_branch_id, conn=conn)
+        }
+        if target_state != "E_ABSTAIN" and (
+            str(prow["branch_id"]) not in anc_ids or str(prow["branch_status"]) != "active"
+        ):
+            raise ValueError(
+                f"Plan {plan_id!r} belongs to retired or non-ancestor branch {prow['branch_id']!r}"
+            )
+        srow = conn.execute(
+            "SELECT revision FROM sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
+        expected_rev = int(srow["revision"]) if srow is not None else 1
+        return str(prow["plan_sha256"]), expected_rev
+
     def transition_aim_with_approvals(
         self,
         *,
@@ -1905,20 +2148,14 @@ class WorkspaceKernelService:
             )
 
         with self.ledger.transaction() as conn:
-            plan_sha: str | None = None
-            expected_rev: int | None = None
-            if plan_id and (target_state == "E5" or approvals or approval):
-                prow = conn.execute(
-                    "SELECT plan_sha256 FROM plans WHERE plan_id = ? AND session_id = ?",
-                    (str(plan_id), session_id),
-                ).fetchone()
-                if prow is None:
-                    raise ValueError(f"Unknown plan_id: {plan_id}")
-                srow = conn.execute(
-                    "SELECT revision FROM sessions WHERE session_id = ?", (session_id,)
-                ).fetchone()
-                expected_rev = int(srow["revision"]) if srow is not None else 1
-                plan_sha = str(prow["plan_sha256"])
+            plan_sha, expected_rev = self._assert_aim_transition_branch_ok(
+                conn,
+                session_id=session_id,
+                aim_id=aim_id,
+                target_state=target_state,
+                plan_id=plan_id,
+                check_plan=bool(target_state == "E5" or approvals or approval),
+            )
 
             if plan_id and (approvals or approval):
                 assert trust_store is not None and plan_sha is not None
@@ -2097,6 +2334,48 @@ class WorkspaceKernelService:
         parsed_meta = parse_strict_json(str(art_row["metadata_json"]))
         return parsed_meta if isinstance(parsed_meta, dict) else {}
 
+    def _fetch_active_run_and_aim_branch(
+        self, *, session_id: str, aim_id: str, run_id: str
+    ) -> tuple[Any, str]:
+        with self.ledger.transaction() as conn:
+            aim_row = conn.execute(
+                "SELECT a.branch_id, b.status AS branch_status "
+                "FROM aims a JOIN branches b "
+                "ON a.session_id = b.session_id AND a.branch_id = b.branch_id "
+                "WHERE a.session_id = ? AND a.aim_id = ?",
+                (session_id, aim_id),
+            ).fetchone()
+            if aim_row is None:
+                raise KeyError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
+            aim_branch_id = str(aim_row["branch_id"])
+            if str(aim_row["branch_status"]) != "active":
+                raise PermissionError(
+                    f"Cannot run critic_review on retired branch {aim_branch_id!r}"
+                )
+            row = conn.execute(
+                "SELECT r.status, r.plan_id, r.receipt_json, r.receipt_sha256, "
+                "r.evidence_tier, p.calibration_status, p.purpose, p.aim_id AS plan_aim_id, "
+                "p.plan_json AS plan_json, p.kernel_id AS kernel_id, "
+                "p.branch_id AS run_branch_id, rb.status AS run_branch_status "
+                "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+                "JOIN branches rb ON p.session_id = rb.session_id AND p.branch_id = rb.branch_id "
+                "WHERE r.run_id = ? AND r.session_id = ?",
+                (run_id, session_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown run_id {run_id!r} in session {session_id!r}")
+            if str(row["run_branch_status"]) != "active":
+                raise PermissionError(
+                    f"Cannot run critic_review on run {run_id!r} from retired branch "
+                    f"{row['run_branch_id']!r}"
+                )
+            visible_runs = self.ledger.branch_visible_run_ids(session_id, aim_branch_id, conn=conn)
+            if run_id not in visible_runs:
+                raise PermissionError(
+                    f"run_id {run_id!r} is not visible on aim branch {aim_branch_id!r}"
+                )
+        return row, aim_branch_id
+
     def _load_run_for_critic(
         self,
         *,
@@ -2104,25 +2383,11 @@ class WorkspaceKernelService:
         aim_id: str,
         run_id: str,
         table_id: str | None,
-    ) -> tuple[str, str, Path | None, str | None]:
+    ) -> tuple[str, str, Path | None, str | None, str]:
         self.validate_identifier(aim_id, label="aim_id")
-        with self.ledger.transaction() as conn:
-            aim_row = conn.execute(
-                "SELECT 1 FROM aims WHERE session_id = ? AND aim_id = ?",
-                (session_id, aim_id),
-            ).fetchone()
-            if aim_row is None:
-                raise KeyError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
-            row = conn.execute(
-                "SELECT r.status, r.plan_id, r.receipt_json, r.receipt_sha256, "
-                "r.evidence_tier, p.calibration_status, p.purpose, p.aim_id AS plan_aim_id, "
-                "p.plan_json AS plan_json, p.kernel_id AS kernel_id "
-                "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
-                "WHERE r.run_id = ? AND r.session_id = ?",
-                (run_id, session_id),
-            ).fetchone()
-        if row is None:
-            raise KeyError(f"Unknown run_id {run_id!r} in session {session_id!r}")
+        row, aim_branch_id = self._fetch_active_run_and_aim_branch(
+            session_id=session_id, aim_id=aim_id, run_id=run_id
+        )
         if str(row["status"]) != "completed":
             raise ValueError(f"critic_review requires a completed run; got {row['status']!r}")
         receipt = parse_strict_json(str(row["receipt_json"])) if row["receipt_json"] else {}
@@ -2144,6 +2409,12 @@ class WorkspaceKernelService:
         if table_id and rec_tid and str(table_id) != str(rec_tid):
             raise PermissionError("Requested table_id does not match run receipt table_id")
         eff_tid = str(table_id or rec_tid) if (table_id or rec_tid) else None
+        if eff_tid and not self.ledger.is_artifact_visible_on_branch(
+            session_id, aim_branch_id, eff_tid
+        ):
+            raise PermissionError(
+                f"Primary table {eff_tid!r} is not visible on aim branch {aim_branch_id!r}"
+            )
         prim_path = self.resolve_table(eff_tid, session_id=session_id) if eff_tid else None
         if prim_path is not None and rec_sha and sha256_file(prim_path) != str(rec_sha):
             raise PermissionError("Table digest disagrees with run receipt table_sha256")
@@ -2157,12 +2428,55 @@ class WorkspaceKernelService:
             receipt, prim_meta, plan_obj
         ):
             eff_cal = "uncalibrated_L1"
-        return eff_cal, str(row["purpose"]), prim_path, eff_tid
+        return eff_cal, str(row["purpose"]), prim_path, eff_tid, aim_branch_id
+
+    def _assert_probe_table_branch_ok(
+        self, *, session_id: str, aim_branch_id: str, table_id: str
+    ) -> None:
+        with self.ledger.transaction() as conn:
+            if not self.ledger.is_artifact_visible_on_branch(
+                session_id, aim_branch_id, table_id, conn=conn
+            ):
+                raise PermissionError(
+                    f"Probe table {table_id!r} is not visible on aim branch {aim_branch_id!r}"
+                )
+            prod_rows = conn.execute(
+                "SELECT source_id FROM dependency_edges "
+                "WHERE session_id = ? AND source_kind = 'run' "
+                "AND target_kind = 'artifact' AND target_id = ?",
+                (session_id, table_id),
+            ).fetchall()
+            run_ids = [str(r["source_id"]) for r in prod_rows]
+            arow = conn.execute(
+                "SELECT metadata_json FROM artifacts WHERE session_id = ? AND artifact_id = ?",
+                (session_id, table_id),
+            ).fetchone()
+            if arow is not None and arow["metadata_json"]:
+                meta = parse_strict_json(str(arow["metadata_json"]))
+                if (
+                    isinstance(meta, dict)
+                    and isinstance(meta.get("run_id"), str)
+                    and meta["run_id"]
+                ):
+                    run_ids.append(str(meta["run_id"]))
+            for rid in dict.fromkeys(run_ids):
+                rrow = conn.execute(
+                    "SELECT p.branch_id, b.status AS branch_status "
+                    "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+                    "JOIN branches b ON p.session_id = b.session_id AND p.branch_id = b.branch_id "
+                    "WHERE r.session_id = ? AND r.run_id = ?",
+                    (session_id, rid),
+                ).fetchone()
+                if rrow is not None and str(rrow["branch_status"]) != "active":
+                    raise PermissionError(
+                        f"Probe table {table_id!r} belongs to retired branch {rrow['branch_id']!r}"
+                    )
 
     def _collect_critic_probes(
         self,
         *,
         session_id: str,
+        aim_branch_id: str | None = None,
         primary_rows: list[dict[str, Any]],
         lodo_table_id: str | None,
         lodo_fits: dict[str, list[dict[str, Any]]] | None,
@@ -2176,6 +2490,10 @@ class WorkspaceKernelService:
         holds: list[str] = []
         eff_lodo = lodo_fits
         if lodo_table_id:
+            if aim_branch_id is not None:
+                self._assert_probe_table_branch_ok(
+                    session_id=session_id, aim_branch_id=aim_branch_id, table_id=lodo_table_id
+                )
             ldf = read_tabular_file(self.resolve_table(lodo_table_id, session_id=session_id))
             grouped: dict[str, list[dict[str, Any]]] = {}
             for _, lrow in ldf.iterrows():
@@ -2204,6 +2522,10 @@ class WorkspaceKernelService:
             probes["FP-COMP"] = comp
             holds.extend(comp.get("holds", []))
         if null_table_id:
+            if aim_branch_id is not None:
+                self._assert_probe_table_branch_ok(
+                    session_id=session_id, aim_branch_id=aim_branch_id, table_id=null_table_id
+                )
             ndf = read_tabular_file(self.resolve_table(null_table_id, session_id=session_id))
             if "p_value" in ndf.columns:
                 p_null = [float(x) for x in ndf["p_value"].dropna().tolist()]
@@ -2526,6 +2848,7 @@ class WorkspaceKernelService:
         self,
         *,
         session_id: str,
+        aim_branch_id: str | None = None,
         primary_run_id: str,
         primary_table_id: str,
         external_table_id: str,
@@ -2573,11 +2896,18 @@ class WorkspaceKernelService:
             ).fetchone()
             ext_runs = conn.execute(
                 "SELECT r.run_id, r.plan_id, r.receipt_json, r.receipt_sha256, r.evidence_tier, "
-                "p.plan_json, p.plan_sha256, p.purpose, p.calibration_status "
+                "p.plan_json, p.plan_sha256, p.purpose, p.calibration_status, "
+                "p.branch_id AS run_branch_id, b.status AS run_branch_status "
                 "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+                "JOIN branches b ON p.session_id = b.session_id AND p.branch_id = b.branch_id "
                 "WHERE r.session_id = ? AND r.status = 'completed'",
                 (session_id,),
             ).fetchall()
+            visible_runs = (
+                self.ledger.branch_visible_run_ids(session_id, aim_branch_id, conn=conn)
+                if aim_branch_id is not None
+                else None
+            )
             frozen_events = conn.execute(
                 "SELECT payload_json FROM events WHERE session_id = ? AND kind = 'plan_frozen'",
                 (session_id,),
@@ -2603,6 +2933,14 @@ class WorkspaceKernelService:
                 rec = parse_strict_json(str(er["receipt_json"]))
                 if not isinstance(rec, dict) or rec.get("table_id") != external_table_id:
                     continue
+                if str(er["run_branch_status"]) != "active":
+                    return False, "L3_external_cohort_from_retired_branch", None
+                if visible_runs is not None and str(er["run_id"]) not in visible_runs:
+                    return False, "L3_external_cohort_not_visible_on_aim_branch", None
+                if aim_branch_id is not None and not self.ledger.is_artifact_visible_on_branch(
+                    session_id, aim_branch_id, external_table_id, conn=conn
+                ):
+                    return False, "L3_external_cohort_not_visible_on_aim_branch", None
                 return self._validate_external_l3_candidate(
                     conn,
                     er=er,
@@ -2652,7 +2990,7 @@ class WorkspaceKernelService:
         null_table_id: str | None = None,
     ) -> dict[str, Any]:
         """Evaluate DB-backed run custody, falsification probes, and external L3 corroboration."""
-        cal_status, plan_purpose, prim_path, eff_tid = self._load_run_for_critic(
+        cal_status, plan_purpose, prim_path, eff_tid, aim_branch_id = self._load_run_for_critic(
             session_id=session_id,
             aim_id=aim_id,
             run_id=run_id,
@@ -2679,6 +3017,7 @@ class WorkspaceKernelService:
 
         probes, probe_holds = self._collect_critic_probes(
             session_id=session_id,
+            aim_branch_id=aim_branch_id,
             primary_rows=primary_rows,
             lodo_table_id=lodo_table_id,
             lodo_fits=lodo_fits,
@@ -2697,6 +3036,7 @@ class WorkspaceKernelService:
             else:
                 prov_ok, prov_reason, ext_rec_sha = self._external_l3_provenance_valid(
                     session_id=session_id,
+                    aim_branch_id=aim_branch_id,
                     primary_run_id=run_id,
                     primary_table_id=eff_tid,
                     external_table_id=external_table_id,
@@ -2786,4 +3126,30 @@ class WorkspaceKernelService:
                 target_id=review_id,
                 edge_use="claim",
             )
+            add_dependency_edge(
+                conn,
+                session_id=session_id,
+                source_kind="run",
+                source_id=run_id,
+                target_kind="critic_review",
+                target_id=review_id,
+                edge_use="claim",
+            )
+            for tid in dict.fromkeys(
+                t for t in (eff_tid, external_table_id, lodo_table_id, null_table_id) if t
+            ):
+                art_exists = conn.execute(
+                    "SELECT 1 FROM artifacts WHERE session_id = ? AND artifact_id = ?",
+                    (session_id, tid),
+                ).fetchone()
+                if art_exists is not None:
+                    add_dependency_edge(
+                        conn,
+                        session_id=session_id,
+                        source_kind="artifact",
+                        source_id=tid,
+                        target_kind="critic_review",
+                        target_id=review_id,
+                        edge_use="claim",
+                    )
         return report

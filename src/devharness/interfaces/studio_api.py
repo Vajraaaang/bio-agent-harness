@@ -46,13 +46,14 @@ from devharness.bio.viz.exporter import ExportFormat, export_publication_figure
 from devharness.bio.viz.plot_spec import ChartType, PlotSpecV2
 from devharness.custody.canonical import (
     canonical_json_bytes,
+    canonical_json_str,
     parse_strict_json,
     sha256_bytes,
     sha256_json,
     utc_now_iso,
 )
 from devharness.custody.dag import ExecutionDAG
-from devharness.custody.epistemic import backtrack_branch, evaluate_stopping, propose_aim
+from devharness.custody.epistemic import backtrack_branch, evaluate_stopping, fork_branch
 from devharness.custody.fs import canonical_workspace_path
 from devharness.custody.handoff import HandoffCodes, loopback_origin
 from devharness.custody.ledger import CustodyLedger
@@ -67,6 +68,7 @@ from devharness.interfaces.studio_report import (
     sort_dataframe_naturally,
 )
 from devharness.interfaces.workspace_ops import (
+    SENSITIVE_PII_KEYS,
     WorkspaceKernelService,
     is_de_result_columns,
     read_tabular_file,
@@ -88,43 +90,11 @@ _TEXT_ARTIFACT_EXTS = frozenset(
     {".py", ".r", ".sh", ".json", ".md", ".txt", ".csv", ".tsv", ".yml", ".yaml"}
 )
 _MAX_TEXT_PREVIEW_BYTES = 256 * 1024
+_MAX_JSON_POST_BYTES = 1024 * 1024
 _INVISIBLE_KEY_RE = re.compile(
     r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\u061c\u034f\u00ad\ufeff\x00-\x1f\x7f]"
 )
-_SENSITIVE_FIELD_KEYS = frozenset(
-    {
-        "mrn",
-        "mrnid",
-        "mrns",
-        "patient",
-        "patients",
-        "patientid",
-        "patientids",
-        "patientname",
-        "patientnames",
-        "donor",
-        "donors",
-        "donorid",
-        "donorids",
-        "subject",
-        "subjects",
-        "subjectid",
-        "subjectids",
-        "dob",
-        "dateofbirth",
-        "specimen",
-        "specimens",
-        "specimenid",
-        "specimenids",
-        "sampleid",
-        "sampleids",
-        "biologicalunitid",
-        "biologicalunitids",
-        "ssn",
-        "email",
-        "phone",
-    }
-)
+_SENSITIVE_FIELD_KEYS = SENSITIVE_PII_KEYS
 
 
 def _put_event_nowait(q: asyncio.Queue[dict[str, Any]], evt: dict[str, Any]) -> None:
@@ -225,6 +195,256 @@ def _sanitize_json_value(val: Any) -> Any:
     if isinstance(val, dict):
         return {str(k): _sanitize_json_value(v) for k, v in val.items()}
     return _sanitize_scalar_json(val)
+
+
+def _redact_sensitive_field_value(val: Any, *, workspace: Path, priv: list[str]) -> Any:
+    if val is None:
+        return None
+    if isinstance(val, (list, tuple)):
+        return [_redact_sensitive_field_value(x, workspace=workspace, priv=priv) for x in val]
+    if isinstance(val, np.ndarray):
+        return [
+            _redact_sensitive_field_value(x, workspace=workspace, priv=priv) for x in val.tolist()
+        ]
+    if isinstance(val, dict):
+        out: dict[str, Any] = {}
+        for k, v in val.items():
+            ks = str(k)
+            safe_k = (
+                scrub_sensitive_text(ks, workspace=workspace, private_identifiers=priv)
+                if ks
+                else ""
+            )
+            out[safe_k] = _redact_sensitive_field_value(v, workspace=workspace, priv=priv)
+        return out
+    return "[REDACTED_PII]"
+
+
+def _scrub_str_cached(
+    text: str,
+    *,
+    workspace: Path,
+    priv: list[str],
+    max_length: int | None,
+    preserve_api_routes: bool,
+    str_cache: dict[str, str],
+) -> str:
+    if not text:
+        return ""
+    hit = str_cache.get(text)
+    if hit is not None:
+        return hit
+    cleaned = scrub_sensitive_text(
+        text,
+        workspace=workspace,
+        private_identifiers=priv,
+        max_length=max_length,
+        preserve_api_routes=preserve_api_routes,
+    )
+    str_cache[text] = cleaned
+    return cleaned
+
+
+def _scrub_str_list_batch(
+    items: list[str],
+    *,
+    workspace: Path,
+    priv: list[str],
+    preserve_api_routes: bool,
+    str_cache: dict[str, str],
+) -> list[str]:
+    out: list[str] = []
+    chunk_size = 400
+    for start in range(0, len(items), chunk_size):
+        chunk = items[start : start + chunk_size]
+        missing = [s for s in chunk if s and s not in str_cache]
+        if missing and all("\n" not in s and "\r" not in s for s in missing):
+            uniq = list(dict.fromkeys(missing))
+            joined = "\n".join(uniq)
+            scrubbed_joined = scrub_sensitive_text(
+                joined,
+                workspace=workspace,
+                private_identifiers=priv,
+                max_length=None,
+                preserve_api_routes=preserve_api_routes,
+            )
+            parts = scrubbed_joined.split("\n")
+            if len(parts) == len(uniq):
+                for raw_s, clean_s in zip(uniq, parts, strict=True):
+                    str_cache[raw_s] = clean_s
+        for s in chunk:
+            out.append(
+                _scrub_str_cached(
+                    s,
+                    workspace=workspace,
+                    priv=priv,
+                    max_length=None,
+                    preserve_api_routes=preserve_api_routes,
+                    str_cache=str_cache,
+                )
+            )
+    return out
+
+
+def _scrub_scalar(
+    obj: Any,
+    *,
+    workspace: Path,
+    priv: list[str],
+    priv_tokens: frozenset[str],
+    max_length: int | None = 400,
+    preserve_api_routes: bool = False,
+    str_cache: dict[str, str] | None = None,
+) -> Any:
+    if isinstance(obj, str):
+        if str_cache is not None:
+            return _scrub_str_cached(
+                obj,
+                workspace=workspace,
+                priv=priv,
+                max_length=max_length,
+                preserve_api_routes=preserve_api_routes,
+                str_cache=str_cache,
+            )
+        return (
+            scrub_sensitive_text(
+                obj,
+                workspace=workspace,
+                private_identifiers=priv,
+                max_length=max_length,
+                preserve_api_routes=preserve_api_routes,
+            )
+            if obj
+            else ""
+        )
+    if isinstance(obj, (bytes, bytearray, memoryview)):
+        decoded = _decode_bytes_json(obj)
+        return (
+            scrub_sensitive_text(
+                decoded,
+                workspace=workspace,
+                private_identifiers=priv,
+                max_length=max_length,
+                preserve_api_routes=preserve_api_routes,
+            )
+            if decoded
+            else ""
+        )
+    if isinstance(obj, (int, np.integer)):
+        iv = int(obj)
+        return "[REDACTED_UNIT]" if _matches_private_numeric(iv, priv_tokens) else iv
+    if isinstance(obj, (float, np.floating, decimal.Decimal)):
+        fv = float(obj) if not isinstance(obj, decimal.Decimal) or obj.is_finite() else math.nan
+        if not math.isfinite(fv):
+            return None
+        return "[REDACTED_UNIT]" if _matches_private_numeric(fv, priv_tokens) else fv
+    return sanitize_finite_value(_sanitize_json_value(obj))
+
+
+def _scrub_list(
+    seq: list[Any] | tuple[Any, ...],
+    *,
+    workspace: Path,
+    priv: list[str],
+    priv_tokens: frozenset[str],
+    max_length: int | None,
+    preserve_api_routes: bool,
+    str_cache: dict[str, str],
+) -> list[Any]:
+    if seq and not priv_tokens and all(type(x) is float or type(x) is int for x in seq):
+        return [x if (type(x) is int or math.isfinite(x)) else None for x in seq]
+    if max_length is None and len(seq) >= 32 and all(type(x) is str for x in seq):
+        return _scrub_str_list_batch(
+            list(seq),
+            workspace=workspace,
+            priv=priv,
+            preserve_api_routes=preserve_api_routes,
+            str_cache=str_cache,
+        )
+    return [
+        _scrub_studio_value(
+            x,
+            workspace=workspace,
+            priv=priv,
+            _priv_tokens=priv_tokens,
+            _str_cache=str_cache,
+            max_length=max_length,
+            preserve_api_routes=preserve_api_routes,
+        )
+        for x in seq
+    ]
+
+
+def _scrub_studio_value(
+    obj: Any,
+    *,
+    workspace: Path,
+    priv: list[str],
+    _priv_tokens: frozenset[str] | None = None,
+    _str_cache: dict[str, str] | None = None,
+    max_length: int | None = 400,
+    preserve_api_routes: bool = False,
+) -> Any:
+    priv_tokens = _build_numeric_priv_tokens(priv) if _priv_tokens is None else _priv_tokens
+    str_cache = {} if _str_cache is None else _str_cache
+    if obj is None or obj is pd.NA or obj is pd.NaT:
+        return None
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
+    if isinstance(obj, np.ndarray):
+        return _scrub_list(
+            obj.tolist(),
+            workspace=workspace,
+            priv=priv,
+            priv_tokens=priv_tokens,
+            max_length=max_length,
+            preserve_api_routes=preserve_api_routes,
+            str_cache=str_cache,
+        )
+    if isinstance(obj, (list, tuple)):
+        return _scrub_list(
+            obj,
+            workspace=workspace,
+            priv=priv,
+            priv_tokens=priv_tokens,
+            max_length=max_length,
+            preserve_api_routes=preserve_api_routes,
+            str_cache=str_cache,
+        )
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            raw_k = str(k)
+            safe_k = _scrub_str_cached(
+                raw_k,
+                workspace=workspace,
+                priv=priv,
+                max_length=max_length,
+                preserve_api_routes=preserve_api_routes,
+                str_cache=str_cache,
+            )
+            if _is_sensitive_field_key(raw_k):
+                out[safe_k] = _redact_sensitive_field_value(v, workspace=workspace, priv=priv)
+            else:
+                out[safe_k] = _scrub_studio_value(
+                    v,
+                    workspace=workspace,
+                    priv=priv,
+                    _priv_tokens=priv_tokens,
+                    _str_cache=str_cache,
+                    max_length=max_length,
+                    preserve_api_routes=preserve_api_routes,
+                )
+        return out
+    return _scrub_scalar(
+        obj,
+        workspace=workspace,
+        priv=priv,
+        priv_tokens=priv_tokens,
+        max_length=max_length,
+        preserve_api_routes=preserve_api_routes,
+        str_cache=str_cache,
+    )
 
 
 class _PayloadTooLargeError(Exception):
@@ -559,11 +779,19 @@ class StudioRuntime:
 
     def push_studio_event(self, session_id: str, kind: str, payload: dict[str, Any]) -> None:
         """Publish an instant event-bus notification to connected SSE subscribers."""
+        priv = self.ledger.list_private_identifiers()
+        scrubbed_payload = _scrub_studio_value(
+            payload,
+            workspace=self.workspace,
+            priv=priv,
+            max_length=None,
+            preserve_api_routes=True,
+        )
         evt = {
             "event_id": f"sevt-{uuid.uuid4().hex[:10]}",
             "session_id": session_id,
             "kind": kind,
-            "payload": payload,
+            "payload": scrubbed_payload,
             "clinical_release_allowed": False,
             "timestamp": utc_now_iso(),
         }
@@ -1013,6 +1241,39 @@ class _StudioHandlers:
             }
         )
 
+    async def _read_bounded_json_body(
+        self, request: Request, *, max_bytes: int = _MAX_JSON_POST_BYTES
+    ) -> tuple[Any, JSONResponse | None]:
+        content_len = request.headers.get("content-length")
+        if content_len is not None:
+            try:
+                parsed_len = int(content_len)
+            except ValueError:
+                return None, self._err(
+                    400, "INVALID_CONTENT_LENGTH", "Content-Length must be an integer"
+                )
+            if parsed_len < 0:
+                return None, self._err(
+                    400, "INVALID_CONTENT_LENGTH", "Content-Length must be nonnegative"
+                )
+            if parsed_len > max_bytes:
+                return None, self._err(
+                    413, "PAYLOAD_TOO_LARGE", "JSON request body exceeds size cap"
+                )
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > max_bytes:
+                return None, self._err(
+                    413, "PAYLOAD_TOO_LARGE", "JSON request body exceeds size cap"
+                )
+            chunks.append(chunk)
+        try:
+            return parse_strict_json(b"".join(chunks)), None
+        except ValueError as exc:
+            return None, self._err(400, "INVALID_JSON", str(exc))
+
     async def sessions_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
@@ -1026,13 +1287,18 @@ class _StudioHandlers:
                         "ORDER BY created_at DESC"
                     ).fetchall()
                 ]
-            return JSONResponse({"ok": True, "sessions": rows, "clinical_release_allowed": False})
+            priv = self.rt.ledger.list_private_identifiers()
+            scrubbed_rows = self._scrub_value(
+                rows, priv=priv, max_length=None, preserve_api_routes=True
+            )
+            return JSONResponse(
+                {"ok": True, "sessions": scrubbed_rows, "clinical_release_allowed": False}
+            )
         if (ro_err := self._require_writable()) is not None:
             return ro_err
-        try:
-            data = parse_strict_json(await request.body())
-        except ValueError as exc:
-            return self._err(400, "INVALID_JSON", str(exc))
+        data, body_err = await self._read_bounded_json_body(request)
+        if body_err is not None:
+            return body_err
         if not isinstance(data, dict) or not data.get("session_id"):
             return self._err(400, "MISSING_SESSION_ID", "session_id required")
         sid = str(data["session_id"])
@@ -1048,8 +1314,14 @@ class _StudioHandlers:
             )
         except sqlite3.IntegrityError:
             return self._err(409, "SESSION_EXISTS", f"Session {sid!r} already exists")
+        priv = self.rt.ledger.list_private_identifiers()
+        scrubbed_created = self._scrub_value(
+            created, priv=priv, max_length=None, preserve_api_routes=True
+        )
         self.rt.push_studio_event(sid, "session_created", created)
-        return JSONResponse({"ok": True, "session": created, "clinical_release_allowed": False})
+        return JSONResponse(
+            {"ok": True, "session": scrubbed_created, "clinical_release_allowed": False}
+        )
 
     async def session_detail(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -1112,7 +1384,8 @@ class _StudioHandlers:
                 ).fetchall()
             ]
         stop = evaluate_stopping(self.rt.ledger, session_id=sid)
-        return JSONResponse(
+        priv = self.rt.ledger.list_private_identifiers()
+        payload_out = self._scrub_value(
             {
                 "ok": True,
                 "session": dict(srow),
@@ -1123,8 +1396,14 @@ class _StudioHandlers:
                 "reviews": reviews,
                 "stopping": stop,
                 "clinical_release_allowed": False,
-            }
+            },
+            priv=priv,
+            max_length=None,
+            preserve_api_routes=True,
         )
+        if isinstance(payload_out, dict):
+            payload_out["clinical_release_allowed"] = False
+        return JSONResponse(payload_out)
 
     async def session_report(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -1214,6 +1493,10 @@ class _StudioHandlers:
             )
         except KeyError as exc:
             return self._err(404, "NOT_FOUND", str(exc))
+        except FileNotFoundError as exc:
+            return self._err(404, "MISSING_FILE", str(exc))
+        except PermissionError as exc:
+            return self._err(409, "INTEGRITY_ERROR", str(exc))
         except ValueError as exc:
             return self._err(400, "PLOTLY_UNAVAILABLE", str(exc))
         headers = {
@@ -1263,6 +1546,10 @@ class _StudioHandlers:
             )
         except KeyError as exc:
             return self._err(404, "NOT_FOUND", str(exc))
+        except FileNotFoundError as exc:
+            return self._err(404, "MISSING_FILE", str(exc))
+        except PermissionError as exc:
+            return self._err(409, "INTEGRITY_ERROR", str(exc))
         except ValueError as exc:
             return self._err(400, "PLOTLY_UNAVAILABLE", str(exc))
         return Response(body_bytes, media_type="application/json")
@@ -1311,6 +1598,34 @@ class _StudioHandlers:
             media_type="application/json",
         )
 
+    @staticmethod
+    def _collect_run_code_outputs(
+        art_rows: list[Any], *, rid: str
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        output_arts: list[dict[str, Any]] = []
+        fallback_code_aid: str | None = None
+        for ar in art_rows:
+            ameta: dict[str, Any] = {}
+            if ar["metadata_json"]:
+                p_m = parse_strict_json(str(ar["metadata_json"]))
+                if isinstance(p_m, dict):
+                    ameta = p_m
+            if ameta.get("run_id") == rid:
+                name = Path(str(ar["relative_path"])).name
+                fmt_l = str(ar["format"]).lower()
+                output_arts.append(
+                    {
+                        "artifact_id": str(ar["artifact_id"]),
+                        "name": name,
+                        "format": fmt_l,
+                        "sha256": str(ar["sha256"]),
+                        "size_bytes": ameta.get("bytes"),
+                    }
+                )
+                if fmt_l == "py" and fallback_code_aid is None:
+                    fallback_code_aid = str(ar["artifact_id"])
+        return output_arts, fallback_code_aid
+
     async def run_code(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
@@ -1338,43 +1653,22 @@ class _StudioHandlers:
             ).fetchall()
         plan_obj: dict[str, Any] = {}
         try:
-            parsed = parse_strict_json(str(row["plan_json"]))
-            if isinstance(parsed, dict):
-                plan_obj = parsed
-        except ValueError:
-            pass
-        output_arts: list[dict[str, Any]] = []
-        fallback_code_aid: str | None = None
-        for ar in art_rows:
-            ameta: dict[str, Any] = {}
-            try:
-                p_m = parse_strict_json(str(ar["metadata_json"]))
-                if isinstance(p_m, dict):
-                    ameta = p_m
-            except ValueError:
-                pass
-            if ameta.get("run_id") == rid:
-                name = Path(str(ar["relative_path"])).name
-                fmt_l = str(ar["format"]).lower()
-                output_arts.append(
-                    {
-                        "artifact_id": str(ar["artifact_id"]),
-                        "name": name,
-                        "format": fmt_l,
-                        "sha256": str(ar["sha256"]),
-                        "size_bytes": ameta.get("bytes"),
-                    }
-                )
-                if fmt_l == "py" and fallback_code_aid is None:
-                    fallback_code_aid = str(ar["artifact_id"])
+            if row["plan_json"]:
+                parsed = parse_strict_json(str(row["plan_json"]))
+                if isinstance(parsed, dict):
+                    plan_obj = parsed
+            output_arts, fallback_code_aid = self._collect_run_code_outputs(art_rows, rid=rid)
+        except ValueError as exc:
+            return self._err(409, "INTEGRITY_ERROR", f"Corrupt stored custody JSON: {exc}")
         raw_code = plan_obj.get("inline_code")
         code_str = str(raw_code) if isinstance(raw_code, str) and raw_code.strip() else ""
         if not code_str and fallback_code_aid is not None:
             try:
                 cpath, _ = self.rt.ops.resolve_artifact(fallback_code_aid, session_id=sid)
-                code_str = cpath.read_bytes()[: _MAX_TEXT_PREVIEW_BYTES + 1].decode(
-                    "utf-8", errors="replace"
-                )
+                with cpath.open("rb") as fh:
+                    code_str = fh.read(_MAX_TEXT_PREVIEW_BYTES + 1).decode(
+                        "utf-8", errors="replace"
+                    )
             except Exception:
                 code_str = ""
         truncated = len(code_str) > _MAX_TEXT_PREVIEW_BYTES
@@ -1424,32 +1718,44 @@ class _StudioHandlers:
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
-            data = parse_strict_json(await request.body())
-        except (PermissionError, ValueError) as exc:
+        except PermissionError as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
+        data, body_err = await self._read_bounded_json_body(request)
+        if body_err is not None:
+            return body_err
         if not isinstance(data, dict) or not str(data.get("title") or "").strip():
             return self._err(400, "MISSING_TITLE", "Branch title required")
         bid = str(data.get("branch_id") or f"{sid}:branch-{uuid.uuid4().hex[:8]}")
         if not _SAFE_BRANCH_ID_RE.fullmatch(bid):
             return self._err(400, "INVALID_BRANCH_ID", f"Invalid branch_id: {bid!r}")
-        parent_bid = str(data["parent_branch_id"]) if data.get("parent_branch_id") else None
-        if parent_bid is not None and not _SAFE_BRANCH_ID_RE.fullmatch(parent_bid):
+        parent_bid = str(data.get("parent_branch_id") or f"{sid}:main")
+        if not _SAFE_BRANCH_ID_RE.fullmatch(parent_bid):
             return self._err(400, "INVALID_BRANCH_ID", f"Invalid parent_branch_id: {parent_bid!r}")
+        raw_aids = data.get("from_artifact_ids")
+        if raw_aids is not None and not isinstance(raw_aids, list):
+            return self._err(400, "INVALID_REQUEST", "from_artifact_ids must be a list")
+        raw_from_run = data.get("from_run_id") or data.get("fork_from_run_id")
+        from_run_id = str(raw_from_run) if raw_from_run else None
+        from_dag_node = str(data["from_dag_node"]) if data.get("from_dag_node") else None
         try:
-            res = self.rt.ledger.create_branch(
+            res = fork_branch(
+                self.rt.ledger,
+                self.rt.dag,
                 session_id=sid,
                 branch_id=bid,
                 title=str(data["title"]).strip(),
                 parent_branch_id=parent_bid,
-                fork_from_run_id=str(data["fork_from_run_id"])
-                if data.get("fork_from_run_id")
-                else None,
+                from_run_id=from_run_id,
+                from_dag_node=from_dag_node,
+                from_artifact_ids=tuple(str(x) for x in (raw_aids or ())),
                 reason=str(data.get("reason") or ""),
             )
         except Exception as exc:
             return self._err(400, "BRANCH_CREATE_FAILED", str(exc))
         self.rt.push_studio_event(sid, "branch_created", res)
-        return JSONResponse({"ok": True, "branch": res, "clinical_release_allowed": False})
+        priv = self.rt.ledger.list_private_identifiers()
+        scrubbed_res = self._scrub_value(res, priv=priv, max_length=None, preserve_api_routes=True)
+        return JSONResponse({"ok": True, "branch": scrubbed_res, "clinical_release_allowed": False})
 
     async def branch_backtrack_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -1462,14 +1768,26 @@ class _StudioHandlers:
             self._validate_session_id(sid)
             if not _SAFE_BRANCH_ID_RE.fullmatch(src_bid):
                 raise PermissionError(f"Invalid branch_id: {src_bid!r}")
-            data = parse_strict_json(await request.body())
-        except (PermissionError, ValueError) as exc:
+        except PermissionError as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
-        if not isinstance(data, dict) or not str(data.get("title") or "").strip():
+        data, body_err = await self._read_bounded_json_body(request)
+        if body_err is not None:
+            return body_err
+        if (
+            not isinstance(data, dict)
+            or not str(data.get("title") or "").strip()
+            or not str(data.get("reason") or "").strip()
+        ):
             return self._err(400, "MISSING_FIELDS", "title and reason required")
         new_bid = str(data.get("new_branch_id") or f"{sid}:backtrack-{uuid.uuid4().hex[:8]}")
         if not _SAFE_BRANCH_ID_RE.fullmatch(new_bid):
             return self._err(400, "INVALID_BRANCH_ID", f"Invalid new_branch_id: {new_bid!r}")
+        raw_aids = data.get("from_artifact_ids")
+        if raw_aids is not None and not isinstance(raw_aids, list):
+            return self._err(400, "INVALID_REQUEST", "from_artifact_ids must be a list")
+        raw_aims = data.get("invalidate_aim_ids")
+        if raw_aims is not None and not isinstance(raw_aims, list):
+            return self._err(400, "INVALID_REQUEST", "invalidate_aim_ids must be a list")
         try:
             res = backtrack_branch(
                 self.rt.ledger,
@@ -1478,16 +1796,20 @@ class _StudioHandlers:
                 source_branch_id=src_bid,
                 new_branch_id=new_bid,
                 title=str(data["title"]).strip(),
-                reason=str(data.get("reason") or "Operator backtrack from Studio"),
+                reason=str(data["reason"]).strip(),
                 from_run_id=str(data["from_run_id"]) if data.get("from_run_id") else None,
-                from_artifact_ids=tuple(str(x) for x in (data.get("from_artifact_ids") or ())),
+                from_artifact_ids=tuple(str(x) for x in (raw_aids or ())),
                 retire_source=bool(data.get("retire_source", True)),
-                invalidate_aim_ids=tuple(str(x) for x in (data.get("invalidate_aim_ids") or ())),
+                invalidate_aim_ids=tuple(str(x) for x in (raw_aims or ())),
             )
         except Exception as exc:
             return self._err(400, "BACKTRACK_FAILED", str(exc))
         self.rt.push_studio_event(sid, "branch_backtracked", res)
-        return JSONResponse({"ok": True, "backtrack": res, "clinical_release_allowed": False})
+        priv = self.rt.ledger.list_private_identifiers()
+        scrubbed_res = self._scrub_value(res, priv=priv, max_length=None, preserve_api_routes=True)
+        return JSONResponse(
+            {"ok": True, "backtrack": scrubbed_res, "clinical_release_allowed": False}
+        )
 
     async def figure_asset(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -1542,6 +1864,9 @@ class _StudioHandlers:
                 ops=self.rt.ops,
                 session_id=sid,
                 ledger=self.rt.ledger,
+                scrub_fn=lambda v: self._scrub_value(
+                    v, priv=priv, max_length=None, preserve_api_routes=True
+                ),
             )
         except KeyError:
             return self._err(404, "NOT_FOUND", "Unknown session")
@@ -1563,11 +1888,19 @@ class _StudioHandlers:
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
-            data = parse_strict_json(await request.body())
-        except (PermissionError, ValueError) as exc:
+        except PermissionError as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
+        data, body_err = await self._read_bounded_json_body(request)
+        if body_err is not None:
+            return body_err
         if not isinstance(data, dict) or not data.get("aim_id") or not data.get("question"):
             return self._err(400, "MISSING_FIELDS", "aim_id and question required")
+        raw_parents = data.get("parent_artifact_ids")
+        if raw_parents is not None and not isinstance(raw_parents, list):
+            return self._err(400, "INVALID_REQUEST", "parent_artifact_ids must be a list")
+        branch_id = str(data["branch_id"]).strip() if data.get("branch_id") else None
+        if branch_id is not None and not _SAFE_BRANCH_ID_RE.fullmatch(branch_id):
+            return self._err(400, "INVALID_BRANCH_ID", f"Invalid branch_id: {branch_id!r}")
         try:
             aim_id = self.rt.ops.validate_identifier(str(data["aim_id"]), label="aim_id")
             claim_type_raw = (
@@ -1580,10 +1913,10 @@ class _StudioHandlers:
                     400, "INVALID_CLAIM_TYPE", f"Unsupported claim_type: {claim_type_raw!r}"
                 )
             defn = dict(data.get("definition") or {})
-            if data.get("parent_artifact_ids"):
-                defn["parent_artifact_ids"] = [str(x) for x in data["parent_artifact_ids"]]
-            res = propose_aim(
-                self.rt.ledger,
+            parent_ids = [str(x) for x in (raw_parents or ())]
+            if parent_ids:
+                defn["parent_artifact_ids"] = parent_ids
+            res = self.rt.ops.propose_aim_with_parents(
                 session_id=sid,
                 aim_id=aim_id,
                 kind=str(data.get("kind") or "bulk_de"),
@@ -1591,11 +1924,15 @@ class _StudioHandlers:
                 estimand=str(data.get("estimand") or "log2FC"),
                 claim_type=claim_type_raw,
                 definition=defn,
+                branch_id=branch_id,
+                parent_artifact_ids=parent_ids,
             )
         except Exception as exc:
             return self._err(400, "AIM_PROPOSE_FAILED", str(exc))
         self.rt.push_studio_event(sid, "aim_proposed", res)
-        return JSONResponse({"ok": True, "aim": res, "clinical_release_allowed": False})
+        priv = self.rt.ledger.list_private_identifiers()
+        scrubbed_res = self._scrub_value(res, priv=priv, max_length=None, preserve_api_routes=True)
+        return JSONResponse({"ok": True, "aim": scrubbed_res, "clinical_release_allowed": False})
 
     async def plans_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -1605,9 +1942,11 @@ class _StudioHandlers:
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
-            data = parse_strict_json(await request.body())
-        except (PermissionError, ValueError) as exc:
+        except PermissionError as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
+        data, body_err = await self._read_bounded_json_body(request)
+        if body_err is not None:
+            return body_err
         if not isinstance(data, dict) or not data.get("kernel_id"):
             return self._err(400, "MISSING_KERNEL", "kernel_id and parameters required")
         purpose_raw = str(data.get("purpose", "confirmatory"))
@@ -1624,6 +1963,8 @@ class _StudioHandlers:
                 session_id=sid,
                 branch_id=str(data.get("branch_id") or f"{sid}:main"),
                 aim_id=str(data["aim_id"]) if data.get("aim_id") else None,
+                parent_run_id=str(data["parent_run_id"]) if data.get("parent_run_id") else None,
+                step_name=str(data["step_name"]) if data.get("step_name") else None,
                 execution_lane="tier1_curated",
                 kernel_id=str(data["kernel_id"]),
                 purpose=purpose,
@@ -1642,7 +1983,13 @@ class _StudioHandlers:
         except Exception as exc:
             return self._err(400, "PLAN_FREEZE_FAILED", str(exc))
         self.rt.push_studio_event(sid, "plan_frozen", frozen)
-        return JSONResponse({"ok": True, "plan": frozen, "clinical_release_allowed": False})
+        priv = self.rt.ledger.list_private_identifiers()
+        scrubbed_frozen = self._scrub_value(
+            frozen, priv=priv, max_length=None, preserve_api_routes=True
+        )
+        return JSONResponse(
+            {"ok": True, "plan": scrubbed_frozen, "clinical_release_allowed": False}
+        )
 
     async def aim_transition_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -1654,9 +2001,11 @@ class _StudioHandlers:
         try:
             self._validate_session_id(sid)
             self.rt.ops.validate_identifier(aim_id, label="aim_id")
-            data = parse_strict_json(await request.body())
-        except (PermissionError, ValueError) as exc:
+        except PermissionError as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
+        data, body_err = await self._read_bounded_json_body(request)
+        if body_err is not None:
+            return body_err
         if not isinstance(data, dict) or not data.get("target_state"):
             return self._err(400, "MISSING_STATE", "target_state required")
         try:
@@ -1677,7 +2026,11 @@ class _StudioHandlers:
         except Exception as exc:
             return self._err(400, "TRANSITION_FAILED", str(exc))
         self.rt.push_studio_event(sid, "aim_transitioned", res)
-        return JSONResponse({"ok": True, "transition": res, "clinical_release_allowed": False})
+        priv = self.rt.ledger.list_private_identifiers()
+        scrubbed_res = self._scrub_value(res, priv=priv, max_length=None, preserve_api_routes=True)
+        return JSONResponse(
+            {"ok": True, "transition": scrubbed_res, "clinical_release_allowed": False}
+        )
 
     async def runs_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -1687,9 +2040,11 @@ class _StudioHandlers:
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
-            data = parse_strict_json(await request.body())
-        except (PermissionError, ValueError) as exc:
+        except PermissionError as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
+        data, body_err = await self._read_bounded_json_body(request)
+        if body_err is not None:
+            return body_err
         if not isinstance(data, dict) or not data.get("kernel_id"):
             return self._err(400, "MISSING_KERNEL", "kernel_id required")
         purpose_raw = str(data.get("purpose", "confirmatory"))
@@ -1720,6 +2075,8 @@ class _StudioHandlers:
                 session_id=sid,
                 branch_id=str(data.get("branch_id") or f"{sid}:main"),
                 aim_id=str(data["aim_id"]) if data.get("aim_id") else None,
+                parent_run_id=str(data["parent_run_id"]) if data.get("parent_run_id") else None,
+                step_name=str(data["step_name"]) if data.get("step_name") else None,
                 plan_id=plan_id_val,
                 execution_lane="tier1_curated",
                 kernel_id=str(data["kernel_id"]),
@@ -1767,173 +2124,6 @@ class _StudioHandlers:
             media_type="application/json",
         )
 
-    def _redact_sensitive_field_value(self, val: Any, *, priv: list[str]) -> Any:
-        if val is None:
-            return None
-        if isinstance(val, (list, tuple)):
-            return [self._redact_sensitive_field_value(x, priv=priv) for x in val]
-        if isinstance(val, np.ndarray):
-            return [self._redact_sensitive_field_value(x, priv=priv) for x in val.tolist()]
-        if isinstance(val, dict):
-            out: dict[str, Any] = {}
-            for k, v in val.items():
-                ks = str(k)
-                safe_k = (
-                    scrub_sensitive_text(ks, workspace=self.rt.workspace, private_identifiers=priv)
-                    if ks
-                    else ""
-                )
-                out[safe_k] = self._redact_sensitive_field_value(v, priv=priv)
-            return out
-        return "[REDACTED_PII]"
-
-    def _scrub_str_cached(
-        self,
-        text: str,
-        *,
-        priv: list[str],
-        max_length: int | None,
-        preserve_api_routes: bool,
-        str_cache: dict[str, str],
-    ) -> str:
-        if not text:
-            return ""
-        hit = str_cache.get(text)
-        if hit is not None:
-            return hit
-        cleaned = scrub_sensitive_text(
-            text,
-            workspace=self.rt.workspace,
-            private_identifiers=priv,
-            max_length=max_length,
-            preserve_api_routes=preserve_api_routes,
-        )
-        str_cache[text] = cleaned
-        return cleaned
-
-    def _scrub_str_list_batch(
-        self,
-        items: list[str],
-        *,
-        priv: list[str],
-        preserve_api_routes: bool,
-        str_cache: dict[str, str],
-    ) -> list[str]:
-        out: list[str] = []
-        chunk_size = 400
-        for start in range(0, len(items), chunk_size):
-            chunk = items[start : start + chunk_size]
-            missing = [s for s in chunk if s and s not in str_cache]
-            if missing and all("\n" not in s and "\r" not in s for s in missing):
-                uniq = list(dict.fromkeys(missing))
-                joined = "\n".join(uniq)
-                scrubbed_joined = scrub_sensitive_text(
-                    joined,
-                    workspace=self.rt.workspace,
-                    private_identifiers=priv,
-                    max_length=None,
-                    preserve_api_routes=preserve_api_routes,
-                )
-                parts = scrubbed_joined.split("\n")
-                if len(parts) == len(uniq):
-                    for raw_s, clean_s in zip(uniq, parts, strict=True):
-                        str_cache[raw_s] = clean_s
-            for s in chunk:
-                out.append(
-                    self._scrub_str_cached(
-                        s,
-                        priv=priv,
-                        max_length=None,
-                        preserve_api_routes=preserve_api_routes,
-                        str_cache=str_cache,
-                    )
-                )
-        return out
-
-    def _scrub_scalar(
-        self,
-        obj: Any,
-        *,
-        priv: list[str],
-        priv_tokens: frozenset[str],
-        max_length: int | None = 400,
-        preserve_api_routes: bool = False,
-        str_cache: dict[str, str] | None = None,
-    ) -> Any:
-        if isinstance(obj, str):
-            if str_cache is not None:
-                return self._scrub_str_cached(
-                    obj,
-                    priv=priv,
-                    max_length=max_length,
-                    preserve_api_routes=preserve_api_routes,
-                    str_cache=str_cache,
-                )
-            return (
-                scrub_sensitive_text(
-                    obj,
-                    workspace=self.rt.workspace,
-                    private_identifiers=priv,
-                    max_length=max_length,
-                    preserve_api_routes=preserve_api_routes,
-                )
-                if obj
-                else ""
-            )
-        if isinstance(obj, (bytes, bytearray, memoryview)):
-            decoded = _decode_bytes_json(obj)
-            return (
-                scrub_sensitive_text(
-                    decoded,
-                    workspace=self.rt.workspace,
-                    private_identifiers=priv,
-                    max_length=max_length,
-                    preserve_api_routes=preserve_api_routes,
-                )
-                if decoded
-                else ""
-            )
-        if isinstance(obj, (int, np.integer)):
-            iv = int(obj)
-            return "[REDACTED_UNIT]" if _matches_private_numeric(iv, priv_tokens) else iv
-        if isinstance(obj, (float, np.floating, decimal.Decimal)):
-            fv = float(obj) if not isinstance(obj, decimal.Decimal) or obj.is_finite() else math.nan
-            if not math.isfinite(fv):
-                return None
-            return "[REDACTED_UNIT]" if _matches_private_numeric(fv, priv_tokens) else fv
-        return sanitize_finite_value(_sanitize_json_value(obj))
-
-    def _scrub_list(
-        self,
-        seq: list[Any] | tuple[Any, ...],
-        *,
-        priv: list[str],
-        priv_tokens: frozenset[str],
-        max_length: int | None,
-        preserve_api_routes: bool,
-        str_cache: dict[str, str],
-    ) -> list[Any]:
-        if seq and not priv_tokens and all(type(x) is float or type(x) is int for x in seq):
-            return [x if (type(x) is int or math.isfinite(x)) else None for x in seq]
-        if max_length is None and len(seq) >= 32 and all(type(x) is str for x in seq):
-            return self._scrub_str_list_batch(
-                list(seq),
-                priv=priv,
-                preserve_api_routes=preserve_api_routes,
-                str_cache=str_cache,
-            )
-        return [
-            self._scrub_value(
-                x,
-                priv=priv,
-                _priv_tokens=priv_tokens,
-                _str_cache=str_cache,
-                max_length=max_length,
-                preserve_api_routes=preserve_api_routes,
-            )
-            for x in seq
-        ]
-
     def _scrub_value(
         self,
         obj: Any,
@@ -1944,60 +2134,14 @@ class _StudioHandlers:
         max_length: int | None = 400,
         preserve_api_routes: bool = False,
     ) -> Any:
-        priv_tokens = _build_numeric_priv_tokens(priv) if _priv_tokens is None else _priv_tokens
-        str_cache = {} if _str_cache is None else _str_cache
-        if obj is None or obj is pd.NA or obj is pd.NaT:
-            return None
-        if isinstance(obj, (bool, np.bool_)):
-            return bool(obj)
-        if isinstance(obj, np.ndarray):
-            return self._scrub_list(
-                obj.tolist(),
-                priv=priv,
-                priv_tokens=priv_tokens,
-                max_length=max_length,
-                preserve_api_routes=preserve_api_routes,
-                str_cache=str_cache,
-            )
-        if isinstance(obj, (list, tuple)):
-            return self._scrub_list(
-                obj,
-                priv=priv,
-                priv_tokens=priv_tokens,
-                max_length=max_length,
-                preserve_api_routes=preserve_api_routes,
-                str_cache=str_cache,
-            )
-        if isinstance(obj, dict):
-            out: dict[str, Any] = {}
-            for k, v in obj.items():
-                raw_k = str(k)
-                safe_k = self._scrub_str_cached(
-                    raw_k,
-                    priv=priv,
-                    max_length=max_length,
-                    preserve_api_routes=preserve_api_routes,
-                    str_cache=str_cache,
-                )
-                if _is_sensitive_field_key(raw_k):
-                    out[safe_k] = self._redact_sensitive_field_value(v, priv=priv)
-                else:
-                    out[safe_k] = self._scrub_value(
-                        v,
-                        priv=priv,
-                        _priv_tokens=priv_tokens,
-                        _str_cache=str_cache,
-                        max_length=max_length,
-                        preserve_api_routes=preserve_api_routes,
-                    )
-            return out
-        return self._scrub_scalar(
+        return _scrub_studio_value(
             obj,
+            workspace=self.rt.workspace,
             priv=priv,
-            priv_tokens=priv_tokens,
+            _priv_tokens=_priv_tokens,
+            _str_cache=_str_cache,
             max_length=max_length,
             preserve_api_routes=preserve_api_routes,
-            str_cache=str_cache,
         )
 
     async def run_detail(self, request: Request) -> Response:
@@ -2072,9 +2216,11 @@ class _StudioHandlers:
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
-            data = parse_strict_json(await request.body())
-        except (PermissionError, ValueError) as exc:
+        except PermissionError as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
+        data, body_err = await self._read_bounded_json_body(request)
+        if body_err is not None:
+            return body_err
         if not isinstance(data, dict):
             return self._err(400, "INVALID_JSON", "Object payload expected")
         for req_k in ("aim_id", "run_id", "claim_type", "requested_tier"):
@@ -2120,7 +2266,13 @@ class _StudioHandlers:
         except Exception as exc:
             return self._err(400, "REVIEW_FAILED", str(exc))
         self.rt.push_studio_event(sid, "critic_reviewed", report)
-        return JSONResponse({"ok": True, "review": report, "clinical_release_allowed": False})
+        priv = self.rt.ledger.list_private_identifiers()
+        scrubbed_report = self._scrub_value(
+            report, priv=priv, max_length=None, preserve_api_routes=True
+        )
+        return JSONResponse(
+            {"ok": True, "review": scrubbed_report, "clinical_release_allowed": False}
+        )
 
     def _prepare_session_upload_dest(
         self, sid: str, raw_name: str
@@ -2192,10 +2344,8 @@ class _StudioHandlers:
             return prep
         session_dir, dest, created_session_dir = prep
         fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        try:
-            os.write(fd, body)
-        finally:
-            os.close(fd)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(body)
         try:
             return self._register_uploaded_file(sid, dest, raw_name, len(body))
         except Exception as exc:
@@ -2507,6 +2657,28 @@ class _StudioHandlers:
             media_type="application/json",
         )
 
+    def _parse_export_request(
+        self, data: Any
+    ) -> tuple[tuple[str, ExportFormat, ChartType], None] | tuple[None, JSONResponse]:
+        if not isinstance(data, dict) or not data.get("artifact_id"):
+            return None, self._err(400, "INVALID_JSON", "Object with artifact_id expected")
+        if _FORBIDDEN_EXPORT_HEADER_KEYS & data.keys():
+            return None, self._err(
+                400,
+                "HEADER_OVERRIDE_FORBIDDEN",
+                "Caller cannot override server-derived epistemic header fields",
+            )
+        aid = str(data["artifact_id"])
+        raw_fmt = data.get("format", "svg")
+        if not isinstance(raw_fmt, str) or raw_fmt not in {"svg", "pdf", "png"}:
+            return None, self._err(400, "BAD_FORMAT", "format must be svg, pdf, or png")
+        fmt: ExportFormat = raw_fmt  # type: ignore[assignment]
+        raw_chart = data.get("chart_type", "volcano")
+        if not isinstance(raw_chart, str) or raw_chart not in _VALID_CHART_TYPES:
+            return None, self._err(400, "BAD_CHART_TYPE", "Unsupported chart_type")
+        chart_type: ChartType = raw_chart  # type: ignore[assignment]
+        return (aid, fmt, chart_type), None
+
     async def export_figure(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
@@ -2515,26 +2687,15 @@ class _StudioHandlers:
         sid = request.path_params["session_id"]
         try:
             self._validate_session_id(sid)
-            data = parse_strict_json(await request.body())
-        except (PermissionError, ValueError) as exc:
+        except PermissionError as exc:
             return self._err(400, "INVALID_REQUEST", str(exc))
-        if not isinstance(data, dict) or not data.get("artifact_id"):
-            return self._err(400, "INVALID_JSON", "Object with artifact_id expected")
-        if _FORBIDDEN_EXPORT_HEADER_KEYS & data.keys():
-            return self._err(
-                400,
-                "HEADER_OVERRIDE_FORBIDDEN",
-                "Caller cannot override server-derived epistemic header fields",
-            )
-        aid = str(data["artifact_id"])
-        raw_fmt = data.get("format", "svg")
-        if not isinstance(raw_fmt, str) or raw_fmt not in {"svg", "pdf", "png"}:
-            return self._err(400, "BAD_FORMAT", "format must be svg, pdf, or png")
-        fmt: ExportFormat = raw_fmt  # type: ignore[assignment]
-        raw_chart = data.get("chart_type", "volcano")
-        if not isinstance(raw_chart, str) or raw_chart not in _VALID_CHART_TYPES:
-            return self._err(400, "BAD_CHART_TYPE", "Unsupported chart_type")
-        chart_type: ChartType = raw_chart  # type: ignore[assignment]
+        data, body_err = await self._read_bounded_json_body(request)
+        if body_err is not None:
+            return body_err
+        parsed_req, parse_err = self._parse_export_request(data)
+        if parse_err is not None or parsed_req is None:
+            return parse_err or self._err(400, "INVALID_JSON", "Invalid export payload")
+        aid, fmt, chart_type = parsed_req
 
         verified = self._resolve_verified(sid, aid)
         if isinstance(verified, JSONResponse):
@@ -2607,6 +2768,7 @@ class _StudioHandlers:
             fmt=fmt,
             source_lane="export",
             measurement_class="plot_spec",
+            parents=((aid, "plot_source"),),
             metadata={
                 "source_artifact_id": aid,
                 "title": spec.title,
@@ -2648,12 +2810,14 @@ class _StudioHandlers:
                     "session_id": sid,
                     "clinical_release_allowed": False,
                 }
-                yield f"event: connected\ndata: {json.dumps(ready)}\n\n".encode()
+                yield f"event: connected\ndata: {canonical_json_str(ready)}\n\n".encode()
                 while not await request.is_disconnected():
                     try:
                         item = await asyncio.wait_for(q.get(), timeout=5.0)
                         if item.get("session_id") in {sid, "_workspace"}:
-                            yield f"event: studio\ndata: {json.dumps(item)}\n\n".encode()
+                            safe_item = sanitize_finite_value(item)
+                            sse_json = canonical_json_str(safe_item)
+                            yield f"event: studio\ndata: {sse_json}\n\n".encode()
                     except TimeoutError:
                         yield b": keepalive\n\n"
             finally:

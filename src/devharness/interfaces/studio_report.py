@@ -967,6 +967,8 @@ def _extract_findings_and_verification(
                                 "source_artifact_id": str(findings_tbl["artifact_id"]),
                             }
                         )
+        except PermissionError:
+            raise
         except Exception:
             pass
 
@@ -998,6 +1000,8 @@ def _extract_findings_and_verification(
                                 "source_artifact_id": str(ver_tbl["artifact_id"]),
                             }
                         )
+        except PermissionError:
+            raise
         except Exception:
             pass
 
@@ -1040,6 +1044,8 @@ def _synthesize_fallback_findings(
                                 "source_artifact_id": str(de_tbl["artifact_id"]),
                             }
                         )
+        except PermissionError:
+            raise
         except Exception:
             pass
     return findings
@@ -1406,6 +1412,7 @@ def _build_workflow_structures(
         elif kind == "branch_created" and pay.get("parent_branch_id"):
             src_bid = str(pay.get("parent_branch_id") or "") or None
             new_bid = str(pay.get("branch_id") or "")
+            raw_from_run = pay.get("from_run_id") or pay.get("fork_from_run_id")
             entry = {
                 "branch_id": new_bid,
                 "new_branch_id": new_bid,
@@ -1413,6 +1420,7 @@ def _build_workflow_structures(
                 "source_branch_id": src_bid,
                 "title": str(pay.get("title") or "Branch"),
                 "reason": str(pay.get("reason") or "Branched from parent investigation path"),
+                "from_run_id": str(raw_from_run) if raw_from_run else None,
                 "created_at": str(ev["created_at"]),
             }
         elif kind == "epistemic_invalidation":
@@ -1429,6 +1437,9 @@ def _build_workflow_structures(
             pair = (entry.get("source_branch_id"), str(entry.get("new_branch_id") or ""))
             if pair in seen_bt_pairs:
                 if kind in {"branch_backtracked", "branch_retired"}:
+                    prev_entry = backtracks[seen_bt_pairs[pair]]
+                    if entry.get("from_run_id") is None and prev_entry.get("from_run_id"):
+                        entry["from_run_id"] = prev_entry["from_run_id"]
                     backtracks[seen_bt_pairs[pair]] = entry
             else:
                 seen_bt_pairs[pair] = len(backtracks)
@@ -2419,12 +2430,52 @@ def _render_standalone_report_html(
     )
 
 
+def _bundle_figure_plotly_entry(
+    zf: zipfile.ZipFile,
+    *,
+    ops: WorkspaceKernelService,
+    ledger: CustodyLedger,
+    session_id: str,
+    aid: str,
+    scrub_fn: Callable[[Any], Any] | None,
+    plotly_specs: dict[str, dict[str, Any]],
+    sha256sums: dict[str, str],
+) -> None:
+    try:
+        pspec = build_plotly_spec_for_artifact(
+            ops=ops,
+            ledger=ledger,
+            session_id=session_id,
+            artifact_id=aid,
+            theme="light",
+        )
+        if scrub_fn is not None:
+            scrubbed_fig = scrub_fn(pspec["figure"])
+            if isinstance(scrubbed_fig, dict):
+                pspec["figure"] = scrubbed_fig
+            scrubbed_title = scrub_fn(pspec.get("title", ""))
+            if scrubbed_title is not None:
+                pspec["title"] = str(scrubbed_title)
+        plotly_specs[aid] = pspec
+        _write_zip_entry(
+            zf,
+            f"figures/{aid}.plotly.json",
+            canonical_json_bytes(pspec["figure"]),
+            sha256sums,
+        )
+    except PermissionError:
+        raise
+    except Exception:
+        pass
+
+
 def build_session_package_zip(
     *,
     report: dict[str, Any],
     ops: WorkspaceKernelService,
     session_id: str,
     ledger: CustodyLedger | None = None,
+    scrub_fn: Callable[[Any], Any] | None = None,
     max_file_bytes: int = 25 * 1024 * 1024,
     max_total_bytes: int = 100 * 1024 * 1024,
 ) -> tuple[bytes, str]:
@@ -2533,23 +2584,16 @@ def build_session_package_zip(
                     _write_zip_entry(zf, f"{arcname}.provenance.json", sidecar_bytes, sha256sums)
 
             if is_fig and ledger is not None:
-                try:
-                    pspec = build_plotly_spec_for_artifact(
-                        ops=ops,
-                        ledger=ledger,
-                        session_id=session_id,
-                        artifact_id=aid,
-                        theme="light",
-                    )
-                    plotly_specs[aid] = pspec
-                    _write_zip_entry(
-                        zf,
-                        f"figures/{aid}.plotly.json",
-                        canonical_json_bytes(pspec["figure"]),
-                        sha256sums,
-                    )
-                except Exception:
-                    pass
+                _bundle_figure_plotly_entry(
+                    zf,
+                    ops=ops,
+                    ledger=ledger,
+                    session_id=session_id,
+                    aid=aid,
+                    scrub_fn=scrub_fn,
+                    plotly_specs=plotly_specs,
+                    sha256sums=sha256sums,
+                )
 
         html_doc = _render_standalone_report_html(report, plotly_specs=plotly_specs)
         _write_zip_entry(zf, "report.html", html_doc.encode("utf-8"), sha256sums)

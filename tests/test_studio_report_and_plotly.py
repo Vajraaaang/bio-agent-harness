@@ -1091,3 +1091,86 @@ def test_readonly_motor_neuron_reference_session_if_present() -> None:
 
     assert (db_path.stat().st_mtime_ns, db_path.stat().st_size) == stat_before
     assert lock_path.exists() == lock_before
+
+
+def test_package_zip_scrubs_plotly_json_html_tampered_plotly_409_and_workflow_from_run() -> None:
+    """Verify package.zip scrubs figures/*.plotly.json & report.html, 409 on tamper, from_run."""
+    import pytest
+
+    from devharness.interfaces.studio_report import build_session_report
+
+    with tempfile.TemporaryDirectory(prefix="dh_st_scrub_pkg_") as tmpdir:
+        ws = _seed_rich_session(Path(tmpdir).resolve() / "ws", mode="private_offline")
+        rt = StudioRuntime(workspace=ws, read_only=False)
+        try:
+            rt.ledger.add_private_identifiers(["DONOR_SECRET_99", "MRN-99887766"])
+            # Plant PII & host-path canaries in a figure's companion .plotly.json sidecar
+            plotly_path = ws / ".devharness-daemon" / "outputs" / "plt_volcano_fig.plotly.json"
+            doc = json.loads(plotly_path.read_text(encoding="utf-8"))
+            doc.setdefault("layout", {})["title"] = {
+                "text": "Volcano DONOR_SECRET_99 MRN-99887766 /Users/secretuser/raw.h5ad"
+            }
+            plotly_path.write_text(json.dumps(doc), encoding="utf-8")
+
+            client = _bootstrap_client(rt)
+            orig = {"Origin": "http://127.0.0.1:8765"}
+
+            # Studio branch create with from_run_id -> preserved in workflow_graph['backtracks']
+            r_br = client.post(
+                "/api/sessions/s_rich/branches",
+                json={
+                    "branch_id": "s_rich:sub_from_r2",
+                    "title": "Fork from step2",
+                    "from_run_id": "run_step2",
+                    "reason": "Branch sensitivity check",
+                },
+                headers=orig,
+            )
+            assert r_br.status_code == 200
+            rep = client.get("/api/sessions/s_rich/report").json()
+            assert any(
+                bt.get("new_branch_id") == "s_rich:sub_from_r2"
+                and bt.get("from_run_id") == "run_step2"
+                for bt in rep["workflow_graph"]["backtracks"]
+            )
+
+            # package.zip scrubs figures/*.plotly.json & report.html; SHA256SUMS stays exact
+            r_pkg = client.get("/api/sessions/s_rich/package.zip")
+            assert r_pkg.status_code == 200
+            with zipfile.ZipFile(io.BytesIO(r_pkg.content)) as zf:
+                plotly_txt = zf.read("figures/plt_volcano_fig.plotly.json").decode("utf-8")
+                html_txt = zf.read("report.html").decode("utf-8")
+                for canary in ("DONOR_SECRET_99", "MRN-99887766", "/Users/secretuser"):
+                    assert canary not in plotly_txt
+                    assert canary not in html_txt
+                sums = json.loads(zf.read("SHA256SUMS.json"))["files"]
+                for member, expected in sums.items():
+                    assert sha256_bytes(zf.read(member)) == expected
+
+            # Tampering source table -> 409 on /plotly & /plotly-spec,
+            # and tampering research_findings.csv raises PermissionError in build_session_report
+            (ws / ".devharness-daemon" / "outputs" / "de_results.csv").write_text(
+                "tampered\n", encoding="utf-8"
+            )
+            assert (
+                client.get("/api/sessions/s_rich/figures/plt_volcano_fig/plotly-spec").status_code
+                == 409
+            )
+            assert (
+                client.get("/api/sessions/s_rich/figures/plt_volcano_fig/plotly").status_code == 409
+            )
+            (ws / ".devharness-daemon" / "outputs" / "research_findings.csv").write_text(
+                "tampered\n", encoding="utf-8"
+            )
+            with pytest.raises(PermissionError, match="SHA-256"):
+                build_session_report(
+                    policy=rt.policy,
+                    ledger=rt.ledger,
+                    dag=rt.dag,
+                    ops=rt.ops,
+                    session_id="s_rich",
+                    read_only=True,
+                    scrub_fn=lambda v: v,
+                )
+        finally:
+            rt.close()

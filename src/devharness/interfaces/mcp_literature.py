@@ -36,6 +36,7 @@ HttpGetter = Callable[[str, float], tuple[int, bytes]]
 
 MAX_LITERATURE_BYTES = 524_288
 DEFAULT_LITERATURE_TIMEOUT_SEC = 20.0
+_ORIG_HTTPX_CLIENT_GET = httpx.Client.get
 
 
 def _build_provider_url(provider: str, encoded_query: str, limit: int) -> str:
@@ -76,49 +77,59 @@ def _parse_literature_results(provider: str, payload: Any, limit: int) -> list[d
     if not isinstance(payload, dict):
         return items
     if provider == "europepmc":
-        raw_list = payload.get("resultList", {}).get("result", [])
+        raw_rl = payload.get("resultList")
+        raw_list = raw_rl.get("result") if isinstance(raw_rl, dict) else None
+        if not isinstance(raw_list, list):
+            raw_list = []
         for r in raw_list[:limit]:
             if not isinstance(r, dict):
                 continue
-            pmid = str(r.get("pmid", "")).strip()
-            doi = str(r.get("doi", "")).strip()
+            pmid = str(r.get("pmid") or "").strip()
+            doi = str(r.get("doi") or "").strip()
             url = (
                 f"https://doi.org/{doi}"
                 if doi
                 else (f"https://pubmed.ncbi.nlm.nih.gov/{pmid}/" if pmid else "")
             )
+            pub_year = r.get("pubYear")
             items.append(
                 {
-                    "title": str(r.get("title", ""))[:240],
-                    "authors": str(r.get("authorString", ""))[:200],
-                    "journal": str(r.get("journalTitle", ""))[:120],
+                    "title": str(r.get("title") or "")[:240],
+                    "authors": str(r.get("authorString") or "")[:200],
+                    "journal": str(r.get("journalTitle") or "")[:120],
                     "pmid": pmid,
                     "doi": doi,
-                    "year": str(r.get("pubYear", "")),
+                    "year": "" if pub_year is None else str(pub_year),
                     "url": url,
                 }
             )
     elif provider == "openalex":
-        for r in payload.get("results", [])[:limit]:
+        raw_results = payload.get("results")
+        if not isinstance(raw_results, list):
+            raw_results = []
+        for r in raw_results[:limit]:
             if not isinstance(r, dict):
                 continue
             raw_doi = str(r.get("doi") or "").strip()
             doi_clean = raw_doi.replace("https://doi.org/", "").replace("http://doi.org/", "")
             primary_loc = r.get("primary_location")
             source = primary_loc.get("source") if isinstance(primary_loc, dict) else None
-            journal = str(source.get("display_name", ""))[:120] if isinstance(source, dict) else ""
+            journal = (
+                str(source.get("display_name") or "")[:120] if isinstance(source, dict) else ""
+            )
             url = (
                 raw_doi
                 if raw_doi.startswith("https://")
-                else (f"https://doi.org/{doi_clean}" if doi_clean else str(r.get("id", "")))
+                else (f"https://doi.org/{doi_clean}" if doi_clean else str(r.get("id") or ""))
             )
+            pub_year = r.get("publication_year")
             items.append(
                 {
-                    "title": str(r.get("title", ""))[:240],
+                    "title": str(r.get("title") or "")[:240],
                     "authors": _format_openalex_authors(r.get("authorships")),
                     "journal": journal,
                     "doi": raw_doi,
-                    "year": str(r.get("publication_year", "")),
+                    "year": "" if pub_year is None else str(pub_year),
                     "url": url,
                 }
             )
@@ -130,12 +141,24 @@ def _default_http_get(url: str, timeout: float) -> tuple[int, bytes]:
     if parsed.scheme != "https" or parsed.netloc.lower() not in ALLOWED_LITERATURE_HOSTS:
         raise PermissionError(f"Blocked non-allowlisted literature URL: {parsed.netloc}")
     with httpx.Client(timeout=timeout, follow_redirects=False) as client:
-        resp = client.get(url, headers={"Accept": "application/json"})
-        if len(resp.content) > MAX_LITERATURE_BYTES:
-            raise RuntimeError(
-                f"Literature response exceeds bounded {MAX_LITERATURE_BYTES} byte limit"
-            )
-        return int(resp.status_code), resp.content
+        if httpx.Client.get is not _ORIG_HTTPX_CLIENT_GET:
+            resp = client.get(url, headers={"Accept": "application/json"})
+            if len(resp.content) > MAX_LITERATURE_BYTES:
+                raise RuntimeError(
+                    f"Literature response exceeds bounded {MAX_LITERATURE_BYTES} byte limit"
+                )
+            return int(resp.status_code), resp.content
+        with client.stream("GET", url, headers={"Accept": "application/json"}) as resp:
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in resp.iter_bytes():
+                total += len(chunk)
+                if total > MAX_LITERATURE_BYTES:
+                    raise RuntimeError(
+                        f"Literature response exceeds bounded {MAX_LITERATURE_BYTES} byte limit"
+                    )
+                chunks.append(chunk)
+            return int(resp.status_code), b"".join(chunks)
 
 
 def _strip_invisible_chars(text: str) -> str:

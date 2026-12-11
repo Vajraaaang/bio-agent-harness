@@ -989,3 +989,370 @@ def test_diagnostics_virtual_mounts_and_literature_enrichment_fallback() -> None
     assert lit["results"][0]["authors"] == "Julien Delile, Teresa Rayon"
     assert lit["results"][0]["journal"] == "Development"
     assert lit["results"][0]["url"] == "https://doi.org/10.1242/dev.173807"
+
+
+def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq() -> None:
+    """Verify G3 retired-branch blocks on critic/E6/L3/plots/Tier1 and .pq bulk_de."""
+    from devharness.custody.trust import (
+        TrustedSigner,
+        add_trusted_signer,
+        build_approval_payload,
+        generate_ed25519_keypair,
+        sign_approval,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="dh_g3_blocks_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        rng = np.random.default_rng(7)
+        n_genes, n_samples = 16, 6
+        counts = rng.negative_binomial(12.0, 12.0 / 90.0, size=(n_genes, n_samples))
+        df_cnt = pd.DataFrame(counts, columns=[f"S{i}" for i in range(n_samples)])
+        df_cnt.insert(0, "feature_id", [f"G{i:03d}" for i in range(n_genes)])
+        df_cnt.to_parquet(ws / "counts.pq", index=False)
+        pd.DataFrame(
+            {
+                "donor_id": [f"D{i}" for i in range(n_samples)],
+                "arm": ["ctrl"] * 3 + ["stim"] * 3,
+                "batch": ["B1", "B2"] * 3,
+            }
+        ).to_csv(ws / "meta.csv", index=False)
+
+        # Signers for E5 dual approval
+        k_a_priv, k_a_pub = generate_ed25519_keypair()
+        k_r_priv, k_r_pub = generate_ed25519_keypair()
+        s_a = TrustedSigner(key_id="ka", subject_id="alice", role="author", public_key_pem=k_a_pub)
+        s_r = TrustedSigner(key_id="kr", subject_id="bob", role="reviewer", public_key_pem=k_r_pub)
+        add_trusted_signer(ws, s_a)
+        add_trusted_signer(ws, s_r)
+
+        ctrl = DevHarnessMcpController(ws)
+        try:
+            sid = "s_g3"
+            _call_json(ctrl, "session_open", {"session_id": sid, "title": "G3 Gates"})
+            # 1) .pq counts file succeeds in bulk_de (not misrouted to ChunkedExpressionStore)
+            assert _call_json(
+                ctrl,
+                "intake_inspect",
+                {"session_id": sid, "artifact_id": "in_pq", "path": "counts.pq"},
+            )["ok"]
+            assert _call_json(
+                ctrl,
+                "intake_inspect",
+                {"session_id": sid, "artifact_id": "in_meta", "path": "meta.csv"},
+            )["ok"]
+
+            # Create checkpoint run r_cp on main, then post-checkpoint run r_post on main
+            assert _call_json(
+                ctrl,
+                "aim_propose",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_main",
+                    "kind": "bulk_de",
+                    "question": "Main DE?",
+                    "estimand": "log2FC",
+                    "claim_type": "differential_expression",
+                    "parent_artifact_ids": ["in_pq"],
+                },
+            )["ok"]
+            _call_json(
+                ctrl,
+                "aim_transition",
+                {"session_id": sid, "aim_id": "aim_main", "target_state": "E1"},
+            )
+            _call_json(
+                ctrl,
+                "aim_transition",
+                {"session_id": sid, "aim_id": "aim_main", "target_state": "E2"},
+            )
+
+            r_cp = _call_json(
+                ctrl,
+                "kernel_run",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_main",
+                    "kernel_id": "matrix_audit",
+                    "purpose": "exploratory",
+                    "parameters": {"expression": "in_pq"},
+                },
+            )
+            assert r_cp["ok"]
+
+            assert _call_json(
+                ctrl,
+                "aim_transition",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_main",
+                    "target_state": "E3",
+                    "run_id": r_cp["run_id"],
+                },
+            )["ok"]
+
+            # Confirmatory run on main with .pq input
+            p_main = _call_json(
+                ctrl,
+                "plan_freeze",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_main",
+                    "kernel_id": "bulk_de",
+                    "purpose": "confirmatory",
+                    "design_regime": "two_arm_independent_counts",
+                    "parameters": {
+                        "expression": "in_pq",
+                        "metadata": "in_meta",
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                        "unit_column": "donor_id",
+                    },
+                },
+            )
+            assert p_main["ok"]
+            rev = int(p_main["session_revision"])
+            app_a = sign_approval(
+                build_approval_payload(
+                    plan_sha256=p_main["plan_sha256"],
+                    plan_id=p_main["plan_id"],
+                    session_id=sid,
+                    revision=rev,
+                    signer=s_a,
+                ),
+                k_a_priv,
+            ).model_dump(mode="json")
+            app_r = sign_approval(
+                build_approval_payload(
+                    plan_sha256=p_main["plan_sha256"],
+                    plan_id=p_main["plan_id"],
+                    session_id=sid,
+                    revision=rev,
+                    signer=s_r,
+                ),
+                k_r_priv,
+            ).model_dump(mode="json")
+            assert _call_json(
+                ctrl,
+                "aim_transition",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_main",
+                    "target_state": "E5",
+                    "plan_id": p_main["plan_id"],
+                    "approvals": [app_a, app_r],
+                },
+            )["ok"]
+            r_post = _call_json(
+                ctrl,
+                "kernel_run",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_main",
+                    "plan_id": p_main["plan_id"],
+                    "kernel_id": "bulk_de",
+                    "purpose": "confirmatory",
+                    "parameters": {
+                        "expression": "in_pq",
+                        "metadata": "in_meta",
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                        "unit_column": "donor_id",
+                    },
+                },
+            )
+            assert r_post["ok"], r_post
+            post_tid = str(r_post["payload"]["table_id"])
+
+            # Review r_post at L2 -> verify run -> critic_review & artifact -> critic_review edges
+            rev_post = _call_json(
+                ctrl,
+                "critic_review",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_main",
+                    "run_id": r_post["run_id"],
+                    "claim_type": "differential_expression",
+                    "requested_tier": "L2",
+                },
+            )
+            assert rev_post["ok"] and rev_post["verdict"] == "PASS"
+            edges = ctrl.ledger.list_dependency_edges(sid)
+            assert any(
+                e["source_kind"] == "run"
+                and e["source_id"] == r_post["run_id"]
+                and e["target_kind"] == "critic_review"
+                and e["target_id"] == rev_post["review_id"]
+                for e in edges
+            )
+            assert any(
+                e["source_kind"] == "artifact"
+                and e["source_id"] == post_tid
+                and e["target_kind"] == "critic_review"
+                and e["target_id"] == rev_post["review_id"]
+                for e in edges
+            )
+
+            # Seal aim_main at E6 before retiring main
+            seal = _call_json(
+                ctrl,
+                "aim_transition",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_main",
+                    "target_state": "E6",
+                    "run_id": r_post["run_id"],
+                    "review_id": rev_post["review_id"],
+                    "requested_tier": "L2",
+                },
+            )
+            assert seal["ok"]
+
+            # Backtrack at r_cp retiring main -> s_g3:b_clean
+            bt = _call_json(
+                ctrl,
+                "branch_manage",
+                {
+                    "session_id": sid,
+                    "action": "backtrack",
+                    "branch_id": f"{sid}:b_clean",
+                    "parent_branch_id": f"{sid}:main",
+                    "title": "Clean branch",
+                    "reason": "Retire main after checkpoint",
+                    "from_run_id": r_cp["run_id"],
+                    "retire_source": True,
+                },
+            )
+            assert bt["ok"]
+
+            # Review rev_post is staled and plot epistemic header for retired aim stays L1
+            with ctrl.ledger.transaction() as conn:
+                rrow = conn.execute(
+                    "SELECT stale FROM critic_reviews WHERE review_id = ?",
+                    (rev_post["review_id"],),
+                ).fetchone()
+                assert int(rrow["stale"]) == 1
+            t_path = ctrl.ops.resolve_table(post_tid, session_id=sid)
+            hdr = ctrl.ops.derive_plot_epistemic_header(
+                session_id=sid,
+                aim_id="aim_main",
+                run_id=r_post["run_id"],
+                df=pd.read_parquet(t_path),
+                artifact_id=post_tid,
+                artifact_sha256=sha256_file(t_path),
+            )
+            assert hdr.evidence_level == "L1"
+            assert hdr.epistemic_status == "exploratory"
+
+            # Retired-branch aim_propose is blocked
+            assert not _call_json(
+                ctrl,
+                "aim_propose",
+                {
+                    "session_id": sid,
+                    "branch_id": f"{sid}:main",
+                    "aim_id": "aim_ret",
+                    "kind": "bulk_de",
+                    "question": "Q",
+                    "estimand": "log2FC",
+                    "claim_type": "differential_expression",
+                },
+            )["ok"]
+
+            # Retired-branch critic_review is blocked, while E_ABSTAIN on retired aim works
+            assert not _call_json(
+                ctrl,
+                "critic_review",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_main",
+                    "run_id": r_post["run_id"],
+                    "claim_type": "differential_expression",
+                    "requested_tier": "L1",
+                },
+            )["ok"]
+            assert _call_json(
+                ctrl,
+                "aim_transition",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_main",
+                    "target_state": "E_ABSTAIN",
+                    "reason": "Retired branch abstention",
+                },
+            )["ok"]
+
+            # Tier 1 run on active child branch cannot consume retired-tail post_tid via parameters,
+            # while intake in_pq remains usable
+            bad_t1 = _call_json(
+                ctrl,
+                "kernel_run",
+                {
+                    "session_id": sid,
+                    "branch_id": f"{sid}:b_clean",
+                    "kernel_id": "pathways_ulm",
+                    "purpose": "exploratory",
+                    "parameters": {"de_table": post_tid},
+                },
+            )
+            assert bad_t1["ok"] is False
+
+            # Active aim on b_clean cannot use retired-branch post_tid as L3 external_table_id
+            assert _call_json(
+                ctrl,
+                "aim_propose",
+                {
+                    "session_id": sid,
+                    "branch_id": f"{sid}:b_clean",
+                    "aim_id": "aim_clean",
+                    "kind": "bulk_de",
+                    "question": "Clean DE?",
+                    "estimand": "log2FC",
+                    "claim_type": "differential_expression",
+                    "parent_artifact_ids": ["in_pq"],
+                },
+            )["ok"]
+            _call_json(
+                ctrl,
+                "aim_transition",
+                {"session_id": sid, "aim_id": "aim_clean", "target_state": "E1"},
+            )
+            _call_json(
+                ctrl,
+                "aim_transition",
+                {"session_id": sid, "aim_id": "aim_clean", "target_state": "E2"},
+            )
+            r_clean = _call_json(
+                ctrl,
+                "kernel_run",
+                {
+                    "session_id": sid,
+                    "branch_id": f"{sid}:b_clean",
+                    "aim_id": "aim_clean",
+                    "kernel_id": "bulk_de",
+                    "purpose": "exploratory",
+                    "parameters": {
+                        "expression": "in_pq",
+                        "metadata": "in_meta",
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                        "unit_column": "donor_id",
+                    },
+                },
+            )
+            assert r_clean["ok"]
+            l3_veto = _call_json(
+                ctrl,
+                "critic_review",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_clean",
+                    "run_id": r_clean["run_id"],
+                    "claim_type": "differential_expression",
+                    "requested_tier": "L3",
+                    "external_table_id": post_tid,
+                },
+            )
+            assert l3_veto["ok"] and l3_veto["verdict"] == "VETO"
+        finally:
+            ctrl.close()
