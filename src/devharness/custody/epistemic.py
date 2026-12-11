@@ -25,6 +25,24 @@ from devharness.custody.trust import has_valid_dual_approval_pair
 
 EpistemicState = Literal["E0", "E1", "E2", "E3", "E4", "E5", "E6", "E_ABSTAIN"]
 ClaimTier = Literal["none", "L1", "L2", "L3"]
+BacktrackTrigger = Literal[
+    "probe_failure",
+    "design_confounded",
+    "count1_tainted",
+    "sensitivity_instability",
+    "runtime_error",
+    "hypothesis_pivot",
+]
+BACKTRACK_TRIGGERS: frozenset[str] = frozenset(
+    {
+        "probe_failure",
+        "design_confounded",
+        "count1_tainted",
+        "sensitivity_instability",
+        "runtime_error",
+        "hypothesis_pivot",
+    }
+)
 
 _REVERT_RANK: dict[str, int] = {"E0": 0, "E1": 1, "E2": 2, "E3": 3}
 
@@ -1244,6 +1262,52 @@ def retire_branch_with_invalidation(
     }
 
 
+def _validate_backtrack_metadata(
+    conn: sqlite3.Connection,
+    ledger: CustodyLedger,
+    *,
+    session_id: str,
+    source_branch_id: str,
+    from_run_id: str | None,
+    backtrack_trigger: BacktrackTrigger | None,
+    failed_run_id: str | None,
+    defect_code: str | None,
+) -> tuple[BacktrackTrigger | None, str | None]:
+    if backtrack_trigger is not None and (
+        not isinstance(backtrack_trigger, str) or backtrack_trigger not in BACKTRACK_TRIGGERS
+    ):
+        raise ValueError(f"Invalid backtrack_trigger: {backtrack_trigger!r}")
+
+    clean_defect: str | None = None
+    if defect_code is not None:
+        if not isinstance(defect_code, str):
+            raise ValueError("defect_code must be a string")
+        stripped = defect_code.strip()
+        if stripped:
+            if len(stripped) > 128 or any(ord(ch) < 32 or ord(ch) == 127 for ch in stripped):
+                raise ValueError("defect_code must be <= 128 printable characters")
+            clean_defect = stripped
+
+    if failed_run_id is not None:
+        if not isinstance(failed_run_id, str) or not failed_run_id.strip():
+            raise ValueError(f"Invalid failed_run_id: {failed_run_id!r}")
+        if from_run_id is not None and failed_run_id == from_run_id:
+            raise ValueError("failed_run_id cannot equal checkpoint from_run_id")
+        frow = conn.execute(
+            "SELECT 1 FROM runs WHERE session_id = ? AND run_id = ?",
+            (session_id, failed_run_id),
+        ).fetchone()
+        if frow is None:
+            raise KeyError(f"Unknown failed_run_id {failed_run_id!r} in session {session_id!r}")
+        visible = ledger.branch_visible_run_ids(session_id, source_branch_id, conn=conn)
+        if failed_run_id not in visible:
+            raise ValueError(
+                f"failed_run_id {failed_run_id!r} is not visible on source branch "
+                f"{source_branch_id!r}"
+            )
+    return backtrack_trigger, clean_defect
+
+
 def backtrack_branch(
     ledger: CustodyLedger,
     dag: ExecutionDAG,
@@ -1257,6 +1321,9 @@ def backtrack_branch(
     from_artifact_ids: Sequence[str] = (),
     retire_source: bool = True,
     invalidate_aim_ids: Sequence[str] = (),
+    backtrack_trigger: BacktrackTrigger | None = None,
+    failed_run_id: str | None = None,
+    defect_code: str | None = None,
 ) -> dict[str, Any]:
     """Atomically fork a new branch from a checkpoint, optionally retiring & invalidating."""
     clean_reason = reason.strip() or "backtrack_to_checkpoint"
@@ -1265,6 +1332,9 @@ def backtrack_branch(
 
     from_dag_node: str | None = None
     staged: StagedDagRecord | None = None
+    clean_trigger: BacktrackTrigger | None = None
+    clean_defect: str | None = None
+    bt_event_seq: int | None = None
     try:
         with ledger.transaction() as conn:
             src_row = conn.execute(
@@ -1276,6 +1346,17 @@ def backtrack_branch(
                     f"Unknown source_branch_id {source_branch_id!r} in session {session_id!r}"
                 )
             source_is_active = str(src_row["status"]) == "active"
+
+            clean_trigger, clean_defect = _validate_backtrack_metadata(
+                conn,
+                ledger,
+                session_id=session_id,
+                source_branch_id=source_branch_id,
+                from_run_id=from_run_id,
+                backtrack_trigger=backtrack_trigger,
+                failed_run_id=failed_run_id,
+                defect_code=defect_code,
+            )
 
             if from_run_id is not None:
                 rrow = conn.execute(
@@ -1371,20 +1452,31 @@ def backtrack_branch(
                     for (k, ident), use in sorted(rep.impact.items())
                 ]
 
+            bt_payload: dict[str, Any] = {
+                "session_id": session_id,
+                "source_branch_id": source_branch_id,
+                "new_branch_id": new_branch_id,
+                "title": str(created["title"]),
+                "from_run_id": from_run_id,
+                "from_artifact_ids": list(artifact_ids),
+                "retire_source": bool(retired is not None),
+                "reason": clean_reason,
+                "backtrack_trigger": clean_trigger,
+                "failed_run_id": failed_run_id,
+                "defect_code": clean_defect,
+                "clinical_release_allowed": False,
+            }
             dag_parents = (from_dag_node,) if from_dag_node is not None else ()
             staged = dag.begin_staged_record(
                 kind="branch_backtrack",
-                payload={
-                    "session_id": session_id,
-                    "source_branch_id": source_branch_id,
-                    "new_branch_id": new_branch_id,
-                    "from_run_id": from_run_id,
-                    "from_artifact_ids": list(artifact_ids),
-                    "retire_source": bool(retired is not None),
-                    "reason": clean_reason,
-                    "clinical_release_allowed": False,
-                },
+                payload=bt_payload,
                 parents=dag_parents,
+            )
+            bt_event_seq, _ = ledger.append_event(
+                conn,
+                session_id=session_id,
+                kind="branch_backtrack",
+                payload={**bt_payload, "dag_node_sha256": staged.node_sha},
             )
         dag_node_sha = staged.commit()
     except Exception:
@@ -1400,5 +1492,9 @@ def backtrack_branch(
         "from_artifact_ids": list(artifact_ids),
         "dag_node_sha256": dag_node_sha,
         "invalidation_impact": invalidation_impact,
+        "backtrack_trigger": clean_trigger,
+        "failed_run_id": failed_run_id,
+        "defect_code": clean_defect,
+        "event_seq": bt_event_seq,
         "clinical_release_allowed": False,
     }

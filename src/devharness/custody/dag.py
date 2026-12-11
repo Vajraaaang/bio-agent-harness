@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import secrets
@@ -12,6 +13,7 @@ from typing import Any
 
 from devharness.custody.canonical import (
     DIGEST_RE,
+    MAX_JSON_BYTES,
     canonical_json_bytes,
     parse_strict_json,
     sha256_bytes,
@@ -25,6 +27,8 @@ from devharness.custody.fs import (
 )
 
 EMPTY_ROOT = sha256_bytes(b"")
+DEFAULT_OBJECT_READ_LIMIT: int = MAX_JSON_BYTES
+_READ_CHUNK_BYTES = 1024 * 1024
 
 
 def _file_stat_signature(fd: int) -> tuple[int, int, int, int]:
@@ -172,20 +176,76 @@ class ExecutionDAG:
             for directory in (self.root, self.nodes_dir, self.objects_dir):
                 directory.mkdir(mode=0o700, parents=True, exist_ok=True)
 
-    def _read_regular_bounded(self, dir_path: Path, name: str, *, limit: int) -> bytes:
-        d_fd = os.open(dir_path, DIR_FLAGS)
+    def _open_regular_fd(self, dir_path: Path, name: str) -> tuple[int, int]:
+        try:
+            d_fd = os.open(dir_path, DIR_FLAGS)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"DAG directory {dir_path!s} must not be a symlink") from exc
+            raise
         try:
             fd = os.open(name, FILE_FLAGS | os.O_RDONLY, dir_fd=d_fd)
-            with os.fdopen(fd, "rb") as stream:
-                info = os.fstat(fd)
-                if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
-                    raise PermissionError(f"DAG entry {name!r} must be an owner regular file")
-                data = stream.read(limit + 1)
-                if len(data) > limit:
-                    raise ValueError(f"DAG entry {name!r} exceeds bounded size {limit}")
-                return data
-        finally:
+        except OSError as exc:
             os.close(d_fd)
+            if exc.errno == errno.ELOOP:
+                raise PermissionError(f"DAG entry {name!r} must not be a symlink") from exc
+            raise
+        return d_fd, fd
+
+    def _read_regular_bounded(
+        self,
+        dir_path: Path,
+        name: str,
+        *,
+        limit: int,
+        expected_sha256: str | None = None,
+    ) -> bytes:
+        d_fd, fd = self._open_regular_fd(dir_path, name)
+        opened = False
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+                raise PermissionError(f"DAG entry {name!r} must be an owner regular file")
+            if info.st_size > limit:
+                raise ValueError(f"DAG entry {name!r} exceeds bounded size {limit}")
+            chunk_size = min(_READ_CHUNK_BYTES, limit + 1)
+            digest = hashlib.sha256() if expected_sha256 is not None else None
+            chunks: list[bytes] = []
+            total = 0
+            with os.fdopen(fd, "rb") as stream:
+                opened = True
+                while chunk := stream.read(chunk_size):
+                    total += len(chunk)
+                    if total > limit:
+                        raise ValueError(f"DAG entry {name!r} exceeds bounded size {limit}")
+                    if digest is not None:
+                        digest.update(chunk)
+                    chunks.append(chunk)
+            if digest is not None and digest.hexdigest() != expected_sha256:
+                raise ValueError(f"Hash mismatch for DAG object {name}")
+            return b"".join(chunks)
+        finally:
+            if not opened:
+                os.close(fd)
+            os.close(d_fd)
+
+    def read_object_bytes(
+        self,
+        digest: str,
+        *,
+        limit: int = DEFAULT_OBJECT_READ_LIMIT,
+    ) -> bytes:
+        """Read, size-bound, and SHA-256 verify a content-addressed blob in objects/."""
+        if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+            raise ValueError(f"Invalid DAG object digest: {digest!r}")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+            raise ValueError(f"Invalid object read limit: {limit!r}")
+        return self._read_regular_bounded(
+            self.objects_dir,
+            digest,
+            limit=limit,
+            expected_sha256=digest,
+        )
 
     def _hash_regular_streaming(
         self, dir_path: Path, name: str, *, chunk_size: int = 1024 * 1024

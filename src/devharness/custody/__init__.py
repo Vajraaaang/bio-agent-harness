@@ -1,7 +1,14 @@
 """Layer 0: immutable policy, Ed25519 trust, POSIX file custody, SHA-256 DAG, and WAL ledger."""
 
-from devharness.custody.dag import EMPTY_ROOT, ExecutionDAG, StagedDagRecord
+from devharness.custody.dag import (
+    DEFAULT_OBJECT_READ_LIMIT,
+    EMPTY_ROOT,
+    ExecutionDAG,
+    StagedDagRecord,
+)
 from devharness.custody.epistemic import (
+    BACKTRACK_TRIGGERS,
+    BacktrackTrigger,
     InvalidationReport,
     add_dependency_edge,
     backtrack_branch,
@@ -13,22 +20,59 @@ from devharness.custody.epistemic import (
     retire_branch_with_invalidation,
     transition_aim,
 )
+from devharness.custody.failure_memory import (
+    CheckpointRecommendation,
+    CheckpointStrategy,
+    DeadEndMemory,
+    DeadEndRecord,
+    DeadEndSourceKind,
+    FailureClass,
+    FailureClassification,
+    FailureLoopCheckResult,
+    FailureMatch,
+    LoopDecision,
+    classify_failure,
+    collect_invalidated_compute_ids,
+    compute_failure_fingerprint,
+    match_deterministic_failure_loop,
+    project_dead_ends,
+    recommend_checkpoint,
+)
 from devharness.custody.ledger import CustodyLedger, append_ledger_event
 
 __all__ = [
+    "BACKTRACK_TRIGGERS",
+    "BacktrackTrigger",
+    "CheckpointRecommendation",
+    "CheckpointStrategy",
     "CustodyLedger",
+    "DEFAULT_OBJECT_READ_LIMIT",
+    "DeadEndMemory",
+    "DeadEndRecord",
+    "DeadEndSourceKind",
     "EMPTY_ROOT",
     "ExecutionDAG",
+    "FailureClass",
+    "FailureClassification",
+    "FailureLoopCheckResult",
+    "FailureMatch",
     "InvalidationReport",
+    "LoopDecision",
     "StagedDagRecord",
     "add_dependency_edge",
     "append_ledger_event",
     "backtrack_branch",
     "calibrated_abstention",
+    "classify_failure",
+    "collect_invalidated_compute_ids",
+    "compute_failure_fingerprint",
     "evaluate_stopping",
     "fork_branch",
+    "match_deterministic_failure_loop",
+    "project_dead_ends",
     "propagate_invalidation",
     "propose_aim",
+    "recommend_checkpoint",
     "retire_branch_with_invalidation",
     "transition_aim",
 ]
