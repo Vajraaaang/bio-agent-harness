@@ -6,6 +6,7 @@ import hashlib
 import os
 import secrets
 import stat
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,6 @@ from devharness.custody.fs import (
     FILE_FLAGS,
     canonical_workspace_path,
     file_lock,
-    write_file_atomic,
 )
 
 EMPTY_ROOT = sha256_bytes(b"")
@@ -34,9 +34,9 @@ def _file_stat_signature(fd: int) -> tuple[int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def _atomic_link_bytes(path: Path, data: bytes) -> None:
+def _atomic_link_bytes(path: Path, data: bytes) -> bool:
     if path.exists():
-        return
+        return False
     tmp = path.parent / f".{path.name}-{secrets.token_hex(8)}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS, 0o444)
     try:
@@ -46,8 +46,9 @@ def _atomic_link_bytes(path: Path, data: bytes) -> None:
             os.fsync(fd)
         try:
             os.link(tmp, path)
+            return True
         except FileExistsError:
-            pass
+            return False
     finally:
         try:
             os.unlink(tmp)
@@ -88,6 +89,75 @@ def _copy_to_object(source: Path, dest: Path, expected_sha256: str) -> None:
         os.close(fd)
 
 
+class StagedDagRecord:
+    """Two-phase staged ExecutionDAG append holding dag.lock until commit() or abort()."""
+
+    def __init__(
+        self,
+        *,
+        dag: ExecutionDAG,
+        node_sha: str,
+        node_path: Path,
+        created_node: bool,
+        tmp_name: str,
+        lock_cm: AbstractContextManager[int],
+    ) -> None:
+        self._dag = dag
+        self.node_sha = node_sha
+        self._node_path = node_path
+        self._created_node = created_node
+        self._tmp_name = tmp_name
+        self._lock_cm = lock_cm
+        self._finished = False
+
+    def _cleanup_staged(self) -> None:
+        try:
+            root_fd = os.open(self._dag.root, DIR_FLAGS)
+            try:
+                try:
+                    os.unlink(self._tmp_name, dir_fd=root_fd)
+                except FileNotFoundError:
+                    pass
+            finally:
+                os.close(root_fd)
+        except OSError:
+            pass
+        if self._created_node:
+            try:
+                os.unlink(self._node_path)
+            except FileNotFoundError:
+                pass
+
+    def commit(self) -> str:
+        """Atomically promote staged root.sha256, fsync directory, and release dag.lock."""
+        if self._finished:
+            raise RuntimeError("StagedDagRecord already finalized")
+        self._finished = True
+        try:
+            root_fd = os.open(self._dag.root, DIR_FLAGS)
+            try:
+                os.replace(self._tmp_name, "root.sha256", src_dir_fd=root_fd, dst_dir_fd=root_fd)
+                os.fsync(root_fd)
+            finally:
+                os.close(root_fd)
+        except Exception:
+            self._cleanup_staged()
+            raise
+        finally:
+            self._lock_cm.__exit__(None, None, None)
+        return self.node_sha
+
+    def abort(self) -> None:
+        """Discard staged temp root and newly created node file, then release dag.lock."""
+        if self._finished:
+            return
+        self._finished = True
+        try:
+            self._cleanup_staged()
+        finally:
+            self._lock_cm.__exit__(None, None, None)
+
+
 class ExecutionDAG:
     """Append-only content-addressed local SHA-256 execution graph."""
 
@@ -117,6 +187,29 @@ class ExecutionDAG:
         finally:
             os.close(d_fd)
 
+    def _hash_regular_streaming(
+        self, dir_path: Path, name: str, *, chunk_size: int = 1024 * 1024
+    ) -> str:
+        d_fd = os.open(dir_path, DIR_FLAGS)
+        try:
+            fd = os.open(name, FILE_FLAGS | os.O_RDONLY, dir_fd=d_fd)
+            opened = False
+            try:
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
+                    raise PermissionError(f"DAG entry {name!r} must be an owner regular file")
+                digest = hashlib.sha256()
+                with os.fdopen(fd, "rb") as stream:
+                    opened = True
+                    while chunk := stream.read(chunk_size):
+                        digest.update(chunk)
+                return digest.hexdigest()
+            finally:
+                if not opened:
+                    os.close(fd)
+        finally:
+            os.close(d_fd)
+
     def head(self) -> str:
         """Return the current DAG root digest, or EMPTY_ROOT if empty."""
         if not self.root_file.exists():
@@ -129,48 +222,99 @@ class ExecutionDAG:
 
     def store_bytes(self, data: bytes) -> str:
         """Persist raw bytes in objects/ and return their SHA-256 digest."""
+        if self.read_only:
+            raise PermissionError("ExecutionDAG is read-only")
         digest = sha256_bytes(data)
         _atomic_link_bytes(self.objects_dir / digest, data)
         return digest
 
     def store_file(self, source: Path) -> str:
         """Persist a file in objects/ using TOCTOU-checked streaming copy."""
+        if self.read_only:
+            raise PermissionError("ExecutionDAG is read-only")
         src = Path(source)
         if src.is_symlink() or not src.is_file():
             raise ValueError(f"DAG object source must be a regular non-symlink file: {src}")
         fd = os.open(src, FILE_FLAGS | os.O_RDONLY)
+        opened = False
         try:
             sig = _file_stat_signature(fd)
             h = hashlib.sha256()
             with os.fdopen(fd, "rb") as stream:
+                opened = True
                 while chunk := stream.read(1024 * 1024):
                     h.update(chunk)
                 if _file_stat_signature(stream.fileno()) != sig:
                     raise RuntimeError(f"File mutated while hashing: {src}")
             digest = h.hexdigest()
-        except Exception:
-            raise
+        finally:
+            if not opened:
+                os.close(fd)
         _copy_to_object(src, self.objects_dir / digest, digest)
         return digest
 
-    def record(
+    def _write_staged_root(self, tmp_name: str, node_sha: str) -> None:
+        root_fd = os.open(self.root, DIR_FLAGS)
+        try:
+            tmp_fd = os.open(
+                tmp_name,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS,
+                0o600,
+                dir_fd=root_fd,
+            )
+            opened = False
+            try:
+                with os.fdopen(tmp_fd, "wb") as stream:
+                    opened = True
+                    stream.write((node_sha + "\n").encode("ascii"))
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            finally:
+                if not opened:
+                    os.close(tmp_fd)
+            os.fsync(root_fd)
+        finally:
+            os.close(root_fd)
+
+    def _unlink_root_entry(self, name: str) -> None:
+        try:
+            root_fd = os.open(self.root, DIR_FLAGS)
+            try:
+                os.unlink(name, dir_fd=root_fd)
+            finally:
+                os.close(root_fd)
+        except OSError:
+            pass
+
+    def begin_staged_record(
         self,
         *,
         kind: str,
         payload: dict[str, Any],
         parents: tuple[str, ...] = (),
         object_digests: tuple[str, ...] = (),
-    ) -> str:
-        """Append a chained node to nodes/ and update root.sha256 atomically."""
+    ) -> StagedDagRecord:
+        """Stage and fsync a DAG node + temp root under dag.lock prior to atomic commit."""
+        if self.read_only:
+            raise PermissionError("ExecutionDAG is read-only")
         for p in parents:
             if not DIGEST_RE.fullmatch(p):
                 raise ValueError(f"Invalid parent digest: {p}")
         for o in object_digests:
             if not DIGEST_RE.fullmatch(o):
                 raise ValueError(f"Invalid object digest: {o}")
-            if not (self.objects_dir / o).exists():
-                raise FileNotFoundError(f"Missing DAG object for digest {o}")
-        with file_lock(self.lock_file):
+        lock_cm = file_lock(self.lock_file)
+        lock_cm.__enter__()
+        created_node = False
+        node_path: Path | None = None
+        tmp_name = f".root.sha256.{secrets.token_hex(8)}.tmp"
+        try:
+            for p in parents:
+                if not (self.nodes_dir / f"{p}.json").exists():
+                    raise FileNotFoundError(f"Missing DAG parent node for digest {p}")
+            for o in object_digests:
+                if not (self.objects_dir / o).exists():
+                    raise FileNotFoundError(f"Missing DAG object for digest {o}")
             previous = self.head()
             node = {
                 "schema_version": "devharness.dag-node/2",
@@ -183,15 +327,81 @@ class ExecutionDAG:
             }
             raw = canonical_json_bytes(node)
             node_sha = sha256_bytes(raw)
-            _atomic_link_bytes(self.nodes_dir / f"{node_sha}.json", raw)
-            root_fd = os.open(self.root, DIR_FLAGS)
-            try:
-                write_file_atomic(
-                    root_fd, "root.sha256", (node_sha + "\n").encode("ascii"), mode=0o600
+            node_path = self.nodes_dir / f"{node_sha}.json"
+            created_node = _atomic_link_bytes(node_path, raw)
+            self._write_staged_root(tmp_name, node_sha)
+        except Exception:
+            self._unlink_root_entry(tmp_name)
+            if created_node and node_path is not None:
+                try:
+                    os.unlink(node_path)
+                except OSError:
+                    pass
+            lock_cm.__exit__(None, None, None)
+            raise
+        return StagedDagRecord(
+            dag=self,
+            node_sha=node_sha,
+            node_path=node_path,
+            created_node=created_node,
+            tmp_name=tmp_name,
+            lock_cm=lock_cm,
+        )
+
+    def record(
+        self,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        parents: tuple[str, ...] = (),
+        object_digests: tuple[str, ...] = (),
+    ) -> str:
+        """Append a chained node to nodes/ and update root.sha256 atomically."""
+        staged = self.begin_staged_record(
+            kind=kind,
+            payload=payload,
+            parents=parents,
+            object_digests=object_digests,
+        )
+        try:
+            return staged.commit()
+        except Exception:
+            staged.abort()
+            raise
+
+    def _verify_node_refs(
+        self,
+        cur: str,
+        node: dict[str, Any],
+        *,
+        verified_nodes: set[str],
+        verified_objects: set[str],
+        all_parents: set[str],
+    ) -> None:
+        raw_parents = node.get("parents", [])
+        if not isinstance(raw_parents, list):
+            raise ValueError(f"Invalid parents list in DAG node {cur}")
+        for parent_sha in raw_parents:
+            if not isinstance(parent_sha, str) or not DIGEST_RE.fullmatch(parent_sha):
+                raise ValueError(f"Invalid parent reference in DAG node {cur}")
+            all_parents.add(parent_sha)
+            if parent_sha not in verified_nodes:
+                p_raw = self._read_regular_bounded(
+                    self.nodes_dir, f"{parent_sha}.json", limit=1_048_576
                 )
-            finally:
-                os.close(root_fd)
-        return node_sha
+                if sha256_bytes(p_raw) != parent_sha:
+                    raise ValueError(f"Hash mismatch for DAG parent {parent_sha}")
+                verified_nodes.add(parent_sha)
+        raw_objects = node.get("objects", [])
+        if not isinstance(raw_objects, list):
+            raise ValueError(f"Invalid objects list in DAG node {cur}")
+        for obj_sha in raw_objects:
+            if not isinstance(obj_sha, str) or not DIGEST_RE.fullmatch(obj_sha):
+                raise ValueError(f"Invalid object digest in DAG node {cur}")
+            if obj_sha not in verified_objects:
+                if self._hash_regular_streaming(self.objects_dir, obj_sha) != obj_sha:
+                    raise ValueError(f"Hash mismatch for DAG object {obj_sha}")
+                verified_objects.add(obj_sha)
 
     def verify_root(self) -> tuple[bool, int]:
         """Walk the entire chain from head back to EMPTY_ROOT and verify every digest/object."""
@@ -200,6 +410,9 @@ class ExecutionDAG:
         cur = self.head()
         count = 0
         seen: set[str] = set()
+        verified_nodes: set[str] = set()
+        verified_objects: set[str] = set()
+        all_parents: set[str] = set()
         while cur != EMPTY_ROOT:
             if cur in seen:
                 raise ValueError("Cycle detected in ExecutionDAG")
@@ -207,25 +420,27 @@ class ExecutionDAG:
             raw = self._read_regular_bounded(self.nodes_dir, f"{cur}.json", limit=1_048_576)
             if sha256_bytes(raw) != cur:
                 raise ValueError(f"Hash mismatch for DAG node {cur}")
+            verified_nodes.add(cur)
             node = parse_strict_json(raw)
-            for parent_sha in node.get("parents", []):
-                if not isinstance(parent_sha, str) or not DIGEST_RE.fullmatch(parent_sha):
-                    raise ValueError(f"Invalid parent reference in DAG node {cur}")
-                p_raw = self._read_regular_bounded(
-                    self.nodes_dir, f"{parent_sha}.json", limit=1_048_576
-                )
-                if sha256_bytes(p_raw) != parent_sha:
-                    raise ValueError(f"Hash mismatch for DAG parent {parent_sha}")
-            for obj_sha in node.get("objects", []):
-                if not isinstance(obj_sha, str) or not DIGEST_RE.fullmatch(obj_sha):
-                    raise ValueError(f"Invalid object digest in DAG node {cur}")
-                obj_raw = self._read_regular_bounded(
-                    self.objects_dir, obj_sha, limit=64 * 1024 * 1024
-                )
-                if sha256_bytes(obj_raw) != obj_sha:
-                    raise ValueError(f"Hash mismatch for DAG object {obj_sha}")
-            cur = str(node["previous"])
+            if not isinstance(node, dict):
+                raise ValueError(f"Corrupt DAG node payload for {cur}")
+            self._verify_node_refs(
+                cur,
+                node,
+                verified_nodes=verified_nodes,
+                verified_objects=verified_objects,
+                all_parents=all_parents,
+            )
+            prev_raw = node.get("previous")
+            if not isinstance(prev_raw, str) or (
+                prev_raw != EMPTY_ROOT and not DIGEST_RE.fullmatch(prev_raw)
+            ):
+                raise ValueError(f"Invalid previous reference in DAG node {cur}")
+            cur = prev_raw
             count += 1
+        if not all_parents.issubset(seen):
+            missing = sorted(all_parents - seen)
+            raise ValueError(f"DAG parent reference outside verified chain: {missing[0]}")
         return True, count
 
     def read_node(self, node_sha: str) -> dict[str, Any]:

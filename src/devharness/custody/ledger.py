@@ -598,6 +598,19 @@ class _ChainedEventIndex:
         if bid in self.branches:
             raise ValueError(f"Duplicate branch_created event for branch_id={bid}")
         parent_bid = parsed.get("parent_branch_id")
+        if parent_bid is not None:
+            if not isinstance(parent_bid, str):
+                raise ValueError(f"Malformed branch_created parent_branch_id at seq={seq}")
+            if parent_bid == bid:
+                raise ValueError(
+                    f"Self-referential branch_created parent_branch_id={bid} at seq={seq}"
+                )
+            parent_br = self.branches.get(parent_bid)
+            if parent_br is None or parent_br.session_id != sid:
+                raise ValueError(
+                    f"branch_created references unknown or cross-session parent_branch_id "
+                    f"{parent_bid!r} at seq={seq}"
+                )
         self.branches[bid] = _BranchReplayState(
             session_id=sid,
             parent_branch_id=str(parent_bid) if isinstance(parent_bid, str) else None,
@@ -1224,8 +1237,24 @@ class CustodyLedger:
                 timeout=15.0,
             )
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA query_only = ON")
-            return conn
+            try:
+                conn.execute("PRAGMA query_only = ON")
+                conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+                return conn
+            except sqlite3.OperationalError:
+                conn.close()
+                wal_path = Path(f"{self.db_path}-wal")
+                if not wal_path.exists() or wal_path.stat().st_size == 0:
+                    imm_conn = sqlite3.connect(
+                        f"{self.db_path.as_uri()}?mode=ro&immutable=1",
+                        uri=True,
+                        isolation_level=None,
+                        timeout=15.0,
+                    )
+                    imm_conn.row_factory = sqlite3.Row
+                    imm_conn.execute("PRAGMA query_only = ON")
+                    return imm_conn
+                raise
         conn = sqlite3.connect(self.db_path, isolation_level=None, timeout=15.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
@@ -1828,6 +1857,8 @@ class CustodyLedger:
             ev_sid, ev_rel = ev
             if ev_sid != artifact_sessions[child] or ev_rel != rel:
                 raise ValueError(f"Artifact lineage disagrees with chained event: {edge}")
+            if artifact_sessions[child] != artifact_sessions[parent]:
+                raise ValueError(f"Cross-session artifact lineage forbidden: {edge}")
             seen_edges.add(edge)
         if seen_edges != set(lineage_events):
             raise ValueError("Chained artifact_lineage_recorded event missing artifact_lineage row")
@@ -1990,8 +2021,10 @@ class CustodyLedger:
         expected_branches: dict[str, _BranchReplayState],
     ) -> None:
         seen_branches: set[str] = set()
+        by_id: dict[str, sqlite3.Row] = {}
         for br in branch_rows:
             bid = str(br["branch_id"])
+            by_id[bid] = br
             expected = expected_branches.get(bid)
             if expected is None:
                 raise ValueError(f"Branch missing chained creation event: branch_id={bid}")
@@ -2005,6 +2038,23 @@ class CustodyLedger:
             seen_branches.add(bid)
         if seen_branches != set(expected_branches):
             raise ValueError("Chained branch event missing branches row")
+        verified_acyclic: set[str] = set()
+        for bid in by_id:
+            cur: str | None = bid
+            visiting: set[str] = set()
+            expected_sid = str(by_id[bid]["session_id"])
+            while cur is not None and cur not in verified_acyclic:
+                if cur in visiting:
+                    raise ValueError(f"Cycle detected in branch hierarchy at branch_id={cur!r}")
+                visiting.add(cur)
+                row = by_id.get(cur)
+                if row is None or str(row["session_id"]) != expected_sid:
+                    raise ValueError(
+                        f"Branch hierarchy references missing or cross-session parent {cur!r}"
+                    )
+                raw_parent = row["parent_branch_id"]
+                cur = str(raw_parent) if raw_parent is not None else None
+            verified_acyclic.update(visiting)
 
     @staticmethod
     def _verify_private_identifiers(
@@ -2067,58 +2117,67 @@ class CustodyLedger:
         """Verify immutability triggers, event chain, and cross-table chained bindings."""
         conn = self._connect()
         try:
-            meta_workspace_mode = self._verify_triggers_and_meta(conn)
-            rows = conn.execute(
-                "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
-                "prev_sha256, event_sha256, created_at, clinical_release_allowed "
-                "FROM events ORDER BY seq ASC"
-            ).fetchall()
-            session_rows = conn.execute(
-                "SELECT session_id, title, workspace_mode, revision FROM sessions"
-            ).fetchall()
-            branch_rows = conn.execute(
-                "SELECT branch_id, session_id, parent_branch_id, title, status FROM branches"
-            ).fetchall()
-            priv_rows = conn.execute("SELECT identifier FROM private_identifiers").fetchall()
-            family_rows = conn.execute(
-                "SELECT family_id, session_id, procedure, status, specification_json, "
-                "specification_sha256, release_json, release_sha256 FROM joint_families"
-            ).fetchall()
-            plan_rows = conn.execute(
-                "SELECT plan_id, session_id, aim_id, branch_id, purpose, execution_lane, "
-                "kernel_id, calibration_status, plan_json, plan_sha256, clinical_release_allowed "
-                "FROM plans"
-            ).fetchall()
-            app_rows = conn.execute(
-                "SELECT approval_id, plan_id, plan_sha256, role, key_id, signer_id, "
-                "public_key_sha256, nonce, approval_sha256, signature, payload_json, event_seq "
-                "FROM approvals"
-            ).fetchall()
-            review_rows = conn.execute(
-                "SELECT review_id, session_id, aim_id, run_id, verdict, claim_tier, stale, "
-                "report_json, report_sha256 FROM critic_reviews"
-            ).fetchall()
-            run_rows = conn.execute(
-                "SELECT run_id, session_id, plan_id, plan_sha256, status, receipt_json, "
-                "receipt_sha256, evidence_tier, clinical_release_allowed FROM runs"
-            ).fetchall()
-            artifact_rows = conn.execute(
-                "SELECT artifact_id, session_id, relative_path, sha256, format, "
-                "measurement_class, count_1_verified, tainted_noncount, privacy_class, "
-                "source_lane, metadata_json FROM artifacts"
-            ).fetchall()
-            lineage_rows = conn.execute(
-                "SELECT child_artifact_id, parent_artifact_id, relation FROM artifact_lineage"
-            ).fetchall()
-            aim_rows = conn.execute(
-                "SELECT aim_id, session_id, branch_id, kind, question, estimand, claim_type, "
-                "epistemic_state, claim_tier, disposition, definition_json, outcome_json, "
-                "clinical_release_allowed FROM aims"
-            ).fetchall()
-            edge_rows = conn.execute(
-                "SELECT session_id, source_kind, source_id, target_kind, target_id, edge_use "
-                "FROM dependency_edges"
-            ).fetchall()
+            conn.execute("BEGIN")
+            try:
+                meta_workspace_mode = self._verify_triggers_and_meta(conn)
+                rows = conn.execute(
+                    "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
+                    "prev_sha256, event_sha256, created_at, clinical_release_allowed "
+                    "FROM events ORDER BY seq ASC"
+                ).fetchall()
+                session_rows = conn.execute(
+                    "SELECT session_id, title, workspace_mode, revision FROM sessions"
+                ).fetchall()
+                branch_rows = conn.execute(
+                    "SELECT branch_id, session_id, parent_branch_id, title, status FROM branches"
+                ).fetchall()
+                priv_rows = conn.execute("SELECT identifier FROM private_identifiers").fetchall()
+                family_rows = conn.execute(
+                    "SELECT family_id, session_id, procedure, status, specification_json, "
+                    "specification_sha256, release_json, release_sha256 FROM joint_families"
+                ).fetchall()
+                plan_rows = conn.execute(
+                    "SELECT plan_id, session_id, aim_id, branch_id, purpose, execution_lane, "
+                    "kernel_id, calibration_status, plan_json, plan_sha256, "
+                    "clinical_release_allowed FROM plans"
+                ).fetchall()
+                app_rows = conn.execute(
+                    "SELECT approval_id, plan_id, plan_sha256, role, key_id, signer_id, "
+                    "public_key_sha256, nonce, approval_sha256, signature, payload_json, event_seq "
+                    "FROM approvals"
+                ).fetchall()
+                review_rows = conn.execute(
+                    "SELECT review_id, session_id, aim_id, run_id, verdict, claim_tier, stale, "
+                    "report_json, report_sha256 FROM critic_reviews"
+                ).fetchall()
+                run_rows = conn.execute(
+                    "SELECT run_id, session_id, plan_id, plan_sha256, status, receipt_json, "
+                    "receipt_sha256, evidence_tier, clinical_release_allowed FROM runs"
+                ).fetchall()
+                artifact_rows = conn.execute(
+                    "SELECT artifact_id, session_id, relative_path, sha256, format, "
+                    "measurement_class, count_1_verified, tainted_noncount, privacy_class, "
+                    "source_lane, metadata_json FROM artifacts"
+                ).fetchall()
+                lineage_rows = conn.execute(
+                    "SELECT child_artifact_id, parent_artifact_id, relation FROM artifact_lineage"
+                ).fetchall()
+                aim_rows = conn.execute(
+                    "SELECT aim_id, session_id, branch_id, kind, question, estimand, claim_type, "
+                    "epistemic_state, claim_tier, disposition, definition_json, outcome_json, "
+                    "clinical_release_allowed FROM aims"
+                ).fetchall()
+                edge_rows = conn.execute(
+                    "SELECT session_id, source_kind, source_id, target_kind, target_id, edge_use "
+                    "FROM dependency_edges"
+                ).fetchall()
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            else:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
         finally:
             conn.close()
         head_sha, index = self._verify_events_chain(rows)
@@ -2247,6 +2306,397 @@ class CustodyLedger:
             )
         return {"session_id": session_id, "revision": 1, "event_seq": seq, "head_sha256": head}
 
+    @contextmanager
+    def _use_conn(self, conn: sqlite3.Connection | None = None) -> Iterator[sqlite3.Connection]:
+        if conn is not None:
+            yield conn
+            return
+        with self.transaction() as tx_conn:
+            yield tx_conn
+
+    @staticmethod
+    def _resolve_run_dag_node_in_conn(
+        conn: sqlite3.Connection, *, session_id: str, run_id: str
+    ) -> str | None:
+        ev_rows = conn.execute(
+            "SELECT payload_json FROM events WHERE session_id = ? "
+            "AND kind IN ('run_completed', 'run_failed', 'run_abstained', 'run_cancelled') "
+            "ORDER BY seq DESC",
+            (session_id,),
+        ).fetchall()
+        for er in ev_rows:
+            parsed = parse_strict_json(str(er["payload_json"]))
+            if isinstance(parsed, dict) and parsed.get("run_id") == run_id:
+                cand = parsed.get("dag_node_sha256")
+                if isinstance(cand, str) and DIGEST_RE.fullmatch(cand):
+                    return cand
+                return None
+        return None
+
+    def _load_branch_nodes(
+        self, conn: sqlite3.Connection, session_id: str
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        brows = conn.execute(
+            "SELECT branch_id, session_id, parent_branch_id, title, status, created_at "
+            "FROM branches WHERE session_id = ? ORDER BY created_at ASC, branch_id ASC",
+            (session_id,),
+        ).fetchall()
+        ev_rows = conn.execute(
+            "SELECT seq, kind, payload_json, created_at FROM events "
+            "WHERE session_id = ? "
+            "AND kind IN ('session_created', 'branch_created', 'branch_retired') "
+            "ORDER BY seq ASC",
+            (session_id,),
+        ).fetchall()
+        session_created_seq = 0
+        created_meta: dict[str, dict[str, Any]] = {}
+        created_seq: dict[str, int] = {}
+        retired_meta: dict[str, dict[str, Any]] = {}
+        retired_seq: dict[str, int] = {}
+        for er in ev_rows:
+            kind = str(er["kind"])
+            seq = int(er["seq"])
+            if kind == "session_created":
+                session_created_seq = seq
+                continue
+            parsed = parse_strict_json(str(er["payload_json"]))
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("branch_id"), str):
+                continue
+            bid = str(parsed["branch_id"])
+            if kind == "branch_created":
+                created_meta[bid] = parsed
+                created_seq[bid] = seq
+            else:
+                retired_meta[bid] = {**parsed, "retired_at": str(er["created_at"])}
+                retired_seq[bid] = seq
+
+        ordered: list[dict[str, Any]] = []
+        by_id: dict[str, dict[str, Any]] = {}
+        children_map: dict[str, list[str]] = {}
+        for br in brows:
+            bid = str(br["branch_id"])
+            parent_bid = str(br["parent_branch_id"]) if br["parent_branch_id"] is not None else None
+            cmeta = created_meta.get(bid, {})
+            rmeta = retired_meta.get(bid, {})
+            cseq = created_seq.get(bid, session_created_seq if parent_bid is None else 0)
+            entry: dict[str, Any] = {
+                "branch_id": bid,
+                "session_id": str(br["session_id"]),
+                "parent_branch_id": parent_bid,
+                "title": str(br["title"]),
+                "status": str(br["status"]),
+                "created_at": str(br["created_at"]),
+                "created_seq": cseq,
+                "retired_seq": retired_seq.get(bid),
+                "fork_from_run_id": cmeta.get("fork_from_run_id"),
+                "fork_from_dag_node": cmeta.get("fork_from_dag_node"),
+                "reason": cmeta.get("reason") or "",
+                "retired_reason": rmeta.get("reason") or None,
+                "retired_at": rmeta.get("retired_at"),
+                "superseded_by_branch_id": rmeta.get("superseded_by_branch_id"),
+                "child_branch_ids": [],
+                "depth": 0,
+            }
+            ordered.append(entry)
+            by_id[bid] = entry
+            if parent_bid is not None:
+                children_map.setdefault(parent_bid, []).append(bid)
+        for bid, kids in children_map.items():
+            if bid in by_id:
+                by_id[bid]["child_branch_ids"] = list(kids)
+
+        depths: dict[str, int] = {}
+        for bid in by_id:
+            if bid in depths:
+                continue
+            trail: list[str] = []
+            visiting: set[str] = set()
+            cur: str | None = bid
+            while cur is not None and cur not in depths:
+                if cur in visiting:
+                    raise ValueError(f"Cycle detected in branch tree at {cur!r}")
+                node = by_id.get(cur)
+                if node is None:
+                    raise ValueError(
+                        f"Branch tree references missing or cross-session parent {cur!r}"
+                    )
+                visiting.add(cur)
+                trail.append(cur)
+                cur = node["parent_branch_id"]
+            base_depth = depths[cur] + 1 if cur is not None else 0
+            for offset, node_id in enumerate(reversed(trail)):
+                d = base_depth + offset
+                depths[node_id] = d
+                by_id[node_id]["depth"] = d
+        return ordered, by_id
+
+    def branch_tree(
+        self, session_id: str, *, conn: sqlite3.Connection | None = None
+    ) -> list[dict[str, Any]]:
+        """Return the cycle-checked branch tree for a session with topology & seq metadata."""
+        with self._use_conn(conn) as tx_conn:
+            ordered, _ = self._load_branch_nodes(tx_conn, session_id)
+        return ordered
+
+    def branch_ancestry(
+        self, session_id: str, branch_id: str, *, conn: sqlite3.Connection | None = None
+    ) -> list[dict[str, Any]]:
+        """Return the ordered branch ancestry [root, ..., branch_id] with cycle detection."""
+        with self._use_conn(conn) as tx_conn:
+            _, by_id = self._load_branch_nodes(tx_conn, session_id)
+        if branch_id not in by_id:
+            raise KeyError(f"Unknown branch_id {branch_id!r} in session {session_id!r}")
+        chain: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        cur: str | None = branch_id
+        while cur is not None:
+            if cur in seen:
+                raise ValueError(f"Cycle detected in branch ancestry at {cur!r}")
+            seen.add(cur)
+            node = by_id.get(cur)
+            if node is None:
+                raise ValueError(
+                    f"Branch ancestry references missing or cross-session parent {cur!r}"
+                )
+            chain.append(node)
+            cur = node["parent_branch_id"]
+        chain.reverse()
+        return chain
+
+    @staticmethod
+    def _collect_run_and_plan_seqs(
+        conn: sqlite3.Connection, session_id: str
+    ) -> tuple[dict[str, str], dict[str, int | None]]:
+        run_rows = conn.execute(
+            "SELECT r.run_id, r.plan_id, p.branch_id "
+            "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+            "WHERE r.session_id = ?",
+            (session_id,),
+        ).fetchall()
+        ev_rows = conn.execute(
+            "SELECT seq, kind, payload_json FROM events "
+            "WHERE session_id = ? "
+            "AND kind IN ('run_completed', 'run_failed', 'run_abstained', 'run_cancelled', "
+            "'plan_frozen', 'plan_auto_recorded') "
+            "ORDER BY seq ASC",
+            (session_id,),
+        ).fetchall()
+        run_seq: dict[str, int] = {}
+        plan_seq: dict[str, int] = {}
+        for er in ev_rows:
+            parsed = parse_strict_json(str(er["payload_json"]))
+            if not isinstance(parsed, dict):
+                continue
+            seq = int(er["seq"])
+            if str(er["kind"]) in _RUN_EVENT_KINDS:
+                if isinstance(parsed.get("run_id"), str):
+                    run_seq[str(parsed["run_id"])] = seq
+            elif isinstance(parsed.get("plan_id"), str):
+                plan_seq[str(parsed["plan_id"])] = seq
+        run_branch: dict[str, str] = {}
+        eff_seq: dict[str, int | None] = {}
+        for rr in run_rows:
+            rid = str(rr["run_id"])
+            run_branch[rid] = str(rr["branch_id"])
+            eff_seq[rid] = run_seq.get(rid, plan_seq.get(str(rr["plan_id"])))
+        return run_branch, eff_seq
+
+    @staticmethod
+    def _compute_ancestor_cutoffs(
+        ancestry: list[dict[str, Any]],
+        run_branch: dict[str, str],
+        eff_seq: dict[str, int | None],
+    ) -> dict[str, int | None]:
+        cutoff_by_branch: dict[str, int | None] = {str(b["branch_id"]): None for b in ancestry}
+        for idx in range(1, len(ancestry)):
+            child = ancestry[idx]
+            fork_rid = child.get("fork_from_run_id")
+            prefix_branches = {str(ancestry[j]["branch_id"]) for j in range(idx)}
+            if isinstance(fork_rid, str) and fork_rid:
+                f_branch = run_branch.get(fork_rid)
+                f_seq = eff_seq.get(fork_rid)
+                prev_limit = cutoff_by_branch.get(f_branch) if f_branch is not None else None
+                if (
+                    f_branch not in prefix_branches
+                    or f_seq is None
+                    or (prev_limit is not None and f_seq > prev_limit)
+                ):
+                    raise ValueError(
+                        f"Branch {child['branch_id']!r} fork_from_run_id {fork_rid!r} "
+                        "is not visible on its ancestor prefix"
+                    )
+                hop_cutoff = f_seq
+            else:
+                hop_cutoff = int(child["created_seq"]) - 1
+            for j in range(idx):
+                anc_bid = str(ancestry[j]["branch_id"])
+                cur_limit = cutoff_by_branch[anc_bid]
+                cutoff_by_branch[anc_bid] = (
+                    hop_cutoff if cur_limit is None else min(cur_limit, hop_cutoff)
+                )
+        return cutoff_by_branch
+
+    def branch_visible_run_ids(
+        self,
+        session_id: str,
+        branch_id: str,
+        *,
+        up_to_run_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> set[str]:
+        """Return run IDs causally visible on branch_id (respecting ancestor fork checkpoints)."""
+        with self._use_conn(conn) as tx_conn:
+            ancestry = self.branch_ancestry(session_id, branch_id, conn=tx_conn)
+            run_branch, eff_seq = self._collect_run_and_plan_seqs(tx_conn, session_id)
+
+        cutoff_by_branch = self._compute_ancestor_cutoffs(ancestry, run_branch, eff_seq)
+        visible: set[str] = set()
+        for rid, r_bid in run_branch.items():
+            if r_bid not in cutoff_by_branch:
+                continue
+            limit = cutoff_by_branch[r_bid]
+            r_seq = eff_seq.get(rid)
+            if limit is None or (r_seq is not None and r_seq <= limit):
+                visible.add(rid)
+
+        if up_to_run_id is None:
+            return visible
+        if up_to_run_id not in visible:
+            raise ValueError(f"Run {up_to_run_id!r} is not visible on branch {branch_id!r}")
+        up_seq = eff_seq.get(up_to_run_id)
+        if up_seq is None:
+            return {up_to_run_id}
+        return {rid for rid in visible if (s := eff_seq.get(rid)) is not None and s <= up_seq}
+
+    def is_artifact_visible_on_branch(
+        self,
+        session_id: str,
+        branch_id: str,
+        artifact_id: str,
+        *,
+        up_to_run_id: str | None = None,
+        allow_explicit_checkpoints: bool = True,
+        conn: sqlite3.Connection | None = None,
+    ) -> bool:
+        """Return True iff artifact_id and all lineage parents are visible on branch_id."""
+        with self._use_conn(conn) as tx_conn:
+            ancestry = self.branch_ancestry(session_id, branch_id, conn=tx_conn)
+            anc_ids = {str(b["branch_id"]) for b in ancestry}
+            visible_runs = self.branch_visible_run_ids(
+                session_id, branch_id, up_to_run_id=up_to_run_id, conn=tx_conn
+            )
+            queue: list[str] = [artifact_id]
+            visited: set[str] = set()
+            while queue:
+                cur_aid = queue.pop(0)
+                if cur_aid in visited:
+                    continue
+                visited.add(cur_aid)
+                arow = tx_conn.execute(
+                    "SELECT source_lane, metadata_json FROM artifacts "
+                    "WHERE session_id = ? AND artifact_id = ?",
+                    (session_id, cur_aid),
+                ).fetchone()
+                if arow is None:
+                    return False
+                prod_rows = tx_conn.execute(
+                    "SELECT source_id FROM dependency_edges "
+                    "WHERE session_id = ? AND source_kind = 'run' "
+                    "AND target_kind = 'artifact' AND target_id = ?",
+                    (session_id, cur_aid),
+                ).fetchall()
+                producing_runs = [str(r["source_id"]) for r in prod_rows]
+                meta_run_id: str | None = None
+                meta_branch_id: str | None = None
+                parsed_meta = parse_strict_json(str(arow["metadata_json"]))
+                if isinstance(parsed_meta, dict):
+                    raw_rid = parsed_meta.get("run_id")
+                    raw_bid = parsed_meta.get("branch_id")
+                    if isinstance(raw_rid, str) and raw_rid:
+                        meta_run_id = raw_rid
+                    if isinstance(raw_bid, str) and raw_bid:
+                        meta_branch_id = raw_bid
+                has_explicit_cp = False
+                if allow_explicit_checkpoints:
+                    cp_rows = tx_conn.execute(
+                        "SELECT target_id FROM dependency_edges "
+                        "WHERE session_id = ? AND source_kind = 'artifact' "
+                        "AND source_id = ? AND target_kind = 'branch'",
+                        (session_id, cur_aid),
+                    ).fetchall()
+                    has_explicit_cp = any(str(r["target_id"]) in anc_ids for r in cp_rows)
+
+                bound_runs = list(
+                    dict.fromkeys([*producing_runs, *([meta_run_id] if meta_run_id else [])])
+                )
+                if bound_runs:
+                    runs_ok = all(r in visible_runs for r in bound_runs) and (
+                        meta_branch_id is None or meta_branch_id in anc_ids
+                    )
+                    node_ok = runs_ok or (has_explicit_cp and up_to_run_id is None)
+                else:
+                    node_ok = has_explicit_cp or (
+                        str(arow["source_lane"]) == "intake"
+                        and (meta_branch_id is None or meta_branch_id in anc_ids)
+                    )
+                if not node_ok:
+                    return False
+                parent_rows = tx_conn.execute(
+                    "SELECT parent_artifact_id FROM artifact_lineage WHERE child_artifact_id = ?",
+                    (cur_aid,),
+                ).fetchall()
+                for pr in parent_rows:
+                    pid = str(pr["parent_artifact_id"])
+                    if pid not in visited:
+                        queue.append(pid)
+        return True
+
+    def _validate_and_resolve_branch_fork(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        session_id: str,
+        parent_branch_id: str | None,
+        fork_from_run_id: str | None,
+        fork_from_dag_node: str | None,
+    ) -> str | None:
+        if parent_branch_id is not None:
+            prow = conn.execute(
+                "SELECT 1 FROM branches WHERE session_id = ? AND branch_id = ?",
+                (session_id, parent_branch_id),
+            ).fetchone()
+            if prow is None:
+                raise KeyError(
+                    f"Unknown parent_branch_id {parent_branch_id!r} in session {session_id!r}"
+                )
+        if fork_from_run_id is not None:
+            if parent_branch_id is None:
+                raise ValueError("fork_from_run_id requires parent_branch_id")
+            rrow = conn.execute(
+                "SELECT 1 FROM runs WHERE session_id = ? AND run_id = ?",
+                (session_id, fork_from_run_id),
+            ).fetchone()
+            if rrow is None:
+                raise KeyError(
+                    f"Unknown fork_from_run_id {fork_from_run_id!r} in session {session_id!r}"
+                )
+            if fork_from_run_id not in self.branch_visible_run_ids(
+                session_id, parent_branch_id, conn=conn
+            ):
+                raise ValueError(
+                    f"fork_from_run_id {fork_from_run_id!r} is not in ancestry of "
+                    f"parent_branch_id {parent_branch_id!r}"
+                )
+        if fork_from_dag_node is not None:
+            if not DIGEST_RE.fullmatch(fork_from_dag_node):
+                raise ValueError(f"Invalid fork_from_dag_node digest: {fork_from_dag_node!r}")
+            return fork_from_dag_node
+        if fork_from_run_id is not None:
+            return self._resolve_run_dag_node_in_conn(
+                conn, session_id=session_id, run_id=fork_from_run_id
+            )
+        return None
+
     def create_branch(
         self,
         *,
@@ -2257,29 +2707,30 @@ class CustodyLedger:
         fork_from_run_id: str | None = None,
         fork_from_dag_node: str | None = None,
         reason: str = "",
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         """Create a new active branch chained to an existing session and optional parent branch."""
         if not SAFE_BRANCH_ID_RE.fullmatch(branch_id):
             raise PermissionError(f"Invalid branch_id format: {branch_id!r}")
+        if conn is not None and not conn.in_transaction:
+            raise RuntimeError("create_branch with explicit conn requires an active transaction")
         clean_title = title.strip() or branch_id
         now = utc_now_iso()
-        with self.transaction() as conn:
-            srow = conn.execute(
+        with self._use_conn(conn) as tx_conn:
+            srow = tx_conn.execute(
                 "SELECT 1 FROM sessions WHERE session_id = ? AND session_id != '_workspace'",
                 (session_id,),
             ).fetchone()
             if srow is None:
                 raise KeyError(f"Unknown session_id: {session_id}")
-            if parent_branch_id is not None:
-                prow = conn.execute(
-                    "SELECT 1 FROM branches WHERE session_id = ? AND branch_id = ?",
-                    (session_id, parent_branch_id),
-                ).fetchone()
-                if prow is None:
-                    raise KeyError(
-                        f"Unknown parent_branch_id {parent_branch_id!r} in session {session_id!r}"
-                    )
-            conn.execute(
+            resolved_dag_node = self._validate_and_resolve_branch_fork(
+                tx_conn,
+                session_id=session_id,
+                parent_branch_id=parent_branch_id,
+                fork_from_run_id=fork_from_run_id,
+                fork_from_dag_node=fork_from_dag_node,
+            )
+            tx_conn.execute(
                 "INSERT INTO branches (branch_id, session_id, parent_branch_id, title, "
                 "status, created_at) VALUES (?, ?, ?, ?, 'active', ?)",
                 (branch_id, session_id, parent_branch_id, clean_title, now),
@@ -2291,12 +2742,12 @@ class CustodyLedger:
             }
             if fork_from_run_id:
                 ev_payload["fork_from_run_id"] = fork_from_run_id
-            if fork_from_dag_node:
-                ev_payload["fork_from_dag_node"] = fork_from_dag_node
+            if resolved_dag_node:
+                ev_payload["fork_from_dag_node"] = resolved_dag_node
             if reason:
                 ev_payload["reason"] = reason
             seq, head = self.append_event(
-                conn,
+                tx_conn,
                 session_id=session_id,
                 kind="branch_created",
                 payload=ev_payload,
@@ -2308,7 +2759,7 @@ class CustodyLedger:
             "title": clean_title,
             "status": "active",
             "fork_from_run_id": fork_from_run_id,
-            "fork_from_dag_node": fork_from_dag_node,
+            "fork_from_dag_node": resolved_dag_node,
             "reason": reason,
             "created_at": now,
             "event_seq": seq,
@@ -2322,10 +2773,13 @@ class CustodyLedger:
         branch_id: str,
         reason: str = "",
         superseded_by_branch_id: str | None = None,
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         """Monotonically retire an active branch while keeping all custody history intact."""
-        with self.transaction() as conn:
-            brow = conn.execute(
+        if conn is not None and not conn.in_transaction:
+            raise RuntimeError("retire_branch with explicit conn requires an active transaction")
+        with self._use_conn(conn) as tx_conn:
+            brow = tx_conn.execute(
                 "SELECT branch_id, parent_branch_id, title, status, created_at "
                 "FROM branches WHERE session_id = ? AND branch_id = ?",
                 (session_id, branch_id),
@@ -2335,16 +2789,22 @@ class CustodyLedger:
             if str(brow["status"]) != "active":
                 raise ValueError(f"Branch {branch_id!r} is already retired")
             if superseded_by_branch_id is not None:
-                srow = conn.execute(
-                    "SELECT 1 FROM branches WHERE session_id = ? AND branch_id = ?",
+                if superseded_by_branch_id == branch_id:
+                    raise ValueError(f"Branch {branch_id!r} cannot supersede itself")
+                srow = tx_conn.execute(
+                    "SELECT status FROM branches WHERE session_id = ? AND branch_id = ?",
                     (session_id, superseded_by_branch_id),
                 ).fetchone()
                 if srow is None:
-                    raise KeyError(
+                    raise ValueError(
                         f"Unknown superseded_by_branch_id {superseded_by_branch_id!r} "
                         f"in session {session_id!r}"
                     )
-            conn.execute(
+                if str(srow["status"]) != "active":
+                    raise ValueError(
+                        f"superseded_by_branch_id {superseded_by_branch_id!r} is not active"
+                    )
+            tx_conn.execute(
                 "UPDATE branches SET status = 'retired' "
                 "WHERE session_id = ? AND branch_id = ? AND status = 'active'",
                 (session_id, branch_id),
@@ -2355,7 +2815,7 @@ class CustodyLedger:
             if superseded_by_branch_id:
                 ev_payload["superseded_by_branch_id"] = superseded_by_branch_id
             seq, head = self.append_event(
-                conn,
+                tx_conn,
                 session_id=session_id,
                 kind="branch_retired",
                 payload=ev_payload,
@@ -2510,6 +2970,17 @@ class CustodyLedger:
                 sticky_count = False
                 sticky_taint = True
             for parent_id, _relation in parents:
+                prow = conn.execute(
+                    "SELECT session_id FROM artifacts WHERE artifact_id = ?",
+                    (parent_id,),
+                ).fetchone()
+                if prow is None:
+                    raise KeyError(f"Unknown artifact {parent_id}")
+                if str(prow["session_id"]) != session_id:
+                    raise ValueError(
+                        f"Cross-session artifact lineage forbidden: parent {parent_id!r} "
+                        f"belongs to session {prow['session_id']!r}, expected {session_id!r}"
+                    )
                 anc = self.ancestry_status(conn, parent_id)
                 if not anc["count_1_verified"] or anc["tainted_noncount"]:
                     sticky_count = False

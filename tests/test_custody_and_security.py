@@ -2695,3 +2695,1143 @@ def test_stage2_p2_3_verify_chain_rejects_illegal_epistemic_transition_replay() 
             )
         with pytest.raises(ValueError, match="E5 epistemic_transition lacks frozen plan_id"):
             ledger.verify_chain()
+
+
+def _seed_completed_run(
+    ledger: CustodyLedger,
+    dag: ExecutionDAG,
+    *,
+    session_id: str,
+    branch_id: str,
+    plan_id: str,
+    run_id: str,
+    aim_id: str | None = None,
+    purpose: str = "exploratory",
+    calibration_status: str = "uncalibrated_L1",
+    evidence_tier: str = "L1",
+    output_artifact_ids: tuple[str, ...] = (),
+    input_artifact_ids: tuple[str, ...] = (),
+) -> str:
+    """Seed a chained plan + completed run + DAG node + dependency edges for custody tests."""
+    p_body = {
+        "plan_id": plan_id,
+        "session_id": session_id,
+        "aim_id": aim_id,
+        "branch_id": branch_id,
+        "purpose": purpose,
+        "execution_lane": "tier1_curated",
+        "kernel_id": "bulk_de",
+    }
+    p_sha = sha256_json(p_body)
+    r_rec = {
+        "schema_version": "devharness.receipt/2",
+        "run_id": run_id,
+        "plan_id": plan_id,
+        "session_id": session_id,
+        "aim_id": aim_id,
+        "branch_id": branch_id,
+        "status": "completed",
+        "calibration_status": calibration_status,
+        "evidence_tier": evidence_tier,
+        "clinical_release_allowed": False,
+    }
+    r_sha = sha256_json(r_rec)
+    dag_node = dag.record(kind="run_completed", payload=r_rec)
+    with ledger.transaction() as c:
+        c.execute(
+            "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
+            "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
+            "clinical_release_allowed, created_at) VALUES "
+            "(?, ?, ?, ?, ?, 'tier1_curated', 'bulk_de', ?, ?, ?, 0, 'now')",
+            (
+                plan_id,
+                session_id,
+                aim_id,
+                branch_id,
+                purpose,
+                calibration_status,
+                canonical_json_str(p_body),
+                p_sha,
+            ),
+        )
+        ledger.append_event(
+            c,
+            session_id=session_id,
+            kind="plan_frozen" if purpose == "confirmatory" else "plan_auto_recorded",
+            payload={
+                "plan_id": plan_id,
+                "plan_sha256": p_sha,
+                "kernel_id": "bulk_de",
+                "aim_id": aim_id,
+                "branch_id": branch_id,
+                "purpose": purpose,
+                "calibration_status": calibration_status,
+            },
+        )
+    if purpose == "confirmatory":
+        _seed_signed_dual_approvals(
+            ledger, session_id=session_id, plan_id=plan_id, plan_sha256=p_sha, id_prefix=plan_id
+        )
+    with ledger.transaction() as c:
+        c.execute(
+            "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
+            "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
+            "clinical_release_allowed, created_at, updated_at) VALUES "
+            "(?, ?, ?, ?, 'completed', 'tier1_python', '[]', ?, ?, ?, 0, 'now', 'now')",
+            (run_id, session_id, plan_id, p_sha, canonical_json_str(r_rec), r_sha, evidence_tier),
+        )
+        ledger.append_event(
+            c,
+            session_id=session_id,
+            kind="run_completed",
+            payload={
+                "run_id": run_id,
+                "plan_id": plan_id,
+                "plan_sha256": p_sha,
+                "branch_id": branch_id,
+                "receipt_sha256": r_sha,
+                "dag_node_sha256": dag_node,
+                "status": "completed",
+                "evidence_tier": evidence_tier,
+                "calibration_status": calibration_status,
+            },
+        )
+        for in_aid in input_artifact_ids:
+            add_dependency_edge(
+                c,
+                session_id=session_id,
+                source_kind="artifact",
+                source_id=in_aid,
+                target_kind="run",
+                target_id=run_id,
+                edge_use="compute",
+            )
+        for out_aid in output_artifact_ids:
+            add_dependency_edge(
+                c,
+                session_id=session_id,
+                source_kind="run",
+                source_id=run_id,
+                target_kind="artifact",
+                target_id=out_aid,
+                edge_use="compute",
+            )
+        if aim_id is not None:
+            add_dependency_edge(
+                c,
+                session_id=session_id,
+                source_kind="run",
+                source_id=run_id,
+                target_kind="aim",
+                target_id=aim_id,
+                edge_use="compute",
+            )
+    return dag_node
+
+
+def test_g1_backtrack_fault_injection_atomic_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """G1: Faults at DAG stage, invalidation, commit, or concurrent retire roll back atomically."""
+    from contextlib import contextmanager
+    from typing import Any
+
+    from devharness.custody import epistemic as ep_mod
+    from devharness.custody.epistemic import backtrack_branch, fork_branch
+
+    with tempfile.TemporaryDirectory(prefix="dh_g1_rb_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        ledger = CustodyLedger(
+            ws / ".devharness-daemon" / "devharness.sqlite3", workspace_mode="public_only"
+        )
+        dag = ExecutionDAG(ws / ".devharness-daemon" / "dag")
+        ledger.create_session(session_id="s1", title="G1", workspace_mode="public_only")
+        propose_aim(
+            ledger,
+            session_id="s1",
+            branch_id="s1:main",
+            aim_id="a1",
+            kind="bulk_de",
+            question="Q",
+            estimand="log2FC",
+            claim_type="differential_expression",
+            definition={},
+        )
+        transition_aim(ledger, session_id="s1", aim_id="a1", target_state="E1")
+        transition_aim(ledger, session_id="s1", aim_id="a1", target_state="E2")
+        _seed_completed_run(
+            ledger, dag, session_id="s1", branch_id="s1:main", plan_id="p1", run_id="r1"
+        )
+
+        base_head = dag.head()
+        base_branches = [b["branch_id"] for b in ledger.list_branches("s1")]
+
+        def _assert_clean_state() -> None:
+            assert dag.head() == base_head
+            assert [b["branch_id"] for b in ledger.list_branches("s1")] == base_branches
+            assert ledger.list_branches("s1")[0]["status"] == "active"
+            with ledger.transaction() as c:
+                st = str(
+                    c.execute(
+                        "SELECT epistemic_state FROM aims WHERE session_id='s1' AND aim_id='a1'"
+                    ).fetchone()["epistemic_state"]
+                )
+            assert st == "E2"
+            assert ledger.verify_chain()[0] is True
+            assert dag.verify_root()[0] is True
+            assert list(dag.root.glob(".root.sha256.*.tmp")) == []
+
+        # 1. Fault in DAG begin_staged_record
+        with monkeypatch.context() as mp:
+
+            def _fail_stage(*_a: Any, **_kw: Any) -> Any:
+                raise RuntimeError("injected DAG stage failure")
+
+            mp.setattr(dag, "begin_staged_record", _fail_stage)
+            with pytest.raises(RuntimeError, match="injected DAG stage failure"):
+                backtrack_branch(
+                    ledger,
+                    dag,
+                    session_id="s1",
+                    source_branch_id="s1:main",
+                    new_branch_id="s1:bt_dag_fail",
+                    title="Fail DAG",
+                    reason="fault injection",
+                    from_run_id="r1",
+                    invalidate_aim_ids=("a1",),
+                )
+        _assert_clean_state()
+
+        # 2. Fault in propagate_invalidation
+        with monkeypatch.context() as mp:
+
+            def _fail_inv(*_a: Any, **_kw: Any) -> Any:
+                raise RuntimeError("injected invalidation failure")
+
+            mp.setattr(ep_mod, "propagate_invalidation", _fail_inv)
+            with pytest.raises(RuntimeError, match="injected invalidation failure"):
+                backtrack_branch(
+                    ledger,
+                    dag,
+                    session_id="s1",
+                    source_branch_id="s1:main",
+                    new_branch_id="s1:bt_inv_fail",
+                    title="Fail Inv",
+                    reason="fault injection",
+                    from_run_id="r1",
+                    invalidate_aim_ids=("a1",),
+                )
+        _assert_clean_state()
+
+        # 3. Fault at SQLite COMMIT AFTER DAG node & tmp root staged -> staged.abort() cleans up
+        orig_tx = ledger.transaction
+        with monkeypatch.context() as mp:
+
+            @contextmanager
+            def _fail_commit_tx() -> Any:
+                with orig_tx() as c:
+                    yield c
+                    raise sqlite3.OperationalError("injected SQLite commit failure")
+
+            mp.setattr(ledger, "transaction", _fail_commit_tx)
+            with pytest.raises(sqlite3.OperationalError, match="injected SQLite commit failure"):
+                backtrack_branch(
+                    ledger,
+                    dag,
+                    session_id="s1",
+                    source_branch_id="s1:main",
+                    new_branch_id="s1:bt_commit_fail",
+                    title="Fail Commit",
+                    reason="fault injection",
+                    from_run_id="r1",
+                    invalidate_aim_ids=("a1",),
+                )
+        _assert_clean_state()
+
+        # 4. Fault in fork_branch after SQLite writes -> atomic rollback
+        with monkeypatch.context() as mp:
+
+            def _fail_fork_stage(*_a: Any, **_kw: Any) -> Any:
+                raise RuntimeError("injected fork DAG failure")
+
+            mp.setattr(dag, "begin_staged_record", _fail_fork_stage)
+            with pytest.raises(RuntimeError, match="injected fork DAG failure"):
+                fork_branch(
+                    ledger,
+                    dag,
+                    session_id="s1",
+                    branch_id="s1:fork_fail",
+                    title="Fork Fail",
+                    parent_branch_id="s1:main",
+                    from_run_id="r1",
+                )
+        _assert_clean_state()
+
+        # 5. Concurrent source retirement before retire_branch inside backtrack_branch
+        orig_retire = ledger.retire_branch
+        with monkeypatch.context() as mp:
+
+            def _concurrent_retire_conflict(**kwargs: Any) -> Any:
+                # Simulate another writer retiring source_branch_id first
+                raise ValueError("Branch 's1:main' is already retired")
+
+            mp.setattr(ledger, "retire_branch", _concurrent_retire_conflict)
+            with pytest.raises(ValueError, match="already retired"):
+                backtrack_branch(
+                    ledger,
+                    dag,
+                    session_id="s1",
+                    source_branch_id="s1:main",
+                    new_branch_id="s1:bt_race",
+                    title="Race",
+                    reason="race check",
+                    from_run_id="r1",
+                )
+        _assert_clean_state()
+        _ = orig_retire
+
+
+def test_g2_strict_branch_ancestor_and_dag_parent_validation() -> None:
+    """G2: create_branch, fork_branch, backtrack_branch, and DAG.record enforce strict ancestry."""
+    from devharness.custody.epistemic import backtrack_branch, fork_branch
+
+    with tempfile.TemporaryDirectory(prefix="dh_g2_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        ledger = CustodyLedger(
+            ws / ".devharness-daemon" / "devharness.sqlite3", workspace_mode="public_only"
+        )
+        dag = ExecutionDAG(ws / ".devharness-daemon" / "dag")
+        ledger.create_session(session_id="s1", title="G2", workspace_mode="public_only")
+
+        ledger.register_artifact(
+            artifact_id="art_in",
+            session_id="s1",
+            relative_path="data/in.csv",
+            sha256="a" * 64,
+            fmt="csv",
+            measurement_class="raw_integer_counts",
+            count_1_verified=True,
+            tainted_noncount=False,
+            privacy_class="public",
+            source_lane="intake",
+            metadata={},
+        )
+        ledger.register_artifact(
+            artifact_id="art_r1",
+            session_id="s1",
+            relative_path="out/r1.csv",
+            sha256="b" * 64,
+            fmt="csv",
+            measurement_class="derived_result",
+            count_1_verified=False,
+            tainted_noncount=True,
+            privacy_class="public",
+            source_lane="tier1_curated",
+            metadata={},
+            parents=(("art_in", "input"),),
+        )
+        r1_dag = _seed_completed_run(
+            ledger,
+            dag,
+            session_id="s1",
+            branch_id="s1:main",
+            plan_id="p1",
+            run_id="r1",
+            input_artifact_ids=("art_in",),
+            output_artifact_ids=("art_r1",),
+        )
+
+        # Create sibling branch s1:sib forked at r1 and run r_sib -> art_sib -> art_sib_plot
+        fork_res = fork_branch(
+            ledger,
+            dag,
+            session_id="s1",
+            branch_id="s1:sib",
+            title="Sibling",
+            parent_branch_id="s1:main",
+            from_run_id="r1",
+            from_artifact_ids=("art_r1",),
+        )
+        assert fork_res["fork_from_dag_node"] == r1_dag
+
+        ledger.register_artifact(
+            artifact_id="art_sib",
+            session_id="s1",
+            relative_path="out/sib.csv",
+            sha256="c" * 64,
+            fmt="csv",
+            measurement_class="derived_result",
+            count_1_verified=False,
+            tainted_noncount=True,
+            privacy_class="public",
+            source_lane="tier1_curated",
+            metadata={},
+            parents=(("art_in", "input"),),
+        )
+        ledger.register_artifact(
+            artifact_id="art_sib_plot",
+            session_id="s1",
+            relative_path="out/sib.png",
+            sha256="d" * 64,
+            fmt="png",
+            measurement_class="plot_spec",
+            count_1_verified=False,
+            tainted_noncount=True,
+            privacy_class="public",
+            source_lane="export",
+            metadata={},
+            parents=(("art_sib", "plot_source"),),
+        )
+        _seed_completed_run(
+            ledger,
+            dag,
+            session_id="s1",
+            branch_id="s1:sib",
+            plan_id="p_sib",
+            run_id="r_sib",
+            output_artifact_ids=("art_sib",),
+        )
+
+        # Post-checkpoint run r2 -> art_r2 on main
+        ledger.register_artifact(
+            artifact_id="art_r2",
+            session_id="s1",
+            relative_path="out/r2.csv",
+            sha256="e" * 64,
+            fmt="csv",
+            measurement_class="derived_result",
+            count_1_verified=False,
+            tainted_noncount=True,
+            privacy_class="public",
+            source_lane="tier1_curated",
+            metadata={},
+            parents=(("art_r1", "input"),),
+        )
+        _seed_completed_run(
+            ledger,
+            dag,
+            session_id="s1",
+            branch_id="s1:main",
+            plan_id="p2",
+            run_id="r2",
+            input_artifact_ids=("art_r1",),
+            output_artifact_ids=("art_r2",),
+        )
+
+        # 1. Sibling run r_sib rejected when creating/forking/backtracking from s1:main
+        with pytest.raises(ValueError, match="not in ancestry"):
+            ledger.create_branch(
+                session_id="s1",
+                branch_id="s1:bad1",
+                title="Bad",
+                parent_branch_id="s1:main",
+                fork_from_run_id="r_sib",
+            )
+        with pytest.raises(ValueError, match="not visible"):
+            fork_branch(
+                ledger,
+                dag,
+                session_id="s1",
+                branch_id="s1:bad2",
+                title="Bad",
+                parent_branch_id="s1:main",
+                from_run_id="r_sib",
+            )
+        with pytest.raises(ValueError, match="not visible"):
+            backtrack_branch(
+                ledger,
+                dag,
+                session_id="s1",
+                source_branch_id="s1:main",
+                new_branch_id="s1:bad3",
+                title="Bad",
+                reason="bad",
+                from_run_id="r_sib",
+            )
+
+        # 2. Missing run -> KeyError
+        with pytest.raises(KeyError, match="Unknown"):
+            backtrack_branch(
+                ledger,
+                dag,
+                session_id="s1",
+                source_branch_id="s1:main",
+                new_branch_id="s1:bad_missing",
+                title="Bad",
+                reason="bad",
+                from_run_id="r_missing",
+            )
+
+        # 3. Post-checkpoint tail run r2 from main rejected when backtracking from s1:sib
+        with pytest.raises(ValueError, match="not visible"):
+            backtrack_branch(
+                ledger,
+                dag,
+                session_id="s1",
+                source_branch_id="s1:sib",
+                new_branch_id="s1:bad_tail",
+                title="Bad Tail",
+                reason="bad",
+                from_run_id="r2",
+            )
+
+        # 4. Sibling & post-checkpoint artifacts (and lineage descendants) rejected
+        for bad_art in ("art_sib", "art_sib_plot", "art_r2"):
+            with pytest.raises(ValueError, match="not visible"):
+                backtrack_branch(
+                    ledger,
+                    dag,
+                    session_id="s1",
+                    source_branch_id="s1:main",
+                    new_branch_id=f"s1:bad_{bad_art}",
+                    title="Bad Art",
+                    reason="bad",
+                    from_run_id="r1",
+                    from_artifact_ids=(bad_art,),
+                )
+
+        # 5. Missing/invalid DAG node rejected in fork_branch and ExecutionDAG.record
+        with pytest.raises(ValueError, match="Invalid"):
+            fork_branch(
+                ledger,
+                dag,
+                session_id="s1",
+                branch_id="s1:bad_dag_hex",
+                title="Bad",
+                parent_branch_id="s1:main",
+                from_dag_node="not-a-digest",
+            )
+        with pytest.raises(FileNotFoundError, match="Missing DAG"):
+            fork_branch(
+                ledger,
+                dag,
+                session_id="s1",
+                branch_id="s1:bad_dag_missing",
+                title="Bad",
+                parent_branch_id="s1:main",
+                from_dag_node="f" * 64,
+            )
+        with pytest.raises(FileNotFoundError, match="Missing DAG parent node"):
+            dag.record(kind="bad_parent", payload={"x": 1}, parents=("f" * 64,))
+
+        assert ledger.verify_chain()[0] is True
+        assert dag.verify_root()[0] is True
+
+
+def test_g3_automatic_transitive_invalidation_and_idempotent_joint_families() -> None:
+    """G3: backtrack_branch auto-invalidates post-checkpoint items; preserves kept checkpoint."""
+    from devharness.custody.epistemic import backtrack_branch, retire_branch_with_invalidation
+
+    with tempfile.TemporaryDirectory(prefix="dh_g3_") as tmpdir:
+        ws = Path(tmpdir).resolve() / "ws"
+        init_workspace_policy(ws, "public_only")
+        ledger = CustodyLedger(
+            ws / ".devharness-daemon" / "devharness.sqlite3", workspace_mode="public_only"
+        )
+        dag = ExecutionDAG(ws / ".devharness-daemon" / "dag")
+        ledger.create_session(session_id="s1", title="G3", workspace_mode="public_only")
+
+        for aid in ("aim_kept", "aim_post"):
+            propose_aim(
+                ledger,
+                session_id="s1",
+                branch_id="s1:main",
+                aim_id=aid,
+                kind="bulk_de",
+                question=f"Q {aid}",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+            transition_aim(ledger, session_id="s1", aim_id=aid, target_state="E1")
+            transition_aim(ledger, session_id="s1", aim_id=aid, target_state="E2")
+
+        # Kept checkpoint run r1 + aim_kept -> E6 + rev_kept + fam_kept
+        _seed_completed_run(
+            ledger,
+            dag,
+            session_id="s1",
+            branch_id="s1:main",
+            plan_id="p_kept",
+            run_id="r1",
+            aim_id="aim_kept",
+            purpose="confirmatory",
+            calibration_status="calibrated_L2",
+            evidence_tier="L2",
+        )
+        # Post-checkpoint run r2 -> art_2 -> plot_2 + aim_post -> E6 + rev_post + fam_post
+        ledger.register_artifact(
+            artifact_id="art_2",
+            session_id="s1",
+            relative_path="out/r2.csv",
+            sha256="2" * 64,
+            fmt="csv",
+            measurement_class="derived_result",
+            count_1_verified=False,
+            tainted_noncount=True,
+            privacy_class="public",
+            source_lane="tier1_curated",
+            metadata={},
+        )
+        ledger.register_artifact(
+            artifact_id="plot_2",
+            session_id="s1",
+            relative_path="out/plot2.png",
+            sha256="3" * 64,
+            fmt="png",
+            measurement_class="plot_spec",
+            count_1_verified=False,
+            tainted_noncount=True,
+            privacy_class="public",
+            source_lane="export",
+            metadata={},
+            parents=(("art_2", "plot_source"),),
+        )
+        _seed_completed_run(
+            ledger,
+            dag,
+            session_id="s1",
+            branch_id="s1:main",
+            plan_id="p_post",
+            run_id="r2",
+            aim_id="aim_post",
+            purpose="confirmatory",
+            calibration_status="calibrated_L2",
+            evidence_tier="L2",
+            output_artifact_ids=("art_2",),
+        )
+
+        # Seed PASS reviews & joint_families for both kept and post
+        for rev_id, aim_id, run_id in (
+            ("rev_kept", "aim_kept", "r1"),
+            ("rev_post", "aim_post", "r2"),
+        ):
+            rep = {
+                "review_id": rev_id,
+                "verdict": "PASS",
+                "claim_tier": "L2",
+                "holds": [],
+                "clinical_release_allowed": False,
+            }
+            rsha = sha256_json(rep)
+            with ledger.transaction() as c:
+                c.execute(
+                    "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
+                    "claim_tier, stale, report_json, report_sha256, created_at) "
+                    "VALUES (?, 's1', ?, ?, 'PASS', 'L2', 0, ?, ?, 'now')",
+                    (rev_id, aim_id, run_id, canonical_json_str(rep), rsha),
+                )
+                ledger.append_event(
+                    c,
+                    session_id="s1",
+                    kind="critic_reviewed",
+                    payload={
+                        "review_id": rev_id,
+                        "aim_id": aim_id,
+                        "run_id": run_id,
+                        "verdict": "PASS",
+                        "claim_tier": "L2",
+                        "report_sha256": rsha,
+                    },
+                )
+        for fam_id, aim_id, run_id in (
+            ("fam_kept", "aim_kept", "r1"),
+            ("fam_post", "aim_post", "r2"),
+        ):
+            spec = {"aim_ids": [aim_id], "run_ids": [run_id]}
+            rel = {"released": True}
+            ssha = sha256_json(spec)
+            rlsha = sha256_json(rel)
+            with ledger.transaction() as c:
+                c.execute(
+                    "INSERT INTO joint_families (family_id, session_id, procedure, status, "
+                    "specification_json, specification_sha256, release_json, release_sha256, "
+                    "created_at) VALUES (?, 's1', 'BH', 'released', ?, ?, ?, ?, 'now')",
+                    (fam_id, canonical_json_str(spec), ssha, canonical_json_str(rel), rlsha),
+                )
+                ledger.append_event(
+                    c,
+                    session_id="s1",
+                    kind="joint_family_frozen",
+                    payload={
+                        "family_id": fam_id,
+                        "procedure": "BH",
+                        "specification_sha256": ssha,
+                    },
+                )
+                ledger.append_event(
+                    c,
+                    session_id="s1",
+                    kind="joint_family_released",
+                    payload={"family_id": fam_id, "release_sha256": rlsha},
+                )
+
+        transition_aim(
+            ledger, session_id="s1", aim_id="aim_kept", target_state="E5", plan_id="p_kept"
+        )
+        transition_aim(
+            ledger,
+            session_id="s1",
+            aim_id="aim_kept",
+            target_state="E6",
+            run_id="r1",
+            review_id="rev_kept",
+            requested_tier="L2",
+        )
+        transition_aim(
+            ledger, session_id="s1", aim_id="aim_post", target_state="E5", plan_id="p_post"
+        )
+        transition_aim(
+            ledger,
+            session_id="s1",
+            aim_id="aim_post",
+            target_state="E6",
+            run_id="r2",
+            review_id="rev_post",
+            requested_tier="L2",
+        )
+
+        # Backtrack with retire_source=False -> must NOT auto-invalidate anything
+        bt_keep = backtrack_branch(
+            ledger,
+            dag,
+            session_id="s1",
+            source_branch_id="s1:main",
+            new_branch_id="s1:parallel",
+            title="Parallel",
+            reason="parallel exploration",
+            from_run_id="r1",
+            retire_source=False,
+            invalidate_aim_ids=(),
+        )
+        assert bt_keep["invalidation_impact"] == []
+
+        # Backtrack with retire_source=True and invalidate_aim_ids=() -> auto-invalidates tail!
+        bt = backtrack_branch(
+            ledger,
+            dag,
+            session_id="s1",
+            source_branch_id="s1:main",
+            new_branch_id="s1:clean",
+            title="Clean",
+            reason="drop post-checkpoint tail",
+            from_run_id="r1",
+            retire_source=True,
+            invalidate_aim_ids=(),
+        )
+        impacted = {(item["kind"], item["id"]) for item in bt["invalidation_impact"]}
+        assert ("run", "r2") in impacted
+        assert ("artifact", "art_2") in impacted
+        assert ("artifact", "plot_2") in impacted
+        assert ("aim", "aim_post") in impacted
+        assert ("critic_review", "rev_post") in impacted
+        assert ("joint_bh_family", "fam_post") in impacted
+        assert ("aim", "aim_kept") not in impacted
+        assert ("critic_review", "rev_kept") not in impacted
+        assert ("joint_bh_family", "fam_kept") not in impacted
+
+        with ledger.transaction() as c:
+            aims_map = {
+                str(r["aim_id"]): (str(r["epistemic_state"]), str(r["disposition"]))
+                for r in c.execute(
+                    "SELECT aim_id, epistemic_state, disposition FROM aims WHERE session_id='s1'"
+                ).fetchall()
+            }
+            rev_map = {
+                str(r["review_id"]): int(r["stale"])
+                for r in c.execute(
+                    "SELECT review_id, stale FROM critic_reviews WHERE session_id='s1'"
+                ).fetchall()
+            }
+            fam_map = {
+                str(r["family_id"]): str(r["status"])
+                for r in c.execute(
+                    "SELECT family_id, status FROM joint_families WHERE session_id='s1'"
+                ).fetchall()
+            }
+        assert aims_map["aim_post"] == ("E1", "invalidated")
+        assert aims_map["aim_kept"] == ("E6", "sealed")
+        assert rev_map == {"rev_post": 1, "rev_kept": 0}
+        assert fam_map == {"fam_post": "invalidated", "fam_kept": "released"}
+
+        # Idempotent re-invalidation of already-invalidated joint_families must NOT crash
+        rep2 = propagate_invalidation(
+            ledger,
+            session_id="s1",
+            seeds=[("joint_bh_family", "fam_post", "compute")],
+            reason="idempotent re-invalidation",
+        )
+        assert ("joint_bh_family", "fam_post") in rep2.impact
+
+        # retire_branch_with_invalidation on s1:parallel (with an aim on it)
+        propose_aim(
+            ledger,
+            session_id="s1",
+            branch_id="s1:parallel",
+            aim_id="aim_par",
+            kind="bulk_de",
+            question="Q par",
+            estimand="log2FC",
+            claim_type="differential_expression",
+            definition={},
+        )
+        transition_aim(ledger, session_id="s1", aim_id="aim_par", target_state="E1")
+        transition_aim(ledger, session_id="s1", aim_id="aim_par", target_state="E2")
+        ret_res = retire_branch_with_invalidation(
+            ledger,
+            dag,
+            session_id="s1",
+            branch_id="s1:parallel",
+            reason="superseded",
+            superseded_by_branch_id="s1:clean",
+        )
+        assert ret_res["status"] == "retired"
+        assert any(i["id"] == "aim_par" for i in ret_res["invalidation_impact"])
+        assert ledger.verify_chain()[0] is True
+        assert dag.verify_root()[0] is True
+
+
+def test_g4_streaming_dag_65mb_dedup_readonly_and_bad_previous(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """G4: Streaming >64 MiB verification, shared-object dedup, read_only guards, and ../x check."""
+    with tempfile.TemporaryDirectory(prefix="dh_g4_dag_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        dag_dir = base / "dag"
+        dag = ExecutionDAG(dag_dir)
+
+        # >64 MiB sparse regular file verifies via streaming without 64 MiB limit
+        big_file = base / "big_65mb.bin"
+        with big_file.open("wb") as fh:
+            fh.seek(65 * 1024 * 1024 - 1)
+            fh.write(b"\x01")
+        big_sha = dag.store_file(big_file)
+        n1 = dag.record(kind="big_1", payload={"i": 1}, object_digests=(big_sha,))
+        dag.record(kind="big_2", payload={"i": 2}, parents=(n1,), object_digests=(big_sha,))
+
+        hash_calls: list[str] = []
+        orig_hash = dag._hash_regular_streaming
+
+        def _counting_hash(dir_path: Path, name: str, *, chunk_size: int = 1024 * 1024) -> str:
+            hash_calls.append(name)
+            return orig_hash(dir_path, name, chunk_size=chunk_size)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(dag, "_hash_regular_streaming", _counting_hash)
+            ok, count = dag.verify_root()
+        assert ok is True and count == 2
+        # Shared 65 MiB object is hashed only ONCE across 2 nodes
+        assert hash_calls == [big_sha]
+
+        # Read-only DAG rejects all mutating operations
+        ro_dag = ExecutionDAG(dag_dir, read_only=True)
+        assert ro_dag.verify_root() == (True, 2)
+        with pytest.raises(PermissionError, match="read-only"):
+            ro_dag.store_bytes(b"x")
+        with pytest.raises(PermissionError, match="read-only"):
+            ro_dag.store_file(big_file)
+        with pytest.raises(PermissionError, match="read-only"):
+            ro_dag.record(kind="ro", payload={})
+        with pytest.raises(PermissionError, match="read-only"):
+            ro_dag.begin_staged_record(kind="ro", payload={})
+
+        # store_file rejects non-regular directory without leaking fd
+        with pytest.raises(ValueError, match="regular"):
+            dag.store_file(dag_dir)
+
+        # Node with invalid previous "../evil" is rejected cleanly before opening ../evil.json
+        bad_node = {
+            "schema_version": "devharness.dag-node/2",
+            "kind": "forged",
+            "previous": "../evil",
+            "parents": [],
+            "objects": [],
+            "payload": {},
+            "recorded_at": "2026-01-01T00:00:00Z",
+        }
+        bad_raw = canonical_json_bytes(bad_node)
+        bad_sha = sha256_json(bad_node)
+        (dag.nodes_dir / f"{bad_sha}.json").write_bytes(bad_raw)
+        dag.root_file.chmod(0o600)
+        dag.root_file.write_text(bad_sha + "\n", encoding="ascii")
+        with pytest.raises(ValueError, match="Invalid previous reference"):
+            dag.verify_root()
+
+
+def test_branch_tree_50_hops_cycle_rejection_concurrent_verify_and_os_readonly() -> None:
+    """50-branch tree/ancestry, cycle detection, concurrent verify_chain, and chmod 0500/0400."""
+    import concurrent.futures
+
+    with tempfile.TemporaryDirectory(prefix="dh_tree_ro_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        ws = base / "ws"
+        init_workspace_policy(ws, "public_only")
+        db_dir = ws / ".devharness-daemon"
+        db = db_dir / "devharness.sqlite3"
+        ledger = CustodyLedger(db, workspace_mode="public_only")
+        ledger.create_session(session_id="s1", title="Tree", workspace_mode="public_only")
+
+        parent = "s1:main"
+        for idx in range(1, 50):
+            bid = f"s1:b{idx}"
+            ledger.create_branch(
+                session_id="s1", branch_id=bid, title=f"Branch {idx}", parent_branch_id=parent
+            )
+            parent = bid
+
+        tree = ledger.branch_tree("s1")
+        assert len(tree) == 50
+        ancestry = ledger.branch_ancestry("s1", "s1:b49")
+        assert len(ancestry) == 50
+        assert ancestry[0]["branch_id"] == "s1:main"
+        assert ancestry[-1]["branch_id"] == "s1:b49"
+        assert [a["depth"] for a in ancestry] == list(range(50))
+
+        # Concurrent verify_chain() during continuous WAL writes -> 0 false-positive errors
+        def _writer() -> None:
+            for j in range(12):
+                ledger.register_artifact(
+                    artifact_id=f"conc_art_{j}",
+                    session_id="s1",
+                    relative_path=f"data/c_{j}.csv",
+                    sha256="a" * 64,
+                    fmt="csv",
+                    measurement_class="raw_integer_counts",
+                    count_1_verified=True,
+                    tainted_noncount=False,
+                    privacy_class="public",
+                    source_lane="intake",
+                    metadata={},
+                )
+
+        def _reader() -> None:
+            for _ in range(12):
+                ok, _, _ = ledger.verify_chain()
+                assert ok is True
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_writer)
+            f2 = pool.submit(_reader)
+            f1.result()
+            f2.result()
+
+        # OS read-only directory (0500) + read-only DB (0400) verifies via ?mode=ro&immutable=1
+        raw_c = sqlite3.connect(db)
+        try:
+            raw_c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            raw_c.close()
+        for suffix in ("-wal", "-shm"):
+            sc = Path(f"{db}{suffix}")
+            if sc.exists():
+                sc.unlink()
+        os.chmod(db, 0o400)
+        os.chmod(db_dir, 0o500)
+        try:
+            ro_led = CustodyLedger(db, read_only=True)
+            assert ro_led.verify_chain()[0] is True
+            assert len(ro_led.branch_ancestry("s1", "s1:b49")) == 50
+        finally:
+            os.chmod(db_dir, 0o700)
+            os.chmod(db, 0o600)
+
+        # Non-empty -wal in 0500 dir MUST fail rather than silently ignoring uncheckpointed WAL
+        wal_sc = Path(f"{db}-wal")
+        wal_sc.write_bytes(b"uncheckpointed-wal-placeholder")
+        os.chmod(wal_sc, 0o400)
+        os.chmod(db, 0o400)
+        os.chmod(db_dir, 0o500)
+        try:
+            ro_wal = CustodyLedger(db, read_only=True)
+            with pytest.raises(sqlite3.OperationalError):
+                ro_wal.verify_chain()
+        finally:
+            os.chmod(db_dir, 0o700)
+            os.chmod(db, 0o600)
+            os.chmod(wal_sc, 0o600)
+            wal_sc.unlink()
+
+        # Branch parent cycle in DB is caught by branch_tree, branch_ancestry, and verify_chain
+        conn = sqlite3.connect(db)
+        try:
+            trig = str(
+                conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                    "AND name='branches_monotonic_status'"
+                ).fetchone()[0]
+            )
+            with conn:
+                conn.execute("DROP TRIGGER branches_monotonic_status")
+                conn.execute(
+                    "UPDATE branches SET parent_branch_id = 's1:b49' WHERE branch_id = 's1:main'"
+                )
+                conn.execute(trig)
+        finally:
+            conn.close()
+        with pytest.raises(ValueError, match="Cycle detected"):
+            ledger.branch_tree("s1")
+        with pytest.raises(ValueError, match="Cycle detected"):
+            ledger.branch_ancestry("s1", "s1:b49")
+        with pytest.raises(ValueError, match="Branch disagrees with chained events"):
+            ledger.verify_chain()
+
+
+def test_aim_branch_guards_lineage_session_retire_and_trust_hardlink() -> None:
+    """Reject cross-session/retired aim ops, cross-session lineage, self-retire, hardlink chmod."""
+    from devharness.custody.trust import init_trust_store
+
+    with tempfile.TemporaryDirectory(prefix="dh_misc_guards_") as tmpdir:
+        base = Path(tmpdir).resolve()
+        ws = base / "ws"
+        init_workspace_policy(ws, "public_only")
+        ledger = CustodyLedger(
+            ws / ".devharness-daemon" / "devharness.sqlite3", workspace_mode="public_only"
+        )
+        dag = ExecutionDAG(ws / ".devharness-daemon" / "dag")
+        ledger.create_session(session_id="s1", title="S1", workspace_mode="public_only")
+        ledger.create_session(session_id="s2", title="S2", workspace_mode="public_only")
+
+        # Cross-session aim branch rejected
+        with pytest.raises(KeyError, match="Unknown branch_id"):
+            propose_aim(
+                ledger,
+                session_id="s1",
+                branch_id="s2:main",
+                aim_id="a_cross",
+                kind="bulk_de",
+                question="Q",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+
+        # Retired branch rejects propose_aim and E1..E6 transitions, but allows E_ABSTAIN
+        ledger.create_branch(
+            session_id="s1", branch_id="s1:b_ret", title="RetireMe", parent_branch_id="s1:main"
+        )
+        propose_aim(
+            ledger,
+            session_id="s1",
+            branch_id="s1:b_ret",
+            aim_id="a_ret",
+            kind="bulk_de",
+            question="Q",
+            estimand="log2FC",
+            claim_type="differential_expression",
+            definition={},
+        )
+        ledger.retire_branch(session_id="s1", branch_id="s1:b_ret", reason="done")
+        with pytest.raises(ValueError, match="retired"):
+            propose_aim(
+                ledger,
+                session_id="s1",
+                branch_id="s1:b_ret",
+                aim_id="a_ret2",
+                kind="bulk_de",
+                question="Q",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+        with pytest.raises(ValueError, match="retired branch"):
+            transition_aim(ledger, session_id="s1", aim_id="a_ret", target_state="E1")
+        res_abs = transition_aim(
+            ledger,
+            session_id="s1",
+            aim_id="a_ret",
+            target_state="E_ABSTAIN",
+            outcome=calibrated_abstention(
+                reason_code="BRANCH_RETIRED",
+                explanation="retired before analysis",
+                blocking_gates=["active_branch"],
+            ),
+            reason="retired",
+        )
+        assert res_abs["epistemic_state"] == "E_ABSTAIN"
+
+        # E3/E5/E6 cannot use run/plan from sibling branch
+        ledger.create_branch(
+            session_id="s1", branch_id="s1:sib", title="Sib", parent_branch_id="s1:main"
+        )
+        _seed_completed_run(
+            ledger,
+            dag,
+            session_id="s1",
+            branch_id="s1:sib",
+            plan_id="p_sib",
+            run_id="r_sib",
+            aim_id="a_main",
+        )
+        propose_aim(
+            ledger,
+            session_id="s1",
+            branch_id="s1:main",
+            aim_id="a_main",
+            kind="bulk_de",
+            question="Q",
+            estimand="log2FC",
+            claim_type="differential_expression",
+            definition={},
+        )
+        transition_aim(ledger, session_id="s1", aim_id="a_main", target_state="E1")
+        transition_aim(ledger, session_id="s1", aim_id="a_main", target_state="E2")
+        with pytest.raises(ValueError, match="not visible"):
+            transition_aim(
+                ledger, session_id="s1", aim_id="a_main", target_state="E3", run_id="r_sib"
+            )
+
+        # Self-superseding and unknown/retired superseded_by_branch_id rejected
+        with pytest.raises(ValueError, match="supersede itself"):
+            ledger.retire_branch(
+                session_id="s1", branch_id="s1:sib", superseded_by_branch_id="s1:sib"
+            )
+        with pytest.raises(ValueError, match="Unknown superseded_by_branch_id"):
+            ledger.retire_branch(
+                session_id="s1", branch_id="s1:sib", superseded_by_branch_id="s1:missing"
+            )
+        with pytest.raises(ValueError, match="not active"):
+            ledger.retire_branch(
+                session_id="s1", branch_id="s1:sib", superseded_by_branch_id="s1:b_ret"
+            )
+
+        # Cross-session artifact lineage rejected
+        ledger.register_artifact(
+            artifact_id="art_s2",
+            session_id="s2",
+            relative_path="data/s2.csv",
+            sha256="a" * 64,
+            fmt="csv",
+            measurement_class="raw_integer_counts",
+            count_1_verified=True,
+            tainted_noncount=False,
+            privacy_class="public",
+            source_lane="intake",
+            metadata={},
+        )
+        with pytest.raises(ValueError, match="Cross-session artifact lineage"):
+            ledger.register_artifact(
+                artifact_id="art_s1_bad",
+                session_id="s1",
+                relative_path="data/s1.csv",
+                sha256="b" * 64,
+                fmt="csv",
+                measurement_class="derived_result",
+                count_1_verified=False,
+                tainted_noncount=True,
+                privacy_class="public",
+                source_lane="tier1_curated",
+                metadata={},
+                parents=(("art_s2", "input"),),
+            )
+
+        # Hardlinked signers.json preserves 0o400 on overwrite failure
+        _priv, pub = generate_ed25519_keypair()
+        signer = TrustedSigner(key_id="k1", subject_id="alice", role="author", public_key_pem=pub)
+        init_trust_store(ws, [signer])
+        signers_file = ws / ".devharness-trust" / "signers.json"
+        ext_link = base / "ext_signers.json"
+        os.link(signers_file, ext_link)
+        assert (signers_file.stat().st_mode & 0o777) == 0o400
+        with pytest.raises(PermissionError, match="nlink=1"):
+            init_trust_store(ws, [signer], overwrite=True)
+        assert (ext_link.stat().st_mode & 0o777) == 0o400

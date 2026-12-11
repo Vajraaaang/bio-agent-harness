@@ -393,6 +393,49 @@ def _trust_store_digest(signers: Sequence[TrustedSigner]) -> str:
     )
 
 
+def _prepare_existing_trust_file(dir_fd: int, *, overwrite: bool) -> int | None:
+    try:
+        existing_fd = os.open(TRUST_FILENAME, FILE_FLAGS | os.O_RDONLY, dir_fd=dir_fd)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError("Trust store file cannot be a symlink") from exc
+        raise PermissionError(f"Trust store file cannot be opened safely: {exc}") from exc
+    try:
+        if not overwrite:
+            raise PermissionError("Trust store already exists; use add_trusted_signer")
+        finfo = os.fstat(existing_fd)
+        if (
+            finfo.st_uid != os.getuid()
+            or not stat.S_ISREG(finfo.st_mode)
+            or finfo.st_nlink != 1
+            or (stat.S_IMODE(finfo.st_mode) & 0o077) != 0
+        ):
+            raise PermissionError(
+                "Trust store file must be owner-only regular non-symlink with nlink=1"
+            )
+        orig_mode = stat.S_IMODE(finfo.st_mode)
+        if orig_mode != 0o600:
+            os.fchmod(existing_fd, 0o600)
+        return orig_mode
+    finally:
+        os.close(existing_fd)
+
+
+def _set_trust_file_mode_checked(dir_fd: int, mode: int) -> None:
+    fd = os.open(TRUST_FILENAME, FILE_FLAGS | os.O_RDONLY, dir_fd=dir_fd)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise PermissionError(
+                "Trust store file must be owner-only regular non-symlink with nlink=1"
+            )
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
 def init_trust_store(
     workspace: Path,
     signers: Sequence[TrustedSigner],
@@ -419,20 +462,26 @@ def init_trust_store(
                 ) from exc
             raise PermissionError(f"Trust store directory cannot be opened safely: {exc}") from exc
         try:
-            target = trust_dir / TRUST_FILENAME
-            if (target.exists() or target.is_symlink()) and not overwrite:
-                raise PermissionError("Trust store already exists; use add_trusted_signer")
-            if target.is_symlink():
-                raise PermissionError("Trust store file cannot be a symlink")
-            if target.exists():
-                os.chmod(target, 0o600)
-            write_file_atomic(
-                dir_fd,
-                TRUST_FILENAME,
-                canonical_json_bytes(store.model_dump(mode="json")),
-                mode=0o600,
-            )
-            os.chmod(target, 0o400)
+            dir_info = os.fstat(dir_fd)
+            if dir_info.st_uid != os.getuid() or (stat.S_IMODE(dir_info.st_mode) & 0o077) != 0:
+                raise PermissionError("Trust store directory must be owner-only")
+            orig_mode = _prepare_existing_trust_file(dir_fd, overwrite=overwrite)
+            try:
+                write_file_atomic(
+                    dir_fd,
+                    TRUST_FILENAME,
+                    canonical_json_bytes(store.model_dump(mode="json")),
+                    mode=0o600,
+                )
+            except Exception:
+                if orig_mode is not None and orig_mode != 0o600:
+                    try:
+                        _set_trust_file_mode_checked(dir_fd, orig_mode)
+                    except (OSError, PermissionError):
+                        pass
+                raise
+            _set_trust_file_mode_checked(dir_fd, 0o400)
+            os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
     finally:
