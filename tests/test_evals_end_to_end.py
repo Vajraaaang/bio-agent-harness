@@ -40,6 +40,9 @@ def test_evals_suite_passes_all_traps_and_calibrated_de() -> None:
     assert "chain_ok=True" in cases_by_id["mcp_stdio_governance_e2e"].detail
     assert "dag_ok=True" in cases_by_id["mcp_stdio_governance_e2e"].detail
     assert "table_ok=True" in cases_by_id["mcp_stdio_governance_e2e"].detail
+    assert "multistep_ok=True" in cases_by_id["mcp_stdio_governance_e2e"].detail
+    assert "branch_ok=True" in cases_by_id["mcp_stdio_governance_e2e"].detail
+    assert "branch_isolation_ok=True" in cases_by_id["mcp_stdio_governance_e2e"].detail
 
     expected_real = {"real_bulk_seqc", "real_scrna_e09_e10"}
     evaluated = set(scorecard.real_cohorts_evaluated)
@@ -415,14 +418,6 @@ def test_evals_not_imported_in_src_and_studio_static_bundled() -> None:
             names = zf.namelist()
         assert not any(n.startswith("evals/") for n in names)
         assert any("studio_static/index.html" in n for n in names)
-
-    dist_dir = REPO_ROOT / "dist"
-    if dist_dir.exists():
-        whls = sorted(dist_dir.glob("devharness-*.whl"))
-        assert whls, "dist/ exists without devharness wheel"
-        for whl in whls:
-            _check_whl(whl)
-        return
 
     with tempfile.TemporaryDirectory(prefix="dh_eval_whl_") as td:
         tp = Path(td)

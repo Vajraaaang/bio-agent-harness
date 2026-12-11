@@ -352,9 +352,16 @@ def _call_mcp_json(result: Any) -> dict[str, Any]:
     return data
 
 
+def _mcp_refused(result: Any) -> bool:
+    if bool(result.isError):
+        return True
+    data = _call_mcp_json(result)
+    return data.get("ok") is False
+
+
 async def _run_stdio_governance_async(
     ws: Path,
-) -> tuple[int, int, str, bool, str, str, str]:
+) -> tuple[int, int, str, bool, str, str, str, bool, bool, bool]:
     init_workspace_policy(ws, "public_only")
     data_dir = ws / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -372,6 +379,23 @@ async def _run_stdio_governance_async(
             "batch": ["B1", "B2"] * 4,
         }
     ).to_csv(data_dir / "design.csv", index=False)
+
+    sc_n_cells, sc_n_genes = 48, 20
+    sc_counts = rng.negative_binomial(6.0, 6.0 / (6.0 + 18.0), size=(sc_n_cells, sc_n_genes)) + 1
+    sc_donors = [f"EVAL_SCD_{i // 12:02d}" for i in range(sc_n_cells)]
+    sc_arms = ["ctrl" if (i // 12) < 2 else "stim" for i in range(sc_n_cells)]
+    sc_cts = ["MN" if (i % 12) < 10 else "Astro" for i in range(sc_n_cells)]
+    sc_obs = pd.DataFrame(
+        {"donor_id": sc_donors, "arm": sc_arms, "cell_type": sc_cts},
+        index=[f"CELL_{i:03d}" for i in range(sc_n_cells)],
+    )
+    sc_var = pd.DataFrame(index=[f"SC_GENE_{i:03d}" for i in range(sc_n_genes)])
+    ad.AnnData(
+        X=sp.csr_matrix(sc_counts.astype(np.int32)),
+        obs=sc_obs,
+        var=sc_var,
+        layers={"counts": sp.csr_matrix(sc_counts.astype(np.int32))},
+    ).write_h5ad(data_dir / "scrna.h5ad")
 
     priv_a, pub_a = generate_ed25519_keypair()
     priv_r, pub_r = generate_ed25519_keypair()
@@ -564,6 +588,183 @@ async def _run_stdio_governance_async(
                     },
                 )
             )
+
+            insp_sc = _call_mcp_json(
+                await session.call_tool(
+                    "intake_inspect",
+                    {
+                        "session_id": "s_eval",
+                        "artifact_id": "in_scrna",
+                        "path": "data/scrna.h5ad",
+                    },
+                )
+            )
+            assert insp_sc.get("count_1_verified") is True, insp_sc
+
+            create_br = _call_mcp_json(
+                await session.call_tool(
+                    "branch_manage",
+                    {
+                        "session_id": "s_eval",
+                        "action": "create",
+                        "branch_id": "s_eval:qc_explore",
+                        "parent_branch_id": "s_eval:main",
+                        "title": "QC Exploration",
+                        "reason": "Explore QC-filtered pseudobulk",
+                        "from_run_id": run_out["run_id"],
+                        "from_artifact_ids": ["in_scrna"],
+                    },
+                )
+            )
+            qc_out = _call_mcp_json(
+                await session.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s_eval",
+                        "branch_id": "s_eval:qc_explore",
+                        "kernel_id": "dataset_transform",
+                        "purpose": "exploratory",
+                        "step_name": "qc_filter_mn",
+                        "parameters": {
+                            "operation": "qc_filter",
+                            "expression": "in_scrna",
+                            "min_genes": 5,
+                            "obs_in": {"cell_type": ["MN"]},
+                            "group_column": "arm",
+                        },
+                    },
+                )
+            )
+            qc_id = str(qc_out["payload"]["transformed_dataset_id"])
+            pb_out = _call_mcp_json(
+                await session.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s_eval",
+                        "branch_id": "s_eval:qc_explore",
+                        "parent_run_id": qc_out["run_id"],
+                        "kernel_id": "pseudobulk_aggregate",
+                        "purpose": "exploratory",
+                        "step_name": "donor_pseudobulk",
+                        "parameters": {
+                            "expression": qc_id,
+                            "condition_column": "arm",
+                            "unit_column": "donor_id",
+                            "cell_type_column": "cell_type",
+                            "min_cells_per_donor": 5,
+                        },
+                    },
+                )
+            )
+            pb_counts_id = str(pb_out["payload"]["pseudobulk_counts_id"])
+            multistep_ok = (
+                bool(qc_out.get("ok"))
+                and (qc_out.get("clinical_release_allowed") is False)
+                and (qc_out["payload"].get("count_1_verified") is True)
+                and (int(qc_out["payload"].get("n_obs_after", 0)) == 40)
+                and bool(pb_out.get("ok"))
+                and (pb_out.get("clinical_release_allowed") is False)
+                and (pb_out["payload"].get("count_1_verified") is True)
+                and (int(pb_out["payload"].get("donor_count", 0)) == 4)
+            )
+
+            bt_br = _call_mcp_json(
+                await session.call_tool(
+                    "branch_manage",
+                    {
+                        "session_id": "s_eval",
+                        "action": "backtrack",
+                        "branch_id": "s_eval:qc_alt",
+                        "parent_branch_id": "s_eval:qc_explore",
+                        "title": "QC Alternative",
+                        "reason": "Re-branch from QC checkpoint",
+                        "from_run_id": qc_out["run_id"],
+                        "from_artifact_ids": [qc_id],
+                        "retire_source": True,
+                    },
+                )
+            )
+            br_list = _call_mcp_json(
+                await session.call_tool(
+                    "branch_manage",
+                    {"session_id": "s_eval", "action": "list"},
+                )
+            )
+            br_status = {str(b["branch_id"]): str(b["status"]) for b in br_list["branches"]}
+            branch_ok = (
+                bool(create_br.get("ok"))
+                and (create_br.get("clinical_release_allowed") is False)
+                and (create_br.get("status") == "active")
+                and bool(bt_br.get("ok"))
+                and (bt_br.get("clinical_release_allowed") is False)
+                and (bt_br["branch"]["status"] == "active")
+                and (bt_br["retired_source"]["status"] == "retired")
+                and (
+                    br_status
+                    == {
+                        "s_eval:main": "active",
+                        "s_eval:qc_explore": "retired",
+                        "s_eval:qc_alt": "active",
+                    }
+                )
+            )
+
+            retired_refused = _mcp_refused(
+                await session.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s_eval",
+                        "branch_id": "s_eval:qc_explore",
+                        "kernel_id": "matrix_audit",
+                        "purpose": "exploratory",
+                        "parameters": {"expression": qc_id},
+                    },
+                )
+            )
+            post_cp_refused = _mcp_refused(
+                await session.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s_eval",
+                        "branch_id": "s_eval:qc_alt",
+                        "kernel_id": "matrix_audit",
+                        "purpose": "exploratory",
+                        "parameters": {"expression": pb_counts_id},
+                    },
+                )
+            )
+            cross_branch_refused = _mcp_refused(
+                await session.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s_eval",
+                        "branch_id": "s_eval:main",
+                        "kernel_id": "matrix_audit",
+                        "purpose": "exploratory",
+                        "parameters": {"expression": qc_id},
+                    },
+                )
+            )
+            cp_ok = _call_mcp_json(
+                await session.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s_eval",
+                        "branch_id": "s_eval:qc_alt",
+                        "parent_run_id": qc_out["run_id"],
+                        "kernel_id": "matrix_audit",
+                        "purpose": "exploratory",
+                        "parameters": {"expression": qc_id},
+                    },
+                )
+            )
+            branch_isolation_ok = (
+                retired_refused
+                and post_cp_refused
+                and cross_branch_refused
+                and bool(cp_ok.get("ok"))
+                and (cp_ok.get("clinical_release_allowed") is False)
+            )
             return (
                 tool_count,
                 tools_bytes,
@@ -572,6 +773,9 @@ async def _run_stdio_governance_async(
                 str(run_out["payload"]["table_id"]),
                 str(run_out["payload"]["table_sha256"]),
                 str(run_out["payload"].get("table_path", "")),
+                multistep_ok,
+                branch_ok,
+                branch_isolation_ok,
             )
 
 
@@ -617,7 +821,7 @@ def _verify_mcp_workspace_custody(
 
 
 def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
-    """Grade live STDIO MCP control plane across E0->E5(dual Ed25519)->bulk_de->L2->E6."""
+    """Grade live STDIO MCP governance across E0->E6, multistep chain, & branch isolation."""
     ws = workdir.resolve() / "ws"
     (
         tool_count,
@@ -627,6 +831,9 @@ def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
         table_id,
         table_sha256,
         mcp_table_path,
+        multistep_ok,
+        branch_ok,
+        branch_isolation_ok,
     ) = asyncio.run(_run_stdio_governance_async(ws))
     chain_ok, chain_events, dag_ok, dag_nodes, table_ok = _verify_mcp_workspace_custody(
         ws, table_id=table_id, table_sha256=table_sha256, mcp_table_path=mcp_table_path
@@ -641,6 +848,9 @@ def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
         and dag_ok
         and (dag_nodes >= 1)
         and table_ok
+        and multistep_ok
+        and branch_ok
+        and branch_isolation_ok
     )
     return EvalCaseResult(
         case_id="mcp_stdio_governance_e2e",
@@ -650,7 +860,8 @@ def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
             f"tools={tool_count}, tools_bytes={tools_bytes}, "
             f"e5_refused_without_sig={e5_refused}, claim_tier={claim_tier}, "
             f"chain_ok={chain_ok}({chain_events}), dag_ok={dag_ok}({dag_nodes}), "
-            f"table_ok={table_ok}"
+            f"table_ok={table_ok}, multistep_ok={multistep_ok}, "
+            f"branch_ok={branch_ok}, branch_isolation_ok={branch_isolation_ok}"
         ),
     )
 
@@ -778,6 +989,7 @@ def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseR
         formula="~ arm",
         target_term="arm",
     )
+    _ = canonical_json_bytes(null_res)
     _validate_de_rows_integrity(null_res["rows"])
     null_p = [
         float(r["p_value"])
@@ -976,6 +1188,7 @@ def grade_real_public_scrna_e09_e10(
         min_cells_per_donor=30,
         compute_lodo=False,
     )
+    _ = canonical_json_bytes(null_res)
     if any(r["status"] == "estimated" for r in null_res["rows"]):
         _validate_de_rows_integrity(null_res["rows"])
     null_p = [
