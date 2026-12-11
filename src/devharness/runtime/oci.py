@@ -4,15 +4,21 @@ from __future__ import annotations
 
 import base64
 import binascii
+import ctypes
+import ctypes.util
 import errno
+import fcntl
 import gzip
+import hashlib
 import io
 import json
 import math
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -20,7 +26,7 @@ import uuid
 import zlib
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from devharness.custody.canonical import FrozenContract, NonemptyText, parse_strict_json
 from devharness.runtime.images import EngineKind, probe_engines
@@ -1457,3 +1463,172 @@ class OciEngine:
             )
         finally:
             self._remove_container(container_id)
+
+
+StageCopyMode = Literal["reflink_clonefile", "reflink_ficlone", "copy"]
+_FICLONE_IOCTL = 0x40049409
+_COPY_CHUNK_BYTES = 1024 * 1024
+_REFLINK_FALLBACK_ERRNOS: frozenset[int] = frozenset(
+    {
+        errno.EXDEV,
+        errno.ENOTSUP,
+        errno.EOPNOTSUPP,
+        errno.EINVAL,
+        errno.ENOSYS,
+        errno.EPERM,
+        errno.EACCES,
+    }
+)
+
+
+class _HashingWriter:
+    def __init__(self, stream: Any, digest: Any) -> None:
+        self._stream = stream
+        self._digest = digest
+
+    def write(self, data: bytes) -> int:
+        self._digest.update(data)
+        return int(self._stream.write(data))
+
+
+def _unlink_quiet(path: Path) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _verify_cloned_dst(
+    dst: Path, *, src_st: os.stat_result, expected_sha256: str, label: str
+) -> None:
+    try:
+        dst_fd = os.open(dst, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as exc:
+        _unlink_quiet(dst)
+        raise PermissionError(f"Cloned destination invalid: {label}") from exc
+    opened = False
+    try:
+        dst_st = os.fstat(dst_fd)
+        if not stat.S_ISREG(dst_st.st_mode):
+            raise PermissionError(f"Cloned destination must be a regular file: {label}")
+        if (dst_st.st_dev, dst_st.st_ino) == (src_st.st_dev, src_st.st_ino):
+            raise PermissionError(f"Cloned destination shares inode with source: {label}")
+        if dst_st.st_nlink != 1:
+            raise PermissionError(f"Cloned destination must not be hardlinked: {label}")
+        digest = hashlib.sha256()
+        with os.fdopen(dst_fd, "rb") as stream:
+            opened = True
+            while chunk := stream.read(_COPY_CHUNK_BYTES):
+                digest.update(chunk)
+            if digest.hexdigest() != expected_sha256:
+                raise PermissionError(f"Artifact custody digest mismatch: {label}")
+            os.fchmod(stream.fileno(), 0o444)
+    except Exception:
+        if not opened:
+            os.close(dst_fd)
+        _unlink_quiet(dst)
+        raise
+
+
+def _try_darwin_fclonefileat(src_fd: int, dst: Path) -> bool:
+    libc_path = ctypes.util.find_library("c")
+    libc = ctypes.CDLL(libc_path, use_errno=True)
+    fclonefileat = getattr(libc, "fclonefileat", None)
+    if fclonefileat is None:
+        return False
+    fclonefileat.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    fclonefileat.restype = ctypes.c_int
+    dst_dir_fd = os.open(dst.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        ctypes.set_errno(0)
+        rc = int(fclonefileat(src_fd, dst_dir_fd, os.fsencode(dst.name), 0))
+        err = ctypes.get_errno()
+    finally:
+        os.close(dst_dir_fd)
+    if rc == 0:
+        return True
+    if err == errno.EEXIST:
+        raise FileExistsError(errno.EEXIST, os.strerror(err), str(dst))
+    if err in _REFLINK_FALLBACK_ERRNOS:
+        _unlink_quiet(dst)
+        return False
+    _unlink_quiet(dst)
+    return False
+
+
+def _try_linux_ficlone(src_fd: int, dst: Path) -> bool:
+    dst_fd = os.open(
+        dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o444
+    )
+    try:
+        fcntl.ioctl(dst_fd, _FICLONE_IOCTL, src_fd)
+    except OSError as exc:
+        os.close(dst_fd)
+        _unlink_quiet(dst)
+        if exc.errno in _REFLINK_FALLBACK_ERRNOS:
+            return False
+        raise
+    os.close(dst_fd)
+    return True
+
+
+def _copy_verified_streaming(src_fd: int, dst: Path, *, expected_sha256: str, label: str) -> None:
+    with os.fdopen(src_fd, "rb") as src_stream:
+        src_stream.seek(0)
+        dst_fd = os.open(
+            dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o444
+        )
+        opened_dst = False
+        digest = hashlib.sha256()
+        try:
+            with os.fdopen(dst_fd, "wb") as dst_stream:
+                opened_dst = True
+                shutil.copyfileobj(
+                    src_stream, _HashingWriter(dst_stream, digest), _COPY_CHUNK_BYTES
+                )
+                dst_stream.flush()
+                if digest.hexdigest() != expected_sha256:
+                    raise PermissionError(f"Artifact custody digest mismatch: {label}")
+                os.fchmod(dst_stream.fileno(), 0o444)
+        except Exception:
+            if not opened_dst:
+                os.close(dst_fd)
+            _unlink_quiet(dst)
+            raise
+
+
+def stage_file_cow_verified(
+    src: Path,
+    dst: Path,
+    *,
+    expected_sha256: str,
+    label: str = "",
+    allow_reflink: bool = True,
+) -> StageCopyMode:
+    """Stage a regular file to 0o444 dst via CoW reflink (with copy fallback) and SHA-256 verify."""
+    tag = label or str(src)
+    try:
+        src_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PermissionError(f"Symlink artifact source disallowed: {tag}") from exc
+        raise
+    src_consumed = False
+    try:
+        src_st = os.fstat(src_fd)
+        if not stat.S_ISREG(src_st.st_mode):
+            raise PermissionError(f"Artifact source must be a regular file: {tag}")
+        if allow_reflink and sys.platform == "darwin":
+            if _try_darwin_fclonefileat(src_fd, dst):
+                _verify_cloned_dst(dst, src_st=src_st, expected_sha256=expected_sha256, label=tag)
+                return "reflink_clonefile"
+        elif allow_reflink and sys.platform.startswith("linux"):
+            if _try_linux_ficlone(src_fd, dst):
+                _verify_cloned_dst(dst, src_st=src_st, expected_sha256=expected_sha256, label=tag)
+                return "reflink_ficlone"
+        src_consumed = True
+        _copy_verified_streaming(src_fd, dst, expected_sha256=expected_sha256, label=tag)
+        return "copy"
+    finally:
+        if not src_consumed:
+            os.close(src_fd)

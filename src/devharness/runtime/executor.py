@@ -4,11 +4,9 @@ from __future__ import annotations
 
 import csv
 import hashlib
-import os
 import re
 import shutil
 import sqlite3
-import stat
 import tempfile
 import threading
 import uuid
@@ -37,6 +35,12 @@ from devharness.custody.canonical import (
 )
 from devharness.custody.dag import ExecutionDAG, StagedDagRecord
 from devharness.custody.epistemic import add_dependency_edge
+from devharness.custody.failure_memory import (
+    FailureLoopCheckResult,
+    classify_failure,
+    compute_failure_fingerprint,
+    match_deterministic_failure_loop,
+)
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import WorkspacePolicy
 from devharness.custody.trust import (
@@ -44,8 +48,20 @@ from devharness.custody.trust import (
     load_trust_store,
     public_key_fingerprint,
 )
+from devharness.runtime.cache import (
+    InputFingerprintResolution,
+    compute_tier1_cache_key,
+    has_explicit_stochastic_seed,
+    lookup_cached_run,
+    resolve_execution_inputs,
+)
 from devharness.runtime.images import load_images_lock
-from devharness.runtime.oci import OciEngine, OciExecutionSpec, OciIsolationError
+from devharness.runtime.oci import (
+    OciEngine,
+    OciExecutionSpec,
+    OciIsolationError,
+    stage_file_cow_verified,
+)
 
 Tier1Callable = Callable[..., dict[str, Any]]
 _SAFE_ARTIFACT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -258,6 +274,23 @@ class ExecutionRequest(FrozenContract):
     input_artifact_ids: tuple[str, ...] = ()
     inline_code: str | None = None
     language: Literal["python", "r"] = "python"
+    use_cache: bool = False
+    force_retry_reason: str | None = None
+
+
+def _canonical_plan_body(request: ExecutionRequest, *, plan_id: str) -> dict[str, Any]:
+    """Serialize frozen/auto plan body excluding runtime-only cache/retry controls."""
+    body = request.model_dump(mode="json", exclude={"use_cache", "force_retry_reason"})
+    body["plan_id"] = plan_id
+    return body
+
+
+def _clean_retry_reason(reason: str | None) -> str | None:
+    if isinstance(reason, str):
+        stripped = reason.strip()
+        if stripped:
+            return stripped
+    return None
 
 
 class ExecutionResult(FrozenContract):
@@ -274,6 +307,8 @@ class ExecutionResult(FrozenContract):
     dag_node_sha256: Digest
     payload: dict[str, Any] = {}
     error: str | None = None
+    cache_hit: bool = False
+    cache_source_run_id: str | None = None
 
 
 class RuntimeExecutor:
@@ -520,6 +555,7 @@ class RuntimeExecutor:
         parent_run_id: str | None,
         input_aids: tuple[str, ...],
         branch_id: str | None,
+        extra_parent_nodes: tuple[str, ...] = (),
     ) -> tuple[str, ...]:
         visible_runs = (
             self.ledger.branch_visible_run_ids(session_id, branch_id, conn=conn)
@@ -548,18 +584,25 @@ class RuntimeExecutor:
                 if visible_runs is not None and rid not in visible_runs:
                     continue
                 target_run_ids.append(rid)
-        if not target_run_ids:
-            return ()
-        run_to_dag = self._build_run_to_dag_map(conn, session_id)
         parents: list[str] = []
-        for rid in target_run_ids:
-            node = run_to_dag.get(rid)
+        if target_run_ids:
+            run_to_dag = self._build_run_to_dag_map(conn, session_id)
+            for rid in target_run_ids:
+                node = run_to_dag.get(rid)
+                if (
+                    node is not None
+                    and node not in parents
+                    and (self.dag.nodes_dir / f"{node}.json").exists()
+                ):
+                    parents.append(node)
+        for extra_node in extra_parent_nodes:
             if (
-                node is not None
-                and node not in parents
-                and (self.dag.nodes_dir / f"{node}.json").exists()
+                extra_node
+                and DIGEST_RE.fullmatch(extra_node)
+                and extra_node not in parents
+                and (self.dag.nodes_dir / f"{extra_node}.json").exists()
             ):
-                parents.append(node)
+                parents.append(extra_node)
         return tuple(parents)
 
     def _resolve_parent_dag_nodes(
@@ -569,6 +612,7 @@ class RuntimeExecutor:
         parent_run_id: str | None,
         input_aids: tuple[str, ...],
         branch_id: str | None = None,
+        extra_parent_nodes: tuple[str, ...] = (),
         conn: sqlite3.Connection | None = None,
     ) -> tuple[str, ...]:
         if conn is not None:
@@ -578,6 +622,7 @@ class RuntimeExecutor:
                 parent_run_id=parent_run_id,
                 input_aids=input_aids,
                 branch_id=branch_id,
+                extra_parent_nodes=extra_parent_nodes,
             )
         with self.ledger.transaction() as tx_conn:
             return self._resolve_parent_dag_nodes_in_conn(
@@ -586,6 +631,7 @@ class RuntimeExecutor:
                 parent_run_id=parent_run_id,
                 input_aids=input_aids,
                 branch_id=branch_id,
+                extra_parent_nodes=extra_parent_nodes,
             )
 
     def _build_receipt_body(
@@ -601,6 +647,16 @@ class RuntimeExecutor:
         error: str | None,
         all_input_aids: tuple[str, ...],
         now: str,
+        cache_hit: bool = False,
+        cache_source_run_id: str | None = None,
+        cache_key_sha256: str | None = None,
+        execution_fingerprint: str | None = None,
+        failure_class: str | None = None,
+        defect_code: str | None = None,
+        timed_out: bool | None = None,
+        returncode: int | None = None,
+        force_retry_reason: str | None = None,
+        loop_blocked: bool = False,
     ) -> dict[str, Any]:
         bio_count = payload.get("biological_unit_count", payload.get("donor_count"))
         receipt_body: dict[str, Any] = {
@@ -684,7 +740,56 @@ class RuntimeExecutor:
                 receipt_body[sketch_key] = sorted({str(x) for x in raw_sketch if str(x)})
         if bio_count is not None:
             receipt_body["biological_unit_count"] = int(bio_count)
+        self._stamp_governance_receipt_fields(
+            receipt_body,
+            cache_hit=cache_hit,
+            cache_source_run_id=cache_source_run_id,
+            cache_key_sha256=cache_key_sha256,
+            execution_fingerprint=execution_fingerprint,
+            failure_class=failure_class,
+            defect_code=defect_code,
+            timed_out=timed_out,
+            returncode=returncode,
+            force_retry_reason=force_retry_reason,
+            loop_blocked=loop_blocked,
+        )
         return receipt_body
+
+    @staticmethod
+    def _stamp_governance_receipt_fields(
+        receipt_body: dict[str, Any],
+        *,
+        cache_hit: bool,
+        cache_source_run_id: str | None,
+        cache_key_sha256: str | None,
+        execution_fingerprint: str | None,
+        failure_class: str | None,
+        defect_code: str | None,
+        timed_out: bool | None,
+        returncode: int | None,
+        force_retry_reason: str | None,
+        loop_blocked: bool,
+    ) -> None:
+        if cache_hit:
+            receipt_body["cache_hit"] = True
+        if cache_source_run_id is not None:
+            receipt_body["cache_source_run_id"] = cache_source_run_id
+        if cache_key_sha256 is not None:
+            receipt_body["cache_key_sha256"] = cache_key_sha256
+        if execution_fingerprint is not None:
+            receipt_body["execution_fingerprint"] = execution_fingerprint
+        if failure_class is not None:
+            receipt_body["failure_class"] = failure_class
+        if defect_code is not None:
+            receipt_body["defect_code"] = defect_code
+        if timed_out is not None:
+            receipt_body["timed_out"] = bool(timed_out)
+        if returncode is not None:
+            receipt_body["returncode"] = int(returncode)
+        if force_retry_reason is not None:
+            receipt_body["force_retry_reason"] = force_retry_reason
+        if loop_blocked:
+            receipt_body["loop_blocked"] = True
 
     def _record_run_dependency_edges(
         self,
@@ -694,6 +799,8 @@ class RuntimeExecutor:
         run_id: str,
         all_input_aids: tuple[str, ...],
         all_output_aids: tuple[str, ...],
+        skip_output_artifact_edges: bool = False,
+        cache_source_run_id: str | None = None,
     ) -> None:
         for in_aid in all_input_aids:
             add_dependency_edge(
@@ -715,16 +822,28 @@ class RuntimeExecutor:
                 target_id=run_id,
                 edge_use="compute",
             )
-        for out_aid in all_output_aids:
-            add_dependency_edge(
-                conn,
-                session_id=request.session_id,
-                source_kind="run",
-                source_id=run_id,
-                target_kind="artifact",
-                target_id=out_aid,
-                edge_use="compute",
-            )
+        if skip_output_artifact_edges:
+            if cache_source_run_id and cache_source_run_id != request.parent_run_id:
+                add_dependency_edge(
+                    conn,
+                    session_id=request.session_id,
+                    source_kind="run",
+                    source_id=cache_source_run_id,
+                    target_kind="run",
+                    target_id=run_id,
+                    edge_use="compute",
+                )
+        else:
+            for out_aid in all_output_aids:
+                add_dependency_edge(
+                    conn,
+                    session_id=request.session_id,
+                    source_kind="run",
+                    source_id=run_id,
+                    target_kind="artifact",
+                    target_id=out_aid,
+                    edge_use="compute",
+                )
         if request.aim_id:
             add_dependency_edge(
                 conn,
@@ -750,6 +869,18 @@ class RuntimeExecutor:
         payload: dict[str, Any],
         error: str | None,
         auto_plan_body: dict[str, Any] | None = None,
+        cache_hit: bool = False,
+        cache_source_run_id: str | None = None,
+        cache_source_dag_node: str | None = None,
+        cache_key_sha256: str | None = None,
+        execution_fingerprint: str | None = None,
+        failure_class: str | None = None,
+        defect_code: str | None = None,
+        timed_out: bool | None = None,
+        returncode: int | None = None,
+        force_retry_reason: str | None = None,
+        loop_blocked: bool = False,
+        skip_output_artifact_edges: bool = False,
     ) -> ExecutionResult:
         now = utc_now_iso()
         all_input_aids = self._collect_run_input_artifact_ids(request, payload)
@@ -765,12 +896,23 @@ class RuntimeExecutor:
             error=error,
             all_input_aids=all_input_aids,
             now=now,
+            cache_hit=cache_hit,
+            cache_source_run_id=cache_source_run_id,
+            cache_key_sha256=cache_key_sha256,
+            execution_fingerprint=execution_fingerprint,
+            failure_class=failure_class,
+            defect_code=defect_code,
+            timed_out=timed_out,
+            returncode=returncode,
+            force_retry_reason=force_retry_reason,
+            loop_blocked=loop_blocked,
         )
         receipt_sha = sha256_json(receipt_body)
         ledger_status = "completed" if status == "completed" else "failed"
         if status == "cancelled":
             ledger_status = "cancelled"
         obj_digest = self.dag.store_bytes(canonical_json_bytes(payload))
+        extra_parents = (cache_source_dag_node,) if cache_source_dag_node else ()
         staged: StagedDagRecord | None = None
         try:
             with self.ledger.transaction() as conn:
@@ -779,6 +921,7 @@ class RuntimeExecutor:
                     parent_run_id=request.parent_run_id,
                     input_aids=all_input_aids,
                     branch_id=request.branch_id,
+                    extra_parent_nodes=extra_parents,
                     conn=conn,
                 )
                 existing_plan = conn.execute(
@@ -788,7 +931,7 @@ class RuntimeExecutor:
                     auto_body = (
                         dict(auto_plan_body)
                         if auto_plan_body is not None
-                        else {**request.model_dump(mode="json"), "plan_id": plan_id}
+                        else _canonical_plan_body(request, plan_id=plan_id)
                     )
                     conn.execute(
                         "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
@@ -872,6 +1015,12 @@ class RuntimeExecutor:
                     run_event_payload["parent_run_id"] = request.parent_run_id
                 if request.step_name:
                     run_event_payload["step_name"] = request.step_name
+                if cache_hit:
+                    run_event_payload["cache_hit"] = True
+                    if cache_source_run_id:
+                        run_event_payload["cache_source_run_id"] = cache_source_run_id
+                if loop_blocked:
+                    run_event_payload["loop_blocked"] = True
                 self.ledger.append_event(
                     conn,
                     session_id=request.session_id,
@@ -884,6 +1033,8 @@ class RuntimeExecutor:
                     run_id=run_id,
                     all_input_aids=all_input_aids,
                     all_output_aids=all_output_aids,
+                    skip_output_artifact_edges=skip_output_artifact_edges,
+                    cache_source_run_id=cache_source_run_id,
                 )
             dag_node_sha = staged.commit()
         except Exception:
@@ -901,12 +1052,16 @@ class RuntimeExecutor:
             dag_node_sha256=dag_node_sha,
             payload=payload,
             error=error,
+            cache_hit=cache_hit,
+            cache_source_run_id=cache_source_run_id,
         )
 
     def freeze_plan(self, request: ExecutionRequest) -> dict[str, Any]:
         """Freeze an immutable execution plan in SQLite + DAG prior to approval/fit."""
         if request.execution_lane != "tier1_curated":
             raise ValueError("freeze_plan requires execution_lane='tier1_curated'")
+        if request.use_cache and request.purpose == "confirmatory":
+            raise ValueError("use_cache=True is forbidden for confirmatory plans")
         if request.purpose == "confirmatory" and not request.aim_id:
             raise ValueError("Confirmatory plan freeze requires a non-null aim_id")
         spec = get_kernel(request.kernel_id)
@@ -917,8 +1072,7 @@ class RuntimeExecutor:
             operator_acknowledged_l1=request.operator_acknowledged_l1,
         )
         plan_id = request.plan_id or f"plan-{uuid.uuid4().hex[:16]}"
-        body = request.model_dump(mode="json")
-        body["plan_id"] = plan_id
+        body = _canonical_plan_body(request, plan_id=plan_id)
         plan_sha = sha256_json(body)
         now = utc_now_iso()
         staged: StagedDagRecord | None = None
@@ -1088,6 +1242,8 @@ class RuntimeExecutor:
             if not isinstance(parsed_plan, dict):
                 raise ValueError("Corrupt stored plan_json")
             stored_sha, frozen_params = self._verify_frozen_plan_fields(prow, parsed_plan, request)
+            if request.use_cache and str(prow["purpose"]) == "confirmatory":
+                raise PermissionError("use_cache=True is forbidden for confirmatory plans")
             if request.purpose == "confirmatory":
                 self._verify_frozen_plan_approvals(
                     conn, plan_id=request.plan_id, stored_sha=stored_sha
@@ -1150,10 +1306,184 @@ class RuntimeExecutor:
                         f"{branch_id!r} in session {session_id!r}"
                     )
 
+    def _check_failure_memory_guard(
+        self,
+        *,
+        request: ExecutionRequest,
+        input_res: InputFingerprintResolution,
+        inline_code_sha256: str | None = None,
+    ) -> tuple[str | None, FailureLoopCheckResult | None]:
+        if not input_res.resolved:
+            return None, None
+        exec_fp = compute_failure_fingerprint(
+            kernel_id=request.kernel_id,
+            canonical_parameters=input_res.canonical_parameters,
+            resolved_input_sha256s=input_res.resolved_input_sha256s,
+            execution_lane=request.execution_lane,
+            inline_code_sha256=inline_code_sha256,
+            language=request.language if request.execution_lane == "tier2_exploratory" else None,
+        )
+        loop_check = match_deterministic_failure_loop(
+            self.ledger,
+            session_id=request.session_id,
+            branch_id=request.branch_id,
+            kernel_id=request.kernel_id,
+            canonical_parameters=input_res.canonical_parameters,
+            resolved_input_sha256s=input_res.resolved_input_sha256s,
+            execution_lane=request.execution_lane,
+            inline_code_sha256=inline_code_sha256,
+            language=request.language if request.execution_lane == "tier2_exploratory" else None,
+            force_retry_reason=_clean_retry_reason(request.force_retry_reason),
+        )
+        return exec_fp, loop_check
+
+    def _record_loop_blocked_run(
+        self,
+        *,
+        request: ExecutionRequest,
+        run_id: str,
+        plan_id: str,
+        plan_sha256: str,
+        calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"],
+        exec_fp: str,
+        loop_check: FailureLoopCheckResult,
+        auto_plan_body: dict[str, Any] | None,
+    ) -> ExecutionResult:
+        payload: dict[str, Any] = {
+            "kernel_id": request.kernel_id,
+            "blocked_by_failure_memory": True,
+            "error_code": "DETERMINISTIC_FAILURE_LOOP_BLOCKED",
+            "execution_fingerprint": exec_fp,
+            "decision": loop_check.decision,
+            "prior_match_count": loop_check.prior_match_count,
+            "same_branch_match_count": loop_check.same_branch_match_count,
+            "cross_branch_match_count": loop_check.cross_branch_match_count,
+            "prior_run_ids": [m.run_id for m in loop_check.prior_matches],
+            "prior_branches": sorted({m.branch_id for m in loop_check.prior_matches}),
+            "override_hint": (
+                "Provide a non-empty force_retry_reason to override after fixing the cause."
+            ),
+        }
+        return self._record_run(
+            request=request,
+            run_id=run_id,
+            plan_id=plan_id,
+            plan_sha256=plan_sha256,
+            calibration_status=calibration_status,
+            status="failed",
+            backend="failure_memory_guard",
+            evidence_tier="none",
+            payload=payload,
+            error=loop_check.message,
+            auto_plan_body=auto_plan_body,
+            execution_fingerprint=exec_fp,
+            failure_class="deterministic",
+            defect_code="deterministic_failure_loop_blocked",
+            force_retry_reason=_clean_retry_reason(request.force_retry_reason),
+            loop_blocked=True,
+        )
+
+    def _try_tier1_cache_hit(
+        self,
+        *,
+        request: ExecutionRequest,
+        run_id: str,
+        plan_id: str,
+        plan_sha256: str,
+        exec_params: dict[str, Any],
+        cal_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"],
+        input_res: InputFingerprintResolution,
+        exec_fp: str | None,
+        auto_plan_body: dict[str, Any] | None,
+    ) -> tuple[str | None, ExecutionResult | None]:
+        if not input_res.resolved or not has_explicit_stochastic_seed(
+            request.kernel_id, exec_params
+        ):
+            return None, None
+        cache_key = compute_tier1_cache_key(
+            kernel_id=request.kernel_id,
+            design_regime=request.design_regime,
+            calibration_status=cal_status,
+            operator_acknowledged_l1=request.operator_acknowledged_l1,
+            canonical_parameters=input_res.canonical_parameters,
+            resolved_input_sha256s=input_res.resolved_input_sha256s,
+        )
+        if not request.use_cache or request.purpose == "confirmatory":
+            return cache_key, None
+        hit = lookup_cached_run(
+            workspace=self.workspace,
+            ledger=self.ledger,
+            dag=self.dag,
+            session_id=request.session_id,
+            branch_id=request.branch_id,
+            kernel_id=request.kernel_id,
+            cache_key_sha256=cache_key,
+        )
+        if hit is None:
+            return cache_key, None
+        res = self._record_run(
+            request=request,
+            run_id=run_id,
+            plan_id=plan_id,
+            plan_sha256=plan_sha256,
+            calibration_status=hit.calibration_status,
+            status="completed",
+            backend="tier1_cache",
+            evidence_tier="L1",
+            payload=hit.payload,
+            error=None,
+            auto_plan_body=auto_plan_body,
+            cache_hit=True,
+            cache_source_run_id=hit.source_run_id,
+            cache_source_dag_node=hit.source_dag_node_sha256,
+            cache_key_sha256=cache_key,
+            execution_fingerprint=exec_fp,
+            force_retry_reason=_clean_retry_reason(request.force_retry_reason),
+            skip_output_artifact_edges=True,
+        )
+        return cache_key, res
+
+    def _record_tier1_failure(
+        self,
+        *,
+        request: ExecutionRequest,
+        run_id: str,
+        plan_id: str,
+        plan_sha256: str,
+        calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"],
+        status: Literal["failed", "abstained"],
+        payload: dict[str, Any],
+        error: str,
+        auto_plan_body: dict[str, Any] | None,
+        exec_fp: str | None,
+        cache_key: str | None,
+    ) -> ExecutionResult:
+        cls_res = classify_failure(status=status, backend="tier1_python", error=error)
+        return self._record_run(
+            request=request,
+            run_id=run_id,
+            plan_id=plan_id,
+            plan_sha256=plan_sha256,
+            calibration_status=calibration_status,
+            status=status,
+            backend="tier1_python",
+            evidence_tier="none",
+            payload=payload,
+            error=error,
+            auto_plan_body=auto_plan_body,
+            cache_key_sha256=cache_key,
+            execution_fingerprint=exec_fp,
+            failure_class=cls_res.failure_class,
+            defect_code=cls_res.suggested_defect_code,
+            force_retry_reason=_clean_retry_reason(request.force_retry_reason),
+        )
+
     def execute_tier1(self, request: ExecutionRequest) -> ExecutionResult:
         """Execute a Tier 1 curated kernel and record receipt + DAG regardless of outcome."""
         if request.execution_lane != "tier1_curated":
             raise ValueError("execute_tier1 requires execution_lane='tier1_curated'")
+        if request.use_cache and request.purpose == "confirmatory":
+            raise PermissionError("use_cache=True is forbidden for confirmatory execution")
         self._validate_branch_execution_inputs(request, check_aim=(request.plan_id is None))
         spec = get_kernel(request.kernel_id)
         run_id = f"run-{uuid.uuid4().hex[:16]}"
@@ -1171,7 +1501,6 @@ class RuntimeExecutor:
                     else "uncalibrated_L1"
                 )
             )
-            # Re-validate frozen plan parameters on the current branch state too
             if exec_params:
                 frozen_exec_req = request.model_copy(update={"parameters": exec_params})
                 self._validate_branch_execution_inputs(frozen_exec_req, check_aim=False)
@@ -1187,26 +1516,67 @@ class RuntimeExecutor:
                 operator_acknowledged_l1=request.operator_acknowledged_l1,
             )
             plan_id = f"plan-{uuid.uuid4().hex[:16]}"
-            plan_body = request.model_dump(mode="json")
-            plan_body["plan_id"] = plan_id
+            plan_body = _canonical_plan_body(request, plan_id=plan_id)
             plan_sha = sha256_json(plan_body)
             auto_plan_body = plan_body
             exec_params = dict(request.parameters)
 
+        input_res = resolve_execution_inputs(
+            workspace=self.workspace,
+            ledger=self.ledger,
+            session_id=request.session_id,
+            branch_id=request.branch_id,
+            execution_lane="tier1_curated",
+            kernel_id=spec.kernel_id,
+            parameters=exec_params,
+            input_artifact_ids=request.input_artifact_ids,
+        )
+        exec_fp, loop_check = self._check_failure_memory_guard(request=request, input_res=input_res)
+        is_frozen_confirmatory = request.plan_id is not None and request.purpose == "confirmatory"
+        if (
+            not is_frozen_confirmatory
+            and loop_check is not None
+            and loop_check.blocked
+            and exec_fp is not None
+        ):
+            return self._record_loop_blocked_run(
+                request=request,
+                run_id=run_id,
+                plan_id=plan_id,
+                plan_sha256=plan_sha,
+                calibration_status=cal_status,
+                exec_fp=exec_fp,
+                loop_check=loop_check,
+                auto_plan_body=auto_plan_body,
+            )
+        cache_key, cached_res = self._try_tier1_cache_hit(
+            request=request,
+            run_id=run_id,
+            plan_id=plan_id,
+            plan_sha256=plan_sha,
+            exec_params=exec_params,
+            cal_status=cal_status,
+            input_res=input_res,
+            exec_fp=exec_fp,
+            auto_plan_body=auto_plan_body,
+        )
+        if cached_res is not None:
+            return cached_res
+
         handler = self._tier1_handlers.get(spec.kernel_id)
         if handler is None:
-            return self._record_run(
+            return self._record_tier1_failure(
                 request=request,
                 run_id=run_id,
                 plan_id=plan_id,
                 plan_sha256=plan_sha,
                 calibration_status=cal_status,
                 status="failed",
-                backend="tier1_python",
-                evidence_tier="none",
                 payload={"kernel_id": spec.kernel_id},
                 error=f"No execution handler bound for kernel {spec.kernel_id!r}",
                 auto_plan_body=auto_plan_body,
+                exec_fp=exec_fp,
+                cache_key=cache_key,
             )
 
         token = _CURRENT_SESSION_ID.set(request.session_id)
@@ -1215,18 +1585,18 @@ class RuntimeExecutor:
             self._validate_kernel_parameters(spec.kernel_id, exec_params)
             output = handler(**exec_params)
         except Exception as exc:
-            return self._record_run(
+            return self._record_tier1_failure(
                 request=request,
                 run_id=run_id,
                 plan_id=plan_id,
                 plan_sha256=plan_sha,
                 calibration_status=cal_status,
                 status="failed",
-                backend="tier1_python",
-                evidence_tier="none",
                 payload={"kernel_id": spec.kernel_id},
                 error=f"{type(exc).__name__}: {exc}",
                 auto_plan_body=auto_plan_body,
+                exec_fp=exec_fp,
+                cache_key=cache_key,
             )
         finally:
             _CURRENT_BRANCH_ID.reset(branch_token)
@@ -1245,21 +1615,21 @@ class RuntimeExecutor:
                 request.operator_acknowledged_l1 or cal_status == "operator_acknowledged_L1"
             )
             if request.purpose == "confirmatory" and not effective_ack_l1:
-                return self._record_run(
+                return self._record_tier1_failure(
                     request=request,
                     run_id=run_id,
                     plan_id=plan_id,
                     plan_sha256=plan_sha,
                     calibration_status="uncalibrated_L1",
                     status="abstained",
-                    backend="tier1_python",
-                    evidence_tier="none",
                     payload=output,
                     error=(
                         "bulk_de confirmatory calibrated_L2 requires COUNT-1 verified "
                         "raw_integer_counts with negative_binomial_irls_lrt"
                     ),
                     auto_plan_body=auto_plan_body,
+                    exec_fp=exec_fp,
+                    cache_key=cache_key,
                 )
             cal_status = "operator_acknowledged_L1" if effective_ack_l1 else "uncalibrated_L1"
 
@@ -1278,6 +1648,9 @@ class RuntimeExecutor:
             payload=output,
             error=None,
             auto_plan_body=auto_plan_body,
+            cache_key_sha256=cache_key,
+            execution_fingerprint=exec_fp,
+            force_retry_reason=_clean_retry_reason(request.force_retry_reason),
         )
 
     def _check_no_symlinks_under(self, base: Path, parts: tuple[str, ...], aid: str) -> None:
@@ -1366,41 +1739,7 @@ class RuntimeExecutor:
 
     @staticmethod
     def _copy_verified_staged_file(src: Path, dst: Path, *, expected_sha256: str, aid: str) -> None:
-        src_fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-        opened_src = False
-        try:
-            st = os.fstat(src_fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise PermissionError(f"Artifact source must be a regular file: {aid}")
-            with os.fdopen(src_fd, "rb") as src_stream:
-                opened_src = True
-                dst_fd = os.open(
-                    dst,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                    0o444,
-                )
-                opened_dst = False
-                digest = hashlib.sha256()
-                try:
-                    with os.fdopen(dst_fd, "wb") as dst_stream:
-                        opened_dst = True
-                        while chunk := src_stream.read(1024 * 1024):
-                            digest.update(chunk)
-                            dst_stream.write(chunk)
-                    if digest.hexdigest() != expected_sha256:
-                        raise PermissionError(f"Artifact custody digest mismatch: {aid}")
-                except Exception:
-                    if not opened_dst:
-                        os.close(dst_fd)
-                    try:
-                        os.unlink(dst)
-                    except OSError:
-                        pass
-                    raise
-        finally:
-            if not opened_src:
-                os.close(src_fd)
-        os.chmod(dst, 0o444)
+        stage_file_cow_verified(src, dst, expected_sha256=expected_sha256, label=aid)
 
     def _stage_oci_inputs(
         self,
@@ -1628,6 +1967,55 @@ class RuntimeExecutor:
             )
         return out_records
 
+    def _record_tier2_outcome(
+        self,
+        *,
+        request: ExecutionRequest,
+        run_id: str,
+        plan_id: str,
+        plan_sha256: str,
+        calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"],
+        status: Literal["completed", "failed", "abstained", "cancelled"],
+        backend: str,
+        payload: dict[str, Any],
+        error: str | None,
+        auto_plan_body: dict[str, Any],
+        exec_fp: str | None,
+        timed_out: bool = False,
+        returncode: int | None = None,
+    ) -> ExecutionResult:
+        failure_class: str | None = None
+        defect_code: str | None = None
+        if status != "completed":
+            cls_res = classify_failure(
+                status=status,
+                backend=backend,
+                error=error,
+                timed_out=timed_out,
+                returncode=returncode,
+            )
+            failure_class = cls_res.failure_class
+            defect_code = cls_res.suggested_defect_code
+        return self._record_run(
+            request=request,
+            run_id=run_id,
+            plan_id=plan_id,
+            plan_sha256=plan_sha256,
+            calibration_status=calibration_status,
+            status=status,
+            backend=backend,
+            evidence_tier="L1" if status == "completed" else "none",
+            payload=payload,
+            error=error,
+            auto_plan_body=auto_plan_body,
+            execution_fingerprint=exec_fp,
+            failure_class=failure_class,
+            defect_code=defect_code,
+            timed_out=timed_out,
+            returncode=returncode,
+            force_retry_reason=_clean_retry_reason(request.force_retry_reason),
+        )
+
     def execute_tier2_oci(
         self,
         request: ExecutionRequest,
@@ -1649,16 +2037,38 @@ class RuntimeExecutor:
         run_id = f"run-{uuid.uuid4().hex[:16]}"
         plan_id = f"plan-{uuid.uuid4().hex[:16]}"
         code_sha = hashlib.sha256(request.inline_code.encode("utf-8")).hexdigest()
-        plan_body = request.model_dump(mode="json")
-        plan_body["plan_id"] = plan_id
+        plan_body = _canonical_plan_body(request, plan_id=plan_id)
         plan_body["code_sha256"] = code_sha
         plan_sha = sha256_json(plan_body)
         cal_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"] = (
             "operator_acknowledged_L1" if request.operator_acknowledged_l1 else "uncalibrated_L1"
         )
 
+        input_res = resolve_execution_inputs(
+            workspace=self.workspace,
+            ledger=self.ledger,
+            session_id=request.session_id,
+            branch_id=request.branch_id,
+            execution_lane="tier2_exploratory",
+            kernel_id=request.kernel_id,
+            parameters=request.parameters,
+            input_artifact_ids=request.input_artifact_ids,
+        )
+        exec_fp: str | None = (
+            compute_failure_fingerprint(
+                kernel_id=request.kernel_id,
+                canonical_parameters=input_res.canonical_parameters,
+                resolved_input_sha256s=input_res.resolved_input_sha256s,
+                execution_lane="tier2_exploratory",
+                inline_code_sha256=code_sha,
+                language=request.language,
+            )
+            if input_res.resolved
+            else None
+        )
+
         if cancel_event is not None and cancel_event.is_set():
-            return self._record_run(
+            return self._record_tier2_outcome(
                 request=request,
                 run_id=run_id,
                 plan_id=plan_id,
@@ -1666,14 +2076,29 @@ class RuntimeExecutor:
                 calibration_status=cal_status,
                 status="cancelled",
                 backend="oci_cancelled",
-                evidence_tier="none",
                 payload={"code_sha256": code_sha},
                 error="Job cancelled",
+                auto_plan_body=plan_body,
+                exec_fp=exec_fp,
+            )
+
+        _, loop_check = self._check_failure_memory_guard(
+            request=request, input_res=input_res, inline_code_sha256=code_sha
+        )
+        if loop_check is not None and loop_check.blocked and exec_fp is not None:
+            return self._record_loop_blocked_run(
+                request=request,
+                run_id=run_id,
+                plan_id=plan_id,
+                plan_sha256=plan_sha,
+                calibration_status=cal_status,
+                exec_fp=exec_fp,
+                loop_check=loop_check,
                 auto_plan_body=plan_body,
             )
 
         if request.language == "r":
-            return self._record_run(
+            return self._record_tier2_outcome(
                 request=request,
                 run_id=run_id,
                 plan_id=plan_id,
@@ -1681,19 +2106,19 @@ class RuntimeExecutor:
                 calibration_status=cal_status,
                 status="failed",
                 backend="oci_r_unsupported",
-                evidence_tier="none",
                 payload={"code_sha256": code_sha, "language": "r"},
                 error=(
                     "R exploratory container image is disabled until a reproducible "
                     "hash-pinned Bioconductor lockfile is locked"
                 ),
                 auto_plan_body=plan_body,
+                exec_fp=exec_fp,
             )
 
         try:
             engine = self._oci_engine_factory()
         except OciIsolationError as exc:
-            return self._record_run(
+            return self._record_tier2_outcome(
                 request=request,
                 run_id=run_id,
                 plan_id=plan_id,
@@ -1701,10 +2126,10 @@ class RuntimeExecutor:
                 calibration_status=cal_status,
                 status="failed",
                 backend="oci_unavailable",
-                evidence_tier="none",
                 payload={"code_sha256": code_sha, "language": request.language},
                 error=str(exc),
                 auto_plan_body=plan_body,
+                exec_fp=exec_fp,
             )
 
         images_lock = load_images_lock()
@@ -1724,7 +2149,7 @@ class RuntimeExecutor:
                     branch_id=request.branch_id,
                 )
             except Exception as exc:
-                return self._record_run(
+                return self._record_tier2_outcome(
                     request=request,
                     run_id=run_id,
                     plan_id=plan_id,
@@ -1732,10 +2157,10 @@ class RuntimeExecutor:
                     calibration_status=cal_status,
                     status="failed",
                     backend=f"oci:{engine.engine}",
-                    evidence_tier="none",
                     payload={"code_sha256": code_sha},
                     error=f"{type(exc).__name__}: {exc}",
                     auto_plan_body=plan_body,
+                    exec_fp=exec_fp,
                 )
             script_file = in_path / f"exploratory.{ext}"
             script_file.write_text(request.inline_code, encoding="utf-8")
@@ -1769,7 +2194,7 @@ class RuntimeExecutor:
                 )
             except Exception as exc:
                 is_cancelled = cancel_event is not None and cancel_event.is_set()
-                return self._record_run(
+                return self._record_tier2_outcome(
                     request=request,
                     run_id=run_id,
                     plan_id=plan_id,
@@ -1777,14 +2202,14 @@ class RuntimeExecutor:
                     calibration_status=cal_status,
                     status="cancelled" if is_cancelled else "failed",
                     backend=f"oci:{engine.engine}",
-                    evidence_tier="none",
                     payload={"code_sha256": code_sha, "staged_inputs": staged_files},
                     error="Job cancelled" if is_cancelled else str(exc),
                     auto_plan_body=plan_body,
+                    exec_fp=exec_fp,
                 )
 
         if is_cancelled:
-            return self._record_run(
+            return self._record_tier2_outcome(
                 request=request,
                 run_id=run_id,
                 plan_id=plan_id,
@@ -1792,7 +2217,6 @@ class RuntimeExecutor:
                 calibration_status=cal_status,
                 status="cancelled",
                 backend=f"oci:{engine.engine}",
-                evidence_tier="none",
                 payload={
                     "container_id": oci_res.container_id,
                     "returncode": oci_res.returncode,
@@ -1805,10 +2229,13 @@ class RuntimeExecutor:
                 },
                 error=oci_res.stderr or "Job cancelled",
                 auto_plan_body=plan_body,
+                exec_fp=exec_fp,
+                timed_out=oci_res.timed_out,
+                returncode=oci_res.returncode,
             )
 
         ok = oci_res.returncode == 0 and not oci_res.timed_out
-        return self._record_run(
+        return self._record_tier2_outcome(
             request=request,
             run_id=run_id,
             plan_id=plan_id,
@@ -1816,7 +2243,6 @@ class RuntimeExecutor:
             calibration_status=cal_status,
             status="completed" if ok else "failed",
             backend=f"oci:{engine.engine}",
-            evidence_tier="L1" if ok else "none",
             payload={
                 "container_id": oci_res.container_id,
                 "returncode": oci_res.returncode,
@@ -1829,4 +2255,7 @@ class RuntimeExecutor:
             },
             error=None if ok else (oci_res.stderr or f"Exit code {oci_res.returncode}"),
             auto_plan_body=plan_body,
+            exec_fp=exec_fp,
+            timed_out=oci_res.timed_out,
+            returncode=oci_res.returncode,
         )
