@@ -1204,3 +1204,153 @@ def test_stage2_p1_and_p2_kernel_viz_snapshot_regressions() -> None:
         assert core_mod in snap["files"]
     assert "calibration.py" not in snap["files"]
     assert snap["file_count"] >= 19
+
+
+def test_viz_security_html_rejection_benign_titles_sort_as_is_and_forest_fields() -> None:
+    from devharness.bio.viz.plotly_builder import (
+        build_plotly_figure,
+        synthesize_plotly_from_table,
+        validate_plotly_figure,
+    )
+
+    # 1) Benign scientific titles containing 'data:', 'donor=', 'monocyte=' MUST succeed
+    df_syn = pd.DataFrame({"gene": ["TP53", "BRCA1"], "val": [1.0, 2.0]})
+    for title in (
+        "Expression data: 12 donors",
+        "Cell state: monocyte=high",
+        "Cohort comparison: donor=D1",
+    ):
+        fig = synthesize_plotly_from_table(df_syn, title=title)
+        assert title in fig["layout"]["title"]["text"]
+
+    # 2) Disallowed HTML tags & unsafe URIs MUST be rejected across all string fields
+    for bad_fig in (
+        {
+            "data": [{"type": "scatter", "x": [1], "y": [2]}],
+            "layout": {"title": {"text": "<script>alert(1)</script>"}},
+        },
+        {"data": [{"type": "scatter", "x": ["<img src=x>"], "y": [1.0]}], "layout": {}},
+        {
+            "data": [
+                {
+                    "type": "scatter",
+                    "x": [1],
+                    "y": [2],
+                    "text": ["<a href='https://evil.test'>click</a>"],
+                }
+            ],
+            "layout": {},
+        },
+        {
+            "data": [{"type": "scatter", "x": [1], "y": [2], "name": "<svg onload=alert(1)>"}],
+            "layout": {},
+        },
+        {
+            "data": [{"type": "scatter", "x": [1], "y": [2], "text": ["javascript:alert(1)"]}],
+            "layout": {},
+        },
+        {
+            "data": [
+                {
+                    "type": "scatter",
+                    "x": [1],
+                    "y": [2],
+                    "text": ["data:text/html,<script>1</script>"],
+                }
+            ],
+            "layout": {},
+        },
+    ):
+        with pytest.raises(ValueError, match="HTML|unsafe"):
+            validate_plotly_figure(bad_fig)
+
+    # Benign comparison symbols in labels remain permitted
+    ok_cmp = validate_plotly_figure(
+        {
+            "data": [{"type": "scatter", "x": ["E9->E11"], "y": [1.0], "name": "Up (q <= 0.05)"}],
+            "layout": {"title": {"text": "FDR < 0.05 check"}},
+        }
+    )
+    assert ok_cmp["data"][0]["name"] == "Up (q <= 0.05)"
+
+    # 3) build_plotly_figure escapes categorical HTML labels in hover/axis fields cleanly
+    hdr = EpistemicPlotHeader(
+        evidence_level="L1",
+        epistemic_status="exploratory",
+        biological_unit_count=2,
+        observation_count=2,
+        tested_universe_size=2,
+    )
+    df_xss_cat = pd.DataFrame({"stage": ["<img src=x>", "B"], "val": [1.0, 2.0]})
+    spec_bar = PlotSpecV2(
+        plot_id="plt-bar-esc",
+        chart_type="bar",
+        title="Escaped Cat",
+        data_artifact_sha256="0" * 64,
+        x_field="stage",
+        y_field="val",
+        epistemic_header=hdr,
+    )
+    fig_bar = build_plotly_figure(spec_bar, df_xss_cat)
+    assert "&lt;img src=x&gt;" in fig_bar["data"][0]["x"]
+
+    # 4) sort_x='as_is' preserves line x-order instead of natural sorting
+    df_line = pd.DataFrame({"stage": ["E10", "E2", "E1"], "val": [1.0, 2.0, 3.0]})
+    spec_line = PlotSpecV2(
+        plot_id="plt-line-asis",
+        chart_type="line",
+        title="Line as_is",
+        data_artifact_sha256="0" * 64,
+        x_field="stage",
+        y_field="val",
+        sort_x="as_is",
+        epistemic_header=hdr,
+    )
+    fig_line = build_plotly_figure(spec_line, df_line)
+    assert fig_line["data"][0]["x"] == ["E10", "E2", "E1"]
+    assert fig_line["layout"]["xaxis"]["categoryarray"] == ["E10", "E2", "E1"]
+
+    # 5) exporter._render_forest_ci honors error_low_field / error_high_field
+    df_forest = pd.DataFrame(
+        {
+            "feature_id": ["G1", "G2"],
+            "effect": [2.0, -1.5],
+            "lower": [1.0, -2.5],
+            "upper": [3.0, -0.5],
+        }
+    )
+    spec_f1 = PlotSpecV2(
+        plot_id="plt-forest-custom",
+        chart_type="forest_ci",
+        title="Forest Custom",
+        data_artifact_sha256="0" * 64,
+        x_field="effect",
+        y_field="feature_id",
+        error_low_field="lower",
+        error_high_field="upper",
+        epistemic_header=hdr,
+    )
+    spec_f2 = PlotSpecV2(
+        plot_id="plt-forest-custom",
+        chart_type="forest_ci",
+        title="Forest Custom",
+        data_artifact_sha256="0" * 64,
+        x_field="effect",
+        y_field="feature_id",
+        epistemic_header=hdr,
+    )
+    with tempfile.TemporaryDirectory(prefix="dh_forest_") as td:
+        tp = Path(td)
+        p1 = tp / "f1.svg"
+        p2 = tp / "f2.svg"
+        export_publication_figure(
+            spec_f1, output_path=p1, fmt="svg", data=df_forest, verify_data_sha256=False
+        )
+        export_publication_figure(
+            spec_f2,
+            output_path=p2,
+            fmt="svg",
+            data=df_forest.rename(columns={"lower": "ci_low", "upper": "ci_high"}),
+            verify_data_sha256=False,
+        )
+        assert p1.read_text(encoding="utf-8") == p2.read_text(encoding="utf-8")

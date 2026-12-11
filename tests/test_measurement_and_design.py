@@ -969,3 +969,78 @@ def test_stage2_p1_multiplicity_critic_measurement_and_design_regressions() -> N
     )
     assert ans_rep_ok["answerable"] is True
     assert ans_rep_ok["diagnostics"]["unit_residual_df"] == 6
+
+
+def test_probes_and_critic_edge_case_regressions() -> None:
+    import warnings
+
+    with warnings.catch_warnings(record=True) as rec:
+        warnings.simplefilter("always")
+        # 1) run_composition_probe: constant separated & identical arms (0 warnings)
+        comp_sep = run_composition_probe(
+            {
+                "ctrl": {"A": [0.0, 0.0, 0.0], "B": [1.0, 1.0, 1.0]},
+                "stim": {"A": [0.5, 0.5, 0.5], "B": [0.5, 0.5, 0.5]},
+            }
+        )
+        assert comp_sep["status"] == "failed"
+        assert comp_sep["min_p_value"] == 0.0
+
+        comp_eq = run_composition_probe(
+            {
+                "ctrl": {"A": [0.4, 0.4, 0.4], "B": [0.6, 0.6, 0.6]},
+                "stim": {"A": [0.4, 0.4, 0.4], "B": [0.6, 0.6, 0.6]},
+            }
+        )
+        assert comp_eq["status"] == "passed"
+        assert comp_eq["min_p_value"] == 1.0
+
+        # 2) run_depth_probe: non-finite -> inconclusive; constant finite -> passed, rho=0.0
+        prim_hit = [{"feature_id": "G1", "effect": 2.0, "q_value": 0.01}]
+        dp_nan = run_depth_probe(
+            prim_hit, [1000.0, float("nan"), 5000.0, 6000.0], ["ctrl", "ctrl", "stim", "stim"]
+        )
+        assert dp_nan["status"] == "inconclusive"
+
+        dp_const = run_depth_probe(
+            prim_hit, [2000.0, 2000.0, 2000.0, 2000.0], ["ctrl", "ctrl", "stim", "stim"]
+        )
+        assert dp_const["status"] == "passed" and dp_const["spearman_rho"] == 0.0
+
+        # 3) run_ambient_probe: empty primary -> inconclusive (no IndexError)
+        assert run_ambient_probe([], {})["status"] == "inconclusive"
+
+        assert not [w for w in rec if issubclass(w.category, RuntimeWarning)]
+
+    # Out-of-range proportions in composition probe rejected
+    with pytest.raises(ValueError, match="finite and in \\[0, 1\\]"):
+        run_composition_probe({"ctrl": {"A": [-0.1, 0.5]}, "stim": {"A": [0.5, 0.5]}})
+
+    # 4) critic.corroborate_external_cohort: extreme SE returns structured failure
+    prim_c = [
+        {
+            "feature_id": f"G{i}",
+            "status": "estimated",
+            "effect": 2.0 if i < 6 else 0.05,
+            "se": 1e-200 if i == 0 else 0.2,
+            "p_value": 0.001 if i < 6 else 0.7,
+            "q_value": 0.01 if i < 6 else 0.8,
+        }
+        for i in range(60)
+    ]
+    ext_c = [
+        {
+            "feature_id": f"G{i}",
+            "status": "estimated",
+            "effect": 1.8 if i < 6 else 0.02,
+            "se": 0.2,
+            "p_value": 0.002 if i < 6 else 0.7,
+            "q_value": 0.02 if i < 6 else 0.8,
+        }
+        for i in range(60)
+    ]
+    corrob_extreme = corroborate_external_cohort(
+        primary_rows=prim_c, external_rows=ext_c, claim_type="differential_expression"
+    )
+    assert corrob_extreme["corroborated"] is False
+    assert corrob_extreme["reason"] == "invalid_or_underflowing_se_in_meta_pooling"

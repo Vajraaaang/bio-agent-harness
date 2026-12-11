@@ -13,24 +13,24 @@ import pyarrow.ipc as pa_ipc
 import pyarrow.parquet as pq
 
 matplotlib.use("Agg")
-from matplotlib.figure import Figure  # noqa: E402
-from matplotlib.image import imread  # noqa: E402
-from matplotlib.transforms import Affine2D  # noqa: E402
+from matplotlib.figure import Figure
+from matplotlib.image import imread
+from matplotlib.transforms import Affine2D
 
-from devharness.bio.viz.palettes import (  # noqa: E402
+from devharness.bio.viz.palettes import (
     OKABE_ITO,
     diverging_bounds,
     matplotlib_colormap,
     resolve_continuous_palette,
 )
-from devharness.bio.viz.plot_spec import (  # noqa: E402
+from devharness.bio.viz.plot_spec import (
     KdeViolinProfile,
     PlotSpecV2,
     compute_kde_violin_profiles,
     natural_sort_key,
 )
-from devharness.bio.viz.plotly_builder import build_plotly_figure  # noqa: E402
-from devharness.custody.canonical import (  # noqa: E402
+from devharness.bio.viz.plotly_builder import build_plotly_figure
+from devharness.custody.canonical import (
     canonical_json_bytes,
     sha256_file,
     sha256_json,
@@ -575,9 +575,11 @@ def _render_forest_ci(fig: Figure, spec: PlotSpecV2, df: pd.DataFrame) -> None:
     est = pd.to_numeric(df[est_col], errors="coerce").to_numpy(dtype=float)
     labels = df[label_col].astype(str).tolist()
 
-    if "ci_low" in df.columns and "ci_high" in df.columns:
-        lo = pd.to_numeric(df["ci_low"], errors="coerce").to_numpy(dtype=float)
-        hi = pd.to_numeric(df["ci_high"], errors="coerce").to_numpy(dtype=float)
+    lo_col = spec.error_low_field or ("ci_low" if "ci_low" in df.columns else None)
+    hi_col = spec.error_high_field or ("ci_high" if "ci_high" in df.columns else None)
+    if lo_col and hi_col and lo_col in df.columns and hi_col in df.columns:
+        lo = pd.to_numeric(df[lo_col], errors="coerce").to_numpy(dtype=float)
+        hi = pd.to_numeric(df[hi_col], errors="coerce").to_numpy(dtype=float)
     elif "se" in df.columns:
         se = pd.to_numeric(df["se"], errors="coerce").to_numpy(dtype=float)
         lo = est - 1.96 * se

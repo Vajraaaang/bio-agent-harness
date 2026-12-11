@@ -490,7 +490,16 @@ def corroborate_external_cohort(
         se_p = _finite_float(prim[fid].get("se"))
         se_e = _finite_float(ext[fid].get("se"))
         if se_p is not None and se_e is not None and se_p > 0.0 and se_e > 0.0:
-            pooled = pool_effects([prim_eff[fid], ext_eff[fid]], [se_p, se_e])
+            try:
+                pooled = pool_effects([prim_eff[fid], ext_eff[fid]], [se_p, se_e])
+            except ValueError:
+                return {
+                    "corroborated": False,
+                    "mode": "positive_discovery_replication",
+                    "reason": "invalid_or_underflowing_se_in_meta_pooling",
+                    "shared_universe_size": len(shared_ids),
+                    "primary_hit_count": len(prim_hits),
+                }
             if pooled["p_value"] is not None and pooled["p_value"] <= fdr:
                 meta_supported += 1
 

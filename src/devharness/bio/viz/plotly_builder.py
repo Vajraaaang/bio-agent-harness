@@ -66,7 +66,14 @@ _ALLOWED_TRACE_TYPES: frozenset[str] = frozenset(
 )
 
 _SAFE_HOVER_TAG_RE = re.compile(r"</?(?:br\s*/?|extra|b|i|sup|sub)>", re.IGNORECASE)
-_UNSAFE_URI_RE = re.compile(r"(?:javascript|vbscript|data|blob)\s*:|on[a-z]+\s*=", re.IGNORECASE)
+_DISALLOWED_HTML_TAG_RE = re.compile(r"<(?:/\s*[a-zA-Z]|[a-zA-Z!?])|<!--")
+_UNSAFE_URI_RE = re.compile(
+    r"\b(?:javascript|vbscript)\s*:"
+    r"|\bdata\s*:(?:[a-z0-9.+-]+/[a-z0-9.+-]+|;base64|,)"
+    r"|\bblob\s*:\s*(?:https?://|null\b|/)"
+    r"|\bon[a-z]+\s*=",
+    re.IGNORECASE,
+)
 _STAGE_LIKE_RE = re.compile(r"^(?:e|d|day|week|wk|t|stage|p)[-_ ]?\d+(?:\.\d+)?$", re.IGNORECASE)
 
 _OKABE_DARK: tuple[str, ...] = (
@@ -509,7 +516,7 @@ def _build_scatter_or_embedding(
             xs = (
                 pd.to_numeric(sub_f[x_col], errors="coerce").astype(float).tolist()
                 if x_is_num
-                else sub_f[x_col].astype(str).tolist()
+                else [_esc(v, max_len=120) for v in sub_f[x_col].astype(str).tolist()]
             )
             ys = pd.to_numeric(sub_f[y_col], errors="coerce").astype(float).tolist()
             pal = resolve_continuous_palette(spec.palette, default="viridis")
@@ -542,7 +549,7 @@ def _build_scatter_or_embedding(
                 xs = (
                     pd.to_numeric(grp[x_col], errors="coerce").astype(float).tolist()
                     if x_is_num
-                    else grp[x_col].astype(str).tolist()
+                    else [_esc(v, max_len=120) for v in grp[x_col].astype(str).tolist()]
                 )
                 ys = pd.to_numeric(grp[y_col], errors="coerce").astype(float).tolist()
                 cd, extra_tpl = _extra_hover_rows(grp, spec.hover_fields)
@@ -569,7 +576,7 @@ def _build_scatter_or_embedding(
         xs = (
             pd.to_numeric(sub[x_col], errors="coerce").astype(float).tolist()
             if x_is_num
-            else sub[x_col].astype(str).tolist()
+            else [_esc(v, max_len=120) for v in sub[x_col].astype(str).tolist()]
         )
         ys = pd.to_numeric(sub[y_col], errors="coerce").astype(float).tolist()
         cd, extra_tpl = _extra_hover_rows(sub, spec.hover_fields)
@@ -596,7 +603,10 @@ def _build_scatter_or_embedding(
         y_title=y_label,
     )
     if not x_is_num:
-        cats_x = _ordered_categories(sub[x_col].astype(str).tolist(), sort_mode=spec.sort_x)
+        cats_x = [
+            _esc(c, max_len=120)
+            for c in _ordered_categories(sub[x_col].astype(str).tolist(), sort_mode=spec.sort_x)
+        ]
         layout["xaxis"].update(type="category", categoryorder="array", categoryarray=cats_x)
     if spec.chart_type in ("umap_scatter", "spatial_scatter"):
         layout["yaxis"].update(scaleanchor="x", scaleratio=1)
@@ -649,10 +659,11 @@ def _build_line(
         and label_col is not None
         and len(num_cols) >= 2
     ):
-        x_cats = _ordered_categories(num_cols, sort_mode=spec.sort_x)
+        x_cats_raw = _ordered_categories(num_cols, sort_mode=spec.sort_x)
+        x_cats = [_esc(c, max_len=120) for c in x_cats_raw]
         for idx, (_, row) in enumerate(df.iterrows()):
             sname = str(row[label_col])
-            ys = [_finite_float_or_none(row[c]) for c in x_cats]
+            ys = [_finite_float_or_none(row[c]) for c in x_cats_raw]
             traces.append(
                 {
                     "type": "scatter",
@@ -701,21 +712,24 @@ def _build_line(
         x_order = (
             None
             if x_is_num
-            else _ordered_categories(df[x_col].astype(str).tolist(), sort_mode=spec.sort_x)
+            else [
+                _esc(c, max_len=120)
+                for c in _ordered_categories(df[x_col].astype(str).tolist(), sort_mode=spec.sort_x)
+            ]
         )
         for idx, gname in enumerate(groups):
             sub = df.loc[df[grp_col].astype(str) == gname].copy()
             if x_is_num:
                 sub = sub.sort_values(by=x_col)
-            else:
+            elif spec.sort_x != "as_is":
                 sub = sub.iloc[
                     sorted(range(len(sub)), key=lambda i: natural_sort_key(sub[x_col].iloc[i]))
                 ]
-            xs = (
-                [_finite_float_or_none(v) for v in sub[x_col].tolist()]
-                if x_is_num
-                else sub[x_col].astype(str).tolist()
-            )
+            xs: list[float | None] | list[str]
+            if x_is_num:
+                xs = [_finite_float_or_none(v) for v in sub[x_col].tolist()]
+            else:
+                xs = [_esc(v, max_len=120) for v in sub[x_col].astype(str).tolist()]
             ys = [_finite_float_or_none(v) for v in sub[y_col].tolist()]
             cd, extra_tpl = _extra_hover_rows(sub, spec.hover_fields)
             tr: dict[str, Any] = {
@@ -744,22 +758,26 @@ def _build_line(
             sub = sub.sort_values(by=x_col)
             x_order = None
         else:
-            x_order = _ordered_categories(sub[x_col].astype(str).tolist(), sort_mode=spec.sort_x)
-            sub = sub.iloc[
-                sorted(range(len(sub)), key=lambda i: natural_sort_key(sub[x_col].iloc[i]))
+            x_order = [
+                _esc(c, max_len=120)
+                for c in _ordered_categories(sub[x_col].astype(str).tolist(), sort_mode=spec.sort_x)
             ]
-        xs = (
-            [_finite_float_or_none(v) for v in sub[x_col].tolist()]
-            if x_is_num
-            else sub[x_col].astype(str).tolist()
-        )
+            if spec.sort_x != "as_is":
+                sub = sub.iloc[
+                    sorted(range(len(sub)), key=lambda i: natural_sort_key(sub[x_col].iloc[i]))
+                ]
+        xs_single: list[float | None] | list[str]
+        if x_is_num:
+            xs_single = [_finite_float_or_none(v) for v in sub[x_col].tolist()]
+        else:
+            xs_single = [_esc(v, max_len=120) for v in sub[x_col].astype(str).tolist()]
         ys = [_finite_float_or_none(v) for v in sub[y_col].tolist()]
         traces.append(
             {
                 "type": "scatter",
                 "mode": "lines+markers",
                 "name": _esc(y_label, max_len=64),
-                "x": xs,
+                "x": xs_single,
                 "y": ys,
                 "line": {"color": palette[0], "width": 2.6},
                 "marker": {"color": palette[0], "size": 8},
@@ -795,7 +813,7 @@ def _build_bar_or_grouped(
         and label_col is not None
         and len(num_cols) >= 2
     ):
-        cats = df[label_col].astype(str).tolist()
+        cats = [_esc(v, max_len=120) for v in df[label_col].astype(str).tolist()]
         for idx, col in enumerate(num_cols):
             vals = [_finite_float_or_none(v) for v in df[col].tolist()]
             traces.append(
@@ -844,7 +862,10 @@ def _build_bar_or_grouped(
     grp_col = spec.group_field or spec.color_field
     x_label = spec.x_label or _humanize_col(x_col)
     y_label = spec.y_label or _humanize_col(y_col)
-    x_cats = _ordered_categories(df[x_col].astype(str).tolist(), sort_mode=spec.sort_x)
+    x_cats = [
+        _esc(c, max_len=120)
+        for c in _ordered_categories(df[x_col].astype(str).tolist(), sort_mode=spec.sort_x)
+    ]
 
     if grp_col and grp_col in df.columns and grp_col != x_col:
         groups = _ordered_categories(df[grp_col].astype(str).tolist(), sort_mode=spec.sort_x)
@@ -854,7 +875,7 @@ def _build_bar_or_grouped(
             tr: dict[str, Any] = {
                 "type": "bar",
                 "name": _esc(gname, max_len=64),
-                "x": sub[x_col].astype(str).tolist(),
+                "x": [_esc(v, max_len=120) for v in sub[x_col].astype(str).tolist()],
                 "y": [_finite_float_or_none(v) for v in sub[y_col].tolist()],
                 "marker": {"color": palette[idx % len(palette)]},
                 "hovertemplate": (
@@ -875,7 +896,7 @@ def _build_bar_or_grouped(
         tr = {
             "type": "bar",
             "name": _esc(y_label, max_len=64),
-            "x": sub[x_col].astype(str).tolist(),
+            "x": [_esc(v, max_len=120) for v in sub[x_col].astype(str).tolist()],
             "y": [_finite_float_or_none(v) for v in sub[y_col].tolist()],
             "marker": {"color": palette[0]},
             "hovertemplate": (
@@ -1035,8 +1056,14 @@ def _build_dotplot(
         (c for c in ("pct_expressed", "fraction", "pct", "prop_expressed") if c in df.columns),
         None,
     )
-    groups = _ordered_categories(df[grp_col].astype(str).tolist(), sort_mode=spec.sort_x)
-    features = _ordered_categories(df[feat_col].astype(str).tolist(), sort_mode="as_is")
+    groups = [
+        _esc(c, max_len=120)
+        for c in _ordered_categories(df[grp_col].astype(str).tolist(), sort_mode=spec.sort_x)
+    ]
+    features = [
+        _esc(c, max_len=120)
+        for c in _ordered_categories(df[feat_col].astype(str).tolist(), sort_mode="as_is")
+    ]
     c_vals = pd.to_numeric(df[val_col], errors="coerce").to_numpy(dtype=float)
     mask = np.isfinite(c_vals)
     sub = df.loc[mask]
@@ -1056,8 +1083,8 @@ def _build_dotplot(
             "type": "scatter",
             "mode": "markers",
             "name": _esc(_humanize_col(val_col), max_len=48),
-            "x": sub[grp_col].astype(str).tolist(),
-            "y": sub[feat_col].astype(str).tolist(),
+            "x": [_esc(v, max_len=120) for v in sub[grp_col].astype(str).tolist()],
+            "y": [_esc(v, max_len=120) for v in sub[feat_col].astype(str).tolist()],
             "customdata": [[p] for p in pct_strs],
             "marker": {
                 "size": sizes,
@@ -1129,14 +1156,16 @@ def _build_heatmap(
         z_kwargs["zmax"] = float(np.max(finite)) if finite.size else 1.0
         pal = resolve_continuous_palette(spec.palette, default="viridis")
 
+    col_labels_esc = [_esc(c, max_len=120) for c in col_labels]
+    row_labels_esc = [_esc(r, max_len=120) for r in row_labels]
     z_rows: list[list[float | None]] = [
         [_finite_float_or_none(v) for v in row] for row in mat.tolist()
     ]
     traces = [
         {
             "type": "heatmap",
-            "x": col_labels,
-            "y": row_labels,
+            "x": col_labels_esc,
+            "y": row_labels_esc,
             "z": z_rows,
             "zsmooth": False,
             "xgap": 1,
@@ -1158,9 +1187,9 @@ def _build_heatmap(
         y_title=spec.y_label or (_humanize_col(feat_col) if feat_col else ""),
         height=max(340, min(760, 150 + 28 * len(row_labels))),
     )
-    layout["xaxis"].update(type="category", categoryorder="array", categoryarray=col_labels)
+    layout["xaxis"].update(type="category", categoryorder="array", categoryarray=col_labels_esc)
     layout["yaxis"].update(
-        type="category", categoryorder="array", categoryarray=list(reversed(row_labels))
+        type="category", categoryorder="array", categoryarray=list(reversed(row_labels_esc))
     )
     return traces, layout
 
@@ -1193,7 +1222,7 @@ def _build_forest_ci(
     valid = np.isfinite(est) & np.isfinite(lo) & np.isfinite(hi)
     idxs = np.flatnonzero(valid)
     xs = [float(est[i]) for i in idxs]
-    ys = [labels[i] for i in idxs]
+    ys = [_esc(labels[i], max_len=120) for i in idxs]
     arr_plus = [max(0.0, float(hi[i] - est[i])) for i in idxs]
     arr_minus = [max(0.0, float(est[i] - lo[i])) for i in idxs]
     cd = [[f"{lo[i]:.4g}", f"{hi[i]:.4g}"] for i in idxs]
@@ -1316,6 +1345,28 @@ def _normalize_plotly_config(raw_cfg: Any) -> dict[str, Any]:
     return cfg
 
 
+def _validate_plotly_strings(value: Any, *, key: str | None = None) -> None:
+    """Recursively reject unsafe URIs, event handlers, and disallowed HTML tags in strings."""
+    if isinstance(value, str):
+        if key == "hovertemplate":
+            return
+        if _UNSAFE_URI_RE.search(value):
+            raise ValueError("Plotly figure contains unsafe URI or event handler string")
+        stripped = _SAFE_HOVER_TAG_RE.sub("", value)
+        if _DISALLOWED_HTML_TAG_RE.search(stripped):
+            raise ValueError("Plotly figure contains disallowed HTML tag")
+        return
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if not isinstance(k, str):
+                continue
+            _validate_plotly_strings(v, key=k)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _validate_plotly_strings(item)
+
+
 def validate_plotly_figure(fig: Mapping[str, Any]) -> dict[str, Any]:
     """Validate and normalize an inert Plotly figure dict (finite JSON, safe hover, trimmed bar)."""
     if not isinstance(fig, Mapping):
@@ -1334,8 +1385,7 @@ def validate_plotly_figure(fig: Mapping[str, Any]) -> dict[str, Any]:
     encoded = canonical_json_bytes(normalized)
     if len(encoded) > MAX_PLOTLY_BYTES:
         raise ValueError(f"Plotly figure exceeds {MAX_PLOTLY_BYTES} byte limit")
-    if _UNSAFE_URI_RE.search(encoded.decode("utf-8", errors="ignore")):
-        raise ValueError("Plotly figure contains unsafe URI or event handler string")
+    _validate_plotly_strings(normalized)
     return normalized
 
 

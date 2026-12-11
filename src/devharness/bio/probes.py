@@ -38,6 +38,8 @@ def run_lodo_probe(
     if len(donor_leaveout_rows) < 3:
         return {"probe": "FP-LODO", "status": "inconclusive", "holds": []}
     primary = _fit_map(primary_rows)
+    if not primary:
+        return {"probe": "FP-AMBIENT", "status": "inconclusive", "holds": []}
     hits = {g for g, (_, q) in primary.items() if q <= fdr}
     if not hits:
         return {"probe": "FP-LODO", "status": "passed", "holds": [], "n_hits": 0}
@@ -82,6 +84,8 @@ def run_ambient_probe(
     primary = _fit_map(primary_rows)
     if set(empty_droplet_counts) != set(primary):
         raise ValueError("Ambient profile genes must match primary tested universe")
+    if not primary:
+        return {"probe": "FP-AMBIENT", "status": "inconclusive", "holds": []}
     hits = {g for g, (_, q) in primary.items() if q <= fdr}
     counts_sorted = sorted(empty_droplet_counts.values(), reverse=True)
     cutoff = counts_sorted[max(0, math.ceil(0.1 * len(primary)) - 1)]
@@ -129,9 +133,14 @@ def run_depth_probe(
         return {"probe": "FP-DEPTH", "status": "inconclusive", "holds": []}
     binary = np.asarray([1.0 if g == unique_groups[1] else 0.0 for g in group_labels], dtype=float)
     depths = np.asarray(library_depths, dtype=float)
-    rho = float(stats.spearmanr(depths, binary).statistic)
-    if not math.isfinite(rho):
+    if not np.all(np.isfinite(depths)):
+        return {"probe": "FP-DEPTH", "status": "inconclusive", "holds": []}
+    if np.ptp(depths) == 0.0:
         rho = 0.0
+    else:
+        rho = float(stats.spearmanr(depths, binary).statistic)
+        if not math.isfinite(rho):
+            rho = 0.0
     holds = ["library_depth_confounding"] if (abs(rho) > 0.6 and len(hits) > 0) else []
     return {
         "probe": "FP-DEPTH",
@@ -163,6 +172,35 @@ def run_null_probe(null_p_values: Sequence[float], *, alpha: float = 0.05) -> di
     }
 
 
+def _safe_logit_welch_p(l0: np.ndarray, l1: np.ndarray) -> float | None:
+    """Warning-free Welch t-test on logit proportions (handling constant arms cleanly)."""
+    n0, n1 = int(l0.size), int(l1.size)
+    if n0 < 2 or n1 < 2:
+        return None
+    m0 = float(np.mean(l0))
+    m1 = float(np.mean(l1))
+    v0 = float(np.sum((l0 - m0) ** 2)) / float(n0 - 1)
+    v1 = float(np.sum((l1 - m1) ** 2)) / float(n1 - 1)
+    tol = 1e-24 * max(1.0, m0 * m0 + m1 * m1)
+    if v0 <= tol:
+        v0 = 0.0
+    if v1 <= tol:
+        v1 = 0.0
+    vn0 = v0 / float(n0)
+    vn1 = v1 / float(n1)
+    se_sq = vn0 + vn1
+    if se_sq <= 0.0 or not math.isfinite(se_sq):
+        return 0.0 if abs(m0 - m1) > 1e-12 else 1.0
+    denom = (vn0 * vn0) / float(n0 - 1) + (vn1 * vn1) / float(n1 - 1)
+    if denom <= 0.0 or not math.isfinite(denom):
+        return None
+    df = (se_sq * se_sq) / denom
+    if df <= 0.0 or not math.isfinite(df):
+        return None
+    pval = float(2.0 * stats.t.sf(abs(m0 - m1) / math.sqrt(se_sq), df=df))
+    return float(min(1.0, max(0.0, pval))) if math.isfinite(pval) else None
+
+
 def run_composition_probe(
     donor_proportions: Mapping[str, Mapping[str, Sequence[float]]],
     *,
@@ -180,15 +218,23 @@ def run_composition_probe(
     min_p = 1.0
     shifted_clusters: list[str] = []
     for cname in clusters:
-        v0 = np.clip(np.asarray(donor_proportions[a0][cname], dtype=float), 1e-4, 1.0 - 1e-4)
-        v1 = np.clip(np.asarray(donor_proportions[a1][cname], dtype=float), 1e-4, 1.0 - 1e-4)
+        raw0 = np.asarray(donor_proportions[a0][cname], dtype=float)
+        raw1 = np.asarray(donor_proportions[a1][cname], dtype=float)
+        if (
+            not np.all(np.isfinite(raw0))
+            or not np.all(np.isfinite(raw1))
+            or np.any((raw0 < 0.0) | (raw0 > 1.0))
+            or np.any((raw1 < 0.0) | (raw1 > 1.0))
+        ):
+            raise ValueError("Composition probe proportions must be finite and in [0, 1]")
+        v0 = np.clip(raw0, 1e-4, 1.0 - 1e-4)
+        v1 = np.clip(raw1, 1e-4, 1.0 - 1e-4)
         if v0.size < 2 or v1.size < 2:
             continue
         l0 = np.log(v0 / (1.0 - v0))
         l1 = np.log(v1 / (1.0 - v1))
-        _, pval = stats.ttest_ind(l0, l1, equal_var=False)
-        if math.isfinite(float(pval)):
-            fp = float(pval)
+        fp = _safe_logit_welch_p(l0, l1)
+        if fp is not None:
             p_vals.append(fp)
             if fp < min_p:
                 min_p = fp
