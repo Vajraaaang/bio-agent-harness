@@ -1354,3 +1354,255 @@ def test_viz_security_html_rejection_benign_titles_sort_as_is_and_forest_fields(
             verify_data_sha256=False,
         )
         assert p1.read_text(encoding="utf-8") == p2.read_text(encoding="utf-8")
+
+
+def test_commit_b_dataset_transform_bulk_spatial_propeller_ccc_pseudobulk_norm_regressions() -> (
+    None
+):
+    import warnings
+
+    from devharness.bio.design import build_design_matrix
+    from devharness.bio.kernels.dataset_transform import run_dataset_transform
+    from devharness.bio.kernels.normalization import calibrate_dispersions
+    from devharness.bio.kernels.perturbation_multimodal import run_scrna_propeller
+    from devharness.bio.kernels.scrna_pseudobulk import aggregate_donor_pseudobulk
+
+    rng = np.random.default_rng(202614)
+
+    with tempfile.TemporaryDirectory(prefix="dh_cb_k_") as td:
+        tp = Path(td)
+
+        # 1) qc_filter preserves snRNA-seq nuclei with pct_counts_mt in [0.1, 0.8] and drops NaN
+        ad_mito = ad.AnnData(X=sp.csr_matrix(rng.poisson(5.0, size=(12, 8)).astype(np.int64)))
+        pcts = [0.1, 0.2, 0.4, 0.8, 0.5, 0.3, 0.6, 0.7, 0.9, 0.2, 8.0, float("nan")]
+        ad_mito.obs["pct_counts_mt"] = pcts
+        p_mito = tp / "snrna_mito.h5ad"
+        p_mito_out = tp / "snrna_mito_out.h5ad"
+        ad_mito.write_h5ad(p_mito)
+        res_mito = run_dataset_transform(
+            operation="qc_filter",
+            expression_path=p_mito,
+            output_path=p_mito_out,
+            max_pct_mito=5.0,
+        )
+        assert res_mito["n_obs_after"] == 10
+
+        # 2) bulk_de refuses pseudoreplication & fixes zero-variance Gaussian OLS
+        meta_rep = pd.DataFrame(
+            {"donor_id": [f"D{i // 3}" for i in range(12)], "arm": [0] * 6 + [1] * 6}
+        )
+        cnt_rep = rng.poisson(10.0, size=(8, 12)).astype(float)
+        with pytest.raises(ValueError, match="Pseudoreplication"):
+            run_bulk_de(
+                cnt_rep, [f"G{i}" for i in range(8)], meta_rep, formula="~ arm", target_term="arm"
+            )
+
+        meta_pair_rep = pd.DataFrame(
+            [
+                {"donor_id": f"D{d}", "arm": arm}
+                for d in range(4)
+                for arm in ("ctrl", "stim")
+                for _ in range(2)
+            ]
+        )
+        cnt_pair_rep = rng.poisson(10.0, size=(8, 16)).astype(float)
+        with pytest.raises(ValueError, match="Pseudoreplication"):
+            run_bulk_de(
+                cnt_pair_rep,
+                [f"G{i}" for i in range(8)],
+                meta_pair_rep,
+                formula="~ arm + C(donor_id)",
+                target_term="arm",
+            )
+
+        meta_pair_ok = pd.DataFrame(
+            [{"donor_id": f"D{d}", "arm": arm} for d in range(4) for arm in ("ctrl", "stim")]
+        )
+        cnt_pair_ok = rng.negative_binomial(10.0, 10.0 / 60.0, size=(8, 8)).astype(float)
+        res_pair_ok = run_bulk_de(
+            cnt_pair_ok,
+            [f"G{i}" for i in range(8)],
+            meta_pair_ok,
+            formula="~ arm + C(donor_id)",
+            target_term="arm",
+        )
+        assert res_pair_ok["df_resid"] == 3
+
+        meta_8 = pd.DataFrame(
+            {"donor_id": [f"D{i}" for i in range(8)], "arm": ["c"] * 4 + ["t"] * 4}
+        )
+        vals_ols = np.array(
+            [
+                [0.0, 0.0, 0.0, 0.0, 4.0, 4.0, 4.0, 4.0],
+                [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                [1.0, 2.0, 1.5, 2.5, 5.0, 6.0, 5.5, 6.5],
+            ]
+        )
+        with warnings.catch_warnings(record=True) as rec_ols:
+            warnings.simplefilter("always")
+            res_ols = run_bulk_de(
+                vals_ols,
+                ["STEP", "ZERO", "CONST", "NOISY"],
+                meta_8,
+                formula="~ 0 + arm",
+                target_term="arm[t]",
+                measurement_class="continuous_normalized",
+            )
+            res_ols_int = run_bulk_de(
+                vals_ols,
+                ["STEP", "ZERO", "CONST", "NOISY"],
+                meta_8,
+                formula="~ arm",
+                target_term="arm",
+                measurement_class="continuous_normalized",
+            )
+            assert not [w for w in rec_ols if issubclass(w.category, RuntimeWarning)]
+        assert res_ols["rows"][0]["status"] == "failed" and res_ols["rows"][0]["p_value"] is None
+        assert (
+            res_ols_int["rows"][1]["status"] == "estimated"
+            and res_ols_int["rows"][1]["p_value"] == 1.0
+        )
+        assert res_ols_int["rows"][2]["status"] == "estimated"
+
+        # 3) spatial, propeller, ccc: unique donor, zero-total, distinct arms, already_normalized
+        dom_dup = pd.DataFrame(
+            {"N1": [50, 52, 10, 12], "N2": [10, 8, 50, 48]}, index=["D1", "D1", "D2", "D2"]
+        )
+        with pytest.raises(ValueError, match="unique"):
+            analyze_compositional_domains(
+                dom_dup,
+                pd.Series(["c", "c", "t", "t"], index=dom_dup.index),
+                numerator="t",
+                denominator="c",
+            )
+        with pytest.raises(ValueError, match="distinct"):
+            analyze_compositional_domains(
+                pd.DataFrame(
+                    {"N1": [10, 20, 30, 40], "N2": [40, 30, 20, 10]}, index=["D1", "D2", "D3", "D4"]
+                ),
+                pd.Series(["c", "c", "t", "t"], index=["D1", "D2", "D3", "D4"]),
+                numerator="c",
+                denominator="c",
+            )
+
+        with pytest.raises(ValueError, match="unique"):
+            run_scrna_propeller(
+                np.array([[10.0, 20.0], [15.0, 25.0], [30.0, 10.0], [35.0, 15.0]]),
+                ["A", "B"],
+                ["c", "c", "t", "t"],
+                numerator="t",
+                denominator="c",
+                donor_ids=["D1", "D1", "D2", "D2"],
+            )
+        prop_zero_res = run_scrna_propeller(
+            np.array([[0.0, 0.0], [10.0, 20.0], [15.0, 25.0], [30.0, 10.0], [35.0, 15.0]]),
+            ["A", "B"],
+            ["c", "c", "c", "t", "t"],
+            numerator="t",
+            denominator="c",
+        )
+        prop_no_zero = run_scrna_propeller(
+            np.array([[10.0, 20.0], [15.0, 25.0], [30.0, 10.0], [35.0, 15.0]]),
+            ["A", "B"],
+            ["c", "c", "t", "t"],
+            numerator="t",
+            denominator="c",
+        )
+        assert prop_zero_res["rows"] == prop_no_zero["rows"]
+        with pytest.raises(ValueError, match="distinct"):
+            run_scrna_propeller(
+                np.array([[10.0, 20.0], [15.0, 25.0], [30.0, 10.0], [35.0, 15.0]]),
+                ["A", "B"],
+                ["c", "c", "t", "t"],
+                numerator="c",
+                denominator="c",
+            )
+
+        coords = np.array([[float(i % 5), float(i // 5)] for i in range(25)])
+        graph = build_tissue_graph(coords, ["S1"] * 25, mode="knn", k_neighbors=4)
+        z_mat = sp.csr_matrix(rng.normal(0.0, 1.0, size=(25, 6)))
+        with pytest.raises(ValueError, match="nonnegative"):
+            run_sparse_spatial_svg(z_mat, graph, [f"G{i}" for i in range(6)])
+        svg_norm = run_sparse_spatial_svg(
+            z_mat, graph, [f"G{i}" for i in range(6)], normalization="already_normalized"
+        )
+        assert svg_norm["n_spots"] == 25
+
+        # 4) scrna_pseudobulk: bool covariate conflict raises; unestimable LODO fold skips cleanly
+        h5_bool = tp / "pb_bool.h5ad"
+        ad.AnnData(
+            X=sp.csr_matrix(rng.poisson(5.0, size=(20, 8)).astype(np.float32)),
+            obs=pd.DataFrame(
+                {
+                    "donor_id": ["D0"] * 10 + ["D1"] * 10,
+                    "arm": ["ctrl"] * 10 + ["stim"] * 10,
+                    "is_male": [True, False] * 10,
+                },
+                index=[f"c{i}" for i in range(20)],
+            ),
+            var=pd.DataFrame(index=[f"G{i}" for i in range(8)]),
+        ).write_h5ad(h5_bool)
+        with pytest.raises(ValueError, match="spans multiple values"):
+            aggregate_donor_pseudobulk(
+                ChunkedExpressionStore(h5_bool), condition_column="arm", covariates=["is_male"]
+            )
+
+        h5_lodo = tp / "pb_lodo_skip.h5ad"
+        n_c = 50
+        donors_l = [f"D{i % 5}" for i in range(n_c)]
+        arms_l = ["ctrl" if (i % 5) < 2 else "stim" for i in range(n_c)]
+        c1_l = [float((i % 5) % 2) for i in range(n_c)]
+        c2_l = [float([1, 2, 1, 3, 2][i % 5]) for i in range(n_c)]
+        ad.AnnData(
+            X=sp.csr_matrix(rng.poisson(10.0, size=(n_c, 12)).astype(np.float32)),
+            obs=pd.DataFrame(
+                {"donor_id": donors_l, "arm": arms_l, "c1": c1_l, "c2": c2_l},
+                index=[f"c{i}" for i in range(n_c)],
+            ),
+            var=pd.DataFrame(index=[f"G{i}" for i in range(12)]),
+        ).write_h5ad(h5_lodo)
+        pb_skip = run_scrna_pseudobulk_dreamlet(
+            h5_lodo,
+            condition_column="arm",
+            numerator="stim",
+            denominator="ctrl",
+            covariates=["c1", "c2"],
+            compute_lodo=True,
+        )
+        assert len(pb_skip["skipped_lodo_donors"]) > 0
+
+        # 5) scrna_ccc rejects numerator == denominator
+        ccc_h5 = tp / "ccc_same.h5ad"
+        ad.AnnData(
+            X=sp.csr_matrix(rng.poisson(4.0, size=(20, 4)).astype(np.float32)),
+            obs=pd.DataFrame(
+                {
+                    "donor_id": [f"D{i % 4}" for i in range(20)],
+                    "cell_type": ["A" if (i // 4) % 2 == 0 else "B" for i in range(20)],
+                    "arm": ["ctrl", "ctrl", "stim", "stim"] * 5,
+                },
+                index=[f"c{i}" for i in range(20)],
+            ),
+            var=pd.DataFrame(index=["L1", "R1", "G3", "G4"]),
+        ).write_h5ad(ccc_h5)
+        with pytest.raises(ValueError, match="distinct"):
+            run_scrna_ccc(
+                ccc_h5,
+                [("L1", "R1")],
+                cell_type_column="cell_type",
+                condition_column="arm",
+                numerator="ctrl",
+                denominator="ctrl",
+            )
+
+    # 6) normalization.py: NaN dispersion logged in diagnostics & strict=True raises
+    cnt_n = rng.negative_binomial(10.0, 10.0 / 110.0, size=(10, 6)).astype(np.int64)
+    cnt_n[0, :] = 0
+    meta_n = pd.DataFrame({"donor_id": [f"D{i}" for i in range(6)], "arm": [0, 0, 0, 1, 1, 1]})
+    dm_n = build_design_matrix("~ arm", meta_n)
+    cal = calibrate_dispersions(cnt_n, [f"G{i}" for i in range(10)], meta_n, dm_n)
+    assert any(d["code"] == "dispersion_nan_imputed" for d in cal["diagnostics"])
+    assert "mean_converged" in cal
+    with pytest.raises(ValueError, match="dispersion_nan_imputed"):
+        calibrate_dispersions(cnt_n, [f"G{i}" for i in range(10)], meta_n, dm_n, strict=True)

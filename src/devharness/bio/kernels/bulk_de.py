@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from collections.abc import Sequence
 from typing import Any, Literal
 
@@ -13,7 +14,13 @@ from scipy.stats import chi2
 from scipy.stats import f as f_dist
 from scipy.stats import t as t_dist
 
-from devharness.bio.design import build_design_matrix, require_design_condition
+from devharness.bio.design import (
+    BIOLOGICAL_UNIT_COLUMNS,
+    build_design_matrix,
+    extract_biological_units,
+    extract_formula_columns,
+    require_design_condition,
+)
 from devharness.bio.kernels.nb_irls import DenseDesign, FixedEffectDesign, fit_statsmodels_nb
 from devharness.bio.kernels.normalization import calibrate_dispersions
 from devharness.bio.kernels.streaming_rle import streaming_median_ratio_factors
@@ -87,8 +94,12 @@ def _gaussian_fit(
     se = np.sqrt(np.maximum(s2 * c_var, 0.0))
     eff = beta @ contrast
     crit = float(t_dist.ppf(0.975, df_resid))
-    t_stat = np.where(se > 0.0, eff / se, 0.0)
+    t_stat = np.zeros_like(eff)
+    np.divide(eff, se, out=t_stat, where=se > 0.0)
     p = 2.0 * t_dist.sf(np.abs(t_stat), df_resid)
+    row_tol = 1e-12 * np.maximum(1.0, np.max(np.abs(values), axis=1))
+    deg_sep = (se <= 0.0) & (np.abs(eff) > row_tol)
+    p = np.where(deg_sep, np.nan, p)
     lower = eff - crit * se
     upper = eff + crit * se
     return eff, se, lower, upper, p
@@ -309,6 +320,47 @@ def _nb_de_matrix(
     }
 
 
+def _assert_no_pseudoreplication(
+    metadata: pd.DataFrame,
+    *,
+    rhs: str,
+    target_term: str,
+    unit_column: str | None,
+) -> None:
+    lower_cols = {str(c).casefold(): str(c) for c in metadata.columns}
+    has_unit_col = unit_column is not None or any(c in lower_cols for c in BIOLOGICAL_UNIT_COLUMNS)
+    if not has_unit_col:
+        return
+    units, resolved_unit_col = extract_biological_units(metadata, unit_column=unit_column)
+    if len(set(units)) >= len(metadata):
+        return
+    used_cols = extract_formula_columns(rhs or "1", [str(c) for c in metadata.columns])
+    if resolved_unit_col not in used_cols:
+        raise ValueError(
+            f"Pseudoreplication refused: repeated biological units in "
+            f"'{resolved_unit_col}' require unit blocking in formula"
+        )
+    target_meta_col = next(
+        (
+            str(c)
+            for c in metadata.columns
+            if str(c) == target_term or target_term.startswith((f"{c}[", f"C({c})["))
+        ),
+        None,
+    )
+    target_vals = (
+        metadata[target_meta_col].astype(str).tolist()
+        if target_meta_col is not None
+        else [""] * len(metadata)
+    )
+    pair_counts = Counter(zip(units, target_vals, strict=True))
+    if max(pair_counts.values(), default=0) > 1:
+        raise ValueError(
+            f"Pseudoreplication refused: repeated observations per "
+            f"({resolved_unit_col}, {target_term}) pair cannot be fit without aggregation"
+        )
+
+
 def run_bulk_de(
     counts: np.ndarray,
     gene_ids: Sequence[str],
@@ -327,6 +379,7 @@ def run_bulk_de(
     fdr: float = 0.05,
     use_pydeseq2: bool = False,
     count_1_verified: bool | None = None,
+    unit_column: str | None = None,
 ) -> dict[str, Any]:
     """Run audited bulk DE on counts, tximport expected counts, or continuous data."""
     arr = np.asarray(counts, dtype=float)
@@ -335,6 +388,9 @@ def run_bulk_de(
     if not np.isfinite(arr).all():
         raise ValueError("Bulk DE input matrix contains non-finite entries")
     rhs = formula.strip().removeprefix("~").strip()
+    _assert_no_pseudoreplication(
+        metadata, rhs=rhs, target_term=target_term, unit_column=unit_column
+    )
     design_df = build_design_matrix("~ " + rhs, metadata)
     if target_term not in design_df.columns:
         matching = [

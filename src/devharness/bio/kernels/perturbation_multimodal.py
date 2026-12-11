@@ -52,8 +52,14 @@ def run_scrna_propeller(
     numerator: str,
     denominator: str,
     transform: Literal["logit", "asin"] = "logit",
+    donor_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Donor-level cell-type composition test (logit or arcsin-sqrt transformed proportions)."""
+    if numerator == denominator:
+        raise ValueError("numerator and denominator must be distinct")
+    if donor_ids is not None:
+        if len(donor_ids) != len(donor_arms) or len(set(donor_ids)) != len(donor_ids):
+            raise ValueError("donor_ids must align with donor_arms and contain unique units")
     counts = np.asarray(donor_cluster_counts, dtype=float)
     if (
         counts.ndim != 2
@@ -73,11 +79,13 @@ def run_scrna_propeller(
     if min(int(num_mask.sum()), int(den_mask.sum())) < 2:
         raise ValueError("Propeller test requires >= 2 biological units per arm")
 
-    row_valid = np.all(finite_entries, axis=1)
+    row_totals = counts.sum(axis=1)
+    row_valid = np.all(finite_entries, axis=1) & (row_totals > 0.0)
+
     transformed = np.full_like(counts, np.nan, dtype=float)
     if np.any(row_valid):
         valid_counts = counts[row_valid]
-        totals = np.maximum(valid_counts.sum(axis=1, keepdims=True), 1.0)
+        totals = valid_counts.sum(axis=1, keepdims=True)
         props = valid_counts / totals
         if transform == "asin":
             transformed[row_valid] = np.arcsin(np.sqrt(np.clip(props, 0.0, 1.0)))

@@ -33,14 +33,26 @@ _TRANSFORM_MARKERS = frozenset(
         "normalized_expression",
         "corrected_expression",
         "imputed_expression",
+        "continuous_normalized",
+        "imputed",
+        "rounded",
+        "normalized",
+        "tmm",
+        "rle",
+        "combat",
+        "harmony",
+        "batch_corrected",
         "log",
         "ln",
         "log1p",
+        "log1p_cpm",
+        "log1p_cp10k",
         "log2",
         "log2(1+x)",
         "log10",
         "log10(1+x)",
         "cpm",
+        "cp10k",
         "tpm",
         "rpkm",
         "fpkm",
@@ -693,10 +705,9 @@ def resolve_h5ad_layer(path: Path, requested_layer: str | None) -> str:
             )
             if x_log:
                 return candidate
-            for blk in store_x.iter_csr_blocks(block_rows=2048):
-                nonneg, is_int, _ = check_nonnegative_integers(blk.data)
-                if not nonneg or not is_int:
-                    return candidate
+            all_nonneg, all_int, suspected_x, _ = _scan_expression_store(store_x)
+            if not all_nonneg or not all_int or suspected_x:
+                return candidate
     return "X"
 
 
@@ -729,8 +740,8 @@ def _scan_expression_store(store: ChunkedExpressionStore) -> tuple[bool, bool, b
             coo = block.tocoo()
             dist.observe(int_vals, library_indices=coo.row.astype(np.int64) + row_offset)
         row_offset += n_rows
-    const_sum_depths = _depths_are_constant_sum(row_depths, min_median=1_000.0) or (
-        col_depths is not None and _depths_are_constant_sum(col_depths, min_median=1_000.0)
+    const_sum_depths = _depths_are_constant_sum(row_depths, min_median=200.0) or (
+        col_depths is not None and _depths_are_constant_sum(col_depths, min_median=200.0)
     )
     return all_nonneg, all_int, (all_int and dist.suspected_transform), const_sum_depths
 
@@ -829,10 +840,26 @@ def inspect_expression_artifact(
         _validate_effective_lengths_matrix(
             Path(effective_lengths_path), n_obs=store.n_obs, n_vars=store.n_vars
         )
-        if const_sum_depths:
+        digest = store.content_sha256()
+        tx_override_ok = (
+            _verify_suspected_override(
+                digest=digest,
+                selected_layer=selected_layer,
+                operator_override_payload=operator_override_payload,
+                operator_override_signature=operator_override_signature,
+                trusted_signers=trusted_signers,
+            )
+            if suspected
+            else True
+        )
+        if const_sum_depths or (suspected and not tx_override_ok):
+            tx_reasons: list[str] = []
+            if const_sum_depths:
+                tx_reasons.append("constant_sum_normalized_depths")
+            tx_reasons.append(SUSPECTED_TRANSFORM)
             return ExpressionInspection(
                 path=str(p),
-                sha256=store.content_sha256(),
+                sha256=digest,
                 format=store.format,
                 selected_layer=selected_layer,
                 available_layers=tuple(store.available_layers()),
@@ -843,11 +870,11 @@ def inspect_expression_artifact(
                 suspected_transform=True,
                 requires_effective_lengths=False,
                 requires_ambient_concordance=False,
-                reasons=("constant_sum_normalized_depths", SUSPECTED_TRANSFORM),
+                reasons=tuple(tx_reasons),
             )
         return ExpressionInspection(
             path=str(p),
-            sha256=store.content_sha256(),
+            sha256=digest,
             format=store.format,
             selected_layer=selected_layer,
             available_layers=tuple(store.available_layers()),

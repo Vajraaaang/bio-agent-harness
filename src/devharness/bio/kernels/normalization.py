@@ -161,6 +161,17 @@ def calibrate_dispersions(
                             **info,
                         }
                     )
+                else:
+                    gid = nonzero_names[i] if i < len(nonzero_names) else f"g{i}"
+                    diagnostics.append(
+                        {
+                            "code": "dispersion_mle_nonconvergence",
+                            "phase": "map" if prior_reg else "genewise",
+                            "gene_id": gid,
+                        }
+                    )
+                    if strict:
+                        raise ValueError(f"dispersion_mle_nonconvergence: {gid}")
             return est, conv
 
     obs_idx = pd.Index([str(x) for x in metadata.index])
@@ -190,7 +201,13 @@ def calibrate_dispersions(
         dds.fit_MAP_dispersions()
 
     trend_type = str(dds.uns.get("disp_function_type", fit_type))
-    dispersions = np.asarray(dds.var["dispersions"].fillna(0.1), dtype=float)
+    raw_disp = dds.var["dispersions"]
+    nan_genes = [str(g) for g in raw_disp.index[raw_disp.isna()]]
+    if nan_genes:
+        diagnostics.append({"code": "dispersion_nan_imputed", "gene_ids": nan_genes})
+        if strict:
+            raise ValueError(f"dispersion_nan_imputed: {nan_genes}")
+    dispersions = np.asarray(raw_disp.fillna(0.1), dtype=float)
     return {
         "package": "pydeseq2",
         "version": importlib.metadata.version("pydeseq2"),
@@ -199,6 +216,7 @@ def calibrate_dispersions(
         "size_factors": factors,
         "normalization": norm_meta,
         "dispersions": np.clip(dispersions, 1e-8, 10.0),
+        "mean_converged": mean_converged,
         "optimizer_retries": retries,
         "diagnostics": diagnostics,
         "warnings": list(dict.fromkeys(str(w.message) for w in recorded)),

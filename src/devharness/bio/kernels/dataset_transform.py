@@ -84,10 +84,8 @@ def _compute_qc_masks(
             None,
         )
         if mito_col is not None:
-            pct_mt = pd.to_numeric(obs[mito_col], errors="coerce").fillna(0.0).to_numpy(dtype=float)
-            if pct_mt.size and float(np.nanmax(pct_mt)) <= 1.0 and float(max_pct_mito) > 1.0:
-                pct_mt = pct_mt * 100.0
-            keep &= pct_mt <= float(max_pct_mito)
+            pct_mt = pd.to_numeric(obs[mito_col], errors="coerce").to_numpy(dtype=float)
+            keep &= np.isfinite(pct_mt) & (pct_mt <= float(max_pct_mito))
         else:
             mito_mask = np.asarray(
                 [str(g).upper().startswith("MT-") for g in var.index.tolist()], dtype=bool
@@ -157,7 +155,21 @@ def _qc_filter_transform(
     out_var = adata.var.loc[keep_vars].copy()
     out_obsm = {k: v[keep_obs] for k, v in adata.obsm.items()}
     layers: dict[str, Any] = {"counts": final_mat.copy()} if c1 else {}
-    out_ad = ad.AnnData(X=final_mat, obs=out_obs, var=out_var, obsm=out_obsm, layers=layers)
+    uns: dict[str, Any] = (
+        {}
+        if c1
+        else {
+            "representation": "continuous_normalized",
+            "transformation": "noncount_ancestor",
+            "devharness_transform": {
+                "representation": "continuous_normalized",
+                "transformation": "noncount_ancestor",
+            },
+        }
+    )
+    out_ad = ad.AnnData(
+        X=final_mat, obs=out_obs, var=out_var, obsm=out_obsm, layers=layers, uns=uns
+    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     out_ad.write_h5ad(output_path)
 
@@ -303,7 +315,19 @@ def _merge_cohorts_transform(
         var_df.index = pd.Index(shared_keys)
 
     layers: dict[str, Any] = {"counts": merged_mat.copy()} if all_c1 else {}
-    out_ad = ad.AnnData(X=merged_mat, obs=merged_obs, var=var_df, layers=layers)
+    uns: dict[str, Any] = (
+        {}
+        if all_c1
+        else {
+            "representation": "continuous_normalized",
+            "transformation": "noncount_ancestor",
+            "devharness_transform": {
+                "representation": "continuous_normalized",
+                "transformation": "noncount_ancestor",
+            },
+        }
+    )
+    out_ad = ad.AnnData(X=merged_mat, obs=merged_obs, var=var_df, layers=layers, uns=uns)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     out_ad.write_h5ad(output_path)
 

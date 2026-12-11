@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
@@ -243,6 +244,8 @@ def _encode_factor_columns(
             raise ValueError(f"Numeric covariate '{factor.column}' contains non-finite entries")
         return [(factor.column, vals)]
 
+    if series.isna().any():
+        raise ValueError(f"Categorical covariate '{factor.column}' contains missing/NA entries")
     raw_str = series.astype(str).tolist()
     levels = sorted(set(raw_str))
     if not levels:
@@ -284,7 +287,12 @@ def _build_design_from_parsed(
             if (
                 encoded
                 and first_cat_full_rank
-                and (term[0].categorical or not pd.api.types.is_numeric_dtype(df[term[0].column]))
+                and (
+                    term[0].categorical
+                    or pd.api.types.is_bool_dtype(df[term[0].column])
+                    or isinstance(df[term[0].column].dtype, pd.CategoricalDtype)
+                    or not pd.api.types.is_numeric_dtype(df[term[0].column])
+                )
             ):
                 first_cat_full_rank = False
             for name, vec in encoded:
@@ -416,16 +424,15 @@ def _target_alias_witness(design_df: pd.DataFrame, target_column: str) -> dict[s
     if mat.shape[1] < 2:
         return None
     prefixes = (f"{target_column}[", f"C({target_column})[")
-    target_idx = next(
-        (
-            i
-            for i, c in enumerate(design_df.columns)
-            if c == target_column or c.startswith(prefixes)
-        ),
-        mat.shape[1] - 1,
-    )
-    nuis = [[float(x) for x in mat[:, j]] for j in range(mat.shape[1]) if j != target_idx]
-    return alias_proof(nuis, [float(x) for x in mat[:, target_idx]])
+    target_indices = [
+        i for i, c in enumerate(design_df.columns) if c == target_column or c.startswith(prefixes)
+    ]
+    for target_idx in target_indices:
+        nuis = [[float(x) for x in mat[:, j]] for j in range(mat.shape[1]) if j != target_idx]
+        proof = alias_proof(nuis, [float(x) for x in mat[:, target_idx]])
+        if proof is not None:
+            return proof
+    return None
 
 
 def _unit_level_counts(df: pd.DataFrame, units: list[str], target_column: str) -> dict[str, int]:
@@ -457,6 +464,11 @@ def _audit_unit_level_between_design(
         tagged.groupby("_unit_tmp", sort=False)[list(model_cols)].nunique(dropna=False).max()
     )
     if int(col_max_nu[target_column]) > 1:
+        pair_counts = Counter(zip(units, df[target_column].astype(str).tolist(), strict=True))
+        diag["unit_target_pair_count"] = len(pair_counts)
+        if max(pair_counts.values(), default=0) > 1:
+            if "pseudoreplicated_within_unit_target" not in refusal_codes:
+                refusal_codes.append("pseudoreplicated_within_unit_target")
         return alias_witness
     unit_inv_cols = {c for c in model_cols if int(col_max_nu[c]) <= 1}
     has_int_u, parsed_terms = parse_safe_formula(full_formula, [str(c) for c in df.columns])
@@ -535,6 +547,8 @@ def check_answerability(
 
     refusal_codes: list[str] = []
     alias_witness: dict[str, Any] | None = None
+    if target_column not in used_cols:
+        refusal_codes.append("target_column_absent_from_formula")
     if forced_batches:
         refusal_codes.append("confounded_batch_dropped_checked_jointly")
     if diag["rank"] != diag["column_count"] or diag["standardized_rank"] != diag["column_count"]:
@@ -559,10 +573,14 @@ def check_answerability(
         )
 
     level_unit_counts = _unit_level_counts(df, units, target_column)
+    _, parsed_full_terms = parse_safe_formula(full_formula, [str(c) for c in df.columns])
+    target_is_formula_cat = any(
+        f.column == target_column and f.categorical for term in parsed_full_terms for f in term
+    )
     is_numeric_target = (
         pd.api.types.is_numeric_dtype(df[target_column])
         and not pd.api.types.is_bool_dtype(df[target_column])
-        and f"C({target_column})" not in full_formula
+        and not target_is_formula_cat
     )
     if require_independent_donors:
         if is_numeric_target and len(level_unit_counts) >= max(3, 2 * min_units_per_arm):
@@ -575,10 +593,12 @@ def check_answerability(
             refusal_codes.append("insufficient_total_biological_units")
 
     fatal = {
+        "target_column_absent_from_formula",
         "rank_deficient_or_confounded_design",
         "ill_conditioned_design",
         "zero_residual_df",
         "pseudoreplicated_zero_unit_residual_df",
+        "pseudoreplicated_within_unit_target",
         "insufficient_biological_units_per_arm",
         "insufficient_total_biological_units",
     }
@@ -631,41 +651,49 @@ def donor_forensics(
                 findings.append(f"near_duplicate_donor_profiles:{a},{b}")
 
     sex_discordant: list[str] = []
-    if pseudobulk_profiles and sex_column and sex_column in obs_df.columns and var_names:
-        var_upper = {str(g).upper(): idx for idx, g in enumerate(var_names)}
-        xist_idx = var_upper.get("XIST")
-        y_indices = [var_upper[g] for g in ("RPS4Y1", "DDX3Y", "UTY", "KDM5D") if g in var_upper]
-        if xist_idx is not None and y_indices:
-            unit_sex: dict[str, set[str]] = {}
-            for u, s in zip(units, obs_df[sex_column].astype(str), strict=True):
-                unit_sex.setdefault(u, set()).add(s.strip().casefold())
-            for donor, vec in pseudobulk_profiles.items():
-                decls = unit_sex.get(donor, set())
-                if len(decls) != 1:
-                    continue
-                decl = next(iter(decls))
-                xist_val = float(vec[xist_idx])
-                y_val = float(sum(vec[i] for i in y_indices))
-                if (
-                    decl in {"f", "female", "xx"}
-                    and y_val >= 5.0
-                    and y_val >= 5.0 * max(1.0, xist_val)
-                ):
-                    sex_discordant.append(donor)
-                elif (
-                    decl in {"m", "male", "xy"}
-                    and xist_val >= 5.0
-                    and xist_val >= 5.0 * max(1.0, y_val)
-                ):
-                    sex_discordant.append(donor)
-            if sex_discordant:
-                findings.append("sex_marker_discordance")
+    sex_conflicting: list[str] = []
+    if sex_column and sex_column in obs_df.columns:
+        unit_sex: dict[str, set[str]] = {}
+        for u, s in zip(units, obs_df[sex_column].astype(str), strict=True):
+            unit_sex.setdefault(u, set()).add(s.strip().casefold())
+        sex_conflicting = sorted(d for d, decls in unit_sex.items() if len(decls) > 1)
+        if sex_conflicting:
+            findings.append("conflicting_sex_declarations")
+        if pseudobulk_profiles and var_names:
+            var_upper = {str(g).upper(): idx for idx, g in enumerate(var_names)}
+            xist_idx = var_upper.get("XIST")
+            y_indices = [
+                var_upper[g] for g in ("RPS4Y1", "DDX3Y", "UTY", "KDM5D") if g in var_upper
+            ]
+            if xist_idx is not None and y_indices:
+                for donor, vec in pseudobulk_profiles.items():
+                    decls = unit_sex.get(donor, set())
+                    if len(decls) != 1:
+                        continue
+                    decl = next(iter(decls))
+                    xist_val = float(vec[xist_idx])
+                    y_val = float(sum(vec[i] for i in y_indices))
+                    if (
+                        decl in {"f", "female", "xx"}
+                        and y_val >= 5.0
+                        and y_val >= 5.0 * max(1.0, xist_val)
+                    ):
+                        sex_discordant.append(donor)
+                    elif (
+                        decl in {"m", "male", "xy"}
+                        and xist_val >= 5.0
+                        and xist_val >= 5.0 * max(1.0, y_val)
+                    ):
+                        sex_discordant.append(donor)
+                if sex_discordant:
+                    findings.append("sex_marker_discordance")
 
     return {
         "biological_unit_column": resolved_col,
         "biological_unit_count": len(set(units)),
         "duplicate_pairs": duplicate_pairs,
         "sex_discordant_donors": sex_discordant,
+        "sex_conflicting_donors": sex_conflicting,
         "findings": findings,
         "caveat": "Genotype-free expression checks cannot prove donor independence.",
     }

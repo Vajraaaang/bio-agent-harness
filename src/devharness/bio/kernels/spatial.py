@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
@@ -158,15 +158,14 @@ def _resolve_active_section_groups(
     ]
 
 
-def run_sparse_spatial_svg(
+def _prepare_svg_scaled_matrix(
     counts_csr: sparse.csr_matrix,
     graph: sparse.csr_matrix,
     gene_ids: Sequence[str],
-    *,
-    min_nonzero_spots: int = 5,
-    section_ids: Sequence[str] | None = None,
-) -> dict[str, Any]:
-    """Compute section-aware sparse Moran's I across full Visium panels (zero dense 5M cap)."""
+    normalization: str,
+) -> tuple[sparse.csr_matrix, sparse.csc_matrix, int, int]:
+    if normalization not in ("library_size_log1p", "already_normalized"):
+        raise ValueError(f"Unsupported spatial SVG normalization mode: {normalization!r}")
     if not sparse.isspmatrix_csr(counts_csr):
         counts_csr = counts_csr.tocsr()
     n_spots, n_genes = counts_csr.shape
@@ -174,10 +173,38 @@ def run_sparse_spatial_svg(
         raise ValueError("gene_ids length must match counts columns")
     if graph.shape != (n_spots, n_spots):
         raise ValueError("Spatial graph shape must match spot count")
-    if counts_csr.data.size and (
-        not np.all(np.isfinite(counts_csr.data)) or np.any(counts_csr.data < 0.0)
+    if counts_csr.data.size and not np.all(np.isfinite(counts_csr.data)):
+        raise ValueError("Spatial SVG expression values must be finite")
+    if (
+        normalization == "library_size_log1p"
+        and counts_csr.data.size
+        and np.any(counts_csr.data < 0.0)
     ):
         raise ValueError("Spatial SVG counts must be finite and nonnegative")
+    if normalization == "library_size_log1p":
+        # Sparse log1p(CP10K) per spot without densifying n_spots x n_genes.
+        lib = np.asarray(counts_csr.sum(axis=1)).reshape(-1)
+        scale = np.where(lib > 0.0, 1e4 / np.maximum(lib, 1.0), 0.0)
+        scaled = (sparse.diags(scale) @ counts_csr).tocsc()
+        scaled.data = np.log1p(scaled.data)
+    else:
+        scaled = counts_csr.tocsc()
+    return counts_csr, scaled, n_spots, n_genes
+
+
+def run_sparse_spatial_svg(
+    counts_csr: sparse.csr_matrix,
+    graph: sparse.csr_matrix,
+    gene_ids: Sequence[str],
+    *,
+    min_nonzero_spots: int = 5,
+    section_ids: Sequence[str] | None = None,
+    normalization: Literal["library_size_log1p", "already_normalized"] = "library_size_log1p",
+) -> dict[str, Any]:
+    """Compute section-aware sparse Moran's I across full Visium panels (zero dense 5M cap)."""
+    counts_csr, scaled, n_spots, n_genes = _prepare_svg_scaled_matrix(
+        counts_csr, graph, gene_ids, normalization
+    )
 
     # Row-normalize spatial weight matrix W and isolate active connected spots.
     row_sums = np.asarray(graph.sum(axis=1)).reshape(-1)
@@ -199,12 +226,6 @@ def run_sparse_spatial_svg(
     w_in = np.asarray(w_norm.sum(axis=0)).reshape(-1)
     w_out = np.asarray(w_norm.sum(axis=1)).reshape(-1)
     s2 = float(np.sum((w_out + w_in) ** 2))
-
-    # Sparse log1p(CP10K) per spot without densifying n_spots x n_genes.
-    lib = np.asarray(counts_csr.sum(axis=1)).reshape(-1)
-    scale = np.where(lib > 0.0, 1e4 / np.maximum(lib, 1.0), 0.0)
-    scaled = (sparse.diags(scale) @ counts_csr).tocsc()
-    scaled.data = np.log1p(scaled.data)
 
     n = n_active
     exp_i = -1.0 / max(1.0, n - 1.0)
@@ -327,6 +348,10 @@ def analyze_compositional_domains(
     denominator: str,
 ) -> dict[str, Any]:
     """Test donor-level spatial domain proportions using centered log-ratio (CLR) transforms."""
+    if numerator == denominator:
+        raise ValueError("numerator and denominator must be distinct")
+    if donor_domain_counts.index.has_duplicates:
+        raise ValueError("donor_domain_counts index must contain unique biological units")
     if not donor_domain_counts.index.equals(donor_arms.index):
         raise ValueError("donor_domain_counts index must align with donor_arms")
     # Multiplicative zero replacement + CLR respects the simplex compositional closure.
@@ -342,11 +367,13 @@ def analyze_compositional_domains(
     if min(int(mask_num.sum()), int(mask_den.sum())) < 2:
         raise ValueError("Need >= 2 donors per arm for compositional domain contrast")
 
-    row_valid = np.all(finite_entries, axis=1)
+    row_totals = raw.sum(axis=1)
+    row_valid = np.all(finite_entries, axis=1) & (row_totals > 0.0)
+
     clr = np.full_like(raw, np.nan, dtype=float)
     if np.any(row_valid):
         valid_raw = raw[row_valid]
-        row_tot = np.maximum(valid_raw.sum(axis=1, keepdims=True), 1.0)
+        row_tot = valid_raw.sum(axis=1, keepdims=True)
         prop = valid_raw / row_tot
         eps = min(1e-3, 0.5 / max(2, prop.shape[1]))
         zero_mask = prop <= 0.0

@@ -133,7 +133,7 @@ def validate_dataframe_integrity(df: pd.DataFrame) -> dict[str, Any]:
             raise ValueError(f"Invalid probability bounds in column {q_col}")
         if p_col is not None:
             p_vals = pd.to_numeric(est_df[p_col], errors="raise")
-            if (q_vals + 1e-12 < p_vals).any():
+            if (q_vals < p_vals * (1.0 - 1e-12)).any():
                 raise ValueError(f"Multiplicity invariant violated: {q_col} < {p_col}")
     return {"rows": int(len(df)), "p_column": p_col, "q_column": q_col, "finite_verified": True}
 
@@ -146,6 +146,8 @@ def validate_result_table(path: Path) -> dict[str, Any]:
         data = parse_strict_json(p.read_bytes())
         if isinstance(data, dict) and isinstance(data.get("rows"), list):
             return validate_dataframe_integrity(pd.DataFrame(data["rows"]))
+        if isinstance(data, list):
+            return validate_dataframe_integrity(pd.DataFrame(data))
         return {"rows": 0, "p_column": None, "q_column": None, "finite_verified": True}
     if name.endswith(".parquet") or name.endswith(".pq"):
         df = pq.read_table(p).to_pandas()

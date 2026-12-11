@@ -163,6 +163,8 @@ def run_scrna_ccc(
     min_pct_expressed: float = 0.10,
 ) -> dict[str, Any]:
     """Compute donor-replicated ligand-receptor communication scores with dual L&R gates."""
+    if numerator == denominator:
+        raise ValueError("numerator and denominator must be distinct")
     insp = inspect_expression_artifact(expression_path, layer=layer)
     if normalization == "library_size_log1p" and not insp.count_1_verified:
         raise ValueError(

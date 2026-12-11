@@ -40,7 +40,9 @@ def _build_donor_metadata(
             vals = sub_obs[cov].unique().tolist()
             if len(vals) == 1:
                 row_meta[cov] = vals[0]
-            elif pd.api.types.is_numeric_dtype(sub_obs[cov]):
+            elif pd.api.types.is_numeric_dtype(sub_obs[cov]) and not pd.api.types.is_bool_dtype(
+                sub_obs[cov]
+            ):
                 row_meta[cov] = float(sub_obs[cov].mean())
             else:
                 raise ValueError(f"Donor '{d}' spans multiple values for covariate '{cov}'")
@@ -164,7 +166,9 @@ def run_scrna_pseudobulk_dreamlet(
     for cov in covariates:
         if pb_meta[cov].nunique(dropna=True) < 2:
             continue
-        if pd.api.types.is_numeric_dtype(pb_meta[cov]):
+        if pd.api.types.is_numeric_dtype(pb_meta[cov]) and not pd.api.types.is_bool_dtype(
+            pb_meta[cov]
+        ):
             cov_terms.append(cov)
         else:
             cov_terms.append(f"C({cov})")
@@ -180,31 +184,39 @@ def run_scrna_pseudobulk_dreamlet(
         fdr=fdr,
     )
     lodo_results: dict[str, list[dict[str, Any]]] = {}
+    skipped_lodo_donors: list[str] = []
     if compute_lodo and len(pb_meta) >= 5:
         donors: Sequence[str] = [str(d) for d in pb_meta.index.tolist()]
         for idx, omitted in enumerate(donors):
             sub_meta = pb_meta.drop(index=omitted)
             if min(int((sub_meta["_arm"] == 1).sum()), int((sub_meta["_arm"] == 0).sum())) < 2:
+                skipped_lodo_donors.append(omitted)
                 continue
             sub_cov_terms: list[str] = []
             for cov in covariates:
                 if sub_meta[cov].nunique(dropna=True) < 2:
                     continue
-                if pd.api.types.is_numeric_dtype(sub_meta[cov]):
+                if pd.api.types.is_numeric_dtype(sub_meta[cov]) and not pd.api.types.is_bool_dtype(
+                    sub_meta[cov]
+                ):
                     sub_cov_terms.append(cov)
                 else:
                     sub_cov_terms.append(f"C({cov})")
             sub_formula = "~ _arm" + ("".join(f" + {t}" for t in sub_cov_terms))
             sub_counts = np.delete(pb_counts, idx, axis=1)
-            fit = run_bulk_de(
-                sub_counts,
-                store.var_names,
-                sub_meta,
-                formula=sub_formula,
-                target_term="_arm",
-                measurement_class="raw_integer_counts",
-                fdr=fdr,
-            )
+            try:
+                fit = run_bulk_de(
+                    sub_counts,
+                    store.var_names,
+                    sub_meta,
+                    formula=sub_formula,
+                    target_term="_arm",
+                    measurement_class="raw_integer_counts",
+                    fdr=fdr,
+                )
+            except ValueError:
+                skipped_lodo_donors.append(omitted)
+                continue
             lodo_results[omitted] = [r for r in fit["rows"] if r["status"] == "estimated"]
 
     return {
@@ -220,6 +232,7 @@ def run_scrna_pseudobulk_dreamlet(
         "normalization": primary["normalization"],
         "rows": primary["rows"],
         "lodo_fits": lodo_results,
+        "skipped_lodo_donors": skipped_lodo_donors,
     }
 
 

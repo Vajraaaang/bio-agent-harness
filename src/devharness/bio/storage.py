@@ -66,19 +66,40 @@ def _read_h5_dataframe(frame: h5py.Group, size: int) -> pd.DataFrame:
     index_vals = _read_h5_index(frame, size)
     idx_attr = frame.attrs.get("_index", "_index")
     idx_name = idx_attr.decode("utf-8") if isinstance(idx_attr, bytes) else str(idx_attr)
+    total_bytes = sum(len(x.encode("utf-8")) for x in index_vals)
     cols: dict[str, Any] = {}
     for key in frame:
         if key == idx_name:
             continue
         node = frame[key]
         if isinstance(node, h5py.Dataset) and node.shape == (size,):
-            if h5py.check_string_dtype(node.dtype) or node.dtype.kind in ("S", "O"):
-                cols[key] = [str(v) for v in node.asstr()[:].tolist()]
+            if h5py.check_string_dtype(node.dtype) or node.dtype.kind == "S":
+                vals: list[str] = []
+                for start in range(0, size, 1024):
+                    chunk = node.asstr()[start : start + 1024].tolist()
+                    total_bytes += sum(len(str(v).encode("utf-8")) for v in chunk)
+                    if total_bytes > _MAX_AXIS_BYTES:
+                        raise ValueError("H5AD axis metadata exceeds budget")
+                    vals.extend(str(v) for v in chunk)
+                cols[key] = vals
             else:
+                total_bytes += int(node.dtype.itemsize) * size
+                if total_bytes > _MAX_AXIS_BYTES:
+                    raise ValueError("H5AD axis metadata exceeds budget")
                 cols[key] = np.asarray(node[:])
         elif isinstance(node, h5py.Group) and "categories" in node and "codes" in node:
-            cats = [str(v) for v in node["categories"].asstr()[:].tolist()]
-            codes = np.asarray(node["codes"][:], dtype=np.int64)
+            cat_ds = node["categories"]
+            code_ds = node["codes"]
+            if not isinstance(cat_ds, h5py.Dataset) or not isinstance(code_ds, h5py.Dataset):
+                raise ValueError("H5AD categorical axis must contain datasets")
+            if h5py.check_string_dtype(cat_ds.dtype) or cat_ds.dtype.kind == "S":
+                cats = [str(v) for v in cat_ds.asstr()[:].tolist()]
+            else:
+                cats = [str(v) for v in np.asarray(cat_ds[:]).tolist()]
+            total_bytes += sum(len(c.encode("utf-8")) for c in cats) + 8 * size
+            if total_bytes > _MAX_AXIS_BYTES:
+                raise ValueError("H5AD axis metadata exceeds budget")
+            codes = np.asarray(code_ds[:], dtype=np.int64)
             cols[key] = [cats[c] if 0 <= c < len(cats) else "" for c in codes]
     return pd.DataFrame(cols, index=pd.Index(index_vals, name=idx_name))
 
@@ -116,6 +137,13 @@ def _h5_matrix_attrs(handle: h5py.File, layer: str | None) -> dict[str, Any]:
                     sub_node = uns_grp[marker_key]
                     if isinstance(sub_node, h5py.Dataset) and sub_node.ndim == 0:
                         attrs[marker_key] = _decode_attr(sub_node[()])
+            dt_node = uns_grp.get("devharness_transform")
+            if isinstance(dt_node, h5py.Group):
+                for marker_key in ("transformation", "representation"):
+                    if marker_key not in attrs and marker_key in dt_node:
+                        sub_node = dt_node[marker_key]
+                        if isinstance(sub_node, h5py.Dataset) and sub_node.ndim == 0:
+                            attrs[marker_key] = _decode_attr(sub_node[()])
     else:
         attrs["uns_keys"] = []
     # Scope log1p flag strictly to X; a raw layer in layers/counts is not log1p-normalized.
@@ -144,6 +172,9 @@ def _read_zarr_axis(group: zarr.Group, name: str) -> tuple[list[str], pd.DataFra
         raise ValueError(f"Zarr '{name}/{idx_name}' must be an array")
     idx_arr = np.asarray(idx_node[:])
     idx_vals = [str(v.decode("utf-8") if isinstance(v, bytes) else v) for v in idx_arr.tolist()]
+    total_bytes = sum(len(v.encode("utf-8")) for v in idx_vals)
+    if total_bytes > _MAX_AXIS_BYTES:
+        raise ValueError("Zarr axis index exceeds metadata budget")
     cols: dict[str, Any] = {}
     for key in sub.keys():
         if key == idx_name:
@@ -152,10 +183,17 @@ def _read_zarr_axis(group: zarr.Group, name: str) -> tuple[list[str], pd.DataFra
         if isinstance(item, zarr.Array):
             vals = np.asarray(item[:])
             if vals.dtype.kind in ("S", "O", "U"):
-                cols[key] = [
+                str_vals = [
                     str(v.decode("utf-8") if isinstance(v, bytes) else v) for v in vals.tolist()
                 ]
+                total_bytes += sum(len(v.encode("utf-8")) for v in str_vals)
+                if total_bytes > _MAX_AXIS_BYTES:
+                    raise ValueError("Zarr axis metadata exceeds budget")
+                cols[key] = str_vals
             else:
+                total_bytes += int(vals.nbytes)
+                if total_bytes > _MAX_AXIS_BYTES:
+                    raise ValueError("Zarr axis metadata exceeds budget")
                 cols[key] = vals
         elif isinstance(item, zarr.Group) and "categories" in item and "codes" in item:
             cats_node = item["categories"]
@@ -167,8 +205,43 @@ def _read_zarr_axis(group: zarr.Group, name: str) -> tuple[list[str], pd.DataFra
                 str(v.decode("utf-8") if isinstance(v, bytes) else v) for v in cats_raw.tolist()
             ]
             codes = np.asarray(codes_node[:], dtype=np.int64)
+            total_bytes += sum(len(c.encode("utf-8")) for c in cats) + int(codes.nbytes)
+            if total_bytes > _MAX_AXIS_BYTES:
+                raise ValueError("Zarr axis metadata exceeds budget")
             cols[key] = [cats[c] if 0 <= c < len(cats) else "" for c in codes]
     return idx_vals, pd.DataFrame(cols, index=pd.Index(idx_vals, name=idx_name))
+
+
+def _zarr_matrix_attrs(grp: zarr.Group, layer: str | None) -> dict[str, Any]:
+    if layer is None or layer == "X":
+        mat = grp["X"]
+    else:
+        layers_grp = grp["layers"]
+        if not isinstance(layers_grp, zarr.Group):
+            raise ValueError("Zarr 'layers' must be a group")
+        mat = layers_grp[layer]
+    if not isinstance(mat, (zarr.Array, zarr.Group)):
+        raise ValueError("Zarr matrix node must be an Array or Group")
+    attrs = {str(k): _decode_attr(v) for k, v in mat.attrs.items()}
+    uns_grp = grp["uns"] if "uns" in grp else None
+    if (layer is None or layer == "X") and isinstance(uns_grp, zarr.Group):
+        for marker_key in ("transformation", "representation"):
+            if marker_key not in attrs and marker_key in uns_grp:
+                sub_node = uns_grp[marker_key]
+                if isinstance(sub_node, zarr.Array) and sub_node.ndim == 0:
+                    attrs[marker_key] = _decode_attr(sub_node[()])
+        if "devharness_transform" in uns_grp:
+            dt_node = uns_grp["devharness_transform"]
+            if isinstance(dt_node, zarr.Group):
+                for marker_key in ("transformation", "representation"):
+                    if marker_key not in attrs and marker_key in dt_node:
+                        sub_node = dt_node[marker_key]
+                        if isinstance(sub_node, zarr.Array) and sub_node.ndim == 0:
+                            attrs[marker_key] = _decode_attr(sub_node[()])
+    attrs["log1p_applies_to_selected"] = (
+        (layer is None or layer == "X") and isinstance(uns_grp, zarr.Group) and ("log1p" in uns_grp)
+    )
+    return attrs
 
 
 class ChunkedExpressionStore:
@@ -241,22 +314,7 @@ class ChunkedExpressionStore:
             self.var_names = var_names
             self.obs_frame = obs_df
             self.var_frame = var_df
-            if self.layer is None or self.layer == "X":
-                mat = grp["X"]
-            else:
-                layers_grp = grp["layers"]
-                if not isinstance(layers_grp, zarr.Group):
-                    raise ValueError("Zarr 'layers' must be a group")
-                mat = layers_grp[self.layer]
-            if not isinstance(mat, (zarr.Array, zarr.Group)):
-                raise ValueError("Zarr matrix node must be an Array or Group")
-            self.matrix_attrs = {str(k): _decode_attr(v) for k, v in mat.attrs.items()}
-            uns_grp = grp["uns"] if "uns" in grp else None
-            self.matrix_attrs["log1p_applies_to_selected"] = (
-                (self.layer is None or self.layer == "X")
-                and isinstance(uns_grp, zarr.Group)
-                and ("log1p" in uns_grp)
-            )
+            self.matrix_attrs = _zarr_matrix_attrs(grp, self.layer)
             return
         if self.format in ("csv", "tsv", "parquet"):
             self._samples_are_columns = True
@@ -496,7 +554,14 @@ def _resolve_mtx_files(target: Path) -> tuple[Path, list[str], list[str]]:
             None,
         )
         if barcodes_cand is not None and features_cand is not None:
-            return target, _read_10x_tsv_col(barcodes_cand, 0), _read_10x_tsv_col(features_cand, 0)
+            barcodes = _read_10x_tsv_col(barcodes_cand, 0)
+            features = _read_10x_tsv_col(features_cand, 0)
+            if len(features) != n_rows or len(barcodes) != n_cols:
+                raise ValueError(
+                    "MTX header dimensions do not match features/barcodes lengths: "
+                    f"({n_rows}, {n_cols}) != ({len(features)}, {len(barcodes)})"
+                )
+            return target, barcodes, features
         return (
             target,
             [f"obs_{i}" for i in range(n_cols)],
@@ -520,8 +585,14 @@ def _resolve_mtx_files(target: Path) -> tuple[Path, list[str], list[str]]:
     )
     if not barcodes_path.exists() or features_path is None:
         raise FileNotFoundError(f"Missing 10x barcodes/features TSV in {target}")
+    n_rows, n_cols = _read_mtx_header_dims(mtx)
     barcodes = _read_10x_tsv_col(barcodes_path, 0)
     features = _read_10x_tsv_col(features_path, 0)
+    if len(features) != n_rows or len(barcodes) != n_cols:
+        raise ValueError(
+            "MTX header dimensions do not match features/barcodes lengths: "
+            f"({n_rows}, {n_cols}) != ({len(features)}, {len(barcodes)})"
+        )
     return mtx, barcodes, features
 
 
@@ -559,10 +630,17 @@ def _iter_mtx_csr(
                     dims_seen = True
                     continue
                 parts = stripped.split()
+                if len(parts) < 3:
+                    raise ValueError("Malformed MatrixMarket coordinate entry")
                 # MatrixMarket 10x MTX is gene (row, 1-based) x barcode (col, 1-based)
+                g_idx = int(parts[0]) - 1
                 b_idx = int(parts[1]) - 1
+                if not (0 <= g_idx < n_vars and 0 <= b_idx < n_obs):
+                    raise ValueError(
+                        f"MatrixMarket coordinate ({g_idx + 1}, {b_idx + 1}) out of bounds "
+                        f"for ({n_vars}, {n_obs})"
+                    )
                 if r0 <= b_idx < r1:
-                    g_idx = int(parts[0]) - 1
                     rows.append(b_idx - r0)
                     cols.append(g_idx)
                     vals.append(float(parts[2]))

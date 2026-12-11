@@ -1044,3 +1044,235 @@ def test_probes_and_critic_edge_case_regressions() -> None:
     )
     assert corrob_extreme["corroborated"] is False
     assert corrob_extreme["reason"] == "invalid_or_underflowing_se_in_meta_pooling"
+
+
+def test_commit_b_count1_storage_design_and_multiplicity_regressions() -> None:
+    import json
+
+    from devharness.bio.design import build_design_matrix
+    from devharness.bio.kernels.dataset_transform import run_dataset_transform
+    from devharness.bio.measurement import declares_count_transform
+    from devharness.bio.storage import ChunkedExpressionStore
+
+    rng = np.random.default_rng(202612)
+    with tempfile.TemporaryDirectory(prefix="dh_cb_md_") as td:
+        tp = Path(td)
+
+        # 1) dataset_transform qc_filter & merge_cohorts preserve non-count taint
+        raw_int = rng.poisson(5.0, size=(30, 20)).astype(np.int64)
+        ad_t = ad.AnnData(X=sp.csr_matrix(raw_int))
+        ad_t.uns["transformation"] = "log1p"
+        ad_t.uns["representation"] = "imputed_expression"
+        p_tainted = tp / "tainted.h5ad"
+        ad_t.write_h5ad(p_tainted)
+        p_qc = tp / "after_qc.h5ad"
+        res_qc = run_dataset_transform(
+            operation="qc_filter", expression_path=p_tainted, output_path=p_qc, min_counts=1
+        )
+        assert res_qc["count_1_verified"] is False
+        assert inspect_expression_artifact(p_qc).count_1_verified is False
+
+        ad_raw = ad.AnnData(X=sp.csr_matrix(rng.poisson(5.0, size=(30, 20)).astype(np.int64)))
+        p_raw = tp / "raw.h5ad"
+        ad_raw.write_h5ad(p_raw)
+        p_merged = tp / "merged.h5ad"
+        res_merge = run_dataset_transform(
+            operation="merge_cohorts", expression_paths=[p_raw, p_tainted], output_path=p_merged
+        )
+        assert res_merge["count_1_verified"] is False
+        assert inspect_expression_artifact(p_merged).count_1_verified is False
+
+        # 2) Relabeling rounded log1p(CPM) or CP500 as length_scaled_expected_counts fails closed
+        ng, ns = 500, 24
+        mu = rng.uniform(10.0, 400.0, size=(ng, 1))
+        raw_nb = rng.negative_binomial(10.0, 10.0 / (10.0 + mu), size=(ng, ns)).astype(np.int64)
+        lib = raw_nb.sum(axis=0, keepdims=True)
+        log_cpm = np.rint(np.log1p(raw_nb / lib * 1e6)).astype(np.int64)
+        p_lcpm = tp / "lcpm.h5ad"
+        ad.AnnData(X=log_cpm.T).write_h5ad(p_lcpm)
+        p_len = tp / "eff_len.csv"
+        pd.DataFrame(np.full((ns, ng), 1000.0)).to_csv(p_len, index=False)
+        insp_tx_lcpm = inspect_expression_artifact(
+            p_lcpm, declared_class="length_scaled_expected_counts", effective_lengths_path=p_len
+        )
+        assert insp_tx_lcpm.count_1_verified is False
+        assert insp_tx_lcpm.measurement_class == "continuous_normalized"
+
+        cp500 = np.rint(raw_nb / lib * 500.0).astype(np.int64)
+        p_cp500 = tp / "cp500.h5ad"
+        ad.AnnData(X=cp500.T).write_h5ad(p_cp500)
+        assert (
+            inspect_expression_artifact(
+                p_cp500,
+                declared_class="length_scaled_expected_counts",
+                effective_lengths_path=p_len,
+            ).count_1_verified
+            is False
+        )
+
+        # 3) Expanded transform markers + H5AD devharness_transform + Zarr uns + rounded X
+        for marker in (
+            "continuous_normalized",
+            "imputed",
+            "rounded",
+            "normalized",
+            "tmm",
+            "rle",
+            "combat",
+            "harmony",
+            "batch_corrected",
+            "cp10k",
+            "log1p_cpm",
+            "log1p_cp10k",
+        ):
+            assert declares_count_transform(marker, None) is True
+
+        ad_dt = ad.AnnData(X=sp.csr_matrix(raw_int))
+        ad_dt.uns["devharness_transform"] = {
+            "representation": "normalized_expression",
+            "transformation": "log1p",
+        }
+        p_dt = tp / "dt.h5ad"
+        ad_dt.write_h5ad(p_dt)
+        assert inspect_expression_artifact(p_dt).count_1_verified is False
+
+        ad_z = ad.AnnData(X=sp.csr_matrix(raw_int))
+        ad_z.uns["transformation"] = "log1p"
+        p_z = tp / "tainted.zarr"
+        ad_z.write_zarr(p_z)
+        assert inspect_expression_artifact(p_z).count_1_verified is False
+
+        sc_raw = rng.poisson(
+            rng.exponential(0.3, size=(1, 1000)) * rng.lognormal(0.0, 0.5, size=(300, 1))
+        ).astype(np.int64)
+        sc_log_int = np.rint(
+            np.log1p(sc_raw / np.maximum(sc_raw.sum(axis=1, keepdims=True), 1) * 1e4)
+        ).astype(np.int64)
+        ad_rx = ad.AnnData(X=sp.csr_matrix(sc_log_int))
+        ad_rx.layers["counts"] = sp.csr_matrix(sc_raw)
+        p_rx = tp / "rounded_x_raw_layer.h5ad"
+        ad_rx.write_h5ad(p_rx)
+        insp_rx = inspect_expression_artifact(p_rx)
+        assert insp_rx.selected_layer == "counts" and insp_rx.count_1_verified is True
+
+        # 4) storage.py: numeric H5AD Categorical, MTX dim mismatch, MTX out-of-bounds
+        ad_cat = ad.AnnData(X=sp.csr_matrix(raw_int))
+        ad_cat.obs["batch_num"] = pd.Categorical([1, 2] * 15)
+        p_cat = tp / "int_cat.h5ad"
+        ad_cat.write_h5ad(p_cat)
+        st_cat = ChunkedExpressionStore(p_cat)
+        assert st_cat.obs_frame["batch_num"].tolist()[:2] == ["1", "2"]
+
+        mtx_dir = tp / "bad_mtx"
+        mtx_dir.mkdir()
+        (mtx_dir / "matrix.mtx").write_text(
+            "%%MatrixMarket matrix coordinate integer general\n5 4 1\n1 1 5\n", encoding="utf-8"
+        )
+        (mtx_dir / "barcodes.tsv").write_text("B1\nB2\n", encoding="utf-8")
+        (mtx_dir / "features.tsv").write_text("G1\nG2\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="dimensions"):
+            ChunkedExpressionStore(mtx_dir)
+
+        oob_mtx = tp / "oob.mtx"
+        oob_mtx.write_text(
+            "%%MatrixMarket matrix coordinate integer general\n3 3 1\n4 1 5\n", encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="out of bounds"):
+            list(ChunkedExpressionStore(oob_mtx).iter_csr_blocks())
+
+        # 5) multiplicity: top-level JSON list & relative q < p check
+        list_json = tp / "list_bad.json"
+        list_json.write_text(
+            json.dumps([{"feature_id": "G1", "p_value": 5.0, "q_value": -1.0}]), encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="probability"):
+            validate_result_table(list_json)
+
+        from devharness.bio.multiplicity import validate_dataframe_integrity
+
+        with pytest.raises(ValueError, match="Multiplicity invariant"):
+            validate_dataframe_integrity(
+                pd.DataFrame(
+                    {
+                        "feature_id": ["G1"],
+                        "status": ["estimated"],
+                        "effect": [1.0],
+                        "p_value": [1e-13],
+                        "q_value": [0.0],
+                    }
+                )
+            )
+
+    # 6) design.py: omitted target, C(target, Treatment(...)), NA cat, ~0+bool+cat, 3-level alias,
+    #    within-(unit, target) pseudoreplication, and conflicting donor sex
+    df_omit = pd.DataFrame(
+        {
+            "donor_id": [f"D{i}" for i in range(6)],
+            "arm": ["c"] * 3 + ["t"] * 3,
+            "batch": ["B1", "B2"] * 3,
+        }
+    )
+    ans_omit = check_answerability(df_omit, formula="~ batch", target_column="arm")
+    assert ans_omit["answerable"] is False
+    assert "target_column_absent_from_formula" in ans_omit["refusal_codes"]
+
+    df_treat = pd.DataFrame(
+        {"donor_id": [f"D{i}" for i in range(6)], "age": [10, 10, 20, 20, 30, 40]}
+    )
+    ans_treat = check_answerability(
+        df_treat,
+        formula="~ C(age, Treatment(reference='10'))",
+        target_column="age",
+        min_units_per_arm=2,
+    )
+    assert ans_treat["answerable"] is False
+    assert "insufficient_biological_units_per_arm" in ans_treat["refusal_codes"]
+
+    with pytest.raises(ValueError, match="missing/NA"):
+        build_design_matrix(
+            "~ arm",
+            pd.DataFrame({"donor_id": [f"D{i}" for i in range(4)], "arm": ["c", "c", "t", None]}),
+        )
+
+    dm_bool = build_design_matrix(
+        "~ 0 + treated + batch",
+        pd.DataFrame(
+            {
+                "donor_id": [f"D{i}" for i in range(6)],
+                "treated": [False, False, False, True, True, True],
+                "batch": ["B1", "B2"] * 3,
+            }
+        ),
+    )
+    assert np.linalg.matrix_rank(dm_bool) == dm_bool.shape[1] == 3
+
+    df_3lvl = pd.DataFrame(
+        {
+            "donor_id": [f"D{i}" for i in range(6)],
+            "arm": ["A", "A", "B", "B", "C", "C"],
+            "batch": ["B1", "B2", "B1", "B2", "B3", "B3"],
+        }
+    )
+    ans_3lvl = check_answerability(
+        df_3lvl, formula="~ arm + batch", target_column="arm", batch_columns=["batch"]
+    )
+    assert ans_3lvl["answerable"] is False and ans_3lvl["alias_proof"] is not None
+
+    paired_rep = pd.DataFrame(
+        [
+            {"donor_id": f"D{d}", "arm": arm, "rep": f"R{r}"}
+            for d in range(4)
+            for arm in ("ctrl", "stim")
+            for r in range(3)
+        ]
+    )
+    ans_paired_rep = check_answerability(
+        paired_rep, formula="~ arm + C(donor_id)", target_column="arm"
+    )
+    assert ans_paired_rep["answerable"] is False
+    assert "pseudoreplicated_within_unit_target" in ans_paired_rep["refusal_codes"]
+
+    obs_conflict = pd.DataFrame({"donor_id": ["D1", "D1", "D2", "D2"], "sex": ["F", "M", "F", "F"]})
+    forensics_c = donor_forensics(obs_conflict, unit_column="donor_id", sex_column="sex")
+    assert "conflicting_sex_declarations" in forensics_c["findings"]
+    assert forensics_c["sex_conflicting_donors"] == ["D1"]
