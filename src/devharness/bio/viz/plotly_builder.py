@@ -25,6 +25,9 @@ from devharness.bio.viz.plot_spec import (
     compute_kde_violin_profiles,
     natural_sort_key,
 )
+from devharness.bio.viz.plot_spec import (
+    pick_plot_column as _pick_col,
+)
 from devharness.custody.canonical import canonical_json_bytes, check_finite_json_value
 
 MAX_PLOTLY_BYTES = 4_000_000
@@ -178,19 +181,6 @@ def _finite_float_or_none(val: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return fv if math.isfinite(fv) else None
-
-
-def _pick_col(df: pd.DataFrame, preferred: str | None, fallbacks: tuple[str, ...]) -> str:
-    if preferred and preferred in df.columns:
-        return preferred
-    for cand in fallbacks:
-        if cand in df.columns:
-            return cand
-    if preferred is not None:
-        raise KeyError(f"Missing column {preferred!r} in plot dataframe")
-    if len(df.columns) == 0:
-        raise ValueError("Plot dataframe has no columns")
-    return str(df.columns[0])
 
 
 def _ordered_categories(values: Sequence[Any], *, sort_mode: str = "natural") -> list[str]:

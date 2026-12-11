@@ -29,6 +29,9 @@ from devharness.bio.viz.plot_spec import (
     compute_kde_violin_profiles,
     natural_sort_key,
 )
+from devharness.bio.viz.plot_spec import (
+    pick_plot_column as _pick_col,
+)
 from devharness.bio.viz.plotly_builder import build_plotly_figure
 from devharness.custody.canonical import (
     canonical_json_bytes,
@@ -90,19 +93,6 @@ def _load_plot_dataframe(
     if spec.inline_rows:
         return pd.DataFrame([dict(r) for r in spec.inline_rows])
     return pd.DataFrame()
-
-
-def _pick_col(df: pd.DataFrame, preferred: str | None, fallbacks: tuple[str, ...]) -> str:
-    if preferred and preferred in df.columns:
-        return preferred
-    for cand in fallbacks:
-        if cand in df.columns:
-            return cand
-    if preferred is not None:
-        raise KeyError(f"Missing column {preferred!r} in plot dataframe")
-    if len(df.columns) == 0:
-        raise ValueError("Plot dataframe has no columns")
-    return str(df.columns[0])
 
 
 def _render_spatial_underlay(ax: Any, spec: PlotSpecV2, spatial_image_path: Path | None) -> None:

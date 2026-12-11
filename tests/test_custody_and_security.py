@@ -2967,10 +2967,9 @@ def test_g1_backtrack_fault_injection_atomic_rollback(monkeypatch: pytest.Monkey
         _assert_clean_state()
 
         # 5. Concurrent source retirement before retire_branch inside backtrack_branch
-        orig_retire = ledger.retire_branch
         with monkeypatch.context() as mp:
 
-            def _concurrent_retire_conflict(**kwargs: Any) -> Any:
+            def _concurrent_retire_conflict(**_kwargs: Any) -> Any:
                 # Simulate another writer retiring source_branch_id first
                 raise ValueError("Branch 's1:main' is already retired")
 
@@ -2987,7 +2986,6 @@ def test_g1_backtrack_fault_injection_atomic_rollback(monkeypatch: pytest.Monkey
                     from_run_id="r1",
                 )
         _assert_clean_state()
-        _ = orig_retire
 
 
 def test_g2_strict_branch_ancestor_and_dag_parent_validation() -> None:

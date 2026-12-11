@@ -3484,7 +3484,7 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
 
 def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> None:
     """Close P1 #6(c): heterogeneous lognormal counts +250/+500/+c_g/2x+250 VETO L3 cleanly."""
-    from devharness.interfaces.workspace_ops import _canonical_csr_blocks_matrix_digests
+    from devharness.interfaces.workspace_ops import _canonical_csr_blocks_matrix_fingerprints
 
     with tempfile.TemporaryDirectory(prefix="dh_p1_6c_") as td:
         ws = Path(td).resolve() / "ws"
@@ -3572,12 +3572,12 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
         _write_meta("indep_meta.csv", [f"IND_D{i:02d}" for i in range(n_donors)], arms, batches)
 
         # Direct digest invariants across chunked CSR, per-gene shifts, scales, and signed floats
-        _, _, c_base = _canonical_csr_blocks_matrix_digests(
+        _, _, c_base, _, _ = _canonical_csr_blocks_matrix_fingerprints(
             [sp.csr_matrix(c_prim.T)], samples, genes
         )
         # Split AnnData (obs x vars) across two CSR blocks
         c_shifted_t = sp.csr_matrix((2 * c_prim + cg).T)
-        _, _, c_chunked = _canonical_csr_blocks_matrix_digests(
+        _, _, c_chunked, _, _ = _canonical_csr_blocks_matrix_fingerprints(
             [c_shifted_t[:3, :], c_shifted_t[3:, :]],
             [f"X{i}" for i in range(n_donors)],
             [f"Y{i}" for i in range(n_genes)],
@@ -3588,10 +3588,10 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
             [[-2.5, 0.0, 1.25], [0.0, 4.0, 0.0], [0.0, 2.0, -0.75], [1.5, 0.0, 3.25]],
             dtype=np.float64,
         )
-        _, _, f_base = _canonical_csr_blocks_matrix_digests(
+        _, _, f_base, _, _ = _canonical_csr_blocks_matrix_fingerprints(
             [sp.csr_matrix(flt_mat)], ["o0", "o1", "o2", "o3"], ["g0", "g1", "g2"]
         )
-        _, _, f_affine = _canonical_csr_blocks_matrix_digests(
+        _, _, f_affine, _, _ = _canonical_csr_blocks_matrix_fingerprints(
             [sp.csr_matrix(3.5 * flt_mat + np.array([10.0, -7.25, 100.5]))],
             ["z0", "z1", "z2", "z3"],
             ["f0", "f1", "f2"],

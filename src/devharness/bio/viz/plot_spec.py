@@ -200,3 +200,17 @@ def compute_kde_violin_profiles(
     if not profiles:
         raise ValueError("No valid groups found for KDE violin profiles")
     return tuple(profiles)
+
+
+def pick_plot_column(df: pd.DataFrame, preferred: str | None, fallbacks: tuple[str, ...]) -> str:
+    """Resolve an explicit plot column or the first matching fallback column."""
+    if preferred and preferred in df.columns:
+        return preferred
+    for cand in fallbacks:
+        if cand in df.columns:
+            return cand
+    if preferred is not None:
+        raise KeyError(f"Missing column {preferred!r} in plot dataframe")
+    if len(df.columns) == 0:
+        raise ValueError("Plot dataframe has no columns")
+    return str(df.columns[0])

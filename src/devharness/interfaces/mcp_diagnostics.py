@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Sequence
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote
@@ -144,8 +145,11 @@ def _scrub_abs_paths(text: str, *, preserve_api_routes: bool = False) -> str:
     return _ABS_PATH_RE.sub(_replace, text)
 
 
-def _strip_invisible_chars(text: str) -> str:
+def strip_invisible_chars(text: str) -> str:
+    """Strip invisible format/control characters (preserving tab, LF, CR)."""
     cleaned = _INVISIBLE_OR_CTRL_RE.sub("", text)
+    if cleaned.isascii():
+        return cleaned
     if any(
         unicodedata.category(ch) == "Cf"
         or (unicodedata.category(ch) == "Cc" and ch not in ("\t", "\n", "\r"))
@@ -160,22 +164,25 @@ def _strip_invisible_chars(text: str) -> str:
     return cleaned
 
 
-def _strip_invisible_and_nfkc(text: str) -> str:
-    return _strip_invisible_chars(unicodedata.normalize("NFKC", _strip_invisible_chars(text)))
+def strip_invisible_and_nfkc(text: str) -> str:
+    """Strip invisible format/control characters before and after NFKC normalization."""
+    if text.isascii():
+        return strip_invisible_chars(text)
+    return strip_invisible_chars(unicodedata.normalize("NFKC", strip_invisible_chars(text)))
 
 
 def _normalize_scrub_input(text: str) -> str:
-    cleaned = _strip_invisible_and_nfkc(text)
+    cleaned = strip_invisible_and_nfkc(text)
     if _PCT_HEX_RE.search(cleaned):
         decoded = cleaned
         for _ in range(16):
             collapsed = _DUP_PCT_BEFORE_HEX_RE.sub("", decoded)
-            next_decoded = _strip_invisible_and_nfkc(unquote(collapsed))
+            next_decoded = strip_invisible_and_nfkc(unquote(collapsed))
             if next_decoded == decoded:
                 break
             decoded = next_decoded
         else:
-            decoded = _strip_invisible_and_nfkc(
+            decoded = strip_invisible_and_nfkc(
                 unquote(_EXCESS_PCT25_RE.sub("%", _DUP_PCT_BEFORE_HEX_RE.sub("", decoded)))
             )
         cleaned = decoded
@@ -290,39 +297,88 @@ def _scrub_structured_sensitive(text: str) -> str:
     return "".join(out)
 
 
-def _redact_private_identifiers(text: str, private_identifiers: Sequence[str]) -> str:
-    cleaned = text
-    for ident in sorted(
-        {_strip_invisible_and_nfkc(str(x).strip()) for x in private_identifiers if str(x).strip()},
+@lru_cache(maxsize=512)
+def _compile_private_id_pattern(raw_idents: tuple[str, ...]) -> re.Pattern[str] | None:
+    idents = sorted(
+        {cleaned for x in raw_idents if (cleaned := strip_invisible_and_nfkc(str(x).strip()))},
         key=len,
         reverse=True,
-    ):
-        if ident:
-            cleaned = re.sub(
-                rf"(?<![A-Za-z0-9]){re.escape(ident)}(?![A-Za-z0-9])",
-                "[REDACTED_UNIT]",
-                cleaned,
-                flags=re.IGNORECASE,
-            )
-    return cleaned
+    )
+    if not idents:
+        return None
+    alt = "|".join(re.escape(ident) for ident in idents)
+    return re.compile(rf"(?<![A-Za-z0-9])(?:{alt})(?![A-Za-z0-9])", re.IGNORECASE)
 
 
-def _scrub_workspace_paths(text: str, workspace: Path | None) -> str:
-    if workspace is None:
-        return text
-    cleaned = text
-    for ws_cand in sorted({str(workspace.resolve()), str(workspace)}, key=len, reverse=True):
+@lru_cache(maxsize=256)
+def _compile_workspace_patterns(ws_candidates: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    patterns: list[re.Pattern[str]] = []
+    for ws_cand in sorted(set(ws_candidates), key=len, reverse=True):
         ws_norm = ws_cand.rstrip("/")
         if ws_norm:
-            cleaned = re.sub(
-                rf"(?<![A-Za-z0-9._/-])(?:file://)?{re.escape(ws_norm)}"
-                rf"(?:/{_PATH_SEG}(?:/{_PATH_SEG})*{_PATH_SPACE_CONT}"
-                r"|/(?=$|[\s,;:\"'<>|)\]}])"
-                r"|(?=$|[\s,;:\"'<>|)\]}]))",
-                "<WORKSPACE>",
-                cleaned,
+            patterns.append(
+                re.compile(
+                    rf"(?<![A-Za-z0-9._/-])(?:file://)?{re.escape(ws_norm)}"
+                    rf"(?:/{_PATH_SEG}(?:/{_PATH_SEG})*{_PATH_SPACE_CONT}"
+                    r"|/(?=$|[\s,;:\"'<>|)\]}])"
+                    r"|(?=$|[\s,;:\"'<>|)\]}]))"
+                )
             )
-    return cleaned
+    return tuple(patterns)
+
+
+class TextScrubber:
+    """Pre-compiled PII, private-identifier, and workspace-path scrubber."""
+
+    def __init__(
+        self,
+        *,
+        workspace: Path | None = None,
+        private_identifiers: Sequence[str] = (),
+        max_length: int | None = 400,
+        preserve_api_routes: bool = False,
+    ) -> None:
+        self._max_length = max_length
+        self._preserve_api_routes = preserve_api_routes
+        if workspace is not None:
+            self._ws_patterns = _compile_workspace_patterns(
+                (str(workspace.resolve()), str(workspace))
+            )
+        else:
+            self._ws_patterns = ()
+        self._priv_pattern = _compile_private_id_pattern(tuple(str(x) for x in private_identifiers))
+
+    def scrub(self, text: str) -> str:
+        """Scrub PII, private identifiers, and workspace/host filesystem prefixes."""
+        if text == "":
+            return ""
+        cleaned = _normalize_scrub_input(text)
+        if cleaned == "":
+            return ""
+        for ws_pat in self._ws_patterns:
+            cleaned = ws_pat.sub("<WORKSPACE>", cleaned)
+        cleaned = _scrub_abs_paths(cleaned, preserve_api_routes=self._preserve_api_routes)
+        cleaned = _scrub_structured_sensitive(cleaned)
+        cleaned = _PATIENT_NAME_RE.sub("[REDACTED_PII]", cleaned)
+        cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", cleaned)
+        cleaned = _DOB_RE.sub("[REDACTED_PII]", cleaned)
+        if self._priv_pattern is not None:
+            cleaned = self._priv_pattern.sub("[REDACTED_UNIT]", cleaned)
+        cleaned = redact_pii_preserve_genes(cleaned)
+        for ws_pat in self._ws_patterns:
+            cleaned = ws_pat.sub("<WORKSPACE>", cleaned)
+        cleaned = _TOKEN_SECRET_RE.sub("[REDACTED_SECRET]", cleaned)
+        cleaned = _SSN_RE.sub("[REDACTED_PII]", cleaned)
+        cleaned = _DOB_RE.sub("[REDACTED_PII]", cleaned)
+        cleaned = _PATIENT_NAME_RE.sub("[REDACTED_PII]", cleaned)
+        cleaned = _scrub_structured_sensitive(cleaned)
+        cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", cleaned)
+        if self._priv_pattern is not None:
+            cleaned = self._priv_pattern.sub("[REDACTED_UNIT]", cleaned)
+        cleaned = _scrub_abs_paths(cleaned, preserve_api_routes=self._preserve_api_routes)
+        if self._max_length is not None:
+            return cleaned[: self._max_length]
+        return cleaned
 
 
 class PrivacySafeDiagnostic(FrozenContract):
@@ -347,29 +403,12 @@ def scrub_sensitive_text(
     """Scrub PII, private sample/donor identifiers, and host filesystem prefixes."""
     if text == "":
         return ""
-    cleaned = _normalize_scrub_input(text)
-    if cleaned == "":
-        return ""
-    cleaned = _scrub_workspace_paths(cleaned, workspace)
-    cleaned = _scrub_abs_paths(cleaned, preserve_api_routes=preserve_api_routes)
-    cleaned = _scrub_structured_sensitive(cleaned)
-    cleaned = _PATIENT_NAME_RE.sub("[REDACTED_PII]", cleaned)
-    cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", cleaned)
-    cleaned = _DOB_RE.sub("[REDACTED_PII]", cleaned)
-    cleaned = _redact_private_identifiers(cleaned, private_identifiers)
-    cleaned = redact_pii_preserve_genes(cleaned)
-    cleaned = _scrub_workspace_paths(cleaned, workspace)
-    cleaned = _TOKEN_SECRET_RE.sub("[REDACTED_SECRET]", cleaned)
-    cleaned = _SSN_RE.sub("[REDACTED_PII]", cleaned)
-    cleaned = _DOB_RE.sub("[REDACTED_PII]", cleaned)
-    cleaned = _PATIENT_NAME_RE.sub("[REDACTED_PII]", cleaned)
-    cleaned = _scrub_structured_sensitive(cleaned)
-    cleaned = _QUOTED_SENSITIVE_RE.sub("[REDACTED_UNIT]", cleaned)
-    cleaned = _redact_private_identifiers(cleaned, private_identifiers)
-    cleaned = _scrub_abs_paths(cleaned, preserve_api_routes=preserve_api_routes)
-    if max_length is not None:
-        return cleaned[:max_length]
-    return cleaned
+    return TextScrubber(
+        workspace=workspace,
+        private_identifiers=private_identifiers,
+        max_length=max_length,
+        preserve_api_routes=preserve_api_routes,
+    ).scrub(text)
 
 
 def to_opaque_workspace_path(path: Path, workspace: Path) -> str:

@@ -7,7 +7,6 @@ import base64
 import math
 import re
 import secrets
-import unicodedata
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -48,6 +47,7 @@ from devharness.custody.policy import load_workspace_policy
 from devharness.interfaces.mcp_diagnostics import (
     build_diagnostic,
     scrub_sensitive_text,
+    strip_invisible_and_nfkc,
     to_opaque_workspace_path,
 )
 from devharness.interfaces.mcp_literature import search_public_literature
@@ -66,11 +66,6 @@ from devharness.runtime.supervisor import JobSupervisor
 MAX_TOOLS_LIST_BYTES = 25_600
 _SUPPORTED_OCI_ENGINES: frozenset[str] = frozenset({"docker", "podman"})
 _KEY_NORM_RE = re.compile(r"[-_\s]+")
-_INVISIBLE_OR_CTRL_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
-    r"\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e"
-    r"\u2060-\u2069\ufe00-\ufe0f\ufeff]"
-)
 _SENSITIVE_PII_KEYS: frozenset[str] = SENSITIVE_PII_KEYS
 _CLAIM_TYPES: list[str] = list(get_args(ClaimType))
 _BASE_OUTPUT_SCHEMA: dict[str, Any] = {
@@ -85,31 +80,15 @@ _BASE_OUTPUT_SCHEMA: dict[str, Any] = {
 }
 
 
-def _strip_invisible_and_nfkc(text: str) -> str:
-    cleaned = _INVISIBLE_OR_CTRL_RE.sub("", unicodedata.normalize("NFKC", text))
-    if any(
-        unicodedata.category(ch) == "Cf"
-        or (unicodedata.category(ch) == "Cc" and ch not in ("\t", "\n", "\r"))
-        for ch in cleaned
-    ):
-        cleaned = "".join(
-            ch
-            for ch in cleaned
-            if unicodedata.category(ch) != "Cf"
-            and (unicodedata.category(ch) != "Cc" or ch in ("\t", "\n", "\r"))
-        )
-    return cleaned
-
-
 def _is_sensitive_pii_key(raw_key: Any) -> bool:
-    norm = _KEY_NORM_RE.sub("", _strip_invisible_and_nfkc(str(raw_key)).strip().casefold())
+    norm = _KEY_NORM_RE.sub("", strip_invisible_and_nfkc(str(raw_key)).strip().casefold())
     return norm in _SENSITIVE_PII_KEYS
 
 
 def _build_private_numeric_set(priv: list[str]) -> frozenset[str]:
     out: set[str] = set()
     for item in priv:
-        cleaned = _strip_invisible_and_nfkc(str(item)).strip()
+        cleaned = strip_invisible_and_nfkc(str(item)).strip()
         if len(cleaned) >= 3:
             out.add(cleaned)
             try:

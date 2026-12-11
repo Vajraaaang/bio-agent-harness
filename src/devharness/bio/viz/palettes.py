@@ -9,10 +9,6 @@ from typing import Any
 
 OKABE_ITO = ("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#F0E442", "#000000")
 
-SEQUENTIAL_PALETTES = frozenset({"viridis", "cividis", "batlow", "magma"})
-DIVERGING_PALETTES = frozenset({"vik", "roma", "RdBu_r", "coolwarm"})
-PALETTES = set(SEQUENTIAL_PALETTES | DIVERGING_PALETTES)
-
 PALETTE_ALIASES = {
     "diverging": "RdBu_r",
     "sequential": "viridis",

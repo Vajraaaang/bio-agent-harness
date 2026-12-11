@@ -459,18 +459,6 @@ def _canonical_csr_blocks_matrix_fingerprints(
     return h.hexdigest(), hv.hexdigest(), hc.hexdigest(), feature_sketch, sample_sketch
 
 
-def _canonical_csr_blocks_matrix_digests(
-    blocks: Iterable[Any],
-    obs_names: Sequence[str],
-    var_names: Sequence[str],
-) -> tuple[str, str, str]:
-    """Return (axis+value, values-only, shift/scale/perm-invariant) matrix SHA-256 digests."""
-    mat_sha, val_sha, centered_sha, _, _ = _canonical_csr_blocks_matrix_fingerprints(
-        blocks, obs_names, var_names
-    )
-    return mat_sha, val_sha, centered_sha
-
-
 def _canonical_metadata_sha256(df: pd.DataFrame) -> str:
     """Canonical SHA-256 over parsed metadata DataFrame columns, index, and cell values."""
     h = hashlib.sha256()

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-import unicodedata
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -13,13 +12,8 @@ import httpx
 
 from devharness.custody.canonical import parse_strict_json
 from devharness.custody.policy import WorkspaceMode
-from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text
+from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text, strip_invisible_and_nfkc
 
-_INVISIBLE_OR_CTRL_RE = re.compile(
-    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f"
-    r"\u00ad\u034f\u061c\u180e\u200b-\u200f\u202a-\u202e"
-    r"\u2060-\u2069\ufe00-\ufe0f\ufeff]"
-)
 _WS_RUN_RE = re.compile(r"\s+")
 
 ALLOWED_LITERATURE_HOSTS: frozenset[str] = frozenset(
@@ -161,39 +155,19 @@ def _default_http_get(url: str, timeout: float) -> tuple[int, bytes]:
             return int(resp.status_code), b"".join(chunks)
 
 
-def _strip_invisible_chars(text: str) -> str:
-    cleaned = _INVISIBLE_OR_CTRL_RE.sub("", text)
-    if any(
-        unicodedata.category(ch) == "Cf"
-        or (unicodedata.category(ch) == "Cc" and ch not in ("\t", "\n", "\r"))
-        for ch in cleaned
-    ):
-        cleaned = "".join(
-            ch
-            for ch in cleaned
-            if unicodedata.category(ch) != "Cf"
-            and (unicodedata.category(ch) != "Cc" or ch in ("\t", "\n", "\r"))
-        )
-    return cleaned
-
-
-def _strip_invisible_and_nfkc(text: str) -> str:
-    return _strip_invisible_chars(unicodedata.normalize("NFKC", _strip_invisible_chars(text)))
-
-
 def _decode_fixed_point(text: str, decoder: Callable[[str], str]) -> str:
-    decoded = _strip_invisible_and_nfkc(text)
+    decoded = strip_invisible_and_nfkc(text)
     if "%%" in decoded:
         raise ValueError("Literature query contains malformed percent-encoding")
     for _ in range(16):
-        next_decoded = _strip_invisible_and_nfkc(decoder(decoded))
+        next_decoded = strip_invisible_and_nfkc(decoder(decoded))
         if "%%" in next_decoded:
             raise ValueError("Literature query contains malformed percent-encoding")
         if next_decoded == decoded:
             break
         decoded = next_decoded
     else:
-        if _strip_invisible_and_nfkc(decoder(decoded)) != decoded:
+        if strip_invisible_and_nfkc(decoder(decoded)) != decoded:
             raise ValueError("Literature query contains excessive URL-encoding nesting")
     return decoded
 
@@ -219,7 +193,7 @@ def _normalize_and_scrub_query(
     if not scrubbed_raw.strip():
         raise ValueError("Literature query must be non-empty after PII scrubbing")
     for ident in sorted(
-        {_strip_invisible_and_nfkc(str(x).strip()) for x in private_identifiers if str(x).strip()},
+        {strip_invisible_and_nfkc(str(x).strip()) for x in private_identifiers if str(x).strip()},
         key=len,
         reverse=True,
     ):

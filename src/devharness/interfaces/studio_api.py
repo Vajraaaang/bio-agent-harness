@@ -58,7 +58,7 @@ from devharness.custody.fs import canonical_workspace_path
 from devharness.custody.handoff import HandoffCodes, loopback_origin
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import WorkspacePolicy, load_workspace_policy
-from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text
+from devharness.interfaces.mcp_diagnostics import TextScrubber, scrub_sensitive_text
 from devharness.interfaces.studio_report import (
     build_plotly_spec_for_artifact,
     build_session_package_zip,
@@ -115,6 +115,12 @@ def _build_numeric_priv_tokens(priv: list[str]) -> frozenset[str]:
     for item in priv:
         cleaned = _INVISIBLE_KEY_RE.sub("", unicodedata.normalize("NFKC", str(item))).strip()
         if len(cleaned) < 3:
+            continue
+        try:
+            fval = float(cleaned)
+        except ValueError:
+            continue
+        if not math.isfinite(fval):
             continue
         tokens.add(cleaned)
         if cleaned.endswith(".0") and len(cleaned) >= 5 and cleaned[:-2].lstrip("+-").isdigit():
@@ -197,25 +203,23 @@ def _sanitize_json_value(val: Any) -> Any:
     return _sanitize_scalar_json(val)
 
 
-def _redact_sensitive_field_value(val: Any, *, workspace: Path, priv: list[str]) -> Any:
+def _redact_sensitive_field_value(
+    val: Any,
+    *,
+    scrubber: TextScrubber,
+) -> Any:
     if val is None:
         return None
     if isinstance(val, (list, tuple)):
-        return [_redact_sensitive_field_value(x, workspace=workspace, priv=priv) for x in val]
+        return [_redact_sensitive_field_value(x, scrubber=scrubber) for x in val]
     if isinstance(val, np.ndarray):
-        return [
-            _redact_sensitive_field_value(x, workspace=workspace, priv=priv) for x in val.tolist()
-        ]
+        return [_redact_sensitive_field_value(x, scrubber=scrubber) for x in val.tolist()]
     if isinstance(val, dict):
         out: dict[str, Any] = {}
         for k, v in val.items():
             ks = str(k)
-            safe_k = (
-                scrub_sensitive_text(ks, workspace=workspace, private_identifiers=priv)
-                if ks
-                else ""
-            )
-            out[safe_k] = _redact_sensitive_field_value(v, workspace=workspace, priv=priv)
+            safe_k = scrubber.scrub(ks) if ks else ""
+            out[safe_k] = _redact_sensitive_field_value(v, scrubber=scrubber)
         return out
     return "[REDACTED_PII]"
 
@@ -223,10 +227,7 @@ def _redact_sensitive_field_value(val: Any, *, workspace: Path, priv: list[str])
 def _scrub_str_cached(
     text: str,
     *,
-    workspace: Path,
-    priv: list[str],
-    max_length: int | None,
-    preserve_api_routes: bool,
+    scrubber: TextScrubber,
     str_cache: dict[str, str],
 ) -> str:
     if not text:
@@ -234,13 +235,7 @@ def _scrub_str_cached(
     hit = str_cache.get(text)
     if hit is not None:
         return hit
-    cleaned = scrub_sensitive_text(
-        text,
-        workspace=workspace,
-        private_identifiers=priv,
-        max_length=max_length,
-        preserve_api_routes=preserve_api_routes,
-    )
+    cleaned = scrubber.scrub(text)
     str_cache[text] = cleaned
     return cleaned
 
@@ -248,9 +243,7 @@ def _scrub_str_cached(
 def _scrub_str_list_batch(
     items: list[str],
     *,
-    workspace: Path,
-    priv: list[str],
-    preserve_api_routes: bool,
+    scrubber: TextScrubber,
     str_cache: dict[str, str],
 ) -> list[str]:
     out: list[str] = []
@@ -261,75 +254,30 @@ def _scrub_str_list_batch(
         if missing and all("\n" not in s and "\r" not in s for s in missing):
             uniq = list(dict.fromkeys(missing))
             joined = "\n".join(uniq)
-            scrubbed_joined = scrub_sensitive_text(
-                joined,
-                workspace=workspace,
-                private_identifiers=priv,
-                max_length=None,
-                preserve_api_routes=preserve_api_routes,
-            )
+            scrubbed_joined = scrubber.scrub(joined)
             parts = scrubbed_joined.split("\n")
             if len(parts) == len(uniq):
                 for raw_s, clean_s in zip(uniq, parts, strict=True):
                     str_cache[raw_s] = clean_s
         for s in chunk:
-            out.append(
-                _scrub_str_cached(
-                    s,
-                    workspace=workspace,
-                    priv=priv,
-                    max_length=None,
-                    preserve_api_routes=preserve_api_routes,
-                    str_cache=str_cache,
-                )
-            )
+            out.append(_scrub_str_cached(s, scrubber=scrubber, str_cache=str_cache))
     return out
 
 
 def _scrub_scalar(
     obj: Any,
     *,
-    workspace: Path,
-    priv: list[str],
+    scrubber: TextScrubber,
     priv_tokens: frozenset[str],
-    max_length: int | None = 400,
-    preserve_api_routes: bool = False,
     str_cache: dict[str, str] | None = None,
 ) -> Any:
     if isinstance(obj, str):
         if str_cache is not None:
-            return _scrub_str_cached(
-                obj,
-                workspace=workspace,
-                priv=priv,
-                max_length=max_length,
-                preserve_api_routes=preserve_api_routes,
-                str_cache=str_cache,
-            )
-        return (
-            scrub_sensitive_text(
-                obj,
-                workspace=workspace,
-                private_identifiers=priv,
-                max_length=max_length,
-                preserve_api_routes=preserve_api_routes,
-            )
-            if obj
-            else ""
-        )
+            return _scrub_str_cached(obj, scrubber=scrubber, str_cache=str_cache)
+        return scrubber.scrub(obj) if obj else ""
     if isinstance(obj, (bytes, bytearray, memoryview)):
         decoded = _decode_bytes_json(obj)
-        return (
-            scrub_sensitive_text(
-                decoded,
-                workspace=workspace,
-                private_identifiers=priv,
-                max_length=max_length,
-                preserve_api_routes=preserve_api_routes,
-            )
-            if decoded
-            else ""
-        )
+        return scrubber.scrub(decoded) if decoded else ""
     if isinstance(obj, (int, np.integer)):
         iv = int(obj)
         return "[REDACTED_UNIT]" if _matches_private_numeric(iv, priv_tokens) else iv
@@ -349,18 +297,14 @@ def _scrub_list(
     priv_tokens: frozenset[str],
     max_length: int | None,
     preserve_api_routes: bool,
+    scrubber: TextScrubber,
+    key_scrubber: TextScrubber,
     str_cache: dict[str, str],
 ) -> list[Any]:
     if seq and not priv_tokens and all(type(x) is float or type(x) is int for x in seq):
         return [x if (type(x) is int or math.isfinite(x)) else None for x in seq]
     if max_length is None and len(seq) >= 32 and all(type(x) is str for x in seq):
-        return _scrub_str_list_batch(
-            list(seq),
-            workspace=workspace,
-            priv=priv,
-            preserve_api_routes=preserve_api_routes,
-            str_cache=str_cache,
-        )
+        return _scrub_str_list_batch(list(seq), scrubber=scrubber, str_cache=str_cache)
     return [
         _scrub_studio_value(
             x,
@@ -368,6 +312,8 @@ def _scrub_list(
             priv=priv,
             _priv_tokens=priv_tokens,
             _str_cache=str_cache,
+            _scrubber=scrubber,
+            _key_scrubber=key_scrubber,
             max_length=max_length,
             preserve_api_routes=preserve_api_routes,
         )
@@ -382,11 +328,32 @@ def _scrub_studio_value(
     priv: list[str],
     _priv_tokens: frozenset[str] | None = None,
     _str_cache: dict[str, str] | None = None,
+    _scrubber: TextScrubber | None = None,
+    _key_scrubber: TextScrubber | None = None,
     max_length: int | None = 400,
     preserve_api_routes: bool = False,
 ) -> Any:
     priv_tokens = _build_numeric_priv_tokens(priv) if _priv_tokens is None else _priv_tokens
     str_cache = {} if _str_cache is None else _str_cache
+    scrubber = (
+        TextScrubber(
+            workspace=workspace,
+            private_identifiers=priv,
+            max_length=max_length,
+            preserve_api_routes=preserve_api_routes,
+        )
+        if _scrubber is None
+        else _scrubber
+    )
+    key_scrubber = (
+        (
+            scrubber
+            if max_length == 400 and not preserve_api_routes
+            else TextScrubber(workspace=workspace, private_identifiers=priv)
+        )
+        if _key_scrubber is None
+        else _key_scrubber
+    )
     if obj is None or obj is pd.NA or obj is pd.NaT:
         return None
     if isinstance(obj, (bool, np.bool_)):
@@ -399,6 +366,8 @@ def _scrub_studio_value(
             priv_tokens=priv_tokens,
             max_length=max_length,
             preserve_api_routes=preserve_api_routes,
+            scrubber=scrubber,
+            key_scrubber=key_scrubber,
             str_cache=str_cache,
         )
     if isinstance(obj, (list, tuple)):
@@ -409,22 +378,17 @@ def _scrub_studio_value(
             priv_tokens=priv_tokens,
             max_length=max_length,
             preserve_api_routes=preserve_api_routes,
+            scrubber=scrubber,
+            key_scrubber=key_scrubber,
             str_cache=str_cache,
         )
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
             raw_k = str(k)
-            safe_k = _scrub_str_cached(
-                raw_k,
-                workspace=workspace,
-                priv=priv,
-                max_length=max_length,
-                preserve_api_routes=preserve_api_routes,
-                str_cache=str_cache,
-            )
+            safe_k = _scrub_str_cached(raw_k, scrubber=scrubber, str_cache=str_cache)
             if _is_sensitive_field_key(raw_k):
-                out[safe_k] = _redact_sensitive_field_value(v, workspace=workspace, priv=priv)
+                out[safe_k] = _redact_sensitive_field_value(v, scrubber=key_scrubber)
             else:
                 out[safe_k] = _scrub_studio_value(
                     v,
@@ -432,17 +396,16 @@ def _scrub_studio_value(
                     priv=priv,
                     _priv_tokens=priv_tokens,
                     _str_cache=str_cache,
+                    _scrubber=scrubber,
+                    _key_scrubber=key_scrubber,
                     max_length=max_length,
                     preserve_api_routes=preserve_api_routes,
                 )
         return out
     return _scrub_scalar(
         obj,
-        workspace=workspace,
-        priv=priv,
+        scrubber=scrubber,
         priv_tokens=priv_tokens,
-        max_length=max_length,
-        preserve_api_routes=preserve_api_routes,
         str_cache=str_cache,
     )
 
