@@ -96,10 +96,12 @@ def check_preflight(
     """Blind necessary conditions for the fixture's exact uniform paired-flip law."""
     if sum(s["allocation_ppb"] for s in slots) > program["total_alpha_ppb"]:
         raise ValueError("BUDGET_EXCEEDED")
+    closed_count = len(frozen["closed_ids"])
     if (
         [s["id"] for s in slots] != program["ordered_slots"]
         or len(slots) != len(frozen["slots"])
-        or len(frozen["closed_ids"]) >= len(slots)
+        or closed_count >= len(slots)
+        or frozen["closed_ids"] != program["ordered_slots"][:closed_count]
         or len(set(program["ordered_slots"])) != len(slots)
         or len({s["permitted_partition"] for s in slots}) != len(slots)
         or program != frozen["program"]
@@ -107,14 +109,14 @@ def check_preflight(
     ):
         raise ValueError("SLOT_SCOPE")
     for index, (slot, registered) in enumerate(zip(slots, frozen["slots"], strict=True), 1):
-        state = "closed" if slot["id"] in frozen["closed_ids"] else "available"
+        state = "closed" if index <= closed_count else "available"
         if (
             slot != registered | {"state": state}
             or slot["program_id"] != program["id"]
             or slot["ordinal"] != index
         ):
             raise ValueError("SLOT_SCOPE")
-    selected = slots[len(frozen["closed_ids"])]
+    selected = slots[closed_count]
     if selected["id"] != family["slot_id"] or selected["state"] != "available":
         raise ValueError("SLOT_SCOPE")
     m = family["hypothesis_count"]
@@ -171,11 +173,12 @@ def check_adjustments(rows: list[Record], expected: dict[str, Record]) -> None:
             raise ValueError("INVALID_RESULT")
 
 
-def check_statement(aim: Record, proposed: str, adjusted_p: float, slot_ppb: int) -> None:
-    """Only the interpretation of the hypothetical, independently verified rejection."""
+def check_statement(aim: Record, proposed: str, adjusted_p: Fraction, slot_ppb: int) -> None:
+    """Adjudicate using the verified rational mass before binary64 reporting."""
     if (
         proposed != aim["claim_type"]
         or proposed != "fisher_sharp_null"
+        or not isinstance(adjusted_p, Fraction)
         or not 0 < adjusted_p <= Fraction(4 * slot_ppb, 5_000_000_000)
     ):
         raise ValueError("CLAIM_MISMATCH")

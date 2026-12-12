@@ -3,6 +3,7 @@
 import hashlib
 import json
 from copy import deepcopy
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -270,6 +271,37 @@ def test_spending(screen: Record) -> None:
         check_preflight(program, slots, family, frozen, 16)
 
 
+@pytest.mark.parametrize("closed", [(2,), (0, 0), (1, 0)])
+def test_closed_slots_must_form_ordered_prefix(closed: tuple[int, ...]) -> None:
+    """A24. The number of closures alone cannot select the next slot."""
+    ids = [f"00000000-0000-4000-8000-{i:012}" for i in range(10, 13)]
+    program = example("DecisionProgram") | dict(ordered_slots=ids, total_alpha_ppb=50000000)
+    registered = [
+        example("TestingSlot")
+        | dict(
+            id=key,
+            ordinal=i,
+            program_id=program["id"],
+            permitted_partition=stub(key),
+            allocation_ppb=10000000,
+            state="available",
+        )
+        for i, key in enumerate(ids, 1)
+    ]
+    family = example("TestingFamily") | dict(
+        slot_id=ids[len(closed)], hypothesis_count=1, assignment_law=stub("8 paired flips")
+    )
+    frozen = dict(program=program, family=family, slots=registered, pairs=8)
+    for history in (ids[: len(closed)], [ids[i] for i in closed]):
+        slots = [s | {"state": "closed"} if s["id"] in history else s for s in registered]
+        evidence = frozen | {"closed_ids": history}
+        if history == ids[: len(closed)]:
+            check_preflight(program, slots, family, evidence, 8)
+        else:
+            with pytest.raises(ValueError, match="^SLOT_SCOPE$"):
+                check_preflight(program, slots, family, evidence, 8)
+
+
 @pytest.mark.parametrize("allocation", [5000000, 10000000, 50000000])
 def test_slot_bound(allocation: int) -> None:
     """A32. An independently supplied upper limit must meet the actual slot budget."""
@@ -344,18 +376,35 @@ def test_claim_semantics(aim_type: str, statement: str, refusal: str | None) -> 
     aim = example("Aim") | {"claim_type": aim_type}
     validate("Aim", aim)
     first, second = CASES["status_reason_convergence_effect_p_bh_holm"][:2]
+    rejected, retained = Fraction(5, 256), Fraction(12, 256)
+    assert (float(rejected), float(retained)) == (first[-1], second[-1])
     if refusal:
         with pytest.raises(ValueError, match=f"^{refusal}$"):
-            check_statement(aim, statement, first[-1], 50000000)
+            check_statement(aim, statement, rejected, 50000000)
     else:
         validate(
             "SupportedStatement",
             example("SupportedStatement")
             | dict(claim_type=statement, observed_direction="positive", sharp_null_rejected=True),
         )
-        check_statement(aim, statement, first[-1], 50000000)
+        check_statement(aim, statement, rejected, 50000000)
         with pytest.raises(ValueError, match="^CLAIM_MISMATCH$"):
-            check_statement(aim, statement, second[-1], 50000000)
+            check_statement(aim, statement, retained, 50000000)
+
+
+def test_rejection_requires_exact_probability() -> None:
+    """An exact tie and a strict excess can share a binary64 report."""
+    statement = "fisher_sharp_null"
+    aim = example("Aim") | {"claim_type": statement}
+    cutoff = Fraction(1, 25)
+    above = cutoff + Fraction(1, 2**70)
+    assert float(above) == float(cutoff) == 0.04
+    check_statement(aim, statement, cutoff, 50000000)
+    with pytest.raises(ValueError, match="^CLAIM_MISMATCH$"):
+        check_statement(aim, statement, above, 50000000)
+    reported: Record = {"adjusted_p_holm": 0.03}
+    with pytest.raises(ValueError, match="^CLAIM_MISMATCH$"):
+        check_statement(aim, statement, reported["adjusted_p_holm"], 50000000)
 
 
 def test_review() -> None:
