@@ -1,0 +1,953 @@
+{
+  "notice": "Synthetic byte fixtures only. Opening, assignment and keys are public.",
+  "raw": {
+    "hex": "00ff027261770a",
+    "sha256": "fc6dfbdfc4a6f6586b0bac56c7656e8106e112388c36e5c8b5319d014178df9e"
+  },
+  "jcs": [
+    {
+      "json": "{\"b\":1,\"a\":-0,\"🦋\":1.0,\"�\":\"€\"}",
+      "canonical": "{\"a\":0,\"b\":1,\"🦋\":1,\"�\":\"€\"}"
+    },
+    {
+      "json": "[\"\\u000f\",\"\\u0008\",\"\\u000a\",\"\\/\",\"\\\\\",\"\\\"\"]",
+      "canonical": "[\"\\u000f\",\"\\b\",\"\\n\",\"/\",\"\\\\\",\"\\\"\"]"
+    },
+    {
+      "json": "[333333333.33333329,1E30,4.50,2e-3,1e-27]",
+      "canonical": "[333333333.3333333,1e+30,4.5,0.002,1e-27]"
+    },
+    {
+      "json": "[1e-6,1e-7,1e20,1e21,5e-324]",
+      "canonical": "[0.000001,1e-7,100000000000000000000,1e+21,5e-324]"
+    },
+    {
+      "json": "[-5e-324,1.7976931348623157e+308]",
+      "canonical": "[-5e-324,1.7976931348623157e+308]"
+    },
+    {
+      "json": "[9007199254740991,null,true,false]",
+      "canonical": "[9007199254740991,null,true,false]"
+    },
+    {
+      "json": "{\"x\":1.2345678901234567,\"x0\":\"é\"}",
+      "canonical": "{\"x\":1.2345678901234567,\"x0\":\"é\"}"
+    }
+  ],
+  "records": {
+    "witness_genesis": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Genesis:1",
+        "payload": {
+          "kind": "witness"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"kind\":\"witness\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Genesis:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90"
+    },
+    "identity": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:MethodIdentity:1",
+        "payload": {
+          "method_id": "fixture-fisher",
+          "method_version": "0.0.1",
+          "upstream_identity": "fixture",
+          "supported_assays": [
+            "synthetic"
+          ],
+          "input_contracts": [
+            "47a1f6bcad3f9c500ff094484317a35f4825f28f4da4e33e68212ab89e564ae6"
+          ],
+          "output_contracts": [
+            "ef31cefe4e2eaefda27c73e6ee2b8ce8e8bff969191f50e6b3c57a78359cc1bc"
+          ],
+          "adapter_digest": "0ad187cac0992e54e415475b588e68d9789d3725b5fbb4fc02f6195222c71d24",
+          "implementation_digest": "af05a9bb744c04686a6e60a9ae3fc107e8bfe088d4e47d11c39fdb0bf86f3d73",
+          "environment_digest": "304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc",
+          "measurement_requirements": "4fd6cae6fe0b919d1329e3684b8f08cc1793cdf77ed8a8124405db1ceae994e5",
+          "design_requirements": "f3b57aa03c561284ee487e13cf3ffc83eb178c96530a925da6a40940b620cdb1",
+          "statistical_assumptions": "4654b935ca1f04fa45129d191b408d45546c5f5ba60b7c3b1a97cc101721df11",
+          "failure_conditions": "8df6b5a00f48026cb5b4b8c08ae6c39081840cd71d93ef173d35a190470b00f4",
+          "diagnostic_requirements": "4a064c42b8b78a5b5dd9ebdaba7e062b58aa1145929eb1983592f21d2fb498ee"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"adapter_digest\":\"0ad187cac0992e54e415475b588e68d9789d3725b5fbb4fc02f6195222c71d24\",\"design_requirements\":\"f3b57aa03c561284ee487e13cf3ffc83eb178c96530a925da6a40940b620cdb1\",\"diagnostic_requirements\":\"4a064c42b8b78a5b5dd9ebdaba7e062b58aa1145929eb1983592f21d2fb498ee\",\"environment_digest\":\"304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc\",\"failure_conditions\":\"8df6b5a00f48026cb5b4b8c08ae6c39081840cd71d93ef173d35a190470b00f4\",\"implementation_digest\":\"af05a9bb744c04686a6e60a9ae3fc107e8bfe088d4e47d11c39fdb0bf86f3d73\",\"input_contracts\":[\"47a1f6bcad3f9c500ff094484317a35f4825f28f4da4e33e68212ab89e564ae6\"],\"measurement_requirements\":\"4fd6cae6fe0b919d1329e3684b8f08cc1793cdf77ed8a8124405db1ceae994e5\",\"method_id\":\"fixture-fisher\",\"method_version\":\"0.0.1\",\"output_contracts\":[\"ef31cefe4e2eaefda27c73e6ee2b8ce8e8bff969191f50e6b3c57a78359cc1bc\"],\"statistical_assumptions\":\"4654b935ca1f04fa45129d191b408d45546c5f5ba60b7c3b1a97cc101721df11\",\"supported_assays\":[\"synthetic\"],\"upstream_identity\":\"fixture\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:MethodIdentity:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "d74f0ac10559131cb240c59b858ae6898d87e9197d9772c10816f3329f6c3d4a"
+    },
+    "qualification_unsigned": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:UnsignedQualification:1",
+        "payload": {
+          "method_digest": "d74f0ac10559131cb240c59b858ae6898d87e9197d9772c10816f3329f6c3d4a",
+          "environment_digest": "304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc",
+          "eligibility_predicate": "c0aa1da2853a29dc1b5c765a9cc67a9b6bc12d768be9611ac7fd72e6e362b686",
+          "supported_designs": "e7ef1a84ebc863445233fea73c895315b213dad8e102344cc7d1e814d6510993",
+          "measurement_classes": "fc0e220f1d5360a73f55d8460cb75a7f94832be48b0d13f8c1dfbdf10056f175",
+          "design_regimes": "1ef89ce1641ec02460a25f3d7644c089c4c6fa720f30d8e6584e77159c62c478",
+          "assumption_manifest": "4a4ea18e352c20abc664ba2482ce1be3235fb4976f7ee5982ca8f419791e4208",
+          "simulation_protocol": "4cc99cb509de8125b7a065f5332c951df91c5eba95077d0542838d107c869cba",
+          "independent_oracle": "b623057dc28e72029e8963cda3e832c1140c7196c3af56d12e363fdc630e1ee6",
+          "heldout_evaluation_digest": "4c8c985f68192356ba95e0bb76681ae86bee23c939398c4abbe3cbeffa88ef3a",
+          "numerical_tolerance": "506b975591ab2afb39aa71ce488da056ded4f076cc433d1568c6f9be5193605a",
+          "statistical_bounds": "09c00a79235f2e5591ab60340b44403c4c249b406c404771949c1013b17b0ebe",
+          "failure_analysis": "c726d32a4128e2827261c99eca0a6c416b9d21a170577b02725d10517be2a4df",
+          "authorized_claim_classes": "ff9ec1968c4a101786ff5e969ec705035301bf6fd8160e09effd611dda0fec27"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assumption_manifest\":\"4a4ea18e352c20abc664ba2482ce1be3235fb4976f7ee5982ca8f419791e4208\",\"authorized_claim_classes\":\"ff9ec1968c4a101786ff5e969ec705035301bf6fd8160e09effd611dda0fec27\",\"design_regimes\":\"1ef89ce1641ec02460a25f3d7644c089c4c6fa720f30d8e6584e77159c62c478\",\"eligibility_predicate\":\"c0aa1da2853a29dc1b5c765a9cc67a9b6bc12d768be9611ac7fd72e6e362b686\",\"environment_digest\":\"304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc\",\"failure_analysis\":\"c726d32a4128e2827261c99eca0a6c416b9d21a170577b02725d10517be2a4df\",\"heldout_evaluation_digest\":\"4c8c985f68192356ba95e0bb76681ae86bee23c939398c4abbe3cbeffa88ef3a\",\"independent_oracle\":\"b623057dc28e72029e8963cda3e832c1140c7196c3af56d12e363fdc630e1ee6\",\"measurement_classes\":\"fc0e220f1d5360a73f55d8460cb75a7f94832be48b0d13f8c1dfbdf10056f175\",\"method_digest\":\"d74f0ac10559131cb240c59b858ae6898d87e9197d9772c10816f3329f6c3d4a\",\"numerical_tolerance\":\"506b975591ab2afb39aa71ce488da056ded4f076cc433d1568c6f9be5193605a\",\"simulation_protocol\":\"4cc99cb509de8125b7a065f5332c951df91c5eba95077d0542838d107c869cba\",\"statistical_bounds\":\"09c00a79235f2e5591ab60340b44403c4c249b406c404771949c1013b17b0ebe\",\"supported_designs\":\"e7ef1a84ebc863445233fea73c895315b213dad8e102344cc7d1e814d6510993\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedQualification:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "b7ad78b1df0b622ea642a3aa47b0205f631b6c684d4addbb4ff4c6279cd1f784"
+    },
+    "assessor1_key": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:PublicKey:1",
+        "payload": {
+          "algorithm": "Ed25519",
+          "key": "1cf0020d0e10d1ad5e893cc9990550dbcbc9c1da3c03e4066426ed45a8f9c6d1"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"algorithm\":\"Ed25519\",\"key\":\"1cf0020d0e10d1ad5e893cc9990550dbcbc9c1da3c03e4066426ed45a8f9c6d1\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:PublicKey:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "0f2158668b2534c92f9ecdfdd995f7c740e283ca4931abcb5cb58291ae09ee99"
+    },
+    "assessor1_unsigned": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:UnsignedAssessment:1",
+        "payload": {
+          "qualification_digest": "b7ad78b1df0b622ea642a3aa47b0205f631b6c684d4addbb4ff4c6279cd1f784",
+          "actor_id": "00000000-0000-4000-8000-000000000041",
+          "role": "assessor",
+          "public_key_id": "0f2158668b2534c92f9ecdfdd995f7c740e283ca4931abcb5cb58291ae09ee99"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000041\",\"public_key_id\":\"0f2158668b2534c92f9ecdfdd995f7c740e283ca4931abcb5cb58291ae09ee99\",\"qualification_digest\":\"b7ad78b1df0b622ea642a3aa47b0205f631b6c684d4addbb4ff4c6279cd1f784\",\"role\":\"assessor\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedAssessment:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "bd3501d3e548cf3b7eba2151e9c7fcc263a3c165bbc7f8884f29d8facb711be4"
+    },
+    "assessor1": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:AssessorSignature:1",
+        "payload": {
+          "qualification_digest": "b7ad78b1df0b622ea642a3aa47b0205f631b6c684d4addbb4ff4c6279cd1f784",
+          "actor_id": "00000000-0000-4000-8000-000000000041",
+          "role": "assessor",
+          "public_key_id": "0f2158668b2534c92f9ecdfdd995f7c740e283ca4931abcb5cb58291ae09ee99",
+          "signature": "8b829f812e5d397bf947e10a5d8fe911203553afd253a1c5dc6f0d92f447164ca18a9f6dfc24aa64a897379a8c381579cc9ddcab364b9553b507d2887a408109"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000041\",\"public_key_id\":\"0f2158668b2534c92f9ecdfdd995f7c740e283ca4931abcb5cb58291ae09ee99\",\"qualification_digest\":\"b7ad78b1df0b622ea642a3aa47b0205f631b6c684d4addbb4ff4c6279cd1f784\",\"role\":\"assessor\",\"signature\":\"8b829f812e5d397bf947e10a5d8fe911203553afd253a1c5dc6f0d92f447164ca18a9f6dfc24aa64a897379a8c381579cc9ddcab364b9553b507d2887a408109\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:AssessorSignature:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "8dda1dbd94d46ffd750bad7c6d5d3031974bca4b9f996e0a0bcf2672c6106405"
+    },
+    "assessor2_key": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:PublicKey:1",
+        "payload": {
+          "algorithm": "Ed25519",
+          "key": "70c6d105d526533907eeac7146d7b9d9f5d442e27eba02d725d14d700cc6511d"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"algorithm\":\"Ed25519\",\"key\":\"70c6d105d526533907eeac7146d7b9d9f5d442e27eba02d725d14d700cc6511d\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:PublicKey:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "a881d8018a9ceff6193a6e5a04aa63beaca23ba4f59ed0e389877228f390a0f2"
+    },
+    "assessor2_unsigned": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:UnsignedAssessment:1",
+        "payload": {
+          "qualification_digest": "b7ad78b1df0b622ea642a3aa47b0205f631b6c684d4addbb4ff4c6279cd1f784",
+          "actor_id": "00000000-0000-4000-8000-000000000042",
+          "role": "assessor",
+          "public_key_id": "a881d8018a9ceff6193a6e5a04aa63beaca23ba4f59ed0e389877228f390a0f2"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000042\",\"public_key_id\":\"a881d8018a9ceff6193a6e5a04aa63beaca23ba4f59ed0e389877228f390a0f2\",\"qualification_digest\":\"b7ad78b1df0b622ea642a3aa47b0205f631b6c684d4addbb4ff4c6279cd1f784\",\"role\":\"assessor\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedAssessment:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "8c02c5c84329cef0b8eb91bbdb5ce270a3c8e8c20dbffa2dd14bf0eb3e8553c7"
+    },
+    "assessor2": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:AssessorSignature:1",
+        "payload": {
+          "qualification_digest": "b7ad78b1df0b622ea642a3aa47b0205f631b6c684d4addbb4ff4c6279cd1f784",
+          "actor_id": "00000000-0000-4000-8000-000000000042",
+          "role": "assessor",
+          "public_key_id": "a881d8018a9ceff6193a6e5a04aa63beaca23ba4f59ed0e389877228f390a0f2",
+          "signature": "6958388ff5d58dfeb7b2d76ad807a425dffbf4c3ec109d19616e8ad98c20ec133addd03602f7459df31b36e55d228e196b72fa0d949b3345e4a171911d0bd40c"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000042\",\"public_key_id\":\"a881d8018a9ceff6193a6e5a04aa63beaca23ba4f59ed0e389877228f390a0f2\",\"qualification_digest\":\"b7ad78b1df0b622ea642a3aa47b0205f631b6c684d4addbb4ff4c6279cd1f784\",\"role\":\"assessor\",\"signature\":\"6958388ff5d58dfeb7b2d76ad807a425dffbf4c3ec109d19616e8ad98c20ec133addd03602f7459df31b36e55d228e196b72fa0d949b3345e4a171911d0bd40c\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:AssessorSignature:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "d87cb7f29f773ef10fa0a818a199175ee8d390c170b4f5a1a99f048470fe97f4"
+    },
+    "qualification": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:QualificationManifest:1",
+        "payload": {
+          "method_digest": "d74f0ac10559131cb240c59b858ae6898d87e9197d9772c10816f3329f6c3d4a",
+          "environment_digest": "304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc",
+          "eligibility_predicate": "c0aa1da2853a29dc1b5c765a9cc67a9b6bc12d768be9611ac7fd72e6e362b686",
+          "supported_designs": "e7ef1a84ebc863445233fea73c895315b213dad8e102344cc7d1e814d6510993",
+          "measurement_classes": "fc0e220f1d5360a73f55d8460cb75a7f94832be48b0d13f8c1dfbdf10056f175",
+          "design_regimes": "1ef89ce1641ec02460a25f3d7644c089c4c6fa720f30d8e6584e77159c62c478",
+          "assumption_manifest": "4a4ea18e352c20abc664ba2482ce1be3235fb4976f7ee5982ca8f419791e4208",
+          "simulation_protocol": "4cc99cb509de8125b7a065f5332c951df91c5eba95077d0542838d107c869cba",
+          "independent_oracle": "b623057dc28e72029e8963cda3e832c1140c7196c3af56d12e363fdc630e1ee6",
+          "heldout_evaluation_digest": "4c8c985f68192356ba95e0bb76681ae86bee23c939398c4abbe3cbeffa88ef3a",
+          "numerical_tolerance": "506b975591ab2afb39aa71ce488da056ded4f076cc433d1568c6f9be5193605a",
+          "statistical_bounds": "09c00a79235f2e5591ab60340b44403c4c249b406c404771949c1013b17b0ebe",
+          "failure_analysis": "c726d32a4128e2827261c99eca0a6c416b9d21a170577b02725d10517be2a4df",
+          "authorized_claim_classes": "ff9ec1968c4a101786ff5e969ec705035301bf6fd8160e09effd611dda0fec27",
+          "assessor_signatures": [
+            "8dda1dbd94d46ffd750bad7c6d5d3031974bca4b9f996e0a0bcf2672c6106405",
+            "d87cb7f29f773ef10fa0a818a199175ee8d390c170b4f5a1a99f048470fe97f4"
+          ]
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assessor_signatures\":[\"8dda1dbd94d46ffd750bad7c6d5d3031974bca4b9f996e0a0bcf2672c6106405\",\"d87cb7f29f773ef10fa0a818a199175ee8d390c170b4f5a1a99f048470fe97f4\"],\"assumption_manifest\":\"4a4ea18e352c20abc664ba2482ce1be3235fb4976f7ee5982ca8f419791e4208\",\"authorized_claim_classes\":\"ff9ec1968c4a101786ff5e969ec705035301bf6fd8160e09effd611dda0fec27\",\"design_regimes\":\"1ef89ce1641ec02460a25f3d7644c089c4c6fa720f30d8e6584e77159c62c478\",\"eligibility_predicate\":\"c0aa1da2853a29dc1b5c765a9cc67a9b6bc12d768be9611ac7fd72e6e362b686\",\"environment_digest\":\"304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc\",\"failure_analysis\":\"c726d32a4128e2827261c99eca0a6c416b9d21a170577b02725d10517be2a4df\",\"heldout_evaluation_digest\":\"4c8c985f68192356ba95e0bb76681ae86bee23c939398c4abbe3cbeffa88ef3a\",\"independent_oracle\":\"b623057dc28e72029e8963cda3e832c1140c7196c3af56d12e363fdc630e1ee6\",\"measurement_classes\":\"fc0e220f1d5360a73f55d8460cb75a7f94832be48b0d13f8c1dfbdf10056f175\",\"method_digest\":\"d74f0ac10559131cb240c59b858ae6898d87e9197d9772c10816f3329f6c3d4a\",\"numerical_tolerance\":\"506b975591ab2afb39aa71ce488da056ded4f076cc433d1568c6f9be5193605a\",\"simulation_protocol\":\"4cc99cb509de8125b7a065f5332c951df91c5eba95077d0542838d107c869cba\",\"statistical_bounds\":\"09c00a79235f2e5591ab60340b44403c4c249b406c404771949c1013b17b0ebe\",\"supported_designs\":\"e7ef1a84ebc863445233fea73c895315b213dad8e102344cc7d1e814d6510993\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:QualificationManifest:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "a8e69faa418ef49dd1a62ce00629d872bffecd9806f7c6a6c66fb8a04797d2c1"
+    },
+    "method": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:MethodManifest:1",
+        "payload": {
+          "method_id": "fixture-fisher",
+          "method_version": "0.0.1",
+          "upstream_identity": "fixture",
+          "supported_assays": [
+            "synthetic"
+          ],
+          "input_contracts": [
+            "47a1f6bcad3f9c500ff094484317a35f4825f28f4da4e33e68212ab89e564ae6"
+          ],
+          "output_contracts": [
+            "ef31cefe4e2eaefda27c73e6ee2b8ce8e8bff969191f50e6b3c57a78359cc1bc"
+          ],
+          "adapter_digest": "0ad187cac0992e54e415475b588e68d9789d3725b5fbb4fc02f6195222c71d24",
+          "implementation_digest": "af05a9bb744c04686a6e60a9ae3fc107e8bfe088d4e47d11c39fdb0bf86f3d73",
+          "environment_digest": "304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc",
+          "measurement_requirements": "4fd6cae6fe0b919d1329e3684b8f08cc1793cdf77ed8a8124405db1ceae994e5",
+          "design_requirements": "f3b57aa03c561284ee487e13cf3ffc83eb178c96530a925da6a40940b620cdb1",
+          "statistical_assumptions": "4654b935ca1f04fa45129d191b408d45546c5f5ba60b7c3b1a97cc101721df11",
+          "failure_conditions": "8df6b5a00f48026cb5b4b8c08ae6c39081840cd71d93ef173d35a190470b00f4",
+          "diagnostic_requirements": "4a064c42b8b78a5b5dd9ebdaba7e062b58aa1145929eb1983592f21d2fb498ee",
+          "qualification_manifests": [
+            "a8e69faa418ef49dd1a62ce00629d872bffecd9806f7c6a6c66fb8a04797d2c1"
+          ]
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"adapter_digest\":\"0ad187cac0992e54e415475b588e68d9789d3725b5fbb4fc02f6195222c71d24\",\"design_requirements\":\"f3b57aa03c561284ee487e13cf3ffc83eb178c96530a925da6a40940b620cdb1\",\"diagnostic_requirements\":\"4a064c42b8b78a5b5dd9ebdaba7e062b58aa1145929eb1983592f21d2fb498ee\",\"environment_digest\":\"304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc\",\"failure_conditions\":\"8df6b5a00f48026cb5b4b8c08ae6c39081840cd71d93ef173d35a190470b00f4\",\"implementation_digest\":\"af05a9bb744c04686a6e60a9ae3fc107e8bfe088d4e47d11c39fdb0bf86f3d73\",\"input_contracts\":[\"47a1f6bcad3f9c500ff094484317a35f4825f28f4da4e33e68212ab89e564ae6\"],\"measurement_requirements\":\"4fd6cae6fe0b919d1329e3684b8f08cc1793cdf77ed8a8124405db1ceae994e5\",\"method_id\":\"fixture-fisher\",\"method_version\":\"0.0.1\",\"output_contracts\":[\"ef31cefe4e2eaefda27c73e6ee2b8ce8e8bff969191f50e6b3c57a78359cc1bc\"],\"qualification_manifests\":[\"a8e69faa418ef49dd1a62ce00629d872bffecd9806f7c6a6c66fb8a04797d2c1\"],\"statistical_assumptions\":\"4654b935ca1f04fa45129d191b408d45546c5f5ba60b7c3b1a97cc101721df11\",\"supported_assays\":[\"synthetic\"],\"upstream_identity\":\"fixture\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:MethodManifest:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "23ccd6cb575c40692f01b438c37737a27980a8733636a1b3deddffd34d438c20"
+    },
+    "opening": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:AssignmentOpening:1",
+        "payload": {
+          "intent_id": "00000000-0000-4000-8000-000000000010",
+          "partition_id": "00000000-0000-4000-8000-000000000011",
+          "assignment_law": "4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70",
+          "assignment": "dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986",
+          "secret": "226e0cff821db0d52ba2b0f1cbdc90ac1f45f884775c119f02045069d0359a1e"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assignment\":\"dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986\",\"assignment_law\":\"4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70\",\"intent_id\":\"00000000-0000-4000-8000-000000000010\",\"partition_id\":\"00000000-0000-4000-8000-000000000011\",\"secret\":\"226e0cff821db0d52ba2b0f1cbdc90ac1f45f884775c119f02045069d0359a1e\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:AssignmentOpening:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "5e187ea481f8c1a40c6760bea78304516195fa3725a70abefd751b4103ab862e"
+    },
+    "commitment": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:AssignmentCommitment:1",
+        "payload": {
+          "commitment": "5e187ea481f8c1a40c6760bea78304516195fa3725a70abefd751b4103ab862e"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"commitment\":\"5e187ea481f8c1a40c6760bea78304516195fa3725a70abefd751b4103ab862e\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:AssignmentCommitment:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "fbf00ac32b0e4f0524e2f980ff2d7831eeb4a61cdad1beed40f3db899f6b8f20"
+    },
+    "design": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:DesignTemplate:1",
+        "payload": {
+          "assignment_commitment": "fbf00ac32b0e4f0524e2f980ff2d7831eeb4a61cdad1beed40f3db899f6b8f20",
+          "cohort": "e9e6b0d5775e6204adefd8fda38f71daf7fbd02830a7f06cae3da69344721f73",
+          "observation_mapping": "cf3d155fcd33ef3a7f486cda07d39503bc52658efe0cc09499438bfb77cb8509",
+          "allowed_observations": "18d16b83cc33dc16935cfdd670b0ed9d5978d022915cf69a31860e5483c5cbe1",
+          "aggregation_rule": "bb4c11ec338aa80f5c915b4cc5338cfac475c08f8724ee2032a009f707467218",
+          "inclusion_rule": "0101489bfd428f400ecf55f6d21e3cf002c5de5564d5aa16c820a54293bbe871",
+          "assignment_law": "4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70",
+          "factor_encoding": "b9abe6b5b60ff90e656135226cca02d5a91e9e347f990bf9a11888030067a56f",
+          "reference_levels": "bf5dc95dc86bba730d1d11ec3d93d9e898d42358ce4f4dd18546255883de2527",
+          "formula_ast": "668e9c4f456299c5aa78fc3a085a53801814374e8bde88c4516b9b628ee6f669",
+          "contrast_rule": "b28845a997ba5b1918c2baf4e9f5d2bb8841bb0754ad37eaffdce94bdd89cf5b",
+          "offset_rule": "99932bd78be67de95d9fd37251c55b21bc14996e7b2cb5a6958839e13849f6a1",
+          "normalization_rule": "b31845a194815b577c89ec79479ce4ba38c3c1ad19a654f16b2ee3553edde5d8",
+          "filtering_rule": "ce0727973a7363c75a1251a666a0a08b152ebb612a700785feaca7d739ade577",
+          "nuisance_policy": "f421a60e7ad658f05a109da5c4ad5bd6469adb2c53e3296612c4c5023e516e80",
+          "minimum_replication": "08f1b247652bf1c86a88bbbb5490055fe4a3d679cbc3c5f6377bfcc9aa04c902",
+          "eligibility_constraints": "abd6638451c1514ca827826a555c4a04b0137587dc97cc7f1d1a4a737a1f50f7"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aggregation_rule\":\"bb4c11ec338aa80f5c915b4cc5338cfac475c08f8724ee2032a009f707467218\",\"allowed_observations\":\"18d16b83cc33dc16935cfdd670b0ed9d5978d022915cf69a31860e5483c5cbe1\",\"assignment_commitment\":\"fbf00ac32b0e4f0524e2f980ff2d7831eeb4a61cdad1beed40f3db899f6b8f20\",\"assignment_law\":\"4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70\",\"cohort\":\"e9e6b0d5775e6204adefd8fda38f71daf7fbd02830a7f06cae3da69344721f73\",\"contrast_rule\":\"b28845a997ba5b1918c2baf4e9f5d2bb8841bb0754ad37eaffdce94bdd89cf5b\",\"eligibility_constraints\":\"abd6638451c1514ca827826a555c4a04b0137587dc97cc7f1d1a4a737a1f50f7\",\"factor_encoding\":\"b9abe6b5b60ff90e656135226cca02d5a91e9e347f990bf9a11888030067a56f\",\"filtering_rule\":\"ce0727973a7363c75a1251a666a0a08b152ebb612a700785feaca7d739ade577\",\"formula_ast\":\"668e9c4f456299c5aa78fc3a085a53801814374e8bde88c4516b9b628ee6f669\",\"inclusion_rule\":\"0101489bfd428f400ecf55f6d21e3cf002c5de5564d5aa16c820a54293bbe871\",\"minimum_replication\":\"08f1b247652bf1c86a88bbbb5490055fe4a3d679cbc3c5f6377bfcc9aa04c902\",\"normalization_rule\":\"b31845a194815b577c89ec79479ce4ba38c3c1ad19a654f16b2ee3553edde5d8\",\"nuisance_policy\":\"f421a60e7ad658f05a109da5c4ad5bd6469adb2c53e3296612c4c5023e516e80\",\"observation_mapping\":\"cf3d155fcd33ef3a7f486cda07d39503bc52658efe0cc09499438bfb77cb8509\",\"offset_rule\":\"99932bd78be67de95d9fd37251c55b21bc14996e7b2cb5a6958839e13849f6a1\",\"reference_levels\":\"bf5dc95dc86bba730d1d11ec3d93d9e898d42358ce4f4dd18546255883de2527\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:DesignTemplate:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "4c1e0f6ec7769f5db5aad39025f900dbe4cf82b92920d1eff8fadb4ee3fa8e13"
+    },
+    "definition": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:FamilyDefinition:1",
+        "payload": {
+          "slot_id": "00000000-0000-4000-8000-000000000012",
+          "hypothesis_count": 1,
+          "correction": "holm",
+          "frozen_hypotheses": "f3827af31546426a166b87072f96788216946198a5f2b4e67c0c9a63f9299e07",
+          "feature_universe": "20570c29de9b4241861554beed3f7ad9293f997cecf9afbabf501eee8ff5a88d",
+          "multiplier_dimensions": "5996bd1e70cf2da734fab471c7a54a7ff1a738f375428990dafc19151fed1e20",
+          "assignment_law": "4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70",
+          "validity_argument": "c84448cad3473dabaf37cc739574bdb29b9d74a1369f1809417ec07f85fb73b5",
+          "minimum_attainable_p": "6536df91f59d078e4650cf41e926af050f6f2d1a9c23eda702a766064ddfaf14"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assignment_law\":\"4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70\",\"correction\":\"holm\",\"feature_universe\":\"20570c29de9b4241861554beed3f7ad9293f997cecf9afbabf501eee8ff5a88d\",\"frozen_hypotheses\":\"f3827af31546426a166b87072f96788216946198a5f2b4e67c0c9a63f9299e07\",\"hypothesis_count\":1,\"minimum_attainable_p\":\"6536df91f59d078e4650cf41e926af050f6f2d1a9c23eda702a766064ddfaf14\",\"multiplier_dimensions\":\"5996bd1e70cf2da734fab471c7a54a7ff1a738f375428990dafc19151fed1e20\",\"slot_id\":\"00000000-0000-4000-8000-000000000012\",\"validity_argument\":\"c84448cad3473dabaf37cc739574bdb29b9d74a1369f1809417ec07f85fb73b5\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:FamilyDefinition:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "27c7d603913a6b9cc1fe62b1130df6265a31f2dfd557d5895db4b851374a6e00"
+    },
+    "plan": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:FrozenPlan:1",
+        "payload": {
+          "method": "d74f0ac10559131cb240c59b858ae6898d87e9197d9772c10816f3329f6c3d4a",
+          "design": "4c1e0f6ec7769f5db5aad39025f900dbe4cf82b92920d1eff8fadb4ee3fa8e13",
+          "qualification_scope": "a8e69faa418ef49dd1a62ce00629d872bffecd9806f7c6a6c66fb8a04797d2c1",
+          "mode": "confirmatory",
+          "implementation_snapshot": "af05a9bb744c04686a6e60a9ae3fc107e8bfe088d4e47d11c39fdb0bf86f3d73",
+          "environment_snapshot": "304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc",
+          "testing_family": "27c7d603913a6b9cc1fe62b1130df6265a31f2dfd557d5895db4b851374a6e00",
+          "authorization_intent_id": "00000000-0000-4000-8000-000000000010",
+          "revision": 1,
+          "aim": "6bfcfdc62d99ff28e17e3b162844331fac42651aaa6fe182b51bf23470c25d99",
+          "workflow": "59b2ecf898d2abd4456bead327f3b45f9002f89a9a7b58a70433cc44afbf1a57",
+          "estimand": "c244c13d699cfde27938a13f0b0a06e01063f8bfa3aa948e4d82b5d1a747992f",
+          "parameter_manifest": "d50236661c2f3d3146211550760754b62d359f2b45b17878068ab47653a02b25",
+          "required_diagnostics": "1da1d0a642bf466374ec03ad66c2ddf9041b3f23a7f68d65ae46213c1133ed1f",
+          "selection_protocol": "0df7f14a594e8e4f459f2673a71dd57fb63f0f16ed2e2aa35d47ec530cfd1891",
+          "disclosure_policy": "747e8c3d3fd7abf9a4be58cbc526f5cbf4269baaa7249896b0ae8a1115dc1bf1",
+          "approval_policy": "9e6d02ccb0703cf741591c7e28a7d72d25111bf7422c02ed7a3f2c7934d7c836",
+          "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aim\":\"6bfcfdc62d99ff28e17e3b162844331fac42651aaa6fe182b51bf23470c25d99\",\"approval_policy\":\"9e6d02ccb0703cf741591c7e28a7d72d25111bf7422c02ed7a3f2c7934d7c836\",\"authorization_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"design\":\"4c1e0f6ec7769f5db5aad39025f900dbe4cf82b92920d1eff8fadb4ee3fa8e13\",\"disclosure_policy\":\"747e8c3d3fd7abf9a4be58cbc526f5cbf4269baaa7249896b0ae8a1115dc1bf1\",\"environment_snapshot\":\"304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc\",\"estimand\":\"c244c13d699cfde27938a13f0b0a06e01063f8bfa3aa948e4d82b5d1a747992f\",\"implementation_snapshot\":\"af05a9bb744c04686a6e60a9ae3fc107e8bfe088d4e47d11c39fdb0bf86f3d73\",\"method\":\"d74f0ac10559131cb240c59b858ae6898d87e9197d9772c10816f3329f6c3d4a\",\"mode\":\"confirmatory\",\"parameter_manifest\":\"d50236661c2f3d3146211550760754b62d359f2b45b17878068ab47653a02b25\",\"qualification_scope\":\"a8e69faa418ef49dd1a62ce00629d872bffecd9806f7c6a6c66fb8a04797d2c1\",\"required_diagnostics\":\"1da1d0a642bf466374ec03ad66c2ddf9041b3f23a7f68d65ae46213c1133ed1f\",\"revision\":1,\"selection_protocol\":\"0df7f14a594e8e4f459f2673a71dd57fb63f0f16ed2e2aa35d47ec530cfd1891\",\"testing_family\":\"27c7d603913a6b9cc1fe62b1130df6265a31f2dfd557d5895db4b851374a6e00\",\"workflow\":\"59b2ecf898d2abd4456bead327f3b45f9002f89a9a7b58a70433cc44afbf1a57\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:FrozenPlan:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706"
+    },
+    "family": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:TestingFamily:1",
+        "payload": {
+          "slot_id": "00000000-0000-4000-8000-000000000012",
+          "hypothesis_count": 1,
+          "correction": "holm",
+          "frozen_hypotheses": "f3827af31546426a166b87072f96788216946198a5f2b4e67c0c9a63f9299e07",
+          "feature_universe": "20570c29de9b4241861554beed3f7ad9293f997cecf9afbabf501eee8ff5a88d",
+          "multiplier_dimensions": "5996bd1e70cf2da734fab471c7a54a7ff1a738f375428990dafc19151fed1e20",
+          "assignment_law": "4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70",
+          "validity_argument": "c84448cad3473dabaf37cc739574bdb29b9d74a1369f1809417ec07f85fb73b5",
+          "minimum_attainable_p": "6536df91f59d078e4650cf41e926af050f6f2d1a9c23eda702a766064ddfaf14",
+          "plan_digest": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assignment_law\":\"4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70\",\"correction\":\"holm\",\"feature_universe\":\"20570c29de9b4241861554beed3f7ad9293f997cecf9afbabf501eee8ff5a88d\",\"frozen_hypotheses\":\"f3827af31546426a166b87072f96788216946198a5f2b4e67c0c9a63f9299e07\",\"hypothesis_count\":1,\"minimum_attainable_p\":\"6536df91f59d078e4650cf41e926af050f6f2d1a9c23eda702a766064ddfaf14\",\"multiplier_dimensions\":\"5996bd1e70cf2da734fab471c7a54a7ff1a738f375428990dafc19151fed1e20\",\"plan_digest\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"slot_id\":\"00000000-0000-4000-8000-000000000012\",\"validity_argument\":\"c84448cad3473dabaf37cc739574bdb29b9d74a1369f1809417ec07f85fb73b5\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:TestingFamily:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "26dbd0305ac08ffd6ccce5369bf5cd060913f0111cb2d08b46ce8203378bdf43"
+    },
+    "author_key": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:PublicKey:1",
+        "payload": {
+          "algorithm": "Ed25519",
+          "key": "fa17a7aeefce58b2077cddc9c549765f1de73f813c9483e8eeef03f52b654e8d"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"algorithm\":\"Ed25519\",\"key\":\"fa17a7aeefce58b2077cddc9c549765f1de73f813c9483e8eeef03f52b654e8d\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:PublicKey:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "0d8b844002205352ba066740e2ffa112b510785c5e468354470ecd2c7db0fff8"
+    },
+    "author_unsigned": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:UnsignedApproval:1",
+        "payload": {
+          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "scoped_revision": 1,
+          "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388",
+          "authorized_intent_id": "00000000-0000-4000-8000-000000000010",
+          "witnessed_prefix": "f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90",
+          "actor_id": "00000000-0000-4000-8000-000000000020",
+          "role": "author",
+          "nonce": "00000000-0000-4000-8000-000000000030",
+          "expires_at": "2031-01-01T00:00:00.000000Z",
+          "public_key_id": "0d8b844002205352ba066740e2ffa112b510785c5e468354470ecd2c7db0fff8"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000030\",\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"public_key_id\":\"0d8b844002205352ba066740e2ffa112b510785c5e468354470ecd2c7db0fff8\",\"role\":\"author\",\"scoped_revision\":1,\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedApproval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "fd4a2ba7aec574810e79615e5fbc6c75eb10e0a9f635a3be5e080dc0ea4f18fe"
+    },
+    "author": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Approval:1",
+        "payload": {
+          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "scoped_revision": 1,
+          "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388",
+          "authorized_intent_id": "00000000-0000-4000-8000-000000000010",
+          "witnessed_prefix": "f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90",
+          "actor_id": "00000000-0000-4000-8000-000000000020",
+          "role": "author",
+          "nonce": "00000000-0000-4000-8000-000000000030",
+          "expires_at": "2031-01-01T00:00:00.000000Z",
+          "public_key_id": "0d8b844002205352ba066740e2ffa112b510785c5e468354470ecd2c7db0fff8",
+          "signature": "b09d4f755a89769d23c976b3303c1c19c97163617ddfcc1ec95554ed04da4a8a9f1a557e81588a2a6b8530e7ff9dc2e0d37186a14e7e205a6500d5fa6de1df07"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000030\",\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"public_key_id\":\"0d8b844002205352ba066740e2ffa112b510785c5e468354470ecd2c7db0fff8\",\"role\":\"author\",\"scoped_revision\":1,\"signature\":\"b09d4f755a89769d23c976b3303c1c19c97163617ddfcc1ec95554ed04da4a8a9f1a557e81588a2a6b8530e7ff9dc2e0d37186a14e7e205a6500d5fa6de1df07\",\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Approval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "7ba9914159cb42b6d57ef1820e8a6f8afd6548f64eede3cc7d1f94784f40fc50"
+    },
+    "reviewer_key": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:PublicKey:1",
+        "payload": {
+          "algorithm": "Ed25519",
+          "key": "8baf33c304d2deea913f6e7d6a460a4d7f657f212225d1027ec246fa3db5ac56"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"algorithm\":\"Ed25519\",\"key\":\"8baf33c304d2deea913f6e7d6a460a4d7f657f212225d1027ec246fa3db5ac56\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:PublicKey:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "0dfd570f413c1535ef018187d9ae88d8ce280d6fca37d2531db445cdc785d0a0"
+    },
+    "reviewer_unsigned": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:UnsignedApproval:1",
+        "payload": {
+          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "scoped_revision": 1,
+          "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388",
+          "authorized_intent_id": "00000000-0000-4000-8000-000000000010",
+          "witnessed_prefix": "f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90",
+          "actor_id": "00000000-0000-4000-8000-000000000021",
+          "role": "independent_reviewer",
+          "nonce": "00000000-0000-4000-8000-000000000031",
+          "expires_at": "2031-01-01T00:00:00.000000Z",
+          "public_key_id": "0dfd570f413c1535ef018187d9ae88d8ce280d6fca37d2531db445cdc785d0a0"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000021\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000031\",\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"public_key_id\":\"0dfd570f413c1535ef018187d9ae88d8ce280d6fca37d2531db445cdc785d0a0\",\"role\":\"independent_reviewer\",\"scoped_revision\":1,\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedApproval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "d7d68154b247a06034a1c235c61cc16cc60a710b12b5bb04f0e5c95ab0f2de7b"
+    },
+    "reviewer": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Approval:1",
+        "payload": {
+          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "scoped_revision": 1,
+          "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388",
+          "authorized_intent_id": "00000000-0000-4000-8000-000000000010",
+          "witnessed_prefix": "f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90",
+          "actor_id": "00000000-0000-4000-8000-000000000021",
+          "role": "independent_reviewer",
+          "nonce": "00000000-0000-4000-8000-000000000031",
+          "expires_at": "2031-01-01T00:00:00.000000Z",
+          "public_key_id": "0dfd570f413c1535ef018187d9ae88d8ce280d6fca37d2531db445cdc785d0a0",
+          "signature": "012f3c658316e5fc1d733900aeec90e0040bdd39cff9cc940a5dbffccc7e453102fecc78a08064df14fb0306ee220aa3165056537de1d38c8f39b37a41391504"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000021\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000031\",\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"public_key_id\":\"0dfd570f413c1535ef018187d9ae88d8ce280d6fca37d2531db445cdc785d0a0\",\"role\":\"independent_reviewer\",\"scoped_revision\":1,\"signature\":\"012f3c658316e5fc1d733900aeec90e0040bdd39cff9cc940a5dbffccc7e453102fecc78a08064df14fb0306ee220aa3165056537de1d38c8f39b37a41391504\",\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Approval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "c6f0c2aa284d388afee7c1eda044d34c54f683e844e06f0c7f115a1916cb23a3"
+    },
+    "intent": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:SpendIntent:1",
+        "payload": {
+          "id": "00000000-0000-4000-8000-000000000010",
+          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "slot_id": "00000000-0000-4000-8000-000000000012",
+          "partition_id": "00000000-0000-4000-8000-000000000011",
+          "purpose": "confirmation",
+          "family": "26dbd0305ac08ffd6ccce5369bf5cd060913f0111cb2d08b46ce8203378bdf43",
+          "approvals": [
+            "7ba9914159cb42b6d57ef1820e8a6f8afd6548f64eede3cc7d1f94784f40fc50",
+            "c6f0c2aa284d388afee7c1eda044d34c54f683e844e06f0c7f115a1916cb23a3"
+          ],
+          "recipient": "b2066b4d81bec76f1cc2b28ec665195d1ec502d0a091d34ee8439545b92af330",
+          "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"approvals\":[\"7ba9914159cb42b6d57ef1820e8a6f8afd6548f64eede3cc7d1f94784f40fc50\",\"c6f0c2aa284d388afee7c1eda044d34c54f683e844e06f0c7f115a1916cb23a3\"],\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"family\":\"26dbd0305ac08ffd6ccce5369bf5cd060913f0111cb2d08b46ce8203378bdf43\",\"id\":\"00000000-0000-4000-8000-000000000010\",\"partition_id\":\"00000000-0000-4000-8000-000000000011\",\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"purpose\":\"confirmation\",\"recipient\":\"b2066b4d81bec76f1cc2b28ec665195d1ec502d0a091d34ee8439545b92af330\",\"slot_id\":\"00000000-0000-4000-8000-000000000012\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:SpendIntent:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "605c4faf817af4aef505af8ad58fe2f2cc18bfd584f0204db267539f1014f914"
+    },
+    "submit": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:WorkflowSubmit:1",
+        "payload": {
+          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "branch_id": "00000000-0000-4000-8000-000000000050",
+          "checkpoint": "6ded1df40575a33a53600163ac7abd4fb84bcc2c74b1aef2f6b95cdbf7ae2710",
+          "parent_publication": null
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"branch_id\":\"00000000-0000-4000-8000-000000000050\",\"checkpoint\":\"6ded1df40575a33a53600163ac7abd4fb84bcc2c74b1aef2f6b95cdbf7ae2710\",\"parent_publication\":null,\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WorkflowSubmit:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "5f947ef440cf7f0d1ecc6a622eb0e0e2cb9808fa13985cee4c684163bd5831e5"
+    },
+    "swap": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:WorkflowSubmit:1",
+        "payload": {
+          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "branch_id": "00000000-0000-4000-8000-000000000055",
+          "checkpoint": "6ded1df40575a33a53600163ac7abd4fb84bcc2c74b1aef2f6b95cdbf7ae2710",
+          "parent_publication": null
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"branch_id\":\"00000000-0000-4000-8000-000000000055\",\"checkpoint\":\"6ded1df40575a33a53600163ac7abd4fb84bcc2c74b1aef2f6b95cdbf7ae2710\",\"parent_publication\":null,\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WorkflowSubmit:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "b8b9bf7c0dbc30d051aed54e2f4887fd2c3673ee5be05f54f87c1a837aa61b30"
+    },
+    "conflict": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Command:1",
+        "payload": {
+          "principal_id": "00000000-0000-4000-8000-000000000020",
+          "scope_id": "00000000-0000-4000-8000-000000000051",
+          "study_id": "00000000-0000-4000-8000-000000000052",
+          "idempotency_key": "00000000-0000-4000-8000-000000000053",
+          "expected_revision": 1,
+          "verb": "workflow_submit",
+          "payload": "b8b9bf7c0dbc30d051aed54e2f4887fd2c3673ee5be05f54f87c1a837aa61b30"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"expected_revision\":1,\"idempotency_key\":\"00000000-0000-4000-8000-000000000053\",\"payload\":\"b8b9bf7c0dbc30d051aed54e2f4887fd2c3673ee5be05f54f87c1a837aa61b30\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"scope_id\":\"00000000-0000-4000-8000-000000000051\",\"study_id\":\"00000000-0000-4000-8000-000000000052\",\"verb\":\"workflow_submit\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Command:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "0a9b2c6cdf6cc570ca782eef72c175133614f92e8bab76bc1bfea52b74ffcace"
+    },
+    "events_genesis": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Genesis:1",
+        "payload": {
+          "kind": "events"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"kind\":\"events\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Genesis:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "29befa66ff64302b75bb87168a917ff6b727385ad7d0958dc4e4a47601802604"
+    },
+    "command": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Command:1",
+        "payload": {
+          "principal_id": "00000000-0000-4000-8000-000000000020",
+          "scope_id": "00000000-0000-4000-8000-000000000051",
+          "study_id": "00000000-0000-4000-8000-000000000052",
+          "idempotency_key": "00000000-0000-4000-8000-000000000053",
+          "expected_revision": 1,
+          "verb": "workflow_submit",
+          "payload": "5f947ef440cf7f0d1ecc6a622eb0e0e2cb9808fa13985cee4c684163bd5831e5"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"expected_revision\":1,\"idempotency_key\":\"00000000-0000-4000-8000-000000000053\",\"payload\":\"5f947ef440cf7f0d1ecc6a622eb0e0e2cb9808fa13985cee4c684163bd5831e5\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"scope_id\":\"00000000-0000-4000-8000-000000000051\",\"study_id\":\"00000000-0000-4000-8000-000000000052\",\"verb\":\"workflow_submit\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Command:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "ee0b1cbe4ce368b48b0542f45c333e9cc79056070c83f5b14cbc8174d3818e24"
+    },
+    "event": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Event:1",
+        "payload": {
+          "event_id": "00000000-0000-4000-8000-000000000061",
+          "domain_sequence": 1,
+          "previous_event_sha256": "29befa66ff64302b75bb87168a917ff6b727385ad7d0958dc4e4a47601802604",
+          "command_sha256": "ee0b1cbe4ce368b48b0542f45c333e9cc79056070c83f5b14cbc8174d3818e24",
+          "actor_id": "00000000-0000-4000-8000-000000000020",
+          "study_id": "00000000-0000-4000-8000-000000000052",
+          "entity_id": "00000000-0000-4000-8000-000000000071",
+          "entity_revision": 1,
+          "event_kind": "task_admitted",
+          "payload": "f29e61b6a8d1012da08fff8239fa169c99c236fdb4557bca7534add9f1b78bd8",
+          "created_at": "2030-01-01T00:00:01.000000Z"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"command_sha256\":\"ee0b1cbe4ce368b48b0542f45c333e9cc79056070c83f5b14cbc8174d3818e24\",\"created_at\":\"2030-01-01T00:00:01.000000Z\",\"domain_sequence\":1,\"entity_id\":\"00000000-0000-4000-8000-000000000071\",\"entity_revision\":1,\"event_id\":\"00000000-0000-4000-8000-000000000061\",\"event_kind\":\"task_admitted\",\"payload\":\"f29e61b6a8d1012da08fff8239fa169c99c236fdb4557bca7534add9f1b78bd8\",\"previous_event_sha256\":\"29befa66ff64302b75bb87168a917ff6b727385ad7d0958dc4e4a47601802604\",\"study_id\":\"00000000-0000-4000-8000-000000000052\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Event:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "4a7b79498f72a1ba07195c49c5d241d1873237ac56062e4572eebd360f36f961"
+    },
+    "command2": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Command:1",
+        "payload": {
+          "principal_id": "00000000-0000-4000-8000-000000000020",
+          "scope_id": "00000000-0000-4000-8000-000000000051",
+          "study_id": "00000000-0000-4000-8000-000000000052",
+          "idempotency_key": "00000000-0000-4000-8000-000000000054",
+          "expected_revision": 2,
+          "verb": "workflow_submit",
+          "payload": "5f947ef440cf7f0d1ecc6a622eb0e0e2cb9808fa13985cee4c684163bd5831e5"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"expected_revision\":2,\"idempotency_key\":\"00000000-0000-4000-8000-000000000054\",\"payload\":\"5f947ef440cf7f0d1ecc6a622eb0e0e2cb9808fa13985cee4c684163bd5831e5\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"scope_id\":\"00000000-0000-4000-8000-000000000051\",\"study_id\":\"00000000-0000-4000-8000-000000000052\",\"verb\":\"workflow_submit\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Command:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "d63b95a6604e8584f0a2b2a2e0ca848918c375709e13fb3f0386f2753a6ec685"
+    },
+    "event2": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Event:1",
+        "payload": {
+          "event_id": "00000000-0000-4000-8000-000000000062",
+          "domain_sequence": 2,
+          "previous_event_sha256": "4a7b79498f72a1ba07195c49c5d241d1873237ac56062e4572eebd360f36f961",
+          "command_sha256": "d63b95a6604e8584f0a2b2a2e0ca848918c375709e13fb3f0386f2753a6ec685",
+          "actor_id": "00000000-0000-4000-8000-000000000020",
+          "study_id": "00000000-0000-4000-8000-000000000052",
+          "entity_id": "00000000-0000-4000-8000-000000000072",
+          "entity_revision": 1,
+          "event_kind": "task_admitted",
+          "payload": "83d73225b75ba44637da47d00f363f69cccab2ef48cc522dca13aab5061a7cb3",
+          "created_at": "2030-01-01T00:00:02.000000Z"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"command_sha256\":\"d63b95a6604e8584f0a2b2a2e0ca848918c375709e13fb3f0386f2753a6ec685\",\"created_at\":\"2030-01-01T00:00:02.000000Z\",\"domain_sequence\":2,\"entity_id\":\"00000000-0000-4000-8000-000000000072\",\"entity_revision\":1,\"event_id\":\"00000000-0000-4000-8000-000000000062\",\"event_kind\":\"task_admitted\",\"payload\":\"83d73225b75ba44637da47d00f363f69cccab2ef48cc522dca13aab5061a7cb3\",\"previous_event_sha256\":\"4a7b79498f72a1ba07195c49c5d241d1873237ac56062e4572eebd360f36f961\",\"study_id\":\"00000000-0000-4000-8000-000000000052\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Event:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0"
+    },
+    "cursor_body": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:CursorBody:1",
+        "payload": {
+          "principal_id": "00000000-0000-4000-8000-000000000020",
+          "revision": 2,
+          "filter": "0b08518efb3b6362fc4967ab3bbc4eaa685b153b2a76335e413c9affaa99c014",
+          "order": "ascending",
+          "tie_key": "item42",
+          "event_prefix": "e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0",
+          "expires_at": "2030-01-01T00:05:00.000000Z"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"event_prefix\":\"e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0\",\"expires_at\":\"2030-01-01T00:05:00.000000Z\",\"filter\":\"0b08518efb3b6362fc4967ab3bbc4eaa685b153b2a76335e413c9affaa99c014\",\"order\":\"ascending\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"revision\":2,\"tie_key\":\"item42\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:CursorBody:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac"
+    },
+    "cursor_grant_key": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:PublicKey:1",
+        "payload": {
+          "algorithm": "Ed25519",
+          "key": "9426943d593858a320095852bece23e65f9c43166dada32e0f0cae246dd05fd4"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"algorithm\":\"Ed25519\",\"key\":\"9426943d593858a320095852bece23e65f9c43166dada32e0f0cae246dd05fd4\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:PublicKey:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "5b0aab21aaa71dccc32e78635717491f1cf03627cec64cd768772e0d3f5fc591"
+    },
+    "cursor_grant_unsigned": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:UnsignedAttestation:1",
+        "payload": {
+          "purpose": "cursor",
+          "subject": "ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac",
+          "actor_id": "00000000-0000-4000-8000-000000000090",
+          "public_key_id": "5b0aab21aaa71dccc32e78635717491f1cf03627cec64cd768772e0d3f5fc591"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000090\",\"public_key_id\":\"5b0aab21aaa71dccc32e78635717491f1cf03627cec64cd768772e0d3f5fc591\",\"purpose\":\"cursor\",\"subject\":\"ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedAttestation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "c73ebde3ecf3185dd8da1f13743a06be409c5818b47bb3e167f8286b7569b5b2"
+    },
+    "cursor_grant": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Attestation:1",
+        "payload": {
+          "purpose": "cursor",
+          "subject": "ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac",
+          "actor_id": "00000000-0000-4000-8000-000000000090",
+          "public_key_id": "5b0aab21aaa71dccc32e78635717491f1cf03627cec64cd768772e0d3f5fc591",
+          "signature": "74091c4e2c6dd6b1ce1576ec9fa60ce5edb85c5877bcc2feae6e3b0faa165e8a530544e567caea00df8b76ac32c1890ee0b1cd310af2670b807574c78207720b"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000090\",\"public_key_id\":\"5b0aab21aaa71dccc32e78635717491f1cf03627cec64cd768772e0d3f5fc591\",\"purpose\":\"cursor\",\"signature\":\"74091c4e2c6dd6b1ce1576ec9fa60ce5edb85c5877bcc2feae6e3b0faa165e8a530544e567caea00df8b76ac32c1890ee0b1cd310af2670b807574c78207720b\",\"subject\":\"ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Attestation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "07855683793b79a1b06d3a9af0b5d1a3e58cfe18d68631b6e90f4c74718d1533"
+    },
+    "cursor": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Cursor:1",
+        "payload": {
+          "body": "ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac",
+          "signature": "07855683793b79a1b06d3a9af0b5d1a3e58cfe18d68631b6e90f4c74718d1533"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"body\":\"ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac\",\"signature\":\"07855683793b79a1b06d3a9af0b5d1a3e58cfe18d68631b6e90f4c74718d1533\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Cursor:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "0de262c6296c7e2781ce8004848bd1c1200f661fc76f58405af000b4fe313085"
+    },
+    "append": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:WitnessAppend:1",
+        "payload": {
+          "intent_id": "00000000-0000-4000-8000-000000000010",
+          "expected_previous_digest": "f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90",
+          "domain_sequence": 1,
+          "event_history_digest": "e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0",
+          "intent_digest": "605c4faf817af4aef505af8ad58fe2f2cc18bfd584f0204db267539f1014f914",
+          "execution_root_digest": "a8a740f45eae51cb32850ffa6fdb0e963a803ba6ba8eda8cf1d2958027707904",
+          "exposure_registry_digest": "3dc526b0b3dfc69308dcec8aeaa13670d7172b48cd9a16942d598841a9ef67d7",
+          "decision_budget_digest": "181c4453880a96ee1543d9f27f629e256eada7962731048a849f98fe900e10a9"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"decision_budget_digest\":\"181c4453880a96ee1543d9f27f629e256eada7962731048a849f98fe900e10a9\",\"domain_sequence\":1,\"event_history_digest\":\"e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0\",\"execution_root_digest\":\"a8a740f45eae51cb32850ffa6fdb0e963a803ba6ba8eda8cf1d2958027707904\",\"expected_previous_digest\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\",\"exposure_registry_digest\":\"3dc526b0b3dfc69308dcec8aeaa13670d7172b48cd9a16942d598841a9ef67d7\",\"intent_digest\":\"605c4faf817af4aef505af8ad58fe2f2cc18bfd584f0204db267539f1014f914\",\"intent_id\":\"00000000-0000-4000-8000-000000000010\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WitnessAppend:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "b6fe82828b0d177c23763d6589f4ce56f0ee4a263000061d006ec7e14644e370"
+    },
+    "witness_key": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:PublicKey:1",
+        "payload": {
+          "algorithm": "Ed25519",
+          "key": "0865a1b8172cdf0be18f40657bde84cee12f57e73e124fa0847176e0b4eced67"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"algorithm\":\"Ed25519\",\"key\":\"0865a1b8172cdf0be18f40657bde84cee12f57e73e124fa0847176e0b4eced67\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:PublicKey:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "ad17890004dc1cd3ea7db1433574818ee4eaefe56590c165777f3fe7aa85ae57"
+    },
+    "witness_unsigned": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:UnsignedWitness:1",
+        "payload": {
+          "append_digest": "b6fe82828b0d177c23763d6589f4ce56f0ee4a263000061d006ec7e14644e370",
+          "public_key_id": "ad17890004dc1cd3ea7db1433574818ee4eaefe56590c165777f3fe7aa85ae57"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"append_digest\":\"b6fe82828b0d177c23763d6589f4ce56f0ee4a263000061d006ec7e14644e370\",\"public_key_id\":\"ad17890004dc1cd3ea7db1433574818ee4eaefe56590c165777f3fe7aa85ae57\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedWitness:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "5a280a22383c9bb61f11877e280e885aa1e4c7f8c5e6d8a1a8b806a734e2f9ca"
+    },
+    "witness": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:WitnessReceipt:1",
+        "payload": {
+          "append_digest": "b6fe82828b0d177c23763d6589f4ce56f0ee4a263000061d006ec7e14644e370",
+          "public_key_id": "ad17890004dc1cd3ea7db1433574818ee4eaefe56590c165777f3fe7aa85ae57",
+          "signature": "2dd3a1b6f455be6a7858dedfc2b468593cf50a11464ce3177a1dfc5f94f4ba0830ce0f7bd606096eca6b366c323c1fca166f29b365818633f712995616fcc80a"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"append_digest\":\"b6fe82828b0d177c23763d6589f4ce56f0ee4a263000061d006ec7e14644e370\",\"public_key_id\":\"ad17890004dc1cd3ea7db1433574818ee4eaefe56590c165777f3fe7aa85ae57\",\"signature\":\"2dd3a1b6f455be6a7858dedfc2b468593cf50a11464ce3177a1dfc5f94f4ba0830ce0f7bd606096eca6b366c323c1fca166f29b365818633f712995616fcc80a\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WitnessReceipt:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "d393beefee522733d01045dfcbc2bb362d4aed75a98aa2117f86d16a46f01cda"
+    },
+    "prefix": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:MigrationPrefix:1",
+        "payload": {
+          "event_count": 2,
+          "event_head": "e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0",
+          "execution_root": "a8a740f45eae51cb32850ffa6fdb0e963a803ba6ba8eda8cf1d2958027707904",
+          "inventory": "bc20ee52153fdf4f413740c29786fd983863b5699732a68989a6dd766f4e0755"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"event_count\":2,\"event_head\":\"e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0\",\"execution_root\":\"a8a740f45eae51cb32850ffa6fdb0e963a803ba6ba8eda8cf1d2958027707904\",\"inventory\":\"bc20ee52153fdf4f413740c29786fd983863b5699732a68989a6dd766f4e0755\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:MigrationPrefix:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "73b543f49ef6f621c4727c40fa1374ad3d881d943f80dc2d53b3977ce4d2ffdc"
+    },
+    "migration": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:MigrationReceipt:1",
+        "payload": {
+          "source_workspace_id": "00000000-0000-4000-8000-000000000080",
+          "source_ledger_id": "ledger::v2",
+          "source_schema": "devharness.ledger/2",
+          "source_event_count": 3,
+          "source_dag_node_count": 2,
+          "external_anchor_status": "verified",
+          "missing_dependencies": [],
+          "exposure_status": "unknown",
+          "destination_root": "73b543f49ef6f621c4727c40fa1374ad3d881d943f80dc2d53b3977ce4d2ffdc",
+          "source_policy_sha256": "87d9ff8a0b42bf90601beca6abc9fc296a5d5e0730188b6106fb79f83dff9dd5",
+          "source_event_head": "7e537d86ba48ccf1dcfdec759b92286d0bbbe0b5a15a6b9075d2debad492e9f0",
+          "source_dag_root": "22b9d6556804352f8dc06f20a10d771a9067f80e407a5b42ded67c707bd94821",
+          "artifact_inventory_digest": "bc20ee52153fdf4f413740c29786fd983863b5699732a68989a6dd766f4e0755",
+          "importer_digest": "e40f0063e811581e424a0b440222ce0d370d14fcc0ea66e591f67228520ddb38",
+          "identifier_map": "e4b2c7ae9e048b71dff17f024ffeb7b485eedd439533fcd1b54417bbde88b55f",
+          "signature_verification": "946f81bb0f0bd653100c9571c605d2f6c2ff21592b5faf9bc70ce4fc78e48f49"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"artifact_inventory_digest\":\"bc20ee52153fdf4f413740c29786fd983863b5699732a68989a6dd766f4e0755\",\"destination_root\":\"73b543f49ef6f621c4727c40fa1374ad3d881d943f80dc2d53b3977ce4d2ffdc\",\"exposure_status\":\"unknown\",\"external_anchor_status\":\"verified\",\"identifier_map\":\"e4b2c7ae9e048b71dff17f024ffeb7b485eedd439533fcd1b54417bbde88b55f\",\"importer_digest\":\"e40f0063e811581e424a0b440222ce0d370d14fcc0ea66e591f67228520ddb38\",\"missing_dependencies\":[],\"signature_verification\":\"946f81bb0f0bd653100c9571c605d2f6c2ff21592b5faf9bc70ce4fc78e48f49\",\"source_dag_node_count\":2,\"source_dag_root\":\"22b9d6556804352f8dc06f20a10d771a9067f80e407a5b42ded67c707bd94821\",\"source_event_count\":3,\"source_event_head\":\"7e537d86ba48ccf1dcfdec759b92286d0bbbe0b5a15a6b9075d2debad492e9f0\",\"source_ledger_id\":\"ledger::v2\",\"source_policy_sha256\":\"87d9ff8a0b42bf90601beca6abc9fc296a5d5e0730188b6106fb79f83dff9dd5\",\"source_schema\":\"devharness.ledger/2\",\"source_workspace_id\":\"00000000-0000-4000-8000-000000000080\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:MigrationReceipt:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "28e70429b26a587a2fb9b6240c6edb2d27181664784ffdc69a5eab0c1a0e4e08"
+    }
+  },
+  "signatures": {
+    "assessor1": {
+      "key": "assessor1_key",
+      "unsigned": "assessor1_unsigned",
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e65644173736573736d656e743a3100bd3501d3e548cf3b7eba2151e9c7fcc263a3c165bbc7f8884f29d8facb711be4"
+    },
+    "assessor2": {
+      "key": "assessor2_key",
+      "unsigned": "assessor2_unsigned",
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e65644173736573736d656e743a31008c02c5c84329cef0b8eb91bbdb5ce270a3c8e8c20dbffa2dd14bf0eb3e8553c7"
+    },
+    "author": {
+      "key": "author_key",
+      "unsigned": "author_unsigned",
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e6564417070726f76616c3a3100fd4a2ba7aec574810e79615e5fbc6c75eb10e0a9f635a3be5e080dc0ea4f18fe"
+    },
+    "reviewer": {
+      "key": "reviewer_key",
+      "unsigned": "reviewer_unsigned",
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e6564417070726f76616c3a3100d7d68154b247a06034a1c235c61cc16cc60a710b12b5bb04f0e5c95ab0f2de7b"
+    },
+    "cursor_grant": {
+      "key": "cursor_grant_key",
+      "unsigned": "cursor_grant_unsigned",
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e65644174746573746174696f6e3a3100c73ebde3ecf3185dd8da1f13743a06be409c5818b47bb3e167f8286b7569b5b2"
+    },
+    "witness": {
+      "key": "witness_key",
+      "unsigned": "witness_unsigned",
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e65645769746e6573733a31005a280a22383c9bb61f11877e280e885aa1e4c7f8c5e6d8a1a8b806a734e2f9ca"
+    }
+  }
+}
