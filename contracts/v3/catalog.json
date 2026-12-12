@@ -1375,6 +1375,10 @@
       "remote_compute",
       "local_agent",
       "local_human"
+    ],
+    "DescriptiveAdjustment": [
+      "bh",
+      "bh_and_holm"
     ]
   },
   "records": {
@@ -3577,7 +3581,8 @@
       ],
       "fields": {
         "parameters": "[@ParameterValue]",
-        "options": "@FisherOptions|BulkOptions|PseudobulkOptions|CompositionOptions|SpatialOptions|IntegrationOptions|ContinuousOptions|MultiCohortOptions|TrajectoryOptions?"
+        "options": "@FisherOptions|BulkOptions|PseudobulkOptions|CompositionOptions|SpatialOptions|IntegrationOptions|ContinuousOptions|MultiCohortOptions|TrajectoryOptions?",
+        "adjustment_family": "@AdjustmentFamily?"
       }
     },
     "FisherOptions": {
@@ -6208,6 +6213,23 @@
         "migration": "@MigrationReceipt",
         "preserved_prefix": "@Event",
         "retained_spend": "@BudgetRoot|Genesis"
+      }
+    },
+    "AdjustmentFamily": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-05"
+      ],
+      "fields": {
+        "frozen_hypotheses": "@Hypotheses",
+        "feature_universe": "@Axis",
+        "multiplier_dimensions": "@Dimensions",
+        "hypothesis_count": "Positive",
+        "correction": "DescriptiveAdjustment"
       }
     }
   }

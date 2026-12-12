@@ -444,3 +444,48 @@ def test_review() -> None:
         code = "TIER_DISABLED" if source == "independent_validation" else "SOURCE_INELIGIBLE"
         with pytest.raises(ValueError, match=f"^{code}$"):
             check_review(proposition, reviewed | {"maximum_tier": "L2"}, reviewed, evidence)
+
+
+@pytest.mark.parametrize("mode", ["exploratory", "benchmark"])
+def test_slot_free_adjustment_family(mode: str) -> None:
+    """A five-member exploratory family has no spending rights and survives three no-calls."""
+    from .science import check_unprotected_family
+
+    hypotheses = {
+        "ordered": [
+            reference("Hypothesis", example("Hypothesis") | {"feature": gene})
+            for gene in CASES["frozen_family"]
+        ]
+    }
+    family = example("AdjustmentFamily") | dict(
+        frozen_hypotheses=reference("Hypotheses", hypotheses),
+        feature_universe=reference("Axis", {"keys": CASES["frozen_family"]}),
+        hypothesis_count=5,
+    )
+    settings = example("ParameterManifest") | {
+        "adjustment_family": reference("AdjustmentFamily", family)
+    }
+    plan = example("FrozenPlan") | dict(
+        mode=mode,
+        parameter_manifest=reference("ParameterManifest", settings),
+        selection_protocol=stub("protocol"),
+    )
+    validate("FrozenPlan", plan)
+    rows = list(reversed(hypotheses["ordered"]))
+    check_unprotected_family(plan, settings, family, hypotheses, rows)
+    invalid = [
+        (settings | {"adjustment_family": None}, family, hypotheses, rows),
+        (settings, family | {"hypothesis_count": 2}, hypotheses, rows),
+        (settings, family, {"ordered": rows}, rows),
+        (settings, family, hypotheses, rows[-2:]),
+        (settings, family, hypotheses, [rows[0], *rows[:-1]]),
+    ]
+    for args in invalid:
+        with pytest.raises(ValueError, match="FAMILY_MISMATCH"):
+            check_unprotected_family(plan, *args)
+    with pytest.raises(ValueError):
+        validate("AdjustmentFamily", family | {"slot_id": plan["authorization_intent_id"]})
+    with pytest.raises(ValueError, match="FAMILY_MISMATCH"):
+        check_unprotected_family(
+            plan | {"mode": "confirmatory"}, settings, family, hypotheses, rows
+        )

@@ -198,3 +198,22 @@ def check_review(claim: Record, review: Record, independent: Record, scope: Reco
             raise ValueError("DIAGNOSTIC_REQUIRED")
     if review != independent or review["verdict"] != "pass":
         raise ValueError("CLAIM_MISMATCH")
+
+
+def check_unprotected_family(
+    plan: Record, manifest: Record, family: Record, hypotheses: Record, reported: list[str]
+) -> None:
+    ordered = hypotheses["ordered"]
+    if (
+        plan["mode"] not in ("exploratory", "benchmark")
+        or plan["testing_family"] is not None
+        or plan["parameter_manifest"]
+        != digest("ParameterManifest", envelope("ParameterManifest", manifest))
+        or manifest["adjustment_family"]
+        != digest("AdjustmentFamily", envelope("AdjustmentFamily", family))
+        or family["frozen_hypotheses"] != digest("Hypotheses", envelope("Hypotheses", hypotheses))
+        or len(set(ordered)) != len(ordered)
+        or len(ordered) != family["hypothesis_count"]
+        or Counter(reported) != Counter(ordered)
+    ):
+        raise ValueError("FAMILY_MISMATCH")
