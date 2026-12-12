@@ -265,3 +265,101 @@ def test_hiding_and_controlled_opening(gold: Record) -> None:
         changed["payload"][name] = "tampered"
         with pytest.raises(ValueError, match="commitment"):
             codec.open_assignment(visible, changed, authorized=True)
+
+
+def test_pair_mask_has_single_interpretation(gold: Record) -> None:
+    rows = gold["records"]
+    law = rows["law"]["envelope"]
+    roster = rows["roster"]["envelope"]
+    units = rows["unit_axis"]["envelope"]
+    opening = rows["opening"]["envelope"]
+    expected = ["K11", "K03", "K02", "K04", "K14", "K06", "K08", "K10"]
+    assert codec.fixture_active_keys(opening, law, units, roster, b"\x02") == expected
+    for target, field in [(law, "arms"), (roster, "pairs"), (units, "keys")]:
+        target["payload"][field].reverse()
+        with pytest.raises(ValueError, match="assignment"):
+            codec.fixture_active_keys(opening, law, units, roster, b"\x02")
+        target["payload"][field].reverse()
+    for raw in [b"", b"\x00", b"\x02\x00"]:
+        with pytest.raises(ValueError, match="assignment"):
+            codec.fixture_active_keys(opening, law, units, roster, raw)
+
+
+def test_cursor_scope(gold: Record) -> None:
+    records = gold["records"]
+    query = records["cursor_query"]["envelope"]
+    scope = records["cursor_scope"]["envelope"]
+    codec.verify_cursor(records, query, scope)
+    for change in ("artifact", "filter", "order", "limit", "branch_id"):
+        other = copy.deepcopy(query)
+        other["payload"][change] = 1 if change == "limit" else "changed"
+        with pytest.raises(ValueError, match="cursor"):
+            codec.verify_cursor(records, other, scope)
+    for change in ("verb", "study_id", "branch_id"):
+        altered = copy.deepcopy(scope)
+        altered["payload"][change] = "changed"
+        with pytest.raises(ValueError, match="cursor"):
+            codec.verify_cursor(records, query, altered)
+
+
+def test_required_source_attestation(gold: Record) -> None:
+    records = gold["records"]
+    key = records["curator_key"]["envelope"]
+    codec.verify_source(records, key)
+    for name, field in [
+        ("source", "object"),
+        ("source", "source"),
+        ("source_proof", "attestation"),
+        ("source_proof", "statement"),
+        ("raw_measurement", "source_attestation"),
+    ]:
+        changed = copy.deepcopy(records)
+        changed[name]["envelope"]["payload"][field] = "0" * 64
+        with pytest.raises(ValueError, match="source"):
+            codec.verify_source(changed, key)
+    with pytest.raises(ValueError, match="key"):
+        codec.verify_source(records, records["author_key"]["envelope"])
+
+
+def test_visible_plan_is_assignment_blind(gold: Record) -> None:
+    rows = gold["records"]
+    # A signer can enumerate every arm label and every observation-map hash.
+    # Its visible metadata path is blind, while the commitment stays fixed.
+    codec.verify_blind_path(rows)
+    design = rows["design"]["envelope"]
+    plan = rows["plan"]["envelope"]
+    blind = rows["blind"]["envelope"]["payload"]
+    guesses: list[str] = []
+    for mask in range(256):
+        observations = [
+            {
+                **rows[f"blind{i}"]["envelope"]["payload"],
+                "treatment_group": "active" if (mask >> (i // 2)) & 1 == i % 2 else "control",
+                "assignment_evidence": "a" * 64,
+            }
+            for i in range(16)
+        ]
+        realized = [
+            codec.digest("Observation", codec.envelope("Observation", o)) for o in observations
+        ]
+        selected = codec.digest(
+            "ObservationMap", codec.envelope("ObservationMap", blind | {"observations": realized})
+        )
+        cohort = rows["cohort"]["envelope"]
+        leaked = cohort | {"payload": cohort["payload"] | {"observations": selected}}
+        compromised = design | {
+            "payload": design["payload"]
+            | {"observation_mapping": selected, "cohort": codec.digest("Cohort", leaked)}
+        }
+        guess = plan | {
+            "payload": plan["payload"] | {"design": codec.digest("DesignTemplate", compromised)}
+        }
+        guesses.append(codec.digest("FrozenPlan", guess))
+    # The deliberately leaky graph admits a unique mask. No such guess hits the signed plan.
+    assert [i for i, h in enumerate(guesses) if h == guesses[2]] == [2]
+    assert rows["plan"]["digest"] not in guesses
+    for field in ("observation_mapping", "cohort"):
+        changed = copy.deepcopy(rows)
+        changed["design"]["envelope"]["payload"][field] = selected
+        with pytest.raises(ValueError, match="blind"):
+            codec.verify_blind_path(changed)

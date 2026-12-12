@@ -162,7 +162,21 @@ def _projection(wire: Record, name: str, omit: str) -> Record:
     return wire | {"schema_version": urn(name), "payload": fields}
 
 
-def verify_cursor(rows: Bundle) -> None:
+def verify_cursor(rows: Bundle, query: Record | None = None, scope: Record | None = None) -> None:
+    if query is None:
+        query = rows["cursor_query"]["envelope"]
+    if scope is None:
+        scope = rows["cursor_scope"]["envelope"]
+    body = rows["cursor_body"]["envelope"]["payload"]
+    if (
+        body["scope"] != digest("QueryScope", scope)
+        or scope["payload"]["query"] != digest("ArtifactQuery", query)
+        or scope["payload"]["verb"] != "artifact_query"
+        or query["payload"]["cursor"] is not None
+        or query["payload"]["branch_id"] != scope["payload"]["branch_id"]
+        or any(query["payload"][k] != body[k] for k in ("order", "filter"))
+    ):
+        raise ValueError("cursor scope mismatch")
     attestation = rows["cursor_grant"]["envelope"]
     verify(attestation, rows["cursor_grant_key"]["envelope"])
     cursor = rows["cursor"]["envelope"]["payload"]
@@ -268,3 +282,62 @@ def open_assignment(visible: Record, opening: Record, *, authorized: bool) -> No
         raise ValueError("opening denied")
     if not compare_digest(visible["payload"]["commitment"], digest("AssignmentOpening", opening)):
         raise ValueError("commitment mismatch")
+
+
+def verify_source(rows: Bundle, curator: Record) -> None:
+    statement = rows["source"]["envelope"]
+    proof = rows["source_proof"]["envelope"]
+    signature = rows["curator"]["envelope"]
+    measurement = rows["raw_measurement"]["envelope"]["payload"]
+    verify(signature, curator)
+    if (
+        signature["payload"]["purpose"] != "source"
+        or signature["payload"]["actor_id"] != "00000000-0000-4000-8000-000000000201"
+        or signature["payload"]["subject"] != digest("SourceAttestation", statement)
+        or proof["payload"]["statement"] != signature["payload"]["subject"]
+        or proof["payload"]["attestation"] != digest("Attestation", signature)
+        or measurement["source_attestation"] != digest("SignedSource", proof)
+        or any(measurement[k] != statement["payload"][k] for k in ("assay", "layer", "kind"))
+    ):
+        raise ValueError("invalid signed source")
+
+
+def fixture_active_keys(
+    opening: Record, law: Record, axis: Record, roster: Record, raw: bytes
+) -> list[str]:
+    body = law["payload"]
+    pairs = roster["payload"]["pairs"]
+    if (
+        opening["payload"]["assignment_law"] != digest("AssignmentLaw", law)
+        or body["units"] != digest("Axis", axis)
+        or body["pairing_map"] != digest("PairingMap", roster)
+        or body["kind"] != "paired_flip"
+        or body["arms"] != ["control", "active"]
+        or [p["unit"] for p in pairs] != axis["payload"]["keys"]
+        or len(raw) != (len(pairs) + 7) // 8
+        or int.from_bytes(raw, "little") >> len(pairs)
+        or sha256(raw).hexdigest() != opening["payload"]["assignment"]
+    ):
+        raise ValueError("invalid assignment binding")
+    return [p["second" if raw[i // 8] & (1 << (i % 8)) else "first"] for i, p in enumerate(pairs)]
+
+
+def verify_blind_path(rows: Bundle) -> None:
+    design = rows["design"]["envelope"]["payload"]
+    cohort = rows["cohort"]["envelope"]
+    blind = rows["blind"]["envelope"]
+    if (
+        design["cohort"] != digest("Cohort", cohort)
+        or design["observation_mapping"] != digest("BlindedObservationMap", blind)
+        or cohort["payload"]["observations"] != design["observation_mapping"]
+        or design["assignment_law"] != cohort["payload"]["assignment_mechanism"]
+        or design["assignment_law"] != digest("AssignmentLaw", rows["law"]["envelope"])
+    ):
+        raise ValueError("non-blind design")
+    for i, ref in enumerate(blind["payload"]["observations"]):
+        obs = rows[f"blind{i}"]["envelope"]
+        if (
+            ref != digest("BlindedObservation", obs)
+            or {"assignment_evidence", "treatment_group"} & obs["payload"].keys()
+        ):
+            raise ValueError("non-blind observation")

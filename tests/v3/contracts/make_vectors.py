@@ -116,15 +116,121 @@ def catalog(c: Corpus) -> tuple[str, str]:
     return identity, result
 
 
+def blinded_design(c: Corpus) -> tuple[str, str, str]:
+    # A different experiment from the descriptive example. The keys carry no arm label.
+    roster = [
+        ("K11", "K07"),
+        ("K12", "K03"),
+        ("K02", "K15"),
+        ("K04", "K09"),
+        ("K14", "K13"),
+        ("K06", "K16"),
+        ("K08", "K05"),
+        ("K10", "K01"),
+    ]
+    pairs = [dict(unit=f"P{i + 1}", first=a, second=b) for i, (a, b) in enumerate(roster)]
+    units = c.add("unit_axis", "Axis", {"keys": [p["unit"] for p in pairs]})
+    axis = c.add("library_axis", "Axis", {"keys": [key for pair in roster for key in pair]})
+    ordered = []
+    for i, key in enumerate(k for pair in roster for k in pair):
+        unit = pairs[i // 2]["unit"]
+        row = dict(
+            observation_id=key,
+            sample_id=key,
+            library_id=key,
+            aliquot_id=None,
+            specimen_id=unit,
+            biological_unit_id=unit,
+            relatedness_block_id=unit,
+            collection_time=None,
+            batch_id=None,
+            tissue=None,
+            section_id=None,
+            coordinate_frame_id=None,
+            identity_evidence=stub("blind-id-" + key),
+        )
+        ordered.append(c.add(f"blind{i}", "BlindedObservation", row))
+    blind = c.add(
+        "blind",
+        "BlindedObservationMap",
+        dict(axis=axis, observations=ordered, permutation=list(range(16))),
+    )
+    pairing = c.add("roster", "PairingMap", {"pairs": pairs})
+    law = c.add(
+        "law",
+        "AssignmentLaw",
+        dict(
+            kind="paired_flip",
+            arms=["control", "active"],
+            pairing_map=pairing,
+            units=units,
+            blocks=stub("relatedness_map"),
+            **refs("support masses mechanism randomization"),
+        ),
+    )
+    cohort = c.add(
+        "cohort",
+        "Cohort",
+        dict(
+            id=uid(101),
+            revision=1,
+            observations=blind,
+            independent_unit_definition="paired unit",
+            assignment_mechanism=law,
+            prior_exposure_status="known",
+            **refs("unit_membership relatedness_map overlap_evidence partition_manifest"),
+        ),
+    )
+    return law, blind, cohort
+
+
+def source_proof(c: Corpus) -> None:
+    statement = c.add(
+        "source",
+        "SourceAttestation",
+        dict(
+            source=stub("curator_record"),
+            object=stub("raw_object"),
+            assay="fixture",
+            layer="counts",
+            kind="raw_integer_counts",
+        ),
+    )
+    attestation = c.sign(
+        "curator", "Attestation", dict(actor_id=uid(201), purpose="source", subject=statement)
+    )
+    proof = c.add(
+        "source_proof", "SignedSource", dict(statement=statement, attestation=attestation)
+    )
+    c.add(
+        "raw_measurement",
+        "Measurement",
+        dict(
+            assay="fixture",
+            layer="counts",
+            unit="molecules",
+            kind="raw_integer_counts",
+            evidence="SOURCE_ATTESTED",
+            source_attestation=proof,
+            transformation=None,
+            parent_measurements=[],
+            membership_proof=None,
+            numerical_audit=stub("audit"),
+            declared_scale=None,
+        ),
+    )
+
+
 def authorization(c: Corpus, previous: str) -> tuple[str, str]:
     method, qualification = catalog(c)
+    law, blind, cohort = blinded_design(c)
     opening = c.add(
         "opening",
         "AssignmentOpening",
         {
             "intent_id": uid(10),
             "partition_id": uid(11),
-            "assignment_law": stub("assignment_law"),
+            "assignment_law": law,
             "assignment": sha256(b"\x02").hexdigest(),
             "secret": stub("unsafe public opening"),
         },
@@ -135,9 +241,12 @@ def authorization(c: Corpus, previous: str) -> tuple[str, str]:
         "DesignTemplate",
         {
             "assignment_commitment": commitment,
+            "cohort": cohort,
+            "observation_mapping": blind,
+            "assignment_law": law,
             **refs(
-                "cohort observation_mapping allowed_observations aggregation_rule inclusion_rule "
-                "assignment_law factor_encoding reference_levels formula_ast contrast_rule "
+                "allowed_observations aggregation_rule inclusion_rule "
+                "factor_encoding reference_levels formula_ast contrast_rule "
                 "offset_rule normalization_rule filtering_rule nuisance_policy minimum_replication "
                 "eligibility_constraints"
             ),
@@ -147,8 +256,9 @@ def authorization(c: Corpus, previous: str) -> tuple[str, str]:
         "slot_id": uid(12),
         "hypothesis_count": 1,
         "correction": "holm",
+        "assignment_law": law,
         **refs(
-            "frozen_hypotheses feature_universe multiplier_dimensions assignment_law "
+            "frozen_hypotheses feature_universe multiplier_dimensions "
             "validity_argument minimum_attainable_p"
         ),
     }
@@ -211,6 +321,23 @@ def authorization(c: Corpus, previous: str) -> tuple[str, str]:
 
 
 def cursor(c: Corpus, head: str) -> None:
+    query = c.add(
+        "cursor_query",
+        "ArtifactQuery",
+        dict(
+            artifact=stub("result"),
+            filter=stub("filter"),
+            order="ascending",
+            limit=100,
+            cursor=None,
+            branch_id=uid(50),
+        ),
+    )
+    scope = c.add(
+        "cursor_scope",
+        "QueryScope",
+        dict(verb="artifact_query", study_id=uid(52), branch_id=uid(50), query=query),
+    )
     body = c.add(
         "cursor_body",
         "CursorBody",
@@ -220,6 +347,7 @@ def cursor(c: Corpus, head: str) -> None:
             "filter": stub("filter"),
             "order": "ascending",
             "tie_key": "item42",
+            "scope": scope,
             "event_prefix": head,
             "expires_at": "2030-01-01T00:05:00.000000Z",
         },
@@ -309,7 +437,7 @@ def history(c: Corpus) -> None:
             "inventory": stub("artifact_inventory_digest"),
         },
     )
-    c.add(
+    receipt = c.add(
         "migration",
         "MigrationReceipt",
         {
@@ -329,10 +457,18 @@ def history(c: Corpus) -> None:
         },
     )
 
+    stamp = c.sign(
+        "import_verifier",
+        "Attestation",
+        dict(purpose="migration", actor_id=uid(202), subject=receipt),
+    )
+    c.add("signed_migration", "SignedMigration", dict(receipt=receipt, attestation=stamp))
+
 
 def build() -> Record:
     c = Corpus()
     history(c)
+    source_proof(c)
     raw = b"\x00\xff\x02raw\n"
     return {
         "notice": "Synthetic byte fixtures only. Opening, assignment and keys are public.",

@@ -74,7 +74,7 @@ protected approval. Verify both signatures over identical scope at admission,
 dispatch and publication. Authorizations expire at the stated instant. A
 renewal needs new nonces and current scope and cannot mint a new spend.
 Authenticate cursor users again and match the original principal, filter,
-order, revision, tie key, prefix and expiry. The client receives only an
+order, revision, tie key, prefix, query scope (operation, study, branch and full cursor-free request) and expiry. The client receives only an
 opaque authorized handle, never a protected cursor body.
 
 ## Digest order
@@ -120,6 +120,14 @@ assumption is unpredictable unreused secret material and SHA-256 resistance
 to guessing and collisions. An enumerable assignment alone supplies no
 secrecy. Operational entropy, isolation and witness guarantees remain open.
 
+### Preventing disclosure through signed ancestors
+
+Before spend, **every** signer-visible ancestor of the plan, including a visible digest, must be independent of protected outcomes and the realized assignment, except through an approved randomized hiding commitment. Check the full graph, including measurement objects, observation and cohort maps, assignment evidence, selection, annotations, random state, logs and learned dependencies. Opaque identifiers alone cannot hide enumerable information. Refuse unknown lineage or a plain hash of any restricted value anywhere on that graph.
+
+A protected DesignTemplate and its Cohort reference the same BlindedObservationMap. Protected artifact metadata must reference that permitted view as well. Its rows exclude treatment_group and assignment_evidence. Use pre-randomization, independently certified opaque identifiers, an arm-independent permutation and only blind identity evidence. No proxy fields or assignment-dependent names, joins or row order. Any derived representation used before opening needs an independent blind derivation proof. The realized ObservationMap stays inside the vault after access. Compare to the blind view plus the committed assignment during independent reconstruction. Realized designs and raw metadata are inaccessible to agents.
+
+For a protected object, use an independently randomized 32-byte secret in ProtectedObjectOpening over partition ID and true vault ObjectReference. A public descriptor can bind only ProtectedObjectCommitment over that opening digest, encoded as canonical envelope bytes in a fixed-format ObjectReference. That descriptor is a commitment to bytes and metadata hidden in the vault. It must never enter a numerical worker as input data. Reconstruct the exact committed object after authorized spend and compare its opening before mount, with the actual consumption and verification evidence restricted. Use independent randomness per value. Enforce fixed, preapproved observable sizes and windows. Keep seeds, raw object hashes, openings and exposed suffixes out of authority-visible public paths. Verify this even when the receipt or decision appears to be a pure status read.
+
 ## Reproduction and limits
 
 [The golden file](../../../contracts/v3/vectors.json) contains the exact
@@ -147,7 +155,7 @@ shasum -a 256 "$checkout/contracts/v3/vectors.json"
 ```
 
 Expected file SHA-256 is
-`6b851cd3dfb3fefb578cbc0c435e916380f7daf92d682e6ad431672ff266ad80`.
+`8ebe8d95a2893a24c7f4541714865d6e70e8e97e9f59464336d342bc83db04a2`.
 [Python](../../../tests/v3/contracts/codec.py) uses shortest decimal digits
 and explicit formatting. [Node](../../../tests/v3/contracts/vectors.mjs)
 uses ECMAScript number serialization and independent signature verification.

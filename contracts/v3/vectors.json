@@ -276,6 +276,629 @@
       "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"adapter_digest\":\"0ad187cac0992e54e415475b588e68d9789d3725b5fbb4fc02f6195222c71d24\",\"design_requirements\":\"f3b57aa03c561284ee487e13cf3ffc83eb178c96530a925da6a40940b620cdb1\",\"diagnostic_requirements\":\"4a064c42b8b78a5b5dd9ebdaba7e062b58aa1145929eb1983592f21d2fb498ee\",\"environment_digest\":\"304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc\",\"failure_conditions\":\"8df6b5a00f48026cb5b4b8c08ae6c39081840cd71d93ef173d35a190470b00f4\",\"implementation_digest\":\"af05a9bb744c04686a6e60a9ae3fc107e8bfe088d4e47d11c39fdb0bf86f3d73\",\"input_contracts\":[\"47a1f6bcad3f9c500ff094484317a35f4825f28f4da4e33e68212ab89e564ae6\"],\"measurement_requirements\":\"4fd6cae6fe0b919d1329e3684b8f08cc1793cdf77ed8a8124405db1ceae994e5\",\"method_id\":\"fixture-fisher\",\"method_version\":\"0.0.1\",\"output_contracts\":[\"ef31cefe4e2eaefda27c73e6ee2b8ce8e8bff969191f50e6b3c57a78359cc1bc\"],\"qualification_manifests\":[\"a8e69faa418ef49dd1a62ce00629d872bffecd9806f7c6a6c66fb8a04797d2c1\"],\"statistical_assumptions\":\"4654b935ca1f04fa45129d191b408d45546c5f5ba60b7c3b1a97cc101721df11\",\"supported_assays\":[\"synthetic\"],\"upstream_identity\":\"fixture\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:MethodManifest:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
       "digest": "23ccd6cb575c40692f01b438c37737a27980a8733636a1b3deddffd34d438c20"
     },
+    "unit_axis": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Axis:1",
+        "payload": {
+          "keys": [
+            "P1",
+            "P2",
+            "P3",
+            "P4",
+            "P5",
+            "P6",
+            "P7",
+            "P8"
+          ]
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"keys\":[\"P1\",\"P2\",\"P3\",\"P4\",\"P5\",\"P6\",\"P7\",\"P8\"]},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Axis:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "d8872a04f72c12a36239f0b9a876e44b6354f753fdec114d233a86bbda16983a"
+    },
+    "library_axis": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Axis:1",
+        "payload": {
+          "keys": [
+            "K11",
+            "K07",
+            "K12",
+            "K03",
+            "K02",
+            "K15",
+            "K04",
+            "K09",
+            "K14",
+            "K13",
+            "K06",
+            "K16",
+            "K08",
+            "K05",
+            "K10",
+            "K01"
+          ]
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"keys\":[\"K11\",\"K07\",\"K12\",\"K03\",\"K02\",\"K15\",\"K04\",\"K09\",\"K14\",\"K13\",\"K06\",\"K16\",\"K08\",\"K05\",\"K10\",\"K01\"]},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Axis:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "10b6bd20d5a2bf3e0682c775d053ca1d71da696d59d1d437f14425c37253b9e1"
+    },
+    "blind0": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K11",
+          "sample_id": "K11",
+          "library_id": "K11",
+          "aliquot_id": null,
+          "specimen_id": "P1",
+          "biological_unit_id": "P1",
+          "relatedness_block_id": "P1",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "6a21fad988a3d437f4d7af7dc76ae86c36e62e90c7ebbb9b02d313a9906c5f3a"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P1\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"6a21fad988a3d437f4d7af7dc76ae86c36e62e90c7ebbb9b02d313a9906c5f3a\",\"library_id\":\"K11\",\"observation_id\":\"K11\",\"relatedness_block_id\":\"P1\",\"sample_id\":\"K11\",\"section_id\":null,\"specimen_id\":\"P1\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "0ae51cfdd7b144f5227c11acd3d33e9e67f62d2afba50becdfaa91c0bac9d471"
+    },
+    "blind1": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K07",
+          "sample_id": "K07",
+          "library_id": "K07",
+          "aliquot_id": null,
+          "specimen_id": "P1",
+          "biological_unit_id": "P1",
+          "relatedness_block_id": "P1",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "f5c491286efa50eeac27b5bf69844f9bfa7652ea672f655e0ce451c50f290080"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P1\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"f5c491286efa50eeac27b5bf69844f9bfa7652ea672f655e0ce451c50f290080\",\"library_id\":\"K07\",\"observation_id\":\"K07\",\"relatedness_block_id\":\"P1\",\"sample_id\":\"K07\",\"section_id\":null,\"specimen_id\":\"P1\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "73cfd8aaf2ea2c8c41ed7ea8013e260f9d2776381ac0b6560bb7f93ef163eef8"
+    },
+    "blind2": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K12",
+          "sample_id": "K12",
+          "library_id": "K12",
+          "aliquot_id": null,
+          "specimen_id": "P2",
+          "biological_unit_id": "P2",
+          "relatedness_block_id": "P2",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "911c296559425be036af0026d4f3f88226a94f27a39874b9ce0d4d61dcb793d3"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P2\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"911c296559425be036af0026d4f3f88226a94f27a39874b9ce0d4d61dcb793d3\",\"library_id\":\"K12\",\"observation_id\":\"K12\",\"relatedness_block_id\":\"P2\",\"sample_id\":\"K12\",\"section_id\":null,\"specimen_id\":\"P2\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "3d5cd90a52e9207918f2b16a50e95cbcdfc4251b2a6ae47fb8e8fee0d3e95bf7"
+    },
+    "blind3": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K03",
+          "sample_id": "K03",
+          "library_id": "K03",
+          "aliquot_id": null,
+          "specimen_id": "P2",
+          "biological_unit_id": "P2",
+          "relatedness_block_id": "P2",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "cc012f152addc2249c23e365e909290734f940deed3b2f4334ffe3a3f715d50b"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P2\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"cc012f152addc2249c23e365e909290734f940deed3b2f4334ffe3a3f715d50b\",\"library_id\":\"K03\",\"observation_id\":\"K03\",\"relatedness_block_id\":\"P2\",\"sample_id\":\"K03\",\"section_id\":null,\"specimen_id\":\"P2\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "44b9ba8980a6921fff24732865c6d3e5de428045b1d917981a013e58395b0780"
+    },
+    "blind4": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K02",
+          "sample_id": "K02",
+          "library_id": "K02",
+          "aliquot_id": null,
+          "specimen_id": "P3",
+          "biological_unit_id": "P3",
+          "relatedness_block_id": "P3",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "95e16e00721ae0e605c4a79a54bc10f457c60a98a31af620bf9cdedb24819440"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P3\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"95e16e00721ae0e605c4a79a54bc10f457c60a98a31af620bf9cdedb24819440\",\"library_id\":\"K02\",\"observation_id\":\"K02\",\"relatedness_block_id\":\"P3\",\"sample_id\":\"K02\",\"section_id\":null,\"specimen_id\":\"P3\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "6eac9af6ed4cdd093022dda3e3c8ef4a2c291387464f873b42463b7b042b28b9"
+    },
+    "blind5": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K15",
+          "sample_id": "K15",
+          "library_id": "K15",
+          "aliquot_id": null,
+          "specimen_id": "P3",
+          "biological_unit_id": "P3",
+          "relatedness_block_id": "P3",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "308033807fef4389f0c37cdac716d4d74a22283e61b5978ebc5b4e8ef4e86c8c"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P3\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"308033807fef4389f0c37cdac716d4d74a22283e61b5978ebc5b4e8ef4e86c8c\",\"library_id\":\"K15\",\"observation_id\":\"K15\",\"relatedness_block_id\":\"P3\",\"sample_id\":\"K15\",\"section_id\":null,\"specimen_id\":\"P3\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "e53e618fe1ffe795f42a529748117d0cc530210db76c3687ccb8dbcf01c13a41"
+    },
+    "blind6": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K04",
+          "sample_id": "K04",
+          "library_id": "K04",
+          "aliquot_id": null,
+          "specimen_id": "P4",
+          "biological_unit_id": "P4",
+          "relatedness_block_id": "P4",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "e2492ff64c49decc783fea31d39de94af68429ab63ac0e0e0f9166e1a27a2189"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P4\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"e2492ff64c49decc783fea31d39de94af68429ab63ac0e0e0f9166e1a27a2189\",\"library_id\":\"K04\",\"observation_id\":\"K04\",\"relatedness_block_id\":\"P4\",\"sample_id\":\"K04\",\"section_id\":null,\"specimen_id\":\"P4\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "b9438164831797745947291fca6ea4d2a43501f877498befb2eb98aedbca2588"
+    },
+    "blind7": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K09",
+          "sample_id": "K09",
+          "library_id": "K09",
+          "aliquot_id": null,
+          "specimen_id": "P4",
+          "biological_unit_id": "P4",
+          "relatedness_block_id": "P4",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "92d202c4dd99d1208687d26cf53d429a5d5cc2f7fbb25e3d34df9d83146a74fc"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P4\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"92d202c4dd99d1208687d26cf53d429a5d5cc2f7fbb25e3d34df9d83146a74fc\",\"library_id\":\"K09\",\"observation_id\":\"K09\",\"relatedness_block_id\":\"P4\",\"sample_id\":\"K09\",\"section_id\":null,\"specimen_id\":\"P4\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "81ac0f533ae3289a1e3ea8766ca74b87cb146c90fd351c486f4bc2ffdf11301f"
+    },
+    "blind8": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K14",
+          "sample_id": "K14",
+          "library_id": "K14",
+          "aliquot_id": null,
+          "specimen_id": "P5",
+          "biological_unit_id": "P5",
+          "relatedness_block_id": "P5",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "35944101a61f4e69da7c8db903193af618ee1a270f936d63049ab17796534d69"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P5\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"35944101a61f4e69da7c8db903193af618ee1a270f936d63049ab17796534d69\",\"library_id\":\"K14\",\"observation_id\":\"K14\",\"relatedness_block_id\":\"P5\",\"sample_id\":\"K14\",\"section_id\":null,\"specimen_id\":\"P5\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "79587cd186fc7ee0056b4eb5e097a14a2a5952126271a392f6ed49d61a6b0eb6"
+    },
+    "blind9": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K13",
+          "sample_id": "K13",
+          "library_id": "K13",
+          "aliquot_id": null,
+          "specimen_id": "P5",
+          "biological_unit_id": "P5",
+          "relatedness_block_id": "P5",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "5ac2c0f5f622e8f27a9557eddd6e640c3b52201b803862f45b482c03faef23df"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P5\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"5ac2c0f5f622e8f27a9557eddd6e640c3b52201b803862f45b482c03faef23df\",\"library_id\":\"K13\",\"observation_id\":\"K13\",\"relatedness_block_id\":\"P5\",\"sample_id\":\"K13\",\"section_id\":null,\"specimen_id\":\"P5\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "2ef052a5ad91b8fd3a39645fb4bfcd6c69852e031f2955d25ac0c59e54bd5863"
+    },
+    "blind10": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K06",
+          "sample_id": "K06",
+          "library_id": "K06",
+          "aliquot_id": null,
+          "specimen_id": "P6",
+          "biological_unit_id": "P6",
+          "relatedness_block_id": "P6",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "00d14f6516b75de013d6a68f7e6cfafe985031223112a08409f94c7dc6a4cc7c"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P6\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"00d14f6516b75de013d6a68f7e6cfafe985031223112a08409f94c7dc6a4cc7c\",\"library_id\":\"K06\",\"observation_id\":\"K06\",\"relatedness_block_id\":\"P6\",\"sample_id\":\"K06\",\"section_id\":null,\"specimen_id\":\"P6\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "4a7586ca13ac39c53c5e76e3209cacaa5063f59c9196cb1079a185114415c223"
+    },
+    "blind11": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K16",
+          "sample_id": "K16",
+          "library_id": "K16",
+          "aliquot_id": null,
+          "specimen_id": "P6",
+          "biological_unit_id": "P6",
+          "relatedness_block_id": "P6",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "b9ee5d97cd6458c83abdcb4cb17e1ffe48dac7cacb916a05270e4b5cf3195618"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P6\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"b9ee5d97cd6458c83abdcb4cb17e1ffe48dac7cacb916a05270e4b5cf3195618\",\"library_id\":\"K16\",\"observation_id\":\"K16\",\"relatedness_block_id\":\"P6\",\"sample_id\":\"K16\",\"section_id\":null,\"specimen_id\":\"P6\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "b338c192012d9af49dc9b22049fc6dfada64c25fa0ddd1a5eb893e304284d157"
+    },
+    "blind12": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K08",
+          "sample_id": "K08",
+          "library_id": "K08",
+          "aliquot_id": null,
+          "specimen_id": "P7",
+          "biological_unit_id": "P7",
+          "relatedness_block_id": "P7",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "c0807844de37815008db5d5f796cbf684fbd98e25e5a8e4ba16f23ea50562fae"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P7\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"c0807844de37815008db5d5f796cbf684fbd98e25e5a8e4ba16f23ea50562fae\",\"library_id\":\"K08\",\"observation_id\":\"K08\",\"relatedness_block_id\":\"P7\",\"sample_id\":\"K08\",\"section_id\":null,\"specimen_id\":\"P7\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "bdd6c8dfc403da8e75d1dbb982f8a3b8bfcc8e153435978559f79844a46b0920"
+    },
+    "blind13": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K05",
+          "sample_id": "K05",
+          "library_id": "K05",
+          "aliquot_id": null,
+          "specimen_id": "P7",
+          "biological_unit_id": "P7",
+          "relatedness_block_id": "P7",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "e54a2223399447d5b7b139a94ae5eb74431f66fd36f2e9402851eabcdc54f8f8"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P7\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"e54a2223399447d5b7b139a94ae5eb74431f66fd36f2e9402851eabcdc54f8f8\",\"library_id\":\"K05\",\"observation_id\":\"K05\",\"relatedness_block_id\":\"P7\",\"sample_id\":\"K05\",\"section_id\":null,\"specimen_id\":\"P7\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "35d8ea4176b108fa4e487af749c21079a8124abb6b92362d65c853104edc4692"
+    },
+    "blind14": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K10",
+          "sample_id": "K10",
+          "library_id": "K10",
+          "aliquot_id": null,
+          "specimen_id": "P8",
+          "biological_unit_id": "P8",
+          "relatedness_block_id": "P8",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "0c1a55138d0c3e2a49624dda1b38fd228c41b6c0b1da753e35a358ef9601f20d"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P8\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"0c1a55138d0c3e2a49624dda1b38fd228c41b6c0b1da753e35a358ef9601f20d\",\"library_id\":\"K10\",\"observation_id\":\"K10\",\"relatedness_block_id\":\"P8\",\"sample_id\":\"K10\",\"section_id\":null,\"specimen_id\":\"P8\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "6535b270a25270eefdc328de9d9ba7c8996b440b5a80524cfe844608af01844e"
+    },
+    "blind15": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservation:1",
+        "payload": {
+          "observation_id": "K01",
+          "sample_id": "K01",
+          "library_id": "K01",
+          "aliquot_id": null,
+          "specimen_id": "P8",
+          "biological_unit_id": "P8",
+          "relatedness_block_id": "P8",
+          "collection_time": null,
+          "batch_id": null,
+          "tissue": null,
+          "section_id": null,
+          "coordinate_frame_id": null,
+          "identity_evidence": "b0fd6e4f685a867e01cfb3b9e10b6122a8e22f537d863a8cb84fbf622c7fea6b"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aliquot_id\":null,\"batch_id\":null,\"biological_unit_id\":\"P8\",\"collection_time\":null,\"coordinate_frame_id\":null,\"identity_evidence\":\"b0fd6e4f685a867e01cfb3b9e10b6122a8e22f537d863a8cb84fbf622c7fea6b\",\"library_id\":\"K01\",\"observation_id\":\"K01\",\"relatedness_block_id\":\"P8\",\"sample_id\":\"K01\",\"section_id\":null,\"specimen_id\":\"P8\",\"tissue\":null},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "79b70c246bbdf7b01c3b06bae386342466455306d41b7081de953df3d674226e"
+    },
+    "blind": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:BlindedObservationMap:1",
+        "payload": {
+          "axis": "10b6bd20d5a2bf3e0682c775d053ca1d71da696d59d1d437f14425c37253b9e1",
+          "observations": [
+            "0ae51cfdd7b144f5227c11acd3d33e9e67f62d2afba50becdfaa91c0bac9d471",
+            "73cfd8aaf2ea2c8c41ed7ea8013e260f9d2776381ac0b6560bb7f93ef163eef8",
+            "3d5cd90a52e9207918f2b16a50e95cbcdfc4251b2a6ae47fb8e8fee0d3e95bf7",
+            "44b9ba8980a6921fff24732865c6d3e5de428045b1d917981a013e58395b0780",
+            "6eac9af6ed4cdd093022dda3e3c8ef4a2c291387464f873b42463b7b042b28b9",
+            "e53e618fe1ffe795f42a529748117d0cc530210db76c3687ccb8dbcf01c13a41",
+            "b9438164831797745947291fca6ea4d2a43501f877498befb2eb98aedbca2588",
+            "81ac0f533ae3289a1e3ea8766ca74b87cb146c90fd351c486f4bc2ffdf11301f",
+            "79587cd186fc7ee0056b4eb5e097a14a2a5952126271a392f6ed49d61a6b0eb6",
+            "2ef052a5ad91b8fd3a39645fb4bfcd6c69852e031f2955d25ac0c59e54bd5863",
+            "4a7586ca13ac39c53c5e76e3209cacaa5063f59c9196cb1079a185114415c223",
+            "b338c192012d9af49dc9b22049fc6dfada64c25fa0ddd1a5eb893e304284d157",
+            "bdd6c8dfc403da8e75d1dbb982f8a3b8bfcc8e153435978559f79844a46b0920",
+            "35d8ea4176b108fa4e487af749c21079a8124abb6b92362d65c853104edc4692",
+            "6535b270a25270eefdc328de9d9ba7c8996b440b5a80524cfe844608af01844e",
+            "79b70c246bbdf7b01c3b06bae386342466455306d41b7081de953df3d674226e"
+          ],
+          "permutation": [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7,
+            8,
+            9,
+            10,
+            11,
+            12,
+            13,
+            14,
+            15
+          ]
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"axis\":\"10b6bd20d5a2bf3e0682c775d053ca1d71da696d59d1d437f14425c37253b9e1\",\"observations\":[\"0ae51cfdd7b144f5227c11acd3d33e9e67f62d2afba50becdfaa91c0bac9d471\",\"73cfd8aaf2ea2c8c41ed7ea8013e260f9d2776381ac0b6560bb7f93ef163eef8\",\"3d5cd90a52e9207918f2b16a50e95cbcdfc4251b2a6ae47fb8e8fee0d3e95bf7\",\"44b9ba8980a6921fff24732865c6d3e5de428045b1d917981a013e58395b0780\",\"6eac9af6ed4cdd093022dda3e3c8ef4a2c291387464f873b42463b7b042b28b9\",\"e53e618fe1ffe795f42a529748117d0cc530210db76c3687ccb8dbcf01c13a41\",\"b9438164831797745947291fca6ea4d2a43501f877498befb2eb98aedbca2588\",\"81ac0f533ae3289a1e3ea8766ca74b87cb146c90fd351c486f4bc2ffdf11301f\",\"79587cd186fc7ee0056b4eb5e097a14a2a5952126271a392f6ed49d61a6b0eb6\",\"2ef052a5ad91b8fd3a39645fb4bfcd6c69852e031f2955d25ac0c59e54bd5863\",\"4a7586ca13ac39c53c5e76e3209cacaa5063f59c9196cb1079a185114415c223\",\"b338c192012d9af49dc9b22049fc6dfada64c25fa0ddd1a5eb893e304284d157\",\"bdd6c8dfc403da8e75d1dbb982f8a3b8bfcc8e153435978559f79844a46b0920\",\"35d8ea4176b108fa4e487af749c21079a8124abb6b92362d65c853104edc4692\",\"6535b270a25270eefdc328de9d9ba7c8996b440b5a80524cfe844608af01844e\",\"79b70c246bbdf7b01c3b06bae386342466455306d41b7081de953df3d674226e\"],\"permutation\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:BlindedObservationMap:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "2b588438aa49eced9ccdad597c808dc07ce5792b6956ff198e22389cb720aafd"
+    },
+    "roster": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:PairingMap:1",
+        "payload": {
+          "pairs": [
+            {
+              "unit": "P1",
+              "first": "K11",
+              "second": "K07"
+            },
+            {
+              "unit": "P2",
+              "first": "K12",
+              "second": "K03"
+            },
+            {
+              "unit": "P3",
+              "first": "K02",
+              "second": "K15"
+            },
+            {
+              "unit": "P4",
+              "first": "K04",
+              "second": "K09"
+            },
+            {
+              "unit": "P5",
+              "first": "K14",
+              "second": "K13"
+            },
+            {
+              "unit": "P6",
+              "first": "K06",
+              "second": "K16"
+            },
+            {
+              "unit": "P7",
+              "first": "K08",
+              "second": "K05"
+            },
+            {
+              "unit": "P8",
+              "first": "K10",
+              "second": "K01"
+            }
+          ]
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"pairs\":[{\"first\":\"K11\",\"second\":\"K07\",\"unit\":\"P1\"},{\"first\":\"K12\",\"second\":\"K03\",\"unit\":\"P2\"},{\"first\":\"K02\",\"second\":\"K15\",\"unit\":\"P3\"},{\"first\":\"K04\",\"second\":\"K09\",\"unit\":\"P4\"},{\"first\":\"K14\",\"second\":\"K13\",\"unit\":\"P5\"},{\"first\":\"K06\",\"second\":\"K16\",\"unit\":\"P6\"},{\"first\":\"K08\",\"second\":\"K05\",\"unit\":\"P7\"},{\"first\":\"K10\",\"second\":\"K01\",\"unit\":\"P8\"}]},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:PairingMap:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "a8f6cb6968589fd5013ef7a196d917c14c634125e57651c4bd7126ef3b5f0f78"
+    },
+    "law": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:AssignmentLaw:1",
+        "payload": {
+          "kind": "paired_flip",
+          "arms": [
+            "control",
+            "active"
+          ],
+          "pairing_map": "a8f6cb6968589fd5013ef7a196d917c14c634125e57651c4bd7126ef3b5f0f78",
+          "units": "d8872a04f72c12a36239f0b9a876e44b6354f753fdec114d233a86bbda16983a",
+          "blocks": "943221126492160cb79851f22fe2d555c32235c4cc2cc580fc46c6dd6d425903",
+          "support": "efa0e9134026ef900bac3e4a69ca286beb17a65f79c0e50258ccffad08bbd0b8",
+          "masses": "1ccb684450aecee1c0d064fd993e8d975c96202d2f166ff16d99f49249f6c5b9",
+          "mechanism": "195744d084368f2d82caf52995dac21e840c96bc74c59dfa04e316baebd9cf3f",
+          "randomization": "bea851bdf364818e8669bf0f9e683646bd78756737365fdfe0623416ba808589"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"arms\":[\"control\",\"active\"],\"blocks\":\"943221126492160cb79851f22fe2d555c32235c4cc2cc580fc46c6dd6d425903\",\"kind\":\"paired_flip\",\"masses\":\"1ccb684450aecee1c0d064fd993e8d975c96202d2f166ff16d99f49249f6c5b9\",\"mechanism\":\"195744d084368f2d82caf52995dac21e840c96bc74c59dfa04e316baebd9cf3f\",\"pairing_map\":\"a8f6cb6968589fd5013ef7a196d917c14c634125e57651c4bd7126ef3b5f0f78\",\"randomization\":\"bea851bdf364818e8669bf0f9e683646bd78756737365fdfe0623416ba808589\",\"support\":\"efa0e9134026ef900bac3e4a69ca286beb17a65f79c0e50258ccffad08bbd0b8\",\"units\":\"d8872a04f72c12a36239f0b9a876e44b6354f753fdec114d233a86bbda16983a\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:AssignmentLaw:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "e1be1443214aadf751c5686a6224a1dd540b23c8947c806cb2afc4bc3cb5e1b5"
+    },
+    "cohort": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Cohort:1",
+        "payload": {
+          "id": "00000000-0000-4000-8000-000000000101",
+          "revision": 1,
+          "observations": "2b588438aa49eced9ccdad597c808dc07ce5792b6956ff198e22389cb720aafd",
+          "independent_unit_definition": "paired unit",
+          "assignment_mechanism": "e1be1443214aadf751c5686a6224a1dd540b23c8947c806cb2afc4bc3cb5e1b5",
+          "prior_exposure_status": "known",
+          "unit_membership": "1ff6be4d93981df3dd84402004af62a0526b4314c6ef577deb7cd5d75b7f3fa4",
+          "relatedness_map": "943221126492160cb79851f22fe2d555c32235c4cc2cc580fc46c6dd6d425903",
+          "overlap_evidence": "bd7ed9cbfb6a5909ded4a9aeb373165ef033357583bfe42c56e654f4e3a8b260",
+          "partition_manifest": "9346764258ebfa8a2aab1be6784053a01847b1398a5662efd2b41a3b70f2e191"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assignment_mechanism\":\"e1be1443214aadf751c5686a6224a1dd540b23c8947c806cb2afc4bc3cb5e1b5\",\"id\":\"00000000-0000-4000-8000-000000000101\",\"independent_unit_definition\":\"paired unit\",\"observations\":\"2b588438aa49eced9ccdad597c808dc07ce5792b6956ff198e22389cb720aafd\",\"overlap_evidence\":\"bd7ed9cbfb6a5909ded4a9aeb373165ef033357583bfe42c56e654f4e3a8b260\",\"partition_manifest\":\"9346764258ebfa8a2aab1be6784053a01847b1398a5662efd2b41a3b70f2e191\",\"prior_exposure_status\":\"known\",\"relatedness_map\":\"943221126492160cb79851f22fe2d555c32235c4cc2cc580fc46c6dd6d425903\",\"revision\":1,\"unit_membership\":\"1ff6be4d93981df3dd84402004af62a0526b4314c6ef577deb7cd5d75b7f3fa4\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Cohort:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "09eaf881939d6205daca3af44b7e85735b7411d42ff8de52cf47dac3d1ceeed9"
+    },
     "opening": {
       "envelope": {
         "workspace_id": "00000000-0000-4000-8000-000000000001",
@@ -286,13 +909,13 @@
         "payload": {
           "intent_id": "00000000-0000-4000-8000-000000000010",
           "partition_id": "00000000-0000-4000-8000-000000000011",
-          "assignment_law": "4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70",
+          "assignment_law": "e1be1443214aadf751c5686a6224a1dd540b23c8947c806cb2afc4bc3cb5e1b5",
           "assignment": "dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986",
           "secret": "226e0cff821db0d52ba2b0f1cbdc90ac1f45f884775c119f02045069d0359a1e"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assignment\":\"dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986\",\"assignment_law\":\"4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70\",\"intent_id\":\"00000000-0000-4000-8000-000000000010\",\"partition_id\":\"00000000-0000-4000-8000-000000000011\",\"secret\":\"226e0cff821db0d52ba2b0f1cbdc90ac1f45f884775c119f02045069d0359a1e\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:AssignmentOpening:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "5e187ea481f8c1a40c6760bea78304516195fa3725a70abefd751b4103ab862e"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assignment\":\"dbc1b4c900ffe48d575b5da5c638040125f65db0fe3e24494b76ea986457d986\",\"assignment_law\":\"e1be1443214aadf751c5686a6224a1dd540b23c8947c806cb2afc4bc3cb5e1b5\",\"intent_id\":\"00000000-0000-4000-8000-000000000010\",\"partition_id\":\"00000000-0000-4000-8000-000000000011\",\"secret\":\"226e0cff821db0d52ba2b0f1cbdc90ac1f45f884775c119f02045069d0359a1e\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:AssignmentOpening:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "d6401966d26c141222096d9dbb9b7be701f72e2a60304aa0356287e12ab37086"
     },
     "commitment": {
       "envelope": {
@@ -302,11 +925,11 @@
         "clinical_release_allowed": false,
         "schema_version": "urn:devharness:v3:AssignmentCommitment:1",
         "payload": {
-          "commitment": "5e187ea481f8c1a40c6760bea78304516195fa3725a70abefd751b4103ab862e"
+          "commitment": "d6401966d26c141222096d9dbb9b7be701f72e2a60304aa0356287e12ab37086"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"commitment\":\"5e187ea481f8c1a40c6760bea78304516195fa3725a70abefd751b4103ab862e\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:AssignmentCommitment:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "fbf00ac32b0e4f0524e2f980ff2d7831eeb4a61cdad1beed40f3db899f6b8f20"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"commitment\":\"d6401966d26c141222096d9dbb9b7be701f72e2a60304aa0356287e12ab37086\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:AssignmentCommitment:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "e7090df30b219dcdc4367f7108860ca3732284b0c20f1fa0e8cb3abf315cdae0"
     },
     "design": {
       "envelope": {
@@ -316,13 +939,13 @@
         "clinical_release_allowed": false,
         "schema_version": "urn:devharness:v3:DesignTemplate:1",
         "payload": {
-          "assignment_commitment": "fbf00ac32b0e4f0524e2f980ff2d7831eeb4a61cdad1beed40f3db899f6b8f20",
-          "cohort": "e9e6b0d5775e6204adefd8fda38f71daf7fbd02830a7f06cae3da69344721f73",
-          "observation_mapping": "cf3d155fcd33ef3a7f486cda07d39503bc52658efe0cc09499438bfb77cb8509",
+          "assignment_commitment": "e7090df30b219dcdc4367f7108860ca3732284b0c20f1fa0e8cb3abf315cdae0",
+          "cohort": "09eaf881939d6205daca3af44b7e85735b7411d42ff8de52cf47dac3d1ceeed9",
+          "observation_mapping": "2b588438aa49eced9ccdad597c808dc07ce5792b6956ff198e22389cb720aafd",
+          "assignment_law": "e1be1443214aadf751c5686a6224a1dd540b23c8947c806cb2afc4bc3cb5e1b5",
           "allowed_observations": "18d16b83cc33dc16935cfdd670b0ed9d5978d022915cf69a31860e5483c5cbe1",
           "aggregation_rule": "bb4c11ec338aa80f5c915b4cc5338cfac475c08f8724ee2032a009f707467218",
           "inclusion_rule": "0101489bfd428f400ecf55f6d21e3cf002c5de5564d5aa16c820a54293bbe871",
-          "assignment_law": "4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70",
           "factor_encoding": "b9abe6b5b60ff90e656135226cca02d5a91e9e347f990bf9a11888030067a56f",
           "reference_levels": "bf5dc95dc86bba730d1d11ec3d93d9e898d42358ce4f4dd18546255883de2527",
           "formula_ast": "668e9c4f456299c5aa78fc3a085a53801814374e8bde88c4516b9b628ee6f669",
@@ -335,8 +958,8 @@
           "eligibility_constraints": "abd6638451c1514ca827826a555c4a04b0137587dc97cc7f1d1a4a737a1f50f7"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aggregation_rule\":\"bb4c11ec338aa80f5c915b4cc5338cfac475c08f8724ee2032a009f707467218\",\"allowed_observations\":\"18d16b83cc33dc16935cfdd670b0ed9d5978d022915cf69a31860e5483c5cbe1\",\"assignment_commitment\":\"fbf00ac32b0e4f0524e2f980ff2d7831eeb4a61cdad1beed40f3db899f6b8f20\",\"assignment_law\":\"4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70\",\"cohort\":\"e9e6b0d5775e6204adefd8fda38f71daf7fbd02830a7f06cae3da69344721f73\",\"contrast_rule\":\"b28845a997ba5b1918c2baf4e9f5d2bb8841bb0754ad37eaffdce94bdd89cf5b\",\"eligibility_constraints\":\"abd6638451c1514ca827826a555c4a04b0137587dc97cc7f1d1a4a737a1f50f7\",\"factor_encoding\":\"b9abe6b5b60ff90e656135226cca02d5a91e9e347f990bf9a11888030067a56f\",\"filtering_rule\":\"ce0727973a7363c75a1251a666a0a08b152ebb612a700785feaca7d739ade577\",\"formula_ast\":\"668e9c4f456299c5aa78fc3a085a53801814374e8bde88c4516b9b628ee6f669\",\"inclusion_rule\":\"0101489bfd428f400ecf55f6d21e3cf002c5de5564d5aa16c820a54293bbe871\",\"minimum_replication\":\"08f1b247652bf1c86a88bbbb5490055fe4a3d679cbc3c5f6377bfcc9aa04c902\",\"normalization_rule\":\"b31845a194815b577c89ec79479ce4ba38c3c1ad19a654f16b2ee3553edde5d8\",\"nuisance_policy\":\"f421a60e7ad658f05a109da5c4ad5bd6469adb2c53e3296612c4c5023e516e80\",\"observation_mapping\":\"cf3d155fcd33ef3a7f486cda07d39503bc52658efe0cc09499438bfb77cb8509\",\"offset_rule\":\"99932bd78be67de95d9fd37251c55b21bc14996e7b2cb5a6958839e13849f6a1\",\"reference_levels\":\"bf5dc95dc86bba730d1d11ec3d93d9e898d42358ce4f4dd18546255883de2527\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:DesignTemplate:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "4c1e0f6ec7769f5db5aad39025f900dbe4cf82b92920d1eff8fadb4ee3fa8e13"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aggregation_rule\":\"bb4c11ec338aa80f5c915b4cc5338cfac475c08f8724ee2032a009f707467218\",\"allowed_observations\":\"18d16b83cc33dc16935cfdd670b0ed9d5978d022915cf69a31860e5483c5cbe1\",\"assignment_commitment\":\"e7090df30b219dcdc4367f7108860ca3732284b0c20f1fa0e8cb3abf315cdae0\",\"assignment_law\":\"e1be1443214aadf751c5686a6224a1dd540b23c8947c806cb2afc4bc3cb5e1b5\",\"cohort\":\"09eaf881939d6205daca3af44b7e85735b7411d42ff8de52cf47dac3d1ceeed9\",\"contrast_rule\":\"b28845a997ba5b1918c2baf4e9f5d2bb8841bb0754ad37eaffdce94bdd89cf5b\",\"eligibility_constraints\":\"abd6638451c1514ca827826a555c4a04b0137587dc97cc7f1d1a4a737a1f50f7\",\"factor_encoding\":\"b9abe6b5b60ff90e656135226cca02d5a91e9e347f990bf9a11888030067a56f\",\"filtering_rule\":\"ce0727973a7363c75a1251a666a0a08b152ebb612a700785feaca7d739ade577\",\"formula_ast\":\"668e9c4f456299c5aa78fc3a085a53801814374e8bde88c4516b9b628ee6f669\",\"inclusion_rule\":\"0101489bfd428f400ecf55f6d21e3cf002c5de5564d5aa16c820a54293bbe871\",\"minimum_replication\":\"08f1b247652bf1c86a88bbbb5490055fe4a3d679cbc3c5f6377bfcc9aa04c902\",\"normalization_rule\":\"b31845a194815b577c89ec79479ce4ba38c3c1ad19a654f16b2ee3553edde5d8\",\"nuisance_policy\":\"f421a60e7ad658f05a109da5c4ad5bd6469adb2c53e3296612c4c5023e516e80\",\"observation_mapping\":\"2b588438aa49eced9ccdad597c808dc07ce5792b6956ff198e22389cb720aafd\",\"offset_rule\":\"99932bd78be67de95d9fd37251c55b21bc14996e7b2cb5a6958839e13849f6a1\",\"reference_levels\":\"bf5dc95dc86bba730d1d11ec3d93d9e898d42358ce4f4dd18546255883de2527\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:DesignTemplate:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "855d859405226bb820ab684380d28c90f7e764b91bcf04cde9bc9246defc1da2"
     },
     "definition": {
       "envelope": {
@@ -349,16 +972,16 @@
           "slot_id": "00000000-0000-4000-8000-000000000012",
           "hypothesis_count": 1,
           "correction": "holm",
+          "assignment_law": "e1be1443214aadf751c5686a6224a1dd540b23c8947c806cb2afc4bc3cb5e1b5",
           "frozen_hypotheses": "f3827af31546426a166b87072f96788216946198a5f2b4e67c0c9a63f9299e07",
           "feature_universe": "20570c29de9b4241861554beed3f7ad9293f997cecf9afbabf501eee8ff5a88d",
           "multiplier_dimensions": "5996bd1e70cf2da734fab471c7a54a7ff1a738f375428990dafc19151fed1e20",
-          "assignment_law": "4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70",
           "validity_argument": "c84448cad3473dabaf37cc739574bdb29b9d74a1369f1809417ec07f85fb73b5",
           "minimum_attainable_p": "6536df91f59d078e4650cf41e926af050f6f2d1a9c23eda702a766064ddfaf14"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assignment_law\":\"4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70\",\"correction\":\"holm\",\"feature_universe\":\"20570c29de9b4241861554beed3f7ad9293f997cecf9afbabf501eee8ff5a88d\",\"frozen_hypotheses\":\"f3827af31546426a166b87072f96788216946198a5f2b4e67c0c9a63f9299e07\",\"hypothesis_count\":1,\"minimum_attainable_p\":\"6536df91f59d078e4650cf41e926af050f6f2d1a9c23eda702a766064ddfaf14\",\"multiplier_dimensions\":\"5996bd1e70cf2da734fab471c7a54a7ff1a738f375428990dafc19151fed1e20\",\"slot_id\":\"00000000-0000-4000-8000-000000000012\",\"validity_argument\":\"c84448cad3473dabaf37cc739574bdb29b9d74a1369f1809417ec07f85fb73b5\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:FamilyDefinition:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "27c7d603913a6b9cc1fe62b1130df6265a31f2dfd557d5895db4b851374a6e00"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assignment_law\":\"e1be1443214aadf751c5686a6224a1dd540b23c8947c806cb2afc4bc3cb5e1b5\",\"correction\":\"holm\",\"feature_universe\":\"20570c29de9b4241861554beed3f7ad9293f997cecf9afbabf501eee8ff5a88d\",\"frozen_hypotheses\":\"f3827af31546426a166b87072f96788216946198a5f2b4e67c0c9a63f9299e07\",\"hypothesis_count\":1,\"minimum_attainable_p\":\"6536df91f59d078e4650cf41e926af050f6f2d1a9c23eda702a766064ddfaf14\",\"multiplier_dimensions\":\"5996bd1e70cf2da734fab471c7a54a7ff1a738f375428990dafc19151fed1e20\",\"slot_id\":\"00000000-0000-4000-8000-000000000012\",\"validity_argument\":\"c84448cad3473dabaf37cc739574bdb29b9d74a1369f1809417ec07f85fb73b5\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:FamilyDefinition:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "3db376ccc3b04ea3cf62479cd1389e7a6afa227a4aa46c156b0b58732d4cf451"
     },
     "plan": {
       "envelope": {
@@ -369,12 +992,12 @@
         "schema_version": "urn:devharness:v3:FrozenPlan:1",
         "payload": {
           "method": "d74f0ac10559131cb240c59b858ae6898d87e9197d9772c10816f3329f6c3d4a",
-          "design": "4c1e0f6ec7769f5db5aad39025f900dbe4cf82b92920d1eff8fadb4ee3fa8e13",
+          "design": "855d859405226bb820ab684380d28c90f7e764b91bcf04cde9bc9246defc1da2",
           "qualification_scope": "a8e69faa418ef49dd1a62ce00629d872bffecd9806f7c6a6c66fb8a04797d2c1",
           "mode": "confirmatory",
           "implementation_snapshot": "af05a9bb744c04686a6e60a9ae3fc107e8bfe088d4e47d11c39fdb0bf86f3d73",
           "environment_snapshot": "304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc",
-          "testing_family": "27c7d603913a6b9cc1fe62b1130df6265a31f2dfd557d5895db4b851374a6e00",
+          "testing_family": "3db376ccc3b04ea3cf62479cd1389e7a6afa227a4aa46c156b0b58732d4cf451",
           "authorization_intent_id": "00000000-0000-4000-8000-000000000010",
           "revision": 1,
           "aim": "6bfcfdc62d99ff28e17e3b162844331fac42651aaa6fe182b51bf23470c25d99",
@@ -388,8 +1011,8 @@
           "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aim\":\"6bfcfdc62d99ff28e17e3b162844331fac42651aaa6fe182b51bf23470c25d99\",\"approval_policy\":\"9e6d02ccb0703cf741591c7e28a7d72d25111bf7422c02ed7a3f2c7934d7c836\",\"authorization_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"design\":\"4c1e0f6ec7769f5db5aad39025f900dbe4cf82b92920d1eff8fadb4ee3fa8e13\",\"disclosure_policy\":\"747e8c3d3fd7abf9a4be58cbc526f5cbf4269baaa7249896b0ae8a1115dc1bf1\",\"environment_snapshot\":\"304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc\",\"estimand\":\"c244c13d699cfde27938a13f0b0a06e01063f8bfa3aa948e4d82b5d1a747992f\",\"implementation_snapshot\":\"af05a9bb744c04686a6e60a9ae3fc107e8bfe088d4e47d11c39fdb0bf86f3d73\",\"method\":\"d74f0ac10559131cb240c59b858ae6898d87e9197d9772c10816f3329f6c3d4a\",\"mode\":\"confirmatory\",\"parameter_manifest\":\"d50236661c2f3d3146211550760754b62d359f2b45b17878068ab47653a02b25\",\"qualification_scope\":\"a8e69faa418ef49dd1a62ce00629d872bffecd9806f7c6a6c66fb8a04797d2c1\",\"required_diagnostics\":\"1da1d0a642bf466374ec03ad66c2ddf9041b3f23a7f68d65ae46213c1133ed1f\",\"revision\":1,\"selection_protocol\":\"0df7f14a594e8e4f459f2673a71dd57fb63f0f16ed2e2aa35d47ec530cfd1891\",\"testing_family\":\"27c7d603913a6b9cc1fe62b1130df6265a31f2dfd557d5895db4b851374a6e00\",\"workflow\":\"59b2ecf898d2abd4456bead327f3b45f9002f89a9a7b58a70433cc44afbf1a57\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:FrozenPlan:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"aim\":\"6bfcfdc62d99ff28e17e3b162844331fac42651aaa6fe182b51bf23470c25d99\",\"approval_policy\":\"9e6d02ccb0703cf741591c7e28a7d72d25111bf7422c02ed7a3f2c7934d7c836\",\"authorization_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"design\":\"855d859405226bb820ab684380d28c90f7e764b91bcf04cde9bc9246defc1da2\",\"disclosure_policy\":\"747e8c3d3fd7abf9a4be58cbc526f5cbf4269baaa7249896b0ae8a1115dc1bf1\",\"environment_snapshot\":\"304cabb4ecf39f6c791c8f72efaf9613578a5ce24ad3e30a4af79eccdcd173cc\",\"estimand\":\"c244c13d699cfde27938a13f0b0a06e01063f8bfa3aa948e4d82b5d1a747992f\",\"implementation_snapshot\":\"af05a9bb744c04686a6e60a9ae3fc107e8bfe088d4e47d11c39fdb0bf86f3d73\",\"method\":\"d74f0ac10559131cb240c59b858ae6898d87e9197d9772c10816f3329f6c3d4a\",\"mode\":\"confirmatory\",\"parameter_manifest\":\"d50236661c2f3d3146211550760754b62d359f2b45b17878068ab47653a02b25\",\"qualification_scope\":\"a8e69faa418ef49dd1a62ce00629d872bffecd9806f7c6a6c66fb8a04797d2c1\",\"required_diagnostics\":\"1da1d0a642bf466374ec03ad66c2ddf9041b3f23a7f68d65ae46213c1133ed1f\",\"revision\":1,\"selection_protocol\":\"0df7f14a594e8e4f459f2673a71dd57fb63f0f16ed2e2aa35d47ec530cfd1891\",\"testing_family\":\"3db376ccc3b04ea3cf62479cd1389e7a6afa227a4aa46c156b0b58732d4cf451\",\"workflow\":\"59b2ecf898d2abd4456bead327f3b45f9002f89a9a7b58a70433cc44afbf1a57\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:FrozenPlan:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a"
     },
     "family": {
       "envelope": {
@@ -402,17 +1025,17 @@
           "slot_id": "00000000-0000-4000-8000-000000000012",
           "hypothesis_count": 1,
           "correction": "holm",
+          "assignment_law": "e1be1443214aadf751c5686a6224a1dd540b23c8947c806cb2afc4bc3cb5e1b5",
           "frozen_hypotheses": "f3827af31546426a166b87072f96788216946198a5f2b4e67c0c9a63f9299e07",
           "feature_universe": "20570c29de9b4241861554beed3f7ad9293f997cecf9afbabf501eee8ff5a88d",
           "multiplier_dimensions": "5996bd1e70cf2da734fab471c7a54a7ff1a738f375428990dafc19151fed1e20",
-          "assignment_law": "4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70",
           "validity_argument": "c84448cad3473dabaf37cc739574bdb29b9d74a1369f1809417ec07f85fb73b5",
           "minimum_attainable_p": "6536df91f59d078e4650cf41e926af050f6f2d1a9c23eda702a766064ddfaf14",
-          "plan_digest": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706"
+          "plan_digest": "74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assignment_law\":\"4e218ad2b4348f7eb7f6a56210f092804edf587c3dfe94d88b060c6c04620b70\",\"correction\":\"holm\",\"feature_universe\":\"20570c29de9b4241861554beed3f7ad9293f997cecf9afbabf501eee8ff5a88d\",\"frozen_hypotheses\":\"f3827af31546426a166b87072f96788216946198a5f2b4e67c0c9a63f9299e07\",\"hypothesis_count\":1,\"minimum_attainable_p\":\"6536df91f59d078e4650cf41e926af050f6f2d1a9c23eda702a766064ddfaf14\",\"multiplier_dimensions\":\"5996bd1e70cf2da734fab471c7a54a7ff1a738f375428990dafc19151fed1e20\",\"plan_digest\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"slot_id\":\"00000000-0000-4000-8000-000000000012\",\"validity_argument\":\"c84448cad3473dabaf37cc739574bdb29b9d74a1369f1809417ec07f85fb73b5\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:TestingFamily:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "26dbd0305ac08ffd6ccce5369bf5cd060913f0111cb2d08b46ce8203378bdf43"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assignment_law\":\"e1be1443214aadf751c5686a6224a1dd540b23c8947c806cb2afc4bc3cb5e1b5\",\"correction\":\"holm\",\"feature_universe\":\"20570c29de9b4241861554beed3f7ad9293f997cecf9afbabf501eee8ff5a88d\",\"frozen_hypotheses\":\"f3827af31546426a166b87072f96788216946198a5f2b4e67c0c9a63f9299e07\",\"hypothesis_count\":1,\"minimum_attainable_p\":\"6536df91f59d078e4650cf41e926af050f6f2d1a9c23eda702a766064ddfaf14\",\"multiplier_dimensions\":\"5996bd1e70cf2da734fab471c7a54a7ff1a738f375428990dafc19151fed1e20\",\"plan_digest\":\"74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a\",\"slot_id\":\"00000000-0000-4000-8000-000000000012\",\"validity_argument\":\"c84448cad3473dabaf37cc739574bdb29b9d74a1369f1809417ec07f85fb73b5\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:TestingFamily:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "46e983c094b04819f928fe720bfbd91ea4654f1f4478df505ef9aed5da3575d4"
     },
     "author_key": {
       "envelope": {
@@ -437,7 +1060,7 @@
         "clinical_release_allowed": false,
         "schema_version": "urn:devharness:v3:UnsignedApproval:1",
         "payload": {
-          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "plan": "74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a",
           "scoped_revision": 1,
           "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388",
           "authorized_intent_id": "00000000-0000-4000-8000-000000000010",
@@ -449,8 +1072,8 @@
           "public_key_id": "0d8b844002205352ba066740e2ffa112b510785c5e468354470ecd2c7db0fff8"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000030\",\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"public_key_id\":\"0d8b844002205352ba066740e2ffa112b510785c5e468354470ecd2c7db0fff8\",\"role\":\"author\",\"scoped_revision\":1,\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedApproval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "fd4a2ba7aec574810e79615e5fbc6c75eb10e0a9f635a3be5e080dc0ea4f18fe"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000030\",\"plan\":\"74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a\",\"public_key_id\":\"0d8b844002205352ba066740e2ffa112b510785c5e468354470ecd2c7db0fff8\",\"role\":\"author\",\"scoped_revision\":1,\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedApproval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "9146763509ac1c7cae784d38f5d0a0a8bb63b08337b20532ce2022211d6982b3"
     },
     "author": {
       "envelope": {
@@ -460,7 +1083,7 @@
         "clinical_release_allowed": false,
         "schema_version": "urn:devharness:v3:Approval:1",
         "payload": {
-          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "plan": "74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a",
           "scoped_revision": 1,
           "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388",
           "authorized_intent_id": "00000000-0000-4000-8000-000000000010",
@@ -470,11 +1093,11 @@
           "nonce": "00000000-0000-4000-8000-000000000030",
           "expires_at": "2031-01-01T00:00:00.000000Z",
           "public_key_id": "0d8b844002205352ba066740e2ffa112b510785c5e468354470ecd2c7db0fff8",
-          "signature": "b09d4f755a89769d23c976b3303c1c19c97163617ddfcc1ec95554ed04da4a8a9f1a557e81588a2a6b8530e7ff9dc2e0d37186a14e7e205a6500d5fa6de1df07"
+          "signature": "ce17c342a703056c7638f3a2a5469dfadf5a444c7880206f832564db386fe6cf6b61e24a5ad1c9d7b50d0e1ad29559cff6ae172db1a69c30eaf728fa18c1fd08"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000030\",\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"public_key_id\":\"0d8b844002205352ba066740e2ffa112b510785c5e468354470ecd2c7db0fff8\",\"role\":\"author\",\"scoped_revision\":1,\"signature\":\"b09d4f755a89769d23c976b3303c1c19c97163617ddfcc1ec95554ed04da4a8a9f1a557e81588a2a6b8530e7ff9dc2e0d37186a14e7e205a6500d5fa6de1df07\",\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Approval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "7ba9914159cb42b6d57ef1820e8a6f8afd6548f64eede3cc7d1f94784f40fc50"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000030\",\"plan\":\"74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a\",\"public_key_id\":\"0d8b844002205352ba066740e2ffa112b510785c5e468354470ecd2c7db0fff8\",\"role\":\"author\",\"scoped_revision\":1,\"signature\":\"ce17c342a703056c7638f3a2a5469dfadf5a444c7880206f832564db386fe6cf6b61e24a5ad1c9d7b50d0e1ad29559cff6ae172db1a69c30eaf728fa18c1fd08\",\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Approval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "fdcf0eeaa7848f2af4ba9ddf5225beb34c3880b213f2eab8594100f7793c77ba"
     },
     "reviewer_key": {
       "envelope": {
@@ -499,7 +1122,7 @@
         "clinical_release_allowed": false,
         "schema_version": "urn:devharness:v3:UnsignedApproval:1",
         "payload": {
-          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "plan": "74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a",
           "scoped_revision": 1,
           "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388",
           "authorized_intent_id": "00000000-0000-4000-8000-000000000010",
@@ -511,8 +1134,8 @@
           "public_key_id": "0dfd570f413c1535ef018187d9ae88d8ce280d6fca37d2531db445cdc785d0a0"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000021\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000031\",\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"public_key_id\":\"0dfd570f413c1535ef018187d9ae88d8ce280d6fca37d2531db445cdc785d0a0\",\"role\":\"independent_reviewer\",\"scoped_revision\":1,\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedApproval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "d7d68154b247a06034a1c235c61cc16cc60a710b12b5bb04f0e5c95ab0f2de7b"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000021\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000031\",\"plan\":\"74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a\",\"public_key_id\":\"0dfd570f413c1535ef018187d9ae88d8ce280d6fca37d2531db445cdc785d0a0\",\"role\":\"independent_reviewer\",\"scoped_revision\":1,\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedApproval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "91dbd9253d551ede7c99e4a4618d6e04cb459007688e5ec49bc448852559993a"
     },
     "reviewer": {
       "envelope": {
@@ -522,7 +1145,7 @@
         "clinical_release_allowed": false,
         "schema_version": "urn:devharness:v3:Approval:1",
         "payload": {
-          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "plan": "74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a",
           "scoped_revision": 1,
           "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388",
           "authorized_intent_id": "00000000-0000-4000-8000-000000000010",
@@ -532,11 +1155,11 @@
           "nonce": "00000000-0000-4000-8000-000000000031",
           "expires_at": "2031-01-01T00:00:00.000000Z",
           "public_key_id": "0dfd570f413c1535ef018187d9ae88d8ce280d6fca37d2531db445cdc785d0a0",
-          "signature": "012f3c658316e5fc1d733900aeec90e0040bdd39cff9cc940a5dbffccc7e453102fecc78a08064df14fb0306ee220aa3165056537de1d38c8f39b37a41391504"
+          "signature": "fb76d3d24a7bf41fe2f7a92733d1c7aacdf3eadb9f00843d9021392fa7257a37bb683e0ed1838ad2b168d72e9d963fae63d025221e971a8ee5bb075fc6b96405"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000021\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000031\",\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"public_key_id\":\"0dfd570f413c1535ef018187d9ae88d8ce280d6fca37d2531db445cdc785d0a0\",\"role\":\"independent_reviewer\",\"scoped_revision\":1,\"signature\":\"012f3c658316e5fc1d733900aeec90e0040bdd39cff9cc940a5dbffccc7e453102fecc78a08064df14fb0306ee220aa3165056537de1d38c8f39b37a41391504\",\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Approval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "c6f0c2aa284d388afee7c1eda044d34c54f683e844e06f0c7f115a1916cb23a3"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000021\",\"authorized_intent_id\":\"00000000-0000-4000-8000-000000000010\",\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"expires_at\":\"2031-01-01T00:00:00.000000Z\",\"nonce\":\"00000000-0000-4000-8000-000000000031\",\"plan\":\"74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a\",\"public_key_id\":\"0dfd570f413c1535ef018187d9ae88d8ce280d6fca37d2531db445cdc785d0a0\",\"role\":\"independent_reviewer\",\"scoped_revision\":1,\"signature\":\"fb76d3d24a7bf41fe2f7a92733d1c7aacdf3eadb9f00843d9021392fa7257a37bb683e0ed1838ad2b168d72e9d963fae63d025221e971a8ee5bb075fc6b96405\",\"witnessed_prefix\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Approval:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "9e79d8d983cb0d5037d0e1a2fdfe26ba9568bc0e8cce915ecc60e5968b46d93f"
     },
     "intent": {
       "envelope": {
@@ -547,21 +1170,21 @@
         "schema_version": "urn:devharness:v3:SpendIntent:1",
         "payload": {
           "id": "00000000-0000-4000-8000-000000000010",
-          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "plan": "74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a",
           "slot_id": "00000000-0000-4000-8000-000000000012",
           "partition_id": "00000000-0000-4000-8000-000000000011",
           "purpose": "confirmation",
-          "family": "26dbd0305ac08ffd6ccce5369bf5cd060913f0111cb2d08b46ce8203378bdf43",
+          "family": "46e983c094b04819f928fe720bfbd91ea4654f1f4478df505ef9aed5da3575d4",
           "approvals": [
-            "7ba9914159cb42b6d57ef1820e8a6f8afd6548f64eede3cc7d1f94784f40fc50",
-            "c6f0c2aa284d388afee7c1eda044d34c54f683e844e06f0c7f115a1916cb23a3"
+            "9e79d8d983cb0d5037d0e1a2fdfe26ba9568bc0e8cce915ecc60e5968b46d93f",
+            "fdcf0eeaa7848f2af4ba9ddf5225beb34c3880b213f2eab8594100f7793c77ba"
           ],
           "recipient": "b2066b4d81bec76f1cc2b28ec665195d1ec502d0a091d34ee8439545b92af330",
           "dependency_versions": "294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"approvals\":[\"7ba9914159cb42b6d57ef1820e8a6f8afd6548f64eede3cc7d1f94784f40fc50\",\"c6f0c2aa284d388afee7c1eda044d34c54f683e844e06f0c7f115a1916cb23a3\"],\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"family\":\"26dbd0305ac08ffd6ccce5369bf5cd060913f0111cb2d08b46ce8203378bdf43\",\"id\":\"00000000-0000-4000-8000-000000000010\",\"partition_id\":\"00000000-0000-4000-8000-000000000011\",\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\",\"purpose\":\"confirmation\",\"recipient\":\"b2066b4d81bec76f1cc2b28ec665195d1ec502d0a091d34ee8439545b92af330\",\"slot_id\":\"00000000-0000-4000-8000-000000000012\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:SpendIntent:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "605c4faf817af4aef505af8ad58fe2f2cc18bfd584f0204db267539f1014f914"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"approvals\":[\"9e79d8d983cb0d5037d0e1a2fdfe26ba9568bc0e8cce915ecc60e5968b46d93f\",\"fdcf0eeaa7848f2af4ba9ddf5225beb34c3880b213f2eab8594100f7793c77ba\"],\"dependency_versions\":\"294c4d74092c5b1591cdcff37d8ffbe41c8b9e36d36402063f5b1672887f5388\",\"family\":\"46e983c094b04819f928fe720bfbd91ea4654f1f4478df505ef9aed5da3575d4\",\"id\":\"00000000-0000-4000-8000-000000000010\",\"partition_id\":\"00000000-0000-4000-8000-000000000011\",\"plan\":\"74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a\",\"purpose\":\"confirmation\",\"recipient\":\"b2066b4d81bec76f1cc2b28ec665195d1ec502d0a091d34ee8439545b92af330\",\"slot_id\":\"00000000-0000-4000-8000-000000000012\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:SpendIntent:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "95974bebc45bcfc14ca5ec8b2483c4d2f029095bfc4c0dc87feb9a783ddc7f1e"
     },
     "submit": {
       "envelope": {
@@ -571,14 +1194,14 @@
         "clinical_release_allowed": false,
         "schema_version": "urn:devharness:v3:WorkflowSubmit:1",
         "payload": {
-          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "plan": "74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a",
           "branch_id": "00000000-0000-4000-8000-000000000050",
           "checkpoint": "6ded1df40575a33a53600163ac7abd4fb84bcc2c74b1aef2f6b95cdbf7ae2710",
           "parent_publication": null
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"branch_id\":\"00000000-0000-4000-8000-000000000050\",\"checkpoint\":\"6ded1df40575a33a53600163ac7abd4fb84bcc2c74b1aef2f6b95cdbf7ae2710\",\"parent_publication\":null,\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WorkflowSubmit:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "5f947ef440cf7f0d1ecc6a622eb0e0e2cb9808fa13985cee4c684163bd5831e5"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"branch_id\":\"00000000-0000-4000-8000-000000000050\",\"checkpoint\":\"6ded1df40575a33a53600163ac7abd4fb84bcc2c74b1aef2f6b95cdbf7ae2710\",\"parent_publication\":null,\"plan\":\"74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WorkflowSubmit:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "f8ad9b06ba1ad131a1e773a113b99bd5362190c8dc1f2cd219ab42a4dfc354ed"
     },
     "swap": {
       "envelope": {
@@ -588,14 +1211,14 @@
         "clinical_release_allowed": false,
         "schema_version": "urn:devharness:v3:WorkflowSubmit:1",
         "payload": {
-          "plan": "7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706",
+          "plan": "74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a",
           "branch_id": "00000000-0000-4000-8000-000000000055",
           "checkpoint": "6ded1df40575a33a53600163ac7abd4fb84bcc2c74b1aef2f6b95cdbf7ae2710",
           "parent_publication": null
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"branch_id\":\"00000000-0000-4000-8000-000000000055\",\"checkpoint\":\"6ded1df40575a33a53600163ac7abd4fb84bcc2c74b1aef2f6b95cdbf7ae2710\",\"parent_publication\":null,\"plan\":\"7e15fd00a3e125f5bec967310a1699f672c5bc4fc00bbe50cf4bd49c47300706\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WorkflowSubmit:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "b8b9bf7c0dbc30d051aed54e2f4887fd2c3673ee5be05f54f87c1a837aa61b30"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"branch_id\":\"00000000-0000-4000-8000-000000000055\",\"checkpoint\":\"6ded1df40575a33a53600163ac7abd4fb84bcc2c74b1aef2f6b95cdbf7ae2710\",\"parent_publication\":null,\"plan\":\"74d3daa1d41659365491ee654a749300ce2801308a3f8d3789dc9af4ff1fa51a\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WorkflowSubmit:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "db664479ffa27d4d9a292901ecc56318b376a69c49a17bf59e9b94b7b6f4d647"
     },
     "conflict": {
       "envelope": {
@@ -611,11 +1234,11 @@
           "idempotency_key": "00000000-0000-4000-8000-000000000053",
           "expected_revision": 1,
           "verb": "workflow_submit",
-          "payload": "b8b9bf7c0dbc30d051aed54e2f4887fd2c3673ee5be05f54f87c1a837aa61b30"
+          "payload": "db664479ffa27d4d9a292901ecc56318b376a69c49a17bf59e9b94b7b6f4d647"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"expected_revision\":1,\"idempotency_key\":\"00000000-0000-4000-8000-000000000053\",\"payload\":\"b8b9bf7c0dbc30d051aed54e2f4887fd2c3673ee5be05f54f87c1a837aa61b30\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"scope_id\":\"00000000-0000-4000-8000-000000000051\",\"study_id\":\"00000000-0000-4000-8000-000000000052\",\"verb\":\"workflow_submit\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Command:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "0a9b2c6cdf6cc570ca782eef72c175133614f92e8bab76bc1bfea52b74ffcace"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"expected_revision\":1,\"idempotency_key\":\"00000000-0000-4000-8000-000000000053\",\"payload\":\"db664479ffa27d4d9a292901ecc56318b376a69c49a17bf59e9b94b7b6f4d647\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"scope_id\":\"00000000-0000-4000-8000-000000000051\",\"study_id\":\"00000000-0000-4000-8000-000000000052\",\"verb\":\"workflow_submit\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Command:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "71df864e65c7422bca87e52b5b3da66998be60e2eadeacae3f61b56f4bbe650f"
     },
     "events_genesis": {
       "envelope": {
@@ -645,11 +1268,11 @@
           "idempotency_key": "00000000-0000-4000-8000-000000000053",
           "expected_revision": 1,
           "verb": "workflow_submit",
-          "payload": "5f947ef440cf7f0d1ecc6a622eb0e0e2cb9808fa13985cee4c684163bd5831e5"
+          "payload": "f8ad9b06ba1ad131a1e773a113b99bd5362190c8dc1f2cd219ab42a4dfc354ed"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"expected_revision\":1,\"idempotency_key\":\"00000000-0000-4000-8000-000000000053\",\"payload\":\"5f947ef440cf7f0d1ecc6a622eb0e0e2cb9808fa13985cee4c684163bd5831e5\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"scope_id\":\"00000000-0000-4000-8000-000000000051\",\"study_id\":\"00000000-0000-4000-8000-000000000052\",\"verb\":\"workflow_submit\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Command:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "ee0b1cbe4ce368b48b0542f45c333e9cc79056070c83f5b14cbc8174d3818e24"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"expected_revision\":1,\"idempotency_key\":\"00000000-0000-4000-8000-000000000053\",\"payload\":\"f8ad9b06ba1ad131a1e773a113b99bd5362190c8dc1f2cd219ab42a4dfc354ed\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"scope_id\":\"00000000-0000-4000-8000-000000000051\",\"study_id\":\"00000000-0000-4000-8000-000000000052\",\"verb\":\"workflow_submit\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Command:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "5072616e930079a5a6487a07ebdfc7e7aea122674abaccf19cbff348d06acda2"
     },
     "event": {
       "envelope": {
@@ -662,7 +1285,7 @@
           "event_id": "00000000-0000-4000-8000-000000000061",
           "domain_sequence": 1,
           "previous_event_sha256": "29befa66ff64302b75bb87168a917ff6b727385ad7d0958dc4e4a47601802604",
-          "command_sha256": "ee0b1cbe4ce368b48b0542f45c333e9cc79056070c83f5b14cbc8174d3818e24",
+          "command_sha256": "5072616e930079a5a6487a07ebdfc7e7aea122674abaccf19cbff348d06acda2",
           "actor_id": "00000000-0000-4000-8000-000000000020",
           "study_id": "00000000-0000-4000-8000-000000000052",
           "entity_id": "00000000-0000-4000-8000-000000000071",
@@ -672,8 +1295,8 @@
           "created_at": "2030-01-01T00:00:01.000000Z"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"command_sha256\":\"ee0b1cbe4ce368b48b0542f45c333e9cc79056070c83f5b14cbc8174d3818e24\",\"created_at\":\"2030-01-01T00:00:01.000000Z\",\"domain_sequence\":1,\"entity_id\":\"00000000-0000-4000-8000-000000000071\",\"entity_revision\":1,\"event_id\":\"00000000-0000-4000-8000-000000000061\",\"event_kind\":\"task_admitted\",\"payload\":\"f29e61b6a8d1012da08fff8239fa169c99c236fdb4557bca7534add9f1b78bd8\",\"previous_event_sha256\":\"29befa66ff64302b75bb87168a917ff6b727385ad7d0958dc4e4a47601802604\",\"study_id\":\"00000000-0000-4000-8000-000000000052\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Event:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "4a7b79498f72a1ba07195c49c5d241d1873237ac56062e4572eebd360f36f961"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"command_sha256\":\"5072616e930079a5a6487a07ebdfc7e7aea122674abaccf19cbff348d06acda2\",\"created_at\":\"2030-01-01T00:00:01.000000Z\",\"domain_sequence\":1,\"entity_id\":\"00000000-0000-4000-8000-000000000071\",\"entity_revision\":1,\"event_id\":\"00000000-0000-4000-8000-000000000061\",\"event_kind\":\"task_admitted\",\"payload\":\"f29e61b6a8d1012da08fff8239fa169c99c236fdb4557bca7534add9f1b78bd8\",\"previous_event_sha256\":\"29befa66ff64302b75bb87168a917ff6b727385ad7d0958dc4e4a47601802604\",\"study_id\":\"00000000-0000-4000-8000-000000000052\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Event:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "20f7fda70c83429ea2481146c8dd9534f2fcf7c5da2ccfd2bfa3c645b7591335"
     },
     "command2": {
       "envelope": {
@@ -689,11 +1312,11 @@
           "idempotency_key": "00000000-0000-4000-8000-000000000054",
           "expected_revision": 2,
           "verb": "workflow_submit",
-          "payload": "5f947ef440cf7f0d1ecc6a622eb0e0e2cb9808fa13985cee4c684163bd5831e5"
+          "payload": "f8ad9b06ba1ad131a1e773a113b99bd5362190c8dc1f2cd219ab42a4dfc354ed"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"expected_revision\":2,\"idempotency_key\":\"00000000-0000-4000-8000-000000000054\",\"payload\":\"5f947ef440cf7f0d1ecc6a622eb0e0e2cb9808fa13985cee4c684163bd5831e5\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"scope_id\":\"00000000-0000-4000-8000-000000000051\",\"study_id\":\"00000000-0000-4000-8000-000000000052\",\"verb\":\"workflow_submit\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Command:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "d63b95a6604e8584f0a2b2a2e0ca848918c375709e13fb3f0386f2753a6ec685"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"expected_revision\":2,\"idempotency_key\":\"00000000-0000-4000-8000-000000000054\",\"payload\":\"f8ad9b06ba1ad131a1e773a113b99bd5362190c8dc1f2cd219ab42a4dfc354ed\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"scope_id\":\"00000000-0000-4000-8000-000000000051\",\"study_id\":\"00000000-0000-4000-8000-000000000052\",\"verb\":\"workflow_submit\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Command:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "3d64330d14d08e32cdc12710a10518691948c5733062a32264cc8edd5411ca96"
     },
     "event2": {
       "envelope": {
@@ -705,8 +1328,8 @@
         "payload": {
           "event_id": "00000000-0000-4000-8000-000000000062",
           "domain_sequence": 2,
-          "previous_event_sha256": "4a7b79498f72a1ba07195c49c5d241d1873237ac56062e4572eebd360f36f961",
-          "command_sha256": "d63b95a6604e8584f0a2b2a2e0ca848918c375709e13fb3f0386f2753a6ec685",
+          "previous_event_sha256": "20f7fda70c83429ea2481146c8dd9534f2fcf7c5da2ccfd2bfa3c645b7591335",
+          "command_sha256": "3d64330d14d08e32cdc12710a10518691948c5733062a32264cc8edd5411ca96",
           "actor_id": "00000000-0000-4000-8000-000000000020",
           "study_id": "00000000-0000-4000-8000-000000000052",
           "entity_id": "00000000-0000-4000-8000-000000000072",
@@ -716,8 +1339,44 @@
           "created_at": "2030-01-01T00:00:02.000000Z"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"command_sha256\":\"d63b95a6604e8584f0a2b2a2e0ca848918c375709e13fb3f0386f2753a6ec685\",\"created_at\":\"2030-01-01T00:00:02.000000Z\",\"domain_sequence\":2,\"entity_id\":\"00000000-0000-4000-8000-000000000072\",\"entity_revision\":1,\"event_id\":\"00000000-0000-4000-8000-000000000062\",\"event_kind\":\"task_admitted\",\"payload\":\"83d73225b75ba44637da47d00f363f69cccab2ef48cc522dca13aab5061a7cb3\",\"previous_event_sha256\":\"4a7b79498f72a1ba07195c49c5d241d1873237ac56062e4572eebd360f36f961\",\"study_id\":\"00000000-0000-4000-8000-000000000052\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Event:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000020\",\"command_sha256\":\"3d64330d14d08e32cdc12710a10518691948c5733062a32264cc8edd5411ca96\",\"created_at\":\"2030-01-01T00:00:02.000000Z\",\"domain_sequence\":2,\"entity_id\":\"00000000-0000-4000-8000-000000000072\",\"entity_revision\":1,\"event_id\":\"00000000-0000-4000-8000-000000000062\",\"event_kind\":\"task_admitted\",\"payload\":\"83d73225b75ba44637da47d00f363f69cccab2ef48cc522dca13aab5061a7cb3\",\"previous_event_sha256\":\"20f7fda70c83429ea2481146c8dd9534f2fcf7c5da2ccfd2bfa3c645b7591335\",\"study_id\":\"00000000-0000-4000-8000-000000000052\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Event:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "fe75cd976d5a6bd2e68f452369b6d32c7db189991875adbb6cc4c230883ddf08"
+    },
+    "cursor_query": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:ArtifactQuery:1",
+        "payload": {
+          "artifact": "feda9e3ee2cd7c6d48995ae109c00a0223656b42f1b2aaa27522d715b800eee5",
+          "filter": "0b08518efb3b6362fc4967ab3bbc4eaa685b153b2a76335e413c9affaa99c014",
+          "order": "ascending",
+          "limit": 100,
+          "cursor": null,
+          "branch_id": "00000000-0000-4000-8000-000000000050"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"artifact\":\"feda9e3ee2cd7c6d48995ae109c00a0223656b42f1b2aaa27522d715b800eee5\",\"branch_id\":\"00000000-0000-4000-8000-000000000050\",\"cursor\":null,\"filter\":\"0b08518efb3b6362fc4967ab3bbc4eaa685b153b2a76335e413c9affaa99c014\",\"limit\":100,\"order\":\"ascending\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:ArtifactQuery:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "a56a360bf043eef2cc8d60f6d616125ee351671bb2d5bf846def32a7dccda471"
+    },
+    "cursor_scope": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:QueryScope:1",
+        "payload": {
+          "verb": "artifact_query",
+          "study_id": "00000000-0000-4000-8000-000000000052",
+          "branch_id": "00000000-0000-4000-8000-000000000050",
+          "query": "a56a360bf043eef2cc8d60f6d616125ee351671bb2d5bf846def32a7dccda471"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"branch_id\":\"00000000-0000-4000-8000-000000000050\",\"query\":\"a56a360bf043eef2cc8d60f6d616125ee351671bb2d5bf846def32a7dccda471\",\"study_id\":\"00000000-0000-4000-8000-000000000052\",\"verb\":\"artifact_query\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:QueryScope:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "80e892db6a221b0e77831270a2e147a4253f9cc4a88589c7f28e82b8659e874d"
     },
     "cursor_body": {
       "envelope": {
@@ -732,12 +1391,13 @@
           "filter": "0b08518efb3b6362fc4967ab3bbc4eaa685b153b2a76335e413c9affaa99c014",
           "order": "ascending",
           "tie_key": "item42",
-          "event_prefix": "e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0",
+          "scope": "80e892db6a221b0e77831270a2e147a4253f9cc4a88589c7f28e82b8659e874d",
+          "event_prefix": "fe75cd976d5a6bd2e68f452369b6d32c7db189991875adbb6cc4c230883ddf08",
           "expires_at": "2030-01-01T00:05:00.000000Z"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"event_prefix\":\"e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0\",\"expires_at\":\"2030-01-01T00:05:00.000000Z\",\"filter\":\"0b08518efb3b6362fc4967ab3bbc4eaa685b153b2a76335e413c9affaa99c014\",\"order\":\"ascending\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"revision\":2,\"tie_key\":\"item42\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:CursorBody:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"event_prefix\":\"fe75cd976d5a6bd2e68f452369b6d32c7db189991875adbb6cc4c230883ddf08\",\"expires_at\":\"2030-01-01T00:05:00.000000Z\",\"filter\":\"0b08518efb3b6362fc4967ab3bbc4eaa685b153b2a76335e413c9affaa99c014\",\"order\":\"ascending\",\"principal_id\":\"00000000-0000-4000-8000-000000000020\",\"revision\":2,\"scope\":\"80e892db6a221b0e77831270a2e147a4253f9cc4a88589c7f28e82b8659e874d\",\"tie_key\":\"item42\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:CursorBody:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "8a61c3f358fd84288854558559f69c86577dc8086f40a14828d47acab6829139"
     },
     "cursor_grant_key": {
       "envelope": {
@@ -763,13 +1423,13 @@
         "schema_version": "urn:devharness:v3:UnsignedAttestation:1",
         "payload": {
           "purpose": "cursor",
-          "subject": "ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac",
+          "subject": "8a61c3f358fd84288854558559f69c86577dc8086f40a14828d47acab6829139",
           "actor_id": "00000000-0000-4000-8000-000000000090",
           "public_key_id": "5b0aab21aaa71dccc32e78635717491f1cf03627cec64cd768772e0d3f5fc591"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000090\",\"public_key_id\":\"5b0aab21aaa71dccc32e78635717491f1cf03627cec64cd768772e0d3f5fc591\",\"purpose\":\"cursor\",\"subject\":\"ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedAttestation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "c73ebde3ecf3185dd8da1f13743a06be409c5818b47bb3e167f8286b7569b5b2"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000090\",\"public_key_id\":\"5b0aab21aaa71dccc32e78635717491f1cf03627cec64cd768772e0d3f5fc591\",\"purpose\":\"cursor\",\"subject\":\"8a61c3f358fd84288854558559f69c86577dc8086f40a14828d47acab6829139\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedAttestation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "5d9491a1e8a2e4237eda6792433a25a50ba02d6f3935dc3fedeef5a8f1367c49"
     },
     "cursor_grant": {
       "envelope": {
@@ -780,14 +1440,14 @@
         "schema_version": "urn:devharness:v3:Attestation:1",
         "payload": {
           "purpose": "cursor",
-          "subject": "ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac",
+          "subject": "8a61c3f358fd84288854558559f69c86577dc8086f40a14828d47acab6829139",
           "actor_id": "00000000-0000-4000-8000-000000000090",
           "public_key_id": "5b0aab21aaa71dccc32e78635717491f1cf03627cec64cd768772e0d3f5fc591",
-          "signature": "74091c4e2c6dd6b1ce1576ec9fa60ce5edb85c5877bcc2feae6e3b0faa165e8a530544e567caea00df8b76ac32c1890ee0b1cd310af2670b807574c78207720b"
+          "signature": "b22972da452969e39a2976ba2376ad093b4053d4130dd5d4ff19a87ac59de5a72ec82c896a56f6250b9a4ccafd557d98ce0028b6fefe42a4e69362a8e042d604"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000090\",\"public_key_id\":\"5b0aab21aaa71dccc32e78635717491f1cf03627cec64cd768772e0d3f5fc591\",\"purpose\":\"cursor\",\"signature\":\"74091c4e2c6dd6b1ce1576ec9fa60ce5edb85c5877bcc2feae6e3b0faa165e8a530544e567caea00df8b76ac32c1890ee0b1cd310af2670b807574c78207720b\",\"subject\":\"ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Attestation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "07855683793b79a1b06d3a9af0b5d1a3e58cfe18d68631b6e90f4c74718d1533"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000090\",\"public_key_id\":\"5b0aab21aaa71dccc32e78635717491f1cf03627cec64cd768772e0d3f5fc591\",\"purpose\":\"cursor\",\"signature\":\"b22972da452969e39a2976ba2376ad093b4053d4130dd5d4ff19a87ac59de5a72ec82c896a56f6250b9a4ccafd557d98ce0028b6fefe42a4e69362a8e042d604\",\"subject\":\"8a61c3f358fd84288854558559f69c86577dc8086f40a14828d47acab6829139\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Attestation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "9cf5ac8b20d6dac00979a6ed8c33f2e5948785a60ec159c638dc38763256a2aa"
     },
     "cursor": {
       "envelope": {
@@ -797,12 +1457,12 @@
         "clinical_release_allowed": false,
         "schema_version": "urn:devharness:v3:Cursor:1",
         "payload": {
-          "body": "ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac",
-          "signature": "07855683793b79a1b06d3a9af0b5d1a3e58cfe18d68631b6e90f4c74718d1533"
+          "body": "8a61c3f358fd84288854558559f69c86577dc8086f40a14828d47acab6829139",
+          "signature": "9cf5ac8b20d6dac00979a6ed8c33f2e5948785a60ec159c638dc38763256a2aa"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"body\":\"ec4f355c83955be4a1add4e35d6e44a5a9d7def13ef31885aa2c3d6b62a2e4ac\",\"signature\":\"07855683793b79a1b06d3a9af0b5d1a3e58cfe18d68631b6e90f4c74718d1533\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Cursor:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "0de262c6296c7e2781ce8004848bd1c1200f661fc76f58405af000b4fe313085"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"body\":\"8a61c3f358fd84288854558559f69c86577dc8086f40a14828d47acab6829139\",\"signature\":\"9cf5ac8b20d6dac00979a6ed8c33f2e5948785a60ec159c638dc38763256a2aa\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Cursor:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "cd93ba01390474ffb44d40c6908cb87553ba9ff76a09d207a18b1220fbd3f85a"
     },
     "append": {
       "envelope": {
@@ -815,15 +1475,15 @@
           "intent_id": "00000000-0000-4000-8000-000000000010",
           "expected_previous_digest": "f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90",
           "domain_sequence": 1,
-          "event_history_digest": "e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0",
-          "intent_digest": "605c4faf817af4aef505af8ad58fe2f2cc18bfd584f0204db267539f1014f914",
+          "event_history_digest": "fe75cd976d5a6bd2e68f452369b6d32c7db189991875adbb6cc4c230883ddf08",
+          "intent_digest": "95974bebc45bcfc14ca5ec8b2483c4d2f029095bfc4c0dc87feb9a783ddc7f1e",
           "execution_root_digest": "a8a740f45eae51cb32850ffa6fdb0e963a803ba6ba8eda8cf1d2958027707904",
           "exposure_registry_digest": "3dc526b0b3dfc69308dcec8aeaa13670d7172b48cd9a16942d598841a9ef67d7",
           "decision_budget_digest": "181c4453880a96ee1543d9f27f629e256eada7962731048a849f98fe900e10a9"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"decision_budget_digest\":\"181c4453880a96ee1543d9f27f629e256eada7962731048a849f98fe900e10a9\",\"domain_sequence\":1,\"event_history_digest\":\"e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0\",\"execution_root_digest\":\"a8a740f45eae51cb32850ffa6fdb0e963a803ba6ba8eda8cf1d2958027707904\",\"expected_previous_digest\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\",\"exposure_registry_digest\":\"3dc526b0b3dfc69308dcec8aeaa13670d7172b48cd9a16942d598841a9ef67d7\",\"intent_digest\":\"605c4faf817af4aef505af8ad58fe2f2cc18bfd584f0204db267539f1014f914\",\"intent_id\":\"00000000-0000-4000-8000-000000000010\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WitnessAppend:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "b6fe82828b0d177c23763d6589f4ce56f0ee4a263000061d006ec7e14644e370"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"decision_budget_digest\":\"181c4453880a96ee1543d9f27f629e256eada7962731048a849f98fe900e10a9\",\"domain_sequence\":1,\"event_history_digest\":\"fe75cd976d5a6bd2e68f452369b6d32c7db189991875adbb6cc4c230883ddf08\",\"execution_root_digest\":\"a8a740f45eae51cb32850ffa6fdb0e963a803ba6ba8eda8cf1d2958027707904\",\"expected_previous_digest\":\"f37b6174876c165429f4c8afc00a57b10459b4051a1cd97c21e332a1bbf29c90\",\"exposure_registry_digest\":\"3dc526b0b3dfc69308dcec8aeaa13670d7172b48cd9a16942d598841a9ef67d7\",\"intent_digest\":\"95974bebc45bcfc14ca5ec8b2483c4d2f029095bfc4c0dc87feb9a783ddc7f1e\",\"intent_id\":\"00000000-0000-4000-8000-000000000010\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WitnessAppend:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "c9903c20124df21b16c03d1bba8199d388732181848dbed08a08a86f93fe0295"
     },
     "witness_key": {
       "envelope": {
@@ -848,12 +1508,12 @@
         "clinical_release_allowed": false,
         "schema_version": "urn:devharness:v3:UnsignedWitness:1",
         "payload": {
-          "append_digest": "b6fe82828b0d177c23763d6589f4ce56f0ee4a263000061d006ec7e14644e370",
+          "append_digest": "c9903c20124df21b16c03d1bba8199d388732181848dbed08a08a86f93fe0295",
           "public_key_id": "ad17890004dc1cd3ea7db1433574818ee4eaefe56590c165777f3fe7aa85ae57"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"append_digest\":\"b6fe82828b0d177c23763d6589f4ce56f0ee4a263000061d006ec7e14644e370\",\"public_key_id\":\"ad17890004dc1cd3ea7db1433574818ee4eaefe56590c165777f3fe7aa85ae57\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedWitness:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "5a280a22383c9bb61f11877e280e885aa1e4c7f8c5e6d8a1a8b806a734e2f9ca"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"append_digest\":\"c9903c20124df21b16c03d1bba8199d388732181848dbed08a08a86f93fe0295\",\"public_key_id\":\"ad17890004dc1cd3ea7db1433574818ee4eaefe56590c165777f3fe7aa85ae57\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedWitness:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "eea78bd4a823e86266f27c070d741277e3cfbf23c29f014b9e319e64d6773837"
     },
     "witness": {
       "envelope": {
@@ -863,13 +1523,13 @@
         "clinical_release_allowed": false,
         "schema_version": "urn:devharness:v3:WitnessReceipt:1",
         "payload": {
-          "append_digest": "b6fe82828b0d177c23763d6589f4ce56f0ee4a263000061d006ec7e14644e370",
+          "append_digest": "c9903c20124df21b16c03d1bba8199d388732181848dbed08a08a86f93fe0295",
           "public_key_id": "ad17890004dc1cd3ea7db1433574818ee4eaefe56590c165777f3fe7aa85ae57",
-          "signature": "2dd3a1b6f455be6a7858dedfc2b468593cf50a11464ce3177a1dfc5f94f4ba0830ce0f7bd606096eca6b366c323c1fca166f29b365818633f712995616fcc80a"
+          "signature": "78864bfba872c8a113647a3d667d547c4b0322d4fec8bf34cab30a672fe4fb564ab07da481f877d33d0068d9dc8fff720a2d3dc931adbd199c7cb4114d95450a"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"append_digest\":\"b6fe82828b0d177c23763d6589f4ce56f0ee4a263000061d006ec7e14644e370\",\"public_key_id\":\"ad17890004dc1cd3ea7db1433574818ee4eaefe56590c165777f3fe7aa85ae57\",\"signature\":\"2dd3a1b6f455be6a7858dedfc2b468593cf50a11464ce3177a1dfc5f94f4ba0830ce0f7bd606096eca6b366c323c1fca166f29b365818633f712995616fcc80a\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WitnessReceipt:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "d393beefee522733d01045dfcbc2bb362d4aed75a98aa2117f86d16a46f01cda"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"append_digest\":\"c9903c20124df21b16c03d1bba8199d388732181848dbed08a08a86f93fe0295\",\"public_key_id\":\"ad17890004dc1cd3ea7db1433574818ee4eaefe56590c165777f3fe7aa85ae57\",\"signature\":\"78864bfba872c8a113647a3d667d547c4b0322d4fec8bf34cab30a672fe4fb564ab07da481f877d33d0068d9dc8fff720a2d3dc931adbd199c7cb4114d95450a\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:WitnessReceipt:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "e4fbf0bc203030df455edbcebe1460ccf6bac74bccbd8d35682c7e503e857f51"
     },
     "prefix": {
       "envelope": {
@@ -880,13 +1540,13 @@
         "schema_version": "urn:devharness:v3:MigrationPrefix:1",
         "payload": {
           "event_count": 2,
-          "event_head": "e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0",
+          "event_head": "fe75cd976d5a6bd2e68f452369b6d32c7db189991875adbb6cc4c230883ddf08",
           "execution_root": "a8a740f45eae51cb32850ffa6fdb0e963a803ba6ba8eda8cf1d2958027707904",
           "inventory": "bc20ee52153fdf4f413740c29786fd983863b5699732a68989a6dd766f4e0755"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"event_count\":2,\"event_head\":\"e4577b4fc638a93e0d071d16dd673ea3ec5dc58ad4e9cd0bd50308a5f00cd1b0\",\"execution_root\":\"a8a740f45eae51cb32850ffa6fdb0e963a803ba6ba8eda8cf1d2958027707904\",\"inventory\":\"bc20ee52153fdf4f413740c29786fd983863b5699732a68989a6dd766f4e0755\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:MigrationPrefix:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "73b543f49ef6f621c4727c40fa1374ad3d881d943f80dc2d53b3977ce4d2ffdc"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"event_count\":2,\"event_head\":\"fe75cd976d5a6bd2e68f452369b6d32c7db189991875adbb6cc4c230883ddf08\",\"execution_root\":\"a8a740f45eae51cb32850ffa6fdb0e963a803ba6ba8eda8cf1d2958027707904\",\"inventory\":\"bc20ee52153fdf4f413740c29786fd983863b5699732a68989a6dd766f4e0755\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:MigrationPrefix:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "2839a0283fa1388b89c078a75cf5230cd6291f606e6477936eb6d41612e62507"
     },
     "migration": {
       "envelope": {
@@ -904,7 +1564,7 @@
           "external_anchor_status": "verified",
           "missing_dependencies": [],
           "exposure_status": "unknown",
-          "destination_root": "73b543f49ef6f621c4727c40fa1374ad3d881d943f80dc2d53b3977ce4d2ffdc",
+          "destination_root": "2839a0283fa1388b89c078a75cf5230cd6291f606e6477936eb6d41612e62507",
           "source_policy_sha256": "87d9ff8a0b42bf90601beca6abc9fc296a5d5e0730188b6106fb79f83dff9dd5",
           "source_event_head": "7e537d86ba48ccf1dcfdec759b92286d0bbbe0b5a15a6b9075d2debad492e9f0",
           "source_dag_root": "22b9d6556804352f8dc06f20a10d771a9067f80e407a5b42ded67c707bd94821",
@@ -914,8 +1574,180 @@
           "signature_verification": "946f81bb0f0bd653100c9571c605d2f6c2ff21592b5faf9bc70ce4fc78e48f49"
         }
       },
-      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"artifact_inventory_digest\":\"bc20ee52153fdf4f413740c29786fd983863b5699732a68989a6dd766f4e0755\",\"destination_root\":\"73b543f49ef6f621c4727c40fa1374ad3d881d943f80dc2d53b3977ce4d2ffdc\",\"exposure_status\":\"unknown\",\"external_anchor_status\":\"verified\",\"identifier_map\":\"e4b2c7ae9e048b71dff17f024ffeb7b485eedd439533fcd1b54417bbde88b55f\",\"importer_digest\":\"e40f0063e811581e424a0b440222ce0d370d14fcc0ea66e591f67228520ddb38\",\"missing_dependencies\":[],\"signature_verification\":\"946f81bb0f0bd653100c9571c605d2f6c2ff21592b5faf9bc70ce4fc78e48f49\",\"source_dag_node_count\":2,\"source_dag_root\":\"22b9d6556804352f8dc06f20a10d771a9067f80e407a5b42ded67c707bd94821\",\"source_event_count\":3,\"source_event_head\":\"7e537d86ba48ccf1dcfdec759b92286d0bbbe0b5a15a6b9075d2debad492e9f0\",\"source_ledger_id\":\"ledger::v2\",\"source_policy_sha256\":\"87d9ff8a0b42bf90601beca6abc9fc296a5d5e0730188b6106fb79f83dff9dd5\",\"source_schema\":\"devharness.ledger/2\",\"source_workspace_id\":\"00000000-0000-4000-8000-000000000080\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:MigrationReceipt:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
-      "digest": "28e70429b26a587a2fb9b6240c6edb2d27181664784ffdc69a5eab0c1a0e4e08"
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"artifact_inventory_digest\":\"bc20ee52153fdf4f413740c29786fd983863b5699732a68989a6dd766f4e0755\",\"destination_root\":\"2839a0283fa1388b89c078a75cf5230cd6291f606e6477936eb6d41612e62507\",\"exposure_status\":\"unknown\",\"external_anchor_status\":\"verified\",\"identifier_map\":\"e4b2c7ae9e048b71dff17f024ffeb7b485eedd439533fcd1b54417bbde88b55f\",\"importer_digest\":\"e40f0063e811581e424a0b440222ce0d370d14fcc0ea66e591f67228520ddb38\",\"missing_dependencies\":[],\"signature_verification\":\"946f81bb0f0bd653100c9571c605d2f6c2ff21592b5faf9bc70ce4fc78e48f49\",\"source_dag_node_count\":2,\"source_dag_root\":\"22b9d6556804352f8dc06f20a10d771a9067f80e407a5b42ded67c707bd94821\",\"source_event_count\":3,\"source_event_head\":\"7e537d86ba48ccf1dcfdec759b92286d0bbbe0b5a15a6b9075d2debad492e9f0\",\"source_ledger_id\":\"ledger::v2\",\"source_policy_sha256\":\"87d9ff8a0b42bf90601beca6abc9fc296a5d5e0730188b6106fb79f83dff9dd5\",\"source_schema\":\"devharness.ledger/2\",\"source_workspace_id\":\"00000000-0000-4000-8000-000000000080\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:MigrationReceipt:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "38e6640ee9a7f40d4b41935e86dd3c66b1b901975c77dae4cf35ebbe8ea76bcb"
+    },
+    "import_verifier_key": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:PublicKey:1",
+        "payload": {
+          "algorithm": "Ed25519",
+          "key": "360baa393e0b3a45f296793a7bab18ecaa53e7460bb2c79f11dc7d1c08873bfa"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"algorithm\":\"Ed25519\",\"key\":\"360baa393e0b3a45f296793a7bab18ecaa53e7460bb2c79f11dc7d1c08873bfa\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:PublicKey:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "842d2501047666a1ebfaeb1a9c4ed1dad1e802e08629a3afb3b66e5518bd4bcf"
+    },
+    "import_verifier_unsigned": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:UnsignedAttestation:1",
+        "payload": {
+          "purpose": "migration",
+          "actor_id": "00000000-0000-4000-8000-000000000202",
+          "subject": "38e6640ee9a7f40d4b41935e86dd3c66b1b901975c77dae4cf35ebbe8ea76bcb",
+          "public_key_id": "842d2501047666a1ebfaeb1a9c4ed1dad1e802e08629a3afb3b66e5518bd4bcf"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000202\",\"public_key_id\":\"842d2501047666a1ebfaeb1a9c4ed1dad1e802e08629a3afb3b66e5518bd4bcf\",\"purpose\":\"migration\",\"subject\":\"38e6640ee9a7f40d4b41935e86dd3c66b1b901975c77dae4cf35ebbe8ea76bcb\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedAttestation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "9c48b1904617f5c803f929f7ce78f975a169ed2e1103aab927c2f7bd70815623"
+    },
+    "import_verifier": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Attestation:1",
+        "payload": {
+          "purpose": "migration",
+          "actor_id": "00000000-0000-4000-8000-000000000202",
+          "subject": "38e6640ee9a7f40d4b41935e86dd3c66b1b901975c77dae4cf35ebbe8ea76bcb",
+          "public_key_id": "842d2501047666a1ebfaeb1a9c4ed1dad1e802e08629a3afb3b66e5518bd4bcf",
+          "signature": "a817530688149456eaaf81f4b79a4230ac5aef76b2daca1e7db3f00624444eb6fc437c3d95d04254d5e6830c50d3e376c641d12f77f83e9937152ee9e7dcf903"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000202\",\"public_key_id\":\"842d2501047666a1ebfaeb1a9c4ed1dad1e802e08629a3afb3b66e5518bd4bcf\",\"purpose\":\"migration\",\"signature\":\"a817530688149456eaaf81f4b79a4230ac5aef76b2daca1e7db3f00624444eb6fc437c3d95d04254d5e6830c50d3e376c641d12f77f83e9937152ee9e7dcf903\",\"subject\":\"38e6640ee9a7f40d4b41935e86dd3c66b1b901975c77dae4cf35ebbe8ea76bcb\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Attestation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "e7a210dccf8813d3feb55e8a96a943ae80653888cc015d8b6c2086553777aaea"
+    },
+    "signed_migration": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:SignedMigration:1",
+        "payload": {
+          "receipt": "38e6640ee9a7f40d4b41935e86dd3c66b1b901975c77dae4cf35ebbe8ea76bcb",
+          "attestation": "e7a210dccf8813d3feb55e8a96a943ae80653888cc015d8b6c2086553777aaea"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"attestation\":\"e7a210dccf8813d3feb55e8a96a943ae80653888cc015d8b6c2086553777aaea\",\"receipt\":\"38e6640ee9a7f40d4b41935e86dd3c66b1b901975c77dae4cf35ebbe8ea76bcb\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:SignedMigration:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "f0906d6ee9dc9fcc0ea715686e1b049f4fba8de37838cae3e295f4019bee05dd"
+    },
+    "source": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:SourceAttestation:1",
+        "payload": {
+          "source": "9882fd8d13cb6f321a1e369f087ce41b4e7471cb6e1c12464b71e0c2538523a0",
+          "object": "c41547486546ecd4f13f14c5d57066d86b6bd3122fd73424a348fe9ee1503094",
+          "assay": "fixture",
+          "layer": "counts",
+          "kind": "raw_integer_counts"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assay\":\"fixture\",\"kind\":\"raw_integer_counts\",\"layer\":\"counts\",\"object\":\"c41547486546ecd4f13f14c5d57066d86b6bd3122fd73424a348fe9ee1503094\",\"source\":\"9882fd8d13cb6f321a1e369f087ce41b4e7471cb6e1c12464b71e0c2538523a0\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:SourceAttestation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "091fa1fc937c551d7e7afe8d9824b07373f283d8dd846afc0d5734de01d87713"
+    },
+    "curator_key": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:PublicKey:1",
+        "payload": {
+          "algorithm": "Ed25519",
+          "key": "611a099c40bd59295c84496be29f59a56d0a460c70aff60d2318209a583ce4c6"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"algorithm\":\"Ed25519\",\"key\":\"611a099c40bd59295c84496be29f59a56d0a460c70aff60d2318209a583ce4c6\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:PublicKey:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "04ea1fd19381e62ff6948fe75ddc542ac2fa7b3d098729336da86417b1637d4c"
+    },
+    "curator_unsigned": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:UnsignedAttestation:1",
+        "payload": {
+          "actor_id": "00000000-0000-4000-8000-000000000201",
+          "purpose": "source",
+          "subject": "091fa1fc937c551d7e7afe8d9824b07373f283d8dd846afc0d5734de01d87713",
+          "public_key_id": "04ea1fd19381e62ff6948fe75ddc542ac2fa7b3d098729336da86417b1637d4c"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000201\",\"public_key_id\":\"04ea1fd19381e62ff6948fe75ddc542ac2fa7b3d098729336da86417b1637d4c\",\"purpose\":\"source\",\"subject\":\"091fa1fc937c551d7e7afe8d9824b07373f283d8dd846afc0d5734de01d87713\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:UnsignedAttestation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "e3297dc91bef315e2ad44298808cccd623931b6b9b96fa247796433bac8110fd"
+    },
+    "curator": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Attestation:1",
+        "payload": {
+          "actor_id": "00000000-0000-4000-8000-000000000201",
+          "purpose": "source",
+          "subject": "091fa1fc937c551d7e7afe8d9824b07373f283d8dd846afc0d5734de01d87713",
+          "public_key_id": "04ea1fd19381e62ff6948fe75ddc542ac2fa7b3d098729336da86417b1637d4c",
+          "signature": "a7d5961255d407ae8b1979ddac93c01f5196a8637756643708dfa1b6bb79f655486f00e31054679ed34b5f7278717688279b3b12e157e19607dcfc7367fef607"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"actor_id\":\"00000000-0000-4000-8000-000000000201\",\"public_key_id\":\"04ea1fd19381e62ff6948fe75ddc542ac2fa7b3d098729336da86417b1637d4c\",\"purpose\":\"source\",\"signature\":\"a7d5961255d407ae8b1979ddac93c01f5196a8637756643708dfa1b6bb79f655486f00e31054679ed34b5f7278717688279b3b12e157e19607dcfc7367fef607\",\"subject\":\"091fa1fc937c551d7e7afe8d9824b07373f283d8dd846afc0d5734de01d87713\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Attestation:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "2c2de98378c3d2bc7d6a4e07ff805bbcb80adf99c1ba612730092145891f23da"
+    },
+    "source_proof": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:SignedSource:1",
+        "payload": {
+          "statement": "091fa1fc937c551d7e7afe8d9824b07373f283d8dd846afc0d5734de01d87713",
+          "attestation": "2c2de98378c3d2bc7d6a4e07ff805bbcb80adf99c1ba612730092145891f23da"
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"attestation\":\"2c2de98378c3d2bc7d6a4e07ff805bbcb80adf99c1ba612730092145891f23da\",\"statement\":\"091fa1fc937c551d7e7afe8d9824b07373f283d8dd846afc0d5734de01d87713\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:SignedSource:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "a4c02535a51867307c397615a0d36867148c4c8f63d4f33bb264fb787df602b8"
+    },
+    "raw_measurement": {
+      "envelope": {
+        "workspace_id": "00000000-0000-4000-8000-000000000001",
+        "privacy_domain_id": "00000000-0000-4000-8000-000000000002",
+        "workspace_mode": "public_only",
+        "clinical_release_allowed": false,
+        "schema_version": "urn:devharness:v3:Measurement:1",
+        "payload": {
+          "assay": "fixture",
+          "layer": "counts",
+          "unit": "molecules",
+          "kind": "raw_integer_counts",
+          "evidence": "SOURCE_ATTESTED",
+          "source_attestation": "a4c02535a51867307c397615a0d36867148c4c8f63d4f33bb264fb787df602b8",
+          "transformation": null,
+          "parent_measurements": [],
+          "membership_proof": null,
+          "numerical_audit": "26baf1e1fc47f54086484343fc360a8595497654419e3e5400e3bad628196014",
+          "declared_scale": null
+        }
+      },
+      "canonical": "{\"clinical_release_allowed\":false,\"payload\":{\"assay\":\"fixture\",\"declared_scale\":null,\"evidence\":\"SOURCE_ATTESTED\",\"kind\":\"raw_integer_counts\",\"layer\":\"counts\",\"membership_proof\":null,\"numerical_audit\":\"26baf1e1fc47f54086484343fc360a8595497654419e3e5400e3bad628196014\",\"parent_measurements\":[],\"source_attestation\":\"a4c02535a51867307c397615a0d36867148c4c8f63d4f33bb264fb787df602b8\",\"transformation\":null,\"unit\":\"molecules\"},\"privacy_domain_id\":\"00000000-0000-4000-8000-000000000002\",\"schema_version\":\"urn:devharness:v3:Measurement:1\",\"workspace_id\":\"00000000-0000-4000-8000-000000000001\",\"workspace_mode\":\"public_only\"}",
+      "digest": "df843a3da48a41231a6b5dd043d411ec4c81e37171688ce7407e66ed0e6a507c"
     }
   },
   "signatures": {
@@ -932,22 +1764,32 @@
     "author": {
       "key": "author_key",
       "unsigned": "author_unsigned",
-      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e6564417070726f76616c3a3100fd4a2ba7aec574810e79615e5fbc6c75eb10e0a9f635a3be5e080dc0ea4f18fe"
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e6564417070726f76616c3a31009146763509ac1c7cae784d38f5d0a0a8bb63b08337b20532ce2022211d6982b3"
     },
     "reviewer": {
       "key": "reviewer_key",
       "unsigned": "reviewer_unsigned",
-      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e6564417070726f76616c3a3100d7d68154b247a06034a1c235c61cc16cc60a710b12b5bb04f0e5c95ab0f2de7b"
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e6564417070726f76616c3a310091dbd9253d551ede7c99e4a4618d6e04cb459007688e5ec49bc448852559993a"
     },
     "cursor_grant": {
       "key": "cursor_grant_key",
       "unsigned": "cursor_grant_unsigned",
-      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e65644174746573746174696f6e3a3100c73ebde3ecf3185dd8da1f13743a06be409c5818b47bb3e167f8286b7569b5b2"
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e65644174746573746174696f6e3a31005d9491a1e8a2e4237eda6792433a25a50ba02d6f3935dc3fedeef5a8f1367c49"
     },
     "witness": {
       "key": "witness_key",
       "unsigned": "witness_unsigned",
-      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e65645769746e6573733a31005a280a22383c9bb61f11877e280e885aa1e4c7f8c5e6d8a1a8b806a734e2f9ca"
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e65645769746e6573733a3100eea78bd4a823e86266f27c070d741277e3cfbf23c29f014b9e319e64d6773837"
+    },
+    "import_verifier": {
+      "key": "import_verifier_key",
+      "unsigned": "import_verifier_unsigned",
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e65644174746573746174696f6e3a31009c48b1904617f5c803f929f7ce78f975a169ed2e1103aab927c2f7bd70815623"
+    },
+    "curator": {
+      "key": "curator_key",
+      "unsigned": "curator_unsigned",
+      "preimage_hex": "6465766861726e6573732e656432353531392f330075726e3a6465766861726e6573733a76333a556e7369676e65644174746573746174696f6e3a3100e3297dc91bef315e2ad44298808cccd623931b6b9b96fa247796433bac8110fd"
     }
   }
 }
