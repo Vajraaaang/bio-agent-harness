@@ -1,0 +1,581 @@
+{
+  "version": "3.0.0",
+  "machines": {
+    "Task": {
+      "owner": "runtime",
+      "invariants": ["CUST-01", "CUST-02", "CUST-03", "CUST-04", "CUST-05", "CUST-06", "CUST-08"],
+      "initial": "WAITING",
+      "states": ["WAITING", "READY", "WAITING_APPROVAL", "RETRY_WAIT", "BLOCKED", "LEASED", "RUNNING", "STAGING", "SUCCEEDED", "FAILED", "ABSTAINED", "CANCEL_REQUESTED", "NEEDS_RECONCILIATION", "CANCELLED", "SUPERSEDED"],
+      "edges": [
+        {"from": ["WAITING"], "to": "READY", "require": ["current", "inputs", "authorized"], "action": "queue", "effect": "Admit only the verified ready frontier."},
+        {"from": ["WAITING", "READY"], "to": "WAITING_APPROVAL", "require": ["human_gate"], "action": "wait_decision", "effect": "Persist the gate without an occupied worker."},
+        {"from": ["WAITING_APPROVAL"], "to": "WAITING", "require": ["decision"], "action": "revisit", "effect": "Recheck dependencies and permissions after the decision."},
+        {"from": ["WAITING", "READY", "RETRY_WAIT", "WAITING_APPROVAL"], "to": "BLOCKED", "require": ["blocked"], "action": "block", "effect": "Record the blocker and retain any retry constraints."},
+        {"from": ["BLOCKED"], "to": "WAITING", "require": ["resolved"], "action": "unblock", "effect": "Return to dependency checks without clearing budget or retry deadlines."},
+        {"from": ["READY"], "to": "LEASED", "require": ["current", "inputs", "authorized", "snapshot", "capacity", "new_attempt", "backoff", "retry_budget", "identical"], "action": "lease_worker", "effect": "Reserve resources and durably record the unique attempt and lease atomically."},
+        {"from": ["LEASED"], "to": "RUNNING", "require": ["current", "lease", "authorized", "inputs", "snapshot", "consumed", "access"], "action": "dispatch", "effect": "Execute only the verified invocation with any required protected access."},
+        {"from": ["RUNNING"], "to": "STAGING", "require": ["current", "lease", "staged"], "action": "stage", "effect": "Keep provisional outputs private pending independent verification."},
+        {"from": ["STAGING"], "to": "SUCCEEDED", "require": ["current", "lease", "inputs", "authorized", "snapshot", "consumed", "access", "verified", "durable", "unpublished"], "action": "succeed", "effect": "Commit atomically with Publication.commit. No scientific eligibility follows."},
+        {"from": ["LEASED", "RUNNING", "STAGING"], "to": "RETRY_WAIT", "require": ["current", "transient", "terminated", "retry_budget", "identical"], "action": "retry", "effect": "Fence the old attempt, preserve failure and charge, persist next retry deadline."},
+        {"from": ["RETRY_WAIT"], "to": "READY", "require": ["current", "backoff", "inputs", "authorized", "retry_budget", "identical"], "action": "requeue", "effect": "Recheck the frozen invocation, spend and prior attempt chain before a new attempt."},
+        {"from": ["LEASED", "RUNNING", "STAGING"], "to": "FAILED", "require": ["technical", "terminated"], "action": "fail", "effect": "Retain failure and costs. Block dependent tasks."},
+        {"from": ["LEASED", "RUNNING", "STAGING"], "to": "ABSTAINED", "require": ["refusal", "terminated"], "action": "abstain_task", "effect": "Preserve diagnostic evidence and any spend. No fallback or scientific retry."},
+        {"from": ["WAITING", "READY", "WAITING_APPROVAL", "BLOCKED", "LEASED", "RUNNING", "STAGING", "RETRY_WAIT", "CANCEL_REQUESTED"], "to": "NEEDS_RECONCILIATION", "require": ["uncertain"], "action": "reconcile", "effect": "Freeze publication and retry. Keep intent, cancellation latch, reservations and charges."},
+        {"from": ["NEEDS_RECONCILIATION"], "to": "WAITING", "require": ["reconciled", "current", "unstarted"], "action": "recover_wait", "effect": "Recheck all prerequisites from the preserved intent without a duplicate submission."},
+        {"from": ["NEEDS_RECONCILIATION"], "to": "RUNNING", "require": ["reconciled", "current", "lease", "authorized", "inputs", "snapshot", "consumed", "access", "running"], "action": "recover_run", "effect": "Reattach to the same execution without dispatch or implicit lease renewal."},
+        {"from": ["NEEDS_RECONCILIATION"], "to": "STAGING", "require": ["reconciled", "current", "lease", "authorized", "inputs", "snapshot", "consumed", "access", "staged"], "action": "recover_stage", "effect": "Reverify under current ownership without inheriting stale worker authority."},
+        {"from": ["NEEDS_RECONCILIATION"], "to": "RETRY_WAIT", "require": ["reconciled", "current", "transient", "terminated", "retry_budget", "identical"], "action": "recover_retry", "effect": "Retain the original failure, charge and retry limits."},
+        {"from": ["NEEDS_RECONCILIATION"], "to": "FAILED", "require": ["reconciled", "technical", "terminated"], "action": "recover_failure", "effect": "Preserve confirmed failure and outstanding cost or cleanup records."},
+        {"from": ["NEEDS_RECONCILIATION"], "to": "ABSTAINED", "require": ["reconciled", "refusal", "terminated"], "action": "recover_refusal", "effect": "Record scientific refusal and preserve prior spend."},
+        {"from": ["WAITING", "READY", "WAITING_APPROVAL", "BLOCKED", "LEASED", "RUNNING", "STAGING", "RETRY_WAIT", "NEEDS_RECONCILIATION"], "to": "CANCEL_REQUESTED", "require": ["cancel"], "action": "request_cancel", "effect": "Fence dispatch and publication immediately. Latch cancellation even through lost replies."},
+        {"from": ["CANCEL_REQUESTED"], "to": "CANCELLED", "require": ["terminated"], "action": "confirm_cancel", "effect": "Preserve unresolved cost and cleanup obligations independently."},
+        {"from": ["WAITING", "READY", "WAITING_APPROVAL", "BLOCKED", "LEASED", "RUNNING", "STAGING", "RETRY_WAIT", "NEEDS_RECONCILIATION", "CANCEL_REQUESTED"], "to": "SUPERSEDED", "require": ["superseded"], "action": "supersede", "effect": "Revoke leases, fence execution, preserve history and reconcile outstanding effects separately."}
+      ]
+    },
+    "Publication": {
+      "owner": "runtime",
+      "invariants": ["CUST-01", "CUST-04", "CUST-05", "CUST-06", "CUST-07", "CUST-08"],
+      "initial": "STAGED",
+      "states": ["STAGED", "COMMITTED_RESTRICTED", "ANCHORED", "DISCLOSURE_AUTHORIZED", "DISCLOSED"],
+      "edges": [
+        {"from": ["STAGED"], "to": "COMMITTED_RESTRICTED", "require": ["current", "lease", "inputs", "authorized", "snapshot", "consumed", "access", "verified", "durable", "unpublished"], "action": "commit", "effect": "Commit one winner with Task.succeed, references, receipts, dependencies, DAG root, event, task result and outbound work."},
+        {"from": ["COMMITTED_RESTRICTED"], "to": "ANCHORED", "require": ["anchor"], "action": "anchor_prefix", "effect": "Bind verified prefix before receipt. Record the actual anchor type including any discovery-only exception."},
+        {"from": ["ANCHORED"], "to": "DISCLOSURE_AUTHORIZED", "require": ["current", "authorized", "audience", "content"], "action": "grant", "effect": "Bind a current audience-specific grant to the immutable output."},
+        {"from": ["DISCLOSURE_AUTHORIZED"], "to": "DISCLOSED", "require": ["current", "authorized", "audience", "content", "window", "potential"], "action": "release", "effect": "Recheck immediately before first byte. Preserve uncertain and partial transfers as possible disclosures."}
+      ]
+    },
+    "Exposure": {
+      "owner": "custody",
+      "invariants": ["CUST-07", "STAT-06", "STAT-09"],
+      "initial": "potential",
+      "states": ["potential", "completed", "partial", "uncertain"],
+      "edges": [
+        {"from": ["potential"], "to": "completed", "require": ["delivered"], "action": "complete_delivery", "effect": "Append completion without deleting potential exposure."},
+        {"from": ["potential"], "to": "partial", "require": ["interrupted"], "action": "partial_delivery", "effect": "Preserve possible exposure even for an interrupted transfer."},
+        {"from": ["potential"], "to": "uncertain", "require": ["lost"], "action": "uncertain_delivery", "effect": "Retain exposure and require fresh authorization for immutable replay."}
+      ]
+    },
+    "Branch": {
+      "owner": "runtime",
+      "invariants": ["CUST-03", "CUST-06", "CUST-07"],
+      "initial": "active",
+      "states": ["active", "suspended", "retired"],
+      "edges": [
+        {"from": ["active"], "to": "suspended", "require": ["pause"], "action": "suspend", "effect": "Hold new work and fence dispatch and publication on this branch."},
+        {"from": ["suspended"], "to": "active", "require": ["retained", "authorized"], "action": "reactivate", "effect": "Recheck current dependencies and eligibility. No revival of expired leases or retired tails."},
+        {"from": ["active", "suspended"], "to": "retired", "require": ["retire"], "action": "retire_branch", "effect": "End new use on this branch, keeping its immutable history and independently eligible siblings."}
+      ]
+    },
+    "Correction": {
+      "owner": "runtime",
+      "invariants": ["CUST-03", "CUST-05", "CUST-06", "CUST-07", "STAT-09"],
+      "initial": "FENCED",
+      "states": ["FENCED", "CLASSIFIED", "PREVIEWED", "APPLIED", "RECONCILED"],
+      "edges": [
+        {"from": ["FENCED"], "to": "CLASSIFIED", "require": ["classified"], "action": "classify", "effect": "Keep the barrier while separating abandoned paths from global defects."},
+        {"from": ["CLASSIFIED"], "to": "PREVIEWED", "require": ["closure"], "action": "preview", "effect": "Publish the full affected and retained sets to the authorized reviewer while fenced."},
+        {"from": ["PREVIEWED"], "to": "APPLIED", "require": ["impact", "closure"], "action": "correct", "effect": "Advance affected revisions and revoke use atomically. Link withdrawals and retain compute and exposure history."},
+        {"from": ["APPLIED"], "to": "RECONCILED", "require": ["settled"], "action": "lift_barrier", "effect": "Release barriers only for proven unaffected revisions. Recompute under new identities."}
+      ]
+    },
+    "Eligibility": {
+      "owner": "runtime",
+      "invariants": ["CUST-05", "CUST-06", "STAT-07", "STAT-09"],
+      "initial": "CURRENT",
+      "states": ["CURRENT", "FENCED", "STALE"],
+      "edges": [
+        {"from": ["CURRENT"], "to": "FENCED", "require": ["suspect"], "action": "fence", "effect": "Immediately deny all current use across every potentially affected path."},
+        {"from": ["FENCED"], "to": "CURRENT", "require": ["unaffected"], "action": "restore_eligibility", "effect": "Re-evaluate current use. This grants no broader authority."},
+        {"from": ["FENCED"], "to": "STALE", "require": ["affected"], "action": "invalidate", "effect": "Permanently exclude this scoped revision from new use."}
+      ]
+    },
+    "Seal": {
+      "owner": "bio",
+      "invariants": ["CUST-03", "CUST-08", "CUST-10", "STAT-08", "STAT-10"],
+      "initial": "CURRENT",
+      "states": ["CURRENT", "WITHDRAWN"],
+      "edges": [
+        {"from": ["CURRENT"], "to": "WITHDRAWN", "require": ["affected", "withdraw"], "action": "withdraw_seal", "effect": "Link the withdrawal to the original bytes and include it in future views."}
+      ]
+    },
+    "Aim": {
+      "owner": "bio",
+      "invariants": ["SCI-06", "SCI-07", "STAT-05", "STAT-08", "STAT-10", "CUST-08"],
+      "initial": "DRAFT",
+      "states": ["DRAFT", "AUDITED", "SCOPED", "INVESTIGATING", "REVIEW_PENDING", "SEALED", "ABSTAINED", "REVISION_REQUIRED"],
+      "edges": [
+        {"from": ["DRAFT"], "to": "AUDITED", "require": ["audit"], "action": "audit_aim", "effect": "Bind the audit to the aim revision."},
+        {"from": ["AUDITED"], "to": "SCOPED", "require": ["scope"], "action": "scope_aim", "effect": "Fix the supported question and limitations."},
+        {"from": ["SCOPED"], "to": "INVESTIGATING", "require": ["current", "admitted"], "action": "investigate", "effect": "Reference the approved mode and plan. Execution authority remains separate."},
+        {"from": ["INVESTIGATING"], "to": "REVIEW_PENDING", "require": ["current", "evidence"], "action": "request_review", "effect": "Freeze the review bundle for independent assessment."},
+        {"from": ["REVIEW_PENDING"], "to": "SEALED", "require": ["current", "authorized", "evidence", "pass"], "action": "seal_aim", "effect": "Issue the current seal with the exact evidence root and authorizations."},
+        {"from": ["DRAFT", "AUDITED", "SCOPED", "INVESTIGATING", "REVIEW_PENDING"], "to": "ABSTAINED", "require": ["refusal"], "action": "abstain_aim", "effect": "Preserve a justified diagnostic abstention."},
+        {"from": ["DRAFT", "AUDITED", "SCOPED", "INVESTIGATING", "REVIEW_PENDING"], "to": "REVISION_REQUIRED", "require": ["deviation"], "action": "revise", "effect": "Retain this version and require a new immutable draft for any further work."}
+      ]
+    },
+    "Confirmation": {
+      "owner": "bio",
+      "invariants": ["SCI-06", "STAT-01", "STAT-02", "STAT-06", "STAT-07", "STAT-08", "STAT-10", "CUST-08"],
+      "initial": "PROPOSED",
+      "states": ["PROPOSED", "ELIGIBILITY_VERIFIED", "FROZEN", "AWAITING_APPROVAL", "AUTHORIZED", "SPEND_PENDING", "SPENT", "EXECUTING", "VERIFICATION_PENDING", "REVIEW_PENDING", "ACCEPTED", "VETOED", "ABSTAINED"],
+      "edges": [
+        {"from": ["PROPOSED"], "to": "ELIGIBILITY_VERIFIED", "require": ["current", "fresh", "sharp", "qualified", "scope"], "action": "verify_eligibility", "effect": "Record the blind eligibility determination for the exact route."},
+        {"from": ["ELIGIBILITY_VERIFIED"], "to": "FROZEN", "require": ["current", "fresh", "qualified", "family", "attainable"], "action": "freeze", "effect": "Commit the family and plan before access."},
+        {"from": ["FROZEN"], "to": "AWAITING_APPROVAL", "require": ["current", "family"], "action": "solicit", "effect": "Present the immutable scope for independent dual approval."},
+        {"from": ["AWAITING_APPROVAL"], "to": "AUTHORIZED", "require": ["current", "dual", "family", "fresh"], "action": "approve", "effect": "Bind the scoped authorization without mount or disclosure."},
+        {"from": ["AUTHORIZED"], "to": "SPEND_PENDING", "require": ["current", "authorized", "dual", "family", "qualified", "fresh", "attainable", "budget", "intent", "unique", "serialized", "online"], "action": "spend", "effect": "Establish a single domain reservation and serialized pending append."},
+        {"from": ["SPEND_PENDING"], "to": "SPENT", "require": ["charged"], "action": "record_spend", "effect": "Retain the charge regardless of cancellation, correction or later failure."},
+        {"from": ["SPENT"], "to": "EXECUTING", "require": ["current", "dual", "authorized", "family", "qualified", "charged", "online", "access", "identical"], "action": "execute", "effect": "Permit only the original fenced procedure. Restart does not transition back to spending."},
+        {"from": ["EXECUTING"], "to": "VERIFICATION_PENDING", "require": ["current", "committed"], "action": "verify_result", "effect": "Hold the publication for independent verification."},
+        {"from": ["VERIFICATION_PENDING"], "to": "REVIEW_PENDING", "require": ["current", "oracle", "qualified", "evidence"], "action": "review_result", "effect": "Submit immutable realization, exposures, diagnostics and results to independent review."},
+        {"from": ["REVIEW_PENDING"], "to": "ACCEPTED", "require": ["current", "dual", "family", "sharp", "qualified", "oracle", "evidence", "pass"], "action": "accept", "effect": "Bind only the independently supported sharp-null interpretation."},
+        {"from": ["REVIEW_PENDING"], "to": "VETOED", "require": ["veto"], "action": "veto_result", "effect": "Preserve assessment, exposure and spend without promotion."},
+        {"from": ["PROPOSED", "ELIGIBILITY_VERIFIED", "FROZEN", "AWAITING_APPROVAL", "AUTHORIZED", "SPEND_PENDING", "SPENT", "EXECUTING", "VERIFICATION_PENDING", "REVIEW_PENDING"], "to": "ABSTAINED", "require": ["refusal"], "action": "abstain_confirmation", "effect": "Stop this procedure. Keep unresolved barriers and reconcile any charge independently."}
+      ]
+    },
+    "Witness": {
+      "owner": "custody",
+      "invariants": ["CUST-07", "CUST-08", "STAT-06", "STAT-09"],
+      "initial": "DURABLE_INTENT",
+      "states": ["DURABLE_INTENT", "WITNESS_PENDING", "WITNESS_CONFIRMED", "LOCAL_COMMIT", "ACCESS_AUTHORIZED", "ACCESS_CONSUMED", "QUARANTINED"],
+      "edges": [
+        {"from": ["DURABLE_INTENT"], "to": "WITNESS_PENDING", "require": ["current", "authorized", "dual", "intent", "serialized", "online"], "action": "append", "effect": "Submit only the fenced intent by compare-and-set. Uncertainty requires lookup by this same identity."},
+        {"from": ["WITNESS_PENDING"], "to": "WITNESS_CONFIRMED", "require": ["receipt", "intent"], "action": "confirm", "effect": "Verify exact receipt or same-intent lookup, even if access is now barred."},
+        {"from": ["WITNESS_CONFIRMED"], "to": "LOCAL_COMMIT", "require": ["receipt", "intent", "unique"], "action": "charge", "effect": "Commit charge, Slot.debit and Partition.consume together once. No access or refund."},
+        {"from": ["LOCAL_COMMIT"], "to": "ACCESS_AUTHORIZED", "require": ["current", "online", "dual", "authorized", "consumed", "intent"], "action": "authorize_access", "effect": "Bind the fenced invocation and recipient only after local charge."},
+        {"from": ["ACCESS_AUTHORIZED"], "to": "ACCESS_CONSUMED", "require": ["current", "online", "dual", "authorized", "consumed", "intent", "lease", "snapshot"], "action": "consume_access", "effect": "Persist access before mounting. Only the original approved invocation may proceed."},
+        {"from": ["DURABLE_INTENT", "WITNESS_PENDING", "WITNESS_CONFIRMED", "LOCAL_COMMIT", "ACCESS_AUTHORIZED", "ACCESS_CONSUMED"], "to": "QUARANTINED", "require": ["divergent"], "action": "quarantine_history", "effect": "Fence the affected domain history and retain spend and all uncertain effects."}
+      ]
+    },
+    "Slot": {
+      "owner": "custody",
+      "invariants": ["CUST-07", "STAT-01", "STAT-06", "STAT-09"],
+      "initial": "available",
+      "states": ["available", "reserved", "spent", "closed"],
+      "edges": [
+        {"from": ["available"], "to": "reserved", "require": ["current", "authorized", "dual", "family", "qualified", "fresh", "attainable", "budget", "intent", "unique", "serialized", "online"], "action": "reserve_slot", "effect": "Reserve once with Partition.reserve_partition and persist the spend barrier."},
+        {"from": ["reserved"], "to": "spent", "require": ["receipt", "intent", "unique"], "action": "debit", "effect": "Charge the entire allocation once with Witness.charge."},
+        {"from": ["spent"], "to": "closed", "require": ["retained_charge"], "action": "close_slot", "effect": "Permanently close the allocation without recycling it."}
+      ]
+    },
+    "Partition": {
+      "owner": "custody",
+      "invariants": ["SCI-02", "SCI-03", "SCI-10", "STAT-06", "CUST-07"],
+      "initial": "UNADMITTED",
+      "states": ["UNADMITTED", "IDENTITY_VERIFIED", "PARTITIONED", "DISCOVERY", "PROTECTED", "RESERVED", "CONSUMED", "DISCLOSED", "CONTAMINATED", "UNKNOWN_HISTORY", "QUARANTINED"],
+      "edges": [
+        {"from": ["UNADMITTED"], "to": "IDENTITY_VERIFIED", "require": ["identity"], "action": "verify_identity", "effect": "Bind curator evidence including aliases and related units."},
+        {"from": ["IDENTITY_VERIFIED"], "to": "PARTITIONED", "require": ["whole"], "action": "partition", "effect": "Freeze the unit-block manifest before discovery."},
+        {"from": ["PARTITIONED"], "to": "DISCOVERY", "require": ["discovery"], "action": "discovery_only", "effect": "Restrict permanently to discovery."},
+        {"from": ["PARTITIONED"], "to": "PROTECTED", "require": ["protected", "fresh"], "action": "protect", "effect": "Restrict access under the independent vault policy."},
+        {"from": ["PROTECTED"], "to": "RESERVED", "require": ["current", "authorized", "dual", "family", "qualified", "fresh", "attainable", "budget", "intent", "unique", "serialized", "online"], "action": "reserve_partition", "effect": "Install the domain-wide barrier with Slot.reserve_slot."},
+        {"from": ["RESERVED"], "to": "CONSUMED", "require": ["receipt", "intent", "unique"], "action": "consume", "effect": "Make the partition unavailable for any new test with Witness.charge."},
+        {"from": ["CONSUMED"], "to": "DISCLOSED", "require": ["current", "authorized", "audience", "content", "window", "potential"], "action": "disclose", "effect": "Record possible authorized exposure under Publication.release."},
+        {"from": ["UNADMITTED", "IDENTITY_VERIFIED", "PARTITIONED", "DISCOVERY", "PROTECTED", "RESERVED", "CONSUMED", "DISCLOSED"], "to": "CONTAMINATED", "require": ["leak", "reservation_settled"], "action": "contaminate", "effect": "Preserve contamination and bar any future protected test."},
+        {"from": ["UNADMITTED", "IDENTITY_VERIFIED", "PARTITIONED", "DISCOVERY", "PROTECTED", "RESERVED", "CONSUMED", "DISCLOSED"], "to": "UNKNOWN_HISTORY", "require": ["gap", "reservation_settled"], "action": "lose_history", "effect": "Withhold freshness permanently under this identity."},
+        {"from": ["UNADMITTED", "IDENTITY_VERIFIED", "PARTITIONED", "DISCOVERY", "PROTECTED", "RESERVED", "CONSUMED", "DISCLOSED"], "to": "QUARANTINED", "require": ["ambiguous", "reservation_settled"], "action": "quarantine_partition", "effect": "Fence ambiguous identity and retain all prior use."}
+      ]
+    },
+    "Study": {
+      "owner": "runtime",
+      "invariants": ["CUST-03", "CUST-06", "STAT-09"],
+      "initial": "IN_PROGRESS",
+      "states": ["IN_PROGRESS", "COMPLETED", "COMPLETED_WITH_ABSTENTIONS", "PARTIALLY_COMPLETED", "WAITING_FOR_HUMAN", "INTERRUPTED", "WITHDRAWN"],
+      "edges": []
+    }
+  },
+  "guards": {
+    "current": {
+      "refusal": "SCOPE_FENCED",
+      "meaning": "No cancellation, supersession, conflicting barrier or unresolved invalidation. Policy, scope, revision, branch and dependency vector match the decision under the writer lock."
+    },
+    "inputs": {
+      "refusal": "INPUT_UNAVAILABLE",
+      "meaning": "Every admitted root and required predecessor output is present, immutable, port-compatible and currently eligible under can_use for this principal, purpose and branch."
+    },
+    "human_gate": {
+      "refusal": "NO_PENDING_DECISION",
+      "meaning": "A policy-mandated human decision is pending."
+    },
+    "decision": {
+      "refusal": "DECISION_REQUIRED",
+      "meaning": "A valid decision on this exact revision is recorded. A denial cannot qualify as authorization."
+    },
+    "blocked": {
+      "refusal": "NO_BLOCKER",
+      "meaning": "A required dependency failed, is missing or lacks valid authority."
+    },
+    "resolved": {
+      "refusal": "BLOCKER_REMAINS",
+      "meaning": "Every recorded blocker has affirmative evidence of resolution."
+    },
+    "capacity": {
+      "refusal": "BUDGET_EXCEEDED",
+      "meaning": "Aggregate held, used and requested resources fit host limits and all cumulative study ceilings, with separate verification and cleanup headroom."
+    },
+    "new_attempt": {
+      "refusal": "ATTEMPT_CONFLICT",
+      "meaning": "No conflicting active ownership or provider effect. Unique durable attempt, reservation and lease can be recorded together before execution."
+    },
+    "authorized": {
+      "refusal": "AUTHORIZATION_REQUIRED",
+      "meaning": "Current authenticated principal, grant and policy authorize the operation. All required signatures, roles, key status, expiry, nonce and scoped revisions reverify against immutable inputs."
+    },
+    "lease": {
+      "refusal": "STALE_LEASE",
+      "meaning": "Under the authority lock epoch, generation, task revision, active attempt, worker and token match and coordinator time is strictly before lease expiry."
+    },
+    "snapshot": {
+      "refusal": "SNAPSHOT_MISMATCH",
+      "meaning": "Exact invocation, input objects, implementation, handlers, environment, randomization, settings and any checkpoint state verify against the signed template."
+    },
+    "consumed": {
+      "refusal": "SPEND_REQUIRED",
+      "meaning": "Either independently classified unprotected, or local spend, partition consumption and slot charge already committed for this exact witnessed intent and invocation."
+    },
+    "staged": {
+      "refusal": "OUTPUT_MISSING",
+      "meaning": "Worker ended and a complete provisional manifest for the active attempt is available in inaccessible staging."
+    },
+    "verified": {
+      "refusal": "VERIFICATION_REQUIRED",
+      "meaning": "Independent checks pass for bytes, quotas, schema, diagnostics, ancestry and actual realization against the immutable snapshot."
+    },
+    "durable": {
+      "refusal": "OBJECT_NOT_DURABLE",
+      "meaning": "All committed immutable objects and directories have confirmed durable installation."
+    },
+    "unpublished": {
+      "refusal": "ALREADY_PUBLISHED",
+      "meaning": "No prior winner for this logical task revision. Conditional uniqueness holds through commit."
+    },
+    "transient": {
+      "refusal": "NOT_RETRYABLE",
+      "meaning": "Independently classified transient infrastructure fault. No scientific rejection or outcome-driven selection."
+    },
+    "retry_budget": {
+      "refusal": "RETRY_EXHAUSTED",
+      "meaning": "First attempt or frozen retry policy permits another attempt within remaining attempt and cumulative resource limits."
+    },
+    "identical": {
+      "refusal": "RETRY_DEVIATION",
+      "meaning": "First attempt or all retries match the frozen invocation and policy. Protected restarts also reuse the same spend and attempt chain with current restart approval and no intervening revealing decision."
+    },
+    "backoff": {
+      "refusal": "RETRY_TOO_EARLY",
+      "meaning": "First attempt or current time is at or beyond the persisted retry deadline."
+    },
+    "technical": {
+      "refusal": "NOT_TECHNICAL_FAILURE",
+      "meaning": "Terminal technical failure or exhausted infrastructure retries, with diagnostics and attempt history retained."
+    },
+    "refusal": {
+      "refusal": "NO_ABSTENTION_REASON",
+      "meaning": "A documented scientific reason supports abstention on this exact scope. Preserve any uncertainty barrier, spend, exposure and cleanup obligations."
+    },
+    "uncertain": {
+      "refusal": "NO_UNCERTAINTY",
+      "meaning": "At least one unresolved execution, commit, provider or authorization effect is possible."
+    },
+    "reconciled": {
+      "refusal": "RECONCILE_FIRST",
+      "meaning": "Authoritative event, witness and applicable provider evidence identify the unique effect and verify no prior winning publication. Cancellation is not pending."
+    },
+    "unstarted": {
+      "refusal": "EXECUTION_POSSIBLE",
+      "meaning": "Verified no execution, side effect, attempt or unresolved provider request. Required prior spend remains bound."
+    },
+    "running": {
+      "refusal": "EXECUTION_UNVERIFIED",
+      "meaning": "The same active leased execution is positively identified by the authoritative backend under its durable request."
+    },
+    "cancel": {
+      "refusal": "CANCEL_DENIED",
+      "meaning": "Authorized cancellation or unresolved durable cancellation already requested for this revision."
+    },
+    "terminated": {
+      "refusal": "TERMINATION_UNVERIFIED",
+      "meaning": "Local process or provider termination, or proof of no execution. Unresolved cleanup and cost reservations remain held."
+    },
+    "superseded": {
+      "refusal": "NO_SUPERSESSION",
+      "meaning": "An authoritative correction or replacement revision revokes the current revision."
+    },
+    "anchor": {
+      "refusal": "ANCHOR_REQUIRED",
+      "meaning": "Independent receipt binds the exact committed prefix. Only a policy-exempt, permanently discovery-only, already exposed scope may instead use its verified local prefix with durable local exposure logging."
+    },
+    "audience": {
+      "refusal": "DISCLOSURE_DENIED",
+      "meaning": "Current grant binds principal, audience, scope, purpose, immutable content, policy and eligibility. No unresolved protected witness operation or outage permits release."
+    },
+    "potential": {
+      "refusal": "EXPOSURE_REQUIRED",
+      "meaning": "A durable potential exposure for this delivery, audience, content and information closure is recorded before any byte is released."
+    },
+    "window": {
+      "refusal": "WINDOW_CLOSED",
+      "meaning": "The fixed disclosure window is open or the content is verified outside protected scope."
+    },
+    "content": {
+      "refusal": "PAYLOAD_CHANGED",
+      "meaning": "Exact approved immutable bytes. Retry references the same authorized payload and recipient, with no recomputation."
+    },
+    "delivered": {
+      "refusal": "DELIVERY_UNVERIFIED",
+      "meaning": "Verified completion of this transfer."
+    },
+    "interrupted": {
+      "refusal": "NO_PARTIAL_TRANSFER",
+      "meaning": "Confirmed partial delivery of this payload."
+    },
+    "lost": {
+      "refusal": "NO_LOST_RESPONSE",
+      "meaning": "The extent of disclosure is uncertain, including a lost response."
+    },
+    "pause": {
+      "refusal": "SUSPEND_DENIED",
+      "meaning": "Authorized suspension records the reason and affected work."
+    },
+    "retained": {
+      "refusal": "CHECKPOINT_INELIGIBLE",
+      "meaning": "Retained checkpoint or explicit INPUT_ROOT is dependency-closed, historically consistent, currently eligible and excludes discarded suffixes."
+    },
+    "retire": {
+      "refusal": "RETIRE_DENIED",
+      "meaning": "Authorized permanent retirement records the reason, source, exclusions, impact and affected aims. On replacement, verify the retained prefix before creating the new branch."
+    },
+    "classified": {
+      "refusal": "SCOPE_UNKNOWN",
+      "meaning": "Evidence separates local abandonment from global scientific defect. Uncertain classification keeps the entire suspect scope fenced."
+    },
+    "closure": {
+      "refusal": "INCOMPLETE_CLOSURE",
+      "meaning": "Dependency-complete impact preview covers every affected revision, alias, cache, import and sibling in scope, including any changes since fencing."
+    },
+    "impact": {
+      "refusal": "IMPACT_UNREVIEWED",
+      "meaning": "Authorized review accepted the exact impact preview. Version comparison excludes a changed closure during commit."
+    },
+    "settled": {
+      "refusal": "CORRECTION_PENDING",
+      "meaning": "Fencing, eligibility changes, revocations, required withdrawals, reporting changes and reconciliation of outstanding effects are verified across the full closure."
+    },
+    "suspect": {
+      "refusal": "NO_SUSPECT_DEPENDENCY",
+      "meaning": "Potentially affected by a correction, contradiction, withdrawal or changed authority. Unknown extent includes every potentially linked revision."
+    },
+    "unaffected": {
+      "refusal": "INVALIDATION_PENDING",
+      "meaning": "All barriers resolved with affirmative proof that the immutable revision is outside the affected closure and remains eligible under current authority."
+    },
+    "affected": {
+      "refusal": "NO_CONFIRMED_DEFECT",
+      "meaning": "A confirmed correction or invalidation covers the exact referenced revision in this scope."
+    },
+    "withdraw": {
+      "refusal": "WITHDRAWAL_UNBOUND",
+      "meaning": "Append-only withdrawal identifies the exact existing seal and invalidating cause."
+    },
+    "audit": {
+      "refusal": "AUDIT_REQUIRED",
+      "meaning": "Requirements, identity, measurement ancestry, design support, exposure and limitations are recorded for the immutable aim."
+    },
+    "scope": {
+      "refusal": "SCOPE_UNSUPPORTED",
+      "meaning": "Proposed estimand, units, methods and claim are supportable within the audited evidence ceiling."
+    },
+    "admitted": {
+      "refusal": "PLAN_REQUIRED",
+      "meaning": "Valid frozen plan matches aim revision and mode. All mode-specific admission checks pass."
+    },
+    "evidence": {
+      "refusal": "EVIDENCE_REQUIRED",
+      "meaning": "Exact claim, aim, estimand, plan, realization, publication, selection history and mandatory diagnostic evidence are bound for independent review."
+    },
+    "pass": {
+      "refusal": "REVIEW_REQUIRED",
+      "meaning": "Current independent pass, applicable probes satisfied, supported tier, exact evidence root, matching approvals and no stale dependencies. No disabled claim or clinical authority."
+    },
+    "deviation": {
+      "refusal": "NO_MATERIAL_CHANGE",
+      "meaning": "Material change of assumptions, input identity, design, aim, procedure or comparison requires a new immutable revision."
+    },
+    "fresh": {
+      "refusal": "EXPOSURE_UNRESOLVED",
+      "meaning": "Affirmative independent identity, prior use and exposure history for all linked units and derivatives. No public, reused, contaminated, shared training or unknown evidence."
+    },
+    "qualified": {
+      "refusal": "QUALIFICATION_REQUIRED",
+      "meaning": "Explicitly enabled qualified route for the verified design regime (recheck actual realization when available), measurement, assignment mechanism and claim, with path-specific validity and independent evidence. Always false for live T00."
+    },
+    "sharp": {
+      "refusal": "UNSUPPORTED_CLAIM",
+      "meaning": "Only the specified design-based Fisher sharp null on this endpoint. No population direction, causal, equivalence, interval or replicated-effect inference."
+    },
+    "attainable": {
+      "refusal": "UNATTAINABLE",
+      "meaning": "Before spend, frozen power criterion passes and at least one valid first Holm rejection is possible under the actual legal support and allocation."
+    },
+    "family": {
+      "refusal": "FAMILY_MISMATCH",
+      "meaning": "The completed family binds the exact frozen plan, definition, eligible slot, lawful assignment, full denominator, selection history and conditional validity argument."
+    },
+    "dual": {
+      "refusal": "DUAL_APPROVAL_REQUIRED",
+      "meaning": "Distinct accountable author and independent reviewer, distinct active keys, scoped revisions and unexpired signatures bind the same plan, intent and verified predecessor prefix."
+    },
+    "intent": {
+      "refusal": "INTENT_MISMATCH",
+      "meaning": "Durable intent binds this domain, plan, program, slot, partition closure, recipient, purpose, dependency versions and approved predecessor prefix."
+    },
+    "charged": {
+      "refusal": "CHARGE_UNVERIFIED",
+      "meaning": "Unique local commit matches signed witness evidence and both slot and partition are irreversibly consumed under the original intent."
+    },
+    "access": {
+      "refusal": "ACCESS_FENCED",
+      "meaning": "Verified unprotected, or one-use access is recorded for this fenced invocation under the same intent with current online witness. Any restart uses the same committed authority and frozen procedure."
+    },
+    "committed": {
+      "refusal": "PUBLICATION_REQUIRED",
+      "meaning": "The unique restricted publication for the exact approved computation and realization is durable."
+    },
+    "oracle": {
+      "refusal": "ORACLE_REQUIRED",
+      "meaning": "Independent reconstruction verifies actual assignments and probabilities, statistic, transformation invariance including partial nulls, design, diagnostics and full-family adjustment."
+    },
+    "veto": {
+      "refusal": "VETO_REQUIRED",
+      "meaning": "Independent veto records the conflicting evidence and scope."
+    },
+    "serialized": {
+      "refusal": "INTENT_CONFLICT",
+      "meaning": "Exclusive domain append compares the current verified head and next sequence, binds the complete intent and all roots, and excludes duplicate or aliased reservations."
+    },
+    "receipt": {
+      "refusal": "WITNESS_UNCERTAIN",
+      "meaning": "Independently signed exact append response or lookup by the same immutable intent verifies domain, predecessor, sequence, all roots and intent digest."
+    },
+    "unique": {
+      "refusal": "SPEND_CONFLICT",
+      "meaning": "One authorized reservation or consumption under this intent. No competing domain alias, partition, program slot or prior local confirmation."
+    },
+    "divergent": {
+      "refusal": "NO_DIVERGENCE",
+      "meaning": "Verified contradictory witness history, irrecoverably missing tail or conflicting intent binding."
+    },
+    "online": {
+      "refusal": "WITNESS_UNAVAILABLE",
+      "meaning": "The independent witness is reachable, current and consistent, including reconciliation of any local tail."
+    },
+    "budget": {
+      "refusal": "ALLOCATION_DENIED",
+      "meaning": "Frozen program applies to all related decisions. Next permitted unused slot, allowed adaptation and stopping policy, scope and partition match. Sum of all frozen integer ppb allocations fits total alpha without refunds."
+    },
+    "retained_charge": {
+      "refusal": "REFUND_FORBIDDEN",
+      "meaning": "Permanent charge remains in the domain history and cannot be recycled by closure, cancellation or restoration."
+    },
+    "identity": {
+      "refusal": "IDENTITY_UNVERIFIED",
+      "meaning": "Curator verified source, linked units, relationships, overlap and intake identity across domains."
+    },
+    "whole": {
+      "refusal": "UNIT_OVERLAP",
+      "meaning": "Freeze disjoint whole independent and related blocks, including derivatives, before discovery."
+    },
+    "discovery": {
+      "refusal": "PARTITION_MISMATCH",
+      "meaning": "Immutable partition manifest assigns this block to discovery."
+    },
+    "protected": {
+      "refusal": "PARTITION_MISMATCH",
+      "meaning": "Immutable partition manifest assigns this block to protection."
+    },
+    "leak": {
+      "refusal": "NO_CONTAMINATION_EVIDENCE",
+      "meaning": "A prohibited disclosure or cross-partition influence is established."
+    },
+    "gap": {
+      "refusal": "NO_HISTORY_GAP",
+      "meaning": "Prior exposure history is incomplete, including missing unanchored disclosure events."
+    },
+    "ambiguous": {
+      "refusal": "NO_AMBIGUITY",
+      "meaning": "Contradictory or ambiguous identity, overlap, commitment or witness evidence requires quarantine."
+    },
+    "reservation_settled": {
+      "refusal": "RECONCILE_FIRST",
+      "meaning": "No pending reservation can still require a partition debit. A denial fences use immediately, even if final classification must await reconciliation."
+    }
+  },
+  "invalidation": {
+    "MEASUREMENT": {
+      "propagate": true,
+      "impact": "Values, quantitative descendants, representations, claims"
+    },
+    "MEMBERSHIP": {
+      "propagate": true,
+      "impact": "Units, aggregates, design, replication, inference"
+    },
+    "ANNOTATION": {
+      "propagate": true,
+      "impact": "Subsets, population measurements, conclusions"
+    },
+    "FIT": {
+      "propagate": true,
+      "impact": "Assignments, parameters, fits, methods, calibration applicability"
+    },
+    "COMPUTE": {
+      "propagate": true,
+      "impact": "Dependent operations and artifacts, including aliases, imports and reuse"
+    },
+    "EVIDENCE": {
+      "propagate": true,
+      "impact": "Applicable diagnostics, external evidence, dependent claims"
+    },
+    "CLAIM": {
+      "propagate": true,
+      "impact": "Interpretations, reviews and seals"
+    },
+    "DISPLAY": {
+      "propagate": true,
+      "impact": "Dependent figures, reports and exports"
+    },
+    "EXPOSURE": {
+      "propagate": false,
+      "impact": "Retain forever. Never invalidate knowledge or refund spend."
+    }
+  },
+  "study_precedence": [
+    {
+      "all": ["lost"],
+      "state": "WITHDRAWN"
+    },
+    {
+      "all": ["interrupted"],
+      "state": "INTERRUPTED"
+    },
+    {
+      "all": ["human"],
+      "state": "WAITING_FOR_HUMAN"
+    },
+    {
+      "all": ["partial"],
+      "state": "PARTIALLY_COMPLETED"
+    },
+    {
+      "all": ["terminal", "abstained"],
+      "state": "COMPLETED_WITH_ABSTENTIONS"
+    },
+    {
+      "all": ["terminal"],
+      "state": "COMPLETED"
+    },
+    {
+      "all": [],
+      "state": "IN_PROGRESS"
+    }
+  ]
+}

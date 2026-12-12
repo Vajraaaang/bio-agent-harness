@@ -92,7 +92,7 @@ def test_envelope_confusion_and_privilege() -> None:
         "payload": {"kind": "events"},
     }
     validate_envelope(good)
-    for patch in [
+    patches: list[dict[str, Any]] = [
         {"schema_version": "urn:devharness:v3:Genesis:2"},
         {"schema_version": "urn:devharness:v3:Task:1"},
         {"workspace_id": "ffffffff-ffff-ffff-ffff-ffffffffffff"},
@@ -101,6 +101,39 @@ def test_envelope_confusion_and_privilege() -> None:
         {"clinical_release_allowed": 0},
         {"clinical_release_allowed": None},
         {"tier": "L4"},
-    ]:
+    ]
+    for patch in patches:
         with pytest.raises(ValueError):
             validate_envelope({**good, **patch})
+
+
+def test_finite_construction_order() -> None:
+    # At least one finite construction without forward digest placeholders.
+    records = CATALOG["records"]
+    ready: set[str] = set()
+
+    def available(code: str) -> bool:
+        if code.endswith("?") or code.startswith(("[", "{")):
+            return True
+        choices = code.strip("+[]{}@").split("|")
+        return any(name in ready or name not in records for name in choices)
+
+    while True:
+        added = {
+            n
+            for n, meta in records.items()
+            if all(available(code) for code in meta["fields"].values())
+        } - ready
+        if not added:
+            break
+        ready.update(added)
+    assert records.keys() - ready == set()
+
+
+def test_golden_envelopes() -> None:
+    from .schema import BASE
+
+    BASE.check_schema(SCHEMA)
+    vectors = json.loads((ROOT / "contracts/v3/vectors.json").read_text())
+    for row in vectors["records"].values():
+        validate_envelope(row["envelope"])
