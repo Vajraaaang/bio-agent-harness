@@ -266,7 +266,11 @@ class Pipeline:
             "EligibilityProof",
             requests=[request],
             event_prefix=self.prefix,
-            decisions=[self.add("EligibilityDecision", applicable_evidence_ceiling="L1")],
+            decisions=[
+                self.add(
+                    "EligibilityDecision", applicable_evidence_ceiling="L1", evaluated_at_sequence=0
+                )
+            ],
         )
         return dict(
             plan=self.plan,
@@ -309,8 +313,18 @@ class Pipeline:
             resource_usage=self.add("Usage", remote_cost_microunits=0),
             lease_token_digest=self.raw_reference(bytes([index + 1]) * 32),
         )
+        binding = self.add(
+            "ExecutionBinding",
+            invocation=key,
+            attempt=attempt,
+            ordered_inputs=invocation["resolved_input_artifacts"],
+            consumed=invocation["resolved_input_objects"][0],
+            verifier=uid(99),
+            environment=invocation["environment"],
+        )
         verified = self.add(
             "Verification",
+            binding=binding,
             invocation=key,
             attempt=attempt,
             outputs=manifest,
@@ -329,6 +343,125 @@ class Pipeline:
         )
         self.outputs.append(output)
         self.eligible.add(output)
+
+    def anchor_fixture(self, inv: Record) -> tuple[Record, Record]:
+        """A first winner with an anchor intent. Only the later append hashes the event."""
+        step = inv["workflow_step_id"]
+        winner = self.winners[step]
+        pub = self.body(winner)
+        task = self.add(
+            "Task",
+            id=pub["task_id"],
+            workflow=self.body(self.plan)["workflow"],
+            plan=self.plan,
+            step_id=step,
+            state="SUCCEEDED",
+            publication_id=pub["id"],
+            attempt_id=self.body(pub["attempt"])["id"],
+        )
+        result = self.add("TaskResult", task=task, publication=winner)
+        node = self.add(
+            "DagNode",
+            previous=self.add("Genesis", kind="execution"),
+            publication=winner,
+            objects=[self.body(self.outputs[0])["object"]],
+        )
+        intent = self.add("AnchorIntent", id=uid(401), publication=winner)
+        message = self.add("Outbound", id=uid(402), request=intent, idempotency_key=uid(401))
+        cmd = self.add(
+            "Command",
+            verb="publish",
+            payload=winner,
+            principal_id=uid(51),
+            scope_id=uid(4),
+            study_id=uid(3),
+            idempotency_key=uid(403),
+        )
+        body = self.add(
+            "ReceiptBody", entity_id=pub["task_id"], task_id=pub["task_id"], output=pub["outputs"]
+        )
+        receipt = self.add(
+            "Receipt", id=uid(404), command=cmd, actor_id=uid(51), result=body, execution_root=node
+        )
+        event_body = self.add(
+            "EventBody",
+            entity=winner,
+            node=node,
+            receipt=receipt,
+            outbound=[message],
+            result=result,
+        )
+        event = self.add(
+            "Event",
+            event_id=uid(405),
+            previous_event_sha256=self.prefix,
+            command_sha256=cmd,
+            actor_id=uid(51),
+            study_id=uid(3),
+            entity_id=pub["task_id"],
+            event_kind="publication_committed",
+            payload=event_body,
+        )
+        commit = self.add(
+            "AtomicCommit",
+            publication=winner,
+            receipt=receipt,
+            node=node,
+            task=task,
+            result=result,
+            event=event,
+            outbound=[message],
+        )
+        append = self.add(
+            "WitnessAppend",
+            intent_id=uid(401),
+            intent_digest=intent,
+            expected_previous_digest=self.witness,
+            event_history_digest=event,
+            execution_root_digest=node,
+            exposure_registry_digest=self.add("Genesis", kind="exposure"),
+            decision_budget_digest=self.add("Genesis", kind="budget"),
+        )
+        return self.body(commit), self.body(append)
+
+
+def check_commit(p: Pipeline, commit: Record, append: Record) -> None:
+    body = p.body(p.body(commit["event"])["payload"])
+    winner = commit["publication"]
+    pub = p.body(winner)
+    if (
+        commit["result"] != body["result"]
+        or p.body(body["result"])["publication"] != winner
+        or p.body(body["result"])["task"] != commit["task"]
+        or p.body(commit["task"])["publication_id"] != pub["id"]
+        or body["entity"] != winner
+        or body["outbound"] != commit["outbound"]
+        or body["node"] != commit["node"]
+        or body["receipt"] != commit["receipt"]
+    ):
+        raise ValueError("INVALID_RESULT")
+    outbound = p.body(commit["outbound"][0])
+    intent = p.body(outbound["request"])
+    if (
+        append["event_history_digest"] != commit["event"]
+        or append["intent_digest"] != outbound["request"]
+        or intent["publication"] != winner
+        or append["execution_root_digest"] != commit["node"]
+        or append["intent_id"] != intent["id"]
+    ):
+        raise ValueError("PREFIX_DIVERGENCE")
+    verified = p.body(pub["verification"])
+    binding = p.body(verified["binding"])
+    inv = p.body(pub["invocation"])
+    if (
+        binding["ordered_inputs"] != inv["resolved_input_artifacts"]
+        or binding["environment"] != inv["environment"]
+        or binding["consumed"] != inv["resolved_input_objects"][0]
+        or binding["realization"] != pub["realization"]
+        or binding["verifier"] != verified["verifier"]
+        or any(binding[k] != pub[k] or verified[k] != pub[k] for k in ("invocation", "attempt"))
+    ):
+        raise ValueError("INPUT_MISMATCH")
 
 
 def check_template(steps: list[Record]) -> None:
@@ -460,5 +593,9 @@ def proof_matches(p: Pipeline, inv: Record, item: str) -> bool:
         and decision["dependency_versions"] == request["dependency_revision"] == p.versions
         and auth["approvals"] == sorted(p.approvals)
         and auth["dependency_versions"] == p.versions
-        and auth["principal"] == request["principal"]
+        and auth["principal"] == request["principal"] == p.defaults["Principal"]
+        and auth["policy"] == p.body(p.plan)["approval_policy"]
+        and auth["witness"] == p.witness
+        and proof["event_prefix"] == p.prefix
+        and decision["evaluated_at_sequence"] == 0
     )

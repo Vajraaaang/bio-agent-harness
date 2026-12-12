@@ -96,3 +96,57 @@ def test_reference_substitution() -> None:
     assert digest("Artifact", bad) != p.root
     with pytest.raises(ValueError, match="INPUT_MISMATCH"):
         check_graph(original | {p.root: bad}, p.raw)
+
+
+def test_publication_prefix() -> None:
+    from .pipeline import check_commit
+
+    p = Pipeline(CASES["steps"])
+    p.sign()
+    first = p.resolve(0)
+    p.publish(first, 0)
+    committed, append = p.anchor_fixture(first)
+    check_graph(p.wires, p.raw)
+    check_commit(p, committed, append)
+    changed = append | {"event_history_digest": p.prefix}
+    with pytest.raises(ValueError, match="PREFIX_DIVERGENCE"):
+        check_commit(p, committed, changed)
+    publication = p.body(committed["publication"])
+    verification = p.body(publication["verification"])
+    binding = p.body(verification["binding"])
+    binding["ordered_inputs"] = [p.outputs[0]]
+    with pytest.raises(ValueError, match="INPUT_MISMATCH"):
+        check_commit(p, committed, append)
+    binding["ordered_inputs"] = first["resolved_input_artifacts"]
+    with pytest.raises(ValueError, match="INVALID_RESULT"):
+        check_commit(p, committed | {"result": p.root}, append)
+
+
+@pytest.mark.parametrize("swap", ["principal", "policy", "witness", "sequence", "prefix"])
+def test_rehashed_use_proof(swap: str) -> None:
+    p = Pipeline(CASES["steps"])
+    p.sign()
+    inv = p.resolve(0)
+    proof = p.body(inv["eligibility_proof"]).copy()
+    request = p.body(proof["requests"][0]).copy()
+    auth = p.body(request["authorization_context"]).copy()
+    if swap == "principal":
+        auth["principal"] = request["principal"] = p.add(
+            "Principal", role="agent", id=uid(331), domain_id=uid(2)
+        )
+    elif swap == "policy":
+        auth["policy"] = p.add("ApprovalPolicy", author=uid(101), reviewer=uid(102))
+    elif swap == "witness":
+        auth["witness"] = p.prefix
+    elif swap == "prefix":
+        proof["event_prefix"] = p.witness
+    else:
+        decision = p.body(proof["decisions"][0])
+        proof["decisions"] = [
+            p.add("EligibilityDecision", **(decision | {"evaluated_at_sequence": 100}))
+        ]
+    request["authorization_context"] = p.add("Authorization", **auth)
+    proof["requests"] = [p.add("CanUse", **request)]
+    inv["eligibility_proof"] = p.add("EligibilityProof", **proof)
+    with pytest.raises(ValueError, match="INPUT_MISMATCH"):
+        check_invocation(p, inv)
