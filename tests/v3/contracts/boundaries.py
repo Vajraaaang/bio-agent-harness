@@ -4,15 +4,6 @@ from .codec import digest, envelope, verify
 from .schema import CATALOG, Record, example, validate
 
 
-def check_identity(mapping: Record, trusted: list[Record]) -> None:
-    validate("IdentifierMap", mapping)
-    pairs = mapping["bindings"]
-    sources = {(v["kind"], v["original"]) for v in pairs}
-    targets = {v["replacement"] for v in pairs}
-    if pairs != trusted or len(sources) != len(pairs) or len(targets) != len(pairs):
-        raise ValueError("IDENTITY_CONFLICT")
-
-
 def surface_result(channel: str, command: Record, role: str, mode: str, stale: bool) -> Record:
     """An already authenticated artifact query. No I/O or real transport."""
     validate("Command", command)
@@ -102,3 +93,42 @@ def current_use(mode: str, role: str, request: Record, tier: str) -> None:
             raise ValueError("PRIVATE_DENIED")
     if tier not in ("none", "L1"):
         raise ValueError("TIER_DISABLED")
+
+
+def check_page(page: Record, grant: Record, exposure: Record, origin: str) -> None:
+    """Public catalog data needs independent public proof. No partition inference from emptiness."""
+    content = digest("PageContent", envelope("PageContent", page))
+    public = grant["scope"] == "public_reference"
+    if (
+        content != exposure["disclosed_payload"]
+        or content != grant["payload"]
+        or grant["recipient"] != exposure["recipient"]
+        or public != (exposure["disclosure_kind"] == "public_reference")
+        or public == bool(exposure["partition_ids"])
+        or (public and origin not in ("LiteratureRecord", "Artifact"))
+        or (not public and origin != "Publication")
+    ):
+        raise ValueError("DISCLOSURE_DENIED")
+
+
+def check_bound_plan(protocol: Record, specs: list[Record], rows: list[Record]) -> None:
+    ids = [digest("BoundSpec", envelope("BoundSpec", spec)) for spec in specs]
+    if (
+        ids != protocol["bound_specs"]
+        or len(ids) != len(set(ids))
+        or len(rows) != len(specs)
+        or len(rows) != protocol["bounds"]
+    ):
+        raise ValueError("UNQUALIFIED_METHODOLOGY")
+    for spec, identity, row in zip(specs, ids, rows, strict=True):
+        if (
+            row["spec"] != identity
+            or spec["stratum"] not in protocol["strata"]
+            or spec["metric"] not in protocol["endpoints"]
+            or (
+                spec["alternative"] is not None
+                and spec["alternative"] not in protocol["alternatives"]
+            )
+            or any(row[k] != spec[k] for k in ("metric", "slot_id", "target"))
+        ):
+            raise ValueError("UNQUALIFIED_METHODOLOGY")

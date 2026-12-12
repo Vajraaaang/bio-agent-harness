@@ -136,14 +136,19 @@ def test_private_and_disabled_authority() -> None:
 
 
 def test_resource_and_page_bounds() -> None:
-    for name, key in [("Page", "rows"), ("CatalogPage", "methods"), ("StudyProjection", "changes")]:
+    for name, key in [
+        ("PageContent", "rows"),
+        ("CatalogPage", "methods"),
+        ("StudyProjection", "changes"),
+    ]:
         validate(name, example(name) | {key: [HEX] * 100})
         with pytest.raises(ValueError):
             validate(name, example(name) | {key: [HEX] * 101})
     handoff = example("InvestigationHandoff")
-    for count in (465, 500):
+    for count, fits in ((465, True), (500, False)):
         payload = handoff | {"objectives": [f"{j:064x}" for j in range(count)]}
-        if len(canonical(payload)) <= 32768:
+        assert (len(canonical(payload)) <= 32768) == fits
+        if fits:
             validate("InvestigationHandoff", payload)
         else:
             with pytest.raises(ValueError, match="handoff size"):
@@ -193,3 +198,80 @@ def test_conditionals(name: str, positive: dict[str, Any], negative: Record) -> 
     validate(name, good)
     with pytest.raises(ValueError):
         validate(name, good | negative)
+
+
+def test_qualification_bound_binding() -> None:
+    from .boundaries import check_bound_plan
+
+    specs = [
+        example("BoundSpec")
+        | dict(
+            stratum=f"{i:064x}",
+            alternative=HEX,
+            metric="power",
+            side="lower",
+            target=0.8,
+            slot_id=None,
+        )
+        for i in (3, 4)
+    ]
+    for spec in specs:
+        validate("BoundSpec", spec)
+    ids = [digest("BoundSpec", envelope("BoundSpec", s)) for s in specs]
+    protocol = example("SimulationProtocol") | dict(
+        strata=[s["stratum"] for s in specs],
+        alternatives=[HEX],
+        endpoints=["power"],
+        bounds=2,
+        bound_specs=ids,
+    )
+    rows = [
+        example("Bound")
+        | dict(
+            spec=i,
+            metric="power",
+            slot_id=None,
+            target=0.8,
+            lower=0.81,
+            upper=1,
+            numerator=8300,
+            denominator=10000,
+        )
+        for i in ids
+    ]
+    validate("SimulationProtocol", protocol)
+    for row in rows:
+        validate("Bound", row)
+    check_bound_plan(protocol, specs, rows)
+    for invalid in (rows[:1], rows[:1] * 2, rows[::-1], [rows[0] | {"target": 0.5}, rows[1]]):
+        with pytest.raises(ValueError, match="UNQUALIFIED_METHODOLOGY"):
+            check_bound_plan(protocol, specs, invalid)
+
+
+def test_page_scope() -> None:
+    from .boundaries import check_page
+
+    for kind in ("public_reference", "partitioned"):
+        page = example("PageContent")
+        content = digest("PageContent", envelope("PageContent", page))
+        grant = example("DisclosureGrant") | dict(scope=kind, payload=content)
+        exposure = example("Exposure") | dict(
+            disclosed_payload=content,
+            disclosure_kind="api_response" if kind == "partitioned" else "public_reference",
+            partition_ids=[] if kind == "public_reference" else [uid(9)],
+        )
+        validate("DisclosureGrant", grant)
+        validate("Exposure", exposure)
+        origin = "LiteratureRecord" if kind == "public_reference" else "Publication"
+        check_page(page, grant, exposure, origin)
+        with pytest.raises(ValueError, match="DISCLOSURE_DENIED"):
+            check_page(page | {"next_cursor": HEX}, grant, exposure, origin)
+        with pytest.raises(ValueError, match="DISCLOSURE_DENIED"):
+            check_page(
+                page,
+                grant,
+                exposure,
+                "Publication" if kind == "public_reference" else "LiteratureRecord",
+            )
+    with pytest.raises(ValueError):
+        validate("Exposure", exposure | {"partition_ids": []})

@@ -7,10 +7,11 @@ from graphlib import CycleError, TopologicalSorter
 
 import pytest
 
-from .boundaries import check_identity, surface_result
-from .codec import canonical
+from .boundaries import surface_result
+from .codec import canonical, digest, envelope
+from .identity import check_identity, reject_dynamic
 from .make_vectors import uid
-from .schema import CATALOG, ROOT, example, validate
+from .schema import CATALOG, ROOT, Record, example, validate
 
 
 def test_surface_parity() -> None:
@@ -68,31 +69,65 @@ def test_dependency_injections(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_legacy_identity() -> None:
+    """M01, M02. V2 scopes aim IDs by session and other entity IDs by table."""
+    origin = {"workspace": "v2:workspace", "ledger": "legacy", "schema": "devharness.ledger/2"}
     ids = [
-        ("workspace", "v2:ABC"),
-        ("aim", "v2:ABC"),
-        ("aim", "v2:abc"),
-        ("aim", "e\u0301"),
-        ("aim", "é"),
-        ("branch", "a/b"),
+        ("workspace", None, origin["workspace"]),
+        ("ledger", None, origin["ledger"]),
+        ("session", None, "s1"),
+        ("session", None, "s2"),
+        ("aim", "s1", "v2:ABC"),
+        ("aim", "s2", "v2:ABC"),
+        ("aim", "s1", "v2:abc"),
+        ("aim", "s1", "e\u0301"),
+        ("aim", "s1", "é"),
+        ("aim", "s1", "é "),
+        ("branch", None, "v2:ABC"),
+        ("plan", None, "v2:ABC"),
+        ("run", None, "v2:ABC"),
+        ("joint_family", None, "v2:ABC"),
     ]
-    entries = [
-        {"kind": kind, "original": old, "replacement": uid(i + 1)}
-        for i, (kind, old) in enumerate(ids)
+    entries: list[Record] = [
+        dict(kind=kind, session_id=session, original=old, replacement=uid(i + 101))
+        for i, (kind, session, old) in enumerate(ids)
     ]
-    mapping = example("IdentifierMap") | {"bindings": entries}
-    validate("IdentifierMap", mapping)
-    check_identity(mapping, entries)
-    for change in (
-        {"replacement": uid(1)},
-        {"original": "v2:abc"},
-        {"kind": "workspace"},
-        {"original": "normalized"},
+    mapping = {
+        "source_origin": digest("LegacyOrigin", envelope("LegacyOrigin", origin)),
+        "bindings": entries,
+    }
+    check_identity(mapping, origin, entries)
+    # Even a purported source inventory cannot declare an impossible primary key.
+    for index, change in (
+        (5, {"session_id": "s1"}),
+        (4, {"session_id": "unknown"}),
+        (4, {"original": "v2:abc"}),
+        (7, {"original": "é"}),
+        (9, {"original": "é"}),
+        (11, {"kind": "run"}),
+        (12, {"replacement": entries[4]["replacement"]}),
+        (0, {"original": "new workspace"}),
+        (1, {"original": "other ledger"}),
     ):
         mutated = entries.copy()
-        mutated[1] = mutated[1] | change
-        with pytest.raises(ValueError, match="IDENTITY_CONFLICT"):
-            check_identity(mapping | {"bindings": mutated}, entries)
+        mutated[index] = entries[index] | change
+        with pytest.raises(ValueError, match="^IDENTITY_CONFLICT$"):
+            check_identity(mapping | {"bindings": mutated}, origin, mutated)
+
+    for replacement in ({"replacement": uid(900)}, {"original": "renamed"}):
+        changed = entries[:-1] + [entries[-1] | replacement]
+        with pytest.raises(ValueError, match="^IDENTITY_CONFLICT$"):
+            check_identity(mapping | {"bindings": changed}, origin, entries)
+    with pytest.raises(ValueError, match="^IDENTITY_CONFLICT$"):
+        check_identity(mapping, origin | {"ledger": "other"}, entries)
+    with pytest.raises(ValueError, match="^IDENTITY_CONFLICT$"):
+        check_identity(mapping | {"source_origin": "f" * 64}, origin, entries)
+    for invalid in (
+        entries[4] | {"session_id": None},
+        entries[11] | {"session_id": "s1"},
+        {k: v for k, v in entries[4].items() if k != "session_id"},
+    ):
+        with pytest.raises(ValueError, match="LegacyIdentifier"):
+            validate("LegacyIdentifier", invalid)
 
 
 def test_closed_operation_register() -> None:
@@ -126,3 +161,20 @@ def test_neutral_projection() -> None:
             validate("NeutralProjection", neutral | {key: "canary"})
     assert all("L4" not in choices for choices in CATALOG["enums"].values())
     assert json.loads(canonical(example("ExportPackage")))["clinical_release_allowed"] is False
+
+
+def test_aliased_import_injections() -> None:
+    reject_dynamic(ast.parse("import math as m\nx=m.sqrt(4)"))
+    reject_dynamic(ast.parse("from importlib import resources as r"))
+    for snippet in (
+        "from importlib import import_module as load\nload('devharness.runtime')",
+        "import importlib as loader\nloader.import_module('devharness.runtime')",
+        "from builtins import __import__ as load\nload('devharness.runtime')",
+        "load=__import__\nload('devharness.runtime')",
+        "import importlib as lib\nload=lib.import_module\nload('devharness.runtime')",
+        "import builtins as b\ngetattr(b, '__import__')('devharness.runtime')",
+        "import importlib as lib\ngetattr(lib, symbol)('devharness.runtime')",
+        "from importlib import *\nimport_module('devharness.runtime')",
+    ):
+        with pytest.raises(ValueError, match="^FORBIDDEN$"):
+            reject_dynamic(ast.parse(snippet))
