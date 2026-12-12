@@ -1,0 +1,37 @@
+{
+  "paired": {
+    "unit_and_libraries": [
+      ["P1", "K11", "K07"], ["P2", "K12", "K03"], ["P3", "K02", "K15"], ["P4", "K01", "K09"],
+      ["P5", "K14", "K10"], ["P6", "K04", "K13"], ["P7", "K06", "K16"], ["P8", "K08", "K05"]
+    ],
+    "treatment_groups": ["control", "active"],
+    "coefficient_names": ["P1", "P2", "P3", "P4", "P5", "P6", "P7", "P8", "active_minus_control"],
+    "contrast": [0, 0, 0, 0, 0, 0, 0, 0, 1],
+    "rank": 9,
+    "residual_df": 7,
+    "standardized_condition_number": 1
+  },
+  "blind_screen": [
+    {"slot_ppb": 50000000, "m": 5, "refusal": null},
+    {"slot_ppb": 50000000, "m": 20000, "refusal": "RESOLUTION_UNATTAINABLE"},
+    {"slot_ppb": 5000000, "m": 2, "refusal": "RESOLUTION_UNATTAINABLE"},
+    {"slot_ppb": 5000000, "m": 1, "refusal": null}
+  ],
+  "frozen_family": ["G1", "G2", "G3", "G4", "G5"],
+  "status_reason_convergence_effect_p_bh_holm": [
+    ["estimated", null, "exact", 0.5, 0.00390625, 0.01953125, 0.01953125],
+    ["estimated", null, "exact", 0.25, 0.01171875, 0.029296875, 0.046875],
+    ["failed", "BUDGET_EXHAUSTED", "exhausted", null, null, null, null],
+    ["filtered", "FILTERED", "not_run", null, null, null, null],
+    ["unavailable", "MISSING_POPULATION", "not_run", null, null, null, null]
+  ],
+  "statement_checks": [
+    ["fisher_sharp_null", "fisher_sharp_null", null],
+    ["fisher_sharp_null", "directional", "CLAIM_MISMATCH"],
+    ["fisher_sharp_null", "interval", "CLAIM_MISMATCH"],
+    ["fisher_sharp_null", "causal", "CLAIM_MISMATCH"],
+    ["fisher_sharp_null", "replication", "CLAIM_MISMATCH"],
+    ["fisher_sharp_null", "equivalence", "CLAIM_MISMATCH"],
+    ["causal", "descriptive", "CLAIM_MISMATCH"]
+  ]
+}
