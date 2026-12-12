@@ -44,7 +44,18 @@ def validate(name: str, payload: Record) -> None:
     error = next(validator(name).iter_errors(payload), None)
     if error is not None:
         raise ValueError(f"{name} {error.json_path}: {error.message}")
+    check_order(name, payload)
+
+
+def check_order(name: str, payload: Record) -> None:
     for key, code in CATALOG["records"][name]["fields"].items():
+        if payload[key] is None:
+            continue
+        kind = code.strip("+[]{}?")
+        if kind in CATALOG["records"]:
+            rows = payload[key] if code[0] in "+[{" else [payload[key]]
+            for row in rows:
+                check_order(kind, row)
         if code.lstrip("+").startswith("{") and payload[key] != sorted(payload[key], key=canonical):
             raise ValueError(f"unsorted {name}.{key}")
 

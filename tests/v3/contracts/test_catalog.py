@@ -137,3 +137,12 @@ def test_golden_envelopes() -> None:
     vectors = json.loads((ROOT / "contracts/v3/vectors.json").read_text())
     for row in vectors["records"].values():
         validate_envelope(row["envelope"])
+
+
+def test_inline_set_order() -> None:
+    related = example("Relatedness")
+    related["blocks"][0]["members"] = ["a", "z"]
+    validate("Relatedness", related)
+    related["blocks"][0]["members"].reverse()
+    with pytest.raises(ValueError, match="unsorted"):
+        validate("Relatedness", related)

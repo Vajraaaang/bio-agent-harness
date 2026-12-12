@@ -20,7 +20,7 @@ establishes none of the biological assumptions in [the science decision](science
    output. Encode negative zero as `0`. Emit no layout whitespace or trailing LF.
 3. The V3 numeric profile rejects exact lexical magnitudes above
    `9007199254740991` even in exponent form, nonzero decimals that round to
-   zero, and unsafe binary64 results. Validate integer fields as exact safe
+   zero, nonintegral literals rounding to an integer, and unsafe binary64 results. Validate integer fields as exact safe
    integers at ingress. Keep larger exact quantities in typed binary objects.
    The JCS-only stress vectors separately exercise the full finite binary64
    spelling rules. They confer no permission to import those larger numbers

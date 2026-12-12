@@ -104,6 +104,8 @@ def parse(raw: str) -> Any:
         value = float(token)
         if exact.copy_abs() > 2**53 - 1 or (exact and value == 0):
             raise ValueError("number outside V3 profile")
+        if value.is_integer() and exact != Decimal.from_float(value):
+            raise ValueError("nonintegral token rounds to integer")
         return value
 
     result = json.loads(raw, object_pairs_hook=unique, parse_float=binary64)
