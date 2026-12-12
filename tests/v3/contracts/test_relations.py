@@ -1,0 +1,179 @@
+"""Check the distinction between shape, authority and potentially visible knowledge."""
+
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+from typing import Any
+
+import pytest
+from contracts.v3.materialize import TRANSITIONS
+
+from .boundaries import authorize_view, check_message, check_spend, current_use
+from .codec import canonical, digest, envelope
+from .make_vectors import PATH, uid
+from .schema import CATALOG, HEX, STAMP, Record, example, validate
+
+
+@pytest.mark.parametrize("name", ["Command", "ResultBody", "ProviderRequest"])
+def test_pair_messages(name: str) -> None:
+    pairs = (
+        CATALOG["provider"]
+        if name == "ProviderRequest"
+        else CATALOG["commands"] | CATALOG["internal"]
+    )
+    for operation, types in pairs.items():
+        target = types[int(name == "ResultBody")]
+        row = example(name) | {"operation" if name == "ProviderRequest" else "verb": operation}
+        validate(name, row)
+        check_message(name, row, target)
+        with pytest.raises(ValueError, match="WRONG_DOMAIN"):
+            check_message(name, row, "AssignmentOpening")
+
+
+def test_ordered_guard_proofs() -> None:
+    for machine, table in TRANSITIONS["machines"].items():
+        for edge in table["edges"]:
+            name = machine + "Transition"
+            facts = [{"guard": g, "proof": HEX} for g in edge["require"]]
+            for before in edge["from"]:
+                payload = example(name) | dict(
+                    before=before, after=edge["to"], action=edge["action"], evidence=facts
+                )
+                validate(name, payload)
+                with pytest.raises(ValueError):
+                    validate(name, payload | {"evidence": facts[1:]})
+                if len(facts) > 1:
+                    with pytest.raises(ValueError):
+                        validate(name, payload | {"evidence": facts[::-1]})
+
+
+def test_witness_unknown_duplicate_replay() -> None:
+    rows = json.loads(PATH.read_text())["records"]
+    intent = rows["intent"]["envelope"]["payload"]
+    prefix = rows["witness_genesis"]["digest"]
+    signed = rows["witness"]["envelope"]
+    key = rows["witness_key"]["envelope"]
+    append = rows["append"]["envelope"]
+    with pytest.raises(ValueError, match="WITNESS_UNCERTAIN"):
+        check_spend(intent, prefix, append, None, key)
+    first = check_spend(intent, prefix, append, signed, key)
+    again = check_spend(intent, prefix, append, deepcopy(signed), key)
+    assert first == again == rows["witness"]["digest"]
+    for field in (
+        "id",
+        "family",
+        "slot_id",
+        "partition_id",
+        "recipient",
+        "dependency_versions",
+        "plan",
+        "approvals",
+    ):
+        with pytest.raises(ValueError, match="INTENT_MISMATCH"):
+            check_spend(intent | {field: uid(200)}, prefix, append, signed, key)
+    with pytest.raises(ValueError, match="PREFIX_DIVERGENCE"):
+        check_spend(intent, HEX, append, signed, key)
+    with pytest.raises(ValueError, match="key"):
+        check_spend(intent, prefix, append, signed, rows["author_key"]["envelope"])
+
+
+def test_grant_at_first_byte() -> None:
+    audience = digest("Recipient", envelope("Recipient", example("Recipient")))
+    authorized = example("DisclosureGrant") | dict(
+        recipient=audience, expires_at="2031-01-01T00:00:00.000000Z"
+    )
+    exposure = example("Exposure") | dict(
+        recipient=audience, disclosed_payload=authorized["payload"]
+    )
+    validate("DisclosureGrant", authorized)
+    validate("Exposure", exposure)
+    live: Record = dict(
+        authorized=authorized,
+        audience=audience,
+        now=STAMP,
+        scope=HEX,
+        exposure=exposure,
+        payload=HEX,
+        anchored=True,
+        window=True,
+        current=True,
+    )
+    authorize_view(**live)
+    for field, attack in [
+        ("audience", "other"),
+        ("now", authorized["expires_at"]),
+        ("scope", "stale"),
+        ("exposure", None),
+        ("payload", "other"),
+        ("anchored", False),
+        ("window", False),
+        ("current", False),
+        ("exposure", exposure | {"disclosed_payload": None}),
+        ("exposure", exposure | {"status": "partial"}),
+    ]:
+        with pytest.raises(ValueError, match="DISCLOSURE_DENIED"):
+            authorize_view(**(live | {field: attack}))
+    # Retry of the same bytes requires a new authorization check and potential exposure.
+    authorize_view(**(live | {"exposure": exposure | {"id": uid(83), "sequence": 2}}))
+
+
+def test_private_and_disabled_authority() -> None:
+    for action in CATALOG["enums"]["ExternalAction"]:
+        request = example("AccessRequest") | {"action": action, "privacy": "private"}
+        validate("AccessRequest", request)
+        for role in ("human", "agent"):
+            if role == "human" and action == "local_human":
+                current_use("private_offline", role, request, "L1")
+            else:
+                with pytest.raises(ValueError, match="PRIVATE_DENIED"):
+                    current_use("private_offline", role, request, "L1")
+    public = example("AccessRequest") | {"action": "local_human"}
+    current_use("public_only", "human", public, "L1")
+    for tier in ("L2", "L3", "L4"):
+        with pytest.raises(ValueError, match="TIER_DISABLED"):
+            current_use("public_only", "human", public, tier)
+
+
+def test_resource_and_page_bounds() -> None:
+    for name, key in [("Page", "rows"), ("CatalogPage", "methods"), ("StudyProjection", "changes")]:
+        validate(name, example(name) | {key: [HEX] * 100})
+        with pytest.raises(ValueError):
+            validate(name, example(name) | {key: [HEX] * 101})
+    handoff = example("InvestigationHandoff")
+    for count in (465, 500):
+        payload = handoff | {"objectives": [f"{j:064x}" for j in range(count)]}
+        if len(canonical(payload)) <= 32768:
+            validate("InvestigationHandoff", payload)
+        else:
+            with pytest.raises(ValueError, match="handoff size"):
+                validate("InvestigationHandoff", payload)
+
+
+@pytest.mark.parametrize(
+    ("name", "positive", "negative"),
+    [
+        ("PopulationSelector", {}, {"population": "A"}),
+        ("Exposure", {}, {"spend_intent_id": uid(2)}),
+        ("SubmissionResponse", {}, {"terminal": True}),
+        ("SubmissionResponse", {}, {"accepted": False}),
+        ("GateEvidence", {}, {"evidence": []}),
+        ("ProbeResult", {}, {"status": "NOT_APPLICABLE"}),
+        ("TaskResult", {"publication": HEX}, {"failure": HEX}),
+        ("ProviderResponse", {}, {"status": "succeeded"}),
+        ("Usage", {"remote_cost_microunits": 0}, {"remote_cost_microunits": 8}),
+        ("SourceRecord", {"source": "fixture"}, {"source": "user", "actor_id": None}),
+        ("AgentSummary", {"event": "wait", "proposal": None}, {"event": "proposal"}),
+        ("FisherOptions", {}, {"sampling": "uniform_plus_one"}),
+        ("EligibilityDecision", {}, {"eligible": False}),
+        ("FeatureResult", {}, {"convergence_status": "converged"}),
+        ("BranchManage", {}, {"operation": "retire"}),
+        ("WitnessResult", {}, {"status": "unknown"}),
+        ("Attempt", {}, {"outcome": "succeeded"}),
+    ],
+)
+def test_conditionals(name: str, positive: dict[str, Any], negative: Record) -> None:
+    good = example(name) | positive
+    validate(name, good)
+    with pytest.raises(ValueError):
+        validate(name, good | negative)

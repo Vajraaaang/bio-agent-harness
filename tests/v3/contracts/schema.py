@@ -85,6 +85,9 @@ def example(name: str) -> Record:
     row = {k: sample(t) for k, t in CATALOG["records"][name]["fields"].items()}
     pair = [HEX, "b" * 64]
     overrides: Record = {
+        "SourceRecord": {"source": "fixture"},
+        "TaskResult": {"publication": HEX},
+        "AgentSummary": {"event": "wait"},
         "InputBinding": {"artifact_digest": HEX},
         "Review": {"maximum_tier": "L1", "independent_assessments": [HEX]},
         "FeatureResult": {

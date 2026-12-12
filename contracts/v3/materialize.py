@@ -137,6 +137,37 @@ def conditions() -> dict[str, list[Object]]:
     dual = {"minItems": 2}
     ended = {"type": "string"}
     return {
+        "SourceRecord": [when("source", v, actor_id=SET) for v in ("user", "agent", "operator")],
+        "TaskResult": [
+            {
+                "oneOf": [
+                    properties(publication=SET, failure=NULL),
+                    properties(publication=NULL, failure=SET),
+                ]
+            }
+        ],
+        "Usage": [
+            {
+                "if": properties(remote_cost_microunits={"type": "integer", "minimum": 1}),
+                "then": properties(currency=SET),
+            },
+            when("remote_cost_microunits", 0, currency=NULL),
+        ],
+        "AgentSummary": [
+            {
+                "if": properties(event={"const": "proposal"}),
+                "then": properties(proposal=SET),
+                "else": properties(proposal=NULL),
+            }
+        ],
+        "ProviderResponse": [
+            when("status", "succeeded", outputs=SET, usage=SET, environment=SET),
+            *[
+                when("status", v, provider_task_id=SET)
+                for v in ("accepted", "running", "cancelled", "failed", "succeeded")
+            ],
+            when("billing", "confirmed", usage=SET),
+        ],
         "InputBinding": [
             when(
                 "source",
@@ -231,7 +262,8 @@ def conditions() -> dict[str, list[Object]]:
         "BranchManage": [
             when("operation", "restore", target=SET),
             when("operation", "fork", target=SET),
-            when("operation", "compare", comparison=SET),
+            when("operation", "compare", comparison=SET, target=NULL),
+            when("operation", "retire", target=NULL, comparison=NULL),
         ],
         "CheckpointPolicy": [
             when("mode", "chunk", chunk_size=SET, order=SET),
@@ -271,7 +303,11 @@ def conditions() -> dict[str, list[Object]]:
             },
         ],
         "Exposure": [
-            when("status", status, disclosed_payload=SET) for status in ("partial", "completed")
+            *[when("status", status, disclosed_payload=SET) for status in ("partial", "completed")],
+            {
+                "if": properties(spend_intent_id=SET),
+                "then": properties(originating_plan=SET, decision_program_id=SET),
+            },
         ],
         "Page": [properties(rows={"maxItems": 100})],
         "CatalogPage": [properties(methods={"maxItems": 100})],
