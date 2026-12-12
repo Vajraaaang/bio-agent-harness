@@ -13,6 +13,8 @@
     "second_winner":"ALREADY_PUBLISHED",
     "stale_parent":"INPUT_UNAVAILABLE",
     "different_plan":"SCOPE_CHANGED",
+    "revoked":"REVOKED",
+    "proof_swap":"INPUT_MISMATCH",
     "role_alias":"ROLE_CONFLICT",
     "expired":"EXPIRED",
     "correction":"SCOPE_CHANGED"
