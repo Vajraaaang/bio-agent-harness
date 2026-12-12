@@ -236,4 +236,6 @@ MigrationReceipt(source_workspace_id:I, source_ledger_id:S, source_schema:S,
   missing_dependencies:[D], exposure_status:S, destination_root:D)
 ```
 
+**Method and qualification digest order.** T00 also needs an acyclic preimage for `MethodManifest.qualification_manifests` and `QualificationManifest.method_digest`. Define an immutable method identity independent of its later qualifications. Sign the unsigned qualification over that identity and the exact environment, excluding its own assessor signatures. A versioned catalog can then reference the signed qualification digests. Verify the reverse binding and missing or substituted assessor signatures with golden and negative vectors.
+
 Legacy source IDs can be non-UUID strings. Preserve the original exact identity in the identifier map. T00 must define a lossless mapping for the typed source identity and prevent collisions. Never rewrite a legacy digest or historical signed payload. See [migration](MIGRATION.md), [state and inference](SCIENCE.md) and [gate semantics](QUALIFICATION.md).
