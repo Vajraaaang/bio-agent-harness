@@ -199,6 +199,7 @@ def conditions() -> dict[str, list[Object]]:
         "ParameterManifest": [properties(parameters={"uniqueItems": True})],
         "DesignTemplate": [together("assignment_law", "assignment_commitment")],
         "Measurement": [
+            when("kind", "continuous_normalized", declared_scale=SET),
             when("evidence", "SOURCE_ATTESTED", source_attestation=SET),
             when(
                 "evidence", "VERIFIED_DERIVATION", transformation=SET, parent_measurements=NONEMPTY
@@ -247,7 +248,14 @@ def conditions() -> dict[str, list[Object]]:
             when("status", "PASS", evidence=NONEMPTY),
             when("status", "NOT_APPLICABLE", justification=SET),
         ],
-        "Bound": [when("metric", "slot", slot_id=SET)],
+        "Bound": [
+            {
+                "if": properties(metric={"const": "slot"}),
+                "then": properties(slot_id=SET),
+                "else": properties(slot_id=NULL),
+            }
+        ],
+        "ReleaseReport": [properties(gates={"minItems": 9, "maxItems": 9, "uniqueItems": True})],
         "ResourceBudget": [
             {
                 "if": properties(max_remote_cost_microunits={"const": 0}),
@@ -260,8 +268,8 @@ def conditions() -> dict[str, list[Object]]:
             when("kind", "CHECKPOINT", checkpoint=SET),
         ],
         "BranchManage": [
-            when("operation", "restore", target=SET),
-            when("operation", "fork", target=SET),
+            when("operation", "restore", target=SET, comparison=NULL),
+            when("operation", "fork", target=SET, comparison=NULL),
             when("operation", "compare", comparison=SET, target=NULL),
             when("operation", "retire", target=NULL, comparison=NULL),
         ],
@@ -293,7 +301,15 @@ def conditions() -> dict[str, list[Object]]:
         ],
         "SubmissionResponse": [
             when("accepted", True, task_id=SET, receipt_digest=SET, next_cursor=SET),
-            when("accepted", False, task_id=NULL, receipt_digest=NULL, diagnostic_codes=NONEMPTY),
+            when(
+                "accepted",
+                False,
+                task_id=NULL,
+                receipt_digest=NULL,
+                next_cursor=NULL,
+                status={"const": "BLOCKED"},
+                diagnostic_codes=NONEMPTY,
+            ),
             {
                 "if": properties(
                     status={"enum": ["SUCCEEDED", "FAILED", "ABSTAINED", "CANCELLED", "SUPERSEDED"]}
@@ -312,7 +328,10 @@ def conditions() -> dict[str, list[Object]]:
         "Page": [properties(rows={"maxItems": 100})],
         "CatalogPage": [properties(methods={"maxItems": 100})],
         "StudyProjection": [properties(changes={"maxItems": 100})],
-        "HumanDecision": [when("status", "approved", approvals=PAIR)],
+        "HumanDecision": [
+            when("status", "approved", approvals=PAIR),
+            when("status", "pending", approvals=EMPTY),
+        ],
         "Attestation": [
             when("purpose", p, subject={"x-targets": [name]})
             for p, name in zip(

@@ -86,6 +86,7 @@ def example(name: str) -> Record:
     pair = [HEX, "b" * 64]
     overrides: Record = {
         "SourceRecord": {"source": "fixture"},
+        "ReleaseReport": {"gates": [f"{n:064x}" for n in range(9)]},
         "TaskResult": {"publication": HEX},
         "AgentSummary": {"event": "wait"},
         "InputBinding": {"artifact_digest": HEX},

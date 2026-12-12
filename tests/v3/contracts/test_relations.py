@@ -153,6 +153,22 @@ def test_resource_and_page_bounds() -> None:
 @pytest.mark.parametrize(
     ("name", "positive", "negative"),
     [
+        (
+            "SubmissionResponse",
+            {
+                "accepted": False,
+                "task_id": None,
+                "receipt_digest": None,
+                "next_cursor": None,
+                "status": "BLOCKED",
+                "diagnostic_codes": ["FORBIDDEN"],
+            },
+            {"status": "SUCCEEDED", "terminal": True},
+        ),
+        ("Measurement", {}, {"kind": "continuous_normalized"}),
+        ("Bound", {}, {"metric": "program"}),
+        ("HumanDecision", {}, {"approvals": [HEX]}),
+        ("ReleaseReport", {}, {"gates": [HEX]}),
         ("PopulationSelector", {}, {"population": "A"}),
         ("Exposure", {}, {"spend_intent_id": uid(2)}),
         ("SubmissionResponse", {}, {"terminal": True}),
