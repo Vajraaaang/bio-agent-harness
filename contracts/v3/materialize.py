@@ -137,6 +137,13 @@ def conditions() -> dict[str, list[Object]]:
     dual = {"minItems": 2}
     ended = {"type": "string"}
     return {
+        "LegacyIdentifier": [
+            {
+                "if": properties(kind={"const": "aim"}),
+                "then": properties(session_id=SET),
+                "else": properties(session_id=NULL),
+            }
+        ],
         "SourceRecord": [when("source", v, actor_id=SET) for v in ("user", "agent", "operator")],
         "TaskResult": [
             {
@@ -228,7 +235,34 @@ def conditions() -> dict[str, list[Object]]:
         "SupportedStatement": [
             when("sharp_null_rejected", True, claim_type={"const": "fisher_sharp_null"})
         ],
+        "AssignmentLaw": [
+            {
+                "if": properties(kind={"const": "paired_flip"}),
+                "then": properties(arms={"const": ["control", "active"]}, pairing_map=SET),
+                "else": properties(
+                    arms={"minItems": 2, "maxItems": 256, "uniqueItems": True}, pairing_map=NULL
+                ),
+            }
+        ],
+        "BoundSpec": [
+            {
+                "if": properties(metric={"const": "slot"}),
+                "then": properties(slot_id=SET),
+                "else": properties(slot_id=NULL),
+            },
+            {
+                "if": properties(metric={"enum": ["power", "coverage"]}),
+                "then": properties(alternative=SET, side={"const": "lower"}),
+                "else": properties(side={"const": "upper"}),
+            },
+        ],
+        "SimulationProtocol": [properties(bound_specs={"uniqueItems": True})],
         "Review": [
+            *[
+                when("maximum_tier", t, diagnostic_results=NONEMPTY, qualification_proof=SET)
+                for t in ("L2", "L3")
+            ],
+            when("maximum_tier", "L3", replication_evidence=dual),
             when(
                 "verdict",
                 "pass",
@@ -319,13 +353,24 @@ def conditions() -> dict[str, list[Object]]:
             },
         ],
         "Exposure": [
+            {
+                "if": properties(disclosure_kind={"const": "public_reference"}),
+                "then": properties(
+                    partition_ids=EMPTY,
+                    decision_program_id=NULL,
+                    spend_intent_id=NULL,
+                    originating_plan=NULL,
+                    disclosed_payload=SET,
+                ),
+                "else": properties(partition_ids=NONEMPTY),
+            },
             *[when("status", status, disclosed_payload=SET) for status in ("partial", "completed")],
             {
                 "if": properties(spend_intent_id=SET),
                 "then": properties(originating_plan=SET, decision_program_id=SET),
             },
         ],
-        "Page": [properties(rows={"maxItems": 100})],
+        "PageContent": [properties(rows={"maxItems": 100})],
         "CatalogPage": [properties(methods={"maxItems": 100})],
         "StudyProjection": [properties(changes={"maxItems": 100})],
         "HumanDecision": [
@@ -343,6 +388,7 @@ def conditions() -> dict[str, list[Object]]:
                     "CursorBody",
                     "DisclosureGrant",
                     "TransferGrant",
+                    "MigrationReceipt",
                 ),
                 strict=True,
             )

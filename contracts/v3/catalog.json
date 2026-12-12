@@ -281,7 +281,8 @@
       "summary",
       "preview",
       "export",
-      "api_response"
+      "api_response",
+      "public_reference"
     ],
     "GateStatus": [
       "PASS",
@@ -810,7 +811,11 @@
       "object",
       "actor",
       "policy",
-      "claim"
+      "claim",
+      "plan",
+      "run",
+      "joint_family",
+      "private_identifier"
     ],
     "LegacyState": [
       "E0",
@@ -908,7 +913,8 @@
       "seal",
       "cursor",
       "disclosure",
-      "transfer"
+      "transfer",
+      "migration"
     ],
     "Isolation": [
       "offline",
@@ -1379,6 +1385,28 @@
     "DescriptiveAdjustment": [
       "bh",
       "bh_and_holm"
+    ],
+    "ObservedDirection": [
+      "positive",
+      "negative",
+      "zero",
+      "unspecified"
+    ],
+    "BoundSide": [
+      "upper",
+      "lower"
+    ],
+    "CursorVerb": [
+      "artifact_query",
+      "study_state",
+      "method_catalog",
+      "task_status",
+      "study_handoff",
+      "literature_search"
+    ],
+    "DisclosureScope": [
+      "partitioned",
+      "public_reference"
     ]
   },
   "records": {
@@ -1474,7 +1502,7 @@
         "object": "@ObjectReference",
         "source_class": "SourceClass",
         "measurement": "@Measurement?",
-        "observation_map": "@ObservationMap?",
+        "observation_map": "@ObservationMap|BlindedObservationMap?",
         "feature_map": "@FeatureMap?",
         "cohort": "@Cohort?",
         "training_lineage": "@TrainingLineage?",
@@ -1495,7 +1523,7 @@
         "unit": "S",
         "kind": "MeasurementKind",
         "evidence": "MeasurementEvidence",
-        "source_attestation": "@SourceAttestation?",
+        "source_attestation": "@SignedSource?",
         "transformation": "@Transformation?",
         "parent_measurements": "[@Measurement]",
         "membership_proof": "@MembershipProof?",
@@ -1540,7 +1568,7 @@
       "fields": {
         "id": "I",
         "revision": "Positive",
-        "observations": "@ObservationMap",
+        "observations": "@ObservationMap|BlindedObservationMap",
         "independent_unit_definition": "S",
         "unit_membership": "@Membership",
         "relatedness_map": "@Relatedness",
@@ -1606,7 +1634,7 @@
       ],
       "fields": {
         "cohort": "@Cohort",
-        "observation_mapping": "@ObservationMap",
+        "observation_mapping": "@ObservationMap|BlindedObservationMap",
         "allowed_observations": "@Axis",
         "aggregation_rule": "@Rule",
         "inclusion_rule": "@Rule",
@@ -1945,14 +1973,14 @@
         "id": "I",
         "domain_id": "I",
         "sequence": "Positive",
-        "partition_ids": "+{I}",
+        "partition_ids": "{I}",
         "information_closure": "@InformationClosure",
         "disclosure_kind": "ExposureKind",
         "recipient": "@Recipient",
         "originating_plan": "@FrozenPlan?",
         "decision_program_id": "I?",
         "spend_intent_id": "I?",
-        "disclosed_payload": "@ObjectReference?",
+        "disclosed_payload": "@ObjectReference|PageContent?",
         "status": "ExposureState",
         "created_at": "T"
       }
@@ -2459,7 +2487,8 @@
       "fields": {
         "kind": "OriginKind",
         "original": "S",
-        "replacement": "I"
+        "replacement": "I",
+        "session_id": "S?"
       }
     },
     "LegacyProjection": {
@@ -2584,7 +2613,7 @@
       ],
       "fields": {
         "purpose": "SignatureUse",
-        "subject": "@SourceAttestation|IndependentAssessment|SealRequest|CursorBody|DisclosureGrant|TransferGrant",
+        "subject": "@SourceAttestation|IndependentAssessment|SealRequest|CursorBody|DisclosureGrant|TransferGrant|MigrationReceipt",
         "actor_id": "I",
         "public_key_id": "@PublicKey",
         "signature": "Signature"
@@ -2611,7 +2640,7 @@
       ],
       "fields": {
         "purpose": "SignatureUse",
-        "subject": "@SourceAttestation|IndependentAssessment|SealRequest|CursorBody|DisclosureGrant|TransferGrant",
+        "subject": "@SourceAttestation|IndependentAssessment|SealRequest|CursorBody|DisclosureGrant|TransferGrant|MigrationReceipt",
         "actor_id": "I",
         "public_key_id": "@PublicKey"
       }
@@ -2939,11 +2968,12 @@
       ],
       "fields": {
         "recipient": "@Recipient",
-        "payload": "@ObjectReference",
+        "payload": "@ObjectReference|PageContent",
         "policy": "@DisclosurePolicy",
-        "publication": "@Publication",
         "dependency_versions": "@DependencyVersions",
-        "expires_at": "T"
+        "expires_at": "T",
+        "scope": "DisclosureScope",
+        "subject": "@Publication|Artifact|LiteratureRecord"
       }
     },
     "DisclosureReceipt": {
@@ -3950,7 +3980,9 @@
         "support": "@ObjectReference",
         "masses": "@ObjectReference",
         "mechanism": "@Evidence",
-        "randomization": "@Randomization"
+        "randomization": "@Randomization",
+        "arms": "+[S]",
+        "pairing_map": "@PairingMap?"
       }
     },
     "ValidityArgument": {
@@ -4196,7 +4228,7 @@
       "fields": {
         "claim_type": "StatementKind",
         "hypothesis": "@Hypothesis",
-        "observed_direction": "Direction",
+        "observed_direction": "ObservedDirection",
         "sharp_null_rejected": "B"
       }
     },
@@ -4361,7 +4393,8 @@
         "locked_cases": "@Partition",
         "attempt": "Positive",
         "bounds": "Positive",
-        "error_budget": "Fraction"
+        "error_budget": "Fraction",
+        "bound_specs": "+[@BoundSpec]"
       }
     },
     "Oracle": {
@@ -4465,7 +4498,8 @@
         "denominator": "Positive",
         "lower": "Probability",
         "upper": "Probability",
-        "target": "Probability"
+        "target": "Probability",
+        "spec": "@BoundSpec"
       }
     },
     "FailureAnalysis": {
@@ -4980,7 +5014,8 @@
         "outputs": "@OutputManifest",
         "input_objects": "+[@ObjectReference]",
         "verifier": "I",
-        "checks": "+{@Evidence}"
+        "checks": "+{@Evidence}",
+        "binding": "@ExecutionBinding"
       }
     },
     "DagNode": {
@@ -5015,7 +5050,8 @@
         "node": "@DagNode",
         "task": "@Task",
         "event": "@Event",
-        "outbound": "{@Outbound}"
+        "outbound": "{@Outbound}",
+        "result": "@TaskResult"
       }
     },
     "Outbound": {
@@ -5029,7 +5065,7 @@
       ],
       "fields": {
         "id": "I",
-        "request": "@WitnessAppend|ProviderRequest|HumanDecision|Continuation",
+        "request": "@AnchorIntent|SpendIntent|ProviderRequest|HumanDecision|Continuation",
         "idempotency_key": "I"
       }
     },
@@ -5062,12 +5098,13 @@
         "CUST-05"
       ],
       "fields": {
-        "entity": "@Task|Attempt|Publication|Command|DependencyVersions|Exposure|SpendIntent|Correction|Review|Seal|Withdrawal|MigrationReceipt|Transition|Study|Aim|Branch|Approval|Checkpoint|DecisionProgram|TestingSlot|Partition|Session|Failure|Claim|Artifact|Reservation|Lease|Coordinator|DisclosureReceipt|Consumption|LocalCommit|HumanDecision|Outbound|ProviderResponse|Continuation|EligibilityDecision|WitnessReceipt|Authorization|KeyBinding|ReleaseReport|Reuse|Impact|WorkflowTemplate|FrozenPlan|Invocation|DesignRealization|TestingFamily|AssignmentCommitment|EligibilityProof|MethodManifest|QualificationManifest|PrivacyDomain|Principal",
+        "entity": "@Task|Attempt|Publication|Command|DependencyVersions|Exposure|SpendIntent|Correction|Review|Seal|Withdrawal|MigrationReceipt|Transition|Study|Aim|Branch|Approval|Checkpoint|DecisionProgram|TestingSlot|Partition|Session|Failure|Claim|Artifact|Reservation|Lease|Coordinator|DisclosureReceipt|Consumption|LocalCommit|HumanDecision|Outbound|ProviderResponse|Continuation|EligibilityDecision|WitnessReceipt|Authorization|KeyBinding|ReleaseReport|Reuse|Impact|WorkflowTemplate|FrozenPlan|Invocation|DesignRealization|TestingFamily|AssignmentCommitment|EligibilityProof|MethodManifest|QualificationManifest|PrivacyDomain|Principal|Attestation|SignedSource|SignedMigration",
         "reasons": "{RefusalCode}",
         "evidence": "{@Evidence}",
         "receipt": "@Receipt?",
         "node": "@DagNode|Genesis?",
-        "outbound": "{@Outbound}"
+        "outbound": "{@Outbound}",
+        "result": "@TaskResult?"
       }
     },
     "GuardEvidence": {
@@ -5608,7 +5645,9 @@
       ],
       "fields": {
         "assay": "S?",
-        "measurement": "@Measurement?"
+        "measurement": "@Measurement?",
+        "cursor": "@Cursor?",
+        "branch_id": "I"
       }
     },
     "CatalogPage": {
@@ -5679,7 +5718,8 @@
       ],
       "fields": {
         "task_id": "I",
-        "cursor": "@Cursor?"
+        "cursor": "@Cursor?",
+        "branch_id": "I"
       }
     },
     "TaskCancel": {
@@ -5710,7 +5750,8 @@
         "filter": "@Filter",
         "order": "QueryOrder",
         "limit": "PageSize",
-        "cursor": "@Cursor?"
+        "cursor": "@Cursor?",
+        "branch_id": "I"
       }
     },
     "Filter": {
@@ -5737,8 +5778,7 @@
         "CUST-10"
       ],
       "fields": {
-        "rows": "[@Projection]",
-        "next_cursor": "@Cursor?",
+        "content": "@PageContent",
         "disclosure": "@DisclosureReceipt"
       }
     },
@@ -5753,7 +5793,7 @@
       ],
       "fields": {
         "view": "StudyView",
-        "source": "@EvidenceSummary|Task|Impact|Conclusion|Figure|Exposure|Failure|EligibilityDecision|DiagnosticPolicy|Review|Evidence|Artifact",
+        "source": "@EvidenceSummary|Task|Impact|Conclusion|Figure|Exposure|Failure|EligibilityDecision|DiagnosticPolicy|Review|Evidence|Artifact|LiteratureRecord",
         "audience": "@Recipient"
       }
     },
@@ -5826,7 +5866,8 @@
       "fields": {
         "study_id": "I",
         "session_id": "I",
-        "cursor": "@Cursor?"
+        "cursor": "@Cursor?",
+        "branch_id": "I"
       }
     },
     "LiteratureSearch": {
@@ -5841,7 +5882,8 @@
       "fields": {
         "query": "S",
         "authorization": "@Authorization",
-        "cursor": "@Cursor?"
+        "cursor": "@Cursor?",
+        "branch_id": "I"
       }
     },
     "CursorBody": {
@@ -5860,7 +5902,8 @@
         "order": "QueryOrder",
         "tie_key": "S",
         "event_prefix": "@Event|Genesis",
-        "expires_at": "T"
+        "expires_at": "T",
+        "scope": "@QueryScope"
       }
     },
     "Cursor": {
@@ -6061,7 +6104,8 @@
       "fields": {
         "study_id": "I",
         "cursor": "@Cursor?",
-        "view": "StudyView"
+        "view": "StudyView",
+        "branch_id": "I"
       }
     },
     "Command": {
@@ -6181,7 +6225,7 @@
       "fields": {
         "invocation": "@Invocation",
         "attempt": "@Attempt",
-        "realization": "@DesignRealization",
+        "realization": "@DesignRealization?",
         "ordered_inputs": "+[@Artifact]",
         "consumed": "@ObjectReference",
         "environment": "@Environment",
@@ -6210,7 +6254,7 @@
       ],
       "fields": {
         "source": "@LegacyOrigin",
-        "migration": "@MigrationReceipt",
+        "migration": "@SignedMigration",
         "preserved_prefix": "@Event",
         "retained_spend": "@BudgetRoot|Genesis"
       }
@@ -6230,6 +6274,141 @@
         "multiplier_dimensions": "@Dimensions",
         "hypothesis_count": "Positive",
         "correction": "DescriptiveAdjustment"
+      }
+    },
+    "SignedSource": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-08",
+        "SCI-04",
+        "SCI-05"
+      ],
+      "fields": {
+        "statement": "@SourceAttestation",
+        "attestation": "@Attestation"
+      }
+    },
+    "SignedMigration": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "receipt": "@MigrationReceipt",
+        "attestation": "@Attestation"
+      }
+    },
+    "BoundSpec": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-07",
+        "STAT-10"
+      ],
+      "fields": {
+        "stratum": "@Definition",
+        "metric": "BoundMetric",
+        "slot_id": "I?",
+        "alternative": "@Definition?",
+        "side": "BoundSide",
+        "target": "Probability"
+      }
+    },
+    "BlindedObservation": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "STAT-06"
+      ],
+      "fields": {
+        "observation_id": "S",
+        "sample_id": "S",
+        "library_id": "S",
+        "aliquot_id": "S?",
+        "specimen_id": "S",
+        "biological_unit_id": "S",
+        "relatedness_block_id": "S",
+        "collection_time": "S?",
+        "batch_id": "S?",
+        "tissue": "S?",
+        "section_id": "S?",
+        "coordinate_frame_id": "S?",
+        "identity_evidence": "@Evidence"
+      }
+    },
+    "BlindedObservationMap": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "STAT-06"
+      ],
+      "fields": {
+        "axis": "@Axis",
+        "observations": "+[@BlindedObservation]",
+        "permutation": "+[U]"
+      }
+    },
+    "ProtectedObjectOpening": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "STAT-06"
+      ],
+      "fields": {
+        "partition_id": "I",
+        "object": "@ObjectReference",
+        "secret": "Hex32"
+      }
+    },
+    "ProtectedObjectCommitment": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "STAT-06"
+      ],
+      "fields": {
+        "commitment": "@ProtectedObjectOpening"
+      }
+    },
+    "QueryScope": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-06",
+        "CUST-07",
+        "CUST-08"
+      ],
+      "fields": {
+        "verb": "CursorVerb",
+        "study_id": "I",
+        "branch_id": "I",
+        "query": "@ArtifactQuery|StudyStateRequest|MethodCatalog|TaskStatus|StudyHandoff|LiteratureSearch"
+      }
+    },
+    "LiteratureRecord": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-01",
+        "CUST-07"
+      ],
+      "fields": {
+        "source": "@SourceRecord",
+        "content": "@ObjectReference",
+        "authorization": "@Authorization"
+      }
+    },
+    "PageContent": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-06",
+        "CUST-07"
+      ],
+      "fields": {
+        "rows": "[@Projection]",
+        "next_cursor": "@Cursor?"
       }
     }
   }

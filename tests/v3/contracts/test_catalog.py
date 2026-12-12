@@ -146,3 +146,22 @@ def test_inline_set_order() -> None:
     related["blocks"][0]["members"].reverse()
     with pytest.raises(ValueError, match="unsorted"):
         validate("Relatedness", related)
+
+
+def test_review_limits() -> None:
+    review = example("Review")
+    for tier in ("L2", "L3"):
+        promoted = review | {"maximum_tier": tier}
+        with pytest.raises(ValueError):
+            validate("Review", promoted)
+        promoted.update(qualification_proof="1" * 64, diagnostic_results=["2" * 64])
+        if tier == "L3":
+            with pytest.raises(ValueError):
+                validate("Review", promoted)
+            promoted.update(replication_evidence=["3" * 64, "4" * 64])
+        validate("Review", promoted)
+    with pytest.raises(ValueError):
+        validate(
+            "SupportedStatement",
+            example("SupportedStatement") | {"observed_direction": "two_sided"},
+        )
