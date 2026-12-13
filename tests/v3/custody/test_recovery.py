@@ -165,8 +165,8 @@ def test_missing_unanchored_tail(tmp_path: Path) -> None:
         Store.open(root, CODEC, policy, retained=point)
 
 
-@pytest.mark.parametrize("rebind_nonce", [False, True])
-def test_second_node_and_parent_projection(tmp_path: Path, rebind_nonce: bool) -> None:
+@pytest.mark.parametrize("case", ["valid", "nonce", "before", "unanchored", "unrelated"])
+def test_second_node_and_parent_projection(tmp_path: Path, case: str) -> None:
     from .fixtures import binding
 
     p = build()
@@ -178,7 +178,7 @@ def test_second_node_and_parent_projection(tmp_path: Path, rebind_nonce: bool) -
     store.anchor(ACTOR, receipt, key, uid(501))
     previous = store.prefix()
     # Reuse step one's winning artifact. Its node is the parent, its anchor event is not.
-    if rebind_nonce:
+    if case == "nonce":
         # A valid new signature, same signer/plan/nonce, different expiry.
         signing = Corpus()
         original = p.body(p.approvals[0])
@@ -188,6 +188,29 @@ def test_second_node_and_parent_projection(tmp_path: Path, rebind_nonce: bool) -
         p.wires.update({v["digest"]: v["envelope"] for v in signing.records.values()})
         assert p.body(p.approvals[0])["public_key_id"] == original["public_key_id"]
     current = p.resolve(1)
+    seq = {"before": 0, "unanchored": 1}.get(case, 2)
+    proof = p.body(current["eligibility_proof"])
+    decision = p.add(
+        "EligibilityDecision", **(p.body(proof["decisions"][0]) | {"evaluated_at_sequence": seq})
+    )
+    event_cut = [p.prefix, ids(p)["Event"], previous.event][seq]
+    current["eligibility_proof"] = p.add(
+        "EligibilityProof", requests=proof["requests"], decisions=[decision], event_prefix=event_cut
+    )
+    if case == "unrelated":
+        recipient = p.add("Recipient", principal_id=ACTOR, domain_id=uid(2))
+        subject = p.add(
+            "Exposure",
+            id=uid(450),
+            domain_id=uid(2),
+            sequence=1,
+            recipient=recipient,
+            partition_ids=[uid(500)],
+            status="potential",
+            disclosure_kind="diagnostic",
+        )
+        store.observe(ACTOR, json.dumps(p.wires[subject]).encode(), proposal(p).records, uid(451))
+    latest = store.prefix()
     p.publish(current, 1)
     winner = p.winners[uid(11)]
     pub = p.body(winner)
@@ -231,8 +254,8 @@ def test_second_node_and_parent_projection(tmp_path: Path, rebind_nonce: bool) -
     event = p.add(
         "Event",
         event_id=uid(515),
-        domain_sequence=3,
-        previous_event_sha256=previous.event,
+        domain_sequence=latest.sequence + 1,
+        previous_event_sha256=latest.event,
         command_sha256=command,
         actor_id=ACTOR,
         study_id=uid(3),
@@ -258,13 +281,18 @@ def test_second_node_and_parent_projection(tmp_path: Path, rebind_nonce: bool) -
         expected_previous_digest=previous.witness,
         event_history_digest=event,
         execution_root_digest=node,
-        exposure_registry_digest=previous.exposure,
+        exposure_registry_digest=latest.exposure,
         decision_budget_digest=previous.budget,
     )
     store.bind(ACTOR, replace(binding(p), revision=2))
     store.stage(BytesIO(b"\x02"), sha256(b"\x02").hexdigest(), 1, retain_until=policy.now)
-    if rebind_nonce:
-        with pytest.raises(Refusal, match="IDENTITY_CONFLICT"):
+    if case in ("nonce", "before", "unanchored"):
+        code = {
+            "before": "PREFIX_DIVERGENCE",
+            "unanchored": "ANCHOR_REQUIRED",
+            "nonce": "IDENTITY_CONFLICT",
+        }
+        with pytest.raises(Refusal, match=code[case]):
             store.publish(ACTOR, b"\x02" * 32, proposal(p))
         recovered = Store.open(root, CODEC, policy, retained=previous)
         assert recovered.prefix().execution == previous.execution
@@ -274,7 +302,9 @@ def test_second_node_and_parent_projection(tmp_path: Path, rebind_nonce: bool) -
         return
     store.publish(ACTOR, b"\x02" * 32, proposal(p))
     recovered = Store.open(root, CODEC, policy, retained=previous)
-    assert recovered.prefix().execution == node and recovered.prefix().sequence == 3
+    assert (
+        recovered.prefix().execution == node and recovered.prefix().sequence == latest.sequence + 1
+    )
     with sqlite3.connect(store.database) as db:
         assert db.execute("select * from parents").fetchall() == [(node, previous.execution)]
         assert db.execute("select count(*) from winners").fetchone() == (2,)
