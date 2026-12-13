@@ -271,19 +271,6 @@ def test_runner_surfaces_skipped_and_verified_real_cohorts(
             detail="stub",
         ),
     )
-    monkeypatch.setattr(
-        eval_runner,
-        "grade_real_public_scrna_e09_e10",
-        lambda _d, _w, _b: MotorCase(
-            stage_status=("VERIFIED", "VERIFIED"),
-            assessment="PASS",
-            case_id="real_public_scrna_e09_e10",
-            category="real_scrna_seq",
-            passed=True,
-            detail="stub",
-        ),
-    )
-
     empty_root = tmp_path / "empty_repo"
     empty_root.mkdir()
     sc_skipped = run_eval_suite(repo_root=empty_root)
@@ -335,8 +322,8 @@ def test_runner_surfaces_skipped_and_verified_real_cohorts(
         full_root / "benchmarks" / "cache" / "public" / "seqc" / "ERCC_Controls_Analysis.txt"
     ).write_text("", encoding="utf-8")
     (full_root / "results" / "public-inputs").mkdir(parents=True)
-    (full_root / "results" / "public-inputs" / "e09_integrated.h5ad").write_bytes(b"")
-    (full_root / "results" / "public-inputs" / "e10_integrated.h5ad").write_bytes(b"")
+    write_stage(full_root / "results" / "public-inputs" / "e09_integrated.h5ad")
+    write_stage(full_root / "results" / "public-inputs" / "e10_integrated.h5ad")
 
     sc_full = run_eval_suite(repo_root=full_root)
     assert sc_full.passed is True
@@ -798,13 +785,15 @@ def test_motor_case_cannot_downgrade_to_plain_v3_case(
     case = payload["cases"][-1]
     assert case.pop("stage_status") == ["VERIFIED", "VERIFIED"]
     assert case.pop("assessment") == "PASS"
+    for key in ("action", "reason", "stages"):
+        del case[key]
     with pytest.raises(ValueError):
         SuiteScorecard.model_validate_json(json.dumps(payload))
     with pytest.raises(ValueError):
         SuiteScorecard.model_validate(
             score.model_dump() | {"cases": (*score.cases[:-1], EvalCaseResult(**case))}
         )
-    del payload["benchmarks"], payload["release_gates"]
+    del payload["benchmarks"], payload["release_gates"], payload["real_cohorts_attempted"]
     payload["schema_version"] = "devharness.evals/2"
     assert EvalScorecard.model_validate_json(json.dumps(payload)).passed
 
@@ -1175,14 +1164,30 @@ def test_motor_typed_evidence_mutations(tmp_path: Path, monkeypatch: pytest.Monk
 
 @pytest.mark.parametrize("first", ["MISSING", "INVALID", "NO_MARKERS", "MISMATCH", "VERIFIED"])
 @pytest.mark.parametrize("second", ["MISSING", "INVALID", "NO_MARKERS", "MISMATCH", "VERIFIED"])
+@pytest.mark.parametrize("seqc", [True, False])
 def test_motor_full_inventory(
-    first: str, second: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    first: str, second: str, seqc: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from evals.reference.motor import STAGES, Description
 
     stub_software_cases(monkeypatch)
     inputs = tmp_path / "results/public-inputs"
     inputs.mkdir(parents=True)
+    if seqc:
+        directory = tmp_path / "benchmarks/cache/public/seqc"
+        directory.mkdir(parents=True)
+        for filename in ("GSE47774_SEQC_ILM_NYG_all_counts.txt.gz", "ERCC_Controls_Analysis.txt"):
+            (directory / filename).touch()
+        monkeypatch.setattr(
+            eval_runner,
+            "grade_real_public_bulk_seqc",
+            lambda _dir, _bounds: EvalCaseResult(
+                case_id="real_public_seqc_bulk_ercc",
+                category="real_bulk_rnaseq",
+                passed=True,
+                detail="stub",
+            ),
+        )
     statuses = (first, second)
     mismatch = set()
     for (name, file), status in zip(STAGES, statuses, strict=True):
@@ -1210,12 +1215,24 @@ def test_motor_full_inventory(
     assert SuiteScorecard.model_validate_json(score.model_dump_json()) == score
     absent = statuses == ("MISSING", "MISSING")
     evaluated = set(statuses) <= {"MISMATCH", "VERIFIED"}
-    assert score.total_cases == (7 if absent else 8)
-    assert score.real_cohorts_evaluated == (("real_scrna_e09_e10",) if evaluated else ())
-    assert score.skipped_real_cohorts == (
-        ("real_bulk_seqc",) if evaluated else ("real_bulk_seqc", "real_scrna_e09_e10")
+    bulk = ("real_bulk_seqc",) if seqc else ()
+    motor = ("real_scrna_e09_e10",)
+    assert score.total_cases == (7 if absent else 8) + int(seqc)
+    assert score.real_cohorts_evaluated == bulk + (motor if evaluated else ())
+    assert score.skipped_real_cohorts == (() if seqc else ("real_bulk_seqc",)) + (
+        () if evaluated else motor
     )
+    assert score.real_cohorts_attempted == bulk + (() if absent else motor)
     assert score.passed == (absent or statuses == ("VERIFIED", "VERIFIED"))
+    for invalid in (
+        ["real_bulk_seqc"] * 2,
+        ["unregistered"],
+        ["real_scrna_e09_e10", "real_bulk_seqc"],
+    ):
+        damaged = json.loads(score.model_dump_json())
+        damaged["real_cohorts_attempted"] = invalid
+        with pytest.raises(ValueError):
+            SuiteScorecard.model_validate_json(json.dumps(damaged))
     if not absent:
         case = score.cases[-1]
         assert isinstance(case, MotorCase) and case.stage_status == statuses
@@ -1225,5 +1242,8 @@ def test_motor_full_inventory(
         assert case.detail.count("cells=1") == statuses.count("VERIFIED")
         forged = json.loads(score.model_dump_json())
         forged["cases"].pop()
+        with pytest.raises(ValueError):
+            SuiteScorecard.model_validate_json(json.dumps(forged))
+        forged.update(passed=True, total_cases=7 + int(seqc), passed_cases=7 + int(seqc))
         with pytest.raises(ValueError):
             SuiteScorecard.model_validate_json(json.dumps(forged))

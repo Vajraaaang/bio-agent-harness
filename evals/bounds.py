@@ -6,6 +6,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from evals.reference.motor import MARKERS, STAGES, StageName
 from evals.reference.registry import BENCHMARKS, Benchmark, Gate, release_gates
 
 NonemptyText = Annotated[str, Field(min_length=1, max_length=4096, pattern=r".*\S.*")]
@@ -57,9 +58,57 @@ def motor_assessment(stages: tuple[StageStatus, StageStatus]) -> MotorAssessment
     return "FAIL" if "MISMATCH" in stages else "PASS"
 
 
+class MotorStage(FrozenContract):
+    """Only a verified stage may contribute counts. A measured zero is explicit."""
+
+    model_config = ConfigDict(strict=True)
+    stage: StageName
+    status: StageStatus
+    cells: int | None
+    detected: tuple[tuple[str, int], ...]
+
+    @model_validator(mode="after")
+    def validate_description(self) -> Self:
+        if self.status != "VERIFIED":
+            if self.cells is not None or self.detected:
+                raise ValueError("Unverified D08 counts")
+            return self
+        if self.cells is None or not 0 < self.cells < 2**53 or not self.detected:
+            raise ValueError("Missing D08 denominator or marker")
+        genes = tuple(g for g, _ in self.detected)
+        if genes != tuple(g for g in MARKERS if g in genes) or any(
+            not 0 <= n <= self.cells for _, n in self.detected
+        ):
+            raise ValueError("Invalid D08 marker identity, order or count")
+        return self
+
+    def describe(self) -> str:
+        if self.status == "VERIFIED":
+            measured = dict(self.detected)
+            unavailable = tuple(g for g in MARKERS if g not in measured)
+            return f"{self.stage} cells={self.cells} positive={measured} unavailable={unavailable}"
+        if self.status == "NO_MARKERS":
+            return f"{self.stage} unavailable={MARKERS}"
+        return f"{self.stage} {self.status}"
+
+
+type StagePair = tuple[MotorStage, MotorStage]
+
+
+def motor_detail(stages: StagePair, assessment: MotorAssessment) -> str:
+    return (
+        f"{assessment} ABSTAIN embryo DE (UNIT_UNVERIFIED). "
+        f"{stages[0].describe()} {stages[1].describe()}"
+    )
+
+
 class MotorCase(EvalCaseResult):
     """One attempted D08 check. Stage order is E9.5 followed by E10.5."""
 
+    model_config = ConfigDict(strict=True)
+    action: Literal["ABSTAIN"]
+    reason: Literal["UNIT_UNVERIFIED"]
+    stages: StagePair
     stage_status: tuple[StageStatus, StageStatus]
     assessment: MotorAssessment
 
@@ -69,6 +118,9 @@ class MotorCase(EvalCaseResult):
         if (
             self.case_id != "real_public_scrna_e09_e10"
             or self.category != "real_scrna_seq"
+            or tuple(row.stage for row in self.stages) != tuple(name for name, _ in STAGES)
+            or tuple(row.status for row in self.stages) != self.stage_status
+            or self.detail != motor_detail(self.stages, status)
             or self.passed != (status == "PASS")
             or self.assessment != status
         ):
@@ -116,6 +168,7 @@ class SuiteScorecard(_Cases):
 
     schema_version: Literal["devharness.evals/3"] = "devharness.evals/3"
     cases: tuple[MotorCase | EvalCaseResult, ...]
+    real_cohorts_attempted: tuple[str, ...]
     benchmarks: tuple[Benchmark, ...]
     release_gates: tuple[Gate, ...]
     model_config = ConfigDict(strict=True)
@@ -136,6 +189,7 @@ class SuiteScorecard(_Cases):
             self.real_cohorts_verified
             or self.benchmarks != BENCHMARKS
             or self.release_gates != release_gates()
+            or self.real_cohorts_attempted != tuple(k for k in _PUBLIC if k in attempted)
             or evaluated != tuple(k for k in _PUBLIC if k in evaluated)
             or self.skipped_real_cohorts != tuple(k for k in _PUBLIC if k not in evaluated)
             or tuple((c.case_id, c.category) for c in self.cases) != expected

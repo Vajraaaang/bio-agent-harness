@@ -30,6 +30,7 @@ def run_eval_suite(
     active_bounds = bounds or EvalBounds()
     root = repo_root or REPO_ROOT
     cases: list[EvalCaseResult] = []
+    attempted: list[str] = []
     real_evaluated: list[str] = []
     skipped_real: list[str] = []
     with tempfile.TemporaryDirectory(prefix="dh_eval_run_") as tmpdir:
@@ -50,6 +51,7 @@ def run_eval_suite(
         if (seqc_dir / "GSE47774_SEQC_ILM_NYG_all_counts.txt.gz").exists() and (
             seqc_dir / "ERCC_Controls_Analysis.txt"
         ).exists():
+            attempted.append("real_bulk_seqc")
             cases.append(grade_real_public_bulk_seqc(seqc_dir, active_bounds))
             real_evaluated.append("real_bulk_seqc")
         else:
@@ -57,6 +59,7 @@ def run_eval_suite(
 
         inputs_dir = root / "results" / "public-inputs"
         if any((inputs_dir / name).exists() for _, name in STAGES):
+            attempted.append("real_scrna_e09_e10")
             motor = grade_real_public_scrna_e09_e10(
                 inputs_dir, tmp_path / "scrna_real", active_bounds
             )
@@ -74,6 +77,7 @@ def run_eval_suite(
         total_cases=len(cases),
         passed_cases=passed_count,
         cases=tuple(cases),
+        real_cohorts_attempted=tuple(attempted),
         real_cohorts_evaluated=tuple(real_evaluated),
         skipped_real_cohorts=tuple(skipped_real),
         # A public description can pass without an independently verified embryo map.

@@ -5,13 +5,18 @@ from dataclasses import dataclass
 from itertools import pairwise
 from math import prod
 from pathlib import Path
+from typing import Literal
 
 import h5py
 import numpy as np
 
 from evals.reference.comparison import identical
 
-STAGES = (("E9.5", "e09_integrated.h5ad"), ("E10.5", "e10_integrated.h5ad"))
+type StageName = Literal["E9.5", "E10.5"]
+STAGES: tuple[tuple[StageName, str], ...] = (
+    ("E9.5", "e09_integrated.h5ad"),
+    ("E10.5", "e10_integrated.h5ad"),
+)
 LABEL = "Neuroblast: Motor neuron"
 MARKERS = ("Nr2f2", "Gap43", "Stmn2", "Ina")
 

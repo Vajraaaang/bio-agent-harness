@@ -35,7 +35,15 @@ from devharness.custody.trust import (
     generate_ed25519_keypair,
     sign_approval,
 )
-from evals.bounds import EvalBounds, EvalCaseResult, MotorCase, StageStatus, motor_assessment
+from evals.bounds import (
+    EvalBounds,
+    EvalCaseResult,
+    MotorCase,
+    MotorStage,
+    StageStatus,
+    motor_assessment,
+    motor_detail,
+)
 from evals.cohorts import (
     build_calibrated_bulk_cohort,
     build_confounded_cohort,
@@ -50,6 +58,7 @@ from evals.reference.motor import (
     MARKERS,
     STAGES,
     Description,
+    StageName,
     motor_axes,
     read_description,
 )
@@ -1079,25 +1088,31 @@ def describe_motor(path: Path, stage: str) -> Description:
         return Description(stage, int(selected.sum()), tuple(detected.items()))
 
 
-def _motor_stage(path: Path, stage: str) -> tuple[StageStatus, str]:
+def _motor_stage(path: Path, stage: StageName) -> MotorStage:
+    def withheld(status: StageStatus) -> MotorStage:
+        return MotorStage(stage=stage, status=status, cells=None, detected=())
+
     if not path.exists():
-        return "MISSING", f"{stage} missing"
+        return withheld("MISSING")
     try:
         expected = read_description(path, stage)
     except (KeyError, ValueError, OSError):
-        return "INVALID", f"{stage} invalid input"
+        return withheld("INVALID")
+    if not expected.detected:
+        return withheld("NO_MARKERS")
+    if expected.stage != stage:
+        return withheld("INVALID")
+    try:
+        verified = MotorStage(
+            stage=stage, status="VERIFIED", cells=expected.cells, detected=expected.detected
+        )
+    except ValueError:
+        return withheld("INVALID")
     try:
         observed = describe_motor(path, stage)
     except (KeyError, ValueError, OSError):
-        return "MISMATCH", f"{stage} reader failure"
-    if not identical(expected, observed):
-        return "MISMATCH", f"{stage} reader disagreement"
-    if not expected.detected:
-        return "NO_MARKERS", f"{stage} unavailable={expected.unavailable}"
-    return "VERIFIED", (
-        f"{stage} cells={expected.cells} positive={dict(expected.detected)} "
-        f"unavailable={expected.unavailable}"
-    )
+        return withheld("MISMATCH")
+    return verified if identical(expected, observed) else withheld("MISMATCH")
 
 
 def grade_real_public_scrna_e09_e10(
@@ -1105,13 +1120,17 @@ def grade_real_public_scrna_e09_e10(
 ) -> MotorCase:
     """Retain independently verified individual stages even when the pair is unavailable."""
     first, second = (_motor_stage(inputs_dir / name, stage) for stage, name in STAGES)
-    states = (first[0], second[0])
+    stages = (first, second)
+    states = (first.status, second.status)
     status = motor_assessment(states)
     return MotorCase(
         case_id="real_public_scrna_e09_e10",
         category="real_scrna_seq",
+        action="ABSTAIN",
+        reason="UNIT_UNVERIFIED",
+        stages=stages,
         stage_status=states,
         passed=status == "PASS",
         assessment=status,
-        detail=f"{status} ABSTAIN embryo DE (UNIT_UNVERIFIED). {first[1]} {second[1]}",
+        detail=motor_detail(stages, status),
     )
