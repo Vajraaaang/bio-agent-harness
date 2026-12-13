@@ -65,6 +65,7 @@ TABLES = {
     "commands": """principal TEXT, scope TEXT, key TEXT, digest TEXT, result TEXT,
         PRIMARY KEY(principal,scope,key)""",
     "scopes": "scope TEXT PRIMARY KEY, revision INTEGER",
+    "recordings": """id TEXT PRIMARY KEY, actor TEXT, action TEXT, subject TEXT UNIQUE""",
     "events": "seq INTEGER PRIMARY KEY, id TEXT UNIQUE, digest TEXT UNIQUE, previous TEXT",
     "winners": """task TEXT, revision INTEGER, id TEXT UNIQUE, publication TEXT UNIQUE,
         node TEXT UNIQUE, previous TEXT, seq INTEGER UNIQUE, status TEXT,

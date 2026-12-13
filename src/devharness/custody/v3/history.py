@@ -108,6 +108,7 @@ def transition(db: DB, g: Graph, entry: Fields, current: Prefix) -> None:
         require(result.rowcount == 1, "INVALID_TRANSITION")
     else:
         require(subject.name == "Exposure", "WRONG_DOMAIN")
+        require(body["status"] == "potential", "INVALID_TRANSITION")
         identifier = body["id"]
         seq = one(db, "SELECT coalesce(max(seq),0)+1 FROM exposures")[0]
         require(
@@ -129,6 +130,10 @@ def transition(db: DB, g: Graph, entry: Fields, current: Prefix) -> None:
         "INSERT INTO commands VALUES(?,?,?,?,?)",
         (*reduce.command_key(command.payload), command.digest, event.digest),
     )
+    db.execute(
+        "INSERT INTO recordings VALUES(?,?,?,?)",
+        (data["event_id"], entry["actor"], entry["action"], subject.digest),
+    )
     reduce.event(db, event.digest, event.payload)
 
 
@@ -149,6 +154,7 @@ def _apply(db: DB, entry: Fields, codec: Codec, objects: Objects, initial: Prefi
             {data["commit"]: "AtomicCommit", data["append"]: "WitnessAppend"},
             (),
             fetch,
+            prior=lambda k: lookup(db, k),
         )
         checked = Publication(graph, data["commit"], data["append"])
         reduce.publish(db, checked, current, initial, entry)
@@ -156,7 +162,12 @@ def _apply(db: DB, entry: Fields, codec: Codec, objects: Objects, initial: Prefi
         roots = {data["event"]: "Event"}
         if op == "exposure":
             roots[data["root"]] = "ExposureRoot"
-        transition(db, Graph(codec, objects, roots, (), fetch), entry, current)
+        transition(
+            db,
+            Graph(codec, objects, roots, (), fetch, prior=lambda k: lookup(db, k)),
+            entry,
+            current,
+        )
     else:
         reduce.control(db, entry, current.position + 1)
     append(db, entry)

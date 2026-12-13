@@ -29,6 +29,8 @@ class Graph:
         roots: dict[str, str],
         supplied: tuple[bytes, ...],
         lookup: Callable[[str], bytes | None],
+        *,
+        prior: Callable[[str], bytes | None] | None = None,
     ):
         require(len(supplied) <= MAX_RECORDS and sum(map(len, supplied)) <= MAX_METADATA)
         self.codec = codec
@@ -41,6 +43,12 @@ class Graph:
         queue: list[tuple[str, tuple[str, ...]]] = [
             (digest_key(key), (name,)) for key, name in roots.items()
         ]
+        # Only walk the current commit. Prior event, DAG and witness prefixes
+        # already verified by this authority do not consume its graph budget.
+        self._prior = prior or lookup
+        self._protected = set(roots)
+        # Pin both current heads before an append can encounter either as a predecessor.
+        queue.sort(key=lambda pair: pair[1] == ("AtomicCommit",))
         size = 0
         while queue:
             key, kinds = queue.pop()
@@ -59,6 +67,10 @@ class Graph:
             require(rec.name in kinds, "WRONG_DOMAIN")
             self.records[key] = rec
             edges[key] = set()
+            if rec.name == "AtomicCommit":
+                self._protected.update((rec.payload["event"], rec.payload["node"]))
+            if self._boundary(rec):
+                continue
             for link in codec.links(rec):
                 if link.targets:
                     edges[key].add(link.key)
@@ -71,6 +83,17 @@ class Graph:
                 self._check(self.records[digest])
         except CycleError as exc:
             raise Refusal("CYCLE") from exc
+
+    def _boundary(self, record: Record) -> bool:
+        if record.digest in self._protected or record.name not in (
+            "Event",
+            "DagNode",
+            "ExposureRoot",
+            "WitnessReceipt",
+            "WitnessAppend",
+        ):
+            return False
+        return self._prior(record.digest) == record.raw
 
     def _file(self, key: str, length: int | None) -> None:
         if key not in self.files:
@@ -99,6 +122,8 @@ class Graph:
         data = record.payload
         if "id" in data and name not in ("Task", "Attempt"):
             self.identities[record.digest] = (name, data["id"], data.get("revision", 1))
+        if self._boundary(record):
+            return
         if name in UNSIGNED:
             self.codec.verify_signature(record, self.records[data["public_key_id"]])
         if name == "ObjectReference":
@@ -183,6 +208,7 @@ class Publication:
             and body["outbound"] == c["outbound"]
             and not body["reasons"]
             and not outcome["reasons"]
+            and self.pub["committed_at"] <= r["recorded_at"] <= e["created_at"]
             and r["outcome"] == "success"
             and e["event_kind"] == "publication_committed"
             and m["verb"] == "publish"
@@ -228,12 +254,40 @@ class Publication:
             and all(b[k] == v[k] == p[k] for k in ("attempt", "invocation")),
             "INPUT_MISMATCH",
         )
+        require(
+            all(
+                self.graph.body(key, "Evidence")["verified_by"] == v["verifier"]
+                for key in v["checks"]
+            ),
+            "VERIFICATION_REQUIRED",
+        )
         self.input_manifest: str | None = None
         if len(v["input_objects"]) == 1:
             require(b["consumed"] == v["input_objects"][0], "INPUT_MISMATCH")
         else:
             # The independent verifier pins the ordered manifest at bind time.
             self.input_manifest = b["consumed"]
+
+    def _derivation(self, artifact: Fields, rule_key: str, measurement: str | None) -> None:
+        rule = self.graph.body(rule_key, "DerivationRule")
+        require(artifact["source_class"] in rule["allowed_sources"], "SOURCE_INELIGIBLE")
+        require(
+            rule["measurement"] == measurement
+            and (artifact["measurement"] is None) == (measurement is None),
+            "INPUT_MISMATCH",
+        )
+        if measurement is not None:
+            constraints = self.graph.body(measurement, "MeasurementRequirements")
+            values = self.graph.body(artifact["measurement"], "Measurement")
+            require(
+                values["kind"] in constraints["kinds"]
+                and values["evidence"] in constraints["evidence"]
+                and (
+                    values["transformation"] is None
+                    or values["transformation"] in rule["transformations"]
+                ),
+                "INPUT_MISMATCH",
+            )
 
     def _inputs(self) -> None:
         g, i = self.graph, self.inv
@@ -271,6 +325,9 @@ class Publication:
                 artifact["object"] == obj
                 and g.body(obj, "ObjectReference")["format_schema"] == binding["required_schema"],
                 "INPUT_MISMATCH",
+            )
+            self._derivation(
+                artifact, binding["permitted_derivation"], binding["required_measurement"]
             )
             if binding["source"] == "root_artifact":
                 require(
@@ -373,6 +430,7 @@ class Publication:
                 and g.body(row["object"], "ObjectReference")["format_schema"] == contract["schema"],
                 "INVALID_RESULT",
             )
+            self._derivation(artifact, contract["derivation"], contract["measurement"])
             parents = [g.body(k, "Dependency") for k in artifact["parents"]]
             require(
                 {p["parent"] for p in parents if p["role"] == "COMPUTE"}

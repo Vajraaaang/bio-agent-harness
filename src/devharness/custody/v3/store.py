@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
@@ -14,7 +16,7 @@ from . import history, reduce
 from .codec import Codec, Fields, Record, Refusal, canonical, digest_key, require, timestamp
 from .graph import Graph, Publication
 from .graph import Proposal as Proposal
-from .ledger import Authority, Database, Prefix, append, one, prefix
+from .ledger import DB, Authority, Database, Prefix, append, one, prefix
 from .ledger import Binding as Binding
 from .objects import Hook, Objects, sync_dir
 
@@ -150,14 +152,19 @@ class Store:
             reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0])
             append(db, entry)
 
-    def publish(self, actor: str, token: bytes, request: Proposal) -> str:
-        self._allow(actor, "publish", request.commit)
+    @contextmanager
+    def _record_refusal(self, actor: str, key: str) -> Iterator[None]:
         with self.objects.pin():
             try:
-                self._commit(actor, token, request)
+                yield
             except Refusal as exc:
-                self._refusal(actor, request.commit, str(exc))
+                self._refusal(actor, key, str(exc))
                 raise
+
+    def publish(self, actor: str, token: bytes, request: Proposal) -> str:
+        self._allow(actor, "publish", request.commit)
+        with self._record_refusal(actor, request.commit):
+            self._commit(actor, token, request)
         self.project()
         return request.commit
 
@@ -179,8 +186,12 @@ class Store:
         retry = False
 
         def final_check() -> None:
-            graph.recheck()
             self._allow(actor, "publish", checked.key)
+            if retry:
+                self._allow(actor, "replay", checked.key)
+            # The SQL state was already advanced by this transaction. Repeat
+            # all external guard and key decisions while still holding the lock.
+            reduce.guards(db, checked, actor, self._now(), self.authority, token, retry=True)
             if not retry:
                 require(self._now() < checked.attempt["lease_expires_at"], "STALE_LEASE")
             for approval in checked.approvals:
@@ -209,18 +220,15 @@ class Store:
         signed = self.codec.decode(receipt)
         key = self.codec.decode(public_key)
         self._allow(actor, "anchor", signed.digest)
-        require(signed.name == "WitnessReceipt", "WRONG_DOMAIN")
-        self.codec.verify_signature(signed, key)
-        with self.objects.pin(), self._db.connect() as db:
+        with self._record_refusal(actor, signed.digest), self._db.connect() as db:
+            require(signed.name == "WitnessReceipt", "WRONG_DOMAIN")
+            self.codec.verify_signature(signed, key)
             row = db.execute(
                 "SELECT intent,receipt FROM outbox WHERE request=?",
                 (signed.payload["append_digest"],),
             ).fetchone()
             require(row is not None, "PREFIX_DIVERGENCE")
-            if row["receipt"] is None:
-                self._record(actor, "anchor", event_id, signed, row["intent"], (key.raw,))
-            else:
-                require(row["receipt"] == signed.digest, "PREFIX_DIVERGENCE")
+            self._record(actor, "anchor", event_id, signed, row["intent"], (key.raw,))
         self.project()
 
     def observe(
@@ -230,7 +238,7 @@ class Store:
         item = self.codec.decode(exposure)
         require(item.name == "Exposure", "WRONG_DOMAIN")
         self._allow(actor, "exposure", item.digest)
-        with self.objects.pin():
+        with self._record_refusal(actor, item.digest):
             self._record(actor, "exposure", event_id, item, item.payload["id"], records)
         self.project()
 
@@ -243,6 +251,32 @@ class Store:
         entity: str,
         supplied: tuple[bytes, ...],
     ) -> None:
+        def current() -> None:
+            self._allow(actor, action, item.digest)
+            if action == "anchor":
+                require(
+                    self.authority.accepts("witness", item.payload["public_key_id"], actor) is True,
+                    "REVOKED",
+                )
+
+        self.codec.validate("I", event_id)
+        current()
+        if action == "exposure":
+            require(item.payload["status"] == "potential", "INVALID_TRANSITION")
+
+        def replay(db: DB) -> bool:
+            prior = db.execute(
+                "SELECT * FROM recordings WHERE id=? OR subject=?", (event_id, item.digest)
+            ).fetchone()
+            if not prior:
+                return False
+            require(tuple(prior) == (event_id, actor, action, item.digest), "KEY_CONFLICT")
+            return True
+
+        with self._db.connect() as db:
+            if replay(db):
+                current()
+                return
         before = self.prefix()
         now = self._now()
         body, command, event = history.make_event(
@@ -271,13 +305,15 @@ class Store:
                 lambda k: history.lookup(db, k),
             )
         self._db.hook("verified_" + action)
-        with self._db.write(action) as writer:
-            self._allow(actor, action, item.digest)
-            if action == "anchor":
-                require(
-                    self.authority.accepts("witness", item.payload["public_key_id"], actor) is True,
-                    "REVOKED",
-                )
+
+        def final_check() -> None:
+            current()
+            graph.recheck()
+
+        with self._db.write(action, final_check) as writer:
+            current()
+            if replay(writer):
+                return
             require(before == prefix(writer, self._db.initial), "STALE_REVISION")
             graph.recheck()
             entry = dict(actor=actor, action=action, data=data, time=now)

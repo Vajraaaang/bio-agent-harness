@@ -162,7 +162,12 @@ def test_raced_writers_and_changed_payload(tmp_path: Path, signed: Pipeline) -> 
 
     store = ready(tmp_path / "domain", signed, policy, hook)
     p = deepcopy(signed)
-    rewrite(p, "Publication", "committed_at", STAMP.replace(".000000", ".100000"))
+    for name, field in (
+        ("Publication", "committed_at"),
+        ("Receipt", "recorded_at"),
+        ("Event", "created_at"),
+    ):
+        rewrite(p, name, field, STAMP.replace(".000000", ".100000"))
 
     def send(candidate: Pipeline) -> str:
         try:
