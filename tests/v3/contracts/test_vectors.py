@@ -363,3 +363,73 @@ def test_visible_plan_is_assignment_blind(gold: Record) -> None:
         changed["design"]["envelope"]["payload"][field] = selected
         with pytest.raises(ValueError, match="blind"):
             codec.verify_blind_path(changed)
+
+
+@pytest.mark.parametrize(
+    ("origin", "view", "changes"),
+    [
+        ("study_open", "overview", []),
+        ("study_state", "design", ["a" * 64]),
+        ("study_state", "design", []),
+    ],
+)
+def test_study_watermark(origin: str, view: str, changes: list[str]) -> None:
+    from .make_vectors import Corpus, stub, uid
+    from .schema import example, validate, validate_envelope
+
+    c = Corpus()
+    request = dict(study_id=uid(52), branch_id=uid(50), view=view, cursor=None)
+    query = c.add("cursor_query", "StudyStateRequest", request)
+    scope = c.add(
+        "cursor_scope",
+        "QueryScope",
+        dict(study_id=uid(52), branch_id=uid(50), verb="study_state", query=query),
+    )
+    body = c.add(
+        "cursor_body",
+        "CursorBody",
+        dict(
+            principal_id=uid(20),
+            revision=9,
+            scope=scope,
+            filter=stub("fixed filter"),
+            order="ascending",
+            tie_key="9",
+            event_prefix=stub("prefix"),
+            expires_at="2031-01-01T00:00:00.000000Z",
+        ),
+    )
+    grant = c.sign(
+        "cursor_grant", "Attestation", dict(actor_id=uid(90), purpose="cursor", subject=body)
+    )
+    cursor = c.add("cursor", "Cursor", dict(body=body, signature=grant))
+    projection = example("StudyProjection") | dict(
+        study_id=uid(52), branch_id=uid(50), revision=9, cursor=cursor, changes=changes
+    )
+    for record in c.records.values():
+        validate_envelope(record["envelope"])
+    validate("StudyProjection", projection)
+    with pytest.raises(ValueError):
+        validate("StudyProjection", projection | {"cursor": None})
+    follow = request | {"cursor": cursor}
+    validate("StudyStateRequest", follow)
+    codec.verify_study_cursor(c.records, projection, follow, origin, view, uid(20))
+    for field, other in (
+        ("study_id", uid(55)),
+        ("branch_id", uid(51)),
+        ("view", "claims"),
+        ("cursor", None),
+    ):
+        with pytest.raises(ValueError, match="cursor"):
+            codec.verify_study_cursor(
+                c.records, projection, follow | {field: other}, origin, view, uid(20)
+            )
+    with pytest.raises(ValueError, match="cursor"):
+        codec.verify_study_cursor(
+            c.records, projection | {"revision": 10}, follow, origin, view, uid(20)
+        )
+    with pytest.raises(ValueError, match="cursor"):
+        codec.verify_study_cursor(c.records, projection, follow, origin, view, uid(21))
+    if view != "overview":
+        with pytest.raises(ValueError, match="cursor"):
+            codec.verify_study_cursor(c.records, projection, follow, "study_open", view, uid(20))

@@ -150,3 +150,68 @@ def test_rehashed_use_proof(swap: str) -> None:
     inv["eligibility_proof"] = p.add("EligibilityProof", **proof)
     with pytest.raises(ValueError, match="INPUT_MISMATCH"):
         check_invocation(p, inv)
+
+
+@pytest.mark.parametrize(
+    ("kind", "field", "value"),
+    [
+        ("Task", "state", "CANCELLED"),
+        ("Task", "state", "FAILED"),
+        ("Task", "id", uid(912)),
+        ("Task", "revision", 2),
+        ("Task", "step_id", uid(11)),
+        ("Task", "attempt_id", uid(902)),
+        ("Task", "generation", 2),
+        ("Attempt", "task_generation", 2),
+        ("Attempt", "task_revision", 2),
+        ("ReceiptBody", "task_id", uid(921)),
+        ("ReceiptBody", "revision", 3),
+        ("Event", "entity_id", uid(913)),
+        ("Event", "entity_revision", 2),
+        ("Receipt", "actor_id", uid(94)),
+        ("Command", "scope_id", uid(943)),
+        ("DagNode", "objects", "input"),
+        ("Task", "plan", "other_plan"),
+        ("Task", "workflow", "other_workflow"),
+    ],
+)
+def test_rehashed_publication(kind: str, field: str, value: str | int) -> None:
+    from .pipeline import check_commit
+
+    p = Pipeline(CASES["steps"])
+    p.sign()
+    inv = p.resolve(0)
+    p.publish(inv, 0)
+    commit, append = p.anchor_fixture(inv)
+    check_graph(p.wires, p.raw)
+    check_commit(p, commit, append)
+    changes: Record = {
+        "input": inv["resolved_input_objects"],
+        "other_plan": p.add("FrozenPlan", **(p.body(p.plan) | {"revision": 2})),
+        "other_workflow": p.add(
+            "WorkflowTemplate", **(p.body(p.body(p.plan)["workflow"]) | {"revision": 2})
+        ),
+    }
+    # Rebuild in construction order, replacing every inbound edge including nested rows.
+    rewritten: dict[str, str] = {}
+    records: dict[str, Record] = {}
+    for key, wire in list(p.wires.items()):
+        name = wire["schema_version"].split(":")[-2]
+        payload = wire["payload"]
+        if name == kind:
+            payload = payload | {field: changes.get(str(value), value)}
+        raw = json.dumps(payload)
+        for old, new in rewritten.items():
+            raw = raw.replace(old, new)
+        replacement = p.add(name, **json.loads(raw))
+        if replacement != key:
+            rewritten[key] = replacement
+        records[name] = p.body(replacement)
+    for key in rewritten:
+        del p.wires[key]
+    assert {commit["event"], append["event_history_digest"]} <= rewritten.keys()
+    if kind == "Task":
+        assert len(rewritten) == 6
+    check_graph(p.wires, p.raw)
+    with pytest.raises(ValueError, match="^INVALID_RESULT$"):
+        check_commit(p, records["AtomicCommit"], records["WitnessAppend"])

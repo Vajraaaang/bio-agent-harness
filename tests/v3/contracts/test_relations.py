@@ -219,6 +219,7 @@ def test_qualification_bound_binding() -> None:
         validate("BoundSpec", spec)
     ids = [digest("BoundSpec", envelope("BoundSpec", s)) for s in specs]
     protocol = example("SimulationProtocol") | dict(
+        trials_per_stratum=10000,
         strata=[s["stratum"] for s in specs],
         alternatives=[HEX],
         endpoints=["power"],
@@ -243,6 +244,11 @@ def test_qualification_bound_binding() -> None:
     for row in rows:
         validate("Bound", row)
     check_bound_plan(protocol, specs, rows)
+    for denominator in (0, 9999, 10001):
+        with pytest.raises(ValueError, match="UNQUALIFIED_METHODOLOGY"):
+            check_bound_plan(protocol, specs, [rows[0], rows[1] | {"denominator": denominator}])
+    with pytest.raises(ValueError, match="UNQUALIFIED_METHODOLOGY"):
+        check_bound_plan(protocol | {"trials_per_stratum": 1}, specs, rows)
     for invalid in (rows[:1], rows[:1] * 2, rows[::-1], [rows[0] | {"target": 0.5}, rows[1]]):
         with pytest.raises(ValueError, match="UNQUALIFIED_METHODOLOGY"):
             check_bound_plan(protocol, specs, invalid)
