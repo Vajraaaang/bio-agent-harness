@@ -216,9 +216,7 @@ def test_real_scrna_grader_refuses_stage_prefixed_donors(
     assert not missing.passed and "NOT_EVALUATED" in missing.detail
 
 
-def test_runner_surfaces_skipped_and_verified_real_cohorts(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
+def stub_software_cases(monkeypatch: pytest.MonkeyPatch) -> None:
     def _ok_case(case_id: str, category: Any) -> EvalCaseResult:
         return EvalCaseResult(case_id=case_id, category=category, passed=True, detail="stub")
 
@@ -257,15 +255,31 @@ def test_runner_surfaces_skipped_and_verified_real_cohorts(
         "grade_mcp_stdio_governance_e2e",
         lambda _p: _ok_case("mcp_stdio_governance_e2e", "mcp_stdio_governance"),
     )
+
+
+def test_runner_surfaces_skipped_and_verified_real_cohorts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    stub_software_cases(monkeypatch)
     monkeypatch.setattr(
         eval_runner,
         "grade_real_public_bulk_seqc",
-        lambda _d, _b: _ok_case("real_public_seqc_bulk_ercc", "real_bulk_rnaseq"),
+        lambda _d, _b: EvalCaseResult(
+            case_id="real_public_seqc_bulk_ercc",
+            category="real_bulk_rnaseq",
+            passed=True,
+            detail="stub",
+        ),
     )
     monkeypatch.setattr(
         eval_runner,
         "grade_real_public_scrna_e09_e10",
-        lambda _d, _w, _b: _ok_case("real_public_scrna_e09_e10", "real_scrna_seq"),
+        lambda _d, _w, _b: EvalCaseResult(
+            case_id="real_public_scrna_e09_e10",
+            category="real_scrna_seq",
+            passed=True,
+            detail="stub",
+        ),
     )
 
     empty_root = tmp_path / "empty_repo"
@@ -506,3 +520,87 @@ def test_motor_duplicate_coordinates_before_conversion(
     for reader in (read_description, eval_graders.describe_motor):
         with pytest.raises(ValueError, match="DUPLICATE"):
             reader(tmp_path / STAGES[0][1], STAGES[0][0])
+
+
+@pytest.mark.parametrize("layout", ["dense", "csr", "csc"])
+@pytest.mark.parametrize("reference", [True, False])
+def test_motor_actual_value_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, reference: bool
+) -> None:
+    from evals.reference.motor import LABEL, Description, read_description
+
+    n = 1025
+    values = np.ones((n, 2), dtype=np.uint8)
+    counts = {"dense": values, "csr": sp.csr_matrix(values), "csc": sp.csc_matrix(values)}[layout]
+    path = tmp_path / "blocks.h5ad"
+    ad.AnnData(
+        X=values,
+        obs=pd.DataFrame(
+            {"celltypes": [LABEL if i % 2 == 0 else "other" for i in range(n)]},
+            index=[str(i) for i in range(n)],
+        ),
+        var=pd.DataFrame(index=["Gap43", "Ina"]),
+        layers={"counts": counts},
+    ).write_h5ad(path)
+    reads = []
+    original = h5py.Dataset.__getitem__
+
+    def track(dataset: h5py.Dataset, key: Any, *args: Any, **kwargs: Any) -> Any:
+        result = original(dataset, key, *args, **kwargs)
+        if dataset.name in ("/layers/counts", "/layers/counts/data"):
+            reads.append(np.size(result))
+        return result
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", track)
+    reader = read_description if reference else eval_graders.describe_motor
+    assert reader(path, "E9.5") == Description("E9.5", 513, (("Gap43", 513), ("Ina", 513)))
+    assert sum(reads) == 2050 and max(reads) <= 1024, reads
+
+
+@pytest.mark.parametrize("axis", ["obs/celltypes", "obs/_index", "var/_index"])
+@pytest.mark.parametrize(
+    "kind", ["nullable", "rank", "numeric", "blank", "short", "valid_nullable"]
+)
+def test_motor_metadata_scorecard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, axis: str, kind: str
+) -> None:
+    from evals.reference.motor import LABEL, STAGES, read_description
+
+    stub_software_cases(monkeypatch)
+    inputs = tmp_path / "results/public-inputs"
+    inputs.mkdir(parents=True)
+    x = np.array([[1, 0], [0, 1]])
+    for _, name in STAGES:
+        ad.AnnData(
+            X=x,
+            obs=pd.DataFrame({"celltypes": [LABEL, "other"]}, index=["a", "b"]),
+            var=pd.DataFrame(index=["Gap43", "Ina"]),
+            layers={"counts": x},
+        ).write_h5ad(inputs / name)
+    path = inputs / STAGES[0][1]
+    with h5py.File(path, "r+") as f, ad.settings.override(allow_write_nullable_strings=True):
+        labels = f[axis].asstr()[:]
+        del f[axis]
+        bad = {
+            "nullable": pd.array([labels[0], pd.NA], dtype="string"),
+            "valid_nullable": pd.array(labels, dtype="string"),
+            "rank": labels[:, None],
+            "numeric": np.arange(2),
+            "blank": np.array([labels[0], " "], dtype=object),
+            "short": labels[:1],
+        }[kind]
+        group, key = axis.split("/")
+        ad.io.write_elem(f[group], key, bad)
+    valid = kind == "valid_nullable"
+    result = eval_graders.grade_real_public_scrna_e09_e10(inputs, tmp_path / "unused")
+    score = run_eval_suite(repo_root=tmp_path)
+    assert score.cases[-1] == result and result.passed is valid and score.passed is valid
+    assert score.total_cases == 8 and not score.real_cohorts_verified
+    assert SuiteScorecard.model_validate_json(score.model_dump_json()) == score
+    for reader in (read_description, eval_graders.describe_motor):
+        if valid:
+            assert reader(path, "E9.5").detected == (("Gap43", 1), ("Ina", 0))
+        else:
+            assert "NOT_EVALUATED" in result.detail
+            with pytest.raises(ValueError):
+                reader(path, "E9.5")
