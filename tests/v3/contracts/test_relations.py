@@ -244,6 +244,9 @@ def test_qualification_bound_binding() -> None:
     for row in rows:
         validate("Bound", row)
     check_bound_plan(protocol, specs, rows)
+    missing = {k: v for k, v in rows[0].items() if k != "denominator"}
+    with pytest.raises(ValueError, match="UNQUALIFIED_METHODOLOGY"):
+        check_bound_plan(protocol, specs, [missing, rows[1]])
     for denominator in (0, 9999, 10001):
         with pytest.raises(ValueError, match="UNQUALIFIED_METHODOLOGY"):
             check_bound_plan(protocol, specs, [rows[0], rows[1] | {"denominator": denominator}])

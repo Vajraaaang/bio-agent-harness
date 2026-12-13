@@ -122,7 +122,9 @@ def check_bound_plan(protocol: Record, specs: list[Record], rows: list[Record]) 
         raise ValueError("UNQUALIFIED_METHODOLOGY")
     for spec, identity, row in zip(specs, ids, rows, strict=True):
         if (
-            row["spec"] != identity
+            row.get("denominator") != protocol["trials_per_stratum"]
+            or not 0 <= row["numerator"] <= row["denominator"]
+            or row["spec"] != identity
             or spec["stratum"] not in protocol["strata"]
             or spec["metric"] not in protocol["endpoints"]
             or (
