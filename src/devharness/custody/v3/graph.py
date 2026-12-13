@@ -2,11 +2,30 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from graphlib import CycleError, TopologicalSorter
 from hashlib import sha256
 
 from .codec import UNSIGNED, Codec, Fields, Record, Refusal, digest_key, require
 from .objects import Identity, Objects, tree_names
+
+# Facts that assert something has occurred. Expiry, retry deadlines and
+# disclosure windows describe future limits, not acquisition of evidence.
+OCCURRENCES = {
+    "Study": ("created_at",),
+    "Event": ("created_at",),
+    "Attempt": ("started_at", "ended_at"),
+    "Exposure": ("created_at",),
+    "Seal": ("issued_at",),
+    "SourceRecord": ("recorded_at",),
+    "Session": ("started_at",),
+    "PartitionManifest": ("frozen_at",),
+    "Preregistration": ("signed_at",),
+    "Lease": ("heartbeat",),
+    "Coordinator": ("acquired_at",),
+    "Publication": ("committed_at",),
+    "Receipt": ("recorded_at",),
+}
 
 MAX_RECORDS = 4096
 MAX_METADATA = 16 << 20
@@ -42,6 +61,7 @@ class Graph:
         self.files: dict[str, Identity] = {}
         batch = {rec.digest: rec for rec in map(codec.decode, supplied)}
         self.edges: dict[str, set[str]] = {}
+        self.available: dict[str, str] = {}
         edges = self.edges
         queue: list[tuple[str, tuple[str, ...]]] = [
             (digest_key(key), (name,)) for key, name in roots.items()
@@ -83,9 +103,26 @@ class Graph:
                     self._file(link.key, link.length)
         try:
             for digest in TopologicalSorter(edges).static_order():
-                self._check(self.records[digest])
+                record = self.records[digest]
+                self._check(record)
+                self._availability(record)
         except CycleError as exc:
             raise Refusal("CYCLE") from exc
+
+    def _availability(self, record: Record) -> None:
+        # Children precede parents. The same record used by two stages must
+        # satisfy both deadlines, irrespective of which path visited it first.
+        key = record.digest
+        if self._boundary(record):
+            # SQL resolves the actual selected prefix. A chronological
+            # predecessor does not make all earlier events execution inputs.
+            self.available[key] = ""
+            return
+        fields = record.payload
+        own = max((fields[name] or "" for name in OCCURRENCES.get(record.name, ())), default="")
+        self.available[key] = max(
+            own, max((self.available[k] for k in self.edges[key]), default="")
+        )
 
     def _boundary(self, record: Record) -> bool:
         if record.digest in self._protected or record.name not in (
@@ -212,6 +249,33 @@ class Publication:
         self._inputs()
         self._outputs()
         self._lineage()
+        self._deadlines()
+
+    def _deadlines(self) -> None:
+        start = self.attempt["started_at"]
+        # Invocation covers the signed plan, requirements, checkpoint, resolved
+        # inputs, approvals and eligibility proof. Output-only evidence can arrive later.
+        require(self.graph.available[self.pub["invocation"]] <= start, "PREFIX_DIVERGENCE")
+        require(
+            self.graph.available[self.commit["publication"]] <= self.pub["committed_at"],
+            "PREFIX_DIVERGENCE",
+        )
+        require(
+            self.graph.available[self.commit["receipt"]] <= self.receipt["recorded_at"],
+            "PREFIX_DIVERGENCE",
+        )
+        policy = self.graph.body(self.plan["approval_policy"], "ApprovalPolicy")
+        for approval in self.approvals:
+            # The signature carries expiry, no issuance time. Bound the remaining
+            # interval using the signed maximum lifetime without inventing a timestamp.
+            remaining = datetime.fromisoformat(approval["expires_at"]) - datetime.fromisoformat(
+                start
+            )
+            micros = (
+                remaining.days * 86400 + remaining.seconds
+            ) * 1_000_000 + remaining.microseconds
+            require(micros > 0, "EXPIRED")
+            require(micros <= policy["valid_seconds"] * 1_000_000, "SCOPE_CHANGED")
 
     def _history(self) -> None:
         c, e, r, m = self.commit, self.event, self.receipt, self.command
@@ -336,6 +400,7 @@ class Publication:
         evaluation = g.records[cut["eligibility_evaluation"]]
         body = evaluation.payload
         self.cut_sequence: int | None = None
+        self.cut_expiry: str | None = None
         self.cut_authority: tuple[str, str, str, str] | None = None
         self.sources: set[str] = set()
         self.producers: dict[str, str] = {}
@@ -363,7 +428,8 @@ class Publication:
         for request, key in zip(requests, body["decisions"], strict=True):
             decision = g.body(key, "EligibilityDecision")
             require(decision["evaluated_at_sequence"] > 0, "PREFIX_DIVERGENCE")
-            auth, plan, _ = self._authorization(request, decision, versions)
+            auth, plan, historical = self._authorization(request, decision, versions)
+            self.cut_expiry = min(a["expires_at"] for a in historical)
             authority = (
                 plan,
                 request["principal"],
@@ -640,6 +706,8 @@ class Publication:
         # deeper producer separately. Shared ancestors are visited only once.
         ancestors, self.dependencies, self.use_exposures, _ = self._ancestors(inputs | outputs)
         _, _, _, self.input_sources = self._ancestors(inputs)
+        _, _, plan_exposures, _ = self._ancestors({self.pub["invocation"]})
+        self.use_exposures.update(plan_exposures)
         immediate = {key for output in outputs for key in self.graph.edges[output]}
         self.direct, self.direct_publications, _, _ = self._ancestors(immediate, direct=True)
         require(not self.direct.intersection(outputs), "INPUT_MISMATCH")

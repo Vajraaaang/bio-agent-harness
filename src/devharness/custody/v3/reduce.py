@@ -404,6 +404,11 @@ def _checkpoint(db: DB, p: Publication, initial: Prefix) -> None:
         plan, principal, witness, authorization = p.cut_authority
         _witness(db, initial, witness, sequence)
         require(
+            p.cut_expiry is not None
+            and one(db, "SELECT journaled FROM events WHERE seq=?", sequence)[0] < p.cut_expiry,
+            "EXPIRED",
+        )
+        require(
             db.execute(
                 """SELECT 1 FROM branch_uses
             WHERE branch=? AND plan=? AND principal=? AND authorization=? AND seq<=?""",
@@ -573,6 +578,11 @@ def publish(
         final_time = entry["data"]["journaled_at"]
         require(final_time < p.attempt["lease_expires_at"], "STALE_LEASE")
         require(all(final_time < a["expires_at"] for a in p.approvals), "EXPIRED")
+    require(
+        p.graph.available[p.commit["event"]] <= p.event["created_at"]
+        and max(p.graph.available[p.key], p.graph.available[p.append_key]) <= entry["time"],
+        "PREFIX_DIVERGENCE",
+    )
     _chain(db, p, current, initial)
     persist(db, p.graph)
     db.executemany("INSERT INTO guard_proofs VALUES(?,?,?,?,?,?)", proofs.rows)

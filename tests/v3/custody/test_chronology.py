@@ -136,6 +136,11 @@ def test_supplemental_source(tmp_path: Path, at_anchor: bool, case: str) -> None
     policy = Policy()
     s = ready(root, p, policy)
     prior = s.prefix()
+    if at_anchor and case == "future":
+        # An event cannot carry a future source even as a prospective anchor
+        # reference. The stricter event boundary now rejects it before anchoring.
+        reject(s, p, policy, TOKEN, "PREFIX_DIVERGENCE")
+        return
     if not at_anchor and case != "independent":
         reject(s, p, policy, TOKEN, "VERIFICATION_REQUIRED")
         return

@@ -195,3 +195,24 @@ def test_execution_cut(tmp_path: Path, case: str, valid: bool) -> None:
         assert Store.open(root, CODEC, policy, retained=cut).prefix().sequence == 2
     else:
         reject(s, p, policy, TOKEN, "PREFIX_DIVERGENCE")
+
+
+@pytest.mark.parametrize("seconds", [31536000, 31535999])
+def test_approval_window(tmp_path: Path, seconds: int) -> None:
+    class Window(Pipeline):
+        def add(self, kind_name: str, **fields: Any) -> str:
+            if kind_name == "ApprovalPolicy":
+                fields["valid_seconds"] = seconds
+            return super().add(kind_name, **fields)
+
+    p = Window(STEPS)
+    finish(p)
+    policy = Double()
+    root = tmp_path / "authority"
+    store = ready(root, p, policy)
+    prior = store.prefix()
+    if seconds == 31536000:
+        store.publish(ACTOR, TOKEN, proposal(p))
+        assert Store.open(root, CODEC, policy, retained=prior).prefix().sequence == 1
+    else:
+        reject(store, p, policy, TOKEN, "SCOPE_CHANGED")

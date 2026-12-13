@@ -175,6 +175,7 @@ def transition(
         require(subject.name == "Exposure", "WRONG_DOMAIN")
         require(body["status"] == "potential", "INVALID_TRANSITION")
         require(body["created_at"] <= entry["time"], "INVALID_RESULT")
+        require(g.available[data["subject"]] <= body["created_at"], "PREFIX_DIVERGENCE")
         identifier = body["id"]
         seq = one(db, "SELECT coalesce(max(seq),0)+1 FROM exposures")[0]
         require(
