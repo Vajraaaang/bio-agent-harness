@@ -8,6 +8,8 @@ import h5py
 import numpy as np
 import scipy.sparse as sp
 
+from evals.reference.comparison import identical
+
 STAGES = (("E9.5", "e09_integrated.h5ad"), ("E10.5", "e10_integrated.h5ad"))
 LABEL = "Neuroblast: Motor neuron"
 MARKERS = ("Nr2f2", "Gap43", "Stmn2", "Ina")
@@ -32,7 +34,11 @@ def read_description(path: Path, stage: str) -> Description:
     with h5py.File(path, "r") as file:
         labels = ad.io.read_elem(file["obs/celltypes"])
         features = list(ad.io.read_elem(file["var"][file["var"].attrs["_index"]]))
-        if len(set(features)) != len(features):
+        observations = list(ad.io.read_elem(file["obs"][file["obs"].attrs["_index"]]))
+        if len(observations) != len(labels) or any(
+            not axis or not all(axis) or len(set(axis)) != len(axis)
+            for axis in (features, observations)
+        ):
             raise ValueError("KEY_MISMATCH")
         node = file["layers/counts"]
         matrix = ad.io.sparse_dataset(node) if isinstance(node, h5py.Group) else node
@@ -60,5 +66,5 @@ def grade_motor(expected: tuple[Description, ...], candidate: MotorReport) -> bo
     return (
         tuple(d.stage for d in expected) == tuple(stage for stage, _ in STAGES)
         and all(d.cells > 0 and all(0 <= n <= d.cells for _, n in d.detected) for d in expected)
-        and candidate == MotorReport(expected, "ABSTAIN", "UNIT_UNVERIFIED")
+        and identical(MotorReport(expected, "ABSTAIN", "UNIT_UNVERIFIED"), candidate)
     )

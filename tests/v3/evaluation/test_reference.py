@@ -281,3 +281,9 @@ def test_t00_public_roster_replay_and_partial_null_counterexample() -> None:
         enumerate_null(law, shifted, replace(RAW, normalization="total"), b"\x02")
     with pytest.raises(ValueError):
         enumerate_null(replace(law, pairs=(law.pairs[1], *law.pairs[1:])), counts, RAW, b"\x02")
+
+
+def test_independent_specimens_are_not_technical_aliquots() -> None:
+    repeated = (replace(LIBRARIES[0], specimen="new"), *LIBRARIES[1:])
+    with pytest.raises(ValueError, match="UNIT_UNVERIFIED"):
+        aggregate(COUNTS, CELLS, repeated)

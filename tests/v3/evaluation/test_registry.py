@@ -52,3 +52,11 @@ def test_registry_matches_t00_and_legacy_scorecard_stays_readable() -> None:
         clinical_release_allowed=False,
     )
     assert json.loads(EvalScorecard.model_validate_json(json.dumps(old)).model_dump_json()) == old
+
+
+def test_marker_counts_require_integers() -> None:
+    expected = (Description("E9.5", 1, (("Gap43", 1),)), Description("E10.5", 1, (("Gap43", 0),)))
+    false_counts = replace(expected[0], cells=True, detected=(("Gap43", True),))
+    assert not grade_motor(
+        expected, MotorReport((false_counts, expected[1]), "ABSTAIN", "UNIT_UNVERIFIED")
+    )

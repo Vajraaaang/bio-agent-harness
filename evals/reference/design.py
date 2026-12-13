@@ -115,6 +115,8 @@ def aggregate(
         groups[lib.unit, lib.arm, lib.time, cell.population].append(i)
     result: dict[Group, Sum] = {}
     for group, indices in groups.items():
+        if len({roster[ordered[i].library].specimen for i in indices}) != 1:
+            raise ValueError("UNIT_UNVERIFIED")
         batches = {roster[ordered[i].library].batch for i in indices}
         if len(batches) != 1:
             raise ValueError("DESIGN_MISMATCH")

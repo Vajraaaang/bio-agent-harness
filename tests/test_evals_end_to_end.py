@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -9,11 +10,12 @@ from typing import Any
 import anndata as ad
 import evals.graders as eval_graders
 import evals.runner as eval_runner
+import h5py
 import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
-from evals.bounds import EvalBounds, EvalCaseResult
+from evals.bounds import EvalBounds, EvalCaseResult, SuiteScorecard
 from evals.cohorts import (
     write_rounded_transformed_as_counts_h5ad,
     write_transformed_as_counts_h5ad,
@@ -204,6 +206,11 @@ def test_real_scrna_grader_refuses_stage_prefixed_donors(
     assert "UNIT_UNVERIFIED" in case.detail and "ABSTAIN" in case.detail
     assert "E9.5" in case.detail and "E10.5" in case.detail and "Nr2f2" in case.detail
     assert not work.exists()
+    with h5py.File(inputs_dir / "e10_integrated.h5ad", "r+") as f:
+        names = f["obs/_index"]
+        names[1] = names[0]
+    duplicate = eval_graders.grade_real_public_scrna_e09_e10(inputs_dir, work)
+    assert not duplicate.passed
     (inputs_dir / "e10_integrated.h5ad").unlink()
     missing = eval_graders.grade_real_public_scrna_e09_e10(inputs_dir, work)
     assert not missing.passed and "NOT_EVALUATED" in missing.detail
@@ -268,6 +275,33 @@ def test_runner_surfaces_skipped_and_verified_real_cohorts(
     assert sc_skipped.real_cohorts_evaluated == ()
     assert sc_skipped.skipped_real_cohorts == ("real_bulk_seqc", "real_scrna_e09_e10")
     assert sc_skipped.real_cohorts_verified is False
+    assert SuiteScorecard.model_validate_json(sc_skipped.model_dump_json()) == sc_skipped
+    payload = json.loads(sc_skipped.model_dump_json())
+    mutations: tuple[dict[str, object], ...] = (
+        {"release_gates": []},
+        {"benchmarks": []},
+        {"real_cohorts_verified": True},
+        {"release_gates": payload["release_gates"][:1] * 9},
+        {"benchmarks": payload["benchmarks"][:1] * 9},
+        {"passed_cases": 0},
+        {"total_cases": 0},
+        {"cases": []},
+        {"passed": False},
+        {"cases": payload["cases"][:1] * 7},
+        {"skipped_real_cohorts": []},
+        {"real_cohorts_evaluated": ["real_bulk_seqc"]},
+        {
+            "total_cases": 0,
+            "passed_cases": 0,
+            "cases": [],
+            "real_cohorts_verified": True,
+            "benchmarks": [],
+            "release_gates": [],
+        },
+    )
+    for invalid in mutations:
+        with pytest.raises(ValueError):
+            SuiteScorecard.model_validate_json(json.dumps(payload | invalid))
     assert len(sc_skipped.benchmarks) == 9
     assert all(b.status == "NOT_EVALUATED" for b in sc_skipped.benchmarks)
 

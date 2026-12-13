@@ -264,3 +264,11 @@ def test_multiple_slots_share_one_program_event_and_failures_remain_visible() ->
     blind = replace(report.strata[0], exclusions=False)
     with pytest.raises(ValueError):
         verify_report(m, data, replace(report, strata=(blind, report.strata[1])))
+
+
+def test_powered_studies_without_null_challenges_cannot_clear_screen() -> None:
+    all_signal = Scenario("all-signal", (A, B, C), sentinel=C, truth=F(2))
+    m = synthetic_plan("development", FAMILY, (all_signal,), (SLOT,), 10_000)
+    report = reconcile(m, tuple(observe(s, false=True, hit=True) for s in m.studies))
+    assert all(b.passes for b in report.strata[0].bounds)
+    assert not report.meets_targets

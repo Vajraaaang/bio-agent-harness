@@ -69,6 +69,8 @@ class Indicators:
 @dataclass(frozen=True)
 class Stratum:
     key: str
+    nulls: int
+    alternatives: int
     trials: int
     no_calls: int
     failures: int
@@ -101,7 +103,11 @@ class Report:
         """Arithmetic screen only. No gate status or claim may be derived here."""
         bounds = [b for group in self.strata for b in group.bounds]
         return (
-            any(b.metric == "power" for b in bounds)
+            any(g.nulls and not g.alternatives for g in self.strata)
+            and any(
+                g.nulls and g.alternatives and any(b.metric == "power" for b in g.bounds)
+                for g in self.strata
+            )
             and all(group.trials >= 10_000 and group.missing_fits == 0 for group in self.strata)
             and all(b.passes for b in bounds)
         )
@@ -181,6 +187,8 @@ def _summarize(m: Manifest, sc: Scenario, rows: list[Indicators]) -> Stratum:
     )
     return Stratum(
         sc.key,
+        len(m.family.hypotheses()) - len(sc.nonnull),
+        len(sc.nonnull),
         n,
         sum(r.no_call for r in rows),
         failures,
