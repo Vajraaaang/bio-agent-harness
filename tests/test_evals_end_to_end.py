@@ -807,3 +807,182 @@ def test_motor_case_cannot_downgrade_to_plain_v3_case(
     del payload["benchmarks"], payload["release_gates"]
     payload["schema_version"] = "devharness.evals/2"
     assert EvalScorecard.model_validate_json(json.dumps(payload)).passed
+
+
+def check_unavailable_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index: int) -> None:
+    from evals.reference.motor import STAGES, read_description
+
+    stub_software_cases(monkeypatch)
+    inputs = tmp_path / "results/public-inputs"
+    bad, name = STAGES[index]
+    good = STAGES[1 - index][0]
+    result = eval_graders.grade_real_public_scrna_e09_e10(inputs, tmp_path / "unused")
+    assert result.assessment == "NOT_EVALUATED" and not result.passed
+    assert result.stage_status[index] == "INVALID" and result.stage_status[1 - index] == "VERIFIED"
+    assert f"{bad} cells=" not in result.detail
+    assert f"{good} cells=1 positive={{'Gap43': 1}}" in result.detail
+    score = run_eval_suite(repo_root=tmp_path)
+    assert score.cases[-1] == result and score.real_cohorts_evaluated == ()
+    assert not score.passed and "real_scrna_e09_e10" in score.skipped_real_cohorts
+    assert SuiteScorecard.model_validate_json(score.model_dump_json()) == score
+    for reader in (read_description, eval_graders.describe_motor):
+        with pytest.raises(ValueError):
+            reader(inputs / name, bad)
+
+
+def storage_pair(tmp_path: Path, index: int, layout: str) -> Path:
+    from evals.reference.motor import STAGES
+
+    inputs = tmp_path / "results/public-inputs"
+    inputs.mkdir(parents=True)
+    for _, name in STAGES:
+        write_stage(inputs / name, layout)
+    return inputs / STAGES[index][1]
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("layout", ["csr", "csc", "dense"])
+@pytest.mark.parametrize("fill", [0, 7])
+@pytest.mark.parametrize("mode", ["virtual", "unallocated"])
+def test_motor_missing_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index: int, layout: str, fill: int, mode: str
+) -> None:
+    path = storage_pair(tmp_path, index, layout)
+    with h5py.File(path, "r+") as f:
+        key = "layers/counts" if layout == "dense" else "layers/counts/data"
+        shape = f[key].shape
+        del f[key]
+        if mode == "virtual":
+            v = h5py.VirtualLayout(shape=shape, dtype="i4")
+            v[...] = h5py.VirtualSource(".", "/missing", shape=shape)
+            f.create_virtual_dataset(key, v, fillvalue=fill)
+        else:
+            f.create_dataset(key, shape=shape, dtype="i4", fillvalue=fill)
+    check_unavailable_storage(tmp_path, monkeypatch, index)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "obs",
+        "obs/_index",
+        "obs/celltypes",
+        "var",
+        "var/_index",
+        "layers",
+        "layers/counts",
+        "layers/counts/indices",
+        "layers/counts/indptr",
+        "layers/counts/data",
+        "obs/celltypes/codes",
+        "obs/celltypes/categories",
+        "var/_index/mask",
+        "var/_index/values",
+    ],
+)
+@pytest.mark.parametrize("link", ["soft", "external"])
+def test_motor_reject_links_before_access(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, link: str
+) -> None:
+    from evals.reference.motor import LABEL
+
+    path = storage_pair(tmp_path, 0, "csr")
+    with h5py.File(path, "r+") as f, ad.settings.override(allow_write_nullable_strings=True):
+        if target.startswith("obs/celltypes/"):
+            del f["obs/celltypes"]
+            ad.io.write_elem(f["obs"], "celltypes", pd.Categorical([LABEL]))
+        if target.startswith("var/_index/"):
+            del f["var/_index"]
+            ad.io.write_elem(f["var"], "_index", pd.array(["Gap43"], dtype="string"))
+        f.move(target, "/other")
+        f[target] = (
+            h5py.SoftLink("/other")
+            if link == "soft"
+            else h5py.ExternalLink(str(tmp_path / "absent.h5"), "/other")
+        )
+    original = h5py.Group.__getitem__
+
+    def guarded(group: h5py.Group, key: Any) -> Any:
+        if isinstance(key, str):
+            name = (group.name.rstrip("/") + "/" + key).lstrip("/")
+            assert name != target and not name.startswith(target + "/"), "followed link"
+        return original(group, key)
+
+    monkeypatch.setattr(h5py.Group, "__getitem__", guarded)
+    check_unavailable_storage(tmp_path, monkeypatch, 0)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize(
+    "fault", ["empty", "chunk", "external", "codes", "indices", "indptr", "mask"]
+)
+def test_motor_incomplete_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index: int, fault: str
+) -> None:
+    from evals.reference.motor import LABEL
+
+    path = storage_pair(tmp_path, index, "csr" if fault in ("indices", "indptr") else "dense")
+    with h5py.File(path, "r+") as f, ad.settings.override(allow_write_nullable_strings=True):
+        if fault == "empty":
+            del f["var/_index"], f["layers/counts"]
+            ad.io.write_elem(f["var"], "_index", pd.Categorical([], categories=["Gap43"]))
+            f.create_dataset("layers/counts", shape=(1, 0), dtype="i4")
+        elif fault == "chunk":
+            del f["var/_index"], f["layers/counts"]
+            ad.io.write_elem(f["var"], "_index", np.array(["other", "Gap43"], dtype=object))
+            d = f.create_dataset(
+                "layers/counts", shape=(1, 2), chunks=(1, 1), dtype="i4", fillvalue=7
+            )
+            d[0, 0] = 1
+        elif fault == "external":
+            del f["layers/counts"]
+            f.create_dataset(
+                "layers/counts",
+                data=np.array([[1]], dtype="i4"),
+                external=[(str(tmp_path / "external.bin"), 0, 4)],
+            )
+        else:
+            if fault == "codes":
+                del f["obs/celltypes"]
+                ad.io.write_elem(f["obs"], "celltypes", pd.Categorical([LABEL]))
+                key = "obs/celltypes/codes"
+            elif fault == "mask":
+                del f["var/_index"]
+                ad.io.write_elem(f["var"], "_index", pd.array(["Gap43"], dtype="string"))
+                key = "var/_index/mask"
+            else:
+                key = "layers/counts/" + fault
+            shape = f[key].shape
+            del f[key]
+            if fault == "indptr":
+                ptr = f.create_dataset(key, shape=shape, chunks=(1,), dtype="i4")
+                ptr[1] = 1
+            else:
+                f.create_dataset(key, shape=shape, dtype="?" if fault == "mask" else "i4")
+    check_unavailable_storage(tmp_path, monkeypatch, index)
+
+
+@pytest.mark.parametrize("layout", ["csr", "csc", "dense"])
+@pytest.mark.parametrize("compressed", [False, True])
+def test_motor_explicit_zero_storage(tmp_path: Path, layout: str, compressed: bool) -> None:
+    from evals.reference.motor import STAGES
+
+    storage_pair(tmp_path, 0, layout)
+    inputs = tmp_path / "results/public-inputs"
+    for _, name in STAGES:
+        with h5py.File(inputs / name, "r+") as f:
+            kw = {"compression": "gzip"} if compressed else {}
+            if layout == "dense":
+                del f["layers/counts"]
+                f.create_dataset("layers/counts", data=np.zeros((1, 1), dtype=np.int32), **kw)
+            else:
+                node = f["layers/counts"]
+                for leaf in ("data", "indices", "indptr"):
+                    del node[leaf]
+                    node.create_dataset(
+                        leaf,
+                        data=np.array([0, 0] if leaf == "indptr" else [], dtype=np.int32),
+                        **kw,
+                    )
+    case = eval_graders.grade_real_public_scrna_e09_e10(inputs, tmp_path / "unused")
+    assert case.passed and case.detail.count("'Gap43': 0") == 2
