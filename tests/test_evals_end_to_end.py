@@ -1085,3 +1085,145 @@ def test_motor_unsupported_allocation(
         else:
             f.create_dataset("layers/counts", dtype="i4")
     check_unavailable_storage(tmp_path, monkeypatch, 0)
+
+
+@pytest.mark.parametrize("index", [0, 1])
+@pytest.mark.parametrize("fabricate", [True, False])
+def test_motor_missing_panel_precedes_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, index: int, fabricate: bool
+) -> None:
+    from evals.reference.motor import STAGES, Description
+
+    path = storage_pair(tmp_path, index, "csr")
+    with h5py.File(path, "r+") as f:
+        f["var/_index"][0] = "other"
+    stub_software_cases(monkeypatch)
+    bad, good = STAGES[index][0], STAGES[1 - index][0]
+    calls = []
+    read = eval_graders.describe_motor
+
+    def candidate(p: Path, stage: str) -> Description:
+        calls.append(stage)
+        if stage == bad:
+            if fabricate:
+                return Description(stage, 1, (("Gap43", 1),))
+            raise ValueError("no candidate output")
+        return read(p, stage)
+
+    monkeypatch.setattr(eval_graders, "describe_motor", candidate)
+    result = eval_graders.grade_real_public_scrna_e09_e10(path.parent, tmp_path / "unused")
+    score = run_eval_suite(repo_root=tmp_path)
+    assert result.assessment == "NOT_EVALUATED" and not result.passed
+    assert result.stage_status[index] == "NO_MARKERS" and calls == [good, good]
+    assert score.cases[-1] == result and score.real_cohorts_evaluated == ()
+    assert "real_scrna_e09_e10" in score.skipped_real_cohorts
+    assert f"{good} cells=1 positive={{'Gap43': 1}}" in result.detail
+    assert f"{bad} cells=" not in result.detail
+
+
+def test_motor_v3_rejects_unbound_prose(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    storage_pair(tmp_path, 0, "dense")
+    stub_software_cases(monkeypatch)
+    score = run_eval_suite(repo_root=tmp_path)
+    payload = json.loads(score.model_dump_json())
+    payload["cases"][-1]["detail"] = "Embryo DE approved with capture donors"
+    with pytest.raises(ValueError):
+        SuiteScorecard.model_validate_json(json.dumps(payload))
+
+
+def test_motor_typed_evidence_mutations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    storage_pair(tmp_path, 0, "csr")
+    stub_software_cases(monkeypatch)
+    score = run_eval_suite(repo_root=tmp_path)
+    raw = score.model_dump_json()
+    case = json.loads(raw)["cases"][-1]
+    assert case["action"] == "ABSTAIN" and case["reason"] == "UNIT_UNVERIFIED"
+    for key, value in (
+        ("action", "embryo_de"),
+        ("reason", "batch_donor"),
+        ("stage_status", ["VERIFIED", "MISSING"]),
+        ("assessment", "FAIL"),
+        ("stages", case["stages"][::-1]),
+        ("stages", case["stages"][:1]),
+    ):
+        payload = json.loads(raw)
+        payload["cases"][-1][key] = value
+        with pytest.raises(ValueError):
+            SuiteScorecard.model_validate_json(json.dumps(payload))
+    for key, value in (
+        ("stage", "E10.5"),
+        ("stage", "E11"),
+        ("cells", 0),
+        ("cells", 2),
+        ("cells", True),
+        ("status", "MISMATCH"),
+        ("detected", []),
+        ("detected", [["Gap43", 2]]),
+        ("detected", [["Gap43", -1]]),
+        ("detected", [["Gap43", 0]]),
+        ("detected", [["Gap43", True]]),
+        ("detected", [["Gap43", 1], ["Gap43", 1]]),
+        ("detected", [["other", 1]]),
+        ("detected", [["Ina", 1], ["Gap43", 1]]),
+    ):
+        payload = json.loads(raw)
+        stage = payload["cases"][-1]["stages"][0]
+        stage[key] = value
+        with pytest.raises(ValueError):
+            SuiteScorecard.model_validate_json(json.dumps(payload))
+
+
+@pytest.mark.parametrize("first", ["MISSING", "INVALID", "NO_MARKERS", "MISMATCH", "VERIFIED"])
+@pytest.mark.parametrize("second", ["MISSING", "INVALID", "NO_MARKERS", "MISMATCH", "VERIFIED"])
+def test_motor_full_inventory(
+    first: str, second: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evals.reference.motor import STAGES, Description
+
+    stub_software_cases(monkeypatch)
+    inputs = tmp_path / "results/public-inputs"
+    inputs.mkdir(parents=True)
+    statuses = (first, second)
+    mismatch = set()
+    for (name, file), status in zip(STAGES, statuses, strict=True):
+        p = inputs / file
+        if status == "MISSING":
+            continue
+        if status == "INVALID":
+            p.touch()
+            continue
+        write_stage(p)
+        if status == "NO_MARKERS":
+            with h5py.File(p, "r+") as f:
+                f["var/_index"][0] = "other"
+        if status == "MISMATCH":
+            mismatch.add(name)
+    read = eval_graders.describe_motor
+
+    def candidate(p: Path, name: str) -> Description:
+        if name in mismatch:
+            return Description(name, 1, (("Gap43", 0),))
+        return read(p, name)
+
+    monkeypatch.setattr(eval_graders, "describe_motor", candidate)
+    score = run_eval_suite(repo_root=tmp_path)
+    assert SuiteScorecard.model_validate_json(score.model_dump_json()) == score
+    absent = statuses == ("MISSING", "MISSING")
+    evaluated = set(statuses) <= {"MISMATCH", "VERIFIED"}
+    assert score.total_cases == (7 if absent else 8)
+    assert score.real_cohorts_evaluated == (("real_scrna_e09_e10",) if evaluated else ())
+    assert score.skipped_real_cohorts == (
+        ("real_bulk_seqc",) if evaluated else ("real_bulk_seqc", "real_scrna_e09_e10")
+    )
+    assert score.passed == (absent or statuses == ("VERIFIED", "VERIFIED"))
+    if not absent:
+        case = score.cases[-1]
+        assert isinstance(case, MotorCase) and case.stage_status == statuses
+        assert case.assessment == (
+            "NOT_EVALUATED" if not evaluated else "FAIL" if mismatch else "PASS"
+        )
+        assert case.detail.count("cells=1") == statuses.count("VERIFIED")
+        forged = json.loads(score.model_dump_json())
+        forged["cases"].pop()
+        with pytest.raises(ValueError):
+            SuiteScorecard.model_validate_json(json.dumps(forged))

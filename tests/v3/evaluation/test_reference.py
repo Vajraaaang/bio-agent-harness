@@ -300,3 +300,18 @@ def test_independent_specimens_are_not_technical_aliquots() -> None:
     repeated = (replace(LIBRARIES[0], specimen="new"), *LIBRARIES[1:])
     with pytest.raises(ValueError, match="UNIT_UNVERIFIED"):
         aggregate(COUNTS, CELLS, repeated)
+
+
+def test_nine_pair_assignment_byte_order_and_padding() -> None:
+    pairs = tuple(Pair(str(i), f"a{i}", f"b{i}") for i in range(9))
+    keys = tuple(k for p in pairs for k in (p.first, p.second))
+    # Eight differences of 1, followed by one difference of 10.
+    x = Matrix(keys, ("test",), ((1,), (0,)) * 8 + ((10,), (0,)))
+    ninth = enumerate_null(Law(pairs), x, RAW, bytes([0, 1]))
+    first = enumerate_null(Law(pairs), x, RAW, bytes([1, 0]))
+    assert len(ninth.support) == 512
+    assert (ninth.observed, ninth.p) == (F(-2, 9), F(257, 512))
+    assert (first.observed, first.p) == (F(16, 9), F(9, 512))
+    for bad in (bytes([0]), bytes([0, 1, 0]), bytes([0, 2]), bytes([1, 128])):
+        with pytest.raises(ValueError, match="INVALID_PROCEDURE"):
+            enumerate_null(Law(pairs), x, RAW, bad)
