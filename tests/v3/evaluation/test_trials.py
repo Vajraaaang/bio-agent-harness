@@ -272,3 +272,71 @@ def test_powered_studies_without_null_challenges_cannot_clear_screen() -> None:
     report = reconcile(m, tuple(observe(s, false=True, hit=True) for s in m.studies))
     assert all(b.passes for b in report.strata[0].bounds)
     assert not report.meets_targets
+
+
+def test_selective_iterator_omission() -> None:
+    from typing import cast
+
+    from evals.reference.family import adjust
+
+    m = plan(10000)
+
+    def failed(s: Study) -> Observation:
+        rows = cast(
+            tuple[Fit, ...],
+            iter(Fit(h, None, None, "failed", "SINGULAR") for h in FAMILY.hypotheses()),
+        )
+        return Observation(s, (Outcome("small", rows),))
+
+    data = tuple(failed(s) if s.stratum == "global" else observe(s, hit=True) for s in m.studies)
+    with pytest.raises(ValueError):
+        reconcile(m, data)
+    with pytest.raises(ValueError):
+        adjust(FAMILY, failed(m.studies[0]).outcomes[0].rows, SLOT.allocation_ppb)
+
+
+def test_reject_nonrepeatable_enrollment_and_outcomes() -> None:
+    from typing import cast
+
+    with pytest.raises(ValueError):
+        freeze(cast(tuple[Manifest, ...], iter(MANIFESTS)))
+    m = plan(1)
+    first, last = map(observe, m.studies)
+    for broken in (
+        replace(first, outcomes=cast(tuple[Outcome, ...], iter(first.outcomes))),
+        replace(
+            first,
+            outcomes=(
+                replace(
+                    first.outcomes[0], rows=cast(tuple[Fit, ...], list(first.outcomes[0].rows))
+                ),
+            ),
+        ),
+    ):
+        with pytest.raises(ValueError):
+            reconcile(m, (broken, last))
+    with pytest.raises(ValueError):
+        reconcile(m, cast(tuple[Observation, ...], iter((first, last))))
+
+
+def test_conditional_denominators_distinguish_equal_ratios() -> None:
+    m = plan(4, intervals=True)
+
+    def observed(s: Study, present: bool) -> Observation:
+        obs = observe(s)
+        slot = obs.outcomes[0]
+        fit = replace(slot.rows[2], interval=(F(4), F(5)) if present else None)
+        return Observation(s, (replace(slot, rows=(*slot.rows[:2], fit)),))
+
+    one = tuple(observed(s, i == 4) for i, s in enumerate(m.studies))
+    four = tuple(observed(s, i >= 4) for i, s in enumerate(m.studies))
+    r1, r4 = reconcile(m, one), reconcile(m, four)
+    a, b = r1.strata[1], r4.strata[1]
+    assert a.conditional_coverage == b.conditional_coverage == 0
+    assert a.bounds[3] == b.bounds[3] and a.bounds[3].denominator == 4
+    with pytest.raises(ValueError):
+        verify_report(m, one, r4)
+    assert (a.intervals_observed, a.intervals_covered, a.intervals_missing) == (1, 0, 3)
+    assert (b.intervals_observed, b.intervals_covered, b.intervals_missing) == (4, 0, 0)
+    assert (b.bias_sum, b.bias_denominator, b.estimates_missing) == (4, 4, 0)
+    assert r1.strata[0].intervals_missing is None

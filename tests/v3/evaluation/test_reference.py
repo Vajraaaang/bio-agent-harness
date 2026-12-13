@@ -237,6 +237,19 @@ def test_candidate_cannot_supply_its_own_probability_or_claim() -> None:
     traces = tuple(enumerate_null(case.law, x, Pipeline(k), b"\0") for k in family.features)
     proposed = Submission(traces, rows, "fisher_sharp_null")
     grade_paired(case, proposed)
+    reordered = Matrix(keys, ("null", "signal"), ((5, 2), (5, 1)) * 8)
+    grade_paired(replace(case, x=reordered), proposed)
+    for corrupt in (
+        replace(x, features=("signal", "signal")),
+        replace(x, features=("signal", "other")),
+        replace(x, features=("null", "signal")),
+        replace(x, features=("signal",)),
+        replace(x, features=("signal", "null", "extra")),
+    ):
+        with pytest.raises(ValueError):
+            grade_paired(replace(case, x=corrupt), proposed)
+    with pytest.raises(ValueError):
+        grade_paired(replace(case, family=replace(family, times=("other",))), proposed)
     for bad in (
         replace(proposed, claim="directional"),
         replace(proposed, claim="equivalence"),
