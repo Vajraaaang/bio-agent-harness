@@ -1,0 +1,171 @@
+"""Independent re-signed root variants and correctly rehashed malformed journals."""
+
+import json
+import sqlite3
+from hashlib import sha256
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from devharness.custody.v3.codec import Refusal
+from devharness.custody.v3.store import Store
+
+from ..contracts.codec import canonical
+from ..contracts.make_vectors import uid
+from ..contracts.pipeline import Pipeline, check_graph
+from .fixtures import ACTOR, CODEC, STEPS, TOKEN, Double, binding, proposal, ready
+from .test_recovery import contradictory_history
+
+
+@pytest.mark.parametrize(
+    "case", ["valid", "self", "missing", "budget", "admission", "versions", "extra"]
+)
+def test_signed_roots(tmp_path: Path, case: str) -> None:
+    class Variant(Pipeline):
+        def add(self, kind_name: str, **changes: Any) -> str:
+            if (
+                kind_name == "Artifact"
+                and changes.get("id") == uid(100)
+                and case in ("self", "missing")
+            ):
+                changes["producer_publication"] = uid(40 if case == "self" else 999)
+            if kind_name == "RootAdmission":
+                if case == "admission":
+                    changes["artifacts"] = [self.artifact(9, None, [])]
+                if case == "versions":
+                    changes["dependency_versions"] = self.add(
+                        "DependencyVersions", domain_id=uid(2), entries=[]
+                    )
+            if kind_name == "Checkpoint":
+                if case == "budget":
+                    changes["event_prefix"] = self.add("Genesis", kind="budget")
+                if case == "extra":
+                    changes["retained_artifacts"] = sorted([self.root, self.artifact(9, None, [])])
+            return super().add(kind_name, **changes)
+
+    p = Variant(STEPS)
+    p.sign()
+    invocation = p.resolve(0)
+    p.publish(invocation, 0)
+    p.anchor_fixture(invocation)
+    check_graph(p.wires, p.raw)
+    root = tmp_path / "authority"
+    policy = Double()
+    store = ready(root, p, policy)
+    before = store.prefix()
+    if case == "valid":
+        assert store.publish(ACTOR, TOKEN, proposal(p)) == proposal(p).commit
+        assert Store.open(root, CODEC, policy, retained=before).prefix().sequence == 1
+        return
+    code = "PREFIX_DIVERGENCE" if case == "budget" else "INPUT_MISMATCH"
+    with pytest.raises(Refusal, match=code):
+        store.publish(ACTOR, TOKEN, proposal(p))
+    with sqlite3.connect(store.database) as db:
+        for table in ("events", "winners", "outbox", "results", "outputs", "commands", "receipts"):
+            assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
+    contradictory_history(store, p, policy, code)
+
+
+def corrupt(db: sqlite3.Connection, case: str, missing: bool) -> None:
+    pos, previous, raw = db.execute(
+        "SELECT position,previous,body FROM history ORDER BY position DESC LIMIT 1"
+    ).fetchone()
+    entry = json.loads(raw)
+    data = entry["data"]
+    if case == "hold":
+        data["expiry"] = ""
+        db.execute("UPDATE holds SET expiry=''")
+        table = "holds"
+    elif case == "epoch":
+        data["epoch"] = True
+        table = "coordinator"
+    elif case == "advance":
+        data["revision"] = True
+        table = "versions"
+    elif case == "fence":
+        data["code"] = "invalid"
+        db.execute("UPDATE barriers SET code='invalid'")
+        table = "barriers"
+    elif case == "refuse":
+        data["subject"] = "bad"
+        db.execute("UPDATE refusals SET subject='bad'")
+        table = "refusals"
+    else:
+        table = "tasks"
+        if case == "domain":
+            data["DependencyVersions"]["domain_id"] = uid(999)
+        elif case == "vector":
+            data["vector"] = "0" * 64
+        elif case == "lease":
+            data["Lease"]["epoch"] = True
+        elif case == "invocation":
+            data["invocation"] = "x"
+        elif case == "extra":
+            data["extra"] = True
+        db.execute("UPDATE tasks SET binding=?", (canonical(data),))
+    if missing:
+        db.execute(f"DELETE FROM {table}")
+    raw = canonical(entry)
+    new = sha256(b"devharness.storage.entry/1\0" + bytes.fromhex(previous) + raw).hexdigest()
+    ddl = db.execute("SELECT sql FROM sqlite_master WHERE name='history_UPDATE'").fetchone()[0]
+    db.execute("DROP TRIGGER history_UPDATE")
+    db.execute("UPDATE history SET body=?,digest=? WHERE position=?", (raw, new, pos))
+    db.execute("UPDATE metadata SET head=?", (new,))
+    db.execute(ddl)
+
+
+@pytest.mark.parametrize("route", ["open", "collect"])
+@pytest.mark.parametrize("missing", [True, False])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "hold",
+        "epoch",
+        "advance",
+        "fence",
+        "refuse",
+        "domain",
+        "vector",
+        "lease",
+        "invocation",
+        "extra",
+    ],
+)
+def test_control_replay(tmp_path: Path, route: str, missing: bool, case: str) -> None:
+    from .fixtures import build
+
+    root = tmp_path / "authority"
+    policy = Double()
+    store = Store.create(root, CODEC, policy)
+    before = store.prefix()
+    digest = sha256(b"held").hexdigest()
+    store.stage(BytesIO(b"held"), digest, 4, retain_until="2031-01-01T00:00:00.000000Z")
+    if case == "epoch":
+        store.takeover(ACTOR, 1)
+    elif case != "hold":
+        store.bind(ACTOR, binding(build()))
+        if case == "advance":
+            store.advance(ACTOR, uid(8), 1)
+        if case == "fence":
+            store.fence(ACTOR, uid(70), 1, uid(60), "FAILED", "SCOPE_FENCED")
+        if case == "refuse":
+            with pytest.raises(Refusal):
+                store.takeover(ACTOR, 2)
+    with sqlite3.connect(store.database) as db:
+        corrupt(db, case, missing)
+        projection = list(db.iterdump())
+    with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+        if route == "open":
+            Store.open(root, CODEC, policy, retained=before)
+        else:
+            store.collect(before)
+    assert (store.objects.path / digest).read_bytes() == b"held"
+    with sqlite3.connect(store.database) as db:
+        assert db.execute("SELECT quarantine FROM metadata").fetchone()[0]
+
+        def facts(lines: list[str]) -> list[str]:
+            return [line for line in lines if not line.startswith('INSERT INTO "metadata"')]
+
+        assert facts(projection) == facts(list(db.iterdump()))
