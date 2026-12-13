@@ -10,22 +10,17 @@ from typing import BinaryIO, Self
 
 from devharness.custody.fs import file_lock
 
-from . import reduce
-from .codec import Codec, Fields, Refusal, canonical, digest_key, require, timestamp
+from . import history, reduce
+from .codec import Codec, Fields, Record, Refusal, canonical, digest_key, require, timestamp
 from .graph import Graph, Publication
 from .graph import Proposal as Proposal
-from .ledger import DB, Authority, Database, Prefix, append, one, prefix
+from .ledger import Authority, Database, Prefix, append, one, prefix
 from .ledger import Binding as Binding
-from .objects import Hook, Objects
+from .objects import Hook, Objects, sync_dir
 
 
 def uninterrupted(point: str) -> None:
     """Default hook has no effects."""
-
-
-def lookup(db: DB, key: str) -> bytes | None:
-    row = db.execute("SELECT raw FROM envelopes WHERE digest=?", (key,)).fetchone()
-    return bytes(row[0]) if row else None
 
 
 class Store:
@@ -43,6 +38,22 @@ class Store:
         cls, root: Path, codec: Codec, authority: Authority, *, hook: Hook = uninterrupted
     ) -> Self:
         return cls(Database(root, codec, True, hook), codec, authority)
+
+    @classmethod
+    def open(
+        cls,
+        root: Path,
+        codec: Codec,
+        authority: Authority,
+        *,
+        retained: Prefix | None,
+        hook: Hook = uninterrupted,
+    ) -> Self:
+        store = cls(Database(root, codec, False, hook), codec, authority)
+        with store.objects.pin(exclusive=True):
+            history.recover(store._db, codec, store.objects, retained)
+        store.project()
+        return store
 
     def _now(self) -> str:
         return timestamp(self.authority.clock())
@@ -78,11 +89,16 @@ class Store:
                 if attempt_id is not None:
                     attempt = one(db, "SELECT original FROM attempts WHERE id=?", attempt_id)
                     expiry = max(expiry, json.loads(attempt[0])["lease_expires_at"])
-                db.execute(
-                    """INSERT INTO holds VALUES(?,?) ON CONFLICT(digest)
-                           DO UPDATE SET expiry=max(expiry,excluded.expiry)""",
-                    (key, expiry),
-                )
+                old = db.execute("SELECT expiry FROM holds WHERE digest=?", (key,)).fetchone()
+                if not old or old[0] < expiry:
+                    entry = dict(
+                        actor=self.codec.context.privacy_domain_id,
+                        action="hold",
+                        data=dict(key=key, expiry=expiry),
+                        time=self._now(),
+                    )
+                    reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0])
+                    append(db, entry)
             self.objects.install(source, key, length)
 
     def _control(self, actor: str, action: str, data: Fields) -> None:
@@ -147,9 +163,16 @@ class Store:
         roots = {request.commit: "AtomicCommit", request.append: "WitnessAppend"}
         with self._db.connect() as reader:
             graph = Graph(
-                self.codec, self.objects, roots, request.records, lambda k: lookup(reader, k)
+                self.codec,
+                self.objects,
+                roots,
+                request.records,
+                lambda k: history.lookup(reader, k),
             )
         checked = Publication(graph, request.commit, request.append)
+        require(type(token) is bytes and len(token) == 32, "STALE_LEASE")
+        # Also complete a rename interrupted before its original directory sync.
+        sync_dir(self.objects.path)
         self._db.hook("verified")
         with self._db.write("publish") as db:
             self._allow(actor, "publish", checked.key)
@@ -166,3 +189,111 @@ class Store:
             )
             reduce.publish(db, checked, current, self._db.initial, entry, self.authority, token)
             append(db, entry)
+
+    def anchor(self, actor: str, receipt: bytes, public_key: bytes, event_id: str) -> None:
+        """Verify an externally issued confirmation. Never initiate a witness request."""
+        signed = self.codec.decode(receipt)
+        key = self.codec.decode(public_key)
+        self._allow(actor, "anchor", signed.digest)
+        require(signed.name == "WitnessReceipt", "WRONG_DOMAIN")
+        self.codec.verify_signature(signed, key)
+        with self.objects.pin(), self._db.connect() as db:
+            row = db.execute(
+                "SELECT intent,receipt FROM outbox WHERE request=?",
+                (signed.payload["append_digest"],),
+            ).fetchone()
+            require(row is not None, "PREFIX_DIVERGENCE")
+            if row["receipt"] is None:
+                self._record(actor, "anchor", event_id, signed, row["intent"], (key.raw,))
+            else:
+                require(row["receipt"] == signed.digest, "PREFIX_DIVERGENCE")
+        self.project()
+
+    def observe(
+        self, actor: str, exposure: bytes, records: tuple[bytes, ...], event_id: str
+    ) -> None:
+        """Retain an exposure fact. This operation can never grant access or release bytes."""
+        item = self.codec.decode(exposure)
+        require(item.name == "Exposure", "WRONG_DOMAIN")
+        self._allow(actor, "exposure", item.digest)
+        with self.objects.pin():
+            self._record(actor, "exposure", event_id, item, item.payload["id"], records)
+        self.project()
+
+    def _record(
+        self,
+        actor: str,
+        action: str,
+        event_id: str,
+        item: Record,
+        entity: str,
+        supplied: tuple[bytes, ...],
+    ) -> None:
+        before = self.prefix()
+        now = self._now()
+        body, command, event = history.make_event(
+            self.codec, before, actor, event_id, item, entity, now
+        )
+        roots = {event.digest: "Event"}
+        data = dict(event=event.digest, event_id=event_id, subject=item.digest)
+        if action == "exposure":
+            root = self.codec.make(
+                "ExposureRoot",
+                dict(
+                    sequence=item.payload["sequence"],
+                    previous=before.exposure,
+                    exposures=[item.digest],
+                ),
+            )
+            supplied += (root.raw,)
+            roots[root.digest] = "ExposureRoot"
+            data["root"] = root.digest
+        with self._db.connect() as db:
+            graph = Graph(
+                self.codec,
+                self.objects,
+                roots,
+                supplied + (body.raw, command.raw, event.raw, item.raw),
+                lambda k: history.lookup(db, k),
+            )
+        self._db.hook("verified_" + action)
+        with self._db.write(action) as writer:
+            self._allow(actor, action, item.digest)
+            if action == "anchor":
+                require(
+                    self.authority.accepts("witness", item.payload["public_key_id"], actor) is True,
+                    "REVOKED",
+                )
+            require(before == prefix(writer, self._db.initial), "STALE_REVISION")
+            graph.recheck()
+            entry = dict(actor=actor, action=action, data=data, time=now)
+            history.transition(writer, graph, entry, before)
+            append(writer, entry)
+
+    def collect(self, retained: Prefix) -> int:
+        """Forget only expired unpublished content after a verified full replay."""
+        removed = 0
+        with self.objects.pin(exclusive=True):
+            history.recover(self._db, self.codec, self.objects, retained)
+            now = self._now()
+            with self._db.connect() as db:
+                for path in self.objects.path.iterdir():
+                    key = digest_key(path.name)
+                    if db.execute("SELECT 1 FROM refs WHERE digest=?", (key,)).fetchone():
+                        continue
+                    hold = db.execute("SELECT expiry FROM holds WHERE digest=?", (key,)).fetchone()
+                    if hold and hold[0] <= now:
+                        self.objects.identity(key)
+                        path.unlink()
+                        removed += 1
+                for path in self.objects.stage.iterdir():
+                    stem, _, nonce = path.name.partition(".")
+                    if len(nonce) != 48 or not path.is_file() or path.is_symlink():
+                        continue
+                    row = db.execute("SELECT expiry FROM holds WHERE digest=?", (stem,)).fetchone()
+                    if stem == "view" or (row and row[0] <= now):
+                        path.unlink()
+                        removed += 1
+                sync_dir(self.objects.stage)
+                sync_dir(self.objects.path)
+        return removed

@@ -106,7 +106,13 @@ def bind(db: DB, b: Fields, epoch: int, now: str) -> None:
 def control(db: DB, entry: Fields, pos: int) -> None:
     op, data = entry["action"], entry["data"]
     epoch = one(db, "SELECT epoch FROM coordinator")[0]
-    if op == "bind":
+    if op == "hold":
+        db.execute(
+            """INSERT INTO holds VALUES(?,?) ON CONFLICT(digest)
+                           DO UPDATE SET expiry=max(expiry,excluded.expiry)""",
+            (digest_key(data["key"]), data["expiry"]),
+        )
+    elif op == "bind":
         bind(db, data, epoch, entry["time"])
     elif op == "takeover":
         require(epoch == data["epoch"], "STALE_REVISION")
@@ -201,7 +207,7 @@ def _guards(
     db: DB, p: Publication, actor: str, now: str, authority: Authority | None, token: bytes | None
 ) -> None:
     def check(name: str, code: str) -> None:
-        if authority:
+        if authority is not None:
             require(authority.authorize(actor, name, p.key) is True, code)
 
     require(actor == p.command["principal_id"], "FORBIDDEN")
@@ -212,7 +218,7 @@ def _guards(
     check("authorized", "AUTHORIZATION_REQUIRED")
     for a in p.approvals:
         require(now < a["expires_at"], "EXPIRED")
-        if authority:
+        if authority is not None:
             require(
                 authority.accepts(a["role"], a["public_key_id"], a["actor_id"]) is True, "REVOKED"
             )

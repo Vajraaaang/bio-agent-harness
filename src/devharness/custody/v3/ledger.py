@@ -53,6 +53,7 @@ class Binding:
 
 
 TABLES = {
+    "holds": "digest TEXT PRIMARY KEY, expiry TEXT",
     "coordinator": "singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch INTEGER NOT NULL",
     "tasks": """task TEXT, revision INTEGER, workflow TEXT, step TEXT, state TEXT, attempt TEXT,
         binding BLOB, PRIMARY KEY(task,revision), UNIQUE(workflow,step)""",
@@ -86,7 +87,6 @@ SOURCES = {
         CHECK(clinical_release_allowed=0) NOT NULL""",
     "history": """position INTEGER PRIMARY KEY, previous TEXT, body BLOB, digest TEXT UNIQUE""",
     "envelopes": "digest TEXT PRIMARY KEY, raw BLOB",
-    "holds": "digest TEXT PRIMARY KEY, expiry TEXT",
 }
 
 

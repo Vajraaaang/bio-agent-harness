@@ -109,7 +109,7 @@ class Objects:
 
     def install(self, source: BinaryIO, key: str, length: int) -> None:
         final = self.path / digest_key(key)
-        tmp = self.stage / secrets.token_hex(24)
+        tmp = self.stage / (key + "." + secrets.token_hex(24))
         self.hook("before_stage")
         with os.fdopen(
             os.open(tmp, FILE_FLAGS | os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
@@ -146,7 +146,7 @@ class Objects:
 
     def project(self, raw: bytes) -> None:
         """Caller holds the projection lock, after the SQL transaction."""
-        tmp = self.stage / secrets.token_hex(24)
+        tmp = self.stage / ("view." + secrets.token_hex(24))
         self.hook("before_projection")
         with os.fdopen(
             os.open(tmp, FILE_FLAGS | os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb"
@@ -159,6 +159,9 @@ class Objects:
         self.hook("before_view_replace")
         os.replace(tmp, self.root / "view.json")
         self.hook("after_view_replace")
+        self.hook("before_view_dir_sync")
         sync_dir(self.root)
+        self.hook("after_view_dir_sync")
         sync_dir(self.stage)
+        self.hook("after_view_cleanup_sync")
         self.hook("after_projection")
