@@ -52,7 +52,9 @@ class Curator(Protocol):
 
 
 class Proof(Frozen):
-    version: Literal["measurement.proof/1", "measurement.proof/2"] = "measurement.proof/2"
+    version: Literal["measurement.proof/1", "measurement.proof/2", "measurement.proof/3"] = (
+        "measurement.proof/3"
+    )
     manifest: str
     authority: str | None
     audits: tuple[Audit, ...]
@@ -156,7 +158,8 @@ def authorize(policy: Port, plan: Plan, binding: Binding, audits: list[Audit]) -
             and node.scale == "counts"
             and audit.compatible()
             and audit.exact_storage
-            and not audit.transformed,
+            and not audit.transformed
+            and not audit.aliased,
             "COUNT_ANCESTRY",
         )
     signed = tuple(origin(policy, n, s) for n, s in zip(roots, binding.sources, strict=True))
@@ -193,7 +196,11 @@ def inspect_plan(policy: Port, files: Snapshots, plan: Plan, binding: Binding | 
             if node.lengths:
                 lengths = inspect_matrix(files, node.lengths)
                 require(
-                    lengths.finite and lengths.positive and not lengths.transformed, "KEY_MISMATCH"
+                    lengths.finite
+                    and lengths.positive
+                    and not lengths.transformed
+                    and not lengths.aliased,
+                    "KEY_MISMATCH",
                 )
         topology(plan)
         if binding is None:
@@ -368,7 +375,7 @@ class Admission:
             files = Snapshots(self.store.objects)
             with files.open(record.proof, record.length) as source:
                 proof = Proof.read(source.read(record.length))
-            require(proof.version == "measurement.proof/2", "UNKNOWN_VERSION")
+            require(proof.version == "measurement.proof/3", "UNKNOWN_VERSION")
             require(
                 proof.authority == fingerprint(binding)
                 and proof.refusal is None

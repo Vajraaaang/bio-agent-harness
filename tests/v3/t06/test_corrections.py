@@ -113,15 +113,16 @@ def test_sum_lineage(tmp_path: Path, field: str, labels: tuple[str, str, str]) -
     assert all(a.compatible() for a in proof.audits)
 
 
-def test_historical_proof_is_not_current(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prior", ["measurement.proof/1", "measurement.proof/2"])
+def test_historical_proof_is_not_current(tmp_path: Path, prior: str) -> None:
     from devharness.runtime.storage.admission import STREAM, Receipt
 
     host = Host(tmp_path)
     plan = host.approve(host.root("root", (1, 2), ("x",)))
     raw = plan.encode()
     proof = host.api.admit(raw, END)
-    assert proof.refusal is None and proof.version == "measurement.proof/2"
-    old = proof.model_copy(update={"version": "measurement.proof/1"})
+    assert proof.refusal is None and proof.version == "measurement.proof/3"
+    old = proof.model_copy(update={"version": prior})
     host.stage(old.encode())
     receipt = Receipt(
         manifest=plan.digest(),

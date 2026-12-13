@@ -28,6 +28,7 @@ class Block:
     indices: Array | None = None
     transposed: bool = False
     transformed: bool = False
+    aliased: bool = False
 
 
 def numeric(dtype: np.dtype[Any]) -> None:
@@ -43,6 +44,8 @@ def sparse(
     transformed: bool,
     start: int,
     stop: int,
+    *,
+    aliased: bool = False,
 ) -> Iterator[Block]:
     major, minor = shape[::-1] if column else shape
     require(
@@ -72,7 +75,14 @@ def sparse(
         bad = np.flatnonzero(keys[1:] <= keys[:-1]) + 1
         require(not len(bad) or np.isin(bad, offsets).all(), "KEY_MISMATCH")
         yield Block(
-            start, start + count, np.asarray(data[lo:hi]), offsets, keys, column, transformed
+            start,
+            start + count,
+            np.asarray(data[lo:hi]),
+            offsets,
+            keys,
+            column,
+            transformed,
+            aliased,
         )
         start += count
 
@@ -153,10 +163,16 @@ def embedded(root: Any, name: str, keys: tuple[str, ...]) -> None:
         require(tuple(column.asstr()[lo : lo + 1024]) == keys[lo : lo + 1024], "KEY_MISMATCH")
 
 
+def shared(item: Any) -> bool:
+    """A layer name identifies storage only along a single hard-link path."""
+    return bool(h5py.h5o.get_info(item.id).rc != 1)
+
+
 def hdf(
     file: BinaryIO, spec: Matrix, shape: tuple[int, int], start: int, end: int | None
 ) -> Iterator[Block]:
     with h5py.File(file, "r", rdcc_nbytes=2**20) as root:
+        aliased = False
         taint = transformed_metadata(root.attrs)
         if end is None:
             embedded(root, "obs", spec.observations)
@@ -171,15 +187,17 @@ def hdf(
             item = backed(root, "X")
         else:
             layers = backed(root, "layers")
+            aliased = shared(layers)
             taint |= transformed_metadata(layers.attrs)
             item = backed(layers, spec.layer)
+        aliased |= shared(item)
         taint |= transformed_metadata(item.attrs)
         if isinstance(item, h5py.Dataset):
             require(item.shape == shape and shape[1] <= LIMIT, "KEY_MISMATCH")
             stop = window(shape[0], start, end)
             for lo in range(start, stop, LIMIT // shape[1]):
                 hi = min(stop, lo + LIMIT // shape[1])
-                yield Block(lo, hi, item[lo:hi, :], transformed=taint)
+                yield Block(lo, hi, item[lo:hi, :], transformed=taint, aliased=aliased)
             return
         enc = item.attrs.get("encoding-type")
         require(enc in ("csr_matrix", "csc_matrix") and tuple(item.attrs.get("shape", ())) == shape)
@@ -196,6 +214,7 @@ def hdf(
             taint,
             start,
             window(shape[int(col)], start, end),
+            aliased=aliased or shared(arrays[0]),
         )
 
 

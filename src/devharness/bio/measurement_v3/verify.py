@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from typing import BinaryIO, Protocol
 
 import numpy as np
+from pydantic import Field
 
 from devharness.custody.v3.authority.identity import Cohort
 from devharness.custody.v3.codec import require
@@ -22,6 +23,8 @@ class Audit(Frozen):
     positive: bool
     transposed: bool
     transformed: bool
+    # Keep canonical historical proofs byte-identical when the finding is absent.
+    aliased: bool = Field(default=False, exclude_if=lambda value: not value)
 
     def compatible(self) -> bool:
         return self.integer and self.nonnegative and self.finite and not self.overflow
@@ -29,13 +32,14 @@ class Audit(Frozen):
 
 def scan(file: BinaryIO, spec: Matrix) -> Audit:
     integer = nonnegative = finite = exact = positive = True
-    overflow = col = transformed = False
+    overflow = col = transformed = aliased = False
     offset = 0
     for block in blocks(file, spec):
         require(block.start == offset)
         offset = block.stop
         col = block.transposed
         transformed |= block.transformed
+        aliased |= block.aliased
         values = block.values
         finite &= bool(np.isfinite(values).all())
         nonnegative &= bool((values >= 0).all())
@@ -59,6 +63,7 @@ def scan(file: BinaryIO, spec: Matrix) -> Audit:
         positive=positive,
         transposed=col,
         transformed=transformed,
+        aliased=aliased,
     )
 
 
