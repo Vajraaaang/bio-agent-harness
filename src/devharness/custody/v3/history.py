@@ -91,12 +91,63 @@ def make_event(
     return body, command, event
 
 
-def transition(db: DB, g: Graph, entry: Fields, current: Prefix) -> None:
+def anchor_evidence(
+    db: DB, g: Graph, entry: Fields, current: Prefix, authority: proofs.ProofPort | None = None
+) -> proofs.Verified:
+    """Resolve the committed winner independently of the proposed anchor event."""
+    data = entry["data"]
+    receipt = g.body(data["subject"], "WitnessReceipt")
+    request = receipt["append_digest"]
+    pending = one(db, "SELECT commit_key,publication FROM outbox WHERE request=?", request)
+    commit = pending["commit_key"]
+    prior = Graph(
+        g.codec,
+        g.objects,
+        {commit: "AtomicCommit", request: "WitnessAppend"},
+        (),
+        lambda k: lookup(db, k),
+    )
+    pub = Publication(prior, commit, request)
+    require(pub.commit["publication"] == pending["publication"], "PREFIX_DIVERGENCE")
+    evaluation = proofs.AnchorEvaluation(
+        commit,
+        request,
+        data["event"],
+        current.event,
+        current.sequence + 1,
+        entry["actor"],
+        pub.command["scope_id"],
+        pub.command["expected_revision"],
+        pub.inv["dependency_versions"],
+        pub.task["id"],
+        pub.pub["id"],
+        pub.task["revision"],
+        entry["time"],
+        data["subject"],
+        pending["publication"],
+    )
+    if authority is None:
+        require(type(data["proofs"]) is str, "ANCHOR_REQUIRED")
+        raw = data["proofs"].encode()
+    else:
+        raw = authority.anchor_proof(evaluation)
+    verified = proofs.verify(pub, evaluation, raw)
+    g.files.update(prior.files)
+    return verified
+
+
+def transition(
+    db: DB, g: Graph, entry: Fields, current: Prefix, verified: proofs.Verified | None = None
+) -> None:
     data = entry["data"]
     subject = g.records[data["subject"]]
     body = subject.payload
     if entry["action"] == "anchor":
         require(subject.name == "WitnessReceipt", "WRONG_DOMAIN")
+        if verified is None:
+            verified = anchor_evidence(db, g, entry, current)
+        require(verified.raw.decode() == data["proofs"], "ANCHOR_REQUIRED")
+        db.executemany("INSERT INTO guard_proofs VALUES(?,?,?,?,?,?)", verified.rows)
         request = body["append_digest"]
         a = g.body(request, "WitnessAppend")
         require(

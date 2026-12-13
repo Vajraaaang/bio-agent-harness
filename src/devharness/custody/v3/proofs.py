@@ -57,8 +57,18 @@ class Evaluation:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class AnchorEvaluation(Evaluation):
+    receipt: str
+    winner: str
+
+
 @runtime_checkable
 class ProofPort(Protocol):
+    def anchor_proof(self, request: AnchorEvaluation) -> bytes | None:
+        """Return one anchor_prefix transition for the exact verified receipt."""
+        ...
+
     def proofs(self, request: Evaluation) -> bytes | None:
         """Return two ordered transition envelopes with their evidence and exact statements."""
         ...
@@ -124,17 +134,40 @@ def _proof(
 
 
 def verify(p: Publication, request: Evaluation, raw: bytes | None) -> Verified:
+    anchor = isinstance(request, AnchorEvaluation)
     if type(raw) is not bytes:
-        raise Refusal("SCOPE_FENCED")
+        raise Refusal("ANCHOR_REQUIRED" if anchor else "SCOPE_FENCED")
     groups = parse(raw)
-    require(
-        type(groups) is list and len(groups) == 2 and canonical(groups) == raw, "INVALID_TRANSITION"
-    )
     result = []
     seen: set[str] = set()
-    actions = (
-        ("TaskTransition", request.task, "STAGING", "SUCCEEDED", "succeed"),
-        ("PublicationTransition", request.publication, "STAGED", "COMMITTED_RESTRICTED", "commit"),
+    actions: tuple[tuple[str, str, str, str, str], ...]
+    guards: tuple[tuple[str, str], ...]
+    if anchor:
+        actions = (
+            (
+                "PublicationTransition",
+                request.publication,
+                "COMMITTED_RESTRICTED",
+                "ANCHORED",
+                "anchor_prefix",
+            ),
+        )
+        guards = (("anchor", "ANCHOR_REQUIRED"),)
+    else:
+        actions = (
+            ("TaskTransition", request.task, "STAGING", "SUCCEEDED", "succeed"),
+            (
+                "PublicationTransition",
+                request.publication,
+                "STAGED",
+                "COMMITTED_RESTRICTED",
+                "commit",
+            ),
+        )
+        guards = GUARDS
+    require(
+        type(groups) is list and len(groups) == len(actions) and canonical(groups) == raw,
+        "INVALID_TRANSITION",
     )
     for group, (name, entity, before, after, action) in zip(groups, actions, strict=True):
         require(
@@ -148,8 +181,8 @@ def verify(p: Publication, request: Evaluation, raw: bytes | None) -> Verified:
             "INVALID_TRANSITION",
         )
         rows = group["proofs"]
-        require(type(rows) is list and len(rows) <= len(GUARDS), "INVALID_TRANSITION")
-        for index, (guard, code) in enumerate(GUARDS):
+        require(type(rows) is list and len(rows) <= len(guards), "INVALID_TRANSITION")
+        for index, (guard, code) in enumerate(guards):
             expected = data["evidence"][index]
             key = expected["proof"]
             require(expected["guard"] == guard and index < len(rows) and key not in seen, code)

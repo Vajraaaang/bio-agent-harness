@@ -299,6 +299,8 @@ def test_second_node_and_parent_projection(tmp_path: Path, case: str) -> None:
         with sqlite3.connect(store.database) as db:
             assert db.execute("SELECT count(*) FROM winners").fetchone() == (1,)
             assert db.execute("SELECT count(*) FROM approvals").fetchone() == (2,)
+        if case != "nonce":
+            contradictory_history(store, p, policy, code[case])
         return
     store.publish(ACTOR, b"\x02" * 32, proposal(p))
     recovered = Store.open(root, CODEC, policy, retained=previous)
@@ -308,3 +310,56 @@ def test_second_node_and_parent_projection(tmp_path: Path, case: str) -> None:
     with sqlite3.connect(store.database) as db:
         assert db.execute("select * from parents").fetchall() == [(node, previous.execution)]
         assert db.execute("select count(*) from winners").fetchone() == (2,)
+
+
+def contradictory_history(store: Store, p: Pipeline, policy: Double, code: str) -> None:
+    """Replay a full legacy-style child entry with valid hashes but a premature cut."""
+    from devharness.custody.v3.proofs import Evaluation
+
+    from ..contracts.codec import canonical
+
+    prior = store.prefix()
+    message = proposal(p)
+    commit = p.body(message.commit)
+    event = p.body(commit["event"])
+    task = p.body(commit["task"])
+    command = p.body(event["command_sha256"])
+    context = Evaluation(
+        message.commit,
+        message.append,
+        commit["event"],
+        event["previous_event_sha256"],
+        event["domain_sequence"],
+        ACTOR,
+        command["scope_id"],
+        command["expected_revision"],
+        p.versions,
+        task["id"],
+        task["publication_id"],
+        task["revision"],
+        policy.now,
+    )
+    proofs = policy.proofs(context)
+    assert proofs
+    body = canonical(
+        dict(
+            actor=ACTOR,
+            action="publish",
+            time=policy.now,
+            data=dict(commit=message.commit, append=message.append, proofs=proofs.decode()),
+        )
+    )
+    head = sha256(b"devharness.storage.entry/1\0" + bytes.fromhex(prior.journal) + body).hexdigest()
+    with sqlite3.connect(store.database) as db:
+        db.executemany(
+            "INSERT OR IGNORE INTO envelopes VALUES(?,?)",
+            [(k, canonical(v)) for k, v in p.wires.items()],
+        )
+        db.execute(
+            "INSERT INTO history VALUES(?,?,?,?)", (prior.position + 1, prior.journal, body, head)
+        )
+        db.execute("UPDATE metadata SET position=?,head=?", (prior.position + 1, head))
+    with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+        Store.open(store.database.parent, CODEC, policy, retained=prior)
+    with sqlite3.connect(store.database) as db:
+        assert db.execute("SELECT quarantine FROM metadata").fetchone() == (code,)

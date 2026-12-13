@@ -326,6 +326,12 @@ class Store:
                 supplied + (body.raw, command.raw, event.raw, item.raw),
                 lambda k: history.lookup(db, k),
             )
+            entry = dict(actor=actor, action=action, data=data, time=now)
+            verified = None
+            if action == "anchor":
+                require(isinstance(self.authority, proofs.ProofPort), "ANCHOR_REQUIRED")
+                verified = history.anchor_evidence(db, graph, entry, before, self.authority)
+                data["proofs"] = verified.raw.decode()
         # A concurrent or interrupted install may have renamed an object
         # without making the new directory entry durable yet.
         sync_dir(self.objects.path)
@@ -341,8 +347,7 @@ class Store:
                 return
             require(before == prefix(writer, self._db.initial), "STALE_REVISION")
             graph.recheck()
-            entry = dict(actor=actor, action=action, data=data, time=now)
-            history.transition(writer, graph, entry, before)
+            history.transition(writer, graph, entry, before, verified)
             append(writer, entry)
 
     def collect(self, retained: Prefix) -> int:

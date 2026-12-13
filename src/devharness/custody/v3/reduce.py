@@ -427,7 +427,7 @@ def publish(
     db.executemany("INSERT INTO parents VALUES(?,?)", ((node, k) for k in p.node["parents"]))
     db.executemany("INSERT INTO dependencies VALUES(?,?)", ((node, k) for k in sorted(p.edges)))
     db.execute(
-        "INSERT INTO outbox VALUES(?,?,?,?,?,?,NULL)",
+        "INSERT INTO outbox VALUES(?,?,?,?,?,?,NULL,?)",
         (
             p.outbound["id"],
             p.intent["id"],
@@ -435,5 +435,6 @@ def publish(
             c["outbound"][0],
             c["publication"],
             p.append_key,
+            p.key,
         ),
     )

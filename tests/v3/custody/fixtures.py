@@ -8,7 +8,7 @@ from io import BytesIO
 from pathlib import Path
 
 from devharness.custody.v3.codec import Codec
-from devharness.custody.v3.proofs import Evaluation
+from devharness.custody.v3.proofs import AnchorEvaluation, Evaluation
 from devharness.custody.v3.store import Binding, Proposal, Store
 
 from ..contracts.make_vectors import uid
@@ -44,6 +44,9 @@ class Double:
         if purpose == "witness":
             return key == self.witness
         return purpose in ("author", "independent_reviewer") and actor in (uid(20), uid(22))
+
+    def anchor_proof(self, request: AnchorEvaluation) -> bytes | None:
+        return supply(request)
 
     def proofs(self, request: Evaluation) -> bytes | None:
         return supply(request)

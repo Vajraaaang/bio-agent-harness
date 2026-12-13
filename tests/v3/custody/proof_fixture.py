@@ -4,7 +4,7 @@ import json
 from dataclasses import asdict
 from hashlib import sha256
 
-from devharness.custody.v3.proofs import Evaluation
+from devharness.custody.v3.proofs import AnchorEvaluation, Evaluation
 
 from ..contracts.codec import canonical, digest, envelope
 from ..contracts.make_vectors import uid
@@ -13,14 +13,31 @@ from ..contracts.schema import ROOT
 TRANSITIONS = json.loads((ROOT / "contracts/v3/transitions.json").read_bytes())
 
 
+def alter(statement: dict[str, object], machine: str, guard: str, fault: str) -> None:
+    if guard == "anchor" and fault in ("receipt", "publication", "scope", "revision"):
+        statement[fault] = "substitution"
+    if machine == "Publication" and guard == "verified":
+        if fault in ("scope", "entity", "action", "guard"):
+            statement[fault] = uid(808)
+        if fault == "decision":
+            statement["decision"] = False
+        if fault == "revision":
+            statement["revision"] = 2
+        if fault == "transaction":
+            statement["commit"] = "0" * 64
+
+
 def supply(request: Evaluation, fault: str = "") -> bytes | None:
     if fault == "missing":
         return None
     groups = []
-    for machine, action, entity in (
+    actions = [
         ("Task", "succeed", request.task),
         ("Publication", "commit", request.publication),
-    ):
+    ]
+    if isinstance(request, AnchorEvaluation):
+        actions = [("Publication", "anchor_prefix", request.publication)]
+    for machine, action, entity in actions:
         edges = TRANSITIONS["machines"][machine]["edges"]
         edge = next(e for e in edges if e["action"] == action)
         rows: list[object] = []
@@ -35,15 +52,7 @@ def supply(request: Evaluation, fault: str = "") -> bytes | None:
                 verified_by=uid(99),
                 source="a6d08c83729b18317fb089f99861ff9556ee28b00fac5e4abd3a5ee696634c76",
             )
-            if machine == "Publication" and guard == "verified":
-                if fault in ("scope", "entity", "action", "guard"):
-                    statement[fault] = uid(808)
-                if fault == "decision":
-                    statement["decision"] = False
-                if fault == "revision":
-                    statement["revision"] = 2
-                if fault == "transaction":
-                    statement["commit"] = "0" * 64
+            alter(statement, machine, guard, fault)
             raw = canonical(statement)
             artifact = envelope(
                 "ObjectReference",
@@ -72,7 +81,10 @@ def supply(request: Evaluation, fault: str = "") -> bytes | None:
             if fault == "reordered":
                 links.reverse()
             if fault == "swapped":
-                rows[0], rows[1] = rows[1], rows[0]
+                if len(rows) == 1:
+                    links[0]["proof"] = "0" * 64
+                else:
+                    rows[0], rows[1] = rows[1], rows[0]
             if fault == "absent":
                 rows.pop()
             if fault == "boolean":
