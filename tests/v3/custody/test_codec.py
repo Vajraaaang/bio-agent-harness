@@ -5,13 +5,14 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
-from devharness.custody.v3.codec import Codec, Context, Refusal, canonical, jcs, parse
-from tests.v3.contracts.make_vectors import uid
-from tests.v3.contracts.schema import SCHEMA, example
 
 from devharness.custody.canonical import canonical_json_bytes
 from devharness.custody.dag import EMPTY_ROOT
 from devharness.custody.ledger import GENESIS_SHA256
+from devharness.custody.v3.codec import Codec, Context, Refusal, canonical, jcs, parse
+
+from ..contracts.make_vectors import uid
+from ..contracts.schema import SCHEMA, example
 
 SOURCE = Path(__file__).resolve().parents[3] / "contracts/v3"
 VECTORS = json.loads((SOURCE / "vectors.json").read_bytes())

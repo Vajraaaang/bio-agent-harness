@@ -7,12 +7,13 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
-from devharness.custody.v3.codec import Codec
 from devharness.custody.v3.store import Binding, Proposal, Store
-from tests.v3.contracts.make_vectors import uid
-from tests.v3.contracts.pipeline import Pipeline, check_commit, check_graph
-from tests.v3.contracts.schema import STAMP, Record
 
+from devharness.custody.v3.codec import Codec
+
+from ..contracts.make_vectors import uid
+from ..contracts.pipeline import Pipeline, check_commit, check_graph
+from ..contracts.schema import STAMP, Record
 from .test_codec import CONTEXT, PIN
 
 STEPS = json.loads((Path(__file__).parents[1] / "contracts/workflow_cases.json").read_bytes())[

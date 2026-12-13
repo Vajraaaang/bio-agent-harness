@@ -3,10 +3,11 @@ from copy import deepcopy
 from pathlib import Path
 
 import pytest
-from devharness.custody.v3.codec import Refusal
-from tests.v3.contracts.make_vectors import uid
-from tests.v3.contracts.pipeline import Pipeline
 
+from devharness.custody.v3.codec import Refusal
+
+from ..contracts.make_vectors import uid
+from ..contracts.pipeline import Pipeline
 from .fixtures import ACTOR, TOKEN, Double, build, ids, proposal, ready, rewrite
 
 
