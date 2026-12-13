@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import pairwise
+from math import prod
 from pathlib import Path
 
 import h5py
@@ -34,6 +35,64 @@ class MotorReport:
     reason: str
 
 
+def _child(parent: h5py.Group, name: str) -> h5py.Group | h5py.Dataset:
+    """Inspect a single link before opening it, including every ancestor."""
+    if not isinstance(parent, h5py.Group) or name in ("", ".", "..") or "/" in name or "\0" in name:
+        raise ValueError("KEY_MISMATCH")
+    key = name.encode("utf-8")
+    links = parent.id.links
+    if not links.exists(key) or links.get_info(key).type != h5py.h5l.TYPE_HARD:
+        raise ValueError("INPUT_UNAVAILABLE")
+    node = parent[name]
+    if not isinstance(node, (h5py.Dataset, h5py.Group)):
+        raise ValueError("KEY_MISMATCH")
+    return node
+
+
+def _backed(node: h5py.Dataset) -> None:
+    """Check allocation, not the value of a fill or the scientific provenance."""
+    if not isinstance(node, h5py.Dataset):
+        raise ValueError("KEY_MISMATCH")
+    creation = node.id.get_create_plist()
+    layout = creation.get_layout()
+    if (
+        layout not in (h5py.h5d.CONTIGUOUS, h5py.h5d.CHUNKED)
+        or creation.get_external_count()
+        or node.shape is None
+    ):
+        raise ValueError("INPUT_UNAVAILABLE")
+    if node.shape == (0,):
+        # Only matching sparse data and indices may survive the later shape checks.
+        return
+    if (
+        creation.get_alloc_time() == h5py.h5d.ALLOC_TIME_EARLY
+        or not node.shape
+        or not all(node.shape)
+        or node.id.get_space_status() != h5py.h5d.SPACE_STATUS_ALLOCATED
+        or not node.id.get_storage_size()
+    ):
+        raise ValueError("INPUT_UNAVAILABLE")
+    if layout == h5py.h5d.CHUNKED:
+        if creation.get_alloc_time() != h5py.h5d.ALLOC_TIME_INCR:
+            raise ValueError("INPUT_UNAVAILABLE")
+        chunks = node.chunks
+        required = prod(
+            (extent + size - 1) // size for extent, size in zip(node.shape, chunks, strict=True)
+        )
+        if node.id.get_num_chunks() != required:
+            raise ValueError("INPUT_UNAVAILABLE")
+        supported = {
+            h5py.h5z.FILTER_DEFLATE,
+            h5py.h5z.FILTER_SHUFFLE,
+            h5py.h5z.FILTER_FLETCHER32,
+            h5py.h5z.FILTER_LZF,
+            h5py.h5z.FILTER_SZIP,
+            h5py.h5z.FILTER_NBIT,
+        }
+        if any(creation.get_filter(i)[0] not in supported for i in range(creation.get_nfilters())):
+            raise ValueError("UNSUPPORTED_ENCODING")
+
+
 def _encoding(node: h5py.Dataset | h5py.Group, expected: str, version: str) -> None:
     """Unannotated numeric leaves are legitimate in sparse H5AD storage."""
     for key, allowed in (("encoding-type", expected), ("encoding-version", version)):
@@ -44,8 +103,7 @@ def _encoding(node: h5py.Dataset | h5py.Group, expected: str, version: str) -> N
 
 def _numeric(node: h5py.Dataset, *, integer: bool = False) -> None:
     # HDF5 enums can have an integer NumPy kind, even for nonzero absence codes.
-    if not isinstance(node, h5py.Dataset):
-        raise ValueError("UNSUPPORTED_ENCODING")
+    _backed(node)
     _encoding(node, "array", "0.2.0")
     classes = (h5py.h5t.INTEGER,) if integer else (h5py.h5t.INTEGER, h5py.h5t.FLOAT)
     if node.id.get_type().get_class() not in classes or node.dtype.kind not in (
@@ -69,11 +127,13 @@ def _check_coordinates(node: h5py.Group) -> None:
         raise ValueError("KEY_MISMATCH")
     rows, cols = map(int, shape)
     major, minor = (rows, cols) if encoding == "csr_matrix" else (cols, rows)
-    ptr, idx, data = node["indptr"], node["indices"], node["data"]
+    ptr, idx, data = (_child(node, k) for k in ("indptr", "indices", "data"))
+    _numeric(data)
     _numeric(ptr, integer=True)
     _numeric(idx, integer=True)
     if (
-        ptr.shape != (major + 1,)
+        major <= 0
+        or ptr.shape != (major + 1,)
         or idx.ndim != 1
         or data.shape != idx.shape
         or ptr[0] != 0
@@ -98,20 +158,17 @@ def _check_coordinates(node: h5py.Group) -> None:
 
 def validate_motor_layer(node: h5py.Group | h5py.Dataset) -> None:
     """Common input admission only. Each reader separately measures detection."""
-    data = node["data"] if isinstance(node, h5py.Group) else node
-    _numeric(data)
     if isinstance(node, h5py.Group):
         _check_coordinates(node)
-    elif node.ndim != 2:
-        raise ValueError("KEY_MISMATCH")
+    else:
+        _numeric(node)
+        if node.ndim != 2:
+            raise ValueError("KEY_MISMATCH")
 
 
 def _strings(node: h5py.Dataset) -> tuple[str, ...]:
-    if (
-        not isinstance(node, h5py.Dataset)
-        or node.ndim != 1
-        or h5py.check_string_dtype(node.dtype) is None
-    ):
+    _backed(node)
+    if node.ndim != 1 or h5py.check_string_dtype(node.dtype) is None:
         raise ValueError("KEY_MISMATCH")
     _encoding(node, "string-array", "0.2.0")
     result = tuple(
@@ -129,8 +186,9 @@ def _text_axis(node: h5py.Dataset | h5py.Group) -> tuple[str, ...]:
     encoding = node.attrs.get("encoding-type")
     if encoding == "nullable-string-array":
         _encoding(node, encoding, "0.1.0")
-        values = _strings(node["values"])
-        mask = node["mask"]
+        values = _strings(_child(node, "values"))
+        mask = _child(node, "mask")
+        _backed(mask)
         _encoding(mask, "array", "0.2.0")
         if (
             mask.shape != (len(values),)
@@ -141,11 +199,12 @@ def _text_axis(node: h5py.Dataset | h5py.Group) -> tuple[str, ...]:
         return values
     if encoding == "categorical":
         _encoding(node, encoding, "0.2.0")
-        categories = _strings(node["categories"])
-        codes = node["codes"]
+        categories = _strings(_child(node, "categories"))
+        codes = _child(node, "codes")
         _numeric(codes, integer=True)
         if (
             codes.ndim != 1
+            or not len(codes)
             or codes.dtype.kind not in "iu"
             or len(set(categories)) != len(categories)
         ):
@@ -165,27 +224,30 @@ def _index(group: h5py.Group) -> tuple[str, ...]:
     key = group.attrs["_index"]
     if not isinstance(key, str) or not key.strip() or "/" in key:
         raise ValueError("KEY_MISMATCH")
-    return _text_axis(group[key])
+    return _text_axis(_child(group, key))
 
 
 def motor_axes(file: h5py.File) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """Require complete one-dimensional string metadata before reading count values."""
     try:
-        obs, var = file["obs"], file["var"]
-        labels = _text_axis(obs["celltypes"])
+        obs, var = _child(file, "obs"), _child(file, "var")
+        labels = _text_axis(_child(obs, "celltypes"))
         cells = _index(obs)
         genes = _index(var)
-        _encoding(file["layers"], "dict", "0.1.0")
-        node = file["layers/counts"]
+        layers = _child(file, "layers")
+        _encoding(layers, "dict", "0.1.0")
+        node = _child(layers, "counts")
+        validate_motor_layer(node)
         shape = node.shape if isinstance(node, h5py.Dataset) else tuple(node.attrs["shape"])
         if (
-            len(labels) != len(cells)
+            not cells
+            or not genes
+            or len(labels) != len(cells)
             or shape != (len(cells), len(genes))
             or len(set(cells)) != len(cells)
             or len(set(genes)) != len(genes)
         ):
             raise ValueError("KEY_MISMATCH")
-        validate_motor_layer(node)
         return labels, genes
     except (AttributeError, TypeError, IndexError, KeyError, OverflowError) as exc:
         raise ValueError("KEY_MISMATCH") from exc

@@ -903,7 +903,7 @@ def test_motor_reject_links_before_access(
     original = h5py.Group.__getitem__
 
     def guarded(group: h5py.Group, key: Any) -> Any:
-        if isinstance(key, str):
+        if isinstance(key, str) and Path(group.file.filename) == path:
             name = (group.name.rstrip("/") + "/" + key).lstrip("/")
             assert name != target and not name.startswith(target + "/"), "followed link"
         return original(group, key)
@@ -986,3 +986,102 @@ def test_motor_explicit_zero_storage(tmp_path: Path, layout: str, compressed: bo
                     )
     case = eval_graders.grade_real_public_scrna_e09_e10(inputs, tmp_path / "unused")
     assert case.passed and case.detail.count("'Gap43': 0") == 2
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "layers/counts/indices",
+        "layers/counts/indptr",
+        "obs/celltypes/codes",
+        "var/_index/mask",
+        "obs/_index",
+        "var/_index",
+    ],
+)
+def test_motor_virtual_components_never_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    from evals.reference.motor import LABEL
+
+    path = storage_pair(tmp_path, 1, "csc")
+    with h5py.File(path, "r+") as f, ad.settings.override(allow_write_nullable_strings=True):
+        if target.endswith("codes"):
+            del f["obs/celltypes"]
+            ad.io.write_elem(f["obs"], "celltypes", pd.Categorical([LABEL]))
+        if target.endswith("mask"):
+            del f["var/_index"]
+            ad.io.write_elem(f["var"], "_index", pd.array(["Gap43"], dtype="string"))
+        f.move(target, "/source")
+        source = f["source"]
+        v = h5py.VirtualLayout(shape=source.shape, dtype=source.dtype)
+        v[:] = h5py.VirtualSource(source)
+        f.create_virtual_dataset(target, v)
+    original = h5py.Dataset.__getitem__
+
+    def guarded(dataset: h5py.Dataset, key: Any, *args: Any, **kwargs: Any) -> Any:
+        assert not dataset.is_virtual
+        return original(dataset, key, *args, **kwargs)
+
+    monkeypatch.setattr(h5py.Dataset, "__getitem__", guarded)
+    check_unavailable_storage(tmp_path, monkeypatch, 1)
+
+
+@pytest.mark.parametrize("layout", ["dense", "csr", "csc"])
+def test_motor_allocated_chunk_edges(tmp_path: Path, layout: str) -> None:
+    from evals.reference.motor import LABEL, STAGES
+
+    inputs = tmp_path / "results/public-inputs"
+    inputs.mkdir(parents=True)
+    values = np.array([[0, 1], [1, 0], [0, 1]], dtype="i4")
+    for _, name in STAGES:
+        layer = {"csr": sp.csr_matrix(values), "csc": sp.csc_matrix(values), "dense": values}[
+            layout
+        ]
+        path = inputs / name
+        ad.AnnData(
+            X=values,
+            obs=pd.DataFrame({"celltypes": [LABEL] * 3}, index=list("abc")),
+            var=pd.DataFrame(index=["Gap43", "Ina"]),
+            layers={"counts": layer},
+        ).write_h5ad(path, compression="gzip")
+        with h5py.File(path, "r+") as f:
+            key = "layers/counts" if layout == "dense" else "layers/counts/data"
+            data = f[key][:]
+            del f[key]
+            f.create_dataset(
+                key,
+                data=data,
+                chunks=(2, 1) if layout == "dense" else (2,),
+                fillvalue=7,
+                compression="gzip",
+                shuffle=True,
+                fletcher32=True,
+            )
+    result = eval_graders.grade_real_public_scrna_e09_e10(inputs, tmp_path / "unused")
+    assert result.passed and result.detail.count("'Gap43': 1, 'Ina': 2") == 2
+
+
+@pytest.mark.parametrize("fault", ["early", "lossy", "null_space"])
+def test_motor_unsupported_allocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    path = storage_pair(tmp_path, 0, "dense")
+    with h5py.File(path, "r+") as f:
+        del f["layers/counts"]
+        if fault == "early":
+            props = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+            props.set_alloc_time(h5py.h5d.ALLOC_TIME_EARLY)
+            props.set_fill_value(np.array([7], dtype="i4"))
+            h5py.h5d.create(
+                f["layers"].id,
+                b"counts",
+                h5py.h5t.STD_I32LE,
+                h5py.h5s.create_simple((1, 1)),
+                dcpl=props,
+            )
+        elif fault == "lossy":
+            f.create_dataset("layers/counts", data=np.array([[1.0]]), scaleoffset=1)
+        else:
+            f.create_dataset("layers/counts", dtype="i4")
+    check_unavailable_storage(tmp_path, monkeypatch, 0)

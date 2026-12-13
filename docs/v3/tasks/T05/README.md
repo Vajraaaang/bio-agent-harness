@@ -40,4 +40,12 @@ The V2 `EvalScorecard` reader preserves `devharness.evals/2`. New `run_eval_suit
 
 Dense and sparse numeric data must have quantitative HDF5 storage and compatible advertised encodings. Sparse coordinate and pointer arrays must be true integers. A nonzero enumeration is never a detection count. Each reader traverses the storage order in slices of at most 1,024 count values. Axis metadata and uniqueness sets remain proportional to their respective axes. Even two successful local hooks cannot set `real_cohorts_verified` without independent evidence. No sealed V2 record changes.
 
+### D08 storage limits
+
+The hook assumes a fixed local H5AD file per stage. It checks each consumed path component for a hard link before opening it. It refuses soft and external links, virtual datasets, external raw storage, null dataspaces and empty axes. This applies to observation and feature keys, labels, categorical codes and categories, nullable masks and values, dense counts and sparse data, pointers and indices. It does not scan unrelated layers.
+
+The supported profile uses allocated internal contiguous storage or incrementally allocated chunks covering the full logical grid, including edge chunks. It accepts unfiltered data and supported lossless HDF5 filters (deflate, shuffle, Fletcher32, LZF, SZIP and N-bit). Compact, early-allocated, nonincremental chunked and other filtered layouts are outside the profile. Early allocation can make unwritten fill look fully materialized. Explicit stored zeros are retained. Empty sparse data and indices represent zeros only when the nonempty shape and complete pointer array agree.
+
+Allocation metadata cannot distinguish every unwritten element within an allocated chunk or contiguous extent. A fill value equal to a measured value cannot resolve that uncertainty. This check establishes neither complete write history, raw-count provenance, correct cell annotation nor scientific validity. The descriptive result concerns the admitted stored representation only.
+
 T13 must bind actual invocations, verified data and assignment provenance, transformation validity, predeclared scope, independently sequestered trials, cumulative attempts and signed assessments. T19a must exercise the whole permitted policy, including unavailable real cohorts, refusals, adverse selections, failures and recovery. T19b reconciles release. I04 and I05 stay open. These controls neither execute those trials nor establish biological L2 or L3.
