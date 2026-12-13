@@ -1,8 +1,8 @@
 # DevHarness V3 · Architecture and project index
 
-**Reviewed R2.1 design. Implementation has not started at this planning baseline.** An investigation should survive a process restart, a corrected sample sheet and a discarded hypothesis while retaining every attempt and prior disclosure. Scientific conclusions remain limited to independently supportable evidence.
+**Reviewed R2.1 design.** See the [project tracker](TRACKER.md) for current implementation status. An investigation should survive a process restart, a corrected sample sheet and a discarded hypothesis while retaining every attempt and prior disclosure. Scientific conclusions remain limited to independently supportable evidence.
 
-[Start T00 in a fresh chat](handoffs/T00.md#copy-paste-prompt-for-a-new-codex-chat) · [All 25 tasks and 13 waves](ROADMAP.md) · [Live tracker](TRACKER.md) · [Git and review procedure](WORKFLOW.md)
+[T00 review and retest criteria](reviews/T00-3b10279.md) · [All 25 tasks and 13 waves](ROADMAP.md) · [Live tracker](TRACKER.md) · [Git and review procedure](WORKFLOW.md)
 
 ## For an implementation chat
 
