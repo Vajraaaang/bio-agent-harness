@@ -177,6 +177,44 @@ def verify_cursor(rows: Bundle, query: Record | None = None, scope: Record | Non
         or any(query["payload"][k] != body[k] for k in ("order", "filter"))
     ):
         raise ValueError("cursor scope mismatch")
+    verify_cursor_signature(rows)
+
+
+def verify_study_cursor(
+    rows: Bundle,
+    projection: Record,
+    follow: Record,
+    origin: str,
+    requested_view: str,
+    principal: str,
+) -> None:
+    """Compare the signed watermark with the authenticated projection and next request."""
+    verify_cursor_signature(rows)
+    scope = rows["cursor_scope"]["envelope"]
+    body = rows["cursor_body"]["envelope"]["payload"]
+    view = "overview" if origin == "study_open" else requested_view
+    query = envelope("StudyStateRequest", follow | {"cursor": None})
+    expected = dict(
+        verb="study_state",
+        study_id=projection["study_id"],
+        branch_id=projection["branch_id"],
+        query=digest("StudyStateRequest", query),
+    )
+    if not (
+        origin in ("study_open", "study_state")
+        and follow["view"] == view
+        and follow["study_id"] == projection["study_id"]
+        and follow["branch_id"] == projection["branch_id"]
+        and follow["cursor"] == projection["cursor"] == digest("Cursor", rows["cursor"]["envelope"])
+        and body["revision"] == projection["revision"]
+        and body["principal_id"] == principal
+        and scope["payload"] == expected
+        and body["scope"] == digest("QueryScope", scope)
+    ):
+        raise ValueError("cursor scope mismatch")
+
+
+def verify_cursor_signature(rows: Bundle) -> None:
     attestation = rows["cursor_grant"]["envelope"]
     verify(attestation, rows["cursor_grant_key"]["envelope"])
     cursor = rows["cursor"]["envelope"]["payload"]
