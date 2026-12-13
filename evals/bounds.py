@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
-from devharness.custody.canonical import FrozenContract, NonemptyText
+from pydantic import BaseModel, ConfigDict, Field
+
+from evals.reference.registry import Benchmark, Gate
+
+NonemptyText = Annotated[str, Field(min_length=1, max_length=4096, pattern=r".*\S.*")]
+
+
+class FrozenContract(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid", revalidate_instances="always")
 
 
 class EvalBounds(FrozenContract):
@@ -37,10 +45,9 @@ class EvalCaseResult(FrozenContract):
     clinical_release_allowed: Literal[False] = False
 
 
-class EvalScorecard(FrozenContract):
+class _Cases(FrozenContract):
     """Aggregate benchmark scorecard produced by evals.runner."""
 
-    schema_version: Literal["devharness.evals/2"] = "devharness.evals/2"
     passed: bool
     total_cases: int
     passed_cases: int
@@ -49,3 +56,17 @@ class EvalScorecard(FrozenContract):
     skipped_real_cohorts: tuple[str, ...] = ()
     real_cohorts_verified: bool = False
     clinical_release_allowed: Literal[False] = False
+
+
+class EvalScorecard(_Cases):
+    """Historical V2 reader. Preserve the original interpretation of recorded scores."""
+
+    schema_version: Literal["devharness.evals/2"] = "devharness.evals/2"
+
+
+class SuiteScorecard(_Cases):
+    """Executed cases, separate from independent benchmark and release evidence."""
+
+    schema_version: Literal["devharness.evals/3"] = "devharness.evals/3"
+    benchmarks: tuple[Benchmark, ...]
+    release_gates: tuple[Gate, ...]

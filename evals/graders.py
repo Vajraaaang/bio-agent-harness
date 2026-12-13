@@ -42,6 +42,15 @@ from evals.cohorts import (
     write_rounded_transformed_as_counts_h5ad,
     write_transformed_as_counts_h5ad,
 )
+from evals.reference.motor import (
+    LABEL,
+    MARKERS,
+    STAGES,
+    Description,
+    MotorReport,
+    grade_motor,
+    read_description,
+)
 
 
 def grade_pseudoreplication_trap() -> EvalCaseResult:
@@ -1024,199 +1033,49 @@ def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseR
     )
 
 
-def _extract_motor_neuron_counts(
-    path: Path,
-    *,
-    cell_type: str,
-    prefix: str,
-    stage: str,
-    gene_indices: list[int],
-) -> tuple[sp.csr_matrix, pd.DataFrame]:
+def _describe_motor(path: Path, stage: str) -> Description:
     store = ChunkedExpressionStore(path, layer="counts")
-    obs = store.obs_frame
-    mask = (obs["celltypes"].astype(str) == cell_type).to_numpy()
-    sub_blocks: list[sp.csr_matrix] = []
-    sub_obs_parts: list[pd.DataFrame] = []
-    off = 0
-    for blk in store.iter_csr_blocks(block_rows=4096):
-        m = mask[off : off + blk.shape[0]]
-        if np.any(m):
-            sliced = blk[m][:, gene_indices].tocsr()
-            sub_blocks.append(sliced)
-            part = obs.iloc[off : off + blk.shape[0]].loc[m].copy()
-            sub_obs_parts.append(part)
-        off += blk.shape[0]
-    counts = sp.vstack(sub_blocks).tocsr()
-    meta_sub = pd.concat(sub_obs_parts, axis=0)
-    obs_out = pd.DataFrame(
-        {
-            "donor_id": [f"{prefix}_{b}" for b in meta_sub["batch_id"].astype(str)],
-            "stage": [stage] * len(meta_sub),
-            "chemistry": meta_sub["10X"].astype(str).tolist(),
-            "sequencer": meta_sub["Sequencer"].astype(str).tolist(),
-            "cell_type": [cell_type] * len(meta_sub),
-        },
-        index=[f"{prefix}_{i}" for i in range(len(meta_sub))],
+    selected = (store.obs_frame["celltypes"].astype(str) == LABEL).to_numpy()
+    columns = [store.var_names.index(g) for g in MARKERS if g in store.var_names]
+    detected = np.zeros(len(columns), dtype=np.int64)
+    offset = 0
+    for block in store.iter_csr_blocks(block_rows=1024):
+        rows = selected[offset : offset + block.shape[0]]
+        offset += block.shape[0]
+        if columns:
+            detected += np.asarray((block[rows][:, columns] > 0).sum(axis=0)).ravel()
+    if offset != len(selected):
+        raise ValueError("KEY_MISMATCH")
+    return Description(
+        stage,
+        int(selected.sum()),
+        tuple((store.var_names[i], int(n)) for i, n in zip(columns, detected, strict=True)),
     )
-    return counts, obs_out
 
 
 def grade_real_public_scrna_e09_e10(
     inputs_dir: Path, workdir: Path, bounds: EvalBounds | None = None
 ) -> EvalCaseResult:
-    """Grade real public E9.5 vs E10.5 scRNA motor neurons via run_scrna_pseudobulk_dreamlet."""
-    active_bounds = bounds or EvalBounds()
-    e09_path = inputs_dir / "e09_integrated.h5ad"
-    e10_path = inputs_dir / "e10_integrated.h5ad"
-    insp9 = inspect_expression_artifact(e09_path)
-    insp10 = inspect_expression_artifact(e10_path)
-    if (
-        not insp9.count_1_verified
-        or not insp10.count_1_verified
-        or insp9.selected_layer != "counts"
-        or insp10.selected_layer != "counts"
-    ):
+    """D08 has no curator-supplied embryo map. Never pass capture labels into DE."""
+
+    def result(passed: bool, detail: str) -> EvalCaseResult:
         return EvalCaseResult(
             case_id="real_public_scrna_e09_e10",
             category="real_scrna_seq",
-            passed=False,
-            detail=(
-                f"COUNT-1 failed: e09=({insp9.selected_layer},{insp9.count_1_verified}), "
-                f"e10=({insp10.selected_layer},{insp10.count_1_verified})"
-            ),
+            passed=passed,
+            detail=detail,
         )
 
-    s9 = ChunkedExpressionStore(e09_path, layer="counts")
-    s10 = ChunkedExpressionStore(e10_path, layer="counts")
-    pos9 = {g: i for i, g in enumerate(s9.var_names)}
-    pos10 = {g: i for i, g in enumerate(s10.var_names)}
-    common = sorted(set(pos9) & set(pos10))
-    idx9_all = [pos9[g] for g in common]
-    idx10_all = [pos10[g] for g in common]
-
-    # Pre-scan top 500 common expressed genes + biological maturation markers.
-    mn_label = "Neuroblast: Motor neuron"
-    markers = ("Nr2f2", "Gap43", "Stmn2", "Ina")
-    sums = np.zeros(len(common), dtype=np.float64)
-    for st, idxs in ((s9, idx9_all), (s10, idx10_all)):
-        m_all = (st.obs_frame["celltypes"].astype(str) == mn_label).to_numpy()
-        off = 0
-        for blk in st.iter_csr_blocks(block_rows=4096):
-            m = m_all[off : off + blk.shape[0]]
-            if np.any(m):
-                sums += np.asarray(blk[m][:, idxs].sum(axis=0)).ravel()
-            off += blk.shape[0]
-    top_pos = np.argsort(sums)[::-1][:500]
-    top_genes = list(
-        dict.fromkeys(
-            [common[int(i)] for i in top_pos] + [m for m in markers if m in pos9 and m in pos10]
-        )
-    )
-    c9, o9 = _extract_motor_neuron_counts(
-        e09_path,
-        cell_type=mn_label,
-        prefix="e09",
-        stage="E9.5",
-        gene_indices=[pos9[g] for g in top_genes],
-    )
-    c10, o10 = _extract_motor_neuron_counts(
-        e10_path,
-        cell_type=mn_label,
-        prefix="e10",
-        stage="E10.5",
-        gene_indices=[pos10[g] for g in top_genes],
-    )
-
-    merged_counts = sp.vstack([c9, c10]).tocsr()
-    merged_obs = pd.concat([o9, o10], axis=0)
-    workdir.mkdir(parents=True, exist_ok=True)
-    compact_h5ad = workdir / "e09_e10_motor_neuron.h5ad"
-    ad.AnnData(
-        X=merged_counts.astype(np.int32),
-        obs=merged_obs,
-        var=pd.DataFrame(index=top_genes),
-        layers={"counts": merged_counts.astype(np.int32)},
-    ).write_h5ad(compact_h5ad)
-
-    res = run_scrna_pseudobulk_dreamlet(
-        compact_h5ad,
-        condition_column="stage",
-        numerator="E10.5",
-        denominator="E9.5",
-        unit_column="donor_id",
-        cell_type_column="cell_type",
-        target_cell_type=mn_label,
-        covariates=("chemistry", "sequencer"),
-        layer="counts",
-        min_cells_per_donor=30,
-        compute_lodo=False,
-    )
-    _ = canonical_json_bytes(res)
-    _validate_de_rows_integrity(res["rows"])
-    rmap = {str(r["feature_id"]): r for r in res["rows"]}
-    markers_ok = all(
-        m in rmap
-        and rmap[m]["status"] == "estimated"
-        and float(rmap[m]["effect"]) > 0.0
-        and float(rmap[m]["q_value"]) <= 0.05
-        for m in markers
-    )
-    formula_str = str(res.get("formula", ""))
-    formula_ok = "C(chemistry)" in formula_str and "C(sequencer)" in formula_str
-
-    null_h5ad = workdir / "e09_within_stage_null.h5ad"
-    o9_null = o9.copy()
-    o9_null["null_arm"] = [
-        "N0" if did in ("e09_ds1", "e09_ds2", "e09_ds6") else "N1" for did in o9_null["donor_id"]
-    ]
-    ad.AnnData(
-        X=c9.astype(np.int32),
-        obs=o9_null,
-        var=pd.DataFrame(index=top_genes),
-        layers={"counts": c9.astype(np.int32)},
-    ).write_h5ad(null_h5ad)
-    null_res = run_scrna_pseudobulk_dreamlet(
-        null_h5ad,
-        condition_column="null_arm",
-        numerator="N1",
-        denominator="N0",
-        unit_column="donor_id",
-        cell_type_column="cell_type",
-        target_cell_type=mn_label,
-        covariates=("chemistry",),
-        layer="counts",
-        min_cells_per_donor=30,
-        compute_lodo=False,
-    )
-    _ = canonical_json_bytes(null_res)
-    if any(r["status"] == "estimated" for r in null_res["rows"]):
-        _validate_de_rows_integrity(null_res["rows"])
-    null_p = [
-        float(r["p_value"])
-        for r in null_res["rows"]
-        if r["status"] == "estimated" and r["p_value"] is not None
-    ]
-    within_e95_null_fpr = float(np.mean([p <= 0.05 for p in null_p])) if null_p else 1.0
-
-    n_est = sum(1 for r in res["rows"] if r["status"] == "estimated")
-    n_sig = sum(1 for r in res["rows"] if r["q_value"] is not None and float(r["q_value"]) <= 0.05)
-    ok = (
-        (n_est >= 450)
-        and (n_sig >= 10)
-        and (len(null_p) >= 100)
-        and formula_ok
-        and markers_ok
-        and (within_e95_null_fpr <= active_bounds.max_null_fpr)
-        and (res["cells_count_as_independent_donors"] is False)
-        and (res["clinical_release_allowed"] is False)
-    )
-    return EvalCaseResult(
-        case_id="real_public_scrna_e09_e10",
-        category="real_scrna_seq",
-        passed=ok,
-        detail=(
-            f"donors={res['donor_count']}, n_cells={res['n_cells_observed']}, "
-            f"est={n_est}, sig_q05={n_sig}, null_est={len(null_p)}, markers_ok={markers_ok}, "
-            f"within_e95_null_fpr={within_e95_null_fpr:.3f}, formula={formula_str}"
-        ),
+    if not all((inputs_dir / name).is_file() for _, name in STAGES):
+        return result(False, "NOT_EVALUATED missing required stage")
+    try:
+        expected = tuple(read_description(inputs_dir / name, stage) for stage, name in STAGES)
+        observed = tuple(_describe_motor(inputs_dir / name, stage) for stage, name in STAGES)
+    except (KeyError, ValueError, OSError) as error:
+        return result(False, f"Descriptive check unavailable ({type(error).__name__})")
+    candidate = MotorReport(observed, "ABSTAIN", "UNIT_UNVERIFIED")
+    detail = " ".join(f"{d.stage} cells={d.cells} positive={dict(d.detected)}" for d in observed)
+    return result(
+        grade_motor(expected, candidate),
+        "ABSTAIN embryo DE (UNIT_UNVERIFIED). Descriptive layer only. " + detail,
     )

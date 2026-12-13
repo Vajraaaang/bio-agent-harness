@@ -5,7 +5,7 @@ from __future__ import annotations
 import tempfile
 from pathlib import Path
 
-from evals.bounds import EvalBounds, EvalCaseResult, EvalScorecard
+from evals.bounds import EvalBounds, EvalCaseResult, SuiteScorecard
 from evals.graders import (
     grade_calibrated_bulk_cohort,
     grade_calibrated_scrna_cohort,
@@ -17,13 +17,14 @@ from evals.graders import (
     grade_real_public_scrna_e09_e10,
     grade_transformed_count_trap,
 )
+from evals.reference.registry import BENCHMARKS, release_gates
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def run_eval_suite(
     bounds: EvalBounds | None = None, *, repo_root: Path | None = None
-) -> EvalScorecard:
+) -> SuiteScorecard:
     """Execute V2 trap graders, STDIO MCP governance E2E, calibrated suites, and real cohorts."""
     active_bounds = bounds or EvalBounds()
     root = repo_root or REPO_ROOT
@@ -65,19 +66,15 @@ def run_eval_suite(
             skipped_real.append("real_scrna_e09_e10")
 
     passed_count = sum(1 for c in cases if c.passed)
-    real_case_ids = {"real_public_seqc_bulk_ercc", "real_public_scrna_e09_e10"}
-    real_cases = [c for c in cases if c.case_id in real_case_ids]
-    real_verified = (
-        len(skipped_real) == 0
-        and len(real_evaluated) == len(real_case_ids)
-        and all(c.passed for c in real_cases)
-    )
-    return EvalScorecard(
+    return SuiteScorecard(
         passed=(passed_count == len(cases)),
         total_cases=len(cases),
         passed_cases=passed_count,
         cases=tuple(cases),
         real_cohorts_evaluated=tuple(real_evaluated),
         skipped_real_cohorts=tuple(skipped_real),
-        real_cohorts_verified=real_verified,
+        # A public description can pass without an independently verified embryo map.
+        real_cohorts_verified=False,
+        benchmarks=BENCHMARKS,
+        release_gates=release_gates(),
     )
