@@ -242,3 +242,104 @@ def test_final_writer_guard(tmp_path: Path) -> None:
     with pytest.raises(Refusal, match="INPUT_MISMATCH"):
         replace(m, coordinator=Coordinator(db)).run(source, retained=db.prefix())
     assert db.domain_read(STREAM)[0] == 3
+
+
+@pytest.mark.parametrize("change", ["source", "object", "access", "witness", "floor"])
+def test_rollback_writer_guard(tmp_path: Path, change: str) -> None:
+    from devharness.runtime.authority.domain import FixtureDomain
+
+    from ..t03.fixtures import Remote, Rig
+
+    source = tmp_path / "archive"
+    ledger = fixture(source)
+    rig = Rig(tmp_path / "domain")
+    remote = Remote(rig.store, rig.remote.key)
+    domain = FixtureDomain.bind(rig.store, remote)
+    domain.initialize(rig.program)
+    m = replace(
+        service(tmp_path / "signer"),
+        coordinator=Coordinator.create(rig.store),
+        journal=domain.journal,
+    )
+    first = m.run(source, retained=m.store.prefix())
+    floor = remote.floor
+    tip = remote.tip
+    obj = m.store.objects.path / next(
+        r.payload["content_sha256"] for r in first.records if r.name == "ObjectReference"
+    )
+    original = obj.read_bytes()
+    fired = False
+
+    def hook(point: str) -> None:
+        nonlocal fired
+        if point == "before_domain_commit" and not fired:
+            fired = True
+            if change == "source":
+                ledger.create_session(
+                    session_id="late", title="changed", workspace_mode="public_only"
+                )
+            elif change == "object":
+                obj.chmod(0o600)
+                obj.write_bytes(b"bad")
+                obj.chmod(0o400)
+            elif change == "access":
+                rig.denied.add("access")
+            elif change == "floor":
+                remote.floor = None
+            else:
+                remote.tip = (1, "a" * 64)
+
+    db = Store.open(rig.policy.root, CODEC, rig.policy, retained=m.store.prefix(), hook=hook)
+    domain = FixtureDomain.bind(db, remote)
+    m = replace(m, coordinator=Coordinator(db), journal=domain.journal)
+    with pytest.raises(Refusal):
+        m.run(source, retained=db.prefix(), rollback=True)
+    assert fired and db.domain_read(STREAM)[0] == 4
+    if change == "source":
+        with pytest.raises(Refusal, match="PREFIX_DIVERGENCE"):
+            m.run(source, retained=db.prefix(), rollback=True)
+        return
+    if change == "object":
+        obj.chmod(0o600)
+        obj.write_bytes(original)
+        obj.chmod(0o400)
+    remote.floor = floor
+    remote.tip = tip
+    rig.denied.clear()
+    selected = m.run(source, retained=db.prefix(), rollback=True)
+    cut = db.prefix()
+    assert selected.selected == "v2" and selected.signed == first.signed
+    assert m.run(source, retained=cut, rollback=True) == selected and db.prefix() == cut
+
+
+def test_activation_witness_guard(tmp_path: Path) -> None:
+    from devharness.runtime.authority.domain import FixtureDomain
+
+    from ..t03.fixtures import Remote, Rig
+
+    source = tmp_path / "archive"
+    fixture(source)
+    rig = Rig(tmp_path / "domain")
+    remote = Remote(rig.store, rig.remote.key)
+    commits = 0
+
+    def hook(point: str) -> None:
+        nonlocal commits
+        if point == "before_domain_commit":
+            commits += 1
+            if commits == 4:
+                remote.tip = (99, "1" * 64)
+
+    initial = FixtureDomain.bind(rig.store, remote)
+    initial.initialize(rig.program)
+    db = Store.open(rig.policy.root, CODEC, rig.policy, retained=rig.store.prefix(), hook=hook)
+    domain = FixtureDomain.bind(db, remote)
+    m = replace(
+        service(tmp_path / "signer"), coordinator=Coordinator.create(db), journal=domain.journal
+    )
+    tip = remote.tip
+    with pytest.raises(Refusal, match="PREFIX_DIVERGENCE"):
+        m.run(source, retained=db.prefix())
+    assert db.domain_read(STREAM)[0] == 3
+    remote.tip = tip
+    assert m.run(source, retained=db.prefix()).selected == "historical"
