@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -11,7 +11,7 @@ from typing import BinaryIO, Self
 
 from devharness.custody.fs import file_lock
 
-from . import history, proofs, reduce
+from . import domain, history, proofs, reduce
 from .codec import Codec, Fields, Record, Refusal, canonical, digest_key, require, timestamp
 from .graph import Graph, Publication
 from .graph import Proposal as Proposal
@@ -41,6 +41,7 @@ class Store:
         self.objects = Objects(db.root, db.hook)
         self.codec = codec
         self.authority = authority
+        self.eligibility: domain.PublicationPort | None = None
 
     @classmethod
     def create(
@@ -134,6 +135,55 @@ class Store:
                 reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0], self.codec)
                 append(db, entry)
 
+    def domain_read(self, namespace: str) -> tuple[int, bytes | None]:
+        with self._db.connect() as db:
+            db.execute("BEGIN")
+            self._db.check(db)
+            return domain.read(db, namespace)
+
+    def domain_history(self, namespace: str, after: int = 0) -> Iterator[tuple[int, str, bytes]]:
+        with self._db.connect() as db:
+            db.execute("BEGIN")
+            self._db.check(db)
+            for row in db.execute(
+                """SELECT revision,actor,payload FROM domain_records
+                WHERE namespace=? AND revision>? ORDER BY revision""",
+                (domain.namespace_id(namespace), after),
+            ):
+                yield row[0], row[1], row[2]
+
+    def domain_compare_exchange(
+        self,
+        actor: str,
+        namespace: str,
+        expected_revision: int,
+        payload: bytes,
+        *,
+        retained: Prefix | None = None,
+        guard: Callable[[], bool] | None = None,
+    ) -> int:
+        with self._record_refusal(actor, "domain") as attempted:
+            data = dict(
+                version=1,
+                namespace=domain.namespace_id(namespace),
+                revision=expected_revision,
+                payload=domain.validate(payload),
+            )
+            attempted.subject = sha256(canonical(data)).hexdigest()
+
+            def current() -> None:
+                self._allow(actor, "domain", attempted.subject)
+                require(guard is None or guard() is True, "FORBIDDEN")
+
+            with self._db.write("domain", current) as db:
+                current()
+                if retained is not None:
+                    require(prefix(db, self._db.initial) == retained, "STALE_REVISION")
+                entry = dict(actor=actor, action="domain", data=data, time=self._now())
+                reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0], self.codec)
+                append(db, entry)
+            return expected_revision + 1
+
     def bind(self, actor: str, binding: Binding) -> None:
         """Persist a trusted staging snapshot independently of the proposed result."""
         self._control(actor, "bind", binding)
@@ -217,10 +267,20 @@ class Store:
                 # Verification is expensive. Defer its refusal until after the
                 # serialized replay, revision and earlier guard comparisons.
                 failure = exc
+        check = self.eligibility.prepare(actor, checked) if self.eligibility else None
         self._db.hook("verified")
         retry = False
 
+        def eligibility() -> None:
+            revision, _ = domain.read(db, domain.ELIGIBILITY)
+            if revision or check is not None:
+                require(
+                    check is not None and revision == check[0] and check[1]() is True,
+                    "SCOPE_FENCED",
+                )
+
         def final_check() -> None:
+            eligibility()
             self._allow(actor, "publish", checked.key)
             if retry:
                 self._allow(actor, "replay", checked.key)
@@ -236,6 +296,7 @@ class Store:
                 append(db, entry)
 
         with self._db.write("publish", final_check) as db:
+            eligibility()
             self._allow(actor, "publish", checked.key)
             require(checked.command["principal_id"] == actor, "FORBIDDEN")
             retry = reduce.replay(db, checked)

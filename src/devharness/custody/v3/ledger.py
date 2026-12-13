@@ -56,6 +56,8 @@ class Binding:
 
 
 TABLES = {
+    "domain_records": """namespace TEXT, revision INTEGER, actor TEXT, position INTEGER UNIQUE,
+        payload BLOB, PRIMARY KEY(namespace,revision)""",
     "guard_proofs": """event TEXT, action TEXT, ordinal INTEGER, guard TEXT, proof TEXT UNIQUE,
         transition TEXT, PRIMARY KEY(event,action,ordinal)""",
     "holds": "digest TEXT PRIMARY KEY, expiry TEXT",
