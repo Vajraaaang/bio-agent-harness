@@ -162,3 +162,38 @@ def test_historical_proof(tmp_path: Path) -> None:
     assert Store.open(root, CODEC, Offline(), retained=before).prefix() == before
     with sqlite3.connect(store.database) as db:
         assert db.execute("SELECT count(distinct proof) FROM guard_proofs").fetchone() == (20,)
+
+
+def test_rehashed_history_cannot_substitute_proofs(tmp_path: Path) -> None:
+    from hashlib import sha256
+
+    from ..contracts.codec import canonical
+
+    root = tmp_path / "db"
+    p = build()
+    policy = Double()
+    store = ready(root, p, policy)
+    before = store.prefix()
+    store.publish(ACTOR, TOKEN, proposal(p))
+    with sqlite3.connect(store.database) as db:
+        trigger = db.execute(
+            "SELECT sql FROM sqlite_master WHERE name='history_UPDATE'"
+        ).fetchone()[0]
+        pos, previous, raw = db.execute(
+            "SELECT position,previous,body FROM history ORDER BY position DESC LIMIT 1"
+        ).fetchone()
+        entry = json.loads(raw)
+        groups = json.loads(entry["data"]["proofs"])
+        groups[1]["proofs"][0] = groups[0]["proofs"][0]
+        entry["data"]["proofs"] = canonical(groups).decode()
+        changed = canonical(entry)
+        key = sha256(
+            b"devharness.storage.entry/1\0" + bytes.fromhex(previous) + changed
+        ).hexdigest()
+        db.execute("DROP TRIGGER history_UPDATE")
+        db.execute("UPDATE history SET body=?,digest=? WHERE position=?", (changed, key, pos))
+        db.execute("UPDATE metadata SET head=?", (key,))
+        db.execute("DELETE FROM guard_proofs")
+        db.execute(trigger)
+    with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+        Store.open(root, CODEC, policy, retained=before)

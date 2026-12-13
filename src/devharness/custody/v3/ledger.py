@@ -15,11 +15,12 @@ from devharness.custody.ledger import require_patched_sqlite
 
 from .codec import Codec, Fields, Refusal, canonical, require
 from .objects import Hook, sync_dir
+from .proofs import ProofPort
 
 type DB = sqlite3.Connection
 
 
-class Authority(Protocol):
+class Authority(ProofPort, Protocol):
     """Trusted, local, fail-closed host ports. No RPC or expensive work under the lock."""
 
     def owns(self, domain: str, root: Path) -> bool: ...
@@ -55,6 +56,8 @@ class Binding:
 
 
 TABLES = {
+    "guard_proofs": """event TEXT, action TEXT, ordinal INTEGER, guard TEXT, proof TEXT UNIQUE,
+        transition TEXT, PRIMARY KEY(event,action,ordinal)""",
     "holds": "digest TEXT PRIMARY KEY, expiry TEXT",
     "coordinator": "singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch INTEGER NOT NULL",
     "tasks": """task TEXT, revision INTEGER, workflow TEXT, step TEXT, state TEXT, attempt TEXT,

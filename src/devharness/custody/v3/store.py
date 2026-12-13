@@ -12,7 +12,7 @@ from typing import BinaryIO, Self
 
 from devharness.custody.fs import file_lock
 
-from . import history, reduce
+from . import history, proofs, reduce
 from .codec import Codec, Fields, Record, Refusal, canonical, digest_key, require, timestamp
 from .graph import Graph, Publication
 from .graph import Proposal as Proposal
@@ -189,6 +189,15 @@ class Store:
         require(type(token) is bytes and len(token) == 32, "STALE_LEASE")
         # Also complete a rename interrupted before its original directory sync.
         sync_dir(self.objects.path)
+        request_time = self._now()
+        evaluation = proofs.Evaluation.for_commit(checked, actor, request_time)
+        require(checked.command["principal_id"] == actor, "FORBIDDEN")
+        with self._db.connect() as reader:
+            duplicate = reduce.replay(reader, checked)
+        verified = None
+        if not duplicate:
+            require(isinstance(self.authority, proofs.ProofPort), "SCOPE_FENCED")
+            verified = proofs.verify(checked, evaluation, self.authority.proofs(evaluation))
         self._db.hook("verified")
         retry = False
 
@@ -212,14 +221,20 @@ class Store:
                 self._allow(actor, "replay", checked.key)
                 reduce.guards(db, checked, actor, self._now(), self.authority, token, retry=True)
                 return
+            if verified is None:
+                raise Refusal("UNKNOWN_HISTORY")
             current = prefix(db, self._db.initial)
             entry = dict(
                 actor=actor,
                 action="publish",
-                time=self._now(),
-                data=dict(commit=checked.key, append=checked.append_key),
+                time=request_time,
+                data=dict(
+                    commit=checked.key, append=checked.append_key, proofs=verified.raw.decode()
+                ),
             )
-            reduce.publish(db, checked, current, self._db.initial, entry, self.authority, token)
+            reduce.publish(
+                db, checked, current, self._db.initial, entry, verified, self.authority, token
+            )
             append(db, entry)
 
     def anchor(self, actor: str, receipt: bytes, public_key: bytes, event_id: str) -> None:

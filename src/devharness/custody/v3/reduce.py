@@ -7,6 +7,7 @@ from hmac import compare_digest
 from .codec import Codec, Fields, Refusal, canonical, digest_key, require
 from .graph import Graph, Publication
 from .ledger import DB, Authority, Binding, Prefix, one
+from .proofs import Verified
 
 FENCES = {"CANCEL_REQUESTED", "FAILED", "ABSTAINED", "SUPERSEDED"}
 
@@ -356,6 +357,7 @@ def publish(
     current: Prefix,
     initial: Prefix,
     entry: Fields,
+    proofs: Verified,
     authority: Authority | None = None,
     token: bytes | None = None,
 ) -> None:
@@ -363,6 +365,7 @@ def publish(
     guards(db, p, entry["actor"], entry["time"], authority, token)
     _chain(db, p, current, initial)
     persist(db, p.graph)
+    db.executemany("INSERT INTO guard_proofs VALUES(?,?,?,?,?,?)", proofs.rows)
     t, c = p.task, p.commit
     node = c["node"]
     task = (t["id"], t["revision"])

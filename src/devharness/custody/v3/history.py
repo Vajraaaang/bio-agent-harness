@@ -3,7 +3,7 @@
 import sqlite3
 from contextlib import closing
 
-from . import reduce
+from . import proofs, reduce
 from .codec import (
     SAFE,
     Codec,
@@ -168,7 +168,10 @@ def _apply(db: DB, entry: Fields, codec: Codec, objects: Objects, initial: Prefi
             prior=lambda k: lookup(db, k),
         )
         checked = Publication(graph, data["commit"], data["append"])
-        reduce.publish(db, checked, current, initial, entry)
+        request = proofs.Evaluation.for_commit(checked, entry["actor"], entry["time"])
+        require(type(data["proofs"]) is str, "INVALID_SCHEMA")
+        verified = proofs.verify(checked, request, data["proofs"].encode())
+        reduce.publish(db, checked, current, initial, entry, verified)
     elif op in ("anchor", "exposure"):
         roots = {data["event"]: "Event"}
         if op == "exposure":

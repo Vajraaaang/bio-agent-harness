@@ -8,11 +8,13 @@ from io import BytesIO
 from pathlib import Path
 
 from devharness.custody.v3.codec import Codec
+from devharness.custody.v3.proofs import Evaluation
 from devharness.custody.v3.store import Binding, Proposal, Store
 
 from ..contracts.make_vectors import uid
 from ..contracts.pipeline import Pipeline, check_commit, check_graph
 from ..contracts.schema import STAMP, Record
+from .proof_fixture import supply
 from .test_codec import CONTEXT, PIN
 
 STEPS = json.loads((Path(__file__).parents[1] / "contracts/workflow_cases.json").read_bytes())[
@@ -42,6 +44,9 @@ class Double:
         if purpose == "witness":
             return key == self.witness
         return purpose in ("author", "independent_reviewer") and actor in (uid(20), uid(22))
+
+    def proofs(self, request: Evaluation) -> bytes | None:
+        return supply(request)
 
     def clock(self) -> str:
         return self.now

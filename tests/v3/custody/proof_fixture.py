@@ -1,0 +1,92 @@
+"""Synthetic external guard owner. The storage layer has no default success path."""
+
+import json
+from dataclasses import asdict
+from hashlib import sha256
+
+from devharness.custody.v3.proofs import Evaluation
+
+from ..contracts.codec import canonical, digest, envelope
+from ..contracts.make_vectors import uid
+from ..contracts.schema import ROOT
+
+TRANSITIONS = json.loads((ROOT / "contracts/v3/transitions.json").read_bytes())
+
+
+def supply(request: Evaluation, fault: str = "") -> bytes | None:
+    if fault == "missing":
+        return None
+    groups = []
+    for machine, action, entity in (
+        ("Task", "succeed", request.task),
+        ("Publication", "commit", request.publication),
+    ):
+        edges = TRANSITIONS["machines"][machine]["edges"]
+        edge = next(e for e in edges if e["action"] == action)
+        rows: list[object] = []
+        links = []
+        for guard in edge["require"]:
+            statement = dict(
+                **asdict(request),
+                action=action,
+                entity=entity,
+                guard=guard,
+                decision=True,
+                verified_by=uid(99),
+                source="a6d08c83729b18317fb089f99861ff9556ee28b00fac5e4abd3a5ee696634c76",
+            )
+            if machine == "Publication" and guard == "verified":
+                if fault in ("scope", "entity", "action", "guard"):
+                    statement[fault] = uid(808)
+                if fault == "decision":
+                    statement["decision"] = False
+                if fault == "revision":
+                    statement["revision"] = 2
+                if fault == "transaction":
+                    statement["commit"] = "0" * 64
+            raw = canonical(statement)
+            artifact = envelope(
+                "ObjectReference",
+                dict(
+                    content_sha256=sha256(raw).hexdigest(),
+                    byte_length=len(raw),
+                    media_type="application/json",
+                    tree_manifest=None,
+                    format_schema="28f87b5077bb95eb1e605d382156fd9dfdb1829ff4167fac5686cea9d33d7dfb",
+                ),
+            )
+            evidence = envelope(
+                "Evidence",
+                dict(
+                    source=statement["source"],
+                    verified_by=uid(99),
+                    fact="observed",
+                    artifact=digest("ObjectReference", artifact),
+                ),
+            )
+            links.append(dict(guard=guard, proof=digest("Evidence", evidence)))
+            rows.append(dict(evidence=evidence, artifact=artifact, statement=statement))
+        if machine == "Publication":
+            if fault == "duplicate":
+                links[1]["proof"] = links[0]["proof"]
+            if fault == "reordered":
+                links.reverse()
+            if fault == "swapped":
+                rows[0], rows[1] = rows[1], rows[0]
+            if fault == "absent":
+                rows.pop()
+            if fault == "boolean":
+                rows[0] = True
+        transition = envelope(
+            machine + "Transition",
+            dict(
+                entity_id=entity,
+                revision=request.revision,
+                before=edge["from"][0],
+                after=edge["to"],
+                action=action,
+                evidence=links,
+            ),
+        )
+        groups.append(dict(transition=transition, proofs=rows))
+    return canonical(groups)
