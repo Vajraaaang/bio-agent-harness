@@ -2,7 +2,9 @@
 
 [Documentation index](README.md) · [Planned dependencies](ROADMAP.md) · [Verification and review](WORKFLOW.md)
 
-**Project review, 2026-12-12.** Started 1/25, verified 0/25, merged 0/25. [PR #15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) needs changes at `3b10279`. [PR #14](https://github.com/Vajraaaang/bio-agent-harness/pull/14) owns documentation and status. Both are drafts. Wave 2 awaits T00 acceptance. Other branch names are proposals. No V3 release gate has been certified. `clinical_release_allowed = false` permanently.
+**Project review, 2026-12-12.** Started 1/25, verified 1/25, merged 0/25. [T00 accepted at `2b6b1e8`](reviews/T00-2b6b1e8.md). I01 is closed. [PR #14](https://github.com/Vajraaaang/bio-agent-harness/pull/14) and [PR #15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) remain unmerged drafts. T01 and T05 are dependency-ready only. No Wave 2 work has been assigned or started. No V3 release gate has been certified. `clinical_release_allowed = false` permanently.
+
+[Integration sequence](reviews/T00-2b6b1e8.md#integration-and-parallel-work) · [T01 custody prompt](prompts/T01.md) · [T05 evaluation prompt](prompts/T05.md)
 
 ## Who updates this file
 
@@ -12,9 +14,9 @@ READY means dependency-ready for assignment. WAITING means prerequisite evidence
 
 | Task | Wave | Dependencies | Status | Proposed branch | Owner / PR | Evidence / review | Open issue |
 |---|---:|---|---|---|---|---|---|
-| [T00](handoffs/T00.md) | 1 | None | CHANGES_REQUESTED | `vajraang/v3-t00-contracts` | T00 chat / [#15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) | [3b10279 review](reviews/T00-3b10279.md) | I01 |
-| [T01](handoffs/T01.md) | 2 | T00 | WAITING | `vajraang/v3-t01-custody` | Unassigned / — | Await accepted T00 base | I01 |
-| [T05](handoffs/T05.md) | 2 | T00 | WAITING | `vajraang/v3-t05-oracles` | Unassigned / — | Await accepted T00 base | I01, I04 |
+| [T00](handoffs/T00.md) | 1 | None | VERIFIED | `vajraang/v3-t00-contracts` | T00 chat / [#15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) | [2b6b1e8 accepted](reviews/T00-2b6b1e8.md) | I01 closed |
+| [T01](handoffs/T01.md) | 2 | T00 | READY | `vajraang/v3-t01-custody` | Unassigned / — | [Await assignment and common base](prompts/T01.md) | — |
+| [T05](handoffs/T05.md) | 2 | T00 | READY | `vajraang/v3-t05-oracles` | Unassigned / — | [Await assignment and common base](prompts/T05.md) | I04 in scope |
 | [T02](handoffs/T02.md) | 3 | T01 | WAITING | `vajraang/v3-t02-eligibility` | Unassigned / — | — | Prerequisites |
 | [T03](handoffs/T03.md) | 3 | T01 | WAITING | `vajraang/v3-t03-domain` | Unassigned / — | — | I02 |
 | [T04](handoffs/T04.md) | 4 | T02, T03 | WAITING | `vajraang/v3-t04-migration` | Unassigned / — | — | I03 |
@@ -42,7 +44,7 @@ READY means dependency-ready for assignment. WAITING means prerequisite evidence
 
 | ID | Issue | Close with |
 |---|---|---|
-| I01 | **Open.** Digest order, signatures, types, scoped legacy identities and transition precedence are documented. A rehashed cancelled or misidentified task still passes the successful publication check. [Findings and retest](reviews/T00-3b10279.md). | Require a consistent publication graph, adversarial rehash tests, cursor clarification, consistent qualification example and both independent re-reviews on the corrected SHA. |
+| I01 | **Closed at `2b6b1e8`.** The wire freeze covers digest order, signatures, types, scoped legacy identities and transition precedence. [Earlier findings](reviews/T00-3b10279.md) resolved. | [Independent re-review](reviews/T00-2b6b1e8.md) verified publication identity, cursor semantics and fixed trial denominators. Reopen on unresolved material drift. I02–I08 remain separate. |
 | I02 | Domain witness, protected commitments and isolation have no operational proof. | Crash, rollback, access and disclosure evidence including A23–A28, A37 and A38. |
 | I03 | Legacy migration is untested. | M01, M02 and S01 on disposable consistent and inconsistent sources. |
 | I04 | Benchmark staging, frozen strata, reference implementations and locked trials are outstanding. | Separate operator-approved manifests, independent qualification reports and explicit missing-gate states. |
@@ -76,3 +78,4 @@ Store evidence in an approved location with privacy-safe links or content refere
 |---|---|---|---|
 | 2026-12-12 | R2.1 design | [Review dispositions](REVIEW.md) recorded. V2 baseline `e37fe04f2e3169d1f20bdc8a87fc2843a867a52e`. | Assign T00 in a separate chat once the reviewed documents are available on its base. |
 | 2026-12-12 | T00 · Wave 1 | [#15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) delivered `3b10279` on [#14](https://github.com/Vajraaaang/bio-agent-harness/pull/14) at `8d010c9`. [Project review](reviews/T00-3b10279.md) confirmed software results and a blocking CUST-04/CUST-05 fixture gap. | T00 owner revises #15. Recheck before closing I01 or dispatching T01 and T05. Integrate documentation first only with user approval. |
+| 2026-12-12 | T00 · re-review | [Project acceptance](reviews/T00-2b6b1e8.md) at `2b6b1e8d895248e2041261875180c1e2d907a7ea`. All three findings resolved. I01 closed. | Seek approval for #14 first. Verify and retarget #15 after #14 lands, then seek approval for #15. Use the same authorized base for both Wave 2 tasks. |

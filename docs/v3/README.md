@@ -2,7 +2,9 @@
 
 **Reviewed R2.1 design.** See the [project tracker](TRACKER.md) for current implementation status. An investigation should survive a process restart, a corrected sample sheet and a discarded hypothesis while retaining every attempt and prior disclosure. Scientific conclusions remain limited to independently supportable evidence.
 
-[T00 review and retest criteria](reviews/T00-3b10279.md) · [All 25 tasks and 13 waves](ROADMAP.md) · [Live tracker](TRACKER.md) · [Git and review procedure](WORKFLOW.md)
+[T00 acceptance and integration order](reviews/T00-2b6b1e8.md) · [All 25 tasks and 13 waves](ROADMAP.md) · [Live tracker](TRACKER.md) · [Git and review procedure](WORKFLOW.md)
+
+Wave 2 is ready for separate assignments after project authorization on a common verified base. Use the [T01 custody prompt](prompts/T01.md) and [T05 independent evaluation prompt](prompts/T05.md). The [initial T00 findings](reviews/T00-3b10279.md) remain as history.
 
 ## For an implementation chat
 
