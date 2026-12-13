@@ -90,6 +90,8 @@ TABLES = {
     "exposures": "seq INTEGER PRIMARY KEY, id TEXT UNIQUE, digest TEXT UNIQUE, root TEXT UNIQUE",
     "branches": """branch TEXT PRIMARY KEY, study TEXT, parent TEXT, digest TEXT UNIQUE,
         admission TEXT, root_checkpoint TEXT, seq INTEGER""",
+    "branch_uses": """branch TEXT, plan TEXT, principal TEXT, seq INTEGER,
+        PRIMARY KEY(branch,plan,principal)""",
     "branch_nodes": "branch TEXT, node TEXT, PRIMARY KEY(branch,node)",
     "node_inputs": "node TEXT, artifact TEXT, PRIMARY KEY(node,artifact)",
     "admissions": """study TEXT, artifact TEXT, admission TEXT, seq INTEGER,

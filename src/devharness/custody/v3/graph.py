@@ -142,6 +142,11 @@ class Graph:
                 require(sha256(raw).hexdigest() == data["content_sha256"], "INPUT_MISMATCH")
         if name == "TreeManifest":
             tree_names([item["relative_name"] for item in data["files"]])
+        if name == "Dependency":
+            # Use the very same revision convention as the identity projection.
+            # In particular, a publication's task_revision belongs to its task.
+            parent = self.records[data["parent"]]
+            require(data["revision"] == parent.payload.get("revision", 1), "IDENTITY_CONFLICT")
         if name == "DependencyVersions":
             ids = [entry["entity_id"] for entry in data["entries"]]
             require(ids == sorted(set(ids)), "DUPLICATE_ID")
@@ -325,6 +330,7 @@ class Publication:
         evaluation = g.records[cut["eligibility_evaluation"]]
         body = evaluation.payload
         self.cut_sequence: int | None = None
+        self.cut_authority: tuple[str, str, str] | None = None
         self.sources: set[str] = set()
         self.producers: dict[str, str] = {}
         if evaluation.name == "RootAdmission":
@@ -350,14 +356,15 @@ class Publication:
         )
         for request, key in zip(requests, body["decisions"], strict=True):
             decision = g.body(key, "EligibilityDecision")
+            require(decision["evaluated_at_sequence"] > 0, "PREFIX_DIVERGENCE")
+            auth, plan, _ = self._authorization(request, decision, versions)
+            authority = (plan, request["principal"], auth["witness"])
+            require(self.cut_authority in (None, authority), "INPUT_MISMATCH")
+            self.cut_authority = authority
             self.sources.add(request["target_branch"])
             branch = g.body(request["target_branch"], "Branch")
             require(
-                branch["study_id"] == cut["study_id"]
-                and branch["id"] == cut["source_branch_id"]
-                and request["dependency_revision"] == decision["dependency_versions"] == versions
-                and decision["eligible"]
-                and not decision["required_actions"],
+                branch["study_id"] == cut["study_id"] and branch["id"] == cut["source_branch_id"],
                 "INPUT_MISMATCH",
             )
             seq = decision["evaluated_at_sequence"]
@@ -441,7 +448,10 @@ class Publication:
                 and decision["evaluated_at_sequence"] == self.evaluation[0],
                 "INPUT_MISMATCH",
             )
-        auth = g.body(request["authorization_context"], "Authorization")
+        auth, plan, self.approvals = self._authorization(
+            request, decision, i["dependency_versions"]
+        )
+        require(plan == i["plan"], "SCOPE_CHANGED")
         self.branch_key = request["target_branch"]
         self.branch = branch = g.body(self.branch_key, "Branch")
         cut = self.cut
@@ -458,16 +468,6 @@ class Publication:
         )
         require(
             request["artifact"] == item
-            and request["intended_purpose"] == "exploration"
-            and request["principal"] == auth["principal"]
-            and auth["policy"] == self.plan["approval_policy"]
-            and decision["eligible"]
-            and not decision["required_actions"]
-            and decision["applicable_evidence_ceiling"] in ("none", "L1")
-            and request["dependency_revision"]
-            == decision["dependency_versions"]
-            == auth["dependency_versions"]
-            == i["dependency_versions"]
             and branch["id"] == self.workflow["branch_id"]
             and branch["status"] == "active"
             and branch["study_id"] == self.workflow["study_id"],
@@ -477,28 +477,63 @@ class Publication:
             decision["evaluated_at_sequence"],
             proof["event_prefix"],
         )
+        self.principal = auth["principal"]
         self.approved_prefix = auth["witness"]
-        self.approvals = [g.body(k, "Approval") for k in auth["approvals"]]
-        policy = g.body(auth["policy"], "ApprovalPolicy")
+
+    def _authorization(
+        self, request: Fields, decision: Fields, versions: str
+    ) -> tuple[Fields, str, list[Fields]]:
+        """Check a use against its own signed plan, including pre-fork uses."""
+        g = self.graph
+        auth = g.body(request["authorization_context"], "Authorization")
+        branch = g.body(request["target_branch"], "Branch")
         require(
-            len(self.approvals) == 2
+            request["intended_purpose"] == "exploration"
+            and request["principal"] == auth["principal"]
+            and request["dependency_revision"]
+            == decision["dependency_versions"]
+            == auth["dependency_versions"]
+            == versions
+            and decision["eligible"]
+            and not decision["required_actions"]
+            and decision["applicable_evidence_ceiling"] in ("none", "L1")
+            and branch["status"] == "active",
+            "INPUT_MISMATCH",
+        )
+        approvals = [g.body(k, "Approval") for k in auth["approvals"]]
+        require(
+            len(approvals) == 2
             and all(
-                len({a[k] for a in self.approvals}) == 2
+                len({a[k] for a in approvals}) == 2
                 for k in ("role", "actor_id", "public_key_id", "nonce")
             ),
             "ROLE_CONFLICT",
         )
-        for a in self.approvals:
-            role = "author" if a["role"] == "author" else "reviewer"
-            require(a["actor_id"] == policy[role], "ROLE_CONFLICT")
+        subject = approvals[0]["plan"]
+        plan = g.body(subject, "FrozenPlan")
+        workflow = g.body(plan["workflow"], "WorkflowTemplate")
+        require(
+            plan["mode"] == "exploratory"
+            and plan["approval_policy"] == auth["policy"]
+            and plan["dependency_versions"] == versions
+            and workflow["branch_id"] == branch["id"]
+            and workflow["study_id"] == branch["study_id"]
+            and workflow["checkpoint"] == branch["checkpoint"],
+            "INPUT_MISMATCH",
+        )
+        policy = g.body(auth["policy"], "ApprovalPolicy")
+        for approval in approvals:
+            role = "author" if approval["role"] == "author" else "reviewer"
+            require(approval["actor_id"] == policy[role], "ROLE_CONFLICT")
+            require(approval["witnessed_prefix"] == auth["witness"], "PREFIX_DIVERGENCE")
             require(
-                a["plan"] == i["plan"]
-                and a["dependency_versions"] == i["dependency_versions"]
-                and a["scoped_revision"] == self.plan["revision"]
-                and a["authorized_intent_id"] == self.plan["authorization_intent_id"]
-                and a["witnessed_prefix"] == self.approved_prefix,
+                approval["plan"] == subject
+                and approval["dependency_versions"] == versions
+                and approval["scoped_revision"] == plan["revision"]
+                and approval["authorized_intent_id"] == plan["authorization_intent_id"],
                 "SCOPE_CHANGED",
             )
+        return auth, subject, approvals
 
     def _outputs(self) -> None:
         g = self.graph

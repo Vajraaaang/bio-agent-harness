@@ -340,6 +340,14 @@ def guards(
     p.graph.recheck()
 
 
+def _witness(db: DB, initial: Prefix, digest: str, seq: int) -> None:
+    require(
+        digest == initial.witness
+        or db.execute("SELECT 1 FROM anchors WHERE receipt=? AND seq<=?", (digest, seq)).fetchone(),
+        "PREFIX_DIVERGENCE",
+    )
+
+
 def _checkpoint(db: DB, p: Publication, initial: Prefix) -> None:
     """Validate at the historical cut, not the tip available to the current writer."""
     digest = p.cut["event_prefix"]
@@ -350,7 +358,18 @@ def _checkpoint(db: DB, p: Publication, initial: Prefix) -> None:
         sequence = event_row[0]
     require(sequence <= p.evaluation[0] and p.cut_sequence in (None, sequence), "PREFIX_DIVERGENCE")
     if p.cut_sequence is not None:
-        require(sequence > 0, "PREFIX_DIVERGENCE")
+        if p.cut_authority is None:
+            raise Refusal("INPUT_MISMATCH")
+        plan, principal, witness = p.cut_authority
+        _witness(db, initial, witness, sequence)
+        require(
+            db.execute(
+                """SELECT 1 FROM branch_uses
+            WHERE branch=? AND plan=? AND principal=? AND seq<=?""",
+                (p.cut["source_branch_id"], plan, principal, sequence),
+            ).fetchone(),
+            "INPUT_MISMATCH",
+        )
         for artifact in p.cut["retained_artifacts"]:
             if artifact not in p.producers:
                 require(
@@ -412,13 +431,7 @@ def _chain(db: DB, p: Publication, current: Prefix, initial: Prefix) -> None:
         or db.execute("SELECT 1 FROM events WHERE seq=? AND digest=?", (seq, digest)).fetchone(),
         "PREFIX_DIVERGENCE",
     )
-    require(
-        p.approved_prefix == initial.witness
-        or db.execute(
-            "SELECT 1 FROM anchors WHERE receipt=? AND seq<=?", (p.approved_prefix, seq)
-        ).fetchone(),
-        "PREFIX_DIVERGENCE",
-    )
+    _witness(db, initial, p.approved_prefix, seq)
     parents = set()
     for parent in p.inv["resolved_parent_publications"]:
         winner = one(
@@ -523,6 +536,10 @@ def publish(
         (p.command["scope_id"], p.command["expected_revision"] + 1),
     )
     event(db, c["event"], p.event)
+    db.execute(
+        "INSERT OR IGNORE INTO branch_uses VALUES(?,?,?,?)",
+        (p.branch["id"], p.inv["plan"], p.principal, p.event["domain_sequence"]),
+    )
     if p.cut_sequence is None:
         db.executemany(
             "INSERT OR IGNORE INTO admissions VALUES(?,?,?,?)",

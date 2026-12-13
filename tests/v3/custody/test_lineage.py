@@ -140,6 +140,43 @@ class Fork(Pipeline):
             )
         return super().add(kind_name, **fields)
 
+    def cut_requests(self, case: str, artifacts: list[str]) -> list[str]:
+        prior = self.resolve(0)
+        auth = self.body(self.body(prior["eligibility_proof"])["requests"][0])[
+            "authorization_context"
+        ]
+        fields = self.body(auth).copy()
+        overrides: dict[str, Any] = {}
+        if case == "historical":
+            overrides["intended_purpose"] = "historical"
+        if case == "principal":
+            overrides["principal"] = self.add(
+                "Principal", id=uid(999), role="agent", domain_id=uid(2)
+            )
+        if case == "budget":
+            fields["witness"] = self.add("Genesis", kind="budget")
+        if case == "vector":
+            fields["dependency_versions"] = self.add(
+                "DependencyVersions", domain_id=uid(2), entries=[]
+            )
+        if case == "policy":
+            fields["policy"] = self.add(
+                "ApprovalPolicy", author=uid(20), reviewer=uid(22), valid_seconds=50
+            )
+        if case == "no_approvals":
+            fields["approvals"] = []
+        auth = self.add("Authorization", **fields)
+        return [
+            self.add(
+                "CanUse",
+                artifact=k,
+                target_branch=self.branch,
+                authorization_context=auth,
+                **overrides,
+            )
+            for k in artifacts
+        ]
+
     def fork(self, store: Store, case: str, retained: list[str], artifacts: list[str]) -> None:
         head = store.prefix()
         with sqlite3.connect(store.database) as db:
@@ -194,41 +231,7 @@ class Fork(Pipeline):
                 artifacts = artifacts[1:]
             if case == "source":
                 self.branch = self.add("Branch", **(source | {"status": "retired"}))
-            prior = self.resolve(0)
-            auth = self.body(self.body(prior["eligibility_proof"])["requests"][0])[
-                "authorization_context"
-            ]
-            fields = self.body(auth).copy()
-            overrides: dict[str, Any] = {}
-            if case == "historical":
-                overrides["intended_purpose"] = "historical"
-            if case == "principal":
-                overrides["principal"] = self.add(
-                    "Principal", id=uid(999), role="agent", domain_id=uid(2)
-                )
-            if case == "budget":
-                fields["witness"] = self.add("Genesis", kind="budget")
-            if case == "vector":
-                fields["dependency_versions"] = self.add(
-                    "DependencyVersions", domain_id=uid(2), entries=[]
-                )
-            if case == "policy":
-                fields["policy"] = self.add(
-                    "ApprovalPolicy", author=uid(20), reviewer=uid(22), valid_seconds=50
-                )
-            if case == "no_approvals":
-                fields["approvals"] = []
-            auth = self.add("Authorization", **fields)
-            requests = [
-                self.add(
-                    "CanUse",
-                    artifact=k,
-                    target_branch=self.branch,
-                    authorization_context=auth,
-                    **overrides,
-                )
-                for k in artifacts
-            ]
+            requests = self.cut_requests(case, artifacts)
             decision = self.add("EligibilityDecision", applicable_evidence_ceiling="L1")
             proof = self.add(
                 "EligibilityProof",
