@@ -21,6 +21,7 @@ class Audit(Frozen):
     exact_storage: bool
     positive: bool
     transposed: bool
+    transformed: bool
 
     def compatible(self) -> bool:
         return self.integer and self.nonnegative and self.finite and not self.overflow
@@ -28,12 +29,13 @@ class Audit(Frozen):
 
 def scan(file: BinaryIO, spec: Matrix) -> Audit:
     integer = nonnegative = finite = exact = positive = True
-    overflow = col = False
+    overflow = col = transformed = False
     offset = 0
     for block in blocks(file, spec):
         require(block.start == offset)
         offset = block.stop
         col = block.transposed
+        transformed |= block.transformed
         values = block.values
         finite &= bool(np.isfinite(values).all())
         nonnegative &= bool((values >= 0).all())
@@ -56,6 +58,7 @@ def scan(file: BinaryIO, spec: Matrix) -> Audit:
         exact_storage=exact,
         positive=positive,
         transposed=col,
+        transformed=transformed,
     )
 
 

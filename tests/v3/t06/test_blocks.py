@@ -172,3 +172,13 @@ def test_million_sparse_reads() -> None:
         "12 pages bytes",
         stream.total - before,
     )
+
+
+def test_integer_looking_transformed_layer() -> None:
+    stream = BytesIO()
+    with h5py.File(stream, "w") as f:
+        f["X"] = np.array([[1, 2], [3, 4]])
+        f["X"].attrs["transformation"] = "rounded"
+    spec = matrix(stream.getvalue(), ("x", "y")).model_copy(update=dict(format="h5ad"))
+    audit = scan(stream, spec)
+    assert audit.compatible() and audit.transformed

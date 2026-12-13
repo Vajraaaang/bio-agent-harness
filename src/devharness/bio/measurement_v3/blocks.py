@@ -26,6 +26,7 @@ class Block:
     pointers: Array | None = None
     indices: Array | None = None
     transposed: bool = False
+    transformed: bool = False
 
 
 def numeric(dtype: np.dtype[Any]) -> None:
@@ -38,6 +39,7 @@ def sparse(
     pointers: Any,
     shape: tuple[int, int],
     column: bool,
+    transformed: bool,
     start: int,
     stop: int,
 ) -> Iterator[Block]:
@@ -68,7 +70,9 @@ def sparse(
         # Canonical compressed storage requires strictly increasing minor keys per major.
         bad = np.flatnonzero(keys[1:] <= keys[:-1]) + 1
         require(not len(bad) or np.isin(bad, offsets).all(), "KEY_MISMATCH")
-        yield Block(start, start + count, np.asarray(data[lo:hi]), offsets, keys, column)
+        yield Block(
+            start, start + count, np.asarray(data[lo:hi]), offsets, keys, column, transformed
+        )
         start += count
 
 
@@ -110,13 +114,14 @@ def backed(group: Any, key: str, *, text: bool = False) -> Any:
     return item
 
 
-def clean(attrs: Any) -> None:
-    for key in ("representation", "transformation", "scale"):
-        require(
-            key not in attrs or attrs[key] in ("raw", "counts", "raw_integer_counts"),
-            "COUNT_ANCESTRY",
+def transformed_metadata(attrs: Any) -> bool:
+    return (
+        any(
+            key in attrs and attrs[key] not in ("raw", "counts", "raw_integer_counts")
+            for key in ("representation", "transformation", "scale")
         )
-    require("log1p" not in attrs, "COUNT_ANCESTRY")
+        or "log1p" in attrs
+    )
 
 
 def window(n: int, start: int, end: int | None) -> int:
@@ -141,22 +146,22 @@ def hdf(
     file: BinaryIO, spec: Matrix, shape: tuple[int, int], start: int, end: int | None
 ) -> Iterator[Block]:
     with h5py.File(file, "r", rdcc_nbytes=2**20) as root:
-        clean(root.attrs)
+        taint = transformed_metadata(root.attrs)
         if end is None:
             embedded(root, "obs", spec.observations)
             embedded(root, "var", spec.features)
         if spec.layer == "X":
-            require("uns" not in root or "log1p" not in backed(root, "uns"), "COUNT_ANCESTRY")
+            taint |= "uns" in root and "log1p" in backed(root, "uns")
             item = backed(root, "X")
         else:
             item = backed(backed(root, "layers"), spec.layer)
-        clean(item.attrs)
+        taint |= transformed_metadata(item.attrs)
         if isinstance(item, h5py.Dataset):
             require(item.shape == shape and shape[1] <= LIMIT, "KEY_MISMATCH")
             stop = window(shape[0], start, end)
             for lo in range(start, stop, LIMIT // shape[1]):
                 hi = min(stop, lo + LIMIT // shape[1])
-                yield Block(lo, hi, item[lo:hi, :])
+                yield Block(lo, hi, item[lo:hi, :], transformed=taint)
             return
         enc = item.attrs.get("encoding-type")
         require(enc in ("csr_matrix", "csc_matrix") and tuple(item.attrs.get("shape", ())) == shape)
@@ -164,7 +169,14 @@ def hdf(
         arrays = [backed(item, k) for k in ("data", "indices", "indptr")]
         require(all(isinstance(a, h5py.Dataset) for a in arrays))
         yield from sparse(
-            arrays[0], arrays[1], arrays[2], shape, col, start, window(shape[int(col)], start, end)
+            arrays[0],
+            arrays[1],
+            arrays[2],
+            shape,
+            col,
+            taint,
+            start,
+            window(shape[int(col)], start, end),
         )
 
 
@@ -221,20 +233,23 @@ def zipped(
             and all(i.compress_type == ZIP_STORED and i.file_size <= LIMIT * 8 for i in z.filelist)
         )
         path = "X/" if spec.layer == "X" else "layers/" + spec.layer + "/"
-        if ".zattrs" in names:
-            clean(parse(z.read(".zattrs")))
-        require(
-            spec.layer != "X" or not any(k.startswith("uns/log1p/") for k in names),
-            "COUNT_ANCESTRY",
-        )
+        taint = ".zattrs" in names and transformed_metadata(parse(z.read(".zattrs")))
+        taint |= spec.layer == "X" and any(k.startswith("uns/log1p/") for k in names)
         attrs = parse(z.read(path + ".zattrs"))
-        clean(attrs)
+        taint |= transformed_metadata(attrs)
         enc = attrs["encoding-type"]
         require(enc in ("csr_matrix", "csc_matrix") and tuple(attrs["shape"]) == shape)
         col = enc == "csc_matrix"
         arrays = [Vector(z, path + k) for k in ("data", "indices", "indptr")]
         yield from sparse(
-            arrays[0], arrays[1], arrays[2], shape, col, start, window(shape[int(col)], start, end)
+            arrays[0],
+            arrays[1],
+            arrays[2],
+            shape,
+            col,
+            taint,
+            start,
+            window(shape[int(col)], start, end),
         )
 
 

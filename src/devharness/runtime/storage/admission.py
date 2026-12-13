@@ -155,7 +155,8 @@ def authorize(policy: Port, plan: Plan, binding: Binding, audits: list[Audit]) -
             node.kind == expected
             and node.scale == "counts"
             and audit.compatible()
-            and audit.exact_storage,
+            and audit.exact_storage
+            and not audit.transformed,
             "COUNT_ANCESTRY",
         )
     signed = tuple(origin(policy, n, s) for n, s in zip(roots, binding.sources, strict=True))
@@ -191,7 +192,9 @@ def inspect_plan(policy: Port, files: Snapshots, plan: Plan, binding: Binding | 
             audits.append(inspect_matrix(files, node.matrix))
             if node.lengths:
                 lengths = inspect_matrix(files, node.lengths)
-                require(lengths.finite and lengths.positive, "KEY_MISMATCH")
+                require(
+                    lengths.finite and lengths.positive and not lengths.transformed, "KEY_MISMATCH"
+                )
         topology(plan)
         if binding is None:
             raise Refusal("UNIT_UNVERIFIED")
