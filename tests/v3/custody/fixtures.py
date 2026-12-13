@@ -92,7 +92,7 @@ def binding(p: Pipeline) -> Binding:
         worker_id=attempt["worker_id"],
         token_digest=attempt["lease_token_digest"],
         expires_at=attempt["lease_expires_at"],
-        heartbeat=STAMP,
+        heartbeat=attempt["started_at"],
     )
     return Binding(
         CODEC.make("Task", task).raw,
