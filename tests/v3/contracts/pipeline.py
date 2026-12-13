@@ -425,6 +425,71 @@ class Pipeline:
         return self.body(commit), self.body(append)
 
 
+def check_task(p: Pipeline, task: Record, pub: Record, inv: Record) -> None:
+    attempt = p.body(pub["attempt"])
+    if not (
+        task["state"] == "SUCCEEDED"
+        and attempt["outcome"] == "succeeded"
+        and task["id"] == pub["task_id"] == attempt["task_id"]
+        and task["revision"] == pub["task_revision"] == attempt["task_revision"]
+        and task["generation"] == attempt["task_generation"]
+        and task["attempt_id"] == attempt["id"]
+        and task["step_id"] == inv["workflow_step_id"]
+        and task["plan"] == inv["plan"] == p.plan
+        and task["workflow"] == p.body(p.plan)["workflow"]
+    ):
+        raise ValueError("INVALID_RESULT")
+    check_invocation(p, inv)
+
+
+def check_history(p: Pipeline, commit: Record, task: Record, pub: Record) -> None:
+    event = p.body(commit["event"])
+    receipt = p.body(commit["receipt"])
+    result = p.body(receipt["result"])
+    command = p.body(receipt["command"])
+    workflow = p.body(task["workflow"])
+    if not (
+        event["event_kind"] == "publication_committed"
+        and receipt["outcome"] == "success"
+        and receipt["execution_root"] == commit["node"]
+        and receipt["command"] == event["command_sha256"]
+        and command["verb"] == "publish"
+        and command["payload"] == commit["publication"]
+        and command["principal_id"] == receipt["actor_id"] == event["actor_id"]
+        and command["study_id"] == event["study_id"] == workflow["study_id"]
+        and command["scope_id"] == workflow["branch_id"]
+        and result["task_id"] == result["entity_id"] == event["entity_id"] == task["id"]
+        and result["revision"] == event["entity_revision"] == task["revision"]
+        and result["output"] == pub["outputs"]
+    ):
+        raise ValueError("INVALID_RESULT")
+
+
+def check_outputs(p: Pipeline, commit: Record, pub: Record, inv: Record) -> None:
+    node = p.body(commit["node"])
+    manifest = p.body(pub["outputs"])
+    workflow = p.body(p.body(p.plan)["workflow"])
+    step = next(p.body(k) for k in workflow["steps"] if p.body(k)["id"] == inv["workflow_step_id"])
+    outputs = manifest["outputs"]
+    if (
+        node["publication"] != commit["publication"]
+        or manifest["publication_id"] != pub["id"]
+        or node["objects"] != sorted({out["object"] for out in outputs})
+        or len(outputs) != len(step["output_contracts"])
+    ):
+        raise ValueError("INVALID_RESULT")
+    for row, key in zip(outputs, step["output_contracts"], strict=True):
+        artifact = p.body(row["artifact"])
+        contract = p.body(key)
+        if (
+            row["port"] != contract["port"]
+            or artifact["producer_publication"] != pub["id"]
+            or artifact["object"] != row["object"]
+            or p.body(row["object"])["format_schema"] != contract["schema"]
+        ):
+            raise ValueError("INVALID_RESULT")
+
+
 def check_commit(p: Pipeline, commit: Record, append: Record) -> None:
     body = p.body(p.body(commit["event"])["payload"])
     winner = commit["publication"]
@@ -440,10 +505,19 @@ def check_commit(p: Pipeline, commit: Record, append: Record) -> None:
         or body["receipt"] != commit["receipt"]
     ):
         raise ValueError("INVALID_RESULT")
+    task = p.body(commit["task"])
+    inv = p.body(pub["invocation"])
+    check_task(p, task, pub, inv)
+    check_history(p, commit, task, pub)
+    check_outputs(p, commit, pub, inv)
+    if len(commit["outbound"]) != 1:
+        raise ValueError("PREFIX_DIVERGENCE")
     outbound = p.body(commit["outbound"][0])
     intent = p.body(outbound["request"])
     if (
-        append["event_history_digest"] != commit["event"]
+        append["expected_previous_digest"] != p.witness
+        or intent["dependency_versions"] != inv["dependency_versions"]
+        or append["event_history_digest"] != commit["event"]
         or append["intent_digest"] != outbound["request"]
         or intent["publication"] != winner
         or append["execution_root_digest"] != commit["node"]
@@ -452,9 +526,11 @@ def check_commit(p: Pipeline, commit: Record, append: Record) -> None:
         raise ValueError("PREFIX_DIVERGENCE")
     verified = p.body(pub["verification"])
     binding = p.body(verified["binding"])
-    inv = p.body(pub["invocation"])
     if (
-        binding["ordered_inputs"] != inv["resolved_input_artifacts"]
+        verified["outputs"] != pub["outputs"]
+        or verified["input_objects"] != inv["resolved_input_objects"]
+        or pub["evidence"] != inv["eligibility_proof"]
+        or binding["ordered_inputs"] != inv["resolved_input_artifacts"]
         or binding["environment"] != inv["environment"]
         or binding["consumed"] != inv["resolved_input_objects"][0]
         or binding["realization"] != pub["realization"]
