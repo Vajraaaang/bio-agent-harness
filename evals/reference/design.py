@@ -6,6 +6,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from evals.reference.comparison import require_tuples
+
 type CellKey = tuple[str, str]
 type Group = tuple[str, str, str, str]  # unit, arm, time, population
 type Vector = tuple[int, ...]
@@ -19,6 +21,7 @@ class Matrix[K]:
 
 
 def permutation[K: Hashable](source: tuple[K, ...], target: tuple[K, ...]) -> tuple[int, ...]:
+    require_tuples(source, target)
     index = {k: i for i, k in enumerate(source)}
     if (
         not source
@@ -34,6 +37,8 @@ def permutation[K: Hashable](source: tuple[K, ...], target: tuple[K, ...]) -> tu
 def realign[K: Hashable](
     x: Matrix[K], keys: tuple[K, ...], features: tuple[str, ...]
 ) -> tuple[Matrix[K], Vector, Vector]:
+    require_tuples(x.values)
+    require_tuples(*x.values)
     rows = permutation(x.keys, keys)
     cols = permutation(x.features, features)
     if len(x.keys) != len(x.values) or any(len(row) != len(x.features) for row in x.values):
@@ -102,6 +107,7 @@ def _roster(libraries: tuple[Library, ...]) -> dict[str, Library]:
 def aggregate(
     x: Matrix[CellKey], cells: tuple[Cell, ...], libraries: tuple[Library, ...]
 ) -> dict[Group, Sum]:
+    require_tuples(cells, libraries)
     roster = _roster(libraries)
     if {c.library for c in cells} != roster.keys() or not all(
         c.barcode and c.population for c in cells
@@ -142,6 +148,7 @@ def design(
     sums: Mapping[Group, Sum], units: tuple[str, ...], time: str, population: str, *, paired: bool
 ) -> Design:
     """Balanced fixed pairs or independent arms. Always retain varying technical batch."""
+    require_tuples(units)
     if not units or not all(units) or len(set(units)) != len(units):
         raise ValueError("UNIT_UNVERIFIED")
     arms = ("control", "active")

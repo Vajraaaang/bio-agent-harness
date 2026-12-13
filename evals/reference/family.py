@@ -6,6 +6,8 @@ import json
 from dataclasses import dataclass
 from fractions import Fraction as F
 
+from evals.reference.comparison import require_tuples
+
 PPB = 10**9
 
 
@@ -46,6 +48,7 @@ class Family:
 
     def hypotheses(self) -> tuple[Hypothesis, ...]:
         axes = (self.features, self.contrasts, self.populations, self.times, self.directions)
+        require_tuples(*axes)
         for axis in axes:
             if not axis or len(set(axis)) != len(axis) or not all(axis):
                 raise ValueError("FAMILY_MISMATCH")
@@ -83,6 +86,7 @@ class Fit:
         ):
             raise ValueError("INVALID_RESULT")
         if self.interval is not None:
+            require_tuples(self.interval)
             lo, hi = self.interval
             if not isinstance(lo, F) or not isinstance(hi, F) or hi < lo:
                 raise ValueError("INVALID_RESULT")
@@ -99,11 +103,15 @@ class Decision:
 
 def adjust(family: Family, rows: tuple[Fit, ...], allocation_ppb: int) -> tuple[Decision, ...]:
     """Derive m from the full product, never the fitted or submitted subset."""
-    if tuple(row.hypothesis for row in rows) != family.hypotheses():
+    require_tuples(rows)
+    hypotheses = family.hypotheses()
+    if len(rows) != len(hypotheses) or any(
+        type(row) is not Fit or row.hypothesis != h for row, h in zip(rows, hypotheses, strict=True)
+    ):
         raise ValueError("FAMILY_MISMATCH")
     threshold = cutoff(allocation_ppb)
     p = tuple(row.padded() for row in rows)
-    m = len(p)
+    m = len(hypotheses)
     order = sorted(range(m), key=lambda i: (p[i], rows[i].hypothesis.digest))
     q = [F(1)] * m
     holm = [F(0)] * m

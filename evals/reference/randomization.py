@@ -10,7 +10,7 @@ from fractions import Fraction as F
 from random import Random
 from typing import Literal
 
-from evals.reference.comparison import identical
+from evals.reference.comparison import identical, require_tuples
 from evals.reference.design import Matrix, count, realign
 from evals.reference.family import Decision, Family, Fit, adjust, cutoff
 
@@ -29,6 +29,7 @@ class Law:
     swaps: int | None = None  # condition the product law on exactly this many exchanges
 
     def support(self) -> tuple[tuple[int, F], ...]:
+        require_tuples(self.pairs)
         n = len(self.pairs)
         units = {pair.unit for pair in self.pairs}
         members = {key for pair in self.pairs for key in (pair.first, pair.second)}
@@ -106,6 +107,7 @@ class Trace:
 
     def finite(self, *, seed: int, draws: int) -> F:
         """Diagnostic only. Replay a fixed uniform iid stream with replacement."""
+        require_tuples(self.support)
         _uniform(tuple(r.mass for r in self.support), draws)
         if type(seed) is not int or seed < 0:
             raise ValueError("INVALID_PROCEDURE")
@@ -122,6 +124,7 @@ class Trace:
 
 def enumerate_null(law: Law, x: Matrix[str], pipeline: Pipeline, assignment: bytes) -> Trace:
     """Replay all legal masks, including ties and the observed assignment, on raw roots."""
+    require_tuples(x.features)
     if (
         pipeline != Pipeline(pipeline.endpoint)
         or pipeline.randomized is not True
@@ -185,18 +188,20 @@ def grade_paired(case: Challenge, reported: Submission) -> None:
     Weighted/restricted and finite-draw controls are diagnostic only. The first
     candidate comparison is exact, equally randomized and upper-tail only.
     """
+    require_tuples(case.law.pairs)
     if (
         case.law.swaps is not None
         or any(p.exchange != F(1, 2) for p in case.law.pairs)
-        or case.family != Family(case.x.features)
+        or case.family != Family(case.family.features)
     ):
         raise ValueError("INVALID_PROCEDURE")
     hypotheses = case.family.hypotheses()
+    aligned, _, _ = realign(case.x, case.x.keys, case.family.features)
     m = len(hypotheses)
     if not case.law.attainable(case.allocation_ppb, m):
         raise ValueError("RESOLUTION_UNATTAINABLE")
     traces = tuple(
-        enumerate_null(case.law, case.x, Pipeline(h.feature), case.assignment) for h in hypotheses
+        enumerate_null(case.law, aligned, Pipeline(h.feature), case.assignment) for h in hypotheses
     )
     if not any(t.attainable(case.allocation_ppb, m) for t in traces):
         raise ValueError("RESOLUTION_UNATTAINABLE")

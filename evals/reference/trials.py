@@ -7,7 +7,7 @@ from typing import Literal
 
 from scipy.stats import beta
 
-from evals.reference.comparison import identical
+from evals.reference.comparison import identical, require_tuples
 from evals.reference.family import Fit, adjust
 from evals.reference.protocol import Manifest, Scenario, Spec, Study, check_attempt
 
@@ -77,9 +77,25 @@ class Stratum:
     exclusions: int
     missing_fits: int
     bounds: tuple[Bound, ...]
-    conditional_coverage: F | None
-    bias: F | None
+    intervals_observed: int | None
+    intervals_covered: int | None
+    intervals_missing: int | None
+    bias_sum: F | None
+    bias_denominator: int | None
+    estimates_missing: int | None
     fdp: tuple[F, ...]
+
+    @property
+    def conditional_coverage(self) -> F | None:
+        if self.intervals_covered is None or not self.intervals_observed:
+            return None
+        return F(self.intervals_covered, self.intervals_observed)
+
+    @property
+    def bias(self) -> F | None:
+        if self.bias_sum is None or not self.bias_denominator:
+            return None
+        return self.bias_sum / self.bias_denominator
 
     @property
     def fdr(self) -> F:
@@ -101,6 +117,9 @@ class Report:
     @property
     def meets_targets(self) -> bool:
         """Arithmetic screen only. No gate status or claim may be derived here."""
+        require_tuples(self.strata)
+        for group in self.strata:
+            require_tuples(group.bounds)
         bounds = [b for group in self.strata for b in group.bounds]
         return (
             any(g.nulls and not g.alternatives for g in self.strata)
@@ -114,6 +133,7 @@ class Report:
 
 
 def _study(m: Manifest, sc: Scenario, obs: Observation) -> Indicators:
+    require_tuples(obs.outcomes)
     if tuple(out.slot_id for out in obs.outcomes) != tuple(s.key for s in m.slots):
         raise ValueError("SLOT_SCOPE")
     errors = []
@@ -122,6 +142,7 @@ def _study(m: Manifest, sc: Scenario, obs: Observation) -> Indicators:
     covered = None
     error = None
     for index, (slot, out) in enumerate(zip(m.slots, obs.outcomes, strict=True)):
+        require_tuples(out.rows)
         if out.status != "completed":
             if out.status not in ("failure", "abstain") or not out.reason or out.rows:
                 raise ValueError("INVALID_RESULT")
@@ -133,6 +154,8 @@ def _study(m: Manifest, sc: Scenario, obs: Observation) -> Indicators:
         if out.reason is not None:
             raise ValueError("INVALID_RESULT")
         decisions = adjust(m.family, out.rows, slot.allocation_ppb)
+        if len(decisions) != len(m.family.hypotheses()):
+            raise ValueError("FAMILY_MISMATCH")
         false_here = 0
         for d in decisions:
             fit = d.fit
@@ -185,6 +208,8 @@ def _summarize(m: Manifest, sc: Scenario, rows: list[Indicators]) -> Stratum:
         _limit(spec, hits, n, m.error_per_bound)
         for spec, hits in zip(m.specs(sc), counts, strict=True)
     )
+    sentinel = sc.sentinel is not None
+    coverage = sentinel and m.coverage_control
     return Stratum(
         sc.key,
         len(m.family.hypotheses()) - len(sc.nonnull),
@@ -195,9 +220,13 @@ def _summarize(m: Manifest, sc: Scenario, rows: list[Indicators]) -> Stratum:
         sum(r.exclusions for r in rows),
         sum(r.missing_fits for r in rows),
         bounds,
-        F(sum(intervals), len(intervals)) if intervals else None,
-        sum(errors, F(0)) / len(errors) if errors else None,
-        tuple(r.fdp for r in rows),
+        intervals_observed=len(intervals) if coverage else None,
+        intervals_covered=sum(intervals) if coverage else None,
+        intervals_missing=n - len(intervals) if coverage else None,
+        bias_sum=sum(errors, F(0)) if sentinel else None,
+        bias_denominator=len(errors) if sentinel else None,
+        estimates_missing=n - len(errors) if sentinel else None,
+        fdp=tuple(r.fdp for r in rows),
     )
 
 
@@ -205,6 +234,7 @@ def reconcile(
     m: Manifest, data: tuple[Observation, ...], *, history: tuple[Manifest, ...] = ()
 ) -> Report:
     """One observation per independent study, exact roster, no candidate summary data."""
+    require_tuples(data)
     check_attempt(m, history)
     by_id = {r.study.key: r for r in data}
     if len(by_id) != len(data) or len(data) != len(m.studies):

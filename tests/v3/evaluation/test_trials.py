@@ -103,6 +103,8 @@ def test_no_calls_failures_missingness_and_coverage() -> None:
     part = report.strata[1]
     assert (part.trials, part.no_calls, part.failures, part.exclusions) == (4, 3, 2, 1)
     assert part.conditional_coverage == 1 and part.bias == 1
+    assert (part.bias_sum, part.bias_denominator, part.estimates_missing) == (F(1), 1, 3)
+    assert (part.intervals_observed, part.intervals_covered, part.intervals_missing) == (1, 1, 3)
     assert [(b.metric, b.numerator, b.denominator) for b in part.bounds] == [
         ("program", 0, 4),
         ("slot", 0, 4),
@@ -338,5 +340,7 @@ def test_conditional_denominators_distinguish_equal_ratios() -> None:
         verify_report(m, one, r4)
     assert (a.intervals_observed, a.intervals_covered, a.intervals_missing) == (1, 0, 3)
     assert (b.intervals_observed, b.intervals_covered, b.intervals_missing) == (4, 0, 0)
-    assert (b.bias_sum, b.bias_denominator, b.estimates_missing) == (4, 4, 0)
+    with pytest.raises(ValueError):
+        verify_report(m, four, replace(r4, strata=(r4.strata[0], replace(b, bias_denominator=1))))
+    assert (b.bias_sum, b.bias_denominator, b.estimates_missing) == (F(4), 4, 0)
     assert r1.strata[0].intervals_missing is None

@@ -3,6 +3,12 @@
 from dataclasses import fields, is_dataclass
 
 
+def require_tuples(*values: object) -> None:
+    """Only immutable built-in tuples guarantee stable repeated traversal here."""
+    if any(type(value) is not tuple for value in values):
+        raise ValueError("INVALID_SCHEMA")
+
+
 def identical(expected: object, observed: object) -> bool:
     """Python equality alone accepts True for one and floats for some exact ratios."""
     if type(expected) is not type(observed):

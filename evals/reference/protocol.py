@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from fractions import Fraction as F
 from typing import Literal
 
+from evals.reference.comparison import require_tuples
 from evals.reference.family import PPB, Family, Hypothesis, cutoff
 
 PHASES = ("development", "calibration", "locked", "external")
@@ -147,6 +148,11 @@ def _unique(values: Iterable[str], reason: str) -> None:
 
 
 def _check_protocol(m: Manifest) -> None:
+    require_tuples(m.scenarios, m.slots, m.studies)
+    for study in m.studies:
+        require_tuples(study.units)
+        for unit in study.units:
+            require_tuples(unit.aliases)
     if (
         m.phase not in PHASES
         or m.custodian != CUSTODIANS[PHASES.index(m.phase)]
@@ -169,7 +175,8 @@ def _check_protocol(m: Manifest) -> None:
     family = set(m.family.hypotheses())
     for sc in m.scenarios:
         if (
-            not set(sc.nonnull) <= family
+            type(sc.nonnull) is not tuple
+            or not set(sc.nonnull) <= family
             or len(set(sc.nonnull)) != len(sc.nonnull)
             or (sc.sentinel is not None and sc.sentinel not in sc.nonnull)
             or (sc.sentinel is None) != (sc.truth is None)
@@ -221,16 +228,18 @@ def _disjoint(manifests: tuple[Manifest, ...]) -> None:
 
 
 def freeze(manifests: tuple[Manifest, ...]) -> tuple[Manifest, ...]:
+    require_tuples(manifests)
     if tuple(m.phase for m in manifests) != PHASES:
         raise ValueError("PARTITION_MISMATCH")
-    _disjoint(manifests)
     for m in manifests:
         _validate(m)
+    _disjoint(manifests)
     return manifests
 
 
 def check_attempt(m: Manifest, history: tuple[Manifest, ...]) -> None:
     """Reconcile the custodian's entire supplied prefix, including failed attempts."""
+    require_tuples(history)
     if m.phase not in PHASES[:2] or len(history) != m.attempt - 1:
         raise ValueError("EXPOSURE_UNSAFE")
     for index, attempt in enumerate((*history, m), 1):
