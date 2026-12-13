@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Planned dependencies](ROADMAP.md) · [Verification and review](WORKFLOW.md)
 
-**Wave 2 dispatch · 2026-12-12.** Started 3/25, verified 1/25, merged 1/25 implementation tasks. [Documentation #14](https://github.com/Vajraaaang/bio-agent-harness/pull/14) landed at [819f2fb](https://github.com/Vajraaaang/bio-agent-harness/commit/819f2fbabc143d40c3e8f803c2896c43be738c0b). [T00 #15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) landed at [f6acab1](https://github.com/Vajraaaang/bio-agent-harness/commit/f6acab160f0fc69187464712f4630435d29f32dc). I01 is CLOSED. I02–I08 remain open. T01 and T05 are IN_REVIEW with separate draft PRs. Project-level acceptance is pending. Neither task has merge authority. No V3 release gate has been certified. `clinical_release_allowed = false` permanently.
+**Overnight coordination · 2026-12-13.** Started 3/25, verified 1/25, merged 1/25. I01 is closed. I02–I08 remain open. Branches, review evidence and decisions below. Only independently verified, authorized changes may merge. Clinical release remains prohibited.
 
 [Current integration status](TRACKER.md#integration-status) · [Original integration plan](reviews/T00-2b6b1e8.md#integration-and-parallel-work) · [T01 custody prompt](prompts/T01.md) · [T05 evaluation prompt](prompts/T05.md)
 
@@ -15,8 +15,8 @@ READY means dependency-ready for assignment. WAITING means prerequisite evidence
 | Task | Wave | Dependencies | Status | Proposed branch | Owner / PR | Evidence / review | Open issue |
 |---|---:|---|---|---|---|---|---|
 | [T00](handoffs/T00.md) | 1 | None | MERGED | `vajraang/v3-t00-contracts` | T00 chat / [#15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) | [2b6b1e8 accepted](reviews/T00-2b6b1e8.md) · [Main-targeted CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49070412017) | I01 CLOSED |
-| [T01](handoffs/T01.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t01-custody` | T01 chat / [#19](https://github.com/Vajraaaang/bio-agent-harness/pull/19) | [c27dd0b CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49082241968) · [scope](prompts/T01.md) | — |
-| [T05](handoffs/T05.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t05-oracles` | T05 chat / [#18](https://github.com/Vajraaaang/bio-agent-harness/pull/18) | [f2a4b0c CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49081270764) · [scope](prompts/T05.md) | I04 in scope |
+| [T01](handoffs/T01.md) | 2 | T00 | CHANGES_REQUESTED | `vajraang/v3-t01-custody` | T01 / [#19](https://github.com/Vajraaaang/bio-agent-harness/pull/19) | 026d8f0 in re-review | — |
+| [T05](handoffs/T05.md) | 2 | T00 | CHANGES_REQUESTED | `vajraang/v3-t05-oracles` | T05 / [#18](https://github.com/Vajraaaang/bio-agent-harness/pull/18) | 55b98f3 corrections pending | I04 in scope |
 | [T02](handoffs/T02.md) | 3 | T01 | WAITING | `vajraang/v3-t02-eligibility` | Unassigned / — | — | Prerequisites |
 | [T03](handoffs/T03.md) | 3 | T01 | WAITING | `vajraang/v3-t03-domain` | Unassigned / — | — | I02 |
 | [T04](handoffs/T04.md) | 4 | T02, T03 | WAITING | `vajraang/v3-t04-migration` | Unassigned / — | — | I03 |
@@ -92,3 +92,5 @@ Store evidence in an approved location with privacy-safe links or content refere
 | 2026-12-12 | Wave 1 integrated | User approved #15 at `2b6b1e8`. Verified [merge f6acab1](https://github.com/Vajraaaang/bio-agent-harness/commit/f6acab160f0fc69187464712f4630435d29f32dc) against accepted T00 bytes. T00 MERGED and I01 CLOSED. | Verify the #16 merge commit and pin it for both Wave 2 assignments. Neither task has started. |
 | 2026-12-12 | Wave 2 dispatch | User authorized parallel T01 and T05. Verified both branch names, base, clean status and independent ownership. | Track implementation, tests and independent review separately. Require explicit user approval before any merge. |
 | 2026-12-12 | Wave 2 delivery | T01 #19 and T05 #18 are unmerged drafts from the pinned base. Studio, Ubuntu and macOS passed for each. Files changed by the two tasks do not overlap. | Independently review the final SHAs and evidence. Keep I02–I08 and scientific qualification open. Require separate user approval before merging. |
+| 2026-12-13 | T01 | c27dd0b failed independent prefix, proof, design and refusal tests. 026d8f0 adds cross-record checks and 42 focused regressions passed locally. | Verify exact corrected CI, gates and re-reviews. |
+| 2026-12-13 | T05 | f2a4b0c lost iterator outcomes and interval denominators. 55b98f3 corrects those cases. Review then reproduced fixed-width fraction overflow and duplicate-coordinate false zeros. | Retest overflow, complex data and missing markers. |
