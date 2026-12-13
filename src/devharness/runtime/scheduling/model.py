@@ -296,9 +296,14 @@ def transition(codec: Codec, actor: str, plan: Plan, before: Job, event: Change)
     ).raw.decode()
 
 
-def usage(steps: list[tuple[Step, Job]]) -> Limits:
+def usage(steps: list[tuple[Step, Job]], *, retry: str | None = None) -> Limits:
     # Hold the full profile per attempt, even if the measured charge was lower.
-    counts = [(s.limits, max(1, j.attempt.number if j.attempt else 0)) for s, j in steps]
+    # A retry deadline survives requeue and blocking. Lease consumes this promise
+    # by clearing the deadline and incrementing the attempt number atomically.
+    counts = []
+    for step, job in steps:
+        promised = job.id == retry or (job.retry_at is not None and job.state not in TERMINAL)
+        counts.append((step.limits, job.attempt.number + int(promised) if job.attempt else 1))
     live = [s.limits for s, j in steps if j.reserved]
     return Limits(
         cpu=sum(cap.cpu * n for cap, n in counts),
@@ -359,14 +364,11 @@ class State:
     def retry_fits(self, job: Job) -> bool:
         plan = self.plans[job.workflow]
         tasks = [
-            (self.steps[j.id], j.model_copy(update=dict(reserved=False)))
+            (self.steps[j.id], j)
             for j in self.jobs.values()
             if self.plans[j.workflow].study == plan.study
         ]
-        tasks.append(
-            (self.steps[job.id], job.model_copy(update=dict(attempt=None, reserved=False)))
-        )
-        return covers(plan.limits, usage(tasks))
+        return covers(plan.limits, usage(tasks, retry=job.id))
 
     def apply(self, codec: Codec, actor: str, event: Change) -> None:
         require(event.prior == self.head and event.time >= self.time, "UNKNOWN_HISTORY")
