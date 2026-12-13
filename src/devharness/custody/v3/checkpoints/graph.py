@@ -77,12 +77,19 @@ class State:
                 todo.extend(children[key] - seen)
         return seen
 
-    def impact(self, affected: set[str], retained: set[str]) -> Impact:
+    def impact(self, affected: set[str], retained: set[str], *, defect: bool = False) -> Impact:
         return Impact(
             affected=tuple(sorted(affected)),
             retained=tuple(sorted(retained)),
             aims=tuple(sorted({aim for k in affected for aim in self.assets[k].aims})),
-            withdrawals=tuple(sorted(k for k in affected if self.assets[k].kind == "seal")),
+            checkpoints=tuple(
+                sorted(k for k, cut in self.cuts.items() if not affected.isdisjoint(cut.retained))
+            )
+            if defect
+            else (),
+            withdrawals=tuple(sorted(k for k in affected if self.assets[k].kind == "seal"))
+            if defect
+            else (),
         )
 
     def inputs(self, op: Extend | Cut | Fork) -> set[str]:
@@ -106,7 +113,7 @@ class State:
         if isinstance(op, Preview):
             require(op.correction in self.barriers, "INVALID_TRANSITION")
             affected = self.descendants(op.changed)
-            return self.impact(affected, set(self.assets) - affected - self.stale)
+            return self.impact(affected, set(self.assets) - affected - self.stale, defect=True)
         if isinstance(op, Apply):
             require(
                 op.correction in self.barriers and op.correction in self.previews,
@@ -151,7 +158,7 @@ class State:
                 selected and set(e.parent for e in op.asset.parents) <= path, "INCOMPLETE_CLOSURE"
             )
             return Impact()
-        require(closure == selected and self.roots[op.branch] <= selected, "INCOMPLETE_CLOSURE")
+        require(closure == selected, "INCOMPLETE_CLOSURE")
         if isinstance(op, Cut):
             require(op.checkpoint not in self.cuts, "DUPLICATE_ID")
         else:

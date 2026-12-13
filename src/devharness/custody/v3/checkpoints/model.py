@@ -109,6 +109,7 @@ class Command(Message):
 
 
 class Impact(Message):
+    checkpoints: tuple[Digest, ...] = ()
     affected: tuple[Digest, ...] = ()
     retained: tuple[Digest, ...] = ()
     aims: tuple[Digest, ...] = ()

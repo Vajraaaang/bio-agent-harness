@@ -137,7 +137,7 @@ class Coordinator:
         )
         return self.store.codec.make("DependencyVersions", fields).digest
 
-    def _check(self, state: State, request: Use) -> tuple[Asset, ...]:
+    def _resolve(self, state: State, request: Use) -> tuple[Asset, ...]:
         require(self._allowed(request.principal, "use", encode(request)), "AUTHORIZATION_REQUIRED")
         require(
             request.intended_purpose not in ("historical", "inspection", "confirmation"),
@@ -151,14 +151,29 @@ class Coordinator:
         require(closure <= state.branches[branch], "INPUT_UNAVAILABLE")
         require(not closure & state.stale, "STALE_REVISION")
         assets = tuple(state.assets[k] for k in sorted(closure))
-        versions = tuple(sorted({v for a in assets for v in a.versions}, key=lambda v: v.entity_id))
+        return assets
+
+    def _batch(
+        self, state: State, requests: tuple[Use, ...]
+    ) -> list[tuple[Use, tuple[Asset, ...]]]:
+        require(requests, "INCOMPLETE_CLOSURE")
+        first = requests[0]
+        checks = []
+        versions = set[Version]()
+        for req in requests:
+            require(req == first.model_copy(update={"artifact": req.artifact}), "SNAPSHOT_MISMATCH")
+            assets = self._resolve(state, req)
+            checks.append((req, assets))
+            versions.update(v for asset in assets for v in asset.versions)
+        ordered = tuple(sorted(versions, key=lambda v: v.entity_id))
         require(
-            versions == request.dependency_revision
-            and self.store.versions_current(tuple((v.entity_id, v.revision) for v in versions)),
+            len({v.entity_id for v in ordered}) == len(ordered)
+            and ordered == first.dependency_revision
+            and self.store.versions_current(tuple((v.entity_id, v.revision) for v in ordered)),
             "SNAPSHOT_MISMATCH",
         )
-        require(self._affirm(request, assets), "VERIFICATION_REQUIRED")
-        return assets
+        require(all(self._affirm(req, assets) for req, assets in checks), "VERIFICATION_REQUIRED")
+        return checks
 
     def _affirm(self, request: Use, assets: tuple[Asset, ...]) -> bool:
         policy = self.policy
@@ -178,13 +193,17 @@ class Coordinator:
         return True
 
     def can_use(self, request: Use) -> Decision:
-        request = Use.model_validate(request)
+        return self.can_use_batch((request,))[0]
+
+    def can_use_batch(self, requests: tuple[Use, ...]) -> tuple[Decision, ...]:
+        """One scope, event cut and exact vector for every signed request in order."""
+        require(requests, "INCOMPLETE_CLOSURE")
+        requests = tuple(Use.model_validate(req) for req in requests)
         with self._lock:
             prefix = self.store.prefix()
             state = self._refresh()
-            versions = self._versions(request.dependency_revision)
             try:
-                self._check(state, request)
+                self._batch(state, requests)
                 require(prefix == self.store.prefix(), "SCOPE_CHANGED")
             except Refusal as exc:
                 action = {
@@ -195,28 +214,46 @@ class Coordinator:
                     "INPUT_UNAVAILABLE": "replan",
                     "SCOPE_UNSUPPORTED": "abstain",
                 }.get(str(exc), "reverify")
-                return Decision(
-                    False, (str(exc),), versions, "none", (action,), prefix.sequence, state.revision
+                code = str(exc)
+                return tuple(
+                    Decision(
+                        False,
+                        (code,),
+                        self._versions(req.dependency_revision),
+                        "none",
+                        (action,),
+                        prefix.sequence,
+                        state.revision,
+                    )
+                    for req in requests
                 )
-            return Decision(True, (), versions, "L1", (), prefix.sequence, state.revision)
+            versions = self._versions(requests[0].dependency_revision)
+            return (Decision(True, (), versions, "L1", (), prefix.sequence, state.revision),) * len(
+                requests
+            )
 
     def _inputs(self, state: State, cmd: Command) -> list[tuple[Use, tuple[Asset, ...]]]:
         op = cmd.operation
-        checks = []
-        if isinstance(op, (Extend, Cut, Fork)):
-            for k in sorted(state.inputs(op)):
-                closure = state.ancestors({k})
-                versions = {v for a in closure for v in state.assets[a].versions}
-                request = Use(
+        if not isinstance(op, (Extend, Cut, Fork)):
+            return []
+        selected = state.inputs(op)
+        versions = {v for a in state.ancestors(selected) for v in state.assets[a].versions}
+        vector = tuple(sorted(versions, key=lambda v: v.entity_id))
+        context = digest(encode(cmd))
+        return self._batch(
+            state,
+            tuple(
+                Use(
                     principal=cmd.actor,
                     artifact=k,
                     target_branch=op.branch,
                     intended_purpose="exploration",
-                    dependency_revision=tuple(sorted(versions, key=lambda v: v.entity_id)),
-                    authorization_context=digest(encode(cmd)),
+                    dependency_revision=vector,
+                    authorization_context=context,
                 )
-                checks.append((request, self._check(state, request)))
-        return checks
+                for k in sorted(selected)
+            ),
+        )
 
     def _registration(self, op: Operation) -> None:
         if not isinstance(op, (Admit, Extend)):
@@ -320,21 +357,20 @@ class Coordinator:
                 | set(p.inv["resolved_input_artifacts"])
                 | set(p.cut["retained_artifacts"])
             )
-            checks = []
-            required = {v for k in keys if k in state.assets for v in state.assets[k].versions}
-            require(required == set(versions), "SNAPSHOT_MISMATCH")
-            for k in sorted(keys):
-                closure = state.ancestors({k})
-                local = {v for parent in closure for v in state.assets[parent].versions}
-                req = Use(
-                    principal=actor,
-                    artifact=k,
-                    target_branch=branch,
-                    intended_purpose="exploration",
-                    dependency_revision=tuple(v for v in versions if v in local),
-                    authorization_context=p.authorization,
-                )
-                checks.append((req, self._check(state, req)))
+            checks = self._batch(
+                state,
+                tuple(
+                    Use(
+                        principal=actor,
+                        artifact=k,
+                        target_branch=branch,
+                        intended_purpose="exploration",
+                        dependency_revision=versions,
+                        authorization_context=p.authorization,
+                    )
+                    for k in sorted(keys)
+                ),
+            )
             subject = canonical([p.key, p.principal, p.authorization, p.inv["dependency_versions"]])
 
             def current() -> bool:

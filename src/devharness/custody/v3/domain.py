@@ -43,6 +43,11 @@ def apply(db: DB, data: Fields, actor: str, position: int) -> None:
     ns = namespace_id(data["namespace"])
     raw = data["payload"].encode()
     validate(raw)
+    if ns == "authority" and data["revision"] == 0:
+        require(
+            db.execute("SELECT 1 FROM outbox WHERE receipt IS NULL LIMIT 1").fetchone() is None,
+            "WITNESS_UNCERTAIN",
+        )
     if ns == ELIGIBILITY:
         payload = parse(raw)
         require(

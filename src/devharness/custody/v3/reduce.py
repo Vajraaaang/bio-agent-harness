@@ -599,6 +599,9 @@ def publish(
         and max(p.graph.available[p.key], p.graph.available[p.append_key]) <= entry["time"],
         "PREFIX_DIVERGENCE",
     )
+    # Fixture authority owns subsequent witness ordinals. Replay of a winning
+    # command returns before this fresh publication path.
+    require(domain.read(db, "authority")[0] == 0, "WITNESS_UNCERTAIN")
     _chain(db, p, current, initial)
     persist(db, p.graph)
     db.executemany("INSERT INTO guard_proofs VALUES(?,?,?,?,?,?)", proofs.rows)
