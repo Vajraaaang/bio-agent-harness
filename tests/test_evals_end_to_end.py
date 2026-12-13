@@ -49,7 +49,10 @@ def test_evals_suite_passes_all_traps_and_calibrated_de() -> None:
     skipped = set(scorecard.skipped_real_cohorts)
     assert evaluated.isdisjoint(skipped)
     assert (evaluated | skipped) == expected_real
-    assert scorecard.real_cohorts_verified is (len(skipped) == 0)
+    assert scorecard.real_cohorts_verified is False  # No independently mapped D08 embryos.
+    assert scorecard.schema_version == "devharness.evals/3"
+    assert len(scorecard.release_gates) == 9
+    assert all(g.status == "NOT_EVALUATED" for g in scorecard.release_gates)
 
     seqc_dir = REPO_ROOT / "benchmarks" / "cache" / "public" / "seqc"
     if (seqc_dir / "GSE47774_SEQC_ILM_NYG_all_counts.txt.gz").exists() and (
@@ -164,7 +167,7 @@ def test_calibrated_graders_reject_degenerate_mostly_none_runs(
     assert "est=12" in scrna_res.detail
 
 
-def test_real_scrna_grader_enforces_null_est_floor(
+def test_real_scrna_grader_refuses_stage_prefixed_donors(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     inputs_dir = tmp_path / "inputs"
@@ -178,6 +181,7 @@ def test_real_scrna_grader_enforces_null_est_floor(
             {
                 "celltypes": ["Neuroblast: Motor neuron"] * n_cells,
                 "batch_id": [f"ds{(i % 4) + 1}" for i in range(n_cells)],
+                "donor_id": [f"{prefix}_ds{(i % 4) + 1}" for i in range(n_cells)],
                 "10X": ["v3"] * n_cells,
                 "Sequencer": ["NovaSeq"] * n_cells,
             },
@@ -190,63 +194,19 @@ def test_real_scrna_grader_enforces_null_est_floor(
             layers={"counts": sp.csr_matrix(raw.astype(np.int32))},
         ).write_h5ad(inputs_dir / fname)
 
-    def _make_stub(n_null_est: int) -> Any:
-        def _stub(*_args: Any, **kwargs: Any) -> dict[str, Any]:
-            if kwargs.get("condition_column") == "stage":
-                rows = [
-                    {
-                        "feature_id": g,
-                        "status": "estimated",
-                        "effect": 1.5 if i < 20 else 0.1,
-                        "se": 0.2,
-                        "p_value": 1e-4 if i < 20 else 0.4,
-                        "q_value": 1e-3 if i < 20 else 0.6,
-                    }
-                    for i, g in enumerate(genes)
-                ]
-                return {
-                    "rows": rows,
-                    "formula": "~ stage + C(chemistry) + C(sequencer)",
-                    "donor_count": 8,
-                    "n_cells_observed": 32,
-                    "cells_count_as_independent_donors": False,
-                    "clinical_release_allowed": False,
-                }
-            rows = [
-                {
-                    "feature_id": g,
-                    "status": "estimated" if i < n_null_est else "failed",
-                    "effect": 0.05 if i < n_null_est else None,
-                    "se": 0.2 if i < n_null_est else None,
-                    "p_value": 0.5 if i < n_null_est else None,
-                    "q_value": 0.8 if i < n_null_est else None,
-                }
-                for i, g in enumerate(genes)
-            ]
-            return {
-                "rows": rows,
-                "formula": "~ null_arm + C(chemistry)",
-                "donor_count": 4,
-                "n_cells_observed": 16,
-                "cells_count_as_independent_donors": False,
-                "clinical_release_allowed": False,
-            }
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("No embryo mapping. Neither marker DE nor a batch-based null is valid.")
 
-        return _stub
-
-    monkeypatch.setattr(eval_graders, "run_scrna_pseudobulk_dreamlet", _make_stub(50))
-    low_null = eval_graders.grade_real_public_scrna_e09_e10(
-        inputs_dir, tmp_path / "work_low", EvalBounds()
-    )
-    assert low_null.passed is False
-    assert "null_est=50" in low_null.detail
-
-    monkeypatch.setattr(eval_graders, "run_scrna_pseudobulk_dreamlet", _make_stub(120))
-    ok_null = eval_graders.grade_real_public_scrna_e09_e10(
-        inputs_dir, tmp_path / "work_ok", EvalBounds()
-    )
-    assert ok_null.passed is True
-    assert "null_est=120" in ok_null.detail
+    monkeypatch.setattr(eval_graders, "run_scrna_pseudobulk_dreamlet", forbidden)
+    work = tmp_path / "work"
+    case = eval_graders.grade_real_public_scrna_e09_e10(inputs_dir, work, EvalBounds())
+    assert case.passed
+    assert "UNIT_UNVERIFIED" in case.detail and "ABSTAIN" in case.detail
+    assert "E9.5" in case.detail and "E10.5" in case.detail and "Nr2f2" in case.detail
+    assert not work.exists()
+    (inputs_dir / "e10_integrated.h5ad").unlink()
+    missing = eval_graders.grade_real_public_scrna_e09_e10(inputs_dir, work)
+    assert not missing.passed and "NOT_EVALUATED" in missing.detail
 
 
 def test_runner_surfaces_skipped_and_verified_real_cohorts(
@@ -308,6 +268,8 @@ def test_runner_surfaces_skipped_and_verified_real_cohorts(
     assert sc_skipped.real_cohorts_evaluated == ()
     assert sc_skipped.skipped_real_cohorts == ("real_bulk_seqc", "real_scrna_e09_e10")
     assert sc_skipped.real_cohorts_verified is False
+    assert len(sc_skipped.benchmarks) == 9
+    assert all(b.status == "NOT_EVALUATED" for b in sc_skipped.benchmarks)
 
     full_root = tmp_path / "full_repo"
     (full_root / "benchmarks" / "cache" / "public" / "seqc").mkdir(parents=True)
@@ -330,7 +292,7 @@ def test_runner_surfaces_skipped_and_verified_real_cohorts(
     assert sc_full.passed is True
     assert sc_full.real_cohorts_evaluated == ("real_bulk_seqc", "real_scrna_e09_e10")
     assert sc_full.skipped_real_cohorts == ()
-    assert sc_full.real_cohorts_verified is True
+    assert sc_full.real_cohorts_verified is False  # A passing stub cannot establish identity.
 
 
 def test_verify_mcp_workspace_custody_requires_valid_mcp_table_path(tmp_path: Path) -> None:

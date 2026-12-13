@@ -1,0 +1,223 @@
+"""A36, A32. Fabricated studies test arithmetic and accounting only."""
+
+from dataclasses import replace
+from fractions import Fraction as F
+
+import pytest
+from evals.reference.family import Family, Fit
+from evals.reference.protocol import (
+    MANIFESTS,
+    Manifest,
+    Scenario,
+    Slot,
+    Study,
+    Unit,
+    freeze,
+    synthetic_plan,
+)
+from evals.reference.trials import Observation, Outcome, reconcile, verify_report
+
+
+def test_partition_and_seed_custody() -> None:
+    assert [m.phase for m in MANIFESTS] == ["development", "calibration", "locked", "external"]
+    assert len({m.digest for m in MANIFESTS}) == 4
+    assert all(m.version == "t05/1" for m in MANIFESTS)
+    assert all(m.status == "NOT_EVALUATED" and not m.studies for m in MANIFESTS[2:])
+    freeze(MANIFESTS)
+    with pytest.raises(ValueError):
+        freeze(MANIFESTS[:-1])
+    dev, cal, locked, external = MANIFESTS
+    first, second = dev.studies[0], cal.studies[0]
+    unit = first.units[0]
+    other = second.units[0]
+    for bad in (
+        replace(second, seed=first.seed),
+        replace(second, fixture=first.fixture),
+        replace(second, key=first.key),
+        replace(second, units=(replace(other, block=unit.block), *second.units[1:])),
+        replace(second, units=(replace(other, aliases=(unit.key,)), *second.units[1:])),
+        replace(second, units=(replace(other, key=unit.aliases[0]), *second.units[1:])),
+    ):
+        with pytest.raises(ValueError):
+            freeze((dev, replace(cal, studies=(bad, *cal.studies[1:])), locked, external))
+    with pytest.raises(ValueError):
+        freeze((dev, cal, replace(locked, source="public_observation"), external))
+    with pytest.raises(ValueError):
+        freeze((dev, cal, replace(locked, studies=dev.studies), external))
+    with pytest.raises(ValueError):
+        reconcile(locked, ())
+
+
+FAMILY = Family(("null1", "null2", "signal"))
+A, B, C = FAMILY.hypotheses()
+GLOBAL = Scenario("global", ())
+PARTIAL = Scenario("partial", (C,), sentinel=C, truth=F(2))
+SLOT = Slot("small", 5_000_000)
+
+
+def plan(n: int = 4, *, intervals: bool = False, attempt: int = 1) -> Manifest:
+    return synthetic_plan(
+        "calibration",
+        FAMILY,
+        (GLOBAL, PARTIAL),
+        (SLOT,),
+        n,
+        coverage_control=intervals,
+        attempt=attempt,
+    )
+
+
+def observe(
+    s: Study, *, false: bool = False, hit: bool = False, interval: bool = False
+) -> Observation:
+    p = F(1, 1024) if false else F(1)
+    rows = (
+        Fit(A, p, F(0)),
+        Fit(B, p, F(0)),
+        Fit(C, F(1, 1024) if hit else F(1), F(3), interval=(F(2), F(4)) if interval else None),
+    )
+    return Observation(s, (Outcome(SLOT.key, rows),))
+
+
+def test_no_calls_failures_missingness_and_coverage() -> None:
+    m = plan(intervals=True)
+    data = [
+        observe(s, hit=s.stratum == "partial", interval=s.stratum == "partial") for s in m.studies
+    ]
+    data[4] = Observation(m.studies[4], (Outcome("small", (), "abstain", "blind no-call"),))
+    data[5] = Observation(m.studies[5], (Outcome("small", (), "failure", "timeout"),))
+    data[6] = Observation(
+        m.studies[6],
+        (
+            Outcome(
+                "small",
+                (
+                    Fit(A, F(1), F(0)),
+                    Fit(B, None, None, "filtered", "FILTERED"),
+                    Fit(C, None, None, "failed", "SINGULAR"),
+                ),
+            ),
+        ),
+    )
+    report = reconcile(m, tuple(data))
+    part = report.strata[1]
+    assert (part.trials, part.no_calls, part.failures, part.exclusions) == (4, 3, 2, 1)
+    assert part.conditional_coverage == 1 and part.bias == 1
+    assert [(b.metric, b.numerator, b.denominator) for b in part.bounds] == [
+        ("program", 0, 4),
+        ("slot", 0, 4),
+        ("power", 1, 4),
+        ("coverage", 1, 4),
+        ("numerical_failure", 2, 4),
+    ]
+    assert not report.meets_targets
+    assert report.error_per_bound == F(1, 40 * 8)
+    assert not report.clinical_release_allowed
+
+
+def test_no_lost_rows_or_replacement_studies() -> None:
+    m = plan()
+    data = tuple(observe(s) for s in m.studies)
+    r = data[0]
+    slot = r.outcomes[0]
+    for bad in (
+        data[:-1],
+        data + data[:1],
+        data[:-1] + data[:1],
+        (replace(r, study=replace(r.study, stratum="partial")), *data[1:]),
+        (replace(r, study=replace(r.study, seed="winner")), *data[1:]),
+        (replace(r, outcomes=()), *data[1:]),
+        (replace(r, outcomes=(replace(slot, rows=slot.rows[:-1]),)), *data[1:]),
+    ):
+        with pytest.raises(ValueError):
+            reconcile(m, bad)
+    with pytest.raises(ValueError):
+        reconcile(replace(m, trials_per_stratum=1), data)
+    with pytest.raises(ValueError):
+        reconcile(replace(m, scenarios=(GLOBAL,)), data)
+    with pytest.raises(ValueError):
+        reconcile(replace(m, slots=(SLOT, Slot("big", 50_000_000))), data)
+
+
+def test_denominator_mismatch_and_always_abstain() -> None:
+    m = plan(1)
+    data = tuple(Observation(s, (Outcome("small", (), "abstain", "no call"),)) for s in m.studies)
+    report = reconcile(m, data)
+    assert not report.meets_targets
+    part = report.strata[1]
+    power = part.bounds[2]
+    assert power.metric == "power" and power.lower == power.numerator == 0
+    verify_report(m, data, report)
+    for bounds in (
+        part.bounds[:-1],
+        part.bounds[::-1],
+        part.bounds + part.bounds[:1],
+        (*part.bounds[:2], replace(power, numerator=8300, denominator=10000), *part.bounds[3:]),
+        (*part.bounds[:2], replace(power, target=F(0)), *part.bounds[3:]),
+    ):
+        fake = replace(report, strata=(report.strata[0], replace(part, bounds=bounds)))
+        with pytest.raises(ValueError):
+            verify_report(m, data, fake)
+    for fake_part in (
+        replace(part, no_calls=0),
+        replace(part, trials=10000),
+        replace(part, failures=4),
+    ):
+        with pytest.raises(ValueError):
+            verify_report(m, data, replace(report, strata=(report.strata[0], fake_part)))
+
+
+def test_slot_error_and_correlated_genes_10000_opportunities() -> None:
+    m = plan(10000)
+    data = tuple(
+        observe(s, false=i % 10000 < 300, hit=i >= 10000 and i < 18300)
+        for i, s in enumerate(m.studies)
+    )
+    report = reconcile(m, data)
+    assert report.error_per_bound == F(1, 280)
+    for stratum in report.strata:
+        program, slot = stratum.bounds[:2]
+        assert program.target == F(1, 20) and slot.target == F(1, 200)
+        assert slot.numerator == program.numerator == 300  # 600 correlated false rejections
+        assert slot.denominator == 10000 and program.passes and not slot.passes
+        assert 0.034 < slot.upper < 0.036
+        assert len(stratum.fdp) == 10000
+    power = report.strata[1].bounds[2]
+    assert power.numerator == 8300 and power.denominator == 10000
+    assert 0.81 < power.lower < 0.83 and power.passes
+    assert not report.meets_targets
+
+
+@pytest.mark.parametrize("budget", [50_000_000, 10_000_000, 5_000_000])
+def test_slots_use_actual_allocations(budget: int) -> None:
+    m = replace(plan(1), slots=(Slot("small", budget),))
+    report = reconcile(m, tuple(observe(s) for s in m.studies))
+    assert report.strata[0].bounds[1].target == F(budget, 10**9)
+
+
+def test_attempts_require_fresh_seed_history_even_after_failure() -> None:
+    prior = plan()
+    current = plan(attempt=2)
+    with pytest.raises(ValueError):
+        reconcile(current, tuple(observe(s) for s in current.studies))
+    repeated = replace(current, studies=prior.studies)
+    with pytest.raises(ValueError):
+        reconcile(repeated, tuple(observe(s) for s in repeated.studies), history=(prior,))
+    second = reconcile(current, tuple(observe(s) for s in current.studies), history=(prior,))
+    assert second.error_per_bound == F(1, 80 * 7)
+    # An alias does not make a new unit or an independent study.
+    with pytest.raises(ValueError):
+        freeze(
+            (
+                replace(
+                    MANIFESTS[0],
+                    studies=(
+                        replace(
+                            MANIFESTS[0].studies[0],
+                            units=(Unit("a", "related", ("b",)), Unit("b", "other", ("x",))),
+                        ),
+                    ),
+                ),
+                *MANIFESTS[1:],
+            )
+        )

@@ -1,0 +1,220 @@
+"""Hand calculations frozen before implementation. No calls to a production estimator."""
+
+import subprocess
+import sys
+from dataclasses import replace
+from fractions import Fraction as F
+from pathlib import Path
+
+import pytest
+from evals.reference.design import Cell, Library, Matrix, aggregate, design, realign
+from evals.reference.family import Family, Fit, adjust, cutoff
+from evals.reference.randomization import Law, Pair, Pipeline, enumerate_null, verify_trace
+
+
+def test_reference_imports_without_candidate() -> None:
+    root = Path(__file__).resolve().parents[3]
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from evals.reference import design, randomization, trials, motor; "
+            "assert not any(m.startswith(('devharness','evals.graders','evals.runner','tests.')) "
+            "for m in sys.modules)",
+        ],
+        check=True,
+        cwd=root,
+    )
+
+
+def test_keyed_lengths_and_features() -> None:
+    x = Matrix(("b", "a"), ("g2", "g1"), ((4, 3), (2, 1)))
+    aligned, rows, cols = realign(x, ("a", "b"), ("g1", "g2"))
+    assert rows == cols == (1, 0)
+    assert aligned.values == ((1, 2), (3, 4))
+    for bad in (("a",), ("a", "a"), ("a", "b", "c"), ("a", "c"), ("a", "")):
+        with pytest.raises(ValueError, match="KEY_MISMATCH"):
+            realign(x, bad, x.features)
+        with pytest.raises(ValueError, match="KEY_MISMATCH"):
+            realign(replace(x, features=bad), x.keys, x.features)
+
+
+LIBRARIES = tuple(
+    Library(f"lib{i}", f"u{unit}", f"block{unit}", f"s{unit}", arm, "day", "site")
+    for i, (unit, arm) in enumerate(
+        ((1, "control"), (1, "control"), (1, "active"), (2, "control"), (2, "active"))
+    )
+)
+CELLS = tuple(Cell(lib.key, "bc", "T") for lib in LIBRARIES) + (Cell("lib1", "other", "B"),)
+COUNTS = Matrix(tuple(c.key for c in CELLS), ("gene",), ((1,), (3,), (0,), (2,), (7,), (10,)))
+
+
+def test_technical_membership_zeros_and_missing_population() -> None:
+    sums = aggregate(COUNTS, CELLS[::-1], LIBRARIES[::-1])
+    group = sums["u1", "control", "day", "T"]
+    assert group.members == (("lib0", "bc"), ("lib1", "bc"))
+    assert group.counts == (4,)
+    assert sums["u1", "control", "day", "B"].counts == (10,)
+    assert sums["u1", "active", "day", "T"].counts == (0,)
+    assert ("u1", "active", "day", "B") not in sums
+    paired = design(sums, ("u1", "u2"), "day", "T", paired=True)
+    assert (paired.n, paired.rank, paired.df, paired.condition) == (2, 3, 1, 1)
+    assert paired.contrast == (0, 0, 1)
+    assert paired.matrix == ((1, 0, -0.5), (1, 0, 0.5), (0, 1, -0.5), (0, 1, 0.5))
+    with pytest.raises(ValueError, match="PAIR_INCOMPLETE"):
+        design(sums, ("u1", "u2"), "day", "B", paired=True)
+    with pytest.raises(ValueError, match="UNIT_UNVERIFIED"):
+        design(sums, ("u1", "u2"), "day", "T", paired=False)
+
+
+def test_repeated_cells_related_units_and_tainted_input() -> None:
+    with pytest.raises(ValueError, match="KEY_MISMATCH"):
+        aggregate(COUNTS, CELLS[:-1] + CELLS[:1], LIBRARIES)
+    for bad in (
+        replace(LIBRARIES[0], unit="stage_batch"),
+        replace(LIBRARIES[0], block="block2"),
+        replace(LIBRARIES[0], unit=""),
+    ):
+        with pytest.raises(ValueError, match="UNIT_UNVERIFIED"):
+            aggregate(COUNTS, CELLS, (bad, *LIBRARIES[1:]))
+    for bad_count in (-1, 2**64 - 1, True):
+        with pytest.raises(ValueError, match="COUNT_ANCESTRY"):
+            aggregate(replace(COUNTS, values=((bad_count,), *COUNTS.values[1:])), CELLS, LIBRARIES)
+    with pytest.raises(ValueError, match="COUNT_ANCESTRY"):
+        aggregate(COUNTS, CELLS, (replace(LIBRARIES[0], source="rounded"), *LIBRARIES[1:]))
+
+
+def test_confounded_design_retains_batch() -> None:
+    units = tuple(f"u{i}" for i in range(6))
+    libs = tuple(
+        Library(f"lib{i}", u, u, u, "control" if i < 3 else "active", "d", str(i % 2))
+        for i, u in enumerate(units)
+    )
+    cells = tuple(Cell(lib.key, "bc", "T") for lib in libs)
+    x = Matrix(tuple(c.key for c in cells), ("gene",), ((1,),) * 6)
+    assert design(aggregate(x, cells, libs), units, "d", "T", paired=False).df == 3
+    with pytest.raises(ValueError, match="DESIGN_MISMATCH"):
+        design(
+            aggregate(x, cells, tuple(replace(lib, batch=lib.arm) for lib in libs)),
+            units,
+            "d",
+            "T",
+            paired=False,
+        )
+
+
+PAIRS = (Pair("one", "a", "b"), Pair("two", "c", "d"))
+X = Matrix(("b", "c", "d", "a"), ("test", "other"), ((1, 1), (3, 2), (2, 1), (4, 0)))
+RAW = Pipeline("test")
+
+
+def test_complete_statistic_weights_restrictions_and_ties() -> None:
+    # Two differences +3,+1. Mask 02 exchanges the second block only.
+    law = Law(PAIRS)
+    ref = enumerate_null(law, X, RAW, b"\x02")
+    assert [r.statistic for r in ref.support] == [2, -1, 1, -2]
+    assert ref.observed == 1 and ref.p == F(1, 2) and ref.minimum == F(1, 4)
+    verify_trace(ref, ref)
+    with pytest.raises(ValueError, match="INVALID_RESULT"):
+        verify_trace(ref, replace(ref, support=ref.support[:-1]))
+    uneven = Law((replace(PAIRS[0], exchange=F(3, 4)), PAIRS[1]))
+    assert enumerate_null(uneven, X, RAW, b"\x02").p == F(1, 4)
+    restricted = replace(uneven, swaps=1)
+    assert enumerate_null(restricted, X, RAW, b"\x02").p == F(1, 4)
+    with pytest.raises(ValueError, match="INVALID_PROCEDURE"):
+        enumerate_null(restricted, X, RAW, b"\x00")
+    tied = replace(X, values=((4, 1), *X.values[1:]))
+    assert enumerate_null(law, tied, RAW, b"\x00").minimum == F(1, 2)
+    assert enumerate_null(law, tied, RAW, b"\x00").p == F(1, 2)
+
+
+def test_finite_draw_rule_and_partial_null() -> None:
+    ref = enumerate_null(Law(PAIRS), X, RAW, b"\x00")
+    # 3 legal iid draws from Random(1).randrange(4) are 1,0,2.
+    assert ref.finite(seed=1, draws=3) == F(2, 4)
+    assert ref.finite(seed=1, draws=1) == F(1, 2)
+    unequal = Law((replace(PAIRS[0], exchange=F(1, 3)), PAIRS[1]))
+    with pytest.raises(ValueError, match="INVALID_PROCEDURE"):
+        enumerate_null(unequal, X, RAW, b"\x00").finite(seed=1, draws=3)
+    shifted = replace(X, values=tuple((x, n * 1000) for x, n in X.values))
+    assert enumerate_null(Law(PAIRS), shifted, RAW, b"\x00") == ref
+    for bad in (
+        replace(RAW, normalization="library_total"),
+        replace(RAW, labels="learned"),
+        replace(RAW, inclusion="largest_response"),
+        replace(RAW, offsets="estimated"),
+        replace(RAW, interference_free=False),
+        replace(RAW, randomized=False),
+        replace(RAW, claim="directional"),
+        replace(RAW, nuisance="refit"),
+    ):
+        with pytest.raises(ValueError, match="INVALID_PROCEDURE"):
+            enumerate_null(Law(PAIRS), shifted, bad, b"\x00")
+    for mask in (b"", b"\x04", b"\x00\x00"):
+        with pytest.raises(ValueError):
+            enumerate_null(Law(PAIRS), X, RAW, mask)
+
+
+def test_eight_flip_resolution_and_claim_scope() -> None:
+    pairs = tuple(Pair(str(i), f"a{i}", f"b{i}") for i in range(8))
+    keys = tuple(k for p in pairs for k in (p.first, p.second))
+    # Observed differences are +1, but unseen potential outcomes can reverse the average.
+    x = Matrix(keys, ("test",), ((2,), (1,)) * 8)
+    law = Law(pairs)
+    ref = enumerate_null(law, x, RAW, b"\0")
+    assert ref.p == ref.minimum == F(1, 256)
+    assert ref.claim == "fisher_sharp_null"
+    assert cutoff(50_000_000, 20_000) == F(1, 500_000)
+    assert law.attainable(50_000_000, 1)
+    assert not law.attainable(50_000_000, 20_000, draws=1_000_000)
+    assert not law.attainable(50_000_000, 1, draws=10)
+    for bad in (0, -1, True, 1_000_000_001):
+        with pytest.raises(ValueError):
+            cutoff(bad, 1)
+
+
+def test_adjustment_missing_estimates_and_full_family() -> None:
+    family = Family(("a", "b", "c", "d", "e"))
+    a, b, c, d, e = family.hypotheses()
+    rows = (
+        Fit(a, F(1, 256), F(2)),
+        Fit(b, F(3, 256), F(1)),
+        Fit(c, None, None, "failed", "SINGULAR"),
+        Fit(d, None, None, "filtered", "FILTERED"),
+        Fit(e, None, None, "unavailable", "UNAVAILABLE"),
+    )
+    result = adjust(family, rows, 50_000_000)
+    assert [(r.q, r.holm, r.reject) for r in result[:2]] == [
+        (F(5, 256), F(5, 256), True),
+        (F(15, 512), F(12, 256), False),
+    ]
+    assert all(r.q is r.holm is None and not r.reject for r in result[2:])
+    for invalid in (
+        rows[:-1],
+        rows[::-1],
+        rows[:4] + rows[:1],
+        (*rows, rows[-1]),
+        (*rows[:2], replace(rows[2], p=F(1)), *rows[3:]),
+    ):
+        with pytest.raises(ValueError):
+            adjust(family, invalid, 50_000_000)
+    expanded = replace(
+        family,
+        populations=("B", "T"),
+        times=("1", "2"),
+        contrasts=("a", "b"),
+        directions=("positive", "negative"),
+    )
+    assert len(set(expanded.hypotheses())) == 80
+
+
+def test_inclusive_exact_decision_no_float_rescue() -> None:
+    f = Family(("a",))
+    p = F(1, 250)
+    above = p + F(1, 10**25)
+    assert float(p) == float(above)
+
+    def decision(value: F) -> bool:
+        return adjust(f, (Fit(f.hypotheses()[0], value, F(0)),), 5_000_000)[0].reject
+
+    assert decision(p) and not decision(above)
