@@ -165,7 +165,8 @@ def test_missing_unanchored_tail(tmp_path: Path) -> None:
         Store.open(root, CODEC, policy, retained=point)
 
 
-def test_second_node_and_parent_projection(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rebind_nonce", [False, True])
+def test_second_node_and_parent_projection(tmp_path: Path, rebind_nonce: bool) -> None:
     from .fixtures import binding
 
     p = build()
@@ -177,6 +178,15 @@ def test_second_node_and_parent_projection(tmp_path: Path) -> None:
     store.anchor(ACTOR, receipt, key, uid(501))
     previous = store.prefix()
     # Reuse step one's winning artifact. Its node is the parent, its anchor event is not.
+    if rebind_nonce:
+        # A valid new signature, same signer/plan/nonce, different expiry.
+        signing = Corpus()
+        original = p.body(p.approvals[0])
+        payload = {k: v for k, v in original.items() if k not in ("public_key_id", "signature")}
+        payload["expires_at"] = "2030-11-30T00:00:00.000000Z"
+        p.approvals[0] = signing.sign("author", "Approval", payload)
+        p.wires.update({v["digest"]: v["envelope"] for v in signing.records.values()})
+        assert p.body(p.approvals[0])["public_key_id"] == original["public_key_id"]
     current = p.resolve(1)
     p.publish(current, 1)
     winner = p.winners[uid(11)]
@@ -253,6 +263,15 @@ def test_second_node_and_parent_projection(tmp_path: Path) -> None:
     )
     store.bind(ACTOR, replace(binding(p), revision=2))
     store.stage(BytesIO(b"\x02"), sha256(b"\x02").hexdigest(), 1, retain_until=policy.now)
+    if rebind_nonce:
+        with pytest.raises(Refusal, match="IDENTITY_CONFLICT"):
+            store.publish(ACTOR, b"\x02" * 32, proposal(p))
+        recovered = Store.open(root, CODEC, policy, retained=previous)
+        assert recovered.prefix().execution == previous.execution
+        with sqlite3.connect(store.database) as db:
+            assert db.execute("SELECT count(*) FROM winners").fetchone() == (1,)
+            assert db.execute("SELECT count(*) FROM approvals").fetchone() == (2,)
+        return
     store.publish(ACTOR, b"\x02" * 32, proposal(p))
     recovered = Store.open(root, CODEC, policy, retained=previous)
     assert recovered.prefix().execution == node and recovered.prefix().sequence == 3

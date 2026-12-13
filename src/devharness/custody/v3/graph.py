@@ -37,6 +37,8 @@ class Graph:
         self.objects = objects
         self.records: dict[str, Record] = {}
         self.identities: dict[str, tuple[str, str, int]] = {}
+        self.approvals: list[tuple[str, str, str, str]] = []
+        self.exposures: list[tuple[int, str, str]] = []
         self.files: dict[str, Identity] = {}
         batch = {rec.digest: rec for rec in map(codec.decode, supplied)}
         edges: dict[str, set[str]] = {}
@@ -124,6 +126,10 @@ class Graph:
             self.identities[record.digest] = (name, data["id"], data.get("revision", 1))
         if self._boundary(record):
             return
+        if name == "Exposure":
+            self.exposures.append((data["sequence"], data["id"], record.digest))
+        if name == "Approval":
+            self.approvals.append((data["actor_id"], data["plan"], data["nonce"], record.digest))
         if name in UNSIGNED:
             self.codec.verify_signature(record, self.records[data["public_key_id"]])
         if name == "ObjectReference":

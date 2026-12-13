@@ -107,8 +107,13 @@ class Store:
 
     def _control(self, actor: str, action: str, data: Fields) -> None:
         subject = sha256(canonical(data)).hexdigest()
-        with self.objects.pin(), self._db.write(action) as db:
+        self.codec.validate("I", actor)
+
+        def current() -> None:
             self._allow(actor, action, subject)
+
+        with self._record_refusal(actor, subject), self._db.write(action, current) as db:
+            current()
             entry = dict(actor=actor, action=action, data=data, time=self._now())
             reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0])
             append(db, entry)
@@ -304,6 +309,9 @@ class Store:
                 supplied + (body.raw, command.raw, event.raw, item.raw),
                 lambda k: history.lookup(db, k),
             )
+        # A concurrent or interrupted install may have renamed an object
+        # without making the new directory entry durable yet.
+        sync_dir(self.objects.path)
         self._db.hook("verified_" + action)
 
         def final_check() -> None:

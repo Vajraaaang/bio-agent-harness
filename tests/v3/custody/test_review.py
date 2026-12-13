@@ -140,3 +140,127 @@ def test_exposure_retry_and_conflict(tmp_path: Path, signed: Pipeline) -> None:
     with pytest.raises(Refusal, match="INVALID_TRANSITION"):
         store.observe(ACTOR, completed.raw, (), uid(455))
     assert store.prefix().exposure == captured.exposure
+
+
+def test_unsynced_install_cannot_enter_exposure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from hashlib import sha256
+    from io import BytesIO
+
+    interrupted = False
+
+    def fail_after_move(point: str) -> None:
+        if interrupted and point == "before_object_sync":
+            raise OSError("interrupted before directory sync")
+
+    p = build()
+    store = ready(tmp_path / "domain", p, Double(), fail_after_move)
+    store.publish(ACTOR, TOKEN, proposal(p))
+    previous = store.prefix()
+    key = sha256(b"new").hexdigest()
+    interrupted = True
+    with pytest.raises(OSError, match="interrupted"):
+        store.stage(BytesIO(b"new"), key, 3, retain_until="2030-02-01T00:00:00.000000Z")
+    payload = p.add("ObjectReference", content_sha256=key, byte_length=3)
+    recipient = p.add("Recipient", principal_id=ACTOR, domain_id=uid(2))
+    subject = p.add(
+        "Exposure",
+        id=uid(450),
+        domain_id=uid(2),
+        sequence=1,
+        recipient=recipient,
+        partition_ids=[uid(500)],
+        status="potential",
+        disclosure_kind="diagnostic",
+        disclosed_payload=payload,
+    )
+    exposure = json.dumps(p.wires[subject]).encode()
+    original = os.fsync
+
+    def refuse_sync(fd: int) -> None:
+        if os.path.samestat(os.fstat(fd), store.objects.path.stat()):
+            raise OSError("failed directory sync")
+        original(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", refuse_sync)
+        with pytest.raises(OSError, match="failed directory sync"):
+            store.observe(ACTOR, exposure, proposal(p).records, uid(451))
+    assert store.prefix().exposure == previous.exposure
+    with sqlite3.connect(store.database) as db:
+        assert not db.execute("SELECT * FROM refs WHERE digest=?", (key,)).fetchone()
+    store.observe(ACTOR, exposure, proposal(p).records, uid(451))
+    assert store.prefix().exposure != previous.exposure
+
+
+def test_exposure_ancestry_requires_committed_history(tmp_path: Path) -> None:
+    p = build()
+    root = tmp_path / "domain"
+    policy = Double()
+    store = ready(root, p, policy)
+    store.publish(ACTOR, TOKEN, proposal(p))
+    recipient = p.add("Recipient", principal_id=ACTOR, domain_id=uid(2))
+
+    def potential(number: int, prior: list[str]) -> str:
+        closure = p.add("InformationClosure", prior=prior)
+        return p.add(
+            "Exposure",
+            id=uid(450 + number),
+            domain_id=uid(2),
+            sequence=number,
+            recipient=recipient,
+            partition_ids=[uid(500)],
+            status="potential",
+            disclosure_kind="diagnostic",
+            information_closure=closure,
+        )
+
+    def observe(subject: str, event: str) -> None:
+        store.observe(ACTOR, json.dumps(p.wires[subject]).encode(), proposal(p).records, event)
+
+    future = p.add(
+        "Exposure",
+        id=uid(700),
+        domain_id=uid(2),
+        sequence=42,
+        recipient=recipient,
+        partition_ids=[uid(500)],
+        status="completed",
+        disclosure_kind="diagnostic",
+        disclosed_payload=p.body(p.outputs[0])["object"],
+    )
+    with pytest.raises(Refusal, match="PREFIX_DIVERGENCE"):
+        observe(potential(1, [future]), uid(601))
+    assert store.prefix().sequence == 1
+    first = potential(1, [])
+    observe(first, uid(602))
+    retained = store.prefix()
+    observe(potential(2, [first]), uid(603))
+    assert Store.open(root, CODEC, policy, retained=retained).prefix().sequence == 3
+    with sqlite3.connect(store.database) as db:
+        assert not db.execute("SELECT digest FROM envelopes WHERE digest=?", (future,)).fetchone()
+
+
+def test_control_denial_is_retained(tmp_path: Path, signed: Pipeline) -> None:
+    root = tmp_path / "domain"
+    policy = Double()
+
+    def revoke(point: str) -> None:
+        if point == "before_takeover_commit":
+            policy.denied = "takeover"
+
+    store = ready(root, signed, policy, revoke)
+    before = store.prefix()
+    with pytest.raises(Refusal, match="STALE_REVISION"):
+        store.takeover(ACTOR, 2)
+    with pytest.raises(Refusal, match="FORBIDDEN"):
+        store.takeover(ACTOR, 1)
+    reopened = Store.open(root, CODEC, policy, retained=before)
+    with sqlite3.connect(reopened.database) as db:
+        assert db.execute("SELECT epoch FROM coordinator").fetchone() == (1,)
+        assert db.execute("SELECT actor,code FROM refusals ORDER BY position").fetchall() == [
+            (ACTOR, "STALE_REVISION"),
+            (ACTOR, "FORBIDDEN"),
+        ]

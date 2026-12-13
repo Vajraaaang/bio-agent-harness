@@ -64,6 +64,8 @@ TABLES = {
     "versions": "entity TEXT PRIMARY KEY, revision INTEGER",
     "commands": """principal TEXT, scope TEXT, key TEXT, digest TEXT, result TEXT,
         PRIMARY KEY(principal,scope,key)""",
+    "approvals": """signer TEXT, plan TEXT, nonce TEXT, digest TEXT UNIQUE,
+        PRIMARY KEY(signer,plan,nonce)""",
     "scopes": "scope TEXT PRIMARY KEY, revision INTEGER",
     "recordings": """id TEXT PRIMARY KEY, actor TEXT, action TEXT, subject TEXT UNIQUE""",
     "events": "seq INTEGER PRIMARY KEY, id TEXT UNIQUE, digest TEXT UNIQUE, previous TEXT",

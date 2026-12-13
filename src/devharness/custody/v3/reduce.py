@@ -297,6 +297,29 @@ def _chain(db: DB, p: Publication, current: Prefix, initial: Prefix) -> None:
 
 
 def persist(db: DB, g: Graph) -> None:
+    # A valid signature is not permission to rebind a consumed nonce.
+    for actor, plan, nonce, digest in g.approvals:
+        db.execute("INSERT OR IGNORE INTO approvals VALUES(?,?,?,?)", (actor, plan, nonce, digest))
+        require(
+            one(
+                db,
+                "SELECT digest FROM approvals WHERE signer=? AND plan=? AND nonce=?",
+                actor,
+                plan,
+                nonce,
+            )[0]
+            == digest,
+            "IDENTITY_CONFLICT",
+        )
+    # Exposure.transition inserts exactly one new fact before persistence. Every
+    # other exposure in the graph must already belong to this verified prefix.
+    for exposure in g.exposures:
+        require(
+            db.execute(
+                "SELECT 1 FROM exposures WHERE seq=? AND id=? AND digest=?", exposure
+            ).fetchone(),
+            "PREFIX_DIVERGENCE",
+        )
     for key, record in g.records.items():
         db.execute("INSERT OR IGNORE INTO envelopes VALUES(?,?)", (key, record.raw))
         require(
