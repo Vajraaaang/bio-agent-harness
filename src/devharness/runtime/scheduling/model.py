@@ -4,34 +4,132 @@ from hashlib import sha256
 from typing import Literal
 from uuid import uuid4
 
-from devharness.custody.v3.checkpoints.model import Digest, Message
-from devharness.custody.v3.codec import canonical, require
+from devharness.custody.v3.checkpoints.model import Digest, Message, Version
+from devharness.custody.v3.codec import Codec, canonical, require
 from devharness.custody.v3.store import Store
 from devharness.runtime.workflows.template import Limits, Plan, Step, covers
 
 STREAM = "scheduler.v1"
 ACTIVE = {"LEASED", "RUNNING", "STAGING"}
 TERMINAL = {"SUCCEEDED", "FAILED", "ABSTAINED", "CANCELLED", "SUPERSEDED"}
+# T00 Task edges enabled locally. T01 owns succeed. Recovery always restarts a step.
+RULES = (
+    (("WAITING",), "READY", "queue", ("current", "inputs", "authorized")),
+    (("WAITING", "READY"), "WAITING_APPROVAL", "wait_decision", ("human_gate",)),
+    (("WAITING_APPROVAL",), "WAITING", "revisit", ("decision",)),
+    (("WAITING", "READY", "RETRY_WAIT", "WAITING_APPROVAL"), "BLOCKED", "block", ("blocked",)),
+    (("BLOCKED",), "WAITING", "unblock", ("resolved",)),
+    (
+        ("READY",),
+        "LEASED",
+        "lease_worker",
+        (
+            "current",
+            "inputs",
+            "authorized",
+            "snapshot",
+            "capacity",
+            "new_attempt",
+            "backoff",
+            "retry_budget",
+            "identical",
+        ),
+    ),
+    (
+        ("LEASED",),
+        "RUNNING",
+        "dispatch",
+        ("current", "lease", "authorized", "inputs", "snapshot", "consumed", "access"),
+    ),
+    (("RUNNING",), "STAGING", "stage", ("current", "lease", "staged")),
+    (
+        ("LEASED", "RUNNING", "STAGING"),
+        "RETRY_WAIT",
+        "retry",
+        ("current", "transient", "terminated", "retry_budget", "identical"),
+    ),
+    (
+        ("RETRY_WAIT",),
+        "READY",
+        "requeue",
+        ("current", "backoff", "inputs", "authorized", "retry_budget", "identical"),
+    ),
+    (("LEASED", "RUNNING", "STAGING"), "FAILED", "fail", ("technical", "terminated")),
+    (("LEASED", "RUNNING", "STAGING"), "ABSTAINED", "abstain_task", ("refusal", "terminated")),
+    (
+        (
+            "WAITING",
+            "READY",
+            "WAITING_APPROVAL",
+            "BLOCKED",
+            "LEASED",
+            "RUNNING",
+            "STAGING",
+            "RETRY_WAIT",
+            "CANCEL_REQUESTED",
+        ),
+        "NEEDS_RECONCILIATION",
+        "reconcile",
+        ("uncertain",),
+    ),
+    (
+        ("NEEDS_RECONCILIATION",),
+        "RETRY_WAIT",
+        "recover_retry",
+        ("reconciled", "current", "transient", "terminated", "retry_budget", "identical"),
+    ),
+    (
+        ("NEEDS_RECONCILIATION",),
+        "FAILED",
+        "recover_failure",
+        ("reconciled", "technical", "terminated"),
+    ),
+    (
+        ("NEEDS_RECONCILIATION",),
+        "ABSTAINED",
+        "recover_refusal",
+        ("reconciled", "refusal", "terminated"),
+    ),
+    (
+        (
+            "WAITING",
+            "READY",
+            "WAITING_APPROVAL",
+            "BLOCKED",
+            "LEASED",
+            "RUNNING",
+            "STAGING",
+            "RETRY_WAIT",
+            "NEEDS_RECONCILIATION",
+        ),
+        "CANCEL_REQUESTED",
+        "request_cancel",
+        ("cancel",),
+    ),
+    (("CANCEL_REQUESTED",), "CANCELLED", "confirm_cancel", ("terminated",)),
+    (
+        (
+            "WAITING",
+            "READY",
+            "WAITING_APPROVAL",
+            "BLOCKED",
+            "LEASED",
+            "RUNNING",
+            "STAGING",
+            "RETRY_WAIT",
+            "NEEDS_RECONCILIATION",
+            "CANCEL_REQUESTED",
+        ),
+        "SUPERSEDED",
+        "supersede",
+        ("superseded",),
+    ),
+)
 EDGES = {
-    "WAITING": {"READY", "WAITING_APPROVAL", "BLOCKED"},
-    "READY": {"LEASED", "BLOCKED"},
-    "WAITING_APPROVAL": {"WAITING", "BLOCKED"},
-    "BLOCKED": {"WAITING"},
-    "RETRY_WAIT": {"READY", "BLOCKED"},
-    "LEASED": {"RUNNING"},
-    "RUNNING": {"STAGING"},
-    "STAGING": set(),
-    "CANCEL_REQUESTED": {"CANCELLED"},
-    "NEEDS_RECONCILIATION": set(),
+    (before, after): (action, guards)
+    for starts, after, action, guards in RULES
+    for before in starts
 }
-for state, targets in EDGES.items():
-    if state in ACTIVE | {"NEEDS_RECONCILIATION"}:
-        targets.update({"RETRY_WAIT", "FAILED", "ABSTAINED"})
-    if state in ACTIVE:
-        targets.add("NEEDS_RECONCILIATION")
-    if state != "CANCEL_REQUESTED":
-        targets.add("CANCEL_REQUESTED")
-    targets.add("SUPERSEDED")
 
 
 def digest(m: Message) -> str:
@@ -78,6 +176,17 @@ class Attempt(Message):
     deadline: str
 
 
+class Assignment(Message):
+    version: Literal["assignment/1"] = "assignment/1"
+    task: str
+    attempt: Attempt
+    workflow: Digest
+    plan: Digest
+    step: Step
+    invocation: Invocation
+    versions: tuple[Version, ...]
+
+
 class Ticket(Message):
     task: str
     attempt: str
@@ -112,6 +221,79 @@ class Change(Message):
     prior: Digest | None
     item: Submission | Job
     evidence: Digest | None = None
+    transition: str | None = None
+
+
+def transition(codec: Codec, actor: str, plan: Plan, before: Job, event: Change) -> str | None:
+    """Reconstruct the ordered T00 proofs from the immutable delta and its original cut."""
+    item = event.item
+    assert isinstance(item, Job)
+    if item.state == before.state:
+        return None
+    require((before.state, item.state) in EDGES, "INVALID_TRANSITION")
+    action, guards = EDGES[before.state, item.state]
+    schema = codec.make(
+        "FormatSchema",
+        dict(
+            name="scheduler.guard",
+            version="1",
+            kind="json",
+            definition=sha256(b"scheduler.guard/1").hexdigest(),
+            columns=[],
+        ),
+    )
+    rows = []
+    for guard in guards:
+        statement = canonical(
+            dict(
+                version="scheduler.guard/1",
+                actor=actor,
+                entity=item.id,
+                revision=plan.revision,
+                scope=plan.scope,
+                action=action,
+                guard=guard,
+                decision=True,
+                before=digest(before),
+                delta=digest(event.model_copy(update={"transition": None})),
+            )
+        )
+        obj = codec.make(
+            "ObjectReference",
+            dict(
+                content_sha256=sha256(statement).hexdigest(),
+                byte_length=len(statement),
+                media_type="application/json",
+                format_schema=schema.digest,
+                tree_manifest=None,
+            ),
+        )
+        source = codec.make(
+            "SourceRecord",
+            dict(
+                source="fixture",
+                actor_id=actor,
+                original=obj.digest,
+                attribution="observed",
+                recorded_at=event.time,
+            ),
+        )
+        evidence = codec.make(
+            "Evidence",
+            dict(fact="observed", verified_by=actor, source=source.digest, artifact=obj.digest),
+        )
+        rows.append(dict(guard=guard, proof=evidence.digest))
+    return codec.make(
+        "TaskTransition",
+        dict(
+            entity_id=item.id,
+            revision=plan.revision,
+            before=before.state,
+            after=item.state,
+            action=action,
+            evidence=rows,
+        ),
+    ).raw.decode()
 
 
 def usage(steps: list[tuple[Step, Job]]) -> Limits:
@@ -167,7 +349,19 @@ class State:
             covers(plan.limits, usage([(self.steps[j.id], j) for j in selected])), "BUDGET_EXCEEDED"
         )
 
-    def apply(self, actor: str, event: Change) -> None:
+    def retry_fits(self, job: Job) -> bool:
+        plan = self.plans[job.workflow]
+        tasks = [
+            (self.steps[j.id], j.model_copy(update=dict(reserved=False)))
+            for j in self.jobs.values()
+            if self.plans[j.workflow].study == plan.study
+        ]
+        tasks.append(
+            (self.steps[job.id], job.model_copy(update=dict(attempt=None, reserved=False)))
+        )
+        return covers(plan.limits, usage(tasks))
+
+    def apply(self, codec: Codec, actor: str, event: Change) -> None:
         require(event.prior == self.head and event.time >= self.time, "UNKNOWN_HISTORY")
         item = event.item
         if isinstance(item, Submission):
@@ -180,8 +374,11 @@ class State:
             renewal = item.state == old.state and item.state in ACTIVE
             cleanup = item.state == old.state == "SUPERSEDED" and old.reserved and not item.reserved
             require(
-                renewal or cleanup or item.state in EDGES.get(old.state, set()),
+                renewal or cleanup or (old.state, item.state) in EDGES,
                 "INVALID_TRANSITION",
+            )
+            require(
+                event.transition == transition(codec, actor, plan, old, event), "UNKNOWN_HISTORY"
             )
             require(item.winner is None and not item.anchored, "INVALID_RESULT")
             require(old.invocation is None or old.invocation == item.invocation, "RETRY_DEVIATION")
@@ -206,7 +403,7 @@ class State:
         for revision, who, raw in store.domain_history(STREAM, self.revision):
             require(revision == self.revision + 1 and actor == who, "UNKNOWN_HISTORY")
             event = Change.model_validate_json(raw)
-            self.apply(who, event)
+            self.apply(store.codec, who, event)
             if isinstance(event.item, Job) and event.item.state == "STAGING":
                 self.project(store, event.item)
         require(store.domain_read(STREAM)[0] == self.revision, "STALE_REVISION")

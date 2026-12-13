@@ -3,15 +3,19 @@
 from hashlib import sha256
 from io import BytesIO
 
-from devharness.custody.v3.codec import require
+from devharness.custody.v3.codec import Refusal, canonical, require
 from devharness.custody.v3.graph import Publication
 from devharness.custody.v3.ledger import Binding, Prefix
 from devharness.custody.v3.store import Store
+from devharness.runtime.eligibility.service import Coordinator
 from devharness.runtime.scheduling.model import Invocation, Job, State
-from devharness.runtime.workflows.template import Plan, Step, check_port
+from devharness.runtime.workflows.template import Plan, Step, check_port, eligible
 
 
-def resolve(store: Store, state: State, plan: Plan, step: Step, cut: Prefix) -> Invocation:
+def resolve(
+    coordinator: Coordinator, state: State, plan: Plan, step: Step, cut: Prefix
+) -> Invocation:
+    store = coordinator.store
     artifacts = []
     objects = []
     parents = []
@@ -23,7 +27,7 @@ def resolve(store: Store, state: State, plan: Plan, step: Step, cut: Prefix) -> 
             assert source.step is not None
             parent = state.jobs[state.ids[plan.workflow, source.step]]
             if not parent.winner or not parent.anchored:
-                raise ValueError("unresolved parent")
+                raise Refusal("INPUT_UNAVAILABLE")
             pub = store.envelope(parent.winner)
             outputs = store.envelope(pub.payload["outputs"]).payload["outputs"]
             row = next(o for o in outputs if o["port"] == source.output)
@@ -55,15 +59,10 @@ def resolve(store: Store, state: State, plan: Plan, step: Step, cut: Prefix) -> 
         )
         for k in artifacts
     ]
-    decision = add(
-        "EligibilityDecision",
-        eligible=True,
-        reasons=[],
-        dependency_versions=plan.vector,
-        applicable_evidence_ceiling="L1",
-        required_actions=[],
-        evaluated_at_sequence=cut.sequence,
-    )
+    actual = eligible(coordinator, plan, tuple(artifacts))
+    require(actual.payload["evaluated_at_sequence"] == cut.sequence, "STALE_REVISION")
+    decision = actual.digest
+    records.append(actual.raw.decode())
     proof = add(
         "EligibilityProof",
         requests=requests,
@@ -92,6 +91,13 @@ def resolve(store: Store, state: State, plan: Plan, step: Step, cut: Prefix) -> 
 
 
 def snapshot(store: Store, plan: Plan, inv: Invocation) -> tuple[bytes, ...]:
+    try:
+        return _read(store, plan, inv)
+    except OSError as exc:
+        raise Refusal("INPUT_UNAVAILABLE") from exc
+
+
+def _read(store: Store, plan: Plan, inv: Invocation) -> tuple[bytes, ...]:
     for key in plan.files:
         store.objects.verify(key, None)
     roots = {
@@ -198,6 +204,16 @@ def verify(p: Publication, plan: Plan, step: Step, job: Job) -> None:
         and p.attempt["failure_record"] is None,
         "SCOPE_CHANGED",
     )
+    if p.input_manifest:
+        assert job.invocation
+        raw = canonical(list(job.invocation.objects))
+        ref = p.graph.body(p.input_manifest, "ObjectReference")
+        require(
+            ref["content_sha256"] == sha256(raw).hexdigest()
+            and ref["byte_length"] == len(raw)
+            and ref["media_type"] == "application/json",
+            "INPUT_MISMATCH",
+        )
     for row in p.outputs:
         obj = p.graph.body(row["object"], "ObjectReference")
         artifact = p.graph.body(row["artifact"], "Artifact")
@@ -217,6 +233,8 @@ def verify(p: Publication, plan: Plan, step: Step, job: Job) -> None:
         and usage["storage_bytes"] <= cap.storage
         and usage["output_bytes"] == len(step.outputs)
         and usage["parallel_tasks"] == 1
-        and not any(usage[k] for k in ("agent_turns", "model_tokens", "remote_cost_microunits")),
+        and usage["remote_cost_microunits"] == 0
+        and usage["currency"] is None
+        and usage["agent_turns"] == usage["model_tokens"] == 0,
         "BUDGET_EXCEEDED",
     )

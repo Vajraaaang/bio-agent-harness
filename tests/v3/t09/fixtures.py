@@ -37,7 +37,7 @@ class Scenario(Pipeline):
         if kind_name == "RetryPolicy":
             fields.update(mode="transient_only", max_attempts=3, backoff_factor=2)
         if kind_name == "ResourceProfile":
-            fields.update(wall_seconds=120)
+            fields.setdefault("wall_seconds", 120)
         if kind_name == "ResourceBudget":
             fields.update(max_cpu_seconds=2400, max_wall_seconds=2400, max_parallel_tasks=2)
         if kind_name == "Usage":
@@ -217,7 +217,7 @@ class Lab:
             ACTOR,
             canonical(corpus.records["witness"]["envelope"]),
             canonical(corpus.records["witness_key"]["envelope"]),
-            uid(600 + i),
+            uid(6600 + i),
         )
         assert self.store.prefix().witness == signed
         p = self.p

@@ -29,6 +29,7 @@ from .model import (
     ACTIVE,
     STREAM,
     TERMINAL,
+    Assignment,
     Attempt,
     Change,
     Handle,
@@ -37,6 +38,7 @@ from .model import (
     Submission,
     Ticket,
     new_id,
+    transition,
 )
 
 
@@ -99,6 +101,9 @@ class Scheduler:
         kind: str = "",
         previous: Job | None = None,
     ) -> Change:
+        if kind:
+            require(previous is not None and evidence is not None, "EVIDENCE_REQUIRED")
+            self.store.codec.validate("D", evidence)
         state = self._state
         change = Change(
             time=self.now(),
@@ -118,7 +123,15 @@ class Scheduler:
         next_state.history = state.history.copy()
         if isinstance(item, Job):
             next_state.history[item.id] = state.history[item.id].copy()
-        next_state.apply(self.actor, change)
+            wire = transition(
+                self.store.codec,
+                self.actor,
+                state.plans[item.workflow],
+                state.jobs[item.id],
+                change,
+            )
+            change = change.model_copy(update=dict(transition=wire))
+        next_state.apply(self.store.codec, self.actor, change)
 
         def guard() -> bool:
             if evidence is not None and previous is not None:
@@ -217,7 +230,7 @@ class Scheduler:
                 require(all(p.anchored for p in parents), "INPUT_UNAVAILABLE")
                 require(not j.retry_at or j.retry_at <= self.now(), "RETRY_TOO_EARLY")
                 inv = inv or fixture.resolve(
-                    self.store, self._state, plan, self._state.steps[task], cut
+                    self.coordinator, self._state, plan, self._state.steps[task], cut
                 )
                 state = "READY"
             result = j.model_copy(update=dict(state=state, reason=reason, invocation=inv))
@@ -252,6 +265,14 @@ class Scheduler:
             )
             plan = self._state.plans[j.workflow]
             step = self._state.steps[task]
+            require(
+                worker != self.actor
+                and all(
+                    self.store.codec.decode(r.encode()).payload["actor_id"] != worker
+                    for r in plan.approvals
+                ),
+                "ROLE_CONFLICT",
+            )
             now = self.now()
             require(not j.retry_at or now >= j.retry_at, "RETRY_TOO_EARLY")
             token = token_bytes(32)
@@ -314,6 +335,21 @@ class Scheduler:
         self._current(p, j)
         return j, p, a
 
+    def assignment(self, t: Ticket) -> Assignment:
+        """Trusted T10 host can prepare the exact launch and verification binding."""
+        with self._command(t.task):
+            j, plan, a = self._worker(t, ACTIVE)
+            assert j.invocation
+            return Assignment(
+                task=t.task,
+                attempt=a,
+                workflow=plan.workflow,
+                plan=plan.spec.plan,
+                step=self._state.steps[t.task],
+                invocation=j.invocation,
+                versions=plan.versions,
+            )
+
     def heartbeat(self, t: Ticket) -> None:
         with self._command(t.task) as cut:
             j, _, a = self._worker(t, {"LEASED", "RUNNING"})
@@ -357,6 +393,11 @@ class Scheduler:
             step = self._state.steps[t.task]
 
             def guard(pub: Publication) -> None:
+                if manifest is not None:
+                    require(
+                        self.evidence.confirm("ordered_manifest", j, manifest) is True,
+                        "INPUT_MISMATCH",
+                    )
                 fixture.verify(pub, p, step, j)
                 verify_grant(self.port, p)
                 require(a.heartbeat <= self.now() < a.expiry, "STALE_LEASE")
@@ -426,7 +467,9 @@ class Scheduler:
                 if outcome == "abstained":
                     state, reason = "ABSTAINED", "NOT_ESTIMABLE"
                 elif outcome == "transient" and j.attempt:
-                    if j.attempt.number < step.attempts:
+                    if not self._state.retry_fits(j):
+                        reason = "BUDGET_EXCEEDED"
+                    elif j.attempt.number < step.attempts:
                         state, reason = "RETRY_WAIT", "OUTAGE"
                         deadline = plus(
                             self.now(), step.delay * step.factor ** (j.attempt.number - 1)

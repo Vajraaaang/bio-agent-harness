@@ -4,8 +4,9 @@ from datetime import datetime, timedelta
 from graphlib import CycleError, TopologicalSorter
 from typing import Literal
 
-from devharness.custody.v3.checkpoints.model import Digest, Message, Version
-from devharness.custody.v3.codec import Fields, Refusal, canonical, require, timestamp
+from devharness.custody.v3.checkpoints.model import Admit, Digest, Entry, Message, Version
+from devharness.custody.v3.codec import Fields, Record, Refusal, canonical, require, timestamp
+from devharness.custody.v3.domain import ELIGIBILITY
 from devharness.custody.v3.graph import Graph
 from devharness.custody.v3.ledger import genesis
 from devharness.custody.v3.store import Store
@@ -263,6 +264,16 @@ def compile_plan(store: Store, spec: Template) -> Plan:
     )
     admission = g.body(cut["eligibility_evaluation"], "RootAdmission")
     roots = w["root_inputs"]
+    admitted = False
+    for _, _, raw in store.domain_history(ELIGIBILITY):
+        operation = Entry.model_validate_json(raw).command.operation
+        if isinstance(operation, Admit) and operation.branch == spec.branch:
+            admitted = (
+                operation.admission == cut["eligibility_evaluation"]
+                and sorted(a.key for a in operation.roots) == roots
+            )
+            break
+    require(admitted, "CHECKPOINT_INELIGIBLE")
     require(
         roots == cut["retained_artifacts"] == admission["artifacts"]
         and cut["dependency_versions"]
@@ -325,7 +336,7 @@ def compile_plan(store: Store, spec: Template) -> Plan:
     )
 
 
-def eligible(c: Coordinator, plan: Plan, items: tuple[str, ...]) -> None:
+def eligible(c: Coordinator, plan: Plan, items: tuple[str, ...]) -> Record:
     decisions = c.can_use_batch(
         tuple(
             Use(
@@ -343,3 +354,4 @@ def eligible(c: Coordinator, plan: Plan, items: tuple[str, ...]) -> None:
         if not decision.eligible:
             raise Refusal(decision.reasons[0])
         require(decision.dependency_versions == plan.vector, "SNAPSHOT_MISMATCH")
+    return decisions[0].wire(c.store.codec)
