@@ -235,3 +235,38 @@ def test_changed_cut_keeps_sibling_stream(tmp_path: Path, monkeypatch: pytest.Mo
     assert lab.service.status(task).state == "LEASED"
     assert lab.service.dispatch(ticket) == (b"\0",)
     assert lab.store.domain_read("sibling.v1") == (1, b'{"value":1}')
+
+
+@pytest.mark.parametrize("change", ["identical", "different", "barrier"])
+def test_admission_interleaving(tmp_path: Path, change: str) -> None:
+    """Commit on a separate handle inside can_use_batch's exact prefix check."""
+    lab = Lab(tmp_path)
+    peer = Lab(tmp_path, retained=lab.store.prefix())
+    entered = False
+
+    class Interleave(Policy):
+        def science(self, request: Use, asset: Asset) -> bool:
+            nonlocal entered
+            if not entered:
+                entered = True
+                if change == "barrier":
+                    peer.c.execute(
+                        ACTOR, uid(499), 1, Barrier(correction=key("identity"), reason=key("donor"))
+                    )
+                else:
+                    spec = peer.spec
+                    if change == "different":
+                        spec = spec.model_copy(update=dict(human=(uid(10),)))
+                    peer.service.submit(uid(555), 0, spec)
+            return True
+
+    lab.c.policy = Interleave()
+    if change == "identical":
+        result = lab.service.submit(uid(555), 0, lab.spec)
+        assert result == peer.service.submit(uid(555), 0, peer.spec)
+    else:
+        with pytest.raises(
+            Refusal, match="KEY_CONFLICT" if change == "different" else "SCOPE_FENCED"
+        ):
+            lab.service.submit(uid(555), 0, lab.spec)
+    assert entered and lab.service.revision == (0 if change == "barrier" else 1)

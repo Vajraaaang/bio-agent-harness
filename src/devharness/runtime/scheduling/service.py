@@ -185,9 +185,10 @@ class Scheduler:
         try:
             return self._submit(key, expected, spec)
         except Refusal as exc:
-            if str(exc) != "STALE_REVISION":
+            if str(exc) not in {"STALE_REVISION", "SCOPE_CHANGED"}:
                 raise
-            # Another handle may have committed this very command after our read.
+            # The journal may advance during T02 validation or at the writer.
+            # Reauthorize an identical receipt only, never retry a fresh admission.
             return self._submit(key, expected, spec, replay_only=True)
 
     def _submit(
