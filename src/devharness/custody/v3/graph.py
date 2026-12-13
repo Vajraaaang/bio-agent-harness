@@ -267,6 +267,12 @@ class Publication:
             ),
             "VERIFICATION_REQUIRED",
         )
+        if p["realization"] is not None:
+            require(
+                self.graph.body(p["realization"], "DesignRealization")["template"]
+                == self.plan["design"],
+                "DESIGN_MISMATCH",
+            )
         self.input_manifest: str | None = None
         if len(v["input_objects"]) == 1:
             require(b["consumed"] == v["input_objects"][0], "INPUT_MISMATCH")

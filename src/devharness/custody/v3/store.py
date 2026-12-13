@@ -159,6 +159,8 @@ class Store:
 
     @contextmanager
     def _record_refusal(self, actor: str, key: str) -> Iterator[None]:
+        self.codec.validate("I", actor)
+        digest_key(key)
         with self.objects.pin():
             try:
                 yield
@@ -167,8 +169,8 @@ class Store:
                 raise
 
     def publish(self, actor: str, token: bytes, request: Proposal) -> str:
-        self._allow(actor, "publish", request.commit)
         with self._record_refusal(actor, request.commit):
+            self._allow(actor, "publish", request.commit)
             self._commit(actor, token, request)
         self.project()
         return request.commit
@@ -224,8 +226,8 @@ class Store:
         """Verify an externally issued confirmation. Never initiate a witness request."""
         signed = self.codec.decode(receipt)
         key = self.codec.decode(public_key)
-        self._allow(actor, "anchor", signed.digest)
         with self._record_refusal(actor, signed.digest), self._db.connect() as db:
+            self._allow(actor, "anchor", signed.digest)
             require(signed.name == "WitnessReceipt", "WRONG_DOMAIN")
             self.codec.verify_signature(signed, key)
             row = db.execute(
@@ -242,8 +244,8 @@ class Store:
         """Retain an exposure fact. This operation can never grant access or release bytes."""
         item = self.codec.decode(exposure)
         require(item.name == "Exposure", "WRONG_DOMAIN")
-        self._allow(actor, "exposure", item.digest)
         with self._record_refusal(actor, item.digest):
+            self._allow(actor, "exposure", item.digest)
             self._record(actor, "exposure", event_id, item, item.payload["id"], records)
         self.project()
 

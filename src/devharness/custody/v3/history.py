@@ -4,7 +4,18 @@ import sqlite3
 from contextlib import closing
 
 from . import reduce
-from .codec import Codec, Fields, Record, Refusal, canonical, parse, require, timestamp
+from .codec import (
+    SAFE,
+    Codec,
+    Fields,
+    Record,
+    Refusal,
+    canonical,
+    digest_key,
+    parse,
+    require,
+    timestamp,
+)
 from .graph import Graph, Publication
 from .ledger import (
     DB,
@@ -174,6 +185,19 @@ def _apply(db: DB, entry: Fields, codec: Codec, objects: Objects, initial: Prefi
 
 
 def _walk(db: DB, owner: Database, codec: Codec, objects: Objects, retained: Prefix) -> None:
+    require(type(retained) is Prefix, "UNKNOWN_HISTORY")
+    for count in (retained.sequence, retained.ordinal, retained.position):
+        require(type(count) is int and 0 <= count <= SAFE, "UNKNOWN_HISTORY")
+    for key in (
+        retained.event,
+        retained.execution,
+        retained.exposure,
+        retained.witness,
+        retained.budget,
+        retained.journal,
+    ):
+        digest_key(key)
+    matched = retained == owner.initial
     pos = 0
     head = owner.initial.journal
     if retained.position == 0:
@@ -188,8 +212,9 @@ def _walk(db: DB, owner: Database, codec: Codec, objects: Objects, retained: Pre
         require(canonical(entry) == raw, "INVALID_SCHEMA")
         _apply(db, entry, codec, objects, owner.initial)
         if pos == retained.position:
-            require(retained == prefix(db, owner.initial), "PREFIX_DIVERGENCE")
-    require(0 <= retained.position <= pos, "UNKNOWN_HISTORY")
+            matched = retained == prefix(db, owner.initial)
+            require(matched, "PREFIX_DIVERGENCE")
+    require(matched, "UNKNOWN_HISTORY")
     require(
         tuple(one(db, "SELECT position,head FROM live.metadata")) == (pos, head), "UNKNOWN_HISTORY"
     )
