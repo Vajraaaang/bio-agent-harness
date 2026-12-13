@@ -16,6 +16,9 @@ def test_explicit_sums_match_aggregate_and_keep_order() -> None:
     assert expected.ordered == KEYS
     assert (expected.n, expected.rank, expected.df, expected.condition) == (8, 9, 7, 1)
     assert expected.contrast == (0,) * 8 + (1,)
+    assert expected.matrix == tuple(
+        (*tuple(float(i == j) for j in range(8)), sign) for i in range(8) for sign in (-0.5, 0.5)
+    )
     libs = tuple(
         Library(f"lib{i}", u, u, u, arm, time, "site") for i, (u, arm, time, _) in enumerate(KEYS)
     )

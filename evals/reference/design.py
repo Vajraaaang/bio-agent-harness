@@ -172,18 +172,14 @@ class Design:
     condition: float
 
 
-def design(
-    sums: Mapping[Group, Sum], units: tuple[str, ...], time: str, population: str, *, paired: bool
-) -> Design:
-    """Balanced fixed pairs or independent arms. Always retain varying technical batch."""
-    require_tuples(units)
-    if (
-        not units
-        or not all(valid_identity(k) for k in (*units, time, population))
-        or len(set(units)) != len(units)
-        or type(paired) is not bool
-    ):
-        raise ValueError("UNIT_UNVERIFIED")
+def _validated_sums(sums: Mapping[Group, Sum]) -> dict[Group, Sum]:
+    """Snapshot all groups before selection. A library may span populations only."""
+    if not isinstance(sums, Mapping) or not sums:
+        raise ValueError("KEY_MISMATCH")
+    checked: dict[Group, Sum] = {}
+    seen: set[CellKey] = set()
+    libraries: dict[str, tuple[str, str, str, str]] = {}
+    width = None
     arms = ("control", "active")
     for key, group in sums.items():
         if (
@@ -196,6 +192,42 @@ def design(
             or not all(_compound(k, 2) for k in group.members)
         ):
             raise ValueError("KEY_MISMATCH")
+        if key in checked:
+            raise ValueError("KEY_MISMATCH")
+        require_tuples(group.counts)
+        if width is None:
+            width = len(group.counts)
+        if not width or len(group.counts) != width:
+            raise ValueError("KEY_MISMATCH")
+        for value in group.counts:
+            count(value)
+        unit, arm, time, _ = key
+        owner = (unit, arm, time, group.batch)
+        for member in group.members:
+            library, _ = member
+            if member in seen or libraries.setdefault(library, owner) != owner:
+                raise ValueError("UNIT_UNVERIFIED")
+            seen.add(member)
+        checked[key] = group
+    if len(checked) != len(sums):
+        raise ValueError("KEY_MISMATCH")
+    return checked
+
+
+def design(
+    sums: Mapping[Group, Sum], units: tuple[str, ...], time: str, population: str, *, paired: bool
+) -> Design:
+    """Balanced fixed pairs or independent arms. Always retain varying technical batch."""
+    require_tuples(units)
+    if (
+        not units
+        or not all(valid_identity(k) for k in (*units, time, population))
+        or len(set(units)) != len(units)
+        or type(paired) is not bool
+    ):
+        raise ValueError("UNIT_UNVERIFIED")
+    sums = _validated_sums(sums)
+    arms = ("control", "active")
     keys = tuple(
         (u, a, time, population) for u in units for a in arms if (u, a, time, population) in sums
     )

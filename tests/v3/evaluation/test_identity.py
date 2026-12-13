@@ -69,7 +69,7 @@ def test_eight_blank_blocks_are_never_independent() -> None:
             ),
         )
     forged_sums = {
-        (u, a, "day", "T"): Sum(((f"lib{i}", "bc"),), (1,), "site")
+        (u, a, "day", "T"): Sum(((f"lib{i}-{a}", "bc"),), (1,), "site")
         for i, u in enumerate(units)
         for a in ("control", "active")
     }
