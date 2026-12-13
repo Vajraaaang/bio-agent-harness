@@ -185,3 +185,53 @@ def test_reserved_retry(tmp_path: Path, cap: int, queued: bool) -> None:
         s.settle(b, other.attempt, "failed", key("failed"))
     assert s.status(b).state == "FAILED"
     assert s.queue(child).state == "BLOCKED"
+
+
+def test_transitive_policy_at_commit(tmp_path: Path) -> None:
+    """The middle producer alone cannot establish permission on its ancestors."""
+    lab = Lab(tmp_path)
+    a, b, last = lab.service.submit(uid(555), 0, lab.spec).tasks
+    for i, task in enumerate((a, b)):
+        ticket = lab.start(task)
+        req = lab.request(ticket, i)
+        lab.service.publish(ticket, req, i + 1)
+        lab.anchor(req, i)
+    lab.service.queue(last)
+    ticket = lab.service.lease(last, uid(89))
+    target = lab.p.outputs[0]
+    revoked = False
+
+    class Current(Policy):
+        def science(self, request: Use, asset: Asset) -> bool:
+            return not (revoked and asset.key == target)
+
+    def hook(point: str) -> None:
+        nonlocal revoked
+        if point == "before_domain_commit":
+            revoked = True
+
+    resumed = Lab(tmp_path, retained=lab.store.prefix(), hook=hook)
+    resumed.c.policy = Current()
+    assert target not in resumed.service.assignment(ticket).invocation.artifacts
+    with pytest.raises(Refusal, match="VERIFICATION_REQUIRED"):
+        resumed.service.dispatch(ticket)
+    assert resumed.service.status(last).state == "LEASED"
+
+
+def test_changed_cut_keeps_sibling_stream(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    initial, task, ticket = prepare(tmp_path, "dispatch")
+    assert ticket
+    lab = Lab(tmp_path, retained=initial.store.prefix())
+    exchange = lab.store.domain_compare_exchange
+
+    def interleave(*args: Any, **kwargs: Any) -> int:
+        exchange(ACTOR, "sibling.v1", 0, b'{"value":1}')
+        return exchange(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lab.store, "domain_compare_exchange", interleave)
+        with pytest.raises(Refusal, match="STALE_REVISION"):
+            lab.service.dispatch(ticket)
+    assert lab.service.status(task).state == "LEASED"
+    assert lab.service.dispatch(ticket) == (b"\0",)
+    assert lab.store.domain_read("sibling.v1") == (1, b'{"value":1}')

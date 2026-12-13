@@ -1,9 +1,12 @@
 """Closed public fixture compiler. Only the service supplies the pinned domain port."""
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 from graphlib import CycleError, TopologicalSorter
 from typing import Literal
 
+from devharness.custody.v3.checkpoints.graph import State as Checkpoints
+from devharness.custody.v3.checkpoints.graph import digest
 from devharness.custody.v3.checkpoints.model import Admit, Digest, Entry, Message, Version
 from devharness.custody.v3.codec import Fields, Record, Refusal, canonical, require, timestamp
 from devharness.custody.v3.domain import ELIGIBILITY
@@ -11,7 +14,7 @@ from devharness.custody.v3.graph import Graph
 from devharness.custody.v3.ledger import genesis
 from devharness.custody.v3.store import Store
 from devharness.runtime.authority.policy import Port
-from devharness.runtime.eligibility.service import Coordinator, Use
+from devharness.runtime.eligibility.service import Coordinator, Decision, Use, encode
 
 
 class Template(Message):
@@ -338,22 +341,71 @@ def compile_plan(store: Store, spec: Template) -> Plan:
     )
 
 
-def eligible(c: Coordinator, plan: Plan, items: tuple[str, ...]) -> Record:
-    decisions = c.can_use_batch(
-        tuple(
-            Use(
-                principal=check_port(c.store).principal.actor,
-                artifact=k,
-                target_branch=plan.spec.branch,
-                intended_purpose="exploration",
-                dependency_revision=plan.versions,
-                authorization_context=plan.spec.authorization,
-            )
-            for k in dict.fromkeys(plan.roots + items)
+def _uses(c: Coordinator, plan: Plan, items: tuple[str, ...]) -> tuple[tuple[Use, ...], Decision]:
+    actor = check_port(c.store).principal.actor
+    requests = tuple(
+        Use(
+            principal=actor,
+            artifact=k,
+            target_branch=plan.spec.branch,
+            intended_purpose="exploration",
+            dependency_revision=plan.versions,
+            authorization_context=plan.spec.authorization,
         )
+        for k in dict.fromkeys(plan.roots + items)
     )
+    decisions = c.can_use_batch(requests)
     for decision in decisions:
         if not decision.eligible:
             raise Refusal(decision.reasons[0])
         require(decision.dependency_versions == plan.vector, "SNAPSHOT_MISMATCH")
-    return decisions[0].wire(c.store.codec)
+    return requests, decisions[0]
+
+
+def eligible(c: Coordinator, plan: Plan, items: tuple[str, ...]) -> Record:
+    return _uses(c, plan, items)[1].wire(c.store.codec)
+
+
+class EligibilityChecks:
+    """Capture the T02 policy subjects before entering the WAL writer.
+
+    Only can_use_batch decides eligibility. The public checkpoint reducer supplies
+    immutable ancestors for rechecking live policy without reentering Coordinator.
+    Scheduler serializes preparation and pins the entire journal cut on write.
+    """
+
+    def __init__(self, c: Coordinator):
+        self.coordinator = c
+        self.history = Checkpoints(digest(c.store.codec.context.privacy_domain_id.encode()))
+
+    def prepare(self, plan: Plan, items: tuple[str, ...]) -> Callable[[], None]:
+        c = self.coordinator
+        policy = c.policy
+        require(c.store.eligibility is c and policy is not None, "SCOPE_FENCED")
+        require(not c.store.domain_read("authority")[0], "WITNESS_UNCERTAIN")
+        requests, decision = _uses(c, plan, items)
+        history = self.history
+        for seq, who, raw in c.store.domain_history(ELIGIBILITY, history.revision):
+            history.replay(seq, who, raw)
+        require(history.revision == decision.revision, "STALE_REVISION")
+        keys = history.ancestors({history.resolve(req.artifact) for req in requests})
+        subjects = tuple(
+            (requests[0].model_copy(update={"artifact": k}), history.assets[k])
+            for k in sorted(keys)
+        )
+        checks = tuple(encode(req) for req in requests) + tuple(encode(req) for req, _ in subjects)
+        actor = requests[0].principal
+
+        def current() -> None:
+            if policy is None or c.store.eligibility is not c or c.policy is not policy:
+                raise Refusal("SCOPE_FENCED")
+            require(
+                all(policy.authority(actor, "use", raw) is True for raw in checks),
+                "AUTHORIZATION_REQUIRED",
+            )
+            require(
+                all(policy.science(req, asset) is True for req, asset in subjects),
+                "VERIFICATION_REQUIRED",
+            )
+
+        return current

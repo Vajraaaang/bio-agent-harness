@@ -18,6 +18,7 @@ from devharness.custody.v3.store import Scheduled
 from devharness.runtime.eligibility.service import Coordinator
 from devharness.runtime.publication import fixture
 from devharness.runtime.workflows.template import (
+    EligibilityChecks,
     Plan,
     Template,
     check_port,
@@ -53,6 +54,7 @@ class Evidence(Protocol):
 class Scheduler:
     def __init__(self, coordinator: Coordinator, evidence: Evidence, *, epoch: int):
         self.coordinator = coordinator
+        self._checks = EligibilityChecks(coordinator)
         self.store = coordinator.store
         self.port = check_port(self.store)
         self.actor = self.port.principal.actor
@@ -138,25 +140,29 @@ class Scheduler:
             change = change.model_copy(update=dict(transition=wire))
         next_state.apply(self.store.codec, self.actor, change)
 
+        plan = item.plan if isinstance(item, Submission) else state.plans[item.workflow]
+        items = item.invocation.artifacts if isinstance(item, Job) and item.invocation else ()
+        # All T02 locking precedes BEGIN IMMEDIATE. retained=cut also fences any
+        # intervening correction, version advance or protected enrollment.
+        recheck = self._checks.prepare(plan, items) if live else None
+
         def guard() -> bool:
             if evidence is not None and previous is not None:
                 require(
                     self.evidence.confirm(kind, previous, evidence) is True, "EVIDENCE_REQUIRED"
                 )
-            if live:
-                if isinstance(item, Submission):
-                    self._current(item.plan)
-                else:
-                    self._current(state.plans[item.workflow], item)
-                    if item.attempt and item.state in ACTIVE:
-                        expiry = item.attempt.expiry
-                        if previous and previous.attempt:
-                            expiry = min(expiry, previous.attempt.expiry)
-                        require(
-                            item.attempt.epoch == self.epoch
-                            and item.attempt.heartbeat <= self.now() < expiry,
-                            "STALE_LEASE",
-                        )
+            if recheck is not None:
+                recheck()
+                verify_grant(self.port, plan)
+                if isinstance(item, Job) and item.attempt and item.state in ACTIVE:
+                    expiry = item.attempt.expiry
+                    if previous and previous.attempt:
+                        expiry = min(expiry, previous.attempt.expiry)
+                    require(
+                        item.attempt.epoch == self.epoch
+                        and item.attempt.heartbeat <= self.now() < expiry,
+                        "STALE_LEASE",
+                    )
             return True
 
         self.store.domain_compare_exchange(
