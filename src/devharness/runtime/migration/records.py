@@ -33,6 +33,7 @@ def implementation() -> bytes:
     files = (
         "custody/legacy_v2/snapshot.py",
         "custody/legacy_v2/history.py",
+        "custody/legacy_v2/emitters.py",
         "custody/legacy_v2/reader.py",
         "runtime/migration/records.py",
         "runtime/migration/service.py",

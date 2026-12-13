@@ -55,21 +55,42 @@ class Migration:
             and self.store.eligibility is self.coordinator
         )
 
-    def _witness(self) -> None:
-        if self.store.domain_read("authority")[0] or self.journal is not None:
-            require(self.journal is not None and self.journal.port is self.store, "UNKNOWN_HISTORY")
-            if self.journal is not None:
-                _, state = self.journal.load()
-                require(state["quarantined"] is False, "UNKNOWN_HISTORY")
-                require(
-                    self.journal.witness.head(self.journal.domain)
-                    == (state["ordinal"], state["chain"][-1]),
-                    "PREFIX_DIVERGENCE",
-                )
+    def _witness(self) -> Callable[[], bool]:
+        """Reconstruct outside the writer, then fence the independently retained cut."""
+        journal = self.journal
+        if journal is None:
+            require(not self.store.domain_read("authority")[0], "UNKNOWN_HISTORY")
+            return self._check
+        require(
+            journal.port is self.store
+            and journal.actor == self.principal.actor
+            and journal.codec.context == self.store.codec.context,
+            "UNKNOWN_HISTORY",
+        )
+        floor, state = journal.load()
+        require(state["quarantined"] is False, "UNKNOWN_HISTORY")
+        tip = (state["ordinal"], state["chain"][-1])
+
+        def current() -> bool:
+            require(journal.witness.retained(journal.domain) == floor, "UNKNOWN_HISTORY")
+            require(journal.witness.head(journal.domain) == tip, "PREFIX_DIVERGENCE")
+            return self._check()
+
+        current()
+        return current
 
     def _append(self, revision: int, cut: Prefix, body: Fields, guard: Callable[[], bool]) -> None:
+        witness = self._witness()
+
+        def current() -> bool:
+            return (
+                self.store.authority.authorize(self.principal.actor, "access", cut.journal) is True
+                and guard()
+                and witness()
+            )
+
         self.store.domain_compare_exchange(
-            self.principal.actor, STREAM, revision, canonical(body), retained=cut, guard=guard
+            self.principal.actor, STREAM, revision, canonical(body), retained=cut, guard=current
         )
         self.hook(body["phase"])
 
@@ -111,6 +132,7 @@ class Migration:
             "FORBIDDEN",
         )
         with snapshot(source, destination, keys) as (archive, root):
+            require(not archive.unresolved_branches, "UNKNOWN_HISTORY")
             self.hook("snapshot")
             if anchor is not None:
                 require(
@@ -215,13 +237,16 @@ class Migration:
             signed=parse(result.raw),
         )
 
-        def current() -> bool:
+        def intact() -> bool:
             require(
                 a.unchanged(source)
                 and all(self.store.objects.identity(k) == s for k, s in stamps.items()),
                 "INPUT_MISMATCH",
             )
-            return self._check() and self.registry.accepts(
+            return self._check()
+
+        def current() -> bool:
+            return intact() and self.registry.accepts(
                 "verifier", key, body["actor_id"], self.store.authority.clock()
             )
 
@@ -237,13 +262,12 @@ class Migration:
             require(protected(cut) == protected(old), "PREFIX_DIVERGENCE")
             stamps = self._verify(bundle)
             require(a.stable(source), "INPUT_MISMATCH")
-            self._witness()
             self._append(3, cut, activation, current)
             history.append(activation)
         require(history[3] == activation, "PREFIX_DIVERGENCE")
         reverted = dict(version="migration/1", phase="rollback", signed=result.digest)
         if rollback and len(history) == 4:
-            self._append(4, cut, reverted, self._check)
+            self._append(4, cut, reverted, intact)
             history.append(reverted)
         require(len(history) == 4 or history[4] == reverted, "PREFIX_DIVERGENCE")
         return Historical(

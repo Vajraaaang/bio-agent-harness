@@ -38,6 +38,7 @@ class Archive:
     members: tuple[Member, ...]
     paths: tuple[str, ...]
     public_keys: tuple[str, ...]
+    unresolved_branches: tuple[str, ...]
 
     def unchanged(self, source: Path) -> bool:
         """Small final writer check after the full content verification outside SQLite."""
@@ -123,7 +124,7 @@ def read_copy(source: Path, root: Path, policy: WorkspacePolicy, keys: KeyHistor
         members = scan(source, root, paths=paths)
         require(set(first) <= set(members) and check_policy(root) == policy, "INPUT_MISMATCH")
         head_dag, chain = nodes(root, members)
-        reconcile(db, chain, artifacts(db, members))
+        unresolved = reconcile(db, chain, artifacts(db, members))
         archived = load_trust_store(root, required=False)
         all_keys = tuple(dict.fromkeys((*keys.keys, *archived.values())))
         history = KeyHistory(all_keys, keys.revoked)
@@ -162,6 +163,7 @@ def read_copy(source: Path, root: Path, policy: WorkspacePolicy, keys: KeyHistor
             members,
             paths,
             tuple(k.model_dump_json() for k in all_keys),
+            unresolved,
         )
 
 

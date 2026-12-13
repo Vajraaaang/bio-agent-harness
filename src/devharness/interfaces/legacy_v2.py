@@ -25,6 +25,8 @@ def summary(args: list[str]) -> Fields:
                 result.update(
                     status="historical",
                     events=a.events,
+                    dag_status="unknown" if a.unresolved_branches else "verified",
+                    unresolved_branches=len(a.unresolved_branches),
                     nodes=a.count,
                     v2_outcomes=[[s, t] for _, s, t in a.outcomes[:100]],
                     v2_aims=[[state, tier] for _, _, state, tier in a.aims[:100]],

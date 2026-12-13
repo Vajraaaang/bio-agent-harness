@@ -30,3 +30,13 @@ Run `uv run --frozen pytest tests/v3/t04 -W error::RuntimeWarning` and the [comm
 | S01 | test_s01 rejects private input and non-service actors. test_private and test_package cover policy and archive refusal. |
 
 V2 evidence levels are historical labels. No fresh scientific evidence level is assigned. Clinical release is permanently false.
+
+## Wave 4 corrective controls
+
+The disposable MCP controller emits a branch receipt node in addition to the underlying branch operation. The reader checks the receipt digest, the earlier referenced node, its session and branch, causal parents, dependency edges and ledger event identities. Backtrack can bind creation and retirement in one node. A nullable fork reference is valid without a run. Full approval events from workspace operations bind the original signature fields and subsequent epistemic transition in the ledger. The daemon emits a shorter approval event with a distinct DAG node. Surplus nodes and mismatched claims fail verification.
+
+A fork with recorded compute dependencies requires its node even when the whole DAG is gone. Bare ledger creation and some parentless forks cannot be distinguished after losing the DAG. The local summary reports unknown DAG status for unresolved branch events. Activation is withheld. The reader does not infer an empty verified history. A public policy can still have a populated private identifier registry after V2 redaction. The public importer rejects that archive before artifact staging. Keep it isolated and do not remove its registry to obtain admission.
+
+The T01 writer rechecks the selected source and retained object identities, current host access, and T03 retained floor and witness tip before committing activation or rollback. The privileged host must provide fast authenticated local witness checks. Replay of a prior selection grants no fresh use. The importer digest includes the emitter checks. Keep prior experimental destinations with their original importer and use separate disposable destinations for the corrected version.
+
+The tests in test_emitters exercise public creation, retirement, backtrack and dual approval through E5, absent DAGs, rehashed contradictions, injected nodes and private registry refusal. The two writer guard tests for rollback and witness drift exercise precommit intervention and subsequent recovery on the real T01 domain port.

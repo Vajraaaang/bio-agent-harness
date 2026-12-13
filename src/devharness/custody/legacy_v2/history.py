@@ -1,7 +1,7 @@
 """Reconcile original V2 objects independently of the relational replay."""
 
 import sqlite3
-from collections import Counter
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from hashlib import sha256
@@ -12,6 +12,7 @@ from devharness.custody.dag import EMPTY_ROOT, ExecutionDAG
 from devharness.custody.trust import TrustedSigner, public_key_fingerprint, verify_approval
 from devharness.custody.v3.codec import Fields, digest_key, require
 
+from .emitters import WRAPPERS, AimReceipts, Branches, Event, daemon_approval, receipt
 from .snapshot import DAG, Member
 
 
@@ -134,78 +135,86 @@ def link_run(
         require(task["status"] == body["status"])
 
 
-def reconcile(db: sqlite3.Connection, chain: dict[str, Fields], hashes: dict[str, str]) -> None:
-    remaining = Counter((n["kind"], sha256_json(n["payload"])) for n in chain.values())
-    branches: dict[tuple[str, str, str], Fields] = {}
-    for sid, kind, raw, event_hash in db.execute(
-        "SELECT session_id,kind,payload_json,event_sha256 FROM events ORDER BY seq"
+RUN_KINDS = {"run_failed", "run_abstained", "run_cancelled", "run_completed"}
+
+
+def link_node(
+    db: sqlite3.Connection, event: Event, branches: Branches, hashes: dict[str, str]
+) -> str:
+    data = event.body.copy()
+    key = data.pop("dag_node_sha256", None)
+    require(key in branches.chain, "UNKNOWN_HISTORY")
+    node = branches.chain[key]
+    kind = event.kind
+    require(node["kind"] == ("branch_comparison" if kind == "branch_compared" else kind))
+    if kind in RUN_KINDS:
+        link_run(db, node, data, event.sid, hashes)
+    else:
+        require(
+            sha256_json(node["payload"]) == sha256_json(data) and data["session_id"] == event.sid
+        )
+        if kind == "branch_compared":
+            require(node["objects"] == [data["table_sha256"]] == [hashes[data["table_id"]]])
+        branches.referenced(event, key)
+    return digest_key(key)
+
+
+def reconcile(
+    db: sqlite3.Connection, chain: dict[str, Fields], hashes: dict[str, str]
+) -> tuple[str, ...]:
+    branches = Branches(db, chain)
+    loose: dict[tuple[str, str], list[str]] = defaultdict(list)
+    remaining = set(chain)
+    for key, node in chain.items():
+        if not node["parents"] and not node["objects"]:
+            loose[node["kind"], sha256_json(node["payload"])].append(key)
+
+    def take(kind: str, payload: Fields) -> str:
+        matches = loose[kind, sha256_json(payload)]
+        require(matches, "UNKNOWN_HISTORY")
+        key = matches.pop()
+        remaining.remove(key)
+        return digest_key(key)
+
+    aims = AimReceipts()
+    wrappers = []
+    for seq, sid, kind, raw, event_hash in db.execute(
+        "SELECT seq,session_id,kind,payload_json,event_sha256 FROM events ORDER BY seq"
     ):
         data = parse_strict_json(raw)
         require(type(data) is dict and canonical_json_bytes(data) == raw.encode())
-        if "fork_from_dag_node" in data:
-            fork = chain[data["fork_from_dag_node"]]["payload"]
-            require(fork["session_id"] == sid and fork["run_id"] == data["fork_from_run_id"])
+        event = Event(seq, sid, kind, data, event_hash)
+        aims.observe(event)
         if kind in ("branch_created", "branch_retired"):
-            branches[kind, sid, data["branch_id"]] = data
-        if (
-            kind
-            in (
-                "run_failed",
-                "run_abstained",
-                "run_cancelled",
-                "run_completed",
-                "branch_compared",
-                "branch_backtrack",
-            )
-            or "dag_node_sha256" in data
-        ):
-            key = data.pop("dag_node_sha256", None)
-            require(key in chain, "UNKNOWN_HISTORY")
-            node = chain[key]
-            require(node["kind"] == ("branch_comparison" if kind == "branch_compared" else kind))
-            if kind.startswith("run_"):
-                link_run(db, node, data, sid, hashes)
-            else:
-                require(
-                    sha256_json(node["payload"]) == sha256_json(data) and data["session_id"] == sid
-                )
-                if kind == "branch_compared":
-                    require(node["objects"] == [data["table_sha256"]] == [hashes[data["table_id"]]])
-            remaining[node["kind"], sha256_json(node["payload"])] -= 1
+            branches.record(event)
+        elif kind in RUN_KINDS or kind in ("branch_compared", "branch_backtrack"):
+            remaining.remove(link_node(db, event, branches, hashes))
         elif kind == "approval_verified":
-            expected = dict(
-                approval_id=data["approval_id"],
-                plan_id=data["plan_id"],
-                role=data["role"],
-                event_sha256=event_hash,
-            )
-            remaining[kind, sha256_json(expected)] -= 1
-        elif kind == "plan_frozen" or "receipt_sha256" in data:
-            if "receipt_sha256" in data:
-                body = {k: v for k, v in data.items() if k != "receipt_sha256"}
-                require(
-                    data["receipt_sha256"]
-                    == sha256_json(dict(kind=kind, payload=body, clinical_release_allowed=False))
+            if daemon_approval(event):
+                take(
+                    kind,
+                    dict(
+                        approval_id=data["approval_id"],
+                        plan_id=data["plan_id"],
+                        role=data["role"],
+                        event_sha256=event_hash,
+                    ),
                 )
-            remaining[kind, sha256_json(data)] -= 1
-    match_branches(chain, branches, remaining)
-    require(not any(remaining.values()), "UNKNOWN_HISTORY")
-
-
-def match_branches(
-    chain: dict[str, Fields],
-    branches: dict[tuple[str, str, str], Fields],
-    remaining: Counter[tuple[str, str]],
-) -> None:
-    for node in chain.values():
-        if node["kind"] in ("branch_created", "branch_retired"):
-            body = node["payload"]
-            original = branches.pop((node["kind"], body["session_id"], body["branch_id"]))
-            require(all(body[k] == original[k] for k in body.keys() & original.keys()))
-            if node["kind"] == "branch_created":
-                parent = original.get("fork_from_dag_node")
-                require(
-                    node["parents"] == ([parent] if parent else [])
-                    and body["from_run_id"] == original.get("fork_from_run_id")
-                )
-            remaining[node["kind"], sha256_json(body)] -= 1
+        elif kind == "plan_frozen":
+            take(kind, data)
+        elif kind in WRAPPERS or "receipt_sha256" in data:
+            receipt(event)
+            outer = take(kind, data)
+            if kind in WRAPPERS:
+                wrappers.append((event, outer))
+            else:
+                require("dag_node_sha256" not in data)
+        else:
+            require("dag_node_sha256" not in data)
+    require(aims.approval is None, "UNKNOWN_HISTORY")
+    for key in remaining:
+        require(chain[key]["kind"] in ("branch_created", "branch_retired"), "UNKNOWN_HISTORY")
+        branches.direct(key)
+    for event, outer in wrappers:
+        branches.wrapper(event, outer)
+    return branches.unresolved()
