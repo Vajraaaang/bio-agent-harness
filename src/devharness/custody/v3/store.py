@@ -179,6 +179,7 @@ class Store:
             require(checked.command["principal_id"] == actor, "FORBIDDEN")
             if reduce.replay(db, checked):
                 self._allow(actor, "replay", checked.key)
+                reduce.guards(db, checked, actor, self._now(), self.authority, token, retry=True)
                 return
             current = prefix(db, self._db.initial)
             entry = dict(

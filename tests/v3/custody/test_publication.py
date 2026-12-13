@@ -208,3 +208,27 @@ def test_race_after_verification(tmp_path: Path, signed: Pipeline, change: str) 
     with pytest.raises(Refusal, match=code[change]):
         store.publish(ACTOR, TOKEN, proposal(signed))
     assert store.prefix().sequence == 0
+
+
+def test_replay_checks_current_authority(tmp_path: Path, signed: Pipeline) -> None:
+    policy = Double()
+    store = ready(tmp_path / "domain", signed, policy)
+    store.publish(ACTOR, TOKEN, proposal(signed))
+    policy.denied = "authorized"
+    with pytest.raises(Refusal, match="AUTHORIZATION_REQUIRED"):
+        store.publish(ACTOR, TOKEN, proposal(signed))
+    policy.denied = ""
+    store.advance(ACTOR, uid(8), 1)
+    with pytest.raises(Refusal, match="SNAPSHOT_MISMATCH"):
+        store.publish(ACTOR, TOKEN, proposal(signed))
+    assert store.prefix().sequence == 1
+
+
+def test_distinct_commands_cannot_win_twice(tmp_path: Path, signed: Pipeline) -> None:
+    store = ready(tmp_path / "domain", signed, Double())
+    store.publish(ACTOR, TOKEN, proposal(signed))
+    other = deepcopy(signed)
+    rewrite(other, "Command", "idempotency_key", uid(999))
+    with pytest.raises(Refusal, match="ALREADY_PUBLISHED"):
+        store.publish(ACTOR, TOKEN, proposal(other))
+    assert store.prefix().sequence == 1

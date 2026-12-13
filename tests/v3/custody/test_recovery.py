@@ -163,3 +163,99 @@ def test_missing_unanchored_tail(tmp_path: Path) -> None:
         Store.open(root, CODEC, policy, retained=tail)
     with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
         Store.open(root, CODEC, policy, retained=point)
+
+
+def test_second_node_and_parent_projection(tmp_path: Path) -> None:
+    from .fixtures import binding
+
+    p = build()
+    policy = Double()
+    root = tmp_path / "domain"
+    store = ready(root, p, policy)
+    store.publish(ACTOR, TOKEN, proposal(p))
+    receipt, key = evidence(ids(p)["WitnessAppend"], policy)
+    store.anchor(ACTOR, receipt, key, uid(501))
+    previous = store.prefix()
+    # Reuse step one's winning artifact. Its node is the parent, its anchor event is not.
+    current = p.resolve(1)
+    p.publish(current, 1)
+    winner = p.winners[uid(11)]
+    pub = p.body(winner)
+    step = p.add(
+        "Task",
+        id=uid(71),
+        workflow=p.body(p.plan)["workflow"],
+        plan=p.plan,
+        step_id=uid(11),
+        state="SUCCEEDED",
+        publication_id=pub["id"],
+        attempt_id=uid(61),
+    )
+    result = p.add("TaskResult", task=step, publication=winner)
+    node = p.add(
+        "DagNode",
+        previous=previous.execution,
+        parents=[previous.execution],
+        publication=winner,
+        objects=[p.body(p.outputs[1])["object"]],
+    )
+    intent = p.add("AnchorIntent", id=uid(511), publication=winner)
+    out = p.add("Outbound", id=uid(512), request=intent, idempotency_key=uid(511))
+    command = p.add(
+        "Command",
+        principal_id=ACTOR,
+        scope_id=uid(4),
+        study_id=uid(3),
+        expected_revision=2,
+        verb="publish",
+        payload=winner,
+        idempotency_key=uid(513),
+    )
+    body = p.add("ReceiptBody", entity_id=uid(71), task_id=uid(71), output=pub["outputs"])
+    rec = p.add(
+        "Receipt", id=uid(514), command=command, actor_id=ACTOR, result=body, execution_root=node
+    )
+    changes = p.add(
+        "EventBody", entity=winner, node=node, receipt=rec, outbound=[out], result=result
+    )
+    event = p.add(
+        "Event",
+        event_id=uid(515),
+        domain_sequence=3,
+        previous_event_sha256=previous.event,
+        command_sha256=command,
+        actor_id=ACTOR,
+        study_id=uid(3),
+        entity_id=uid(71),
+        event_kind="publication_committed",
+        payload=changes,
+    )
+    p.add(
+        "AtomicCommit",
+        publication=winner,
+        receipt=rec,
+        node=node,
+        task=step,
+        result=result,
+        event=event,
+        outbound=[out],
+    )
+    p.add(
+        "WitnessAppend",
+        intent_id=uid(511),
+        domain_sequence=2,
+        intent_digest=intent,
+        expected_previous_digest=previous.witness,
+        event_history_digest=event,
+        execution_root_digest=node,
+        exposure_registry_digest=previous.exposure,
+        decision_budget_digest=previous.budget,
+    )
+    store.bind(ACTOR, replace(binding(p), revision=2))
+    store.stage(BytesIO(b"\x02"), sha256(b"\x02").hexdigest(), 1, retain_until=policy.now)
+    store.publish(ACTOR, b"\x02" * 32, proposal(p))
+    recovered = Store.open(root, CODEC, policy, retained=previous)
+    assert recovered.prefix().execution == node and recovered.prefix().sequence == 3
+    with sqlite3.connect(store.database) as db:
+        assert db.execute("select * from parents").fetchall() == [(node, previous.execution)]
+        assert db.execute("select count(*) from winners").fetchone() == (2,)

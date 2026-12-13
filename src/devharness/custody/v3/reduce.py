@@ -162,6 +162,7 @@ def _scope(db: DB, p: Publication) -> Fields:
     t = p.task
     snapshot = one(db, "SELECT * FROM tasks WHERE task=? AND revision=?", t["id"], t["revision"])
     b: Fields = json.loads(snapshot["binding"])
+    require(snapshot["state"] != "SUCCEEDED", "ALREADY_PUBLISHED")
     revision = db.execute(
         "SELECT revision FROM scopes WHERE scope=?", (p.command["scope_id"],)
     ).fetchone()
@@ -170,7 +171,6 @@ def _scope(db: DB, p: Publication) -> Fields:
         and (not revision or revision[0] == b["revision"]),
         "STALE_REVISION",
     )
-    require(snapshot["state"] != "SUCCEEDED", "ALREADY_PUBLISHED")
     require(snapshot["state"] == "STAGING", "SCOPE_FENCED")
     require(snapshot["attempt"] == t["attempt_id"], "STALE_LEASE")
     require(
@@ -203,17 +203,25 @@ def _attempt(db: DB, p: Publication, b: Fields, now: str, token: bytes | None) -
         )
 
 
-def _guards(
-    db: DB, p: Publication, actor: str, now: str, authority: Authority | None, token: bytes | None
+def guards(
+    db: DB,
+    p: Publication,
+    actor: str,
+    now: str,
+    authority: Authority | None,
+    token: bytes | None,
+    *,
+    retry: bool = False,
 ) -> None:
     def check(name: str, code: str) -> None:
         if authority is not None:
             require(authority.authorize(actor, name, p.key) is True, code)
 
     require(actor == p.command["principal_id"], "FORBIDDEN")
-    b = _scope(db, p)
+
     check("current", "SCOPE_FENCED")
-    _attempt(db, p, b, now, token)
+    if not retry:
+        _attempt(db, p, _scope(db, p), now, token)
     check("inputs", "INPUT_UNAVAILABLE")
     check("authorized", "AUTHORIZATION_REQUIRED")
     for a in p.approvals:
@@ -222,6 +230,14 @@ def _guards(
             require(
                 authority.accepts(a["role"], a["public_key_id"], a["actor_id"]) is True, "REVOKED"
             )
+    b = json.loads(
+        one(
+            db,
+            "SELECT binding FROM tasks WHERE task=? AND revision=?",
+            p.task["id"],
+            p.task["revision"],
+        )[0]
+    )
     require(
         p.pub["invocation"] == b["invocation"]
         and p.inv["dependency_versions"] == b["vector"]
@@ -318,7 +334,7 @@ def publish(
     token: bytes | None = None,
 ) -> None:
     """Called only after BEGIN IMMEDIATE, or against an isolated replay database."""
-    _guards(db, p, entry["actor"], entry["time"], authority, token)
+    guards(db, p, entry["actor"], entry["time"], authority, token)
     _chain(db, p, current, initial)
     persist(db, p.graph)
     t, c = p.task, p.commit
