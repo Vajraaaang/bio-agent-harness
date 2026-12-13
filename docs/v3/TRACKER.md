@@ -15,8 +15,8 @@ READY means dependency-ready for assignment. WAITING means prerequisite evidence
 | Task | Wave | Dependencies | Status | Proposed branch | Owner / PR | Evidence / review | Open issue |
 |---|---:|---|---|---|---|---|---|
 | [T00](handoffs/T00.md) | 1 | None | MERGED | `vajraang/v3-t00-contracts` | T00 chat / [#15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) | [2b6b1e8 accepted](reviews/T00-2b6b1e8.md) · [Main-targeted CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49070412017) | I01 CLOSED |
-| [T01](handoffs/T01.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t01-custody` | T01 / [#19](https://github.com/Vajraaaang/bio-agent-harness/pull/19) | a06376d · lineage, branch and replay controls | — |
-| [T05](handoffs/T05.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t05-oracles` | T05 / [#18](https://github.com/Vajraaaang/bio-agent-harness/pull/18) | 51d8177 · backed arrays and stage preservation | I04 in scope |
+| [T01](handoffs/T01.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t01-custody` | T01 / [#19](https://github.com/Vajraaaang/bio-agent-harness/pull/19) | f0985d2 · chronology, successor and guard order | — |
+| [T05](handoffs/T05.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t05-oracles` | T05 / [#18](https://github.com/Vajraaaang/bio-agent-harness/pull/18) | 77126a6 · independent synthetic eligibility oracle | I04 in scope |
 | [T02](handoffs/T02.md) | 3 | T01 | WAITING | `vajraang/v3-t02-eligibility` | Unassigned / — | — | Prerequisites |
 | [T03](handoffs/T03.md) | 3 | T01 | WAITING | `vajraang/v3-t03-domain` | Unassigned / — | — | I02 |
 | [T04](handoffs/T04.md) | 4 | T02, T03 | WAITING | `vajraang/v3-t04-migration` | Unassigned / — | — | I03 |
@@ -99,3 +99,5 @@ Store evidence in an approved location with privacy-safe links or content refere
 | 2026-12-13 | T05 | 9736449 addressed arithmetic and coordinate cases. Independent review found repeated full CSC reads and malformed label handling. 3ee2d2b passed 56 targeted motor tests. | Pending independent reviews and current integration CI. I04 remains open. |
 | 2026-12-13 | T01 | 9a6a819 passed 51 provenance checks. Reviewers still reproduced nested producer contradictions and invalid initial parents. a06376d passed 32 lineage checks including anchored replacements. | Recheck replay, full gates and independent verdicts. |
 | 2026-12-13 | T05 | 3ee2d2b counted nonzero category codes as positives and dropped valid partner descriptions. b578552 corrected these but admitted virtual fill values. 51d8177 passed 172 motor checks. | Verify backed storage and empty axes. No controlled cohorts or qualification. |
+| 2026-12-13 | T01 | a06376d missed historical authorization, dependency revisions and refusal recording. 1c97bae corrected those but failed exposure chronology, source attribution, successor and refusal precedence probes. | Review f0985d2 at the domain event cut. No endurance claim. |
+| 2026-12-13 | T05 | 51d8177 admitted candidate-dependent missing marker decisions. 9a90350 bound the stage results to typed independent abstention. The synthetic eligibility oracle was still missing. | 77126a6 passed 1,115 general tests, one browser and four OCI. Independent review and CI pending. |
