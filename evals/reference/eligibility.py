@@ -101,7 +101,10 @@ def _membership(evidence: Evidence, case: Challenge) -> None:
     d, p = evidence.discovery, evidence.protected
     _require(type(d) is Source and type(p) is Source)
     _require(
-        d.source == p.source == "synthetic" and d.prior_use == "exposed" and p.prior_use == "known"
+        identical(
+            ("synthetic", "synthetic", "exposed", "known"),
+            (d.source, p.source, d.prior_use, p.prior_use),
+        )
     )
     _unique((d.intake, p.intake))
     units: tuple[Unit, ...] = ()
@@ -112,9 +115,13 @@ def _membership(evidence: Evidence, case: Challenge) -> None:
         _require(all(type(u) is Unit for u in source.units))
         _require(all(type(r) is Pair for r in source.roster))
         _require(len(source.units) == len(source.roster) > 0)
-        _require(tuple(u.key for u in source.units) == tuple(r.unit for r in source.roster))
+        _unique(tuple(u.key for u in source.units))
+        _require(
+            identical(tuple(u.key for u in source.units), tuple(r.unit for r in source.roster))
+        )
         keys = tuple(k for r in source.roster for k in (r.first, r.second))
-        _require(keys == source.material.keys)
+        _unique(keys)
+        _require(identical(keys, source.material.keys))
         for u in source.units:
             require_tuples(u.aliases)
             _require(bool(u.aliases))
@@ -123,9 +130,8 @@ def _membership(evidence: Evidence, case: Challenge) -> None:
     _unique(tuple(name for u in units for name in (u.key, *u.aliases)))
     _unique(tuple(u.block for u in units))
     _unique(observations)
-    _require(identical(p.roster, case.law.pairs) and identical(p.material, case.x))
-    # Both raw roots and their curated membership maps must match the fixture originals.
-    _require(identical(d, DISCOVERY) and identical(p, PROTECTED))
+    _require(identical(case.law.pairs, p.roster) and identical(case.x, p.material))
+    _require(identical(DISCOVERY, d) and identical(PROTECTED, p))
 
 
 # Required roles, with an exact ordered argument list per operation. Training
@@ -229,7 +235,7 @@ def check_eligibility(witness: Witness | None, case: Challenge, evidence: Eviden
     """Return the matching fixture identity or refuse, independently of arithmetic."""
     _require(type(witness) is Witness and type(evidence) is Evidence)
     _require(identical(evidence.domain, EVIDENCE.domain))
-    _require(identical(case, CASE))
+    _require(identical(CASE, case))
     _require(identical(evidence.target, TARGET) and identical(evidence.realized, TARGET))
     _membership(evidence, case)
     graph = _graph(evidence.nodes)

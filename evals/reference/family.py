@@ -75,6 +75,14 @@ class Fit:
     interval: tuple[F, F] | None = None
 
     def padded(self) -> F:
+        if (
+            type(self) is not Fit
+            or type(self.hypothesis) is not Hypothesis
+            or not self.hypothesis.valid_keys()
+            or type(self.status) is not str
+            or (self.reason is not None and type(self.reason) is not str)
+        ):
+            raise ValueError("INVALID_RESULT")
         if self.status != "estimated":
             reasons = {
                 "failed": ("SINGULAR", "NONCONVERGENCE", "BUDGET_EXHAUSTED", "UNSUPPORTED"),
@@ -94,7 +102,8 @@ class Fit:
         ):
             raise ValueError("INVALID_RESULT")
         if self.interval is not None:
-            require_tuples(self.interval)
+            if type(self.interval) is not tuple or len(self.interval) != 2:
+                raise ValueError("INVALID_RESULT")
             lo, hi = self.interval
             if not native_fraction(lo) or not native_fraction(hi) or hi < lo:
                 raise ValueError("INVALID_RESULT")
@@ -111,6 +120,8 @@ class Decision:
 
 def adjust(family: Family, rows: tuple[Fit, ...], allocation_ppb: int) -> tuple[Decision, ...]:
     """Derive m from the full product, never the fitted or submitted subset."""
+    if type(family) is not Family:
+        raise ValueError("FAMILY_MISMATCH")
     require_tuples(rows)
     hypotheses = family.hypotheses()
     if len(rows) != len(hypotheses) or any(

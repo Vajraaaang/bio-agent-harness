@@ -16,6 +16,11 @@ def valid_identity(value: object) -> TypeGuard[str]:
     )
 
 
+def natural(value: object, *, positive: bool = False) -> TypeGuard[int]:
+    """Native safe integer for small-case IDs and summary counts, never bool."""
+    return type(positive) is bool and type(value) is int and int(positive) <= value < 2**53
+
+
 def native_fraction(value: object) -> TypeGuard[Fraction]:
     """Fraction may retain NumPy integers whose products wrap before reduction."""
     return (

@@ -11,7 +11,7 @@ from random import Random
 from typing import Literal
 
 from evals.reference.comparison import identical, native_fraction, require_tuples, valid_identity
-from evals.reference.design import Matrix, count, realign
+from evals.reference.design import Matrix, realign
 from evals.reference.family import Decision, Family, Fit, adjust, cutoff
 
 
@@ -111,13 +111,44 @@ class Trace:
     minimum: F
     claim: Literal["fisher_sharp_null"] = "fisher_sharp_null"
 
+    def validate(self) -> None:
+        """Check a diagnostic trace before using any supplied masks or statistics."""
+        require_tuples(self.support)
+        if (
+            type(self.law) is not Law
+            or not _pipeline(self.pipeline)
+            or type(self.claim) is not str
+            or self.claim != "fisher_sharp_null"
+            or not all(native_fraction(v) for v in (self.p, self.minimum, self.observed))
+            or not 0 < self.minimum <= self.p <= 1
+        ):
+            raise ValueError("INVALID_RESULT")
+        legal = self.law.support()
+        mask = _mask(self.assignment, len(self.law.pairs))
+        if len(legal) != len(self.support):
+            raise ValueError("INVALID_RESULT")
+        for entry, (key, mass) in zip(self.support, legal, strict=True):
+            if (
+                type(entry) is not Point
+                or type(entry.mask) is not int
+                or entry.mask != key
+                or not native_fraction(entry.mass)
+                or entry.mass != mass
+                or not native_fraction(entry.statistic)
+            ):
+                raise ValueError("INVALID_RESULT")
+        values = {entry.mask: entry.statistic for entry in self.support}
+        maximum = max(values.values())
+        if (
+            values.get(mask) != self.observed
+            or self.p != sum(w for k, w in legal if values[k] >= self.observed)
+            or self.minimum != sum(w for k, w in legal if values[k] == maximum)
+        ):
+            raise ValueError("INVALID_RESULT")
+
     def finite(self, *, seed: int, draws: int) -> F:
         """Diagnostic only. Replay a fixed uniform iid stream with replacement."""
-        require_tuples(self.support)
-        if not native_fraction(self.observed) or not all(
-            native_fraction(point.statistic) for point in self.support
-        ):
-            raise ValueError("INVALID_PROCEDURE")
+        self.validate()
         _uniform(tuple(r.mass for r in self.support), draws)
         if type(seed) is not int or seed < 0:
             raise ValueError("INVALID_PROCEDURE")
@@ -129,33 +160,46 @@ class Trace:
         return F(1 + hits, draws + 1)
 
     def attainable(self, allocation_ppb: int, m: int) -> bool:
-        if not native_fraction(self.minimum):
-            raise ValueError("INVALID_PROCEDURE")
+        self.validate()
         return self.minimum <= cutoff(allocation_ppb, m)
+
+
+def _mask(assignment: bytes, n: int) -> int:
+    if type(assignment) is not bytes or len(assignment) != (n + 7) // 8:
+        raise ValueError("INVALID_PROCEDURE")
+    mask = int.from_bytes(assignment, "little")
+    if mask >= 1 << n:
+        raise ValueError("INVALID_PROCEDURE")
+    return mask
+
+
+def _pipeline(pipeline: Pipeline) -> bool:
+    return (
+        type(pipeline) is Pipeline
+        and valid_identity(pipeline.endpoint)
+        and identical(Pipeline(pipeline.endpoint), pipeline)
+    )
 
 
 def enumerate_null(law: Law, x: Matrix[str], pipeline: Pipeline, assignment: bytes) -> Trace:
     """Replay all legal masks, including ties and the observed assignment, on raw roots."""
+    if type(law) is not Law or type(x) is not Matrix:
+        raise ValueError("INVALID_PROCEDURE")
     require_tuples(x.features)
     if (
-        not valid_identity(pipeline.endpoint)
+        not _pipeline(pipeline)
         or not all(valid_identity(key) for key in x.features)
-        or not identical(Pipeline(pipeline.endpoint), pipeline)
-        or pipeline.randomized is not True
-        or pipeline.interference_free is not True
         or pipeline.endpoint not in x.features
     ):
         raise ValueError("INVALID_PROCEDURE")
     aligned, _, _ = realign(x, law.member_keys(), x.features)
-    support = law.support()
     n = len(law.pairs)
-    if type(assignment) is not bytes or len(assignment) != (n + 7) // 8:
-        raise ValueError("INVALID_PROCEDURE")
-    observed_mask = int.from_bytes(assignment, "little")
+    observed_mask = _mask(assignment, n)
+    support = law.support()
     if observed_mask not in dict(support):
         raise ValueError("INVALID_PROCEDURE")
     column = x.features.index(pipeline.endpoint)
-    values = [count(row[column]) for row in aligned.values]
+    values = [row[column] for row in aligned.values]
     points = []
     for mask, mass in support:
         differences = []
@@ -173,6 +217,9 @@ def enumerate_null(law: Law, x: Matrix[str], pipeline: Pipeline, assignment: byt
 
 
 def verify_trace(expected: Trace, reported: Trace) -> None:
+    if type(expected) is not Trace:
+        raise ValueError("INVALID_RESULT")
+    expected.validate()
     if not identical(expected, reported):
         raise ValueError("INVALID_RESULT")
 
@@ -201,14 +248,22 @@ def grade_paired(case: Challenge, reported: Submission) -> None:
     Weighted/restricted and finite-draw controls are diagnostic only. The first
     candidate comparison is exact, equally randomized and upper-tail only.
     """
+    if (
+        type(case) is not Challenge
+        or type(case.law) is not Law
+        or type(case.family) is not Family
+        or type(case.x) is not Matrix
+    ):
+        raise ValueError("INVALID_PROCEDURE")
     keys = case.law.member_keys()
+    hypotheses = case.family.hypotheses()
+    _mask(case.assignment, len(case.law.pairs))
     if (
         case.law.swaps is not None
         or any(not native_fraction(p.exchange) or p.exchange != F(1, 2) for p in case.law.pairs)
-        or case.family != Family(case.family.features)
+        or not identical(Family(case.family.features), case.family)
     ):
         raise ValueError("INVALID_PROCEDURE")
-    hypotheses = case.family.hypotheses()
     aligned, _, _ = realign(case.x, keys, case.family.features)
     m = len(hypotheses)
     if not case.law.attainable(case.allocation_ppb, m):

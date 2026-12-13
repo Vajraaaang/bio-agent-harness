@@ -1,7 +1,7 @@
 """Small synthetic raw-root fixtures. Identities come from a separate curated roster."""
 
 from collections import defaultdict
-from collections.abc import Hashable, Mapping
+from collections.abc import Hashable
 from dataclasses import dataclass
 
 import numpy as np
@@ -44,6 +44,8 @@ def permutation[K: Hashable](source: tuple[K, ...], target: tuple[K, ...]) -> tu
 def realign[K: Hashable](
     x: Matrix[K], keys: tuple[K, ...], features: tuple[str, ...]
 ) -> tuple[Matrix[K], Vector, Vector]:
+    if type(x) is not Matrix:
+        raise ValueError("KEY_MISMATCH")
     require_tuples(x.values, x.features, features)
     if not all(valid_identity(f) for f in x.features):
         raise ValueError("KEY_MISMATCH")
@@ -52,7 +54,7 @@ def realign[K: Hashable](
     cols = permutation(x.features, features)
     if len(x.keys) != len(x.values) or any(len(row) != len(x.features) for row in x.values):
         raise ValueError("KEY_MISMATCH")
-    values = tuple(tuple(x.values[i][j] for j in cols) for i in rows)
+    values = tuple(tuple(count(x.values[i][j]) for j in cols) for i in rows)
     return Matrix(keys, features, values), rows, cols
 
 
@@ -155,7 +157,7 @@ def aggregate(
         if len(batches) != 1:
             raise ValueError("DESIGN_MISMATCH")
         columns = zip(*(aligned.values[i] for i in indices), strict=True)
-        sums = tuple(count(sum(map(count, column))) for column in columns)
+        sums = tuple(count(sum(column)) for column in columns)
         result[group] = Sum(tuple(ordered[i].key for i in indices), sums, batches.pop())
     return result
 
@@ -172,9 +174,9 @@ class Design:
     condition: float
 
 
-def _validated_sums(sums: Mapping[Group, Sum]) -> dict[Group, Sum]:
+def _validated_sums(sums: dict[Group, Sum]) -> dict[Group, Sum]:
     """Snapshot all groups before selection. A library may span populations only."""
-    if not isinstance(sums, Mapping) or not sums:
+    if type(sums) is not dict or not sums:
         raise ValueError("KEY_MISMATCH")
     checked: dict[Group, Sum] = {}
     seen: set[CellKey] = set()
@@ -215,7 +217,7 @@ def _validated_sums(sums: Mapping[Group, Sum]) -> dict[Group, Sum]:
 
 
 def design(
-    sums: Mapping[Group, Sum], units: tuple[str, ...], time: str, population: str, *, paired: bool
+    sums: dict[Group, Sum], units: tuple[str, ...], time: str, population: str, *, paired: bool
 ) -> Design:
     """Balanced fixed pairs or independent arms. Always retain varying technical batch."""
     require_tuples(units)

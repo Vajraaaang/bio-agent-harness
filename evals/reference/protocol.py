@@ -7,7 +7,13 @@ from dataclasses import asdict, dataclass, replace
 from fractions import Fraction as F
 from typing import Literal
 
-from evals.reference.comparison import identical, native_fraction, require_tuples, valid_identity
+from evals.reference.comparison import (
+    identical,
+    native_fraction,
+    natural,
+    require_tuples,
+    valid_identity,
+)
 from evals.reference.family import PPB, Family, Hypothesis, cutoff
 
 PHASES = ("development", "calibration", "locked", "external")
@@ -88,6 +94,19 @@ class Manifest:
     status: Literal["NOT_EVALUATED"] = "NOT_EVALUATED"
 
     def specs(self, scenario: Scenario) -> tuple[Spec, ...]:
+        require_tuples(self.slots)
+        if (
+            type(scenario) is not Scenario
+            or not valid_identity(scenario.key)
+            or type(self.coverage_control) is not bool
+            or not self.slots
+        ):
+            raise ValueError("INVALID_SCHEMA")
+        cutoff(self.program_ppb)
+        for slot in self.slots:
+            if type(slot) is not Slot or not valid_identity(slot.key):
+                raise ValueError("INVALID_SCHEMA")
+            cutoff(slot.allocation_ppb)
         key = scenario.key
         specs = [Spec(key, "program", F(self.program_ppb, PPB))]
         specs.extend(
@@ -104,10 +123,15 @@ class Manifest:
 
     @property
     def bounds(self) -> tuple[Spec, ...]:
+        require_tuples(self.scenarios)
+        if not self.scenarios:
+            raise ValueError("INVALID_SCHEMA")
         return tuple(spec for scenario in self.scenarios for spec in self.specs(scenario))
 
     @property
     def error_per_bound(self) -> F:
+        if type(self.attempt) is not int or not 1 <= self.attempt <= 48:
+            raise ValueError("INVALID_SCHEMA")
         return F(1, 20 * (2**self.attempt) * len(self.bounds))
 
     @property
@@ -162,6 +186,8 @@ def validate_study(study: Study) -> None:
 
 
 def _check_protocol(m: Manifest) -> None:
+    if type(m) is not Manifest or type(m.family) is not Family:
+        raise ValueError("INVALID_SCHEMA")
     require_tuples(m.scenarios, m.slots, m.studies)
     for study in m.studies:
         validate_study(study)
@@ -176,8 +202,7 @@ def _check_protocol(m: Manifest) -> None:
         or m.custodian != CUSTODIANS[PHASES.index(m.phase)]
         or type(m.attempt) is not int
         or not 1 <= m.attempt <= 48
-        or type(m.trials_per_stratum) is not int
-        or m.trials_per_stratum <= 0
+        or not natural(m.trials_per_stratum, positive=True)
         or not m.scenarios
         or not m.slots
         or type(m.coverage_control) is not bool
@@ -257,7 +282,10 @@ def _disjoint(manifests: tuple[Manifest, ...]) -> None:
 
 def freeze(manifests: tuple[Manifest, ...]) -> tuple[Manifest, ...]:
     require_tuples(manifests)
-    if tuple(m.phase for m in manifests) != PHASES:
+    if (
+        any(type(m) is not Manifest or not valid_identity(m.phase) for m in manifests)
+        or tuple(m.phase for m in manifests) != PHASES
+    ):
         raise ValueError("PARTITION_MISMATCH")
     for m in manifests:
         _validate(m)
@@ -268,7 +296,13 @@ def freeze(manifests: tuple[Manifest, ...]) -> tuple[Manifest, ...]:
 def check_attempt(m: Manifest, history: tuple[Manifest, ...]) -> None:
     """Reconcile the custodian's entire supplied prefix, including failed attempts."""
     require_tuples(history)
-    if m.phase not in PHASES[:2] or len(history) != m.attempt - 1:
+    if (
+        type(m) is not Manifest
+        or not valid_identity(m.phase)
+        or type(m.attempt) is not int
+        or m.phase not in PHASES[:2]
+        or len(history) != m.attempt - 1
+    ):
         raise ValueError("EXPOSURE_UNSAFE")
     for index, attempt in enumerate((*history, m), 1):
         _validate(attempt)

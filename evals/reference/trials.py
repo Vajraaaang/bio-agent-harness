@@ -7,8 +7,14 @@ from typing import Literal
 
 from scipy.stats import beta
 
-from evals.reference.comparison import identical, native_fraction, require_tuples, valid_identity
-from evals.reference.family import Fit, adjust
+from evals.reference.comparison import (
+    identical,
+    native_fraction,
+    natural,
+    require_tuples,
+    valid_identity,
+)
+from evals.reference.family import Fit, Hypothesis, adjust
 from evals.reference.protocol import Manifest, Scenario, Spec, Study, check_attempt, validate_study
 
 
@@ -38,7 +44,35 @@ class Bound:
 
     @property
     def passes(self) -> bool:
-        if not native_fraction(self.target):
+        if (
+            type(self.spec) is not Spec
+            or not valid_identity(self.metric)
+            or self.metric not in ("power", "coverage", "program", "slot", "numerical_failure")
+            or not identical(self.metric, self.spec.metric)
+            or not valid_identity(self.spec.stratum)
+            or (self.spec.slot_id is not None and not valid_identity(self.spec.slot_id))
+            or (self.metric == "slot") != (self.spec.slot_id is not None)
+            or (self.metric in ("power", "coverage")) != (self.spec.alternative is not None)
+            or (
+                self.spec.alternative is not None
+                and (
+                    type(self.spec.alternative) is not Hypothesis
+                    or not self.spec.alternative.valid_keys()
+                )
+            )
+            or not identical(
+                "lower" if self.metric in ("power", "coverage") else "upper", self.spec.side
+            )
+            or not natural(self.denominator, positive=True)
+            or not natural(self.numerator)
+            or self.numerator > self.denominator
+            or type(self.lower) is not float
+            or type(self.upper) is not float
+            or not 0 <= self.lower <= self.upper <= 1
+            or not native_fraction(self.target)
+            or not 0 < self.target <= 1
+            or not identical(self.target, self.spec.target)
+        ):
             raise ValueError("INVALID_RESULT")
         return self.lower >= self.target if self.spec.side == "lower" else self.upper <= self.target
 
@@ -87,29 +121,78 @@ class Stratum:
     estimates_missing: int | None
     fdp: tuple[F, ...]
 
+    def validate_counts(self) -> None:
+        if not natural(self.trials, positive=True) or not all(
+            natural(n)
+            for n in (
+                self.nulls,
+                self.alternatives,
+                self.no_calls,
+                self.failures,
+                self.exclusions,
+                self.missing_fits,
+            )
+        ):
+            raise ValueError("INVALID_RESULT")
+        if (
+            self.failures > self.trials
+            or self.no_calls > self.trials
+            or self.exclusions > self.missing_fits
+            or not self.nulls + self.alternatives
+        ):
+            raise ValueError("INVALID_RESULT")
+        observed, covered, missing = (
+            self.intervals_observed,
+            self.intervals_covered,
+            self.intervals_missing,
+        )
+        if any(n is not None for n in (observed, covered, missing)) and not (
+            natural(observed)
+            and natural(covered)
+            and natural(missing)
+            and covered <= observed
+            and observed + missing == self.trials
+        ):
+            raise ValueError("INVALID_RESULT")
+        estimated, absent = self.bias_denominator, self.estimates_missing
+        if any(n is not None for n in (estimated, absent, self.bias_sum)) and not (
+            natural(estimated)
+            and natural(absent)
+            and native_fraction(self.bias_sum)
+            and estimated + absent == self.trials
+            and (estimated > 0 or self.bias_sum == 0)
+        ):
+            raise ValueError("INVALID_RESULT")
+        if observed is not None and (estimated is None or observed > estimated):
+            raise ValueError("INVALID_RESULT")
+
     @property
     def conditional_coverage(self) -> F | None:
+        self.validate_counts()
         if self.intervals_covered is None or not self.intervals_observed:
             return None
         return F(self.intervals_covered, self.intervals_observed)
 
     @property
     def bias(self) -> F | None:
+        self.validate_counts()
         if self.bias_sum is None or not self.bias_denominator:
             return None
-        if not native_fraction(self.bias_sum) or type(self.bias_denominator) is not int:
-            raise ValueError("INVALID_RESULT")
         return self.bias_sum / self.bias_denominator
 
     @property
     def fdr(self) -> F:
+        self.validate_counts()
         require_tuples(self.fdp)
-        if not all(native_fraction(value) for value in self.fdp) or type(self.trials) is not int:
+        if len(self.fdp) != self.trials or not all(
+            native_fraction(value) and 0 <= value <= 1 for value in self.fdp
+        ):
             raise ValueError("INVALID_RESULT")
         return sum(self.fdp, F(0)) / self.trials
 
     @property
     def no_call_rate(self) -> F:
+        self.validate_counts()
         return F(self.no_calls, self.trials)
 
 
@@ -124,10 +207,42 @@ class Report:
     @property
     def meets_targets(self) -> bool:
         """Arithmetic screen only. No gate status or claim may be derived here."""
-        require_tuples(self.strata)
+        require_tuples(self.strata, self.history)
+        if (
+            self.clinical_release_allowed is not False
+            or not valid_identity(self.manifest)
+            or not all(valid_identity(h) for h in self.history)
+            or not native_fraction(self.error_per_bound)
+            or not 0 < self.error_per_bound < 1
+        ):
+            raise ValueError("INVALID_RESULT")
+        passes = []
         for group in self.strata:
-            require_tuples(group.bounds)
-        bounds = [b for group in self.strata for b in group.bounds]
+            if type(group) is not Stratum or not valid_identity(group.key):
+                raise ValueError("INVALID_RESULT")
+            group.validate_counts()
+            require_tuples(group.bounds, group.fdp)
+            if len(group.fdp) != group.trials or any(
+                not native_fraction(v) or not 0 <= v <= 1 for v in group.fdp
+            ):
+                raise ValueError("INVALID_RESULT")
+            for bound in group.bounds:
+                if type(bound) is not Bound:
+                    raise ValueError("INVALID_RESULT")
+                passes.append(bound.passes)
+                if bound.denominator != group.trials or bound.spec.stratum != group.key:
+                    raise ValueError("INVALID_RESULT")
+            metrics = tuple(b.metric for b in group.bounds)
+            slots = tuple(b.spec.slot_id for b in group.bounds if b.metric == "slot")
+            expected = (
+                "program",
+                *("slot" for _ in slots),
+                *(("power",) if group.bias_denominator is not None else ()),
+                *(("coverage",) if group.intervals_observed is not None else ()),
+                "numerical_failure",
+            )
+            if not slots or len(set(slots)) != len(slots) or metrics != expected:
+                raise ValueError("INVALID_RESULT")
         return (
             any(g.nulls and not g.alternatives for g in self.strata)
             and any(
@@ -135,19 +250,17 @@ class Report:
                 for g in self.strata
             )
             and all(group.trials >= 10_000 and group.missing_fits == 0 for group in self.strata)
-            and all(b.passes for b in bounds)
+            and all(passes)
         )
 
 
 def _study(m: Manifest, sc: Scenario, obs: Observation) -> Indicators:
     require_tuples(obs.outcomes)
     if any(
-        type(out) is not Outcome
-        or not valid_identity(out.slot_id)
-        or not valid_identity(out.status)
+        type(out) is not Outcome or not valid_identity(out.slot_id) or type(out.status) is not str
         for out in obs.outcomes
     ):
-        raise ValueError("SLOT_SCOPE")
+        raise ValueError("INVALID_RESULT")
     if tuple(out.slot_id for out in obs.outcomes) != tuple(s.key for s in m.slots):
         raise ValueError("SLOT_SCOPE")
     errors = []
@@ -158,7 +271,12 @@ def _study(m: Manifest, sc: Scenario, obs: Observation) -> Indicators:
     for index, (slot, out) in enumerate(zip(m.slots, obs.outcomes, strict=True)):
         require_tuples(out.rows)
         if out.status != "completed":
-            if out.status not in ("failure", "abstain") or not out.reason or out.rows:
+            if (
+                out.status not in ("failure", "abstain")
+                or type(out.reason) is not str
+                or not out.reason.strip()
+                or out.rows
+            ):
                 raise ValueError("INVALID_RESULT")
             errors.append(False)
             failure |= out.status == "failure"
