@@ -234,3 +234,21 @@ def test_training_access_and_contradictory_exemption() -> None:
     refused(replace(EVIDENCE, history=(replace(EVIDENCE.history[0], channel="public_reference"),)))
     refused(replace(EVIDENCE, history=(replace(EVIDENCE.history[0], node="fixed"),)))
     refused(replace(EVIDENCE, history=(*EVIDENCE.history, *EVIDENCE.history)))
+
+
+def test_fresh_pin_cannot_replace_the_initial_discovery_summary() -> None:
+    first = EVIDENCE.history[0]
+    for changed in (
+        Disclosure(1, "d.raw", "timing", "potential", "other"),
+        replace(first, node="d.raw"),
+        replace(first, channel="timing"),
+        replace(first, status="partial"),
+        replace(first, audience="other"),
+    ):
+        for events in ((changed,), (changed, replace(first, sequence=2))):
+            alternate = replace(EVIDENCE, history=events)
+            fresh = pin(CASE, alternate)
+            with pytest.raises(ValueError, match="EXPOSURE_UNSAFE"):
+                grade_with_history(
+                    fresh, CASE, alternate, BoundSubmission(fresh.identity, submission())
+                )
