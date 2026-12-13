@@ -198,9 +198,34 @@ class Fork(Pipeline):
             auth = self.body(self.body(prior["eligibility_proof"])["requests"][0])[
                 "authorization_context"
             ]
+            fields = self.body(auth).copy()
+            overrides: dict[str, Any] = {}
+            if case == "historical":
+                overrides["intended_purpose"] = "historical"
+            if case == "principal":
+                overrides["principal"] = self.add(
+                    "Principal", id=uid(999), role="agent", domain_id=uid(2)
+                )
+            if case == "budget":
+                fields["witness"] = self.add("Genesis", kind="budget")
+            if case == "vector":
+                fields["dependency_versions"] = self.add(
+                    "DependencyVersions", domain_id=uid(2), entries=[]
+                )
+            if case == "policy":
+                fields["policy"] = self.add(
+                    "ApprovalPolicy", author=uid(20), reviewer=uid(22), valid_seconds=50
+                )
+            if case == "no_approvals":
+                fields["approvals"] = []
+            auth = self.add("Authorization", **fields)
             requests = [
                 self.add(
-                    "CanUse", artifact=k, target_branch=self.branch, authorization_context=auth
+                    "CanUse",
+                    artifact=k,
+                    target_branch=self.branch,
+                    authorization_context=auth,
+                    **overrides,
                 )
                 for k in artifacts
             ]
@@ -277,6 +302,12 @@ class Fork(Pipeline):
         "study",
         "wrong_output",
         "omitted_suffix",
+        "historical",
+        "principal",
+        "budget",
+        "vector",
+        "no_approvals",
+        "policy",
     ],
 )
 def test_restore(tmp_path: Path, case: str) -> None:
@@ -300,7 +331,11 @@ def test_restore(tmp_path: Path, case: str) -> None:
             p,
             policy,
             b"\x02" * 32,
-            "PREFIX_DIVERGENCE" if case == "no_parent" else "INPUT_MISMATCH",
+            {
+                "no_parent": "PREFIX_DIVERGENCE",
+                "budget": "PREFIX_DIVERGENCE",
+                "no_approvals": "ROLE_CONFLICT",
+            }.get(case, "INPUT_MISMATCH"),
         )
         return
     for n in range(1, 4 if case == "checkpoint" else 2):

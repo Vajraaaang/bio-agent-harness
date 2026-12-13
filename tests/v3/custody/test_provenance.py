@@ -241,7 +241,14 @@ def test_control_ingress_and_valid_hold(tmp_path: Path) -> None:
     foreign = CODEC.make("DependencyVersions", {"domain_id": uid(999), "entries": []})
     with pytest.raises(Refusal, match="WRONG_DOMAIN"):
         store.bind(ACTOR, replace(original, versions=foreign.raw))
-    assert store.prefix() == initial
+    rejected = store.prefix()
+    assert replace(rejected, position=initial.position, journal=initial.journal) == initial
+    assert rejected.position == initial.position + 2
+    with sqlite3.connect(store.database) as db:
+        assert db.execute("SELECT operation,code FROM refusals ORDER BY position").fetchall() == [
+            ("takeover", "INVALID_SCHEMA"),
+            ("bind", "WRONG_DOMAIN"),
+        ]
     store.stage(BytesIO(b"held"), key, 4, retain_until="2031-01-01T00:00:00.000000Z")
     recovered = Store.open(root, CODEC, policy, retained=initial)
     assert recovered.collect(initial) == 0
