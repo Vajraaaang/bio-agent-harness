@@ -1,0 +1,41 @@
+# T05 independent evaluation fixtures
+
+These are evaluator-owned software controls for A12 and A36. They run under Python 3.13 with the repository lock. They do not open protected assignments, call a V3 estimator, grant eligibility, qualify a method or establish biological replication. All D01–D09 resources remain exposed and unevaluated. Clinical release stays false.
+
+## Reproduce
+
+From the pinned checkout with staged development dependencies, run
+
+```bash
+export UV_OFFLINE=1
+uv run --frozen pytest tests/v3/evaluation tests/test_evals_end_to_end.py -W error::RuntimeWarning
+uv run --frozen python -c 'from evals.reference.protocol import MANIFESTS; print([(p.phase,p.digest) for p in MANIFESTS])'
+uv run --frozen python -c 'from evals.runner import run_eval_suite; print(run_eval_suite().model_dump_json(indent=2))'
+```
+
+### Inputs and custody
+
+[Protocol definitions](../../../../evals/reference/protocol.py) fix the family, alternatives, first-slot sentinel, source, design, trial count, thresholds, tolerances and ordered one-sided specifications before scoring. These local records use the T00 vocabulary and separate fixture identities. They are neither signed T00 envelopes nor a storage service. The local fingerprint uses SHA-256 over the UTF-8 prefix `t05/1/<domain>`, a zero byte and compact, sorted ASCII JSON, with exact fractions represented as numerator and denominator. The test source defines the generated inputs and deliberate corruptions.
+
+| Phase | Manifest SHA-256 | Content |
+|---|---|---|
+| development | `fb9b3a6666d7b2f2838fbaad41efd355154c6d52b208bb4abe8f3055ec293189` | Two synthetic accounting cases per stratum |
+| calibration | `6d52b4cfdc169bfe8c8bb37d3e67224d40fe80d5cf5df5535ab6286d82fb78be` | Four separate accounting cases per stratum |
+| locked | `d047f17f0f0eac8bcf79576136f6671ade3ed56282a66f4b5a4a0cbcecd0b0d8` | Unavailable independent custody, no enrolled cases |
+| external | `f58e59a77e61b29ecfe00ea90ae10b7fad83e5b467b467bca8f782b94545fefc` | No independent validation input or enrolled cases |
+
+Synthetic trial IDs, seed identities, aliases, related blocks and fixture IDs are deterministic. Reconstruct each enrollment from the evaluator's protocol. Check all phases for overlap and require an ordered, disjoint prior-attempt prefix for repeat accounting. The trusted inputs are the evaluator's original protocol, case generation, unit roster, complete attempt history and actual observed rows. A duplicate result relabeled outside this boundary or an undisclosed prior attempt requires independent custody evidence. Replaying a public fixture gives no new evidence. Locked and external templates refuse execution even with a caller-supplied roster. Their placeholder design and size do not prescribe a future independent study.
+
+### Reference scope
+
+- [Design](../../../../evals/reference/design.py) takes synthetic integer roots and a curated library map. It joins both axes, namespaces barcodes, checks wide sums and returns exact membership. Related units, cross-batch pooling, missing pairs, unmodeled repeats and rank failure are refused. Multiple technical libraries can contribute to one unit. A missing group has no row. An observed zero has a row. This restricted fixture does not authenticate input provenance, pool multiple biological specimens by inference or implement general COUNT-1.
+- [Randomization](../../../../evals/reference/randomization.py) uses an independently fixed block roster and a single raw endpoint per feature with fixed inclusion and labels, no offsets, no nuisance fit and no interference. This makes other features irrelevant under partial nulls. The evaluator reconstructs every legal assignment for 2–16 pairs and the full arithmetic mean of active minus control. Mask bits follow T00 least-significant-bit order. Ties count in the upper tail. Conditioned and unequal masses are diagnostic controls. The finite-draw diagnostic uses Python 3.13 Random with the fixture seed, uniform sampling with replacement and the plus-one rule. Neither extension is accepted by the exact paired candidate comparison.
+- [Family](../../../../evals/reference/family.py) fixes the Cartesian product before fitting. Preserve ordered rows and require explicit reasons for missing fits. Pad only inside BH and Holm, sorting equal probabilities by fixture digest. Use rational comparison at four fifths of the slot allocation. With eight fair flips the optimistic 1/256 exceeds 0.04/20,000. Extra draws cannot repair that. Realized ties can make the minimum larger. Only the specified Fisher sharp null may be rejected. No average effect direction, interval or replication follows.
+- [Study accounting](../../../../evals/reference/trials.py) is a separate arithmetic test on evaluator-provided tables. It reconstructs rejections from exact fixture probabilities and known truth. It cannot establish that a reported fit was obtained from a particular estimator. The program event is any false rejection across slots within a study. Power and optional artificial coverage concern the fixed first-slot sentinel. An explicit failed slot or failed fit counts once per affected study for numerical failure. A failed or abstained slot, all-missing slot or missing sentinel counts as a no-call. Missing sentinel outcomes remain in power and unconditional coverage. Conditional coverage and bias use observed intervals and estimates respectively. FDP uses all reported rejections in one study and zero for no rejections. The complete-table control requires no missing fits. Its arithmetic screen cannot award any release gate.
+- For attempt r the total confidence error is 0.05 divided by 2 to the power r. Split it across all K prespecified bounds. Use one-sided Clopper–Pearson limits and actual ppb allocations. In the hand-constructed two-stratum control K is seven. 300 of 10,000 studies each reject two correlated nulls. The upper limit is about 0.03489. It clears 0.05 and fails 0.005. The lower power limit for 8,300/10,000 is about 0.81968. These constructed rows test denominators and arithmetic only. They are not simulations of method performance.
+
+### Compatibility and open gates
+
+The V2 `EvalScorecard` reader preserves `devharness.evals/2`. New `run_eval_suite` output is `devharness.evals/3` with benchmark and release rows. Its `passed` field covers executed software cases only. The historical V2 calibration smoke checks retain their original scope and cutoffs. The D08 hook now compares stage-wise detection on the supplied layer against an independent reader and abstains from embryo DE. A stage or capture name supplies no embryo mapping. A missing file is skipped by the runner and remains NOT_EVALUATED. Even two successful local hooks cannot set `real_cohorts_verified` without independent evidence. No sealed V2 record changes.
+
+T13 must bind actual invocations, verified data and assignment provenance, transformation validity, predeclared scope, independently sequestered trials, cumulative attempts and signed assessments. T19a must exercise the whole permitted policy, including unavailable real cohorts, refusals, adverse selections, failures and recovery. T19b reconciles release. I04 and I05 stay open. These controls neither execute those trials nor establish biological L2 or L3.
