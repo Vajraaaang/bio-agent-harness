@@ -266,6 +266,12 @@ class Store:
             ).fetchone()
             return (row[0], row[1], row[2], row[3], row[4]) if row else None
 
+    def pending_anchor(self) -> Record | None:
+        """Privileged recovery reads the one durable witness intent. Never resubmit blindly."""
+        with self._db.connect() as db:
+            row = db.execute("SELECT request FROM outbox WHERE receipt IS NULL").fetchone()
+            return self.envelope(row[0]) if row else None
+
     def envelope(self, key: str) -> Record:
         with self._db.connect() as db:
             raw = history.lookup(db, digest_key(key))
