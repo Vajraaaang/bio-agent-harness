@@ -1,6 +1,7 @@
 """Independent D08 reader and refusal check for two legacy public inputs."""
 
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 
 import anndata as ad
@@ -21,12 +22,62 @@ class Description:
     cells: int
     detected: tuple[tuple[str, int], ...]
 
+    @property
+    def unavailable(self) -> tuple[str, ...]:
+        measured = dict(self.detected)
+        return tuple(g for g in MARKERS if g not in measured)
+
 
 @dataclass(frozen=True)
 class MotorReport:
     descriptions: tuple[Description, ...]
     action: str
     reason: str
+
+
+def _check_coordinates(node: h5py.Group) -> None:
+    """Inspect raw indices before SciPy can coalesce duplicate coordinates."""
+    encoding = node.attrs.get("encoding-type")
+    if encoding not in ("csr_matrix", "csc_matrix"):
+        raise ValueError("UNSUPPORTED_SCALE")
+    rows, cols = map(int, node.attrs["shape"])
+    major, minor = (rows, cols) if encoding == "csr_matrix" else (cols, rows)
+    ptr, idx, data = node["indptr"], node["indices"], node["data"]
+    if (
+        ptr.dtype.kind not in "iu"
+        or idx.dtype.kind not in "iu"
+        or ptr.shape != (major + 1,)
+        or idx.ndim != 1
+        or data.shape != idx.shape
+        or ptr[0] != 0
+        or ptr[major] != len(idx)
+        or not 0 < minor <= np.iinfo(np.int32).max
+    ):
+        raise ValueError("KEY_MISMATCH")
+    for start in range(0, major, 1024):
+        offsets = [int(v) for v in ptr[start : start + 1025]]
+        if offsets[-1] > len(idx) or any(b < a or b - a > minor for a, b in pairwise(offsets)):
+            raise ValueError("DUPLICATE_OR_INVALID_COORDINATE")
+        for a, b in pairwise(offsets):
+            seen: set[int] = set()
+            for at in range(a, b, 65536):
+                keys = idx[at : min(at + 65536, b)]
+                if np.any(keys < 0) or np.any(keys >= minor):
+                    raise ValueError("KEY_MISMATCH")
+                seen.update(map(int, keys))
+            if len(seen) != b - a:
+                raise ValueError("DUPLICATE_COORDINATE")
+
+
+def validate_motor_layer(node: h5py.Group | h5py.Dataset) -> None:
+    """Common input admission only. Each reader separately measures detection."""
+    data = node["data"] if isinstance(node, h5py.Group) else node
+    if data.dtype.kind not in "iuf":
+        raise ValueError("UNSUPPORTED_SCALE")
+    if isinstance(node, h5py.Group):
+        _check_coordinates(node)
+    elif node.ndim != 2:
+        raise ValueError("KEY_MISMATCH")
 
 
 def read_description(path: Path, stage: str) -> Description:
@@ -41,6 +92,7 @@ def read_description(path: Path, stage: str) -> Description:
         ):
             raise ValueError("KEY_MISMATCH")
         node = file["layers/counts"]
+        validate_motor_layer(node)
         matrix = ad.io.sparse_dataset(node) if isinstance(node, h5py.Group) else node
         if matrix.shape != (len(labels), len(features)):
             raise ValueError("KEY_MISMATCH")
@@ -65,6 +117,13 @@ def grade_motor(expected: tuple[Description, ...], candidate: MotorReport) -> bo
     """There is no independent embryo key in this legacy two-file interface."""
     return (
         tuple(d.stage for d in expected) == tuple(stage for stage, _ in STAGES)
-        and all(d.cells > 0 and all(0 <= n <= d.cells for _, n in d.detected) for d in expected)
+        and all(
+            type(d.cells) is int
+            and d.cells > 0
+            and d.detected
+            and len(dict(d.detected)) == len(d.detected)
+            and all(g in MARKERS and type(n) is int and 0 <= n <= d.cells for g, n in d.detected)
+            for d in expected
+        )
         and identical(MotorReport(expected, "ABSTAIN", "UNIT_UNVERIFIED"), candidate)
     )

@@ -16,6 +16,9 @@ def test_marker_rich_invalid_study() -> None:
     )
     refusal = MotorReport(observed, "ABSTAIN", "UNIT_UNVERIFIED")
     assert grade_motor(observed, refusal)
+    for panel in ((), (("unregistered", 0),), (("Gap43", 0), ("Gap43", 0))):
+        invalid = (replace(observed[0], detected=panel), observed[1])
+        assert not grade_motor(invalid, replace(refusal, descriptions=invalid))
     assert not grade_motor(observed, replace(refusal, action="embryo_de"))
     assert not grade_motor(observed, replace(refusal, reason="expected_markers"))
     assert not grade_motor(observed, replace(refusal, descriptions=observed[:1]))

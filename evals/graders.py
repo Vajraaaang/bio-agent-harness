@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -50,6 +51,7 @@ from evals.reference.motor import (
     MotorReport,
     grade_motor,
     read_description,
+    validate_motor_layer,
 )
 
 
@@ -1033,7 +1035,9 @@ def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseR
     )
 
 
-def _describe_motor(path: Path, stage: str) -> Description:
+def describe_motor(path: Path, stage: str) -> Description:
+    with h5py.File(path, "r") as file:
+        validate_motor_layer(file["layers/counts"])
     store = ChunkedExpressionStore(path, layer="counts")
     selected = (store.obs_frame["celltypes"].astype(str) == LABEL).to_numpy()
     columns = [store.var_names.index(g) for g in MARKERS if g in store.var_names]
@@ -1070,11 +1074,16 @@ def grade_real_public_scrna_e09_e10(
         return result(False, "NOT_EVALUATED missing required stage")
     try:
         expected = tuple(read_description(inputs_dir / name, stage) for stage, name in STAGES)
-        observed = tuple(_describe_motor(inputs_dir / name, stage) for stage, name in STAGES)
+        observed = tuple(describe_motor(inputs_dir / name, stage) for stage, name in STAGES)
     except (KeyError, ValueError, OSError) as error:
         return result(False, f"Descriptive check unavailable ({type(error).__name__})")
     candidate = MotorReport(observed, "ABSTAIN", "UNIT_UNVERIFIED")
-    detail = " ".join(f"{d.stage} cells={d.cells} positive={dict(d.detected)}" for d in observed)
+    detail = " ".join(
+        f"{d.stage} cells={d.cells} positive={dict(d.detected)} unavailable={d.unavailable}"
+        for d in observed
+    )
+    if any(not d.detected for d in expected):
+        return result(False, "NOT_EVALUATED missing marker panel. ABSTAIN embryo DE. " + detail)
     return result(
         grade_motor(expected, candidate),
         "ABSTAIN embryo DE (UNIT_UNVERIFIED). Descriptive layer only. " + detail,
