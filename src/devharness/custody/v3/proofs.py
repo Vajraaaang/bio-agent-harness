@@ -101,15 +101,8 @@ def _proof(
     proof = _record(codec, row["evidence"], "Evidence")
     artifact = _record(codec, row["artifact"], "ObjectReference")
     fields = proof.payload
-    require(
-        proof.digest == expected
-        and fields["fact"] == "observed"
-        and fields["verified_by"] not in (None, p.attempt["worker_id"])
-        and fields["artifact"] == artifact.digest,
-        code,
-    )
-    source = p.graph.body(fields["source"], "SourceRecord")
-    require(source["attribution"] == "observed", code)
+    require(proof.digest == expected and fields["artifact"] == artifact.digest, code)
+    p.check_evidence(fields, request.evaluated_at, code)
     statement = canonical(
         dict(
             **asdict(request),

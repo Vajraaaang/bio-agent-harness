@@ -352,6 +352,30 @@ def _witness(db: DB, initial: Prefix, digest: str, seq: int) -> None:
     )
 
 
+def _references_at(
+    db: DB, p: Publication, seq: int, exposures: set[str], sources: set[str]
+) -> None:
+    # Domain event numbers and exposure ordinals advance independently.
+    for key in exposures:
+        require(
+            db.execute(
+                """SELECT 1 FROM exposures
+            WHERE (digest=? OR root=?) AND event_seq<=?""",
+                (key, key, seq),
+            ).fetchone(),
+            "PREFIX_DIVERGENCE",
+        )
+    if sources:
+        deadline = (
+            one(db, "SELECT recorded FROM events WHERE seq=?", seq)[0]
+            if seq
+            else p.attempt["started_at"]
+        )
+        for key in sources:
+            source = p.graph.body(key, "SourceRecord")
+            require(source["recorded_at"] <= deadline, "PREFIX_DIVERGENCE")
+
+
 def _checkpoint(db: DB, p: Publication, initial: Prefix) -> None:
     """Validate at the historical cut, not the tip available to the current writer."""
     digest = p.cut["event_prefix"]
@@ -361,6 +385,7 @@ def _checkpoint(db: DB, p: Publication, initial: Prefix) -> None:
         require(event_row is not None, "PREFIX_DIVERGENCE")
         sequence = event_row[0]
     require(sequence <= p.evaluation[0] and p.cut_sequence in (None, sequence), "PREFIX_DIVERGENCE")
+    _references_at(db, p, sequence, p.cut_exposures, p.cut_sources)
     if p.cut_sequence is not None:
         if p.cut_authority is None:
             raise Refusal("INPUT_MISMATCH")
@@ -435,6 +460,7 @@ def _chain(db: DB, p: Publication, current: Prefix, initial: Prefix) -> None:
         or db.execute("SELECT 1 FROM events WHERE seq=? AND digest=?", (seq, digest)).fetchone(),
         "PREFIX_DIVERGENCE",
     )
+    _references_at(db, p, seq, p.use_exposures, p.input_sources)
     _witness(db, initial, p.approved_prefix, seq)
     parents = set()
     for parent in p.inv["resolved_parent_publications"]:
@@ -507,8 +533,14 @@ def persist(db: DB, g: Graph) -> None:
 
 def event(db: DB, key: str, fields: Fields) -> None:
     db.execute(
-        "INSERT INTO events VALUES(?,?,?,?)",
-        (fields["domain_sequence"], fields["event_id"], key, fields["previous_event_sha256"]),
+        "INSERT INTO events VALUES(?,?,?,?,?)",
+        (
+            fields["domain_sequence"],
+            fields["event_id"],
+            key,
+            fields["previous_event_sha256"],
+            fields["created_at"],
+        ),
     )
 
 

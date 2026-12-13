@@ -13,7 +13,7 @@ from typing import Protocol
 from devharness.custody.fs import FILE_FLAGS, canonical_workspace_path, verify_owner
 from devharness.custody.ledger import require_patched_sqlite
 
-from .codec import Codec, Fields, Refusal, canonical, require
+from .codec import SAFE, Codec, Fields, Refusal, canonical, require
 from .objects import Hook, sync_dir
 from .proofs import ProofPort
 
@@ -73,7 +73,8 @@ TABLES = {
         PRIMARY KEY(signer,plan,nonce)""",
     "scopes": "scope TEXT PRIMARY KEY, revision INTEGER",
     "recordings": """id TEXT PRIMARY KEY, actor TEXT, action TEXT, subject TEXT UNIQUE""",
-    "events": "seq INTEGER PRIMARY KEY, id TEXT UNIQUE, digest TEXT UNIQUE, previous TEXT",
+    "events": """seq INTEGER PRIMARY KEY, id TEXT UNIQUE, digest TEXT UNIQUE,
+        previous TEXT, recorded TEXT""",
     "winners": """task TEXT, revision INTEGER, id TEXT UNIQUE, publication TEXT UNIQUE,
         node TEXT UNIQUE, previous TEXT, seq INTEGER UNIQUE, status TEXT,
         PRIMARY KEY(task,revision)""",
@@ -87,7 +88,8 @@ TABLES = {
         commit_key TEXT UNIQUE""",
     "anchors": """ordinal INTEGER PRIMARY KEY, receipt TEXT UNIQUE, request TEXT UNIQUE,
         seq INTEGER UNIQUE""",
-    "exposures": "seq INTEGER PRIMARY KEY, id TEXT UNIQUE, digest TEXT UNIQUE, root TEXT UNIQUE",
+    "exposures": """seq INTEGER PRIMARY KEY, id TEXT UNIQUE, digest TEXT UNIQUE,
+        root TEXT UNIQUE, event_seq INTEGER UNIQUE""",
     "branches": """branch TEXT PRIMARY KEY, study TEXT, parent TEXT, digest TEXT UNIQUE,
         admission TEXT, root_checkpoint TEXT, seq INTEGER""",
     "branch_uses": """branch TEXT, plan TEXT, principal TEXT, authorization TEXT, seq INTEGER,
@@ -174,6 +176,7 @@ def journal_digest(previous: str, raw: bytes) -> str:
 
 def append(db: DB, entry: Fields) -> None:
     pos, previous = one(db, "SELECT position,head FROM metadata")
+    require(0 <= pos < SAFE)
     raw = canonical(entry)
     digest = journal_digest(previous, raw)
     db.execute("INSERT INTO history VALUES(?,?,?,?)", (pos + 1, previous, raw, digest))

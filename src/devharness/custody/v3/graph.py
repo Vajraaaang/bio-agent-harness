@@ -256,6 +256,18 @@ class Publication:
             "PREFIX_DIVERGENCE",
         )
 
+    def check_evidence(self, fields: Fields, deadline: str, code: str) -> None:
+        """A trusted port cannot make the worker independent or backdate its source."""
+        source = self.graph.body(fields["source"], "SourceRecord")
+        worker = self.attempt["worker_id"]
+        require(
+            fields["fact"] == source["attribution"] == "observed"
+            and fields["verified_by"] not in (None, worker)
+            and source["actor_id"] != worker
+            and source["recorded_at"] <= deadline,
+            code,
+        )
+
     def _verification(self) -> None:
         p, i = self.pub, self.inv
         v = self.graph.body(p["verification"], "Verification")
@@ -275,14 +287,8 @@ class Publication:
         )
         for key in v["checks"]:
             check = self.graph.body(key, "Evidence")
-            source = self.graph.body(check["source"], "SourceRecord")
-            require(
-                check["verified_by"] == v["verifier"]
-                and check["fact"] == source["attribution"] == "observed"
-                and source["actor_id"] != self.attempt["worker_id"]
-                and source["recorded_at"] <= p["committed_at"],
-                "VERIFICATION_REQUIRED",
-            )
+            require(check["verified_by"] == v["verifier"], "VERIFICATION_REQUIRED")
+            self.check_evidence(check, p["committed_at"], "VERIFICATION_REQUIRED")
         if p["realization"] is not None:
             require(
                 self.graph.body(p["realization"], "DesignRealization")["template"]
@@ -574,7 +580,9 @@ class Publication:
             self.edges.update(artifact["parents"])
         require(set(self.node["dependencies"]) <= self.edges, "INPUT_MISMATCH")
 
-    def _ancestors(self, starts: set[str], *, direct: bool = False) -> tuple[set[str], set[str]]:
+    def _ancestors(
+        self, starts: set[str], *, direct: bool = False
+    ) -> tuple[set[str], set[str], set[str], set[str]]:
         """Follow typed dependencies through all roles, including inline metadata.
 
         A publication is an opaque historical boundary. The reducer resolves
@@ -584,12 +592,18 @@ class Publication:
         seen: set[str] = set()
         artifacts: set[str] = set()
         publications: set[str] = set()
+        exposures: set[str] = set()
+        sources: set[str] = set()
         while pending:
             key = pending.pop()
             if key in seen:
                 continue
             seen.add(key)
             record = self.graph.records[key]
+            if record.name in ("Exposure", "ExposureRoot"):
+                exposures.add(key)
+            if record.name == "SourceRecord":
+                sources.add(key)
             if record.name == "Publication":
                 publications.add(key)
                 continue
@@ -598,14 +612,19 @@ class Publication:
                 if direct:
                     continue
             pending.extend(self.graph.edges[key] - seen)
-        return artifacts, publications
+        return artifacts, publications, exposures, sources
 
     def _lineage(self) -> None:
         retained = set(self.cut["retained_artifacts"])
-        closure, self.cut_publications = self._ancestors(retained)
+        closure, self.cut_publications, self.cut_exposures, self.cut_sources = self._ancestors(
+            retained
+        )
         require(closure == retained, "INPUT_MISMATCH")
         if self.cut_sequence is None:
             require(not self.cut_publications, "INPUT_MISMATCH")
+            admission = self.graph.body(self.cut["eligibility_evaluation"], "RootAdmission")
+            for key in admission["evidence"]:
+                self.cut_sources.add(self.graph.body(key, "Evidence")["source"])
         for key in retained - self.producers.keys():
             artifact = self.graph.body(key, "Artifact")
             require(
@@ -619,9 +638,10 @@ class Publication:
         inputs = set(self.inv["resolved_input_artifacts"])
         # Stop at the first artifact for direct DAG edges, but verify every
         # deeper producer separately. Shared ancestors are visited only once.
-        ancestors, self.dependencies = self._ancestors(inputs | outputs)
+        ancestors, self.dependencies, self.use_exposures, _ = self._ancestors(inputs | outputs)
+        _, _, _, self.input_sources = self._ancestors(inputs)
         immediate = {key for output in outputs for key in self.graph.edges[output]}
-        self.direct, self.direct_publications = self._ancestors(immediate, direct=True)
+        self.direct, self.direct_publications, _, _ = self._ancestors(immediate, direct=True)
         require(not self.direct.intersection(outputs), "INPUT_MISMATCH")
         require(not inputs.intersection(outputs), "INPUT_MISMATCH")
         self.ancestors = ancestors - outputs

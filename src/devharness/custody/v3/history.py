@@ -108,6 +108,7 @@ def anchor_evidence(
     )
     pub = Publication(prior, commit, request)
     require(pub.commit["publication"] == pending["publication"], "PREFIX_DIVERGENCE")
+    require(pub.event["created_at"] <= entry["time"], "ANCHOR_REQUIRED")
     evaluation = proofs.AnchorEvaluation(
         commit,
         request,
@@ -171,6 +172,7 @@ def transition(
     else:
         require(subject.name == "Exposure", "WRONG_DOMAIN")
         require(body["status"] == "potential", "INVALID_TRANSITION")
+        require(body["created_at"] <= entry["time"], "INVALID_RESULT")
         identifier = body["id"]
         seq = one(db, "SELECT coalesce(max(seq),0)+1 FROM exposures")[0]
         require(
@@ -181,7 +183,8 @@ def transition(
             "PREFIX_DIVERGENCE",
         )
         db.execute(
-            "INSERT INTO exposures VALUES(?,?,?,?)", (seq, identifier, subject.digest, data["root"])
+            "INSERT INTO exposures VALUES(?,?,?,?,?)",
+            (seq, identifier, subject.digest, data["root"], current.sequence + 1),
         )
     _, command, event = make_event(
         g.codec, current, entry["actor"], data["event_id"], subject, identifier, entry["time"]
