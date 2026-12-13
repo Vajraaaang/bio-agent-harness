@@ -18,7 +18,8 @@ def test_reference_imports_without_candidate() -> None:
         [
             sys.executable,
             "-c",
-            "import sys; from evals.reference import design, randomization, trials, motor, eligibility; "
+            "import sys; from evals.reference import design, randomization, trials, "
+            "motor, eligibility; "
             "assert not any(m.startswith(('devharness','evals.graders','evals.runner','tests.')) "
             "for m in sys.modules)",
         ],

@@ -196,3 +196,41 @@ def test_source_membership_and_estimand_are_independent_of_the_submission() -> N
     ):
         refused(replace(EVIDENCE, realized=changed))
         refused(replace(EVIDENCE, realized=changed, target=changed))
+
+
+def test_discovery_only_learning_can_remain_disjoint() -> None:
+    training = Node("fit", "d", "training", ("d.raw",))
+    model = Node("weights", "d", "training", ("fit",))
+    base = change("d.annotation", "weights")
+    good = replace(
+        base,
+        nodes=(model, *base.nodes, training),
+        history=(*base.history, Disclosure(2, "weights", "diagnostic", "partial", "reviewer")),
+    )
+    pin_good = pin(CASE, good)
+    grade_with_history(pin_good, CASE, good, BoundSubmission(pin_good.identity, submission()))
+    # The same weights now contribute to both partitions.
+    for output in ("p.parameter", "p.selection", "p.annotation"):
+        shared = replace(
+            good,
+            nodes=tuple(
+                replace(n, parents=("weights",)) if n.key == output else n for n in good.nodes
+            ),
+        )
+        refused(shared)
+    # The reverse path trains a discovery artifact on validation data.
+    refused(replace(good, nodes=(model, *base.nodes, replace(training, parents=("p.raw",)))))
+    # Dropping an observed event or a training edge breaks the original bound prefix.
+    for omitted in (replace(good, history=good.history[:1]), replace(good, nodes=good.nodes[1:])):
+        with pytest.raises(ValueError):
+            check_eligibility(pin_good, CASE, omitted)
+
+
+def test_training_access_and_contradictory_exemption() -> None:
+    for root in ("p.raw", "p.assignment", "p.endpoint"):
+        refused(
+            replace(EVIDENCE, nodes=(*EVIDENCE.nodes, Node("discarded", "p", "training", (root,))))
+        )
+    refused(replace(EVIDENCE, history=(replace(EVIDENCE.history[0], channel="public_reference"),)))
+    refused(replace(EVIDENCE, history=(replace(EVIDENCE.history[0], node="fixed"),)))
+    refused(replace(EVIDENCE, history=(*EVIDENCE.history, *EVIDENCE.history)))
