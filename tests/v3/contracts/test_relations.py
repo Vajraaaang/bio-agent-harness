@@ -220,6 +220,7 @@ def test_qualification_bound_binding() -> None:
     ids = [digest("BoundSpec", envelope("BoundSpec", s)) for s in specs]
     protocol = example("SimulationProtocol") | dict(
         trials_per_stratum=10000,
+        error_budget={"numerator": 1, "denominator": 40},  # Illustrative first attempt.
         strata=[s["stratum"] for s in specs],
         alternatives=[HEX],
         endpoints=["power"],
