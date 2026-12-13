@@ -35,7 +35,7 @@ from devharness.custody.trust import (
     generate_ed25519_keypair,
     sign_approval,
 )
-from evals.bounds import EvalBounds, EvalCaseResult
+from evals.bounds import EvalBounds, EvalCaseResult, MotorCase, StageStatus, motor_assessment
 from evals.cohorts import (
     build_calibrated_bulk_cohort,
     build_confounded_cohort,
@@ -44,13 +44,12 @@ from evals.cohorts import (
     write_rounded_transformed_as_counts_h5ad,
     write_transformed_as_counts_h5ad,
 )
+from evals.reference.comparison import identical
 from evals.reference.motor import (
     LABEL,
     MARKERS,
     STAGES,
     Description,
-    MotorReport,
-    grade_motor,
     motor_axes,
     read_description,
 )
@@ -1080,36 +1079,39 @@ def describe_motor(path: Path, stage: str) -> Description:
         return Description(stage, int(selected.sum()), tuple(detected.items()))
 
 
+def _motor_stage(path: Path, stage: str) -> tuple[StageStatus, str]:
+    if not path.exists():
+        return "MISSING", f"{stage} missing"
+    try:
+        expected = read_description(path, stage)
+    except (KeyError, ValueError, OSError):
+        return "INVALID", f"{stage} invalid input"
+    try:
+        observed = describe_motor(path, stage)
+    except (KeyError, ValueError, OSError):
+        return "MISMATCH", f"{stage} reader failure"
+    if not identical(expected, observed):
+        return "MISMATCH", f"{stage} reader disagreement"
+    if not expected.detected:
+        return "NO_MARKERS", f"{stage} unavailable={expected.unavailable}"
+    return "VERIFIED", (
+        f"{stage} cells={expected.cells} positive={dict(expected.detected)} "
+        f"unavailable={expected.unavailable}"
+    )
+
+
 def grade_real_public_scrna_e09_e10(
     inputs_dir: Path, workdir: Path, bounds: EvalBounds | None = None
-) -> EvalCaseResult:
-    """D08 has no curator-supplied embryo map. Never pass capture labels into DE."""
-
-    def result(passed: bool, detail: str) -> EvalCaseResult:
-        return EvalCaseResult(
-            case_id="real_public_scrna_e09_e10",
-            category="real_scrna_seq",
-            passed=passed,
-            detail=detail,
-        )
-
-    if not all((inputs_dir / name).is_file() for _, name in STAGES):
-        return result(False, "NOT_EVALUATED missing required stage")
-    try:
-        expected = tuple(read_description(inputs_dir / name, stage) for stage, name in STAGES)
-        observed = tuple(describe_motor(inputs_dir / name, stage) for stage, name in STAGES)
-    except (KeyError, ValueError, OSError) as error:
-        return result(
-            False, f"NOT_EVALUATED invalid or unavailable D08 inputs ({type(error).__name__})"
-        )
-    candidate = MotorReport(observed, "ABSTAIN", "UNIT_UNVERIFIED")
-    detail = " ".join(
-        f"{d.stage} cells={d.cells} positive={dict(d.detected)} unavailable={d.unavailable}"
-        for d in observed
-    )
-    if any(not d.detected for d in expected):
-        return result(False, "NOT_EVALUATED missing marker panel. ABSTAIN embryo DE. " + detail)
-    return result(
-        grade_motor(expected, candidate),
-        "ABSTAIN embryo DE (UNIT_UNVERIFIED). Descriptive layer only. " + detail,
+) -> MotorCase:
+    """Retain independently verified individual stages even when the pair is unavailable."""
+    first, second = (_motor_stage(inputs_dir / name, stage) for stage, name in STAGES)
+    states = (first[0], second[0])
+    status = motor_assessment(states)
+    return MotorCase(
+        case_id="real_public_scrna_e09_e10",
+        category="real_scrna_seq",
+        stage_status=states,
+        passed=status == "PASS",
+        assessment=status,
+        detail=f"{status} ABSTAIN embryo DE (UNIT_UNVERIFIED). {first[1]} {second[1]}",
     )

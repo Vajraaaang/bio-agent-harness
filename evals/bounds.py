@@ -45,6 +45,37 @@ class EvalCaseResult(FrozenContract):
     clinical_release_allowed: Literal[False] = False
 
 
+type StageStatus = Literal["VERIFIED", "MISSING", "INVALID", "NO_MARKERS", "MISMATCH"]
+
+
+type MotorAssessment = Literal["PASS", "FAIL", "NOT_EVALUATED"]
+
+
+def motor_assessment(stages: tuple[StageStatus, StageStatus]) -> MotorAssessment:
+    if any(s not in ("VERIFIED", "MISMATCH") for s in stages):
+        return "NOT_EVALUATED"
+    return "FAIL" if "MISMATCH" in stages else "PASS"
+
+
+class MotorCase(EvalCaseResult):
+    """One attempted D08 check. Stage order is E9.5 followed by E10.5."""
+
+    stage_status: tuple[StageStatus, StageStatus]
+    assessment: MotorAssessment
+
+    @model_validator(mode="after")
+    def check_stages(self) -> Self:
+        status = motor_assessment(self.stage_status)
+        if (
+            self.case_id != "real_public_scrna_e09_e10"
+            or self.category != "real_scrna_seq"
+            or self.passed != (status == "PASS")
+            or self.assessment != status
+        ):
+            raise ValueError("Inconsistent D08 assessment")
+        return self
+
+
 class _Cases(FrozenContract):
     """Aggregate benchmark scorecard produced by evals.runner."""
 
@@ -84,6 +115,7 @@ class SuiteScorecard(_Cases):
     """Executed cases, separate from independent benchmark and release evidence."""
 
     schema_version: Literal["devharness.evals/3"] = "devharness.evals/3"
+    cases: tuple[MotorCase | EvalCaseResult, ...]
     benchmarks: tuple[Benchmark, ...]
     release_gates: tuple[Gate, ...]
     model_config = ConfigDict(strict=True)
@@ -91,7 +123,15 @@ class SuiteScorecard(_Cases):
     @model_validator(mode="after")
     def reconcile(self) -> Self:
         evaluated = self.real_cohorts_evaluated
-        expected = (*_REQUIRED, *(case for k, case in _PUBLIC.items() if k in evaluated))
+        attempted = set(evaluated)
+        for case in self.cases:
+            if case.case_id == "real_public_scrna_e09_e10" and not isinstance(case, MotorCase):
+                raise ValueError("Missing D08 stage evidence")
+            if isinstance(case, MotorCase) and case.assessment == "NOT_EVALUATED":
+                if "real_scrna_e09_e10" in attempted or case.stage_status == ("MISSING", "MISSING"):
+                    raise ValueError("Inconsistent D08 inventory")
+                attempted.add("real_scrna_e09_e10")
+        expected = (*_REQUIRED, *(case for k, case in _PUBLIC.items() if k in attempted))
         if (
             self.real_cohorts_verified
             or self.benchmarks != BENCHMARKS

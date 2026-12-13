@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import scipy.sparse as sp
-from evals.bounds import EvalBounds, EvalCaseResult, SuiteScorecard
+from evals.bounds import EvalBounds, EvalCaseResult, MotorCase, SuiteScorecard
 from evals.cohorts import (
     write_rounded_transformed_as_counts_h5ad,
     write_transformed_as_counts_h5ad,
@@ -274,7 +274,9 @@ def test_runner_surfaces_skipped_and_verified_real_cohorts(
     monkeypatch.setattr(
         eval_runner,
         "grade_real_public_scrna_e09_e10",
-        lambda _d, _w, _b: EvalCaseResult(
+        lambda _d, _w, _b: MotorCase(
+            stage_status=("VERIFIED", "VERIFIED"),
+            assessment="PASS",
             case_id="real_public_scrna_e09_e10",
             category="real_scrna_seq",
             passed=True,
@@ -717,9 +719,91 @@ def test_motor_preserves_only_verified_stages(
     score = run_eval_suite(repo_root=tmp_path)
     assert score.cases[-1] == result and not score.passed
     assert SuiteScorecard.model_validate_json(score.model_dump_json()) == score
+    assert result.stage_status[1 - bad_index] == "VERIFIED"
+    assert (
+        result.stage_status[bad_index]
+        == {
+            "missing": "MISSING",
+            "malformed": "INVALID",
+            "panel": "NO_MARKERS",
+            "mismatch": "MISMATCH",
+        }[fault]
+    )
+    payload = json.loads(score.model_dump_json())
+    payload["cases"][-1]["assessment"] = "PASS"
+    with pytest.raises(ValueError):
+        SuiteScorecard.model_validate_json(json.dumps(payload))
     if fault == "mismatch":
         assert "FAIL" in result.detail and "real_scrna_e09_e10" in score.real_cohorts_evaluated
     else:
         assert "NOT_EVALUATED" in result.detail
         assert "real_scrna_e09_e10" in score.skipped_real_cohorts
         assert "real_scrna_e09_e10" not in score.real_cohorts_evaluated
+
+
+@pytest.mark.parametrize("fault", ["enum", "version", "incompatible", "non_scalar", "empty_input"])
+def test_unavailable_motor_pair_never_verifies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    from evals.reference.motor import STAGES
+
+    stub_software_cases(monkeypatch)
+    inputs = tmp_path / "results/public-inputs"
+    inputs.mkdir(parents=True)
+    for _, name in STAGES:
+        path = inputs / name
+        if fault == "empty_input":
+            path.touch()
+            continue
+        write_stage(path, "csr")
+        with h5py.File(path, "r+") as f:
+            layer = f["layers/counts"]
+            if fault == "enum":
+                del layer["data"]
+                layer.create_dataset("data", data=[1], dtype=h5py.enum_dtype({"undetected": 1}))
+            elif fault == "version":
+                layer["indptr"].attrs["encoding-version"] = "9"
+            elif fault == "incompatible":
+                layer["indices"].attrs["encoding-type"] = "categorical"
+            else:
+                layer.attrs["encoding-type"] = ["csr_matrix"]
+    result = eval_graders.grade_real_public_scrna_e09_e10(inputs, tmp_path / "unused")
+    assert result.stage_status == ("INVALID", "INVALID") and result.assessment == "NOT_EVALUATED"
+    score = run_eval_suite(repo_root=tmp_path)
+    assert score.cases[-1] == result and not score.passed and score.real_cohorts_evaluated == ()
+    assert "real_scrna_e09_e10" in score.skipped_real_cohorts
+    forged = json.loads(score.model_dump_json())
+    forged.update(
+        real_cohorts_evaluated=["real_scrna_e09_e10"], skipped_real_cohorts=["real_bulk_seqc"]
+    )
+    with pytest.raises(ValueError):
+        SuiteScorecard.model_validate_json(json.dumps(forged))
+
+
+def test_motor_case_cannot_downgrade_to_plain_v3_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evals.bounds import EvalScorecard
+    from evals.reference.motor import STAGES
+
+    stub_software_cases(monkeypatch)
+    inputs = tmp_path / "results/public-inputs"
+    inputs.mkdir(parents=True)
+    for _, name in STAGES:
+        write_stage(inputs / name)
+    score = run_eval_suite(repo_root=tmp_path)
+    assert score.passed and score.real_cohorts_evaluated == ("real_scrna_e09_e10",)
+    assert SuiteScorecard.model_validate_json(score.model_dump_json()) == score
+    payload = json.loads(score.model_dump_json())
+    case = payload["cases"][-1]
+    assert case.pop("stage_status") == ["VERIFIED", "VERIFIED"]
+    assert case.pop("assessment") == "PASS"
+    with pytest.raises(ValueError):
+        SuiteScorecard.model_validate_json(json.dumps(payload))
+    with pytest.raises(ValueError):
+        SuiteScorecard.model_validate(
+            score.model_dump() | {"cases": (*score.cases[:-1], EvalCaseResult(**case))}
+        )
+    del payload["benchmarks"], payload["release_gates"]
+    payload["schema_version"] = "devharness.evals/2"
+    assert EvalScorecard.model_validate_json(json.dumps(payload)).passed

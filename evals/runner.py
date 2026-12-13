@@ -17,6 +17,7 @@ from evals.graders import (
     grade_real_public_scrna_e09_e10,
     grade_transformed_count_trap,
 )
+from evals.reference.motor import STAGES
 from evals.reference.registry import BENCHMARKS, release_gates
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -55,13 +56,15 @@ def run_eval_suite(
             skipped_real.append("real_bulk_seqc")
 
         inputs_dir = root / "results" / "public-inputs"
-        if (inputs_dir / "e09_integrated.h5ad").exists() and (
-            inputs_dir / "e10_integrated.h5ad"
-        ).exists():
-            cases.append(
-                grade_real_public_scrna_e09_e10(inputs_dir, tmp_path / "scrna_real", active_bounds)
+        if any((inputs_dir / name).exists() for _, name in STAGES):
+            motor = grade_real_public_scrna_e09_e10(
+                inputs_dir, tmp_path / "scrna_real", active_bounds
             )
-            real_evaluated.append("real_scrna_e09_e10")
+            cases.append(motor)
+            if motor.assessment == "NOT_EVALUATED":
+                skipped_real.append("real_scrna_e09_e10")
+            else:
+                real_evaluated.append("real_scrna_e09_e10")
         else:
             skipped_real.append("real_scrna_e09_e10")
 

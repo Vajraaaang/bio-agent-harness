@@ -34,18 +34,46 @@ class MotorReport:
     reason: str
 
 
+def _encoding(node: h5py.Dataset | h5py.Group, expected: str, version: str) -> None:
+    """Unannotated numeric leaves are legitimate in sparse H5AD storage."""
+    for key, allowed in (("encoding-type", expected), ("encoding-version", version)):
+        actual = node.attrs.get(key, allowed)
+        if not isinstance(actual, str) or actual != allowed:
+            raise ValueError("UNSUPPORTED_ENCODING")
+
+
+def _numeric(node: h5py.Dataset, *, integer: bool = False) -> None:
+    # HDF5 enums can have an integer NumPy kind, even for nonzero absence codes.
+    if not isinstance(node, h5py.Dataset):
+        raise ValueError("UNSUPPORTED_ENCODING")
+    _encoding(node, "array", "0.2.0")
+    classes = (h5py.h5t.INTEGER,) if integer else (h5py.h5t.INTEGER, h5py.h5t.FLOAT)
+    if node.id.get_type().get_class() not in classes or node.dtype.kind not in (
+        "iu" if integer else "iuf"
+    ):
+        raise ValueError("UNSUPPORTED_SCALE")
+
+
 def _check_coordinates(node: h5py.Group) -> None:
     """Inspect raw indices before SciPy can coalesce duplicate coordinates."""
     encoding = node.attrs.get("encoding-type")
-    if encoding not in ("csr_matrix", "csc_matrix"):
+    if not isinstance(encoding, str) or encoding not in ("csr_matrix", "csc_matrix"):
         raise ValueError("UNSUPPORTED_SCALE")
-    rows, cols = map(int, node.attrs["shape"])
+    _encoding(node, encoding, "0.1.0")
+    shape = node.attrs["shape"]
+    if (
+        shape.shape != (2,)
+        or shape.dtype.kind not in "iu"
+        or node.attrs.get_id("shape").get_type().get_class() != h5py.h5t.INTEGER
+    ):
+        raise ValueError("KEY_MISMATCH")
+    rows, cols = map(int, shape)
     major, minor = (rows, cols) if encoding == "csr_matrix" else (cols, rows)
     ptr, idx, data = node["indptr"], node["indices"], node["data"]
+    _numeric(ptr, integer=True)
+    _numeric(idx, integer=True)
     if (
-        ptr.dtype.kind not in "iu"
-        or idx.dtype.kind not in "iu"
-        or ptr.shape != (major + 1,)
+        ptr.shape != (major + 1,)
         or idx.ndim != 1
         or data.shape != idx.shape
         or ptr[0] != 0
@@ -71,8 +99,7 @@ def _check_coordinates(node: h5py.Group) -> None:
 def validate_motor_layer(node: h5py.Group | h5py.Dataset) -> None:
     """Common input admission only. Each reader separately measures detection."""
     data = node["data"] if isinstance(node, h5py.Group) else node
-    if data.dtype.kind not in "iuf":
-        raise ValueError("UNSUPPORTED_SCALE")
+    _numeric(data)
     if isinstance(node, h5py.Group):
         _check_coordinates(node)
     elif node.ndim != 2:
@@ -86,6 +113,7 @@ def _strings(node: h5py.Dataset) -> tuple[str, ...]:
         or h5py.check_string_dtype(node.dtype) is None
     ):
         raise ValueError("KEY_MISMATCH")
+    _encoding(node, "string-array", "0.2.0")
     result = tuple(
         v for start in range(0, len(node), 4096) for v in node.asstr()[start : start + 4096]
     )
@@ -100,8 +128,10 @@ def _text_axis(node: h5py.Dataset | h5py.Group) -> tuple[str, ...]:
         return _strings(node)
     encoding = node.attrs.get("encoding-type")
     if encoding == "nullable-string-array":
+        _encoding(node, encoding, "0.1.0")
         values = _strings(node["values"])
         mask = node["mask"]
+        _encoding(mask, "array", "0.2.0")
         if (
             mask.shape != (len(values),)
             or mask.dtype.kind != "b"
@@ -110,8 +140,10 @@ def _text_axis(node: h5py.Dataset | h5py.Group) -> tuple[str, ...]:
             raise ValueError("KEY_MISMATCH")
         return values
     if encoding == "categorical":
+        _encoding(node, encoding, "0.2.0")
         categories = _strings(node["categories"])
         codes = node["codes"]
+        _numeric(codes, integer=True)
         if (
             codes.ndim != 1
             or codes.dtype.kind not in "iu"
@@ -129,6 +161,7 @@ def _text_axis(node: h5py.Dataset | h5py.Group) -> tuple[str, ...]:
 
 
 def _index(group: h5py.Group) -> tuple[str, ...]:
+    _encoding(group, "dataframe", "0.2.0")
     key = group.attrs["_index"]
     if not isinstance(key, str) or not key.strip() or "/" in key:
         raise ValueError("KEY_MISMATCH")
@@ -142,6 +175,7 @@ def motor_axes(file: h5py.File) -> tuple[tuple[str, ...], tuple[str, ...]]:
         labels = _text_axis(obs["celltypes"])
         cells = _index(obs)
         genes = _index(var)
+        _encoding(file["layers"], "dict", "0.1.0")
         node = file["layers/counts"]
         shape = node.shape if isinstance(node, h5py.Dataset) else tuple(node.attrs["shape"])
         if (
