@@ -77,6 +77,9 @@ def bind(db: DB, b: Fields, epoch: int, now: str) -> None:
         prior = json.loads(existing["binding"])
         require(
             existing["state"] == "STAGING"
+            and not db.execute(
+                "SELECT 1 FROM barriers WHERE attempt=?", (existing["attempt"],)
+            ).fetchone()
             and prior["Attempt"]["coordinator_epoch"] < epoch
             and a["attempt_number"] == prior["Attempt"]["attempt_number"] + 1
             and t["generation"] > prior["Task"]["generation"]
@@ -129,12 +132,19 @@ def control(db: DB, entry: Fields, pos: int) -> None:
         require(changed.rowcount == 1, "STALE_REVISION")
     elif op == "fence":
         require(data["state"] in FENCES, "INVALID_TRANSITION")
-        changed = db.execute(
-            """UPDATE tasks SET state=? WHERE task=? AND revision=? AND attempt=?
-            AND state='STAGING'""",
-            (data["state"], data["task"], data["revision"], data["attempt"]),
+        identity = (data["attempt"], data["task"], data["revision"])
+        require(
+            db.execute(
+                """SELECT 1 FROM tasks WHERE attempt=? AND task=? AND revision=?
+                           AND state='STAGING'""",
+                identity,
+            ).fetchone(),
+            "STALE_REVISION",
         )
-        require(changed.rowcount == 1, "STALE_REVISION")
+        db.execute(
+            "INSERT INTO barriers VALUES(?,?,?,?,?,?,?)",
+            (*identity, data["state"], data["code"], entry["actor"], pos),
+        )
     elif op == "refuse":
         db.execute(
             "INSERT INTO refusals VALUES(?,?,?,?)",
@@ -175,7 +185,13 @@ def _scope(db: DB, p: Publication) -> Fields:
         and (not revision or revision[0] == b["revision"]),
         "STALE_REVISION",
     )
-    require(snapshot["state"] == "STAGING", "SCOPE_FENCED")
+    require(
+        snapshot["state"] == "STAGING"
+        and not db.execute(
+            "SELECT 1 FROM barriers WHERE attempt=?", (snapshot["attempt"],)
+        ).fetchone(),
+        "SCOPE_FENCED",
+    )
     require(snapshot["attempt"] == t["attempt_id"], "STALE_LEASE")
     require(
         b["Task"] == t | {"publication_id": None, "state": "STAGING"}
@@ -286,13 +302,28 @@ def _chain(db: DB, p: Publication, current: Prefix, initial: Prefix) -> None:
     )
     require(
         p.approved_prefix == initial.witness
-        or db.execute("SELECT 1 FROM anchors WHERE receipt=?", (p.approved_prefix,)).fetchone(),
+        or db.execute(
+            "SELECT 1 FROM anchors WHERE receipt=? AND seq<=?", (p.approved_prefix, seq)
+        ).fetchone(),
         "PREFIX_DIVERGENCE",
     )
     parents = set()
     for parent in p.inv["resolved_parent_publications"]:
-        winner = one(db, "SELECT node,status FROM winners WHERE publication=?", parent)
-        require(winner["status"] == "ANCHORED", "ANCHOR_REQUIRED")
+        winner = one(
+            db,
+            """SELECT w.node,w.status,w.seq,a.seq AS anchored FROM winners w
+            JOIN outbox o ON o.publication=w.publication
+            LEFT JOIN anchors a ON a.request=o.request AND a.receipt=o.receipt
+            WHERE w.publication=?""",
+            parent,
+        )
+        require(winner["seq"] <= seq, "PREFIX_DIVERGENCE")
+        require(
+            winner["status"] == "ANCHORED"
+            and winner["anchored"] is not None
+            and winner["seq"] < winner["anchored"] <= seq,
+            "ANCHOR_REQUIRED",
+        )
         parents.add(winner["node"])
     require(sorted(parents) == p.node["parents"], "PREFIX_DIVERGENCE")
 

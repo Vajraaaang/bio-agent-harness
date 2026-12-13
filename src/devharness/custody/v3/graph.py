@@ -194,6 +194,11 @@ class Publication:
         require(len(by_id) == len(steps), "DUPLICATE_ID")
         require(t["step_id"] in by_id, "INVALID_RESULT")
         self.step = by_id[t["step_id"]]
+        aim = g.body(plan["aim"], "Aim")
+        require(
+            aim["study_id"] == w["study_id"] and aim["estimand"] == plan["estimand"],
+            "INPUT_MISMATCH",
+        )
         self._history()
         self._delivery()
         self._verification()
@@ -260,13 +265,16 @@ class Publication:
             and all(b[k] == v[k] == p[k] for k in ("attempt", "invocation")),
             "INPUT_MISMATCH",
         )
-        require(
-            all(
-                self.graph.body(key, "Evidence")["verified_by"] == v["verifier"]
-                for key in v["checks"]
-            ),
-            "VERIFICATION_REQUIRED",
-        )
+        for key in v["checks"]:
+            check = self.graph.body(key, "Evidence")
+            source = self.graph.body(check["source"], "SourceRecord")
+            require(
+                check["verified_by"] == v["verifier"]
+                and check["fact"] == source["attribution"] == "observed"
+                and source["actor_id"] != self.attempt["worker_id"]
+                and source["recorded_at"] <= p["committed_at"],
+                "VERIFICATION_REQUIRED",
+            )
         if p["realization"] is not None:
             require(
                 self.graph.body(p["realization"], "DesignRealization")["template"]
@@ -376,12 +384,21 @@ class Publication:
             )
         auth = g.body(request["authorization_context"], "Authorization")
         branch = g.body(request["target_branch"], "Branch")
+        cut = g.body(branch["checkpoint"], "Checkpoint")
+        require(
+            branch["checkpoint"] == self.workflow["checkpoint"]
+            and cut["study_id"] == branch["study_id"]
+            and cut["source_branch_id"] == (branch["parent_branch_id"] or branch["id"])
+            and set(self.workflow["root_inputs"]) <= set(cut["retained_artifacts"]),
+            "INPUT_MISMATCH",
+        )
         require(
             request["artifact"] == item
             and request["intended_purpose"] == "exploration"
             and request["principal"] == auth["principal"]
             and auth["policy"] == self.plan["approval_policy"]
             and decision["eligible"]
+            and not decision["required_actions"]
             and decision["applicable_evidence_ceiling"] in ("none", "L1")
             and request["dependency_revision"]
             == decision["dependency_versions"]

@@ -108,7 +108,8 @@ def transition(db: DB, g: Graph, entry: Fields, current: Prefix) -> None:
         identifier = pending["intent"]
         require(a["intent_id"] == identifier, "PREFIX_DIVERGENCE")
         db.execute(
-            "INSERT INTO anchors VALUES(?,?,?)", (current.ordinal + 1, subject.digest, request)
+            "INSERT INTO anchors VALUES(?,?,?,?)",
+            (current.ordinal + 1, subject.digest, request, current.sequence + 1),
         )
         db.execute("UPDATE outbox SET receipt=? WHERE request=?", (subject.digest, request))
         result = db.execute(
