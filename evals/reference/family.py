@@ -1,0 +1,122 @@
+"""Exact arithmetic for evaluator-owned fixture families. No estimator or release authority."""
+
+import hashlib
+import itertools
+import json
+from dataclasses import dataclass
+from fractions import Fraction as F
+
+PPB = 10**9
+
+
+def cutoff(allocation_ppb: int, m: int = 1) -> F:
+    """Inclusive first Holm cutoff, or the family threshold for adjusted probabilities."""
+    if (
+        type(allocation_ppb) is not int
+        or not 0 < allocation_ppb <= PPB
+        or type(m) is not int
+        or not 0 < m < 2**53
+    ):
+        raise ValueError("ALLOCATION_DENIED")
+    return F(4 * allocation_ppb, 5 * PPB * m)
+
+
+@dataclass(frozen=True)
+class Hypothesis:
+    feature: str
+    contrast: str
+    population: str
+    time: str
+    direction: str
+
+    @property
+    def digest(self) -> bytes:
+        """Local tie key only. These fixture identities are not T00 envelopes."""
+        fields = (self.feature, self.contrast, self.population, self.time, self.direction)
+        return hashlib.sha256(b"t05/hypothesis/1\0" + json.dumps(fields).encode()).digest()
+
+
+@dataclass(frozen=True)
+class Family:
+    features: tuple[str, ...]
+    contrasts: tuple[str, ...] = ("active-control",)
+    populations: tuple[str, ...] = ("all",)
+    times: tuple[str, ...] = ("baseline",)
+    directions: tuple[str, ...] = ("unspecified",)
+
+    def hypotheses(self) -> tuple[Hypothesis, ...]:
+        axes = (self.features, self.contrasts, self.populations, self.times, self.directions)
+        for axis in axes:
+            if not axis or len(set(axis)) != len(axis) or not all(axis):
+                raise ValueError("FAMILY_MISMATCH")
+        if set(self.directions) - {"positive", "negative", "two_sided", "unspecified"}:
+            raise ValueError("FAMILY_MISMATCH")
+        return tuple(Hypothesis(*keys) for keys in itertools.product(*axes))
+
+
+@dataclass(frozen=True)
+class Fit:
+    hypothesis: Hypothesis
+    p: F | None
+    estimate: F | None
+    status: str = "estimated"
+    reason: str | None = None
+    interval: tuple[F, F] | None = None
+
+    def padded(self) -> F:
+        if self.status != "estimated":
+            reasons = {
+                "failed": ("SINGULAR", "NONCONVERGENCE", "BUDGET_EXHAUSTED", "UNSUPPORTED"),
+                "filtered": ("FILTERED",),
+                "unavailable": ("UNAVAILABLE", "MISSING_POPULATION", "MISSING_MEASUREMENT"),
+            }
+            if self.reason not in reasons.get(self.status, ()) or any(
+                v is not None for v in (self.estimate, self.p, self.interval)
+            ):
+                raise ValueError("INVALID_RESULT")
+            return F(1)
+        if (
+            not isinstance(self.p, F)
+            or not 0 <= self.p <= 1
+            or not isinstance(self.estimate, F)
+            or self.reason is not None
+        ):
+            raise ValueError("INVALID_RESULT")
+        if self.interval is not None:
+            lo, hi = self.interval
+            if not isinstance(lo, F) or not isinstance(hi, F) or hi < lo:
+                raise ValueError("INVALID_RESULT")
+        return self.p
+
+
+@dataclass(frozen=True)
+class Decision:
+    fit: Fit
+    q: F | None
+    holm: F | None
+    reject: bool
+
+
+def adjust(family: Family, rows: tuple[Fit, ...], allocation_ppb: int) -> tuple[Decision, ...]:
+    """Derive m from the full product, never the fitted or submitted subset."""
+    if tuple(row.hypothesis for row in rows) != family.hypotheses():
+        raise ValueError("FAMILY_MISMATCH")
+    threshold = cutoff(allocation_ppb)
+    p = tuple(row.padded() for row in rows)
+    m = len(p)
+    order = sorted(range(m), key=lambda i: (p[i], rows[i].hypothesis.digest))
+    q = [F(1)] * m
+    holm = [F(0)] * m
+    previous = F(0)
+    for i, k in enumerate(order):
+        previous = holm[k] = min(F(1), max(previous, (m - i) * p[k]))
+    following = F(1)
+    for i in reversed(range(m)):
+        k = order[i]
+        following = q[k] = min(following, m * p[k] / (i + 1))
+    return tuple(
+        Decision(row, q[k], holm[k], holm[k] <= threshold)
+        if row.p is not None
+        else Decision(row, None, None, False)
+        for k, row in enumerate(rows)
+    )
