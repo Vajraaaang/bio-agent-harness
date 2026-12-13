@@ -103,6 +103,8 @@ def backed(group: Any, key: str, *, text: bool = False) -> Any:
             require(prod(item.chunks) <= LIMIT * 16, "RESOURCE_LIMIT")
             expected = prod((n + c - 1) // c for n, c in zip(item.shape, item.chunks, strict=True))
             require(item.id.get_num_chunks() == expected, "INPUT_MISMATCH")
+        elif text and item.dtype.hasobject:
+            require(item.id.get_space_status() == h5py.h5d.SPACE_STATUS_ALLOCATED, "INPUT_MISMATCH")
         else:
             require(item.id.get_storage_size() == item.size * item.dtype.itemsize, "INPUT_MISMATCH")
     return item

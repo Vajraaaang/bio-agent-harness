@@ -276,3 +276,92 @@ def test_immutable_and_fenced(tmp_path: Path) -> None:
         assert h.api.admit(changed.encode(), END).refusal
     h.binding = None
     assert h.api.admit(plan.encode(), END).refusal == "UNIT_UNVERIFIED"
+
+
+def test_subset_merge_and_shuffled_copy(tmp_path: Path) -> None:
+    h = Host(tmp_path)
+    left = h.root("left", (2, 3, 7, 9), ("x", "unused"))
+    subset = derived(h.root("subset", (2, 3), ("x",)), group("x", ("left", "x"))).model_copy(
+        update=dict(operation="subset", parents=("left",))
+    )
+    right = h.root("right", (4, 6), ("y",))
+    merge = derived(
+        h.root("merged", (4, 6, 2, 3), ("y", "x")),
+        group("y", ("right", "y")),
+        group("x", ("subset", "x")),
+    ).model_copy(update=dict(operation="merge", parents=("subset", "right")))
+    copy = derived(
+        h.root("copy", (3, 2, 6, 4), ("x", "y")),
+        group("x", ("merged", "x")),
+        group("y", ("merged", "y")),
+    ).model_copy(update=dict(operation="copy", parents=("merged",)))
+    copy = copy.model_copy(
+        update=dict(matrix=copy.matrix.model_copy(update=dict(features=("a", "b"))))
+    )
+    nodes = (left, subset, right, merge, copy)
+    assert h.api.admit(h.approve(*nodes).encode(), END).refusal is None
+    # A change of scale on any ancestor invalidates the exact same final bytes.
+    for index, n in enumerate(nodes):
+        changed = n.model_copy(update=dict(scale="log1p"))
+        proof = h.api.admit(h.approve(*nodes[:index], changed, *nodes[index + 1 :]).encode(), END)
+        assert proof.refusal == "COUNT_ANCESTRY" and all(a.compatible() for a in proof.audits)
+
+
+def test_independent_membership_and_scale(tmp_path: Path) -> None:
+    h = Host(tmp_path)
+    a = h.root("left", (2, 3), ("x",))
+    b = h.root("right", (4, 6), ("y",))
+    c = derived(h.root("total", (6, 9), ("z",)), group("z", ("left", "x"), ("right", "y")))
+    plan = h.approve(a, b, c)
+    assert h.binding
+    good = h.binding
+    for changed in (
+        replace(good, scales=(a.digest(), b.digest())),
+        replace(good, membership=(a.digest(),)),
+        replace(good, environment="c" * 64),
+        replace(good, sources=good.sources[::-1]),
+    ):
+        h.binding = changed
+        assert h.api.admit(plan.encode(), END).refusal
+    h.binding = good
+    assert h.api.admit(plan.encode(), END).refusal is None
+
+
+def test_same_leaf_via_two_paths(tmp_path: Path) -> None:
+    h = Host(tmp_path)
+    root = h.root("root", (2, 3), ("x",))
+    left = derived(root, group("x", ("root", "x"))).model_copy(
+        update=dict(operation="copy", name="left", parents=("root",))
+    )
+    right = left.model_copy(update=dict(name="right"))
+    out = derived(h.root("total", (4, 6), ("z",)), group("z", ("left", "x"), ("right", "x")))
+    proof = h.api.admit(h.approve(root, left, right, out).encode(), END)
+    assert proof.refusal == "COUNT_ANCESTRY"
+
+
+def test_rollback_on_interruption(tmp_path: Path) -> None:
+    h = Host(tmp_path)
+    plan = h.approve(h.root("x", (2, 3), ("x",)))
+
+    # Failure at the last current comparison rolls back even after journal append.
+    def interrupt(binding: Binding) -> bool:
+        h.checks += 1
+        if h.checks == 2:
+            raise InterruptedError
+        return binding == h.binding
+
+    class Interrupted:
+        def resolve(self, manifest: str) -> Binding | None:
+            return h.resolve(manifest)
+
+        def current(self, binding: Binding) -> bool:
+            return interrupt(binding)
+
+    with pytest.raises(InterruptedError):
+        Admission(h.store, h.policy, Interrupted()).admit(plan.encode(), END)
+    resumed = Admission(
+        Store.open(h.policy.root, CODEC, h.policy, retained=h.store.prefix()), h.policy, h
+    )
+    assert not list(resumed.history())
+    assert resumed.admit(plan.encode(), END).refusal is None
+    assert len(list(resumed.history())) == 1

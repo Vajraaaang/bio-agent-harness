@@ -1,5 +1,6 @@
 import json
 from io import BytesIO
+from typing import Any
 from zipfile import ZipFile
 
 import h5py
@@ -120,3 +121,54 @@ def test_parquet() -> None:
     assert block.values.tolist() == [[2, 6], [3, 7]]
     with pytest.raises(Refusal):
         scan(data, m.model_copy(update=dict(features=("a", "b"))))
+
+
+def test_embedded_labels() -> None:
+    f = BytesIO()
+    with h5py.File(f, "w") as h:
+        h["X"] = np.array([[1, 2], [3, 4]])
+        h["obs/_index"] = [b"x", b"y"]
+        h["var/_index"] = [b"b", b"a"]
+    spec = matrix(f.getvalue(), ("x", "y")).model_copy(update=dict(format="h5ad"))
+    assert scan(f, spec).compatible()
+    with pytest.raises(Refusal, match="KEY_MISMATCH"):
+        scan(f, spec.model_copy(update=dict(observations=("y", "x"))))
+
+
+def test_million_sparse_reads() -> None:
+    n = 1000000
+    f = BytesIO()
+    with h5py.File(f, "w") as h:
+        g = h.create_group("X")
+        g.attrs.update({"encoding-type": "csr_matrix", "shape": [n, 2]})
+        g["data"] = np.arange(n, dtype="<u8")
+        g["indices"] = np.arange(n, dtype="<i4") % 2
+        g["indptr"] = np.arange(n + 1, dtype="<i4")
+    raw = f.getvalue()
+    spec = matrix(raw, tuple(map(str, range(n)))).model_copy(update=dict(format="h5ad"))
+
+    class Counted(BytesIO):
+        total = 0
+
+        def readinto(self, buffer: Any) -> int:
+            assert not memoryview(buffer).readonly
+            result = super().readinto(buffer)
+            self.total += result
+            return result
+
+    stream = Counted(raw)
+    assert scan(stream, spec).inspected == 2 * n
+    assert 0 < stream.total < 2 * len(raw)
+    before = stream.total
+    for i in (0, 567890, n - 100) * 4:
+        (block,) = blocks(stream, spec, i, i + 100)
+        assert block.values.tolist() == list(range(i, i + 100))
+    assert 0 < stream.total - before < 2**20
+    print(
+        "sparse input bytes",
+        len(raw),
+        "scan bytes",
+        before,
+        "12 pages bytes",
+        stream.total - before,
+    )
