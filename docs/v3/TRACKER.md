@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Planned dependencies](ROADMAP.md) · [Verification and review](WORKFLOW.md)
 
-**Overnight coordination · 2026-12-13.** Started 5/25, verified 4/25, merged 4/25. I01 is closed. I02–I08 remain open. Branches, review evidence and decisions below. Only independently verified, authorized changes may merge. Clinical release remains prohibited.
+**Overnight coordination · 2026-12-13.** Started 8/25, verified 5/25, merged 5/25. I01 is closed. I02–I08 remain open. Branches, review evidence and decisions below. Only independently verified, authorized changes may merge. Clinical release remains prohibited.
 
 [Current integration status](TRACKER.md#integration-status) · [Original integration plan](reviews/T00-2b6b1e8.md#integration-and-parallel-work) · [T01 custody prompt](prompts/T01.md) · [T05 evaluation prompt](prompts/T05.md)
 
@@ -18,10 +18,10 @@ READY means dependency-ready for assignment. WAITING means prerequisite evidence
 | [T01](handoffs/T01.md) | 2 | T00 | MERGED | `vajraang/v3-t01-custody` | T01 / [#19](https://github.com/Vajraaaang/bio-agent-harness/pull/19) | 11b4281 · [CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49095629794) · 67d6d86 | — |
 | [T05](handoffs/T05.md) | 2 | T00 | MERGED | `vajraang/v3-t05-oracles` | T05 / [#18](https://github.com/Vajraaaang/bio-agent-harness/pull/18) | 5979184 · [CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49094901074) · 5a181d0 | I04 in scope |
 | [T02](handoffs/T02.md) | 3 | T01 | MERGED | `vajraang/v3-t02-eligibility` | T02 / [#21](https://github.com/Vajraaaang/bio-agent-harness/pull/21) | dce8094 · [CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49099166395) · 8fda442 | — |
-| [T03](handoffs/T03.md) | 3 | T01 | IN_REVIEW | `vajraang/v3-t03-domain` | T03 / [#22](https://github.com/Vajraaaang/bio-agent-harness/pull/22) | 8c908e4 · combined port checks passed, hosted checks pending | I02 |
-| [T04](handoffs/T04.md) | 4 | T02, T03 | WAITING | `vajraang/v3-t04-migration` | Unassigned / — | — | I03 |
-| [T06](handoffs/T06.md) | 4 | T01, T03 | WAITING | `vajraang/v3-t06-admission` | Unassigned / — | — | Prerequisites |
-| [T09](handoffs/T09.md) | 4 | T01, T02, T03 | WAITING | `vajraang/v3-t09-scheduler` | Unassigned / — | — | Prerequisites |
+| [T03](handoffs/T03.md) | 3 | T01 | MERGED | `vajraang/v3-t03-domain` | T03 / [#22](https://github.com/Vajraaaang/bio-agent-harness/pull/22) | 8c908e4 · [CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49100195447) · 3e3dc3a | I02 |
+| [T04](handoffs/T04.md) | 4 | T02, T03 | ACTIVE | `vajraang/v3-t04-migration` | T04 implementation chat | Base 3e3dc3a | I03 |
+| [T06](handoffs/T06.md) | 4 | T01, T03 | ACTIVE | `vajraang/v3-t06-admission` | T06 implementation chat | Base 3e3dc3a | — |
+| [T09](handoffs/T09.md) | 4 | T01, T02, T03 | ACTIVE | `vajraang/v3-t09-scheduler` | T09 implementation chat | Base 3e3dc3a | — |
 | [T07](handoffs/T07.md) | 5 | T06 | WAITING | `vajraang/v3-t07-design` | Unassigned / — | — | Prerequisites |
 | [T10](handoffs/T10.md) | 5 | T06, T09 | WAITING | `vajraang/v3-t10-local-runtime` | Unassigned / — | — | I06 |
 | [T08](handoffs/T08.md) | 6 | T02, T03, T07 | WAITING | `vajraang/v3-t08-confirmation` | Unassigned / — | — | I02, I05 |
@@ -112,3 +112,5 @@ Store evidence in an approved location with privacy-safe links or content refere
 | 2026-12-13 | T03 · round 1 | A23 restart controls passed on the combined ports. Independent review found an intervening exposure could be adopted and delivery missed a current witness check. | Verify spend and first-byte rechecks. A37 fixture commitments do not establish assignment legality or biological independence. |
 | 2026-12-13 | T02 · integration | dce8094 resolved joint scope, checkpoint impact and independent restoration. A07 and A28 fixture checks passed. Both reviewers accepted. Local 1,609 general, 19 task, one browser and four OCI. | Verified [#21 merge](https://github.com/Vajraaaang/bio-agent-harness/commit/8fda4429ba9fb5ff48222a9d002e842b676ee731) `8fda4429ba9fb5ff48222a9d002e842b676ee731` against 3b829d4. The authority namespace and pending publication anchors are mutually exclusive. |
 | 2026-12-13 | T03 · adjudication | 3b2e62e corrected exposure adoption and key revocation. d651a30 serialized local handoff. Project review reproduced a grant expiring between clock samples. 8c908e4 now rejects it. Both independent reviewers confirmed. | Seven restart boundaries, ten other combined controls and two timing checks passed on the T02 port. 1,662 general, 72 task, one browser and four OCI locally. Deployment and assignment legality remain unqualified. |
+| 2026-12-13 | T03 · integration | Verified [#22 merge](https://github.com/Vajraaaang/bio-agent-harness/commit/3e3dc3acd939d34349677f2e38f27a5e7c767760) `3e3dc3acd939d34349677f2e38f27a5e7c767760` against preview 3f32d35, including the combined storage module. No production witness was enabled. | Wave 3 integrated. I02 stays open for independent operational proof. |
+| 2026-12-13 | Wave 4 · dispatch | T04 migration, T06 admission and T09 scheduler verified at 3e3dc3a with separate ownership. T06 uses measurement_v3 to preserve legacy measurement.py. Only T09 may extend core transaction files. | T07 awaits T06. T10 awaits T06 and T09. Preserve the A15 endurance hold. |
