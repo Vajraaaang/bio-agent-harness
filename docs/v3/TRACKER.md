@@ -15,8 +15,8 @@ READY means dependency-ready for assignment. WAITING means prerequisite evidence
 | Task | Wave | Dependencies | Status | Proposed branch | Owner / PR | Evidence / review | Open issue |
 |---|---:|---|---|---|---|---|---|
 | [T00](handoffs/T00.md) | 1 | None | MERGED | `vajraang/v3-t00-contracts` | T00 chat / [#15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) | [2b6b1e8 accepted](reviews/T00-2b6b1e8.md) · [Main-targeted CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49070412017) | I01 CLOSED |
-| [T01](handoffs/T01.md) | 2 | T00 | CHANGES_REQUESTED | `vajraang/v3-t01-custody` | T01 / [#19](https://github.com/Vajraaaang/bio-agent-harness/pull/19) | f3428ae · root provenance and control replay pending | — |
-| [T05](handoffs/T05.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t05-oracles` | T05 / [#18](https://github.com/Vajraaaang/bio-agent-harness/pull/18) | 3ee2d2b · D08 and full gates under review | I04 in scope |
+| [T01](handoffs/T01.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t01-custody` | T01 / [#19](https://github.com/Vajraaaang/bio-agent-harness/pull/19) | a06376d · lineage, branch and replay controls | — |
+| [T05](handoffs/T05.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t05-oracles` | T05 / [#18](https://github.com/Vajraaaang/bio-agent-harness/pull/18) | 51d8177 · backed arrays and stage preservation | I04 in scope |
 | [T02](handoffs/T02.md) | 3 | T01 | WAITING | `vajraang/v3-t02-eligibility` | Unassigned / — | — | Prerequisites |
 | [T03](handoffs/T03.md) | 3 | T01 | WAITING | `vajraang/v3-t03-domain` | Unassigned / — | — | I02 |
 | [T04](handoffs/T04.md) | 4 | T02, T03 | WAITING | `vajraang/v3-t04-migration` | Unassigned / — | — | I03 |
@@ -97,3 +97,5 @@ Store evidence in an approved location with privacy-safe links or content refere
 | 2026-12-13 | Wave 2 coordination | User authorized overnight integration subject to independent review, full gates and current preview CI. Scope limited to V3 and its project records. | Verify upstream parents and tree after each merge. No qualification uplift. |
 | 2026-12-13 | T01 | 026d8f0 failed anchor, parent chronology and barrier review. f3428ae passed 73 focused checks but both reviewers reproduced contradictory root provenance. Control replay also accepted invalid holds. | Correct and independently recheck live and replay paths. |
 | 2026-12-13 | T05 | 9736449 addressed arithmetic and coordinate cases. Independent review found repeated full CSC reads and malformed label handling. 3ee2d2b passed 56 targeted motor tests. | Pending independent reviews and current integration CI. I04 remains open. |
+| 2026-12-13 | T01 | 9a6a819 passed 51 provenance checks. Reviewers still reproduced nested producer contradictions and invalid initial parents. a06376d passed 32 lineage checks including anchored replacements. | Recheck replay, full gates and independent verdicts. |
+| 2026-12-13 | T05 | 3ee2d2b counted nonzero category codes as positives and dropped valid partner descriptions. b578552 corrected these but admitted virtual fill values. 51d8177 passed 172 motor checks. | Verify backed storage and empty axes. No controlled cohorts or qualification. |
