@@ -109,13 +109,13 @@ def ready(
     return store
 
 
-def rewrite(p: Pipeline, kind: str, field: str, value: object) -> None:
+def rewrite(p: Pipeline, kind: str, field: str, value: object, *, only: str | None = None) -> None:
     """Propagate one contradiction through every incoming edge in construction order."""
     mapping: dict[str, str] = {}
     for key, wire in list(p.wires.items()):
         name = wire["schema_version"].split(":")[-2]
         body: Record = wire["payload"].copy()
-        if name == kind:
+        if name == kind and (only is None or key == only):
             body[field] = value
         encoded = json.dumps(body)
         for old, new in mapping.items():
