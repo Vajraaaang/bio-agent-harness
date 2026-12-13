@@ -220,3 +220,25 @@ def test_attestation(tmp_path: Path, case: str) -> None:
     assert (
         m.store.domain_read(STREAM)[0] == {"revoked": 2, "tamper": 2, "anchor": 0, "late": 3}[case]
     )
+
+
+def test_final_writer_guard(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    ledger = fixture(source)
+    dest = tmp_path / "dest"
+    m = service(dest)
+    commits = 0
+
+    def hook(point: str) -> None:
+        nonlocal commits
+        if point == "before_domain_commit":
+            commits += 1
+            if commits == 4:
+                ledger.create_session(
+                    session_id="late", title="changed", workspace_mode="public_only"
+                )
+
+    db = Store.open(dest, CODEC, m.store.authority, retained=m.store.prefix(), hook=hook)
+    with pytest.raises(Refusal, match="INPUT_MISMATCH"):
+        replace(m, coordinator=Coordinator(db)).run(source, retained=db.prefix())
+    assert db.domain_read(STREAM)[0] == 3

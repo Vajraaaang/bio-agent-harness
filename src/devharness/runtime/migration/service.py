@@ -13,6 +13,7 @@ from devharness.custody.v3.authority.trust import Trust
 from devharness.custody.v3.authority.witness import Journal, protected
 from devharness.custody.v3.codec import Fields, Record, canonical, parse, require
 from devharness.custody.v3.ledger import Prefix
+from devharness.custody.v3.objects import Identity
 from devharness.custody.v3.store import Store, uninterrupted
 from devharness.runtime.authority.policy import Principal, local
 from devharness.runtime.eligibility.service import Coordinator
@@ -79,10 +80,12 @@ class Migration:
                 self.store.stage(stream, digest, length, retain_until=RETAIN)
             self.hook("object")
 
-    def _verify(self, bundle: Bundle) -> None:
+    def _verify(self, bundle: Bundle) -> dict[str, Identity]:
+        stamps = {}
         for digest, source in bundle.objects.items():
             length = len(source) if isinstance(source, bytes) else source.stat().st_size
-            self.store.objects.verify(digest, length)
+            stamps[digest] = self.store.objects.verify(digest, length)
+        return stamps
 
     def run(
         self,
@@ -213,11 +216,16 @@ class Migration:
         )
 
         def current() -> bool:
+            require(
+                a.unchanged(source)
+                and all(self.store.objects.identity(k) == s for k, s in stamps.items()),
+                "INPUT_MISMATCH",
+            )
             return self._check() and self.registry.accepts(
                 "verifier", key, body["actor_id"], self.store.authority.clock()
             )
 
-        self._verify(bundle)
+        stamps = self._verify(bundle)
         require(a.stable(source), "INPUT_MISMATCH")
         if len(history) == 2:
             self._append(2, cut, active, current)
@@ -227,7 +235,7 @@ class Migration:
         if fresh:
             cut = self.store.prefix()
             require(protected(cut) == protected(old), "PREFIX_DIVERGENCE")
-            self._verify(bundle)
+            stamps = self._verify(bundle)
             require(a.stable(source), "INPUT_MISMATCH")
             self._witness()
             self._append(3, cut, activation, current)

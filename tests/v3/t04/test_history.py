@@ -265,3 +265,33 @@ def test_rehashed_wrong_result(tmp_path: Path) -> None:
     assert dag.verify_root()[0]
     with pytest.raises(Refusal):
         inspect_archive(root, tmp_path)
+
+
+def test_read_only_entry_point(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    import sys
+
+    from devharness.custody.trust import init_trust_store
+
+    source = tmp_path / "archive"
+    keys = history(source)
+    init_trust_store(source, keys.keys)
+    before = inventory(source)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "devharness.interfaces.legacy_v2",
+            "archive",
+            str(source),
+            str(tmp_path),
+        ],
+        capture_output=True,
+        check=True,
+    )
+    report = json.loads(result.stdout)
+    assert report["unverified_signatures"] == 0
+    assert report["verified_signatures"] == 2
+    assert report["stale_reviews"] == 1 and report["replayable"] is False
+    assert inventory(source) == before

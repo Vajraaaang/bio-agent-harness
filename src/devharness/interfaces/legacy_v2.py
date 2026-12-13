@@ -21,6 +21,7 @@ def summary(args: list[str]) -> Fields:
         match args:
             case ["archive", path, scratch]:
                 a = inspect_archive(Path(path), Path(scratch))
+                verified = sum(status.startswith("verified") for _, status in a.signatures)
                 result.update(
                     status="historical",
                     events=a.events,
@@ -28,7 +29,8 @@ def summary(args: list[str]) -> Fields:
                     v2_outcomes=[[s, t] for _, s, t in a.outcomes[:100]],
                     v2_aims=[[state, tier] for _, _, state, tier in a.aims[:100]],
                     stale_reviews=len(a.stale),
-                    unverified_signatures=len(a.signatures),
+                    verified_signatures=verified,
+                    unverified_signatures=len(a.signatures) - verified,
                     external_anchor="unverifiable",
                     truncated=max(len(a.outcomes), len(a.aims)) > 100,
                 )

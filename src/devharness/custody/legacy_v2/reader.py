@@ -16,7 +16,7 @@ from devharness.custody.v3.codec import Refusal, require
 
 from .history import KeyHistory, approvals, artifacts, nodes, reconcile
 from .snapshot import DB as DB
-from .snapshot import WAL, Member, check_policy, scan, verify_wal
+from .snapshot import WAL, Member, check_policy, scan, stamp, verify_wal
 
 type Identity = tuple[str, str, str | None]
 
@@ -38,6 +38,10 @@ class Archive:
     members: tuple[Member, ...]
     paths: tuple[str, ...]
     public_keys: tuple[str, ...]
+
+    def unchanged(self, source: Path) -> bool:
+        """Small final writer check after the full content verification outside SQLite."""
+        return all(stamp((source / m.name).lstat()) == m.stamp for m in self.members)
 
     def stable(self, source: Path) -> bool:
         return (
