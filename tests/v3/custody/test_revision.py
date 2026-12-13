@@ -18,21 +18,26 @@ from .test_recovery import evidence
 
 
 @pytest.mark.parametrize(
-    "case", ["matching", "wrong", "conflict", "nested", "artifact", "other_role"]
+    "case",
+    ["matching", "revision_two", "cohort", "wrong", "conflict", "nested", "artifact", "other_role"],
 )
 def test_revision(tmp_path: Path, case: str) -> None:
     class Clash(Pipeline):
         def add(self, kind_name: str, **fields: Any) -> str:
+            if case == "revision_two" and kind_name == "Aim":
+                fields["revision"] = 2
             if case == "nested" and kind_name == "Artifact" and fields["id"] == uid(100):
                 target = self.add("Aim", id=uid(7), study_id=uid(3))
                 fields["parents"] = [
                     self.add("Dependency", parent=target, role="ANNOTATION", revision=99)
                 ]
             if case != "nested" and kind_name == "Artifact" and fields.get("producer_publication"):
-                target = ids(self)["Aim"]
+                target = ids(self)["Cohort" if case == "cohort" else "Aim"]
                 edges = [
                     self.add("Dependency", parent=target, role="EVIDENCE", revision=r)
-                    for r in ({"matching": [1], "conflict": [1, 99]}.get(case, [99]))
+                    for r in (
+                        {"matching": [1], "revision_two": [2], "conflict": [1, 99]}.get(case, [99])
+                    )
                 ]
                 if case == "other_role":
                     edges.append(self.add("Dependency", parent=target, role="CLAIM", revision=1))
@@ -51,7 +56,7 @@ def test_revision(tmp_path: Path, case: str) -> None:
     root = tmp_path / "db"
     store = ready(root, p, policy)
     before = store.prefix()
-    if case == "matching":
+    if case in ("matching", "revision_two"):
         store.publish(ACTOR, TOKEN, proposal(p))
         assert Store.open(root, CODEC, policy, retained=before).prefix() == store.prefix()
     else:

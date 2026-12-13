@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO, Self
@@ -23,6 +23,14 @@ from .objects import Hook, Objects, sync_dir
 
 def uninterrupted(point: str) -> None:
     """Default hook has no effects."""
+
+
+@dataclass(slots=True)
+class _Attempted:
+    """Use an operation-specific sentinel until a safe subject digest exists."""
+
+    operation: str
+    subject: str
 
 
 class Store:
@@ -108,71 +116,72 @@ class Store:
                     append(db, entry)
             self.objects.install(source, key, length)
 
-    def _control(self, actor: str, action: str, data: Fields) -> None:
-        subject = sha256(canonical(data)).hexdigest()
-        self.codec.validate("I", actor)
+    def _control(self, actor: str, action: str, payload: Fields | Binding) -> None:
+        with self._record_refusal(actor, action) as attempted:
+            if isinstance(payload, Binding):
+                attempted.subject = digest_key(payload.invocation)
+                data = reduce.binding_data(self.codec, payload)
+            else:
+                data = payload
+            subject = sha256(canonical(data)).hexdigest()
+            attempted.subject = subject
 
-        def current() -> None:
-            self._allow(actor, action, subject)
+            def current() -> None:
+                self._allow(actor, action, subject)
 
-        with self._record_refusal(actor, subject), self._db.write(action, current) as db:
-            current()
-            entry = dict(actor=actor, action=action, data=data, time=self._now())
-            reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0], self.codec)
-            append(db, entry)
+            with self._db.write(action, current) as db:
+                current()
+                entry = dict(actor=actor, action=action, data=data, time=self._now())
+                reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0], self.codec)
+                append(db, entry)
 
     def bind(self, actor: str, binding: Binding) -> None:
         """Persist a trusted staging snapshot independently of the proposed result."""
-        data = reduce.binding_data(self.codec, binding)
-        require(
-            data["DependencyVersions"]["domain_id"] == self.codec.context.privacy_domain_id,
-            "WRONG_DOMAIN",
-        )
-        self._control(actor, "bind", data)
+        self._control(actor, "bind", binding)
 
     def takeover(self, actor: str, expected_epoch: int) -> None:
-        self.codec.validate("Positive", expected_epoch)
         self._control(actor, "takeover", dict(epoch=expected_epoch))
 
     def advance(self, actor: str, entity: str, expected_revision: int) -> None:
-        self.codec.validate("I", entity)
-        self.codec.validate("U", expected_revision)
         self._control(actor, "advance", dict(entity=entity, revision=expected_revision))
 
     def fence(
         self, actor: str, task: str, revision: int, attempt: str, state: str, code: str
     ) -> None:
-        self.codec.validate("I", task)
-        self.codec.validate("I", attempt)
-        self.codec.validate("Positive", revision)
-        self.codec.validate("RefusalCode", code)
         self._control(
             actor,
             "fence",
             dict(task=task, revision=revision, attempt=attempt, state=state, code=code),
         )
 
-    def _refusal(self, actor: str, key: str, code: str) -> None:
+    def _refusal(self, actor: str, attempted: _Attempted, code: str) -> None:
         with self._db.write("refuse") as db:
             entry = dict(
-                actor=actor, action="refuse", data=dict(subject=key, code=code), time=self._now()
+                actor=actor,
+                action="refuse",
+                data=dict(operation=attempted.operation, subject=attempted.subject, code=code),
+                time=self._now(),
             )
             reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0], self.codec)
             append(db, entry)
 
     @contextmanager
-    def _record_refusal(self, actor: str, key: str) -> Iterator[None]:
+    def _record_refusal(self, actor: str, operation: str) -> Iterator[_Attempted]:
+        # A malformed actor cannot create an attributed record. After this
+        # boundary any refused request rolls back before the sole audit write.
         self.codec.validate("I", actor)
-        digest_key(key)
+        fallback = sha256(b"devharness.invalid-subject/1\0" + operation.encode()).hexdigest()
+        attempted = _Attempted(operation, fallback)
         with self.objects.pin():
             try:
-                yield
+                yield attempted
             except Refusal as exc:
-                self._refusal(actor, key, str(exc))
+                self._refusal(actor, attempted, str(exc))
                 raise
 
     def publish(self, actor: str, token: bytes, request: Proposal) -> str:
-        with self._record_refusal(actor, request.commit):
+        with self._record_refusal(actor, "publish") as attempted:
+            attempted.subject = digest_key(request.commit)
             self._allow(actor, "publish", request.commit)
             self._commit(actor, token, request)
         self.project()
@@ -242,10 +251,11 @@ class Store:
 
     def anchor(self, actor: str, receipt: bytes, public_key: bytes, event_id: str) -> None:
         """Verify an externally issued confirmation. Never initiate a witness request."""
-        signed = self.codec.decode(receipt)
-        key = self.codec.decode(public_key)
-        with self._record_refusal(actor, signed.digest), self._db.connect() as db:
+        with self._record_refusal(actor, "anchor") as attempted, self._db.connect() as db:
+            signed = self.codec.decode(receipt)
+            attempted.subject = signed.digest
             self._allow(actor, "anchor", signed.digest)
+            key = self.codec.decode(public_key)
             require(signed.name == "WitnessReceipt", "WRONG_DOMAIN")
             self.codec.verify_signature(signed, key)
             row = db.execute(
@@ -260,10 +270,11 @@ class Store:
         self, actor: str, exposure: bytes, records: tuple[bytes, ...], event_id: str
     ) -> None:
         """Retain an exposure fact. This operation can never grant access or release bytes."""
-        item = self.codec.decode(exposure)
-        require(item.name == "Exposure", "WRONG_DOMAIN")
-        with self._record_refusal(actor, item.digest):
+        with self._record_refusal(actor, "observe") as attempted:
+            item = self.codec.decode(exposure)
+            attempted.subject = item.digest
             self._allow(actor, "exposure", item.digest)
+            require(item.name == "Exposure", "WRONG_DOMAIN")
             self._record(actor, "exposure", event_id, item, item.payload["id"], records)
         self.project()
 

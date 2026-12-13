@@ -149,10 +149,22 @@ class Fork(Pipeline):
         overrides: dict[str, Any] = {}
         if case == "historical":
             overrides["intended_purpose"] = "historical"
-        if case == "principal":
+        if case in ("principal", "substituted_principal"):
             overrides["principal"] = self.add(
                 "Principal", id=uid(999), role="agent", domain_id=uid(2)
             )
+        if case == "substituted_principal":
+            fields["principal"] = overrides["principal"]
+        if case == "changed_approval":
+            from ..contracts.make_vectors import Corpus
+
+            signer = Corpus()
+            changed = self.body(self.approvals[0]).copy()
+            del changed["public_key_id"], changed["signature"]
+            changed["nonce"] = uid(664)
+            approval = signer.sign("author", "Approval", changed)
+            self.wires.update({v["digest"]: v["envelope"] for v in signer.records.values()})
+            fields["approvals"] = sorted([approval, self.approvals[1]])
         if case == "budget":
             fields["witness"] = self.add("Genesis", kind="budget")
         if case == "vector":
@@ -306,6 +318,8 @@ class Fork(Pipeline):
         "wrong_output",
         "omitted_suffix",
         "historical",
+        "substituted_principal",
+        "changed_approval",
         "principal",
         "budget",
         "vector",

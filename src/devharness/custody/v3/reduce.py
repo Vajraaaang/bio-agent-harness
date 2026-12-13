@@ -124,7 +124,7 @@ SHAPES = {
         "state": "TaskState",
         "code": "RefusalCode",
     },
-    "refuse": {"subject": "D", "code": "RefusalCode"},
+    "refuse": {"operation": "S", "subject": "D", "code": "RefusalCode"},
     "bind": {
         "Task": "Task",
         "Attempt": "Attempt",
@@ -208,9 +208,13 @@ def control(db: DB, entry: Fields, pos: int, codec: Codec) -> None:
             (*identity, data["state"], data["code"], entry["actor"], pos),
         )
     elif op == "refuse":
+        require(
+            data["operation"]
+            in ("bind", "advance", "takeover", "fence", "publish", "anchor", "observe")
+        )
         db.execute(
-            "INSERT INTO refusals VALUES(?,?,?,?)",
-            (pos, entry["actor"], data["subject"], data["code"]),
+            "INSERT INTO refusals VALUES(?,?,?,?,?)",
+            (pos, entry["actor"], data["operation"], data["subject"], data["code"]),
         )
     else:
         raise Refusal("UNKNOWN_VERSION")
@@ -360,13 +364,13 @@ def _checkpoint(db: DB, p: Publication, initial: Prefix) -> None:
     if p.cut_sequence is not None:
         if p.cut_authority is None:
             raise Refusal("INPUT_MISMATCH")
-        plan, principal, witness = p.cut_authority
+        plan, principal, witness, authorization = p.cut_authority
         _witness(db, initial, witness, sequence)
         require(
             db.execute(
                 """SELECT 1 FROM branch_uses
-            WHERE branch=? AND plan=? AND principal=? AND seq<=?""",
-                (p.cut["source_branch_id"], plan, principal, sequence),
+            WHERE branch=? AND plan=? AND principal=? AND authorization=? AND seq<=?""",
+                (p.cut["source_branch_id"], plan, principal, authorization, sequence),
             ).fetchone(),
             "INPUT_MISMATCH",
         )
@@ -537,8 +541,8 @@ def publish(
     )
     event(db, c["event"], p.event)
     db.execute(
-        "INSERT OR IGNORE INTO branch_uses VALUES(?,?,?,?)",
-        (p.branch["id"], p.inv["plan"], p.principal, p.event["domain_sequence"]),
+        "INSERT OR IGNORE INTO branch_uses VALUES(?,?,?,?,?)",
+        (p.branch["id"], p.inv["plan"], p.principal, p.authorization, p.event["domain_sequence"]),
     )
     if p.cut_sequence is None:
         db.executemany(

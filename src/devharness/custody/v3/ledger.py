@@ -90,8 +90,8 @@ TABLES = {
     "exposures": "seq INTEGER PRIMARY KEY, id TEXT UNIQUE, digest TEXT UNIQUE, root TEXT UNIQUE",
     "branches": """branch TEXT PRIMARY KEY, study TEXT, parent TEXT, digest TEXT UNIQUE,
         admission TEXT, root_checkpoint TEXT, seq INTEGER""",
-    "branch_uses": """branch TEXT, plan TEXT, principal TEXT, seq INTEGER,
-        PRIMARY KEY(branch,plan,principal)""",
+    "branch_uses": """branch TEXT, plan TEXT, principal TEXT, authorization TEXT, seq INTEGER,
+        PRIMARY KEY(branch,plan,principal,authorization)""",
     "branch_nodes": "branch TEXT, node TEXT, PRIMARY KEY(branch,node)",
     "node_inputs": "node TEXT, artifact TEXT, PRIMARY KEY(node,artifact)",
     "admissions": """study TEXT, artifact TEXT, admission TEXT, seq INTEGER,
@@ -99,7 +99,7 @@ TABLES = {
     "refs": "digest TEXT PRIMARY KEY, length INTEGER",
     "identities": """kind TEXT, id TEXT, revision INTEGER, digest TEXT,
         PRIMARY KEY(kind,id,revision)""",
-    "refusals": "position INTEGER PRIMARY KEY, actor TEXT, subject TEXT, code TEXT",
+    "refusals": "position INTEGER PRIMARY KEY, actor TEXT, operation TEXT, subject TEXT, code TEXT",
 }
 SOURCES = {
     "metadata": """singleton INTEGER PRIMARY KEY CHECK(singleton=1), context BLOB, location TEXT,

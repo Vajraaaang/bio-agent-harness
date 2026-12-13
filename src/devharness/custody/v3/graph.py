@@ -330,7 +330,7 @@ class Publication:
         evaluation = g.records[cut["eligibility_evaluation"]]
         body = evaluation.payload
         self.cut_sequence: int | None = None
-        self.cut_authority: tuple[str, str, str] | None = None
+        self.cut_authority: tuple[str, str, str, str] | None = None
         self.sources: set[str] = set()
         self.producers: dict[str, str] = {}
         if evaluation.name == "RootAdmission":
@@ -358,7 +358,12 @@ class Publication:
             decision = g.body(key, "EligibilityDecision")
             require(decision["evaluated_at_sequence"] > 0, "PREFIX_DIVERGENCE")
             auth, plan, _ = self._authorization(request, decision, versions)
-            authority = (plan, request["principal"], auth["witness"])
+            authority = (
+                plan,
+                request["principal"],
+                auth["witness"],
+                request["authorization_context"],
+            )
             require(self.cut_authority in (None, authority), "INPUT_MISMATCH")
             self.cut_authority = authority
             self.sources.add(request["target_branch"])
@@ -477,6 +482,7 @@ class Publication:
             decision["evaluated_at_sequence"],
             proof["event_prefix"],
         )
+        self.authorization = request["authorization_context"]
         self.principal = auth["principal"]
         self.approved_prefix = auth["witness"]
 
