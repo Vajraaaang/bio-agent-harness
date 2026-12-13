@@ -225,6 +225,8 @@ def _apply(db: DB, entry: Fields, codec: Codec, objects: Objects, initial: Prefi
             prior=lambda k: lookup(db, k),
         )
         checked = Publication(graph, data["commit"], data["append"])
+        require(not reduce.replay(db, checked), "KEY_CONFLICT")
+        reduce.check_scope(db, checked)
         request = proofs.Evaluation.for_commit(checked, entry["actor"], entry["time"])
         require(type(data["proofs"]) is str, "INVALID_SCHEMA")
         verified = proofs.verify(checked, request, data["proofs"].encode())

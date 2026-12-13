@@ -234,6 +234,9 @@ def test_distinct_commands_cannot_win_twice(tmp_path: Path, signed: Pipeline) ->
     store.publish(ACTOR, TOKEN, proposal(signed))
     other = deepcopy(signed)
     rewrite(other, "Command", "idempotency_key", uid(999))
+    with pytest.raises(Refusal, match="STALE_REVISION"):
+        store.publish(ACTOR, TOKEN, proposal(other))
+    rewrite(other, "Command", "expected_revision", 2)
     with pytest.raises(Refusal, match="ALREADY_PUBLISHED"):
         store.publish(ACTOR, TOKEN, proposal(other))
     assert store.prefix().sequence == 1

@@ -268,3 +268,99 @@ def test_exposure_ordinal_is_not_event_sequence(tmp_path: Path, at_event: int) -
     else:
         s.publish(ACTOR, b"\x02" * 32, proposal(p))
         assert Store.open(root, CODEC, policy, retained=prior).prefix().sequence == 4
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected"),
+    [
+        ("fence", "SCOPE_FENCED"),
+        ("inputs", "INPUT_UNAVAILABLE"),
+        ("verified", "VERIFICATION_REQUIRED"),
+        ("lease", "STALE_LEASE"),
+    ],
+)
+def test_mixed_guard_order(tmp_path: Path, failure: str, expected: str) -> None:
+    class MissingLast(Double):
+        def proofs(self, request: Evaluation) -> bytes | None:
+            return supply(request, "absent")
+
+    policy = MissingLast(denied="" if failure == "fence" else failure)
+    p = build()
+
+    def hook(point: str) -> None:
+        if point == "verified" and failure == "fence":
+            s.fence(ACTOR, uid(70), 1, uid(60), "CANCEL_REQUESTED", "SCOPE_FENCED")
+
+    s = ready(tmp_path / "authority", p, policy, hook)
+    prior = s.prefix()
+    token = b"!" * 32 if failure == "lease" else TOKEN
+    with pytest.raises(Refusal, match=expected):
+        s.publish(ACTOR, token, proposal(p))
+    recovered = Store.open(s.database.parent, CODEC, policy, retained=prior)
+    with sqlite3.connect(recovered.database) as db:
+        assert db.execute("select code from refusals").fetchall() == [(expected,)]
+        assert not db.execute("select * from winners").fetchall()
+
+
+def test_future_exposure_is_not_observed(tmp_path: Path) -> None:
+    p = build()
+    policy = Double()
+    s = ready(tmp_path / "authority", p, policy)
+    prior = s.prefix()
+    recipient = p.add("Recipient", principal_id=ACTOR, domain_id=uid(2))
+    item = p.add(
+        "Exposure",
+        id=uid(450),
+        domain_id=uid(2),
+        sequence=1,
+        recipient=recipient,
+        partition_ids=[uid(500)],
+        status="potential",
+        disclosure_kind="diagnostic",
+        created_at="2099-01-01T00:00:00.000000Z",
+    )
+    with pytest.raises(Refusal, match="INVALID_RESULT"):
+        s.observe(ACTOR, json.dumps(p.wires[item]).encode(), proposal(p).records, uid(451))
+    assert (
+        Store.open(s.database.parent, CODEC, policy, retained=prior).prefix().exposure
+        == prior.exposure
+    )
+
+
+def test_admission_source_postdates_checkpoint(tmp_path: Path) -> None:
+    policy = Double()
+    s = Store.create(tmp_path / "authority", CODEC, policy)
+    seed = build()
+    record_exposure(seed, s)
+    cut = s.prefix()
+    policy.now = "2030-01-01T00:00:30.000000Z"
+
+    class Delayed(Pipeline):
+        def add(self, kind_name: str, **fields: Any) -> str:
+            if kind_name == "RootAdmission":
+                source = self.add(
+                    "SourceRecord", actor_id=uid(98), recorded_at="2030-01-01T00:00:01.000000Z"
+                )
+                fields["evidence"] = [self.add("Evidence", verified_by=uid(99), source=source)]
+            if kind_name in ("Checkpoint", "EligibilityProof"):
+                fields["event_prefix"] = cut.event
+            if kind_name == "EligibilityDecision":
+                fields["evaluated_at_sequence"] = 1
+            if kind_name == "Event":
+                fields.update(domain_sequence=2, previous_event_sha256=cut.event)
+            if kind_name == "WitnessAppend":
+                fields["exposure_registry_digest"] = cut.exposure
+            return super().add(kind_name, **fields)
+
+    p = Delayed(STEPS)
+    with sqlite3.connect(s.database) as db:
+        p.wires.update(
+            {k: json.loads(raw) for k, raw in db.execute("select digest,raw from envelopes")}
+        )
+    p.sign()
+    inv = p.resolve(0)
+    p.publish(inv, 0)
+    p.anchor_fixture(inv)
+    check_graph(p.wires, p.raw)
+    stage(s, p, policy)
+    reject(s, p, policy, TOKEN, "PREFIX_DIVERGENCE")

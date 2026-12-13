@@ -198,18 +198,26 @@ class Store:
                 lambda k: history.lookup(reader, k),
             )
         checked = Publication(graph, request.commit, request.append)
-        require(type(token) is bytes and len(token) == 32, "STALE_LEASE")
         # Also complete a rename interrupted before its original directory sync.
         sync_dir(self.objects.path)
         request_time = self._now()
         evaluation = proofs.Evaluation.for_commit(checked, actor, request_time)
         require(checked.command["principal_id"] == actor, "FORBIDDEN")
         with self._db.connect() as reader:
+            reader.execute("BEGIN")
             duplicate = reduce.replay(reader, checked)
+            if not duplicate:
+                reduce.check_scope(reader, checked)
         verified = None
+        failure = None
         if not duplicate:
-            require(isinstance(self.authority, proofs.ProofPort), "SCOPE_FENCED")
-            verified = proofs.verify(checked, evaluation, self.authority.proofs(evaluation))
+            try:
+                require(isinstance(self.authority, proofs.ProofPort), "SCOPE_FENCED")
+                verified = proofs.verify(checked, evaluation, self.authority.proofs(evaluation))
+            except Refusal as exc:
+                # Verification is expensive. Defer its refusal until after the
+                # serialized replay, revision and earlier guard comparisons.
+                failure = exc
         self._db.hook("verified")
         retry = False
 
@@ -234,6 +242,9 @@ class Store:
                 reduce.guards(db, checked, actor, self._now(), self.authority, token, retry=True)
                 return
             if verified is None:
+                reduce.guards(
+                    db, checked, actor, self._now(), self.authority, token, proof_failure=failure
+                )
                 raise Refusal("UNKNOWN_HISTORY")
             current = prefix(db, self._db.initial)
             entry = dict(

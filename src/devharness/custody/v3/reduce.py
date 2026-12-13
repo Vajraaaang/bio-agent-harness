@@ -238,19 +238,18 @@ def replay(db: DB, p: Publication) -> bool:
     return True
 
 
-def _scope(db: DB, p: Publication) -> Fields:
+def check_scope(db: DB, p: Publication) -> Fields:
     t = p.task
     snapshot = one(db, "SELECT * FROM tasks WHERE task=? AND revision=?", t["id"], t["revision"])
     b: Fields = json.loads(snapshot["binding"])
-    require(snapshot["state"] != "SUCCEEDED", "ALREADY_PUBLISHED")
     revision = db.execute(
         "SELECT revision FROM scopes WHERE scope=?", (p.command["scope_id"],)
     ).fetchone()
-    require(
-        p.command["expected_revision"] == b["revision"]
-        and (not revision or revision[0] == b["revision"]),
-        "STALE_REVISION",
-    )
+    expected = p.command["expected_revision"]
+    require(expected == (revision[0] if revision else b["revision"]), "STALE_REVISION")
+    require(expected < SAFE, "INVALID_SCHEMA")
+    require(snapshot["state"] != "SUCCEEDED", "ALREADY_PUBLISHED")
+    require(expected == b["revision"], "STALE_REVISION")
     require(
         snapshot["state"] == "STAGING"
         and not db.execute(
@@ -258,11 +257,10 @@ def _scope(db: DB, p: Publication) -> Fields:
         ).fetchone(),
         "SCOPE_FENCED",
     )
-    require(snapshot["attempt"] == t["attempt_id"], "STALE_LEASE")
     require(
-        b["Task"] == t | {"publication_id": None, "state": "STAGING"}
-        and snapshot["workflow"] == t["workflow"]
-        and snapshot["step"] == t["step_id"],
+        snapshot["attempt"] == b["Attempt"]["id"]
+        and snapshot["workflow"] == b["Task"]["workflow"]
+        and snapshot["step"] == b["Task"]["step_id"],
         "INVALID_RESULT",
     )
     return b
@@ -271,6 +269,8 @@ def _scope(db: DB, p: Publication) -> Fields:
 def _attempt(db: DB, p: Publication, b: Fields, now: str, token: bytes | None) -> None:
     a = p.attempt
     lease = b["Lease"]
+    require(b["Attempt"]["id"] == p.task["attempt_id"], "STALE_LEASE")
+    require(b["Task"] == p.task | {"publication_id": None, "state": "STAGING"}, "INVALID_RESULT")
     require(
         b["Attempt"] == a | {"ended_at": None, "resource_usage": None, "outcome": None}
         and a["coordinator_epoch"] == one(db, "SELECT epoch FROM coordinator")[0] == lease["epoch"]
@@ -298,16 +298,24 @@ def guards(
     token: bytes | None,
     *,
     retry: bool = False,
+    proof_failure: Refusal | None = None,
 ) -> None:
     def check(name: str, code: str) -> None:
+        if proof_failure and str(proof_failure) == code:
+            raise proof_failure
         if authority is not None:
             require(authority.authorize(actor, name, p.key) is True, code)
 
     require(actor == p.command["principal_id"], "FORBIDDEN")
 
+    snapshot = None if retry else check_scope(db, p)
     check("current", "SCOPE_FENCED")
-    if not retry:
-        _attempt(db, p, _scope(db, p), now, token)
+    if authority is not None:
+        require(type(token) is bytes and len(token) == 32, "STALE_LEASE")
+    if snapshot is not None:
+        if proof_failure and str(proof_failure) == "STALE_LEASE":
+            raise proof_failure
+        _attempt(db, p, snapshot, now, token)
     check("inputs", "INPUT_UNAVAILABLE")
     check("authorized", "AUTHORIZATION_REQUIRED")
     for a in p.approvals:
@@ -342,6 +350,8 @@ def guards(
     check("access", "ACCESS_FENCED")
     check("verified", "VERIFICATION_REQUIRED")
     p.graph.recheck()
+    if proof_failure:
+        raise proof_failure
 
 
 def _witness(db: DB, initial: Prefix, digest: str, seq: int) -> None:
