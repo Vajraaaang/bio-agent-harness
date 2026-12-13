@@ -27,6 +27,7 @@ from .ledger import (
     one,
     prefix,
     schema,
+    stamp_event,
 )
 from .objects import Objects
 
@@ -108,7 +109,8 @@ def anchor_evidence(
     )
     pub = Publication(prior, commit, request)
     require(pub.commit["publication"] == pending["publication"], "PREFIX_DIVERGENCE")
-    require(pub.event["created_at"] <= entry["time"], "ANCHOR_REQUIRED")
+    published = one(db, "SELECT journaled FROM events WHERE digest=?", pub.commit["event"])[0]
+    require(pub.event["created_at"] <= published <= entry["time"], "ANCHOR_REQUIRED")
     evaluation = proofs.AnchorEvaluation(
         commit,
         request,
@@ -241,6 +243,7 @@ def _apply(db: DB, entry: Fields, codec: Codec, objects: Objects, initial: Prefi
             entry,
             current,
         )
+    stamp_event(db, entry, data["journaled_at"])
     append(db, entry)
 
 

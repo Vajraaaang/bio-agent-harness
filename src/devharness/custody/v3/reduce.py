@@ -135,9 +135,9 @@ SHAPES = {
         "input_manifest": "D?",
         "vector": "D",
     },
-    "publish": {"commit": "D", "append": "D", "proofs": "S"},
-    "anchor": {"event": "D", "event_id": "I", "subject": "D", "proofs": "S"},
-    "exposure": {"event": "D", "event_id": "I", "subject": "D", "root": "D"},
+    "publish": {"journaled_at": "T", "commit": "D", "append": "D", "proofs": "S"},
+    "anchor": {"journaled_at": "T", "event": "D", "event_id": "I", "subject": "D", "proofs": "S"},
+    "exposure": {"journaled_at": "T", "event": "D", "event_id": "I", "subject": "D", "root": "D"},
 }
 
 
@@ -365,6 +365,13 @@ def _witness(db: DB, initial: Prefix, digest: str, seq: int) -> None:
 def _references_at(
     db: DB, p: Publication, seq: int, exposures: set[str], sources: set[str]
 ) -> None:
+    # The named cut itself had to be available by execution. Ignore newer
+    # events outside it. Stored event times alone cannot establish availability.
+    deadline = p.attempt["started_at"]
+    if seq:
+        event_row = one(db, "SELECT recorded,journaled FROM events WHERE seq=?", seq)
+        require(event_row["recorded"] <= event_row["journaled"] <= deadline, "PREFIX_DIVERGENCE")
+        deadline = event_row["recorded"]
     # Domain event numbers and exposure ordinals advance independently.
     for key in exposures:
         require(
@@ -376,11 +383,6 @@ def _references_at(
             "PREFIX_DIVERGENCE",
         )
     if sources:
-        deadline = (
-            one(db, "SELECT recorded FROM events WHERE seq=?", seq)[0]
-            if seq
-            else p.attempt["started_at"]
-        )
         for key in sources:
             source = p.graph.body(key, "SourceRecord")
             require(source["recorded_at"] <= deadline, "PREFIX_DIVERGENCE")
@@ -543,12 +545,13 @@ def persist(db: DB, g: Graph) -> None:
 
 def event(db: DB, key: str, fields: Fields) -> None:
     db.execute(
-        "INSERT INTO events VALUES(?,?,?,?,?)",
+        "INSERT INTO events VALUES(?,?,?,?,?,?)",
         (
             fields["domain_sequence"],
             fields["event_id"],
             key,
             fields["previous_event_sha256"],
+            fields["created_at"],
             fields["created_at"],
         ),
     )
@@ -566,6 +569,10 @@ def publish(
 ) -> None:
     """Called only after BEGIN IMMEDIATE, or against an isolated replay database."""
     guards(db, p, entry["actor"], entry["time"], authority, token)
+    if authority is None:
+        final_time = entry["data"]["journaled_at"]
+        require(final_time < p.attempt["lease_expires_at"], "STALE_LEASE")
+        require(all(final_time < a["expires_at"] for a in p.approvals), "EXPIRED")
     _chain(db, p, current, initial)
     persist(db, p.graph)
     db.executemany("INSERT INTO guard_proofs VALUES(?,?,?,?,?,?)", proofs.rows)

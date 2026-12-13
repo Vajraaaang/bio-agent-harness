@@ -13,7 +13,7 @@ from typing import Protocol
 from devharness.custody.fs import FILE_FLAGS, canonical_workspace_path, verify_owner
 from devharness.custody.ledger import require_patched_sqlite
 
-from .codec import SAFE, Codec, Fields, Refusal, canonical, require
+from .codec import SAFE, Codec, Fields, Refusal, canonical, require, timestamp
 from .objects import Hook, sync_dir
 from .proofs import ProofPort
 
@@ -74,7 +74,7 @@ TABLES = {
     "scopes": "scope TEXT PRIMARY KEY, revision INTEGER",
     "recordings": """id TEXT PRIMARY KEY, actor TEXT, action TEXT, subject TEXT UNIQUE""",
     "events": """seq INTEGER PRIMARY KEY, id TEXT UNIQUE, digest TEXT UNIQUE,
-        previous TEXT, recorded TEXT""",
+        previous TEXT, recorded TEXT, journaled TEXT NOT NULL""",
     "winners": """task TEXT, revision INTEGER, id TEXT UNIQUE, publication TEXT UNIQUE,
         node TEXT UNIQUE, previous TEXT, seq INTEGER UNIQUE, status TEXT,
         PRIMARY KEY(task,revision)""",
@@ -172,6 +172,17 @@ def prefix(db: DB, initial: Prefix) -> Prefix:
 
 def journal_digest(previous: str, raw: bytes) -> str:
     return sha256(b"devharness.storage.entry/1\0" + bytes.fromhex(previous) + raw).hexdigest()
+
+
+def stamp_event(db: DB, entry: Fields, instant: str) -> None:
+    """Sample the trusted writer clock after final checks, separately from wire time."""
+    seq, recorded = one(db, "SELECT seq,recorded FROM events ORDER BY seq DESC LIMIT 1")
+    require(recorded <= entry["time"] <= timestamp(instant), "PREFIX_DIVERGENCE")
+    if seq > 1:
+        previous = one(db, "SELECT journaled FROM events WHERE seq=?", seq - 1)[0]
+        require(previous <= instant, "PREFIX_DIVERGENCE")
+    db.execute("UPDATE events SET journaled=? WHERE seq=?", (instant, seq))
+    entry["data"]["journaled_at"] = instant
 
 
 def append(db: DB, entry: Fields) -> None:

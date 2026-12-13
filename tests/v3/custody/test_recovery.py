@@ -352,7 +352,12 @@ def contradictory_history(store: Store, p: Pipeline, policy: Double, code: str) 
             actor=ACTOR,
             action="publish",
             time=policy.now,
-            data=dict(commit=message.commit, append=message.append, proofs=proofs.decode()),
+            data=dict(
+                commit=message.commit,
+                append=message.append,
+                proofs=proofs.decode(),
+                journaled_at=policy.now,
+            ),
         )
     )
     head = sha256(b"devharness.storage.entry/1\0" + bytes.fromhex(prior.journal) + body).hexdigest()

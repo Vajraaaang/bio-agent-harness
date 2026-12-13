@@ -16,7 +16,7 @@ from . import history, proofs, reduce
 from .codec import Codec, Fields, Record, Refusal, canonical, digest_key, require, timestamp
 from .graph import Graph, Publication
 from .graph import Proposal as Proposal
-from .ledger import DB, Authority, Database, Prefix, append, one, prefix
+from .ledger import DB, Authority, Database, Prefix, append, one, prefix, stamp_event
 from .ledger import Binding as Binding
 from .objects import Hook, Objects, sync_dir
 
@@ -228,10 +228,13 @@ class Store:
             # The SQL state was already advanced by this transaction. Repeat
             # all external guard and key decisions while still holding the lock.
             reduce.guards(db, checked, actor, self._now(), self.authority, token, retry=True)
-            if not retry:
-                require(self._now() < checked.attempt["lease_expires_at"], "STALE_LEASE")
+            final_time = self._now()
             for approval in checked.approvals:
-                require(self._now() < approval["expires_at"], "EXPIRED")
+                require(final_time < approval["expires_at"], "EXPIRED")
+            if not retry:
+                require(final_time < checked.attempt["lease_expires_at"], "STALE_LEASE")
+                stamp_event(db, entry, final_time)
+                append(db, entry)
 
         with self._db.write("publish", final_check) as db:
             self._allow(actor, "publish", checked.key)
@@ -258,7 +261,6 @@ class Store:
             reduce.publish(
                 db, checked, current, self._db.initial, entry, verified, self.authority, token
             )
-            append(db, entry)
 
     def anchor(self, actor: str, receipt: bytes, public_key: bytes, event_id: str) -> None:
         """Verify an externally issued confirmation. Never initiate a witness request."""
@@ -365,15 +367,18 @@ class Store:
         def final_check() -> None:
             current()
             graph.recheck()
+            if not repeated:
+                stamp_event(writer, entry, self._now())
+                append(writer, entry)
 
         with self._db.write(action, final_check) as writer:
             current()
-            if replay(writer):
+            repeated = replay(writer)
+            if repeated:
                 return
             require(before == prefix(writer, self._db.initial), "STALE_REVISION")
             graph.recheck()
             history.transition(writer, graph, entry, before, verified)
-            append(writer, entry)
 
     def collect(self, retained: Prefix) -> int:
         """Forget only expired unpublished content after a verified full replay."""
