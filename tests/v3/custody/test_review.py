@@ -12,8 +12,7 @@ from devharness.custody.v3.codec import Refusal
 from devharness.custody.v3.store import Store
 
 from ..contracts.make_vectors import uid
-from ..contracts.pipeline import Pipeline
-from .fixtures import ACTOR, CODEC, TOKEN, Double, build, ids, proposal, ready, rewrite
+from .fixtures import ACTOR, CODEC, TOKEN, Double, Pipeline, build, ids, proposal, ready, rewrite
 from .test_recovery import evidence
 
 

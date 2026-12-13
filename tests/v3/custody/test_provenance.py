@@ -14,8 +14,8 @@ from devharness.custody.v3.store import Store
 
 from ..contracts.codec import canonical
 from ..contracts.make_vectors import uid
-from ..contracts.pipeline import Pipeline, check_graph
-from .fixtures import ACTOR, CODEC, STEPS, TOKEN, Double, binding, proposal, ready
+from ..contracts.pipeline import check_graph
+from .fixtures import ACTOR, CODEC, STEPS, TOKEN, Double, Pipeline, binding, proposal, ready
 from .test_recovery import contradictory_history
 
 
@@ -130,6 +130,14 @@ def corrupt(db: sqlite3.Connection, case: str, missing: bool) -> None:
         data["expiry"] = ""
         db.execute("UPDATE holds SET expiry=''")
         table = "holds"
+    elif case in ("short_hold", "missing_attempt"):
+        assert data["attempt_id"] == uid(60)
+        if case == "short_hold":
+            data["expiry"] = entry["time"]
+            db.execute("UPDATE holds SET expiry=?", (entry["time"],))
+        else:
+            data["attempt_id"] = uid(999)
+        table = "holds"
     elif case == "epoch":
         data["epoch"] = True
         table = "coordinator"
@@ -174,6 +182,8 @@ def corrupt(db: sqlite3.Connection, case: str, missing: bool) -> None:
     "case",
     [
         "hold",
+        "short_hold",
+        "missing_attempt",
         "epoch",
         "advance",
         "fence",
@@ -193,10 +203,15 @@ def test_control_replay(tmp_path: Path, route: str, missing: bool, case: str) ->
     store = Store.create(root, CODEC, policy)
     before = store.prefix()
     digest = sha256(b"held").hexdigest()
-    store.stage(BytesIO(b"held"), digest, 4, retain_until="2031-01-01T00:00:00.000000Z")
+    if case in ("short_hold", "missing_attempt"):
+        store.bind(ACTOR, binding(build()))
+        before = store.prefix()
+        store.stage(BytesIO(b"held"), digest, 4, retain_until=policy.now, attempt_id=uid(60))
+    else:
+        store.stage(BytesIO(b"held"), digest, 4, retain_until="2031-01-01T00:00:00.000000Z")
     if case == "epoch":
         store.takeover(ACTOR, 1)
-    elif case != "hold":
+    elif case not in ("hold", "short_hold", "missing_attempt"):
         store.bind(ACTOR, binding(build()))
         if case == "advance":
             store.advance(ACTOR, uid(8), 1)

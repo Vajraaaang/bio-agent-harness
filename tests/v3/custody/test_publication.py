@@ -7,8 +7,7 @@ import pytest
 from devharness.custody.v3.codec import Refusal
 
 from ..contracts.make_vectors import uid
-from ..contracts.pipeline import Pipeline
-from .fixtures import ACTOR, TOKEN, Double, build, ids, proposal, ready, rewrite
+from .fixtures import ACTOR, TOKEN, Double, Pipeline, build, ids, proposal, ready, rewrite
 
 
 @pytest.fixture(scope="module")

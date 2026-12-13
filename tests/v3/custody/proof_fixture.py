@@ -50,7 +50,7 @@ def supply(request: Evaluation, fault: str = "", *, source: str | None = None) -
                 guard=guard,
                 decision=True,
                 verified_by=uid(99),
-                source="a6d08c83729b18317fb089f99861ff9556ee28b00fac5e4abd3a5ee696634c76",
+                source="98a2b95aabc2734bb1c9ddfc512f84c48b63cb8b338befd72c3db38fbe633720",
             )
             if source and guard in ("verified", "anchor") and machine == "Publication":
                 statement["source"] = source

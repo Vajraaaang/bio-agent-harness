@@ -13,8 +13,7 @@ from devharness.custody.v3.codec import Refusal
 from devharness.custody.v3.store import Store
 
 from ..contracts.make_vectors import Corpus, uid
-from ..contracts.pipeline import Pipeline
-from .fixtures import ACTOR, CODEC, TOKEN, Double, build, ids, proposal, ready
+from .fixtures import ACTOR, CODEC, TOKEN, Double, Pipeline, build, ids, proposal, ready
 
 
 def evidence(request: str, policy: Double) -> tuple[bytes, bytes]:
@@ -116,6 +115,17 @@ def test_reclaim(tmp_path: Path, signed: Pipeline) -> None:
             attempt_id=uid(60) if not i else None,
         )
         if not i:
+            with sqlite3.connect(store.database) as db:
+                raw = db.execute(
+                    "SELECT body FROM history ORDER BY position DESC LIMIT 1"
+                ).fetchone()[0]
+                assert json.loads(raw)["data"] == dict(
+                    key=sha256(b"orphan").hexdigest(),
+                    attempt_id=uid(60),
+                    retain_until=expiry,
+                    expiry="2030-01-01T00:01:30.000000Z",
+                )
+            store = Store.open(store.database.parent, CODEC, policy, retained=store.prefix())
             assert store.collect(store.prefix()) == 0
     policy.now = "2030-01-01T00:01:31.000000Z"
     assert store.collect(store.prefix()) == 0

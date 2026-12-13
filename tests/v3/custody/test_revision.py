@@ -11,8 +11,20 @@ from devharness.custody.v3.codec import Refusal
 from devharness.custody.v3.store import Store
 
 from ..contracts.make_vectors import uid
-from ..contracts.pipeline import Pipeline, check_graph
-from .fixtures import ACTOR, CODEC, STEPS, TOKEN, Double, binding, build, ids, proposal, ready
+from ..contracts.pipeline import check_graph
+from .fixtures import (
+    ACTOR,
+    CODEC,
+    STEPS,
+    TOKEN,
+    Double,
+    Pipeline,
+    binding,
+    build,
+    ids,
+    proposal,
+    ready,
+)
 from .test_lineage import reject
 from .test_recovery import evidence
 

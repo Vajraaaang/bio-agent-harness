@@ -6,13 +6,15 @@ from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 from devharness.custody.v3.codec import Codec
 from devharness.custody.v3.proofs import AnchorEvaluation, Evaluation
 from devharness.custody.v3.store import Binding, Proposal, Store
 
 from ..contracts.make_vectors import uid
-from ..contracts.pipeline import Pipeline, check_commit, check_graph
+from ..contracts.pipeline import Pipeline as ContractPipeline
+from ..contracts.pipeline import check_commit, check_graph
 from ..contracts.schema import STAMP, Record
 from .proof_fixture import supply
 from .test_codec import CONTEXT, PIN
@@ -23,6 +25,15 @@ STEPS = json.loads((Path(__file__).parents[1] / "contracts/workflow_cases.json")
 TOKEN = b"\x01" * 32
 ACTOR = uid(51)
 CODEC = Codec(CONTEXT, PIN)
+
+
+class Pipeline(ContractPipeline):
+    """Give T01 verification evidence an accountable synthetic source."""
+
+    def add(self, kind_name: str, **changes: Any) -> str:
+        if kind_name == "SourceRecord":
+            changes.setdefault("actor_id", uid(97))
+        return super().add(kind_name, **changes)
 
 
 @dataclass

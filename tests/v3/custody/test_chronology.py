@@ -16,7 +16,7 @@ from devharness.custody.v3.store import Store
 
 from ..contracts.codec import canonical
 from ..contracts.make_vectors import uid
-from ..contracts.pipeline import Pipeline, check_graph
+from ..contracts.pipeline import check_graph
 from ..contracts.schema import STAMP
 from .fixtures import (
     ACTOR,
@@ -24,6 +24,7 @@ from .fixtures import (
     STEPS,
     TOKEN,
     Double,
+    Pipeline,
     binding,
     build,
     ids,
@@ -114,12 +115,13 @@ def forged_anchor(store: Store, policy: Double, receipt: bytes, key: bytes) -> N
 
 
 @pytest.mark.parametrize("at_anchor", [False, True])
-@pytest.mark.parametrize("case", ["independent", "worker", "future"])
+@pytest.mark.parametrize("case", ["independent", "worker", "future", "unknown"])
 def test_supplemental_source(tmp_path: Path, at_anchor: bool, case: str) -> None:
     p = build()
     source = p.add(
         "SourceRecord",
-        actor_id=uid(89 if case == "worker" else 98),
+        source="default",
+        actor_id=None if case == "unknown" else uid(89 if case == "worker" else 98),
         recorded_at="2099-01-01T00:00:00.000000Z" if case == "future" else STAMP,
     )
     check = p.add("Evidence", source=source, verified_by=uid(99))
@@ -369,3 +371,20 @@ def test_admission_source_postdates_checkpoint(tmp_path: Path) -> None:
     check_graph(p.wires, p.raw)
     stage(s, p, policy)
     reject(s, p, policy, TOKEN, "PREFIX_DIVERGENCE")
+
+
+@pytest.mark.parametrize("actor", [None, 89, 98])
+def test_execution_source(tmp_path: Path, actor: int | None) -> None:
+    p = build()
+    source = p.add("SourceRecord", source="default", actor_id=uid(actor) if actor else None)
+    check = p.add("Evidence", source=source, verified_by=uid(99))
+    rewrite(p, "Verification", "checks", [check])
+    policy = Double()
+    root = tmp_path / "db"
+    store = ready(root, p, policy)
+    prior = store.prefix()
+    if actor == 98:
+        store.publish(ACTOR, TOKEN, proposal(p))
+        assert Store.open(root, CODEC, policy, retained=prior).prefix() == store.prefix()
+    else:
+        reject(store, p, policy, TOKEN, "VERIFICATION_REQUIRED")

@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +12,8 @@ from devharness.custody.v3.codec import Refusal
 from devharness.custody.v3.store import Store
 
 from ..contracts.make_vectors import uid
-from ..contracts.pipeline import Pipeline, check_graph
-from .fixtures import ACTOR, CODEC, STEPS, TOKEN, Double, binding, ids, proposal, ready
+from ..contracts.pipeline import check_graph
+from .fixtures import ACTOR, CODEC, STEPS, TOKEN, Double, Pipeline, binding, ids, proposal, ready
 from .test_recovery import contradictory_history, evidence
 
 
@@ -95,6 +96,8 @@ class Fork(Pipeline):
     parents: list[str]
     tip = ""
     scope = ""
+    evaluation: int | None = None
+    revision = 1
 
     def add(self, kind_name: str, **fields: Any) -> str:
         n = self.number
@@ -103,7 +106,9 @@ class Fork(Pipeline):
         if kind_name in ("Command", "Event"):
             fields["study_id"] = self.body(self.branch)["study_id"]
         if kind_name == "EligibilityDecision":
-            fields["evaluated_at_sequence"] = self.seq
+            fields["evaluated_at_sequence"] = (
+                self.seq if self.evaluation is None else self.evaluation
+            )
         if kind_name == "Artifact":
             fields.update(id=uid(101 + n), producer_publication=uid(40 + n))
         if kind_name in ("OutputManifest", "Task"):
@@ -119,7 +124,11 @@ class Fork(Pipeline):
         if kind_name == "DagNode":
             fields.update(previous=self.previous, parents=self.parents)
         if kind_name == "Command":
-            fields.update(scope_id=self.scope, idempotency_key=uid(403 + 10 * n))
+            fields.update(
+                expected_revision=self.revision,
+                scope_id=self.scope,
+                idempotency_key=uid(403 + 10 * n),
+            )
         if kind_name in ("AnchorIntent", "Outbound", "Receipt"):
             fields["id"] = uid(
                 {"AnchorIntent": 401, "Outbound": 402, "Receipt": 404}[kind_name] + 10 * n
@@ -203,13 +212,20 @@ class Fork(Pipeline):
             head.execution,
             head.witness,
         )
+        if case != "reuse":
+            self.revision = 1
         self.scope = uid(4 + n * 1000)
         source = self.body(self.branch)
         source_id = source["id"]
         initial = self.body(self.defaults["Checkpoint"])
         self.parents = []
         excluded = []
-        if case in ("restore", "operator", "orphan", "study", "omitted_suffix"):
+        if case == "reuse":
+            self.scope = source_id
+            self.revision += 1
+            cut = source["checkpoint"]
+            item = artifacts[0]
+        elif case in ("restore", "operator", "orphan", "study", "omitted_suffix"):
             cut = self.defaults["Checkpoint"]
             if case == "operator":
                 admission = self.body(initial["eligibility_evaluation"]) | {"operator_id": uid(855)}
@@ -264,14 +280,15 @@ class Fork(Pipeline):
         study = uid(830) if case == "study" else uid(3)
         if case == "study":
             cut = self.add("Checkpoint", **(initial | dict(id=uid(831), study_id=study)))
-        self.branch = self.add(
-            "Branch",
-            id=self.scope,
-            study_id=study,
-            checkpoint=cut,
-            excluded_nodes=excluded,
-            parent_branch_id=None if case == "orphan" else source_id,
-        )
+        if case != "reuse":
+            self.branch = self.add(
+                "Branch",
+                id=self.scope,
+                study_id=study,
+                checkpoint=cut,
+                excluded_nodes=excluded,
+                parent_branch_id=None if case == "orphan" else source_id,
+            )
         self.root = item
         step = self.steps[0]
         port = self.add("InputBinding", **(step["input"] | {"artifact_digest": item}))
@@ -296,12 +313,22 @@ class Fork(Pipeline):
         self.sign()
         self.outputs = []
         invocation = self.resolve(0)
-        updated = self.body(invocation["eligibility_proof"]) | dict(event_prefix=head.event)
+        prefix = head.event
+        if self.evaluation is not None:
+            with sqlite3.connect(store.database) as db:
+                prefix = (
+                    db.execute(
+                        "SELECT digest FROM events WHERE seq=?", (self.evaluation,)
+                    ).fetchone()[0]
+                    if self.evaluation
+                    else self.prefix
+                )
+        updated = self.body(invocation["eligibility_proof"]) | dict(event_prefix=prefix)
         invocation["eligibility_proof"] = self.add("EligibilityProof", **updated)
         self.publish(invocation, 0)
         self.anchor_fixture(invocation)
         check_graph(self.wires, self.raw)
-        store.bind(ACTOR, binding(self))
+        store.bind(ACTOR, replace(binding(self), revision=self.revision))
 
 
 @pytest.mark.parametrize(
@@ -425,3 +452,37 @@ def test_shared_admitted_dependencies(tmp_path: Path, role: str) -> None:
             Store.open(store.database.parent, CODEC, policy, retained=before).prefix()
             == store.prefix()
         )
+
+
+@pytest.mark.parametrize(
+    ("reuse", "evaluation", "valid"),
+    [(False, 1, False), (False, 3, True), (True, 0, False), (True, 3, False), (True, 5, True)],
+)
+def test_branch_cut(tmp_path: Path, reuse: bool, evaluation: int, valid: bool) -> None:
+    p = Fork(STEPS)
+    p.sign()
+    inv = p.resolve(0)
+    p.publish(inv, 0)
+    p.anchor_fixture(inv)
+    policy = Double()
+    root = tmp_path / "db"
+    store = ready(root, p, policy)
+    prior = store.prefix()
+    nodes: list[str] = []
+    for n in range(3 if reuse else 2):
+        if n:
+            # A second root job may have begun before the first one published.
+            p.evaluation = 0 if n == 1 else 3
+            p.fork(store, "reuse" if n == 1 else "restore", nodes, [p.root])
+        request = proposal(p)
+        store.publish(ACTOR, bytes([n + 1]) * 32, request)
+        store.anchor(ACTOR, *evidence(request.append, policy), uid(550 + n))
+        nodes.append(store.prefix().execution)
+    p.evaluation = evaluation
+    p.fork(store, "reuse" if reuse else "restore", nodes, [p.root])
+    token = bytes([p.number + 1]) * 32
+    if not valid:
+        reject(store, p, policy, token, "INPUT_MISMATCH")
+        return
+    store.publish(ACTOR, token, proposal(p))
+    assert Store.open(root, CODEC, policy, retained=prior).prefix() == store.prefix()

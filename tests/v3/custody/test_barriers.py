@@ -22,7 +22,7 @@ def test_contradiction(tmp_path: Path, issue: str) -> None:
         src = p.add(
             "SourceRecord",
             attribution="unknown" if issue == "source" else "observed",
-            actor_id=uid(89) if issue == "worker" else None,
+            actor_id=uid(89 if issue == "worker" else 97),
         )
         check = p.add(
             "Evidence",
