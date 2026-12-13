@@ -4,6 +4,7 @@ import json
 from hashlib import sha256
 from hmac import compare_digest
 
+from . import lineage
 from .codec import SAFE, Codec, Fields, Refusal, canonical, digest_key, require, timestamp
 from .graph import Graph, Publication
 from .ledger import DB, Authority, Binding, Prefix, one
@@ -404,6 +405,7 @@ def _chain(db: DB, p: Publication, current: Prefix, initial: Prefix) -> None:
         "RECONCILE_FIRST",
     )
     _checkpoint(db, p, initial)
+    lineage.register(db, p)
     seq, digest = p.evaluation
     require(
         (seq == 0 and digest == initial.event)
@@ -435,6 +437,7 @@ def _chain(db: DB, p: Publication, current: Prefix, initial: Prefix) -> None:
             "ANCHOR_REQUIRED",
         )
         parents.add(winner["node"])
+    lineage.validate(db, p, parents)
     require(sorted(parents) == p.node["parents"], "PREFIX_DIVERGENCE")
 
 

@@ -100,6 +100,8 @@ class Fork(Pipeline):
         n = self.number
         if not n:
             return super().add(kind_name, **fields)
+        if kind_name in ("Command", "Event"):
+            fields["study_id"] = self.body(self.branch)["study_id"]
         if kind_name == "EligibilityDecision":
             fields["evaluated_at_sequence"] = self.seq
         if kind_name == "Artifact":
@@ -158,7 +160,7 @@ class Fork(Pipeline):
         initial = self.body(self.defaults["Checkpoint"])
         self.parents = []
         excluded = []
-        if case in ("restore", "operator", "orphan", "study"):
+        if case in ("restore", "operator", "orphan", "study", "omitted_suffix"):
             cut = self.defaults["Checkpoint"]
             if case == "operator":
                 admission = self.body(initial["eligibility_evaluation"]) | {"operator_id": uid(855)}
@@ -172,9 +174,18 @@ class Fork(Pipeline):
                         )
                     ),
                 )
-            excluded = sorted(retained)
+            if case == "orphan":
+                cut = self.add(
+                    "Checkpoint", **(initial | dict(id=uid(830), source_branch_id=self.scope))
+                )
+            excluded = [] if case in ("orphan", "omitted_suffix") else sorted(retained)
             item = artifacts[0]
         else:
+            if case == "wrong_output":
+                item = Pipeline.add(
+                    self, "Artifact", **(self.body(artifacts[-1]) | dict(id=uid(980)))
+                )
+                artifacts = [*artifacts[:-1], item]
             item = artifacts[-1]
             self.parents = [head.execution]
             if case == "no_parent":
@@ -210,10 +221,13 @@ class Fork(Pipeline):
                 event_prefix=head.event,
                 eligibility_evaluation=proof,
             )
+        study = uid(830) if case == "study" else uid(3)
+        if case == "study":
+            cut = self.add("Checkpoint", **(initial | dict(id=uid(831), study_id=study)))
         self.branch = self.add(
             "Branch",
             id=self.scope,
-            study_id=uid(3),
+            study_id=study,
             checkpoint=cut,
             excluded_nodes=excluded,
             parent_branch_id=None if case == "orphan" else source_id,
@@ -227,13 +241,18 @@ class Fork(Pipeline):
         wf = self.add(
             "WorkflowTemplate",
             id=uid(950 + n),
-            study_id=uid(3),
+            study_id=study,
             branch_id=self.scope,
             checkpoint=cut,
             steps=[key],
             root_inputs=[item],
         )
-        self.plan = self.add("FrozenPlan", **(self.body(self.plan) | dict(workflow=wf)))
+        plan = self.body(self.plan)
+        if case == "study":
+            plan = plan | dict(
+                aim=self.add("Aim", **(self.body(plan["aim"]) | dict(study_id=study, id=uid(971))))
+            )
+        self.plan = self.add("FrozenPlan", **(plan | dict(workflow=wf)))
         self.sign()
         self.outputs = []
         invocation = self.resolve(0)
@@ -246,7 +265,19 @@ class Fork(Pipeline):
 
 
 @pytest.mark.parametrize(
-    "case", ["checkpoint", "restore", "operator", "orphan", "source", "incomplete", "no_parent"]
+    "case",
+    [
+        "checkpoint",
+        "restore",
+        "operator",
+        "orphan",
+        "source",
+        "incomplete",
+        "no_parent",
+        "study",
+        "wrong_output",
+        "omitted_suffix",
+    ],
 )
 def test_restore(tmp_path: Path, case: str) -> None:
     p = Fork(STEPS)
@@ -288,4 +319,57 @@ def test_restore(tmp_path: Path, case: str) -> None:
         assert db.execute("SELECT count(*) FROM winners").fetchone() == (len(nodes),)
         assert db.execute("SELECT count(*) FROM parents").fetchone() == (
             0 if case == "restore" else 3,
+        )
+
+
+@pytest.mark.parametrize("role", ["COMPUTE", "EVIDENCE"])
+def test_shared_admitted_dependencies(tmp_path: Path, role: str) -> None:
+    class Shared(Pipeline):
+        members: list[str]
+
+        def add(self, kind_name: str, **fields: Any) -> str:
+            if kind_name == "Artifact" and fields.get("id") == uid(100):
+                self.members = [self.artifact(8, None, [])]
+                for i in range(9, 41):
+                    edges = {
+                        self.add("Dependency", role=role, parent=k)
+                        for k in (self.members[-1], self.members[0])
+                    }
+                    self.members.append(
+                        super().add(
+                            "Artifact",
+                            id=uid(500 + i),
+                            object=fields["object"],
+                            source_class="software_fixture",
+                            parents=sorted(edges),
+                        )
+                    )
+                fields["parents"] = [
+                    self.add("Dependency", role="EVIDENCE", parent=self.members[-1])
+                ]
+            sets = {
+                "RootAdmission": "artifacts",
+                "Checkpoint": "retained_artifacts",
+                "WorkflowTemplate": "root_inputs",
+            }
+            if kind_name in sets:
+                fields[sets[kind_name]] = sorted([self.root, *self.members])
+            return super().add(kind_name, **fields)
+
+    p = Shared(STEPS)
+    p.sign()
+    inv = p.resolve(0)
+    p.publish(inv, 0)
+    p.anchor_fixture(inv)
+    check_graph(p.wires, p.raw)
+    policy = Double()
+    store = ready(tmp_path / "db", p, policy)
+    before = store.prefix()
+    if role == "COMPUTE":
+        reject(store, p, policy, TOKEN, "INPUT_MISMATCH")
+    else:
+        store.publish(ACTOR, TOKEN, proposal(p))
+        assert (
+            Store.open(store.database.parent, CODEC, policy, retained=before).prefix()
+            == store.prefix()
         )

@@ -165,7 +165,7 @@ def test_missing_unanchored_tail(tmp_path: Path) -> None:
         Store.open(root, CODEC, policy, retained=point)
 
 
-@pytest.mark.parametrize("case", ["valid", "nonce", "before", "unanchored", "unrelated"])
+@pytest.mark.parametrize("case", ["valid", "nonce", "before", "unanchored", "unrelated", "branch"])
 def test_second_node_and_parent_projection(tmp_path: Path, case: str) -> None:
     from .fixtures import binding
 
@@ -187,6 +187,11 @@ def test_second_node_and_parent_projection(tmp_path: Path, case: str) -> None:
         p.approvals[0] = signing.sign("author", "Approval", payload)
         p.wires.update({v["digest"]: v["envelope"] for v in signing.records.values()})
         assert p.body(p.approvals[0])["public_key_id"] == original["public_key_id"]
+    if case == "branch":
+        # Keep id, study, checkpoint and active status, but change the immutable reason.
+        old = p.body(p.branch)
+        reason = p.add("Reason", explanation="rewritten")
+        p.branch = p.add("Branch", **(old | {"reason": reason}))
     current = p.resolve(1)
     seq = {"before": 0, "unanchored": 1}.get(case, 2)
     proof = p.body(current["eligibility_proof"])
@@ -286,11 +291,12 @@ def test_second_node_and_parent_projection(tmp_path: Path, case: str) -> None:
     )
     store.bind(ACTOR, replace(binding(p), revision=2))
     store.stage(BytesIO(b"\x02"), sha256(b"\x02").hexdigest(), 1, retain_until=policy.now)
-    if case in ("nonce", "before", "unanchored"):
+    if case in ("nonce", "before", "unanchored", "branch"):
         code = {
             "before": "PREFIX_DIVERGENCE",
             "unanchored": "ANCHOR_REQUIRED",
             "nonce": "IDENTITY_CONFLICT",
+            "branch": "INPUT_MISMATCH",
         }
         with pytest.raises(Refusal, match=code[case]):
             store.publish(ACTOR, b"\x02" * 32, proposal(p))

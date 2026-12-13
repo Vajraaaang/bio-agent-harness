@@ -41,7 +41,8 @@ class Graph:
         self.exposures: list[tuple[int, str, str]] = []
         self.files: dict[str, Identity] = {}
         batch = {rec.digest: rec for rec in map(codec.decode, supplied)}
-        edges: dict[str, set[str]] = {}
+        self.edges: dict[str, set[str]] = {}
+        edges = self.edges
         queue: list[tuple[str, tuple[str, ...]]] = [
             (digest_key(key), (name,)) for key, name in roots.items()
         ]
@@ -205,6 +206,7 @@ class Publication:
         self._checkpoint()
         self._inputs()
         self._outputs()
+        self._lineage()
 
     def _history(self) -> None:
         c, e, r, m = self.commit, self.event, self.receipt, self.command
@@ -323,6 +325,7 @@ class Publication:
         evaluation = g.records[cut["eligibility_evaluation"]]
         body = evaluation.payload
         self.cut_sequence: int | None = None
+        self.sources: set[str] = set()
         self.producers: dict[str, str] = {}
         if evaluation.name == "RootAdmission":
             require(
@@ -347,6 +350,7 @@ class Publication:
         )
         for request, key in zip(requests, body["decisions"], strict=True):
             decision = g.body(key, "EligibilityDecision")
+            self.sources.add(request["target_branch"])
             branch = g.body(request["target_branch"], "Branch")
             require(
                 branch["study_id"] == cut["study_id"]
@@ -438,12 +442,17 @@ class Publication:
                 "INPUT_MISMATCH",
             )
         auth = g.body(request["authorization_context"], "Authorization")
-        branch = g.body(request["target_branch"], "Branch")
+        self.branch_key = request["target_branch"]
+        self.branch = branch = g.body(self.branch_key, "Branch")
         cut = self.cut
         require(
             branch["checkpoint"] == self.workflow["checkpoint"]
             and cut["study_id"] == branch["study_id"]
-            and cut["source_branch_id"] == (branch["parent_branch_id"] or branch["id"])
+            and branch["id"] != branch["parent_branch_id"]
+            and (
+                cut["source_branch_id"] == (branch["parent_branch_id"] or branch["id"])
+                or (branch["parent_branch_id"] is not None and self.cut_sequence is None)
+            )
             and not set(cut["retained_nodes"]).intersection(branch["excluded_nodes"]),
             "INPUT_MISMATCH",
         )
@@ -523,3 +532,63 @@ class Publication:
             )
             self.edges.update(artifact["parents"])
         require(set(self.node["dependencies"]) <= self.edges, "INPUT_MISMATCH")
+
+    def _ancestors(self, starts: set[str], *, direct: bool = False) -> tuple[set[str], set[str]]:
+        """Follow typed dependencies through all roles, including inline metadata.
+
+        A publication is an opaque historical boundary. The reducer resolves
+        that exact winner against the appropriate branch and event cut.
+        """
+        pending = list(starts)
+        seen: set[str] = set()
+        artifacts: set[str] = set()
+        publications: set[str] = set()
+        while pending:
+            key = pending.pop()
+            if key in seen:
+                continue
+            seen.add(key)
+            record = self.graph.records[key]
+            if record.name == "Publication":
+                publications.add(key)
+                continue
+            if record.name == "Artifact":
+                artifacts.add(key)
+                if direct:
+                    continue
+            pending.extend(self.graph.edges[key] - seen)
+        return artifacts, publications
+
+    def _lineage(self) -> None:
+        retained = set(self.cut["retained_artifacts"])
+        closure, self.cut_publications = self._ancestors(retained)
+        require(closure == retained, "INPUT_MISMATCH")
+        if self.cut_sequence is None:
+            require(not self.cut_publications, "INPUT_MISMATCH")
+        for key in retained - self.producers.keys():
+            artifact = self.graph.body(key, "Artifact")
+            require(
+                all(
+                    self.graph.body(edge, "Dependency")["role"] != "COMPUTE"
+                    for edge in artifact["parents"]
+                ),
+                "INPUT_MISMATCH",
+            )
+        outputs = {row["artifact"] for row in self.outputs}
+        inputs = set(self.inv["resolved_input_artifacts"])
+        # Stop at the first artifact for direct DAG edges, but verify every
+        # deeper producer separately. Shared ancestors are visited only once.
+        ancestors, self.dependencies = self._ancestors(inputs | outputs)
+        immediate = {key for output in outputs for key in self.graph.edges[output]}
+        self.direct, self.direct_publications = self._ancestors(immediate, direct=True)
+        require(not self.direct.intersection(outputs), "INPUT_MISMATCH")
+        require(not inputs.intersection(outputs), "INPUT_MISMATCH")
+        self.ancestors = ancestors - outputs
+        self.derived: dict[str, str] = {}
+        for key in self.ancestors:
+            producer = self.graph.body(key, "Artifact")["producer_publication"]
+            if producer is None:
+                require(key in retained, "INPUT_MISMATCH")
+            else:
+                require(producer != self.pub["id"], "INPUT_MISMATCH")
+                self.derived[key] = producer
