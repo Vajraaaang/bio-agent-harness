@@ -1,0 +1,92 @@
+import sqlite3
+from copy import deepcopy
+from pathlib import Path
+
+import pytest
+from devharness.custody.v3.codec import Refusal
+from tests.v3.contracts.make_vectors import uid
+from tests.v3.contracts.pipeline import Pipeline
+
+from .fixtures import ACTOR, TOKEN, Double, build, ids, proposal, ready, rewrite
+
+
+@pytest.fixture(scope="module")
+def signed() -> Pipeline:
+    return build()
+
+
+def test_commit_and_replay(tmp_path: Path, signed: Pipeline) -> None:
+    policy = Double()
+    store = ready(tmp_path / "domain", signed, policy)
+    request = proposal(signed)
+    assert store.publish(ACTOR, TOKEN, request) == request.commit
+    original = store.prefix()
+    assert original.event == ids(signed)["Event"]
+    assert original.execution == ids(signed)["DagNode"]
+    assert store.publish(ACTOR, TOKEN, request) == request.commit
+    assert store.prefix() == original
+    with sqlite3.connect(store.database) as db:
+        assert db.execute("pragma journal_mode").fetchone() == ("wal",)
+        for table in ("winners", "outbox", "receipts", "outputs", "events", "results"):
+            assert db.execute(f"select count(*) from {table}").fetchone() == (1,)
+        assert db.execute("select status from winners").fetchone() == ("COMMITTED_RESTRICTED",)
+    policy.denied = "replay"
+    with pytest.raises(Refusal, match="FORBIDDEN"):
+        store.publish(ACTOR, TOKEN, request)
+
+
+@pytest.mark.parametrize(
+    ("kind", "field", "value"),
+    [
+        ("Task", "state", "CANCELLED"),
+        ("Task", "state", "FAILED"),
+        ("Task", "id", uid(912)),
+        ("Task", "revision", 2),
+        ("Task", "step_id", uid(11)),
+        ("Task", "attempt_id", uid(902)),
+        ("Task", "generation", 2),
+        ("Attempt", "task_generation", 2),
+        ("Attempt", "task_revision", 2),
+        ("ReceiptBody", "task_id", uid(921)),
+        ("ReceiptBody", "revision", 3),
+        ("Event", "previous_event_sha256", "budget"),
+        ("Event", "domain_sequence", 2),
+        ("WitnessAppend", "domain_sequence", 2),
+        ("DagNode", "previous", "budget"),
+        ("Event", "entity_id", uid(913)),
+        ("Event", "entity_revision", 2),
+        ("Receipt", "actor_id", uid(94)),
+        ("Command", "scope_id", uid(943)),
+        ("DagNode", "objects", "input"),
+        ("Task", "plan", "other_plan"),
+        ("Task", "workflow", "other_workflow"),
+        ("WitnessAppend", "expected_previous_digest", "budget"),
+        ("WitnessAppend", "exposure_registry_digest", "budget"),
+    ],
+)
+def test_rehashed_controls(
+    tmp_path: Path, signed: Pipeline, kind: str, field: str, value: object
+) -> None:
+    p = deepcopy(signed)
+    store = ready(tmp_path / "domain", p, Double())
+    changes = {
+        "budget": p.add("Genesis", kind="budget"),
+        "input": p.body(ids(p)["Invocation"])["resolved_input_objects"],
+        "other_plan": p.add("FrozenPlan", **(p.body(p.plan) | {"revision": 2})),
+        "other_workflow": p.add(
+            "WorkflowTemplate", **(p.body(p.body(p.plan)["workflow"]) | {"revision": 2})
+        ),
+    }
+    rewrite(p, kind, field, changes.get(str(value), value))
+    prefix = kind == "WitnessAppend" or field in (
+        "previous_event_sha256",
+        "previous",
+        "domain_sequence",
+    )
+    code = "PREFIX_DIVERGENCE" if prefix else "INVALID_RESULT"
+    with pytest.raises(Refusal, match=f"^{code}$"):
+        store.publish(ACTOR, TOKEN, proposal(p))
+    with sqlite3.connect(store.database) as db:
+        for table in ("winners", "events", "outbox", "outputs", "receipts", "results"):
+            assert db.execute(f"select count(*) from {table}").fetchone() == (0,)
+        assert db.execute("select code from refusals").fetchone() == (code,)
