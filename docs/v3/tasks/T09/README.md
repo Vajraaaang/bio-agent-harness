@@ -150,3 +150,14 @@ budget verification on replay. Preserve them for inspection.
 The controls in test_coordination exercise both writer orders at lease, dispatch
 and stage, policy revocation, a separate domain stream, and two competing retries
 across restart with four-byte and five-byte output limits.
+
+During concurrent admission, the journal can advance inside T02 validation.
+A scope change permits one replay-only lookup after fresh authorization.
+An intervening barrier still fences use and a changed submission still conflicts.
+
+For macOS SQLite teardown, T01 rechecks a WAL, SHM or rollback journal pathname
+once when the observed regular inode has zero links, the current owner and mode
+0600. A vanished name follows the existing missing-sidecar path. Any remaining
+entry must pass the original ownership, file type, permissions and single-link
+checks. The primary database and directory checks are unchanged. The lifetime
+and refusal fixtures are in test_sidecars.

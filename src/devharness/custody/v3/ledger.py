@@ -230,7 +230,18 @@ class Database:
         verify_owner(self.path.lstat(), stat.S_IFREG, 0o600)
         for suffix in ("-wal", "-shm", "-journal"):
             try:
-                verify_owner(Path(str(self.path) + suffix).lstat(), stat.S_IFREG, 0o600)
+                sidecar = Path(str(self.path) + suffix)
+                info = sidecar.lstat()
+                # macOS can return the just-unlinked inode during SQLite teardown.
+                # Resample the name once only for an otherwise valid sidecar.
+                if (
+                    info.st_nlink == 0
+                    and info.st_uid == os.getuid()
+                    and stat.S_ISREG(info.st_mode)
+                    and stat.S_IMODE(info.st_mode) == 0o600
+                ):
+                    info = sidecar.lstat()
+                verify_owner(info, stat.S_IFREG, 0o600)
             except FileNotFoundError:
                 continue
         with closing(
