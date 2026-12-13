@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from devharness.custody.v3.codec import Refusal
+from devharness.custody.v3.codec import Codec, Refusal
 from devharness.custody.v3.objects import CHUNK, Objects, tree_names
 
 
@@ -64,3 +64,52 @@ def test_stream_and_bounds(tmp_path: Path) -> None:
     with pytest.raises((PermissionError, OSError)):
         vault.install(Stream(data), key, len(data))
     assert (tmp_path / "alias").read_bytes() == data
+
+
+def test_tree_requires_every_member(tmp_path: Path) -> None:
+    from devharness.custody.v3.graph import Graph
+
+    from .test_codec import CONTEXT, PIN
+
+    codec = Codec(CONTEXT, PIN)
+    objects = Objects(tmp_path, lambda _: None)
+
+    def put(raw: bytes) -> str:
+        key = hashlib.sha256(raw).hexdigest()
+        objects.install(Stream(raw), key, len(raw))
+        return key
+
+    fmt = codec.make(
+        "FormatSchema",
+        dict(name="tree", kind="directory", version="1", definition=put(b"spec"), columns=[]),
+    )
+    member = hashlib.sha256(b"one").hexdigest()
+    manifest = codec.make(
+        "TreeManifest", dict(files=[dict(relative_name="dir/a", byte_length=3, sha256=member)])
+    )
+    ref = codec.make(
+        "ObjectReference",
+        dict(
+            content_sha256=put(manifest.raw),
+            byte_length=len(manifest.raw),
+            media_type="application/json",
+            format_schema=fmt.digest,
+            tree_manifest=manifest.digest,
+        ),
+    )
+
+    def verify() -> Graph:
+        return Graph(
+            codec,
+            objects,
+            {ref.digest: "ObjectReference"},
+            (ref.raw, fmt.raw, manifest.raw),
+            lambda _: None,
+        )
+
+    with pytest.raises(Refusal, match="REFERENCE_MISSING"):
+        verify()
+    put(b"one")
+    assert len(verify().files) == 3
+    with pytest.raises(Refusal, match="WRONG_DOMAIN"):
+        Graph(codec, objects, {ref.digest: "Artifact"}, (ref.raw,), lambda _: None)
