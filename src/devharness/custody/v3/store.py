@@ -135,6 +135,58 @@ class Store:
                 reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0], self.codec)
                 append(db, entry)
 
+    def domain_refusal(self, actor: str, subject: str, code: str) -> None:
+        self.codec.validate("I", actor)
+        self.codec.validate("RefusalCode", code)
+        self._refusal(actor, _Attempted("domain", digest_key(subject)), code)
+
+    def versions_digest(self, entities: tuple[str, ...]) -> str:
+        with self._db.connect() as db:
+            db.execute("BEGIN")
+            self._db.check(db)
+            return domain.versions_digest(db, entities)
+
+    def versions_current(self, entries: tuple[tuple[str, int], ...]) -> bool:
+        with self._db.connect() as db:
+            db.execute("BEGIN")
+            self._db.check(db)
+            return all(
+                db.execute("SELECT 1 FROM versions WHERE entity=? AND revision=?", pair).fetchone()
+                is not None
+                for pair in entries
+            )
+
+    def anchored_output(
+        self, branch: str, node: str | None, artifact: str
+    ) -> tuple[bytes, ...] | None:
+        """Return the exact committed dependency envelopes of an anchored output."""
+        with self._db.connect() as db:
+            db.execute("BEGIN")
+            self._db.check(db)
+            if node is None:
+                require(
+                    db.execute("SELECT 1 FROM outputs WHERE artifact=?", (artifact,)).fetchone()
+                    is None,
+                    "INPUT_MISMATCH",
+                )
+                return None
+            one(
+                db,
+                """SELECT 1 FROM winners JOIN outputs USING(node)
+                JOIN branch_nodes USING(node) JOIN branches USING(branch)
+                WHERE digest=? AND node=? AND artifact=? AND status='ANCHORED'""",
+                branch,
+                node,
+                artifact,
+            )
+            record = self.codec.decode(
+                bytes(one(db, "SELECT raw FROM envelopes WHERE digest=?", artifact)[0])
+            )
+            return tuple(
+                bytes(one(db, "SELECT raw FROM envelopes WHERE digest=?", k)[0])
+                for k in record.payload["parents"]
+            )
+
     def domain_read(self, namespace: str) -> tuple[int, bytes | None]:
         with self._db.connect() as db:
             db.execute("BEGIN")
@@ -163,6 +215,8 @@ class Store:
         guard: Callable[[], bool] | None = None,
     ) -> int:
         with self._record_refusal(actor, "domain") as attempted:
+            if namespace == domain.ELIGIBILITY:
+                require(guard is not None and retained is not None, "SCOPE_FENCED")
             data = dict(
                 version=1,
                 namespace=domain.namespace_id(namespace),

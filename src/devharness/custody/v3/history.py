@@ -3,7 +3,8 @@
 import sqlite3
 from contextlib import closing
 
-from . import proofs, reduce
+from . import domain, proofs, reduce
+from .checkpoints.graph import State, digest
 from .codec import (
     SAFE,
     Codec,
@@ -261,6 +262,7 @@ def _walk(db: DB, owner: Database, codec: Codec, objects: Objects, retained: Pre
         retained.journal,
     ):
         digest_key(key)
+    checkpoints = State(digest(codec.context.privacy_domain_id.encode()))
     matched = retained == owner.initial
     pos = 0
     head = owner.initial.journal
@@ -275,6 +277,16 @@ def _walk(db: DB, owner: Database, codec: Codec, objects: Objects, retained: Pre
         entry = parse(raw)
         require(canonical(entry) == raw, "INVALID_SCHEMA")
         _apply(db, entry, codec, objects, owner.initial)
+        if entry["action"] == "domain" and entry["data"]["namespace"] == domain.ELIGIBILITY:
+            data = entry["data"]
+            raw_delta = data["payload"].encode()
+            snapshot = parse(raw_delta).get("dependencies")
+            if snapshot is not None:
+                require(
+                    domain.versions_digest(db, checkpoints.entities()) == snapshot,
+                    "SNAPSHOT_MISMATCH",
+                )
+            checkpoints.replay(data["revision"] + 1, entry["actor"], raw_delta)
         if pos == retained.position:
             matched = retained == prefix(db, owner.initial)
             require(matched, "PREFIX_DIVERGENCE")

@@ -2,11 +2,12 @@
 
 import re
 from collections.abc import Callable
+from hashlib import sha256
 from typing import Protocol
 
 from .codec import SAFE, Fields, canonical, parse, require
 from .graph import Publication
-from .ledger import DB
+from .ledger import DB, one
 
 ELIGIBILITY = "eligibility.v1"
 
@@ -42,8 +43,25 @@ def apply(db: DB, data: Fields, actor: str, position: int) -> None:
     ns = namespace_id(data["namespace"])
     raw = data["payload"].encode()
     validate(raw)
+    if ns == ELIGIBILITY:
+        payload = parse(raw)
+        require(
+            type(payload) is dict
+            and payload.get("version") == "checkpoints/1"
+            and (payload.get("custody_position"), payload.get("custody_head"))
+            == tuple(one(db, "SELECT position,head FROM metadata")),
+            "PREFIX_DIVERGENCE",
+        )
     current, _ = read(db, ns)
     require(data["revision"] == current, "STALE_REVISION")
     db.execute(
         "INSERT INTO domain_records VALUES(?,?,?,?,?)", (ns, current + 1, actor, position, raw)
     )
+
+
+def versions_digest(db: DB, entities: tuple[str, ...]) -> str:
+    result = sha256(b"devharness.scopes/1\0")
+    for entity in entities:
+        revision = one(db, "SELECT revision FROM versions WHERE entity=?", entity)[0]
+        result.update(canonical([entity, revision]))
+    return result.hexdigest()
