@@ -190,7 +190,12 @@ def test_slot_error_and_correlated_genes_10000_opportunities() -> None:
 
 @pytest.mark.parametrize("budget", [50_000_000, 10_000_000, 5_000_000])
 def test_slots_use_actual_allocations(budget: int) -> None:
-    m = replace(plan(1), slots=(Slot("small", budget),))
+    slots = (Slot("small", budget),)
+    if budget != SLOT.allocation_ppb:
+        changed = replace(plan(1), slots=slots)
+        with pytest.raises(ValueError, match="PARTITION_MISMATCH"):
+            reconcile(changed, tuple(observe(s) for s in changed.studies))
+    m = synthetic_plan("calibration", FAMILY, (GLOBAL, PARTIAL), slots, 1)
     report = reconcile(m, tuple(observe(s) for s in m.studies))
     assert report.strata[0].bounds[1].target == F(budget, 10**9)
 
