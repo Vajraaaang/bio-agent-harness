@@ -4,7 +4,7 @@ import json
 from hashlib import sha256
 from hmac import compare_digest
 
-from . import lineage
+from . import domain, lineage
 from .codec import SAFE, Codec, Fields, Refusal, canonical, digest_key, require, timestamp
 from .graph import Graph, Publication
 from .ledger import DB, Authority, Binding, Prefix, one
@@ -114,6 +114,7 @@ def bind(db: DB, b: Fields, epoch: int, now: str) -> None:
 # Canonical JSON alone does not establish a valid journal operation.
 # All live controls and their replay pass through the same closed shapes.
 SHAPES = {
+    "domain": {"namespace": "S", "revision": "U", "version": "Positive", "payload": "S"},
     "hold": {"key": "D", "expiry": "T", "attempt_id": "I?", "retain_until": "T"},
     "takeover": {"epoch": "Positive"},
     "advance": {"entity": "I", "revision": "U"},
@@ -194,6 +195,8 @@ def control(db: DB, entry: Fields, pos: int, codec: Codec) -> None:
                            DO UPDATE SET expiry=max(expiry,excluded.expiry)""",
             (digest_key(data["key"]), data["expiry"]),
         )
+    elif op == "domain":
+        domain.apply(db, data, entry["actor"], pos)
     elif op == "bind":
         bind(db, data, epoch, entry["time"])
     elif op == "takeover":
@@ -223,7 +226,7 @@ def control(db: DB, entry: Fields, pos: int, codec: Codec) -> None:
     elif op == "refuse":
         require(
             data["operation"]
-            in ("bind", "advance", "takeover", "fence", "publish", "anchor", "observe")
+            in ("domain", "bind", "advance", "takeover", "fence", "publish", "anchor", "observe")
         )
         db.execute(
             "INSERT INTO refusals VALUES(?,?,?,?,?)",
@@ -596,6 +599,9 @@ def publish(
         and max(p.graph.available[p.key], p.graph.available[p.append_key]) <= entry["time"],
         "PREFIX_DIVERGENCE",
     )
+    # Fixture authority owns subsequent witness ordinals. Replay of a winning
+    # command returns before this fresh publication path.
+    require(domain.read(db, "authority")[0] == 0, "WITNESS_UNCERTAIN")
     _chain(db, p, current, initial)
     persist(db, p.graph)
     db.executemany("INSERT INTO guard_proofs VALUES(?,?,?,?,?,?)", proofs.rows)
