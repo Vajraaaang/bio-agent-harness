@@ -2,9 +2,9 @@
 
 [Documentation index](README.md) · [Planned dependencies](ROADMAP.md) · [Verification and review](WORKFLOW.md)
 
-**Project review, 2026-12-12.** Started 1/25, verified 1/25, merged 0/25. [T00 accepted at `2b6b1e8`](reviews/T00-2b6b1e8.md). I01 is closed. [PR #14](https://github.com/Vajraaaang/bio-agent-harness/pull/14) and [PR #15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) remain unmerged drafts. T01 and T05 are dependency-ready only. No Wave 2 work has been assigned or started. No V3 release gate has been certified. `clinical_release_allowed = false` permanently.
+**Integration checkpoint, 2026-12-12.** Started 1/25, verified 1/25, merged 0/25 implementation tasks. [Documentation #14](https://github.com/Vajraaaang/bio-agent-harness/pull/14) merged into main at [`819f2fb`](https://github.com/Vajraaaang/bio-agent-harness/commit/819f2fbabc143d40c3e8f803c2896c43be738c0b). [T00 #15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) targets main and is an unmerged draft at [`2b6b1e8`](https://github.com/Vajraaaang/bio-agent-harness/commit/2b6b1e8d895248e2041261875180c1e2d907a7ea). [T00 acceptance](reviews/T00-2b6b1e8.md) stands and I01 is closed. T01 and T05 are ready for assignment once the common base and user authorization are recorded. Both remain unassigned and unstarted. No V3 release gate has been certified. `clinical_release_allowed = false` permanently.
 
-[Integration sequence](reviews/T00-2b6b1e8.md#integration-and-parallel-work) · [T01 custody prompt](prompts/T01.md) · [T05 evaluation prompt](prompts/T05.md)
+[Current integration status](TRACKER.md#integration-status) · [Original integration plan](reviews/T00-2b6b1e8.md#integration-and-parallel-work) · [T01 custody prompt](prompts/T01.md) · [T05 evaluation prompt](prompts/T05.md)
 
 ## Who updates this file
 
@@ -14,7 +14,7 @@ READY means dependency-ready for assignment. WAITING means prerequisite evidence
 
 | Task | Wave | Dependencies | Status | Proposed branch | Owner / PR | Evidence / review | Open issue |
 |---|---:|---|---|---|---|---|---|
-| [T00](handoffs/T00.md) | 1 | None | VERIFIED | `vajraang/v3-t00-contracts` | T00 chat / [#15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) | [2b6b1e8 accepted](reviews/T00-2b6b1e8.md) | I01 closed |
+| [T00](handoffs/T00.md) | 1 | None | VERIFIED | `vajraang/v3-t00-contracts` | T00 chat / [#15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) | [2b6b1e8 accepted](reviews/T00-2b6b1e8.md) · [Main-targeted CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49070412017) | I01 closed |
 | [T01](handoffs/T01.md) | 2 | T00 | READY | `vajraang/v3-t01-custody` | Unassigned / — | [Await assignment and common base](prompts/T01.md) | — |
 | [T05](handoffs/T05.md) | 2 | T00 | READY | `vajraang/v3-t05-oracles` | Unassigned / — | [Await assignment and common base](prompts/T05.md) | I04 in scope |
 | [T02](handoffs/T02.md) | 3 | T01 | WAITING | `vajraang/v3-t02-eligibility` | Unassigned / — | — | Prerequisites |
@@ -53,6 +53,14 @@ READY means dependency-ready for assignment. WAITING means prerequisite evidence
 | I07 | Optional remote deployment has no provider-specific authorization or qualification. | Mock acceptance for core release. Keep live route off pending separate approval and provider evidence. |
 | I08 | Experimental adaptive reuse and novel validity methods are unqualified. | Independent research protocols followed by a separate adoption decision. |
 
+## Integration status
+
+- **Documentation.** [Reviewed #14 checks](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49057497567) passed at `1d69753`. The merge commit `819f2fbabc143d40c3e8f803c2896c43be738c0b` has parents `e37fe04` and `1d69753` and the reviewed documentation tree. The branch was retained. [Post-merge main CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49069495911) passed.
+- **T00.** Retargeted #15 to main. The base edit did not start CI. Closing and immediately reopening the draft triggered [an initial run](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49069671635) that checked out the old documentation-based preview `54cfca8`. Exclude that run from integration evidence. Reopening again after the preview refreshed triggered the verified run below. The PR stayed a draft. No head commit or gate changed. The merge base remains `8d010c9`. The 22 T00 commits add exactly 33 files, with no duplicate documentation commits. All 33 Git objects and file hashes in [test merge `d693961`](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49070412017) matched the accepted revision and its verification packet. Its parents were `819f2fb` and `2b6b1e8`. The refreshed preview `7633f32` has identical parents and tree. The regenerated schema and vectors matched the [accepted digests](reviews/T00-2b6b1e8.md#evidence-reconciliation). The local focused rerun passed 657 tests.
+- **Checks.** Studio, Ubuntu and macOS passed on #15. Checkout logs for all three jobs confirm `d693961`. Ubuntu and macOS each ran 825 general tests, one browser test and seven passing V2 evaluation cases. SEQC and E09/E10 were unavailable. Live OCI belongs to the separate verification workflow. No new scientific qualification follows.
+- **Decision.** Recommend #15 for separate user approval at `2b6b1e8d895248e2041261875180c1e2d907a7ea`. Keep it in draft until authorized. Recheck the head, base, scope and CI before merging. Mark T00 MERGED only after verifying upstream. Use the eventual upstream commit as the integrated base.
+- **Wave 2.** After #15 merges, fetch main, verify the actual merge commit is on main, and compare `contracts/v3`, `docs/v3/decisions` and `tests/v3` to the accepted head. Reconcile drift before dispatch. Record one full integrated main SHA here and in both assignments before either starts. T01 owns custody and its tests. T05 owns independent evaluators and their tests. Each uses its own branch and worktree from that same SHA. Common base and authorization are pending.
+
 ## Return packet for each task
 
 ```text
@@ -79,3 +87,5 @@ Store evidence in an approved location with privacy-safe links or content refere
 | 2026-12-12 | R2.1 design | [Review dispositions](REVIEW.md) recorded. V2 baseline `e37fe04f2e3169d1f20bdc8a87fc2843a867a52e`. | Assign T00 in a separate chat once the reviewed documents are available on its base. |
 | 2026-12-12 | T00 · Wave 1 | [#15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) delivered `3b10279` on [#14](https://github.com/Vajraaaang/bio-agent-harness/pull/14) at `8d010c9`. [Project review](reviews/T00-3b10279.md) confirmed software results and a blocking CUST-04/CUST-05 fixture gap. | T00 owner revises #15. Recheck before closing I01 or dispatching T01 and T05. Integrate documentation first only with user approval. |
 | 2026-12-12 | T00 · re-review | [Project acceptance](reviews/T00-2b6b1e8.md) at `2b6b1e8d895248e2041261875180c1e2d907a7ea`. All three findings resolved. I01 closed. | Seek approval for #14 first. Verify and retarget #15 after #14 lands, then seek approval for #15. Use the same authorized base for both Wave 2 tasks. |
+| 2026-12-12 | Documentation integration | User approved #14 only. [Merged documentation](https://github.com/Vajraaaang/bio-agent-harness/commit/819f2fbabc143d40c3e8f803c2896c43be738c0b) and verified its two parents and exact tree. | Retargeted #15 without rewriting its branch. |
+| 2026-12-12 | T00 · integration checks | [Main-targeted CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49070412017) passed. Verified accepted content. I01 remains closed. | Await separate #15 approval and verify the eventual common base before any Wave 2 dispatch. |
