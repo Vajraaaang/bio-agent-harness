@@ -4,7 +4,7 @@ import json
 from hashlib import sha256
 from hmac import compare_digest
 
-from .codec import Codec, Fields, Refusal, canonical, digest_key, require
+from .codec import SAFE, Codec, Fields, Refusal, canonical, digest_key, require, timestamp
 from .graph import Graph, Publication
 from .ledger import DB, Authority, Binding, Prefix, one
 from .proofs import Verified
@@ -110,7 +110,68 @@ def bind(db: DB, b: Fields, epoch: int, now: str) -> None:
     )
 
 
-def control(db: DB, entry: Fields, pos: int) -> None:
+# Canonical JSON alone does not establish a valid journal operation.
+# All live controls and their replay pass through the same closed shapes.
+SHAPES = {
+    "hold": {"key": "D", "expiry": "T"},
+    "takeover": {"epoch": "Positive"},
+    "advance": {"entity": "I", "revision": "U"},
+    "fence": {
+        "task": "I",
+        "attempt": "I",
+        "revision": "Positive",
+        "state": "TaskState",
+        "code": "RefusalCode",
+    },
+    "refuse": {"subject": "D", "code": "RefusalCode"},
+    "bind": {
+        "Task": "Task",
+        "Attempt": "Attempt",
+        "Lease": "Lease",
+        "DependencyVersions": "DependencyVersions",
+        "revision": "U",
+        "invocation": "D",
+        "input_manifest": "D?",
+        "vector": "D",
+    },
+    "publish": {"commit": "D", "append": "D", "proofs": "S"},
+    "anchor": {"event": "D", "event_id": "I", "subject": "D", "proofs": "S"},
+    "exposure": {"event": "D", "event_id": "I", "subject": "D", "root": "D"},
+}
+
+
+def validate_entry(codec: Codec, entry: Fields) -> None:
+    require(type(entry) is dict and set(entry) == {"action", "actor", "time", "data"})
+    codec.validate("I", entry["actor"])
+    timestamp(entry["time"])
+    op, data = entry["action"], entry["data"]
+    require(type(op) is str and op in SHAPES, "UNKNOWN_VERSION")
+    shape = SHAPES[op]
+    require(type(data) is dict and data.keys() == shape.keys())
+    for field, kind in shape.items():
+        value = data[field]
+        if kind == "D?" and value is None:
+            continue
+        if kind in ("Task", "Attempt", "Lease", "DependencyVersions"):
+            # Decode the complete snapshot with the original envelope context,
+            # including calendar, ordering and conditional checks.
+            record = codec.make(kind, value)
+            if kind == "DependencyVersions":
+                require(value["domain_id"] == codec.context.privacy_domain_id, "WRONG_DOMAIN")
+                require(data["vector"] == record.digest, "SNAPSHOT_MISMATCH")
+        else:
+            codec.validate(kind.removesuffix("?"), value)
+            if kind in ("U", "Positive"):
+                require(type(value) is int)
+    if op == "hold":
+        require(entry["actor"] == codec.context.privacy_domain_id, "WRONG_DOMAIN")
+        timestamp(data["expiry"])
+    if op in ("advance", "takeover"):
+        require(data["epoch" if op == "takeover" else "revision"] < SAFE)
+
+
+def control(db: DB, entry: Fields, pos: int, codec: Codec) -> None:
+    validate_entry(codec, entry)
     op, data = entry["action"], entry["data"]
     epoch = one(db, "SELECT epoch FROM coordinator")[0]
     if op == "hold":

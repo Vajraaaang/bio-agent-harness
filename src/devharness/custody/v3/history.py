@@ -14,7 +14,6 @@ from .codec import (
     digest_key,
     parse,
     require,
-    timestamp,
 )
 from .graph import Graph, Publication
 from .ledger import (
@@ -202,10 +201,13 @@ def transition(
 
 def _apply(db: DB, entry: Fields, codec: Codec, objects: Objects, initial: Prefix) -> None:
     current = prefix(db, initial)
+    if type(entry) is not dict or entry.get("action") not in ("publish", "anchor", "exposure"):
+        reduce.control(db, entry, current.position + 1, codec)
+        append(db, entry)
+        return
+    reduce.validate_entry(codec, entry)
     data = entry["data"]
     op = entry["action"]
-    codec.validate("I", entry["actor"])
-    timestamp(entry["time"])
 
     def fetch(key: str) -> bytes | None:
         return bytes(one(db, "SELECT raw FROM live.envelopes WHERE digest=?", key)[0])
@@ -224,7 +226,7 @@ def _apply(db: DB, entry: Fields, codec: Codec, objects: Objects, initial: Prefi
         require(type(data["proofs"]) is str, "INVALID_SCHEMA")
         verified = proofs.verify(checked, request, data["proofs"].encode())
         reduce.publish(db, checked, current, initial, entry, verified)
-    elif op in ("anchor", "exposure"):
+    else:
         roots = {data["event"]: "Event"}
         if op == "exposure":
             roots[data["root"]] = "ExposureRoot"
@@ -234,8 +236,6 @@ def _apply(db: DB, entry: Fields, codec: Codec, objects: Objects, initial: Prefi
             entry,
             current,
         )
-    else:
-        reduce.control(db, entry, current.position + 1)
     append(db, entry)
 
 

@@ -91,6 +91,7 @@ class Store:
             expiry = timestamp(retain_until)
             with self._db.write("hold") as db:
                 if attempt_id is not None:
+                    self.codec.validate("I", attempt_id)
                     attempt = one(db, "SELECT original FROM attempts WHERE id=?", attempt_id)
                     expiry = max(expiry, json.loads(attempt[0])["lease_expires_at"])
                 old = db.execute("SELECT expiry FROM holds WHERE digest=?", (key,)).fetchone()
@@ -101,7 +102,9 @@ class Store:
                         data=dict(key=key, expiry=expiry),
                         time=self._now(),
                     )
-                    reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0])
+                    reduce.control(
+                        db, entry, one(db, "SELECT position+1 FROM metadata")[0], self.codec
+                    )
                     append(db, entry)
             self.objects.install(source, key, length)
 
@@ -115,7 +118,7 @@ class Store:
         with self._record_refusal(actor, subject), self._db.write(action, current) as db:
             current()
             entry = dict(actor=actor, action=action, data=data, time=self._now())
-            reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0])
+            reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0], self.codec)
             append(db, entry)
 
     def bind(self, actor: str, binding: Binding) -> None:
@@ -154,7 +157,7 @@ class Store:
             entry = dict(
                 actor=actor, action="refuse", data=dict(subject=key, code=code), time=self._now()
             )
-            reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0])
+            reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0], self.codec)
             append(db, entry)
 
     @contextmanager
