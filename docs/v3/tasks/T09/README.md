@@ -126,3 +126,27 @@ I02 and I06 remain open. Independent deployment custody, runtime durability,
 privacy, migration, design validity, qualification, adaptive inference and
 external replication remain NOT_EVALUATED here. There is no tier assignment,
 clinical release, L4, external service or scientific evidence upgrade.
+
+## Coordination corrections
+
+The scheduler prepares each live T02 decision before acquiring the SQLite writer.
+It uses the public checkpoint reducer to capture the same revision's immutable
+policy subjects, including transitive inputs. The T01 compare-and-exchange
+requires the complete original journal prefix. A correction, dependency advance,
+enrollment or unrelated stream write between preparation and commit invalidates
+that cut. Only bounded, non-reentrant policy and trust callbacks run inside the
+writer. They recheck the current identities, science policy, approvals and lease
+without acquiring the eligibility coordinator lock. If the scheduler commits
+first, a concurrent T02 command may need to retry its stale prefix. Reuse the
+original key and expected T02 revision. Never interpret a conflict as acceptance.
+
+The study budget charges each admitted step once and each additional promised
+retry once. The existing durable retry deadline holds that promise while waiting,
+blocked or ready. Leasing replaces the promise with the numbered attempt in one
+delta. The promise holds no worker. Unfundable transient retries end in FAILED
+with BUDGET_EXCEEDED. Previously overcommitted experimental histories fail
+budget verification on replay. Preserve them for inspection.
+
+The controls in test_coordination exercise both writer orders at lease, dispatch
+and stage, policy revocation, a separate domain stream, and two competing retries
+across restart with four-byte and five-byte output limits.
