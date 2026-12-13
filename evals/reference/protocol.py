@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from fractions import Fraction as F
 from typing import Literal
 
-from evals.reference.comparison import require_tuples
+from evals.reference.comparison import native_fraction, require_tuples
 from evals.reference.family import PPB, Family, Hypothesis, cutoff
 
 PHASES = ("development", "calibration", "locked", "external")
@@ -18,7 +18,7 @@ def fingerprint(domain: str, values: object) -> str:
     """Versioned fixture hash only. Never hash or publish a real protected seed."""
 
     def ratio(value: object) -> tuple[int, int]:
-        if not isinstance(value, F):
+        if not native_fraction(value):
             raise TypeError("Expected exact ratio")
         return value.as_integer_ratio()
 
@@ -180,7 +180,7 @@ def _check_protocol(m: Manifest) -> None:
             or len(set(sc.nonnull)) != len(sc.nonnull)
             or (sc.sentinel is not None and sc.sentinel not in sc.nonnull)
             or (sc.sentinel is None) != (sc.truth is None)
-            or (sc.truth is not None and not isinstance(sc.truth, F))
+            or (sc.truth is not None and not native_fraction(sc.truth))
         ):
             raise ValueError("FAMILY_MISMATCH")
 

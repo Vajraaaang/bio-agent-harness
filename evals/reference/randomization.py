@@ -10,7 +10,7 @@ from fractions import Fraction as F
 from random import Random
 from typing import Literal
 
-from evals.reference.comparison import identical, require_tuples
+from evals.reference.comparison import identical, native_fraction, require_tuples
 from evals.reference.design import Matrix, count, realign
 from evals.reference.family import Decision, Family, Fit, adjust, cutoff
 
@@ -43,7 +43,7 @@ class Law:
             raise ValueError("PAIR_INCOMPLETE")
         if self.swaps is not None and (type(self.swaps) is not int or not 0 <= self.swaps <= n):
             raise ValueError("INVALID_PROCEDURE")
-        if any(not isinstance(p.exchange, F) or not 0 < p.exchange < 1 for p in self.pairs):
+        if any(not native_fraction(p.exchange) or not 0 < p.exchange < 1 for p in self.pairs):
             raise ValueError("INVALID_PROCEDURE")
         weights: dict[int, F] = {}
         for mask in range(1 << n):
@@ -90,6 +90,8 @@ class Point:
 
 
 def _uniform(masses: tuple[F, ...], draws: int) -> None:
+    if not all(native_fraction(mass) for mass in masses):
+        raise ValueError("INVALID_PROCEDURE")
     if type(draws) is not int or draws < 1 or len(set(masses)) != 1:
         raise ValueError("INVALID_PROCEDURE")
 
@@ -108,6 +110,10 @@ class Trace:
     def finite(self, *, seed: int, draws: int) -> F:
         """Diagnostic only. Replay a fixed uniform iid stream with replacement."""
         require_tuples(self.support)
+        if not native_fraction(self.observed) or not all(
+            native_fraction(point.statistic) for point in self.support
+        ):
+            raise ValueError("INVALID_PROCEDURE")
         _uniform(tuple(r.mass for r in self.support), draws)
         if type(seed) is not int or seed < 0:
             raise ValueError("INVALID_PROCEDURE")
@@ -119,6 +125,8 @@ class Trace:
         return F(1 + hits, draws + 1)
 
     def attainable(self, allocation_ppb: int, m: int) -> bool:
+        if not native_fraction(self.minimum):
+            raise ValueError("INVALID_PROCEDURE")
         return self.minimum <= cutoff(allocation_ppb, m)
 
 
@@ -191,7 +199,7 @@ def grade_paired(case: Challenge, reported: Submission) -> None:
     require_tuples(case.law.pairs)
     if (
         case.law.swaps is not None
-        or any(p.exchange != F(1, 2) for p in case.law.pairs)
+        or any(not native_fraction(p.exchange) or p.exchange != F(1, 2) for p in case.law.pairs)
         or case.family != Family(case.family.features)
     ):
         raise ValueError("INVALID_PROCEDURE")

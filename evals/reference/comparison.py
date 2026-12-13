@@ -1,6 +1,18 @@
 """Strict comparison of small, typed evaluator records, including rational fields."""
 
 from dataclasses import fields, is_dataclass
+from fractions import Fraction
+from typing import TypeGuard
+
+
+def native_fraction(value: object) -> TypeGuard[Fraction]:
+    """Fraction may retain NumPy integers whose products wrap before reduction."""
+    return (
+        type(value) is Fraction
+        and type(value.numerator) is int
+        and type(value.denominator) is int
+        and value.denominator > 0
+    )
 
 
 def require_tuples(*values: object) -> None:
@@ -13,6 +25,8 @@ def identical(expected: object, observed: object) -> bool:
     """Python equality alone accepts True for one and floats for some exact ratios."""
     if type(expected) is not type(observed):
         return False
+    if isinstance(expected, Fraction):
+        return native_fraction(expected) and native_fraction(observed) and expected == observed
     if isinstance(expected, tuple) and isinstance(observed, tuple):
         return len(expected) == len(observed) and all(
             identical(a, b) for a, b in zip(expected, observed, strict=True)

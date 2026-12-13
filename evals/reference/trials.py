@@ -7,7 +7,7 @@ from typing import Literal
 
 from scipy.stats import beta
 
-from evals.reference.comparison import identical, require_tuples
+from evals.reference.comparison import identical, native_fraction, require_tuples
 from evals.reference.family import Fit, adjust
 from evals.reference.protocol import Manifest, Scenario, Spec, Study, check_attempt
 
@@ -38,6 +38,8 @@ class Bound:
 
     @property
     def passes(self) -> bool:
+        if not native_fraction(self.target):
+            raise ValueError("INVALID_RESULT")
         return self.lower >= self.target if self.spec.side == "lower" else self.upper <= self.target
 
 
@@ -95,10 +97,15 @@ class Stratum:
     def bias(self) -> F | None:
         if self.bias_sum is None or not self.bias_denominator:
             return None
+        if not native_fraction(self.bias_sum) or type(self.bias_denominator) is not int:
+            raise ValueError("INVALID_RESULT")
         return self.bias_sum / self.bias_denominator
 
     @property
     def fdr(self) -> F:
+        require_tuples(self.fdp)
+        if not all(native_fraction(value) for value in self.fdp) or type(self.trials) is not int:
+            raise ValueError("INVALID_RESULT")
         return sum(self.fdp, F(0)) / self.trials
 
     @property

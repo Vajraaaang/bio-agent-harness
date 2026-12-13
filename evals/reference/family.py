@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from fractions import Fraction as F
 
-from evals.reference.comparison import require_tuples
+from evals.reference.comparison import native_fraction, require_tuples
 
 PPB = 10**9
 
@@ -79,16 +79,16 @@ class Fit:
                 raise ValueError("INVALID_RESULT")
             return F(1)
         if (
-            not isinstance(self.p, F)
+            not native_fraction(self.p)
             or not 0 <= self.p <= 1
-            or not isinstance(self.estimate, F)
+            or not native_fraction(self.estimate)
             or self.reason is not None
         ):
             raise ValueError("INVALID_RESULT")
         if self.interval is not None:
             require_tuples(self.interval)
             lo, hi = self.interval
-            if not isinstance(lo, F) or not isinstance(hi, F) or hi < lo:
+            if not native_fraction(lo) or not native_fraction(hi) or hi < lo:
                 raise ValueError("INVALID_RESULT")
         return self.p
 
@@ -122,6 +122,9 @@ def adjust(family: Family, rows: tuple[Fit, ...], allocation_ppb: int) -> tuple[
     for i in reversed(range(m)):
         k = order[i]
         following = q[k] = min(following, m * p[k] / (i + 1))
+    for raw, bh, adjusted in zip(p, q, holm, strict=True):
+        if not (0 <= raw <= bh <= 1 and raw <= adjusted <= 1):
+            raise ValueError("INVALID_RESULT")
     return tuple(
         Decision(row, q[k], holm[k], holm[k] <= threshold)
         if row.p is not None
