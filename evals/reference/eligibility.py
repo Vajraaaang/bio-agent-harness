@@ -8,7 +8,7 @@ fixture checks, never a production witness, freshness grant or qualification.
 from dataclasses import asdict, dataclass
 from graphlib import CycleError, TopologicalSorter
 
-from evals.reference.comparison import identical, require_tuples
+from evals.reference.comparison import identical, require_tuples, valid_identity
 from evals.reference.design import Matrix
 from evals.reference.family import Family
 from evals.reference.protocol import Unit, fingerprint
@@ -93,7 +93,7 @@ def _require(condition: bool) -> None:
 
 
 def _unique(keys: tuple[str, ...]) -> None:
-    _require(all(type(k) is str and bool(k.strip()) for k in keys))
+    _require(all(valid_identity(k) for k in keys))
     _require(len(keys) == len(set(keys)))
 
 
@@ -152,6 +152,7 @@ def _graph(nodes: tuple[Node, ...]) -> dict[str, Node]:
     required.update({f"{side}.{role}": (side, role) for side in ("d", "p") for role in _ROLES})
     _require(required.keys() <= graph.keys())
     for n in nodes:
+        _require(valid_identity(n.role) and valid_identity(n.side))
         require_tuples(n.parents)
         _unique(n.parents)
         _require(set(n.parents) <= graph.keys())
@@ -202,23 +203,26 @@ _CHANNELS = frozenset(
 )
 
 
+INITIAL_SUMMARY = Disclosure(1, "d.endpoint", "summary", "completed", "analyst")
+
+
 def _history(
     events: tuple[Disclosure, ...], graph: dict[str, Node], closure: dict[str, set[str]]
 ) -> None:
     # This domain includes an exposed discovery cohort. An empty history is contradictory.
-    _require(bool(events))
-    discovery_seen = False
+    _require(bool(events) and identical(INITIAL_SUMMARY, events[0]))
     for i, event in enumerate(events, 1):
         _require(type(event) is Disclosure)
         _require(type(event.sequence) is int and event.sequence == i)
-        _require(type(event.node) is str and type(event.channel) is str)
+        _require(
+            all(
+                valid_identity(v) for v in (event.node, event.channel, event.status, event.audience)
+            )
+        )
         _require(event.node in graph and event.channel in _CHANNELS)
         _require(event.status in ("potential", "partial", "uncertain", "completed"))
-        _require(type(event.audience) is str and bool(event.audience.strip()))
         affected = closure[event.node]
         _require(all(graph[key].side != "p" for key in affected))
-        discovery_seen |= "d.raw" in affected
-    _require(discovery_seen)
 
 
 def check_eligibility(witness: Witness | None, case: Challenge, evidence: Evidence) -> str:

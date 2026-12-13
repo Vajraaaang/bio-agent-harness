@@ -135,3 +135,25 @@ def test_subclass_cannot_replace_reported_identity() -> None:
     ):
         with pytest.raises(ValueError):
             reconcile(m, (fake,))
+
+
+def test_axis_validation_precedes_assignment_enumeration(monkeypatch: pytest.MonkeyPatch) -> None:
+    report = submission()
+
+    def forbidden(law: Law) -> tuple[tuple[int, F], ...]:
+        pytest.fail("assignment support reached before identity check")
+
+    monkeypatch.setattr(Law, "support", forbidden)
+    for invalid in (" ", True, "missing", Text(CASE.x.keys[0])):
+        x = replace(CASE.x, keys=(cast(str, invalid), *CASE.x.keys[1:]))
+        with pytest.raises(ValueError):
+            grade_paired(replace(CASE, x=x), report)
+        with pytest.raises(ValueError):
+            enumerate_null(CASE.law, x, Pipeline("gene"), CASE.assignment)
+
+
+def test_distinct_unicode_keys_and_internal_spaces_stay_exact() -> None:
+    names = ("e\u0301", "é", "A B", "a b")
+    matrix = Matrix(names, ("gene",), ((1,), (2,), (3,), (4,)))
+    reordered, _, _ = realign(matrix, names[::-1], matrix.features)
+    assert reordered.keys == names[::-1] and reordered.values == matrix.values[::-1]

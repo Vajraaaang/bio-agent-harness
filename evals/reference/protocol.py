@@ -7,7 +7,7 @@ from dataclasses import asdict, dataclass, replace
 from fractions import Fraction as F
 from typing import Literal
 
-from evals.reference.comparison import native_fraction, require_tuples
+from evals.reference.comparison import identical, native_fraction, require_tuples, valid_identity
 from evals.reference.family import PPB, Family, Hypothesis, cutoff
 
 PHASES = ("development", "calibration", "locked", "external")
@@ -142,17 +142,35 @@ def _roster(m: Manifest) -> Iterable[Study]:
 def _unique(values: Iterable[str], reason: str) -> None:
     seen = set()
     for value in values:
-        if not value or value in seen:
+        if not valid_identity(value) or value in seen:
             raise ValueError(reason)
         seen.add(value)
+
+
+def validate_study(study: Study) -> None:
+    if type(study) is not Study or not all(
+        valid_identity(v) for v in (study.key, study.stratum, study.fixture, study.seed)
+    ):
+        raise ValueError("INPUT_MISMATCH")
+    require_tuples(study.units)
+    for unit in study.units:
+        if type(unit) is not Unit:
+            raise ValueError("UNIT_UNVERIFIED")
+        require_tuples(unit.aliases)
+        if not all(valid_identity(v) for v in (unit.key, unit.block, *unit.aliases)):
+            raise ValueError("UNIT_UNVERIFIED")
 
 
 def _check_protocol(m: Manifest) -> None:
     require_tuples(m.scenarios, m.slots, m.studies)
     for study in m.studies:
-        require_tuples(study.units)
-        for unit in study.units:
-            require_tuples(unit.aliases)
+        validate_study(study)
+    if (
+        not all(valid_identity(v) for v in (m.phase, m.custodian, m.source, m.version, m.method))
+        or not all(type(sc) is Scenario for sc in m.scenarios)
+        or not all(type(slot) is Slot for slot in m.slots)
+    ):
+        raise ValueError("INVALID_SCHEMA")
     if (
         m.phase not in PHASES
         or m.custodian != CUSTODIANS[PHASES.index(m.phase)]
@@ -176,9 +194,19 @@ def _check_protocol(m: Manifest) -> None:
     for sc in m.scenarios:
         if (
             type(sc.nonnull) is not tuple
-            or not set(sc.nonnull) <= family
+            or any(
+                type(h) is not Hypothesis or not h.valid_keys() or h not in family
+                for h in sc.nonnull
+            )
             or len(set(sc.nonnull)) != len(sc.nonnull)
-            or (sc.sentinel is not None and sc.sentinel not in sc.nonnull)
+            or (
+                sc.sentinel is not None
+                and (
+                    type(sc.sentinel) is not Hypothesis
+                    or not sc.sentinel.valid_keys()
+                    or sc.sentinel not in sc.nonnull
+                )
+            )
             or (sc.sentinel is None) != (sc.truth is None)
             or (sc.truth is not None and not native_fraction(sc.truth))
         ):
@@ -204,7 +232,7 @@ def _validate(m: Manifest) -> None:
     )
     if protected:
         expected = replace(expected, seed_policy="unavailable, independent custody required")
-    if replace(m, studies=()) != expected:
+    if not identical(expected, replace(m, studies=())):
         raise ValueError("SCOPE_CHANGED")
     if protected:
         if m.studies or m.trials_per_stratum < 10_000:
@@ -259,7 +287,7 @@ def synthetic_plan(
     coverage_control: bool = False,
     attempt: int = 1,
 ) -> Manifest:
-    if phase not in PHASES[:2]:
+    if not valid_identity(phase) or phase not in PHASES[:2]:
         raise ValueError("EXPOSURE_UNSAFE")
     empty = Manifest(
         phase,

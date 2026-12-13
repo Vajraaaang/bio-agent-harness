@@ -7,9 +7,9 @@ from typing import Literal
 
 from scipy.stats import beta
 
-from evals.reference.comparison import identical, native_fraction, require_tuples
+from evals.reference.comparison import identical, native_fraction, require_tuples, valid_identity
 from evals.reference.family import Fit, adjust
-from evals.reference.protocol import Manifest, Scenario, Spec, Study, check_attempt
+from evals.reference.protocol import Manifest, Scenario, Spec, Study, check_attempt, validate_study
 
 
 @dataclass(frozen=True)
@@ -141,6 +141,13 @@ class Report:
 
 def _study(m: Manifest, sc: Scenario, obs: Observation) -> Indicators:
     require_tuples(obs.outcomes)
+    if any(
+        type(out) is not Outcome
+        or not valid_identity(out.slot_id)
+        or not valid_identity(out.status)
+        for out in obs.outcomes
+    ):
+        raise ValueError("SLOT_SCOPE")
     if tuple(out.slot_id for out in obs.outcomes) != tuple(s.key for s in m.slots):
         raise ValueError("SLOT_SCOPE")
     errors = []
@@ -243,6 +250,10 @@ def reconcile(
     """One observation per independent study, exact roster, no candidate summary data."""
     require_tuples(data)
     check_attempt(m, history)
+    for row in data:
+        if type(row) is not Observation:
+            raise ValueError("INPUT_MISMATCH")
+        validate_study(row.study)
     by_id = {r.study.key: r for r in data}
     if len(by_id) != len(data) or len(data) != len(m.studies):
         raise ValueError("INPUT_MISMATCH")

@@ -61,6 +61,7 @@ from evals.reference.motor import (
     StageName,
     motor_axes,
     read_description,
+    require_stage,
 )
 
 
@@ -1071,6 +1072,7 @@ def _motor_blocks(
 
 
 def describe_motor(path: Path, stage: str) -> Description:
+    require_stage(stage)
     with h5py.File(path, "r") as file:
         labels, features = motor_axes(file)
         selected = np.asarray(labels) == LABEL

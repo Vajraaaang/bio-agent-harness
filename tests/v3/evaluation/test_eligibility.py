@@ -149,7 +149,7 @@ def test_history_prefix_and_identity_cannot_be_replayed() -> None:
         check_eligibility(replace(WITNESS, events=0), CASE, EVIDENCE)
     with pytest.raises(ValueError):
         check_eligibility(WITNESS, CASE, replace(EVIDENCE, domain="renamed"))
-    related = replace(EVIDENCE, history=(replace(event, channel="figure"),))
+    related = replace(EVIDENCE, history=(event, replace(event, sequence=2, channel="figure")))
     witness = pin(CASE, related)
     assert witness.identity != WITNESS.identity
     with pytest.raises(ValueError, match="INPUT_MISMATCH"):

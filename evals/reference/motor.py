@@ -10,7 +10,7 @@ from typing import Literal
 import h5py
 import numpy as np
 
-from evals.reference.comparison import identical
+from evals.reference.comparison import identical, valid_identity
 
 type StageName = Literal["E9.5", "E10.5"]
 STAGES: tuple[tuple[StageName, str], ...] = (
@@ -179,7 +179,7 @@ def _strings(node: h5py.Dataset) -> tuple[str, ...]:
     result = tuple(
         v for start in range(0, len(node), 4096) for v in node.asstr()[start : start + 4096]
     )
-    if not result or any(not isinstance(v, str) or not v.strip() for v in result):
+    if not result or any(not valid_identity(v) for v in result):
         raise ValueError("KEY_MISMATCH")
     return result
 
@@ -227,7 +227,7 @@ def _text_axis(node: h5py.Dataset | h5py.Group) -> tuple[str, ...]:
 def _index(group: h5py.Group) -> tuple[str, ...]:
     _encoding(group, "dataframe", "0.2.0")
     key = group.attrs["_index"]
-    if not isinstance(key, str) or not key.strip() or "/" in key:
+    if not valid_identity(key) or "/" in key:
         raise ValueError("KEY_MISMATCH")
     return _text_axis(_child(group, key))
 
@@ -277,8 +277,14 @@ def _entries(node: h5py.Dataset | h5py.Group) -> Iterator[tuple[int, int, float]
                 yield row, col, value
 
 
+def require_stage(stage: str) -> None:
+    if not valid_identity(stage) or not any(stage == name for name, _ in STAGES):
+        raise ValueError("KEY_MISMATCH")
+
+
 def read_description(path: Path, stage: str) -> Description:
     """Independently tally positive entries on the supplied layer by keyed cell."""
+    require_stage(stage)
     with h5py.File(path, "r") as file:
         labels, features = motor_axes(file)
         cells = labels.count(LABEL)
@@ -299,11 +305,12 @@ def read_description(path: Path, stage: str) -> Description:
 def grade_motor(expected: tuple[Description, ...], candidate: MotorReport) -> bool:
     """There is no independent embryo key in this legacy two-file interface."""
     return (
-        tuple(d.stage for d in expected) == tuple(stage for stage, _ in STAGES)
+        identical(tuple(stage for stage, _ in STAGES), tuple(d.stage for d in expected))
         and all(
             type(d.cells) is int
             and d.cells > 0
             and d.detected
+            and all(valid_identity(g) for g, _ in d.detected)
             and len(dict(d.detected)) == len(d.detected)
             and all(g in MARKERS and type(n) is int and 0 <= n <= d.cells for g, n in d.detected)
             for d in expected

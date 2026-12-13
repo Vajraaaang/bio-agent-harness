@@ -10,7 +10,7 @@ from fractions import Fraction as F
 from random import Random
 from typing import Literal
 
-from evals.reference.comparison import identical, native_fraction, require_tuples
+from evals.reference.comparison import identical, native_fraction, require_tuples, valid_identity
 from evals.reference.design import Matrix, count, realign
 from evals.reference.family import Decision, Family, Fit, adjust, cutoff
 
@@ -28,19 +28,23 @@ class Law:
     pairs: tuple[Pair, ...]
     swaps: int | None = None  # condition the product law on exactly this many exchanges
 
-    def support(self) -> tuple[tuple[int, F], ...]:
+    def member_keys(self) -> tuple[str, ...]:
         require_tuples(self.pairs)
         n = len(self.pairs)
-        units = {pair.unit for pair in self.pairs}
-        members = {key for pair in self.pairs for key in (pair.first, pair.second)}
-        if (
-            not 2 <= n <= 16
-            or len(units) != n
-            or not all(units)
-            or len(members) != 2 * n
-            or not all(members)
+        if any(
+            type(pair) is not Pair
+            or not all(valid_identity(k) for k in (pair.unit, pair.first, pair.second))
+            for pair in self.pairs
         ):
             raise ValueError("PAIR_INCOMPLETE")
+        units = {pair.unit for pair in self.pairs}
+        members = tuple(key for pair in self.pairs for key in (pair.first, pair.second))
+        if not 2 <= n <= 16 or len(units) != n or len(set(members)) != 2 * n:
+            raise ValueError("PAIR_INCOMPLETE")
+        return members
+
+    def support(self) -> tuple[tuple[int, F], ...]:
+        n = len(self.member_keys()) // 2
         if self.swaps is not None and (type(self.swaps) is not int or not 0 <= self.swaps <= n):
             raise ValueError("INVALID_PROCEDURE")
         if any(not native_fraction(p.exchange) or not 0 < p.exchange < 1 for p in self.pairs):
@@ -134,12 +138,15 @@ def enumerate_null(law: Law, x: Matrix[str], pipeline: Pipeline, assignment: byt
     """Replay all legal masks, including ties and the observed assignment, on raw roots."""
     require_tuples(x.features)
     if (
-        pipeline != Pipeline(pipeline.endpoint)
+        not valid_identity(pipeline.endpoint)
+        or not all(valid_identity(key) for key in x.features)
+        or not identical(Pipeline(pipeline.endpoint), pipeline)
         or pipeline.randomized is not True
         or pipeline.interference_free is not True
         or pipeline.endpoint not in x.features
     ):
         raise ValueError("INVALID_PROCEDURE")
+    aligned, _, _ = realign(x, law.member_keys(), x.features)
     support = law.support()
     n = len(law.pairs)
     if type(assignment) is not bytes or len(assignment) != (n + 7) // 8:
@@ -147,8 +154,6 @@ def enumerate_null(law: Law, x: Matrix[str], pipeline: Pipeline, assignment: byt
     observed_mask = int.from_bytes(assignment, "little")
     if observed_mask not in dict(support):
         raise ValueError("INVALID_PROCEDURE")
-    keys = tuple(k for p in law.pairs for k in (p.first, p.second))
-    aligned, _, _ = realign(x, keys, x.features)
     column = x.features.index(pipeline.endpoint)
     values = [count(row[column]) for row in aligned.values]
     points = []
@@ -196,7 +201,7 @@ def grade_paired(case: Challenge, reported: Submission) -> None:
     Weighted/restricted and finite-draw controls are diagnostic only. The first
     candidate comparison is exact, equally randomized and upper-tail only.
     """
-    require_tuples(case.law.pairs)
+    keys = case.law.member_keys()
     if (
         case.law.swaps is not None
         or any(not native_fraction(p.exchange) or p.exchange != F(1, 2) for p in case.law.pairs)
@@ -204,7 +209,7 @@ def grade_paired(case: Challenge, reported: Submission) -> None:
     ):
         raise ValueError("INVALID_PROCEDURE")
     hypotheses = case.family.hypotheses()
-    aligned, _, _ = realign(case.x, case.x.keys, case.family.features)
+    aligned, _, _ = realign(case.x, keys, case.family.features)
     m = len(hypotheses)
     if not case.law.attainable(case.allocation_ppb, m):
         raise ValueError("RESOLUTION_UNATTAINABLE")

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from evals.reference.comparison import require_tuples
+from evals.reference.comparison import require_tuples, valid_identity
 
 type CellKey = tuple[str, str]
 type Group = tuple[str, str, str, str]  # unit, arm, time, population
@@ -20,16 +20,23 @@ class Matrix[K]:
     values: tuple[Vector, ...]
 
 
+def _compound(key: object, width: int) -> bool:
+    return type(key) is tuple and len(key) == width and all(valid_identity(x) for x in key)
+
+
 def permutation[K: Hashable](source: tuple[K, ...], target: tuple[K, ...]) -> tuple[int, ...]:
     require_tuples(source, target)
-    index = {k: i for i, k in enumerate(source)}
-    if (
-        not source
-        or not all(source)
-        or len(index) != len(source)
-        or set(target) != index.keys()
-        or len(set(target)) != len(target)
+    if not source:
+        raise ValueError("KEY_MISMATCH")
+    composite = type(source[0]) is tuple
+    if any(
+        not (_compound(k, 2) if composite else valid_identity(k))
+        for axis in (source, target)
+        for k in axis
     ):
+        raise ValueError("KEY_MISMATCH")
+    index = {k: i for i, k in enumerate(source)}
+    if len(index) != len(source) or set(target) != index.keys() or len(set(target)) != len(target):
         raise ValueError("KEY_MISMATCH")
     return tuple(index[k] for k in target)
 
@@ -37,7 +44,9 @@ def permutation[K: Hashable](source: tuple[K, ...], target: tuple[K, ...]) -> tu
 def realign[K: Hashable](
     x: Matrix[K], keys: tuple[K, ...], features: tuple[str, ...]
 ) -> tuple[Matrix[K], Vector, Vector]:
-    require_tuples(x.values)
+    require_tuples(x.values, x.features, features)
+    if not all(valid_identity(f) for f in x.features):
+        raise ValueError("KEY_MISMATCH")
     require_tuples(*x.values)
     rows = permutation(x.keys, keys)
     cols = permutation(x.features, features)
@@ -84,6 +93,21 @@ class Sum:
 
 
 def _roster(libraries: tuple[Library, ...]) -> dict[str, Library]:
+    for lib in libraries:
+        if type(lib) is not Library or not all(
+            valid_identity(field)
+            for field in (
+                lib.key,
+                lib.unit,
+                lib.block,
+                lib.specimen,
+                lib.arm,
+                lib.time,
+                lib.batch,
+                lib.source,
+            )
+        ):
+            raise ValueError("UNIT_UNVERIFIED")
     by_key = {lib.key: lib for lib in libraries}
     if not libraries or len(by_key) != len(libraries):
         raise ValueError("KEY_MISMATCH")
@@ -93,8 +117,7 @@ def _roster(libraries: tuple[Library, ...]) -> dict[str, Library]:
         if lib.source != "synthetic_raw":
             raise ValueError("COUNT_ANCESTRY")
         if (
-            not all((lib.key, lib.unit, lib.block, lib.specimen, lib.time, lib.batch))
-            or lib.arm not in ("control", "active")
+            lib.arm not in ("control", "active")
             or specimens.setdefault(lib.specimen, lib.unit) != lib.unit
             or units.setdefault(lib.unit, lib.block) != lib.block
         ):
@@ -109,8 +132,13 @@ def aggregate(
 ) -> dict[Group, Sum]:
     require_tuples(cells, libraries)
     roster = _roster(libraries)
-    if {c.library for c in cells} != roster.keys() or not all(
-        c.barcode and c.population for c in cells
+    if (
+        any(
+            type(c) is not Cell
+            or not all(valid_identity(k) for k in (c.library, c.barcode, c.population))
+            for c in cells
+        )
+        or {c.library for c in cells} != roster.keys()
     ):
         raise ValueError("KEY_MISMATCH")
     ordered = sorted(cells, key=lambda c: c.key)
@@ -149,9 +177,25 @@ def design(
 ) -> Design:
     """Balanced fixed pairs or independent arms. Always retain varying technical batch."""
     require_tuples(units)
-    if not units or not all(units) or len(set(units)) != len(units):
+    if (
+        not units
+        or not all(valid_identity(k) for k in (*units, time, population))
+        or len(set(units)) != len(units)
+        or type(paired) is not bool
+    ):
         raise ValueError("UNIT_UNVERIFIED")
     arms = ("control", "active")
+    for key, group in sums.items():
+        if (
+            not _compound(key, 4)
+            or key[1] not in arms
+            or type(group) is not Sum
+            or not valid_identity(group.batch)
+            or type(group.members) is not tuple
+            or not group.members
+            or not all(_compound(k, 2) for k in group.members)
+        ):
+            raise ValueError("KEY_MISMATCH")
     keys = tuple(
         (u, a, time, population) for u in units for a in arms if (u, a, time, population) in sums
     )

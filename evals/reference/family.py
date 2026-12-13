@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass
 from fractions import Fraction as F
 
-from evals.reference.comparison import native_fraction, require_tuples
+from evals.reference.comparison import identical, native_fraction, require_tuples, valid_identity
 
 PPB = 10**9
 
@@ -31,10 +31,18 @@ class Hypothesis:
     time: str
     direction: str
 
+    def valid_keys(self) -> bool:
+        return all(
+            valid_identity(k)
+            for k in (self.feature, self.contrast, self.population, self.time, self.direction)
+        )
+
     @property
     def digest(self) -> bytes:
         """Local tie key only. These fixture identities are not T00 envelopes."""
         fields = (self.feature, self.contrast, self.population, self.time, self.direction)
+        if not self.valid_keys():
+            raise ValueError("FAMILY_MISMATCH")
         return hashlib.sha256(b"t05/hypothesis/1\0" + json.dumps(fields).encode()).digest()
 
 
@@ -50,7 +58,7 @@ class Family:
         axes = (self.features, self.contrasts, self.populations, self.times, self.directions)
         require_tuples(*axes)
         for axis in axes:
-            if not axis or len(set(axis)) != len(axis) or not all(axis):
+            if not axis or not all(valid_identity(k) for k in axis) or len(set(axis)) != len(axis):
                 raise ValueError("FAMILY_MISMATCH")
         if set(self.directions) - {"positive", "negative", "two_sided", "unspecified"}:
             raise ValueError("FAMILY_MISMATCH")
@@ -106,7 +114,8 @@ def adjust(family: Family, rows: tuple[Fit, ...], allocation_ppb: int) -> tuple[
     require_tuples(rows)
     hypotheses = family.hypotheses()
     if len(rows) != len(hypotheses) or any(
-        type(row) is not Fit or row.hypothesis != h for row, h in zip(rows, hypotheses, strict=True)
+        type(row) is not Fit or not identical(h, row.hypothesis)
+        for row, h in zip(rows, hypotheses, strict=True)
     ):
         raise ValueError("FAMILY_MISMATCH")
     threshold = cutoff(allocation_ppb)

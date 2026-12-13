@@ -5,6 +5,17 @@ from fractions import Fraction
 from typing import TypeGuard
 
 
+def valid_identity(value: object) -> TypeGuard[str]:
+    """Keep exact, printable identifiers. Permit single interior spaces in names."""
+    return (
+        type(value) is str
+        and bool(value)
+        and value.isprintable()
+        and value == value.strip()
+        and "  " not in value
+    )
+
+
 def native_fraction(value: object) -> TypeGuard[Fraction]:
     """Fraction may retain NumPy integers whose products wrap before reduction."""
     return (
