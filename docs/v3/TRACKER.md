@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Planned dependencies](ROADMAP.md) · [Verification and review](WORKFLOW.md)
 
-**Overnight coordination · 2026-12-13.** Started 3/25, verified 1/25, merged 1/25. I01 is closed. I02–I08 remain open. Branches, review evidence and decisions below. Only independently verified, authorized changes may merge. Clinical release remains prohibited.
+**Overnight coordination · 2026-12-13.** Started 3/25, verified 2/25, merged 2/25. I01 is closed. I02–I08 remain open. Branches, review evidence and decisions below. Only independently verified, authorized changes may merge. Clinical release remains prohibited.
 
 [Current integration status](TRACKER.md#integration-status) · [Original integration plan](reviews/T00-2b6b1e8.md#integration-and-parallel-work) · [T01 custody prompt](prompts/T01.md) · [T05 evaluation prompt](prompts/T05.md)
 
@@ -15,8 +15,8 @@ READY means dependency-ready for assignment. WAITING means prerequisite evidence
 | Task | Wave | Dependencies | Status | Proposed branch | Owner / PR | Evidence / review | Open issue |
 |---|---:|---|---|---|---|---|---|
 | [T00](handoffs/T00.md) | 1 | None | MERGED | `vajraang/v3-t00-contracts` | T00 chat / [#15](https://github.com/Vajraaaang/bio-agent-harness/pull/15) | [2b6b1e8 accepted](reviews/T00-2b6b1e8.md) · [Main-targeted CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49070412017) | I01 CLOSED |
-| [T01](handoffs/T01.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t01-custody` | T01 / [#19](https://github.com/Vajraaaang/bio-agent-harness/pull/19) | f0985d2 · chronology, successor and guard order | — |
-| [T05](handoffs/T05.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t05-oracles` | T05 / [#18](https://github.com/Vajraaaang/bio-agent-harness/pull/18) | 77126a6 · independent synthetic eligibility oracle | I04 in scope |
+| [T01](handoffs/T01.md) | 2 | T00 | IN_REVIEW | `vajraang/v3-t01-custody` | T01 / [#19](https://github.com/Vajraaaang/bio-agent-harness/pull/19) | 11b4281 · targeted reviews passed, checking integration | — |
+| [T05](handoffs/T05.md) | 2 | T00 | MERGED | `vajraang/v3-t05-oracles` | T05 / [#18](https://github.com/Vajraaaang/bio-agent-harness/pull/18) | 5979184 · [CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49094901074) · 5a181d0 | I04 in scope |
 | [T02](handoffs/T02.md) | 3 | T01 | WAITING | `vajraang/v3-t02-eligibility` | Unassigned / — | — | Prerequisites |
 | [T03](handoffs/T03.md) | 3 | T01 | WAITING | `vajraang/v3-t03-domain` | Unassigned / — | — | I02 |
 | [T04](handoffs/T04.md) | 4 | T02, T03 | WAITING | `vajraang/v3-t04-migration` | Unassigned / — | — | I03 |
@@ -101,3 +101,6 @@ Store evidence in an approved location with privacy-safe links or content refere
 | 2026-12-13 | T05 | 3ee2d2b counted nonzero category codes as positives and dropped valid partner descriptions. b578552 corrected these but admitted virtual fill values. 51d8177 passed 172 motor checks. | Verify backed storage and empty axes. No controlled cohorts or qualification. |
 | 2026-12-13 | T01 | a06376d missed historical authorization, dependency revisions and refusal recording. 1c97bae corrected those but failed exposure chronology, source attribution, successor and refusal precedence probes. | Review f0985d2 at the domain event cut. No endurance claim. |
 | 2026-12-13 | T05 | 51d8177 admitted candidate-dependent missing marker decisions. 9a90350 bound the stage results to typed independent abstention. The synthetic eligibility oracle was still missing. | 77126a6 passed 1,115 general tests, one browser and four OCI. Independent review and CI pending. |
+| 2026-12-13 | Wave 2 · review policy | One sidebar per new implementation. Reuse reviewers for corrections. Additional independent reviews run internally. Primary adjudicates after three routine rounds. | Retain nonblocking notes here. No qualification shortcuts. |
+| 2026-12-13 | T01 | f0985d2 missed retrospective input availability. c2e0e04 corrected timing but both reviews identified earlier branch cuts, unknown source, chronological order and lease retention issues. | 11b4281 passed both targeted reviews and 72 primary checks. Verify CI against the merged T05 base. |
+| 2026-12-13 | T05 · integration | 77126a6 added synthetic eligibility. 667bf8e corrected blank identities and initial disclosure. f53d6bf rejected repeated cell membership. 5979184 resolved A36 unavailable status and malformed reasons. Independent reviewers confirmed the fixes. | Verified [#18 merge](https://github.com/Vajraaaang/bio-agent-harness/commit/5a181d066e4f09143e9b12cfdbd9762e57f481a7) `5a181d066e4f09143e9b12cfdbd9762e57f481a7` against preview 3103f97. All 55 local checks passed including 1,202 general, one browser and four OCI. A12 and A36 software controls only. D01–D09 and scientific qualification remain NOT_EVALUATED. |
