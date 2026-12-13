@@ -113,7 +113,7 @@ def verify_output(
     payload: str,
     closure: str,
     partition: str,
-) -> None:
+) -> Record:
     """Match the locally verified T01 anchor to the exact fixture output and lineage."""
     require(len(records) <= 4096 and sum(map(len, records)) <= 16 * 1024 * 1024)
     graph = {record.digest: record for record in map(codec.decode, records)}
@@ -143,6 +143,8 @@ def verify_output(
         ),
         "INPUT_MISMATCH",
     )
+
+    return receipt
 
 
 def hide_object(codec: Codec, partition: str, reference: bytes) -> tuple[Record, Record]:

@@ -13,6 +13,12 @@ NAMESPACE = "authority"
 
 
 class DomainPort(Protocol):
+    """The authority namespace requires exclusion under the publication WAL writer.
+
+    Reject enrollment with a pending publication anchor. After enrollment refuse
+    new publication outbox intents. This cannot be implemented as a reader check.
+    """
+
     def domain_read(self, namespace: str) -> tuple[int, bytes | None]: ...
     def domain_compare_exchange(
         self, actor: str, namespace: str, expected_revision: int, payload: bytes
@@ -47,6 +53,19 @@ def receipt(trust: Trust, append: Record, raw: bytes, now: str) -> Record:
     return signed
 
 
+def protected(prefix: Prefix) -> tuple[int, str, str, int, str, str, str]:
+    # Unrelated journal and scope progress need not invalidate the event cut.
+    return (
+        prefix.sequence,
+        prefix.event,
+        prefix.execution,
+        prefix.ordinal,
+        prefix.witness,
+        prefix.exposure,
+        prefix.budget,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Journal:
     port: DomainPort
@@ -72,7 +91,7 @@ class Journal:
         if live != floor.prefix:
             require(
                 self.verify_prefix(floor.prefix) == live
-                and (live.exposure, live.witness) == (floor.prefix.exposure, floor.prefix.witness),
+                and protected(live) == protected(floor.prefix),
                 "UNKNOWN_HISTORY",
             )
         state = parse(raw)
@@ -86,13 +105,59 @@ class Journal:
         )
         return floor, state
 
-    def save(self, old: Floor | None, state: Fields) -> Floor:
+    def save(
+        self,
+        old: Floor | None,
+        state: Fields,
+        *,
+        initial: Prefix | None = None,
+        disclosure: Record | None = None,
+    ) -> Floor:
+        # The retained floor cannot be advanced by merely sampling the latest head.
+        # Only an exact potential exposure can advance the protected cut.
+        base = initial if old is None else old.prefix
+        if base is None:
+            raise Refusal("UNKNOWN_HISTORY")
+        require(self.witness.retained(self.domain) == old, "UNKNOWN_HISTORY")
+        before = self.port.prefix()
+        if disclosure is None:
+            require(protected(before) == protected(base), "UNKNOWN_HISTORY")
+        else:
+            fact = disclosure.payload
+            expected_root = self.codec.make(
+                "ExposureRoot",
+                dict(
+                    sequence=fact["sequence"], previous=base.exposure, exposures=[disclosure.digest]
+                ),
+            )
+            require(
+                old is not None
+                and disclosure.name == "Exposure"
+                and fact["status"] == "potential"
+                and before.sequence == base.sequence + 1
+                and before.exposure == expected_root.digest
+                and before.execution == base.execution
+                and before.budget == base.budget
+                and before.ordinal == base.ordinal
+                and before.witness == base.witness,
+                "UNKNOWN_HISTORY",
+            )
         raw = canonical(state)
         require(len(raw) <= 384 * 1024, "INVALID_SCHEMA")
         expected = old.revision if old else 0
         n = self.port.domain_compare_exchange(self.actor, NAMESPACE, expected, raw)
         require(n == expected + 1, "STALE_REVISION")
         current = Floor(n, sha256(raw).hexdigest(), self.port.prefix())
+        require(
+            protected(current.prefix) == protected(before)
+            and current.prefix.position > before.position
+            and self.witness.retained(self.domain) == old,
+            "UNKNOWN_HISTORY",
+        )
         self.witness.retain(self.domain, old, current)
-        require(self.witness.retained(self.domain) == current, "UNKNOWN_HISTORY")
+        require(
+            self.witness.retained(self.domain) == current
+            and protected(self.port.prefix()) == protected(before),
+            "UNKNOWN_HISTORY",
+        )
         return current

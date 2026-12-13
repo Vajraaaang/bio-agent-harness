@@ -8,7 +8,14 @@ from typing import Protocol, Self, runtime_checkable
 from devharness.custody.fs import file_lock
 from devharness.custody.v3.authority.exposure import Delivery, check_opening, verify_output
 from devharness.custody.v3.authority.identity import Cohort, Registry
-from devharness.custody.v3.authority.witness import DomainPort, Floor, Journal, Witness, receipt
+from devharness.custody.v3.authority.witness import (
+    DomainPort,
+    Floor,
+    Journal,
+    Witness,
+    protected,
+    receipt,
+)
 from devharness.custody.v3.codec import Fields, Record, Refusal, canonical, digest_key, require
 from devharness.custody.v3.ledger import Prefix, genesis
 from devharness.custody.v3.store import Store
@@ -114,11 +121,22 @@ class FixtureDomain:
         return floor, state
 
     def _check(self, floor: Floor, state: Fields) -> None:
+        live = self.store.prefix()
         require(
-            self.store.prefix().exposure == floor.prefix.exposure
-            and self.store.prefix().witness == floor.prefix.witness,
+            self.witness.retained(self.domain) == floor
+            and protected(live) == protected(floor.prefix),
             "UNKNOWN_HISTORY",
         )
+        if "request" in state:
+            request = self._record(state["request"].encode(), "WitnessAppend").payload
+            require(
+                request["exposure_registry_digest"] == live.exposure
+                and request["execution_root_digest"] == live.execution
+                and request["event_history_digest"] == live.event
+                and request["expected_previous_digest"] == live.witness
+                and request["domain_sequence"] == live.ordinal + 1,
+                "UNKNOWN_HISTORY",
+            )
         if self.witness.head(self.domain) != (state["ordinal"], state["chain"][-1]):
             self._quarantine(floor, state)
 
@@ -201,7 +219,7 @@ class FixtureDomain:
                 grants=[],
                 disclosed=False,
             )
-            self.journal.save(None, state)
+            self.journal.save(None, state, initial=prefix)
 
     def _admit(self, state: Fields, spend: Spend) -> Record:
         frozen = state["frozen"]
@@ -365,6 +383,7 @@ class FixtureDomain:
                 frozen["law"],
                 value,
             )
+            self._check(floor, state)
             require(verifier(frozen["law"], value) is True, "VERIFICATION_REQUIRED")
 
     def deliver_fixture(
@@ -387,7 +406,7 @@ class FixtureDomain:
                 and release.partition == state["frozen"]["partition"],
                 "ANCHOR_REQUIRED",
             )
-            verify_output(
+            anchor = verify_output(
                 self.codec,
                 delivery.records,
                 release.anchor,
@@ -432,6 +451,9 @@ class FixtureDomain:
                 )
                 self._current("fixture_release", key)
                 self._current("fixture_grant", grant.digest)
+                self.policy.trust.verify(
+                    anchor.raw, "WitnessReceipt", "witness", self.policy.clock()
+                )
                 return grant.digest
 
             grant = check()
@@ -446,9 +468,10 @@ class FixtureDomain:
             require(self.store.prefix().exposure != before.exposure, "KEY_CONFLICT")
             state["grants"].extend([grant, fact.digest])
             state.update(disclosed=True, release=key)
-            floor = self.journal.save(floor, state)
+            floor = self.journal.save(floor, state, disclosure=fact)
             self.hook("POTENTIAL")
             self._check(floor, state)
             require(self.witness.retained(self.domain) == floor, "UNKNOWN_HISTORY")
             check()
+            self._check(floor, state)
             sink(content)

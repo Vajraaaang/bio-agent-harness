@@ -27,3 +27,9 @@ Run `uv run --frozen pytest tests/v3/t03 -W error::RuntimeWarning` and the commo
 | A38 | test_a38_fork, test_a38_rollback, test_a38_missing_disclosure and test_interleaved_hold contrast contradictions and restored backups with valid unrelated progress. |
 | S01 | test_s01 and test_s01_channels check private mode, principal and route isolation. Host enforcement and later transport integrations remain open. |
 | S02 | test_s02, test_mutated_family and test_denied_confirmation check role substitution, literal false, frozen scope and disabled promotion. T00 and architecture tests cover the shared schema boundary. |
+
+## Publication exclusion and interleaving
+
+T02 must enforce both directions of witness exclusion under the shared WAL writer. An initial `authority` compare-and-exchange must refuse while a publication anchor is pending. A fresh publication must refuse after fixture enrollment. A separate reader check cannot establish this property. The T03 port propagates the writer's refusal with no fallback. The combined writer test belongs to integration.
+
+The journal compares the protected roots before and after each save and after floor retention. The sole permitted exposure advance is the exact potential successor rooted in the prior floor. The spend request retains the original approved event, execution, exposure and witness cut. A failed floor update leaves the domain blocked. The independent witness keeps any existing spend. See test_interleaving for competing T01 observations during enrollment, spend, access and release, interruption after the local write, port denial, and witness key revocation before release, at potential disclosure and on retry.
