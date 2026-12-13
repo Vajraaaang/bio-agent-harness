@@ -111,3 +111,50 @@ def test_sum_lineage(tmp_path: Path, field: str, labels: tuple[str, str, str]) -
     proof = host.api.admit(plan.encode(), END)
     assert proof.refusal == (None if len(set(labels)) == 1 else "UNIT_UNVERIFIED")
     assert all(a.compatible() for a in proof.audits)
+
+
+def test_historical_proof_is_not_current(tmp_path: Path) -> None:
+    from devharness.runtime.storage.admission import STREAM, Receipt
+
+    host = Host(tmp_path)
+    plan = host.approve(host.root("root", (1, 2), ("x",)))
+    raw = plan.encode()
+    proof = host.api.admit(raw, END)
+    assert proof.refusal is None and proof.version == "measurement.proof/2"
+    old = proof.model_copy(update={"version": "measurement.proof/1"})
+    host.stage(old.encode())
+    receipt = Receipt(
+        manifest=plan.digest(),
+        manifest_length=len(raw),
+        proof=old.digest(),
+        length=len(old.encode()),
+        refusal=None,
+    )
+    host.store.domain_compare_exchange(host.policy.principal.actor, STREAM, 1, receipt.encode())
+    assert host.api.historical(2) == (plan, old)
+    with pytest.raises(Refusal, match="UNKNOWN_VERSION"), host.api.pages(2, raw):
+        pytest.fail("historical admission reused")
+    with host.api.pages(1, raw) as page:
+        assert page(0, 1)[0].values.tolist() == [[1, 2]]
+
+
+@pytest.mark.parametrize("labels", [("A", None, None), (None, None, "A"), ("A", "A", None)])
+def test_missing_batch_is_not_a_wildcard(tmp_path: Path, labels: tuple[str | None, ...]) -> None:
+    host = Host(tmp_path)
+    a = host.root("left", (2, 3), ("x",))
+    b = host.root("right", (4, 6), ("y",))
+    c = derived(host.root("total", (6, 9), ("z",)), group("z", ("left", "x"), ("right", "y")))
+    plan = host.approve(*(relabel(n, "batch", v) for n, v in zip((a, b, c), labels, strict=True)))
+    assert host.api.admit(plan.encode(), END).refusal == "UNIT_UNVERIFIED"
+
+
+@pytest.mark.parametrize("output", [None, "unrelated"])
+def test_aggregate_aliquots(tmp_path: Path, output: str | None) -> None:
+    host = Host(tmp_path)
+    a = relabel(host.root("left", (2, 3), ("x",)), "aliquot", "A")
+    b = relabel(host.root("right", (4, 6), ("y",)), "aliquot", "B")
+    c = derived(host.root("total", (6, 9), ("z",)), group("z", ("left", "x"), ("right", "y")))
+    plan = host.approve(a, b, relabel(c, "aliquot", output))
+    assert host.api.admit(plan.encode(), END).refusal == (
+        None if output is None else "UNIT_UNVERIFIED"
+    )

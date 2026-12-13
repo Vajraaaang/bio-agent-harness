@@ -52,7 +52,7 @@ class Curator(Protocol):
 
 
 class Proof(Frozen):
-    version: Literal["measurement.proof/1"] = "measurement.proof/1"
+    version: Literal["measurement.proof/1", "measurement.proof/2"] = "measurement.proof/2"
     manifest: str
     authority: str | None
     audits: tuple[Audit, ...]
@@ -368,6 +368,7 @@ class Admission:
             files = Snapshots(self.store.objects)
             with files.open(record.proof, record.length) as source:
                 proof = Proof.read(source.read(record.length))
+            require(proof.version == "measurement.proof/2", "UNKNOWN_VERSION")
             require(
                 proof.authority == fingerprint(binding)
                 and proof.refusal is None

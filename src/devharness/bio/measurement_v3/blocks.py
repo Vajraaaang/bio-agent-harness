@@ -15,6 +15,7 @@ from devharness.custody.v3.codec import parse, require
 from .model import Matrix
 
 LIMIT = 65536
+SCALE_KEYS = {"representation", "transformation", "scale", "declared_scale"}
 type Array = np.ndarray[Any, Any]
 
 
@@ -114,14 +115,24 @@ def backed(group: Any, key: str, *, text: bool = False) -> Any:
     return item
 
 
+def metadata_text(value: object) -> str:
+    if isinstance(value, bytes):
+        value = value.decode("utf-8", errors="replace")
+    return value.strip().casefold() if isinstance(value, str) else ""
+
+
 def transformed_metadata(attrs: Any) -> bool:
-    return (
-        any(
-            key in attrs and attrs[key] not in ("raw", "counts", "raw_integer_counts")
-            for key in ("representation", "transformation", "scale")
-        )
-        or "log1p" in attrs
-    )
+    """A conflicting declaration at any applicable scope vetoes raw scale."""
+    if attrs is None:
+        return False
+    for key in attrs:
+        label = metadata_text(key)
+        if label == "log1p":
+            return True
+        if label in SCALE_KEYS:
+            if metadata_text(attrs[key]) not in {"raw", "counts", "raw_integer_counts"}:
+                return True
+    return False
 
 
 def window(n: int, start: int, end: int | None) -> int:
@@ -151,10 +162,17 @@ def hdf(
             embedded(root, "obs", spec.observations)
             embedded(root, "var", spec.features)
         if spec.layer == "X":
-            taint |= "uns" in root and "log1p" in backed(root, "uns")
+            if "uns" in root:
+                uns = backed(root, "uns")
+                require(isinstance(uns, h5py.Group))
+                taint |= transformed_metadata(uns.attrs) or any(
+                    key in uns for key in (*SCALE_KEYS, "log1p")
+                )
             item = backed(root, "X")
         else:
-            item = backed(backed(root, "layers"), spec.layer)
+            layers = backed(root, "layers")
+            taint |= transformed_metadata(layers.attrs)
+            item = backed(layers, spec.layer)
         taint |= transformed_metadata(item.attrs)
         if isinstance(item, h5py.Dataset):
             require(item.shape == shape and shape[1] <= LIMIT, "KEY_MISMATCH")
@@ -168,6 +186,7 @@ def hdf(
         col = enc == "csc_matrix"
         arrays = [backed(item, k) for k in ("data", "indices", "indptr")]
         require(all(isinstance(a, h5py.Dataset) for a in arrays))
+        taint |= any(transformed_metadata(a.attrs) for a in arrays)
         yield from sparse(
             arrays[0],
             arrays[1],
@@ -221,6 +240,28 @@ class Vector:
         return result
 
 
+def zarr_taint(z: ZipFile, names: set[str], path: str) -> bool:
+    # Direct and consolidated metadata can disagree. Neither can clear the other.
+    scopes = ["", "uns/" if path == "X/" else "layers/", path]
+    scopes.extend(path + k + "/" for k in ("data", "indices", "indptr"))
+    consolidated: dict[str, Any] = {}
+    if ".zmetadata" in names:
+        index = parse(z.read(".zmetadata"))
+        require(index["zarr_consolidated_format"] == 1 and isinstance(index["metadata"], dict))
+        consolidated = index["metadata"]
+    markers = tuple(f"uns/{key}/" for key in (*SCALE_KEYS, "log1p"))
+    if path == "X/" and any(k.startswith(markers) for k in (*names, *consolidated)):
+        return True
+    for scope in scopes:
+        for suffix in (".zattrs", ".zarray", ".zgroup"):
+            key = scope + suffix
+            if key in names and transformed_metadata(parse(z.read(key))):
+                return True
+            if key in consolidated and transformed_metadata(consolidated[key]):
+                return True
+    return False
+
+
 def zipped(
     file: BinaryIO, spec: Matrix, shape: tuple[int, int], start: int, end: int | None
 ) -> Iterator[Block]:
@@ -233,10 +274,8 @@ def zipped(
             and all(i.compress_type == ZIP_STORED and i.file_size <= LIMIT * 8 for i in z.filelist)
         )
         path = "X/" if spec.layer == "X" else "layers/" + spec.layer + "/"
-        taint = ".zattrs" in names and transformed_metadata(parse(z.read(".zattrs")))
-        taint |= spec.layer == "X" and any(k.startswith("uns/log1p/") for k in names)
+        taint = zarr_taint(z, names, path)
         attrs = parse(z.read(path + ".zattrs"))
-        taint |= transformed_metadata(attrs)
         enc = attrs["encoding-type"]
         require(enc in ("csr_matrix", "csc_matrix") and tuple(attrs["shape"]) == shape)
         col = enc == "csc_matrix"
@@ -253,6 +292,13 @@ def zipped(
         )
 
 
+def parquet_taint(pf: Any) -> bool:
+    schema = pf.schema_arrow
+    if transformed_metadata(pf.metadata.metadata) or transformed_metadata(schema.metadata):
+        return True
+    return any(transformed_metadata(field.metadata) for field in schema)
+
+
 def table(
     file: BinaryIO, spec: Matrix, shape: tuple[int, int], start: int, stop: int
 ) -> Iterator[Block]:
@@ -267,6 +313,7 @@ def table(
             and pf.metadata.num_columns == width,
             "KEY_MISMATCH",
         )
+        taint = parquet_taint(pf)
         offset = 0
         for j in range(pf.num_row_groups):
             rg = pf.metadata.row_group(j)
@@ -276,6 +323,9 @@ def table(
                 offset += rg.num_rows
                 continue
             require(rg.total_byte_size <= 8 * 2**20, "RESOURCE_LIMIT")
+            conflict = taint or any(
+                transformed_metadata(rg.column(i).metadata) for i in range(width)
+            )
             for batch in pf.iter_batches(
                 step, row_groups=[j], columns=list(spec.features), use_threads=False
             ):
@@ -285,7 +335,12 @@ def table(
                 require(all(a.dtype == arr[0].dtype for a in arr))
                 lo, hi = max(start, offset), min(stop, offset + batch.num_rows)
                 if hi > lo:
-                    yield Block(lo, hi, np.column_stack(arr)[lo - offset : hi - offset])
+                    yield Block(
+                        lo,
+                        hi,
+                        np.column_stack(arr)[lo - offset : hi - offset],
+                        transformed=conflict,
+                    )
                 offset += batch.num_rows
                 if offset >= stop:
                     return

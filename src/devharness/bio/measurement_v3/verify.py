@@ -88,7 +88,11 @@ def identity(plan: Plan, cohort: Cohort) -> None:
             bind(specimens, row.specimen, row.unit)
             if row.aliquot is not None:
                 bind(aliquots, row.aliquot, row.specimen)
-            bind(libraries, row.library, (row.sample, row.aliquot, row.specimen, row.time, row.arm))
+            bind(
+                libraries,
+                row.library,
+                (row.sample, row.aliquot, row.specimen, row.time, row.arm, row.batch),
+            )
             if row.barcode is not None:
                 require(
                     row.barcode.strip()
@@ -156,7 +160,19 @@ def row_values(node: Node, index: int, read: Reader) -> Iterator[tuple[str, int]
 
 
 def same_unit(a: Observation, b: Observation) -> bool:
-    return (a.unit, a.block, a.arm, a.time) == (b.unit, b.block, b.arm, b.time)
+    """An aggregate may omit finer identities, never invent or reassign them."""
+    if a.aliquot is not None and a.aliquot != b.aliquot:
+        return False
+    if a.barcode is not None and (a.library, a.barcode) != (b.library, b.barcode):
+        return False
+    return (a.unit, a.block, a.arm, a.time, a.specimen, a.batch) == (
+        b.unit,
+        b.block,
+        b.arm,
+        b.time,
+        b.specimen,
+        b.batch,
+    )
 
 
 def compatible(parent: Node, node: Node) -> None:
