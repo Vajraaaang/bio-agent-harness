@@ -623,3 +623,103 @@ def test_motor_metadata_scorecard(
             assert "NOT_EVALUATED" in result.detail
             with pytest.raises(ValueError):
                 reader(path, "E9.5")
+
+
+def write_stage(path: Path, layout: str = "dense") -> None:
+    from evals.reference.motor import LABEL
+
+    x = np.array([[1]], dtype=np.int32)
+    layer = {"dense": x, "csr": sp.csr_matrix(x), "csc": sp.csc_matrix(x)}[layout]
+    ad.AnnData(
+        X=x,
+        obs=pd.DataFrame({"celltypes": [LABEL]}, index=["c"]),
+        var=pd.DataFrame(index=["Gap43"]),
+        layers={"counts": layer},
+    ).write_h5ad(path)
+
+
+@pytest.mark.parametrize("layout", ["dense", "csr", "csc"])
+@pytest.mark.parametrize("fault", ["enum", "categorical", "version", "dtype", "indices", "indptr"])
+def test_ambiguous_motor_encodings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str, fault: str
+) -> None:
+    from evals.reference.motor import STAGES, read_description
+
+    stub_software_cases(monkeypatch)
+    inputs = tmp_path / "results/public-inputs"
+    inputs.mkdir(parents=True)
+    for _, name in STAGES:
+        write_stage(inputs / name, layout)
+    path = inputs / STAGES[0][1]
+    with h5py.File(path, "r+") as f:
+        layer = f["layers/counts"]
+        if fault in ("enum", "indices", "indptr"):
+            if layout == "dense":
+                key = {"enum": "layers/counts", "indices": "obs/celltypes", "indptr": "var/_index"}[
+                    fault
+                ]
+            else:
+                key = "layers/counts/" + ("data" if fault == "enum" else fault)
+            values = f[key][:] if key.startswith("layers") else np.array([1])
+            attrs = dict(f[key].attrs)
+            del f[key]
+            dtype = h5py.enum_dtype({"undetected": 1, "detected": 2}, basetype="i")
+            f.create_dataset(key, data=values, dtype=dtype).attrs.update(attrs)
+        elif fault == "version":
+            layer.attrs["encoding-version"] = "99.0.0"
+        elif fault == "categorical":
+            target = layer if layout == "dense" else layer["data"]
+            target.attrs["encoding-type"] = "categorical"
+        else:
+            target = layer if layout == "dense" else layer["indices"]
+            target.attrs["encoding-type"] = "string-array"
+    result = eval_graders.grade_real_public_scrna_e09_e10(inputs, tmp_path / "unused")
+    assert not result.passed and "NOT_EVALUATED" in result.detail
+    assert "E9.5 cells=" not in result.detail and "E10.5 cells=1" in result.detail
+    for reader in (read_description, eval_graders.describe_motor):
+        with pytest.raises(ValueError):
+            reader(path, "E9.5")
+    score = run_eval_suite(repo_root=tmp_path)
+    assert score.cases[-1] == result and "real_scrna_e09_e10" in score.skipped_real_cohorts
+
+
+@pytest.mark.parametrize("bad_index", [0, 1])
+@pytest.mark.parametrize("fault", ["missing", "malformed", "mismatch", "panel"])
+def test_motor_preserves_only_verified_stages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_index: int, fault: str
+) -> None:
+    from evals.reference.motor import STAGES, Description
+
+    stub_software_cases(monkeypatch)
+    inputs = tmp_path / "results/public-inputs"
+    inputs.mkdir(parents=True)
+    good, name = STAGES[1 - bad_index]
+    write_stage(inputs / name)
+    bad, name = STAGES[bad_index]
+    path = inputs / name
+    if fault == "malformed":
+        path.write_bytes(b"invalid HDF5")
+    elif fault == "mismatch":
+        write_stage(path)
+        describe = eval_graders.describe_motor
+
+        def incorrect(p: Path, stage: str) -> Description:
+            return Description(stage, 99, (("Gap43", 99),)) if stage == bad else describe(p, stage)
+
+        monkeypatch.setattr(eval_graders, "describe_motor", incorrect)
+    elif fault == "panel":
+        write_stage(path)
+        with h5py.File(path, "r+") as f:
+            f["var/_index"][0] = "other"
+    result = eval_graders.grade_real_public_scrna_e09_e10(inputs, tmp_path / "unused")
+    assert not result.passed and f"{good} cells=1 positive={{'Gap43': 1}}" in result.detail
+    assert f"{bad} cells=" not in result.detail and "99" not in result.detail
+    score = run_eval_suite(repo_root=tmp_path)
+    assert score.cases[-1] == result and not score.passed
+    assert SuiteScorecard.model_validate_json(score.model_dump_json()) == score
+    if fault == "mismatch":
+        assert "FAIL" in result.detail and "real_scrna_e09_e10" in score.real_cohorts_evaluated
+    else:
+        assert "NOT_EVALUATED" in result.detail
+        assert "real_scrna_e09_e10" in score.skipped_real_cohorts
+        assert "real_scrna_e09_e10" not in score.real_cohorts_evaluated
