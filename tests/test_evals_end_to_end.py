@@ -559,7 +559,19 @@ def test_motor_actual_value_reads(
 
 @pytest.mark.parametrize("axis", ["obs/celltypes", "obs/_index", "var/_index"])
 @pytest.mark.parametrize(
-    "kind", ["nullable", "rank", "numeric", "blank", "short", "valid_nullable"]
+    "kind",
+    [
+        "nullable",
+        "rank",
+        "numeric",
+        "blank",
+        "short",
+        "valid_nullable",
+        "missing_category",
+        "valid_category",
+        "masked",
+        "absent",
+    ],
 )
 def test_motor_metadata_scorecard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, axis: str, kind: str
@@ -583,6 +595,10 @@ def test_motor_metadata_scorecard(
         del f[axis]
         bad = {
             "nullable": pd.array([labels[0], pd.NA], dtype="string"),
+            "valid_category": pd.Categorical(labels),
+            "missing_category": pd.Categorical([labels[0], None]),
+            "masked": pd.array(labels, dtype="string"),
+            "absent": None,
             "valid_nullable": pd.array(labels, dtype="string"),
             "rank": labels[:, None],
             "numeric": np.arange(2),
@@ -590,8 +606,11 @@ def test_motor_metadata_scorecard(
             "short": labels[:1],
         }[kind]
         group, key = axis.split("/")
-        ad.io.write_elem(f[group], key, bad)
-    valid = kind == "valid_nullable"
+        if bad is not None:
+            ad.io.write_elem(f[group], key, bad)
+        if kind == "masked":
+            f[axis + "/mask"][1] = True
+    valid = kind in ("valid_nullable", "valid_category")
     result = eval_graders.grade_real_public_scrna_e09_e10(inputs, tmp_path / "unused")
     score = run_eval_suite(repo_root=tmp_path)
     assert score.cases[-1] == result and result.passed is valid and score.passed is valid

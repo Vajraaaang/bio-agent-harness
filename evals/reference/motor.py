@@ -1,13 +1,12 @@
 """Independent D08 reader and refusal check for two legacy public inputs."""
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
-import anndata as ad
 import h5py
 import numpy as np
-import scipy.sparse as sp
 
 from evals.reference.comparison import identical
 
@@ -80,36 +79,119 @@ def validate_motor_layer(node: h5py.Group | h5py.Dataset) -> None:
         raise ValueError("KEY_MISMATCH")
 
 
-def read_description(path: Path, stage: str) -> Description:
-    """Count positive entries on the supplied layer. No claim of raw ancestry."""
-    with h5py.File(path, "r") as file:
-        labels = ad.io.read_elem(file["obs/celltypes"])
-        features = list(ad.io.read_elem(file["var"][file["var"].attrs["_index"]]))
-        observations = list(ad.io.read_elem(file["obs"][file["obs"].attrs["_index"]]))
-        if len(observations) != len(labels) or any(
-            not axis or not all(axis) or len(set(axis)) != len(axis)
-            for axis in (features, observations)
+def _strings(node: h5py.Dataset) -> tuple[str, ...]:
+    if (
+        not isinstance(node, h5py.Dataset)
+        or node.ndim != 1
+        or h5py.check_string_dtype(node.dtype) is None
+    ):
+        raise ValueError("KEY_MISMATCH")
+    result = tuple(
+        v for start in range(0, len(node), 4096) for v in node.asstr()[start : start + 4096]
+    )
+    if not result or any(not isinstance(v, str) or not v.strip() for v in result):
+        raise ValueError("KEY_MISMATCH")
+    return result
+
+
+def _text_axis(node: h5py.Dataset | h5py.Group) -> tuple[str, ...]:
+    """No silent exclusion of unlabelled cells, null keys or missing categories."""
+    if isinstance(node, h5py.Dataset):
+        return _strings(node)
+    encoding = node.attrs.get("encoding-type")
+    if encoding == "nullable-string-array":
+        values = _strings(node["values"])
+        mask = node["mask"]
+        if (
+            mask.shape != (len(values),)
+            or mask.dtype.kind != "b"
+            or any(mask[i : i + 4096].any() for i in range(0, len(values), 4096))
         ):
             raise ValueError("KEY_MISMATCH")
-        node = file["layers/counts"]
-        validate_motor_layer(node)
-        matrix = ad.io.sparse_dataset(node) if isinstance(node, h5py.Group) else node
-        if matrix.shape != (len(labels), len(features)):
+        return values
+    if encoding == "categorical":
+        categories = _strings(node["categories"])
+        codes = node["codes"]
+        if (
+            codes.ndim != 1
+            or codes.dtype.kind not in "iu"
+            or len(set(categories)) != len(categories)
+        ):
             raise ValueError("KEY_MISMATCH")
-        indices = {g: features.index(g) for g in MARKERS if g in features}
-        totals = dict.fromkeys(indices, 0)
-        cells = 0
-        for start in range(0, len(labels), 512):
-            selected = np.asarray(labels[start : start + 512]) == LABEL
-            cells += int(selected.sum())
-            values = matrix[start : start + 512][selected]
-            data = values.data if sp.issparse(values) else values
-            if not np.isfinite(data).all() or np.any(data < 0):
-                raise ValueError("UNSUPPORTED_SCALE")
-            for gene, idx in indices.items():
-                totals[gene] += int((values[:, idx] > 0).sum())
+        labels: list[str] = []
+        for start in range(0, len(codes), 4096):
+            block = codes[start : start + 4096]
+            if np.any(block < 0) or np.any(block >= len(categories)):
+                raise ValueError("KEY_MISMATCH")
+            labels.extend(categories[int(i)] for i in block)
+        return tuple(labels)
+    raise ValueError("KEY_MISMATCH")
+
+
+def _index(group: h5py.Group) -> tuple[str, ...]:
+    key = group.attrs["_index"]
+    if not isinstance(key, str) or not key.strip() or "/" in key:
+        raise ValueError("KEY_MISMATCH")
+    return _text_axis(group[key])
+
+
+def motor_axes(file: h5py.File) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Require complete one-dimensional string metadata before reading count values."""
+    try:
+        obs, var = file["obs"], file["var"]
+        labels = _text_axis(obs["celltypes"])
+        cells = _index(obs)
+        genes = _index(var)
+        node = file["layers/counts"]
+        shape = node.shape if isinstance(node, h5py.Dataset) else tuple(node.attrs["shape"])
+        if (
+            len(labels) != len(cells)
+            or shape != (len(cells), len(genes))
+            or len(set(cells)) != len(cells)
+            or len(set(genes)) != len(genes)
+        ):
+            raise ValueError("KEY_MISMATCH")
+        validate_motor_layer(node)
+        return labels, genes
+    except (AttributeError, TypeError, IndexError, KeyError, OverflowError) as exc:
+        raise ValueError("KEY_MISMATCH") from exc
+
+
+def _entries(node: h5py.Dataset | h5py.Group) -> Iterator[tuple[int, int, float]]:
+    """Reference traversal by stored row or column. Never slice CSC by row."""
+    if isinstance(node, h5py.Dataset):
+        for row in range(node.shape[0]):
+            for start in range(0, node.shape[1], 1024):
+                for j, value in enumerate(node[row, start : start + 1024], start):
+                    yield row, j, value
+        return
+    csr = node.attrs["encoding-type"] == "csr_matrix"
+    ptr, idx, data = node["indptr"], node["indices"], node["data"]
+    for major in range(len(ptr) - 1):
+        a, b = map(int, ptr[major : major + 2])
+        for start in range(a, b, 1024):
+            span = slice(start, min(start + 1024, b))
+            for minor, value in zip(idx[span], data[span], strict=True):
+                row, col = (major, int(minor)) if csr else (int(minor), major)
+                yield row, col, value
+
+
+def read_description(path: Path, stage: str) -> Description:
+    """Independently tally positive entries on the supplied layer by keyed cell."""
+    with h5py.File(path, "r") as file:
+        labels, features = motor_axes(file)
+        cells = labels.count(LABEL)
         if not cells:
             raise ValueError("MISSING_POPULATION")
+        totals = dict.fromkeys((g for g in MARKERS if g in features), 0)
+        for row, col, value in _entries(file["layers/counts"]):
+            if labels[row] != LABEL:
+                continue
+            if not np.isfinite(value) or value < 0:
+                raise ValueError("UNSUPPORTED_SCALE")
+            gene = features[col]
+            if gene in totals and value > 0:
+                totals[gene] += 1
         return Description(stage, cells, tuple(totals.items()))
 
 

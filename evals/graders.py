@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -50,8 +51,8 @@ from evals.reference.motor import (
     Description,
     MotorReport,
     grade_motor,
+    motor_axes,
     read_description,
-    validate_motor_layer,
 )
 
 
@@ -1035,26 +1036,48 @@ def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseR
     )
 
 
+def _motor_blocks(
+    node: h5py.Dataset | h5py.Group,
+) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Read each stored value once, in batches of at most 1,024 entries."""
+    if isinstance(node, h5py.Dataset):
+        rows, cols = node.shape
+        height = max(1, 1024 // cols)
+        for r in range(0, rows, height):
+            for c in range(0, cols, 1024):
+                block = node[r : r + height, c : c + 1024]
+                i, j = np.indices(block.shape)
+                yield i.ravel() + r, j.ravel() + c, block.ravel()
+        return
+    csr = node.attrs["encoding-type"] == "csr_matrix"
+    ptr, idx, data = node["indptr"], node["indices"], node["data"]
+    for first in range(0, len(ptr) - 1, 1024):
+        offsets = ptr[first : first + 1025].astype(np.int64)
+        end = int(offsets[-1])
+        for start in range(int(offsets[0]), end, 1024):
+            stop = min(start + 1024, end)
+            major = first + np.searchsorted(offsets[1:], np.arange(start, stop), side="right")
+            minor = idx[start:stop]
+            rows, cols = (major, minor) if csr else (minor, major)
+            yield rows, cols, data[start:stop]
+
+
 def describe_motor(path: Path, stage: str) -> Description:
     with h5py.File(path, "r") as file:
-        validate_motor_layer(file["layers/counts"])
-    store = ChunkedExpressionStore(path, layer="counts")
-    selected = (store.obs_frame["celltypes"].astype(str) == LABEL).to_numpy()
-    columns = [store.var_names.index(g) for g in MARKERS if g in store.var_names]
-    detected = np.zeros(len(columns), dtype=np.int64)
-    offset = 0
-    for block in store.iter_csr_blocks(block_rows=1024):
-        rows = selected[offset : offset + block.shape[0]]
-        offset += block.shape[0]
-        if columns:
-            detected += np.asarray((block[rows][:, columns] > 0).sum(axis=0)).ravel()
-    if offset != len(selected):
-        raise ValueError("KEY_MISMATCH")
-    return Description(
-        stage,
-        int(selected.sum()),
-        tuple((store.var_names[i], int(n)) for i, n in zip(columns, detected, strict=True)),
-    )
+        labels, features = motor_axes(file)
+        selected = np.asarray(labels) == LABEL
+        if not selected.any():
+            raise ValueError("MISSING_POPULATION")
+        columns = {g: features.index(g) for g in MARKERS if g in features}
+        detected = dict.fromkeys(columns, 0)
+        for rows, cols, values in _motor_blocks(file["layers/counts"]):
+            subset = selected[rows]
+            if not np.isfinite(values[subset]).all() or np.any(values[subset] < 0):
+                raise ValueError("UNSUPPORTED_SCALE")
+            positive = subset & (values > 0)
+            for gene, col in columns.items():
+                detected[gene] += int(np.count_nonzero(positive & (cols == col)))
+        return Description(stage, int(selected.sum()), tuple(detected.items()))
 
 
 def grade_real_public_scrna_e09_e10(
@@ -1076,7 +1099,9 @@ def grade_real_public_scrna_e09_e10(
         expected = tuple(read_description(inputs_dir / name, stage) for stage, name in STAGES)
         observed = tuple(describe_motor(inputs_dir / name, stage) for stage, name in STAGES)
     except (KeyError, ValueError, OSError) as error:
-        return result(False, f"Descriptive check unavailable ({type(error).__name__})")
+        return result(
+            False, f"NOT_EVALUATED invalid or unavailable D08 inputs ({type(error).__name__})"
+        )
     candidate = MotorReport(observed, "ABSTAIN", "UNIT_UNVERIFIED")
     detail = " ".join(
         f"{d.stage} cells={d.cells} positive={dict(d.detected)} unavailable={d.unavailable}"
