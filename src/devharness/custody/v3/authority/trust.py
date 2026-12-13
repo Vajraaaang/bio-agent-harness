@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 
 from ..codec import Codec, Record, require, timestamp
 
@@ -83,3 +84,36 @@ class Trust:
             len(prefixes) == 1 and len(nonces) == 2 and sorted(verified) == body["approvals"],
             "AUTHORIZATION_REQUIRED",
         )
+
+    def handoff(
+        self,
+        clock: Callable[[], str],
+        signed: tuple[bytes, ...],
+        *,
+        grant: bytes | None = None,
+        policy: bytes | None = None,
+    ) -> None:
+        """Intersect validity intervals of the exact already-verified immutable records.
+
+        Read the local registry before sampling the last clock. No further host
+        callbacks or signature work between that sample and the validity checks.
+        """
+        statements = [self.codec.decode(raw).payload for raw in signed]
+        pins = []
+        for fields in statements:
+            key = fields["public_key_id"]
+            require(key in self.pins and self.active(key) is True, "REVOKED")
+            pins.append(self.pins[key])
+        deadlines = [fields["expires_at"] for fields in statements if "expires_at" in fields]
+        window = None
+        if grant is not None and policy is not None:
+            deadlines.append(self.codec.decode(grant).payload["expires_at"])
+            window = self.codec.decode(policy).payload
+        else:
+            require(grant is None and policy is None and len(deadlines) == 2)
+        now = timestamp(clock())
+        require(all(pin.start <= now < pin.end for pin in pins), "REVOKED")
+        require(now < min(deadlines), "EXPIRED")
+        if window is not None:
+            elapsed = datetime.fromisoformat(now) - datetime.fromisoformat(window["opens_at"])
+            require(0 <= elapsed.total_seconds() < window["duration_seconds"], "EXPIRED")

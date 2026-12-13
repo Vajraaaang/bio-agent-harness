@@ -197,7 +197,7 @@ class Rig:
         )
         self.domain.initialize(self.program)
 
-    def spend(self, n: int = 50) -> Spend:
+    def spend(self, n: int = 50, *, expires: str = END) -> Spend:
         approvals = [
             key.sign(
                 "Approval",
@@ -205,7 +205,7 @@ class Rig:
                 role=key.pin.role,
                 nonce=uid(i + 70),
                 authorized_intent_id=uid(n),
-                expires_at=END,
+                expires_at=expires,
                 witnessed_prefix=self.store.prefix().witness,
             )
             for i, key in enumerate((self.author, self.reviewer))

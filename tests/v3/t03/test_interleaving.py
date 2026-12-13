@@ -245,3 +245,64 @@ def test_observation_serialized_with_handoff(tmp_path: Path) -> None:
 
         rig.domain.verify_fixture(spend, INV, rig.opening.raw, b"01", verify)
     assert rig.store.prefix().sequence == 1
+
+
+@pytest.mark.parametrize("operation", ["access", "delivery", "window"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_advancing_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, expired: bool
+) -> None:
+    from devharness.runtime.authority.policy import Port
+
+    rig = Rig(tmp_path / "domain", operation != "access")
+    calls = 0
+    armed = False
+    deadline = "2030-01-01T00:00:11.000000Z"
+
+    def clock(self: Port) -> str:
+        nonlocal calls
+        if armed:
+            calls += 1
+            if calls >= 2:
+                return deadline if expired else "2030-01-01T00:00:10.999999Z"
+        return self.time()
+
+    def arm(point: str) -> None:
+        nonlocal armed
+        if point in ("ACCESS_CONSUMED", "POTENTIAL"):
+            armed = True
+
+    monkeypatch.setattr(Port, "clock", clock)
+    rig.domain.hook = arm
+    seen: list[bytes] = []
+
+    def verify(law: str, value: bytes) -> bool:
+        seen.append(value)
+        return True
+
+    def run() -> None:
+        if operation == "access":
+            spend = rig.spend(expires=deadline)
+            rig.domain.charge(spend)
+            rig.domain.verify_fixture(spend, INV, rig.opening.raw, b"01", verify)
+        else:
+            args = (
+                delivery(rig, 1, window=11, expiry=30)
+                if operation == "window"
+                else delivery(rig, 1)
+            )
+            rig.domain.deliver_fixture(HUMAN, *args, seen.append)
+
+    if expired:
+        with pytest.raises(Refusal, match="EXPIRED"):
+            run()
+        assert not seen
+    else:
+        run()
+        assert len(seen) == 1
+    assert calls >= 2
+    state = rig.domain.journal.load()[1]
+    if operation == "access":
+        assert state["phase"] == "ACCESS_CONSUMED" and rig.remote.calls == 1
+    else:
+        assert state["disclosed"]

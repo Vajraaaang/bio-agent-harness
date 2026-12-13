@@ -388,6 +388,9 @@ class FixtureDomain:
                     self.policy.clock(),
                 )
                 self._current("fixture_access", invocation)
+                self.policy.trust.handoff(
+                    self.policy.clock, (*spend.approvals, state["receipt"].encode())
+                )
                 require(verifier(frozen["law"], value) is True, "VERIFICATION_REQUIRED")
 
     def deliver_fixture(
@@ -484,4 +487,10 @@ class FixtureDomain:
                     protected(self.store.prefix()) == protected(floor.prefix), "UNKNOWN_HISTORY"
                 )
                 check()
+                self.policy.trust.handoff(
+                    self.policy.clock,
+                    (delivery.signature, anchor.raw),
+                    grant=delivery.grant,
+                    policy=delivery.policy,
+                )
                 sink(content)

@@ -16,13 +16,15 @@ from .fixtures import DOMAIN, PART, Rig, make
 HUMAN = Principal(uid(700), DOMAIN, "public_only", "human")
 
 
-def delivery(rig: Rig, n: int) -> tuple[Release, Delivery, bytes]:
+def delivery(
+    rig: Rig, n: int, *, window: int = 90, expiry: int | None = None
+) -> tuple[Release, Delivery, bytes]:
     p = rig.p
     keys = ids(p)
     output = p.body(keys["OutputManifest"])["outputs"][0]
     obj = CODEC.make("ObjectReference", p.body(output["object"]))
     audience = make("Recipient", principal_id=HUMAN.actor, domain_id=DOMAIN, purpose="display")
-    policy = make("DisclosurePolicy", recipients=[audience.digest], duration_seconds=90)
+    policy = make("DisclosurePolicy", recipients=[audience.digest], duration_seconds=window)
     grant = make(
         "DisclosureGrant",
         recipient=audience.digest,
@@ -31,7 +33,7 @@ def delivery(rig: Rig, n: int) -> tuple[Release, Delivery, bytes]:
         subject=keys["Publication"],
         scope="partitioned",
         dependency_versions=p.versions,
-        expires_at=f"2030-01-01T00:00:{n + 10}.000000Z",
+        expires_at=f"2030-01-01T00:00:{expiry if expiry is not None else n + 10}.000000Z",
     )
     signed = rig.coordinator.sign(
         "Attestation", actor_id=ACTOR, purpose="disclosure", subject=grant.digest
