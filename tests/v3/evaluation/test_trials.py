@@ -344,3 +344,54 @@ def test_conditional_denominators_distinguish_equal_ratios() -> None:
         verify_report(m, four, replace(r4, strata=(r4.strata[0], replace(b, bias_denominator=1))))
     assert (b.bias_sum, b.bias_denominator, b.estimates_missing) == (F(4), 4, 0)
     assert r1.strata[0].intervals_missing is None
+
+
+def narrow_fraction() -> F:
+    from typing import cast
+
+    import numpy as np
+
+    return F(cast(int, np.int64(2**62)), cast(int, np.int64(2**63 - 1)))
+
+
+def test_fixed_width_fraction_cannot_manufacture_power() -> None:
+    import numpy as np
+    from evals.reference.family import adjust
+
+    m = plan(10_000)
+    native = F(2**62, 2**63 - 1)
+
+    def screen(p: F) -> tuple[Observation, ...]:
+        rows = (Fit(A, F(1), F(0)), Fit(B, F(1), F(0)), Fit(C, p, F(2)))
+        return tuple(
+            observe(s) if s.stratum == "global" else Observation(s, (Outcome("small", rows),))
+            for s in m.studies
+        )
+
+    clean = screen(native)
+    decision = adjust(FAMILY, clean[-1].outcomes[0].rows, SLOT.allocation_ppb)[2]
+    assert decision.q == decision.holm == 1 and not decision.reject
+    report = reconcile(m, clean)
+    assert report.strata[1].bounds[2].numerator == 0 and not report.meets_targets
+    with np.errstate(over="raise"), pytest.raises(ValueError, match="INVALID_RESULT"):
+        reconcile(m, screen(narrow_fraction()))
+
+
+def test_fixed_width_fraction_boundaries() -> None:
+    from evals.reference.family import adjust
+    from evals.reference.randomization import Law, Pair
+
+    bad = narrow_fraction()
+    rows = observe(plan(1).studies[0]).outcomes[0].rows
+    for fit in (
+        replace(rows[0], p=bad),
+        replace(rows[0], estimate=bad),
+        replace(rows[0], interval=(bad, F(1))),
+        replace(rows[0], interval=(F(0), bad)),
+    ):
+        with pytest.raises(ValueError):
+            adjust(FAMILY, (fit, *rows[1:]), SLOT.allocation_ppb)
+    with pytest.raises(ValueError):
+        synthetic_plan("development", FAMILY, (GLOBAL, replace(PARTIAL, truth=bad)), (SLOT,), 1)
+    with pytest.raises(ValueError):
+        Law((Pair("x", "a", "b", bad), Pair("y", "c", "d"))).support()

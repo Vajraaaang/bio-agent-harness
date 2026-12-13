@@ -442,3 +442,60 @@ def test_evals_not_imported_in_src_and_studio_static_bundled() -> None:
         built = sorted(out_dir.glob("devharness-*.whl"))
         assert len(built) == 1
         _check_whl(built[0])
+
+
+@pytest.mark.parametrize("layout", ["csr", "csc", "dense"])
+@pytest.mark.parametrize("scenario", ["zero", "positive", "complex", "absent"])
+def test_motor_layer_panel(tmp_path: Path, layout: str, scenario: str) -> None:
+    from evals.reference.motor import LABEL, STAGES
+
+    gene = "other" if scenario == "absent" else "Gap43"
+    values = (
+        np.array([[1j]])
+        if scenario == "complex"
+        else np.array([[int(scenario == "positive")]], dtype=np.uint8)
+    )
+    for _, name in STAGES:
+        layer = {"csr": sp.csr_matrix(values), "csc": sp.csc_matrix(values), "dense": values}[
+            layout
+        ]
+        ad.AnnData(
+            X=np.zeros((1, 1)),
+            obs=pd.DataFrame({"celltypes": [LABEL]}, index=["c"]),
+            var=pd.DataFrame(index=[gene]),
+            layers={"counts": layer},
+        ).write_h5ad(tmp_path / name)
+    result = eval_graders.grade_real_public_scrna_e09_e10(tmp_path, tmp_path / "unused")
+    if scenario in ("complex", "absent"):
+        assert not result.passed
+        if scenario == "absent":
+            assert "NOT_EVALUATED" in result.detail and "Gap43" in result.detail
+    else:
+        assert result.passed and "ABSTAIN" in result.detail
+        assert f"'Gap43': {int(scenario == 'positive')}" in result.detail
+        assert "unavailable" in result.detail and "Stmn2" in result.detail
+
+
+@pytest.mark.parametrize("layout", ["csr", "csc"])
+@pytest.mark.parametrize("values", [(100, 156), (1, 1)])
+def test_motor_duplicate_coordinates_before_conversion(
+    tmp_path: Path, layout: str, values: tuple[int, int]
+) -> None:
+    from evals.reference.motor import LABEL, STAGES, read_description
+
+    constructor = sp.csr_matrix if layout == "csr" else sp.csc_matrix
+    layer = constructor((np.array(values, dtype=np.uint8), [0, 0], [0, 2]), shape=(1, 1))
+    for _, name in STAGES:
+        ad.AnnData(
+            X=np.zeros((1, 1)),
+            obs=pd.DataFrame({"celltypes": [LABEL]}, index=["c"]),
+            var=pd.DataFrame(index=["Gap43"]),
+            layers={"counts": layer},
+        ).write_h5ad(tmp_path / name)
+        with h5py.File(tmp_path / name) as f:
+            assert list(f["layers/counts/data"][:]) == list(values)
+    result = eval_graders.grade_real_public_scrna_e09_e10(tmp_path, tmp_path / "unused")
+    assert not result.passed
+    for reader in (read_description, eval_graders._describe_motor):
+        with pytest.raises(ValueError, match="DUPLICATE"):
+            reader(tmp_path / STAGES[0][1], STAGES[0][0])
