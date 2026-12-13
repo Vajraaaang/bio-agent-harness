@@ -12,12 +12,21 @@ from devharness.bio.measurement_v3.blocks import Block, blocks
 from devharness.bio.measurement_v3.model import Alignment, Frozen, Matrix, Node, Plan, align
 from devharness.bio.measurement_v3.verify import Audit, identity, reconstruct, scan, topology
 from devharness.custody.v3.authority.identity import Cohort, Registry
-from devharness.custody.v3.codec import Codec, Record, Refusal, canonical, digest_key, require
+from devharness.custody.v3.codec import (
+    Codec,
+    Record,
+    Refusal,
+    canonical,
+    digest_key,
+    require,
+    timestamp,
+)
 from devharness.custody.v3.store import Store
 from devharness.runtime.authority.policy import Port
 
 from .snapshot import Snapshots
 
+RETAIN = "9999-12-31T23:59:59.999999Z"
 STREAM = "measurement.fixture.v1"
 
 
@@ -56,6 +65,7 @@ class Proof(Frozen):
 class Receipt(Frozen):
     version: Literal["measurement.receipt/1"] = "measurement.receipt/1"
     manifest: str
+    manifest_length: int
     proof: str
     length: int
     refusal: str | None
@@ -214,9 +224,13 @@ def inspect_plan(policy: Port, files: Snapshots, plan: Plan, binding: Binding | 
 def fingerprint(binding: Binding | None) -> str | None:
     if binding is None:
         return None
+    return sha256(evidence(binding)).hexdigest()
+
+
+def evidence(binding: Binding) -> bytes:
     fields = asdict(binding)
     fields["sources"] = [sha256(raw).hexdigest() for raw in binding.sources]
-    return sha256(canonical(convert(fields))).hexdigest()
+    return canonical(convert(fields))
 
 
 def convert(value: object) -> object:
@@ -240,6 +254,28 @@ def live(policy: Port, plan: Plan, binding: Binding, curator: Curator) -> bool:
     return True
 
 
+def preserve(store: Store, files: Snapshots, raw: bytes) -> None:
+    key = sha256(raw).hexdigest()
+    store.stage(BytesIO(raw), key, len(raw), retain_until=RETAIN)
+    files.stamps[key] = store.objects.identity(key)
+
+
+def retain(
+    store: Store, files: Snapshots, binding: Binding | None, raw: bytes, proof: Proof
+) -> None:
+    # Re-stage verified streams one at a time. Store.stage extends the hold first,
+    # then verifies bytes outside the writer without replacing existing content.
+    for key, stamp in tuple(files.stamps.items()):
+        with files.open(key, stamp[2]) as source:
+            store.stage(source, key, stamp[2], retain_until=RETAIN)
+    if binding is not None:
+        for source_bytes in binding.sources:
+            preserve(store, files, source_bytes)
+        preserve(store, files, evidence(binding))
+    preserve(store, files, raw)
+    preserve(store, files, proof.encode())
+
+
 class Admission:
     def __init__(self, store: Store, policy: Port, curator: Curator):
         require(
@@ -253,6 +289,7 @@ class Admission:
         self.curator = curator
 
     def admit(self, raw: bytes, until: str) -> Proof:
+        timestamp(until)
         plan = Plan.read(raw)
         store = self.store
         actor = self.policy.principal.actor
@@ -264,18 +301,24 @@ class Admission:
             store.stage(BytesIO(raw), key, len(raw), retain_until=until)
             proof = inspect_plan(self.policy, files, plan, binding)
             payload = proof.encode()
-            store.stage(BytesIO(payload), proof.digest(), len(payload), retain_until=until)
+            retain(store, files, binding, raw, proof)
             receipt = Receipt(
-                manifest=key, proof=proof.digest(), length=len(payload), refusal=proof.refusal
+                manifest=key,
+                manifest_length=len(raw),
+                proof=proof.digest(),
+                length=len(payload),
+                refusal=proof.refusal,
             )
             revision, _ = store.domain_read(STREAM)
 
             def current() -> bool:
-                return proof.refusal is not None or (
-                    binding is not None
-                    and live(self.policy, plan, binding, self.curator)
-                    and files.check()
-                    and self.policy.authorize(actor, "snapshot", key)
+                return files.check() and (
+                    proof.refusal is not None
+                    or (
+                        binding is not None
+                        and live(self.policy, plan, binding, self.curator)
+                        and self.policy.authorize(actor, "snapshot", key)
+                    )
                 )
 
             store.domain_compare_exchange(actor, STREAM, revision, receipt.encode(), guard=current)
@@ -285,6 +328,25 @@ class Admission:
         for revision, actor, raw in self.store.domain_history(STREAM, after):
             require(actor == self.policy.principal.actor, "FORBIDDEN")
             yield revision, Receipt.read(raw)
+
+    def historical(self, revision: int) -> tuple[Plan, Proof]:
+        """Read committed evidence only. Never use this method for current authority."""
+        require(type(revision) is int and revision > 0, "STALE_REVISION")
+        entry = next(self.history(revision - 1), None)
+        if entry is None or entry[0] != revision:
+            raise Refusal("STALE_REVISION")
+        record = entry[1]
+        with self.store.objects.pin():
+            files = Snapshots(self.store.objects)
+            with files.open(record.manifest, record.manifest_length) as file:
+                plan = Plan.read(file.read(record.manifest_length))
+            with files.open(record.proof, record.length) as file:
+                proof = Proof.read(file.read(record.length))
+            require(
+                proof.manifest == record.manifest and proof.refusal == record.refusal,
+                "INPUT_MISMATCH",
+            )
+            return plan, proof
 
     @contextmanager
     def pages(self, revision: int, raw: bytes) -> Iterator[Callable[[int, int], tuple[Block, ...]]]:

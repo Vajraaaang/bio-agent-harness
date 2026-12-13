@@ -365,3 +365,28 @@ def test_rollback_on_interruption(tmp_path: Path) -> None:
     assert not list(resumed.history())
     assert resumed.admit(plan.encode(), END).refusal is None
     assert len(list(resumed.history())) == 1
+
+
+def test_collect_after_staging_expiry(tmp_path: Path) -> None:
+    h = Host(tmp_path)
+    root = h.root("left", (5, 6), ("x",))
+    raw = h.approve(root).encode()
+    accepted = h.api.admit(raw, END)
+    assert accepted.refusal is None
+    bad = h.root("right", (7, 8), ("y",)).model_copy(update=dict(scale="rounded"))
+    refused = h.api.admit(h.approve(bad).encode(), END)
+    assert refused.refusal == "COUNT_ANCESTRY"
+    h.stage(b"disposable")
+    later = replace(h.policy, time=lambda: "2032-01-01T00:00:00.000000Z")
+    collector = Store.open(later.root, CODEC, later, retained=h.store.prefix())
+    assert collector.collect(collector.prefix()) == 1
+    again = Store.open(later.root, CODEC, later, retained=collector.prefix())
+    api = Admission(again, later, h)
+    assert api.historical(1) == (Plan.read(raw), accepted)
+    assert api.historical(2)[1] == refused
+    for proof, node in ((accepted, root), (refused, bad)):
+        assert proof.authority
+        again.objects.verify(proof.authority, None)
+        again.objects.verify(sha256(h.sources[node.name]).hexdigest(), None)
+        for key in (proof.manifest, proof.digest(), node.matrix.content):
+            again.objects.verify(key, None)
