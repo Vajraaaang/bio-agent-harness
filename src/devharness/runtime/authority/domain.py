@@ -366,14 +366,6 @@ class FixtureDomain:
                 floor = self._step(floor, state, "ACCESS_AUTHORIZED")
             floor = self._step(floor, state, "ACCESS_CONSUMED")
             self._check(floor, state)
-            self._admit(state, spend)
-            receipt(
-                self.policy.trust,
-                self._record(state["request"].encode(), "WitnessAppend"),
-                state["receipt"].encode(),
-                self.policy.clock(),
-            )
-            self._current("fixture_access", invocation)
             check_opening(
                 self.codec,
                 frozen["commitment"],
@@ -384,7 +376,19 @@ class FixtureDomain:
                 value,
             )
             self._check(floor, state)
-            require(verifier(frozen["law"], value) is True, "VERIFICATION_REQUIRED")
+            with self.store.observation_boundary():
+                require(
+                    protected(self.store.prefix()) == protected(floor.prefix), "UNKNOWN_HISTORY"
+                )
+                self._admit(state, spend)
+                receipt(
+                    self.policy.trust,
+                    self._record(state["request"].encode(), "WitnessAppend"),
+                    state["receipt"].encode(),
+                    self.policy.clock(),
+                )
+                self._current("fixture_access", invocation)
+                require(verifier(frozen["law"], value) is True, "VERIFICATION_REQUIRED")
 
     def deliver_fixture(
         self,
@@ -426,6 +430,9 @@ class FixtureDomain:
             key = sha256(canonical(asdict(release))).hexdigest()
             require(state.get("release", key) == key, "KEY_CONFLICT")
 
+            require(type(content) is bytes, "INPUT_MISMATCH")
+            content_digest = sha256(content).hexdigest()
+
             def check() -> str:
                 grant, obj = delivery.check(
                     self.policy.trust,
@@ -437,9 +444,8 @@ class FixtureDomain:
                 require(
                     grant.payload["policy"] == release.policy
                     and obj.digest == release.payload
-                    and type(content) is bytes
                     and len(content) == obj.payload["byte_length"]
-                    and sha256(content).hexdigest() == obj.payload["content_sha256"],
+                    and content_digest == obj.payload["content_sha256"],
                     "INPUT_MISMATCH",
                 )
                 require(
@@ -472,6 +478,10 @@ class FixtureDomain:
             self.hook("POTENTIAL")
             self._check(floor, state)
             require(self.witness.retained(self.domain) == floor, "UNKNOWN_HISTORY")
-            check()
             self._check(floor, state)
-            sink(content)
+            with self.store.observation_boundary():
+                require(
+                    protected(self.store.prefix()) == protected(floor.prefix), "UNKNOWN_HISTORY"
+                )
+                check()
+                sink(content)

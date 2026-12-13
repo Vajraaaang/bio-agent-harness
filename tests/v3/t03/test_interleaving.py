@@ -156,3 +156,92 @@ def test_exposure_inside_initial_cas(tmp_path: Path, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(Wal, "domain_compare_exchange", changed)
     with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
         Rig(tmp_path / "domain")
+
+
+@pytest.mark.parametrize("operation", ["access", "delivery"])
+@pytest.mark.parametrize("change", ["expire", "revoke", "expose", "none"])
+def test_last_witness_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, change: str
+) -> None:
+    rig = Rig(tmp_path / "domain", operation == "delivery")
+    original = rig.remote.head
+    calls = 0
+    seen: list[bytes] = []
+
+    def delayed(domain: str) -> tuple[int, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            if change == "expire":
+                rig.now = (
+                    "2030-01-01T00:00:11.000000Z"
+                    if operation == "delivery"
+                    else "2031-01-01T00:00:00.000000Z"
+                )
+            elif change == "revoke":
+                rig.revoked.add(rig.remote.key.public.digest)
+            elif change == "expose":
+                record_exposure(rig.store, 2 if operation == "delivery" else 1)
+        return original(domain)
+
+    def hook(point: str) -> None:
+        if point in ("POTENTIAL", "ACCESS_CONSUMED"):
+            monkeypatch.setattr(rig.remote, "head", delayed)
+
+    rig.domain.hook = hook
+
+    def verifier(law: str, value: bytes) -> bool:
+        seen.append(value)
+        return True
+
+    def run() -> None:
+        if operation == "delivery":
+            rig.domain.deliver_fixture(HUMAN, *delivery(rig, 1), seen.append)
+        else:
+            spend = rig.spend()
+            rig.domain.charge(spend)
+            rig.domain.verify_fixture(spend, INV, rig.opening.raw, b"01", verifier)
+
+    if change == "none":
+        run()
+        assert len(seen) == 1
+    else:
+        with pytest.raises(Refusal):
+            run()
+        assert not seen
+    assert calls == 2
+    if operation == "access":
+        assert rig.remote.calls == 1
+    else:
+        assert rig.store.prefix().sequence >= 3
+
+
+def test_observation_serialized_with_handoff(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from devharness.custody.fs import file_lock
+
+    rig = Rig(tmp_path / "domain")
+    spend = rig.spend()
+    rig.domain.charge(spend)
+    started = Event()
+
+    def compete() -> None:
+        started.set()
+        record_exposure(rig.store)
+
+    with ThreadPoolExecutor(1) as pool:
+
+        def verify(law: str, value: bytes) -> bool:
+            with (
+                pytest.raises(BlockingIOError),
+                file_lock(rig.policy.root / "observation.lock", blocking=False),
+            ):
+                pytest.fail()
+            future = pool.submit(compete)
+            assert started.wait(5) and not future.done()
+            return True
+
+        rig.domain.verify_fixture(spend, INV, rig.opening.raw, b"01", verify)
+    assert rig.store.prefix().sequence == 1

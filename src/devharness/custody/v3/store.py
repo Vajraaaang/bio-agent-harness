@@ -278,11 +278,17 @@ class Store:
             self._record(actor, "anchor", event_id, signed, row["intent"], (key.raw,))
         self.project()
 
+    @contextmanager
+    def observation_boundary(self) -> Iterator[None]:
+        """Serialize observations with a short local handoff. Never wait for a witness here."""
+        with file_lock(self._db.root / "observation.lock"):
+            yield
+
     def observe(
         self, actor: str, exposure: bytes, records: tuple[bytes, ...], event_id: str
     ) -> None:
         """Retain an exposure fact. This operation can never grant access or release bytes."""
-        with self._record_refusal(actor, "observe") as attempted:
+        with self.observation_boundary(), self._record_refusal(actor, "observe") as attempted:
             item = self.codec.decode(exposure)
             attempted.subject = item.digest
             self._allow(actor, "exposure", item.digest)
