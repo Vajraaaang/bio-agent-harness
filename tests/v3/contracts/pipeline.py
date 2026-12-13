@@ -490,7 +490,31 @@ def check_outputs(p: Pipeline, commit: Record, pub: Record, inv: Record) -> None
             raise ValueError("INVALID_RESULT")
 
 
+def check_first_prefix(p: Pipeline, commit: Record, append: Record) -> None:
+    """The isolated first publication has no prior events, nodes, exposures or spends."""
+    event = p.body(commit["event"])
+    node = p.body(commit["node"])
+    if (
+        event["previous_event_sha256"] != p.prefix
+        or event["domain_sequence"] != 1
+        or append["domain_sequence"] != 1
+        or node["parents"]
+    ):
+        raise ValueError("PREFIX_DIVERGENCE")
+    roots = {
+        "execution": node["previous"],
+        "events": p.prefix,
+        "witness": p.witness,
+        "budget": append["decision_budget_digest"],
+        "exposure": append["exposure_registry_digest"],
+    }
+    for kind, key in roots.items():
+        if key != digest("Genesis", envelope("Genesis", {"kind": kind})):
+            raise ValueError("PREFIX_DIVERGENCE")
+
+
 def check_commit(p: Pipeline, commit: Record, append: Record) -> None:
+    check_first_prefix(p, commit, append)
     body = p.body(p.body(commit["event"])["payload"])
     winner = commit["publication"]
     pub = p.body(winner)

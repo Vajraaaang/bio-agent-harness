@@ -166,6 +166,10 @@ def test_rehashed_use_proof(swap: str) -> None:
         ("Attempt", "task_revision", 2),
         ("ReceiptBody", "task_id", uid(921)),
         ("ReceiptBody", "revision", 3),
+        ("Event", "previous_event_sha256", "budget"),
+        ("Event", "domain_sequence", 2),
+        ("WitnessAppend", "domain_sequence", 2),
+        ("DagNode", "previous", "budget"),
         ("Event", "entity_id", uid(913)),
         ("Event", "entity_revision", 2),
         ("Receipt", "actor_id", uid(94)),
@@ -186,6 +190,7 @@ def test_rehashed_publication(kind: str, field: str, value: str | int) -> None:
     check_graph(p.wires, p.raw)
     check_commit(p, commit, append)
     changes: Record = {
+        "budget": p.add("Genesis", kind="budget"),
         "input": inv["resolved_input_objects"],
         "other_plan": p.add("FrozenPlan", **(p.body(p.plan) | {"revision": 2})),
         "other_workflow": p.add(
@@ -209,9 +214,12 @@ def test_rehashed_publication(kind: str, field: str, value: str | int) -> None:
         records[name] = p.body(replacement)
     for key in rewritten:
         del p.wires[key]
-    assert {commit["event"], append["event_history_digest"]} <= rewritten.keys()
+    if kind != "WitnessAppend":
+        assert commit["event"] in rewritten
     if kind == "Task":
         assert len(rewritten) == 6
     check_graph(p.wires, p.raw)
-    with pytest.raises(ValueError, match="^INVALID_RESULT$"):
+    prefix = field in ("previous_event_sha256", "domain_sequence", "previous")
+    code = "PREFIX_DIVERGENCE" if prefix else "INVALID_RESULT"
+    with pytest.raises(ValueError, match=f"^{code}$"):
         check_commit(p, records["AtomicCommit"], records["WitnessAppend"])
