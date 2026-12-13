@@ -180,7 +180,8 @@ def stamp_event(db: DB, entry: Fields, instant: str) -> None:
     require(recorded <= entry["time"] <= timestamp(instant), "PREFIX_DIVERGENCE")
     if seq > 1:
         previous = one(db, "SELECT journaled FROM events WHERE seq=?", seq - 1)[0]
-        require(previous <= instant, "PREFIX_DIVERGENCE")
+        # Creation names the committed predecessor, even for work on an older cut.
+        require(previous <= recorded, "PREFIX_DIVERGENCE")
     db.execute("UPDATE events SET journaled=? WHERE seq=?", (instant, seq))
     entry["data"]["journaled_at"] = instant
 

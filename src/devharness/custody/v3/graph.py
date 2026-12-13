@@ -327,7 +327,7 @@ class Publication:
         require(
             fields["fact"] == source["attribution"] == "observed"
             and fields["verified_by"] not in (None, worker)
-            and source["actor_id"] != worker
+            and source["actor_id"] not in (None, worker)
             and source["recorded_at"] <= deadline,
             code,
         )

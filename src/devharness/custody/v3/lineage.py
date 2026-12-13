@@ -40,7 +40,9 @@ def _origin(db: DB, p: Publication) -> tuple[str, str]:
         one(db, "SELECT count(*) FROM branch_nodes WHERE branch=?", parent)[0] == len(expected)
         and all(
             db.execute(
-                "SELECT 1 FROM branch_nodes WHERE branch=? AND node=?", (parent, node)
+                """SELECT 1 FROM branch_nodes b JOIN winners w ON w.node=b.node
+                WHERE b.branch=? AND b.node=? AND w.seq<=?""",
+                (parent, node, p.evaluation[0]),
             ).fetchone()
             for node in expected
         ),
@@ -56,7 +58,9 @@ def register(db: DB, p: Publication) -> None:
         require(
             stored["digest"] == p.branch_key
             and stored["study"] == p.workflow["study_id"]
-            and stored["parent"] == p.branch["parent_branch_id"],
+            and stored["parent"] == p.branch["parent_branch_id"]
+            # Root jobs may share genesis. A restore first exists at its recorded event.
+            and (stored["parent"] is None or stored["seq"] <= p.evaluation[0]),
             "INPUT_MISMATCH",
         )
         return
