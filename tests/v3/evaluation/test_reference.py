@@ -218,3 +218,66 @@ def test_inclusive_exact_decision_no_float_rescue() -> None:
         return adjust(f, (Fit(f.hypotheses()[0], value, F(0)),), 5_000_000)[0].reject
 
     assert decision(p) and not decision(above)
+
+
+def test_candidate_cannot_supply_its_own_probability_or_claim() -> None:
+    from evals.reference.randomization import Challenge, Submission, grade_paired
+
+    pairs = tuple(Pair(str(i), f"a{i}", f"b{i}") for i in range(8))
+    keys = tuple(k for pair in pairs for k in (pair.first, pair.second))
+    family = Family(("signal", "null"))
+    # A receives active 2 vs unseen control 12. B receives control 1 vs unseen active 2.
+    # The average causal contrast is negative in every pair despite the upper-tail rejection.
+    assert (2 - 12) + (2 - 1) < 0
+    x = Matrix(keys, family.features, ((2, 5), (1, 5)) * 8)
+    case = Challenge(Law(pairs), x, b"\0", family, 50_000_000)
+    signal, null = family.hypotheses()
+    rows = adjust(family, (Fit(signal, F(1, 256), F(1)), Fit(null, F(1), F(0))), 50_000_000)
+    assert rows[0].reject and not rows[1].reject
+    traces = tuple(enumerate_null(case.law, x, Pipeline(k), b"\0") for k in family.features)
+    proposed = Submission(traces, rows, "fisher_sharp_null")
+    grade_paired(case, proposed)
+    for bad in (
+        replace(proposed, claim="directional"),
+        replace(proposed, claim="equivalence"),
+        replace(proposed, traces=traces[::-1]),
+        replace(proposed, decisions=rows[:1]),
+        replace(proposed, decisions=(replace(rows[0], holm=F(0)), rows[1])),
+        replace(proposed, traces=(replace(traces[0], p=F(0)), traces[1])),
+        replace(
+            proposed,
+            traces=(
+                replace(traces[0], pipeline=Pipeline("signal", normalization="library_total")),
+                traces[1],
+            ),
+        ),
+    ):
+        with pytest.raises(ValueError):
+            grade_paired(case, bad)
+    with pytest.raises(ValueError, match="RESOLUTION_UNATTAINABLE"):
+        grade_paired(replace(case, allocation_ppb=5_000_000), proposed)
+    with pytest.raises(ValueError, match="RESOLUTION_UNATTAINABLE"):
+        grade_paired(replace(case, x=replace(x, values=((1, 5),) * 16)), proposed)
+    with pytest.raises(ValueError, match="INVALID_PROCEDURE"):
+        grade_paired(replace(case, law=replace(case.law, swaps=1)), proposed)
+
+
+def test_t00_public_roster_replay_and_partial_null_counterexample() -> None:
+    import json
+
+    root = Path(__file__).resolve().parents[3]
+    vectors = json.loads((root / "contracts/v3/vectors.json").read_bytes())
+    roster = vectors["records"]["roster"]["envelope"]["payload"]["pairs"]
+    law = Law(tuple(Pair(**p) for p in roster))
+    keys = tuple(k for p in law.pairs for k in (p.first, p.second))
+    counts = Matrix(keys, ("test", "other"), ((2, 0), (1, 0)) * 8)
+    ref = enumerate_null(law, counts, RAW, b"\x02")
+    assert (ref.observed, ref.p) == (F(6, 8), F(9, 256))
+    shifted = replace(counts, values=((2, 1000), (1, 0)) * 8)
+    assert enumerate_null(law, shifted, RAW, b"\x02") == ref
+    # Normalizing the unchanged endpoint by the responding library total loses invariance.
+    assert F(2, 2 + 1000) - F(1, 1) != F(2, 2) - F(1, 1)
+    with pytest.raises(ValueError):
+        enumerate_null(law, shifted, replace(RAW, normalization="total"), b"\x02")
+    with pytest.raises(ValueError):
+        enumerate_null(replace(law, pairs=(law.pairs[1], *law.pairs[1:])), counts, RAW, b"\x02")

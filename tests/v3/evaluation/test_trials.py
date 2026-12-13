@@ -226,3 +226,41 @@ def test_attempts_require_fresh_seed_history_even_after_failure() -> None:
                 *MANIFESTS[1:],
             )
         )
+
+
+def test_complete_screen_and_selective_null_abstention() -> None:
+    m = plan(10000)
+    good = tuple(observe(s, hit=s.stratum == "partial") for s in m.studies)
+    report = reconcile(m, good)
+    assert report.meets_targets
+    assert report.strata[0].bounds[0].upper == pytest.approx(1 - float(F(1, 280)) ** 0.0001)
+    # Power alone cannot rescue a scorer that omits every global-null measurement.
+    bad = (
+        tuple(
+            Observation(s, (Outcome("small", (), "abstain", "withheld"),))
+            for s in m.studies[:10000]
+        )
+        + good[10000:]
+    )
+    assert not reconcile(m, bad).meets_targets
+
+
+def test_multiple_slots_share_one_program_event_and_failures_remain_visible() -> None:
+    slots = (SLOT, Slot("second", 10_000_000))
+    m = synthetic_plan("development", FAMILY, (GLOBAL, PARTIAL), slots, 2)
+
+    def both(s: Study) -> Observation:
+        first = observe(s, false=True).outcomes[0]
+        return Observation(s, (first, replace(first, slot_id="second")))
+
+    data = tuple(map(both, m.studies))
+    report = reconcile(m, data)
+    assert report.error_per_bound == F(1, 40 * 9)
+    for group in report.strata:
+        assert [b.numerator for b in group.bounds[:3]] == [2, 2, 2]
+        assert group.fdr == 1
+    with pytest.raises(ValueError):
+        reconcile(m, (replace(data[0], outcomes=data[0].outcomes[::-1]), *data[1:]))
+    blind = replace(report.strata[0], exclusions=False)
+    with pytest.raises(ValueError):
+        verify_report(m, data, replace(report, strata=(blind, report.strata[1])))

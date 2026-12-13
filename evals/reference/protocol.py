@@ -82,7 +82,7 @@ class Manifest:
     method: str = "synthetic-table-control/1"
     design: str = "independent study opportunities, fixed truth, first-slot sentinel"
     tolerance: str = "exact ratios and identity, scipy beta limits in binary64"
-    refusal: str = "missing evidence, overlap, omitted fit or trial, unknown scope, repeated seed"
+    refusal: str = "missing evidence, overlap, incomplete table, unknown scope, repeated seed"
     seed_policy: str = "SHA256 phase/attempt/stratum/index, synthetic fixtures only"
     status: Literal["NOT_EVALUATED"] = "NOT_EVALUATED"
 

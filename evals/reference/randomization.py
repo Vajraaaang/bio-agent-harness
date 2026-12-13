@@ -10,8 +10,9 @@ from fractions import Fraction as F
 from random import Random
 from typing import Literal
 
+from evals.reference.comparison import identical
 from evals.reference.design import Matrix, count, realign
-from evals.reference.family import cutoff
+from evals.reference.family import Decision, Family, Fit, adjust, cutoff
 
 
 @dataclass(frozen=True)
@@ -156,5 +157,51 @@ def enumerate_null(law: Law, x: Matrix[str], pipeline: Pipeline, assignment: byt
 
 
 def verify_trace(expected: Trace, reported: Trace) -> None:
-    if expected != reported:
+    if not identical(expected, reported):
+        raise ValueError("INVALID_RESULT")
+
+
+@dataclass(frozen=True)
+class Challenge:
+    """Evaluator-owned small case, one fixed endpoint per gene on one blind roster."""
+
+    law: Law
+    x: Matrix[str]
+    assignment: bytes
+    family: Family
+    allocation_ppb: int
+
+
+@dataclass(frozen=True)
+class Submission:
+    traces: tuple[Trace, ...]
+    decisions: tuple[Decision, ...]
+    claim: str
+
+
+def grade_paired(case: Challenge, reported: Submission) -> None:
+    """Compare the entire observed execution with independent reconstruction.
+
+    Weighted/restricted and finite-draw controls are diagnostic only. The first
+    candidate comparison is exact, equally randomized and upper-tail only.
+    """
+    if (
+        case.law.swaps is not None
+        or any(p.exchange != F(1, 2) for p in case.law.pairs)
+        or case.family != Family(case.x.features)
+    ):
+        raise ValueError("INVALID_PROCEDURE")
+    hypotheses = case.family.hypotheses()
+    m = len(hypotheses)
+    if not case.law.attainable(case.allocation_ppb, m):
+        raise ValueError("RESOLUTION_UNATTAINABLE")
+    traces = tuple(
+        enumerate_null(case.law, case.x, Pipeline(h.feature), case.assignment) for h in hypotheses
+    )
+    if not any(t.attainable(case.allocation_ppb, m) for t in traces):
+        raise ValueError("RESOLUTION_UNATTAINABLE")
+    fits = tuple(Fit(h, t.p, t.observed) for h, t in zip(hypotheses, traces, strict=True))
+    decisions = adjust(case.family, fits, case.allocation_ppb)
+    claim = "fisher_sharp_null" if any(d.reject for d in decisions) else "no_rejection"
+    if not identical(Submission(traces, decisions, claim), reported):
         raise ValueError("INVALID_RESULT")

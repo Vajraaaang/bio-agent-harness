@@ -7,6 +7,7 @@ from typing import Literal
 
 from scipy.stats import beta
 
+from evals.reference.comparison import identical
 from evals.reference.family import Fit, adjust
 from evals.reference.protocol import Manifest, Scenario, Spec, Study, check_attempt
 
@@ -101,7 +102,7 @@ class Report:
         bounds = [b for group in self.strata for b in group.bounds]
         return (
             any(b.metric == "power" for b in bounds)
-            and all(group.trials >= 10_000 for group in self.strata)
+            and all(group.trials >= 10_000 and group.missing_fits == 0 for group in self.strata)
             and all(b.passes for b in bounds)
         )
 
@@ -224,5 +225,5 @@ def verify_report(
     history: tuple[Manifest, ...] = (),
 ) -> None:
     expected = reconcile(m, data, history=history)
-    if reported != expected or reported.clinical_release_allowed is not False:
+    if not identical(expected, reported):
         raise ValueError("UNQUALIFIED_METHODOLOGY")
