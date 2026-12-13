@@ -80,8 +80,11 @@ class Host:
 
     def root(self, name: str, values: tuple[int, ...], keys: tuple[str, ...]) -> Node:
         data = pack("<Q" + "Q" * len(values), len(keys), *values)
+        return self.signed_matrix(name, data, matrix(data, keys))
+
+    def signed_matrix(self, name: str, data: bytes, m: Matrix) -> Node:
         self.stage(data)
-        m = matrix(data, keys)
+        keys = m.observations
         source = make(
             "SourceRecord",
             source="fixture",
