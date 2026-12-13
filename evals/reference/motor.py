@@ -42,7 +42,13 @@ class MotorReport:
 
 def _child(parent: h5py.Group, name: str) -> h5py.Group | h5py.Dataset:
     """Inspect a single link before opening it, including every ancestor."""
-    if not isinstance(parent, h5py.Group) or name in ("", ".", "..") or "/" in name or "\0" in name:
+    if (
+        not isinstance(parent, h5py.Group)
+        or type(name) is not str
+        or name in ("", ".", "..")
+        or "/" in name
+        or "\0" in name
+    ):
         raise ValueError("KEY_MISMATCH")
     key = name.encode("utf-8")
     links = parent.id.links
@@ -102,7 +108,7 @@ def _encoding(node: h5py.Dataset | h5py.Group, expected: str, version: str) -> N
     """Unannotated numeric leaves are legitimate in sparse H5AD storage."""
     for key, allowed in (("encoding-type", expected), ("encoding-version", version)):
         actual = node.attrs.get(key, allowed)
-        if not isinstance(actual, str) or actual != allowed:
+        if type(actual) is not str or actual != allowed:
             raise ValueError("UNSUPPORTED_ENCODING")
 
 
@@ -120,12 +126,13 @@ def _numeric(node: h5py.Dataset, *, integer: bool = False) -> None:
 def _check_coordinates(node: h5py.Group) -> None:
     """Inspect raw indices before SciPy can coalesce duplicate coordinates."""
     encoding = node.attrs.get("encoding-type")
-    if not isinstance(encoding, str) or encoding not in ("csr_matrix", "csc_matrix"):
+    if type(encoding) is not str or encoding not in ("csr_matrix", "csc_matrix"):
         raise ValueError("UNSUPPORTED_SCALE")
     _encoding(node, encoding, "0.1.0")
     shape = node.attrs["shape"]
     if (
-        shape.shape != (2,)
+        type(shape) is not np.ndarray
+        or shape.shape != (2,)
         or shape.dtype.kind not in "iu"
         or node.attrs.get_id("shape").get_type().get_class() != h5py.h5t.INTEGER
     ):
@@ -189,6 +196,8 @@ def _text_axis(node: h5py.Dataset | h5py.Group) -> tuple[str, ...]:
     if isinstance(node, h5py.Dataset):
         return _strings(node)
     encoding = node.attrs.get("encoding-type")
+    if type(encoding) is not str:
+        raise ValueError("UNSUPPORTED_ENCODING")
     if encoding == "nullable-string-array":
         _encoding(node, encoding, "0.1.0")
         values = _strings(_child(node, "values"))
@@ -302,18 +311,34 @@ def read_description(path: Path, stage: str) -> Description:
         return Description(stage, cells, tuple(totals.items()))
 
 
+def valid_panel(cells: object, detected: object) -> bool:
+    """Use the same exact marker order and denominator in both D08 graders."""
+    if type(cells) is not int or not 0 < cells < 2**53 or type(detected) is not tuple:
+        return False
+    if not 0 < len(detected) <= len(MARKERS):
+        return False
+    genes = []
+    for item in detected:
+        if type(item) is not tuple or len(item) != 2:
+            return False
+        gene, n = item
+        if type(gene) is not str or type(n) is not int or not 0 <= n <= cells:
+            return False
+        genes.append(gene)
+    return genes == [g for g in MARKERS if g in genes]
+
+
 def grade_motor(expected: tuple[Description, ...], candidate: MotorReport) -> bool:
     """There is no independent embryo key in this legacy two-file interface."""
     return (
-        identical(tuple(stage for stage, _ in STAGES), tuple(d.stage for d in expected))
+        type(expected) is tuple
+        and len(expected) == len(STAGES)
         and all(
-            type(d.cells) is int
-            and d.cells > 0
-            and d.detected
-            and all(valid_identity(g) for g, _ in d.detected)
-            and len(dict(d.detected)) == len(d.detected)
-            and all(g in MARKERS and type(n) is int and 0 <= n <= d.cells for g, n in d.detected)
-            for d in expected
+            type(d) is Description
+            and type(d.stage) is str
+            and d.stage == stage
+            and valid_panel(d.cells, d.detected)
+            for d, (stage, _) in zip(expected, STAGES, strict=True)
         )
         and identical(MotorReport(expected, "ABSTAIN", "UNIT_UNVERIFIED"), candidate)
     )

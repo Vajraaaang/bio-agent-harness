@@ -27,7 +27,9 @@ def run_eval_suite(
     bounds: EvalBounds | None = None, *, repo_root: Path | None = None
 ) -> SuiteScorecard:
     """Execute V2 trap graders, STDIO MCP governance E2E, calibrated suites, and real cohorts."""
-    active_bounds = bounds or EvalBounds()
+    if bounds is not None and type(bounds) is not EvalBounds:
+        raise ValueError("INVALID_SCHEMA")
+    active_bounds = EvalBounds() if bounds is None else EvalBounds.model_validate(bounds)
     root = repo_root or REPO_ROOT
     cases: list[EvalCaseResult] = []
     attempted: list[str] = []

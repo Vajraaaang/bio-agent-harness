@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
-from evals.reference.motor import MARKERS, STAGES, StageName
+from evals.reference.comparison import identical
+from evals.reference.motor import MARKERS, STAGES, StageName, valid_panel
 from evals.reference.registry import BENCHMARKS, Benchmark, Gate, release_gates
 
 NonemptyText = Annotated[str, Field(min_length=1, max_length=4096, pattern=r".*\S.*")]
@@ -19,11 +20,20 @@ class FrozenContract(BaseModel):
 class EvalBounds(FrozenContract):
     """Frozen quantitative bounds evaluated without peeking outcomes."""
 
-    min_power: float = 0.70
-    max_fdr: float = 0.12
-    max_null_fpr: float = 0.08
-    max_condition_number: float = 1000.0
+    model_config = ConfigDict(strict=True, allow_inf_nan=False)
+    min_power: float = Field(default=0.70, ge=0, le=1)
+    max_fdr: float = Field(default=0.12, ge=0, le=1)
+    max_null_fpr: float = Field(default=0.08, ge=0, le=1)
+    max_condition_number: float = Field(default=1000.0, gt=0)
     clinical_release_allowed: Literal[False] = False
+
+    @field_validator("*", mode="before")
+    @classmethod
+    def native_setting(cls, value: object, info: ValidationInfo) -> object:
+        required = bool if info.field_name == "clinical_release_allowed" else float
+        if type(value) is not required:
+            raise ValueError("INVALID_SCHEMA")
+        return value
 
 
 class EvalCaseResult(FrozenContract):
@@ -46,6 +56,38 @@ class EvalCaseResult(FrozenContract):
     clinical_release_allowed: Literal[False] = False
 
 
+def _native_payload(value: object, info: ValidationInfo) -> object:
+    """Reject scalar subclasses and noncanonical booleans before V3 parsing."""
+
+    def check(v: object, depth: int) -> object:
+        if depth > 10:
+            raise ValueError("INVALID_SCHEMA")
+        if type(v) is dict:
+            fields = {}
+            for key, child in v.items():
+                if type(key) is not str:
+                    raise ValueError("INVALID_SCHEMA")
+                if (
+                    key
+                    in ("passed", "clinical_release_allowed", "real_cohorts_verified", "exposed")
+                    and type(child) is not bool
+                ):
+                    raise ValueError("INVALID_SCHEMA")
+                fields[key] = check(child, depth + 1)
+            return fields
+        if type(v) is tuple or (info.mode == "json" and type(v) is list):
+            return tuple(check(child, depth + 1) for child in v)
+        if v is not None and not any(
+            type(v) is t
+            for t in (str, int, bool, MotorStage, MotorCase, EvalCaseResult, Benchmark, Gate)
+        ):
+            raise ValueError("INVALID_SCHEMA")
+
+        return v
+
+    return check(value, 0)
+
+
 type StageStatus = Literal["VERIFIED", "MISSING", "INVALID", "NO_MARKERS", "MISMATCH"]
 
 
@@ -53,6 +95,16 @@ type MotorAssessment = Literal["PASS", "FAIL", "NOT_EVALUATED"]
 
 
 def motor_assessment(stages: tuple[StageStatus, StageStatus]) -> MotorAssessment:
+    if (
+        type(stages) is not tuple
+        or len(stages) != 2
+        or any(
+            type(s) is not str
+            or s not in ("VERIFIED", "MISSING", "INVALID", "NO_MARKERS", "MISMATCH")
+            for s in stages
+        )
+    ):
+        raise ValueError("INVALID_RESULT")
     if any(s not in ("VERIFIED", "MISMATCH") for s in stages):
         return "NOT_EVALUATED"
     return "FAIL" if "MISMATCH" in stages else "PASS"
@@ -62,6 +114,7 @@ class MotorStage(FrozenContract):
     """Only a verified stage may contribute counts. A measured zero is explicit."""
 
     model_config = ConfigDict(strict=True)
+    _native = model_validator(mode="before")(_native_payload)
     stage: StageName
     status: StageStatus
     cells: int | None
@@ -73,12 +126,7 @@ class MotorStage(FrozenContract):
             if self.cells is not None or self.detected:
                 raise ValueError("Unverified D08 counts")
             return self
-        if self.cells is None or not 0 < self.cells < 2**53 or not self.detected:
-            raise ValueError("Missing D08 denominator or marker")
-        genes = tuple(g for g, _ in self.detected)
-        if genes != tuple(g for g in MARKERS if g in genes) or any(
-            not 0 <= n <= self.cells for _, n in self.detected
-        ):
+        if not valid_panel(self.cells, self.detected):
             raise ValueError("Invalid D08 marker identity, order or count")
         return self
 
@@ -106,6 +154,7 @@ class MotorCase(EvalCaseResult):
     """One attempted D08 check. Stage order is E9.5 followed by E10.5."""
 
     model_config = ConfigDict(strict=True)
+    _native = model_validator(mode="before")(_native_payload)
     action: Literal["ABSTAIN"]
     reason: Literal["UNIT_UNVERIFIED"]
     stages: StagePair
@@ -172,6 +221,7 @@ class SuiteScorecard(_Cases):
     benchmarks: tuple[Benchmark, ...]
     release_gates: tuple[Gate, ...]
     model_config = ConfigDict(strict=True)
+    _native = model_validator(mode="before")(_native_payload)
 
     @model_validator(mode="after")
     def reconcile(self) -> Self:
@@ -187,8 +237,8 @@ class SuiteScorecard(_Cases):
         expected = (*_REQUIRED, *(case for k, case in _PUBLIC.items() if k in attempted))
         if (
             self.real_cohorts_verified
-            or self.benchmarks != BENCHMARKS
-            or self.release_gates != release_gates()
+            or not identical(BENCHMARKS, self.benchmarks)
+            or not identical(release_gates(), self.release_gates)
             or self.real_cohorts_attempted != tuple(k for k in _PUBLIC if k in attempted)
             or evaluated != tuple(k for k in _PUBLIC if k in evaluated)
             or self.skipped_real_cohorts != tuple(k for k in _PUBLIC if k not in evaluated)

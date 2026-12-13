@@ -157,3 +157,103 @@ def test_invalid_summary_denominators_and_booleans() -> None:
 def test_stage_rejects_coerced_native_counts(bad: Any) -> None:
     with pytest.raises(ValueError):
         MotorStage(stage="E9.5", status="VERIFIED", cells=bad, detected=(("Gap43", 1),))
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"stage": Status("E9.5")},
+        {"status": Status("VERIFIED")},
+        {"cells": 2.0},
+        {"detected": ((Status("Gap43"), 1),)},
+        {"detected": (("Gap43", True),)},
+    ],
+)
+def test_stage_does_not_coerce_in_process_scalars(params: dict[str, Any]) -> None:
+    values: dict[str, Any] = dict(
+        stage="E9.5", status="VERIFIED", cells=2, detected=(("Gap43", 1),)
+    )
+    with pytest.raises(ValueError):
+        MotorStage(**(values | params))
+
+
+def test_validate_attempt_and_manifest_before_arithmetic() -> None:
+    m = plan(1)
+    data = tuple(observe(s) for s in m.studies)
+    for bad in (True, np.ma.masked, np.int64(1), 1.0, "1"):
+        with pytest.raises(ValueError):
+            reconcile(replace(m, attempt=cast(Any, bad)), data)
+        with pytest.raises(ValueError):
+            _ = replace(m, attempt=cast(Any, bad)).error_per_bound
+        with pytest.raises(ValueError):
+            reconcile(replace(m, trials_per_stratum=cast(Any, bad)), data)
+    with pytest.raises(ValueError):
+        reconcile(replace(m, phase=Trap("calibration")), data)
+    with pytest.raises(ValueError):
+        reconcile(replace(m, coverage_control=cast(Any, 0)), data)
+
+
+def test_canonical_failure_and_abstention_preserve_denominators() -> None:
+    m = plan(2)
+    data = tuple(
+        Observation(
+            s, (Outcome("small", (), "failure" if i % 2 else "abstain", "documented reason"),)
+        )
+        for i, s in enumerate(m.studies)
+    )
+    report = reconcile(m, data)
+    assert not report.meets_targets
+    for group in report.strata:
+        assert (group.trials, group.failures, group.no_calls, group.missing_fits) == (2, 1, 2, 6)
+        assert group.bounds[-1].numerator == 1 and group.bounds[-1].denominator == 2
+
+
+def test_config_and_summary_boundaries() -> None:
+    from evals.bounds import EvalBounds
+
+    for value in (
+        np.float64(0.5),
+        np.ma.masked,
+        True,
+        "0.9",
+        float("inf"),
+        float("nan"),
+        -0.1,
+        1.1,
+    ):
+        with pytest.raises(ValueError):
+            EvalBounds(min_power=cast(Any, value))
+    with pytest.raises(ValueError):
+        EvalBounds(clinical_release_allowed=cast(Any, 0))
+    m = plan(1)
+    report = reconcile(m, tuple(observe(s) for s in m.studies))
+    bound = report.strata[0].bounds[0]
+    for bad in (
+        replace(bound, metric=Trap("program")),
+        replace(bound, numerator=True),
+        replace(bound, lower=cast(Any, np.ma.masked)),
+        replace(bound, upper=float("nan")),
+        replace(bound, spec=replace(bound.spec, side=cast(Any, Trap("upper")))),
+    ):
+        with pytest.raises(ValueError, match="INVALID_RESULT"):
+            _ = bad.passes
+
+
+def test_all_supported_reason_codes_and_missing_fields() -> None:
+    for status, reasons in (
+        ("failed", ("SINGULAR", "NONCONVERGENCE", "BUDGET_EXHAUSTED", "UNSUPPORTED")),
+        ("filtered", ("FILTERED",)),
+        ("unavailable", ("UNAVAILABLE", "MISSING_POPULATION", "MISSING_MEASUREMENT")),
+    ):
+        for reason in reasons:
+            fit = Fit(C, None, None, status, reason)
+            assert fit.padded() == 1
+            for bad in (
+                replace(fit, p=F(1)),
+                replace(fit, estimate=F(0)),
+                replace(fit, reason=None),
+                replace(fit, reason=Status(reason)),
+                replace(fit, status=Status(status)),
+            ):
+                with pytest.raises(ValueError, match="INVALID_RESULT"):
+                    bad.padded()

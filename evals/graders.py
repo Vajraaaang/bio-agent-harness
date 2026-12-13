@@ -1100,10 +1100,16 @@ def _motor_stage(path: Path, stage: StageName) -> MotorStage:
         expected = read_description(path, stage)
     except (KeyError, ValueError, OSError):
         return withheld("INVALID")
+    if (
+        type(expected) is not Description
+        or not identical(stage, expected.stage)
+        or type(expected.cells) is not int
+        or not 0 < expected.cells < 2**53
+        or type(expected.detected) is not tuple
+    ):
+        return withheld("INVALID")
     if not expected.detected:
         return withheld("NO_MARKERS")
-    if expected.stage != stage:
-        return withheld("INVALID")
     try:
         verified = MotorStage(
             stage=stage, status="VERIFIED", cells=expected.cells, detected=expected.detected
