@@ -141,3 +141,70 @@ def test_live_guards(tmp_path: Path, signed: Pipeline, change: str, code: str) -
     with sqlite3.connect(store.database) as db:
         assert db.execute("select count(*) from winners").fetchone() == (0,)
         assert db.execute("select count(*) from attempts").fetchone() == (1,)
+
+
+def test_raced_writers_and_changed_payload(tmp_path: Path, signed: Pipeline) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
+    from ..contracts.schema import STAMP
+
+    policy = Double(now="2030-01-01T00:00:30.000000Z")
+    both = Barrier(2)
+    writing, release = Event(), Event()
+
+    def hook(point: str) -> None:
+        if point == "verified":
+            both.wait(timeout=10)
+        if point == "before_publish_commit":
+            writing.set()
+            assert release.wait(10)
+
+    store = ready(tmp_path / "domain", signed, policy, hook)
+    p = deepcopy(signed)
+    rewrite(p, "Publication", "committed_at", STAMP.replace(".000000", ".100000"))
+
+    def send(candidate: Pipeline) -> str:
+        try:
+            return store.publish(ACTOR, TOKEN, proposal(candidate))
+        except Refusal as exc:
+            return str(exc)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = [pool.submit(send, candidate) for candidate in (signed, p)]
+        assert writing.wait(10)
+        try:
+            with sqlite3.connect(store.database) as db:
+                assert db.execute("SELECT count(*) FROM winners").fetchone() == (0,)
+                assert db.execute("SELECT count(*) FROM receipts").fetchone() == (0,)
+        finally:
+            release.set()
+        results = {f.result() for f in replies}
+    assert len(results) == 2 and "KEY_CONFLICT" in results
+    with sqlite3.connect(store.database) as db:
+        assert db.execute("SELECT count(*) FROM winners").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM outbox").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("change", ["correction", "cancel", "swap"])
+def test_race_after_verification(tmp_path: Path, signed: Pipeline, change: str) -> None:
+    from hashlib import sha256
+
+    def hook(point: str) -> None:
+        if point != "verified":
+            return
+        if change == "correction":
+            store.advance(ACTOR, uid(8), 1)
+        elif change == "cancel":
+            store.fence(ACTOR, uid(70), 1, uid(60), "CANCEL_REQUESTED", "SCOPE_FENCED")
+        else:
+            obj = tmp_path / "domain/objects" / sha256(b"\x01").hexdigest()
+            obj.chmod(0o600)
+            obj.write_bytes(b"x")
+            obj.chmod(0o400)
+
+    store = ready(tmp_path / "domain", signed, Double(), hook)
+    code = {"swap": "INPUT_MISMATCH", "correction": "SNAPSHOT_MISMATCH", "cancel": "SCOPE_FENCED"}
+    with pytest.raises(Refusal, match=code[change]):
+        store.publish(ACTOR, TOKEN, proposal(signed))
+    assert store.prefix().sequence == 0
