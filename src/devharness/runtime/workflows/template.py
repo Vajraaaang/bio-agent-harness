@@ -53,6 +53,7 @@ class Step(Message):
 
 class Plan(Message):
     spec: Template
+    identity: str
     workflow: Digest
     study: str
     scope: str
@@ -321,6 +322,7 @@ def compile_plan(store: Store, spec: Template) -> Plan:
     versions = g.body(plan["dependency_versions"], "DependencyVersions")
     return Plan(
         spec=spec,
+        identity=w["id"],
         workflow=plan["workflow"],
         study=w["study_id"],
         scope=w["branch_id"],

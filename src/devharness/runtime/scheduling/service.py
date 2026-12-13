@@ -9,6 +9,8 @@ from secrets import token_bytes
 from threading import RLock
 from typing import Literal, Protocol
 
+from pydantic import ValidationError
+
 from devharness.custody.v3.codec import Refusal, canonical, require, timestamp
 from devharness.custody.v3.graph import Proposal, Publication
 from devharness.custody.v3.ledger import Prefix
@@ -72,7 +74,10 @@ class Scheduler:
                 cut = self.store.prefix()
                 require(self.port.authorize(self.actor, "domain", key), "FORBIDDEN")
                 require(self.store.epoch() == self.epoch, "STALE_LEASE")
-                self._state.refresh(self.store, self.actor)
+                try:
+                    self._state.refresh(self.store, self.actor)
+                except (ValidationError, KeyError) as exc:
+                    raise Refusal("UNKNOWN_HISTORY") from exc
                 require(self.now() >= self._state.time, "STALE_LEASE")
                 require(cut == self.store.prefix(), "STALE_REVISION")
                 yield cut
@@ -171,10 +176,24 @@ class Scheduler:
             return self._state.revision
 
     def submit(self, key: str, expected: int, spec: Template) -> Handle:
+        try:
+            return self._submit(key, expected, spec)
+        except Refusal as exc:
+            if str(exc) != "STALE_REVISION":
+                raise
+            # Another handle may have committed this very command after our read.
+            return self._submit(key, expected, spec, replay_only=True)
+
+    def _submit(
+        self, key: str, expected: int, spec: Template, *, replay_only: bool = False
+    ) -> Handle:
         with self._command(key) as cut:
             self.store.codec.validate("I", key)
             self.store.codec.validate("U", expected)
-            plan = compile_plan(self.store, Template.model_validate(spec))
+            try:
+                plan = compile_plan(self.store, Template.model_validate(spec))
+            except ValidationError as exc:
+                raise Refusal("INVALID_SCHEMA") from exc
             identity = (self.actor, plan.scope, key)
             prior = self._state.results.get(identity)
             if prior:
@@ -184,6 +203,7 @@ class Scheduler:
                 require(self.store.prefix() == cut, "STALE_REVISION")
                 return prior[1]
             self._current(plan)
+            require(not replay_only, "STALE_REVISION")
             item = Submission(
                 key=key, expected=expected, plan=plan, tasks=tuple(new_id() for _ in plan.steps)
             )
@@ -393,6 +413,14 @@ class Scheduler:
             step = self._state.steps[t.task]
 
             def guard(pub: Publication) -> None:
+                require(
+                    pub.task["id"] == j.id
+                    and pub.task["revision"] == t.revision
+                    and pub.task["generation"] == t.generation
+                    and pub.attempt["id"] == a.id
+                    and pub.command["expected_revision"] == scope_revision,
+                    "ATTEMPT_CONFLICT",
+                )
                 if manifest is not None:
                     require(
                         self.evidence.confirm("ordered_manifest", j, manifest) is True,

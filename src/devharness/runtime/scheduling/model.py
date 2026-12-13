@@ -326,6 +326,13 @@ class State:
         p = item.plan
         key = (actor, p.scope, item.key)
         require(key not in self.results and p.workflow not in self.plans, "DUPLICATE_ID")
+        require(
+            all(
+                (old.identity, old.revision) != (p.identity, p.revision)
+                for old in self.plans.values()
+            ),
+            "IDENTITY_CONFLICT",
+        )
         require(item.expected == self.revision, "STALE_REVISION")
         require(len(item.tasks) == len(p.steps), "INCOMPLETE_CLOSURE")
         self.plans[p.workflow] = p
@@ -371,7 +378,20 @@ class State:
             old = self.jobs[item.id]
             plan = self.plans[old.workflow]
             require((item.workflow, item.step) == (old.workflow, old.step), "INVALID_TRANSITION")
-            renewal = item.state == old.state and item.state in ACTIVE
+            renewal = item.state == old.state and item.state in {"LEASED", "RUNNING"}
+            if renewal:
+                require(
+                    old.attempt
+                    and item.attempt
+                    and old.attempt.epoch == event.epoch
+                    and old.attempt.heartbeat <= item.attempt.heartbeat < old.attempt.expiry
+                    and item.attempt.expiry <= old.attempt.deadline
+                    and old.attempt.model_copy(
+                        update=dict(heartbeat=item.attempt.heartbeat, expiry=item.attempt.expiry)
+                    )
+                    == item.attempt,
+                    "STALE_LEASE",
+                )
             cleanup = item.state == old.state == "SUPERSEDED" and old.reserved and not item.reserved
             require(
                 renewal or cleanup or (old.state, item.state) in EDGES,
