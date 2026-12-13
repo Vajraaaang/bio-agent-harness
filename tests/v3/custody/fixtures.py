@@ -7,9 +7,8 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 
-from devharness.custody.v3.store import Binding, Proposal, Store
-
 from devharness.custody.v3.codec import Codec
+from devharness.custody.v3.store import Binding, Proposal, Store
 
 from ..contracts.make_vectors import uid
 from ..contracts.pipeline import Pipeline, check_commit, check_graph
@@ -86,7 +85,7 @@ def binding(p: Pipeline) -> Binding:
         CODEC.make("Attempt", attempt).raw,
         CODEC.make("Lease", lease).raw,
         keys["Invocation"],
-        p.versions,
+        CODEC.make("DependencyVersions", p.body(p.versions)).raw,
         1,
     )
 

@@ -91,3 +91,53 @@ def test_rehashed_controls(
         for table in ("winners", "events", "outbox", "outputs", "receipts", "results"):
             assert db.execute(f"select count(*) from {table}").fetchone() == (0,)
         assert db.execute("select code from refusals").fetchone() == (code,)
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ("cancel", "SCOPE_FENCED"),
+        ("fail", "SCOPE_FENCED"),
+        ("epoch", "STALE_LEASE"),
+        ("expired", "STALE_LEASE"),
+        ("token", "STALE_LEASE"),
+        ("correct", "SNAPSHOT_MISMATCH"),
+        ("revoked", "AUTHORIZATION_REQUIRED"),
+        ("verified", "VERIFICATION_REQUIRED"),
+        ("revision", "STALE_REVISION"),
+        ("worker", "STALE_LEASE"),
+    ],
+)
+def test_live_guards(tmp_path: Path, signed: Pipeline, change: str, code: str) -> None:
+    p = deepcopy(signed)
+    policy = Double()
+    store = ready(tmp_path / "domain", p, policy)
+    token = TOKEN
+    if change in ("cancel", "fail"):
+        store.fence(
+            ACTOR,
+            uid(70),
+            1,
+            uid(60),
+            "CANCEL_REQUESTED" if change == "cancel" else "FAILED",
+            "CANCEL_DENIED" if change == "cancel" else "INVALID_RESULT",
+        )
+    elif change == "epoch":
+        store.takeover(ACTOR, 1)
+    elif change == "expired":
+        policy.now = "2030-01-01T00:01:30.000000Z"
+    elif change == "correct":
+        store.advance(ACTOR, uid(8), 1)
+    elif change == "token":
+        token = b"!" * 32
+    elif change == "revision":
+        rewrite(p, "Command", "expected_revision", 2)
+    elif change == "worker":
+        rewrite(p, "Attempt", "worker_id", uid(111))
+    else:
+        policy.denied = "authorized" if change == "revoked" else change
+    with pytest.raises(Refusal, match=f"^{code}$"):
+        store.publish(ACTOR, token, proposal(p))
+    with sqlite3.connect(store.database) as db:
+        assert db.execute("select count(*) from winners").fetchone() == (0,)
+        assert db.execute("select count(*) from attempts").fetchone() == (1,)

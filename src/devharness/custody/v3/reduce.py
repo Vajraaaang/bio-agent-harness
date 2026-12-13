@@ -1,0 +1,357 @@
+"""One reducer for live writes and historical reconstruction. Never rerun live policy on history."""
+
+import json
+from hashlib import sha256
+from hmac import compare_digest
+
+from .codec import Codec, Fields, Refusal, canonical, digest_key, require
+from .graph import Graph, Publication
+from .ledger import DB, Authority, Binding, Prefix, one
+
+FENCES = {"CANCEL_REQUESTED", "FAILED", "ABSTAINED", "SUPERSEDED"}
+
+
+def binding_data(codec: Codec, binding: Binding) -> Fields:
+    payload: Fields = {}
+    for name, raw in (
+        ("Task", binding.task),
+        ("Attempt", binding.attempt),
+        ("Lease", binding.lease),
+        ("DependencyVersions", binding.versions),
+    ):
+        record = codec.decode(raw)
+        require(record.name == name, "WRONG_DOMAIN")
+        payload[name] = record.payload
+    codec.validate("U", binding.revision)
+    payload.update(
+        invocation=digest_key(binding.invocation),
+        revision=binding.revision,
+        vector=codec.decode(binding.versions).digest,
+    )
+    return payload
+
+
+def bind(db: DB, b: Fields, epoch: int, now: str) -> None:
+    t, a, lease = b["Task"], b["Attempt"], b["Lease"]
+    require(
+        t["state"] == "STAGING"
+        and t["publication_id"] is None
+        and not t["reasons"]
+        and a["outcome"] is None
+        and a["backend"] != "tes",
+        "INVALID_TRANSITION",
+    )
+    require(
+        t["id"] == a["task_id"] == lease["task_id"]
+        and t["revision"] == a["task_revision"] == lease["revision"]
+        and t["generation"] == a["task_generation"] == lease["generation"]
+        and t["attempt_id"] == a["id"] == lease["attempt_id"]
+        and a["coordinator_epoch"] == lease["epoch"] == epoch
+        and a["worker_id"] == lease["worker_id"]
+        and a["lease_token_digest"] == lease["token_digest"]
+        and a["started_at"]
+        <= lease["heartbeat"]
+        <= now
+        < a["lease_expires_at"]
+        == lease["expires_at"],
+        "STALE_LEASE",
+    )
+    entries = b["DependencyVersions"]["entries"]
+    ids = [row["entity_id"] for row in entries]
+    require(ids == sorted(set(ids)), "DUPLICATE_ID")
+    for row in entries:
+        pair = (row["entity_id"], row["revision"])
+        db.execute("INSERT OR IGNORE INTO versions VALUES(?,?)", pair)
+        require(
+            one(db, "SELECT revision FROM versions WHERE entity=?", pair[0])[0] == pair[1],
+            "SNAPSHOT_MISMATCH",
+        )
+    existing = db.execute(
+        "SELECT * FROM tasks WHERE task=? AND revision=?", (t["id"], t["revision"])
+    ).fetchone()
+    if existing:
+        prior = json.loads(existing["binding"])
+        require(
+            existing["state"] == "STAGING"
+            and prior["Attempt"]["coordinator_epoch"] < epoch
+            and a["attempt_number"] == prior["Attempt"]["attempt_number"] + 1
+            and t["generation"] > prior["Task"]["generation"]
+            and all(prior["Task"][k] == t[k] for k in ("workflow", "plan", "step_id"))
+            and prior["invocation"] == b["invocation"],
+            "ATTEMPT_CONFLICT",
+        )
+        db.execute(
+            "UPDATE tasks SET attempt=?,binding=? WHERE task=? AND revision=?",
+            (a["id"], canonical(b), t["id"], t["revision"]),
+        )
+    else:
+        db.execute(
+            "INSERT INTO tasks VALUES(?,?,?,?,?,?,?)",
+            (
+                t["id"],
+                t["revision"],
+                t["workflow"],
+                t["step_id"],
+                t["state"],
+                a["id"],
+                canonical(b),
+            ),
+        )
+    db.execute(
+        "INSERT INTO attempts VALUES(?,?,?,?,?,NULL)",
+        (a["id"], t["id"], a["attempt_number"], a["lease_token_digest"], canonical(a)),
+    )
+
+
+def control(db: DB, entry: Fields, pos: int) -> None:
+    op, data = entry["action"], entry["data"]
+    epoch = one(db, "SELECT epoch FROM coordinator")[0]
+    if op == "bind":
+        bind(db, data, epoch, entry["time"])
+    elif op == "takeover":
+        require(epoch == data["epoch"], "STALE_REVISION")
+        db.execute("UPDATE coordinator SET epoch=epoch+1")
+    elif op == "advance":
+        changed = db.execute(
+            "UPDATE versions SET revision=revision+1 WHERE entity=? AND revision=?",
+            (data["entity"], data["revision"]),
+        )
+        require(changed.rowcount == 1, "STALE_REVISION")
+    elif op == "fence":
+        require(data["state"] in FENCES, "INVALID_TRANSITION")
+        changed = db.execute(
+            """UPDATE tasks SET state=? WHERE task=? AND revision=? AND attempt=?
+            AND state='STAGING'""",
+            (data["state"], data["task"], data["revision"], data["attempt"]),
+        )
+        require(changed.rowcount == 1, "STALE_REVISION")
+    elif op == "refuse":
+        db.execute(
+            "INSERT INTO refusals VALUES(?,?,?,?)",
+            (pos, entry["actor"], data["subject"], data["code"]),
+        )
+    else:
+        raise Refusal("UNKNOWN_VERSION")
+
+
+def command_key(command: Fields) -> tuple[str, str, str]:
+    return command["principal_id"], command["scope_id"], command["idempotency_key"]
+
+
+def replay(db: DB, p: Publication) -> bool:
+    row = db.execute(
+        "SELECT digest,result FROM commands WHERE principal=? AND scope=? AND key=?",
+        command_key(p.command),
+    ).fetchone()
+    if row is None:
+        return False
+    require(row["digest"] == p.receipt["command"], "KEY_CONFLICT")
+    require(row["result"] == p.key, "INVALID_RESULT")
+    expected = one(db, "SELECT request FROM outbox WHERE publication=?", p.commit["publication"])
+    require(expected[0] == p.append_key, "PREFIX_DIVERGENCE")
+    return True
+
+
+def _scope(db: DB, p: Publication) -> Fields:
+    t = p.task
+    snapshot = one(db, "SELECT * FROM tasks WHERE task=? AND revision=?", t["id"], t["revision"])
+    b: Fields = json.loads(snapshot["binding"])
+    revision = db.execute(
+        "SELECT revision FROM scopes WHERE scope=?", (p.command["scope_id"],)
+    ).fetchone()
+    require(
+        p.command["expected_revision"] == b["revision"]
+        and (not revision or revision[0] == b["revision"]),
+        "STALE_REVISION",
+    )
+    require(snapshot["state"] != "SUCCEEDED", "ALREADY_PUBLISHED")
+    require(snapshot["state"] == "STAGING", "SCOPE_FENCED")
+    require(snapshot["attempt"] == t["attempt_id"], "STALE_LEASE")
+    require(
+        b["Task"] == t | {"publication_id": None, "state": "STAGING"}
+        and snapshot["workflow"] == t["workflow"]
+        and snapshot["step"] == t["step_id"],
+        "INVALID_RESULT",
+    )
+    return b
+
+
+def _attempt(db: DB, p: Publication, b: Fields, now: str, token: bytes | None) -> None:
+    a = p.attempt
+    lease = b["Lease"]
+    require(
+        b["Attempt"] == a | {"ended_at": None, "resource_usage": None, "outcome": None}
+        and a["coordinator_epoch"] == one(db, "SELECT epoch FROM coordinator")[0] == lease["epoch"]
+        and lease["heartbeat"] <= now < lease["expires_at"]
+        and p.pub["committed_at"] <= now
+        and p.event["created_at"] <= now
+        and p.receipt["recorded_at"] <= now,
+        "STALE_LEASE",
+    )
+    if token is not None:
+        require(
+            type(token) is bytes
+            and len(token) == 32
+            and compare_digest(sha256(token).hexdigest(), lease["token_digest"]),
+            "STALE_LEASE",
+        )
+
+
+def _guards(
+    db: DB, p: Publication, actor: str, now: str, authority: Authority | None, token: bytes | None
+) -> None:
+    def check(name: str, code: str) -> None:
+        if authority:
+            require(authority.authorize(actor, name, p.key) is True, code)
+
+    require(actor == p.command["principal_id"], "FORBIDDEN")
+    b = _scope(db, p)
+    check("current", "SCOPE_FENCED")
+    _attempt(db, p, b, now, token)
+    check("inputs", "INPUT_UNAVAILABLE")
+    check("authorized", "AUTHORIZATION_REQUIRED")
+    for a in p.approvals:
+        require(now < a["expires_at"], "EXPIRED")
+        if authority:
+            require(
+                authority.accepts(a["role"], a["public_key_id"], a["actor_id"]) is True, "REVOKED"
+            )
+    require(
+        p.pub["invocation"] == b["invocation"]
+        and p.inv["dependency_versions"] == b["vector"]
+        and p.versions == b["DependencyVersions"],
+        "SNAPSHOT_MISMATCH",
+    )
+    for row in p.versions["entries"]:
+        require(
+            one(db, "SELECT revision FROM versions WHERE entity=?", row["entity_id"])[0]
+            == row["revision"],
+            "SNAPSHOT_MISMATCH",
+        )
+    check("snapshot", "SNAPSHOT_MISMATCH")
+    check("consumed", "SPEND_REQUIRED")
+    check("access", "ACCESS_FENCED")
+    check("verified", "VERIFICATION_REQUIRED")
+    p.graph.recheck()
+
+
+def _chain(db: DB, p: Publication, current: Prefix, initial: Prefix) -> None:
+    app = p.append
+    require(
+        p.event["domain_sequence"] == current.sequence + 1
+        and p.event["previous_event_sha256"] == current.event
+        and p.node["previous"] == current.execution
+        and app["expected_previous_digest"] == current.witness
+        and app["domain_sequence"] == current.ordinal + 1
+        and app["exposure_registry_digest"] == current.exposure
+        and app["decision_budget_digest"] == current.budget,
+        "PREFIX_DIVERGENCE",
+    )
+    require(
+        not db.execute("SELECT 1 FROM outbox WHERE receipt IS NULL LIMIT 1").fetchone(),
+        "RECONCILE_FIRST",
+    )
+    seq, digest = p.evaluation
+    require(
+        (seq == 0 and digest == initial.event)
+        or db.execute("SELECT 1 FROM events WHERE seq=? AND digest=?", (seq, digest)).fetchone(),
+        "PREFIX_DIVERGENCE",
+    )
+    require(
+        p.approved_prefix == initial.witness
+        or db.execute("SELECT 1 FROM anchors WHERE receipt=?", (p.approved_prefix,)).fetchone(),
+        "PREFIX_DIVERGENCE",
+    )
+    parents = set()
+    for parent in p.inv["resolved_parent_publications"]:
+        winner = one(db, "SELECT node,status FROM winners WHERE publication=?", parent)
+        require(winner["status"] == "ANCHORED", "ANCHOR_REQUIRED")
+        parents.add(winner["node"])
+    require(sorted(parents) == p.node["parents"], "PREFIX_DIVERGENCE")
+
+
+def persist(db: DB, g: Graph) -> None:
+    for key, record in g.records.items():
+        db.execute("INSERT OR IGNORE INTO envelopes VALUES(?,?)", (key, record.raw))
+        require(
+            one(db, "SELECT raw FROM envelopes WHERE digest=?", key)[0] == record.raw,
+            "INPUT_MISMATCH",
+        )
+        fields = record.payload
+        if "id" in fields and record.name not in ("Task", "Attempt"):
+            identity = (record.name, fields["id"], fields.get("revision", 1))
+            db.execute("INSERT OR IGNORE INTO identities VALUES(?,?,?,?)", (*identity, key))
+            require(
+                one(
+                    db,
+                    "SELECT digest FROM identities WHERE kind=? AND id=? AND revision=?",
+                    *identity,
+                )[0]
+                == key,
+                "IDENTITY_CONFLICT",
+            )
+    db.executemany(
+        "INSERT OR IGNORE INTO refs VALUES(?,?)", ((key, info[2]) for key, info in g.files.items())
+    )
+
+
+def event(db: DB, key: str, fields: Fields) -> None:
+    db.execute(
+        "INSERT INTO events VALUES(?,?,?,?)",
+        (fields["domain_sequence"], fields["event_id"], key, fields["previous_event_sha256"]),
+    )
+
+
+def publish(
+    db: DB,
+    p: Publication,
+    current: Prefix,
+    initial: Prefix,
+    entry: Fields,
+    authority: Authority | None = None,
+    token: bytes | None = None,
+) -> None:
+    """Called only after BEGIN IMMEDIATE, or against an isolated replay database."""
+    _guards(db, p, entry["actor"], entry["time"], authority, token)
+    _chain(db, p, current, initial)
+    persist(db, p.graph)
+    t, c = p.task, p.commit
+    node = c["node"]
+    task = (t["id"], t["revision"])
+    db.execute(
+        "INSERT INTO commands VALUES(?,?,?,?,?)",
+        (*command_key(p.command), p.receipt["command"], p.key),
+    )
+    db.execute(
+        "INSERT INTO scopes VALUES(?,?) ON CONFLICT(scope) "
+        "DO UPDATE SET revision=excluded.revision",
+        (p.command["scope_id"], p.command["expected_revision"] + 1),
+    )
+    event(db, c["event"], p.event)
+    db.execute(
+        "INSERT INTO winners VALUES(?,?,?,?,?,?,?,'COMMITTED_RESTRICTED')",
+        (*task, p.pub["id"], c["publication"], node, p.node["previous"], current.sequence + 1),
+    )
+    db.execute("INSERT INTO results VALUES(?,?,?)", (*task, c["result"]))
+    db.execute(
+        "INSERT INTO receipts VALUES(?,?,?)", (p.receipt["id"], c["receipt"], p.receipt["command"])
+    )
+    db.execute("UPDATE tasks SET state='SUCCEEDED' WHERE task=? AND revision=?", task)
+    db.execute("UPDATE attempts SET final=? WHERE id=?", (p.pub["attempt"], t["attempt_id"]))
+    db.executemany(
+        "INSERT INTO outputs VALUES(?,?,?,?)",
+        ((node, r["port"], r["artifact"], r["object"]) for r in p.outputs),
+    )
+    db.executemany("INSERT INTO parents VALUES(?,?)", ((node, k) for k in p.node["parents"]))
+    db.executemany("INSERT INTO dependencies VALUES(?,?)", ((node, k) for k in sorted(p.edges)))
+    db.execute(
+        "INSERT INTO outbox VALUES(?,?,?,?,?,?,NULL)",
+        (
+            p.outbound["id"],
+            p.intent["id"],
+            p.outbound["idempotency_key"],
+            c["outbound"][0],
+            c["publication"],
+            p.append_key,
+        ),
+    )

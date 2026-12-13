@@ -1,0 +1,348 @@
+"""Bounded structural checks before entering a serialized transaction."""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
+from hashlib import sha256
+
+from .codec import UNSIGNED, Codec, Fields, Record, Refusal, digest_key, require
+from .objects import Identity, Objects, tree_names
+
+MAX_RECORDS = 4096
+MAX_METADATA = 16 << 20
+
+
+@dataclass(frozen=True, slots=True)
+class Proposal:
+    commit: str
+    append: str
+    records: tuple[bytes, ...]
+
+
+class Graph:
+    """Follow only reachable typed references. Retain no capability preimages."""
+
+    def __init__(
+        self,
+        codec: Codec,
+        objects: Objects,
+        roots: dict[str, str],
+        supplied: tuple[bytes, ...],
+        lookup: Callable[[str], bytes | None],
+    ):
+        require(len(supplied) <= MAX_RECORDS and sum(map(len, supplied)) <= MAX_METADATA)
+        self.codec = codec
+        self.objects = objects
+        self.records: dict[str, Record] = {}
+        self.files: dict[str, Identity] = {}
+        batch = {rec.digest: rec for rec in map(codec.decode, supplied)}
+        edges: dict[str, set[str]] = {}
+        queue: list[tuple[str, tuple[str, ...]]] = [
+            (digest_key(key), (name,)) for key, name in roots.items()
+        ]
+        size = 0
+        while queue:
+            key, kinds = queue.pop()
+            if key in self.records:
+                require(self.records[key].name in kinds, "WRONG_DOMAIN")
+                continue
+            rec = batch.get(key)
+            if rec is None:
+                data = lookup(key)
+                if data is None:
+                    raise Refusal("REFERENCE_MISSING")
+                rec = codec.decode(data)
+            size += len(rec.raw)
+            require(size <= MAX_METADATA and len(self.records) < MAX_RECORDS)
+            require(key == rec.digest, "INPUT_MISMATCH")
+            require(rec.name in kinds, "WRONG_DOMAIN")
+            self.records[key] = rec
+            edges[key] = set()
+            for link in codec.links(rec):
+                if link.targets:
+                    edges[key].add(link.key)
+                    queue.append((link.key, link.targets))
+                elif link.raw_kind != "Token":
+                    require(link.raw_kind in ("Content", "SchemaBytes"), "FORBIDDEN")
+                    self._file(link.key, link.length)
+        try:
+            for digest in TopologicalSorter(edges).static_order():
+                self._check(self.records[digest])
+        except CycleError as exc:
+            raise Refusal("CYCLE") from exc
+
+    def _file(self, key: str, length: int | None) -> None:
+        if key not in self.files:
+            try:
+                self.files[key] = self.objects.verify(key, length)
+            except FileNotFoundError as exc:
+                raise Refusal("REFERENCE_MISSING") from exc
+        require(length is None or length == self.files[key][2], "INPUT_MISMATCH")
+
+    def recheck(self) -> None:
+        for key, identity in self.files.items():
+            try:
+                require(self.objects.identity(key) == identity, "INPUT_MISMATCH")
+            except OSError as exc:
+                raise Refusal("OBJECT_NOT_DURABLE") from exc
+
+    def body(self, key: str, name: str) -> Fields:
+        obj = self.records.get(key)
+        if obj is None:
+            raise Refusal("REFERENCE_MISSING")
+        require(obj.name == name, "WRONG_DOMAIN")
+        return obj.payload
+
+    def _check(self, record: Record) -> None:
+        name = record.name
+        data = record.payload
+        if name in UNSIGNED:
+            self.codec.verify_signature(record, self.records[data["public_key_id"]])
+        if name == "ObjectReference":
+            directory = self.body(data["format_schema"], "FormatSchema")["kind"] == "directory"
+            tree = data["tree_manifest"]
+            require(directory == (tree is not None), "INPUT_MISMATCH")
+            if directory:
+                raw = self.records[tree].raw
+                require(sha256(raw).hexdigest() == data["content_sha256"], "INPUT_MISMATCH")
+        if name == "TreeManifest":
+            tree_names([item["relative_name"] for item in data["files"]])
+        if name == "DependencyVersions":
+            ids = [entry["entity_id"] for entry in data["entries"]]
+            require(ids == sorted(set(ids)), "DUPLICATE_ID")
+        if "domain_id" in data:
+            require(data["domain_id"] == self.codec.context.privacy_domain_id, "WRONG_DOMAIN")
+        if name == "Artifact" and self.codec.context.workspace_mode == "public_only":
+            require(data["privacy_class"] == "public", "PRIVATE_DENIED")
+        if name in ("AssignmentOpening", "ProtectedObjectOpening", "SpendIntent", "Consumption"):
+            raise Refusal("FORBIDDEN")
+
+
+class Publication:
+    """One closed snapshot. No authority is inferred from the proposed final task."""
+
+    def __init__(self, g: Graph, key: str, append: str):
+        self.graph = g
+        self.key = key
+        self.append_key = append
+        self.append = g.body(append, "WitnessAppend")
+        self.commit = c = g.body(key, "AtomicCommit")
+        self.task = t = g.body(c["task"], "Task")
+        self.pub = p = g.body(c["publication"], "Publication")
+        self.attempt = a = g.body(p["attempt"], "Attempt")
+        self.inv = i = g.body(p["invocation"], "Invocation")
+        self.plan = plan = g.body(i["plan"], "FrozenPlan")
+        self.workflow = w = g.body(plan["workflow"], "WorkflowTemplate")
+        self.event = g.body(c["event"], "Event")
+        self.node = g.body(c["node"], "DagNode")
+        self.receipt = g.body(c["receipt"], "Receipt")
+        self.command = g.body(self.receipt["command"], "Command")
+        self.versions = g.body(i["dependency_versions"], "DependencyVersions")
+        require(
+            t["state"] == "SUCCEEDED"
+            and not t["reasons"]
+            and a["outcome"] == "succeeded"
+            and t["id"] == p["task_id"] == a["task_id"]
+            and t["revision"] == p["task_revision"] == a["task_revision"]
+            and t["generation"] == a["task_generation"]
+            and t["attempt_id"] == a["id"]
+            and t["publication_id"] == p["id"]
+            and t["step_id"] == i["workflow_step_id"]
+            and t["plan"] == i["plan"]
+            and t["workflow"] == plan["workflow"]
+            and a["started_at"] <= a["ended_at"] <= p["committed_at"] < a["lease_expires_at"],
+            "INVALID_RESULT",
+        )
+        require(a["backend"] != "tes" and plan["mode"] == "exploratory", "FORBIDDEN")
+        require(plan["dependency_versions"] == i["dependency_versions"], "SCOPE_CHANGED")
+        steps = [g.body(k, "StepTemplate") for k in w["steps"]]
+        by_id = {s["id"]: s for s in steps}
+        require(len(by_id) == len(steps), "DUPLICATE_ID")
+        require(t["step_id"] in by_id, "INVALID_RESULT")
+        self.step = by_id[t["step_id"]]
+        self._history()
+        self._delivery()
+        self._verification()
+        self._inputs()
+        self._outputs()
+
+    def _history(self) -> None:
+        c, e, r, m = self.commit, self.event, self.receipt, self.command
+        body = self.graph.body(e["payload"], "EventBody")
+        result = self.graph.body(c["result"], "TaskResult")
+        outcome = self.graph.body(r["result"], "ReceiptBody")
+        require(
+            body["result"] == c["result"]
+            and result["task"] == c["task"]
+            and body["entity"] == result["publication"] == c["publication"] == m["payload"]
+            and body["node"] == c["node"] == r["execution_root"]
+            and body["receipt"] == c["receipt"]
+            and body["outbound"] == c["outbound"]
+            and not body["reasons"]
+            and not outcome["reasons"]
+            and r["outcome"] == "success"
+            and e["event_kind"] == "publication_committed"
+            and m["verb"] == "publish"
+            and r["command"] == e["command_sha256"]
+            and e["actor_id"] == r["actor_id"] == m["principal_id"]
+            and e["study_id"] == m["study_id"] == self.workflow["study_id"]
+            and m["scope_id"] == self.workflow["branch_id"]
+            and outcome["task_id"] == outcome["entity_id"] == e["entity_id"] == self.task["id"]
+            and outcome["revision"] == e["entity_revision"] == self.task["revision"]
+            and outcome["output"] == self.pub["outputs"],
+            "INVALID_RESULT",
+        )
+
+    def _delivery(self) -> None:
+        c, app = self.commit, self.append
+        require(len(c["outbound"]) == 1, "PREFIX_DIVERGENCE")
+        self.outbound = self.graph.body(c["outbound"][0], "Outbound")
+        self.intent = self.graph.body(self.outbound["request"], "AnchorIntent")
+        require(
+            app["intent_digest"] == self.outbound["request"]
+            and self.intent["id"] == app["intent_id"]
+            and self.intent["publication"] == c["publication"]
+            and app["event_history_digest"] == c["event"]
+            and app["execution_root_digest"] == c["node"]
+            and self.intent["dependency_versions"] == self.inv["dependency_versions"],
+            "PREFIX_DIVERGENCE",
+        )
+
+    def _verification(self) -> None:
+        p, i = self.pub, self.inv
+        v = self.graph.body(p["verification"], "Verification")
+        b = self.graph.body(v["binding"], "ExecutionBinding")
+        require(
+            v["outputs"] == p["outputs"]
+            and v["input_objects"] == i["resolved_input_objects"]
+            and p["evidence"] == i["eligibility_proof"]
+            and b["ordered_inputs"] == i["resolved_input_artifacts"]
+            and b["environment"] == i["environment"] == self.step["environment"]
+            and self.step["parameters"] == i["parameters"]
+            and b["realization"] == p["realization"]
+            and b["verifier"] == v["verifier"]
+            and v["verifier"] != self.attempt["worker_id"]
+            and all(b[k] == v[k] == p[k] for k in ("attempt", "invocation")),
+            "INPUT_MISMATCH",
+        )
+        # Multi-input consumption requires a separately pinned input manifest adapter.
+        require(len(v["input_objects"]) == 1, "SCOPE_UNSUPPORTED")
+        require(b["consumed"] == v["input_objects"][0], "INPUT_MISMATCH")
+
+    def _inputs(self) -> None:
+        g, i, s = self.graph, self.inv, self.step
+        require(len(s["inputs"]) == len(i["resolved_input_artifacts"]) == 1, "INPUT_MISMATCH")
+        binding = g.body(s["inputs"][0], "InputBinding")
+        item = i["resolved_input_artifacts"][0]
+        obj = i["resolved_input_objects"][0]
+        artifact = g.body(item, "Artifact")
+        require(
+            artifact["object"] == obj
+            and g.body(obj, "ObjectReference")["format_schema"] == binding["required_schema"],
+            "INPUT_MISMATCH",
+        )
+        parents = i["resolved_parent_publications"]
+        if binding["source"] == "root_artifact":
+            require(
+                not parents
+                and not s["dependencies"]
+                and item == binding["artifact_digest"]
+                and item in self.workflow["root_inputs"],
+                "INPUT_MISMATCH",
+            )
+        else:
+            require(
+                len(parents) == 1 and s["dependencies"] == [binding["predecessor_step"]],
+                "PORT_MISMATCH",
+            )
+            parent = g.body(parents[0], "Publication")
+            parent_inv = g.body(parent["invocation"], "Invocation")
+            rows = g.body(parent["outputs"], "OutputManifest")["outputs"]
+            require(
+                parent_inv["workflow_step_id"] == binding["predecessor_step"]
+                and parent_inv["plan"] == i["plan"]
+                and parent["id"] == artifact["producer_publication"]
+                and {"port": binding["predecessor_port"], "artifact": item, "object": obj} in rows,
+                "PORT_MISMATCH",
+            )
+        self._proof(item)
+
+    def _proof(self, item: str) -> None:
+        g, i = self.graph, self.inv
+        proof = g.body(i["eligibility_proof"], "EligibilityProof")
+        require(len(proof["requests"]) == len(proof["decisions"]) == 1, "INPUT_MISMATCH")
+        request = g.body(proof["requests"][0], "CanUse")
+        decision = g.body(proof["decisions"][0], "EligibilityDecision")
+        auth = g.body(request["authorization_context"], "Authorization")
+        branch = g.body(request["target_branch"], "Branch")
+        require(
+            request["artifact"] == item
+            and request["intended_purpose"] == "exploration"
+            and request["principal"] == auth["principal"]
+            and auth["policy"] == self.plan["approval_policy"]
+            and decision["eligible"]
+            and decision["applicable_evidence_ceiling"] in ("none", "L1")
+            and request["dependency_revision"]
+            == decision["dependency_versions"]
+            == auth["dependency_versions"]
+            == i["dependency_versions"]
+            and branch["id"] == self.workflow["branch_id"]
+            and branch["status"] == "active"
+            and branch["study_id"] == self.workflow["study_id"],
+            "INPUT_MISMATCH",
+        )
+        self.evaluation = (decision["evaluated_at_sequence"], proof["event_prefix"])
+        self.approved_prefix = auth["witness"]
+        self.approvals = [g.body(k, "Approval") for k in auth["approvals"]]
+        policy = g.body(auth["policy"], "ApprovalPolicy")
+        require(
+            len(self.approvals) == 2
+            and all(
+                len({a[k] for a in self.approvals}) == 2
+                for k in ("role", "actor_id", "public_key_id", "nonce")
+            ),
+            "ROLE_CONFLICT",
+        )
+        for a in self.approvals:
+            role = "author" if a["role"] == "author" else "reviewer"
+            require(a["actor_id"] == policy[role], "ROLE_CONFLICT")
+            require(
+                a["plan"] == i["plan"]
+                and a["dependency_versions"] == i["dependency_versions"]
+                and a["scoped_revision"] == self.plan["revision"]
+                and a["authorized_intent_id"] == self.plan["authorization_intent_id"]
+                and a["witnessed_prefix"] == self.approved_prefix,
+                "SCOPE_CHANGED",
+            )
+
+    def _outputs(self) -> None:
+        g = self.graph
+        manifest = g.body(self.pub["outputs"], "OutputManifest")
+        self.outputs = rows = manifest["outputs"]
+        contracts = self.step["output_contracts"]
+        require(
+            self.node["publication"] == self.commit["publication"]
+            and manifest["publication_id"] == self.pub["id"]
+            and self.node["objects"] == sorted({r["object"] for r in rows})
+            and len(rows) == len(contracts) == len({r["port"] for r in rows}),
+            "INVALID_RESULT",
+        )
+        self.edges: set[str] = set()
+        for row, contract_key in zip(rows, contracts, strict=True):
+            artifact = g.body(row["artifact"], "Artifact")
+            contract = g.body(contract_key, "OutputContract")
+            require(
+                row["port"] == contract["port"]
+                and artifact["producer_publication"] == self.pub["id"]
+                and artifact["object"] == row["object"]
+                and g.body(row["object"], "ObjectReference")["format_schema"] == contract["schema"],
+                "INVALID_RESULT",
+            )
+            parents = [g.body(k, "Dependency") for k in artifact["parents"]]
+            require(
+                {p["parent"] for p in parents if p["role"] == "COMPUTE"}
+                == set(self.inv["resolved_input_artifacts"]),
+                "INPUT_MISMATCH",
+            )
+            self.edges.update(artifact["parents"])
+        require(set(self.node["dependencies"]) <= self.edges, "INPUT_MISMATCH")
