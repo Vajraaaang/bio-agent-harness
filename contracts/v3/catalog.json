@@ -1,0 +1,6415 @@
+{
+  "version": "3.0.0",
+  "domain": "urn:devharness:v3:{name}:1",
+  "invariants": {
+    "SCI-01": "Verify a keyed mapping from every analyzed observation to the measurement it describes.",
+    "SCI-02": "Distinguish biological units, specimens, libraries, aliquots and cells.",
+    "SCI-03": "Derive independent sample size from verified identity and experimental design.",
+    "SCI-04": "COUNT-1 covers every count-contributing ancestor and every parent of a sum.",
+    "SCI-05": "Numerical compatibility alone cannot establish raw provenance.",
+    "SCI-06": "Fit the approved, independently verified design realization.",
+    "SCI-07": "Test only identifiable and estimable contrasts.",
+    "SCI-08": "Dropping a confounded covariate cannot identify a causal effect.",
+    "SCI-09": "Distinguish estimated, filtered, failed and unavailable features.",
+    "SCI-10": "Record training lineage for labels, embeddings, integration and feature selection.",
+    "SCI-11": "Preserve missing populations and missing measurements separately from observed zeros.",
+    "SCI-12": "Spots and serial sections do not automatically count as independent replicates.",
+    "STAT-01": "Bind each inferential hypothesis to an explicit testing family.",
+    "STAT-02": "Reproduce the full family denominator after filtering or fit failure.",
+    "STAT-03": "Fitted p-values and BH q-values are finite with `0 ≤ p ≤ q ≤ 1`.",
+    "STAT-04": "Failed estimates remain missing with diagnostic reasons.",
+    "STAT-05": "Record method selection and condition interpretation on it.",
+    "STAT-06": "Unseen validation requires affirmative independence and access evidence.",
+    "STAT-07": "Apply qualification only within its verified design and estimator regime.",
+    "STAT-08": "Significance authorizes only the tested interpretation. Direction, practical importance, equivalence and causality need their own evidence.",
+    "STAT-09": "Retirement, relabeling, copying and session changes cannot upgrade exploratory results.",
+    "STAT-10": "Missing mandatory diagnostics prevent promotion.",
+    "CUST-01": "Commit only immutable artifacts with verified provenance.",
+    "CUST-02": "Create a durable attempt identity before analytical execution.",
+    "CUST-03": "Preserve failed attempts, abandoned branches and abstentions as history.",
+    "CUST-04": "Allow at most one successful committed publication per logical task revision.",
+    "CUST-05": "Expired, superseded or cancelled workers cannot publish eligible outputs.",
+    "CUST-06": "All computational consumers use the same eligibility decision.",
+    "CUST-07": "Exposure survives backtracking.",
+    "CUST-08": "Sign immutable scientific and computational commitments.",
+    "CUST-09": "Private-offline workspaces prohibit external models and remote compute.",
+    "CUST-10": "Enforce `clinical_release_allowed = false` permanently. There is no L4."
+  },
+  "raw": {
+    "Content": "SHA-256 of exactly byte_length uninterpreted bytes, including canonical tree manifest bytes for directories",
+    "Token": "SHA-256 of a unique uniformly random 32-byte secret capability. Restricted verifier only",
+    "LegacyPolicy": "Original V2 policy_sha256 under its original schema and codec",
+    "LegacyEvent": "Original V2 ledger hash, including V2 genesis at count zero",
+    "LegacyNode": "Original V2 DAG head, empty-byte hash only at verified empty history",
+    "LegacyMissing": "Original digest of missing source dependency in the V2 inventory, never eligible",
+    "SchemaBytes": "SHA-256 of the exact distributed schema source bytes",
+    "KeyMaterial": "SHA-256 of the raw 32-byte public point for global duplicate detection",
+    "Assignment": "SHA-256 of ordered vault-only assignment bytes. Paired flips use packed bits, least significant bit first, zero high padding. Other laws use one arm index octet per ordered unit."
+  },
+  "commands": {
+    "capabilities": [
+      "Empty",
+      "Capabilities"
+    ],
+    "study_open": [
+      "StudyOpen",
+      "StudyProjection"
+    ],
+    "study_state": [
+      "StudyStateRequest",
+      "StudyProjection"
+    ],
+    "intake_inspect": [
+      "IntakeInspect",
+      "IntakeResult"
+    ],
+    "design_compile": [
+      "DesignCompile",
+      "DesignResult"
+    ],
+    "aim_manage": [
+      "AimManage",
+      "Aim"
+    ],
+    "branch_manage": [
+      "BranchManage",
+      "Impact"
+    ],
+    "method_catalog": [
+      "MethodCatalog",
+      "CatalogPage"
+    ],
+    "workflow_validate": [
+      "WorkflowValidate",
+      "EligibilityDecision"
+    ],
+    "plan_freeze": [
+      "PlanFreeze",
+      "FrozenPlan"
+    ],
+    "workflow_submit": [
+      "WorkflowSubmit",
+      "SubmissionResponse"
+    ],
+    "task_status": [
+      "TaskStatus",
+      "SubmissionResponse"
+    ],
+    "task_cancel": [
+      "TaskCancel",
+      "SubmissionResponse"
+    ],
+    "artifact_query": [
+      "ArtifactQuery",
+      "Page"
+    ],
+    "figure_render": [
+      "FigureRender",
+      "Figure"
+    ],
+    "review_request": [
+      "ReviewRequest",
+      "SubmissionResponse"
+    ],
+    "claim_status": [
+      "ClaimStatus",
+      "Conclusion"
+    ],
+    "study_handoff": [
+      "StudyHandoff",
+      "InvestigationHandoff"
+    ],
+    "literature_search": [
+      "LiteratureSearch",
+      "Page"
+    ]
+  },
+  "internal": {
+    "transition": [
+      "Transition",
+      "EventBody"
+    ],
+    "can_use": [
+      "CanUse",
+      "EligibilityDecision"
+    ],
+    "approve": [
+      "Approval",
+      "Authorization"
+    ],
+    "correct": [
+      "Correction",
+      "Impact"
+    ],
+    "witness_append": [
+      "WitnessAppend",
+      "WitnessReceipt"
+    ],
+    "witness_lookup": [
+      "WitnessLookup",
+      "WitnessResult"
+    ],
+    "publish": [
+      "Publication",
+      "DagNode"
+    ],
+    "record": [
+      "EventBody",
+      "EventBody"
+    ],
+    "export": [
+      "ExportPackage",
+      "DisclosureReceipt"
+    ],
+    "seal": [
+      "SealRequest",
+      "Seal"
+    ],
+    "disclose": [
+      "DisclosureGrant",
+      "DisclosureReceipt"
+    ]
+  },
+  "provider": {
+    "describe_capabilities": [
+      "Empty",
+      "ProviderCapabilities"
+    ],
+    "preflight": [
+      "Preflight",
+      "EligibilityDecision"
+    ],
+    "submit": [
+      "ProviderSubmit",
+      "ProviderResponse"
+    ],
+    "inspect": [
+      "ProviderIdentity",
+      "ProviderResponse"
+    ],
+    "reconcile": [
+      "Reconcile",
+      "ProviderResponse"
+    ],
+    "retrieve_checkpoint": [
+      "ProviderIdentity",
+      "ProviderResponse"
+    ],
+    "retrieve_outputs": [
+      "ProviderIdentity",
+      "ProviderResponse"
+    ],
+    "cancel": [
+      "ProviderIdentity",
+      "ProviderResponse"
+    ],
+    "verify_cleanup": [
+      "ProviderIdentity",
+      "ProviderResponse"
+    ]
+  },
+  "enums": {
+    "ClaimType": [
+      "descriptive",
+      "exploratory_estimate",
+      "benchmark",
+      "fisher_sharp_null",
+      "directional",
+      "interval",
+      "equivalence",
+      "causal",
+      "replication"
+    ],
+    "StatementKind": [
+      "descriptive",
+      "exploratory_estimate",
+      "benchmark",
+      "fisher_sharp_null"
+    ],
+    "SourceClass": [
+      "public_observation",
+      "private_observation",
+      "prospective_observation",
+      "synthetic",
+      "semi_synthetic",
+      "technical_reference",
+      "independent_validation",
+      "software_fixture"
+    ],
+    "MeasurementKind": [
+      "raw_integer_counts",
+      "count_preserving_aggregate",
+      "expected_counts",
+      "length_scaled_abundance",
+      "continuous_normalized",
+      "ambient_adjusted",
+      "imputed",
+      "unknown"
+    ],
+    "MeasurementEvidence": [
+      "UNKNOWN",
+      "NUMERICALLY_COMPATIBLE",
+      "DECLARED",
+      "SOURCE_ATTESTED",
+      "VERIFIED_DERIVATION",
+      "REJECTED"
+    ],
+    "ExposureKind": [
+      "effect",
+      "p_value",
+      "count",
+      "abundance",
+      "proportion",
+      "coordinate",
+      "figure",
+      "embedding",
+      "learned_population",
+      "feature_selection",
+      "trajectory",
+      "qc",
+      "filtering",
+      "normalization",
+      "failure",
+      "diagnostic",
+      "assignment",
+      "timing",
+      "progress",
+      "size",
+      "identifier",
+      "hash",
+      "log",
+      "summary",
+      "preview",
+      "export",
+      "api_response",
+      "public_reference"
+    ],
+    "GateStatus": [
+      "PASS",
+      "FAIL",
+      "NOT_EVALUATED",
+      "NOT_APPLICABLE"
+    ],
+    "Convergence": [
+      "converged",
+      "exact",
+      "not_run",
+      "failed",
+      "singular",
+      "exhausted"
+    ],
+    "ResultReason": [
+      "FILTERED",
+      "UNAVAILABLE",
+      "NONCONVERGENCE",
+      "SINGULAR",
+      "BUDGET_EXHAUSTED",
+      "UNSUPPORTED",
+      "MISSING_POPULATION",
+      "MISSING_MEASUREMENT"
+    ],
+    "RefusalCode": [
+      "ACCESS_FENCED",
+      "ALLOCATION_DENIED",
+      "ALREADY_PUBLISHED",
+      "ANCHOR_REQUIRED",
+      "ATTEMPT_CONFLICT",
+      "AUDIT_REQUIRED",
+      "AUTHORIZATION_REQUIRED",
+      "BLOCKER_REMAINS",
+      "BUDGET_EXCEEDED",
+      "CACHE_INELIGIBLE",
+      "CANCEL_DENIED",
+      "CHARGE_UNVERIFIED",
+      "CHECKPOINT_INELIGIBLE",
+      "CLAIM_MISMATCH",
+      "CORRECTION_PENDING",
+      "COUNT_ANCESTRY",
+      "CURSOR_CONFLICT",
+      "CURSOR_EXPIRED",
+      "CYCLE",
+      "DECISION_REQUIRED",
+      "DELIVERY_UNVERIFIED",
+      "DESIGN_MISMATCH",
+      "DIAGNOSTIC_REQUIRED",
+      "DISCLOSURE_DENIED",
+      "DUAL_APPROVAL_REQUIRED",
+      "DUPLICATE_ID",
+      "EVIDENCE_REQUIRED",
+      "EXECUTION_POSSIBLE",
+      "EXECUTION_UNVERIFIED",
+      "EXPANSION_DENIED",
+      "EXPIRED",
+      "EXPOSURE_REQUIRED",
+      "EXPOSURE_UNRESOLVED",
+      "EXPOSURE_UNSAFE",
+      "FAMILY_MISMATCH",
+      "FORBIDDEN",
+      "IDENTITY_CONFLICT",
+      "IDENTITY_UNVERIFIED",
+      "IMPACT_UNREVIEWED",
+      "INCOMPLETE_CLOSURE",
+      "INPUT_MISMATCH",
+      "INPUT_UNAVAILABLE",
+      "INTENT_CONFLICT",
+      "INTENT_MISMATCH",
+      "INVALIDATION_PENDING",
+      "INVALID_CLAIM",
+      "INVALID_PROCEDURE",
+      "INVALID_RESULT",
+      "INVALID_SCHEMA",
+      "INVALID_SIGNATURE",
+      "INVALID_TRANSITION",
+      "KEY_CONFLICT",
+      "KEY_MISMATCH",
+      "NOT_APPLICABLE",
+      "NOT_ESTIMABLE",
+      "NOT_RETRYABLE",
+      "NOT_TECHNICAL_FAILURE",
+      "NO_ABSTENTION_REASON",
+      "NO_AMBIGUITY",
+      "NO_BLOCKER",
+      "NO_CONFIRMED_DEFECT",
+      "NO_CONTAMINATION_EVIDENCE",
+      "NO_DIVERGENCE",
+      "NO_HISTORY_GAP",
+      "NO_LOST_RESPONSE",
+      "NO_MATERIAL_CHANGE",
+      "NO_PARTIAL_TRANSFER",
+      "NO_PENDING_DECISION",
+      "NO_SUPERSESSION",
+      "NO_SUSPECT_DEPENDENCY",
+      "NO_UNCERTAINTY",
+      "OBJECT_NOT_DURABLE",
+      "ORACLE_REQUIRED",
+      "OUTAGE",
+      "OUTPUT_MISSING",
+      "OVERLAP_UNRESOLVED",
+      "PAIR_INCOMPLETE",
+      "PARTITION_MISMATCH",
+      "PAYLOAD_CHANGED",
+      "PLAN_REQUIRED",
+      "PORT_MISMATCH",
+      "PREFIX_DIVERGENCE",
+      "PRIVATE_DENIED",
+      "PROVIDER_UNQUALIFIED",
+      "PUBLICATION_REQUIRED",
+      "QUALIFICATION_REQUIRED",
+      "RECONCILE_FIRST",
+      "REFERENCE_MISSING",
+      "REFUND_FORBIDDEN",
+      "RESOLUTION_UNATTAINABLE",
+      "RETIRE_DENIED",
+      "RETRY_DEVIATION",
+      "RETRY_EXHAUSTED",
+      "RETRY_TOO_EARLY",
+      "REVIEW_REQUIRED",
+      "REVOKED",
+      "ROLE_CONFLICT",
+      "SCOPE_CHANGED",
+      "SCOPE_FENCED",
+      "SCOPE_UNKNOWN",
+      "SCOPE_UNSUPPORTED",
+      "SLOT_SCOPE",
+      "SNAPSHOT_MISMATCH",
+      "SOURCE_INELIGIBLE",
+      "SPEND_CONFLICT",
+      "SPEND_REQUIRED",
+      "STALE_LEASE",
+      "STALE_REVISION",
+      "STUDY_DERIVED",
+      "SUSPEND_DENIED",
+      "TERMINATION_UNVERIFIED",
+      "TIER_DISABLED",
+      "UNATTAINABLE",
+      "UNIT_OVERLAP",
+      "UNIT_UNVERIFIED",
+      "UNKNOWN_COST",
+      "UNKNOWN_HISTORY",
+      "UNKNOWN_VERSION",
+      "UNQUALIFIED_METHODOLOGY",
+      "UNSUPPORTED_CLAIM",
+      "UNSUPPORTED_DESIGN",
+      "UNSUPPORTED_SCALE",
+      "UNVERIFIED_PROVENANCE",
+      "UPGRADE_REQUIRED",
+      "VERIFICATION_REQUIRED",
+      "VETO_REQUIRED",
+      "WINDOW_CLOSED",
+      "WITHDRAWAL_UNBOUND",
+      "WITNESS_UNAVAILABLE",
+      "WITNESS_UNCERTAIN",
+      "WRONG_DOMAIN"
+    ],
+    "Action": [
+      "reattach",
+      "reauthorize",
+      "reconcile",
+      "replan",
+      "reverify",
+      "narrow",
+      "abstain",
+      "wait",
+      "inspect_history"
+    ],
+    "EventKind": [
+      "task_admitted",
+      "task_transition",
+      "attempt_recorded",
+      "publication_committed",
+      "command_rejected",
+      "scope_changed",
+      "disclosure_recorded",
+      "spend_recorded",
+      "correction_recorded",
+      "review_recorded",
+      "seal_issued",
+      "withdrawal_recorded",
+      "migration_activated",
+      "state_changed"
+    ],
+    "Outcome": [
+      "succeeded",
+      "failed",
+      "abstained",
+      "cancelled",
+      "superseded",
+      "interrupted"
+    ],
+    "AnchorStatus": [
+      "verified",
+      "missing",
+      "divergent",
+      "unverifiable"
+    ],
+    "LegacyExposure": [
+      "unknown",
+      "exposed"
+    ],
+    "Adjustment": [
+      "holm"
+    ],
+    "SignerRole": [
+      "author",
+      "independent_reviewer"
+    ],
+    "Backend": [
+      "local",
+      "oci",
+      "tes"
+    ],
+    "PrivacyClass": [
+      "public",
+      "private"
+    ],
+    "WorkspaceMode": [
+      "public_only",
+      "private_offline"
+    ],
+    "Tier": [
+      "none",
+      "L1",
+      "L2",
+      "L3"
+    ],
+    "PlanMode": [
+      "exploratory",
+      "benchmark",
+      "confirmatory"
+    ],
+    "ResultStatus": [
+      "estimated",
+      "filtered",
+      "failed",
+      "unavailable"
+    ],
+    "Verdict": [
+      "pass",
+      "veto",
+      "abstain"
+    ],
+    "Source": [
+      "user",
+      "operator",
+      "agent",
+      "default",
+      "fixture",
+      "literature"
+    ],
+    "BindingSource": [
+      "root_artifact",
+      "predecessor_output"
+    ],
+    "PriorUse": [
+      "known",
+      "unknown",
+      "exposed"
+    ],
+    "Direction": [
+      "positive",
+      "negative",
+      "two_sided",
+      "unspecified"
+    ],
+    "FactClass": [
+      "observed",
+      "declared",
+      "inferred",
+      "unknown"
+    ],
+    "Edge": [
+      "MEASUREMENT",
+      "MEMBERSHIP",
+      "ANNOTATION",
+      "FIT",
+      "COMPUTE",
+      "EVIDENCE",
+      "CLAIM",
+      "DISPLAY",
+      "EXPOSURE"
+    ],
+    "Role": [
+      "curator",
+      "author",
+      "independent_reviewer",
+      "assessor",
+      "witness",
+      "coordinator",
+      "operator",
+      "worker",
+      "human",
+      "agent",
+      "verifier"
+    ],
+    "Purpose": [
+      "exploration",
+      "confirmation",
+      "benchmark",
+      "publication",
+      "review",
+      "display",
+      "historical",
+      "inspection",
+      "export",
+      "training"
+    ],
+    "Channel": [
+      "direct",
+      "cli",
+      "mcp",
+      "studio",
+      "export"
+    ],
+    "FileKind": [
+      "binary",
+      "json",
+      "table",
+      "directory"
+    ],
+    "Encoding": [
+      "uint64_le",
+      "binary64_le",
+      "utf8",
+      "bool"
+    ],
+    "OperationKind": [
+      "inspect",
+      "aggregate",
+      "summarize",
+      "transform",
+      "fit",
+      "diagnose",
+      "compare",
+      "render"
+    ],
+    "Algorithm": [
+      "identity",
+      "subset",
+      "merge",
+      "sum",
+      "normalize",
+      "impute",
+      "round",
+      "scale",
+      "integrate",
+      "annotate"
+    ],
+    "FactorMode": [
+      "treatment",
+      "sum",
+      "indicator"
+    ],
+    "Relation": [
+      "independent",
+      "technical",
+      "repeated",
+      "pooled",
+      "related",
+      "unknown"
+    ],
+    "Statistic": [
+      "paired_difference",
+      "difference_in_means"
+    ],
+    "LawKind": [
+      "paired_flip",
+      "blocked",
+      "complete",
+      "restricted",
+      "unequal"
+    ],
+    "Tail": [
+      "upper",
+      "lower",
+      "two_sided"
+    ],
+    "Sampling": [
+      "exact",
+      "uniform_plus_one"
+    ],
+    "DesignKind": [
+      "independent",
+      "paired",
+      "repeated",
+      "nested",
+      "longitudinal",
+      "spatial"
+    ],
+    "Probe": [
+      "lodo",
+      "depth_batch",
+      "composition_ambient",
+      "negative_controls",
+      "annotation_integration",
+      "spatial",
+      "cohort",
+      "measurement",
+      "selection"
+    ],
+    "ProbeStatus": [
+      "PASS",
+      "FAIL",
+      "MISSING",
+      "INCONCLUSIVE",
+      "NOT_APPLICABLE"
+    ],
+    "Comparison": [
+      "absolute",
+      "relative",
+      "exact"
+    ],
+    "EvaluationPhase": [
+      "development",
+      "calibration",
+      "locked",
+      "external"
+    ],
+    "Benchmark": [
+      "D01",
+      "D02",
+      "D03",
+      "D04",
+      "D05",
+      "D06",
+      "D07",
+      "D08",
+      "D09"
+    ],
+    "Gate": [
+      "software_correctness",
+      "custody_integrity",
+      "runtime_durability",
+      "privacy_isolation",
+      "migration_compatibility",
+      "biological_design_validity",
+      "estimator_qualification",
+      "adaptive_inference_qualification",
+      "external_replication_qualification"
+    ],
+    "BoundMetric": [
+      "slot",
+      "program",
+      "power",
+      "coverage",
+      "numerical_failure"
+    ],
+    "Disposition": [
+      "pass",
+      "fail",
+      "abstain",
+      "unsupported"
+    ],
+    "PopulationMode": [
+      "all_cells",
+      "selected"
+    ],
+    "Normalization": [
+      "none",
+      "fixed",
+      "library_size",
+      "spike_in"
+    ],
+    "Dispersion": [
+      "none",
+      "common",
+      "trended",
+      "tagwise"
+    ],
+    "Endpoint": [
+      "gene",
+      "population",
+      "association",
+      "detection"
+    ],
+    "MetaMethod": [
+      "fixed",
+      "random"
+    ],
+    "Scale": [
+      "counts",
+      "log_normalized",
+      "continuous",
+      "expected"
+    ],
+    "Support": [
+      "yes",
+      "no",
+      "unknown"
+    ],
+    "ModelTest": [
+      "fisher_sharp_null",
+      "wald",
+      "likelihood_ratio",
+      "quasi_likelihood",
+      "descriptive"
+    ],
+    "Fallback": [
+      "none",
+      "exploratory_declared"
+    ],
+    "Access": [
+      "blind",
+      "discovery",
+      "protected",
+      "prohibited"
+    ],
+    "OriginKind": [
+      "workspace",
+      "ledger",
+      "event",
+      "session",
+      "branch",
+      "aim",
+      "task",
+      "attempt",
+      "artifact",
+      "approval",
+      "review",
+      "seal",
+      "dag_node",
+      "receipt",
+      "object",
+      "actor",
+      "policy",
+      "claim",
+      "plan",
+      "run",
+      "joint_family",
+      "private_identifier"
+    ],
+    "LegacyState": [
+      "E0",
+      "E1",
+      "E2",
+      "E3",
+      "E4",
+      "E5",
+      "E6",
+      "E_ABSTAIN"
+    ],
+    "ReasonKind": [
+      "abandonment",
+      "defect",
+      "uncertainty",
+      "human",
+      "scientific",
+      "technical"
+    ],
+    "KeyStatus": [
+      "active",
+      "revoked",
+      "expired"
+    ],
+    "ResultKind": [
+      "success",
+      "rejection",
+      "transport_error",
+      "nonterminal",
+      "abstention",
+      "failure"
+    ],
+    "DomainKind": [
+      "events",
+      "witness",
+      "execution",
+      "exposure",
+      "budget"
+    ],
+    "PublicAlgorithm": [
+      "Ed25519"
+    ],
+    "AssessmentRole": [
+      "assessor"
+    ],
+    "ProtectPurpose": [
+      "confirmation"
+    ],
+    "Incident": [
+      "transient",
+      "terminal",
+      "scientific",
+      "cancelled",
+      "uncertain"
+    ],
+    "RestoreKind": [
+      "INPUT_ROOT",
+      "CHECKPOINT"
+    ],
+    "NeutralStatus": [
+      "pending"
+    ],
+    "RetryMode": [
+      "never",
+      "transient_only"
+    ],
+    "FallbackAction": [
+      "block",
+      "abstain"
+    ],
+    "QueryOrder": [
+      "ascending",
+      "descending"
+    ],
+    "SessionKind": [
+      "human",
+      "agent"
+    ],
+    "SelectionOutcome": [
+      "selected",
+      "rejected",
+      "failed",
+      "abstained",
+      "tied"
+    ],
+    "Operator": [
+      "add",
+      "main",
+      "interaction",
+      "intercept"
+    ],
+    "SignatureUse": [
+      "source",
+      "assessment",
+      "seal",
+      "cursor",
+      "disclosure",
+      "transfer",
+      "migration"
+    ],
+    "Isolation": [
+      "offline",
+      "unsupported",
+      "unknown"
+    ],
+    "ProviderStatus": [
+      "pending",
+      "accepted",
+      "running",
+      "cancelled",
+      "failed",
+      "succeeded",
+      "unknown"
+    ],
+    "LookupStatus": [
+      "confirmed",
+      "absent",
+      "unknown",
+      "divergent"
+    ],
+    "TaskState": [
+      "WAITING",
+      "READY",
+      "WAITING_APPROVAL",
+      "RETRY_WAIT",
+      "BLOCKED",
+      "LEASED",
+      "RUNNING",
+      "STAGING",
+      "SUCCEEDED",
+      "FAILED",
+      "ABSTAINED",
+      "CANCEL_REQUESTED",
+      "NEEDS_RECONCILIATION",
+      "CANCELLED",
+      "SUPERSEDED"
+    ],
+    "PublicationState": [
+      "STAGED",
+      "COMMITTED_RESTRICTED",
+      "ANCHORED",
+      "DISCLOSURE_AUTHORIZED",
+      "DISCLOSED"
+    ],
+    "ExposureState": [
+      "potential",
+      "completed",
+      "partial",
+      "uncertain"
+    ],
+    "BranchState": [
+      "active",
+      "suspended",
+      "retired"
+    ],
+    "CorrectionState": [
+      "FENCED",
+      "CLASSIFIED",
+      "PREVIEWED",
+      "APPLIED",
+      "RECONCILED"
+    ],
+    "EligibilityState": [
+      "CURRENT",
+      "FENCED",
+      "STALE"
+    ],
+    "SealState": [
+      "CURRENT",
+      "WITHDRAWN"
+    ],
+    "AimState": [
+      "DRAFT",
+      "AUDITED",
+      "SCOPED",
+      "INVESTIGATING",
+      "REVIEW_PENDING",
+      "SEALED",
+      "ABSTAINED",
+      "REVISION_REQUIRED"
+    ],
+    "ConfirmationState": [
+      "PROPOSED",
+      "ELIGIBILITY_VERIFIED",
+      "FROZEN",
+      "AWAITING_APPROVAL",
+      "AUTHORIZED",
+      "SPEND_PENDING",
+      "SPENT",
+      "EXECUTING",
+      "VERIFICATION_PENDING",
+      "REVIEW_PENDING",
+      "ACCEPTED",
+      "VETOED",
+      "ABSTAINED"
+    ],
+    "WitnessState": [
+      "DURABLE_INTENT",
+      "WITNESS_PENDING",
+      "WITNESS_CONFIRMED",
+      "LOCAL_COMMIT",
+      "ACCESS_AUTHORIZED",
+      "ACCESS_CONSUMED",
+      "QUARANTINED"
+    ],
+    "SlotState": [
+      "available",
+      "reserved",
+      "spent",
+      "closed"
+    ],
+    "PartitionState": [
+      "UNADMITTED",
+      "IDENTITY_VERIFIED",
+      "PARTITIONED",
+      "DISCOVERY",
+      "PROTECTED",
+      "RESERVED",
+      "CONSUMED",
+      "DISCLOSED",
+      "CONTAMINATED",
+      "UNKNOWN_HISTORY",
+      "QUARANTINED"
+    ],
+    "Guard": [
+      "access",
+      "admitted",
+      "affected",
+      "ambiguous",
+      "anchor",
+      "attainable",
+      "audience",
+      "audit",
+      "authorized",
+      "backoff",
+      "blocked",
+      "budget",
+      "cancel",
+      "capacity",
+      "charged",
+      "classified",
+      "closure",
+      "committed",
+      "consumed",
+      "content",
+      "current",
+      "decision",
+      "delivered",
+      "deviation",
+      "discovery",
+      "divergent",
+      "dual",
+      "durable",
+      "evidence",
+      "family",
+      "fresh",
+      "gap",
+      "human_gate",
+      "identical",
+      "identity",
+      "impact",
+      "inputs",
+      "intent",
+      "interrupted",
+      "leak",
+      "lease",
+      "lost",
+      "new_attempt",
+      "online",
+      "oracle",
+      "pass",
+      "pause",
+      "potential",
+      "protected",
+      "qualified",
+      "receipt",
+      "reconciled",
+      "refusal",
+      "reservation_settled",
+      "resolved",
+      "retained",
+      "retained_charge",
+      "retire",
+      "retry_budget",
+      "running",
+      "scope",
+      "serialized",
+      "settled",
+      "sharp",
+      "snapshot",
+      "staged",
+      "superseded",
+      "suspect",
+      "technical",
+      "terminated",
+      "transient",
+      "unaffected",
+      "uncertain",
+      "unique",
+      "unpublished",
+      "unstarted",
+      "verified",
+      "veto",
+      "whole",
+      "window",
+      "withdraw"
+    ],
+    "Decision": [
+      "pending",
+      "approved",
+      "rejected",
+      "expired"
+    ],
+    "BranchOperation": [
+      "fork",
+      "compare",
+      "retire",
+      "restore"
+    ],
+    "AimOperation": [
+      "propose",
+      "revise"
+    ],
+    "StudyOperation": [
+      "create",
+      "attach"
+    ],
+    "StudyView": [
+      "overview",
+      "design",
+      "graph",
+      "computation",
+      "comparison",
+      "review",
+      "claims",
+      "exposure",
+      "recovery"
+    ],
+    "PolicyEffect": [
+      "allow",
+      "deny"
+    ],
+    "FailureStage": [
+      "preflight",
+      "execution",
+      "verification",
+      "publication",
+      "disclosure",
+      "recovery"
+    ],
+    "CheckpointMode": [
+      "step",
+      "chunk"
+    ],
+    "ClientEvent": [
+      "proposal",
+      "wait",
+      "resume",
+      "stop"
+    ],
+    "ContinuationState": [
+      "pending",
+      "resumed",
+      "exhausted",
+      "stopped"
+    ],
+    "Terminated": [
+      "unknown",
+      "confirmed",
+      "pending"
+    ],
+    "CacheMode": [
+      "exploratory"
+    ],
+    "VerificationStatus": [
+      "verified",
+      "missing",
+      "invalid",
+      "unverified"
+    ],
+    "TaskAction": [
+      "queue",
+      "wait_decision",
+      "revisit",
+      "block",
+      "unblock",
+      "lease_worker",
+      "dispatch",
+      "stage",
+      "succeed",
+      "retry",
+      "requeue",
+      "fail",
+      "abstain_task",
+      "reconcile",
+      "recover_wait",
+      "recover_run",
+      "recover_stage",
+      "recover_retry",
+      "recover_failure",
+      "recover_refusal",
+      "request_cancel",
+      "confirm_cancel",
+      "supersede"
+    ],
+    "PublicationAction": [
+      "commit",
+      "anchor_prefix",
+      "grant",
+      "release"
+    ],
+    "ExposureAction": [
+      "complete_delivery",
+      "partial_delivery",
+      "uncertain_delivery"
+    ],
+    "BranchAction": [
+      "suspend",
+      "reactivate",
+      "retire_branch"
+    ],
+    "CorrectionAction": [
+      "classify",
+      "preview",
+      "correct",
+      "lift_barrier"
+    ],
+    "EligibilityAction": [
+      "fence",
+      "restore_eligibility",
+      "invalidate"
+    ],
+    "SealAction": [
+      "withdraw_seal"
+    ],
+    "AimAction": [
+      "audit_aim",
+      "scope_aim",
+      "investigate",
+      "request_review",
+      "seal_aim",
+      "abstain_aim",
+      "revise"
+    ],
+    "ConfirmationAction": [
+      "verify_eligibility",
+      "freeze",
+      "solicit",
+      "approve",
+      "spend",
+      "record_spend",
+      "execute",
+      "verify_result",
+      "review_result",
+      "accept",
+      "veto_result",
+      "abstain_confirmation"
+    ],
+    "WitnessAction": [
+      "append",
+      "confirm",
+      "charge",
+      "authorize_access",
+      "consume_access",
+      "quarantine_history"
+    ],
+    "SlotAction": [
+      "reserve_slot",
+      "debit",
+      "close_slot"
+    ],
+    "PartitionAction": [
+      "verify_identity",
+      "partition",
+      "discovery_only",
+      "protect",
+      "reserve_partition",
+      "consume",
+      "disclose",
+      "contaminate",
+      "lose_history",
+      "quarantine_partition"
+    ],
+    "ProviderVerb": [
+      "describe_capabilities",
+      "preflight",
+      "submit",
+      "inspect",
+      "reconcile",
+      "retrieve_checkpoint",
+      "retrieve_outputs",
+      "cancel",
+      "verify_cleanup"
+    ],
+    "StudyState": [
+      "IN_PROGRESS",
+      "COMPLETED",
+      "COMPLETED_WITH_ABSTENTIONS",
+      "PARTIALLY_COMPLETED",
+      "WAITING_FOR_HUMAN",
+      "INTERRUPTED",
+      "WITHDRAWN"
+    ],
+    "Verb": [
+      "capabilities",
+      "study_open",
+      "study_state",
+      "intake_inspect",
+      "design_compile",
+      "aim_manage",
+      "branch_manage",
+      "method_catalog",
+      "workflow_validate",
+      "plan_freeze",
+      "workflow_submit",
+      "task_status",
+      "task_cancel",
+      "artifact_query",
+      "figure_render",
+      "review_request",
+      "claim_status",
+      "study_handoff",
+      "literature_search"
+    ],
+    "CommandVerb": [
+      "capabilities",
+      "study_open",
+      "study_state",
+      "intake_inspect",
+      "design_compile",
+      "aim_manage",
+      "branch_manage",
+      "method_catalog",
+      "workflow_validate",
+      "plan_freeze",
+      "workflow_submit",
+      "task_status",
+      "task_cancel",
+      "artifact_query",
+      "figure_render",
+      "review_request",
+      "claim_status",
+      "study_handoff",
+      "literature_search",
+      "transition",
+      "can_use",
+      "approve",
+      "correct",
+      "witness_append",
+      "witness_lookup",
+      "publish",
+      "record",
+      "export",
+      "seal",
+      "disclose"
+    ],
+    "ExternalAction": [
+      "external_model",
+      "codex",
+      "mcp",
+      "telemetry",
+      "network",
+      "remote_compute",
+      "local_agent",
+      "local_human"
+    ],
+    "DescriptiveAdjustment": [
+      "bh",
+      "bh_and_holm"
+    ],
+    "ObservedDirection": [
+      "positive",
+      "negative",
+      "zero",
+      "unspecified"
+    ],
+    "BoundSide": [
+      "upper",
+      "lower"
+    ],
+    "CursorVerb": [
+      "artifact_query",
+      "study_state",
+      "method_catalog",
+      "task_status",
+      "study_handoff",
+      "literature_search"
+    ],
+    "DisclosureScope": [
+      "partitioned",
+      "public_reference"
+    ]
+  },
+  "records": {
+    "Envelope": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "schema_version": "SchemaIdentity",
+        "workspace_id": "I",
+        "privacy_domain_id": "I",
+        "workspace_mode": "WorkspaceMode",
+        "payload": "TypedPayload",
+        "clinical_release_allowed": "false"
+      }
+    },
+    "Requirement": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-08",
+        "STAT-05"
+      ],
+      "fields": {
+        "id": "I",
+        "source": "Source",
+        "source_record": "@SourceRecord",
+        "text": "S",
+        "parameter": "S?",
+        "normalized_value": "@ParameterValue?",
+        "supersedes": "I?"
+      }
+    },
+    "Study": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-03",
+        "CUST-07"
+      ],
+      "fields": {
+        "id": "I",
+        "title": "S",
+        "requirements": "[@Requirement]",
+        "privacy_domain_id": "I",
+        "decision_program_id": "I?",
+        "root_branch_id": "I",
+        "resource_budget": "@ResourceBudget",
+        "created_at": "T"
+      }
+    },
+    "Aim": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "STAT-08"
+      ],
+      "fields": {
+        "id": "I",
+        "revision": "Positive",
+        "study_id": "I",
+        "question": "S",
+        "estimand": "@Estimand",
+        "claim_type": "ClaimType",
+        "requirements": "[@Requirement]",
+        "parent_aims": "{@Aim}",
+        "supersedes": "@Aim?"
+      }
+    },
+    "ObjectReference": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01"
+      ],
+      "fields": {
+        "content_sha256": "!Content",
+        "byte_length": "U",
+        "media_type": "S",
+        "format_schema": "@FormatSchema",
+        "tree_manifest": "@TreeManifest?"
+      }
+    },
+    "Artifact": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "SCI-01",
+        "SCI-04",
+        "SCI-10"
+      ],
+      "fields": {
+        "id": "I",
+        "object": "@ObjectReference",
+        "source_class": "SourceClass",
+        "measurement": "@Measurement?",
+        "observation_map": "@ObservationMap|BlindedObservationMap?",
+        "feature_map": "@FeatureMap?",
+        "cohort": "@Cohort?",
+        "training_lineage": "@TrainingLineage?",
+        "parents": "{@Dependency}",
+        "producer_publication": "I?",
+        "privacy_class": "PrivacyClass"
+      }
+    },
+    "Measurement": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-04",
+        "SCI-05"
+      ],
+      "fields": {
+        "assay": "S",
+        "layer": "S",
+        "unit": "S",
+        "kind": "MeasurementKind",
+        "evidence": "MeasurementEvidence",
+        "source_attestation": "@SignedSource?",
+        "transformation": "@Transformation?",
+        "parent_measurements": "[@Measurement]",
+        "membership_proof": "@MembershipProof?",
+        "numerical_audit": "@NumericalAudit",
+        "declared_scale": "S?"
+      }
+    },
+    "Observation": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-12"
+      ],
+      "fields": {
+        "observation_id": "S",
+        "sample_id": "S",
+        "library_id": "S",
+        "aliquot_id": "S?",
+        "specimen_id": "S",
+        "biological_unit_id": "S",
+        "relatedness_block_id": "S",
+        "treatment_group": "S",
+        "collection_time": "S?",
+        "batch_id": "S?",
+        "tissue": "S?",
+        "section_id": "S?",
+        "coordinate_frame_id": "S?",
+        "assignment_evidence": "@Evidence",
+        "identity_evidence": "@Evidence"
+      }
+    },
+    "Cohort": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "STAT-06"
+      ],
+      "fields": {
+        "id": "I",
+        "revision": "Positive",
+        "observations": "@ObservationMap|BlindedObservationMap",
+        "independent_unit_definition": "S",
+        "unit_membership": "@Membership",
+        "relatedness_map": "@Relatedness",
+        "overlap_evidence": "@Evidence",
+        "assignment_mechanism": "@AssignmentLaw?",
+        "prior_exposure_status": "PriorUse",
+        "partition_manifest": "@PartitionManifest?"
+      }
+    },
+    "TrainingLineage": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-10",
+        "STAT-06"
+      ],
+      "fields": {
+        "transform_id": "@Transformation",
+        "training_partitions": "+{I}",
+        "application_partitions": "+{I}",
+        "learned_parameters": "@ObjectReference",
+        "training_inputs": "+{@Artifact}",
+        "feature_selection_inputs": "{@Artifact}",
+        "annotation_sources": "{@Artifact}",
+        "permitted_outcome_access": "@AccessPolicy",
+        "training_closure": "@InformationClosure",
+        "estimand_compatibility": "@Evidence"
+      }
+    },
+    "Estimand": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-07",
+        "SCI-08",
+        "STAT-08"
+      ],
+      "fields": {
+        "population": "@Definition",
+        "independent_unit": "S",
+        "outcome": "@Definition",
+        "outcome_scale": "S",
+        "intervention_or_exposure": "@Definition",
+        "numerator": "S",
+        "denominator": "S",
+        "time_window": "@Definition?",
+        "effect_measure": "S",
+        "target_parameter": "S",
+        "null_hypothesis": "@Definition",
+        "alternative_hypothesis": "@Definition",
+        "direction": "Direction",
+        "identification_assumptions": "{@Definition}",
+        "generalization_scope": "@Definition"
+      }
+    },
+    "DesignTemplate": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-03",
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-07"
+      ],
+      "fields": {
+        "cohort": "@Cohort",
+        "observation_mapping": "@ObservationMap|BlindedObservationMap",
+        "allowed_observations": "@Axis",
+        "aggregation_rule": "@Rule",
+        "inclusion_rule": "@Rule",
+        "assignment_commitment": "@AssignmentCommitment?",
+        "assignment_law": "@AssignmentLaw?",
+        "factor_encoding": "@FactorEncoding",
+        "reference_levels": "@ReferenceLevels",
+        "formula_ast": "@Formula",
+        "contrast_rule": "@Contrast",
+        "offset_rule": "@Rule",
+        "normalization_rule": "@Rule",
+        "filtering_rule": "@Rule",
+        "nuisance_policy": "@Rule",
+        "minimum_replication": "@ReplicationRule",
+        "eligibility_constraints": "@EligibilityPredicate"
+      }
+    },
+    "DesignRealization": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-09",
+        "SCI-11"
+      ],
+      "fields": {
+        "template": "@DesignTemplate",
+        "ordered_observations": "@Axis",
+        "aggregation_membership": "@Membership",
+        "full_feature_universe": "@Axis",
+        "included_features": "@Axis",
+        "excluded_observations": "@Exclusions",
+        "group_denominators": "@Denominators",
+        "pairing_map": "@PairingMap?",
+        "model_matrix": "@Matrix",
+        "coefficient_names": "+[S]",
+        "contrast_vector": "@Vector",
+        "offsets": "@Matrix?",
+        "normalization_parameters": "@ParameterManifest",
+        "rank": "U",
+        "residual_df": "U",
+        "standardized_condition_number": "Nonnegative",
+        "diagnostics": "@Diagnostics"
+      }
+    },
+    "InputBinding": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06"
+      ],
+      "fields": {
+        "port": "S",
+        "source": "BindingSource",
+        "artifact_digest": "@Artifact?",
+        "predecessor_step": "I?",
+        "predecessor_port": "S?",
+        "required_schema": "@FormatSchema",
+        "required_measurement": "@MeasurementRequirements?",
+        "permitted_derivation": "@DerivationRule"
+      }
+    },
+    "StepTemplate": {
+      "owner": "runtime",
+      "invariants": [
+        "SCI-06",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "id": "I",
+        "operation": "@Operation",
+        "dependencies": "{I}",
+        "inputs": "+[@InputBinding]",
+        "parameters": "@ParameterManifest",
+        "output_contracts": "+[@OutputContract]",
+        "environment": "@Environment",
+        "randomization": "@Randomization",
+        "resource_profile": "@ResourceProfile",
+        "retry_policy": "@RetryPolicy",
+        "checkpoint_policy": "@CheckpointPolicy",
+        "failure_policy": "@FailurePolicy"
+      }
+    },
+    "WorkflowTemplate": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "id": "I",
+        "revision": "Positive",
+        "study_id": "I",
+        "branch_id": "I",
+        "checkpoint": "@Checkpoint",
+        "root_inputs": "+{@Artifact}",
+        "steps": "+[@StepTemplate]",
+        "expansion_policy": "@ExpansionPolicy?",
+        "budget": "@ResourceBudget"
+      }
+    },
+    "FrozenPlan": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07",
+        "CUST-08"
+      ],
+      "fields": {
+        "aim": "@Aim",
+        "mode": "PlanMode",
+        "workflow": "@WorkflowTemplate",
+        "design": "@DesignTemplate",
+        "estimand": "@Estimand",
+        "method": "@MethodIdentity",
+        "implementation_snapshot": "@Implementation",
+        "environment_snapshot": "@Environment",
+        "parameter_manifest": "@ParameterManifest",
+        "testing_family": "@FamilyDefinition?",
+        "qualification_scope": "@QualificationManifest?",
+        "required_diagnostics": "@DiagnosticPolicy",
+        "selection_protocol": "@SelectionProtocol?",
+        "disclosure_policy": "@DisclosurePolicy",
+        "approval_policy": "@ApprovalPolicy",
+        "dependency_versions": "@DependencyVersions",
+        "authorization_intent_id": "I?",
+        "revision": "Positive"
+      }
+    },
+    "Invocation": {
+      "owner": "runtime",
+      "invariants": [
+        "SCI-06",
+        "CUST-01",
+        "CUST-06"
+      ],
+      "fields": {
+        "plan": "@FrozenPlan",
+        "workflow_step_id": "I",
+        "resolved_input_artifacts": "+[@Artifact]",
+        "resolved_input_objects": "+[@ObjectReference]",
+        "resolved_parent_publications": "[@Publication]",
+        "environment": "@Environment",
+        "parameters": "@ParameterManifest",
+        "dependency_versions": "@DependencyVersions",
+        "eligibility_proof": "@EligibilityProof"
+      }
+    },
+    "Approval": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-08"
+      ],
+      "fields": {
+        "plan": "@FrozenPlan",
+        "scoped_revision": "Positive",
+        "dependency_versions": "@DependencyVersions",
+        "authorized_intent_id": "I",
+        "witnessed_prefix": "@WitnessReceipt|Genesis",
+        "actor_id": "I",
+        "role": "SignerRole",
+        "public_key_id": "@PublicKey",
+        "nonce": "I",
+        "expires_at": "T",
+        "signature": "Signature"
+      }
+    },
+    "Event": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-03"
+      ],
+      "fields": {
+        "event_id": "I",
+        "domain_sequence": "Positive",
+        "previous_event_sha256": "@Event|Genesis",
+        "command_sha256": "@Command",
+        "actor_id": "I",
+        "study_id": "I?",
+        "entity_id": "I",
+        "entity_revision": "U",
+        "event_kind": "EventKind",
+        "payload": "@EventBody",
+        "created_at": "T"
+      }
+    },
+    "Attempt": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-02",
+        "CUST-03",
+        "CUST-05"
+      ],
+      "fields": {
+        "id": "I",
+        "task_id": "I",
+        "task_revision": "Positive",
+        "attempt_number": "Positive",
+        "coordinator_epoch": "Positive",
+        "task_generation": "Positive",
+        "worker_id": "I",
+        "lease_token_digest": "!Token",
+        "lease_expires_at": "T",
+        "backend": "Backend",
+        "provider_task_id": "S?",
+        "started_at": "T",
+        "ended_at": "T?",
+        "outcome": "Outcome?",
+        "resource_usage": "@Usage?",
+        "failure_record": "@Failure?"
+      }
+    },
+    "Checkpoint": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-06",
+        "CUST-07"
+      ],
+      "fields": {
+        "id": "I",
+        "study_id": "I",
+        "source_branch_id": "I",
+        "retained_nodes": "{@DagNode}",
+        "retained_artifacts": "{@Artifact}",
+        "dependency_versions": "@DependencyVersions",
+        "eligibility_evaluation": "@RootAdmission|EligibilityProof",
+        "event_prefix": "@Event|Genesis"
+      }
+    },
+    "Branch": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-03",
+        "CUST-06"
+      ],
+      "fields": {
+        "id": "I",
+        "study_id": "I",
+        "parent_branch_id": "I?",
+        "checkpoint": "@Checkpoint",
+        "excluded_nodes": "{@DagNode}",
+        "status": "BranchState",
+        "reason": "@Reason"
+      }
+    },
+    "EligibilityDecision": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-06",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "eligible": "B",
+        "reasons": "{RefusalCode}",
+        "dependency_versions": "@DependencyVersions",
+        "applicable_evidence_ceiling": "Tier",
+        "required_actions": "{Action}",
+        "evaluated_at_sequence": "U"
+      }
+    },
+    "ResourceBudget": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-05",
+        "CUST-09"
+      ],
+      "fields": {
+        "max_cpu_seconds": "U",
+        "max_memory_bytes": "U",
+        "max_wall_seconds": "U",
+        "max_storage_bytes": "U",
+        "max_output_bytes": "U",
+        "max_parallel_tasks": "U",
+        "max_agent_turns": "U",
+        "max_model_tokens": "U",
+        "max_remote_cost_microunits": "U",
+        "currency": "Currency?"
+      }
+    },
+    "InvestigationHandoff": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07"
+      ],
+      "fields": {
+        "study_id": "I",
+        "study_revision": "U",
+        "event_cursor": "@Cursor",
+        "active_branch_id": "I",
+        "objectives": "[@Aim]",
+        "current_checkpoint": "@Checkpoint",
+        "completed_aims": "{@Aim}",
+        "unresolved_aims": "{@Aim}",
+        "active_tasks": "{@Task}",
+        "pending_human_decisions": "{@HumanDecision}",
+        "significant_failures": "[@Failure]",
+        "permitted_actions": "{@Permission}",
+        "excluded_actions": "{@Permission}",
+        "remaining_budgets": "@ResourceBudget",
+        "evidence_summary": "@EvidenceSummary"
+      }
+    },
+    "SubmissionResponse": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-02",
+        "CUST-03",
+        "CUST-06"
+      ],
+      "fields": {
+        "accepted": "B",
+        "task_id": "I?",
+        "status": "TaskState",
+        "terminal": "B",
+        "retryable": "B",
+        "receipt_digest": "@Receipt?",
+        "next_cursor": "@Cursor?",
+        "diagnostic_codes": "{RefusalCode}"
+      }
+    },
+    "Exposure": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "STAT-06",
+        "STAT-09"
+      ],
+      "fields": {
+        "id": "I",
+        "domain_id": "I",
+        "sequence": "Positive",
+        "partition_ids": "{I}",
+        "information_closure": "@InformationClosure",
+        "disclosure_kind": "ExposureKind",
+        "recipient": "@Recipient",
+        "originating_plan": "@FrozenPlan?",
+        "decision_program_id": "I?",
+        "spend_intent_id": "I?",
+        "disclosed_payload": "@ObjectReference|PageContent?",
+        "status": "ExposureState",
+        "created_at": "T"
+      }
+    },
+    "DecisionProgram": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-06",
+        "STAT-09",
+        "CUST-07"
+      ],
+      "fields": {
+        "id": "I",
+        "scientific_scope": "@Definition",
+        "identity_domain": "I",
+        "preregistration": "@Preregistration",
+        "allowed_adaptations": "@Rule",
+        "stopping_policy": "@Rule",
+        "total_alpha_ppb": "Ppb",
+        "ordered_slots": "+[I]",
+        "exposure_prefix": "@ExposureRoot|Genesis"
+      }
+    },
+    "TestingSlot": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-06",
+        "STAT-09"
+      ],
+      "fields": {
+        "id": "I",
+        "program_id": "I",
+        "ordinal": "Positive",
+        "allocation_ppb": "Ppb",
+        "permitted_partition": "@Partition",
+        "permitted_hypothesis_scope": "@Definition",
+        "state": "SlotState"
+      }
+    },
+    "TestingFamily": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03"
+      ],
+      "fields": {
+        "slot_id": "I",
+        "plan_digest": "@FrozenPlan",
+        "frozen_hypotheses": "@Hypotheses",
+        "feature_universe": "@Axis",
+        "multiplier_dimensions": "@Dimensions",
+        "hypothesis_count": "Positive",
+        "correction": "Adjustment",
+        "assignment_law": "@AssignmentLaw?",
+        "validity_argument": "@ValidityArgument",
+        "minimum_attainable_p": "@Attainability"
+      }
+    },
+    "MethodManifest": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "method_id": "S",
+        "method_version": "S",
+        "upstream_identity": "S",
+        "adapter_digest": "@ObjectReference",
+        "implementation_digest": "@Implementation",
+        "environment_digest": "@Environment",
+        "supported_assays": "+{S}",
+        "measurement_requirements": "@MeasurementRequirements",
+        "design_requirements": "@EligibilityPredicate",
+        "input_contracts": "+[@FormatSchema]",
+        "output_contracts": "+[@OutputContract]",
+        "statistical_assumptions": "@Assumptions",
+        "failure_conditions": "@FailurePolicy",
+        "diagnostic_requirements": "@DiagnosticPolicy",
+        "qualification_manifests": "{@QualificationManifest}"
+      }
+    },
+    "FeatureResult": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-09",
+        "SCI-11",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04"
+      ],
+      "fields": {
+        "hypothesis_digest": "@Hypothesis",
+        "feature_id": "S",
+        "contrast_digest": "@Contrast",
+        "estimator_digest": "@MethodIdentity",
+        "test_digest": "@TestDefinition",
+        "status": "ResultStatus",
+        "reason_code": "ResultReason?",
+        "group_denominators": "@Denominators",
+        "biological_unit_count": "U",
+        "effect_scale": "S",
+        "effect": "F?",
+        "standard_error": "Nonnegative?",
+        "lower_bound": "F?",
+        "upper_bound": "F?",
+        "p_value": "Probability?",
+        "q_bh": "Probability?",
+        "adjusted_p_holm": "Probability?",
+        "convergence_status": "Convergence",
+        "diagnostics_digest": "@FitDiagnostics"
+      }
+    },
+    "Claim": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-05",
+        "STAT-08"
+      ],
+      "fields": {
+        "id": "I",
+        "aim_digest": "@Aim",
+        "estimand_digest": "@Estimand",
+        "hypothesis_digest": "@Hypothesis",
+        "evidence_scope": "@EvidenceScope",
+        "result_references": "+[@FeatureResult|Artifact]",
+        "supported_statement": "@SupportedStatement",
+        "limitations": "{@Definition}",
+        "required_assumptions": "{@Definition}",
+        "selection_disclosure": "@SelectionDisclosure"
+      }
+    },
+    "Review": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-07",
+        "STAT-08",
+        "STAT-10",
+        "CUST-10"
+      ],
+      "fields": {
+        "id": "I",
+        "plan_digest": "@FrozenPlan",
+        "claim_digest": "@Claim",
+        "realization_digest": "@DesignRealization",
+        "publication_digest": "@Publication",
+        "diagnostic_results": "{@ProbeResult}",
+        "exposure_proof": "@ExposureProof",
+        "qualification_proof": "@QualificationManifest?",
+        "replication_evidence": "{@ReplicationEvidence}",
+        "eligibility_revision": "@DependencyVersions",
+        "verdict": "Verdict",
+        "maximum_tier": "Tier",
+        "reasons": "{RefusalCode}",
+        "independent_assessments": "{@IndependentAssessment}"
+      }
+    },
+    "Seal": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-08",
+        "CUST-10",
+        "STAT-10"
+      ],
+      "fields": {
+        "aim_digest": "@Aim",
+        "claim_digest": "@Claim",
+        "review_digest": "@Review",
+        "evidence_root": "@EvidenceRoot",
+        "authorization_digest": "@SealAuthorization",
+        "issued_at": "T"
+      }
+    },
+    "QualificationManifest": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-07",
+        "STAT-08",
+        "STAT-10"
+      ],
+      "fields": {
+        "method_digest": "@MethodIdentity",
+        "environment_digest": "@Environment",
+        "eligibility_predicate": "@EligibilityPredicate",
+        "supported_designs": "@SupportedDesigns",
+        "measurement_classes": "@MeasurementRequirements",
+        "design_regimes": "@DesignRegimes",
+        "assumption_manifest": "@Assumptions",
+        "simulation_protocol": "@SimulationProtocol",
+        "independent_oracle": "@Oracle",
+        "heldout_evaluation_digest": "@Evaluation",
+        "numerical_tolerance": "@Tolerance",
+        "statistical_bounds": "@StatisticalBounds",
+        "failure_analysis": "@FailureAnalysis",
+        "authorized_claim_classes": "@ClaimClasses",
+        "assessor_signatures": "+{@AssessorSignature}"
+      }
+    },
+    "ReleaseAssessment": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-10",
+        "STAT-07"
+      ],
+      "fields": {
+        "software_correctness": "GateStatus",
+        "custody_integrity": "GateStatus",
+        "runtime_durability": "GateStatus",
+        "privacy_isolation": "GateStatus",
+        "migration_compatibility": "GateStatus",
+        "biological_design_validity": "GateStatus",
+        "estimator_qualification": "GateStatus",
+        "adaptive_inference_qualification": "GateStatus",
+        "external_replication_qualification": "GateStatus",
+        "clinical_release_allowed": "false"
+      }
+    },
+    "MigrationReceipt": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-03",
+        "CUST-07",
+        "CUST-09"
+      ],
+      "fields": {
+        "source_workspace_id": "I",
+        "source_ledger_id": "S",
+        "source_schema": "S",
+        "source_policy_sha256": "!LegacyPolicy",
+        "source_event_count": "U",
+        "source_event_head": "!LegacyEvent",
+        "source_dag_root": "!LegacyNode",
+        "source_dag_node_count": "U",
+        "artifact_inventory_digest": "@Inventory",
+        "importer_digest": "@Implementation",
+        "identifier_map": "@IdentifierMap",
+        "signature_verification": "@VerificationReport",
+        "external_anchor_status": "AnchorStatus",
+        "missing_dependencies": "{!LegacyMissing}",
+        "exposure_status": "LegacyExposure",
+        "destination_root": "@MigrationPrefix"
+      }
+    },
+    "FamilyDefinition": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03"
+      ],
+      "fields": {
+        "slot_id": "I",
+        "frozen_hypotheses": "@Hypotheses",
+        "feature_universe": "@Axis",
+        "multiplier_dimensions": "@Dimensions",
+        "hypothesis_count": "Positive",
+        "correction": "Adjustment",
+        "assignment_law": "@AssignmentLaw?",
+        "validity_argument": "@ValidityArgument",
+        "minimum_attainable_p": "@Attainability"
+      }
+    },
+    "MethodIdentity": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "method_id": "S",
+        "method_version": "S",
+        "upstream_identity": "S",
+        "adapter_digest": "@ObjectReference",
+        "implementation_digest": "@Implementation",
+        "environment_digest": "@Environment",
+        "supported_assays": "+{S}",
+        "measurement_requirements": "@MeasurementRequirements",
+        "design_requirements": "@EligibilityPredicate",
+        "input_contracts": "+[@FormatSchema]",
+        "output_contracts": "+[@OutputContract]",
+        "statistical_assumptions": "@Assumptions",
+        "failure_conditions": "@FailurePolicy",
+        "diagnostic_requirements": "@DiagnosticPolicy"
+      }
+    },
+    "UnsignedApproval": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-08"
+      ],
+      "fields": {
+        "plan": "@FrozenPlan",
+        "scoped_revision": "Positive",
+        "dependency_versions": "@DependencyVersions",
+        "authorized_intent_id": "I",
+        "witnessed_prefix": "@WitnessReceipt|Genesis",
+        "actor_id": "I",
+        "role": "SignerRole",
+        "public_key_id": "@PublicKey",
+        "nonce": "I",
+        "expires_at": "T"
+      }
+    },
+    "UnsignedQualification": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-07",
+        "STAT-08",
+        "STAT-10"
+      ],
+      "fields": {
+        "method_digest": "@MethodIdentity",
+        "environment_digest": "@Environment",
+        "eligibility_predicate": "@EligibilityPredicate",
+        "supported_designs": "@SupportedDesigns",
+        "measurement_classes": "@MeasurementRequirements",
+        "design_regimes": "@DesignRegimes",
+        "assumption_manifest": "@Assumptions",
+        "simulation_protocol": "@SimulationProtocol",
+        "independent_oracle": "@Oracle",
+        "heldout_evaluation_digest": "@Evaluation",
+        "numerical_tolerance": "@Tolerance",
+        "statistical_bounds": "@StatisticalBounds",
+        "failure_analysis": "@FailureAnalysis",
+        "authorized_claim_classes": "@ClaimClasses"
+      }
+    },
+    "SourceRecord": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "source": "Source",
+        "actor_id": "I?",
+        "original": "@ObjectReference",
+        "attribution": "FactClass",
+        "recorded_at": "T"
+      }
+    },
+    "ParameterValue": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "name": "S",
+        "value": "@ObjectReference"
+      }
+    },
+    "FormatSchema": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "name": "S",
+        "version": "S",
+        "kind": "FileKind",
+        "definition": "!SchemaBytes",
+        "columns": "[Column]"
+      }
+    },
+    "Column": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "name": "S",
+        "encoding": "Encoding",
+        "nullable": "B"
+      }
+    },
+    "TreeManifest": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "files": "[TreeEntry]"
+      }
+    },
+    "TreeEntry": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "relative_name": "S",
+        "byte_length": "U",
+        "sha256": "!Content"
+      }
+    },
+    "Dependency": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "parent": "@Artifact|Publication|Aim|Review|Seal|ObjectReference|Cohort|DesignTemplate|MethodIdentity|Claim|Exposure",
+        "role": "Edge",
+        "revision": "U"
+      }
+    },
+    "DependencyVersions": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "domain_id": "I",
+        "entries": "[ScopeVersion]"
+      }
+    },
+    "ScopeVersion": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "U"
+      }
+    },
+    "Reason": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "category": "ReasonKind",
+        "explanation": "S",
+        "evidence": "{@ObjectReference}"
+      }
+    },
+    "Definition": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "title": "S",
+        "body": "@ObjectReference"
+      }
+    },
+    "Evidence": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "fact": "FactClass",
+        "source": "@SourceRecord",
+        "artifact": "@ObjectReference",
+        "verified_by": "I?"
+      }
+    },
+    "IdentifierMap": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "source_origin": "@LegacyOrigin",
+        "bindings": "+[LegacyIdentifier]"
+      }
+    },
+    "LegacyOrigin": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "workspace": "S",
+        "ledger": "S",
+        "schema": "S"
+      }
+    },
+    "LegacyIdentifier": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "kind": "OriginKind",
+        "original": "S",
+        "replacement": "I",
+        "session_id": "S?"
+      }
+    },
+    "LegacyProjection": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "identity": "@LegacyIdentifier",
+        "state": "LegacyState",
+        "tier": "Tier",
+        "status": "VerificationStatus",
+        "bytes": "@ObjectReference"
+      }
+    },
+    "Inventory": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "objects": "{@ObjectReference}",
+        "unavailable": "{!LegacyMissing}"
+      }
+    },
+    "VerificationReport": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "origin": "@LegacyOrigin",
+        "entries": "[VerificationEntry]",
+        "snapshot": "@Evidence",
+        "wal_included": "B"
+      }
+    },
+    "VerificationEntry": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "subject": "@LegacyIdentifier",
+        "status": "VerificationStatus",
+        "evidence": "@Evidence?"
+      }
+    },
+    "MigrationPrefix": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "event_count": "U",
+        "event_head": "@Event|Genesis",
+        "execution_root": "@DagNode|Genesis",
+        "inventory": "@Inventory"
+      }
+    },
+    "Genesis": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "kind": "DomainKind"
+      }
+    },
+    "PublicKey": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "algorithm": "PublicAlgorithm",
+        "key": "Hex32"
+      }
+    },
+    "KeyBinding": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "actor_id": "I",
+        "role": "Role",
+        "public_key_id": "@PublicKey",
+        "fingerprint": "!KeyMaterial",
+        "status": "KeyStatus",
+        "effective_at": "T",
+        "expires_at": "T"
+      }
+    },
+    "AssessorSignature": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "qualification_digest": "@UnsignedQualification",
+        "actor_id": "I",
+        "public_key_id": "@PublicKey",
+        "role": "AssessmentRole",
+        "signature": "Signature"
+      }
+    },
+    "Attestation": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "purpose": "SignatureUse",
+        "subject": "@SourceAttestation|IndependentAssessment|SealRequest|CursorBody|DisclosureGrant|TransferGrant|MigrationReceipt",
+        "actor_id": "I",
+        "public_key_id": "@PublicKey",
+        "signature": "Signature"
+      }
+    },
+    "UnsignedAssessment": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "qualification_digest": "@UnsignedQualification",
+        "actor_id": "I",
+        "public_key_id": "@PublicKey",
+        "role": "AssessmentRole"
+      }
+    },
+    "UnsignedAttestation": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "purpose": "SignatureUse",
+        "subject": "@SourceAttestation|IndependentAssessment|SealRequest|CursorBody|DisclosureGrant|TransferGrant|MigrationReceipt",
+        "actor_id": "I",
+        "public_key_id": "@PublicKey"
+      }
+    },
+    "PrivacyDomain": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "id": "I",
+        "authority_id": "I",
+        "curator_id": "I",
+        "witness_key": "@PublicKey",
+        "identity_registry": "@ObjectReference"
+      }
+    },
+    "Principal": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "id": "I",
+        "role": "Role",
+        "domain_id": "I"
+      }
+    },
+    "Session": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "id": "I",
+        "study_id": "I",
+        "principal_id": "I",
+        "kind": "SessionKind",
+        "started_at": "T"
+      }
+    },
+    "Partition": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "id": "I",
+        "units": "@Membership",
+        "relatedness": "@Relatedness",
+        "overlap": "@Evidence",
+        "prior_use": "PriorUse",
+        "source": "SourceClass"
+      }
+    },
+    "PartitionManifest": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "discovery": "+{@Partition}",
+        "protected": "{@Partition}",
+        "curator_id": "I",
+        "frozen_at": "T"
+      }
+    },
+    "Recipient": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "principal_id": "I",
+        "domain_id": "I",
+        "purpose": "Purpose"
+      }
+    },
+    "AccessPolicy": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "audience": "{@Recipient}",
+        "outcome_access": "Access"
+      }
+    },
+    "InformationClosure": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "sources": "{@Artifact}",
+        "partitions": "{I}",
+        "derivatives": "{@TrainingLineage}",
+        "prior": "{@Exposure}"
+      }
+    },
+    "ExposureRoot": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "sequence": "U",
+        "previous": "@ExposureRoot|Genesis",
+        "exposures": "+[@Exposure]"
+      }
+    },
+    "BudgetRoot": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "programs": "{@DecisionProgram}",
+        "slots": "{@TestingSlot}",
+        "intents": "{@SpendIntent}"
+      }
+    },
+    "AssignmentOpening": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "intent_id": "I",
+        "partition_id": "I",
+        "assignment_law": "@AssignmentLaw",
+        "assignment": "!Assignment",
+        "secret": "Hex32"
+      }
+    },
+    "AssignmentCommitment": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "commitment": "@AssignmentOpening"
+      }
+    },
+    "SpendIntent": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "id": "I",
+        "plan": "@FrozenPlan",
+        "slot_id": "I",
+        "partition_id": "I",
+        "recipient": "@Recipient",
+        "purpose": "ProtectPurpose",
+        "dependency_versions": "@DependencyVersions",
+        "family": "@TestingFamily",
+        "approvals": "+{@Approval}"
+      }
+    },
+    "AnchorIntent": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "id": "I",
+        "publication": "@Publication",
+        "dependency_versions": "@DependencyVersions"
+      }
+    },
+    "WitnessAppend": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "intent_id": "I",
+        "expected_previous_digest": "@WitnessReceipt|Genesis",
+        "domain_sequence": "Positive",
+        "event_history_digest": "@Event|Genesis",
+        "execution_root_digest": "@DagNode|Genesis",
+        "exposure_registry_digest": "@ExposureRoot|Genesis",
+        "decision_budget_digest": "@BudgetRoot|Genesis",
+        "intent_digest": "@SpendIntent|AnchorIntent"
+      }
+    },
+    "WitnessLookup": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "intent_id": "I"
+      }
+    },
+    "WitnessResult": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "status": "LookupStatus",
+        "receipt": "@WitnessReceipt?"
+      }
+    },
+    "WitnessReceipt": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "append_digest": "@WitnessAppend",
+        "public_key_id": "@PublicKey",
+        "signature": "Signature"
+      }
+    },
+    "LocalCommit": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "intent": "@SpendIntent|AnchorIntent",
+        "receipt": "@WitnessReceipt",
+        "sequence": "Positive"
+      }
+    },
+    "Consumption": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "intent": "@SpendIntent",
+        "commit": "@LocalCommit",
+        "invocation": "@Invocation",
+        "slot_id": "I",
+        "partition_id": "I"
+      }
+    },
+    "DisclosurePolicy": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "recipients": "{@Recipient}",
+        "opens_at": "T",
+        "duration_seconds": "Positive",
+        "neutral_bytes": "Positive"
+      }
+    },
+    "DisclosureGrant": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "recipient": "@Recipient",
+        "payload": "@ObjectReference|PageContent",
+        "policy": "@DisclosurePolicy",
+        "dependency_versions": "@DependencyVersions",
+        "expires_at": "T",
+        "scope": "DisclosureScope",
+        "subject": "@Publication|Artifact|LiteratureRecord"
+      }
+    },
+    "DisclosureReceipt": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "grant": "@DisclosureGrant",
+        "signature": "@Attestation",
+        "exposure": "@Exposure"
+      }
+    },
+    "ApprovalPolicy": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "author": "I",
+        "reviewer": "I",
+        "valid_seconds": "Positive"
+      }
+    },
+    "Authorization": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "approvals": "{@Approval}",
+        "principal": "@Principal",
+        "policy": "@ApprovalPolicy",
+        "witness": "@WitnessReceipt|Genesis",
+        "dependency_versions": "@DependencyVersions"
+      }
+    },
+    "UnsignedWitness": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "CUST-09",
+        "STAT-06"
+      ],
+      "fields": {
+        "append_digest": "@WitnessAppend",
+        "public_key_id": "@PublicKey"
+      }
+    },
+    "SourceAttestation": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "source": "@SourceRecord",
+        "object": "@ObjectReference",
+        "assay": "S",
+        "layer": "S",
+        "kind": "MeasurementKind"
+      }
+    },
+    "Transformation": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "algorithm": "Algorithm",
+        "implementation": "@Implementation",
+        "parameters": "@ParameterManifest"
+      }
+    },
+    "NumericalAudit": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "object": "@ObjectReference",
+        "inspected": "U",
+        "integer": "B",
+        "nonnegative": "B",
+        "finite": "B",
+        "overflow": "B",
+        "axes": "@Evidence"
+      }
+    },
+    "MembershipProof": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "membership": "@Membership",
+        "reconstruction": "@Evidence",
+        "parent_objects": "+[@ObjectReference]"
+      }
+    },
+    "ObservationMap": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "axis": "@Axis",
+        "observations": "+[@Observation]",
+        "permutation": "[U]"
+      }
+    },
+    "FeatureMap": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "features": "@Axis",
+        "namespace": "S",
+        "build": "S",
+        "permutation": "[U]",
+        "effective_lengths": "@Matrix?"
+      }
+    },
+    "Axis": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "keys": "[S]"
+      }
+    },
+    "Membership": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "axis": "@Axis",
+        "rows": "+[UnitRow]"
+      }
+    },
+    "UnitRow": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "observation": "S",
+        "unit": "S",
+        "block": "S",
+        "population": "S?",
+        "role": "Relation",
+        "identity": "@Evidence"
+      }
+    },
+    "Relatedness": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "blocks": "+[RelatedGroup]"
+      }
+    },
+    "RelatedGroup": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "block": "S",
+        "members": "+{S}",
+        "evidence": "@Evidence"
+      }
+    },
+    "MeasurementRequirements": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "kinds": "+{MeasurementKind}",
+        "evidence": "+{MeasurementEvidence}",
+        "count_only": "B"
+      }
+    },
+    "Denominators": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "groups": "+[GroupCount]"
+      }
+    },
+    "GroupCount": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "group": "S",
+        "independent_units": "U",
+        "observations": "U",
+        "absent_population": "U",
+        "missing_measurement": "U",
+        "observed_zero": "U"
+      }
+    },
+    "PairingMap": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "pairs": "+[Pair]"
+      }
+    },
+    "Pair": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "unit": "S",
+        "first": "S",
+        "second": "S"
+      }
+    },
+    "Matrix": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "rows": "@Axis",
+        "columns": "@Axis",
+        "values": "@ObjectReference"
+      }
+    },
+    "Vector": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "axis": "@Axis",
+        "values": "@ObjectReference"
+      }
+    },
+    "Exclusions": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "entries": "[Exclusion]"
+      }
+    },
+    "Exclusion": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "SCI-04",
+        "SCI-05",
+        "SCI-10",
+        "SCI-11",
+        "SCI-12"
+      ],
+      "fields": {
+        "observation": "S",
+        "rule": "@Rule",
+        "reason": "@Reason"
+      }
+    },
+    "Rule": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "algorithm": "@Implementation",
+        "parameters": "@ParameterManifest",
+        "outcome_access": "Access",
+        "justification": "@Definition"
+      }
+    },
+    "FactorEncoding": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "factors": "+[Factor]"
+      }
+    },
+    "Factor": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "field": "S",
+        "levels": "+[S]",
+        "encoding": "FactorMode"
+      }
+    },
+    "ReferenceLevels": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "levels": "+[ReferenceLevel]"
+      }
+    },
+    "ReferenceLevel": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "field": "S",
+        "baseline": "S"
+      }
+    },
+    "Formula": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "terms": "+[Term]"
+      }
+    },
+    "Term": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "operator": "Operator",
+        "factors": "[S]"
+      }
+    },
+    "Contrast": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "numerator": "S",
+        "denominator": "S",
+        "coefficient_basis": "@Axis",
+        "weights": "@Vector"
+      }
+    },
+    "ReplicationRule": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "units_per_arm": "Positive",
+        "complete_pairs": "B",
+        "independent_blocks": "Positive"
+      }
+    },
+    "EligibilityPredicate": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "sources": "+{SourceClass}",
+        "designs": "@SupportedDesigns",
+        "regimes": "@DesignRegimes",
+        "measurements": "@MeasurementRequirements",
+        "assumptions": "@Assumptions"
+      }
+    },
+    "SupportedDesigns": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "kinds": "+{DesignKind}"
+      }
+    },
+    "DesignRegimes": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "minimum_units": "Positive",
+        "maximum_units": "Positive",
+        "maximum_condition": "PositiveReal",
+        "minimum_df": "Positive",
+        "nuisance": "@Rule",
+        "filtering": "@Rule",
+        "normalization": "@Rule"
+      }
+    },
+    "Assumptions": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "required": "+{@Definition}"
+      }
+    },
+    "ParameterManifest": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "parameters": "[@ParameterValue]",
+        "options": "@FisherOptions|BulkOptions|PseudobulkOptions|CompositionOptions|SpatialOptions|IntegrationOptions|ContinuousOptions|MultiCohortOptions|TrajectoryOptions?",
+        "adjustment_family": "@AdjustmentFamily?"
+      }
+    },
+    "FisherOptions": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "statistic": "Statistic",
+        "tail": "Tail",
+        "sampling": "Sampling",
+        "draws": "U",
+        "ties_included": "True",
+        "law": "@AssignmentLaw"
+      }
+    },
+    "BulkOptions": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "normalization": "Normalization",
+        "dispersion": "Dispersion",
+        "offsets": "@Rule",
+        "test": "ModelTest"
+      }
+    },
+    "PseudobulkOptions": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "model": "@BulkOptions",
+        "selector": "@PopulationSelector",
+        "minimum_cells": "Positive",
+        "grouping": "+[S]"
+      }
+    },
+    "PopulationSelector": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "mode": "PopulationMode",
+        "annotation": "S?",
+        "population": "S?"
+      }
+    },
+    "CompositionOptions": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "populations": "+{S}",
+        "denominator": "S",
+        "unit_field": "S",
+        "paired": "B"
+      }
+    },
+    "SpatialOptions": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "layer": "S",
+        "scale": "Scale",
+        "frames": "+[@Frame]",
+        "mask": "@ObjectReference",
+        "normalization": "Normalization",
+        "reference_null": "@Definition"
+      }
+    },
+    "Frame": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "donor": "S",
+        "specimen": "S",
+        "section": "S",
+        "coordinate_frame": "S",
+        "physical_unit": "S",
+        "transform": "@Matrix"
+      }
+    },
+    "IntegrationOptions": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "transform": "@Transformation",
+        "conservation": "@Rule",
+        "mixing": "@Rule",
+        "stability": "@Rule",
+        "collapse": "@Rule"
+      }
+    },
+    "ContinuousOptions": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "scale": "Scale",
+        "variance": "@Rule",
+        "offsets": "@Rule"
+      }
+    },
+    "MultiCohortOptions": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "cohorts": "+{@Cohort}",
+        "estimator": "MetaMethod",
+        "harmonization": "@Evidence",
+        "overlap": "@Evidence",
+        "fallback": "Fallback"
+      }
+    },
+    "TrajectoryOptions": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "ordering": "@Rule",
+        "collection_reference": "@Axis",
+        "association_only": "True"
+      }
+    },
+    "SelectionProtocol": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "candidates": "+[@MethodIdentity]",
+        "settings": "+[@ParameterManifest]",
+        "scores": "+[@Rule]",
+        "thresholds": "@Rule",
+        "exclusions": "@Rule",
+        "ties": "@Rule",
+        "budget": "@ResourceBudget",
+        "failures": "@FailurePolicy"
+      }
+    },
+    "SelectionDisclosure": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "protocol": "@SelectionProtocol?",
+        "decisions": "[Selection]",
+        "exposure": "@ExposureProof"
+      }
+    },
+    "Selection": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "SCI-08",
+        "STAT-01",
+        "STAT-05",
+        "STAT-07"
+      ],
+      "fields": {
+        "method": "@MethodIdentity",
+        "settings": "@ParameterManifest",
+        "decision": "SelectionOutcome",
+        "reason": "@Reason"
+      }
+    },
+    "Preregistration": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "scope": "@Definition",
+        "slots": "+[SlotDefinition]",
+        "policy": "@Rule",
+        "signed_at": "T"
+      }
+    },
+    "SlotDefinition": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "id": "I",
+        "ordinal": "Positive",
+        "allocation_ppb": "Ppb",
+        "partition": "@Partition",
+        "scope": "@Definition"
+      }
+    },
+    "Hypotheses": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "ordered": "+[@Hypothesis]"
+      }
+    },
+    "Hypothesis": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "estimand": "@Estimand",
+        "feature": "S",
+        "contrast": "@Contrast",
+        "population": "S",
+        "time": "S",
+        "direction": "Direction",
+        "null": "@Definition"
+      }
+    },
+    "Dimensions": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "axes": "+[@Axis]",
+        "count": "Positive"
+      }
+    },
+    "AssignmentLaw": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "kind": "LawKind",
+        "units": "@Axis",
+        "blocks": "@Relatedness",
+        "support": "@ObjectReference",
+        "masses": "@ObjectReference",
+        "mechanism": "@Evidence",
+        "randomization": "@Randomization",
+        "arms": "+[S]",
+        "pairing_map": "@PairingMap?"
+      }
+    },
+    "ValidityArgument": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "endpoint": "Endpoint",
+        "sharp_null": "@Definition",
+        "randomization": "@Evidence",
+        "no_interference": "@Evidence",
+        "conditional_validity": "@Evidence",
+        "partial_null_invariance": "@Evidence",
+        "attrition": "@Evidence",
+        "nuisance": "@Evidence",
+        "power": "@Evidence"
+      }
+    },
+    "Attainability": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "support_size": "Positive",
+        "minimum_mass": "Fraction",
+        "minimum_tail": "Fraction",
+        "margin": "Fraction",
+        "allocation_ppb": "Ppb",
+        "family_size": "Positive"
+      }
+    },
+    "Fraction": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "numerator": "Positive",
+        "denominator": "Positive"
+      }
+    },
+    "TestDefinition": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "method": "@MethodIdentity",
+        "options": "@ParameterManifest",
+        "test": "ModelTest"
+      }
+    },
+    "DiagnosticPolicy": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "rules": "+[ProbeRule]"
+      }
+    },
+    "ProbeRule": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "probe": "Probe",
+        "trigger": "@Rule",
+        "criterion": "@Rule",
+        "exclusions": "@Rule"
+      }
+    },
+    "Diagnostics": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "evidence": "{@Evidence}",
+        "warnings": "{RefusalCode}"
+      }
+    },
+    "FitDiagnostics": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "dispersion": "Dispersion",
+        "source": "@Evidence?",
+        "fallback": "Fallback",
+        "reason": "@Reason?",
+        "fitted_cohorts": "U",
+        "warnings": "{RefusalCode}",
+        "evidence": "@Diagnostics"
+      }
+    },
+    "ProbeResult": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "probe": "Probe",
+        "rule": "@ProbeRule",
+        "run": "@Publication",
+        "realization": "@DesignRealization",
+        "status": "ProbeStatus",
+        "evidence": "{@Evidence}",
+        "reason": "@Reason?",
+        "planned_folds": "[S]",
+        "completed_folds": "[S]"
+      }
+    },
+    "ExposureProof": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "prefix": "@ExposureRoot|Genesis",
+        "closure": "@InformationClosure",
+        "commitment": "@AssignmentCommitment?",
+        "independence": "@Evidence"
+      }
+    },
+    "EvidenceScope": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "source": "SourceClass",
+        "population": "@Definition",
+        "cohorts": "+{@Cohort}",
+        "assumptions": "@Assumptions"
+      }
+    },
+    "SupportedStatement": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "claim_type": "StatementKind",
+        "hypothesis": "@Hypothesis",
+        "observed_direction": "ObservedDirection",
+        "sharp_null_rejected": "B"
+      }
+    },
+    "IndependentAssessment": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "assessor_id": "I",
+        "plan": "@FrozenPlan",
+        "claim": "@Claim",
+        "publication": "@Publication",
+        "realization": "@DesignRealization",
+        "probes": "{@ProbeResult}",
+        "verdict": "Verdict",
+        "evidence": "@Evidence"
+      }
+    },
+    "ReplicationEvidence": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "cohorts": "+{@Cohort}",
+        "compatible": "@Evidence",
+        "overlap": "@Evidence",
+        "components": "+[@FeatureResult]"
+      }
+    },
+    "EvidenceRoot": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "review": "@Review",
+        "publication": "@Publication",
+        "inputs": "+{@Artifact}",
+        "assessments": "+{@Attestation}",
+        "eligibility": "@EligibilityProof"
+      }
+    },
+    "SealRequest": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "claim": "@Claim",
+        "review": "@Review",
+        "evidence_root": "@EvidenceRoot",
+        "dependency_versions": "@DependencyVersions"
+      }
+    },
+    "SealAuthorization": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "request": "@SealRequest",
+        "signatures": "+{@Attestation}"
+      }
+    },
+    "Withdrawal": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "seal": "@Seal",
+        "reason": "@Reason",
+        "affected": "@DependencyVersions"
+      }
+    },
+    "ClaimClasses": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "permitted": "+{StatementKind}"
+      }
+    },
+    "SimulationProtocol": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "strata": "+[@Definition]",
+        "trials_per_stratum": "Positive",
+        "alternatives": "+[@Definition]",
+        "endpoints": "+{BoundMetric}",
+        "seed_policy": "@Rule",
+        "locked_cases": "@Partition",
+        "attempt": "Positive",
+        "bounds": "Positive",
+        "error_budget": "Fraction",
+        "bound_specs": "+[@BoundSpec]"
+      }
+    },
+    "Oracle": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "assessor": "I",
+        "implementation": "@Implementation",
+        "environment": "@Environment",
+        "assignment_reconstruction": "@Evidence",
+        "statistic_reconstruction": "@Evidence"
+      }
+    },
+    "Evaluation": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "phase": "EvaluationPhase",
+        "protocol": "@SimulationProtocol",
+        "benchmark": "Benchmark?",
+        "trials": "U",
+        "omissions": "U",
+        "failures": "U",
+        "disposition": "Disposition",
+        "details": "@ObjectReference"
+      }
+    },
+    "Tolerance": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "comparison": "Comparison",
+        "absolute": "Nonnegative",
+        "relative": "Nonnegative"
+      }
+    },
+    "StatisticalBounds": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "estimates": "+[Bound]"
+      }
+    },
+    "Bound": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "metric": "BoundMetric",
+        "slot_id": "I?",
+        "numerator": "U",
+        "denominator": "Positive",
+        "lower": "Probability",
+        "upper": "Probability",
+        "target": "Probability",
+        "spec": "@BoundSpec"
+      }
+    },
+    "FailureAnalysis": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "evaluation": "@Evaluation",
+        "failures": "[@Reason]",
+        "no_calls": "U",
+        "exclusions": "[@Reason]"
+      }
+    },
+    "GateEvidence": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "gate": "Gate",
+        "status": "GateStatus",
+        "evidence": "{@Evidence}",
+        "justification": "@Reason?"
+      }
+    },
+    "ReleaseReport": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-09",
+        "STAT-10"
+      ],
+      "fields": {
+        "assessment": "@ReleaseAssessment",
+        "gates": "+[@GateEvidence]",
+        "clinical_release_allowed": "false"
+      }
+    },
+    "Operation": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "name": "OperationKind",
+        "handler": "@ObjectReference",
+        "adapter": "@ObjectReference",
+        "implementation": "@Implementation"
+      }
+    },
+    "Implementation": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "code": "@ObjectReference",
+        "native_dependencies": "{@ObjectReference}",
+        "handler": "@ObjectReference",
+        "adapter": "@ObjectReference",
+        "reference_data": "{@ObjectReference}"
+      }
+    },
+    "Environment": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "os": "S",
+        "architecture": "S",
+        "lock": "@ObjectReference",
+        "image": "@ObjectReference?",
+        "interpreter": "@ObjectReference",
+        "libraries": "{@ObjectReference}",
+        "numerical_policy": "@Tolerance"
+      }
+    },
+    "Randomization": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "generator": "S",
+        "seed_commitment": "@ObjectReference",
+        "stream": "S"
+      }
+    },
+    "DerivationRule": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "transformations": "{@Transformation}",
+        "allowed_sources": "+{SourceClass}",
+        "measurement": "@MeasurementRequirements?"
+      }
+    },
+    "OutputContract": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "port": "S",
+        "schema": "@FormatSchema",
+        "measurement": "@MeasurementRequirements?",
+        "derivation": "@DerivationRule"
+      }
+    },
+    "RetryPolicy": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "mode": "RetryMode",
+        "max_attempts": "Positive",
+        "initial_delay_seconds": "U",
+        "backoff_factor": "Positive"
+      }
+    },
+    "FailurePolicy": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "codes": "+{RefusalCode}",
+        "action": "FallbackAction"
+      }
+    },
+    "CheckpointPolicy": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "mode": "CheckpointMode",
+        "chunk_size": "Positive?",
+        "order": "@Axis?"
+      }
+    },
+    "ExpansionPolicy": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "rule": "@Rule",
+        "allowed_steps": "+{@StepTemplate}",
+        "maximum_steps": "Positive"
+      }
+    },
+    "ResourceProfile": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "cpus": "Positive",
+        "memory_bytes": "Positive",
+        "storage_bytes": "Positive",
+        "wall_seconds": "Positive",
+        "output_bytes": "Positive",
+        "verification_bytes": "Positive",
+        "cleanup_bytes": "Positive"
+      }
+    },
+    "Usage": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "cpu_seconds": "U",
+        "peak_memory_bytes": "U",
+        "wall_seconds": "U",
+        "storage_bytes": "U",
+        "output_bytes": "U",
+        "parallel_tasks": "U",
+        "agent_turns": "U",
+        "model_tokens": "U",
+        "remote_cost_microunits": "U?",
+        "currency": "Currency?"
+      }
+    },
+    "Reservation": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "id": "I",
+        "task_id": "I",
+        "profile": "@ResourceProfile",
+        "reserved": "@ResourceBudget",
+        "actual": "@Usage?",
+        "cleanup": "Terminated"
+      }
+    },
+    "Task": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "id": "I",
+        "revision": "Positive",
+        "workflow": "@WorkflowTemplate",
+        "step_id": "I",
+        "plan": "@FrozenPlan",
+        "state": "TaskState",
+        "generation": "Positive",
+        "reservation_id": "I?",
+        "attempt_id": "I?",
+        "publication_id": "I?",
+        "reasons": "{RefusalCode}"
+      }
+    },
+    "Lease": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "attempt_id": "I",
+        "task_id": "I",
+        "revision": "Positive",
+        "epoch": "Positive",
+        "generation": "Positive",
+        "worker_id": "I",
+        "token_digest": "!Token",
+        "expires_at": "T",
+        "heartbeat": "T"
+      }
+    },
+    "Coordinator": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "domain_id": "I",
+        "epoch": "Positive",
+        "owner_id": "I",
+        "acquired_at": "T"
+      }
+    },
+    "Failure": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "stage": "FailureStage",
+        "category": "Incident",
+        "codes": "+{RefusalCode}",
+        "detail": "@ObjectReference?",
+        "retry_at": "T?"
+      }
+    },
+    "ChunkCheckpoint": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "invocation": "@Invocation",
+        "attempt_id": "I",
+        "chunks": "+[@ObjectReference]",
+        "next_index": "U",
+        "algorithm": "@Implementation",
+        "inputs": "+[@ObjectReference]",
+        "random_state": "@ObjectReference"
+      }
+    },
+    "RestoreTarget": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "kind": "RestoreKind",
+        "checkpoint": "@Checkpoint?"
+      }
+    },
+    "Impact": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "source_branch_id": "I",
+        "target": "@RestoreTarget",
+        "retained": "{@DagNode}",
+        "excluded": "{@DagNode}",
+        "affected_aims": "{@Aim}",
+        "reason": "@Reason"
+      }
+    },
+    "Correction": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "id": "I",
+        "affected": "+{@Dependency}",
+        "revisions": "@DependencyVersions",
+        "reason": "@Reason",
+        "scope_known": "B"
+      }
+    },
+    "CanUse": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "principal": "@Principal",
+        "artifact": "@Artifact",
+        "target_branch": "@Branch",
+        "intended_purpose": "Purpose",
+        "dependency_revision": "@DependencyVersions",
+        "authorization_context": "@Authorization"
+      }
+    },
+    "EligibilityProof": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "requests": "+[@CanUse]",
+        "decisions": "+[@EligibilityDecision]",
+        "event_prefix": "@Event|Genesis"
+      }
+    },
+    "CacheKey": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "inputs": "+[@Artifact]",
+        "objects": "+[@ObjectReference]",
+        "ancestry": "@DependencyVersions",
+        "membership": "@Membership",
+        "training": "@InformationClosure",
+        "partitions": "{I}",
+        "method": "@MethodIdentity",
+        "parameters": "@ParameterManifest",
+        "environment": "@Environment",
+        "randomization": "@Randomization",
+        "reproducibility": "@Tolerance",
+        "authorization": "@Authorization",
+        "mode": "CacheMode"
+      }
+    },
+    "Reuse": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "key": "@CacheKey",
+        "original": "@Publication",
+        "invocation": "@Invocation",
+        "eligibility": "@EligibilityProof"
+      }
+    },
+    "Output": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03",
+        "CUST-04",
+        "CUST-05"
+      ],
+      "fields": {
+        "port": "S",
+        "artifact": "@Artifact",
+        "object": "@ObjectReference"
+      }
+    },
+    "OutputManifest": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03",
+        "CUST-04",
+        "CUST-05"
+      ],
+      "fields": {
+        "publication_id": "I",
+        "outputs": "+[Output]",
+        "diagnostics": "@Diagnostics"
+      }
+    },
+    "Publication": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03",
+        "CUST-04",
+        "CUST-05"
+      ],
+      "fields": {
+        "id": "I",
+        "task_id": "I",
+        "task_revision": "Positive",
+        "attempt": "@Attempt",
+        "invocation": "@Invocation",
+        "outputs": "@OutputManifest",
+        "realization": "@DesignRealization?",
+        "verification": "@Verification",
+        "evidence": "@EligibilityProof",
+        "committed_at": "T"
+      }
+    },
+    "Verification": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03",
+        "CUST-04",
+        "CUST-05"
+      ],
+      "fields": {
+        "invocation": "@Invocation",
+        "attempt": "@Attempt",
+        "outputs": "@OutputManifest",
+        "input_objects": "+[@ObjectReference]",
+        "verifier": "I",
+        "checks": "+{@Evidence}",
+        "binding": "@ExecutionBinding"
+      }
+    },
+    "DagNode": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03",
+        "CUST-04",
+        "CUST-05"
+      ],
+      "fields": {
+        "previous": "@DagNode|Genesis",
+        "parents": "{@DagNode}",
+        "publication": "@Publication",
+        "dependencies": "{@Dependency}",
+        "objects": "+{@ObjectReference}"
+      }
+    },
+    "AtomicCommit": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03",
+        "CUST-04",
+        "CUST-05"
+      ],
+      "fields": {
+        "publication": "@Publication",
+        "receipt": "@Receipt",
+        "node": "@DagNode",
+        "task": "@Task",
+        "event": "@Event",
+        "outbound": "{@Outbound}",
+        "result": "@TaskResult"
+      }
+    },
+    "Outbound": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03",
+        "CUST-04",
+        "CUST-05"
+      ],
+      "fields": {
+        "id": "I",
+        "request": "@AnchorIntent|SpendIntent|ProviderRequest|HumanDecision|Continuation",
+        "idempotency_key": "I"
+      }
+    },
+    "Receipt": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03",
+        "CUST-04",
+        "CUST-05"
+      ],
+      "fields": {
+        "id": "I",
+        "command": "@Command",
+        "actor_id": "I",
+        "recorded_at": "T",
+        "outcome": "ResultKind",
+        "result": "@ReceiptBody",
+        "execution_root": "@DagNode|Genesis"
+      }
+    },
+    "EventBody": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03",
+        "CUST-04",
+        "CUST-05"
+      ],
+      "fields": {
+        "entity": "@Task|Attempt|Publication|Command|DependencyVersions|Exposure|SpendIntent|Correction|Review|Seal|Withdrawal|MigrationReceipt|Transition|Study|Aim|Branch|Approval|Checkpoint|DecisionProgram|TestingSlot|Partition|Session|Failure|Claim|Artifact|Reservation|Lease|Coordinator|DisclosureReceipt|Consumption|LocalCommit|HumanDecision|Outbound|ProviderResponse|Continuation|EligibilityDecision|WitnessReceipt|Authorization|KeyBinding|ReleaseReport|Reuse|Impact|WorkflowTemplate|FrozenPlan|Invocation|DesignRealization|TestingFamily|AssignmentCommitment|EligibilityProof|MethodManifest|QualificationManifest|PrivacyDomain|Principal|Attestation|SignedSource|SignedMigration",
+        "reasons": "{RefusalCode}",
+        "evidence": "{@Evidence}",
+        "receipt": "@Receipt?",
+        "node": "@DagNode|Genesis?",
+        "outbound": "{@Outbound}",
+        "result": "@TaskResult?"
+      }
+    },
+    "GuardEvidence": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03",
+        "CUST-04",
+        "CUST-05"
+      ],
+      "fields": {
+        "guard": "Guard",
+        "proof": "@Evidence"
+      }
+    },
+    "TaskTransition": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03",
+        "CUST-04",
+        "CUST-05",
+        "CUST-06",
+        "CUST-08"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "TaskState",
+        "after": "TaskState",
+        "action": "TaskAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "PublicationTransition": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-04",
+        "CUST-05",
+        "CUST-06",
+        "CUST-07",
+        "CUST-08"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "PublicationState",
+        "after": "PublicationState",
+        "action": "PublicationAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "ExposureTransition": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "STAT-06",
+        "STAT-09"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "ExposureState",
+        "after": "ExposureState",
+        "action": "ExposureAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "BranchTransition": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "BranchState",
+        "after": "BranchState",
+        "action": "BranchAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "CorrectionTransition": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-03",
+        "CUST-05",
+        "CUST-06",
+        "CUST-07",
+        "STAT-09"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "CorrectionState",
+        "after": "CorrectionState",
+        "action": "CorrectionAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "EligibilityTransition": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-05",
+        "CUST-06",
+        "STAT-07",
+        "STAT-09"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "EligibilityState",
+        "after": "EligibilityState",
+        "action": "EligibilityAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "SealTransition": {
+      "owner": "bio",
+      "invariants": [
+        "CUST-03",
+        "CUST-08",
+        "CUST-10",
+        "STAT-08",
+        "STAT-10"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "SealState",
+        "after": "SealState",
+        "action": "SealAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "AimTransition": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "SCI-07",
+        "STAT-05",
+        "STAT-08",
+        "STAT-10",
+        "CUST-08"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "AimState",
+        "after": "AimState",
+        "action": "AimAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "ConfirmationTransition": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-06",
+        "STAT-01",
+        "STAT-02",
+        "STAT-06",
+        "STAT-07",
+        "STAT-08",
+        "STAT-10",
+        "CUST-08"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "ConfirmationState",
+        "after": "ConfirmationState",
+        "action": "ConfirmationAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "WitnessTransition": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "STAT-06",
+        "STAT-09"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "WitnessState",
+        "after": "WitnessState",
+        "action": "WitnessAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "SlotTransition": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "STAT-01",
+        "STAT-06",
+        "STAT-09"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "SlotState",
+        "after": "SlotState",
+        "action": "SlotAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "PartitionTransition": {
+      "owner": "custody",
+      "invariants": [
+        "SCI-02",
+        "SCI-03",
+        "SCI-10",
+        "STAT-06",
+        "CUST-07"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "Positive",
+        "before": "PartitionState",
+        "after": "PartitionState",
+        "action": "PartitionAction",
+        "evidence": "+[GuardEvidence]"
+      }
+    },
+    "Transition": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-03"
+      ],
+      "fields": {
+        "change": "@TaskTransition|PublicationTransition|ExposureTransition|BranchTransition|CorrectionTransition|EligibilityTransition|SealTransition|AimTransition|ConfirmationTransition|WitnessTransition|SlotTransition|PartitionTransition"
+      }
+    },
+    "TransferGrant": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-05",
+        "CUST-06",
+        "CUST-09"
+      ],
+      "fields": {
+        "dataset": "@Artifact",
+        "operation": "@Operation",
+        "destination": "S",
+        "profile": "@ResourceProfile",
+        "ceiling": "@ResourceBudget",
+        "transfer": "@ObjectReference",
+        "expires_at": "T"
+      }
+    },
+    "ProviderCapabilities": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-05",
+        "CUST-06",
+        "CUST-09"
+      ],
+      "fields": {
+        "provider": "S",
+        "protocol": "S",
+        "idempotency": "Support",
+        "checkpoints": "Support",
+        "isolation": "Isolation",
+        "retention": "Support",
+        "hard_cap": "Support",
+        "cleanup": "Support"
+      }
+    },
+    "Preflight": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-05",
+        "CUST-06",
+        "CUST-09"
+      ],
+      "fields": {
+        "invocation": "@Invocation",
+        "grant": "@TransferGrant",
+        "approval": "@Attestation",
+        "capabilities": "@ProviderCapabilities",
+        "reservation": "@Reservation"
+      }
+    },
+    "SubmissionIntent": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-05",
+        "CUST-06",
+        "CUST-09"
+      ],
+      "fields": {
+        "id": "I",
+        "invocation": "@Invocation",
+        "idempotency_key": "I",
+        "preflight": "@Preflight",
+        "provider": "S"
+      }
+    },
+    "ProviderSubmit": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-05",
+        "CUST-06",
+        "CUST-09"
+      ],
+      "fields": {
+        "invocation": "@Invocation",
+        "idempotency_key": "I"
+      }
+    },
+    "ProviderIdentity": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-05",
+        "CUST-06",
+        "CUST-09"
+      ],
+      "fields": {
+        "provider_task_id": "S"
+      }
+    },
+    "Reconcile": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-05",
+        "CUST-06",
+        "CUST-09"
+      ],
+      "fields": {
+        "submission_intent": "@SubmissionIntent"
+      }
+    },
+    "ProviderResponse": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-05",
+        "CUST-06",
+        "CUST-09"
+      ],
+      "fields": {
+        "intent": "@SubmissionIntent",
+        "provider_task_id": "S?",
+        "status": "ProviderStatus",
+        "environment": "@Environment?",
+        "checkpoint": "@ChunkCheckpoint?",
+        "outputs": "@OutputManifest?",
+        "usage": "@Usage?",
+        "termination": "Terminated",
+        "cleanup": "Terminated",
+        "billing": "Terminated"
+      }
+    },
+    "Empty": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01"
+      ],
+      "fields": {}
+    },
+    "ProviderRequest": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-09",
+        "CUST-05"
+      ],
+      "fields": {
+        "operation": "ProviderVerb",
+        "payload": "@Empty|Preflight|ProviderSubmit|ProviderIdentity|Reconcile"
+      }
+    },
+    "Capabilities": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "versions": "+[S]",
+        "contracts": "+{SchemaIdentity}",
+        "operations": "{Verb}",
+        "permissions": "{@Permission}"
+      }
+    },
+    "Permission": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "verb": "Verb",
+        "purpose": "Purpose",
+        "effect": "PolicyEffect"
+      }
+    },
+    "StudyOpen": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "operation": "StudyOperation",
+        "study": "@Study"
+      }
+    },
+    "StudyProjection": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "study_id": "I",
+        "revision": "U",
+        "status": "StudyState",
+        "branch_id": "I",
+        "cursor": "@Cursor",
+        "changes": "[@Projection]"
+      }
+    },
+    "IntakeInspect": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "source": "@ObjectReference",
+        "authorization": "@Authorization"
+      }
+    },
+    "IntakeResult": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "artifact": "@Artifact",
+        "evidence": "{@Evidence}",
+        "restrictions": "{RefusalCode}"
+      }
+    },
+    "DesignCompile": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "aim": "@Aim",
+        "design": "@DesignTemplate"
+      }
+    },
+    "DesignResult": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "candidate": "@DesignTemplate?",
+        "eligibility": "@EligibilityDecision"
+      }
+    },
+    "AimManage": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "operation": "AimOperation",
+        "aim": "@Aim"
+      }
+    },
+    "BranchManage": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "operation": "BranchOperation",
+        "branch": "@Branch",
+        "target": "@RestoreTarget?",
+        "comparison": "@Branch?",
+        "reason": "@Reason"
+      }
+    },
+    "MethodCatalog": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "assay": "S?",
+        "measurement": "@Measurement?",
+        "cursor": "@Cursor?",
+        "branch_id": "I"
+      }
+    },
+    "CatalogPage": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "methods": "[@MethodManifest]",
+        "next_cursor": "@Cursor?"
+      }
+    },
+    "WorkflowValidate": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "template": "@WorkflowTemplate"
+      }
+    },
+    "PlanFreeze": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "plan": "@FrozenPlan",
+        "family": "@TestingFamily?"
+      }
+    },
+    "WorkflowSubmit": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "plan": "@FrozenPlan",
+        "branch_id": "I",
+        "checkpoint": "@Checkpoint",
+        "parent_publication": "@Publication?"
+      }
+    },
+    "TaskStatus": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "task_id": "I",
+        "cursor": "@Cursor?",
+        "branch_id": "I"
+      }
+    },
+    "TaskCancel": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "task_id": "I",
+        "reason": "@Reason"
+      }
+    },
+    "ArtifactQuery": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "artifact": "@Artifact",
+        "filter": "@Filter",
+        "order": "QueryOrder",
+        "limit": "PageSize",
+        "cursor": "@Cursor?",
+        "branch_id": "I"
+      }
+    },
+    "Filter": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "fields": "[S]",
+        "predicate": "@Rule?"
+      }
+    },
+    "Page": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "content": "@PageContent",
+        "disclosure": "@DisclosureReceipt"
+      }
+    },
+    "Projection": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "view": "StudyView",
+        "source": "@EvidenceSummary|Task|Impact|Conclusion|Figure|Exposure|Failure|EligibilityDecision|DiagnosticPolicy|Review|Evidence|Artifact|LiteratureRecord",
+        "audience": "@Recipient"
+      }
+    },
+    "FigureRender": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "artifact": "@Artifact",
+        "conclusion": "@Conclusion",
+        "specification": "@ObjectReference"
+      }
+    },
+    "Figure": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "content": "@ObjectReference",
+        "conclusion": "@Conclusion"
+      }
+    },
+    "ReviewRequest": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "claim": "@Claim",
+        "publication": "@Publication",
+        "plan": "@FrozenPlan"
+      }
+    },
+    "ClaimStatus": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "claim": "@Claim"
+      }
+    },
+    "StudyHandoff": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "study_id": "I",
+        "session_id": "I",
+        "cursor": "@Cursor?",
+        "branch_id": "I"
+      }
+    },
+    "LiteratureSearch": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "query": "S",
+        "authorization": "@Authorization",
+        "cursor": "@Cursor?",
+        "branch_id": "I"
+      }
+    },
+    "CursorBody": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "principal_id": "I",
+        "revision": "U",
+        "filter": "@Filter",
+        "order": "QueryOrder",
+        "tie_key": "S",
+        "event_prefix": "@Event|Genesis",
+        "expires_at": "T",
+        "scope": "@QueryScope"
+      }
+    },
+    "Cursor": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "body": "@CursorBody",
+        "signature": "@Attestation"
+      }
+    },
+    "Reattach": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "study_id": "I",
+        "revision": "U",
+        "reason": "RefusalCode"
+      }
+    },
+    "EvidenceSummary": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "conclusions": "{@Conclusion}",
+        "unavailable": "{RefusalCode}"
+      }
+    },
+    "Conclusion": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "claim": "@Claim",
+        "estimand": "@Estimand",
+        "realization": "@DesignRealization",
+        "results": "+[@FeatureResult|Artifact]",
+        "review": "@Review",
+        "tier": "Tier",
+        "scope": "@EvidenceScope",
+        "limitations": "{@Definition}",
+        "withdrawal": "@Withdrawal?"
+      }
+    },
+    "ExportPackage": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "conclusions": "[@Conclusion]",
+        "figures": "[@Figure]",
+        "evidence": "@Inventory",
+        "native_root": "@DagNode|Genesis",
+        "provenance": "@ObjectReference",
+        "withdrawals": "{@Withdrawal}",
+        "clinical_release_allowed": "false"
+      }
+    },
+    "ApprovalCard": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "plan": "@FrozenPlan",
+        "question": "S",
+        "units": "@Membership",
+        "inputs": "+[@Artifact]",
+        "design": "@DesignTemplate",
+        "matrix": "@Matrix?",
+        "contrast": "@Contrast",
+        "changes": "@DependencyVersions",
+        "probes": "@DiagnosticPolicy",
+        "exposure": "@ExposureProof",
+        "budget": "@ResourceBudget",
+        "slot": "@TestingSlot?",
+        "ceiling": "Tier"
+      }
+    },
+    "HumanDecision": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "id": "I",
+        "card": "@ApprovalCard",
+        "status": "Decision",
+        "approvals": "{@Approval}"
+      }
+    },
+    "Continuation": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "id": "I",
+        "study_id": "I",
+        "session_id": "I",
+        "cursor": "@Cursor",
+        "status": "ContinuationState"
+      }
+    },
+    "AgentSummary": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "event": "ClientEvent",
+        "study_id": "I",
+        "session_id": "I",
+        "proposal": "@Command?",
+        "handoff": "@InvestigationHandoff"
+      }
+    },
+    "NeutralProjection": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "status": "NeutralStatus"
+      }
+    },
+    "Refusal": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "reasons": "+{RefusalCode}",
+        "actions": "{Action}",
+        "reattach": "@Reattach?"
+      }
+    },
+    "StudyStateRequest": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-03",
+        "CUST-06",
+        "CUST-07",
+        "CUST-09",
+        "CUST-10"
+      ],
+      "fields": {
+        "study_id": "I",
+        "cursor": "@Cursor?",
+        "view": "StudyView",
+        "branch_id": "I"
+      }
+    },
+    "Command": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-03",
+        "CUST-06"
+      ],
+      "fields": {
+        "principal_id": "I",
+        "scope_id": "I",
+        "study_id": "I",
+        "idempotency_key": "I",
+        "expected_revision": "U",
+        "verb": "CommandVerb",
+        "payload": "@Empty|StudyOpen|StudyStateRequest|IntakeInspect|DesignCompile|AimManage|BranchManage|MethodCatalog|WorkflowValidate|PlanFreeze|WorkflowSubmit|TaskStatus|TaskCancel|ArtifactQuery|FigureRender|ReviewRequest|ClaimStatus|StudyHandoff|LiteratureSearch|Transition|CanUse|Approval|Correction|WitnessAppend|WitnessLookup|Publication|EventBody|ExportPackage|SealRequest|DisclosureGrant"
+      }
+    },
+    "ResultBody": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-06",
+        "CUST-09"
+      ],
+      "fields": {
+        "verb": "CommandVerb",
+        "result": "@Capabilities|StudyProjection|IntakeResult|DesignResult|Aim|Impact|CatalogPage|EligibilityDecision|FrozenPlan|SubmissionResponse|Page|Figure|Conclusion|InvestigationHandoff|EventBody|Authorization|WitnessReceipt|WitnessResult|DagNode|DisclosureReceipt|Seal|Refusal|NeutralProjection"
+      }
+    },
+    "RootAdmission": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-01",
+        "CUST-06"
+      ],
+      "fields": {
+        "artifacts": "+{@Artifact}",
+        "evidence": "+{@Evidence}",
+        "operator_id": "I",
+        "dependency_versions": "@DependencyVersions"
+      }
+    },
+    "ReceiptBody": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-02",
+        "CUST-03"
+      ],
+      "fields": {
+        "entity_id": "I",
+        "revision": "U",
+        "task_id": "I?",
+        "output": "@OutputManifest?",
+        "reasons": "{RefusalCode}"
+      }
+    },
+    "PrincipalRequest": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-06",
+        "CUST-09"
+      ],
+      "fields": {
+        "channel": "Channel",
+        "command": "@Command",
+        "principal": "@Principal"
+      }
+    },
+    "AccessRequest": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-06",
+        "CUST-09"
+      ],
+      "fields": {
+        "principal": "@Principal",
+        "action": "ExternalAction",
+        "privacy": "PrivacyClass",
+        "grant": "@TransferGrant?"
+      }
+    },
+    "ExposureTail": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07"
+      ],
+      "fields": {
+        "prefix": "@ExposureRoot|Genesis",
+        "anchor": "@WitnessReceipt|Genesis",
+        "commitments": "{@Exposure}",
+        "complete": "B"
+      }
+    },
+    "BudgetSnapshot": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-02",
+        "CUST-05"
+      ],
+      "fields": {
+        "study_id": "I",
+        "revision": "U",
+        "limits": "@ResourceBudget",
+        "actual": "@Usage",
+        "outstanding": "{@Reservation}"
+      }
+    },
+    "ExecutionBinding": {
+      "owner": "runtime",
+      "invariants": [
+        "SCI-06",
+        "CUST-01",
+        "CUST-02",
+        "CUST-08"
+      ],
+      "fields": {
+        "invocation": "@Invocation",
+        "attempt": "@Attempt",
+        "realization": "@DesignRealization?",
+        "ordered_inputs": "+[@Artifact]",
+        "consumed": "@ObjectReference",
+        "environment": "@Environment",
+        "verifier": "I"
+      }
+    },
+    "TaskResult": {
+      "owner": "runtime",
+      "invariants": [
+        "CUST-02",
+        "CUST-03",
+        "CUST-04"
+      ],
+      "fields": {
+        "task": "@Task",
+        "publication": "@Publication?",
+        "failure": "@Failure?"
+      }
+    },
+    "RollbackPoint": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-03",
+        "CUST-07"
+      ],
+      "fields": {
+        "source": "@LegacyOrigin",
+        "migration": "@SignedMigration",
+        "preserved_prefix": "@Event",
+        "retained_spend": "@BudgetRoot|Genesis"
+      }
+    },
+    "AdjustmentFamily": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-01",
+        "STAT-02",
+        "STAT-03",
+        "STAT-04",
+        "STAT-05"
+      ],
+      "fields": {
+        "frozen_hypotheses": "@Hypotheses",
+        "feature_universe": "@Axis",
+        "multiplier_dimensions": "@Dimensions",
+        "hypothesis_count": "Positive",
+        "correction": "DescriptiveAdjustment"
+      }
+    },
+    "SignedSource": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-08",
+        "SCI-04",
+        "SCI-05"
+      ],
+      "fields": {
+        "statement": "@SourceAttestation",
+        "attestation": "@Attestation"
+      }
+    },
+    "SignedMigration": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-01",
+        "CUST-08"
+      ],
+      "fields": {
+        "receipt": "@MigrationReceipt",
+        "attestation": "@Attestation"
+      }
+    },
+    "BoundSpec": {
+      "owner": "bio",
+      "invariants": [
+        "STAT-07",
+        "STAT-10"
+      ],
+      "fields": {
+        "stratum": "@Definition",
+        "metric": "BoundMetric",
+        "slot_id": "I?",
+        "alternative": "@Definition?",
+        "side": "BoundSide",
+        "target": "Probability"
+      }
+    },
+    "BlindedObservation": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "SCI-02",
+        "SCI-03",
+        "STAT-06"
+      ],
+      "fields": {
+        "observation_id": "S",
+        "sample_id": "S",
+        "library_id": "S",
+        "aliquot_id": "S?",
+        "specimen_id": "S",
+        "biological_unit_id": "S",
+        "relatedness_block_id": "S",
+        "collection_time": "S?",
+        "batch_id": "S?",
+        "tissue": "S?",
+        "section_id": "S?",
+        "coordinate_frame_id": "S?",
+        "identity_evidence": "@Evidence"
+      }
+    },
+    "BlindedObservationMap": {
+      "owner": "bio",
+      "invariants": [
+        "SCI-01",
+        "STAT-06"
+      ],
+      "fields": {
+        "axis": "@Axis",
+        "observations": "+[@BlindedObservation]",
+        "permutation": "+[U]"
+      }
+    },
+    "ProtectedObjectOpening": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "STAT-06"
+      ],
+      "fields": {
+        "partition_id": "I",
+        "object": "@ObjectReference",
+        "secret": "Hex32"
+      }
+    },
+    "ProtectedObjectCommitment": {
+      "owner": "custody",
+      "invariants": [
+        "CUST-07",
+        "CUST-08",
+        "STAT-06"
+      ],
+      "fields": {
+        "commitment": "@ProtectedObjectOpening"
+      }
+    },
+    "QueryScope": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-06",
+        "CUST-07",
+        "CUST-08"
+      ],
+      "fields": {
+        "verb": "CursorVerb",
+        "study_id": "I",
+        "branch_id": "I",
+        "query": "@ArtifactQuery|StudyStateRequest|MethodCatalog|TaskStatus|StudyHandoff|LiteratureSearch"
+      }
+    },
+    "LiteratureRecord": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-01",
+        "CUST-07"
+      ],
+      "fields": {
+        "source": "@SourceRecord",
+        "content": "@ObjectReference",
+        "authorization": "@Authorization"
+      }
+    },
+    "PageContent": {
+      "owner": "interfaces",
+      "invariants": [
+        "CUST-06",
+        "CUST-07"
+      ],
+      "fields": {
+        "rows": "[@Projection]",
+        "next_cursor": "@Cursor?"
+      }
+    }
+  }
+}

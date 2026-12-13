@@ -1,0 +1,22 @@
+{
+  "steps": [
+    {"operation":"inspect","source":"admitted","output":"verified"},
+    {"operation":"aggregate","source":"verified","output":"sums"},
+    {"operation":"summarize","source":"sums","output":"summary"}
+  ],
+  "challenges": {
+    "unknown_port":"PORT_MISMATCH",
+    "cycle":"CYCLE",
+    "additional_step":"EXPANSION_DENIED",
+    "compatible_substitution":"INPUT_MISMATCH",
+    "wrong_environment":"INPUT_MISMATCH",
+    "second_winner":"ALREADY_PUBLISHED",
+    "stale_parent":"INPUT_UNAVAILABLE",
+    "different_plan":"SCOPE_CHANGED",
+    "revoked":"REVOKED",
+    "proof_swap":"INPUT_MISMATCH",
+    "role_alias":"ROLE_CONFLICT",
+    "expired":"EXPIRED",
+    "correction":"SCOPE_CHANGED"
+  }
+}

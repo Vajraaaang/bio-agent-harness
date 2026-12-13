@@ -1,0 +1,12 @@
+[
+  {"type":"InputBinding","positive":{"source":"root_artifact","artifact_digest":"1111111111111111111111111111111111111111111111111111111111111111"},"negative":[{"artifact_digest":null},{"predecessor_port":"counts"},{"source":"predecessor_output"}]},
+  {"type":"FrozenPlan","positive":{"mode":"exploratory"},"negative":[{"mode":"confirmatory"},{"revision":-1},{"revision":9007199254740992}]},
+  {"type":"Approval","positive":{"role":"author"},"negative":[{"role":"agent"},{"role":"operator"},{"signature":"x"},{"expires_at":"2025-02-29T00:00:00.000000Z"},{"expires_at":"2026-12-01T00:00:00Z"}]},
+  {"type":"FeatureResult","positive":{"status":"failed","reason_code":"SINGULAR","convergence_status":"singular"},"negative":[{"effect":0},{"p_value":0.1},{"reason_code":null},{"q_bh":1}]},
+  {"type":"ReleaseAssessment","positive":{"clinical_release_allowed":false},"negative":[{"clinical_release_allowed":true},{"biological_design_validity":"pending"}]},
+  {"type":"SupportedStatement","positive":{"claim_type":"descriptive"},"negative":[{"claim_type":"directional"},{"claim_type":"interval"},{"claim_type":"equivalence"},{"claim_type":"causal"},{"claim_type":"replication"}]},
+  {"type":"TestingSlot","positive":{"allocation_ppb":5000000},"negative":[{"allocation_ppb":0},{"allocation_ppb":1000000001},{"allocation_ppb":0.005},{"ordinal":0}]},
+  {"type":"QualificationManifest","positive":{},"negative":[{"assessor_signatures":[]},{"assessor_signatures":["2222222222222222222222222222222222222222222222222222222222222222"]}]},
+  {"type":"RestoreTarget","positive":{"kind":"INPUT_ROOT","checkpoint":null},"negative":[{"kind":"CHECKPOINT"},{"checkpoint":"7777777777777777777777777777777777777777777777777777777777777777"},{"kind":"latest"}]},
+  {"type":"ResourceBudget","positive":{"max_remote_cost_microunits":0,"currency":null},"negative":[{"max_remote_cost_microunits":1},{"currency":"USD"},{"max_cpu_seconds":-1}]}
+]
