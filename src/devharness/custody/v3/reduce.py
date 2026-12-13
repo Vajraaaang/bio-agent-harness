@@ -26,6 +26,9 @@ def binding_data(codec: Codec, binding: Binding) -> Fields:
     payload.update(
         invocation=digest_key(binding.invocation),
         revision=binding.revision,
+        input_manifest=digest_key(binding.input_manifest)
+        if binding.input_manifest is not None
+        else None,
         vector=codec.decode(binding.versions).digest,
     )
     return payload
@@ -241,7 +244,8 @@ def guards(
     require(
         p.pub["invocation"] == b["invocation"]
         and p.inv["dependency_versions"] == b["vector"]
-        and p.versions == b["DependencyVersions"],
+        and p.versions == b["DependencyVersions"]
+        and b["input_manifest"] == p.input_manifest,
         "SNAPSHOT_MISMATCH",
     )
     for row in p.versions["entries"]:
@@ -299,9 +303,8 @@ def persist(db: DB, g: Graph) -> None:
             one(db, "SELECT raw FROM envelopes WHERE digest=?", key)[0] == record.raw,
             "INPUT_MISMATCH",
         )
-        fields = record.payload
-        if "id" in fields and record.name not in ("Task", "Attempt"):
-            identity = (record.name, fields["id"], fields.get("revision", 1))
+        identity = g.identities.get(key)
+        if identity is not None:
             db.execute("INSERT OR IGNORE INTO identities VALUES(?,?,?,?)", (*identity, key))
             require(
                 one(

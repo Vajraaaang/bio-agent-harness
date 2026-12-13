@@ -232,3 +232,28 @@ def test_distinct_commands_cannot_win_twice(tmp_path: Path, signed: Pipeline) ->
     with pytest.raises(Refusal, match="ALREADY_PUBLISHED"):
         store.publish(ACTOR, TOKEN, proposal(other))
     assert store.prefix().sequence == 1
+
+
+def test_expiry_right_before_commit(tmp_path: Path, signed: Pipeline) -> None:
+    policy = Double()
+
+    def pause(point: str) -> None:
+        if point == "before_publish_commit":
+            policy.now = "2030-01-01T00:01:30.000000Z"
+
+    store = ready(tmp_path / "domain", signed, policy, pause)
+    with pytest.raises(Refusal, match="STALE_LEASE"):
+        store.publish(ACTOR, TOKEN, proposal(signed))
+    assert store.prefix().sequence == 0
+
+
+def test_authority_cannot_move(tmp_path: Path, signed: Pipeline) -> None:
+    from devharness.custody.v3.store import Store
+
+    from .fixtures import CODEC
+
+    policy = Double()
+    ready(tmp_path / "primary", signed, policy)
+    with pytest.raises(Refusal, match="WRONG_DOMAIN"):
+        Store.create(tmp_path / "clone", CODEC, policy)
+    assert not (tmp_path / "clone").exists()

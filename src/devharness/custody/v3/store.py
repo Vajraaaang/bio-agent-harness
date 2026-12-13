@@ -37,6 +37,7 @@ class Store:
     def create(
         cls, root: Path, codec: Codec, authority: Authority, *, hook: Hook = uninterrupted
     ) -> Self:
+        require(authority.owns(codec.context.privacy_domain_id, root) is True, "WRONG_DOMAIN")
         return cls(Database(root, codec, True, hook), codec, authority)
 
     @classmethod
@@ -49,6 +50,7 @@ class Store:
         retained: Prefix | None,
         hook: Hook = uninterrupted,
     ) -> Self:
+        require(authority.owns(codec.context.privacy_domain_id, root) is True, "WRONG_DOMAIN")
         store = cls(Database(root, codec, False, hook), codec, authority)
         with store.objects.pin(exclusive=True):
             history.recover(store._db, codec, store.objects, retained)
@@ -174,10 +176,21 @@ class Store:
         # Also complete a rename interrupted before its original directory sync.
         sync_dir(self.objects.path)
         self._db.hook("verified")
-        with self._db.write("publish") as db:
+        retry = False
+
+        def final_check() -> None:
+            graph.recheck()
+            self._allow(actor, "publish", checked.key)
+            if not retry:
+                require(self._now() < checked.attempt["lease_expires_at"], "STALE_LEASE")
+            for approval in checked.approvals:
+                require(self._now() < approval["expires_at"], "EXPIRED")
+
+        with self._db.write("publish", final_check) as db:
             self._allow(actor, "publish", checked.key)
             require(checked.command["principal_id"] == actor, "FORBIDDEN")
-            if reduce.replay(db, checked):
+            retry = reduce.replay(db, checked)
+            if retry:
                 self._allow(actor, "replay", checked.key)
                 reduce.guards(db, checked, actor, self._now(), self.authority, token, retry=True)
                 return

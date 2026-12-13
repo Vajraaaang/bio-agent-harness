@@ -34,6 +34,7 @@ class Graph:
         self.codec = codec
         self.objects = objects
         self.records: dict[str, Record] = {}
+        self.identities: dict[str, tuple[str, str, int]] = {}
         self.files: dict[str, Identity] = {}
         batch = {rec.digest: rec for rec in map(codec.decode, supplied)}
         edges: dict[str, set[str]] = {}
@@ -96,6 +97,8 @@ class Graph:
     def _check(self, record: Record) -> None:
         name = record.name
         data = record.payload
+        if "id" in data and name not in ("Task", "Attempt"):
+            self.identities[record.digest] = (name, data["id"], data.get("revision", 1))
         if name in UNSIGNED:
             self.codec.verify_signature(record, self.records[data["public_key_id"]])
         if name == "ObjectReference":
@@ -225,54 +228,83 @@ class Publication:
             and all(b[k] == v[k] == p[k] for k in ("attempt", "invocation")),
             "INPUT_MISMATCH",
         )
-        # Multi-input consumption requires a separately pinned input manifest adapter.
-        require(len(v["input_objects"]) == 1, "SCOPE_UNSUPPORTED")
-        require(b["consumed"] == v["input_objects"][0], "INPUT_MISMATCH")
+        self.input_manifest: str | None = None
+        if len(v["input_objects"]) == 1:
+            require(b["consumed"] == v["input_objects"][0], "INPUT_MISMATCH")
+        else:
+            # The independent verifier pins the ordered manifest at bind time.
+            self.input_manifest = b["consumed"]
 
     def _inputs(self) -> None:
-        g, i, s = self.graph, self.inv, self.step
-        require(len(s["inputs"]) == len(i["resolved_input_artifacts"]) == 1, "INPUT_MISMATCH")
-        binding = g.body(s["inputs"][0], "InputBinding")
-        item = i["resolved_input_artifacts"][0]
-        obj = i["resolved_input_objects"][0]
-        artifact = g.body(item, "Artifact")
+        g, i = self.graph, self.inv
+        bindings = [g.body(k, "InputBinding") for k in self.step["inputs"]]
+        proof = g.body(i["eligibility_proof"], "EligibilityProof")
+        artifacts = i["resolved_input_artifacts"]
+        objects = i["resolved_input_objects"]
+        parents = i["resolved_parent_publications"]
+        ports = [
+            (b["predecessor_step"], b["predecessor_port"])
+            for b in bindings
+            if b["source"] == "predecessor_output"
+        ]
         require(
-            artifact["object"] == obj
-            and g.body(obj, "ObjectReference")["format_schema"] == binding["required_schema"],
+            len(bindings)
+            == len(artifacts)
+            == len(objects)
+            == len(proof["requests"])
+            == len(proof["decisions"])
+            and len(parents) == len(ports),
             "INPUT_MISMATCH",
         )
-        parents = i["resolved_parent_publications"]
-        if binding["source"] == "root_artifact":
+        require(
+            len(set(ports)) == len(ports)
+            and len({b["port"] for b in bindings}) == len(bindings)
+            and sorted({p[0] for p in ports}) == self.step["dependencies"],
+            "PORT_MISMATCH",
+        )
+        sources = iter(parents)
+        for index, (binding, item, obj) in enumerate(
+            zip(bindings, artifacts, objects, strict=True)
+        ):
+            artifact = g.body(item, "Artifact")
             require(
-                not parents
-                and not s["dependencies"]
-                and item == binding["artifact_digest"]
-                and item in self.workflow["root_inputs"],
+                artifact["object"] == obj
+                and g.body(obj, "ObjectReference")["format_schema"] == binding["required_schema"],
                 "INPUT_MISMATCH",
             )
-        else:
-            require(
-                len(parents) == 1 and s["dependencies"] == [binding["predecessor_step"]],
-                "PORT_MISMATCH",
-            )
-            parent = g.body(parents[0], "Publication")
-            parent_inv = g.body(parent["invocation"], "Invocation")
-            rows = g.body(parent["outputs"], "OutputManifest")["outputs"]
-            require(
-                parent_inv["workflow_step_id"] == binding["predecessor_step"]
-                and parent_inv["plan"] == i["plan"]
-                and parent["id"] == artifact["producer_publication"]
-                and {"port": binding["predecessor_port"], "artifact": item, "object": obj} in rows,
-                "PORT_MISMATCH",
-            )
-        self._proof(item)
+            if binding["source"] == "root_artifact":
+                require(
+                    item == binding["artifact_digest"] and item in self.workflow["root_inputs"],
+                    "INPUT_MISMATCH",
+                )
+            else:
+                self._parent(next(sources), binding, item, obj, artifact)
+            self._proof(proof, index, item)
 
-    def _proof(self, item: str) -> None:
+    def _parent(self, key: str, binding: Fields, item: str, obj: str, artifact: Fields) -> None:
+        parent = self.graph.body(key, "Publication")
+        invocation = self.graph.body(parent["invocation"], "Invocation")
+        rows = self.graph.body(parent["outputs"], "OutputManifest")["outputs"]
+        require(
+            invocation["workflow_step_id"] == binding["predecessor_step"]
+            and invocation["plan"] == self.inv["plan"]
+            and parent["id"] == artifact["producer_publication"]
+            and {"port": binding["predecessor_port"], "artifact": item, "object": obj} in rows,
+            "PORT_MISMATCH",
+        )
+
+    def _proof(self, proof: Fields, index: int, item: str) -> None:
         g, i = self.graph, self.inv
-        proof = g.body(i["eligibility_proof"], "EligibilityProof")
-        require(len(proof["requests"]) == len(proof["decisions"]) == 1, "INPUT_MISMATCH")
-        request = g.body(proof["requests"][0], "CanUse")
-        decision = g.body(proof["decisions"][0], "EligibilityDecision")
+        request = g.body(proof["requests"][index], "CanUse")
+        decision = g.body(proof["decisions"][index], "EligibilityDecision")
+        if index:
+            first = g.body(proof["requests"][0], "CanUse")
+            require(
+                first["authorization_context"] == request["authorization_context"]
+                and first["target_branch"] == request["target_branch"]
+                and decision["evaluated_at_sequence"] == self.evaluation[0],
+                "INPUT_MISMATCH",
+            )
         auth = g.body(request["authorization_context"], "Authorization")
         branch = g.body(request["target_branch"], "Branch")
         require(
@@ -291,7 +323,10 @@ class Publication:
             and branch["study_id"] == self.workflow["study_id"],
             "INPUT_MISMATCH",
         )
-        self.evaluation = (decision["evaluated_at_sequence"], proof["event_prefix"])
+        self.evaluation: tuple[int, str] = (
+            decision["evaluated_at_sequence"],
+            proof["event_prefix"],
+        )
         self.approved_prefix = auth["witness"]
         self.approvals = [g.body(k, "Approval") for k in auth["approvals"]]
         policy = g.body(auth["policy"], "ApprovalPolicy")

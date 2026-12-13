@@ -3,7 +3,7 @@
 import os
 import sqlite3
 import stat
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -22,6 +22,7 @@ type DB = sqlite3.Connection
 class Authority(Protocol):
     """Trusted, local, fail-closed host ports. No RPC or expensive work under the lock."""
 
+    def owns(self, domain: str, root: Path) -> bool: ...
     def clock(self) -> str: ...
     def authorize(self, actor: str, operation: str, subject: str) -> bool: ...
     def accepts(self, purpose: str, key: str, actor: str) -> bool: ...
@@ -50,6 +51,7 @@ class Binding:
     invocation: str
     versions: bytes
     revision: int
+    input_manifest: str | None = None
 
 
 TABLES = {
@@ -220,7 +222,7 @@ class Database:
             raise Refusal("UNKNOWN_HISTORY")
 
     @contextmanager
-    def write(self, action: str) -> Iterator[DB]:
+    def write(self, action: str, final_check: Callable[[], None] | None = None) -> Iterator[DB]:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             self.hook("locked_" + action)
@@ -228,6 +230,8 @@ class Database:
             try:
                 yield db
                 self.hook("before_" + action + "_commit")
+                if final_check is not None:
+                    final_check()
                 db.commit()
                 self.hook("after_" + action + "_commit")
             except sqlite3.IntegrityError as exc:

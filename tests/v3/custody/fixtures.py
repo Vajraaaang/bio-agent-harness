@@ -28,6 +28,12 @@ class Double:
     now: str = STAMP
     denied: str = ""
     witness: str = ""
+    root: Path | None = None
+
+    def owns(self, domain: str, root: Path) -> bool:
+        if self.root is None:
+            self.root = root
+        return self.root == root and domain == uid(2)
 
     def authorize(self, actor: str, operation: str, subject: str) -> bool:
         return actor == ACTOR and operation != self.denied and len(subject) == 64
