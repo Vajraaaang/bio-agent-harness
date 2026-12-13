@@ -27,7 +27,7 @@ def alter(statement: dict[str, object], machine: str, guard: str, fault: str) ->
             statement["commit"] = "0" * 64
 
 
-def supply(request: Evaluation, fault: str = "") -> bytes | None:
+def supply(request: Evaluation, fault: str = "", *, source: str | None = None) -> bytes | None:
     if fault == "missing":
         return None
     groups = []
@@ -52,6 +52,8 @@ def supply(request: Evaluation, fault: str = "") -> bytes | None:
                 verified_by=uid(99),
                 source="a6d08c83729b18317fb089f99861ff9556ee28b00fac5e4abd3a5ee696634c76",
             )
+            if source and guard in ("verified", "anchor") and machine == "Publication":
+                statement["source"] = source
             alter(statement, machine, guard, fault)
             raw = canonical(statement)
             artifact = envelope(
