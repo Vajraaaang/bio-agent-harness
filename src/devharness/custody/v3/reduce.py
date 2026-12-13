@@ -339,6 +339,54 @@ def guards(
     p.graph.recheck()
 
 
+def _checkpoint(db: DB, p: Publication, initial: Prefix) -> None:
+    """Validate at the historical cut, not the tip available to the current writer."""
+    digest = p.cut["event_prefix"]
+    sequence = 0
+    if digest != initial.event:
+        event_row = db.execute("SELECT seq FROM events WHERE digest=?", (digest,)).fetchone()
+        require(event_row is not None, "PREFIX_DIVERGENCE")
+        sequence = event_row[0]
+    require(sequence <= p.evaluation[0] and p.cut_sequence in (None, sequence), "PREFIX_DIVERGENCE")
+    if p.cut_sequence is not None:
+        require(sequence > 0, "PREFIX_DIVERGENCE")
+        for artifact in p.cut["retained_artifacts"]:
+            if artifact not in p.producers:
+                require(
+                    db.execute(
+                        """SELECT 1 FROM admissions
+                    WHERE study=? AND artifact=? AND seq<=?""",
+                        (p.cut["study_id"], artifact, sequence),
+                    ).fetchone(),
+                    "INPUT_MISMATCH",
+                )
+    retained = set(p.cut["retained_nodes"])
+    for node in retained:
+        require(
+            db.execute(
+                """SELECT 1 FROM winners w JOIN outbox o ON w.publication=o.publication
+            JOIN anchors a ON o.request=a.request AND o.receipt=a.receipt
+            WHERE w.node=? AND w.status='ANCHORED' AND w.seq<a.seq AND a.seq<=?""",
+                (node, sequence),
+            ).fetchone(),
+            "PREFIX_DIVERGENCE",
+        )
+        require(
+            all(
+                row[0] in retained
+                for row in db.execute("SELECT parent FROM parents WHERE node=?", (node,))
+            ),
+            "INPUT_MISMATCH",
+        )
+    for artifact, producer in p.producers.items():
+        row = db.execute(
+            """SELECT w.node FROM winners w JOIN outputs o ON w.node=o.node
+            WHERE w.id=? AND o.artifact=?""",
+            (producer, artifact),
+        ).fetchone()
+        require(row is not None and row[0] in retained, "INPUT_MISMATCH")
+
+
 def _chain(db: DB, p: Publication, current: Prefix, initial: Prefix) -> None:
     app = p.append
     require(
@@ -355,6 +403,7 @@ def _chain(db: DB, p: Publication, current: Prefix, initial: Prefix) -> None:
         not db.execute("SELECT 1 FROM outbox WHERE receipt IS NULL LIMIT 1").fetchone(),
         "RECONCILE_FIRST",
     )
+    _checkpoint(db, p, initial)
     seq, digest = p.evaluation
     require(
         (seq == 0 and digest == initial.event)
@@ -471,6 +520,19 @@ def publish(
         (p.command["scope_id"], p.command["expected_revision"] + 1),
     )
     event(db, c["event"], p.event)
+    if p.cut_sequence is None:
+        db.executemany(
+            "INSERT OR IGNORE INTO admissions VALUES(?,?,?,?)",
+            (
+                (
+                    p.cut["study_id"],
+                    key,
+                    p.cut["eligibility_evaluation"],
+                    p.event["domain_sequence"],
+                )
+                for key in p.cut["retained_artifacts"]
+            ),
+        )
     db.execute(
         "INSERT INTO winners VALUES(?,?,?,?,?,?,?,'COMMITTED_RESTRICTED')",
         (*task, p.pub["id"], c["publication"], node, p.node["previous"], current.sequence + 1),

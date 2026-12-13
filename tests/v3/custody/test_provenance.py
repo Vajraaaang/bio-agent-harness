@@ -20,7 +20,19 @@ from .test_recovery import contradictory_history
 
 
 @pytest.mark.parametrize(
-    "case", ["valid", "self", "missing", "budget", "admission", "versions", "extra"]
+    "case",
+    [
+        "valid",
+        "self",
+        "missing",
+        "budget",
+        "admission",
+        "versions",
+        "extra",
+        "uncommitted",
+        "cut_versions",
+        "claimed_prior",
+    ],
 )
 def test_signed_roots(tmp_path: Path, case: str) -> None:
     class Variant(Pipeline):
@@ -39,10 +51,46 @@ def test_signed_roots(tmp_path: Path, case: str) -> None:
                         "DependencyVersions", domain_id=uid(2), entries=[]
                     )
             if kind_name == "Checkpoint":
+                if case == "cut_versions":
+                    changes["dependency_versions"] = self.add(
+                        "DependencyVersions", domain_id=uid(2), entries=[]
+                    )
+                if case == "uncommitted":
+                    event_body = self.add("EventBody", entity=self.versions)
+                    command = self.add("Command", verb="record", payload=event_body)
+                    changes["event_prefix"] = self.add(
+                        "Event",
+                        previous_event_sha256=self.prefix,
+                        command_sha256=command,
+                        payload=event_body,
+                    )
+                if case == "claimed_prior":
+                    # Issue an eligibility proof over an alternate source branch even
+                    # though this authority has no prior events or admissions.
+                    original = super().add("Checkpoint", **(changes | {"id": uid(865)}))
+                    branch = self.add("Branch", id=uid(864), study_id=uid(3), checkpoint=original)
+                    auth = self.add(
+                        "Authorization", approvals=[], witness=self.add("Genesis", kind="witness")
+                    )
+                    use = self.add(
+                        "CanUse",
+                        artifact=self.root,
+                        target_branch=branch,
+                        authorization_context=auth,
+                    )
+                    changes["source_branch_id"] = uid(864)
+                    changes["eligibility_evaluation"] = self.add(
+                        "EligibilityProof",
+                        requests=[use],
+                        decisions=[self.add("EligibilityDecision", evaluated_at_sequence=0)],
+                        event_prefix=self.prefix,
+                    )
                 if case == "budget":
                     changes["event_prefix"] = self.add("Genesis", kind="budget")
                 if case == "extra":
                     changes["retained_artifacts"] = sorted([self.root, self.artifact(9, None, [])])
+            if case == "claimed_prior" and kind_name == "Branch" and changes.get("id") == uid(4):
+                changes["parent_branch_id"] = uid(864)
             return super().add(kind_name, **changes)
 
     p = Variant(STEPS)
@@ -59,7 +107,11 @@ def test_signed_roots(tmp_path: Path, case: str) -> None:
         assert store.publish(ACTOR, TOKEN, proposal(p)) == proposal(p).commit
         assert Store.open(root, CODEC, policy, retained=before).prefix().sequence == 1
         return
-    code = "PREFIX_DIVERGENCE" if case == "budget" else "INPUT_MISMATCH"
+    code = (
+        "PREFIX_DIVERGENCE"
+        if case in ("budget", "uncommitted", "claimed_prior")
+        else "INPUT_MISMATCH"
+    )
     with pytest.raises(Refusal, match=code):
         store.publish(ACTOR, TOKEN, proposal(p))
     with sqlite3.connect(store.database) as db:
@@ -169,3 +221,28 @@ def test_control_replay(tmp_path: Path, route: str, missing: bool, case: str) ->
             return [line for line in lines if not line.startswith('INSERT INTO "metadata"')]
 
         assert facts(projection) == facts(list(db.iterdump()))
+
+
+def test_control_ingress_and_valid_hold(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from .fixtures import build
+
+    root = tmp_path / "authority"
+    policy = Double()
+    store = Store.create(root, CODEC, policy)
+    initial = store.prefix()
+    key = sha256(b"held").hexdigest()
+    with pytest.raises(Refusal, match="INVALID_SCHEMA"):
+        store.stage(BytesIO(b"held"), key, 4, retain_until="")
+    with pytest.raises(Refusal, match="INVALID_SCHEMA"):
+        store.takeover(ACTOR, True)
+    original = binding(build())
+    foreign = CODEC.make("DependencyVersions", {"domain_id": uid(999), "entries": []})
+    with pytest.raises(Refusal, match="WRONG_DOMAIN"):
+        store.bind(ACTOR, replace(original, versions=foreign.raw))
+    assert store.prefix() == initial
+    store.stage(BytesIO(b"held"), key, 4, retain_until="2031-01-01T00:00:00.000000Z")
+    recovered = Store.open(root, CODEC, policy, retained=initial)
+    assert recovered.collect(initial) == 0
+    assert (store.objects.path / key).read_bytes() == b"held"

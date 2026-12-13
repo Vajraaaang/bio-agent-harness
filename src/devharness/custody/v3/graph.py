@@ -202,6 +202,7 @@ class Publication:
         self._history()
         self._delivery()
         self._verification()
+        self._checkpoint()
         self._inputs()
         self._outputs()
 
@@ -309,6 +310,60 @@ class Publication:
                 "INPUT_MISMATCH",
             )
 
+    def _checkpoint(self) -> None:
+        g = self.graph
+        self.cut = cut = g.body(self.workflow["checkpoint"], "Checkpoint")
+        retained = cut["retained_artifacts"]
+        versions = cut["dependency_versions"]
+        require(
+            cut["study_id"] == self.workflow["study_id"]
+            and set(self.workflow["root_inputs"]) <= set(retained),
+            "INPUT_MISMATCH",
+        )
+        evaluation = g.records[cut["eligibility_evaluation"]]
+        body = evaluation.payload
+        self.cut_sequence: int | None = None
+        self.producers: dict[str, str] = {}
+        if evaluation.name == "RootAdmission":
+            require(
+                not cut["retained_nodes"]
+                and body["artifacts"] == retained == self.workflow["root_inputs"]
+                and body["dependency_versions"] == versions
+                and all(
+                    g.body(key, "Artifact")["producer_publication"] is None for key in retained
+                ),
+                "INPUT_MISMATCH",
+            )
+            return
+        require(
+            evaluation.name == "EligibilityProof" and body["event_prefix"] == cut["event_prefix"],
+            "PREFIX_DIVERGENCE",
+        )
+        requests = [g.body(k, "CanUse") for k in body["requests"]]
+        require(
+            len(requests) == len(body["decisions"])
+            and sorted(r["artifact"] for r in requests) == retained,
+            "INPUT_MISMATCH",
+        )
+        for request, key in zip(requests, body["decisions"], strict=True):
+            decision = g.body(key, "EligibilityDecision")
+            branch = g.body(request["target_branch"], "Branch")
+            require(
+                branch["study_id"] == cut["study_id"]
+                and branch["id"] == cut["source_branch_id"]
+                and request["dependency_revision"] == decision["dependency_versions"] == versions
+                and decision["eligible"]
+                and not decision["required_actions"],
+                "INPUT_MISMATCH",
+            )
+            seq = decision["evaluated_at_sequence"]
+            require(self.cut_sequence in (None, seq), "PREFIX_DIVERGENCE")
+            self.cut_sequence = seq
+            artifact = request["artifact"]
+            producer = g.body(artifact, "Artifact")["producer_publication"]
+            if producer is not None:
+                self.producers[artifact] = producer
+
     def _inputs(self) -> None:
         g, i = self.graph, self.inv
         bindings = [g.body(k, "InputBinding") for k in self.step["inputs"]]
@@ -384,12 +439,12 @@ class Publication:
             )
         auth = g.body(request["authorization_context"], "Authorization")
         branch = g.body(request["target_branch"], "Branch")
-        cut = g.body(branch["checkpoint"], "Checkpoint")
+        cut = self.cut
         require(
             branch["checkpoint"] == self.workflow["checkpoint"]
             and cut["study_id"] == branch["study_id"]
             and cut["source_branch_id"] == (branch["parent_branch_id"] or branch["id"])
-            and set(self.workflow["root_inputs"]) <= set(cut["retained_artifacts"]),
+            and not set(cut["retained_nodes"]).intersection(branch["excluded_nodes"]),
             "INPUT_MISMATCH",
         )
         require(

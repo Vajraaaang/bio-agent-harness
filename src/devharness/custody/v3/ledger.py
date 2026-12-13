@@ -88,6 +88,8 @@ TABLES = {
     "anchors": """ordinal INTEGER PRIMARY KEY, receipt TEXT UNIQUE, request TEXT UNIQUE,
         seq INTEGER UNIQUE""",
     "exposures": "seq INTEGER PRIMARY KEY, id TEXT UNIQUE, digest TEXT UNIQUE, root TEXT UNIQUE",
+    "admissions": """study TEXT, artifact TEXT, admission TEXT, seq INTEGER,
+        PRIMARY KEY(study,artifact,admission)""",
     "refs": "digest TEXT PRIMARY KEY, length INTEGER",
     "identities": """kind TEXT, id TEXT, revision INTEGER, digest TEXT,
         PRIMARY KEY(kind,id,revision)""",
