@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import anndata as ad
+import h5py
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
@@ -33,7 +35,15 @@ from devharness.custody.trust import (
     generate_ed25519_keypair,
     sign_approval,
 )
-from evals.bounds import EvalBounds, EvalCaseResult
+from evals.bounds import (
+    EvalBounds,
+    EvalCaseResult,
+    MotorCase,
+    MotorStage,
+    StageStatus,
+    motor_assessment,
+    motor_detail,
+)
 from evals.cohorts import (
     build_calibrated_bulk_cohort,
     build_confounded_cohort,
@@ -41,6 +51,17 @@ from evals.cohorts import (
     write_calibrated_scrna_cohort_h5ad,
     write_rounded_transformed_as_counts_h5ad,
     write_transformed_as_counts_h5ad,
+)
+from evals.reference.comparison import identical
+from evals.reference.motor import (
+    LABEL,
+    MARKERS,
+    STAGES,
+    Description,
+    StageName,
+    motor_axes,
+    read_description,
+    require_stage,
 )
 
 
@@ -1024,199 +1045,100 @@ def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseR
     )
 
 
-def _extract_motor_neuron_counts(
-    path: Path,
-    *,
-    cell_type: str,
-    prefix: str,
-    stage: str,
-    gene_indices: list[int],
-) -> tuple[sp.csr_matrix, pd.DataFrame]:
-    store = ChunkedExpressionStore(path, layer="counts")
-    obs = store.obs_frame
-    mask = (obs["celltypes"].astype(str) == cell_type).to_numpy()
-    sub_blocks: list[sp.csr_matrix] = []
-    sub_obs_parts: list[pd.DataFrame] = []
-    off = 0
-    for blk in store.iter_csr_blocks(block_rows=4096):
-        m = mask[off : off + blk.shape[0]]
-        if np.any(m):
-            sliced = blk[m][:, gene_indices].tocsr()
-            sub_blocks.append(sliced)
-            part = obs.iloc[off : off + blk.shape[0]].loc[m].copy()
-            sub_obs_parts.append(part)
-        off += blk.shape[0]
-    counts = sp.vstack(sub_blocks).tocsr()
-    meta_sub = pd.concat(sub_obs_parts, axis=0)
-    obs_out = pd.DataFrame(
-        {
-            "donor_id": [f"{prefix}_{b}" for b in meta_sub["batch_id"].astype(str)],
-            "stage": [stage] * len(meta_sub),
-            "chemistry": meta_sub["10X"].astype(str).tolist(),
-            "sequencer": meta_sub["Sequencer"].astype(str).tolist(),
-            "cell_type": [cell_type] * len(meta_sub),
-        },
-        index=[f"{prefix}_{i}" for i in range(len(meta_sub))],
-    )
-    return counts, obs_out
+def _motor_blocks(
+    node: h5py.Dataset | h5py.Group,
+) -> Iterator[tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Read each stored value once, in batches of at most 1,024 entries."""
+    if isinstance(node, h5py.Dataset):
+        rows, cols = node.shape
+        height = max(1, 1024 // cols)
+        for r in range(0, rows, height):
+            for c in range(0, cols, 1024):
+                block = node[r : r + height, c : c + 1024]
+                i, j = np.indices(block.shape)
+                yield i.ravel() + r, j.ravel() + c, block.ravel()
+        return
+    csr = node.attrs["encoding-type"] == "csr_matrix"
+    ptr, idx, data = node["indptr"], node["indices"], node["data"]
+    for first in range(0, len(ptr) - 1, 1024):
+        offsets = ptr[first : first + 1025].astype(np.int64)
+        end = int(offsets[-1])
+        for start in range(int(offsets[0]), end, 1024):
+            stop = min(start + 1024, end)
+            major = first + np.searchsorted(offsets[1:], np.arange(start, stop), side="right")
+            minor = idx[start:stop]
+            rows, cols = (major, minor) if csr else (minor, major)
+            yield rows, cols, data[start:stop]
+
+
+def describe_motor(path: Path, stage: str) -> Description:
+    require_stage(stage)
+    with h5py.File(path, "r") as file:
+        labels, features = motor_axes(file)
+        selected = np.asarray(labels) == LABEL
+        if not selected.any():
+            raise ValueError("MISSING_POPULATION")
+        columns = {g: features.index(g) for g in MARKERS if g in features}
+        detected = dict.fromkeys(columns, 0)
+        for rows, cols, values in _motor_blocks(file["layers/counts"]):
+            subset = selected[rows]
+            if not np.isfinite(values[subset]).all() or np.any(values[subset] < 0):
+                raise ValueError("UNSUPPORTED_SCALE")
+            positive = subset & (values > 0)
+            for gene, col in columns.items():
+                detected[gene] += int(np.count_nonzero(positive & (cols == col)))
+        return Description(stage, int(selected.sum()), tuple(detected.items()))
+
+
+def _motor_stage(path: Path, stage: StageName) -> MotorStage:
+    def withheld(status: StageStatus) -> MotorStage:
+        return MotorStage(stage=stage, status=status, cells=None, detected=())
+
+    if not path.exists():
+        return withheld("MISSING")
+    try:
+        expected = read_description(path, stage)
+    except (KeyError, ValueError, OSError):
+        return withheld("INVALID")
+    if (
+        type(expected) is not Description
+        or not identical(stage, expected.stage)
+        or type(expected.cells) is not int
+        or not 0 < expected.cells < 2**53
+        or type(expected.detected) is not tuple
+    ):
+        return withheld("INVALID")
+    if not expected.detected:
+        return withheld("NO_MARKERS")
+    try:
+        verified = MotorStage(
+            stage=stage, status="VERIFIED", cells=expected.cells, detected=expected.detected
+        )
+    except ValueError:
+        return withheld("INVALID")
+    try:
+        observed = describe_motor(path, stage)
+    except (KeyError, ValueError, OSError):
+        return withheld("MISMATCH")
+    return verified if identical(expected, observed) else withheld("MISMATCH")
 
 
 def grade_real_public_scrna_e09_e10(
     inputs_dir: Path, workdir: Path, bounds: EvalBounds | None = None
-) -> EvalCaseResult:
-    """Grade real public E9.5 vs E10.5 scRNA motor neurons via run_scrna_pseudobulk_dreamlet."""
-    active_bounds = bounds or EvalBounds()
-    e09_path = inputs_dir / "e09_integrated.h5ad"
-    e10_path = inputs_dir / "e10_integrated.h5ad"
-    insp9 = inspect_expression_artifact(e09_path)
-    insp10 = inspect_expression_artifact(e10_path)
-    if (
-        not insp9.count_1_verified
-        or not insp10.count_1_verified
-        or insp9.selected_layer != "counts"
-        or insp10.selected_layer != "counts"
-    ):
-        return EvalCaseResult(
-            case_id="real_public_scrna_e09_e10",
-            category="real_scrna_seq",
-            passed=False,
-            detail=(
-                f"COUNT-1 failed: e09=({insp9.selected_layer},{insp9.count_1_verified}), "
-                f"e10=({insp10.selected_layer},{insp10.count_1_verified})"
-            ),
-        )
-
-    s9 = ChunkedExpressionStore(e09_path, layer="counts")
-    s10 = ChunkedExpressionStore(e10_path, layer="counts")
-    pos9 = {g: i for i, g in enumerate(s9.var_names)}
-    pos10 = {g: i for i, g in enumerate(s10.var_names)}
-    common = sorted(set(pos9) & set(pos10))
-    idx9_all = [pos9[g] for g in common]
-    idx10_all = [pos10[g] for g in common]
-
-    # Pre-scan top 500 common expressed genes + biological maturation markers.
-    mn_label = "Neuroblast: Motor neuron"
-    markers = ("Nr2f2", "Gap43", "Stmn2", "Ina")
-    sums = np.zeros(len(common), dtype=np.float64)
-    for st, idxs in ((s9, idx9_all), (s10, idx10_all)):
-        m_all = (st.obs_frame["celltypes"].astype(str) == mn_label).to_numpy()
-        off = 0
-        for blk in st.iter_csr_blocks(block_rows=4096):
-            m = m_all[off : off + blk.shape[0]]
-            if np.any(m):
-                sums += np.asarray(blk[m][:, idxs].sum(axis=0)).ravel()
-            off += blk.shape[0]
-    top_pos = np.argsort(sums)[::-1][:500]
-    top_genes = list(
-        dict.fromkeys(
-            [common[int(i)] for i in top_pos] + [m for m in markers if m in pos9 and m in pos10]
-        )
-    )
-    c9, o9 = _extract_motor_neuron_counts(
-        e09_path,
-        cell_type=mn_label,
-        prefix="e09",
-        stage="E9.5",
-        gene_indices=[pos9[g] for g in top_genes],
-    )
-    c10, o10 = _extract_motor_neuron_counts(
-        e10_path,
-        cell_type=mn_label,
-        prefix="e10",
-        stage="E10.5",
-        gene_indices=[pos10[g] for g in top_genes],
-    )
-
-    merged_counts = sp.vstack([c9, c10]).tocsr()
-    merged_obs = pd.concat([o9, o10], axis=0)
-    workdir.mkdir(parents=True, exist_ok=True)
-    compact_h5ad = workdir / "e09_e10_motor_neuron.h5ad"
-    ad.AnnData(
-        X=merged_counts.astype(np.int32),
-        obs=merged_obs,
-        var=pd.DataFrame(index=top_genes),
-        layers={"counts": merged_counts.astype(np.int32)},
-    ).write_h5ad(compact_h5ad)
-
-    res = run_scrna_pseudobulk_dreamlet(
-        compact_h5ad,
-        condition_column="stage",
-        numerator="E10.5",
-        denominator="E9.5",
-        unit_column="donor_id",
-        cell_type_column="cell_type",
-        target_cell_type=mn_label,
-        covariates=("chemistry", "sequencer"),
-        layer="counts",
-        min_cells_per_donor=30,
-        compute_lodo=False,
-    )
-    _ = canonical_json_bytes(res)
-    _validate_de_rows_integrity(res["rows"])
-    rmap = {str(r["feature_id"]): r for r in res["rows"]}
-    markers_ok = all(
-        m in rmap
-        and rmap[m]["status"] == "estimated"
-        and float(rmap[m]["effect"]) > 0.0
-        and float(rmap[m]["q_value"]) <= 0.05
-        for m in markers
-    )
-    formula_str = str(res.get("formula", ""))
-    formula_ok = "C(chemistry)" in formula_str and "C(sequencer)" in formula_str
-
-    null_h5ad = workdir / "e09_within_stage_null.h5ad"
-    o9_null = o9.copy()
-    o9_null["null_arm"] = [
-        "N0" if did in ("e09_ds1", "e09_ds2", "e09_ds6") else "N1" for did in o9_null["donor_id"]
-    ]
-    ad.AnnData(
-        X=c9.astype(np.int32),
-        obs=o9_null,
-        var=pd.DataFrame(index=top_genes),
-        layers={"counts": c9.astype(np.int32)},
-    ).write_h5ad(null_h5ad)
-    null_res = run_scrna_pseudobulk_dreamlet(
-        null_h5ad,
-        condition_column="null_arm",
-        numerator="N1",
-        denominator="N0",
-        unit_column="donor_id",
-        cell_type_column="cell_type",
-        target_cell_type=mn_label,
-        covariates=("chemistry",),
-        layer="counts",
-        min_cells_per_donor=30,
-        compute_lodo=False,
-    )
-    _ = canonical_json_bytes(null_res)
-    if any(r["status"] == "estimated" for r in null_res["rows"]):
-        _validate_de_rows_integrity(null_res["rows"])
-    null_p = [
-        float(r["p_value"])
-        for r in null_res["rows"]
-        if r["status"] == "estimated" and r["p_value"] is not None
-    ]
-    within_e95_null_fpr = float(np.mean([p <= 0.05 for p in null_p])) if null_p else 1.0
-
-    n_est = sum(1 for r in res["rows"] if r["status"] == "estimated")
-    n_sig = sum(1 for r in res["rows"] if r["q_value"] is not None and float(r["q_value"]) <= 0.05)
-    ok = (
-        (n_est >= 450)
-        and (n_sig >= 10)
-        and (len(null_p) >= 100)
-        and formula_ok
-        and markers_ok
-        and (within_e95_null_fpr <= active_bounds.max_null_fpr)
-        and (res["cells_count_as_independent_donors"] is False)
-        and (res["clinical_release_allowed"] is False)
-    )
-    return EvalCaseResult(
+) -> MotorCase:
+    """Retain independently verified individual stages even when the pair is unavailable."""
+    first, second = (_motor_stage(inputs_dir / name, stage) for stage, name in STAGES)
+    stages = (first, second)
+    states = (first.status, second.status)
+    status = motor_assessment(states)
+    return MotorCase(
         case_id="real_public_scrna_e09_e10",
         category="real_scrna_seq",
-        passed=ok,
-        detail=(
-            f"donors={res['donor_count']}, n_cells={res['n_cells_observed']}, "
-            f"est={n_est}, sig_q05={n_sig}, null_est={len(null_p)}, markers_ok={markers_ok}, "
-            f"within_e95_null_fpr={within_e95_null_fpr:.3f}, formula={formula_str}"
-        ),
+        action="ABSTAIN",
+        reason="UNIT_UNVERIFIED",
+        stages=stages,
+        stage_status=states,
+        passed=status == "PASS",
+        assessment=status,
+        detail=motor_detail(stages, status),
     )
