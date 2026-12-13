@@ -114,7 +114,7 @@ def bind(db: DB, b: Fields, epoch: int, now: str) -> None:
 # Canonical JSON alone does not establish a valid journal operation.
 # All live controls and their replay pass through the same closed shapes.
 SHAPES = {
-    "hold": {"key": "D", "expiry": "T"},
+    "hold": {"key": "D", "expiry": "T", "attempt_id": "I?", "retain_until": "T"},
     "takeover": {"epoch": "Positive"},
     "advance": {"entity": "I", "revision": "U"},
     "fence": {
@@ -151,7 +151,7 @@ def validate_entry(codec: Codec, entry: Fields) -> None:
     require(type(data) is dict and data.keys() == shape.keys())
     for field, kind in shape.items():
         value = data[field]
-        if kind == "D?" and value is None:
+        if kind.endswith("?") and value is None:
             continue
         if kind in ("Task", "Attempt", "Lease", "DependencyVersions"):
             # Decode the complete snapshot with the original envelope context,
@@ -171,11 +171,24 @@ def validate_entry(codec: Codec, entry: Fields) -> None:
         require(data["epoch" if op == "takeover" else "revision"] < SAFE)
 
 
+def retention_expiry(db: DB, retain_until: str, attempt_id: str | None) -> str:
+    """Derive the floor from the original binding, including after takeover."""
+    requested = timestamp(retain_until)
+    if attempt_id is None:
+        return requested
+    attempt = one(db, "SELECT original FROM attempts WHERE id=?", attempt_id)
+    return max(requested, timestamp(json.loads(attempt[0])["lease_expires_at"]))
+
+
 def control(db: DB, entry: Fields, pos: int, codec: Codec) -> None:
     validate_entry(codec, entry)
     op, data = entry["action"], entry["data"]
     epoch = one(db, "SELECT epoch FROM coordinator")[0]
     if op == "hold":
+        require(
+            data["expiry"] == retention_expiry(db, data["retain_until"], data["attempt_id"]),
+            "STALE_LEASE",
+        )
         db.execute(
             """INSERT INTO holds VALUES(?,?) ON CONFLICT(digest)
                            DO UPDATE SET expiry=max(expiry,excluded.expiry)""",

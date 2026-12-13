@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -96,18 +95,18 @@ class Store:
         """A hold may only extend retention. No lease token is ever staged."""
         with self.objects.pin():
             digest_key(key)
-            expiry = timestamp(retain_until)
             with self._db.write("hold") as db:
                 if attempt_id is not None:
                     self.codec.validate("I", attempt_id)
-                    attempt = one(db, "SELECT original FROM attempts WHERE id=?", attempt_id)
-                    expiry = max(expiry, json.loads(attempt[0])["lease_expires_at"])
+                expiry = reduce.retention_expiry(db, retain_until, attempt_id)
                 old = db.execute("SELECT expiry FROM holds WHERE digest=?", (key,)).fetchone()
                 if not old or old[0] < expiry:
                     entry = dict(
                         actor=self.codec.context.privacy_domain_id,
                         action="hold",
-                        data=dict(key=key, expiry=expiry),
+                        data=dict(
+                            key=key, expiry=expiry, attempt_id=attempt_id, retain_until=retain_until
+                        ),
                         time=self._now(),
                     )
                     reduce.control(
