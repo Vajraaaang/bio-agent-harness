@@ -10,7 +10,7 @@ from typing import Any
 
 from devharness.custody.v3.ledger import Prefix
 from devharness.custody.v3.store import Store
-from devharness.runtime.backends.tes import Batch, MockProvider, Permit, TransferPolicy
+from devharness.runtime.backends.tes import Batch, MockProvider, Permit, TransferPolicy, identity
 from devharness.runtime.eligibility.service import Coordinator
 from devharness.runtime.recovery.restart import recover
 from devharness.runtime.resources.budget import Host
@@ -48,8 +48,8 @@ class Single(Scenario):
         if kind_name == "Environment":
             fields["lock"] = self.add(
                 "ObjectReference",
-                content_sha256=self.raw_reference(b"devharness.tes.mock/1"),
-                byte_length=len(b"devharness.tes.mock/1"),
+                content_sha256=self.raw_reference(identity()),
+                byte_length=32,
                 media_type="application/vnd.devharness.offline-launch.v1",
             )
         if kind_name == "ResourceProfile":

@@ -2,7 +2,9 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from hashlib import sha256
+from hashlib import file_digest, sha256
+from pathlib import Path
+from sys import version
 from typing import Annotated
 
 from pydantic import Field
@@ -18,6 +20,20 @@ from devharness.runtime.workflows.template import Plan, Template, check_port, co
 PROVIDER = "memory-fixture"
 PROTOCOL = "devharness.tes.mock/1"
 type Wire = Annotated[str, Field(min_length=1, max_length=4096)]
+
+
+def identity() -> bytes:
+    """Lock the installed mock, verifier, profile and fixture implementation, outside the writer."""
+    root = Path(__file__).resolve().parents[2]
+    names = [
+        "backends/tes/" + name + ".py"
+        for name in ("__init__", "batch", "journal", "mock", "policy", "verification")
+    ] + ["publication/fixture.py", "resources/budget.py", "scheduling/service.py"]
+    files: dict[str, str] = {}
+    for name in names:
+        with (root / name).open("rb") as stream:
+            files[name] = file_digest(stream, "sha256").hexdigest()
+    return sha256(canonical([PROTOCOL, version, files])).digest()
 
 
 def decode(codec: Codec, wire: str, name: str) -> Record:
@@ -146,10 +162,13 @@ def validate(store: Store, policy: TransferPolicy) -> Scope:
         and rows[step["operation"]].payload["name"] == "inspect"
         and obj["media_type"] == "application/octet-stream"
         and obj["tree_manifest"] is None
+        and rows[obj["format_schema"]].payload["kind"] == "binary"
+        and rows[obj["format_schema"]].payload["name"] == "fixture-byte"
+        and rows[obj["format_schema"]].payload["version"] == "1"
         and rows[step["output_contracts"][0]].payload["schema"] == obj["format_schema"]
         and lock["media_type"] == LOCK_TYPE
-        and lock["byte_length"] == len(PROTOCOL)
-        and lock["content_sha256"] == sha256(PROTOCOL.encode()).hexdigest(),
+        and lock["byte_length"] == 32
+        and lock["content_sha256"] == sha256(identity()).hexdigest(),
         "SCOPE_UNSUPPORTED",
     )
     permit = policy.permit
