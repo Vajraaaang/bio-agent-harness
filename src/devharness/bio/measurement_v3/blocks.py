@@ -10,12 +10,13 @@ import h5py
 import numpy as np
 import pyarrow.parquet as pq
 
-from devharness.custody.v3.codec import parse, require
+from devharness.custody.v3.codec import Refusal, parse, require
 
+from .errors import decoding
+from .logical import UNS_MARKERS, ZARR_TYPES, Declarations, label, numeric
 from .model import Matrix
 
 LIMIT = 65536
-SCALE_KEYS = {"representation", "transformation", "scale", "declared_scale"}
 type Array = np.ndarray[Any, Any]
 
 
@@ -30,9 +31,15 @@ class Block:
     transformed: bool = False
     aliased: bool = False
 
-
-def numeric(dtype: np.dtype[Any]) -> None:
-    require(dtype.kind in "iuf" and dtype.itemsize <= 8, "INVALID_SCHEMA")
+    def require_counts(self) -> None:
+        """Validate before filtering zeroes or converting individual scalars."""
+        numeric(self.values.dtype, integer=True)
+        require(
+            not self.transformed and not self.aliased and np.all(self.values >= 0), "COUNT_ANCESTRY"
+        )
+        for component in (self.indices, self.pointers):
+            if component is not None:
+                numeric(component.dtype, integer=True)
 
 
 def sparse(
@@ -52,10 +59,10 @@ def sparse(
         data.ndim == indices.ndim == pointers.ndim == 1
         and data.shape == indices.shape
         and pointers.shape == (major + 1,)
-        and indices.dtype.kind in "iu"
-        and pointers.dtype.kind in "iu"
     )
     numeric(data.dtype)
+    numeric(indices.dtype, integer=True)
+    numeric(pointers.dtype, integer=True)
     total = data.shape[0]
     require(int(pointers[0]) == 0 and int(pointers[major]) == total, "KEY_MISMATCH")
     while start < stop:
@@ -108,7 +115,11 @@ def backed(group: Any, key: str, *, text: bool = False) -> Any:
         if text:
             require(h5py.check_string_dtype(item.dtype) is not None, "KEY_MISMATCH")
         else:
+            # ENUM and BITFIELD can present as unsigned integers in h5py.
+            source = item.id.get_type()
+            require(source.get_class() in (h5py.h5t.INTEGER, h5py.h5t.FLOAT))
             numeric(item.dtype)
+            require(source == h5py.h5t.py_create(item.dtype))
         props = item.id.get_create_plist()
         require(
             all(props.get_filter(i)[0] in {1, 2, 3, 32000} for i in range(props.get_nfilters())),
@@ -123,26 +134,6 @@ def backed(group: Any, key: str, *, text: bool = False) -> Any:
         else:
             require(item.id.get_storage_size() == item.size * item.dtype.itemsize, "INPUT_MISMATCH")
     return item
-
-
-def metadata_text(value: object) -> str:
-    if isinstance(value, bytes):
-        value = value.decode("utf-8", errors="replace")
-    return value.strip().casefold() if isinstance(value, str) else ""
-
-
-def transformed_metadata(attrs: Any) -> bool:
-    """A conflicting declaration at any applicable scope vetoes raw scale."""
-    if attrs is None:
-        return False
-    for key in attrs:
-        label = metadata_text(key)
-        if label == "log1p":
-            return True
-        if label in SCALE_KEYS:
-            if metadata_text(attrs[key]) not in {"raw", "counts", "raw_integer_counts"}:
-                return True
-    return False
 
 
 def window(n: int, start: int, end: int | None) -> int:
@@ -168,43 +159,62 @@ def shared(item: Any) -> bool:
     return bool(h5py.h5o.get_info(item.id).rc != 1)
 
 
+def hdf_taint(
+    declarations: Declarations,
+    root: Any,
+    container: Any,
+    item: Any,
+    encoding: str,
+    dtype: np.dtype[Any],
+) -> bool:
+    taint = declarations.metadata(root.attrs, dtype, "anndata")
+    if container is not root:
+        taint |= declarations.metadata(container.attrs, dtype, "dict")
+    elif "uns" in root:
+        uns = backed(root, "uns")
+        require(isinstance(uns, h5py.Group))
+        taint |= declarations.metadata(uns.attrs, dtype, "dict")
+        taint |= any(label(key) in UNS_MARKERS for key in uns)
+    return taint | declarations.metadata(item.attrs, dtype, encoding)
+
+
 def hdf(
-    file: BinaryIO, spec: Matrix, shape: tuple[int, int], start: int, end: int | None
+    file: BinaryIO,
+    spec: Matrix,
+    shape: tuple[int, int],
+    declarations: Declarations,
+    start: int,
+    end: int | None,
 ) -> Iterator[Block]:
     with h5py.File(file, "r", rdcc_nbytes=2**20) as root:
-        aliased = False
-        taint = transformed_metadata(root.attrs)
         if end is None:
             embedded(root, "obs", spec.observations)
             embedded(root, "var", spec.features)
-        if spec.layer == "X":
-            if "uns" in root:
-                uns = backed(root, "uns")
-                require(isinstance(uns, h5py.Group))
-                taint |= transformed_metadata(uns.attrs) or any(
-                    key in uns for key in (*SCALE_KEYS, "log1p")
-                )
-            item = backed(root, "X")
-        else:
-            layers = backed(root, "layers")
-            aliased = shared(layers)
-            taint |= transformed_metadata(layers.attrs)
-            item = backed(layers, spec.layer)
-        aliased |= shared(item)
-        taint |= transformed_metadata(item.attrs)
+        container = root if spec.layer == "X" else backed(root, "layers")
+        item = backed(container, spec.layer)
+        aliased = shared(item) or (container is not root and shared(container))
         if isinstance(item, h5py.Dataset):
+            taint = hdf_taint(declarations, root, container, item, "array", item.dtype)
             require(item.shape == shape and shape[1] <= LIMIT, "KEY_MISMATCH")
             stop = window(shape[0], start, end)
             for lo in range(start, stop, LIMIT // shape[1]):
                 hi = min(stop, lo + LIMIT // shape[1])
                 yield Block(lo, hi, item[lo:hi, :], transformed=taint, aliased=aliased)
             return
+        require(isinstance(item, h5py.Group))
         enc = item.attrs.get("encoding-type")
-        require(enc in ("csr_matrix", "csc_matrix") and tuple(item.attrs.get("shape", ())) == shape)
+        require(isinstance(enc, str) and enc in ("csr_matrix", "csc_matrix"))
+        require(
+            "shape" in item.attrs
+            and item.attrs.get_id("shape").get_type().get_class() == h5py.h5t.INTEGER
+        )
+        require(item.attrs.get_id("shape").shape == (2,) and tuple(item.attrs["shape"]) == shape)
         col = enc == "csc_matrix"
         arrays = [backed(item, k) for k in ("data", "indices", "indptr")]
         require(all(isinstance(a, h5py.Dataset) for a in arrays))
-        taint |= any(transformed_metadata(a.attrs) for a in arrays)
+        taint = hdf_taint(declarations, root, container, item, enc, arrays[0].dtype)
+        for array in arrays:
+            taint |= declarations.metadata(array.attrs, array.dtype, "array")
         yield from sparse(
             arrays[0],
             arrays[1],
@@ -214,8 +224,15 @@ def hdf(
             taint,
             start,
             window(shape[int(col)], start, end),
-            aliased=aliased or shared(arrays[0]),
+            aliased=aliased or any(shared(array) for array in arrays),
         )
+
+
+def member(z: ZipFile, name: str) -> bytes:
+    try:
+        return z.read(name)
+    except KeyError as exc:
+        raise Refusal("INPUT_MISMATCH") from exc
 
 
 class Vector:
@@ -226,9 +243,15 @@ class Vector:
     def __init__(self, z: ZipFile, path: str):
         self.z = z
         self.path = path + "/"
-        meta = parse(z.read(self.path + ".zarray"))
+        meta = parse(member(z, self.path + ".zarray"))
         require(
-            meta["zarr_format"] == 2
+            isinstance(meta, dict)
+            and meta.get("zarr_format") == 2
+            and {"compressor", "filters", "order", "shape", "chunks", "dtype"} <= meta.keys()
+            and isinstance(meta["shape"], list)
+            and len(meta["shape"]) == 1
+            and isinstance(meta["chunks"], list)
+            and len(meta["chunks"]) == 1
             and meta["compressor"] is None
             and meta["filters"] is None
             and meta["order"] == "C"
@@ -239,7 +262,7 @@ class Vector:
         require(type(n) is int and n >= 0 and type(chunk) is int and 0 < chunk <= LIMIT)
         self.shape = (n,)
         self.chunk = chunk
-        require(meta["dtype"] in {f"<{k}{s}" for k in "iuf" for s in (2, 4, 8)} | {"|u1", "|i1"})
+        require(isinstance(meta["dtype"], str) and meta["dtype"] in ZARR_TYPES)
         self.dtype = np.dtype(meta["dtype"])
 
     def __getitem__(self, key: int | slice) -> Any:
@@ -249,7 +272,7 @@ class Vector:
         result = np.empty(hi - lo, dtype=self.dtype)
         while lo < hi:
             number, offset = divmod(lo, self.chunk)
-            data = self.z.read(self.path + str(number))
+            data = member(self.z, self.path + str(number))
             require(len(data) == self.chunk * self.dtype.itemsize, "INPUT_MISMATCH")
             count = min(hi - lo, self.chunk - offset)
             result[lo - key.start : lo - key.start + count] = np.frombuffer(
@@ -259,30 +282,81 @@ class Vector:
         return result
 
 
-def zarr_taint(z: ZipFile, names: set[str], path: str) -> bool:
-    # Direct and consolidated metadata can disagree. Neither can clear the other.
-    scopes = ["", "uns/" if path == "X/" else "layers/", path]
-    scopes.extend(path + k + "/" for k in ("data", "indices", "indptr"))
+def zarr_taint(
+    z: ZipFile,
+    names: set[str],
+    path: str,
+    enc: str,
+    declarations: Declarations,
+    arrays: list[Vector],
+) -> bool:
+    dtype = arrays[0].dtype
+    scopes = {
+        "": ("anndata", dtype),
+        "uns/" if path == "X/" else "layers/": ("dict", dtype),
+        path: (enc, dtype),
+    }
+    scopes.update({v.path: ("array", v.dtype) for v in arrays})
     consolidated: dict[str, Any] = {}
     if ".zmetadata" in names:
         index = parse(z.read(".zmetadata"))
-        require(index["zarr_consolidated_format"] == 1 and isinstance(index["metadata"], dict))
+        require(
+            isinstance(index, dict)
+            and index.get("zarr_consolidated_format") == 1
+            and isinstance(index.get("metadata"), dict)
+        )
         consolidated = index["metadata"]
-    markers = tuple(f"uns/{key}/" for key in (*SCALE_KEYS, "log1p"))
-    if path == "X/" and any(k.startswith(markers) for k in (*names, *consolidated)):
-        return True
-    for scope in scopes:
-        for suffix in (".zattrs", ".zarray", ".zgroup"):
-            key = scope + suffix
-            if key in names and transformed_metadata(parse(z.read(key))):
-                return True
-            if key in consolidated and transformed_metadata(consolidated[key]):
-                return True
-    return False
+        require(not any(k.startswith(("obs/", "var/")) for k in consolidated), "UNKNOWN_VERSION")
+    taint = path == "X/" and any(
+        k.startswith("uns/") and label(k.split("/", 2)[1]) in UNS_MARKERS
+        for k in (*names, *consolidated)
+    )
+    for scope, (encoding, actual) in scopes.items():
+        taint |= zarr_scope(z, names, consolidated, scope, encoding, declarations, actual)
+    return taint
+
+
+def zarr_scope(
+    z: ZipFile,
+    names: set[str],
+    consolidated: dict[str, Any],
+    scope: str,
+    encoding: str,
+    declarations: Declarations,
+    dtype: np.dtype[Any],
+) -> bool:
+    taint = False
+    for suffix in (".zarray", ".zattrs", ".zgroup"):
+        key = scope + suffix
+        if key not in names and key not in consolidated:
+            continue
+        direct = parse(z.read(key)) if key in names else None
+        if key in names:
+            require(isinstance(direct, dict))
+            taint |= declarations.metadata(direct, dtype, encoding)
+        if key in consolidated:
+            other = consolidated[key]
+            require(isinstance(other, dict))
+            taint |= declarations.metadata(other, dtype, encoding)
+            if suffix == ".zarray":
+                require(direct == other)
+            if "shape" in other:
+                require(direct is not None and direct.get("shape") == other["shape"])
+                require(
+                    isinstance(other["shape"], list) and all(type(n) is int for n in other["shape"])
+                )
+        if suffix != ".zattrs":
+            require((suffix == ".zarray") == (encoding == "array"))
+    return taint
 
 
 def zipped(
-    file: BinaryIO, spec: Matrix, shape: tuple[int, int], start: int, end: int | None
+    file: BinaryIO,
+    spec: Matrix,
+    shape: tuple[int, int],
+    declarations: Declarations,
+    start: int,
+    end: int | None,
 ) -> Iterator[Block]:
     with ZipFile(file) as z:
         names = set(z.namelist())
@@ -290,15 +364,20 @@ def zipped(
         require(
             len(names) == len(z.filelist)
             and len(names) <= 65536
-            and all(i.compress_type == ZIP_STORED and i.file_size <= LIMIT * 8 for i in z.filelist)
+            and all(
+                not i.flag_bits & 1 and i.compress_type == ZIP_STORED and i.file_size <= LIMIT * 8
+                for i in z.filelist
+            )
         )
         path = "X/" if spec.layer == "X" else "layers/" + spec.layer + "/"
-        taint = zarr_taint(z, names, path)
-        attrs = parse(z.read(path + ".zattrs"))
-        enc = attrs["encoding-type"]
+        attrs = parse(member(z, path + ".zattrs"))
+        require(isinstance(attrs, dict) and isinstance(attrs.get("shape"), list))
+        enc = attrs.get("encoding-type")
         require(enc in ("csr_matrix", "csc_matrix") and tuple(attrs["shape"]) == shape)
+        require(all(type(n) is int for n in attrs["shape"]))
         col = enc == "csc_matrix"
         arrays = [Vector(z, path + k) for k in ("data", "indices", "indptr")]
+        taint = zarr_taint(z, names, path, enc, declarations, arrays)
         yield from sparse(
             arrays[0],
             arrays[1],
@@ -311,15 +390,13 @@ def zipped(
         )
 
 
-def parquet_taint(pf: Any) -> bool:
-    schema = pf.schema_arrow
-    if transformed_metadata(pf.metadata.metadata) or transformed_metadata(schema.metadata):
-        return True
-    return any(transformed_metadata(field.metadata) for field in schema)
-
-
 def table(
-    file: BinaryIO, spec: Matrix, shape: tuple[int, int], start: int, stop: int
+    file: BinaryIO,
+    spec: Matrix,
+    shape: tuple[int, int],
+    declarations: Declarations,
+    start: int,
+    stop: int,
 ) -> Iterator[Block]:
     rows, width = shape
     require(width <= LIMIT, "RESOURCE_LIMIT")
@@ -332,7 +409,8 @@ def table(
             and pf.metadata.num_columns == width,
             "KEY_MISMATCH",
         )
-        taint = parquet_taint(pf)
+        schema = pf.schema_arrow
+        taint = declarations.parquet_taint(pf)
         offset = 0
         for j in range(pf.num_row_groups):
             rg = pf.metadata.row_group(j)
@@ -342,16 +420,20 @@ def table(
                 offset += rg.num_rows
                 continue
             require(rg.total_byte_size <= 8 * 2**20, "RESOURCE_LIMIT")
-            conflict = taint or any(
-                transformed_metadata(rg.column(i).metadata) for i in range(width)
-            )
+            conflict = taint
+            for i in range(width):
+                conflict |= declarations.arrow_metadata(
+                    rg.column(i).metadata, schema, np.dtype(schema.field(i).type.to_pandas_dtype())
+                )
             for batch in pf.iter_batches(
                 step, row_groups=[j], columns=list(spec.features), use_threads=False
             ):
+                require(batch.schema.equals(schema, check_metadata=False))
                 require(all(not c.null_count for c in batch.columns))
                 arr = [c.to_numpy() for c in batch.columns]
-                numeric(arr[0].dtype)
-                require(all(a.dtype == arr[0].dtype for a in arr))
+                for values in arr:
+                    numeric(values.dtype)
+                    require(values.dtype == arr[0].dtype)
                 lo, hi = max(start, offset), min(stop, offset + batch.num_rows)
                 if hi > lo:
                     yield Block(
@@ -365,6 +447,7 @@ def table(
                     return
         require(offset >= stop)
         return
+    require(spec.format in ("u64", "f64"))
     require(spec.size == 8 + rows * width * 8 and file.read(8) == rows.to_bytes(8, "little"))
     file.seek(8 + start * width * 8)
     for lo in range(start, stop, step):
@@ -376,7 +459,10 @@ def table(
         )
 
 
-def blocks(file: BinaryIO, spec: Matrix, start: int = 0, end: int | None = None) -> Iterator[Block]:
+def blocks(
+    file: BinaryIO, spec: Matrix, start: int = 0, end: int | None = None, *, lengths: bool = False
+) -> Iterator[Block]:
+    declarations = Declarations(lengths)
     shape = (len(spec.observations), len(spec.features))
     require(
         min(shape) > 0
@@ -387,9 +473,10 @@ def blocks(file: BinaryIO, spec: Matrix, start: int = 0, end: int | None = None)
     )
     file.seek(0)
     if spec.format == "h5ad":
-        yield from hdf(file, spec, shape, start, end)
+        source = hdf(file, spec, shape, declarations, start, end)
     elif spec.format == "zarr2-zip":
-        yield from zipped(file, spec, shape, start, end)
+        source = zipped(file, spec, shape, declarations, start, end)
     else:
         require(spec.layer == "X", "INPUT_MISMATCH")
-        yield from table(file, spec, shape, start, window(shape[0], start, end))
+        source = table(file, spec, shape, declarations, start, window(shape[0], start, end))
+    yield from decoding(spec.format, source)
