@@ -2,9 +2,9 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
-from devharness.runtime.backends.tes import MockProvider
 
 from devharness.custody.v3.codec import Refusal
+from devharness.runtime.backends.tes import MockProvider
 
 from ..contracts.make_vectors import uid
 from ..contracts.schema import STAMP
