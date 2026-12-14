@@ -32,7 +32,7 @@ from devharness.runtime.workflows.template import (
 )
 
 from .journal import Event, Journal, Trace
-from .mock import MockProvider, Order, Report, Work, acknowledgment, output_records, report
+from .mock import MockProvider, Order, Report, Work, acknowledgment, output_records, responses
 from .policy import Permit, Scope, TransferPolicy, decode, principal, validate
 from .verification import reproduce, request
 
@@ -358,6 +358,7 @@ class Batch:
         if not jobs or (lookup and self.provider.delay_lookup):
             self._interrupt(order)
             return trace, acknowledgment(self.codec, trace.intent, None).record(self.codec)
+        replies: tuple[Report, ...] = ()
         try:
             require(len(jobs) == 1, "INTENT_CONFLICT")
             work = jobs[0]
@@ -366,9 +367,9 @@ class Batch:
             )
             now = self.service.now()
             work.update(now, verb, self.provider)
-            row = report(self.provider, self.codec, order, work)
-            replies = (row, row) if self.provider.duplicate_response else (row,)
+            replies = responses(self.provider, self.codec, order, work)
             require(len(set(replies)) == 1, "INTENT_CONFLICT")
+            row = replies[0]
             result = row.record(self.codec)
             if trace.latest != row:
                 book.append(
@@ -388,6 +389,8 @@ class Batch:
                         action="dispute",
                         intent=trace.intent,
                         reason=str(exc),
+                        rejected=replies,
+                        candidates=tuple(j.identity for j in jobs[:2]),
                         at=self.service.now(),
                         request=key,
                     ),

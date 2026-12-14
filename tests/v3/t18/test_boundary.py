@@ -118,7 +118,14 @@ def test_budget_survives_retry_and_restart(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "fault",
-    ["duplicate_job", "duplicate_invoice", "invoice_delta", "currency", "wrong_environment"],
+    [
+        "duplicate_job",
+        "conflicting_response",
+        "duplicate_invoice",
+        "invoice_delta",
+        "currency",
+        "wrong_environment",
+    ],
 )
 def test_dispute_cannot_be_erased(tmp_path: Path, fault: str) -> None:
     mock = MockProvider()
@@ -244,6 +251,10 @@ def test_t00_evidence_closure_and_actual_cost(tmp_path: Path) -> None:
     ]
     assert all(row["clinical_release_allowed"] is False for row in entries)
     final = entries[-2]["reply"]
+    reservation = json.loads(entries[-1]["final"])
+    validate_envelope(reservation)
+    assert reservation["payload"]["actual"] == json.loads(final["response"])["payload"]["usage"]
+    assert reservation["payload"]["cleanup"] == "confirmed"
     actual = json.loads(final["usage"])
     for wire in [actual, json.loads(final["response"]), *map(json.loads, final["manifest"])]:
         validate_envelope(wire)

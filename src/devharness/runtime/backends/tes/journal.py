@@ -29,6 +29,8 @@ class Event(Message):
     reply: Report | None = None
     local: Usage | None = None
     reason: str | None = None
+    rejected: tuple[Report, ...] = ()
+    candidates: tuple[str, ...] = ()
     request: Digest | None = None
     proof: Digest | None = None
     final: Wire | None = None
@@ -93,6 +95,7 @@ class Trace:
             (event.order is not None) == (action == "reserve")
             and (event.reply is not None) == (action in ("ack", "observe"))
             and (event.reason is not None) == (action == "dispute")
+            and (action == "dispute" or not (event.candidates or event.rejected))
             and (event.local is not None) == (action == "stage"),
             "UNKNOWN_HISTORY",
         )

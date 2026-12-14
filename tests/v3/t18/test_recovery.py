@@ -215,3 +215,52 @@ def test_a17_controlled_duration(tmp_path: Path) -> None:
     lab.finish(t, identity)
     assert lab.batch.balance() == (121, 0)
     assert lab.service.status(t.task).output == sha256(b"\x01").hexdigest()
+
+
+def test_accepted_before_ack_commit_recovers_by_intent(tmp_path: Path) -> None:
+    mock = MockProvider(duration=7)
+
+    def lose_reply(point: str) -> None:
+        if point == "before_domain_commit" and mock.submissions:
+            raise Interrupted
+
+    lab = Rig(tmp_path, mock, hook=lose_reply)
+    t = lab.lease()
+    with pytest.raises(Interrupted):
+        lab.batch.submit(t, uid(501))
+    reopened = Rig(tmp_path, mock, retained=lab.store.prefix(), takeover=True)
+    intent = reopened.batch.intent(t.attempt)
+    assert intent.payload["idempotency_key"] == uid(501)
+    identity = reopened.batch.reconcile(intent.digest).payload["provider_task_id"]
+    reopened.batch.cancel(identity)
+    reopened.batch.verify_cleanup(identity)
+    assert reopened.batch.balance() == (1, 0)
+    assert mock.submissions == mock.transfers == 1
+
+
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_restart_during_cleanup_and_hold_release(tmp_path: Path, cut: int) -> None:
+    mock = MockProvider()
+    active = False
+    count = 0
+
+    def stop(point: str) -> None:
+        nonlocal count
+        if active and point == "after_domain_commit":
+            count += 1
+            if count == cut:
+                raise Interrupted
+
+    lab = Rig(tmp_path, mock, hook=stop)
+    t = lab.lease()
+    identity = lab.batch.submit(t, uid(501)).payload["provider_task_id"]
+    lab.batch.retrieve_outputs(identity, t)
+    active = True
+    with pytest.raises(Interrupted):
+        lab.batch.verify_cleanup(identity)
+    active = False
+    resumed = Rig(tmp_path, mock, retained=lab.store.prefix(), takeover=True)
+    resumed.batch.verify_cleanup(identity)
+    assert resumed.batch.balance() == (1, 0) and not Reservations(resumed.store).active()
+    assert resumed.service.status(t.task).state == "NEEDS_RECONCILIATION"
+    assert not resumed.store.winner(t.task, 1) and mock.submissions == 1

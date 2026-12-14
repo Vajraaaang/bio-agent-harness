@@ -161,6 +161,7 @@ class MockProvider:
     delay_cleanup: bool = False
     delay_bill: bool = False
     duplicate_response: bool = False
+    conflicting_response: bool = False
     duplicate_job: bool = False
     duplicate_invoice: bool = False
     invoice_delta: int = 0
@@ -288,3 +289,16 @@ def report(mock: MockProvider, codec: Codec, order: Order, work: Work) -> Report
         invoices=bills,
         manifest=tuple(r.raw.decode() for r in work.manifest) if success else (),
     )
+
+
+def responses(mock: MockProvider, codec: Codec, order: Order, work: Work) -> tuple[Report, ...]:
+    """Simulate duplicate delivery separately from multiple physical tasks or invoice lines."""
+    first = report(mock, codec, order, work)
+    if mock.conflicting_response:
+        altered = first.record(codec).payload | dict(provider_task_id=new_id())
+        return first, first.model_copy(
+            update={"response": codec.make("ProviderResponse", altered).raw.decode()}
+        )
+    if mock.duplicate_response:
+        return first, Report.model_validate_json(first.model_dump_json())
+    return (first,)
