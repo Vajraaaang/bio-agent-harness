@@ -53,15 +53,15 @@ class Case:
         )
 
 
-def approved(host: Host, nodes: tuple[Node, ...], pins: Pins) -> Plan:
+def approved(host: Host, nodes: tuple[Node, ...], pins: Pins, units: int = 8) -> Plan:
     base = host.approve(*nodes)
     plan = base.model_copy(update=dict(environment=pins.environment))
     assert host.binding
     roots = tuple(n.matrix.content for n in nodes if n.operation == "root")
     cohort = Cohort(
         PART,
-        tuple(uid(1000 + i) for i in range(8)),
-        tuple(uid(2000 + i) for i in range(8)),
+        tuple(uid(1000 + i) for i in range(units)),
+        tuple(uid(2000 + i) for i in range(units)),
         roots,
         "known",
     )
@@ -71,8 +71,10 @@ def approved(host: Host, nodes: tuple[Node, ...], pins: Pins) -> Plan:
     return plan
 
 
-def admitted(host: Host, nodes: tuple[Node, ...], pins: Pins) -> tuple[Admission, FixtureWorker]:
-    plan = approved(host, nodes, pins)
+def admitted(
+    host: Host, nodes: tuple[Node, ...], pins: Pins, units: int = 8
+) -> tuple[Admission, FixtureWorker]:
+    plan = approved(host, nodes, pins, units)
     proof = host.api.admit(plan.encode(), END)
     assert proof.refusal is None and proof.authority
     rev, receipt = next(host.api.history())
