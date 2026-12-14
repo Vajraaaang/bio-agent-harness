@@ -109,7 +109,8 @@ class Runtime:
 
     def monitor(self, ticket: Ticket, meter: Meter) -> Callable[[], None]:
         next_check = 0.0
-        heartbeat = meter.start + 20
+        period = 20.0
+        heartbeat = meter.start + period
 
         def check() -> None:
             nonlocal next_check, heartbeat
@@ -121,8 +122,11 @@ class Runtime:
             if now >= heartbeat:
                 self.service.heartbeat(ticket)
                 meter.heartbeats += 1
-                heartbeat = now + 20
-            next_check = now + 0.25
+                # Advance to the first future tick of the original cadence, even
+                # when a pause spans several intervals or the renewal itself.
+                missed = (time.monotonic() - heartbeat) // period
+                heartbeat += (missed + 1) * period
+            next_check = min(now + 0.25, heartbeat)
 
         return check
 
