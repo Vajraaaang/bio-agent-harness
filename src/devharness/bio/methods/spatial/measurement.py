@@ -41,20 +41,62 @@ def verify_object(file: BinaryIO, spec: Matrix) -> None:
     file.seek(0)
 
 
+def layout(
+    item: h5py.Dataset | h5py.Group,
+    encoding: str,
+    version: str,
+    expected: tuple[int, ...],
+) -> None:
+    """Storage determines the layout. Any explicit declaration must agree."""
+    attrs = item.attrs
+    for key, value in (("encoding-type", encoding), ("encoding-version", version)):
+        if key in attrs:
+            declared = attrs[key]
+            require(isinstance(declared, str) and declared == value, "INPUT_MISMATCH")
+    if "shape" in attrs:
+        shape = attrs["shape"]
+        require(
+            isinstance(shape, np.ndarray)
+            and shape.dtype.kind in "iu"
+            and shape.shape == (len(expected),)
+            and tuple(map(int, shape)) == expected,
+            "INPUT_MISMATCH",
+        )
+
+
+def matrix_layout(item: h5py.Dataset | h5py.Group, shape: tuple[int, int]) -> None:
+    """Verify the admitted counts and, when selected, normalized X before reading either."""
+    if isinstance(item, h5py.Dataset):
+        require(item.shape == shape, "INPUT_MISMATCH")
+        layout(item, "array", "0.2.0", shape)
+        return
+    require(
+        isinstance(item, h5py.Group) and "encoding-type" in item.attrs and "shape" in item.attrs,
+        "INPUT_MISMATCH",
+    )
+    layout(item, "csr_matrix", "0.1.0", shape)
+    for name in ("data", "indices", "indptr"):
+        child = backed(item, name)
+        require(isinstance(child, h5py.Dataset) and child.ndim == 1, "INPUT_MISMATCH")
+        layout(child, "array", "0.2.0", child.shape)
+
+
 def labels(group: h5py.Group, name: str, size: int) -> tuple[str, ...]:
     column = backed(group, name, text=True)
     require(
         isinstance(column, h5py.Dataset) and not shared(column) and column.shape == (size,),
         "KEY_MISMATCH",
     )
+    layout(column, "string-array", "0.2.0", (size,))
     values = tuple(column.asstr()[:])
     require(all(k.strip() == k and k and len(k) <= 256 for k in values), "KEY_MISMATCH")
     return values
 
 
-def declared_x(root: h5py.File, target: int) -> None:
+def declared_x(root: h5py.File, target: int, shape: tuple[int, int]) -> None:
     # One closed recipe. Refuse competing declarations, including sparse children.
     x = backed(root, "X")
+    matrix_layout(x, shape)
     allowed = {"encoding-type", "encoding-version", "shape"}
     attrs = x.attrs
     size = attrs.get("target_sum")
@@ -79,16 +121,6 @@ def declared_x(root: h5py.File, target: int) -> None:
             "UNSUPPORTED_SCALE",
         )
     if isinstance(x, h5py.Group):
-        shape = attrs.get("shape")
-        encoding = attrs.get("encoding-type")
-        require(
-            isinstance(encoding, str)
-            and encoding == "csr_matrix"
-            and isinstance(shape, np.ndarray)
-            and shape.dtype.kind in "iu"
-            and shape.shape == (2,),
-            "INPUT_MISMATCH",
-        )
         for name in ("data", "indices", "indptr"):
             item = backed(x, name)
             require(not shared(item) and set(item.attrs) <= allowed, "UNSUPPORTED_SCALE")
@@ -116,15 +148,18 @@ def coordinates(file: BinaryIO, spec: Matrix, design: Design) -> tuple[Position,
             and not shared(xy)
             and xy.shape == (size, 2)
             and xy.dtype.kind in "iu"
-            and set(xy.attrs) <= {"encoding-type", "encoding-version"},
+            and set(xy.attrs) <= {"encoding-type", "encoding-version", "shape"},
             "DESIGN_MISMATCH",
         )
+        layout(xy, "array", "0.2.0", (size, 2))
         donor, specimen, section, frame, unit = (
             labels(obs, name, size)
             for name in ("donor", "specimen", "section", "coordinate_frame", "physical_unit")
         )
+        shape = (size, len(spec.features))
+        matrix_layout(backed(backed(root, "layers"), spec.layer), shape)
         if design.layer == "X":
-            declared_x(root, design.target_sum)
+            declared_x(root, design.target_sum, shape)
         return tuple(
             Position((donor[i], specimen[i], section[i], frame[i]), unit[i], (int(x), int(y)))
             for i, (x, y) in enumerate(xy[:])

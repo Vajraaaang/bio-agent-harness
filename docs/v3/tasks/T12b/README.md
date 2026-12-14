@@ -165,3 +165,18 @@ calibration, legacy evidence, skills and other methods remain unchanged.
 These are adapter conformance checks only. D01–D09 including the full D05
 study, T19a workflow trials, independent statistical and architecture review,
 qualification, clinical use and release are outside the adapter's authority.
+
+### Independent review correction
+
+At `684a02f` a dense dataset could declare CSC layout, incompatible shape
+or a foreign version. Affected values still passed the numerical controls.
+The new test_layout controls check the actual array, every consumed matrix
+and the sparse children against explicit storage metadata. Dense numeric
+arrays and string label columns allow their matching H5AD `array` or
+`string-array` encoding version `0.2.0`. CSR groups require `csr_matrix`
+and the exact two-dimensional shape, with version `0.1.0` when present.
+Every explicit shape must be a one-dimensional integer vector matching
+the physical dataset or admitted matrix dimensions. Missing optional
+declarations remain supported. A conflict returns INPUT_MISMATCH before
+normalization. The original failed controls are retained in the first
+candidate's evidence directory. Independent re-review remains separate.
