@@ -13,7 +13,6 @@ from devharness.custody.v3.checkpoints.model import Digest, Message
 from devharness.custody.v3.codec import Codec, Record, require
 from devharness.runtime.resources.budget import Profile
 from devharness.runtime.scheduling.model import new_id
-from devharness.runtime.workflows.template import plus
 
 from .policy import PROTOCOL, PROVIDER, Permit, Wire, decode
 
@@ -37,6 +36,7 @@ class Order(Message):
     capabilities: Wire
     key: str
     identity: str
+    duration: Annotated[int, Field(ge=0, le=86400)]
 
     def records(self, codec: Codec) -> tuple[Record, Record, Record, Record]:
         grant = decode(codec, self.permit.grant, "TransferGrant")
@@ -231,33 +231,6 @@ def output_records(codec: Codec, order: Order, result: bytes) -> tuple[Record, .
         ),
     )
     return obj, edge, artifact, diagnostics, manifest
-
-
-def accept(mock: MockProvider, codec: Codec, order: Order, now: str, payload: bytes) -> Report:
-    require(
-        type(payload) is bytes
-        and len(payload) == 1
-        and sha256(payload).hexdigest() == order.content,
-        "INPUT_MISMATCH",
-    )
-    intent = order.records(codec)[2].digest
-    mock.transfers += 1
-    # No duplicate suppression. An accidental second submit really creates another job.
-    mock.submissions += 1
-    jobs = mock.jobs.setdefault(intent, [])
-    for _ in range(2 if mock.duplicate_job else 1):
-        result = bytes([(payload[0] + 1) % 256])
-        jobs.append(
-            Work(
-                new_id(),
-                now,
-                plus(now, mock.duration),
-                plus(now, order.profile.wall_seconds),
-                result,
-                output_records(codec, order, result),
-            )
-        )
-    return acknowledgment(codec, intent, None if mock.lost_ack else jobs[0].identity)
 
 
 def report(mock: MockProvider, codec: Codec, order: Order, work: Work) -> Report:

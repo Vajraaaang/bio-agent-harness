@@ -4,6 +4,7 @@ from datetime import datetime
 from hashlib import sha256
 
 from devharness.custody.v3.codec import Codec, Record, require, timestamp
+from devharness.runtime.workflows.template import plus
 
 from .mock import Order, Report
 from .policy import decode
@@ -125,7 +126,7 @@ def verify_report(
         and fields["environment"] == order.environment
         and fields["checkpoint"] is None
         and reply.start
-        and sent <= timestamp(reply.start) <= now,
+        and sent == timestamp(reply.start) <= now,
         "INTENT_MISMATCH",
     )
     if previous:
@@ -160,7 +161,14 @@ def verify_report(
         and timestamp(reply.end) <= now,
         "TERMINATION_UNVERIFIED",
     )
+    assert reply.end
+    deadline = plus(sent, min(order.duration, order.profile.wall_seconds))
+    require(
+        reply.end <= deadline if fields["status"] == "cancelled" else reply.end == deadline,
+        "CHARGE_UNVERIFIED",
+    )
     if fields["status"] == "succeeded":
+        require(order.duration < order.profile.wall_seconds, "BUDGET_EXCEEDED")
         output(codec, order, reply)
     else:
         require(not reply.manifest and fields["outputs"] is None, "INVALID_RESULT")

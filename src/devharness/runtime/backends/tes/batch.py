@@ -27,11 +27,12 @@ from devharness.runtime.workflows.template import (
     EligibilityChecks,
     Template,
     eligible,
+    plus,
     verify_grant,
 )
 
 from .journal import Event, Journal, Trace
-from .mock import MockProvider, Order, Report, accept, acknowledgment, report
+from .mock import MockProvider, Order, Report, Work, acknowledgment, output_records, report
 from .policy import Permit, Scope, TransferPolicy, decode, principal, validate
 from .verification import reproduce, request
 
@@ -175,6 +176,7 @@ class Batch:
             capabilities=self._capabilities().raw.decode(),
             key=key,
             identity=new_id(),
+            duration=self.provider.duration,
         )
 
     def preflight(self, ticket: Ticket) -> Record:
@@ -207,6 +209,33 @@ class Batch:
         j = self.service.status(order.task)
         if j.state in ACTIVE and j.attempt and j.attempt.id == order.attempt:
             self.service.interrupt(order.task)
+
+    def _transfer(self, order: Order, now: str, payload: bytes) -> Report:
+        mock, codec = self.provider, self.codec
+        require(
+            type(payload) is bytes
+            and len(payload) == 1
+            and sha256(payload).hexdigest() == order.content,
+            "INPUT_MISMATCH",
+        )
+        intent = order.records(codec)[2].digest
+        mock.transfers += 1
+        # No duplicate suppression. An accidental second submit really creates another job.
+        mock.submissions += 1
+        jobs = mock.jobs.setdefault(intent, [])
+        for _ in range(2 if mock.duplicate_job else 1):
+            result = bytes([(payload[0] + 1) % 256])
+            jobs.append(
+                Work(
+                    new_id(),
+                    now,
+                    plus(now, order.duration),
+                    plus(now, order.profile.wall_seconds),
+                    result,
+                    output_records(codec, order, result),
+                )
+            )
+        return acknowledgment(codec, intent, None if mock.lost_ack else jobs[0].identity)
 
     def submit(self, ticket: Ticket, idempotency_key: str) -> Record:
         with self._call():
@@ -241,7 +270,7 @@ class Batch:
             self._holds.reserve(a, scope.profile, self.policy.host, self.binding)
             values = self.service.dispatch(ticket)
             recorded = self._journal()
-            recorded.append(
+            handoff = recorded.append(
                 Event(
                     action="handoff",
                     intent=intent.digest,
@@ -252,7 +281,8 @@ class Batch:
             )
             # No I/O in the writer. Recheck after the durable handoff and before copying.
             self._live(scope, ticket, "RUNNING")()
-            reply = accept(self.provider, self.codec, order, self.service.now(), values[0])
+            assert handoff.sent
+            reply = self._transfer(order, handoff.sent, values[0])
             self._journal().append(
                 Event(
                     action="ack",
@@ -454,6 +484,31 @@ class Batch:
                 raise
             return result
 
+    def _settle(self, book: Journal, trace: Trace) -> Trace:
+        # The independent evidence adapter checks the *same* bill and physical
+        # cleanup before releasing any part of the maximum. No network or DB
+        # access in the evidence callback.
+        job = self._job(trace)
+        proof = trace.proof(self.codec)
+
+        def verified() -> bool:
+            self._current()
+            require(
+                self.service.evidence.confirm("cleanup", job, proof) is True, "EVIDENCE_REQUIRED"
+            )
+            return True
+
+        return book.append(
+            Event(
+                action="close" if trace.sent else "withdraw",
+                intent=trace.intent,
+                at=self.service.now(),
+                proof=proof,
+                final=trace.final(self.codec),
+            ),
+            verified,
+        )
+
     def _release(self, trace: Trace) -> None:
         """Recoverable second commit. An interrupted release leaves the T10 hold active."""
         order = trace.order
@@ -506,10 +561,7 @@ class Batch:
                 "RECONCILE_FIRST",
             )
             if trace.charge is None:
-                book.append(
-                    Event(action="withdraw", intent=trace.intent, at=self.service.now()),
-                    self._current,
-                )
+                trace = self._settle(book, trace)
             self._release(trace)
 
     def verify_cleanup(self, provider_task_id: str) -> Record:
@@ -523,14 +575,8 @@ class Batch:
                 response.payload[k] == "confirmed" for k in ("termination", "cleanup", "billing")
             ):
                 if trace.charge is None:
-                    trace = self._journal().append(
-                        Event(
-                            action="close",
-                            intent=trace.intent,
-                            at=self.service.now(),
-                        ),
-                        self._current,
-                    )
+                    book = self._journal()
+                    trace = self._settle(book, self._find(book, provider_task_id))
                 self._release(trace)
             return response
 

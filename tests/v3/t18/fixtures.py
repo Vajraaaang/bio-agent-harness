@@ -2,6 +2,9 @@
 
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime
+from hashlib import sha256
+from math import ceil
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +17,7 @@ from devharness.runtime.resources.budget import Host
 from devharness.runtime.scheduling.model import Job, Ticket
 from devharness.runtime.scheduling.service import Scheduler
 
+from ..contracts.codec import canonical
 from ..contracts.make_vectors import Corpus, uid
 from ..contracts.schema import STAMP
 from ..custody.fixtures import CODEC
@@ -154,7 +158,38 @@ class Rig(Lab):
 
     def confirm(self, kind: str, job: Job, subject: str) -> bool:
         if kind == "cleanup":
-            return self.confirmed and job.attempt is not None and len(subject) == 64
+            if not self.confirmed or not job.attempt or not job.invocation:
+                return False
+            head = [
+                "tes.cleanup/1",
+                job.id,
+                job.attempt.id,
+                job.attempt.reservation,
+                job.invocation.key,
+            ]
+            if not self.provider.jobs:
+                return sha256(canonical([*head, None])).hexdigest() == subject
+            for intent, jobs in self.provider.jobs.items():
+                if len(jobs) != 1:
+                    continue
+                work = jobs[0]
+                if not work.end or work.result is not None or not work.cleaned:
+                    continue
+                elapsed = datetime.fromisoformat(work.end) - datetime.fromisoformat(work.start)
+                charge = max(1, ceil(elapsed.total_seconds()))
+                detail = [
+                    intent,
+                    work.identity,
+                    work.start,
+                    work.end,
+                    work.status,
+                    work.number,
+                    charge,
+                    "XTS",
+                ]
+                if sha256(canonical([*head, detail])).hexdigest() == subject:
+                    return True
+            return False
         return super().confirm(kind, job, subject)
 
     def lease(self) -> Ticket:

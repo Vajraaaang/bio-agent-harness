@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Literal
 
 from pydantic import ValidationError
@@ -9,10 +10,10 @@ from pydantic import ValidationError
 from devharness.custody.v3.checkpoints.model import Digest, Message
 from devharness.custody.v3.codec import Codec, Refusal, canonical, require, timestamp
 from devharness.custody.v3.store import Store
-from devharness.runtime.resources.budget import Usage, digest
+from devharness.runtime.resources.budget import Usage
 
 from .mock import Order, Report, acknowledgment
-from .policy import ceiling, decode
+from .policy import Wire, ceiling, decode
 from .verification import output, verify_report
 
 STREAM = "tes.mock.v1"
@@ -29,6 +30,8 @@ class Event(Message):
     local: Usage | None = None
     reason: str | None = None
     request: Digest | None = None
+    proof: Digest | None = None
+    final: Wire | None = None
 
 
 @dataclass(slots=True)
@@ -43,6 +46,45 @@ class Trace:
     charge: int | None = None
     dispute: str | None = None
     receipt: str | None = None
+
+    def proof(self, codec: Codec) -> str:
+        order = self.order
+        detail = None
+        if self.sent:
+            if not self.latest or len(self.latest.invoices) != 1:
+                raise Refusal("CHARGE_UNVERIFIED")
+            bill = self.latest.invoices[0]
+            detail = [
+                self.intent,
+                self.provider_id,
+                self.sent,
+                self.latest.end,
+                self.latest.record(codec).payload["status"],
+                bill.number,
+                bill.amount,
+                bill.currency,
+            ]
+        return sha256(
+            canonical(
+                [
+                    "tes.cleanup/1",
+                    order.task,
+                    order.attempt,
+                    order.reservation,
+                    order.invocation,
+                    detail,
+                ]
+            )
+        ).hexdigest()
+
+    def final(self, codec: Codec) -> str:
+        reserved = self.order.records(codec)[0].payload
+        if self.sent:
+            if not self.latest:
+                raise Refusal("TERMINATION_UNVERIFIED")
+            reserved["actual"] = self.latest.record(codec).payload["usage"]
+        reserved["cleanup"] = "confirmed"
+        return codec.make("Reservation", reserved).raw.decode()
 
     def apply(self, codec: Codec, event: Event) -> None:
         require(self.charge is None and not self.dispute, "INVALID_TRANSITION")
@@ -86,7 +128,13 @@ class Trace:
         elif event.reply:
             self.observe(codec, event, event.reply)
         if self.charge is not None:
-            self.receipt = digest(event)
+            require(
+                event.proof == self.proof(codec) and event.final == self.final(codec),
+                "EVIDENCE_REQUIRED",
+            )
+            self.receipt = event.proof
+        else:
+            require(event.proof is None and event.final is None, "UNKNOWN_HISTORY")
 
     def observe(self, codec: Codec, event: Event, reply: Report) -> None:
         require(self.sent, "RECONCILE_FIRST")
