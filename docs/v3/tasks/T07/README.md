@@ -57,11 +57,13 @@ spend, or select a winning procedure.
 ### Exploratory and benchmark path
 
 1. Resolve one exact `estimands.design.inputs.Snapshot` through a trusted Source. Use
-   the T06 receipt, current `measurement.proof/3`, `measurement.fixture/1`
+   the committed T06 receipt, current `measurement.proof/3`, `measurement.fixture/1`
    manifest, current curator fingerprint and T03 cohort together. Check the
    actual T01 revision, current T06 authority and T02 use eligibility before
    each return. Never implement this port from a historical receipt alone.
-   The test adapter exercises live T06 pages on a disposable store. Current
+   The test adapter compares the exact history revision, receipt, manifest,
+   proof, cohort and curator fingerprint before opening current T06 pages.
+   The compiler reconstructs each SignedSource digest. Current
    eligibility and the external scientific facts are explicit test premises.
 2. The host also pins an independent Controls record and exact MethodIdentity
    envelope. Resolve all external evidence, original requirement sources,
@@ -120,7 +122,9 @@ post-outcome exclusions or ad hoc covariate removal. Pseudobulk requires
 a verified aggregate of cells and the declared minimum per group.
 Selected mode requires exhaustive, independently pinned matching annotation
 and lineage for every contributing root cell. The input population must
-already be isolated. All-cell mode is explicit. Refuse unsupported mixes.
+already be isolated. The study population stays in the Estimand. Membership,
+the hypothesis population and the population axis use the verified cell label.
+Explicit pooling uses the reserved label `all_cells`. Refuse unsupported mixes.
 Denominators describe included design rows only. No missing rows or zero
 placeholders are synthesized. Actual feature zeros and feature-level missing
 populations require separate adapter evidence.
@@ -147,7 +151,9 @@ orthogonal design before access. Swapping any pair permutes its two rows.
 Preflight emits no observed X. Compare the exact aim, options, method,
 design, selection and family definition when using `complete_family` with
 a host-supplied FrozenPlan. Its return adds only the reverse plan link.
-Host validity, qualification, trust, history, signature, power and
+The blind.design/2 digest commits the derived records, objects and typed
+fields. Completion independently re-derives them from the canonical request
+and frozen host snapshot. Host validity, qualification, trust, history, signature, power and
 allocation checks remain mandatory outside the compiler.
 
 `estimands.design.opened.realize_fixture` reconstructs **already consumed synthetic
@@ -166,9 +172,13 @@ external reference placeholders confer no authority.
 `estimands.family` freezes a rectangular feature × contrast × population ×
 time × direction family in feature-major order. Each design here supplies
 one comparison. AdjustmentFamily is slot-free. Confirmatory fixtures
-instead use FamilyDefinition and TestingFamily. `adjust` takes the original
-family digest, requires exactly one status per frozen hypothesis and
-retains missing probabilities. It reports exact BH and Holm arithmetic
+instead use FamilyDefinition and TestingFamily. Use
+`adjust(codec, retained, family, rows, inputs=actual)` after consumption
+verification. Supply the independently retained Candidate digest, the
+compiler family and the exact verified design bytes. Each Probability names
+the same realization. Every masked feature must be filtered and have a
+missing p. Included features can be estimated, failed or unavailable. Every
+hypothesis counts in the denominator, including missing probabilities. It reports exact BH and Holm arithmetic
 without making a claim. V2 multiplicity behavior is unchanged.
 
 The T01 codec limits an envelope to 1 MiB. The builder enforces 4,096
@@ -195,3 +205,15 @@ No deployment, endurance, private-data, migration, protected access, D01–D09,
 independent replication, method qualification, adaptive inference or
 scientific promotion is evaluated by these fixtures. The maximum scope
 is L1 software evidence. Clinical release is permanently prohibited.
+
+
+## Initial review corrections
+
+The initial package move at `7196df5` removed the V2 snapshot path.
+The original V2 file and its signed digest have been restored. No
+calibration record changed. The four independent counterexamples are in
+`tests/v3/t07/test_review.py`. They cover a fabricated estimate on an
+excluded feature, conflicting study and cell labels, substituted blind
+fields and rehashed proof evidence that differs from the T06 receipt.
+The fixture adapter also checks revoked authority. Current independent
+re-review and all downstream qualification requirements remain separate.
