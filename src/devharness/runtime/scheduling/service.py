@@ -17,6 +17,7 @@ from devharness.custody.v3.ledger import Prefix
 from devharness.custody.v3.store import Scheduled
 from devharness.runtime.eligibility.service import Coordinator
 from devharness.runtime.publication import fixture
+from devharness.runtime.resources.budget import Reservations
 from devharness.runtime.workflows.template import (
     EligibilityChecks,
     Plan,
@@ -419,7 +420,13 @@ class Scheduler:
                 )
             step = self._state.steps[t.task]
 
+            backend, usage, grant = fixture.execution(self.store, p, step, j)
+
             def guard(pub: Publication) -> None:
+                require(pub.attempt["backend"] == backend, "ATTEMPT_CONFLICT")
+                if grant is not None:
+                    require(self.port.authorize(self.actor, "authorized", grant), "FORBIDDEN")
+                    require(pub.attempt["resource_usage"] == usage, "CHARGE_UNVERIFIED")
                 require(
                     pub.task["id"] == j.id
                     and pub.task["revision"] == t.revision
@@ -440,7 +447,7 @@ class Scheduler:
             schedule = Scheduled(
                 cut,
                 self._state.revision,
-                fixture.binding(self.store, p, j, scope_revision, manifest),
+                fixture.binding(self.store, p, j, scope_revision, manifest, backend=backend),
                 guard,
             )
         return self.store.publish(self.actor, t.token, proposal, scheduled=schedule)
@@ -486,6 +493,9 @@ class Scheduler:
         with self._command(task) as cut:
             j = self._job(task)
             require((j.attempt.id if j.attempt else None) == attempt, "ATTEMPT_CONFLICT")
+            if attempt is not None:
+                pending = Reservations(self.store).active()
+                require(all(h.attempt != attempt for h in pending), "TERMINATION_UNVERIFIED")
             step = self._state.steps[task]
             deadline = None
             state, reason = "FAILED", "EXECUTION_UNVERIFIED"
