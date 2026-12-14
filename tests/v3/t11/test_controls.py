@@ -1,0 +1,34 @@
+"""First positive and adverse controls for the two count procedures and Fisher arithmetic."""
+
+from fractions import Fraction
+
+import numpy as np
+import pytest
+
+from devharness.bio.methods.bulk.fit import fit_counts
+from devharness.bio.methods.fisher.statistic import DiagnosticLaw, diagnostic
+from devharness.bio.methods.registry import Method
+from devharness.custody.v3.codec import Refusal
+
+
+@pytest.mark.parametrize("method", [Method.LEGACY, Method.PYDESEQ])
+def test_a13_keeps_full_family(method: Method) -> None:
+    x = np.array([[1, i % 2, int(i >= 4)] for i in range(8)], dtype=float)
+    good = [9, 24, 18, 10, 84, 38, 48, 91]
+    y = np.array([good, [0] * 8, [0] * 4 + [8] * 4, good], dtype=np.uint64).T
+    fits = fit_counts(
+        method, y, x, np.array([0.0, 0.0, 1.0]), np.zeros(8), (True, True, True, False)
+    )
+    assert [f.status for f in fits] == ["estimated", "unavailable", "failed", "filtered"]
+    assert fits[0].effect is not None and fits[0].effect > 0
+    for f in fits[1:]:
+        assert f.effect is f.se is f.p is None
+        assert f.reason
+
+
+def test_a35_mass_and_ties() -> None:
+    law = DiagnosticLaw(pairs=2, support=((0, 1, 4), (1, 1, 2), (3, 1, 4)))
+    result = diagnostic(law, ((7, 1), (1, 1)), 0)
+    assert result.p == Fraction(1, 4) and result.statistic == 3
+    with pytest.raises(Refusal):
+        diagnostic(law, ((7, 1), (1, 1)), 2)
