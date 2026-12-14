@@ -50,7 +50,15 @@ def test_a30_two_way_influence(role: str) -> None:
         assert (centered(5, 9, shared=shared)[1] != baseline[1]) is shared
         assert (centered(4, 8, shared=shared)[0] != baseline[0]) is shared
     for part, parent in ((D, "right"), (P, "left")):
-        cross = replace(Influence("transform", part.partition_id), **{role: (parent,)})
+        cross = Influence(
+            "transform",
+            part.partition_id,
+            fit=(parent,) if role == "fit" else (),
+            labels=(parent,) if role == "labels" else (),
+            features=(parent,) if role == "features" else (),
+            annotations=(parent,) if role == "annotations" else (),
+            nuisance=(parent,) if role == "nuisance" else (),
+        )
         with pytest.raises(Refusal, match="EXPOSURE_UNSAFE"):
             check_independence(CODEC, (D, P), (*RAW, cross), P.partition_id)
 
