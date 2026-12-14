@@ -102,14 +102,20 @@ class Reader:
 def projected(pf: Any, group: int, q: Query, chunk: int, metrics: Metrics) -> Iterator[Row]:
     fields = list(q.fields)
     info = pf.metadata.row_group(group)
-    col = info.column(pf.schema_arrow.get_field_index(fields[0]))
-    stats = col.statistics
+    # Predicate pushdown is safe only if statistics prove *every*
+    # projected integer is present and representable, including filtered rows.
+    stats = [info.column(pf.schema_arrow.get_field_index(k)).statistics for k in fields]
     if (
         q.minimum is not None
-        and stats
-        and stats.has_min_max
-        and stats.max < q.minimum
-        and stats.null_count == 0
+        and all(
+            s is not None
+            and s.has_min_max
+            and s.null_count == 0
+            and s.num_values == info.num_rows
+            and -SAFE <= s.min <= s.max <= SAFE
+            for s in stats
+        )
+        and stats[0].max < q.minimum
     ):
         metrics.pruned += 1
         return
@@ -145,6 +151,7 @@ class Index:
             canonical(
                 [
                     "offline.index/1",
+                    "projected-validation/2",
                     digest(access.source),
                     digest(access.scope),
                     digest(q),

@@ -87,3 +87,24 @@ def test_projection_layout(tmp_path: Path, group: int, y: int | None) -> None:
         return
     with pytest.raises(Refusal), q.open(scope, src, spec) as view:
         view.page()
+
+
+@pytest.mark.parametrize("change", ["assignment", "profile", "expiry"])
+def test_exact_reservation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    lab, runtime, t = prepare(tmp_path, Host())
+    assignment, profile, _ = runtime.start(t)
+    if change == "assignment":
+        assignment = assignment.model_copy(update={"plan": "f" * 64})
+    elif change == "profile":
+        profile = profile.model_copy(update={"wall_seconds": 10})
+    else:
+        original = Store.domain_compare_exchange
+
+        def expire(store: Store, actor: str, namespace: str, *args: Any, **kwargs: Any) -> int:
+            lab.policy.now = assignment.attempt.expiry
+            return original(store, actor, namespace, *args, **kwargs)
+
+        monkeypatch.setattr(Store, "domain_compare_exchange", expire)
+    with pytest.raises(Refusal):
+        runtime.holds.reserve(assignment, profile, runtime.host, runtime.binding)
+    assert not runtime.holds.active()

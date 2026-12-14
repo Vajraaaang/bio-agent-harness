@@ -1,5 +1,6 @@
 """Join the public scheduler lease to a trusted, finite set of native fixture adapters."""
 
+import os
 import subprocess
 import time
 from collections.abc import Callable
@@ -36,12 +37,12 @@ class Runtime:
         self.port = check_port(self.store)
         self.spec = Template.model_validate(spec)
         self.host = Host.model_validate(host)
-        self.holds = Reservations(self.store)
         self.root = self.store.objects.root
         self.image = identity(self.host)
         self.binding = sha256(
             canonical(["fixture.launch/1", digest(self.spec), digest(self.host), self.image])
         ).hexdigest()
+        self.holds = Reservations(self.store, permit=(self.host, self.binding, self.spec))
         self.authorize()
 
     def authorize(self) -> None:
@@ -129,8 +130,10 @@ class Runtime:
         self, t: Ticket, values: tuple[bytes, ...], profile: Profile, meter: Meter
     ) -> bytes:
         check = self.monitor(t, meter)
-        with TemporaryDirectory(dir=self.root) as directory:
-            path = Path(directory)
+        scratch = TemporaryDirectory(dir=self.root, prefix=f"t10-{t.attempt}-")
+        path = Path(scratch.name)
+        meter.scratch = path.name
+        try:
             require(identity(self.host) == self.image, "INPUT_MISMATCH")
             if self.host.backend == "oci":
                 return Engine(path).run(self.host, profile, values, meter, check)
@@ -142,6 +145,21 @@ class Runtime:
                 meter,
                 check,
             )
+
+        finally:
+            # Process group and container cleanup do not imply scratch cleanup.
+            terminated = meter.cleaned
+            meter.cleaned = False
+            scratch.cleanup()
+            meter.cleaned = terminated and self.absent(path)
+
+    @staticmethod
+    def absent(path: Path) -> bool:
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
+            return True
+        return False
 
     def start(self, t: Ticket) -> tuple[Assignment, Profile, Meter]:
         start = time.monotonic()
@@ -243,9 +261,19 @@ class Runtime:
             and job.attempt.id == attempt,
             "ATTEMPT_CONFLICT",
         )
+        record = self.holds.history().get(attempt)
+        require(record and record.hold.task == task, "ATTEMPT_CONFLICT")
+        assert record
+        scratch = record.usage.scratch if record.usage else None
+
+        def verified() -> bool:
+            return (not scratch or self.absent(self.root / scratch)) and (
+                self.service.evidence.confirm("cleanup", job, evidence) is True
+            )
+
         self.holds.reconcile(
             task,
             attempt,
             evidence,
-            lambda: self.service.evidence.confirm("cleanup", job, evidence) is True,
+            verified,
         )

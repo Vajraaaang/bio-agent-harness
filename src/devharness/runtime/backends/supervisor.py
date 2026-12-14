@@ -33,6 +33,7 @@ class Meter:
     written_blocks: int = 0
     guest_peak: int = 0
     members: int = 0
+    scratch: str | None = None
     guest_cpu_us: int = 0
     guest_read: int = 0
     guest_write: int = 0
@@ -44,6 +45,7 @@ class Meter:
             peak_rss=self.peak + self.guest_peak,
             guest_peak=self.guest_peak,
             members=self.members,
+            scratch=self.scratch,
             guest_cpu_us=self.guest_cpu_us,
             guest_read=self.guest_read,
             guest_write=self.guest_write,

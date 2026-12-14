@@ -193,3 +193,20 @@ Separate simulated counter breaches from the actual process cancellation
 and reaping checks. A15 endurance, D01–D09, deployment isolation, biological
 and statistical qualification and release remain NOT_EVALUATED here.
 `clinical_release_allowed = false` permanently.
+
+### Review corrections
+
+A reservation now replays the T09 public state before the writer, compares
+the exact template, assignment, lease, epoch and profile, and prepares the
+T02 closure. T01 checks the retained journal prefix, approval, grant and
+expiry during both writer checks. Cancellation or takeover before that
+commit leaves no new hold. Later cancellation keeps the hold through
+cleanup. A scratch cleanup error leaves the host hold unresolved even when
+the process group has exited. The receipt records an attempt-scoped scratch
+name. Reconciliation checks absence and requires independent host evidence.
+
+Projection validation revision 2 invalidates prior experimental indexes
+without deleting them. Skip a filtered group only when the trusted metadata
+proves that every selected column contains non-null, JSON-safe int64 values.
+Otherwise inspect the projected data before applying the filter. The
+reconciliation tests vary the row-group boundary around the same invalid row.

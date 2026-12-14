@@ -12,8 +12,14 @@ from pydantic import Field
 from devharness.custody.v3.checkpoints.model import Digest, Message
 from devharness.custody.v3.codec import canonical, require
 from devharness.custody.v3.store import Store
-from devharness.runtime.scheduling.model import Assignment
-from devharness.runtime.workflows.template import check_port
+from devharness.runtime.eligibility.service import Coordinator
+from devharness.runtime.scheduling.model import Assignment, State
+from devharness.runtime.workflows.template import (
+    EligibilityChecks,
+    Template,
+    check_port,
+    verify_grant,
+)
 
 MIB = 1 << 20
 STREAM = "offline.workers.v1"
@@ -82,6 +88,7 @@ class Usage(Message):
     guest_cpu_us: int = 0
     guest_peak: int = 0
     members: int = 0
+    scratch: Annotated[str, Field(pattern="^t10-[a-z0-9_-]+$")] | None = None
     guest_read: int = 0
     guest_write: int = 0
 
@@ -142,7 +149,8 @@ def capacity(root: Path, host: Host, profile: Profile, live: list[Hold]) -> None
 class Reservations:
     """Only a confirmed cleanup releases the extra hold. Never refund T09 charges."""
 
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, *, permit: tuple[Host, str, Template] | None = None):
+        self.permit = permit
         self.store = store
         self.actor = check_port(store).principal.actor
 
@@ -180,7 +188,64 @@ class Reservations:
             if c.resolution is None and (c.usage is None or not c.usage.cleaned)
         ]
 
+    def prepare(self, a: Assignment, profile: Profile, binding: str) -> Callable[[], bool]:
+        # Take a fresh public scheduler projection. The caller pins the journal
+        # before replay. Never acquire a scheduler or T02 lock inside the writer.
+        store = self.store
+        port = check_port(store)
+        state = State()
+        state.refresh(store, self.actor)
+        job = state.jobs.get(a.task)
+        require(
+            job
+            and job.state == "LEASED"
+            and job.reserved
+            and job.attempt == a.attempt
+            and job.invocation == a.invocation
+            and store.epoch() == a.attempt.epoch,
+            "STALE_LEASE",
+        )
+        assert job
+        plan = state.plans[job.workflow]
+        require(
+            self.permit is not None
+            and self.permit[2] == plan.spec
+            and a.plan == plan.spec.plan
+            and a.workflow == plan.workflow
+            and a.step == state.steps[a.task]
+            and a.versions == plan.versions,
+            "ATTEMPT_CONFLICT",
+        )
+        records = (store.codec.decode(raw.encode()) for raw in plan.spec.records)
+        step = next(r for r in records if r.name == "StepTemplate" and r.payload["id"] == a.step.id)
+        require(
+            store.codec.make("ResourceProfile", profile.model_dump()).digest
+            == step.payload["resource_profile"],
+            "BUDGET_EXCEEDED",
+        )
+        coordinator = store.eligibility
+        require(isinstance(coordinator, Coordinator), "SCOPE_FENCED")
+        assert isinstance(coordinator, Coordinator)
+        recheck = EligibilityChecks(coordinator).prepare(plan, a.invocation.artifacts)
+
+        def current() -> bool:
+            recheck()
+            verify_grant(port, plan)
+            require(
+                store.authority is port and port.authorize(self.actor, "authorized", binding),
+                "FORBIDDEN",
+            )
+            require(a.attempt.heartbeat <= port.clock() < a.attempt.expiry, "STALE_LEASE")
+            return True
+
+        return current
+
     def reserve(self, a: Assignment, profile: Profile, host: Host, binding: str) -> Hold:
+        require(self.permit and self.permit[:2] == (host, binding), "FORBIDDEN")
+        cut = self.store.prefix()
+        current = self.prepare(
+            Assignment.model_validate(a), Profile.model_validate(profile), binding
+        )
         revision, _ = self.store.domain_read(STREAM)
         records = self.history()
         require(a.attempt.id not in records, "ATTEMPT_CONFLICT")
@@ -200,7 +265,8 @@ class Reservations:
             STREAM,
             revision,
             canonical(Change(hold=hold, usage=None).model_dump()),
-            guard=lambda: check_port(self.store).authorize(self.actor, "authorized", binding),
+            retained=cut,
+            guard=current,
         )
         return hold
 
