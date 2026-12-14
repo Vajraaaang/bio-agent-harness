@@ -263,3 +263,93 @@ def test_t00_evidence_closure_and_actual_cost(tmp_path: Path) -> None:
     assert entries[4]["local"]["output"] == sha256(bytes([1])).hexdigest()
     assert isinstance(lab.p, Single) and lab.p.measured
     assert lab.p.measured["remote_cost_microunits"] == 0
+
+
+def test_a29_cleanup_requires_independent_confirmation_before_releasing_cost(
+    tmp_path: Path,
+) -> None:
+    lab = Rig(tmp_path, MockProvider())
+    ticket = lab.lease()
+    identity = lab.batch.submit(ticket, uid(501)).payload["provider_task_id"]
+    lab.batch.retrieve_outputs(identity, ticket)
+    lab.confirmed = False
+    with pytest.raises(Refusal, match="EVIDENCE_REQUIRED"):
+        lab.batch.verify_cleanup(identity)
+    assert Reservations(lab.store).active() and lab.batch.balance() == (0, 180)
+    lab.confirmed = True
+    lab.batch.verify_cleanup(identity)
+    assert not Reservations(lab.store).active() and lab.batch.balance() == (1, 0)
+
+
+def test_a29_no_disclosure_or_submission_after_revocation_but_allow_cleanup(tmp_path: Path) -> None:
+    lab = Rig(tmp_path, MockProvider(duration=10))
+    t = lab.lease()
+    identity = lab.batch.submit(t, uid(501)).payload["provider_task_id"]
+    lab.denied.add(lab.authority.subject("submit"))
+    with pytest.raises(Refusal, match="FORBIDDEN"):
+        lab.batch.retrieve_outputs(identity, t)
+    lab.batch.cancel(identity)
+    lab.batch.verify_cleanup(identity)
+    assert lab.batch.balance() == (1, 0) and not lab.store.winner(t.task, 1)
+
+
+def test_a29_provider_clock_cannot_shorten_tariff(tmp_path: Path) -> None:
+    lab = Rig(tmp_path, MockProvider(duration=7))
+    t = lab.lease()
+    reply = lab.batch.submit(t, uid(501))
+    lab.provider.jobs[reply.payload["intent"]][0].start = plus(STAMP, 6)
+    lab.policy.now = plus(STAMP, 7)
+    with pytest.raises(Refusal, match="INTENT_MISMATCH|CHARGE_UNVERIFIED"):
+        lab.batch.inspect(reply.payload["provider_task_id"])
+    assert lab.batch.balance() == (0, 180)
+
+
+def test_a29_uncertain_worker_never_bypasses_cleanup(tmp_path: Path) -> None:
+    provider = MockProvider(duration=179, delay_cancel=True, delay_lookup=True, lost_ack=True)
+    lab = Rig(tmp_path, provider)
+    t = lab.lease()
+    intent = lab.batch.submit(t, uid(501)).payload["intent"]
+    assert lab.batch.reconcile(intent).payload["status"] == "unknown"
+    provider.delay_lookup = False
+    identity = lab.batch.reconcile(intent).payload["provider_task_id"]
+    lab.batch.cancel(identity)
+    lab.policy.now = plus(STAMP, 100)
+    assert lab.batch.verify_cleanup(identity).payload["termination"] == "pending"
+    assert lab.batch.balance() == (0, 180) and Reservations(lab.store).active()
+    with pytest.raises(Refusal, match="TERMINATION_UNVERIFIED"):
+        lab.service.settle(t.task, t.attempt, "cancelled", key("cancelled"))
+    assert lab.service.status(t.task).state == "CANCEL_REQUESTED"
+
+
+def test_a17_overrun_stops_at_hard_cap(tmp_path: Path) -> None:
+    lab = Rig(tmp_path, MockProvider(duration=500))
+    t = lab.lease()
+    identity = lab.batch.submit(t, uid(501)).payload["provider_task_id"]
+    lab.policy.now = plus(STAMP, 181)
+    assert lab.batch.inspect(identity).payload["status"] == "failed"
+    lab.batch.verify_cleanup(identity)
+    assert lab.batch.balance() == (180, 0)
+    assert not lab.store.winner(t.task, 1)
+
+
+def test_wrong_output_with_matching_provider_hash(tmp_path: Path) -> None:
+    mock = MockProvider()
+    lab = Rig(tmp_path, mock)
+    t = lab.lease()
+    ack = lab.batch.submit(t, uid(501))
+    work = mock.jobs[ack.payload["intent"]][0]
+    work.result = b"\x02"
+    # Rehash all incoming edges, in dependency order. The download and metadata now agree.
+    rewritten: dict[str, str] = {}
+    rows = []
+    for row in work.manifest:
+        raw = row.raw.decode().replace(sha256(b"\x01").hexdigest(), sha256(b"\x02").hexdigest())
+        for old, new in rewritten.items():
+            raw = raw.replace(old, new)
+        updated = lab.store.codec.decode(raw.encode())
+        rewritten[row.digest] = updated.digest
+        rows.append(updated)
+    work.manifest = tuple(rows)
+    with pytest.raises(Refusal, match="INVALID_RESULT"):
+        lab.batch.retrieve_outputs(work.identity, t)
+    assert not lab.service.status(t.task).output and not lab.store.winner(t.task, 1)
