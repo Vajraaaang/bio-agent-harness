@@ -49,7 +49,10 @@ For HDF5, require exactly one hard link for the selected layers directory, matri
 **I09** affected the interpretation of integer-backed logical types. Keep every
 original proof, refusal, receipt, invocation and prior decision unchanged.
 The host-only proof version lives in `bio.measurement_v3.model`. The T00 wire
-revision, manifest and receipt formats stay unchanged.
+revision, manifest and receipt formats stay unchanged. Each completed node
+audit now records the verified primitive `logical_dtype`. A preliminary revision
+4 proof without this field (including the initial correction draft) also
+requires fresh admission. Historical reads do not synthesize a missing field.
 
 1. Withhold current use of every revision 1–3 proof. Include its aliases,
    derived measurements, designs, cache entries, dependent runs and reviews in
@@ -66,6 +69,13 @@ revision, manifest and receipt formats stay unchanged.
    with their new identities and applicable grants. Recheck downstream
    consumption, diagnostics and review before relying on dependent results.
    A historical read establishes what was recorded at that time.
+
+The selected matrix's declared type must agree with the actual value
+storage. Check sparse vector declarations against their own types and table
+declarations against the column types. For X, reserved children of `uns`
+that name a type, coding, scale or transformation are unsupported declarations.
+Unrelated annotations and X-specific markers outside the selected raw layer
+do not veto that layer.
 
 For HDF5, require primitive integer or floating storage with a matching NumPy
 layout. Reject enums, bitfields and booleans. For sparse HDF5 and Zarr check
@@ -95,12 +105,17 @@ or an asserted interruption. Use a new admission for any authorized retry.
   cancellation, I/O fault or unclassified runtime failure propagates to the
   host. Before commit it creates no measurement receipt. Recognized decoder
   corruption is a data error. Ambiguous HDF5 errors remain operational.
+  A retry starts its own failure context, including inside a previous exception
+  handler. Explicit causes, suppressed failures and grouped errors within
+  this attempt still count.
 * After initial authorization, `Admission.incidents()` reads a separate T01
   stream, `measurement.incidents.v1`. Each incident binds a manifest, phase,
   failure category and, at commit, the proposed revision and receipt digest.
   It confers no authority and contains no exception message. A journal outage
   can leave its write unconfirmed. Retain the attached exception note locally.
-  A process killed before reporting may leave only holds and prior history.
+  If cancellation interrupts the incident write, the cancellation carries the
+  note with the original failure in its exception context. A process killed
+  before reporting may leave only holds and prior history.
 * Reopen against an independently retained prefix. Check the proposed revision
   and exact receipt digest in `history()` before retrying. A matching commit
   survives a lost reply, including a committed refusal. Recover it through

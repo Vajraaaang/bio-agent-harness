@@ -13,6 +13,8 @@ from .blocks import LIMIT, Block, blocks
 from .logical import numeric
 from .model import Frozen, Matrix, Node, Observation, Plan, unique
 
+INTEGER_TYPES = {f"{kind}{bits}" for kind in ("int", "uint") for bits in (8, 16, 32, 64)}
+
 
 class Audit(Frozen):
     inspected: int
@@ -27,6 +29,18 @@ class Audit(Frozen):
     # Keep canonical historical proofs byte-identical when the finding is absent.
     aliased: bool = Field(default=False, exclude_if=lambda value: not value)
 
+    logical_dtype: str | None = Field(default=None, exclude_if=lambda value: value is None)
+
+    def count_storage(self) -> bool:
+        """Necessary storage evidence only. Legacy audits lack a verified logical dtype."""
+        return (
+            self.compatible()
+            and self.exact_storage
+            and self.logical_dtype in INTEGER_TYPES
+            and not self.transformed
+            and not self.aliased
+        )
+
     def compatible(self) -> bool:
         return self.integer and self.nonnegative and self.finite and not self.overflow
 
@@ -35,6 +49,7 @@ def scan(file: BinaryIO, spec: Matrix, *, lengths: bool = False) -> Audit:
     integer = nonnegative = finite = exact = positive = True
     overflow = col = transformed = aliased = False
     offset = 0
+    logical_dtype = None
     for block in blocks(file, spec, lengths=lengths):
         require(block.start == offset)
         offset = block.stop
@@ -43,6 +58,8 @@ def scan(file: BinaryIO, spec: Matrix, *, lengths: bool = False) -> Audit:
         aliased |= block.aliased
         values = block.values
         numeric(values.dtype)
+        require(logical_dtype is None or logical_dtype == values.dtype.name)
+        logical_dtype = values.dtype.name
         finite &= bool(np.isfinite(values).all())
         nonnegative &= bool((values >= 0).all())
         positive &= bool((values > 0).all()) and (
@@ -62,6 +79,7 @@ def scan(file: BinaryIO, spec: Matrix, *, lengths: bool = False) -> Audit:
         finite=finite,
         overflow=overflow,
         exact_storage=exact,
+        logical_dtype=logical_dtype,
         positive=positive,
         transposed=col,
         transformed=transformed,

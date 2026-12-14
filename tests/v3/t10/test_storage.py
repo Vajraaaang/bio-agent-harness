@@ -211,7 +211,7 @@ def test_replacement_excludes_computed_tail(tmp_path: Path) -> None:
     assert c.inspect(ACTOR, original, tail_id).key == tail_id
 
 
-@pytest.mark.parametrize("version", [1, 2, 3])
+@pytest.mark.parametrize("version", [1, 2, 3, 4])
 def test_stale_cached_origin_and_fresh_readmission(tmp_path: Path, version: int) -> None:
     from hashlib import sha256
     from struct import pack
@@ -225,7 +225,10 @@ def test_stale_cached_origin_and_fresh_readmission(tmp_path: Path, version: int)
     node = h.root("x", (0, 7), ("x",))
     plan = h.approve(node)
     first = h.api.admit(plan.encode(), END)
-    prior = first.model_copy(update=dict(version=f"measurement.proof/{version}"))
+    old_audit = first.audits[0].model_copy(update=dict(logical_dtype=None))
+    prior = first.model_copy(
+        update=dict(version=f"measurement.proof/{version}", audits=(old_audit,))
+    )
     h.stage(prior.encode())
     old = admission.Receipt(
         manifest=plan.digest(),
@@ -293,3 +296,37 @@ def test_stale_cached_origin_and_fresh_readmission(tmp_path: Path, version: int)
     hit = sums.reduce(refreshed, new, semantics(), uid(80))
     assert not miss.hit and hit.hit and hit.origin == miss.origin == uid(79)
     assert miss.sums == hit.sums == (7, 0)
+
+
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr2-zip", "consolidated"])
+@pytest.mark.parametrize("child", ["logical_type", "imputed", "notes"])
+def test_metadata_checked_before_reduction(tmp_path: Path, fmt: str, child: str) -> None:
+    from ..t06.test_admission import matrix
+    from ..t06.test_logical import annotated
+
+    h = Host(tmp_path)
+    data = annotated(fmt, child, "categorical" if child == "logical_type" else True)
+    spec = matrix(data, ("x", "y")).model_copy(
+        update=dict(format="zarr2-zip" if fmt == "consolidated" else fmt)
+    )
+    plan = h.approve(h.signed_matrix("x", data, spec))
+    proof = h.api.admit(plan.encode(), END)
+    src = Source(
+        id=uid(11),
+        content=spec.content,
+        size=spec.size,
+        counts=Counts(revision=1, manifest=plan.digest(), proof=proof.digest()),
+    )
+    c, scope = current(h, src)
+    cache = Cache(c, h.api)
+    if child == "notes":
+        first = cache.reduce(scope, src, semantics(), uid(81))
+        hit = cache.reduce(scope, src, semantics(), uid(82))
+        assert not first.hit and hit.hit and hit.origin == first.origin
+        assert first.sums == hit.sums == ((1, 1) if fmt == "h5ad" else (2, 4))
+    else:
+        assert proof.refusal == "COUNT_ANCESTRY"
+        for i in (81, 82):
+            with pytest.raises(Refusal, match="COUNT_ANCESTRY"):
+                cache.reduce(scope, src, semantics(), uid(i))
+        assert h.store.domain_read("offline.reductions.v1") == (0, None)

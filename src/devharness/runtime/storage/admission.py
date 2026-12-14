@@ -164,12 +164,7 @@ def authorize(policy: Port, plan: Plan, binding: Binding, audits: list[Audit]) -
             "raw_integer_counts" if node.operation == "root" else "count_preserving_aggregate"
         )
         require(
-            node.kind == expected
-            and node.scale == "counts"
-            and audit.compatible()
-            and audit.exact_storage
-            and not audit.transformed
-            and not audit.aliased,
+            node.kind == expected and node.scale == "counts" and audit.count_storage(),
             "COUNT_ANCESTRY",
         )
     signed = tuple(origin(policy, n, s) for n, s in zip(roots, binding.sources, strict=True))
@@ -430,6 +425,11 @@ class Admission:
             require(
                 proof.version == CURRENT_PROOF,
                 "UNKNOWN_VERSION" if expected_proof is None else "COUNT_ANCESTRY",
+            )
+            require(
+                len(proof.audits) == len(plan.nodes) > 0
+                and all(audit.count_storage() for audit in proof.audits),
+                "COUNT_ANCESTRY",
             )
             binding = self.curator.resolve(manifest)
             if binding is None or binding.manifest != manifest:

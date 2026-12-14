@@ -237,3 +237,81 @@ def test_positive_length_scale(tmp_path: Path, scale: str) -> None:
     root = host.root("root", (0, 1, 0, 1), ("x", "y")).model_copy(update=dict(lengths=m))
     proof = host.api.admit(host.approve(root).encode(), END)
     assert proof.refusal == (None if scale == "effective_length" else "KEY_MISMATCH")
+
+
+def annotated(fmt: str, name: str, value: object) -> bytes:
+    if fmt == "h5ad":
+        stream = BytesIO(sparse_bytes("h5ad", False, False))
+        with h5py.File(stream, "r+") as f:
+            f["X"] = [[0, 1], [1, 0]]
+            f[f"uns/{name}"] = value
+        return stream.getvalue()
+    stream = BytesIO()
+    with (
+        ZipFile(BytesIO(sparse_bytes("zarr2-zip", False, False))) as original,
+        ZipFile(stream, "w") as z,
+    ):
+        for key in original.namelist():
+            z.writestr(key, original.read(key))
+            z.writestr(key.replace("layers/raw", "X"), original.read(key))
+        path = f"uns/{name}/.zattrs"
+        if fmt == "consolidated":
+            z.writestr(
+                ".zmetadata", json.dumps({"zarr_consolidated_format": 1, "metadata": {path: {}}})
+            )
+        else:
+            z.writestr(path, "{}")
+    return stream.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr2-zip", "consolidated"])
+@pytest.mark.parametrize(
+    "name", ["logical_type", "categories", "imputed", "normalized", "rounded", "notes"]
+)
+@pytest.mark.parametrize("layer", ["X", "raw"])
+def test_uns_children(tmp_path: Path, fmt: str, name: str, layer: str) -> None:
+    data = annotated(fmt, name, "categorical" if name == "logical_type" else True)
+    signed(
+        Host(tmp_path),
+        data,
+        "h5ad" if fmt == "h5ad" else "zarr2-zip",
+        name == "notes" or layer == "raw",
+        layer,
+    )
+
+
+@pytest.mark.parametrize("fmt", ["h5ad", "zarr2-zip", "consolidated", "parquet"])
+@pytest.mark.parametrize("logical", ["int64", "float64"])
+def test_declared_value_dtype(tmp_path: Path, fmt: str, logical: str) -> None:
+    stream = BytesIO()
+    if fmt == "h5ad":
+        stream = BytesIO(sparse_bytes(fmt, False, False))
+        with h5py.File(stream, "r+") as f:
+            f["layers/raw"].attrs["logical_type"] = logical
+    elif fmt == "parquet":
+        table = pa.table({"b": [0, 1], "a": [1, 0]})
+        pq.write_table(table.replace_schema_metadata({"logical_type": logical}), stream)
+    else:
+        with (
+            ZipFile(BytesIO(sparse_bytes("zarr2-zip", False, False))) as src,
+            ZipFile(stream, "w") as z,
+        ):
+            path = "layers/raw/.zattrs"
+            meta = json.loads(src.read(path)) | {"logical_type": logical}
+            for key in src.namelist():
+                z.writestr(
+                    key,
+                    json.dumps(meta) if key == path and fmt != "consolidated" else src.read(key),
+                )
+            if fmt == "consolidated":
+                z.writestr(
+                    ".zmetadata",
+                    json.dumps({"zarr_consolidated_format": 1, "metadata": {path: meta}}),
+                )
+    signed(
+        Host(tmp_path),
+        stream.getvalue(),
+        "zarr2-zip" if fmt == "consolidated" else fmt,
+        logical == "int64",
+        "X" if fmt == "parquet" else "raw",
+    )

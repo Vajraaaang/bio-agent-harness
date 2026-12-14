@@ -128,7 +128,9 @@ def test_historical_proof_is_not_current(tmp_path: Path, prior: str) -> None:
     raw = plan.encode()
     proof = host.api.admit(raw, END)
     assert proof.refusal is None and proof.version == "measurement.proof/4"
-    old = proof.model_copy(update={"version": prior})
+    assert proof.audits[0].logical_dtype == "uint64"
+    audit = proof.audits[0].model_copy(update=dict(logical_dtype=None))
+    old = proof.model_copy(update={"version": prior, "audits": (audit,)})
     host.stage(old.encode())
     receipt = Receipt(
         manifest=plan.digest(),
@@ -141,7 +143,7 @@ def test_historical_proof_is_not_current(tmp_path: Path, prior: str) -> None:
     assert host.api.historical(2) == (plan, old)
     assert host.api.historical(2)[1].encode() == proof.encode().replace(
         b"measurement.proof/4", prior.encode()
-    )
+    ).replace(b'"logical_dtype":"uint64",', b"")
     assert next(host.api.history(1))[1].encode() == receipt.encode()
     with pytest.raises(Refusal, match="UNKNOWN_VERSION"), host.api.pages(2, raw):
         pytest.fail("historical admission reused")

@@ -155,7 +155,7 @@ def test_counterfeit_record_and_current_t06_history(tmp_path: Path) -> None:
     assert host.resolve(req.source) is None
 
 
-@pytest.mark.parametrize("prior", [1, 2, 3])
+@pytest.mark.parametrize("prior", [1, 2, 3, 4])
 def test_old_proof_with_matching_receipt_cannot_compile(tmp_path: Path, prior: int) -> None:
     from hashlib import sha256
 
@@ -164,6 +164,8 @@ def test_old_proof_with_matching_receipt_cannot_compile(tmp_path: Path, prior: i
     live, req = experiment(tmp_path, technical="sum")
     admission = live.snapshot.admission
     proof = admission.proof.replace(b"measurement.proof/4", f"measurement.proof/{prior}".encode())
+    proof = proof.replace(b'"logical_dtype":"uint64",', b"")
+    assert b"logical_dtype" not in proof
     old = replace(
         admission,
         proof=proof,
@@ -171,7 +173,7 @@ def test_old_proof_with_matching_receipt_cannot_compile(tmp_path: Path, prior: i
         .model_copy(update=dict(proof=sha256(proof).hexdigest(), length=len(proof)))
         .encode(),
     )
-    with pytest.raises(DesignRefusal, match="INVALID_SCHEMA"):
+    with pytest.raises(DesignRefusal, match="INVALID_SCHEMA" if prior < 4 else "COUNT_ANCESTRY"):
         old.read(CODEC, AuditTrail(req.digest()))
     api = live.host.api
     current = api.admit(admission.manifest, END)

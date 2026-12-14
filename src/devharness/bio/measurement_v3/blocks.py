@@ -13,7 +13,7 @@ import pyarrow.parquet as pq
 from devharness.custody.v3.codec import Refusal, parse, require
 
 from .errors import decoding
-from .logical import SCALES, ZARR_TYPES, Declarations, label, numeric
+from .logical import UNS_MARKERS, ZARR_TYPES, Declarations, label, numeric
 from .model import Matrix
 
 LIMIT = 65536
@@ -159,6 +159,25 @@ def shared(item: Any) -> bool:
     return bool(h5py.h5o.get_info(item.id).rc != 1)
 
 
+def hdf_taint(
+    declarations: Declarations,
+    root: Any,
+    container: Any,
+    item: Any,
+    encoding: str,
+    dtype: np.dtype[Any],
+) -> bool:
+    taint = declarations.metadata(root.attrs, dtype, "anndata")
+    if container is not root:
+        taint |= declarations.metadata(container.attrs, dtype, "dict")
+    elif "uns" in root:
+        uns = backed(root, "uns")
+        require(isinstance(uns, h5py.Group))
+        taint |= declarations.metadata(uns.attrs, dtype, "dict")
+        taint |= any(label(key) in UNS_MARKERS for key in uns)
+    return taint | declarations.metadata(item.attrs, dtype, encoding)
+
+
 def hdf(
     file: BinaryIO,
     spec: Matrix,
@@ -168,27 +187,14 @@ def hdf(
     end: int | None,
 ) -> Iterator[Block]:
     with h5py.File(file, "r", rdcc_nbytes=2**20) as root:
-        aliased = False
-        taint = declarations.metadata(root.attrs, "anndata")
         if end is None:
             embedded(root, "obs", spec.observations)
             embedded(root, "var", spec.features)
-        if spec.layer == "X":
-            if "uns" in root:
-                uns = backed(root, "uns")
-                require(isinstance(uns, h5py.Group))
-                taint |= declarations.metadata(uns.attrs, "dict") or any(
-                    label(key) in SCALES | {"log1p"} for key in uns
-                )
-            item = backed(root, "X")
-        else:
-            layers = backed(root, "layers")
-            aliased = shared(layers)
-            taint |= declarations.metadata(layers.attrs, "dict")
-            item = backed(layers, spec.layer)
-        aliased |= shared(item)
+        container = root if spec.layer == "X" else backed(root, "layers")
+        item = backed(container, spec.layer)
+        aliased = shared(item) or (container is not root and shared(container))
         if isinstance(item, h5py.Dataset):
-            taint |= declarations.metadata(item.attrs, "array", item.dtype)
+            taint = hdf_taint(declarations, root, container, item, "array", item.dtype)
             require(item.shape == shape and shape[1] <= LIMIT, "KEY_MISMATCH")
             stop = window(shape[0], start, end)
             for lo in range(start, stop, LIMIT // shape[1]):
@@ -203,12 +209,12 @@ def hdf(
             and item.attrs.get_id("shape").get_type().get_class() == h5py.h5t.INTEGER
         )
         require(item.attrs.get_id("shape").shape == (2,) and tuple(item.attrs["shape"]) == shape)
-        taint |= declarations.metadata(item.attrs, enc)
         col = enc == "csc_matrix"
         arrays = [backed(item, k) for k in ("data", "indices", "indptr")]
         require(all(isinstance(a, h5py.Dataset) for a in arrays))
+        taint = hdf_taint(declarations, root, container, item, enc, arrays[0].dtype)
         for array in arrays:
-            taint |= declarations.metadata(array.attrs, "array", array.dtype)
+            taint |= declarations.metadata(array.attrs, array.dtype, "array")
         yield from sparse(
             arrays[0],
             arrays[1],
@@ -277,10 +283,20 @@ class Vector:
 
 
 def zarr_taint(
-    z: ZipFile, names: set[str], path: str, enc: str, declarations: Declarations
+    z: ZipFile,
+    names: set[str],
+    path: str,
+    enc: str,
+    declarations: Declarations,
+    arrays: list[Vector],
 ) -> bool:
-    scopes = {"": "anndata", "uns/" if path == "X/" else "layers/": "dict", path: enc}
-    scopes.update({path + k + "/": "array" for k in ("data", "indices", "indptr")})
+    dtype = arrays[0].dtype
+    scopes = {
+        "": ("anndata", dtype),
+        "uns/" if path == "X/" else "layers/": ("dict", dtype),
+        path: (enc, dtype),
+    }
+    scopes.update({v.path: ("array", v.dtype) for v in arrays})
     consolidated: dict[str, Any] = {}
     if ".zmetadata" in names:
         index = parse(z.read(".zmetadata"))
@@ -292,11 +308,11 @@ def zarr_taint(
         consolidated = index["metadata"]
         require(not any(k.startswith(("obs/", "var/")) for k in consolidated), "UNKNOWN_VERSION")
     taint = path == "X/" and any(
-        k.startswith("uns/") and label(k.split("/", 2)[1]) in SCALES | {"log1p"}
+        k.startswith("uns/") and label(k.split("/", 2)[1]) in UNS_MARKERS
         for k in (*names, *consolidated)
     )
-    for scope, encoding in scopes.items():
-        taint |= zarr_scope(z, names, consolidated, scope, encoding, declarations)
+    for scope, (encoding, actual) in scopes.items():
+        taint |= zarr_scope(z, names, consolidated, scope, encoding, declarations, actual)
     return taint
 
 
@@ -307,9 +323,9 @@ def zarr_scope(
     scope: str,
     encoding: str,
     declarations: Declarations,
+    dtype: np.dtype[Any],
 ) -> bool:
     taint = False
-    dtype = None
     for suffix in (".zarray", ".zattrs", ".zgroup"):
         key = scope + suffix
         if key not in names and key not in consolidated:
@@ -317,15 +333,11 @@ def zarr_scope(
         direct = parse(z.read(key)) if key in names else None
         if key in names:
             require(isinstance(direct, dict))
-            assert isinstance(direct, dict)
-            if suffix == ".zarray":
-                require(isinstance(direct.get("dtype"), str) and direct["dtype"] in ZARR_TYPES)
-                dtype = np.dtype(direct["dtype"])
-            taint |= declarations.metadata(direct, encoding, dtype)
+            taint |= declarations.metadata(direct, dtype, encoding)
         if key in consolidated:
             other = consolidated[key]
             require(isinstance(other, dict))
-            taint |= declarations.metadata(other, encoding, dtype)
+            taint |= declarations.metadata(other, dtype, encoding)
             if suffix == ".zarray":
                 require(direct == other)
             if "shape" in other:
@@ -363,9 +375,9 @@ def zipped(
         enc = attrs.get("encoding-type")
         require(enc in ("csr_matrix", "csc_matrix") and tuple(attrs["shape"]) == shape)
         require(all(type(n) is int for n in attrs["shape"]))
-        taint = zarr_taint(z, names, path, enc, declarations)
         col = enc == "csc_matrix"
         arrays = [Vector(z, path + k) for k in ("data", "indices", "indptr")]
+        taint = zarr_taint(z, names, path, enc, declarations, arrays)
         yield from sparse(
             arrays[0],
             arrays[1],

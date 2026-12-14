@@ -142,10 +142,7 @@ class Admission:
                     else ("count_preserving_aggregate")
                 )
                 require(
-                    scan.compatible()
-                    and scan.exact_storage
-                    and not scan.transformed
-                    and not scan.aliased
+                    scan.count_storage()
                     and scan.inspected == len(node.metadata) * len(node.features)
                     and node.kind == expected
                     and node.scale == "counts",
