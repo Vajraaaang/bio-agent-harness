@@ -1,0 +1,222 @@
+"""Join the public scheduler lease to a trusted, finite set of native fixture adapters."""
+
+import subprocess
+import time
+from collections.abc import Callable
+from datetime import datetime
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from devharness.custody.v3.codec import Refusal, canonical, require
+from devharness.custody.v3.graph import Proposal
+from devharness.runtime.oci import OciIsolationError
+from devharness.runtime.resources.budget import (
+    Host,
+    Profile,
+    Reservations,
+    Usage,
+    capacity,
+    digest,
+)
+from devharness.runtime.scheduling.model import ACTIVE, Assignment, Handle, Ticket
+from devharness.runtime.scheduling.service import Scheduler
+from devharness.runtime.workflows.template import Template, check_port, compile_plan
+
+from .local import identity
+from .oci import Engine
+from .supervisor import Meter, supervise
+
+
+class Runtime:
+    def __init__(self, service: Scheduler, spec: Template, host: Host):
+        self.service = service
+        self.store = service.store
+        self.port = check_port(self.store)
+        self.spec = Template.model_validate(spec)
+        self.host = Host.model_validate(host)
+        self.holds = Reservations(self.store)
+        self.root = self.store.objects.root
+        self.image = identity(self.host)
+        self.binding = sha256(
+            canonical(["fixture.launch/1", digest(self.spec), digest(self.host), self.image])
+        ).hexdigest()
+        self.authorize()
+
+    def authorize(self) -> None:
+        require(
+            self.port is self.store.authority
+            and self.service.port is self.port
+            and self.port.authorize(self.service.actor, "authorized", self.binding),
+            "FORBIDDEN",
+        )
+
+    def preflight(self) -> dict[str, Profile]:
+        self.authorize()
+        require(identity(self.host) == self.image, "INPUT_MISMATCH")
+        plan = compile_plan(self.store, self.spec)
+        records = [self.store.codec.decode(raw.encode()) for raw in self.spec.records]
+        profiles = {
+            r.digest: Profile.model_validate(r.payload)
+            for r in records
+            if r.name == "ResourceProfile"
+        }
+        by_step = {
+            r.payload["id"]: profiles[r.payload["resource_profile"]]
+            for r in records
+            if r.name == "StepTemplate"
+        }
+        by_key = {r.digest: r for r in records}
+        lock = by_key[by_key[plan.steps[0].environment].payload["lock"]].payload
+        require(
+            lock["content_sha256"] == sha256(bytes.fromhex(self.image)).hexdigest()
+            and lock["byte_length"] == 32,
+            "INPUT_MISMATCH",
+        )
+        active = self.holds.active()
+        for step in plan.steps:
+            profile = by_step[step.id]
+            capacity(self.root, self.host, profile, active)
+            require(profile.output_bytes >= 2, "BUDGET_EXCEEDED")
+            if self.host.backend == "oci":
+                with TemporaryDirectory(dir=self.root) as directory:
+                    Engine(Path(directory)).preflight(self.host, profile)
+        return by_step
+
+    def submit(self, key: str, expected: int) -> Handle:
+        try:
+            self.preflight()
+        except Refusal as exc:
+            self.store.domain_refusal(self.service.actor, self.binding, str(exc))
+            raise
+        except (OSError, subprocess.SubprocessError, OciIsolationError) as exc:
+            self.store.domain_refusal(self.service.actor, self.binding, "INPUT_UNAVAILABLE")
+            raise Refusal("INPUT_UNAVAILABLE") from exc
+        return self.service.submit(key, expected, self.spec)
+
+    def monitor(self, ticket: Ticket, meter: Meter) -> Callable[[], None]:
+        next_check = 0.0
+        heartbeat = meter.start + 20
+
+        def check() -> None:
+            nonlocal next_check, heartbeat
+            now = time.monotonic()
+            if now < next_check:
+                return
+            self.authorize()
+            self.service.assignment(ticket)
+            if now >= heartbeat:
+                self.service.heartbeat(ticket)
+                meter.heartbeats += 1
+                heartbeat = now + 20
+            next_check = now + 0.25
+
+        return check
+
+    def _launch(
+        self, t: Ticket, values: tuple[bytes, ...], profile: Profile, meter: Meter
+    ) -> bytes:
+        check = self.monitor(t, meter)
+        with TemporaryDirectory(dir=self.root) as directory:
+            path = Path(directory)
+            require(identity(self.host) == self.image, "INPUT_MISMATCH")
+            if self.host.backend == "oci":
+                return Engine(path).run(self.host, profile, values, meter, check)
+            return supervise(
+                self.host,
+                values,
+                path,
+                profile,
+                meter,
+                check,
+            )
+
+    def start(self, t: Ticket) -> tuple[Assignment, Profile, Meter]:
+        start = time.monotonic()
+        a = self.service.assignment(t)
+        require(
+            a.plan == self.spec.plan and self.service.status(t.task).state == "LEASED",
+            "ATTEMPT_CONFLICT",
+        )
+        profile = self.preflight()[a.step.id]
+        remaining = (
+            datetime.fromisoformat(a.attempt.deadline) - datetime.fromisoformat(self.service.now())
+        ).total_seconds()
+        require(
+            remaining > self.host.delay and a.step.limits.storage == profile.disk, "BUDGET_EXCEEDED"
+        )
+        return a, profile, Meter(start, start + min(remaining, profile.wall_seconds))
+
+    def execute(self, t: Ticket) -> Usage:
+        a, profile, meter = self.start(t)
+        hold = self.holds.reserve(a, profile, self.host, self.binding)
+        error = "EXECUTION_UNVERIFIED"
+        value = None
+        try:
+            values = self.service.dispatch(t)
+            result = self._launch(t, values, profile, meter)
+            require(meter.cleaned, "TERMINATION_UNVERIFIED")
+            require(result == bytes([(sum(v[0] for v in values) + 1) % 256]), "INVALID_RESULT")
+            self.authorize()
+            meter.enforce(profile)
+            self.service.stage(t, result)
+            value = result
+        except Refusal as exc:
+            error = str(exc)
+            raise
+        except (OSError, subprocess.SubprocessError, OciIsolationError) as exc:
+            raise Refusal(error) from exc
+        finally:
+            usage = meter.receipt(t.attempt, value, None if value is not None else error)
+            self.holds.finish(hold, usage)
+            if value is None:
+                job = self.service.status(t.task)
+                if job.state in ACTIVE and job.attempt and job.attempt.id == t.attempt:
+                    self.service.interrupt(t.task)
+        return usage
+
+    def accounting(self, t: Ticket) -> dict[str, int | None]:
+        item = self.holds.history().get(t.attempt)
+        if not item or not item.usage or not item.usage.cleaned or item.usage.error:
+            raise Refusal("CHARGE_UNVERIFIED")
+        a = self.service.assignment(t)
+        u = item.usage
+        require(
+            item.hold.binding == self.binding
+            and a.invocation.key == item.hold.invocation
+            and u.output == self.service.status(t.task).output
+            and a.plan == self.spec.plan,
+            "ATTEMPT_CONFLICT",
+        )
+        return dict(
+            cpu_seconds=(u.cpu_us + 999999) // 1000000,
+            peak_memory_bytes=u.peak_rss,
+            wall_seconds=(u.elapsed_us + 999999) // 1000000,
+            storage_bytes=u.disk,
+            output_bytes=len(a.step.outputs),
+            parallel_tasks=1,
+            agent_turns=0,
+            model_tokens=0,
+            remote_cost_microunits=0,
+            currency=None,
+        )
+
+    def publish(
+        self, t: Ticket, proposal: Proposal, revision: int, *, manifest: str | None = None
+    ) -> str:
+        # T09's fixture binding represents only a native local attempt.
+        require(self.host.backend == "local", "SCOPE_UNSUPPORTED")
+        self.authorize()
+        usage = self.store.codec.make("Usage", self.accounting(t))
+        records = [self.store.codec.decode(r) for r in proposal.records]
+        attempts = [
+            r.payload for r in records if r.name == "Attempt" and r.payload["id"] == t.attempt
+        ]
+        require(
+            len(attempts) == 1
+            and attempts[0]["resource_usage"] == usage.digest
+            and attempts[0]["backend"] == "local",
+            "CHARGE_UNVERIFIED",
+        )
+        require(identity(self.host) == self.image, "INPUT_MISMATCH")
+        return self.service.publish(t, proposal, revision, manifest=manifest)
