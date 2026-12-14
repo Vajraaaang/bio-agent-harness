@@ -8,6 +8,7 @@ from devharness.custody.v3.graph import Publication
 from devharness.custody.v3.ledger import Binding, Prefix
 from devharness.custody.v3.store import Store
 from devharness.runtime.eligibility.service import Coordinator
+from devharness.runtime.resources.budget import LOCK_TYPE, Reservations
 from devharness.runtime.scheduling.model import Invocation, Job, State
 from devharness.runtime.workflows.template import Plan, Step, check_port, eligible
 
@@ -133,8 +134,42 @@ def stage_bytes(store: Store, plan: Plan, inv: Invocation, value: bytes, expiry:
     return key
 
 
+def execution(store: Store, plan: Plan, step: Step, job: Job) -> tuple[str, str | None, str | None]:
+    """Resolve backend and exact usage from the durable host receipt before the writer."""
+    assert job.attempt and job.invocation
+    item = Reservations(store).history().get(job.attempt.id)
+    if item is None:
+        # Existing one-byte T09 fixtures have no offline launch lock.
+        records = {
+            r.digest: r for r in (store.codec.decode(raw.encode()) for raw in plan.spec.records)
+        }
+        lock = records[records[step.environment].payload["lock"]]
+        require(lock.payload["media_type"] != LOCK_TYPE, "CHARGE_UNVERIFIED")
+        return "local", None, None
+    h, u = item.hold, item.usage
+    require(
+        h.task == job.id
+        and h.reservation == job.attempt.reservation
+        and h.invocation == job.invocation.key
+        and u
+        and u.cleaned
+        and u.error is None
+        and u.output == job.output
+        and (h.backend == "local" or (u.container and u.guest_peak > 0 and u.guest_cpu_us > 0)),
+        "CHARGE_UNVERIFIED",
+    )
+    assert u is not None
+    return h.backend, store.codec.make("Usage", u.accounting(len(step.outputs))).digest, h.binding
+
+
 def binding(
-    store: Store, plan: Plan, job: Job, scope_revision: int, manifest: str | None
+    store: Store,
+    plan: Plan,
+    job: Job,
+    scope_revision: int,
+    manifest: str | None,
+    *,
+    backend: str = "local",
 ) -> Binding:
     a = job.attempt
     assert a and job.invocation
@@ -167,7 +202,7 @@ def binding(
         worker_id=a.worker,
         lease_token_digest=a.token,
         lease_expires_at=a.expiry,
-        backend="local",
+        backend=backend,
         provider_task_id=None,
         started_at=a.start,
         ended_at=None,

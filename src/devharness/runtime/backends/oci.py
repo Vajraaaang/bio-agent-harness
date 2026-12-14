@@ -32,6 +32,7 @@ def create(host: Host, profile: Profile, name: str, values: tuple[bytes, ...]) -
     return [
         "create",
         "--pull=never",
+        "--interactive",
         "--name",
         name,
         "--network=none",
@@ -119,6 +120,27 @@ class Engine:
             "FORBIDDEN",
         )
 
+    def measure(self, cid: str, meter: Meter) -> None:
+        # Keep the worker attached while a separate process reads kernel counters.
+        # Include the observer in the cgroup charge. Missing cgroup v2 data fails closed.
+        snapshot = self._call(
+            "exec",
+            cid,
+            "/bin/cat",
+            "/sys/fs/cgroup/memory.peak",
+            "/sys/fs/cgroup/cpu.stat",
+            "/sys/fs/cgroup/io.stat",
+            "/sys/fs/cgroup/memory.stat",
+        ).decode("ascii")
+        peak, *rows = snapshot.splitlines()
+        meter.guest_peak = int(peak)
+        fields = dict(line.split() for line in rows if len(line.split()) == 2 and ":" not in line)
+        meter.guest_cpu_us = int(fields["usage_usec"])
+        meter.disk = max(meter.disk, int(fields["shmem"]))
+        meter.guest_read = sum(map(int, re.findall(r"\brbytes=(\d+)", snapshot)))
+        meter.guest_write = sum(map(int, re.findall(r"\bwbytes=(\d+)", snapshot)))
+        require(meter.guest_cpu_us > 0 and meter.guest_peak > 0, "CHARGE_UNVERIFIED")
+
     def run(
         self,
         host: Host,
@@ -137,7 +159,9 @@ class Engine:
         meter.container = cid
         try:
             self.verify(cid, host, profile)
-            result = supervise(host, values, self.root, profile, meter, check, cid=cid)
+            result = supervise(
+                host, values, self.root, profile, meter, check, cid=cid, measure=self.measure
+            )
             require(
                 self._call("inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}", cid)
                 == b"exited 0",

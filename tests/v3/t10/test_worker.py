@@ -22,12 +22,22 @@ from ..t09.fixtures import Lab, Scenario
 
 class Sized(Scenario):
     config = Host()
+    reported = "local"
     measured: dict[str, int | None] | None = None
 
     def add(self, kind_name: str, **fields: Any) -> str:
         if kind_name == "Environment":
             key = self.raw_reference(bytes.fromhex(identity(self.config)))
-            fields.update(lock=self.add("ObjectReference", content_sha256=key, byte_length=32))
+            fields.update(
+                lock=self.add(
+                    "ObjectReference",
+                    content_sha256=key,
+                    byte_length=32,
+                    media_type="application/vnd.devharness.offline-launch.v1",
+                )
+            )
+        if kind_name == "Attempt":
+            fields.update(backend=self.reported)
         if kind_name == "Usage" and self.measured:
             fields.update(self.measured)
         if kind_name == "ResourceProfile":
@@ -181,5 +191,54 @@ def test_live_t10(tmp_path: Path) -> None:
     print(usage.model_dump_json())
     assert usage.container and usage.cleaned and usage.output == sha256(b"\x01").hexdigest()
     assert lab.service.status(t.task).state == "STAGING"
-    with pytest.raises(Refusal, match="SCOPE_UNSUPPORTED"):
-        runtime.publish(t, lab.request(t, 0), 1)
+    assert isinstance(lab.p, Sized)
+    lab.p.measured = runtime.accounting(t)
+    with pytest.raises(Refusal, match="ATTEMPT_CONFLICT"):
+        lab.service.publish(t, lab.request(t, 0), 1)
+    assert lab.store.winner(t.task, 1) is None
+    # Fresh verifier reconstructs the proposal using the original durable assignment.
+    resumed = Lab(tmp_path, scenario=configured(runtime.host), retained=lab.store.prefix())
+    again = Runtime(resumed.service, resumed.spec, runtime.host)
+    assert isinstance(resumed.p, Sized)
+    assert usage.guest_peak > 0 and usage.guest_cpu_us > 0
+    resumed.p.reported = "oci"
+    resumed.p.measured = again.accounting(t)
+    req = resumed.request(t, 0)
+    assert again.publish(t, req, 1) == req.commit
+    resumed.anchor(req, 0)
+    final = Lab(tmp_path, scenario=configured(runtime.host), retained=resumed.store.prefix())
+    assert final.service.status(t.task).anchored
+    assert not Runtime(final.service, final.spec, runtime.host).holds.active()
+
+
+def test_interrupted_hold(tmp_path: Path) -> None:
+    from devharness.runtime.recovery.restart import recover
+
+    lab, runtime, t = prepare(tmp_path, Host())
+    assignment, profile, _ = runtime.start(t)
+    runtime.holds.reserve(assignment, profile, runtime.host, runtime.binding)
+    lab.service.dispatch(t)
+    other = Lab(tmp_path, scenario=Sized, retained=lab.store.prefix())
+    service = recover(other.c, other, 1)
+    new = Runtime(service, other.spec, Host())
+    assert new.holds.active()
+    with pytest.raises(Refusal, match="TERMINATION_UNVERIFIED"):
+        service.settle(t.task, t.attempt, "failed", key("failed"))
+    other.confirmed = False
+    with pytest.raises(Refusal):
+        new.reconcile(t.task, t.attempt, key("cleanup"))
+    assert new.holds.active() and service.status(t.task).reserved
+    other.confirmed = True
+    new.reconcile(t.task, t.attempt, key("cleanup"))
+    assert not new.holds.active()
+    settled = service.settle(t.task, t.attempt, "failed", key("failed"))
+    assert settled.state == "FAILED" and not settled.reserved
+    assert not new.holds.history()[t.attempt].usage
+
+
+def test_no_scheduler_bypass(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, scenario=Sized)
+    t = lab.start(lab.service.submit(uid(555), 0, lab.spec).tasks[0])
+    with pytest.raises(Refusal, match="CHARGE_UNVERIFIED"):
+        lab.service.publish(t, lab.request(t, 0), 1)
+    assert lab.store.winner(t.task, 1) is None

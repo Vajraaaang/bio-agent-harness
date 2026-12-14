@@ -12,6 +12,7 @@ from devharness.custody.v3.codec import Refusal, canonical, require
 from devharness.custody.v3.graph import Proposal
 from devharness.runtime.oci import OciIsolationError
 from devharness.runtime.resources.budget import (
+    LOCK_TYPE,
     Host,
     Profile,
     Reservations,
@@ -69,7 +70,8 @@ class Runtime:
         by_key = {r.digest: r for r in records}
         lock = by_key[by_key[plan.steps[0].environment].payload["lock"]].payload
         require(
-            lock["content_sha256"] == sha256(bytes.fromhex(self.image)).hexdigest()
+            lock["media_type"] == LOCK_TYPE
+            and lock["content_sha256"] == sha256(bytes.fromhex(self.image)).hexdigest()
             and lock["byte_length"] == 32,
             "INPUT_MISMATCH",
         )
@@ -188,24 +190,11 @@ class Runtime:
             and a.plan == self.spec.plan,
             "ATTEMPT_CONFLICT",
         )
-        return dict(
-            cpu_seconds=(u.cpu_us + 999999) // 1000000,
-            peak_memory_bytes=u.peak_rss,
-            wall_seconds=(u.elapsed_us + 999999) // 1000000,
-            storage_bytes=u.disk,
-            output_bytes=len(a.step.outputs),
-            parallel_tasks=1,
-            agent_turns=0,
-            model_tokens=0,
-            remote_cost_microunits=0,
-            currency=None,
-        )
+        return u.accounting(len(a.step.outputs))
 
     def publish(
         self, t: Ticket, proposal: Proposal, revision: int, *, manifest: str | None = None
     ) -> str:
-        # T09's fixture binding represents only a native local attempt.
-        require(self.host.backend == "local", "SCOPE_UNSUPPORTED")
         self.authorize()
         usage = self.store.codec.make("Usage", self.accounting(t))
         records = [self.store.codec.decode(r) for r in proposal.records]
@@ -215,8 +204,24 @@ class Runtime:
         require(
             len(attempts) == 1
             and attempts[0]["resource_usage"] == usage.digest
-            and attempts[0]["backend"] == "local",
+            and attempts[0]["backend"] == self.host.backend,
             "CHARGE_UNVERIFIED",
         )
         require(identity(self.host) == self.image, "INPUT_MISMATCH")
         return self.service.publish(t, proposal, revision, manifest=manifest)
+
+    def reconcile(self, task: str, attempt: str, evidence: str) -> None:
+        """Verified termination and accounting after supervisor loss. Never fabricates usage."""
+        job = self.service.status(task)
+        require(
+            job.state in {"NEEDS_RECONCILIATION", "CANCEL_REQUESTED", "SUPERSEDED"}
+            and job.attempt
+            and job.attempt.id == attempt,
+            "ATTEMPT_CONFLICT",
+        )
+        self.holds.reconcile(
+            task,
+            attempt,
+            evidence,
+            lambda: self.service.evidence.confirm("cleanup", job, evidence) is True,
+        )

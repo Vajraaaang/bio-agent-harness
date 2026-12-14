@@ -77,8 +77,20 @@ def fingerprint(path: Path) -> str:
         return file_digest(file, "sha256").hexdigest()
 
 
+def program(host: Host) -> str:
+    if host.language == "python":
+        return PYTHON + (
+            "sys.stdout.flush();sys.stdin.buffer.read(1)" if host.backend == "oci" else ""
+        )
+    return R + (
+        'flush(stdout()); invisible(readLines(file("stdin"),n=1L,warn=FALSE))'
+        if host.backend == "oci"
+        else ""
+    )
+
+
 def identity(host: Host) -> str:
-    common = [host.language, PYTHON if host.language == "python" else R, host.delay]
+    common = [host.language, program(host), host.delay]
     if host.backend == "oci":
         return sha256(canonical(["oci/1", host.image, *common])).hexdigest()
     require(host.image is None and sys.platform in ("darwin", "linux"), "SCOPE_UNSUPPORTED")
@@ -96,8 +108,8 @@ def arguments(host: Host, values: tuple[bytes, ...]) -> list[str]:
     )
     argv = [str(host.delay), *(str(v[0]) for v in values)]
     if host.language == "python":
-        return ["-I", "-S", "-B", "-c", PYTHON, *argv]
-    return ["--vanilla", "--default-packages=NULL", "-e", R, *argv]
+        return ["-I", "-S", "-B", "-c", program(host), *argv]
+    return ["--vanilla", "--default-packages=NULL", "-e", program(host), *argv]
 
 
 def command(host: Host, profile: Profile, values: tuple[bytes, ...], root: Path) -> list[str]:

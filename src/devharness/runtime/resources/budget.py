@@ -2,6 +2,7 @@
 
 import os
 import shutil
+from collections.abc import Callable
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Literal
@@ -60,6 +61,9 @@ class Hold(Message):
     language: Literal["python", "R"]
 
 
+LOCK_TYPE = "application/vnd.devharness.offline-launch.v1"
+
+
 class Usage(Message):
     attempt: str
     cleaned: bool
@@ -75,12 +79,31 @@ class Usage(Message):
     heartbeats: int
     read_blocks: int
     written_blocks: int
+    guest_cpu_us: int = 0
+    guest_peak: int = 0
+    guest_read: int = 0
+    guest_write: int = 0
+
+    def accounting(self, ports: int) -> dict[str, int | None]:
+        return dict(
+            cpu_seconds=(self.cpu_us + 999999) // 1000000,
+            peak_memory_bytes=self.peak_rss,
+            wall_seconds=(self.elapsed_us + 999999) // 1000000,
+            storage_bytes=self.disk,
+            output_bytes=ports,
+            parallel_tasks=1,
+            agent_turns=0,
+            model_tokens=0,
+            remote_cost_microunits=0,
+            currency=None,
+        )
 
 
 class Change(Message):
     version: Literal["offline.worker/1"] = "offline.worker/1"
     hold: Hold
     usage: Usage | None
+    resolution: Digest | None = None
     clinical_release_allowed: Literal[False] = False
 
 
@@ -129,12 +152,20 @@ class Reservations:
             prev = records.get(item.hold.attempt)
             require(who == self.actor, "FORBIDDEN")
             if prev is None:
-                require(item.usage is None, "UNKNOWN_HISTORY")
+                require(item.usage is None and item.resolution is None, "UNKNOWN_HISTORY")
             else:
                 require(
                     item.hold == prev.hold
-                    and item.usage is not None
-                    and item.usage.attempt == item.hold.attempt
+                    and prev.resolution is None
+                    and (
+                        (item.resolution is not None and item.usage == prev.usage)
+                        or (
+                            item.resolution is None
+                            and item.usage is not None
+                            and prev.usage is None
+                            and item.usage.attempt == item.hold.attempt
+                        )
+                    )
                     and (prev.usage is None or not prev.usage.cleaned),
                     "ATTEMPT_CONFLICT",
                 )
@@ -142,7 +173,11 @@ class Reservations:
         return records
 
     def active(self) -> list[Hold]:
-        return [c.hold for c in self.history().values() if c.usage is None or not c.usage.cleaned]
+        return [
+            c.hold
+            for c in self.history().values()
+            if c.resolution is None and (c.usage is None or not c.usage.cleaned)
+        ]
 
     def reserve(self, a: Assignment, profile: Profile, host: Host, binding: str) -> Hold:
         revision, _ = self.store.domain_read(STREAM)
@@ -175,7 +210,8 @@ class Reservations:
             current is not None
             and current.hold == hold
             and usage.attempt == hold.attempt
-            and (current.usage is None or not current.usage.cleaned),
+            and current.usage is None
+            and current.resolution is None,
             "ATTEMPT_CONFLICT",
         )
         record = Change(hold=hold, usage=usage)
@@ -186,3 +222,26 @@ class Reservations:
             canonical(record.model_dump(mode="json")),
         )
         return digest(record)
+
+    def reconcile(
+        self, task: str, attempt: str, evidence: str, verified: Callable[[], bool]
+    ) -> None:
+        cut = self.store.prefix()
+        revision, _ = self.store.domain_read(STREAM)
+        item = self.history().get(attempt)
+        require(item is not None and item.hold.task == task, "ATTEMPT_CONFLICT")
+        assert item is not None
+        if item.resolution is not None:
+            require(item.resolution == evidence and verified(), "EVIDENCE_REQUIRED")
+            return
+        require(not item.usage or not item.usage.cleaned, "INVALID_TRANSITION")
+        self.store.codec.validate("D", evidence)
+        resolved = Change(hold=item.hold, usage=item.usage, resolution=evidence)
+        self.store.domain_compare_exchange(
+            self.actor,
+            STREAM,
+            revision,
+            canonical(resolved.model_dump(mode="json")),
+            retained=cut,
+            guard=verified,
+        )

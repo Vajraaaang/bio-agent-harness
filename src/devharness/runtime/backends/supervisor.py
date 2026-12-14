@@ -31,13 +31,21 @@ class Meter:
     heartbeats: int = 0
     read_blocks: int = 0
     written_blocks: int = 0
+    guest_peak: int = 0
+    guest_cpu_us: int = 0
+    guest_read: int = 0
+    guest_write: int = 0
 
     def receipt(self, attempt: str, data: bytes | None, error: str | None) -> Usage:
         return Usage(
             attempt=attempt,
             cleaned=self.cleaned,
-            peak_rss=self.peak,
-            cpu_us=self.cpu_us,
+            peak_rss=self.peak + self.guest_peak,
+            guest_peak=self.guest_peak,
+            guest_cpu_us=self.guest_cpu_us,
+            guest_read=self.guest_read,
+            guest_write=self.guest_write,
+            cpu_us=self.cpu_us + self.guest_cpu_us,
             elapsed_us=int((time.monotonic() - self.start) * 1e6),
             disk=self.disk,
             received=self.received,
@@ -53,8 +61,8 @@ class Meter:
     def enforce(self, profile: Profile) -> None:
         require(
             time.monotonic() < self.deadline
-            and self.peak <= profile.memory_bytes
-            and self.cpu_us <= profile.cpus * profile.wall_seconds * 1_000_000
+            and self.peak + self.guest_peak <= profile.memory_bytes
+            and self.cpu_us + self.guest_cpu_us <= profile.cpus * profile.wall_seconds * 1_000_000
             and self.disk <= profile.storage_bytes
             and self.received <= profile.output_bytes,
             "BUDGET_EXCEEDED",
@@ -131,6 +139,7 @@ def supervise(
     check: Callable[[], None],
     *,
     cid: str | None = None,
+    measure: Callable[[str, Meter], None] | None = None,
 ) -> bytes:
     if cid is None:
         argv = command(host, profile, values, root)
@@ -143,6 +152,7 @@ def supervise(
             str(root),
             "start",
             "-a",
+            "-i",
             cid,
         ]
     check()
@@ -152,7 +162,7 @@ def supervise(
         argv,
         env=environment(root),
         cwd=root,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if cid else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=True,
@@ -183,9 +193,16 @@ def supervise(
                         key.fileobj is proc.stdout and len(out) + len(data) <= 2, "INVALID_RESULT"
                     )
                     out.extend(data)
+                    if len(out) == 2 and cid:
+                        assert measure and proc.stdin
+                        measure(cid, meter)
+                        proc.stdin.write(b"1\n")
+                        proc.stdin.close()
             meter.enforce(profile)
             require(proc.returncode == 0 and len(out) == 2, "INVALID_RESULT")
             require(all(c in b"0123456789abcdef" for c in out), "INVALID_RESULT")
             return bytes.fromhex(out.decode("ascii"))
         finally:
             reap_group(proc, meter)
+            if proc.stdin and not proc.stdin.closed:
+                proc.stdin.close()
