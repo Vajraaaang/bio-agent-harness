@@ -122,7 +122,9 @@ def reconstruct(
         rows = assigned(wire, pre, observed, node.matrix)
         aligned = align(node)
         require(
-            aligned.features == e.features
+            node.matrix.observations == e.source_observations
+            and node.matrix.features == e.source_features
+            and aligned.features == e.features
             and {r.key: r for r in rows} == {r.key: r for r in node.metadata},
             "DESIGN_MISMATCH",
         )

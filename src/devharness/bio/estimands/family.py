@@ -6,7 +6,7 @@ from math import prod
 from typing import Literal
 
 from devharness.bio.measurement_v3.model import Frozen, Keys
-from devharness.custody.v3.codec import require
+from devharness.custody.v3.codec import Codec, Record, require
 from devharness.custody.v3.graph import MAX_RECORDS
 
 from .evidence import Builder, distinct
@@ -38,7 +38,27 @@ class Slot:
 class Family:
     key: str
     ordered: Keys
-    correction: str
+    definition: Record
+    resolution: Resolution | None
+
+    def verify(self, codec: Codec, retained: str) -> None:
+        record = codec.decode(self.definition.raw)
+        body = record.payload
+        require(
+            record == self.definition
+            and record.digest == self.key == retained
+            and record.name
+            == ("AdjustmentFamily" if self.resolution is None else "FamilyDefinition")
+            and body["hypothesis_count"] == len(self.ordered)
+            and body["frozen_hypotheses"]
+            == codec.make("Hypotheses", dict(ordered=list(self.ordered))).digest,
+            "FAMILY_MISMATCH",
+        )
+        if self.resolution is not None:
+            require(
+                self.resolution.record(Builder(codec)) == body["minimum_attainable_p"],
+                "FAMILY_MISMATCH",
+            )
 
 
 def freeze_family(
@@ -85,9 +105,9 @@ def freeze_family(
             minimum_attainable_p=slot.resolution.record(wire),
             correction="holm",
         )
-        return Family(definition, keys, "holm")
+        return Family(definition, keys, wire.records[definition], slot.resolution)
     adjustment = wire.add("AdjustmentFamily", **common, correction="bh_and_holm")
-    return Family(adjustment, keys, "bh_and_holm")
+    return Family(adjustment, keys, wire.records[adjustment], None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,8 +125,11 @@ class Adjusted:
     holm: Fraction | None
 
 
-def adjust(family: Family, rows: tuple[Probability, ...]) -> tuple[Adjusted, ...]:
+def adjust(
+    codec: Codec, retained: str, family: Family, rows: tuple[Probability, ...]
+) -> tuple[Adjusted, ...]:
     """Pure exact adjustment on a frozen compiler output. No decision or spending."""
+    family.verify(codec, retained)
     distinct(family.ordered, "FAMILY_MISMATCH")
     by_key = {r.hypothesis: r for r in rows}
     m = len(family.ordered)
@@ -115,6 +138,10 @@ def adjust(family: Family, rows: tuple[Probability, ...]) -> tuple[Adjusted, ...
     for r in rows:
         if r.status == "estimated":
             require(type(r.p) is Fraction and 0 <= r.p <= 1 and r.reason is None, "INVALID_RESULT")
+            if family.resolution is not None:
+                assert r.p is not None
+                mass = family.resolution.minimum
+                require(r.p >= mass and (r.p / mass).denominator == 1, "INVALID_RESULT")
         else:
             require(
                 r.status in ("filtered", "failed", "unavailable")

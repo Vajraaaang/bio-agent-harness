@@ -143,6 +143,8 @@ def setup_blind(
         allocation_ppb=50_000_000,
         rows=rows,
         features=features,
+        source_observations=tuple(r.key for r in reversed(rows)),
+        source_features=features[::-1],
         pairs=pairs,
         mechanism="a" * 64,
         randomization="b" * 64,
@@ -356,3 +358,19 @@ def test_assignment_opening_must_agree_with_actual_arms(tmp_path: Path) -> None:
     with pytest.raises(DesignRefusal, match="DESIGN_MISMATCH") as failure:
         realize_fixture(CODEC, source, req.encode(), pre.digest)
     assert failure.value.spend == obs.spend
+
+
+@pytest.mark.parametrize("axis", ["source_observations", "source_features"])
+def test_admitted_permutation_must_be_prespecified(tmp_path: Path, axis: str) -> None:
+    source, req, _, obs = consumed(tmp_path)
+    e = source.snapshot.enrollment
+    e = e.model_copy(update={axis: getattr(e, axis)[::-1]})
+    source.snapshot = replace(source.snapshot, enrollment=e)
+    req = req.model_copy(update=dict(source=source.snapshot.digest()))
+    pre = compile_blind(CODEC, source, req.encode())
+    fixed = plan(pre)
+    source.observation = replace(
+        obs, freeze=pre.digest, plan=fixed.raw, family=complete_family(CODEC, pre, fixed.raw).raw
+    )
+    with pytest.raises(DesignRefusal, match="DESIGN_MISMATCH"):
+        realize_fixture(CODEC, source, req.encode(), pre.digest)

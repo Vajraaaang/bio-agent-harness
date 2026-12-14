@@ -8,7 +8,7 @@ from devharness.bio.estimands.evidence import AuditTrail, Builder, Evidence, dis
 from devharness.bio.estimands.family import Comparison, Family, Slot, freeze_family
 from devharness.bio.estimands.question import Objective, Question, objective
 from devharness.bio.estimands.support import PairedLaw, assignment_law, check_roster, screen
-from devharness.bio.measurement_v3.model import Frozen, Keys, Observation
+from devharness.bio.measurement_v3.model import Frozen, Keys, Observation, permutation
 from devharness.custody.v3.codec import Codec, Record, canonical, digest_key, require
 
 from .inputs import Formula, Profile
@@ -39,6 +39,8 @@ class Enrollment(Frozen):
     allocation_ppb: int
     rows: tuple[BlindRow, ...]
     features: Keys
+    source_observations: Keys
+    source_features: Keys
     pairs: PairedLaw
     mechanism: str
     randomization: str
@@ -143,7 +145,8 @@ def roster(codec: Codec, enrollment: Enrollment) -> tuple[Observation, ...]:
         codec.validate("I", identity)
     digest_key(enrollment.selection_protocol)
     distinct([r.library for r in rows])
-    distinct(enrollment.features)
+    permutation(enrollment.features, enrollment.source_features)
+    permutation(tuple(r.key for r in rows), enrollment.source_observations)
     require(tuple(sorted(enrollment.features)) == enrollment.features, "KEY_MISMATCH")
     specimens: dict[str, str] = {}
     aliquots: dict[str, str] = {}
@@ -241,7 +244,7 @@ def compile_blind(codec: Codec, source: BlindSource, raw: bytes) -> Preflight:
             q,
             spec,
             rows,
-            tuple(r.key for r in rows),
+            e.source_observations,
             design,
             request.source,
             law=slot.law,
@@ -294,6 +297,7 @@ def complete_family(codec: Codec, preflight: Preflight, plan: bytes) -> Record:
         )
         body = record.payload
         require(all(body[k] == v for k, v in fields.items()), "FAMILY_MISMATCH")
+        preflight.family.verify(codec, body["testing_family"])
         definitions = [r for r in preflight.evidence.records if r.digest == preflight.family.key]
         require(len(definitions) == 1, "FAMILY_MISMATCH")
         definition = checked(codec, "FamilyDefinition", definitions[0].raw)

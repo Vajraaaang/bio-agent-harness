@@ -48,6 +48,7 @@ class Scope(Frozen):
     aim: str
     requirements: Keys
     assay: str
+    observations: Literal["bulk", "cells"]
     unit_field: str
     namespace: str
     build: str
@@ -74,6 +75,7 @@ def objective(wire: Builder, scope: Scope, q: Question, mode: str) -> Objective:
         "CLAIM_MISMATCH",
     )
     require(q.unit_field == scope.unit_field, "UNIT_UNVERIFIED")
+    require((q.selector is not None) == (scope.observations == "cells"), "DESIGN_MISMATCH")
     distinct(q.arms, "DESIGN_MISMATCH")
     distinct(q.assumptions)
     distinct(scope.requirements)

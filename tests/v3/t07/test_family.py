@@ -1,3 +1,4 @@
+from dataclasses import replace
 from fractions import Fraction
 
 import pytest
@@ -31,7 +32,9 @@ def test_t00_missing_fits_are_still_in_the_denominator() -> None:
         Probability(b, "estimated", Fraction(3, 256)),
         Probability(d, "filtered", None, "FILTERED"),
     )
-    result = adjust(family, rows)
+    with pytest.raises(Refusal, match="FAMILY_MISMATCH"):
+        adjust(CODEC, family.key, replace(family, ordered=(a, b)), (rows[1], rows[3]))
+    result = adjust(CODEC, family.key, family, rows)
     assert [(r.bh, r.holm) for r in result] == [
         (Fraction(5, 256), Fraction(5, 256)),
         (Fraction(15, 512), Fraction(12, 256)),
@@ -41,9 +44,9 @@ def test_t00_missing_fits_are_still_in_the_denominator() -> None:
     ]
     for invalid in (rows[1:], rows + rows[:1], (*rows[1:], rows[1])):
         with pytest.raises(Refusal, match="FAMILY_MISMATCH"):
-            adjust(family, invalid)
+            adjust(CODEC, family.key, family, invalid)
     with pytest.raises(Refusal, match="INVALID_RESULT"):
-        adjust(family, (Probability(e, "failed", Fraction(1)), *rows[1:]))
+        adjust(CODEC, family.key, family, (Probability(e, "failed", Fraction(1)), *rows[1:]))
 
 
 def test_multiple_axes_cannot_drop_a_crossing() -> None:

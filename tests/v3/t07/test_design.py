@@ -222,3 +222,19 @@ def test_controls_and_benchmark(tmp_path: Path) -> None:
     host.stale = host.calls + 2
     with pytest.raises(DesignRefusal, match="STALE_REVISION"):
         compile_design(CODEC, host, bench.encode())
+
+
+def test_saturated_and_stricter_method_limits(tmp_path: Path) -> None:
+    host, req = experiment(tmp_path / "saturated", saturated=True)
+    with pytest.raises(DesignRefusal, match="NOT_ESTIMABLE"):
+        compile_design(CODEC, host, req.encode())
+    host, req = experiment(tmp_path / "partial")
+    original = host.snapshot.controls
+    for limits in (dict(min_df=6), dict(max_condition=1.1), dict(max_units=7)):
+        profile = original.profile.model_copy(update=limits)
+        controls = original.model_copy(update=dict(profile=profile))
+        host.snapshot = replace(host.snapshot, controls=controls)
+        with pytest.raises(DesignRefusal):
+            compile_design(
+                CODEC, host, req.model_copy(update=dict(source=host.snapshot.digest())).encode()
+            )

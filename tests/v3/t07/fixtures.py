@@ -49,6 +49,7 @@ def facts(arms: tuple[str, str] = ("control", "active")) -> tuple[Profile, bytes
         aim=uid(401),
         requirements=("d" * 64,),
         assay="rna",
+        observations="bulk",
         unit_field="mouse_tag",
         namespace="genes",
         build="v1",
@@ -102,6 +103,7 @@ def experiment(
     *,
     technical: str = "single",
     alias: bool = False,
+    saturated: bool = False,
     paired: bool = False,
     missing: bool = False,
     permit: bool = False,
@@ -113,6 +115,10 @@ def experiment(
     tmp.mkdir(exist_ok=True)
     host = Host(tmp)
     profile, method = facts()
+    if cells:
+        profile = profile.model_copy(
+            update=dict(scope=profile.scope.model_copy(update=dict(observations="cells")))
+        )
     result = []
     for i in range(8):
         for side in range(2 if paired else 1):
@@ -121,6 +127,8 @@ def experiment(
                 continue
             k = f"obs{i}{side}" if paired else f"obs{i}"
             batch = None if paired else ("AB"[int(active) if alias else i % 2])
+            if saturated:
+                batch = "ABCDAEFG"[i]
             result.append(
                 Observation(
                     key=k,
@@ -201,7 +209,7 @@ def experiment(
     snap = Snapshot(admission, controls, method)
     formula = Formula(
         kind="paired" if paired else "independent",
-        batch_levels=() if paired else ("A", "B"),
+        batch_levels=tuple("ABCDEFG") if saturated else (() if paired else ("A", "B")),
         reference="control",
         incomplete="drop_incomplete" if permit else "refuse",
         minimum_per_arm=2,
