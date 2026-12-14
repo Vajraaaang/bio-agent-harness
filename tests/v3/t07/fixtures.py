@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from pathlib import Path
+from struct import pack
 
 from devharness.bio.estimands.design.inputs import (
     Admission,
@@ -21,7 +22,7 @@ from devharness.runtime.storage.admission import fingerprint
 
 from ..contracts.make_vectors import uid
 from ..t03.fixtures import END, PART, make
-from ..t06.test_admission import ENV, Host, group
+from ..t06.test_admission import ENV, Host, group, matrix
 
 
 @dataclass
@@ -109,10 +110,15 @@ def question(selector: Selector | None = None) -> Question:
     )
 
 
-def data(host: Host, name: str, rows: tuple[Observation, ...], size: int) -> Node:
-    return host.root(
-        name, (size, size * 2) * len(rows), tuple(r.key for r in reversed(rows))
-    ).model_copy(update=dict(metadata=rows))
+def data(
+    host: Host, name: str, rows: tuple[Observation, ...], size: int, features: tuple[str, ...]
+) -> Node:
+    keys = tuple(r.key for r in reversed(rows))
+    values = tuple(range(size, size * (len(features) + 1), size)) * len(rows)
+    raw = pack(f"<{len(values) + 1}Q", len(rows), *values)
+    return host.signed_matrix(name, raw, matrix(raw, keys, features[::-1])).model_copy(
+        update=dict(metadata=rows, features=features)
+    )
 
 
 def experiment(
@@ -128,6 +134,7 @@ def experiment(
     cells: bool = False,
     mask: int = 255,
     size: int = 1,
+    features: tuple[str, ...] = ("a", "b"),
 ) -> tuple[Live, Request]:
     tmp.mkdir(exist_ok=True)
     host = Host(tmp)
@@ -173,13 +180,13 @@ def experiment(
             for r in rows
             for j in (0, 1)
         )
-    parent = data(host, "root", roots, size)
+    parent = data(host, "root", roots, size, features)
     nodes: tuple[Node, ...] = (parent,)
     if technical == "sum" or cells:
         groups = tuple(
             group(r.key, ("root", r.key + ":0"), ("root", r.key + ":1")) for r in reversed(rows)
         )
-        target = data(host, "sum", rows, 2 * size).model_copy(
+        target = data(host, "sum", rows, 2 * size, features).model_copy(
             update=dict(
                 operation="sum",
                 kind="count_preserving_aggregate",
@@ -220,7 +227,7 @@ def experiment(
             Exposure(key=r.key, size=float(i + 1)) for i, r in enumerate(nodes[-1].metadata)
         ),
         annotation=annotation,
-        included_features=("a", "b"),
+        included_features=features,
         minimum_cells=2 if cells else 0,
     )
     snap = Snapshot(admission, controls, method)

@@ -1,6 +1,6 @@
 """Freeze ordered hypotheses independently of the rows surviving an analysis."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 from math import prod
 from typing import Literal
@@ -9,6 +9,7 @@ from devharness.bio.measurement_v3.model import Frozen, Keys
 from devharness.custody.v3.codec import Codec, Record, require
 from devharness.custody.v3.graph import MAX_RECORDS
 
+from .design.binding import DesignInputs
 from .evidence import Builder, distinct
 from .support import Resolution
 
@@ -116,6 +117,7 @@ class Probability:
     status: Literal["estimated", "filtered", "failed", "unavailable"]
     p: Fraction | None
     reason: str | None = None
+    realization: str = field(kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,16 +128,32 @@ class Adjusted:
 
 
 def adjust(
-    codec: Codec, retained: str, family: Family, rows: tuple[Probability, ...]
+    codec: Codec, retained: str, family: Family, rows: tuple[Probability, ...], *, inputs: bytes
 ) -> tuple[Adjusted, ...]:
-    """Pure exact adjustment on a frozen compiler output. No decision or spending."""
-    family.verify(codec, retained)
+    """Require the retained design digest, its realized mask and one row per hypothesis."""
+    data = DesignInputs.read(inputs)
+    require(data.digest() == retained, "INPUT_MISMATCH")
+    family.verify(codec, data.family)
+    require(
+        len(data.features) == len(family.ordered)
+        and codec.make("Axis", dict(keys=list(data.features))).digest
+        == family.definition.payload["feature_universe"],
+        "FAMILY_MISMATCH",
+    )
+    kept = set(data.included)
+    require(
+        data.included and tuple(k for k in data.features if k in kept) == data.included,
+        "DESIGN_MISMATCH",
+    )
+    features = dict(zip(family.ordered, data.features, strict=True))
     distinct(family.ordered, "FAMILY_MISMATCH")
     by_key = {r.hypothesis: r for r in rows}
     m = len(family.ordered)
     require(len(rows) == m and set(by_key) == set(family.ordered), "FAMILY_MISMATCH")
     padded: list[tuple[Fraction, str]] = []
     for r in rows:
+        require(r.realization == data.realization, "DESIGN_MISMATCH")
+        require((r.status == "filtered") == (features[r.hypothesis] not in kept), "INVALID_RESULT")
         if r.status == "estimated":
             require(type(r.p) is Fraction and 0 <= r.p <= 1 and r.reason is None, "INVALID_RESULT")
             if family.resolution is not None:

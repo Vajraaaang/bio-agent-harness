@@ -1,55 +1,17 @@
 """Estimator port. Actual consumption must reproduce every field of these canonical bytes."""
 
 from dataclasses import dataclass
-from typing import Literal
 
 from devharness.bio.estimands.evidence import AuditTrail, Builder, Evidence
 from devharness.bio.estimands.family import Family
 from devharness.bio.estimands.question import Objective, Question
-from devharness.bio.measurement_v3.model import Frozen, Indices, Keys, Plan, align
+from devharness.bio.measurement_v3.model import Keys, Plan, align
 from devharness.custody.v3.codec import require
 
+from .binding import DesignInputs
 from .inputs import Profile
-from .matrix import Layout, Matrix
+from .matrix import Layout
 from .records import Template, identities
-
-
-class DesignInputs(Frozen):
-    version: Literal["design.inputs/1"] = "design.inputs/1"
-    clinical_release_allowed: Literal[False] = False
-    qualification: Literal["NOT_EVALUATED"] = "NOT_EVALUATED"
-    request: str
-    source: str
-    measurement: str
-    proof: str
-    response: str
-    layer: str
-    method: str
-    environment: str
-    aim: str
-    template: str
-    realization: str
-    parameters: str
-    family: str
-    selection: str | None
-    observations: Keys
-    source_rows: Indices
-    units: Keys
-    blocks: Keys
-    arms: Keys
-    membership: tuple[Keys, ...]
-    excluded: Keys
-    features: Keys
-    source_columns: Indices
-    included: Keys
-    coefficients: Keys
-    x: Matrix
-    c: tuple[float, ...]
-    log_offsets: tuple[float, ...] | None
-    rank: int
-    residual_df: int
-    condition: float
-    denominators: tuple[int, int]
 
 
 @dataclass(frozen=True, slots=True)

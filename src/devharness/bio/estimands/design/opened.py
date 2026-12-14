@@ -9,10 +9,11 @@ from devharness.bio.measurement_v3.model import Matrix, Observation, align
 from devharness.custody.v3.authority.exposure import check_opening
 from devharness.custody.v3.codec import Codec, canonical, digest_key, require
 
+from .binding import DesignInputs
 from .blind import BlindSource, Preflight, checked, compile_blind, complete_family
 from .inputs import Admission, measurement, membership, object_reference
 from .matrix import layout
-from .realization import Candidate, DesignInputs, candidate, compare
+from .realization import Candidate, candidate, compare
 
 
 @dataclass(frozen=True, slots=True, repr=False)

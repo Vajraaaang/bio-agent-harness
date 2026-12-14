@@ -20,15 +20,45 @@ from .test_blind import plan, setup_blind
 
 def test_filtered_estimate_cannot_reduce_q(tmp_path: Path) -> None:
     host, req = experiment(tmp_path, cells=True)
+    original = compile_design(CODEC, host, req.encode())
     controls = host.snapshot.controls.model_copy(update=dict(included_features=("a",)))
     host.snapshot = replace(host.snapshot, controls=controls)
     req = req.model_copy(update=dict(source=host.snapshot.digest()))
     c = compile_design(CODEC, host, req.encode())
+    assert c.family.key == original.family.key and c.digest != original.digest
     a, b = c.family.ordered
-    first = Probability(a, "estimated", Fraction(1, 100))
-    with pytest.raises(Refusal):
+    first = Probability(a, "estimated", Fraction(1, 100), realization=c.inputs.realization)
+    second = Probability(b, "filtered", None, "FILTERED", realization=c.inputs.realization)
+    checked = adjust(CODEC, c.digest, c.family, (second, first), inputs=c.inputs.encode())
+    assert checked[0].bh == checked[0].holm == Fraction(1, 50)
+    assert checked[1].bh is checked[1].holm is checked[1].row.p is None
+    for bad in (
+        replace(second, status="estimated", p=Fraction(1, 100), reason=None),
+        replace(second, status="failed", reason="SINGULAR"),
+        replace(second, status="unavailable", reason="MISSING_POPULATION"),
+        replace(second, realization=original.inputs.realization),
+    ):
+        with pytest.raises(Refusal):
+            adjust(CODEC, c.digest, c.family, (first, bad), inputs=c.inputs.encode())
+    both = tuple(
+        replace(first, hypothesis=k, realization=original.inputs.realization)
+        for k in c.family.ordered
+    )
+    assert adjust(CODEC, original.digest, c.family, both, inputs=original.inputs.encode())[
+        0
+    ].bh == Fraction(1, 100)
+    with pytest.raises(Refusal, match="DESIGN_MISMATCH"):
+        adjust(CODEC, c.digest, c.family, both, inputs=c.inputs.encode())
+    for invalid in (original.inputs, c.inputs.model_copy(update=dict(included=("a", "b")))):
+        with pytest.raises(Refusal, match="INPUT_MISMATCH"):
+            adjust(CODEC, c.digest, c.family, both, inputs=invalid.encode())
+    with pytest.raises(Refusal, match="INVALID_RESULT"):
         adjust(
-            CODEC, c.family.key, c.family, (first, Probability(b, "estimated", Fraction(1, 100)))
+            CODEC,
+            original.digest,
+            c.family,
+            (both[0], replace(second, realization=original.inputs.realization)),
+            inputs=original.inputs.encode(),
         )
 
 

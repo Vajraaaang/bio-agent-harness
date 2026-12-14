@@ -9,9 +9,10 @@ from devharness.bio.estimands.question import objective
 from devharness.bio.measurement_v3.model import Keys, Plan, align
 from devharness.custody.v3.codec import Codec, digest_key, require
 
+from .binding import DesignInputs
 from .inputs import Controls, Request, Source, measurement, membership, population
 from .matrix import Layout, layout
-from .realization import Candidate, DesignInputs, candidate, compare
+from .realization import Candidate, candidate, compare
 from .records import method, model_options, selection, template
 
 

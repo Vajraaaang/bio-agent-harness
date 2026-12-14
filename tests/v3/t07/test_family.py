@@ -1,13 +1,17 @@
 from dataclasses import replace
 from fractions import Fraction
+from functools import partial
+from pathlib import Path
 
 import pytest
 
+from devharness.bio.estimands.design.compiler import compile_design
 from devharness.bio.estimands.evidence import Builder
 from devharness.bio.estimands.family import Comparison, Probability, adjust, freeze_family
 from devharness.custody.v3.codec import Refusal
 
 from ..custody.fixtures import CODEC
+from .fixtures import experiment
 
 
 def comparison() -> Comparison:
@@ -21,20 +25,28 @@ def comparison() -> Comparison:
     )
 
 
-def test_t00_missing_fits_are_still_in_the_denominator() -> None:
-    wire = Builder(CODEC)
-    family = freeze_family(wire, ("G1", "G2", "G3", "G4", "G5"), (comparison(),))
+def test_t00_missing_fits_are_still_in_the_denominator(tmp_path: Path) -> None:
+    host, req = experiment(tmp_path, features=("G1", "G2", "G3", "G4", "G5"))
+    controls = host.snapshot.controls.model_copy(
+        update=dict(included_features=("G1", "G2", "G3", "G5"))
+    )
+    host.snapshot = replace(host.snapshot, controls=controls)
+    req = req.model_copy(update=dict(source=host.snapshot.digest()))
+    case = compile_design(CODEC, host, req.encode())
+    family = case.family
+    row = partial(Probability, realization=case.inputs.realization)
+    check = partial(adjust, CODEC, case.digest, inputs=case.inputs.encode())
     a, b, c, d, e = family.ordered
     rows = (
-        Probability(e, "unavailable", None, "MISSING_POPULATION"),
-        Probability(a, "estimated", Fraction(1, 256)),
-        Probability(c, "failed", None, "SINGULAR"),
-        Probability(b, "estimated", Fraction(3, 256)),
-        Probability(d, "filtered", None, "FILTERED"),
+        row(e, "unavailable", None, "MISSING_POPULATION"),
+        row(a, "estimated", Fraction(1, 256)),
+        row(c, "failed", None, "SINGULAR"),
+        row(b, "estimated", Fraction(3, 256)),
+        row(d, "filtered", None, "FILTERED"),
     )
     with pytest.raises(Refusal, match="FAMILY_MISMATCH"):
-        adjust(CODEC, family.key, replace(family, ordered=(a, b)), (rows[1], rows[3]))
-    result = adjust(CODEC, family.key, family, rows)
+        check(replace(family, ordered=(a, b)), (rows[1], rows[3]))
+    result = check(family, rows)
     assert [(r.bh, r.holm) for r in result] == [
         (Fraction(5, 256), Fraction(5, 256)),
         (Fraction(15, 512), Fraction(12, 256)),
@@ -44,9 +56,9 @@ def test_t00_missing_fits_are_still_in_the_denominator() -> None:
     ]
     for invalid in (rows[1:], rows + rows[:1], (*rows[1:], rows[1])):
         with pytest.raises(Refusal, match="FAMILY_MISMATCH"):
-            adjust(CODEC, family.key, family, invalid)
+            check(family, invalid)
     with pytest.raises(Refusal, match="INVALID_RESULT"):
-        adjust(CODEC, family.key, family, (Probability(e, "failed", Fraction(1)), *rows[1:]))
+        check(family, (row(e, "failed", Fraction(1)), *rows[1:]))
 
 
 def test_multiple_axes_cannot_drop_a_crossing() -> None:
