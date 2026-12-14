@@ -36,6 +36,7 @@ class Fit(Frozen):
     k: int
     method: Method | None
     fallback: Fallback
+    fallback_reason: Literal["RANDOM_REQUIRES_THREE"] | None = None
     warnings: Keys
     status: Literal["estimated", "unavailable", "failed"]
     reason: str | None
@@ -151,6 +152,7 @@ def pool(pairs: Pairs, model: Model, fallback: Fallback, direction: Direction) -
             k=k,
             method=actual,
             fallback=used,
+            fallback_reason="RANDOM_REQUIRES_THREE" if used != "none" else None,
             warnings=tuple(warnings),
             estimate=None,
             status="failed",
@@ -160,6 +162,7 @@ def pool(pairs: Pairs, model: Model, fallback: Fallback, direction: Direction) -
         k=k,
         method=actual,
         fallback=used,
+        fallback_reason="RANDOM_REQUIRES_THREE" if used != "none" else None,
         warnings=tuple(warnings),
         estimate=result,
         status="estimated",

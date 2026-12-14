@@ -115,3 +115,21 @@ def test_alias_cannot_relabel_another_local_unit(tmp_path: Path) -> None:
     host.register(studies=(a.model_copy(update=dict(aliases=(alias, *a.aliases[1:]))), b))
     with pytest.raises(Refusal, match="UNIT_OVERLAP"):
         prepare(host.trust, host)
+
+
+@pytest.mark.parametrize("change", ["donors", "blocks", "root"])
+def test_shared_admitted_identity_even_with_disjoint_aliases(tmp_path: Path, change: str) -> None:
+    host = panel(tmp_path, change=change)
+    with pytest.raises(Refusal, match="SCOPE_FENCED"):
+        prepare(host.trust, host)
+    assert host.results_read == 0
+
+
+def test_shared_derived_artifact_cannot_hide_in_influence(tmp_path: Path) -> None:
+    host = panel(tmp_path)
+    a, b = host.plan.studies
+    live = next(iter(host.sources.values()))
+    derived = live.snapshot.admission.root()
+    host.register(studies=(a, b.model_copy(update=dict(influence=(derived,)))))
+    with pytest.raises(Refusal, match="UNIT_OVERLAP"):
+        prepare(host.trust, host)

@@ -267,6 +267,23 @@ def disjoint(codec: Codec, mapping: Mapping, checks: tuple[Checked, ...]) -> Non
                 codec.validate("I", key)
                 require(key == local or key not in closure, "UNIT_OVERLAP")
                 closure.add(key)
+        # An input to a learned step may itself be a result of another cohort.
+        closure.update(
+            (
+                checked.snapshot.admission.root(),
+                checked.basis.design,
+                checked.basis.cohort,
+                data.source,
+                data.measurement,
+                data.proof,
+                data.template,
+                data.realization,
+                data.aim,
+            )
+        )
+        annotation = checked.snapshot.controls.annotation
+        if annotation:
+            closure.add(digest_key(annotation.lineage))
         plan = Plan.read(checked.snapshot.admission.manifest)
         closure.update(node.matrix.content for node in plan.nodes)
         closure.update(node.source for node in plan.nodes if node.source)

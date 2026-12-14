@@ -68,6 +68,7 @@ def test_missing_k_and_leave_one_out(tmp_path: Path) -> None:
     assert a.fit.method == "DL" and a.fit.k == 3 and not a.missing
     assert b.fit.method == "fixed" and b.fit.k == 2
     assert b.fit.fallback == "exploratory_declared" and b.fit.estimate
+    assert b.fit.fallback_reason == "RANDOM_REQUIRES_THREE"
     assert b.fit.estimate.effect == 7 / 5 and b.fit.estimate.q == 4 / 5
     assert b.included == studies[:2] and b.missing == studies[2:]
     assert b.bh == b.holm == pytest.approx(3 * erfc(1.4 / sqrt(1.6)))
@@ -174,3 +175,32 @@ def test_malformed_or_substituted_inputs(tmp_path: Path) -> None:
         host.results[tables.freeze] = invalid.digest()
         with pytest.raises(Refusal):
             synthesize(host.trust, host, tables.freeze, invalid.encode())
+
+
+def test_changed_batch_at_handoff_and_row_order(tmp_path: Path) -> None:
+    host = panel(tmp_path)
+    pre = prepare(host.trust, host)
+    tables = batch(host, pre, (((1.0, 1.0), (2.0, 1.0)), ((2.0, 2.0), (3.0, 1.0))))
+    a, b = tables.tables
+    retained = pre.freeze.digest()
+    original = synthesize(host.trust, host, retained, tables.encode())
+    ordered = tables.model_copy(
+        update=dict(tables=(a, b.model_copy(update=dict(rows=b.rows[::-1]))))
+    )
+    host.results[retained] = ordered.digest()
+    assert synthesize(host.trust, host, retained, ordered.encode()).meta == original.meta
+    host.results_read = 0
+    host.withdraw = True
+    with pytest.raises(Refusal, match="STALE_REVISION"):
+        synthesize(host.trust, host, retained, ordered.encode())
+
+
+def test_numerical_failure_keeps_contributors_and_other_rows(tmp_path: Path) -> None:
+    host = panel(tmp_path)
+    pre = prepare(host.trust, host)
+    tables = batch(host, pre, (((1e-200, 1e-200), (2.0, 1.0)), ((2e-200, 1e-200), (3.0, 1.0))))
+    report = synthesize(host.trust, host, pre.freeze.digest(), tables.encode())
+    bad, good = report.meta
+    assert bad.fit.reason == "NUMERIC_RANGE" and bad.fit.status == "failed" and bad.fit.k == 2
+    assert bad.fit.estimate is None and bad.bh is None and bad.holm is None
+    assert good.fit.estimate and good.bh == pytest.approx(2 * good.fit.estimate.p)

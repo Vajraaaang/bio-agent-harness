@@ -46,6 +46,7 @@ class Panel:
         self.sources: dict[str, Live] = {}
         self.designs: dict[str, Design] = {}
         self.results_read = 0
+        self.withdraw = False
         self.results: dict[str, str] = {}
         self.plan: Mapping
         self.signed: Signed | None = None
@@ -73,6 +74,8 @@ class Panel:
 
     def result(self, retained: str) -> str | None:
         self.results_read += 1
+        if self.withdraw and self.results_read > 1:
+            return None
         return self.results.get(retained)
 
 
@@ -96,8 +99,8 @@ def intake(
             direction=direction,
         )
     )
-    units = tuple(uid(10000 + 10 * index + j) for j in range(6))
-    blocks = tuple(uid(20000 + 10 * index + j) for j in range(6))
+    units = tuple(uid(10000 + 10 * (0 if change == "donors" else index) + j) for j in range(6))
+    blocks = tuple(uid(20000 + 10 * (0 if change == "blocks" else index) + j) for j in range(6))
     rows = tuple(
         Observation(
             key=f"obs{i}",
@@ -113,7 +116,7 @@ def intake(
         )
         for i, unit in enumerate(units)
     )
-    node = data(host, "matrix", rows, index + 1, features)
+    node = data(host, "matrix", rows, 1 if change == "root" else index + 1, features)
     if change in ("build", "namespace", "unit"):
         node = node.model_copy(update={change: "different"})
         scope = scope.model_copy(update={change: "different"})
