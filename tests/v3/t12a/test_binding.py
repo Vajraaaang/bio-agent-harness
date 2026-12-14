@@ -171,3 +171,42 @@ def test_t10_same_admission_and_correction(tmp_path: Path) -> None:
     with pytest.raises(DesignRefusal, match="^SCOPE_FENCED$"):
         fit_composition(CODEC, host, raw, frozen.digest, d.encode())
     assert h.api.historical(1)[0] == plan
+
+
+def test_private_mode_and_late_revocation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from devharness.custody.v3.codec import Codec
+
+    from ..custody.test_codec import CONTEXT, PIN
+
+    host = experiment(tmp_path)
+    raw = host.submit()
+    calls = host.live.calls
+    private = Codec(replace(CONTEXT, workspace_mode="private_offline"), PIN)
+    with pytest.raises(DesignRefusal, match="PRIVATE_DENIED"):
+        compile_composition(private, host, raw)
+    assert host.live.calls == calls
+    frozen = compile_composition(CODEC, host, raw)
+
+    def revoked(df: float, stat: float) -> float:
+        host.live.host.active = False
+        return 0.5
+
+    monkeypatch.setattr("devharness.bio.methods.composition.estimate.stdtr", revoked)
+    with pytest.raises(DesignRefusal, match="STALE_REVISION"):
+        fit_composition(CODEC, host, raw, frozen.digest, frozen.inputs.encode())
+
+
+def test_refusal_before_any_test(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = experiment(tmp_path)
+    frozen = compile_composition(CODEC, host, host.submit())
+
+    def forbidden() -> None:
+        pytest.fail("statistical test reached after a conflicting membership")
+
+    monkeypatch.setattr("devharness.bio.methods.composition.fit.estimate", forbidden)
+    data = parse(host.submit())
+    # Preserve the grand total while moving a cell to another category.
+    row = data["table"]["rows"][0]
+    row[6], row[8] = row[8], row[6]
+    with pytest.raises(DesignRefusal, match="COUNT_ANCESTRY"):
+        fit_composition(CODEC, host, canonical(data), frozen.digest, frozen.inputs.encode())

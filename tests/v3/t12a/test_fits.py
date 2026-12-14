@@ -135,3 +135,44 @@ def test_design_substitution_and_stale_host(tmp_path: Path) -> None:
     host.live.host.active = False
     with pytest.raises(DesignRefusal, match="INPUT_MISMATCH"):
         fit_composition(CODEC, host, raw, frozen.digest, d.encode())
+
+
+def test_unequal_groups_and_permuted_columns(tmp_path: Path) -> None:
+    host = experiment(tmp_path, incomplete=True)
+    raw = host.submit()
+    frozen = compile_composition(CODEC, host, raw)
+    assert frozen.inputs.denominators == (4, 3)
+    # Independently re-authorized input with numeric run IDs changed and both axes flipped.
+    changed = tuple((*r[:1], 7000, *r[2:])[::-1] for r in reversed(host.table.rows))
+    host.table = host.table.model_copy(update=dict(columns=host.table.columns[::-1], rows=changed))
+    host.reference = replace(host.reference, table=host.table.digest())
+    second = compile_composition(CODEC, host, host.submit())
+    assert second.inputs.response == frozen.inputs.response and second.digest != frozen.digest
+    out = fit_composition(CODEC, host, host.submit(), second.digest, second.inputs.encode())
+    result = next(r.payload for r in out.evidence.records if r.digest == out.report.results[0])
+    assert result["biological_unit_count"] == 7
+    oracle = stats.ttest_ind(
+        [asin(sqrt(x)) for x in [0.5, 0.75, 0.625]],
+        [asin(sqrt(x)) for x in [0, 0.25, 0.25, 0.5]],
+        equal_var=False,
+    )
+    close(oracle.pvalue, result["p_value"])
+    close(oracle.df, out.report.df[0])
+
+
+def test_unresolved_tail_is_a_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host = experiment(tmp_path)
+    raw = host.submit()
+    frozen = compile_composition(CODEC, host, raw)
+    tails = iter((0.0, float("nan")))
+    monkeypatch.setattr(
+        "devharness.bio.methods.composition.estimate.stdtr", lambda df, x: next(tails)
+    )
+    out = fit_composition(CODEC, host, raw, frozen.digest, frozen.inputs.encode())
+    records = {r.digest: r.payload for r in out.evidence.records}
+    for key in out.report.results[:2]:
+        row = records[key]
+        assert row["status"] == "failed" and row["reason_code"] == "UNSUPPORTED"
+        assert row["p_value"] is row["q_bh"] is row["adjusted_p_holm"] is None
+        assert row["effect"] is row["standard_error"] is None
+    assert out.report.family_size == 4

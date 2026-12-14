@@ -217,7 +217,7 @@ def experiment(
     )
     design = (
         "0" * 64
-        if related or repeat or incomplete
+        if related or repeat or (incomplete and paired)
         else compile_design(CODEC, live, req.encode()).digest
     )
     reference = Reference(req.encode(), design, protocol, identity.raw, proposal.digest())
