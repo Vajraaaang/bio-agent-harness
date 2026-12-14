@@ -10,6 +10,7 @@ from .graph import Graph, Publication
 from .ledger import DB, Authority, Binding, Prefix, one
 from .proofs import Verified
 
+SCHEDULER = "scheduler.v1"
 FENCES = {"CANCEL_REQUESTED", "FAILED", "ABSTAINED", "SUPERSEDED"}
 
 
@@ -116,6 +117,7 @@ def bind(db: DB, b: Fields, epoch: int, now: str) -> None:
 SHAPES = {
     "domain": {"namespace": "S", "revision": "U", "version": "Positive", "payload": "S"},
     "hold": {"key": "D", "expiry": "T", "attempt_id": "I?", "retain_until": "T"},
+    "register": {"entity": "I", "revision": "U"},
     "takeover": {"epoch": "Positive"},
     "advance": {"entity": "I", "revision": "U"},
     "fence": {
@@ -140,6 +142,9 @@ SHAPES = {
     "anchor": {"journaled_at": "T", "event": "D", "event_id": "I", "subject": "D", "proofs": "S"},
     "exposure": {"journaled_at": "T", "event": "D", "event_id": "I", "subject": "D", "root": "D"},
 }
+
+
+SHAPES["scheduled"] = SHAPES["bind"] | {"schedule_revision": "Positive", "head": "D"}
 
 
 def validate_entry(codec: Codec, entry: Fields) -> None:
@@ -181,6 +186,54 @@ def retention_expiry(db: DB, retain_until: str, attempt_id: str | None) -> str:
     return max(requested, timestamp(json.loads(attempt[0])["lease_expires_at"]))
 
 
+def schedule_delta(db: DB, data: Fields, epoch: int, now: str) -> None:
+    change = json.loads(data["payload"])
+    require(
+        type(change) is dict
+        and change.get("version") == "scheduler/1"
+        and type(change.get("epoch")) is int
+        and change["epoch"] == epoch
+        and change.get("head") == one(db, "SELECT head FROM metadata")[0]
+        and timestamp(change.get("time", "")) <= now,
+        "STALE_REVISION",
+    )
+    if not data["revision"]:
+        require(not domain.read(db, "authority")[0], "WITNESS_UNCERTAIN")
+        require(not db.execute("SELECT 1 FROM tasks LIMIT 1").fetchone(), "SCOPE_FENCED")
+
+
+def scheduled_binding(db: DB, data: Fields, actor: str) -> None:
+    t, a = data["Task"], data["Attempt"]
+    row = one(
+        db,
+        """SELECT actor,payload FROM domain_records WHERE namespace=?
+        AND json_extract(CAST(payload AS TEXT),'$.item.id')=? ORDER BY revision DESC LIMIT 1""",
+        SCHEDULER,
+        t["id"],
+    )
+    job = json.loads(row[1])["item"]
+    attempt = job["attempt"]
+    require(
+        row[0] == actor
+        and job["state"] == "STAGING"
+        and job["reserved"] is True
+        and job["workflow"] == t["workflow"]
+        and job["step"] == t["step_id"]
+        and job["invocation"]["key"] == data["invocation"]
+        and attempt["id"] == a["id"]
+        and attempt["number"] == a["attempt_number"]
+        and attempt["number"] == t["generation"]
+        and attempt["worker"] == a["worker_id"]
+        and attempt["reservation"] == t["reservation_id"]
+        and attempt["epoch"] == a["coordinator_epoch"]
+        and attempt["token"] == a["lease_token_digest"]
+        and attempt["start"] == a["started_at"]
+        and attempt["expiry"] == a["lease_expires_at"]
+        and attempt["heartbeat"] == data["Lease"]["heartbeat"],
+        "STALE_LEASE",
+    )
+
+
 def control(db: DB, entry: Fields, pos: int, codec: Codec) -> None:
     validate_entry(codec, entry)
     op, data = entry["action"], entry["data"]
@@ -196,8 +249,26 @@ def control(db: DB, entry: Fields, pos: int, codec: Codec) -> None:
             (digest_key(data["key"]), data["expiry"]),
         )
     elif op == "domain":
+        if data["namespace"] == SCHEDULER:
+            schedule_delta(db, data, epoch, entry["time"])
         domain.apply(db, data, entry["actor"], pos)
+    elif op == "register":
+        db.execute("INSERT OR IGNORE INTO versions VALUES(?,?)", (data["entity"], data["revision"]))
+        require(
+            one(db, "SELECT revision FROM versions WHERE entity=?", data["entity"])[0]
+            == data["revision"],
+            "SNAPSHOT_MISMATCH",
+        )
+    elif op == "scheduled":
+        require(
+            data["schedule_revision"] == domain.read(db, SCHEDULER)[0]
+            and data["head"] == one(db, "SELECT head FROM metadata")[0],
+            "STALE_REVISION",
+        )
+        scheduled_binding(db, data, entry["actor"])
+        bind(db, data, epoch, entry["time"])
     elif op == "bind":
+        require(not domain.read(db, SCHEDULER)[0], "SCOPE_FENCED")
         bind(db, data, epoch, entry["time"])
     elif op == "takeover":
         require(epoch == data["epoch"], "STALE_REVISION")
@@ -226,7 +297,17 @@ def control(db: DB, entry: Fields, pos: int, codec: Codec) -> None:
     elif op == "refuse":
         require(
             data["operation"]
-            in ("domain", "bind", "advance", "takeover", "fence", "publish", "anchor", "observe")
+            in (
+                "domain",
+                "register",
+                "bind",
+                "advance",
+                "takeover",
+                "fence",
+                "publish",
+                "anchor",
+                "observe",
+            )
         )
         db.execute(
             "INSERT INTO refusals VALUES(?,?,?,?,?)",

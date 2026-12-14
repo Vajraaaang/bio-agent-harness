@@ -32,6 +32,16 @@ class _Attempted:
     subject: str
 
 
+@dataclass(frozen=True, slots=True)
+class Scheduled:
+    """Host-only CAS over a verified scheduler cut. No independently usable staging grant."""
+
+    retained: Prefix
+    revision: int
+    binding: Binding
+    guard: Callable[[Publication], None]
+
+
 class Store:
     """Only the privileged host creates the authority and supplies guard implementations."""
 
@@ -127,7 +137,7 @@ class Store:
             attempted.subject = subject
 
             def current() -> None:
-                self._allow(actor, action, subject)
+                self._allow(actor, "domain" if action == "register" else action, subject)
 
             with self._db.write(action, current) as db:
                 current()
@@ -215,7 +225,7 @@ class Store:
         guard: Callable[[], bool] | None = None,
     ) -> int:
         with self._record_refusal(actor, "domain") as attempted:
-            if namespace == domain.ELIGIBILITY:
+            if namespace in (domain.ELIGIBILITY, reduce.SCHEDULER):
                 require(guard is not None and retained is not None, "SCOPE_FENCED")
             data = dict(
                 version=1,
@@ -237,6 +247,39 @@ class Store:
                 reduce.control(db, entry, one(db, "SELECT position+1 FROM metadata")[0], self.codec)
                 append(db, entry)
             return expected_revision + 1
+
+    def register_version(self, actor: str, entity: str, revision: int) -> None:
+        """Initialize a trusted scope before T02 admission, without a fictitious attempt."""
+        self._control(actor, "register", dict(entity=entity, revision=revision))
+
+    def epoch(self) -> int:
+        with self._db.connect() as db:
+            return int(one(db, "SELECT epoch FROM coordinator")[0])
+
+    def winner(self, task: str, revision: int) -> tuple[str, str, str, str, str] | None:
+        with self._db.connect() as db:
+            row = db.execute(
+                """SELECT t.attempt,w.publication,w.node,w.status,o.commit_key
+              FROM tasks t JOIN winners w USING(task,revision)
+              JOIN outbox o USING(publication) WHERE task=? AND revision=?""",
+                (task, revision),
+            ).fetchone()
+            return (row[0], row[1], row[2], row[3], row[4]) if row else None
+
+    def pending_anchor(self) -> Record | None:
+        """Privileged recovery reads the one durable witness intent. Never resubmit blindly."""
+        with self._db.connect() as db:
+            row = db.execute("SELECT request FROM outbox WHERE receipt IS NULL").fetchone()
+            return self.envelope(row[0]) if row else None
+
+    def envelope(self, key: str) -> Record:
+        with self._db.connect() as db:
+            raw = history.lookup(db, digest_key(key))
+            if raw is None:
+                raise Refusal("REFERENCE_MISSING")
+            record = self.codec.decode(raw)
+            require(record.digest == key, "INPUT_MISMATCH")
+            return record
 
     def bind(self, actor: str, binding: Binding) -> None:
         """Persist a trusted staging snapshot independently of the proposed result."""
@@ -282,15 +325,19 @@ class Store:
                 self._refusal(actor, attempted, str(exc))
                 raise
 
-    def publish(self, actor: str, token: bytes, request: Proposal) -> str:
+    def publish(
+        self, actor: str, token: bytes, request: Proposal, *, scheduled: Scheduled | None = None
+    ) -> str:
         with self._record_refusal(actor, "publish") as attempted:
             attempted.subject = digest_key(request.commit)
             self._allow(actor, "publish", request.commit)
-            self._commit(actor, token, request)
+            self._commit(actor, token, request, scheduled)
         self.project()
         return request.commit
 
-    def _commit(self, actor: str, token: bytes, request: Proposal) -> None:
+    def _commit(
+        self, actor: str, token: bytes, request: Proposal, scheduled: Scheduled | None
+    ) -> None:
         roots = {request.commit: "AtomicCommit", request.append: "WitnessAppend"}
         with self._db.connect() as reader:
             graph = Graph(
@@ -309,7 +356,7 @@ class Store:
         with self._db.connect() as reader:
             reader.execute("BEGIN")
             duplicate = reduce.replay(reader, checked)
-            if not duplicate:
+            if not duplicate and scheduled is None:
                 reduce.check_scope(reader, checked)
         verified = None
         failure = None
@@ -326,6 +373,8 @@ class Store:
         retry = False
 
         def eligibility() -> None:
+            if scheduled is not None:
+                scheduled.guard(checked)
             revision, _ = domain.read(db, domain.ELIGIBILITY)
             if revision or check is not None:
                 require(
@@ -358,6 +407,19 @@ class Store:
                 self._allow(actor, "replay", checked.key)
                 reduce.guards(db, checked, actor, self._now(), self.authority, token, retry=True)
                 return
+            if scheduled is not None:
+                require(
+                    check is not None and prefix(db, self._db.initial) == scheduled.retained,
+                    "STALE_REVISION",
+                )
+                data = reduce.binding_data(self.codec, scheduled.binding)
+                data.update(schedule_revision=scheduled.revision, head=scheduled.retained.journal)
+                self._allow(actor, "bind", sha256(canonical(data)).hexdigest())
+                binding = dict(actor=actor, action="scheduled", time=request_time, data=data)
+                reduce.control(db, binding, scheduled.retained.position + 1, self.codec)
+                append(db, binding)
+            else:
+                require(not domain.read(db, reduce.SCHEDULER)[0], "SCOPE_FENCED")
             if verified is None:
                 reduce.guards(
                     db, checked, actor, self._now(), self.authority, token, proof_failure=failure

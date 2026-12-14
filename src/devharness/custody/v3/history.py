@@ -268,6 +268,7 @@ def _walk(db: DB, owner: Database, codec: Codec, objects: Objects, retained: Pre
     head = owner.initial.journal
     if retained.position == 0:
         require(retained == owner.initial, "PREFIX_DIVERGENCE")
+    pending = False
     for row in db.execute("SELECT * FROM live.history ORDER BY position"):
         pos += 1
         require(row["position"] == pos and row["previous"] == head, "PREFIX_DIVERGENCE")
@@ -276,6 +277,8 @@ def _walk(db: DB, owner: Database, codec: Codec, objects: Objects, retained: Pre
         require(head == row["digest"], "PREFIX_DIVERGENCE")
         entry = parse(raw)
         require(canonical(entry) == raw, "INVALID_SCHEMA")
+        require(not pending or entry["action"] == "publish", "UNKNOWN_HISTORY")
+        pending = entry["action"] == "scheduled"
         _apply(db, entry, codec, objects, owner.initial)
         if entry["action"] == "domain" and entry["data"]["namespace"] == domain.ELIGIBILITY:
             data = entry["data"]
@@ -290,7 +293,7 @@ def _walk(db: DB, owner: Database, codec: Codec, objects: Objects, retained: Pre
         if pos == retained.position:
             matched = retained == prefix(db, owner.initial)
             require(matched, "PREFIX_DIVERGENCE")
-    require(matched, "UNKNOWN_HISTORY")
+    require(matched and not pending, "UNKNOWN_HISTORY")
     require(
         tuple(one(db, "SELECT position,head FROM live.metadata")) == (pos, head), "UNKNOWN_HISTORY"
     )
