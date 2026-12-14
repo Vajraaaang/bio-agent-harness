@@ -210,3 +210,15 @@ without deleting them. Skip a filtered group only when the trusted metadata
 proves that every selected column contains non-null, JSON-safe int64 values.
 Otherwise inspect the projected data before applying the filter. The
 reconciliation tests vary the row-group boundary around the same invalid row.
+
+### Native Linux peak accounting
+
+A forked child's initial Linux wait4 high-water mark can include the
+coordinator's resident memory before exec. A small isolated launcher now
+forks the fixed adapter after a fresh exec. It closes the accounting
+descriptor in the child, reads the child wait4 usage independently, and
+adds its own post-exec VmHWM. Charge the larger of this conservative sum
+and the live group sample. A missing completion measurement prevents success.
+The original wall, CPU, address-space, output and memory ceilings still
+apply. The regression keeps 80 MiB resident in the coordinator while
+running a separate 64 MiB worker profile.

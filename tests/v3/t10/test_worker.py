@@ -297,3 +297,24 @@ def test_no_operator_grant(tmp_path: Path) -> None:
     with pytest.raises(Refusal, match="FORBIDDEN"):
         Runtime(lab.service, lab.spec, Host())
     assert lab.service.revision == 0
+
+
+def test_worker_rss_excludes_coordinator_heap(tmp_path: Path) -> None:
+    class Small(Sized):
+        def add(self, kind_name: str, **fields: Any) -> str:
+            if kind_name == "ResourceProfile":
+                profile = Profile(memory_bytes=64 * 1024**2)
+                return Scenario.add(self, kind_name, **profile.model_dump())
+            return super().add(kind_name, **fields)
+
+    lab = Lab(tmp_path, scenario=Small)
+    runtime = Runtime(lab.service, lab.spec, Host())
+    task = runtime.submit(uid(555), 0).tasks[0]
+    lab.service.queue(task)
+    t = lab.service.lease(task, uid(89))
+    # Resident coordinator data exceeds the signed cap of the separate process.
+    padding = bytearray(80 * 1024**2)
+    padding[::4096] = b"z" * (len(padding) // 4096)
+    result = runtime.execute(t)
+    assert padding[-4096] == 122 and 0 < result.peak_rss <= 64 * 1024**2
+    assert result.cleaned and result.output == sha256(bytes([1])).hexdigest()

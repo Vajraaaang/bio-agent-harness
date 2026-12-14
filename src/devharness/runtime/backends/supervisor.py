@@ -11,10 +11,30 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from devharness.custody.v3.codec import require
-from devharness.runtime.backends.local import command, docker, environment
+from devharness.runtime.backends.local import command, docker, environment, executable
 from devharness.runtime.resources.budget import Host, Profile, Usage
+
+# Linux wait4 reports the parent's pre-exec high water mark on fork.
+# A trusted, freshly exec'd launcher reaps the actual adapter. Its account
+# descriptor is closed before the adapter starts. Charge both peaks.
+MONITOR = """import os,sys
+fd=int(sys.argv[1])
+child=os.fork()
+if not child:
+    os.close(fd)
+    os.execv(sys.argv[2],sys.argv[2:])
+_,status,usage=os.wait4(child,0)
+with open('/proc/self/status',encoding='ascii') as stats:
+    high=next(int(line.split()[1]) for line in stats if line.startswith('VmHWM:'))
+if usage.ru_maxrss<=0 or high<=0: sys.exit(125)
+peak=(high+int(usage.ru_maxrss))*1024
+if os.write(fd,peak.to_bytes(8,'big'))!=8: sys.exit(125)
+os.close(fd)
+sys.exit(0 if status==0 else 125)
+"""
 
 
 @dataclass
@@ -116,7 +136,8 @@ def reaped(proc: subprocess.Popen[bytes], meter: Meter) -> bool:
     if not pid:
         return False
     proc.returncode = os.waitstatus_to_exitcode(status)
-    meter.peak = max(meter.peak, int(usage.ru_maxrss) * (1 if sys.platform == "darwin" else 1024))
+    if sys.platform == "darwin":
+        meter.peak = max(meter.peak, int(usage.ru_maxrss))
     meter.cpu_us = max(meter.cpu_us, int((usage.ru_utime + usage.ru_stime) * 1e6))
     meter.read_blocks = usage.ru_inblock
     meter.written_blocks = usage.ru_oublock
@@ -164,17 +185,52 @@ def supervise(
         ]
     check()
     meter.enforce(profile)
+    with TemporaryFile(dir=root) as stats:
+        passed: tuple[int, ...] = ()
+        if sys.platform == "linux":
+            passed = (stats.fileno(),)
+            argv = [
+                str(executable("python")),
+                "-I",
+                "-S",
+                "-B",
+                "-c",
+                MONITOR,
+                str(passed[0]),
+                *argv,
+            ]
+        else:
+            require(sys.platform == "darwin", "SCOPE_UNSUPPORTED")
+        proc = subprocess.Popen(
+            argv,
+            env=environment(root),
+            cwd=root,
+            stdin=subprocess.PIPE if cid else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            umask=0o077,
+            pass_fds=passed,
+        )
+        value = _drain(proc, root, profile, meter, check, cid, measure)
+        if passed:
+            raw = os.pread(stats.fileno(), 9, 0)
+            require(len(raw) == 8 and int.from_bytes(raw) > 0, "CHARGE_UNVERIFIED")
+            meter.peak = max(meter.peak, int.from_bytes(raw))
+            meter.enforce(profile)
+        return value
+
+
+def _drain(
+    proc: subprocess.Popen[bytes],
+    root: Path,
+    profile: Profile,
+    meter: Meter,
+    check: Callable[[], None],
+    cid: str | None,
+    measure: Callable[[str, Meter], None] | None,
+) -> bytes:
     out = bytearray()
-    proc = subprocess.Popen(
-        argv,
-        env=environment(root),
-        cwd=root,
-        stdin=subprocess.PIPE if cid else subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        start_new_session=True,
-        umask=0o077,
-    )
     meter.group = proc.pid
     meter.cleaned = False
     assert proc.stdout and proc.stderr
