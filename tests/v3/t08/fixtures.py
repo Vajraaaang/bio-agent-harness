@@ -9,12 +9,13 @@ from struct import pack
 from devharness.bio.estimands.design.blind import BlindRequest, BlindSnapshot
 from devharness.bio.estimands.design.inputs import Admission
 from devharness.bio.estimands.evidence import Builder
+from devharness.bio.estimands.question import objective
 from devharness.bio.measurement_v3.model import Plan
 from devharness.bio.selection.policy import Influence, Program, Slot
 from devharness.custody.v3.authority.exposure import hide, hide_object
 from devharness.custody.v3.authority.identity import Cohort
 from devharness.custody.v3.checkpoints.model import Version
-from devharness.custody.v3.codec import Record
+from devharness.custody.v3.codec import Record, Refusal
 from devharness.runtime.investigations.template import (
     Image,
     Scope,
@@ -155,6 +156,8 @@ class Fixture:
             host.binding, manifest=plan.digest(), environment=plan.environment, cohort=self.cohort
         )
         proof = host.api.admit(plan.encode(), "2031-01-01T00:00:00.000000Z")
+        if proof.refusal is not None:
+            raise Refusal(proof.refusal)
         assert (
             proof.refusal is None
             and proof.authority
@@ -300,12 +303,27 @@ def enrollment(
         e = item.snapshot.enrollment.model_copy(update=dict(partition_manifest=manifest.digest))
         item.snapshot = replace(item.snapshot, enrollment=e)
         item.request = item.request.model_copy(update=dict(source=item.snapshot.digest()))
-        # Alternative comparison retains all features but uses a different intervention.
-        # A separately staged family is needed to select this route.
-        alternate = item.request.model_copy(
-            update=dict(
-                question=item.request.question.model_copy(update=dict(exposure="alternative"))
-            )
-        )
-        slots[i] = replace(slots[i], alternatives=(item.request.digest(), alternate.digest()))
+        second = alternative(item)
+        slots[i] = replace(slots[i], alternatives=(item.request.digest(), second.request.digest()))
     return replace(program, slots=tuple(slots)), fixtures
+
+
+def alternative(item: Fixture) -> Fixture:
+    # A different, predeclared population interpretation of the paired endpoint.
+    # Both populations contain the same complete roster in this synthetic example.
+    question = item.request.question.model_copy(
+        update=dict(
+            population="baseline-positive animals",
+            question="Sharp null within baseline-positive animals?",
+        )
+    )
+    target = objective(
+        Builder(CODEC), item.snapshot.enrollment.profile.scope, question, "confirmatory"
+    )
+    argument = CODEC.make(
+        "ValidityArgument",
+        CODEC.decode(item.snapshot.validity).payload | dict(sharp_null=target.null),
+    )
+    snapshot = replace(item.snapshot, validity=argument.raw)
+    request = item.request.model_copy(update=dict(source=snapshot.digest(), question=question))
+    return replace(item, snapshot=snapshot, request=request)

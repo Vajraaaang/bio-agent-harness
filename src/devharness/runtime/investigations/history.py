@@ -328,7 +328,7 @@ class History:
         index = len(state["closed"])
         require(not state["stopped"] and index < len(self.program.slots), "ALLOCATION_DENIED")
         slot = self.program.slots[index]
-        start = state["charges"][-1]["observations"] if index else 0
+        start = state["charges"][index - 1]["observations"] if index else 0
         history = state["observations"]
         exposed = {p for item in history for p in item["partitions"]}
         require(self.program.cohorts[index + 1].partition_id not in exposed, "EXPOSURE_UNSAFE")
