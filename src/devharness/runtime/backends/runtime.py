@@ -55,8 +55,18 @@ class Runtime:
     def preflight(self) -> dict[str, Profile]:
         self.authorize()
         require(identity(self.host) == self.image, "INPUT_MISMATCH")
-        plan = compile_plan(self.store, self.spec)
+        require(len(canonical(self.spec.model_dump(mode="json"))) <= 320 * 1024, "INVALID_SCHEMA")
         records = [self.store.codec.decode(raw.encode()) for raw in self.spec.records]
+        require(
+            all(
+                r.payload["privacy_class"] == "public"
+                and r.payload["source_class"] == "software_fixture"
+                for r in records
+                if r.name == "Artifact"
+            ),
+            "PRIVATE_DENIED",
+        )
+        plan = compile_plan(self.store, self.spec)
         profiles = {
             r.digest: Profile.model_validate(r.payload)
             for r in records
@@ -139,6 +149,20 @@ class Runtime:
         require(
             a.plan == self.spec.plan and self.service.status(t.task).state == "LEASED",
             "ATTEMPT_CONFLICT",
+        )
+        requests = [
+            r.payload
+            for r in (self.store.codec.decode(raw.encode()) for raw in a.invocation.records)
+            if r.name == "CanUse"
+        ]
+        require(
+            requests
+            and all(
+                r["authorization_context"] == self.spec.authorization
+                and r["target_branch"] == self.spec.branch
+                for r in requests
+            ),
+            "SCOPE_CHANGED",
         )
         profile = self.preflight()[a.step.id]
         remaining = (

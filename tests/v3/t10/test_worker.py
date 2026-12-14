@@ -97,7 +97,8 @@ def test_cancel_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 
     def sample(group: int, root: Path, meter: Meter) -> None:
         original(group, root, meter)
-        started.set()
+        if meter.members >= 2:
+            started.set()
 
     monkeypatch.setattr(supervisor, "sample", sample)
     with ThreadPoolExecutor() as pool:
@@ -242,3 +243,57 @@ def test_no_scheduler_bypass(tmp_path: Path) -> None:
     with pytest.raises(Refusal, match="CHARGE_UNVERIFIED"):
         lab.service.publish(t, lab.request(t, 0), 1)
     assert lab.store.winner(t.task, 1) is None
+
+
+@pytest.mark.parametrize("breach", ["deadline", "peak", "cpu_us", "disk", "received"])
+def test_measured_boundary(breach: str) -> None:
+    profile = Profile()
+    meter = Meter(0, 1e20)
+    meter.peak = profile.memory_bytes
+    meter.disk = profile.storage_bytes
+    meter.received = profile.output_bytes
+    meter.cpu_us = profile.wall_seconds * 1_000_000
+    meter.enforce(profile)
+    setattr(meter, breach, 0 if breach == "deadline" else getattr(meter, breach) + 1)
+    with pytest.raises(Refusal, match="BUDGET_EXCEEDED"):
+        meter.enforce(profile)
+
+
+def test_interrupted_during_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    lab, runtime, t = prepare(tmp_path, Host(delay=8))
+    original = supervisor.sample
+
+    def simulate_overflow(group: int, root: Path, meter: Meter) -> None:
+        original(group, root, meter)
+        if meter.members > 1:
+            meter.disk = Profile().storage_bytes + 1
+
+    monkeypatch.setattr(supervisor, "sample", simulate_overflow)
+    with pytest.raises(Refusal, match="BUDGET_EXCEEDED"):
+        runtime.execute(t)
+    record = runtime.holds.history()[t.attempt]
+    assert record.usage and record.usage.cleaned and record.usage.error == "BUDGET_EXCEEDED"
+    assert record.usage.group and not alive(record.usage.group)
+    assert lab.service.status(t.task).state == "NEEDS_RECONCILIATION"
+    assert not lab.store.winner(t.task, 1)
+
+
+def test_private_artifact_before_read(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, scenario=Sized)
+    records = tuple(
+        raw.replace('"privacy_class":"public"', '"privacy_class":"private"')
+        for raw in lab.spec.records
+    )
+    assert records != lab.spec.records
+    runtime = Runtime(lab.service, lab.spec.model_copy(update={"records": records}), Host())
+    with pytest.raises(Refusal, match="PRIVATE_DENIED"):
+        runtime.submit(uid(555), 0)
+    assert lab.service.revision == 0 and not runtime.holds.history()
+
+
+def test_no_operator_grant(tmp_path: Path) -> None:
+    lab = Lab(tmp_path, scenario=Sized)
+    lab.policy.denied = "authorized"
+    with pytest.raises(Refusal, match="FORBIDDEN"):
+        Runtime(lab.service, lab.spec, Host())
+    assert lab.service.revision == 0

@@ -162,3 +162,46 @@ def test_ineligible_hit(tmp_path: Path, error: str) -> None:
     with pytest.raises(Refusal):
         cache.reduce(scope, src, semantics(), uid(103))
     assert h.store.domain_read("offline.reductions.v1")[0] == 1
+
+
+def test_replacement_excludes_computed_tail(tmp_path: Path) -> None:
+    from devharness.custody.v3.checkpoints.model import Edge, Extend
+
+    h, c, scope, src = simple(tmp_path)
+    cache = Cache(c, h.api)
+    tail = src.model_copy(update={"id": uid(992)})
+    tail_id = tail.artifact(CODEC).digest
+    original = scope.request.target_branch
+    c.execute(
+        ACTOR,
+        uid(551),
+        c.revision,
+        Extend(
+            branch=original,
+            asset=Asset(
+                key=tail_id,
+                versions=V,
+                parents=(Edge(parent=scope.request.artifact, role="MEASUREMENT"),),
+            ),
+        ),
+    )
+    before = scope.model_copy(update={"request": use(tail_id, original)})
+    assert cache.reduce(before, tail, semantics(), uid(552)).sums == (7, 4)
+    new = make("Branch", id=uid(553), parent_branch_id=uid(42), study_id=uid(21))
+    c.execute(
+        ACTOR,
+        uid(554),
+        c.revision,
+        Fork(
+            branch=original,
+            target="INPUT_ROOT",
+            replacement=new.digest,
+            reason=new.payload["reason"],
+        ),
+    )
+    after = Scope(branch=new.raw.decode(), request=use(tail_id, new.digest))
+    with pytest.raises(Refusal, match="INPUT_UNAVAILABLE"):
+        cache.reduce(after, tail, semantics(), uid(555))
+    prefix = Scope(branch=new.raw.decode(), request=use(scope.request.artifact, new.digest))
+    assert cache.reduce(prefix, src, semantics(), uid(556)).sums == (7, 4)
+    assert c.inspect(ACTOR, original, tail_id).key == tail_id

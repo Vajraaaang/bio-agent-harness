@@ -32,6 +32,7 @@ class Meter:
     read_blocks: int = 0
     written_blocks: int = 0
     guest_peak: int = 0
+    members: int = 0
     guest_cpu_us: int = 0
     guest_read: int = 0
     guest_write: int = 0
@@ -42,6 +43,7 @@ class Meter:
             cleaned=self.cleaned,
             peak_rss=self.peak + self.guest_peak,
             guest_peak=self.guest_peak,
+            members=self.members,
             guest_cpu_us=self.guest_cpu_us,
             guest_read=self.guest_read,
             guest_write=self.guest_write,
@@ -88,15 +90,18 @@ def sample(group: int, root: Path, meter: Meter) -> None:
         stderr=subprocess.DEVNULL,
     )
     rss = 0
+    members = 0
     cpu = 0.0
     for row in stats.stdout.splitlines():
         pgid, resident, duration = row.split()
         if int(pgid) == group:
+            members += 1
             rss += int(resident) * 1024
             days, _, clock = duration.rpartition(b"-")
             cpu += float(days or 0) * 86400 + sum(
                 float(part) * 60**i for i, part in enumerate(reversed(clock.split(b":")))
             )
+    meter.members = max(meter.members, members)
     meter.peak = max(meter.peak, rss)
     meter.cpu_us = max(meter.cpu_us, int(cpu * 1e6))
     meter.disk = max(meter.disk, sum(p.lstat().st_size for p in root.rglob("*")))

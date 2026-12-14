@@ -12,6 +12,18 @@ PYTHON = """import sys,time
 time.sleep(int(sys.argv[1]))
 sys.stdout.write('%02x' % ((1+sum(map(int,sys.argv[2:])))%256))
 """
+TREE = """import os,sys,time
+owner=os.getpid()
+child=os.fork()
+if child:
+    _,status=os.waitpid(child,0)
+    sys.exit(0 if status==0 else 125)
+end=time.monotonic()+int(sys.argv[1])
+while time.monotonic()<end:
+    if os.getppid()!=owner: os._exit(125)
+    time.sleep(min(0.1,max(0,end-time.monotonic())))
+sys.stdout.write('%02x' % ((1+sum(map(int,sys.argv[2:])))%256))
+"""
 R = """a <- as.integer(commandArgs(TRUE))
 Sys.sleep(a[1])
 cat(sprintf("%02x", as.integer((1+sum(a[-1])) %% 256)))
@@ -22,6 +34,8 @@ BOOT = """import os,resource,sys
 cpu,ram,disk=map(int,sys.argv[1:4])
 for limit,value in [(resource.RLIMIT_CORE,0),(resource.RLIMIT_CPU,cpu),
                     (resource.RLIMIT_FSIZE,disk),(resource.RLIMIT_NOFILE,512)]:
+    hard=resource.getrlimit(limit)[1]
+    if hard!=resource.RLIM_INFINITY: value=min(value,hard)
     resource.setrlimit(limit,(value,value))
 if sys.platform=='linux':
     resource.setrlimit(resource.RLIMIT_AS,(ram,ram))
@@ -79,6 +93,8 @@ def fingerprint(path: Path) -> str:
 
 def program(host: Host) -> str:
     if host.language == "python":
+        if host.backend == "local" and host.delay:
+            return TREE
         return PYTHON + (
             "sys.stdout.flush();sys.stdin.buffer.read(1)" if host.backend == "oci" else ""
         )
@@ -90,7 +106,12 @@ def program(host: Host) -> str:
 
 
 def identity(host: Host) -> str:
-    common = [host.language, program(host), host.delay]
+    runtime = Path(__file__).resolve().parent.parent
+    files = ["backends/" + name + ".py" for name in ("local", "oci", "runtime", "supervisor")]
+    files.append("resources/budget.py")
+    if host.backend == "oci":
+        files.append("seccomp/minimal-compute.json")
+    common = [host.language, program(host), host.delay, [fingerprint(runtime / f) for f in files]]
     if host.backend == "oci":
         return sha256(canonical(["oci/1", host.image, *common])).hexdigest()
     require(host.image is None and sys.platform in ("darwin", "linux"), "SCOPE_UNSUPPORTED")

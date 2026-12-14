@@ -81,6 +81,7 @@ class Usage(Message):
     written_blocks: int
     guest_cpu_us: int = 0
     guest_peak: int = 0
+    members: int = 0
     guest_read: int = 0
     guest_write: int = 0
 
