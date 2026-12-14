@@ -67,6 +67,9 @@ def _counts(panel: int, i: int, state: int, batch: bool, change: str) -> tuple[i
         return (2 * a + 1, *values[1:])
     if change == "depth" and i >= 4:
         return (a * 32, b * 32, 1024, 2048, 7)
+    if change == "erased" and state == 2:
+        # Only a modest third-axis signal distinguishes this state from the first.
+        return (15, 127, 2, 1 + panel, 7) if batch and i % 2 else (3, 31, 2, 1 + panel, 7)
     if change == "flat":
         return (1, 1, 1, 1 + panel, 7)
     return values

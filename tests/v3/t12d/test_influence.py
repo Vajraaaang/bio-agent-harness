@@ -161,3 +161,36 @@ def test_a33_partial_null_pipeline(tmp_path: Path) -> None:
     assert right.points[0].normalized[4] == pytest.approx(expected, abs=1e-10)
     assert left.points[0].normalized[4] == pytest.approx(log(1 + 70000 / 43), abs=1e-10)
     assert abs(left.points[0].normalized[4] - expected) > 1
+
+
+def test_a30_only_labels_change(tmp_path: Path) -> None:
+    host = study(tmp_path)
+    original = host.pins.panels
+    for i, panel in enumerate(original):
+        # Swap only the training truth in one panel, leaving all recorded counts fixed.
+        swapped = tuple(
+            t.model_copy(update=dict(state="early" if t.state == "late" else "late"))
+            if int(t.key[3]) < 4
+            else t
+            for t in panel.labels
+        )
+        replacement = panel.model_copy(update=dict(labels=swapped))
+        panels = tuple(replacement if j == i else p for j, p in enumerate(original))
+        separate = run(host, panels=panels).report.candidates[1].panels
+        joint = run(host, panels=panels, fit="joint").report
+        assert all(p.predicted == p.known_state for p in separate[1 - i].points)
+        assert all(p.predicted != p.known_state for p in separate[i].points)
+        assert joint.reason == "EXPOSURE_UNSAFE"
+        assert all(p.predicted is None for p in joint.candidates[1].panels[1 - i].points)
+
+
+def test_a30_shared_label_source_within_training_panel(tmp_path: Path) -> None:
+    host = study(tmp_path)
+    origins = list(host.pins.origins)
+    origins[3] = origins[3].model_copy(
+        update=dict(
+            kind="learned", parents=(origins[0].artifact,), derivatives=(digest("unsplit"),)
+        )
+    )
+    result = run(host, origins=tuple(origins))
+    assert result.report.winner is None and result.report.reason == "EXPOSURE_UNSAFE"

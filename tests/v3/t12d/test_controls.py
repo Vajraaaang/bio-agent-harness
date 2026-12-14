@@ -36,3 +36,14 @@ def test_changed_freeze_refuses(tmp_path: Path) -> None:
     host = study(tmp_path)
     with pytest.raises(Refusal, match="INPUT_MISMATCH"):
         compare(CODEC, host, "0" * 64)
+
+
+def test_a14h_projected_away_rare_state(tmp_path: Path) -> None:
+    host = study(tmp_path, changes=("erased", "erased"), states=("early", "late", "rare"))
+    result = compare(CODEC, host, freeze(CODEC, host).digest)
+    assert result.report.winner is None
+    centered = result.report.candidates[1]
+    assert centered.error == pytest.approx(0, abs=1e-10)
+    assert "conservation" in centered.reasons and "held_out_recall" in centered.reasons
+    assert "collapse" not in centered.reasons
+    assert all(p.retention == 0 for p in centered.panels)
