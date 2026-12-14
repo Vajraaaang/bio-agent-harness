@@ -49,6 +49,8 @@ class Trace:
     def estimated(self, effect: float, se: float, p: float) -> Fit:
         if not (isfinite(effect) and abs(effect) <= SAFE and 0 < se <= SAFE and 0 <= p <= 1):
             raise NumericalFailure("invalid Wald result")
+        if p == 0:
+            self.details["tail"] = "binary64 underflow to zero"
         return Fit(
             "estimated",
             None,

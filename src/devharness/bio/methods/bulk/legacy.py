@@ -1,5 +1,7 @@
 """V2 dense NB equations with visible stopping, finite moments and no LRT rescue."""
 
+from fractions import Fraction
+
 import numpy as np
 from scipy.stats import f
 
@@ -54,12 +56,14 @@ def wald(
     trace: Trace, x: Array, y: Array, c: Array, offsets: Array, prior: float
 ) -> tuple[float, float, float]:
     df = len(y) - len(c)
+    bounded = float(trace.details["bounded"])
+    if not (df > 0 and 1e-4 <= bounded <= 10 and 1e-4 <= prior <= 10):
+        raise NumericalFailure("invalid moment shrinkage inputs")
     trace.number("median_prior", prior)
-    alpha = trace.number(
-        "dispersion", (df * float(trace.details["bounded"]) + 10 * prior) / (df + 10)
-    )
-    if not 1e-4 <= alpha <= 10:
-        raise NumericalFailure("invalid moment shrinkage")
+    # Form the convex combination exactly on the binary inputs, then round once.
+    # Two equal boundary estimates must retain that boundary at every residual df.
+    mixed = (df * Fraction(bounded) + 10 * Fraction(prior)) / (df + 10)
+    alpha = trace.number("dispersion", float(mixed))
     beta, mu = solve(trace, x, y, offsets, alpha, phase="final")
     trace.details["stage"] = "Wald F"
     information = (x.T * (mu / (1 + alpha * mu))) @ x

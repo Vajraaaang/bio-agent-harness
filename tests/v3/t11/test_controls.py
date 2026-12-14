@@ -104,3 +104,10 @@ def test_a13_refuse_invalid_shrinkage_components(bounded: float, prior: float) -
     y = np.array([8, 30, 17, 9, 50, 78, 99, 26], dtype=float)
     with pytest.raises(NumericalFailure):
         wald(Trace("Wald F", {"bounded": bounded}), x, y, np.array([0.0, 1.0]), np.zeros(8), prior)
+
+
+def test_extreme_wald_tail_keeps_reported_zero() -> None:
+    from devharness.bio.methods.bulk.diagnostics import Trace
+
+    fit = Trace("Wald z").estimated(40.0, 1.0, 0.0)
+    assert fit.p == 0 and dict(fit.diagnostics)["tail"] == "binary64 underflow to zero"

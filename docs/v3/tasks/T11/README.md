@@ -146,3 +146,18 @@ blocks, design kind, df, condition and measurement against the pinned
 method predicate before an attempt. The more restrictive limit applies
 when the host and registry differ. Fisher remains restricted to at most
 16 pairs. This correction creates a new implementation fingerprint.
+
+In the initial legacy fit, rounding the weighted sum before division
+could send two equal dispersion estimates below 0.0001. The A13 controls
+reproduced false nonconvergence at 5, 10, 18 and 21 units. Both inputs
+are now checked before combining their binary values as exact fractions
+and rounding the final convex average once. The valid lower endpoint is
+retained and the independent two-arm examples recover ln(2) within
+1e-10 absolute. Invalid components still fail even if their average
+would have fallen inside the allowed range.
+
+Extreme continuous Wald tails can underflow to zero in binary64. The
+trace records this explicitly. The reported and adjusted probabilities
+use the returned value without inventing a positive floor. That zero
+does not establish an impossible event. The exact Fisher and finite-draw
+arithmetic is separate and cannot produce a zero probability.
