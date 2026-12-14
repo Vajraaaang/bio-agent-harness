@@ -4,12 +4,64 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Literal, Protocol
 
-from devharness.bio.estimands.evidence import AuditTrail, distinct
+from devharness.bio.estimands.evidence import AuditTrail, Builder, distinct
 from devharness.bio.estimands.question import Question, Scope
-from devharness.bio.measurement_v3.model import Alignment, Frozen, Keys, Observation, Plan, align
+from devharness.bio.measurement_v3.model import (
+    Alignment,
+    Frozen,
+    Keys,
+    Matrix,
+    Node,
+    Observation,
+    Plan,
+    align,
+)
 from devharness.bio.measurement_v3.verify import Audit, identity, topology
 from devharness.custody.v3.authority.identity import Cohort, Registry
 from devharness.custody.v3.codec import Codec, canonical, digest_key, require
+
+
+def object_reference(wire: Builder, matrix: Matrix) -> str:
+    """Reconstruct T06's typed orientation, format, content and length."""
+    definition = canonical(["measurement.matrix/1", matrix.format, "observation-by-feature"])
+    schema = wire.add(
+        "FormatSchema",
+        name=matrix.format,
+        version="1",
+        kind="binary",
+        definition=wire.raw(definition),
+        columns=[],
+    )
+    return wire.add(
+        "ObjectReference",
+        content_sha256=matrix.content,
+        byte_length=matrix.size,
+        media_type="application/octet-stream",
+        format_schema=schema,
+        tree_manifest=None,
+    )
+
+
+def signed_source(wire: Builder, node: Node) -> str:
+    """Reproduce the T06 SignedSource link. The current host authenticates the signer."""
+    require(node.attestation is not None and node.source is not None, "COUNT_ANCESTRY")
+    assert node.attestation is not None
+    attestation = wire.codec.decode(node.attestation.encode())
+    statement = wire.add(
+        "SourceAttestation",
+        source=node.source,
+        object=object_reference(wire, node.matrix),
+        assay=node.assay,
+        layer=node.matrix.layer,
+        kind=node.kind,
+    )
+    require(
+        attestation.name == "Attestation"
+        and attestation.payload["purpose"] == "source"
+        and attestation.payload["subject"] == statement,
+        "COUNT_ANCESTRY",
+    )
+    return wire.add("SignedSource", statement=statement, attestation=attestation.digest)
 
 
 class MeasurementProof(Frozen):
@@ -75,11 +127,11 @@ class Admission:
             topology(plan)
             identity(plan, Registry(codec, (self.cohort,)).partition(plan.partition))
             require(proof.alignments == tuple(map(align, plan.nodes)), "KEY_MISMATCH")
+            wire = Builder(codec)
             roots = [node for node in plan.nodes if node.operation == "root"]
             require(
                 len(proof.audits) == len(plan.nodes)
-                and len(proof.signed_sources) == len(roots)
-                and all(digest_key(x) for x in proof.signed_sources),
+                and proof.signed_sources == tuple(signed_source(wire, root) for root in roots),
                 "COUNT_ANCESTRY",
             )
             for node, scan in zip(plan.nodes, proof.audits, strict=True):

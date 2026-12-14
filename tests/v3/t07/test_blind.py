@@ -29,7 +29,7 @@ from devharness.runtime.storage.admission import reference
 from ..contracts.make_vectors import uid
 from ..custody.fixtures import CODEC
 from ..t03.fixtures import PART, make
-from .fixtures import experiment, facts, question
+from .fixtures import Live, experiment, facts, question
 
 
 def raw_reference(title: str, data: bytes, columns: list[str]) -> str:
@@ -100,12 +100,18 @@ class Fixture:
     snapshot: BlindSnapshot
     observation: Consumed | None = None
     reads: int = 0
+    live: Live | None = None
 
     def blind(self, key: str) -> BlindSnapshot | None:
         return self.snapshot if key == self.snapshot.digest() else None
 
     def consumed(self, freeze: str) -> Consumed | None:
         self.reads += 1
+        if self.live is None or self.observation is None:
+            return None
+        current = self.live.resolve(self.live.snapshot.digest())
+        if current is None or current.admission != self.observation.admission:
+            return None
         return self.observation
 
 
@@ -307,6 +313,7 @@ def consumed(
     source, req, opening, obj = setup_blind(content=reference(CODEC, matrix).digest, bits=bits)
     pre = compile_blind(CODEC, source, req.encode())
     fixed = plan(pre)
+    source.live = host
     source.observation = Consumed(
         "c" * 64,
         pre.digest,
@@ -339,6 +346,7 @@ def test_reconstruction_after_spend(tmp_path: Path) -> None:
         verify_fixture(CODEC, source, req.encode(), pre.digest, result.digest, b"{}")
     assert failure.value.spend == obs.spend
     other, _ = experiment(tmp_path / "second", paired=True, mask=2, size=4)
+    prior = source.live
     for changed in (
         replace(obs, assignment=b"\x03"),
         replace(obs, assignment=b"\x02\x00"),
@@ -347,6 +355,7 @@ def test_reconstruction_after_spend(tmp_path: Path) -> None:
         replace(obs, plan=obs.family),
         replace(obs, object_opening=obs.assignment_opening),
     ):
+        source.live = prior if changed.admission == obs.admission else other
         source.observation = changed
         with pytest.raises(DesignRefusal) as failure:
             realize_fixture(CODEC, source, req.encode(), pre.digest)

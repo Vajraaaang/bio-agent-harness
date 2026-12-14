@@ -17,6 +17,7 @@ from devharness.bio.estimands.question import Question, Scope, Selector
 from devharness.bio.measurement_v3.model import Node, Observation
 from devharness.custody.v3.authority.identity import Cohort
 from devharness.custody.v3.codec import Refusal
+from devharness.runtime.storage.admission import fingerprint
 
 from ..contracts.make_vectors import uid
 from ..t03.fixtures import END, PART, make
@@ -36,7 +37,23 @@ class Live:
             return None
         source = self.snapshot.admission
         try:
-            with self.host.api.pages(source.revision, source.manifest):
+            if type(source.revision) is not int or source.revision < 1:
+                return None
+            api = self.host.api
+            item = next(api.history(source.revision - 1), None)
+            if item is None or item[0] != source.revision or item[1].encode() != source.receipt:
+                return None
+            plan, proof = api.historical(source.revision)
+            binding = self.host.resolve(plan.digest())
+            if (
+                plan.encode() != source.manifest
+                or proof.encode() != source.proof
+                or binding is None
+                or source.cohort != binding.cohort
+                or source.authority != fingerprint(binding)
+            ):
+                return None
+            with api.pages(source.revision, plan.encode()):
                 return self.snapshot
         except Refusal:
             return None

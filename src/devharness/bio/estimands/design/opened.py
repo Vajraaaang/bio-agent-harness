@@ -10,7 +10,7 @@ from devharness.custody.v3.authority.exposure import check_opening
 from devharness.custody.v3.codec import Codec, canonical, digest_key, require
 
 from .blind import BlindSource, Preflight, checked, compile_blind, complete_family
-from .inputs import Admission, measurement, membership
+from .inputs import Admission, measurement, membership, object_reference
 from .matrix import layout
 from .realization import Candidate, DesignInputs, candidate, compare
 
@@ -33,27 +33,6 @@ class FixtureSource(BlindSource, Protocol):
     def consumed(self, freeze: str) -> Consumed | None:
         """Only a current, already witnessed, fully committed fixture consumption."""
         ...
-
-
-def object_reference(wire: Builder, matrix: Matrix) -> str:
-    """Reconstruct T06's typed orientation, format, content and length."""
-    definition = canonical(["measurement.matrix/1", matrix.format, "observation-by-feature"])
-    schema = wire.add(
-        "FormatSchema",
-        name=matrix.format,
-        version="1",
-        kind="binary",
-        definition=wire.raw(definition),
-        columns=[],
-    )
-    return wire.add(
-        "ObjectReference",
-        content_sha256=matrix.content,
-        byte_length=matrix.size,
-        media_type="application/octet-stream",
-        format_schema=schema,
-        tree_manifest=None,
-    )
 
 
 def assigned(
