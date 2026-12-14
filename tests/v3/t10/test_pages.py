@@ -25,13 +25,17 @@ from ..t06.test_admission import Host
 from .test_storage import current
 
 
-def table(path: Path) -> tuple[Queries, Scope, Source]:
+def table(
+    path: Path, *, data_columns: dict[str, list[int | None]] | None = None, group: int = 2
+) -> tuple[Queries, Scope, Source]:
     h = Host(path)
     signer = Key(ACTOR, "coordinator")
     h.policy.trust.pins[signer.public.digest] = signer.pin
     raw = BytesIO()
     pq.write_table(
-        pa.table({"x": [3, 9, 2, 1, 3, 7, 5], "y": list(range(7))}), raw, row_group_size=2
+        pa.table(data_columns or {"x": [3, 9, 2, 1, 3, 7, 5], "y": list(range(7))}),
+        raw,
+        row_group_size=group,
     )
     data = raw.getvalue()
     h.stage(data)
