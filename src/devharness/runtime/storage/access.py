@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from hashlib import sha256
+from time import monotonic
 from typing import Literal
 
 from devharness.custody.v3.checkpoints.graph import State, digest
@@ -105,6 +106,16 @@ class Access:
         self.decision = self.check()[0]
 
     def check(self) -> tuple[Decision, Prefix]:
+        # An unrelated domain command can move the cut during a pure read.
+        deadline = monotonic() + 1.0
+        while True:
+            try:
+                return self._cut()
+            except Refusal as exc:
+                if str(exc) != "SCOPE_CHANGED" or monotonic() >= deadline:
+                    raise
+
+    def _cut(self) -> tuple[Decision, Prefix]:
         require(
             self.store.authority is self.port
             and self.store.eligibility is self.c
@@ -122,10 +133,10 @@ class Access:
             self.graph.revision == decision.revision
             and self.request.artifact in self.graph.assets
             and self.graph.assets[self.request.artifact].kind == "artifact"
-            and self.store.prefix() == prefix
             and self.files.check(),
             "SNAPSHOT_MISMATCH",
         )
+        require(self.store.prefix() == prefix, "SCOPE_CHANGED")
         return decision, prefix
 
     def commit(self, stream: str, revision: int, raw: bytes, extra: Callable[[], bool]) -> None:
