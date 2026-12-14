@@ -1,6 +1,6 @@
 """Generate complete software tables from independently chosen study effects."""
 
-from statistics import NormalDist
+from scipy.special import ndtr
 
 from devharness.bio.methods.cohorts.alignment import Prepared
 from devharness.bio.methods.cohorts.tables import Batch, Row, Table
@@ -43,11 +43,11 @@ def batch(host: Panel, pre: Prepared, values: tuple[Values, ...]) -> Batch:
             z = y / se
             match q.direction:
                 case "positive":
-                    p = NormalDist().cdf(-z)
+                    p = ndtr(-z)
                 case "negative":
-                    p = NormalDist().cdf(z)
+                    p = ndtr(z)
                 case _:
-                    p = 2 * NormalDist().cdf(-abs(z))
+                    p = 2 * ndtr(-abs(z))
             rows.append(
                 Row(
                     feature=gene,
@@ -55,7 +55,7 @@ def batch(host: Panel, pre: Prepared, values: tuple[Values, ...]) -> Batch:
                     reason=None,
                     effect=y,
                     se=se,
-                    p=p,
+                    p=float(p),
                     diagnostics=trace,
                 )
             )
