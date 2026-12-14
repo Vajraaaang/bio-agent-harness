@@ -5,6 +5,8 @@ from hashlib import sha256
 from pathlib import Path
 from struct import pack
 
+import pytest
+
 from devharness.bio.estimands.design.compiler import compile_design
 from devharness.bio.estimands.design.inputs import (
     Admission,
@@ -15,8 +17,10 @@ from devharness.bio.estimands.design.inputs import (
     Request,
     Snapshot,
 )
+from devharness.bio.estimands.evidence import DesignRefusal
 from devharness.bio.estimands.question import Selector
 from devharness.bio.measurement_v3.model import Observation
+from devharness.bio.methods.composition import compile_composition
 from devharness.bio.methods.composition.model import (
     Category,
     Gap,
@@ -70,6 +74,8 @@ def experiment(
     incomplete: bool = False,
     batch: bool = False,
     related: bool = False,
+    split_library: bool = False,
+    reverse_pairs: bool = False,
 ) -> Trial:
     tmp.mkdir(exist_ok=True)
     host = Host(tmp)
@@ -94,25 +100,23 @@ def experiment(
             aliquot=None,
             unit=uid(1000 + u),
             block=uid(2000 + (0 if related else u)),
-            arm="control" if i < 4 else "active",
+            arm="control" if (i < 4) != (reverse_pairs and i % 2 == 1) else "active",
             batch="xy"[i % 2] if batch else None,
         )
         rows.append(row)
         for index, label in enumerate(CELLS[j]):
-            key = f"{k}:{index}"
-            cells.append(row.model_copy(update=dict(key=key, library=k, barcode=str(index))))
+            library = "technical" if split_library and i == index == 0 else k
+            key = f"{library}:{index}"
+            cells.append(row.model_copy(update=dict(key=key, library=library, barcode=str(index))))
             labels.append((key, label))
         a, b, c = COUNTS[j]
         table.append((k, 901 + i, row.arm, c, TOTALS[j], row.unit, b, None, a, TOTALS[j]))
     # One invariant transcript per cell, independent of its population.
     root = data(host, "root", tuple(cells), 1, ("gene",))
     keys = tuple(r.key for r in reversed(rows))
-    sizes = [sum(r.library == k for r in cells) for k in keys]
+    sizes = [sum(r.sample == k for r in cells) for k in keys]
     raw = pack(f"<{n + 1}Q", n, *sizes)
-    groups = tuple(
-        group(k, *(("root", f"{k}:{j}") for j in range(size)))
-        for k, size in zip(keys, sizes, strict=True)
-    )
+    groups = tuple(group(k, *(("root", r.key) for r in cells if r.sample == k)) for k in keys)
     total = host.signed_matrix("sum", raw, matrix(raw, keys, ("gene",))).model_copy(
         update=dict(
             operation="sum",
@@ -217,3 +221,10 @@ def experiment(
     )
     reference = Reference(req.encode(), design, protocol, identity.raw, proposal.digest())
     return Trial(live, reference, proposal)
+
+
+def refuse(host: Trial, raw: bytes, code: str) -> None:
+    with pytest.raises(DesignRefusal, match=f"^{code}$") as err:
+        compile_composition(CODEC, host, raw)
+    assert err.value.condition and err.value.evidence == sha256(raw).hexdigest()
+    assert len(list(host.live.host.api.history())) == 1

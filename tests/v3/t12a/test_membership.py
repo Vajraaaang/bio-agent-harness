@@ -1,16 +1,14 @@
 from dataclasses import replace
-from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
-from devharness.bio.estimands.evidence import DesignRefusal
 from devharness.bio.methods.composition import compile_composition, fit_composition
 from devharness.bio.methods.composition.model import Category
 from devharness.custody.v3.codec import canonical, parse
 
 from ..custody.fixtures import CODEC
-from .fixtures import CELLS, COUNTS, TOTALS, Trial, experiment
+from .fixtures import CELLS, COUNTS, TOTALS, experiment, refuse
 
 
 @pytest.mark.parametrize("paired", [False, True])
@@ -42,13 +40,6 @@ def test_a14c_hand_membership(tmp_path: Path, paired: bool) -> None:
         (15, 3, None, 6),
     )
     assert host.submit() == raw
-    assert len(list(host.live.host.api.history())) == 1
-
-
-def refuse(host: Trial, raw: bytes, code: str) -> None:
-    with pytest.raises(DesignRefusal, match=f"^{code}$") as err:
-        compile_composition(CODEC, host, raw)
-    assert err.value.condition and err.value.evidence == sha256(raw).hexdigest()
     assert len(list(host.live.host.api.history())) == 1
 
 
