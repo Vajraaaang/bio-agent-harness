@@ -1,0 +1,125 @@
+from dataclasses import replace
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+
+from devharness.bio.estimands.design.blind import compile_blind, complete_family
+from devharness.bio.estimands.design.compiler import compile_design
+from devharness.bio.estimands.design.inputs import MeasurementProof, Receipt
+from devharness.bio.estimands.design.realization import Candidate
+from devharness.bio.estimands.evidence import AuditTrail, DesignRefusal
+from devharness.bio.estimands.family import Probability, adjust
+from devharness.bio.estimands.question import Selector
+from devharness.custody.v3.codec import Refusal
+
+from ..custody.fixtures import CODEC
+from .fixtures import experiment
+from .test_blind import plan, setup_blind
+
+
+def test_filtered_estimate_cannot_reduce_q(tmp_path: Path) -> None:
+    host, req = experiment(tmp_path, cells=True)
+    controls = host.snapshot.controls.model_copy(update=dict(included_features=("a",)))
+    host.snapshot = replace(host.snapshot, controls=controls)
+    req = req.model_copy(update=dict(source=host.snapshot.digest()))
+    c = compile_design(CODEC, host, req.encode())
+    a, b = c.family.ordered
+    first = Probability(a, "estimated", Fraction(1, 100))
+    with pytest.raises(Refusal):
+        adjust(
+            CODEC, c.family.key, c.family, (first, Probability(b, "estimated", Fraction(1, 100)))
+        )
+
+
+def populations(result: Candidate, expected: str) -> None:
+    records = {r.digest: r for r in result.evidence.records}
+    hypotheses = [records[k].payload for k in result.family.ordered]
+    assert {h["population"] for h in hypotheses} == {expected}
+    assert {
+        row["population"]
+        for r in records.values()
+        if r.name == "Membership"
+        for row in r.payload["rows"]
+    } == {expected}
+    dimensions = records[result.family.definition.payload["multiplier_dimensions"]]
+    assert records[dimensions.payload["axes"][2]].payload["keys"] == [expected]
+
+
+def test_verified_population_is_separate_from_study_scope(tmp_path: Path) -> None:
+    host, req = experiment(tmp_path, cells=True)
+    other = req.question.model_copy(update=dict(population="beta"))
+    selected = compile_design(CODEC, host, req.model_copy(update=dict(question=other)).encode())
+    populations(selected, "alpha")
+    assert selected.inputs.aim != compile_design(CODEC, host, req.encode()).inputs.aim
+    other = other.model_copy(
+        update=dict(selector=Selector(mode="all_cells", population=None, annotation=None))
+    )
+    host.snapshot = replace(
+        host.snapshot, controls=host.snapshot.controls.model_copy(update=dict(annotation=None))
+    )
+    pooled = compile_design(
+        CODEC,
+        host,
+        req.model_copy(update=dict(question=other, source=host.snapshot.digest())).encode(),
+    )
+    populations(pooled, "all_cells")
+    assert selected.family.key != pooled.family.key
+
+
+def test_blind_derived_substitutions() -> None:
+    source, req, *_ = setup_blind()
+    pre = compile_blind(CODEC, source, req.encode())
+    foreign = "f" * 64
+    for altered in (
+        replace(pre, objective=replace(pre.objective, estimand=foreign)),
+        replace(pre, objective=replace(pre.objective, null=foreign)),
+        replace(pre, objective=replace(pre.objective, assumptions=foreign)),
+        replace(pre, template=replace(pre.template, contrast=foreign)),
+        replace(pre, template=replace(pre.template, weights=foreign)),
+        replace(pre, parameters=foreign),
+        replace(pre, law=foreign),
+        replace(pre, commitment=foreign),
+        replace(pre, object_commitment=foreign),
+        replace(pre, family=replace(pre.family, ordered=pre.family.ordered[::-1])),
+        replace(pre, evidence=replace(pre.evidence, objects=pre.evidence.objects[:-1])),
+        replace(pre, evidence=replace(pre.evidence, records=pre.evidence.records[:-1])),
+    ):
+        with pytest.raises(DesignRefusal):
+            complete_family(CODEC, altered, plan(altered).raw)
+        assert altered.digest != pre.digest
+    assert source.reads == 0
+
+
+def test_counterfeit_record_and_current_t06_history(tmp_path: Path) -> None:
+    host, req = experiment(tmp_path, cells=True)
+    snapshot = host.snapshot
+    original = snapshot.admission
+    assert host.resolve(req.source) == snapshot
+    assert (
+        compile_design(CODEC, host, req.encode()).inputs.proof
+        == next(host.host.api.history())[1].proof
+    )
+    proof = MeasurementProof.read(original.proof).model_copy(
+        update=dict(signed_sources=("f" * 64,))
+    )
+    receipt = Receipt.read(original.receipt).model_copy(update=dict(proof=proof.digest()))
+    forged = replace(original, proof=proof.encode(), receipt=receipt.encode())
+    for altered in (
+        forged,
+        replace(original, authority="f" * 64),
+        replace(original, revision=2),
+        replace(original, receipt=receipt.encode()),
+        replace(original, proof=proof.encode()),
+    ):
+        host.snapshot = replace(snapshot, admission=altered)
+        changed = req.model_copy(update=dict(source=host.snapshot.digest()))
+        assert host.resolve(changed.source) is None
+        with pytest.raises(DesignRefusal):
+            compile_design(CODEC, host, changed.encode())
+    with pytest.raises(DesignRefusal, match="COUNT_ANCESTRY"):
+        forged.read(CODEC, AuditTrail(req.digest()))
+    host.snapshot = snapshot
+    assert host.resolve(req.source) == snapshot
+    host.host.active = False
+    assert host.resolve(req.source) is None
