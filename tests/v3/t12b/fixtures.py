@@ -10,12 +10,12 @@ from typing import BinaryIO
 
 import h5py
 import numpy as np
-from devharness.bio.methods.spatial import Design, Frame, Region, Snapshot
-from devharness.bio.methods.spatial.model import Point
 from scipy.sparse import csr_matrix
 
 from devharness.bio.estimands.design.inputs import Admission
 from devharness.bio.measurement_v3.model import Observation
+from devharness.bio.methods.spatial import Design, Frame, Region, Snapshot
+from devharness.bio.methods.spatial.model import Point
 from devharness.custody.v3.authority.identity import Cohort
 from devharness.custody.v3.codec import require
 from devharness.runtime.storage import Counts, Source
@@ -45,6 +45,7 @@ class Live:
         return self.design.digest()
 
     def change(self, **changes: object) -> None:
+        assert changes.keys() <= Design.model_fields.keys()
         self.design = self.design.model_copy(update=changes)
 
     def resolve(self, key: str) -> Snapshot | None:

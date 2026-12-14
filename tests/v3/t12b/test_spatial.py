@@ -2,8 +2,8 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-from devharness.bio.methods.spatial import analyze
 
+from devharness.bio.methods.spatial import analyze
 from devharness.custody.v3.codec import Refusal
 
 from ..custody.fixtures import CODEC
