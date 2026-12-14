@@ -209,6 +209,8 @@ class History:
     def online(self, snap: Snapshot) -> None:
         s = snap.state
         if self.witness.head(self.domain) != (s["ordinal"], s["chain"][-1]):
+            if s["active"] and s["active"]["phase"] == "WITNESS_PENDING":
+                raise Refusal("RECONCILE_FIRST")
             s["quarantined"] = True
             self.save(snap, "QUARANTINED")
             raise Refusal("PREFIX_DIVERGENCE")
@@ -255,7 +257,12 @@ class History:
                 if old["body"]["id"] == fact.id:
                     require(body == old["body"], "KEY_CONFLICT")
                     return
-            require(len(observations) < 128, "RESOURCE_LIMIT")
+            if len(observations) >= 128 or len(canonical(s)) >= 300 * 1024:
+                s["stopped"] = True
+                if s["active"]:
+                    s["active"]["fence"] = "UNKNOWN_HISTORY"
+                self.save(snap, "HISTORY_LIMIT")
+                raise Refusal("RESOURCE_LIMIT")
             for identity in (
                 fact.id,
                 fact.study,
@@ -274,7 +281,13 @@ class History:
                 self.program.lineage,
                 self.program.cohorts[1].partition_id,
             )
-            require(fact.source in graph, "UNKNOWN_HISTORY")
+            if fact.source not in graph:
+                s["stopped"] = True
+                s["unknown"] = digest(body)
+                if s["active"]:
+                    s["active"]["fence"] = "UNKNOWN_HISTORY"
+                self.save(snap, "UNKNOWN_HISTORY")
+                raise Refusal("UNKNOWN_HISTORY")
             partitions = sorted(graph[fact.source])
             require(fact.kind != "public_reference", "EXPOSURE_UNSAFE")
             prior = [observations[-1]["exposure"]] if observations else []

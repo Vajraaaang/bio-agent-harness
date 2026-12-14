@@ -38,7 +38,10 @@ class Validated:
 class Permission:
     cut: Prefix
     proof: Record
-    guard: Callable[[], bool]
+    validate: Callable[[Record | None], bool]
+
+    def guard(self) -> bool:
+        return self.validate(None)
 
 
 def active(snap: Snapshot, key: str) -> Fields:
@@ -80,6 +83,13 @@ class Approval:
             self.codec.validate("I", identity)
         pre = compile_blind(self.codec, trial.source, trial.request)
         h.program.selected(self.codec, tuple(snap.state["closed"]), scores, exposed, pre)
+        require(
+            all(
+                p.actor not in (scope.worker, scope.verifier, scope.operator)
+                for p in h.port.trust.pins.values()
+            ),
+            "ROLE_CONFLICT",
+        )
         require(
             pre.snapshot.enrollment.profile.implementation == h.program.algorithm,
             "INVALID_PROCEDURE",
@@ -270,7 +280,7 @@ class Approval:
         )
         require(cut == h.store.prefix(), "STALE_REVISION")
 
-        def guard() -> bool:
+        def guard(attempt: Record | None) -> bool:
             h.allow("current", frozen.plan.digest)
             require(c.policy is policy and policy is not None, "SCOPE_FENCED")
             assert policy is not None
@@ -281,7 +291,19 @@ class Approval:
                     "ACCESS_FENCED",
                 )
             if signatures:
-                h.port.trust.handoff(h.port.clock, signatures)
+
+                def clock() -> str:
+                    now = h.port.clock()
+                    if attempt is not None:
+                        require(
+                            attempt.payload["started_at"]
+                            <= now
+                            < attempt.payload["lease_expires_at"],
+                            "STALE_LEASE",
+                        )
+                    return now
+
+                h.port.trust.handoff(clock, signatures)
             return True
 
         return Permission(cut, proof, guard)

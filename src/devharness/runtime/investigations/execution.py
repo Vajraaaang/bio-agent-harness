@@ -70,6 +70,18 @@ class Execution:
             snap, case, tuple(i.artifact for i in inputs if i.publication)
         )
         item = invocation(self.codec, case, step, inputs, permission)
+        # Renewal refreshes the independent use proof, never the original computation.
+        # Preserve the initial Invocation and retain the new proof on the attempt.
+        pinned = state.get("authorized_request") if not state["winners"] else None
+        if state["attempts"] and state["attempts"][-1]["step"] == step:
+            pinned = state["attempts"][-1]["invocation"]
+        if pinned:
+            original = checked(self.codec, "Invocation", pinned.encode())
+            require(
+                item.payload == original.payload | {"eligibility_proof": permission.proof.digest},
+                "RETRY_DEVIATION",
+            )
+            item = original
         h.allow("invocation", item.digest)
         return permission, item
 
@@ -114,7 +126,12 @@ class Execution:
         h = self.history
         permission, item = self.check(snap, case, state, step)
         if state["phase"] == "LOCAL_COMMIT":
-            state.update(phase="ACCESS_AUTHORIZED", authorized_invocation=item.digest)
+            state.update(
+                phase="ACCESS_AUTHORIZED",
+                authorized_invocation=item.digest,
+                authorized_request=item.raw.decode(),
+                original_proof=permission.proof.raw.decode(),
+            )
             h.save(snap, "ACCESS_AUTHORIZED", cut=permission.cut, guard=permission.guard)
             permission, item = self.check(snap, case, state, step)
         attempt = self.attempt(state, case, item)
@@ -158,13 +175,7 @@ class Execution:
     def guard(self, job: Job, permission: Permission) -> bool:
         h = self.history
         h.allow("lease", job.attempt.digest)
-        now = h.port.clock()
-        require(
-            job.attempt.payload["started_at"] <= now < job.attempt.payload["lease_expires_at"],
-            "STALE_LEASE",
-        )
-        permission.guard()
-        return True
+        return permission.validate(job.attempt)
 
     def recheck(self, snap: Snapshot, case: Validated, job: Job) -> tuple[Fields, Permission]:
         state = active(snap, case.frozen.plan.digest)
@@ -192,6 +203,7 @@ class Execution:
         with h.store.observation_boundary():
             require(permission.cut == h.store.prefix(), "STALE_REVISION")
             self.guard(job, permission)
+            require(permission.cut == h.store.prefix(), "STALE_REVISION")
             observation = vault.open_fixture(consumption)
         require(
             observation.spend == consumption.payload["intent"]

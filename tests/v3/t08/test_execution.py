@@ -110,7 +110,7 @@ def test_a03_replacement_and_correction(tmp_path: Path) -> None:
 
 def test_a27_identical_infrastructure_retry(tmp_path: Path) -> None:
     host = Host(tmp_path / "store")
-    frozen, _ = host.start()
+    frozen, auth = host.start()
     key = frozen.plan.digest
     vault = Vault(host, frozen)
     s = host.trial.scope.steps
@@ -125,7 +125,8 @@ def test_a27_identical_infrastructure_retry(tmp_path: Path) -> None:
         execute.run(host.trial, key, s[1], vault, interrupt)
     with pytest.raises(Refusal, match="RETRY_TOO_EARLY"):
         execute.run(host.trial, key, s[1], vault, worker)
-    host.now = plus(host.now, 1)
+    host.now = plus(host.now, 60)
+    host.approval.approve(host.trial, key, host.pair(frozen), replaces=auth)
     Execution(host.reopen()).run(host.trial, key, s[1], vault, worker)
     state = host.history.load().state["active"]
     previous, last = state["attempts"][-2:]

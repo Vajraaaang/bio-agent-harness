@@ -184,3 +184,66 @@ def test_a27_revoked_at_publication(tmp_path: Path) -> None:
     with pytest.raises(Refusal, match="REVOKED"):
         Execution(host.history).run(host.trial, key, host.trial.scope.steps[0], vault, revoke)
     assert not host.history.load().state["active"]["winners"]
+
+
+def test_unknown_lineage_stops_future_use(tmp_path: Path) -> None:
+    host = Host(tmp_path / "store")
+    with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+        host.history.observe(replace(SCREEN, source="unregistered"))
+    host.history.observe(SCREEN)
+    with pytest.raises(Refusal, match="ALLOCATION_DENIED"):
+        Approval(host.reopen()).propose(host.trial)
+
+
+def test_reapproval_during_lost_reply_does_not_erase_debit(tmp_path: Path) -> None:
+    host = Host(tmp_path / "store")
+    frozen, auth = host.start()
+    host.remote.lost = True
+    key = frozen.plan.digest
+    with pytest.raises(ConnectionError):
+        Spending(host.history).charge(host.trial, key)
+    with pytest.raises(Refusal, match="RECONCILE_FIRST"):
+        host.approval.approve(host.trial, key, host.pair(frozen), replaces=auth)
+    Spending(host.reopen()).charge(host.trial, key)
+    assert host.remote.calls == len(host.history.load().state["charges"]) == 1
+
+
+def test_held_route_never_reserves(tmp_path: Path) -> None:
+    host = Host(tmp_path / "store")
+    frozen, _ = host.start()
+    host.denied.add("t08_fixture_premises")
+    with pytest.raises(Refusal, match="ACCESS_FENCED"):
+        Spending(host.history).charge(host.trial, frozen.plan.digest)
+    assert host.remote.calls == 0
+
+
+def test_a03_uses_immutable_copy_during_path_swap(tmp_path: Path) -> None:
+    host = Host(tmp_path / "store")
+    frozen, _ = host.start()
+    path = tmp_path / "handler"
+    path.write_bytes(host.trial.image.handler)
+    trial = replace(host.trial, image=replace(host.trial.image, handler=path.read_bytes()))
+    key = frozen.plan.digest
+    Spending(host.history).charge(trial, key)
+    vault = Vault(host, frozen)
+
+    def replace_source(job: Job) -> Result:
+        path.write_bytes(b"different handler")
+        assert job.image.handler == b"handler 1"
+        return worker(job)
+
+    Execution(host.history).run(trial, key, trial.scope.steps[0], vault, replace_source)
+    altered = replace(trial, image=replace(trial.image, handler=path.read_bytes()))
+    with pytest.raises(Refusal, match="SNAPSHOT_MISMATCH"):
+        Execution(host.history).run(altered, key, trial.scope.steps[1], vault, worker)
+    assert len(host.history.load().state["active"]["winners"]) == 1
+
+
+def test_hidden_expansion_rejected_before_approval(tmp_path: Path) -> None:
+    host = Host(tmp_path / "store")
+    host.history.observe(SCREEN)
+    frozen = host.propose(host.trial)
+    forged = replace(frozen, steps=(*frozen.steps, frozen.steps[-1]))
+    with pytest.raises(Refusal, match="SNAPSHOT_MISMATCH"):
+        host.approval.freeze(host.trial, forged)
+    assert host.history.load().state["active"] is None
