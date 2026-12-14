@@ -41,3 +41,132 @@ withdrawn eligibility, cancellation, wrong leases and missing evidence independe
 Treat remote output and cost assertions as untrusted. Expose no provider-specific
 endpoint. Real deployment, A15 endurance, cross-surface integration, protected
 execution, cohorts, scientific qualification and release remain NOT_EVALUATED.
+
+## Trusted host procedure
+
+This implements the nine logical [operations](../../OPERATIONS.md) as a closed
+software simulation. No TES HTTP client, provider account, live adapter, real
+tariff, deployment guarantee or T15 client route exists. Use the public package
+`devharness.runtime.backends.tes` and a fresh disposable T09 fixture store.
+The executable [example host](../../../../tests/v3/t18/fixtures.py) is test code.
+It contains deliberately public fixture keys and a permissive test policy.
+
+1. The trusted host pins one T03 coordinator, one operator, a distinct author
+   and reviewer, the canonical domain root, a trusted clock, T02 policy, T09
+   Evidence and T01 independent proofs. Pin the exact T10 host and one plan per
+   adapter. Keep the host configuration, policy callbacks, in-memory provider,
+   ledger and lease tokens outside the worker and client boundary. Retain the
+   prefix independently across restart. Never enroll a protected domain here.
+2. Set the signed Environment lock to the 32 bytes from `tes.identity()` with
+   T10 media type `application/vnd.devharness.offline-launch.v1`. This pins the
+   Python version and hashes of the mock, verifier, fixture, scheduler service
+   and resource implementation. Pin the installation and dependencies externally.
+   The distinct lock prevents standalone T09 publication without a T10 receipt.
+3. Use one exploratory root artifact in the current public domain. Require
+   `software_fixture`, binary `fixture-byte` version 1 and one byte in each direction.
+   Resolve the exact root, operation, environment, output schema, dependency
+   vector, profile, workflow budget and approvals from the signed template.
+   The transfer object must be the root object itself. No paths, commands,
+   arbitrary payloads, secret keys or mode overrides enter this interface.
+4. Provision `Permit` with the canonical T00 TransferGrant, operator transfer
+   Attestation and ResourceBudget ceiling as UTF-8 strings. Destination is
+   `memory-fixture`. The per-attempt ceiling covers one full signed profile,
+   storage including staging, verification and cleanup, one parallel slot, zero
+   turns and tokens, and one test microunit per wall second. The study must
+   authorize XTS independently. A zero cap refuses this paid simulation.
+5. Install `TransferPolicy` as the trusted Port decision, with the original trust,
+   clock and underlying host decision. Configure the latter to allow the exact
+   operator-reviewed `subject("preflight")` and `subject("submit")` separately
+   for authorization, plus `subject("reconcile")` for internal domain work.
+   Preserve this binding on recovery. Ordinary T01 and T09 permissions still
+   apply. Revoking a transfer must leave the coordinator able to reconcile
+   outstanding effects. Never delegate these policy decisions to a request.
+6. Construct `Batch(scheduler, spec, MockProvider())`. Read
+   `describe_capabilities()`. Use `admit(key, expected)`, then the T09 queue
+   and lease operations, then `preflight(ticket)` and `submit(ticket, key)`.
+   The private ticket resolves the exact T00 Invocation. A separate, stable
+   UUIDv4 identifies the provider request. The provider has no idempotency.
+   All provider-facing payload and result types use the T00 operation map.
+   Trusted controls are local method arguments. Heartbeat through T09 while
+   running. No wait timeout grants a new lease or extends the wall deadline.
+7. Inspect by provider ID. `retrieve_checkpoint` reports a null checkpoint.
+   Only a live ticket can call `retrieve_outputs(id, ticket)`. Verify the
+   environment, manifest, edge, schema, output contract and download hash.
+   Recompute locally from the T09 snapshot and stage only the exact matching
+   local byte. The mock's provisional IDs cannot become a local publication.
+   Call `verify_cleanup(id)` and inspect the reservation before publication.
+8. Build the ordinary independently verified T09 Proposal with
+   `accounting(ticket)`. Call `publish(ticket, proposal, revision)`, then use the
+   T01 witness and T02 attachment procedure. T09 resolves the T10 hold, current
+   operator binding and exact local usage in its existing publication transaction.
+   T01 records one local winner and a later anchor event. Neither establishes a
+   scientific result. No change to shared exports, V2 readers, service routes,
+   package manifests, T00 contracts or existing ledgers is required.
+
+## Accounting and recovery
+
+The coordinator compares the complete T01 prefix on each append to the
+`tes.mock.v1` stream. Reconstruct T00 records from the order, retained signed
+template, T09 invocation and the frozen codec. The versioned local events record
+reservation, possible handoff, acknowledgment, changed observations, stage,
+dispute and settlement. Read `balance()` as simulated charged and outstanding
+microunits for this study. Count each attempt once. T09 retains full profile
+charges separately. T10 holds live capacity through verified cleanup.
+
+The mock starts at the durable handoff instant. Its configured duration advances
+on the host clock. At the profile deadline the mock fails and stops accruing
+cost. The simulated worker uses one CPU second, two payload bytes of memory,
+no scratch, one slot and one output byte on success. Mock Usage is separate from
+the measured local verification stage. The latter reports thread CPU, elapsed
+time, the local process high-water RSS and process block-counter deltas around
+reproduction and staging. This can include unrelated coordinator work. It does
+not establish operating-system isolation or a provider resource guarantee.
+
+- After interruption, reopen against the retained prefix, call T09 `recover`
+  and rebuild the host with the same provider. Resolve `intent(attempt)`.
+  Before possible handoff, `withdraw(intent.digest)` requires a fenced task
+  and affirmative no-transfer evidence. After the handoff marker, even an empty
+  provider inventory is inconclusive. Preserve both holds. A missing acknowledgment
+  enters NEEDS_RECONCILIATION. Call `reconcile(intent.digest)` without resubmission.
+  A recovered owner cannot publish with an old ticket.
+- Use T09 cancellation first for a missing ID. Once known, `cancel(id)` latches
+  cancellation before asking the mock to stop. Continue checking termination,
+  cleanup and billing independently. Unexpected job identities, conflicting
+  replies, duplicate invoice lines, reused invoices and inconsistent amounts
+  remain disputed. No automatic dispute override or refund exists.
+- T09 Evidence must independently check the cleanup subject under the writer
+  from locally pinned facts, without reentry or I/O. The subject is SHA-256 of
+  canonical JSON over `["tes.cleanup/1", task, attempt, reservation, invocation,
+  detail]`. Detail is null only for proven non-delivery. Otherwise it is
+  `[intent_digest, provider_id, start, end, status, invoice_id, amount, "XTS"]`.
+  Check actual termination, removed payload, final billing and unique task.
+  The closed T00 Reservation binds the exact Usage. If the coordinator stops
+  after that append, repeat cleanup verification to complete the T10 release.
+- Use T09 `settle` with separate evidence of the exact classified outcome.
+  Only verified transient incidents within T09 backoff, attempt and budget
+  limits permit a new attempt. The adapter rechecks remaining cost before
+  any further handoff. A permanent dispute or lost in-memory provider can
+  hold capacity indefinitely. This is deliberate conservative behavior.
+
+## Evidence and limits
+
+| Case | Reproduction |
+|---|---|
+| A16 | [Recovery](../../../../tests/v3/t18/test_recovery.py) covers takeover, paused staging and commit-time cancellation, grant expiry, revocation and correction. |
+| A17 | [Timed trial](../../../../tests/v3/t18/trial.py) uses monotonic time and six scheduled heartbeats. The ordinary suite uses deterministic clock jumps. [Boundary](../../../../tests/v3/t18/test_boundary.py) checks overrun, capacity, separate permissions and remaining budget. |
+| A29 | [Batch](../../../../tests/v3/t18/test_batch.py), recovery and boundary tests check delayed replies, disputes, rehashed corrupt bytes, concurrent replay, failed cleanup evidence and interrupted writes before and after acknowledgment and settlement. |
+| S01 | Boundary tests check private mode on privileged methods, mixed or unsupported requests and no mock transfer. Other interfaces and operational privacy remain separate gates. |
+
+Run the [common checks](../../WORKFLOW.md) on the same SHA. From the assigned
+checkout, set `out` to a fresh absolute ignored evidence directory.
+
+```bash
+UV_OFFLINE=1 uv run --frozen pytest "$checkout/tests/v3/t18" -W error::RuntimeWarning
+UV_OFFLINE=1 uv run --frozen python -m tests.v3.t18.trial "$out/extended"
+```
+
+Store restart tests inject exceptions and reopen against committed prefixes
+with a surviving mock or explicitly missing inventory. They do not demonstrate
+real host crash survival, external retention, deployment security or live TES
+conformance. T19b owns integrated acceptance. I07 remains open for live use.
+`clinical_release_allowed = false` permanently.
