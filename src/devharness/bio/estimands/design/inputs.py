@@ -8,6 +8,7 @@ from devharness.bio.estimands.evidence import AuditTrail, Builder, distinct
 from devharness.bio.estimands.question import Question, Scope
 from devharness.bio.measurement_v3.model import (
     Alignment,
+    CurrentProof,
     Frozen,
     Keys,
     Matrix,
@@ -65,9 +66,9 @@ def signed_source(wire: Builder, node: Node) -> str:
 
 
 class MeasurementProof(Frozen):
-    """Closed read projection of T06 proof 3. Historical 1 and 2 cannot enter."""
+    """Closed projection of the current accepted T06 proof only."""
 
-    version: Literal["measurement.proof/3"]
+    version: CurrentProof
     manifest: str
     authority: str
     audits: tuple[Audit, ...]
@@ -109,7 +110,7 @@ class Admission:
         ).hexdigest()
 
     def read(self, codec: Codec, audit: AuditTrail) -> Plan:
-        with audit.checking("T06 current accepted receipt, manifest, binding and proof revision 3"):
+        with audit.checking("T06 current accepted receipt, manifest, binding and proof"):
             receipt = Receipt.read(self.receipt)
             proof = MeasurementProof.read(self.proof)
             plan = Plan.read(self.manifest)

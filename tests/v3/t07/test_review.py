@@ -153,3 +153,32 @@ def test_counterfeit_record_and_current_t06_history(tmp_path: Path) -> None:
     assert host.resolve(req.source) == snapshot
     host.host.active = False
     assert host.resolve(req.source) is None
+
+
+@pytest.mark.parametrize("prior", [1, 2, 3])
+def test_old_proof_with_matching_receipt_cannot_compile(tmp_path: Path, prior: int) -> None:
+    from hashlib import sha256
+
+    from ..t03.fixtures import END
+
+    live, req = experiment(tmp_path, technical="sum")
+    admission = live.snapshot.admission
+    proof = admission.proof.replace(b"measurement.proof/4", f"measurement.proof/{prior}".encode())
+    old = replace(
+        admission,
+        proof=proof,
+        receipt=Receipt.read(admission.receipt)
+        .model_copy(update=dict(proof=sha256(proof).hexdigest(), length=len(proof)))
+        .encode(),
+    )
+    with pytest.raises(DesignRefusal, match="INVALID_SCHEMA"):
+        old.read(CODEC, AuditTrail(req.digest()))
+    api = live.host.api
+    current = api.admit(admission.manifest, END)
+    assert current.version == "measurement.proof/4" and current.refusal is None
+    revision, receipt = next(api.history(admission.revision))
+    fresh = replace(admission, revision=revision, proof=current.encode(), receipt=receipt.encode())
+    live.snapshot = replace(live.snapshot, admission=fresh)
+    updated = req.model_copy(update=dict(source=live.snapshot.digest()))
+    assert updated.source != req.source
+    assert compile_design(CODEC, live, updated.encode()).inputs.proof == current.digest()

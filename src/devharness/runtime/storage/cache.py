@@ -1,6 +1,7 @@
 """Exploration-only, exact column sums. There is no caller-supplied cache value."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from hashlib import sha256
 from io import BytesIO
 from struct import iter_unpack, pack
@@ -13,7 +14,7 @@ from devharness.custody.v3.codec import canonical, require
 from devharness.runtime.eligibility.service import Coordinator, encode
 
 from .access import Access, Scope, Source
-from .admission import RETAIN, Admission, Proof, fingerprint, live
+from .admission import RETAIN, Admission, Proof, Session, live
 
 STREAM = "offline.reductions.v1"
 
@@ -80,50 +81,30 @@ class Cache:
         self.admission = admission
 
     def verify(self, access: Access) -> tuple[Plan, Proof]:
+        with self._session(access) as current:
+            return current.plan, current.proof
+
+    @contextmanager
+    def _session(self, access: Access) -> Iterator[Session]:
         source = access.source
         refs = source.counts
         require(refs is not None, "COUNT_ANCESTRY")
         assert refs is not None
-        plan, proof = self.admission.historical(refs.revision)
-        spec = plan.nodes[-1].matrix
-        require(
-            proof.version == "measurement.proof/3"
-            and proof.refusal is None
-            and plan.digest() == refs.manifest
-            and proof.digest() == refs.proof
-            and spec.content == source.content
-            and spec.size == source.size,
-            "COUNT_ANCESTRY",
-        )
-        files = access.files
-        for node in plan.nodes:
-            for matrix in (node.matrix, node.lengths):
-                if matrix:
-                    with files.open(matrix.content, matrix.size):
-                        pass
-        for key in (refs.manifest, refs.proof):
-            files.stamps[key] = files.objects.verify(key, None)
-        return plan, proof
+        with self.admission.session(
+            refs.revision, refs.manifest, expected_proof=refs.proof
+        ) as current:
+            spec = current.plan.nodes[-1].matrix
+            require(spec.content == source.content and spec.size == source.size, "COUNT_ANCESTRY")
+            access.files.stamps.update(current.stamps)
+            yield current
 
     def reduce(self, scope: Scope, source: Source, settings: Semantics, invocation: str) -> Sums:
         access = Access(self.c, scope, source)
         access.codec.validate("I", invocation)
         settings = Semantics.model_validate(settings)
-        with access.store.objects.pin():
-            plan, proof = self.verify(access)
-            refs = access.source.counts
-            assert refs
+        with self._session(access) as current:
+            plan, proof, binding = current.plan, current.proof, current.binding
             require(settings.environment == plan.environment, "INPUT_MISMATCH")
-            binding = self.admission.curator.resolve(plan.digest())
-            require(binding and proof.authority == fingerprint(binding), "COUNT_ANCESTRY")
-            assert binding is not None
-            for raw in binding.sources:
-                key = sha256(raw).hexdigest()
-                access.files.stamps[key] = access.files.objects.verify(key, len(raw))
-            assert proof.authority is not None
-            access.files.stamps[proof.authority] = access.files.objects.verify(
-                proof.authority, None
-            )
             key_record = access.codec.make(
                 "CacheKey",
                 dict(
@@ -154,8 +135,7 @@ class Cache:
                 )
 
             require(valid(), "FORBIDDEN")
-            with self.admission.pages(refs.revision, plan.encode()) as read:
-                return self._lookup(access, plan, proof, read, key, invocation, valid)
+            return self._lookup(access, plan, proof, current.read, key, invocation, valid)
 
     def _lookup(
         self,
@@ -206,7 +186,7 @@ class Cache:
         else:
             require(receipt == prior, "KEY_CONFLICT")
         access.check()
-        require(valid(), "FORBIDDEN")
+        require(valid() and access.files.check(), "FORBIDDEN")
         return Sums(
             sums=tuple(v for (v,) in iter_unpack("<Q", data)),
             features=features,

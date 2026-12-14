@@ -9,7 +9,16 @@ from typing import Literal, Protocol
 
 from devharness.bio.measurement_v3.blocks import Block, blocks
 from devharness.bio.measurement_v3.errors import operational
-from devharness.bio.measurement_v3.model import Alignment, Frozen, Matrix, Node, Plan, align
+from devharness.bio.measurement_v3.model import (
+    CURRENT_PROOF,
+    Alignment,
+    Frozen,
+    Matrix,
+    Node,
+    Plan,
+    ProofVersion,
+    align,
+)
 from devharness.bio.measurement_v3.verify import Audit, identity, reconstruct, scan, topology
 from devharness.custody.v3.authority.identity import Cohort, Registry
 from devharness.custody.v3.codec import (
@@ -21,6 +30,7 @@ from devharness.custody.v3.codec import (
     require,
     timestamp,
 )
+from devharness.custody.v3.objects import Identity
 from devharness.custody.v3.store import Store
 from devharness.runtime.authority.policy import Port
 
@@ -53,9 +63,7 @@ class Curator(Protocol):
 
 
 class Proof(Frozen):
-    version: Literal["measurement.proof/1", "measurement.proof/2", "measurement.proof/3"] = (
-        "measurement.proof/3"
-    )
+    version: ProofVersion = CURRENT_PROOF
     manifest: str
     authority: str | None
     audits: tuple[Audit, ...]
@@ -278,6 +286,32 @@ def retain(
     preserve(store, files, proof.encode())
 
 
+def verify_inputs(files: Snapshots, plan: Plan, binding: Binding) -> None:
+    """Bind all retained originals to this pin, including dependencies of a derived target."""
+    for node in plan.nodes:
+        for matrix in (node.matrix, node.lengths):
+            if matrix is not None:
+                with files.open(matrix.content, matrix.size):
+                    pass
+    for raw in (evidence(binding), *binding.sources):
+        with files.open(sha256(raw).hexdigest(), len(raw)):
+            pass
+
+
+type Read = Callable[[int, int], tuple[Block, ...]]
+
+
+@dataclass(frozen=True)
+class Session:
+    """A pinned view for the host. Stamps are a copy for T10's final writer check."""
+
+    plan: Plan
+    proof: Proof
+    binding: Binding
+    read: Read
+    stamps: dict[str, Identity]
+
+
 class Admission:
     def __init__(self, store: Store, policy: Port, curator: Curator):
         require(
@@ -345,49 +379,61 @@ class Admission:
             require(actor == self.policy.principal.actor, "FORBIDDEN")
             yield revision, Receipt.read(raw)
 
-    def historical(self, revision: int) -> tuple[Plan, Proof]:
-        """Read committed evidence only. Never use this method for current authority."""
+    def _receipt(self, revision: int) -> Receipt:
         require(type(revision) is int and revision > 0, "STALE_REVISION")
         entry = next(self.history(revision - 1), None)
         if entry is None or entry[0] != revision:
             raise Refusal("STALE_REVISION")
-        record = entry[1]
+        return entry[1]
+
+    def _retained(self, files: Snapshots, record: Receipt) -> tuple[Plan, Proof]:
+        with files.open(record.manifest, record.manifest_length) as file:
+            plan = Plan.read(file.read(record.manifest_length))
+        with files.open(record.proof, record.length) as file:
+            proof = Proof.read(file.read(record.length))
+        require(
+            proof.manifest == record.manifest and proof.refusal == record.refusal,
+            "INPUT_MISMATCH",
+        )
+        return plan, proof
+
+    def historical(self, revision: int) -> tuple[Plan, Proof]:
+        """Read committed evidence only. Never use this method for current authority."""
+        record = self._receipt(revision)
         with self.store.objects.pin():
-            files = Snapshots(self.store.objects)
-            with files.open(record.manifest, record.manifest_length) as file:
-                plan = Plan.read(file.read(record.manifest_length))
-            with files.open(record.proof, record.length) as file:
-                proof = Proof.read(file.read(record.length))
-            require(
-                proof.manifest == record.manifest and proof.refusal == record.refusal,
-                "INPUT_MISMATCH",
-            )
-            return plan, proof
+            return self._retained(Snapshots(self.store.objects), record)
 
     @contextmanager
-    def pages(self, revision: int, raw: bytes) -> Iterator[Callable[[int, int], tuple[Block, ...]]]:
+    def pages(self, revision: int, raw: bytes) -> Iterator[Read]:
         """A bounded major-axis view, verified once per session. No inference authority."""
-        plan = Plan.read(raw)
-        receipt = next(self.history(revision - 1), None)
-        require(receipt is not None and receipt[0] == revision, "STALE_REVISION")
-        assert receipt is not None
-        record = receipt[1]
-        require(record.refusal is None and record.manifest == plan.digest(), "INPUT_MISMATCH")
-        binding = self.curator.resolve(record.manifest)
-        if binding is None or binding.manifest != record.manifest:
-            raise Refusal("FORBIDDEN")
-        spec = plan.nodes[-1].matrix
+        with self.session(revision, Plan.read(raw).digest()) as current:
+            yield current.read
+
+    @contextmanager
+    def session(
+        self, revision: int, manifest: str, *, expected_proof: str | None = None
+    ) -> Iterator[Session]:
+        """Use one verified closure for direct pages, cache misses and cache hits."""
+        record = self._receipt(revision)
+        require(record.manifest == manifest, "INPUT_MISMATCH")
+        if expected_proof is not None:
+            require(record.proof == expected_proof and record.refusal is None, "COUNT_ANCESTRY")
+        require(record.refusal is None, "INPUT_MISMATCH")
+        require(
+            self.policy.authorize(self.policy.principal.actor, "snapshot", manifest), "FORBIDDEN"
+        )
         with self.store.objects.pin():
             files = Snapshots(self.store.objects)
-            with files.open(record.proof, record.length) as source:
-                proof = Proof.read(source.read(record.length))
-            require(proof.version == "measurement.proof/3", "UNKNOWN_VERSION")
+            plan, proof = self._retained(files, record)
             require(
-                proof.authority == fingerprint(binding)
-                and proof.refusal is None
-                and proof.manifest == record.manifest,
-                "INPUT_MISMATCH",
+                proof.version == CURRENT_PROOF,
+                "UNKNOWN_VERSION" if expected_proof is None else "COUNT_ANCESTRY",
             )
+            binding = self.curator.resolve(manifest)
+            if binding is None or binding.manifest != manifest:
+                raise Refusal("FORBIDDEN")
+            require(proof.authority == fingerprint(binding), "INPUT_MISMATCH")
+            spec = plan.nodes[-1].matrix
 
             def allowed() -> bool:
                 return (
@@ -397,6 +443,7 @@ class Admission:
                 )
 
             require(allowed(), "FORBIDDEN")
+            verify_inputs(files, plan, binding)
             with files.open(spec.content, spec.size) as file:
 
                 def page(start: int, count: int) -> tuple[Block, ...]:
@@ -406,4 +453,5 @@ class Admission:
                     require(allowed(), "FORBIDDEN")
                     return result
 
-                yield page
+                require(allowed(), "FORBIDDEN")
+                yield Session(plan, proof, binding, page, files.stamps.copy())
