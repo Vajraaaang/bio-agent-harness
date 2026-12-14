@@ -31,6 +31,7 @@ def test_independent_oracle(tmp_path: Path, paired: bool, unchanged: bool) -> No
     report = result.report
     assert report.test == ("paired_t" if paired else "welch_t")
     assert report.scale == "arcsine square root of retained-cell fraction (radians)"
+    assert all(group.fitted_units == (4, 4, 0, 0) for group in report.groups)
     assert report.within_state_expression == "NOT_EVALUATED"
     assert report.family == frozen.family.key and report.family_size == 4
     assert report.numerator == "active" and report.reference == "control"

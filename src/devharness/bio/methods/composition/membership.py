@@ -15,6 +15,7 @@ type Gaps = dict[tuple[str, str], Missing]
 
 
 def roles(protocol: Protocol, table: Table) -> None:
+    distinct(protocol.requirements)
     names = protocol.populations
     roles = (
         protocol.observation,
@@ -73,7 +74,9 @@ def missing(protocol: Protocol, design: DesignInputs) -> Gaps:
     return result
 
 
-def reconcile(protocol: Protocol, table: Table, design: DesignInputs) -> tuple[DonorRow, ...]:
+def reconcile(
+    wire: Builder, protocol: Protocol, table: Table, design: DesignInputs, identity: str
+) -> tuple[tuple[DonorRow, ...], str]:
     roles(protocol, table)
     population = partition(protocol, design)
     gaps = missing(protocol, design)
@@ -118,7 +121,23 @@ def reconcile(protocol: Protocol, table: Table, design: DesignInputs) -> tuple[D
                 ),
             )
         )
-    return tuple(rows)
+    membership = wire.add(
+        "Membership",
+        axis=wire.axis([k for group in design.membership for k in group]),
+        rows=[
+            dict(
+                observation=k,
+                unit=design.units[i],
+                block=design.blocks[i],
+                population=population[k],
+                role="technical",
+                identity=identity,
+            )
+            for i, group in enumerate(design.membership)
+            for k in group
+        ],
+    )
+    return tuple(rows), membership
 
 
 def response(wire: Builder, rows: tuple[DonorRow, ...], protocol: Protocol) -> tuple[str, str]:

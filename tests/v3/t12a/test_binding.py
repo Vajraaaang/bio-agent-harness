@@ -42,6 +42,19 @@ def test_table_bytes_and_t00_contracts(tmp_path: Path) -> None:
     )
     assert records[records[d.aim]["estimand"]]["target_parameter"] == "mean within-donor difference"
     assert records[d.realization]["offsets"] is None
+    assert records[d.aim]["requirements"] == list(host.reference.protocol.requirements)
+    assert (
+        records[records[d.realization]["model_matrix"]]["rows"]
+        == records[d.realization]["ordered_observations"]
+    )
+    membership = next(
+        r.payload
+        for r in frozen.evidence.records
+        if r.name == "Membership" and len(r.payload["rows"]) == 44
+    )
+    cells = {r["observation"]: r["population"] for r in membership["rows"]}
+    assert cells["s0:0"] == "beta" and cells["s0:3"] == "gamma"
+    assert cells["s4:0"] == "alpha"
     expected = pack("<Q", 8)
     for i in (0, 4, 1, 5, 2, 6, 3, 7):
         a, b, c = COUNTS[i]

@@ -188,6 +188,7 @@ def experiment(
     )
     protocol = Protocol(
         aim=uid(413),
+        requirements=(sha256(b"composition fixture").hexdigest(),),
         observation="sample",
         arm="arm",
         unit="mouse_tag",

@@ -29,6 +29,7 @@ class Protocol(Frozen):
     """Explicit column roles, exhaustive annotation and curator-established missingness."""
 
     aim: str
+    requirements: Keys
     observation: str
     arm: str
     unit: str
@@ -105,3 +106,4 @@ class Group(Frozen):
     units: int
     retained_cells: int
     totals: Counts
+    fitted_units: tuple[int, ...]

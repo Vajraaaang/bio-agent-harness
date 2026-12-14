@@ -5,7 +5,7 @@ from fractions import Fraction
 from typing import Literal
 
 from devharness.bio.estimands.design.realization import compare
-from devharness.bio.estimands.evidence import AuditTrail, Builder, Evidence
+from devharness.bio.estimands.evidence import AuditTrail, Evidence
 from devharness.bio.estimands.family import Adjusted, Probability, adjust
 from devharness.bio.measurement_v3.model import Frozen, Keys
 from devharness.custody.v3.codec import Codec
@@ -45,11 +45,12 @@ class Result:
     evidence: Evidence
 
 
-def summary(rows: tuple[DonorRow, ...], group: Indices) -> Group:
+def summary(rows: tuple[DonorRow, ...], group: Indices, fits: tuple[Estimate, ...]) -> Group:
     columns = zip(*(rows[i].counts for i in group), strict=True)
     return Group(
         arm=rows[group[0]].arm,
         units=len(group),
+        fitted_units=tuple(len(group) if f.status == "estimated" else 0 for f in fits),
         retained_cells=sum(rows[i].denominator for i in group),
         totals=tuple(
             None if None in col else sum(v for v in col if v is not None) for col in columns
@@ -74,7 +75,8 @@ def denominators(prepared: Prepared, groups: tuple[Indices, Indices], column: in
     return prepared.wire.add("Denominators", groups=counts)
 
 
-def diagnostics(wire: Builder, prepared: Prepared, fit: Estimate) -> str:
+def diagnostics(prepared: Prepared, fit: Estimate) -> str:
+    wire = prepared.wire
     p = prepared.reference.protocol
     reason = None
     if fit.reason:
@@ -123,7 +125,7 @@ def feature(
         q_bh=None if adjusted.bh is None else float(adjusted.bh),
         adjusted_p_holm=None if adjusted.holm is None else float(adjusted.holm),
         convergence_status="singular" if fit.reason == "SINGULAR" else status,
-        diagnostics_digest=diagnostics(prepared.wire, prepared, fit),
+        diagnostics_digest=diagnostics(prepared, fit),
     )
 
 
@@ -167,7 +169,10 @@ def fit_composition(codec: Codec, host: Host, raw: bytes, retained: str, actual:
             reference=prepared.arms[0],
             scale=SCALE,
             test="paired_t" if p.paired else "welch_t",
-            groups=(summary(prepared.rows, groups[0]), summary(prepared.rows, groups[1])),
+            groups=(
+                summary(prepared.rows, groups[0], fits),
+                summary(prepared.rows, groups[1], fits),
+            ),
             rows=prepared.rows,
             results=keys,
             statistics=tuple(f.statistic for f in fits),

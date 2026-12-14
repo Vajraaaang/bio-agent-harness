@@ -9,7 +9,6 @@ from devharness.bio.estimands.design.realization import Candidate
 from devharness.bio.estimands.design.records import method, rule
 from devharness.bio.estimands.evidence import AuditTrail, Builder, DesignRefusal
 from devharness.bio.estimands.family import Comparison, freeze_family
-from devharness.bio.measurement_v3.model import Plan
 from devharness.custody.v3.codec import Codec, Record, digest_key, require
 
 from .membership import reconcile, response
@@ -66,13 +65,12 @@ def controls(
     )
     require(
         p.unit == q.unit_field
+        and p.arm == q.exposure
         and p.paired == (req.formula.kind == "paired")
         and p.aim != profile.scope.aim,
         "DESIGN_MISMATCH",
     )
     require(snapshot.digest() == req.source == base.inputs.source, "INPUT_MISMATCH")
-    plan = Plan.read(snapshot.admission.manifest)
-    require(plan.digest() == base.inputs.measurement, "INPUT_MISMATCH")
     registered = wire.codec.decode(ref.method)
     require(
         registered.name == "MethodIdentity"
@@ -143,7 +141,7 @@ def objective(
         question="How do transformed retained-cell proportions differ by arm?",
         estimand=estimand,
         claim_type="exploratory_estimate",
-        requirements=list(profile.scope.requirements),
+        requirements=list(p.requirements),
         parent_aims=[],
         supersedes=None,
     )
@@ -157,6 +155,22 @@ def objective(
     )
 
 
+def retain_layout(wire: Builder, base: Candidate) -> None:
+    """Carry just the T07 records and binary objects referenced by the new design."""
+    records = {r.digest: r for r in base.evidence.records}
+    objects = {sha256(b).hexdigest(): b for b in base.evidence.objects}
+    pending = list(wire.records.values())
+    while pending:
+        for link in wire.codec.links(pending.pop()):
+            if link.raw_kind and link.key in objects:
+                wire.raw(objects[link.key])
+            if link.targets and link.key not in wire.records and link.key in records:
+                record = records[link.key]
+                require(record.name in link.targets, "WRONG_DOMAIN")
+                wire.add(record.name, **record.payload)
+                pending.append(record)
+
+
 def specialize(
     wire: Builder,
     base: Candidate,
@@ -164,6 +178,7 @@ def specialize(
     registered: Record,
     protocol: Protocol,
     obj: str,
+    membership: str,
 ) -> tuple[str, str, str]:
     """Retain the original T07 coefficient basis and verified membership, never the DE model."""
     records = {r.digest: r for r in base.evidence.records}
@@ -174,7 +189,16 @@ def specialize(
         **(
             original
             | dict(
-                aggregation_rule=rule(wire, profile, "partition", protocol.digest()),
+                aggregation_rule=rule(
+                    wire,
+                    profile,
+                    "partition",
+                    [
+                        protocol.annotation.column,
+                        protocol.denominator,
+                        [c.model_dump(mode="json") for c in protocol.categories],
+                    ],
+                ),
                 inclusion_rule=rule(wire, profile, "retain", "all donor rows"),
                 offset_rule=rule(wire, profile, "offsets", "none"),
                 normalization_rule=rule(wire, profile, "transform", SCALE),
@@ -197,6 +221,8 @@ def specialize(
                 normalization_parameters=wire.parameters(
                     {
                         "counts": obj,
+                        "membership": membership,
+                        "missingness": [g.model_dump(mode="json") for g in protocol.gaps],
                         "denominator": protocol.denominator,
                         "scale": SCALE,
                     }
@@ -204,6 +230,7 @@ def specialize(
             )
         ),
     )
+    retain_layout(wire, base)
     return template, realization, original["contrast_rule"]
 
 
@@ -219,10 +246,12 @@ def build(
     p = Protocol.read(ref.protocol.encode())
     profile, registered = controls(wire, ref, req, snapshot, base)
     with audit.checking("explicit columns, donor membership, annotation and retained totals"):
-        rows = reconcile(p, sub.table, base.inputs)
+        rows, membership = reconcile(wire, p, sub.table, base.inputs, profile.identity_evidence)
         require(sub.table.digest() == digest_key(ref.table), "INPUT_MISMATCH")
     content, obj = response(wire, rows, p)
-    template, realization, contrast = specialize(wire, base, profile, registered, p, obj)
+    template, realization, contrast = specialize(
+        wire, base, profile, registered, p, obj, membership
+    )
     aim, panel = objective(wire, profile, req, p, contrast)
     family = freeze_family(wire, p.populations, (panel,))
     options = wire.add(
