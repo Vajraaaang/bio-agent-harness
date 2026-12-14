@@ -249,12 +249,24 @@ def check_study(codec: Codec, host: Host, study: Study, target: str) -> Checked:
     return Checked(request, observed, snapshot, candidate, basis)
 
 
-def disjoint(codec: Codec, mapping: Mapping, checks: tuple[Checked, ...]) -> None:
+def disjoint(
+    codec: Codec,
+    mapping: Mapping,
+    checks: tuple[Checked, ...],
+    *,
+    outcomes: tuple[frozenset[str], ...] | None = None,
+) -> None:
+    """Union each study's observed outcomes with its inputs before comparing studies."""
     # Check local admission identities together, then reconcile the cross-study aliases.
     cohorts = tuple(c.snapshot.admission.cohort for c in checks)
     Registry(codec, cohorts)
     seen: set[str] = set()
-    for study, checked, cohort in zip(mapping.studies, checks, cohorts, strict=True):
+    if outcomes is None:
+        outcomes = (frozenset(),) * len(checks)
+    require(len(outcomes) == len(checks), "INPUT_MISMATCH")
+    for study, checked, cohort, results in zip(
+        mapping.studies, checks, cohorts, outcomes, strict=True
+    ):
         distinct([a.unit for a in study.aliases], "UNIT_UNVERIFIED")
         require(set(a.unit for a in study.aliases) == set(cohort.units), "UNIT_UNVERIFIED")
         distinct([x for a in study.aliases for x in (a.donor, a.related)], "UNIT_OVERLAP")
@@ -288,6 +300,7 @@ def disjoint(codec: Codec, mapping: Mapping, checks: tuple[Checked, ...]) -> Non
         closure.update(node.matrix.content for node in plan.nodes)
         closure.update(node.source for node in plan.nodes if node.source)
         closure.update(map(digest_key, study.influence))
+        closure.update(results)
         require(seen.isdisjoint(closure), "UNIT_OVERLAP")
         seen.update(closure)
 

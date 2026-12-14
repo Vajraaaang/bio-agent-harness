@@ -11,7 +11,7 @@ from devharness.bio.measurement_v3.model import Frozen
 from devharness.bio.replication.correspondence import Component, Components, Status
 from devharness.custody.v3.codec import Codec, canonical, digest_key, require
 
-from .alignment import Checked, Prepared
+from .alignment import Checked, Prepared, disjoint
 from .pool import Direction, tail
 
 
@@ -143,6 +143,21 @@ def components(codec: Codec, prepared: Prepared, batch: Batch) -> tuple[Componen
         "INPUT_MISMATCH",
     )
     distinct([digest_key(t.publication) for t in batch.tables], "DUPLICATE_ID")
+    # Preflight cannot yet know these references. Include diagnostics from every
+    # attempted row, even where no estimate survived. Shared method, environment
+    # and design definitions are not study outcomes.
+    outcomes = tuple(
+        frozenset(
+            (
+                t.publication,
+                t.digest(),
+                *(digest_key(r.diagnostics) for r in t.rows),
+                *(r.digest() for r in t.rows),
+            )
+        )
+        for t in batch.tables
+    )
+    disjoint(codec, prepared.mapping, prepared.checked, outcomes=outcomes)
     tables = []
     seen: set[str] = set()
     for checked, table in zip(prepared.checked, batch.tables, strict=True):

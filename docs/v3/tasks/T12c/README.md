@@ -216,3 +216,18 @@ evidence concerns SCI-01–03, SCI-06–11, STAT-01–10 and CUST-01, CUST-06,
 CUST-08–10 at this layer only. The host doubles provide opaque external
 references. They cannot discharge operational custody, deployment,
 migration, adaptive inference, scientific or clinical gates.
+
+## Outcome dependency review
+
+The first candidate checked study inputs during preparation and duplicate
+publication IDs at synthesis, but missed a study that explicitly depended
+on another study's later publication. Before numerical pooling, reconcile
+each study's actual publication, table, rows and all outcome-bearing
+diagnostic identities with its curated input and influence closure.
+Require the resulting sets to be disjoint across the entire roster.
+Missing and failed rows still expose diagnostics. Shared method,
+environment, estimand, contrast and family definitions alone convey no
+outcomes. The trusted host must resolve transitive dependencies behind
+opaque references before supplying the curated closure. See
+`test_dependencies.py` for the original failure, the converse direction,
+crossed result references and the shared non-outcome control.
