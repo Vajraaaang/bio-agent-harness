@@ -46,7 +46,7 @@ def test_too_few(pairs: tuple[tuple[float, float], ...]) -> None:
 
     fit = pool(pairs, "fixed", "none", "positive")
     assert fit.k == len(pairs) and fit.reason == "INSUFFICIENT_STUDIES"
-    assert fit.estimate is fit.method is None
+    assert fit.estimate is None and fit.method is None
 
 
 def test_floor_and_arithmetic_failure() -> None:
