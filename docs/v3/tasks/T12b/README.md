@@ -180,3 +180,11 @@ the physical dataset or admitted matrix dimensions. Missing optional
 declarations remain supported. A conflict returns INPUT_MISMATCH before
 normalization. The original failed controls are retained in the first
 candidate's evidence directory. Independent re-review remains separate.
+
+At `2b28cc1` the same check was missing for the observation and feature
+index datasets. T06 already checked the physical values and lengths.
+The spatial reader now validates the declared string-array layout at
+the actual index named by each group's `_index` attribute, falling back
+to the conventional dataset only when that attribute is absent.
+The identity controls cover both layers, both axes, custom names with
+a decoy column, matching or omitted declarations and each contradiction.

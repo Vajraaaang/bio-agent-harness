@@ -10,7 +10,7 @@ import h5py
 import numpy as np
 
 from devharness.bio.measurement_v3.blocks import LIMIT, backed, blocks, embedded, shared
-from devharness.bio.measurement_v3.model import Matrix, Node
+from devharness.bio.measurement_v3.model import Keys, Matrix, Node
 from devharness.custody.v3.codec import SAFE, require
 
 from .model import Design, FrameKey, Point
@@ -81,6 +81,19 @@ def matrix_layout(item: h5py.Dataset | h5py.Group, shape: tuple[int, int]) -> No
         layout(child, "array", "0.2.0", child.shape)
 
 
+def identity_axis(root: h5py.File, axis: str, keys: Keys) -> h5py.Group:
+    """Validate the layout of the same named dataset whose keys T06 compares."""
+    group = backed(root, axis)
+    require(isinstance(group, h5py.Group) and not shared(group), "KEY_MISMATCH")
+    name = group.attrs.get("_index", "_index")
+    require(isinstance(name, str), "KEY_MISMATCH")
+    column = backed(group, name, text=True)
+    require(isinstance(column, h5py.Dataset) and not shared(column), "KEY_MISMATCH")
+    layout(column, "string-array", "0.2.0", (len(keys),))
+    embedded(root, axis, keys)
+    return group
+
+
 def labels(group: h5py.Group, name: str, size: int) -> tuple[str, ...]:
     column = backed(group, name, text=True)
     require(
@@ -130,18 +143,10 @@ def coordinates(file: BinaryIO, spec: Matrix, design: Design) -> tuple[Position,
     verify_object(file, spec)
     size = len(spec.observations)
     with h5py.File(file, "r", rdcc_nbytes=1 << 20) as root:
-        obs = backed(root, "obs")
+        obs = identity_axis(root, "obs", spec.observations)
+        identity_axis(root, "var", spec.features)
         obsm = backed(root, "obsm")
-        require(
-            isinstance(obs, h5py.Group)
-            and isinstance(obsm, h5py.Group)
-            and "var" in root
-            and not shared(obs)
-            and not shared(obsm),
-            "KEY_MISMATCH",
-        )
-        embedded(root, "obs", spec.observations)
-        embedded(root, "var", spec.features)
+        require(isinstance(obsm, h5py.Group) and not shared(obsm), "KEY_MISMATCH")
         xy = backed(obsm, "spatial")
         require(
             isinstance(xy, h5py.Dataset)
