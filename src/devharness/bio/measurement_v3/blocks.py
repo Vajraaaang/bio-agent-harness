@@ -10,8 +10,9 @@ import h5py
 import numpy as np
 import pyarrow.parquet as pq
 
-from devharness.custody.v3.codec import parse, require
+from devharness.custody.v3.codec import Refusal, parse, require
 
+from .errors import decoding
 from .logical import SCALES, ZARR_TYPES, Declarations, label, numeric
 from .model import Matrix
 
@@ -201,7 +202,7 @@ def hdf(
             "shape" in item.attrs
             and item.attrs.get_id("shape").get_type().get_class() == h5py.h5t.INTEGER
         )
-        require(tuple(item.attrs["shape"]) == shape)
+        require(item.attrs.get_id("shape").shape == (2,) and tuple(item.attrs["shape"]) == shape)
         taint |= declarations.metadata(item.attrs, enc)
         col = enc == "csc_matrix"
         arrays = [backed(item, k) for k in ("data", "indices", "indptr")]
@@ -221,6 +222,13 @@ def hdf(
         )
 
 
+def member(z: ZipFile, name: str) -> bytes:
+    try:
+        return z.read(name)
+    except KeyError as exc:
+        raise Refusal("INPUT_MISMATCH") from exc
+
+
 class Vector:
     """Zarr v2 uncompressed, fully populated 1-D chunks. No codec dispatch."""
 
@@ -229,9 +237,15 @@ class Vector:
     def __init__(self, z: ZipFile, path: str):
         self.z = z
         self.path = path + "/"
-        meta = parse(z.read(self.path + ".zarray"))
+        meta = parse(member(z, self.path + ".zarray"))
         require(
-            meta["zarr_format"] == 2
+            isinstance(meta, dict)
+            and meta.get("zarr_format") == 2
+            and {"compressor", "filters", "order", "shape", "chunks", "dtype"} <= meta.keys()
+            and isinstance(meta["shape"], list)
+            and len(meta["shape"]) == 1
+            and isinstance(meta["chunks"], list)
+            and len(meta["chunks"]) == 1
             and meta["compressor"] is None
             and meta["filters"] is None
             and meta["order"] == "C"
@@ -252,7 +266,7 @@ class Vector:
         result = np.empty(hi - lo, dtype=self.dtype)
         while lo < hi:
             number, offset = divmod(lo, self.chunk)
-            data = self.z.read(self.path + str(number))
+            data = member(self.z, self.path + str(number))
             require(len(data) == self.chunk * self.dtype.itemsize, "INPUT_MISMATCH")
             count = min(hi - lo, self.chunk - offset)
             result[lo - key.start : lo - key.start + count] = np.frombuffer(
@@ -270,7 +284,11 @@ def zarr_taint(
     consolidated: dict[str, Any] = {}
     if ".zmetadata" in names:
         index = parse(z.read(".zmetadata"))
-        require(index["zarr_consolidated_format"] == 1 and isinstance(index["metadata"], dict))
+        require(
+            isinstance(index, dict)
+            and index.get("zarr_consolidated_format") == 1
+            and isinstance(index.get("metadata"), dict)
+        )
         consolidated = index["metadata"]
         require(not any(k.startswith(("obs/", "var/")) for k in consolidated), "UNKNOWN_VERSION")
     taint = path == "X/" and any(
@@ -299,6 +317,7 @@ def zarr_scope(
         direct = parse(z.read(key)) if key in names else None
         if key in names:
             require(isinstance(direct, dict))
+            assert isinstance(direct, dict)
             if suffix == ".zarray":
                 require(isinstance(direct.get("dtype"), str) and direct["dtype"] in ZARR_TYPES)
                 dtype = np.dtype(direct["dtype"])
@@ -311,7 +330,9 @@ def zarr_scope(
                 require(direct == other)
             if "shape" in other:
                 require(direct is not None and direct.get("shape") == other["shape"])
-                require(all(type(n) is int for n in other["shape"]))
+                require(
+                    isinstance(other["shape"], list) and all(type(n) is int for n in other["shape"])
+                )
         if suffix != ".zattrs":
             require((suffix == ".zarray") == (encoding == "array"))
     return taint
@@ -331,11 +352,15 @@ def zipped(
         require(
             len(names) == len(z.filelist)
             and len(names) <= 65536
-            and all(i.compress_type == ZIP_STORED and i.file_size <= LIMIT * 8 for i in z.filelist)
+            and all(
+                not i.flag_bits & 1 and i.compress_type == ZIP_STORED and i.file_size <= LIMIT * 8
+                for i in z.filelist
+            )
         )
         path = "X/" if spec.layer == "X" else "layers/" + spec.layer + "/"
-        attrs = parse(z.read(path + ".zattrs"))
-        enc = attrs["encoding-type"]
+        attrs = parse(member(z, path + ".zattrs"))
+        require(isinstance(attrs, dict) and isinstance(attrs.get("shape"), list))
+        enc = attrs.get("encoding-type")
         require(enc in ("csr_matrix", "csc_matrix") and tuple(attrs["shape"]) == shape)
         require(all(type(n) is int for n in attrs["shape"]))
         taint = zarr_taint(z, names, path, enc, declarations)
@@ -436,9 +461,10 @@ def blocks(
     )
     file.seek(0)
     if spec.format == "h5ad":
-        yield from hdf(file, spec, shape, declarations, start, end)
+        source = hdf(file, spec, shape, declarations, start, end)
     elif spec.format == "zarr2-zip":
-        yield from zipped(file, spec, shape, declarations, start, end)
+        source = zipped(file, spec, shape, declarations, start, end)
     else:
         require(spec.layer == "X", "INPUT_MISMATCH")
-        yield from table(file, spec, shape, declarations, start, window(shape[0], start, end))
+        source = table(file, spec, shape, declarations, start, window(shape[0], start, end))
+    yield from decoding(spec.format, source)

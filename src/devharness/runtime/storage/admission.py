@@ -6,9 +6,9 @@ from dataclasses import asdict, dataclass
 from hashlib import sha256
 from io import BytesIO
 from typing import Literal, Protocol
-from zipfile import BadZipFile
 
 from devharness.bio.measurement_v3.blocks import Block, blocks
+from devharness.bio.measurement_v3.errors import operational
 from devharness.bio.measurement_v3.model import Alignment, Frozen, Matrix, Node, Plan, align
 from devharness.bio.measurement_v3.verify import Audit, identity, reconstruct, scan, topology
 from devharness.custody.v3.authority.identity import Cohort, Registry
@@ -24,6 +24,7 @@ from devharness.custody.v3.codec import (
 from devharness.custody.v3.store import Store
 from devharness.runtime.authority.policy import Port
 
+from .incidents import INCIDENTS, Incident, monitor
 from .snapshot import Snapshots
 
 RETAIN = "9999-12-31T23:59:59.999999Z"
@@ -209,18 +210,9 @@ def inspect_plan(policy: Port, files: Snapshots, plan: Plan, binding: Binding | 
         signed = authorize(policy, plan, binding, audits)
         reconstruct(plan, read)
     except Refusal as exc:
+        if operational(exc):
+            raise RuntimeError("incomplete measurement inspection") from exc
         reason = str(exc)
-    except (
-        OSError,
-        ValueError,
-        KeyError,
-        TypeError,
-        IndexError,
-        OverflowError,
-        BadZipFile,
-        RuntimeError,
-    ):
-        reason = "INPUT_MISMATCH"
     return Proof(
         manifest=plan.digest(),
         authority=fingerprint(binding),
@@ -305,34 +297,48 @@ class Admission:
         actor = self.policy.principal.actor
         key = plan.digest()
         require(self.policy.authorize(actor, "snapshot", key), "FORBIDDEN")
-        binding = self.curator.resolve(key)
-        with store.objects.pin():
-            files = Snapshots(store.objects)
-            store.stage(BytesIO(raw), key, len(raw), retain_until=until)
-            proof = inspect_plan(self.policy, files, plan, binding)
-            payload = proof.encode()
-            retain(store, files, binding, raw, proof)
-            receipt = Receipt(
-                manifest=key,
-                manifest_length=len(raw),
-                proof=proof.digest(),
-                length=len(payload),
-                refusal=proof.refusal,
-            )
-            revision, _ = store.domain_read(STREAM)
-
-            def current() -> bool:
-                return files.check() and (
-                    proof.refusal is not None
-                    or (
-                        binding is not None
-                        and live(self.policy, plan, binding, self.curator)
-                        and self.policy.authorize(actor, "snapshot", key)
-                    )
+        with monitor(store, actor, key) as attempt:
+            binding = self.curator.resolve(key)
+            attempt.phase = "stage"
+            with store.objects.pin():
+                files = Snapshots(store.objects)
+                store.stage(BytesIO(raw), key, len(raw), retain_until=until)
+                attempt.phase = "inspect"
+                proof = inspect_plan(self.policy, files, plan, binding)
+                payload = proof.encode()
+                attempt.phase = "retain"
+                retain(store, files, binding, raw, proof)
+                receipt = Receipt(
+                    manifest=key,
+                    manifest_length=len(raw),
+                    proof=proof.digest(),
+                    length=len(payload),
+                    refusal=proof.refusal,
                 )
+                revision, _ = store.domain_read(STREAM)
 
-            store.domain_compare_exchange(actor, STREAM, revision, receipt.encode(), guard=current)
-            return proof
+                def current() -> bool:
+                    return files.check() and (
+                        proof.refusal is not None
+                        or (
+                            binding is not None
+                            and live(self.policy, plan, binding, self.curator)
+                            and self.policy.authorize(actor, "snapshot", key)
+                        )
+                    )
+
+                attempt.phase = "commit"
+                attempt.revision = revision + 1
+                attempt.receipt = receipt.digest()
+                store.domain_compare_exchange(
+                    actor, STREAM, revision, receipt.encode(), guard=current
+                )
+                return proof
+
+    def incidents(self, after: int = 0) -> Iterator[tuple[int, Incident]]:
+        for revision, actor, raw in self.store.domain_history(INCIDENTS, after):
+            require(actor == self.policy.principal.actor, "FORBIDDEN")
+            yield revision, Incident.read(raw)
 
     def history(self, after: int = 0) -> Iterator[tuple[int, Receipt]]:
         for revision, actor, raw in self.store.domain_history(STREAM, after):
