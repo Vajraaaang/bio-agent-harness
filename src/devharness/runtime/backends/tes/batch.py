@@ -69,7 +69,7 @@ class Batch:
         require(
             self.port.decision is self.policy
             and self.service.port is self.port
-            and self.port.authorize(self.actor, "domain", self.binding),
+            and self.port.authorize(self.actor, "domain", self.policy.subject("reconcile")),
             "FORBIDDEN",
         )
         return True

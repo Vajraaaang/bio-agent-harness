@@ -10,6 +10,7 @@ from devharness.custody.v3.store import Store
 from devharness.runtime.backends.tes import Batch, MockProvider, Permit, TransferPolicy
 from devharness.runtime.eligibility.service import Coordinator
 from devharness.runtime.recovery.restart import recover
+from devharness.runtime.resources.budget import Host
 from devharness.runtime.scheduling.model import Job, Ticket
 from devharness.runtime.scheduling.service import Scheduler
 
@@ -121,6 +122,7 @@ class Rig(Lab):
         provider: MockProvider,
         *,
         scenario: type[Single] = Single,
+        host: Host | None = None,
         retained: Prefix | None = None,
         now: str = STAMP,
         takeover: bool = False,
@@ -136,6 +138,7 @@ class Rig(Lab):
             lambda a, v, k: k not in self.denied and self.policy.authorize(a, v, k),
             self.spec,
             self.permit,
+            host or Host(),
         )
         self.port = replace(self.port, decision=self.authority)
         self.store = Store.open(
