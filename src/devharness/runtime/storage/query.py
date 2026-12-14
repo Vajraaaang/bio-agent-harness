@@ -233,11 +233,12 @@ class View:
             self._cursors.resume(token)
         return page
 
-    def export(self) -> Iterator[Row]:
+    def export(self) -> Iterator[Page]:
+        """Each yield transfers one freshly checked page. Never suspend within a page."""
         token = None
         while True:
             result = self.page(token)
-            yield from result.rows
+            yield result
             token = result.cursor
             if not token:
                 return

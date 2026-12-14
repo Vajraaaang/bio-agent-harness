@@ -76,7 +76,7 @@ def test_restart(tmp_path: Path) -> None:
         assert view.metrics.restored == 2 and view.metrics.processed == 2
         start = view.metrics.source_bytes
         expected = [(9, 1), (7, 5), (5, 6), (3, 4), (3, 0), (2, 2), (1, 3)]
-        assert list(view.export()) == expected
+        assert [row for page in view.export() for row in page.rows] == expected
         assert view.metrics.source_bytes == start and view.metrics.page_bytes == 24 * 10
         content = view.manifest.content
         first = view.page()
@@ -170,3 +170,21 @@ def test_empty_and_limits(tmp_path: Path) -> None:
     for fields in (("x", "x"), ("z",)):
         with pytest.raises(Refusal), q.open(scope, src, Query(fields=fields)):
             pytest.fail("accepted invalid projection")
+
+
+@pytest.mark.parametrize("stop", ["revoke", "close"])
+def test_suspended_export(tmp_path: Path, stop: str) -> None:
+    q, scope, src = table(tmp_path)
+    with q.open(scope, src, Query(fields=("x", "y"), limit=4)) as view:
+        it = view.export()
+        first = next(it)
+        if stop == "revoke":
+            c = q.coordinator
+            c.execute(ACTOR, uid(775), c.revision, Barrier(correction="5" * 64, reason="6" * 64))
+            with pytest.raises(Refusal, match="SCOPE_FENCED"):
+                next(it)
+    if stop == "close":
+        with pytest.raises(Refusal, match="STALE_REVISION"):
+            next(it)
+    assert first.rows == ((1, 3), (2, 2), (3, 0), (3, 4))
+    assert view.metrics.page_bytes == 4 * 24
