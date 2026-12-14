@@ -170,9 +170,9 @@ def authorize(policy: Port, plan: Plan, binding: Binding, audits: list[Audit]) -
     return signed
 
 
-def inspect_matrix(files: Snapshots, matrix: Matrix) -> Audit:
+def inspect_matrix(files: Snapshots, matrix: Matrix, *, lengths: bool = False) -> Audit:
     with files.open(matrix.content, matrix.size) as file:
-        return scan(file, matrix)
+        return scan(file, matrix, lengths=lengths)
 
 
 def inspect_plan(policy: Port, files: Snapshots, plan: Plan, binding: Binding | None) -> Proof:
@@ -194,7 +194,7 @@ def inspect_plan(policy: Port, files: Snapshots, plan: Plan, binding: Binding | 
             maps.append(align(node))
             audits.append(inspect_matrix(files, node.matrix))
             if node.lengths:
-                lengths = inspect_matrix(files, node.lengths)
+                lengths = inspect_matrix(files, node.lengths, lengths=True)
                 require(
                     lengths.finite
                     and lengths.positive

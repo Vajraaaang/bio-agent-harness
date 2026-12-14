@@ -10,6 +10,7 @@ from devharness.custody.v3.authority.identity import Cohort
 from devharness.custody.v3.codec import require
 
 from .blocks import LIMIT, Block, blocks
+from .logical import numeric
 from .model import Frozen, Matrix, Node, Observation, Plan, unique
 
 
@@ -30,17 +31,18 @@ class Audit(Frozen):
         return self.integer and self.nonnegative and self.finite and not self.overflow
 
 
-def scan(file: BinaryIO, spec: Matrix) -> Audit:
+def scan(file: BinaryIO, spec: Matrix, *, lengths: bool = False) -> Audit:
     integer = nonnegative = finite = exact = positive = True
     overflow = col = transformed = aliased = False
     offset = 0
-    for block in blocks(file, spec):
+    for block in blocks(file, spec, lengths=lengths):
         require(block.start == offset)
         offset = block.stop
         col = block.transposed
         transformed |= block.transformed
         aliased |= block.aliased
         values = block.values
+        numeric(values.dtype)
         finite &= bool(np.isfinite(values).all())
         nonnegative &= bool((values >= 0).all())
         positive &= bool((values > 0).all()) and (
@@ -152,6 +154,7 @@ class Reader(Protocol):
 
 def row_values(node: Node, index: int, read: Reader) -> Iterator[tuple[str, int]]:
     block = read(node, index)
+    block.require_counts()
     require(not block.transposed, "UNKNOWN_VERSION")
     keys = node.matrix.features
     if block.indices is None:

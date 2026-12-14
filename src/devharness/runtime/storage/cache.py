@@ -54,6 +54,7 @@ def reduce_blocks(read: Callable[[int, int], tuple[Block, ...]], plan: Plan, pro
     major = len(spec.features) if proof.audits[-1].transposed else len(spec.observations)
     for start in range(0, major, 100):
         for block in read(start, min(100, major - start)):
+            block.require_counts()
             if block.indices is None:
                 for row in block.values:
                     for i, value in enumerate(row):
