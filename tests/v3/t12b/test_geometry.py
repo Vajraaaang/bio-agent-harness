@@ -168,3 +168,29 @@ def test_a14d_refuses_ambiguous_geometry(tmp_path: Path, trap: str) -> None:
         "radius": "INVALID_PROCEDURE",
     }
     assert str(error.value) == expected.get(trap, "DESIGN_MISMATCH")
+
+
+def test_a14d_unusable_frame_preserves_exclusions(tmp_path: Path) -> None:
+    live = experiment(tmp_path, points=((8, 7), (9, 2), (0, 1), (20, 7)))
+    result = analyze(CODEC, live, live.key).report
+    assert result.included_donors == () and result.donors == (frame(0).donor,)
+    (group,) = result.frames
+    assert not group.components and not group.edges and group.included == 0
+    assert [s.excluded for s in group.spots] == [
+        ("outside_mask",),
+        ("outside_mask",),
+        ("boundary",),
+        ("outside_mask",),
+    ]
+
+
+def test_a14d_conflicting_donor_labels(tmp_path: Path) -> None:
+    def swap(root: h5py.File) -> None:
+        # Both substituted frames actually exist. Admission still fixes specimen and unit.
+        for field in ("donor", "specimen"):
+            col = root["obs/" + field]
+            col[0], col[16] = col[16], col[0]
+
+    live = experiment(tmp_path, sections=5, mutate=swap)
+    with pytest.raises(Refusal, match="UNIT_UNVERIFIED"):
+        analyze(CODEC, live, live.key)

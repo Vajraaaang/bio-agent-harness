@@ -58,10 +58,14 @@ def declared_x(root: h5py.File, target: int) -> None:
     allowed = {"encoding-type", "encoding-version", "shape"}
     attrs = x.attrs
     size = attrs.get("target_sum")
+    scale = attrs.get("scale")
+    transform = attrs.get("transformation")
     require(
         set(attrs) <= allowed | {"scale", "transformation", "target_sum"}
-        and attrs.get("scale") == "log_normalized"
-        and attrs.get("transformation") == "log1p"
+        and isinstance(scale, str)
+        and scale == "log_normalized"
+        and isinstance(transform, str)
+        and transform == "log1p"
         and isinstance(size, (int, np.integer))
         and not isinstance(size, bool)
         and int(size) == target
@@ -75,6 +79,16 @@ def declared_x(root: h5py.File, target: int) -> None:
             "UNSUPPORTED_SCALE",
         )
     if isinstance(x, h5py.Group):
+        shape = attrs.get("shape")
+        encoding = attrs.get("encoding-type")
+        require(
+            isinstance(encoding, str)
+            and encoding == "csr_matrix"
+            and isinstance(shape, np.ndarray)
+            and shape.dtype.kind in "iu"
+            and shape.shape == (2,),
+            "INPUT_MISMATCH",
+        )
         for name in ("data", "indices", "indptr"):
             item = backed(x, name)
             require(not shared(item) and set(item.attrs) <= allowed, "UNSUPPORTED_SCALE")
@@ -102,7 +116,7 @@ def coordinates(file: BinaryIO, spec: Matrix, design: Design) -> tuple[Position,
             and not shared(xy)
             and xy.shape == (size, 2)
             and xy.dtype.kind in "iu"
-            and not len(xy.attrs.keys() - {"encoding-type", "encoding-version"}),
+            and set(xy.attrs) <= {"encoding-type", "encoding-version"},
             "DESIGN_MISMATCH",
         )
         donor, specimen, section, frame, unit = (

@@ -176,3 +176,30 @@ def test_a14e_constant_feature_is_missing(tmp_path: Path) -> None:
     component = analyze(CODEC, live, live.key).report.frames[0].components[0]
     assert component.depth.status == "estimated"
     assert all(p.reason == "constant" and p.moran_i is None for p in component.patterns)
+
+
+def test_a14e_malformed_sparse_shape(tmp_path: Path) -> None:
+    def malformed(root: h5py.File) -> None:
+        root["X"].attrs["shape"] = 8
+
+    live = experiment(tmp_path, layer="X", sparse=True, mutate=malformed)
+    with pytest.raises(Refusal, match="INPUT_MISMATCH"):
+        analyze(CODEC, live, live.key)
+
+
+def test_a14e_reject_array_as_scale(tmp_path: Path) -> None:
+    def malformed(root: h5py.File) -> None:
+        root["X"].attrs["scale"] = ["log_normalized"]
+
+    live = experiment(tmp_path, layer="X", mutate=malformed)
+    with pytest.raises(Refusal, match="UNSUPPORTED_SCALE"):
+        analyze(CODEC, live, live.key)
+
+
+def test_a14e_constant_under_input_tolerance(tmp_path: Path) -> None:
+    def jitter(root: h5py.File) -> None:
+        root["X"][0, 0] *= 1 + 1e-13
+
+    live = experiment(tmp_path, layer="X", counts=((1, 1), (2, 2), (3, 3), (4, 4)), mutate=jitter)
+    pattern = analyze(CODEC, live, live.key).report.frames[0].components[0].patterns[1]
+    assert pattern.reason == "unresolved" and pattern.moran_i is None
