@@ -1,5 +1,6 @@
 """Host-only fixture admission on the T01 domain writer. No publication or use grant."""
 
+import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -185,6 +186,7 @@ def inspect_matrix(files: Snapshots, matrix: Matrix, *, lengths: bool = False) -
 
 
 def inspect_plan(policy: Port, files: Snapshots, plan: Plan, binding: Binding | None) -> Proof:
+    ambient = sys.exception()
     audits: list[Audit] = []
     maps: list[Alignment] = []
     signed: tuple[str, ...] = ()
@@ -218,7 +220,7 @@ def inspect_plan(policy: Port, files: Snapshots, plan: Plan, binding: Binding | 
         signed = authorize(policy, plan, binding, audits)
         reconstruct(plan, read)
     except Refusal as exc:
-        if operational(exc):
+        if operational(exc, ambient):
             raise RuntimeError("incomplete measurement inspection") from exc
         reason = str(exc)
     return Proof(

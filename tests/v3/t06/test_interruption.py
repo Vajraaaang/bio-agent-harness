@@ -234,3 +234,63 @@ def test_journal_outage_preserves_failure(tmp_path: Path) -> None:
     api = reopen(h)
     assert not list(api.history()) and not list(api.incidents())
     assert api.admit(plan.encode(), END).refusal is None
+
+
+@pytest.mark.parametrize("previous", [InterruptedError, TimeoutError, RuntimeError])
+@pytest.mark.parametrize("fmt", ["rounded", "h5ad", "zarr2-zip", "parquet"])
+def test_retry_inside_handler(tmp_path: Path, previous: type[Exception], fmt: str) -> None:
+    h = Host(tmp_path)
+    if fmt == "rounded":
+        node = h.root("one", (0, 1), ("x",)).model_copy(update=dict(scale="rounded"))
+    else:
+        data = b"bad"
+        spec = matrix(data, ("x",)).model_copy(update=dict(format=fmt))
+        node = h.signed_matrix("one", data, spec)
+    raw = h.approve(node).encode()
+    try:
+        with patch("devharness.runtime.storage.admission.inspect_matrix", side_effect=previous):
+            h.api.admit(raw, END)
+    except previous:
+        proof = h.api.admit(raw, END)
+    else:
+        pytest.fail("first failure swallowed")
+    assert proof.refusal == ("COUNT_ANCESTRY" if fmt == "rounded" else "INPUT_MISMATCH")
+    api = reopen(h)
+    assert len(list(api.incidents())) == len(list(api.history())) == 1
+    assert api.historical(1)[1] == proof
+
+
+@pytest.mark.parametrize("stop", [asyncio.CancelledError, KeyboardInterrupt])
+def test_journal_cancelled(tmp_path: Path, stop: type[BaseException]) -> None:
+    h = Host(tmp_path)
+    plan = h.approve(h.root("root", (0, 1), ("x",)))
+    original = TimeoutError("decoder")
+    with (
+        patch("devharness.runtime.storage.admission.inspect_matrix", side_effect=original),
+        patch.object(h.store, "domain_compare_exchange", side_effect=stop),
+        pytest.raises(stop) as failure,
+    ):
+        h.api.admit(plan.encode(), END)
+    assert failure.value.__context__ is original
+    (note,) = failure.value.__notes__
+    assert "unconfirmed" in note and plan.digest() in note and "timeout" in note
+    api = reopen(h)
+    assert not list(api.history()) and not list(api.incidents())
+    assert api.admit(plan.encode(), END).refusal is None
+
+
+def test_explicit_failure_chain_inside_handler(tmp_path: Path) -> None:
+    h = Host(tmp_path)
+    raw = h.approve(h.root("x", (0, 1), ("x",))).encode()
+    try:
+        raise InterruptedError
+    except InterruptedError as previous:
+        # Explicit causes still count even when they name the ambient exception.
+        error = wrapped(Refusal("INPUT_MISMATCH"), previous)
+        with (
+            patch("devharness.runtime.storage.admission.inspect_matrix", side_effect=error),
+            pytest.raises(RuntimeError, match="incomplete measurement"),
+        ):
+            h.api.admit(raw, END)
+    assert next(h.api.incidents())[1].failure == "interrupted"
+    assert not list(h.api.history())

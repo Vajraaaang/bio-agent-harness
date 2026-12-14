@@ -2,6 +2,7 @@
 
 import asyncio
 import binascii
+import sys
 from collections.abc import Iterator
 from concurrent.futures import CancelledError
 from typing import Literal
@@ -14,8 +15,8 @@ from devharness.custody.v3.codec import Refusal
 type Failure = Literal["interrupted", "cancelled", "timeout", "io_error", "failed"]
 
 
-def causes(error: BaseException) -> Iterator[BaseException]:
-    """Include implicit and suppressed context and concurrent reader failures."""
+def causes(error: BaseException, ambient: BaseException | None) -> Iterator[BaseException]:
+    """Follow explicit causes and group members, and only this operation's implicit context."""
     pending = [error]
     seen: set[int] = set()
     while pending:
@@ -26,14 +27,16 @@ def causes(error: BaseException) -> Iterator[BaseException]:
         yield current
         if isinstance(current, BaseExceptionGroup):
             pending.extend(current.exceptions)
-        for other in (current.__cause__, current.__context__):
-            if other is not None:
-                pending.append(other)
+        if current.__cause__ is not None:
+            pending.append(current.__cause__)
+        # A retry inside an except block inherits the caller's active exception.
+        if current.__context__ is not None and current.__context__ is not ambient:
+            pending.append(current.__context__)
 
 
-def operational(error: BaseException) -> Failure | None:
+def operational(error: BaseException, ambient: BaseException | None) -> Failure | None:
     fallback: Failure | None = None
-    for cause in causes(error):
+    for cause in causes(error, ambient):
         if isinstance(cause, (asyncio.CancelledError, CancelledError, pa.ArrowCancelled)):
             return "cancelled"
         if isinstance(cause, (KeyboardInterrupt, InterruptedError)):
@@ -49,11 +52,12 @@ def operational(error: BaseException) -> Failure | None:
 
 def decoding[T](fmt: str, source: Iterator[T]) -> Iterator[T]:
     """Limit format translation to the decoder, never the store or admission policy."""
+    ambient = sys.exception()
     try:
         yield from source
         return
     except (BadZipFile, pa.ArrowInvalid, binascii.Error, UnicodeError) as exc:
-        if operational(exc):
+        if operational(exc, ambient):
             raise
         raise Refusal("INPUT_MISMATCH") from exc
     except OSError as exc:
@@ -64,7 +68,7 @@ def decoding[T](fmt: str, source: Iterator[T]) -> Iterator[T]:
             or type(exc) is not OSError
             or exc.errno is not None
             or exc.__cause__ is not None
-            or exc.__context__ is not None
+            or (exc.__context__ is not None and exc.__context__ is not ambient)
             or not any(
                 marker in str(exc)
                 for marker in (

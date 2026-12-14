@@ -1,5 +1,6 @@
 """Host-only operational history. These entries confer no measurement authority."""
 
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -34,11 +35,12 @@ class Progress:
 @contextmanager
 def monitor(store: Store, actor: str, manifest: str) -> Iterator[Progress]:
     """Keep the original exception and a bounded reconciliation key, never parser text."""
+    ambient = sys.exception()
     state = Progress()
     try:
         yield state
     except BaseException as exc:
-        failure = operational(exc)
+        failure = operational(exc, ambient)
         if isinstance(exc, Refusal) and failure is None:
             raise
         incident = Incident(
@@ -51,10 +53,18 @@ def monitor(store: Store, actor: str, manifest: str) -> Iterator[Progress]:
         try:
             revision, _ = store.domain_read(INCIDENTS)
             store.domain_compare_exchange(actor, INCIDENTS, revision, incident.encode())
-        except Exception as journal_error:
-            # The same outage may also prevent journaling. Tell the trusted host explicitly.
-            exc.add_note(
+        except BaseException as journal_error:
+            # Preserve the first failure on a journal outage. A fresh cancellation
+            # takes precedence and must carry the same reconciliation information.
+            note = (
                 f"Incident write unconfirmed ({type(journal_error).__name__}): "
                 + incident.encode().decode()
             )
+            exc.add_note(note)
+            if not isinstance(journal_error, Exception) or operational(journal_error, exc) in (
+                "interrupted",
+                "cancelled",
+            ):
+                journal_error.add_note(note)
+                raise
         raise
