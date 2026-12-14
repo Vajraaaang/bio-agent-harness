@@ -1,8 +1,11 @@
 """Signed fixture regressions for contradictory metadata and mislabelled sums."""
 
 import json
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+from struct import pack
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import h5py
@@ -10,6 +13,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from devharness.bio.measurement_v3.blocks import Block
 from devharness.bio.measurement_v3.model import Node
 from devharness.custody.v3.codec import Refusal
 
@@ -113,7 +117,9 @@ def test_sum_lineage(tmp_path: Path, field: str, labels: tuple[str, str, str]) -
     assert all(a.compatible() for a in proof.audits)
 
 
-@pytest.mark.parametrize("prior", ["measurement.proof/1", "measurement.proof/2"])
+@pytest.mark.parametrize(
+    "prior", ["measurement.proof/1", "measurement.proof/2", "measurement.proof/3"]
+)
 def test_historical_proof_is_not_current(tmp_path: Path, prior: str) -> None:
     from devharness.runtime.storage.admission import STREAM, Receipt
 
@@ -121,8 +127,10 @@ def test_historical_proof_is_not_current(tmp_path: Path, prior: str) -> None:
     plan = host.approve(host.root("root", (1, 2), ("x",)))
     raw = plan.encode()
     proof = host.api.admit(raw, END)
-    assert proof.refusal is None and proof.version == "measurement.proof/3"
-    old = proof.model_copy(update={"version": prior})
+    assert proof.refusal is None and proof.version == "measurement.proof/4"
+    assert proof.audits[0].logical_dtype == "uint64"
+    audit = proof.audits[0].model_copy(update=dict(logical_dtype=None))
+    old = proof.model_copy(update={"version": prior, "audits": (audit,)})
     host.stage(old.encode())
     receipt = Receipt(
         manifest=plan.digest(),
@@ -133,9 +141,17 @@ def test_historical_proof_is_not_current(tmp_path: Path, prior: str) -> None:
     )
     host.store.domain_compare_exchange(host.policy.principal.actor, STREAM, 1, receipt.encode())
     assert host.api.historical(2) == (plan, old)
+    assert host.api.historical(2)[1].encode() == proof.encode().replace(
+        b"measurement.proof/4", prior.encode()
+    ).replace(b'"logical_dtype":"uint64",', b"")
+    assert next(host.api.history(1))[1].encode() == receipt.encode()
     with pytest.raises(Refusal, match="UNKNOWN_VERSION"), host.api.pages(2, raw):
         pytest.fail("historical admission reused")
     with host.api.pages(1, raw) as page:
+        assert page(0, 1)[0].values.tolist() == [[1, 2]]
+    refreshed = host.api.admit(raw, END)
+    assert refreshed == proof and refreshed.digest() != old.digest()
+    with host.api.pages(3, raw) as page:
         assert page(0, 1)[0].values.tolist() == [[1, 2]]
 
 
@@ -159,3 +175,164 @@ def test_aggregate_aliquots(tmp_path: Path, output: str | None) -> None:
     assert host.api.admit(plan.encode(), END).refusal == (
         None if output is None else "UNIT_UNVERIFIED"
     )
+
+
+def test_ambiguous_old_mismatch_survives_reinspection(tmp_path: Path) -> None:
+    from devharness.runtime.storage.admission import STREAM, Receipt
+
+    host = Host(tmp_path)
+    plan = host.approve(host.root("root", (0, 0), ("x",)))
+    raw = plan.encode()
+    reference = host.api.admit(raw, END)
+    old = reference.model_copy(
+        update=dict(
+            version="measurement.proof/3", audits=(), signed_sources=(), refusal="INPUT_MISMATCH"
+        )
+    )
+    host.stage(old.encode())
+    receipt = Receipt(
+        manifest=plan.digest(),
+        manifest_length=len(raw),
+        proof=old.digest(),
+        length=len(old.encode()),
+        refusal="INPUT_MISMATCH",
+    )
+    host.store.domain_compare_exchange(host.policy.principal.actor, STREAM, 1, receipt.encode())
+    with pytest.raises(Refusal), host.api.pages(2, raw):
+        pytest.fail("served historical refusal")
+    fresh = host.api.admit(raw, END)
+    assert fresh.version == "measurement.proof/4" and fresh.refusal is None
+    assert host.api.historical(2) == (plan, old)
+    assert host.api.historical(2)[1].encode() == old.encode()
+    assert host.api.historical(3) == (plan, fresh)
+    assert not list(host.api.incidents())
+
+
+@pytest.mark.parametrize(
+    "role", ["parent", "manifest", "binding", "source", "lengths", "target", "proof"]
+)
+@pytest.mark.parametrize("when", ["before", "between", "during"])
+def test_retained_closure(tmp_path: Path, role: str, when: str) -> None:
+    from devharness.runtime.storage import admission
+
+    host = Host(tmp_path)
+    values = pack("<3Q", 1, 10, 20)
+    host.stage(values)
+    a = host.root("left", (2, 3), ("x",)).model_copy(update=dict(lengths=matrix(values, ("x",))))
+    b = host.root("right", (4, 6), ("y",))
+    c = derived(host.root("total", (6, 9), ("z",)), group("z", ("left", "x"), ("right", "y")))
+    plan = host.approve(a, b, c)
+    raw = plan.encode()
+    proof = host.api.admit(raw, END)
+    assert proof.refusal is None and proof.authority and a.lengths
+    receipt = next(host.api.history())[1]
+    keys = dict(
+        parent=a.matrix.content,
+        manifest=plan.digest(),
+        binding=proof.authority,
+        source=sha256(host.sources["right"]).hexdigest(),
+        lengths=a.lengths.content,
+        target=c.matrix.content,
+        proof=proof.digest(),
+    )
+    source = host.store.objects.path / keys[role]
+
+    def alter() -> None:
+        source.chmod(0o600)
+        source.write_bytes(bytes(source.stat().st_size))
+        source.chmod(0o400)
+
+    if when == "before":
+        alter()
+    with pytest.raises(Refusal, match="INPUT_MISMATCH|FORBIDDEN"), host.api.pages(1, raw) as read:
+        assert when != "before"
+        assert read(0, 1)[0].values.tolist() == [[6, 9]]
+        if when == "between":
+            alter()
+            read(0, 1)
+        else:
+            result = read(0, 1)
+
+            def late(*args: object) -> tuple[Block, ...]:
+                alter()
+                return result
+
+            with patch.object(admission, "blocks", side_effect=late):
+                read(0, 1)
+        pytest.fail("returned a page after a retained input changed")
+    assert next(host.api.history())[1].encode() == receipt.encode()
+    if role not in ("manifest", "proof"):
+        assert host.api.historical(1)[1] == proof
+
+
+def test_one_verification_per_retained_digest(tmp_path: Path) -> None:
+    host = Host(tmp_path)
+    plan = host.approve(host.root("root", (0, 1, 1, 0), ("x", "y")))
+    proof = host.api.admit(plan.encode(), END)
+    objects = host.store.objects
+    with patch.object(objects, "verify", wraps=objects.verify) as verify:
+        with host.api.pages(1, plan.encode()) as read:
+            for i in range(10):
+                assert read(i % 2, 1)[0].values.tolist() == [[i % 2, 1 - i % 2]]
+    expected = {
+        proof.manifest,
+        proof.digest(),
+        proof.authority,
+        plan.nodes[0].matrix.content,
+        sha256(host.sources["root"]).hexdigest(),
+    }
+    assert {call.args[0] for call in verify.call_args_list} == expected
+    assert verify.call_count == len(expected)
+
+
+def test_historical_enum_requires_full_reinspection(tmp_path: Path) -> None:
+    from devharness.bio.measurement_v3.model import align
+    from devharness.bio.measurement_v3.verify import Audit
+    from devharness.runtime.storage.admission import STREAM, Proof, Receipt, fingerprint, origin
+
+    from .test_logical import hdf
+
+    host = Host(tmp_path)
+    data = hdf("dense", "data", "enum")
+    spec = matrix(data, ("x", "y")).model_copy(update=dict(format="h5ad"))
+    node = host.signed_matrix("root", data, spec)
+    plan = host.approve(node)
+    # Model the old quantitative screen on the enum's backing bytes.
+    audit = Audit(
+        inspected=4,
+        integer=True,
+        nonnegative=True,
+        finite=True,
+        overflow=False,
+        exact_storage=True,
+        positive=False,
+        transposed=False,
+        transformed=False,
+    )
+    old = Proof(
+        version="measurement.proof/3",
+        manifest=plan.digest(),
+        authority=fingerprint(host.binding),
+        audits=(audit,),
+        alignments=(align(node),),
+        signed_sources=(origin(host.policy, node, host.sources["root"]),),
+        refusal=None,
+    )
+    receipt = Receipt(
+        manifest=plan.digest(),
+        manifest_length=len(plan.encode()),
+        proof=old.digest(),
+        length=len(old.encode()),
+        refusal=None,
+    )
+    host.stage(plan.encode())
+    host.stage(old.encode())
+    host.store.domain_compare_exchange(host.policy.principal.actor, STREAM, 0, receipt.encode())
+    with pytest.raises(Refusal, match="UNKNOWN_VERSION"), host.api.pages(1, plan.encode()):
+        pytest.fail("served historical enum")
+    result = host.api.admit(plan.encode(), END)
+    assert result.version == "measurement.proof/4" and result.refusal == "INVALID_SCHEMA"
+    assert host.api.historical(1)[1].encode() == old.encode()
+    assert host.api.historical(2) == (plan, result)
+    with pytest.raises(Refusal), host.api.pages(2, plan.encode()):
+        pytest.fail("served rejected enum")

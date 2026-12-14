@@ -57,12 +57,16 @@ spend, or select a winning procedure.
 ### Exploratory and benchmark path
 
 1. Resolve one exact `estimands.design.inputs.Snapshot` through a trusted Source. Use
-   the committed T06 receipt, current `measurement.proof/3`, `measurement.fixture/1`
+   the committed T06 receipt, current `measurement.proof/4`, `measurement.fixture/1`
    manifest, current curator fingerprint and T03 cohort together. Check the
    actual T01 revision, current T06 authority and T02 use eligibility before
    each return. Never implement this port from a historical receipt alone.
    The test adapter compares the exact history revision, receipt, manifest,
    proof, cohort and curator fingerprint before opening current T06 pages.
+   After [T06 readmission](../T06/README.md#revision-4-migration), rebuild the
+   Snapshot, request, design and consumption evidence against the fresh receipt.
+   Even a matching historical receipt and proof cannot enter the compiler.
+   Recheck approval and downstream dependencies before any reuse.
    The compiler reconstructs each SignedSource digest. Current
    eligibility and the external scientific facts are explicit test premises.
 2. The host also pins an independent Controls record and exact MethodIdentity

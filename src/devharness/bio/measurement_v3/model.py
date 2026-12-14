@@ -1,11 +1,19 @@
 """Closed host-side admission manifest. Wire records retain their own T00 identities."""
 
 from hashlib import sha256
-from typing import Literal, Self
+from typing import Final, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from devharness.custody.v3.codec import Refusal, canonical, parse, require
+
+# Only the current projection can supply a computational input. The wider type is
+# solely for decoding retained receipts without changing their canonical bytes.
+type CurrentProof = Literal["measurement.proof/4"]
+CURRENT_PROOF: Final[CurrentProof] = "measurement.proof/4"
+type ProofVersion = (
+    CurrentProof | Literal["measurement.proof/1", "measurement.proof/2", "measurement.proof/3"]
+)
 
 type Keys = tuple[str, ...]
 type Indices = tuple[int, ...]
