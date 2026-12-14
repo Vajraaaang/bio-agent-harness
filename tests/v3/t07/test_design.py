@@ -5,8 +5,8 @@ from struct import unpack
 
 import pytest
 
-from devharness.bio.design.compiler import compile_design, verify_consumption
-from devharness.bio.design.inputs import Benchmark, Exposure
+from devharness.bio.estimands.design.compiler import compile_design, verify_consumption
+from devharness.bio.estimands.design.inputs import Benchmark, Exposure
 from devharness.bio.estimands.evidence import DesignRefusal
 from devharness.bio.estimands.question import Selector
 from devharness.custody.v3.codec import canonical

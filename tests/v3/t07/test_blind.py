@@ -8,7 +8,7 @@ from struct import pack
 
 import pytest
 
-from devharness.bio.design.blind import (
+from devharness.bio.estimands.design.blind import (
     BlindRequest,
     BlindRow,
     BlindSnapshot,
@@ -17,8 +17,8 @@ from devharness.bio.design.blind import (
     compile_blind,
     complete_family,
 )
-from devharness.bio.design.inputs import Formula
-from devharness.bio.design.opened import Consumed, realize_fixture, verify_fixture
+from devharness.bio.estimands.design.inputs import Formula
+from devharness.bio.estimands.design.opened import Consumed, realize_fixture, verify_fixture
 from devharness.bio.estimands.evidence import Builder, DesignRefusal
 from devharness.bio.estimands.question import objective
 from devharness.bio.estimands.support import Pair, PairedLaw

@@ -3,7 +3,7 @@
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from devharness.bio.design.inputs import (
+from devharness.bio.estimands.design.inputs import (
     Admission,
     Annotation,
     Controls,

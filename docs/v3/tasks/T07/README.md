@@ -49,13 +49,14 @@ winner follows from this exercise.
 All APIs below are in `devharness.bio`. These are pure, internal compilation
 ports for public software fixtures. A host supplies T01's context-bound Codec
 pinned to [T00 wire revision 1](../../../../contracts/v3/README.md). Keep V2
-imports through `design` unchanged. No V2 fit, workflow or dispatcher calls
+`design.py` at the exact original signed path. The T07 compiler lives under
+`estimands/design/` to preserve the V2 calibration snapshot. No V2 fit, workflow or dispatcher calls
 these ports. T07 does not rewrite a V2 store, publish, sign, open a vault,
 spend, or select a winning procedure.
 
 ### Exploratory and benchmark path
 
-1. Resolve one exact `design.inputs.Snapshot` through a trusted Source. Use
+1. Resolve one exact `estimands.design.inputs.Snapshot` through a trusted Source. Use
    the T06 receipt, current `measurement.proof/3`, `measurement.fixture/1`
    manifest, current curator fingerprint and T03 cohort together. Check the
    actual T01 revision, current T06 authority and T02 use eligibility before
@@ -82,7 +83,7 @@ spend, or select a winning procedure.
    freeze all MethodIdentity and ParameterManifest references, score, bound,
    exclusions, budget, failure and tie policy while blind. The declared
    settings must include this candidate's exact parameter manifest.
-4. Call `design.compiler.compile_design(codec, source, raw)`. Retain the
+4. Call `estimands.design.compiler.compile_design(codec, source, raw)`. Retain the
    returned Candidate digest independently, the exact request, all input
    versions, typed records and raw objects. X, c and log exposures use
    native little-endian binary64 tables in axis order with a uint64 row
@@ -126,7 +127,7 @@ populations require separate adapter evidence.
 
 ### Blind path
 
-Use `design.blind.compile_blind` with a `paired.fixture/1` request and
+Use `estimands.design.blind.compile_blind` with a `paired.fixture/1` request and
 independently certified BlindSource. Its admissible history must be blind
 including every identifier, permutation, feature list, setting, digest,
 selection and commitment ancestor. Only the host can establish this.
@@ -149,7 +150,7 @@ a host-supplied FrozenPlan. Its return adds only the reverse plan link.
 Host validity, qualification, trust, history, signature, power and
 allocation checks remain mandatory outside the compiler.
 
-`design.opened.realize_fixture` reconstructs **already consumed synthetic
+`estimands.design.opened.realize_fixture` reconstructs **already consumed synthetic
 fixtures only**. Require a separately retained freeze and a current
 FixtureSource that independently verifies the exact spend, plan, completed
 family, charge, partition, object and T06 admission. Compare both openings,
