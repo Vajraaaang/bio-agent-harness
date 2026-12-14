@@ -71,6 +71,11 @@ def _diagnostic(
                 hypothesis=key,
                 method=method.value,
                 reference=fit.reference,
+                actual_test=(
+                    fit.reference
+                    if fit.status == "estimated" or details.get("stage") in ("Wald F", "Wald z")
+                    else "not_run"
+                ),
                 details=details,
                 clinical_release_allowed=False,
             )

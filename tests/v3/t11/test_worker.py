@@ -43,12 +43,14 @@ def assert_family(report: Report, method: Method) -> None:
     for i, r in enumerate(results):
         info = diagnostic(report, i)
         if i < 3:
+            assert info["actual_test"] == info["reference"]
             assert info["reference"] == ("Wald z" if method is Method.PYDESEQ else "Wald F")
             rank = p.index(r["p_value"])
             bh = min([1.0, *(6 * p[j] / (j + 1) for j in range(rank, len(p)))])
             holm = min(1.0, max((6 - j) * pj for j, pj in enumerate(p[: rank + 1])))
             assert abs(r["q_bh"] - bh) < 1e-12 and abs(r["adjusted_p_holm"] - holm) < 1e-12
         else:
+            assert info["actual_test"] == "not_run"
             assert r["reason_code"] and all(
                 r[k] is None
                 for k in (
