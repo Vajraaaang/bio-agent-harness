@@ -22,7 +22,7 @@ def test_a13_keeps_full_family(method: Method) -> None:
     assert [f.status for f in fits] == ["estimated", "unavailable", "failed", "filtered"]
     assert fits[0].effect is not None and fits[0].effect > 0
     for f in fits[1:]:
-        assert f.effect is f.se is f.p is None
+        assert f.effect is f.se is None and f.p is None
         assert f.reason
 
 
@@ -44,7 +44,7 @@ def test_a13_refuse_bad_dispersion_and_finite_failed_iterate(
 
     def check() -> str:
         (fit,) = fit_counts(Method.PYDESEQ, y, x, np.array([0.0, 1.0]), np.zeros(8), (True,))
-        assert fit.status == "failed" and fit.effect is fit.se is fit.p is None
+        assert fit.status == "failed" and fit.effect is fit.se is None and fit.p is None
         return str(dict(fit.diagnostics)["failure"])
 
     with monkeypatch.context() as m:
@@ -65,7 +65,7 @@ def test_a13_singular_and_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
 
     def check(reason: str) -> None:
         (fit,) = fit_counts(Method.LEGACY, y, x, np.array([0.0, 1.0]), np.zeros(8), (True,))
-        assert fit.status == "failed" and fit.effect is fit.se is fit.p is None
+        assert fit.status == "failed" and fit.effect is fit.se is None and fit.p is None
         assert fit.reason == reason
 
     with monkeypatch.context() as m:

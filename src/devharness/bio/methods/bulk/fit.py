@@ -2,6 +2,7 @@
 
 import warnings
 from collections.abc import Callable
+from functools import partial
 from statistics import median
 
 import numpy as np
@@ -69,9 +70,9 @@ def fit_counts(
     pilots = []
     values = counts.astype(float).T
     for trace, y, keep in zip(traces, values, included, strict=True):
-        fit = _checked(trace, lambda t=trace, v=y, k=keep: _eligible(x, v, k, t))
+        fit = _checked(trace, partial(_eligible, x, y, keep, trace))
         if fit is None and method is Method.LEGACY:
-            estimate = _checked(trace, lambda t=trace, v=y: legacy.pilot(t, x, v, offsets))
+            estimate = _checked(trace, partial(legacy.pilot, trace, x, y, offsets))
             if isinstance(estimate, Fit):
                 fit = estimate
             else:
@@ -86,6 +87,6 @@ def fit_counts(
         return trace.estimated(*upstream.wald(trace, x, y, c, offsets))
 
     return tuple(
-        fit or _checked(trace, lambda t=trace, v=y: finish(t, v))
+        fit if fit is not None else _checked(trace, partial(finish, trace, y))
         for fit, trace, y in zip(pending, traces, values, strict=True)
     )

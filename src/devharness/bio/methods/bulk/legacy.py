@@ -65,6 +65,6 @@ def wald(
     information = (x.T * (mu / (1 + alpha * mu))) @ x
     variance = c @ np.linalg.solve(information, c)
     effect = c @ beta
-    statistic = trace.number("statistic", effect**2 / variance)
+    statistic = trace.number("statistic", float(effect**2 / variance))
     trace.details["residual_df"] = df
     return float(effect), float(np.sqrt(variance)), float(f.sf(statistic, 1, df))
