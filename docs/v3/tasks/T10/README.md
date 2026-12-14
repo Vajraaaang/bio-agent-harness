@@ -3,7 +3,9 @@
 ## Frozen checks
 
 Use the Wave 5 base 4e8dba99ff78053d7d4e12d938aca68e6fa3e6b6 with T00
-wire revision 1, T06 measurement.proof/3, T02 eligibility and T09 assignment/1.
+wire revision 1, T02 eligibility and T09 assignment/1. The original Wave 5
+trial used T06 measurement.proof/3. Current count reductions require
+[measurement.proof/4](../T06/README.md#revision-4-migration).
 All inputs are disposable public software fixtures. The profiles and data
 generators below are engineering choices. No user scientific parameters,
 protected access, fitting, release decision or clinical authority follow.
@@ -138,7 +140,12 @@ fixtures never establishes COUNT-1 by itself.
 * `Cache.reduce` computes exact uint64 column totals in aligned feature
   order across T06 pages. Check the original immutable plan and proof,
   target, every contributing object, binding, curator and T02 closure
-  even on hits. Require the trusted registry to authorize the complete
+  even on hits. Each reduction uses a single T06 session. Its verified object
+  identities also guard the T10 commit. Preserve old cache entries as history.
+  Reject prior proofs before lookup, including retries of the original invocation.
+  Register a fresh Source and T02 scope after readmission, then use a new
+  invocation and recompute the first result. Equal bytes give no exemption.
+  Require the trusted registry to authorize the complete
   semantic key, including T00 CacheKey, current scope and asset closure.
   Only deterministic exploration is supported. The host supplies verified
   membership, training, method, environment, parameters, randomness and
