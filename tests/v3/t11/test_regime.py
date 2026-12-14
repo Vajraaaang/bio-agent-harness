@@ -67,3 +67,21 @@ def test_registry_limit_before_attempt(tmp_path: Path, units: int) -> None:
         with pytest.raises(Refusal, match="UNSUPPORTED_DESIGN"):
             worker.counts(trial, live, raw, frozen.inputs.encode())
         assert host.store.domain_read(STREAM)[0] == 0
+
+
+def test_catalog_condition_and_residual_degrees_of_freedom(tmp_path: Path) -> None:
+    from devharness.bio.measurement_v3.model import Plan
+
+    c = case(tmp_path)
+    data = compile_design(CODEC, c.live, c.request.encode()).inputs
+    registry = pin(CODEC, c.method).registration
+    plan = Plan.read(c.live.snapshot.admission.manifest)
+    registry.check_realization(data, plan)
+    for change in (
+        dict(condition=1001.0),
+        dict(residual_df=0),
+        dict(rank=8),
+        dict(units=data.units[:1], blocks=data.blocks[:1]),
+    ):
+        with pytest.raises(Refusal, match="UNSUPPORTED_DESIGN"):
+            registry.check_realization(data.model_copy(update=change), plan)

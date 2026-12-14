@@ -5,7 +5,9 @@ from enum import StrEnum
 from hashlib import sha256
 from pathlib import Path
 
+from devharness.bio.estimands.design.binding import DesignInputs
 from devharness.bio.estimands.evidence import Builder, Evidence
+from devharness.bio.measurement_v3.model import Plan
 from devharness.custody.v3.codec import Codec, Record, canonical, digest_key, require
 
 
@@ -20,6 +22,45 @@ class Registration:
     identity: Record
     manifest: Record
     evidence: Evidence
+
+    def check_realization(self, data: DesignInputs, plan: Plan) -> None:
+        """Intersect the current host's T07 checks with the method's own pinned predicate."""
+        records = {r.digest: r.payload for r in self.evidence.records}
+        method = self.identity.payload
+        predicate = records[method["design_requirements"]]
+        limits = records[predicate["regimes"]]
+        allowed = records[predicate["designs"]]["kinds"]
+        measurements = records[predicate["measurements"]]
+        target = plan.nodes[-1]
+        require(
+            data.method == self.identity.digest
+            and data.environment == method["environment_digest"]
+            and plan.digest() == data.measurement
+            and target.assay in method["supported_assays"]
+            and "software_fixture" in predicate["sources"]
+            and predicate["measurements"] == method["measurement_requirements"]
+            and predicate["assumptions"] == method["statistical_assumptions"],
+            "INVALID_PROCEDURE",
+        )
+        require(
+            measurements["count_only"]
+            and target.kind in measurements["kinds"]
+            and ("SOURCE_ATTESTED" if target.operation == "root" else "VERIFIED_DERIVATION")
+            in measurements["evidence"],
+            "COUNT_ANCESTRY",
+        )
+        n = len(set(data.units))
+        rows = len(data.observations)
+        kind = "paired" if rows == 2 * n else "independent"
+        require(
+            kind in allowed
+            and rows == (2 * n if kind == "paired" else n)
+            and len(set(data.blocks)) == n
+            and limits["minimum_units"] <= n <= limits["maximum_units"]
+            and limits["minimum_df"] <= data.residual_df == rows - data.rank
+            and 0 < data.condition <= limits["maximum_condition"],
+            "UNSUPPORTED_DESIGN",
+        )
 
 
 def _schema(wire: Builder, name: str) -> str:

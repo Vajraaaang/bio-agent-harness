@@ -135,3 +135,14 @@ array-scalar and callback annotations during development. The tests preserve
 the negative cases. These are development checks only. D01–D03, edgeR QL,
 independent T05 comparison by T13, protected testing, biological qualification,
 operational deployment and end-to-end acceptance remain NOT_EVALUATED.
+
+## Review correction
+
+At `7d0c923` T07 accepted a host profile allowing 258 units. The worker
+matched the method identity but missed the catalog's 256-unit upper
+bound. The regression in test_regime reproduced an unauthorized fit at
+258 and a valid fit at 256. The worker now checks the actual T07 units,
+blocks, design kind, df, condition and measurement against the pinned
+method predicate before an attempt. The more restrictive limit applies
+when the host and registry differ. Fisher remains restricted to at most
+16 pairs. This correction creates a new implementation fingerprint.

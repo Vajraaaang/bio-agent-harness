@@ -256,6 +256,7 @@ class FixtureWorker:
                 "INPUT_MISMATCH",
             )
             checked = verify(pins)
+            pins.registration.check_realization(checked.candidate.inputs, plan)
             binding = self._binding(access, plan, checked.admission)
 
             def current() -> bool:
