@@ -157,6 +157,16 @@ class Rig(Lab):
         self.batch = Batch(self.service, self.spec, provider)
 
     def confirm(self, kind: str, job: Job, subject: str) -> bool:
+        if kind == "no_handoff":
+            attempt = job.attempt
+            return bool(
+                self.confirmed
+                and attempt
+                and subject not in self.provider.jobs
+                and all(
+                    w.attempt != attempt.id for jobs in self.provider.jobs.values() for w in jobs
+                )
+            )
         if kind == "cleanup":
             if not self.confirmed or not job.attempt or not job.invocation:
                 return False
@@ -167,13 +177,19 @@ class Rig(Lab):
                 job.attempt.reservation,
                 job.invocation.key,
             ]
-            if not self.provider.jobs:
+            target = job.attempt.id
+            if not any(w.attempt == target for jobs in self.provider.jobs.values() for w in jobs):
                 return sha256(canonical([*head, None])).hexdigest() == subject
             for intent, jobs in self.provider.jobs.items():
                 if len(jobs) != 1:
                     continue
                 work = jobs[0]
-                if not work.end or work.result is not None or not work.cleaned:
+                if (
+                    work.attempt != target
+                    or not work.end
+                    or work.result is not None
+                    or not work.cleaned
+                ):
                     continue
                 elapsed = datetime.fromisoformat(work.end) - datetime.fromisoformat(work.start)
                 charge = max(1, ceil(elapsed.total_seconds()))

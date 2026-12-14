@@ -123,6 +123,7 @@ def acknowledgment(codec: Codec, intent: str, provider_task_id: str | None) -> R
 
 @dataclass(slots=True)
 class Work:
+    attempt: str
     identity: str
     start: str
     due: str

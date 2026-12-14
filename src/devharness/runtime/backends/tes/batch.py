@@ -227,6 +227,7 @@ class Batch:
             result = bytes([(payload[0] + 1) % 256])
             jobs.append(
                 Work(
+                    order.attempt,
                     new_id(),
                     now,
                     plus(now, order.duration),
@@ -362,6 +363,7 @@ class Batch:
         try:
             require(len(jobs) == 1, "INTENT_CONFLICT")
             work = jobs[0]
+            require(work.attempt == order.attempt, "ATTEMPT_CONFLICT")
             require(
                 not trace.provider_id or trace.provider_id == work.identity, "IDENTITY_CONFLICT"
             )
@@ -487,18 +489,55 @@ class Batch:
                 raise
             return result
 
+    def _unsent_job(self, trace: Trace) -> Job:
+        """Find the original fence, even after T09 replaces the task's current attempt."""
+        require(trace.sent is None, "RECONCILE_FIRST")
+        order = trace.order
+        offset = 0
+        while page := self.service.history(order.task, offset):
+            for change in page:
+                job = change.item
+                if not isinstance(job, Job) or not job.attempt or job.attempt.id != order.attempt:
+                    continue
+                require(
+                    job.id == order.task
+                    and job.attempt.reservation == order.reservation
+                    and job.invocation
+                    and job.invocation.key == order.invocation,
+                    "ATTEMPT_CONFLICT",
+                )
+                # An interruption or cancellation latches the fence. A direct
+                # settlement can also precede the T10 hold. A later lease never
+                # restores this attempt's authority in the T09 step-restart model.
+                if job.state in {
+                    "CANCEL_REQUESTED",
+                    "SUPERSEDED",
+                    "NEEDS_RECONCILIATION",
+                    "CANCELLED",
+                    "ABSTAINED",
+                    "FAILED",
+                    "RETRY_WAIT",
+                }:
+                    return job
+            offset += len(page)
+        raise Refusal("RECONCILE_FIRST")
+
+    def _confirm(self, trace: Trace, job: Job, proof: str) -> bool:
+        evidence = self.service.evidence
+        if not trace.sent:
+            require(evidence.confirm("no_handoff", job, trace.intent) is True, "EVIDENCE_REQUIRED")
+        return evidence.confirm("cleanup", job, proof) is True
+
     def _settle(self, book: Journal, trace: Trace) -> Trace:
         # The independent evidence adapter checks the *same* bill and physical
         # cleanup before releasing any part of the maximum. No network or DB
         # access in the evidence callback.
-        job = self._job(trace)
+        job = self._job(trace) if trace.sent else self._unsent_job(trace)
         proof = trace.proof(self.codec)
 
         def verified() -> bool:
             self._current()
-            require(
-                self.service.evidence.confirm("cleanup", job, proof) is True, "EVIDENCE_REQUIRED"
-            )
+            require(self._confirm(trace, job, proof), "EVIDENCE_REQUIRED")
             return True
 
         return book.append(
@@ -535,13 +574,14 @@ class Batch:
                 "ATTEMPT_CONFLICT",
             )
             return
-        job = self._job(trace)
+        job = self._job(trace) if trace.sent else self._unsent_job(trace)
         if trace.local and job.state == "STAGING":
             require(trace.local.output == job.output, "INVALID_RESULT")
             self._holds.finish(item.hold, trace.local)
         else:
             require(
-                job.state in ("CANCEL_REQUESTED", "SUPERSEDED", "NEEDS_RECONCILIATION"),
+                not trace.sent
+                or job.state in ("CANCEL_REQUESTED", "SUPERSEDED", "NEEDS_RECONCILIATION"),
                 "RECONCILE_FIRST",
             )
             proof = trace.receipt
@@ -549,23 +589,28 @@ class Batch:
                 order.task,
                 order.attempt,
                 proof,
-                lambda: self.service.evidence.confirm("cleanup", job, proof) is True,
+                lambda: self._confirm(trace, job, proof),
             )
 
     def withdraw(self, submission_intent: str) -> None:
         """Only the pre-handoff cut proves a process loss could have had zero provider effects."""
         with self._call():
-            book = self._journal()
-            trace = self._find(book, submission_intent, intent=True)
-            require(
-                not trace.sent
-                and self._job(trace).state
-                in ("CANCEL_REQUESTED", "SUPERSEDED", "NEEDS_RECONCILIATION"),
-                "RECONCILE_FIRST",
-            )
-            if trace.charge is None:
-                trace = self._settle(book, trace)
-            self._release(trace)
+            try:
+                book = self._journal()
+                trace = self._find(book, submission_intent, intent=True)
+                require(trace.sent is None, "RECONCILE_FIRST")
+                if trace.charge is None:
+                    trace = self._settle(book, trace)
+                self._release(trace)
+            except Refusal as exc:
+                if str(exc) != "STALE_REVISION":
+                    raise
+                # Another handle may have won. Only reattach to that exact
+                # committed withdrawal. Never replay a fresh financial decision.
+                prior = self._find(self._journal(), submission_intent, intent=True)
+                if prior.sent is not None or prior.charge != 0:
+                    raise
+                self._release(prior)
 
     def verify_cleanup(self, provider_task_id: str) -> Record:
         with self._call():
