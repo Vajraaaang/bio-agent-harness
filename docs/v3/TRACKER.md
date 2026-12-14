@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Planned dependencies](ROADMAP.md) · [Verification and review](WORKFLOW.md)
 
-**Wave 5 integration · 2026-12-13.** Started 10/25, verified 10/25, merged 10/25. I01 is closed. I02–I08 remain open. Branches, review evidence and decisions below. Only independently verified, authorized changes may merge. Clinical release remains prohibited.
+**Wave 6 · 2026-12-13.** Started 17/25, verified 10/25, merged 10/25. I01 is closed. I02–I08 remain open. Branches, review evidence and decisions below. Only independently verified, authorized changes may merge. Clinical release remains prohibited.
 
 [Current integration status](TRACKER.md#integration-status) · [Original integration plan](reviews/T00-2b6b1e8.md#integration-and-parallel-work) · [T01 custody prompt](prompts/T01.md) · [T05 evaluation prompt](prompts/T05.md)
 
@@ -24,13 +24,13 @@ READY means dependency-ready for assignment. WAITING means prerequisite evidence
 | [T09](handoffs/T09.md) | 4 | T01, T02, T03 | MERGED | `vajraang/v3-t09-scheduler` | T09 chat / [#25](https://github.com/Vajraaaang/bio-agent-harness/pull/25) | 17d1db2 · [CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49184525517) · 37cca5f | — |
 | [T07](handoffs/T07.md) | 5 | T06 | MERGED | `vajraang/v3-t07-design` | T07 / [#27](https://github.com/Vajraaaang/bio-agent-harness/pull/27) | [`2e1ef99`](https://github.com/Vajraaaang/bio-agent-harness/commit/2e1ef99499f66e02b7f3b4206a306ef9001344c1) · [CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49216873730) · [`8b095b2`](https://github.com/Vajraaaang/bio-agent-harness/commit/8b095b2d396a42d1ea0d964dee1b3acba61f34fd) | — |
 | [T10](handoffs/T10.md) | 5 | T06, T09 | MERGED | `vajraang/v3-t10-local-runtime` | T10 / [#28](https://github.com/Vajraaaang/bio-agent-harness/pull/28) | [`aee94a2`](https://github.com/Vajraaaang/bio-agent-harness/commit/aee94a21d737b3ff7d3b2294087c0a8207c116d4) · [CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49218658619) · [`5f4a2ca`](https://github.com/Vajraaaang/bio-agent-harness/commit/5f4a2caf943cf8791c8e409a06f60e03efbd5c92) | I06 |
-| [T08](handoffs/T08.md) | 6 | T02, T03, T07 | READY | `vajraang/v3-t08-confirmation` | Unassigned / — | Integrated | I02, I05 |
-| [T11](handoffs/T11.md) | 6 | T07, T10 | READY | `vajraang/v3-t11-differential-expression` | Unassigned / — | Integrated | Launch approval |
-| [T12a](handoffs/T12a.md) | 6 | T07, T10 | READY | `vajraang/v3-t12a-composition` | Unassigned / — | Integrated | Launch approval |
-| [T12b](handoffs/T12b.md) | 6 | T07, T10 | READY | `vajraang/v3-t12b-spatial` | Unassigned / — | Integrated | Launch approval |
-| [T12c](handoffs/T12c.md) | 6 | T07, T10 | READY | `vajraang/v3-t12c-cohorts` | Unassigned / — | Integrated | Launch approval |
-| [T12d](handoffs/T12d.md) | 6 | T07, T10 | READY | `vajraang/v3-t12d-representations` | Unassigned / — | Integrated | Launch approval |
-| [T18](handoffs/T18.md) | 6 | T03, T09, T10 | READY | `vajraang/v3-t18-remote-adapter` | Unassigned / — | Integrated | I07 |
+| [T08](handoffs/T08.md) | 6 | T02, T03, T07 | ACTIVE | `vajraang/v3-t08-confirmation` | T08 chat | Base `6064dca` | I02, I05 |
+| [T11](handoffs/T11.md) | 6 | T07, T10 | ACTIVE | `vajraang/v3-t11-differential-expression` | T11 chat | Base `6064dca` | — |
+| [T12a](handoffs/T12a.md) | 6 | T07, T10 | ACTIVE | `vajraang/v3-t12a-composition` | T12a chat | Base `6064dca` | — |
+| [T12b](handoffs/T12b.md) | 6 | T07, T10 | ACTIVE | `vajraang/v3-t12b-spatial` | T12b chat | Base `6064dca` | — |
+| [T12c](handoffs/T12c.md) | 6 | T07, T10 | ACTIVE | `vajraang/v3-t12c-cohorts` | T12c chat | Base `6064dca` | — |
+| [T12d](handoffs/T12d.md) | 6 | T07, T10 | ACTIVE | `vajraang/v3-t12d-representations` | T12d chat | Base `6064dca` | — |
+| [T18](handoffs/T18.md) | 6 | T03, T09, T10 | ACTIVE | `vajraang/v3-t18-remote-adapter` | T18 chat | Base `6064dca` | I07 |
 | [T13](handoffs/T13.md) | 7 | T05, T08, T11 | WAITING | `vajraang/v3-t13-qualification` | Unassigned / — | — | I04, I05 |
 | [T14](handoffs/T14.md) | 8 | T08, T09, T13 | WAITING | `vajraang/v3-t14-review` | Unassigned / — | — | I05 |
 | [T15](handoffs/T15.md) | 9 | T08, T09, T10, T14 | WAITING | `vajraang/v3-t15-service-mcp` | Unassigned / — | — | Prerequisites |
@@ -63,7 +63,7 @@ READY means dependency-ready for assignment. WAITING means prerequisite evidence
 - **Wave 3 base.** T02 and T03 share [the #19 merge](https://github.com/Vajraaaang/bio-agent-harness/commit/67d6d86bc0c02aebf610df7c1ffb1cb017699d9e) `67d6d86bc0c02aebf610df7c1ffb1cb017699d9e`. T02 owns checkpoints and runtime eligibility. T03 owns domain identity, witness and authority. Status changes and reservations are recorded in the activity log.
 - **Wave 4 initial review.** Drafts #23, #25 and #24 share `3e3dc3acd939d34349677f2e38f27a5e7c767760`. Their 49 changed paths are disjoint. Each original packet includes one browser and four OCI passes. Hosted Studio, Ubuntu and macOS passed. SEQC and E09/E10 remain unavailable. No change to T00 contracts or qualification. The original task owners received the findings below.
 - **Wave 5 integration.** The user approved history-preserving merges in order #27, #28 and #26. T07 and T10 are integrated for the reviewed offline fixture scope. Native aggregate resource isolation, endurance and scientific qualification remain open.
-- **Wave 6 readiness.** T08, T11, T12a–d and T18 have their dependencies on main. All seven are unassigned. No launch is authorized. T18 remains mock-only. I02–I08 remain open.
+- **Wave 6 dispatch.** All seven task owners have isolated worktrees at [the #26 merge](https://github.com/Vajraaaang/bio-agent-harness/commit/6064dca16cf643ca1ffcc37646ae94f6839c10b8) `6064dca16cf643ca1ffcc37646ae94f6839c10b8`. Only the offline mock is authorized for T18. No merges or Wave 7 launch are authorized.
 - **Shared Wave 6 base.** Pin all seven tasks to the verified merge commit of [#26](https://github.com/Vajraaaang/bio-agent-harness/pull/26). Resolve it with `gh pr view 26 --repo Vajraaaang/bio-agent-harness --json mergeCommit --jq .mergeCommit.oid`. Verify first parent `5f4a2caf943cf8791c8e409a06f60e03efbd5c92`, only this tracker changed and passing main CI. Keep this pinned commit even if main advances.
 
 - **Corrected integration exercise.** Exported upstream main at `3e3dc3acd939d34349677f2e38f27a5e7c767760` plus 56 disjoint paths from the three corrected heads below. Verified bytes against Git. No merge or branch switch. 1,569 V3 and architectural tests passed. A shared T01 fixture store retained a measurement page, a scheduler lease and historical V2 selection across restart, with the source inventory unchanged. This tested coexistence only. The scheduler used its synthetic handler.
@@ -151,3 +151,4 @@ Store evidence in an approved location with privacy-safe links or content refere
 | 2026-12-13 | T07 · integration | [#27 merge](https://github.com/Vajraaaang/bio-agent-harness/commit/8b095b2d396a42d1ea0d964dee1b3acba61f34fd) `8b095b2d396a42d1ea0d964dee1b3acba61f34fd` has parents `4e8dba9` and `2e1ef99`. Verified all 22 changed paths and tree against [preview `a7a1cbe`](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49201610642). | [Main CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49216873730) is required before advancing. No changes to frozen contracts or the V2 calibration source. |
 | 2026-12-13 | T10 · integration | [#28 merge](https://github.com/Vajraaaang/bio-agent-harness/commit/5f4a2caf943cf8791c8e409a06f60e03efbd5c92) `5f4a2caf943cf8791c8e409a06f60e03efbd5c92` has parents `8b095b2` and `aee94a2`. Verified all 22 changed paths and tree against [preview `5959bcc`](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49216982210). | [Main CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49218658619) is required before advancing. No changes to frozen contracts or the V2 calibration source. |
 | 2026-12-13 | Wave 5 · check selection | Excluded [stale #28 run](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49216902116) that checked out `bda562e`. Reopened the unchanged draft after the merge ref advanced. | All three refreshed jobs tested the combined 44-path tree. Wave 6 awaits separate launch approval. |
+| 2026-12-13 | Wave 6 · ownership | T08 owns selection and protected plan policy. T11 owns the estimator registry, bulk, pseudobulk and disabled Fisher candidate. T12a–d own separate composition, spatial, cohort and representation packages. T18 owns mock TES only. | The five method branches share only an identical import-free package marker required for wheel discovery. Keep all scientific release and deployment holds. |
