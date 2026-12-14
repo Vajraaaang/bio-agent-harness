@@ -5,15 +5,6 @@ from hashlib import sha256
 from pathlib import Path
 from struct import pack
 
-from devharness.bio.methods.composition.model import (
-    Category,
-    Gap,
-    Protocol,
-    Reference,
-    Submission,
-    Table,
-)
-
 from devharness.bio.estimands.design.compiler import compile_design
 from devharness.bio.estimands.design.inputs import (
     Admission,
@@ -26,6 +17,14 @@ from devharness.bio.estimands.design.inputs import (
 )
 from devharness.bio.estimands.question import Selector
 from devharness.bio.measurement_v3.model import Observation
+from devharness.bio.methods.composition.model import (
+    Category,
+    Gap,
+    Protocol,
+    Reference,
+    Submission,
+    Table,
+)
 from devharness.custody.v3.authority.identity import Cohort
 
 from ..contracts.make_vectors import uid

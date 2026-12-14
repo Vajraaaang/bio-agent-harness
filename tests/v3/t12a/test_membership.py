@@ -3,10 +3,10 @@ from hashlib import sha256
 from pathlib import Path
 
 import pytest
-from devharness.bio.methods.composition import compile_composition, fit_composition
-from devharness.bio.methods.composition.model import Category
 
 from devharness.bio.estimands.evidence import DesignRefusal
+from devharness.bio.methods.composition import compile_composition, fit_composition
+from devharness.bio.methods.composition.model import Category
 from devharness.custody.v3.codec import canonical, parse
 
 from ..custody.fixtures import CODEC
