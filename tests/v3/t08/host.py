@@ -1,16 +1,20 @@
 """A disposable T01 domain with T02 eligibility and a separate T03 witness."""
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
+from devharness.bio.estimands.design.blind import BlindSnapshot, compile_blind
+from devharness.bio.estimands.design.opened import Consumed
 from devharness.custody.v3.authority.trust import Trust
 from devharness.custody.v3.checkpoints.model import Admit, Asset
+from devharness.custody.v3.codec import Record, canonical, parse
 from devharness.custody.v3.store import Store
 from devharness.runtime.authority.policy import Port, Principal
 from devharness.runtime.eligibility.service import Coordinator
 from devharness.runtime.investigations.approval import Approval, Pair, Trial
 from devharness.runtime.investigations.history import History, Observation
+from devharness.runtime.investigations.invocation import Job, Result
 from devharness.runtime.investigations.template import Frozen
 from devharness.runtime.workflows.template import plus
 
@@ -34,6 +38,14 @@ SCREEN = Observation(
     "completed",
     (9, 1),
 )
+
+
+@dataclass(frozen=True)
+class BlindCatalog:
+    snapshot: BlindSnapshot
+
+    def blind(self, key: str) -> BlindSnapshot | None:
+        return self.snapshot if self.snapshot.digest() == key else None
 
 
 class Host:
@@ -77,7 +89,7 @@ class Host:
             roots=(uid(930 + i), uid(940 + i)),
             steps=(uid(950 + i), uid(960 + i), uid(970 + i)),
         )
-        return Trial(item.request.encode(), item, scope, IMAGE)
+        return Trial(item.request.encode(), BlindCatalog(item.snapshot), scope, IMAGE)
 
     def reopen(self) -> History:
         assert self.remote.floor
@@ -125,3 +137,39 @@ class Host:
         frozen = self.propose(self.trial)
         self.approval.freeze(self.trial, frozen)
         return frozen, self.approval.approve(self.trial, frozen.plan.digest, self.pair(frozen))
+
+
+class Vault:
+    """Keep fixture openings outside all approval, recovery and worker inputs."""
+
+    def __init__(self, host: Host, frozen: Frozen, index: int = 0):
+        self.fixture = host.fixtures[index]
+        self.frozen = frozen
+        self.pre = compile_blind(CODEC, self.fixture, self.fixture.request.encode())
+        self.calls = 0
+        self.path = host.root.parent / f"vault{index}"
+
+    def open_fixture(self, consumption: Record) -> Consumed:
+        self.calls += 1
+        assert self.calls == 1
+        self.path.mkdir()
+        return Consumed(
+            consumption.payload["intent"],
+            self.pre.digest,
+            self.frozen.plan.raw,
+            self.frozen.family.raw,
+            self.fixture.admit(self.path),
+            self.fixture.opening,
+            self.fixture.object_opening,
+            self.fixture.assignment,
+        )
+
+
+def worker(job: Job) -> Result:
+    if not job.invocation.payload["resolved_parent_publications"]:
+        value = canonical([list(p) for p in job.roster])
+    elif len(job.inputs) == 1:
+        value = canonical([p[0] for p in parse(job.inputs[0].content)])
+    else:
+        value = canonical(len(set(parse(job.inputs[1].content))))
+    return Result(job, value)

@@ -13,7 +13,7 @@ from devharness.custody.v3.ledger import Prefix
 from devharness.runtime.eligibility.service import Use, encode
 from devharness.runtime.workflows.template import plus
 
-from .history import History, Snapshot
+from .history import History, Snapshot, digest
 from .template import Frozen, Image, Scope, build
 
 type Pair = tuple[bytes, bytes]
@@ -94,6 +94,21 @@ class Approval:
             selection,
         )
         h.allow("blind_scope", frozen.plan.digest)
+        # A host premise for these disposable controls, never a qualification verdict.
+        h.allow(
+            "fixture_premises",
+            digest(
+                [
+                    frozen.plan.digest,
+                    frozen.family.digest,
+                    pre.digest,
+                    scope.premise,
+                    checked(h.codec, "ValidityArgument", pre.snapshot.validity).digest,
+                    h.registration.subject,
+                    selection,
+                ]
+            ),
+        )
         return Validated(frozen, pre, trial)
 
     def propose(self, trial: Trial) -> Frozen:
@@ -130,7 +145,20 @@ class Approval:
             case = self.validate(snap, trial)
             require(case.frozen == proposed, "SNAPSHOT_MISMATCH")
             self.check_roots(proposed)
-            permission = self.permission(case, key)
+            principal = self.codec.make(
+                "Principal", dict(id=h.actor, role="coordinator", domain_id=h.domain)
+            )
+            pending = self.codec.make(
+                "Authorization",
+                dict(
+                    approvals=[],
+                    principal=principal.digest,
+                    policy=proposed.plan.payload["approval_policy"],
+                    witness=snap.state["chain"][-1],
+                    dependency_versions=proposed.plan.payload["dependency_versions"],
+                ),
+            )
+            permission = self.permission(case, pending.digest)
             e = case.pre.snapshot.enrollment
             require(all(c["id"] != e.intent for c in snap.state["charges"]), "INTENT_CONFLICT")
             snap.state["active"] = dict(
