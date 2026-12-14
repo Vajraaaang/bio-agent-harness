@@ -41,8 +41,17 @@ class AuditTrail:
     def checking(self, condition: str, narrower: str | None = None) -> Iterator[None]:
         try:
             yield
-        except DesignRefusal:
-            raise
+        except DesignRefusal as exc:
+            if self.spend is None:
+                raise
+            raise DesignRefusal(
+                str(exc),
+                exc.condition,
+                self.evidence,
+                excluded=self.excluded,
+                spend=self.spend,
+                narrower=exc.narrower,
+            ) from exc
         except Refusal as exc:
             raise DesignRefusal(
                 str(exc),
