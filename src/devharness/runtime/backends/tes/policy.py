@@ -14,6 +14,7 @@ from devharness.custody.v3.checkpoints.model import Message
 from devharness.custody.v3.codec import Codec, Record, canonical, require, timestamp
 from devharness.custody.v3.store import Store
 from devharness.runtime.authority.policy import Port, local
+from devharness.runtime.backends import local as offline
 from devharness.runtime.resources.budget import LOCK_TYPE, Host, Profile, digest
 from devharness.runtime.workflows.template import Plan, Template, check_port, compile_plan
 
@@ -33,7 +34,7 @@ def identity() -> bytes:
     for name in names:
         with (root / name).open("rb") as stream:
             files[name] = file_digest(stream, "sha256").hexdigest()
-    return sha256(canonical([PROTOCOL, version, files])).digest()
+    return sha256(canonical([PROTOCOL, version, files, offline.identity(Host())])).digest()
 
 
 def decode(codec: Codec, wire: str, name: str) -> Record:

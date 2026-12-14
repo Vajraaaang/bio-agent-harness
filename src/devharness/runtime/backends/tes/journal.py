@@ -22,7 +22,18 @@ STREAM = "tes.mock.v1"
 class Event(Message):
     version: Literal["tes.mock/1"] = "tes.mock/1"
     clinical_release_allowed: Literal[False] = False
-    action: Literal["reserve", "handoff", "ack", "observe", "stage", "close", "withdraw", "dispute"]
+    action: Literal[
+        "reserve",
+        "handoff",
+        "ack",
+        "observe",
+        "verify",
+        "meter",
+        "stage",
+        "close",
+        "withdraw",
+        "dispute",
+    ]
     intent: Digest
     at: str
     order: Order | None = None
@@ -45,6 +56,8 @@ class Trace:
     latest: Report | None = None
     provider_id: str | None = None
     local: Usage | None = None
+    verifying: bool = False
+    measured: Usage | None = None
     charge: int | None = None
     dispute: str | None = None
     receipt: str | None = None
@@ -96,7 +109,7 @@ class Trace:
             and (event.reply is not None) == (action in ("ack", "observe"))
             and (event.reason is not None) == (action == "dispute")
             and (action == "dispute" or not (event.candidates or event.rejected))
-            and (event.local is not None) == (action == "stage"),
+            and (event.local is not None) == (action == "meter"),
             "UNKNOWN_HISTORY",
         )
         if action == "handoff":
@@ -108,18 +121,21 @@ class Trace:
         elif action == "dispute":
             codec.validate("RefusalCode", event.reason)
             self.dispute = event.reason
+        elif action == "verify":
+            require(self.latest and not self.verifying, "INVALID_TRANSITION")
+            self.verifying = True
+        elif action == "meter":
+            require(self.verifying and not self.measured and event.local, "INVALID_TRANSITION")
+            assert event.local
+            require(event.local.attempt == self.order.attempt, "ATTEMPT_CONFLICT")
+            self.measured = event.local
         elif action == "stage":
-            require(self.latest and event.local and self.local is None, "INVALID_TRANSITION")
-            assert self.latest and event.local
-            require(
-                event.local.attempt == self.order.attempt
-                and event.local.cleaned
-                and not event.local.error
-                and event.local.output == output(codec, self.order, self.latest),
-                "INVALID_RESULT",
-            )
-            self.local = event.local
+            self.stage(codec)
         elif action == "close":
+            require(
+                not self.verifying or (self.measured and self.measured.cleaned),
+                "TERMINATION_UNVERIFIED",
+            )
             require(self.latest and self.sent, "EXECUTION_UNVERIFIED")
             assert self.latest and self.sent
             cost = verify_report(codec, self.order, self.latest, None, self.sent, event.at)
@@ -138,6 +154,26 @@ class Trace:
             self.receipt = event.proof
         else:
             require(event.proof is None and event.final is None, "UNKNOWN_HISTORY")
+
+    def stage(self, codec: Codec) -> None:
+        usage = self.measured
+        require(self.latest and usage and not self.local, "INVALID_TRANSITION")
+        assert self.latest and usage
+        cap = self.order.profile
+        require(
+            usage.cleaned
+            and usage.group
+            and usage.scratch
+            and not usage.error
+            and usage.output == output(codec, self.order, self.latest)
+            and 0 < usage.peak_rss <= cap.memory_bytes
+            and 0 <= usage.cpu_us <= cap.cpus * cap.wall_seconds * 1000000
+            and 0 <= usage.elapsed_us < cap.wall_seconds * 1000000
+            and 0 <= usage.disk <= cap.storage_bytes
+            and usage.received == 2,
+            "INVALID_RESULT",
+        )
+        self.local = usage
 
     def observe(self, codec: Codec, event: Event, reply: Report) -> None:
         require(self.sent, "RECONCILE_FIRST")

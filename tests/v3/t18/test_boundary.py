@@ -245,6 +245,8 @@ def test_t00_evidence_closure_and_actual_cost(tmp_path: Path) -> None:
         "handoff",
         "ack",
         "observe",
+        "verify",
+        "meter",
         "stage",
         "observe",
         "close",
@@ -271,7 +273,7 @@ def test_t00_evidence_closure_and_actual_cost(tmp_path: Path) -> None:
     assert actual["payload"]["remote_cost_microunits"] == 7
     assert lab.batch.balance() == (7, 0)
     assert entries[0]["order"]["content"] == sha256(bytes(1)).hexdigest()
-    assert entries[4]["local"]["output"] == sha256(bytes([1])).hexdigest()
+    assert entries[5]["local"]["output"] == sha256(bytes([1])).hexdigest()
     assert isinstance(lab.p, Single) and lab.p.measured
     assert lab.p.measured["remote_cost_microunits"] == 0
 

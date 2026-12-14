@@ -60,7 +60,8 @@ It contains deliberately public fixture keys and a permissive test policy.
 2. Set the signed Environment lock to the 32 bytes from `tes.identity()` with
    T10 media type `application/vnd.devharness.offline-launch.v1`. This pins the
    Python version and hashes of the mock, verifier, fixture, scheduler service
-   and resource implementation. Pin the installation and dependencies externally.
+   and resource implementation, plus the T10 local launch identity. Pin the
+   installation and dependencies externally.
    The distinct lock prevents standalone T09 publication without a T10 receipt.
 3. Use one exploratory root artifact in the current public domain. Require
    `software_fixture`, binary `fixture-byte` version 1 and one byte in each direction.
@@ -117,10 +118,15 @@ The mock starts at the durable handoff instant. Its configured duration advances
 on the host clock. At the profile deadline the mock fails and stops accruing
 cost. The simulated worker uses one CPU second, two payload bytes of memory,
 no scratch, one slot and one output byte on success. Mock Usage is separate from
-the measured local verification stage. The latter reports thread CPU, elapsed
-time, the local process high-water RSS and process block-counter deltas around
-reproduction and staging. This can include unrelated coordinator work. It does
-not establish operating-system isolation or a provider resource guarantee.
+the measured local verification stage. The fixed T10 local Python verifier
+receives only the original public fixture byte. The coordinator checks the download
+and compares the independently reproduced local byte before staging. T10
+measures the isolated process group and reports CPU, wall time, peak memory,
+scratch and block counters. Its [sampling limits](../T10/README.md) apply.
+The 512 MiB ceiling is unchanged. A T18 launch marker without a subsequent
+receipt confirming process reaping and scratch cleanup keeps both holds
+open even if the mock has already removed its output. No live provider
+resource guarantee follows.
 
 - After interruption, reopen against the retained prefix, call T09 `recover`
   and rebuild the host with the same provider. Resolve `intent(attempt)`.
@@ -193,3 +199,13 @@ Replaying an already committed withdrawal can finish that release once. The
 [withdrawal controls](../../../../tests/v3/t18/test_withdraw.py) combine A16
 takeover with A29 interruption, concurrent handles, a running replacement, lost
 withdrawal responses and a previous confirmed invoice.
+
+### Verification history
+
+The first Ubuntu preview charged the lifetime peak of the entire test runner
+to each mock verification. Fourteen T18 cases refused at the 512 MiB ceiling.
+[Meter controls](../../../../tests/v3/t18/test_meter.py) require T10 worker
+evidence, reject a one-byte memory overrun and hold through missing worker
+and scratch cleanup receipts. The provider remains an in-memory double.
+Experimental transcripts from earlier draft revisions are retained for
+inspection only. Never resume them under a new implementation lock.

@@ -2,18 +2,22 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from hashlib import sha256
-from resource import RUSAGE_SELF, getrusage
-from sys import platform
-from time import monotonic_ns, thread_time_ns
+from pathlib import Path
+from subprocess import SubprocessError
+from tempfile import TemporaryDirectory
+from time import monotonic
 
 from pydantic import ValidationError
 
 from devharness.custody.fs import file_lock
 from devharness.custody.v3.codec import Record, Refusal, require
 from devharness.custody.v3.graph import Proposal
+from devharness.runtime.backends.runtime import Runtime
+from devharness.runtime.backends.supervisor import Meter, supervise
 from devharness.runtime.publication.fixture import snapshot
-from devharness.runtime.resources.budget import Host, Reservations, Usage, capacity
+from devharness.runtime.resources.budget import Host, Reservations, capacity
 from devharness.runtime.scheduling.model import (
     ACTIVE,
     Assignment,
@@ -426,12 +430,29 @@ class Batch:
                 self.service.cancel(job.id)
             return self._observe("cancel", provider_task_id)[1]
 
-    def _stage(self, ticket: Ticket, scope: Scope, trace: Trace, reply: Report) -> Usage:
+    def _worker(self, scope: Scope, ticket: Ticket, source: bytes, meter: Meter) -> bytes:
+        """Run only T10's fixed offline byte verifier. No provider bytes enter its arguments."""
+
+        def check() -> None:
+            self._authorize("submit")
+            self.service.assignment(ticket)
+
+        scratch = TemporaryDirectory(dir=self.store.objects.root, prefix=f"t10-{ticket.attempt}-")
+        root = Path(scratch.name)
+        meter.scratch = root.name
+        try:
+            return supervise(self.policy.host, (source,), root, scope.profile, meter, check)
+        finally:
+            terminated = meter.cleaned
+            meter.cleaned = False
+            try:
+                scratch.cleanup()
+                meter.cleaned = terminated and Runtime.absent(root)
+            except OSError as exc:
+                raise Refusal("TERMINATION_UNVERIFIED") from exc
+
+    def _stage(self, ticket: Ticket, scope: Scope, trace: Trace, reply: Report) -> None:
         a = self._assignment(ticket, scope)
-        order = trace.order
-        initial = getrusage(RUSAGE_SELF)
-        start = monotonic_ns()
-        cpu = thread_time_ns()
         (source,) = snapshot(self.store, scope.plan, a.invocation)
         self._live(scope, ticket, "RUNNING")()
         (work,) = self.provider.jobs[trace.intent]
@@ -440,28 +461,39 @@ class Batch:
             raise Refusal("OUTPUT_MISSING")
         if self.provider.corrupt:
             data = b""
-        local = reproduce(self.codec, order, reply, source, data)
-        self.service.stage(ticket, local)
-        measured = getrusage(RUSAGE_SELF)
-        # Charge the entire local process high-water mark, not just the payload.
-        peak = measured.ru_maxrss * (1 if platform == "darwin" else 1024)
-        require(0 < peak <= scope.profile.memory_bytes, "BUDGET_EXCEEDED")
-        return Usage(
-            attempt=order.attempt,
-            cleaned=True,
-            peak_rss=peak,
-            cpu_us=(thread_time_ns() - cpu + 999) // 1000,
-            elapsed_us=(monotonic_ns() - start + 999) // 1000,
-            disk=len(local),
-            received=len(data),
-            output=sha256(local).hexdigest(),
-            error=None,
-            group=None,
-            container=None,
-            heartbeats=0,
-            read_blocks=measured.ru_inblock - initial.ru_inblock,
-            written_blocks=measured.ru_oublock - initial.ru_oublock,
+        expected = reproduce(self.codec, trace.order, reply, source, data)
+        # A crash after this marker must not let provider cleanup clear a
+        # potentially live local verifier. Keep both holds on a missing receipt.
+        self._journal().append(
+            Event(action="verify", intent=trace.intent, at=self.service.now()),
+            self._live(scope, ticket, "RUNNING"),
         )
+        start = monotonic()
+        remaining = datetime.fromisoformat(a.attempt.deadline) - datetime.fromisoformat(
+            self.service.now()
+        )
+        meter = Meter(start, start + min(scope.profile.wall_seconds, remaining.total_seconds()))
+        error: str | None = "EXECUTION_UNVERIFIED"
+        local = None
+        try:
+            actual = self._worker(scope, ticket, source, meter)
+            require(meter.cleaned, "TERMINATION_UNVERIFIED")
+            meter.enforce(scope.profile)
+            require(actual == expected and meter.peak > 0, "INVALID_RESULT")
+            local, error = actual, None
+        except Refusal as exc:
+            error = str(exc)
+            raise
+        except (OSError, SubprocessError) as exc:
+            raise Refusal("EXECUTION_UNVERIFIED") from exc
+        finally:
+            usage = meter.receipt(ticket.attempt, local, error)
+            self._journal().append(
+                Event(action="meter", intent=trace.intent, local=usage, at=self.service.now()),
+                self._current,
+            )
+        self._authorize("submit")
+        self.service.stage(ticket, local)
 
     def retrieve_outputs(self, provider_task_id: str, ticket: Ticket) -> Record:
         with self._call():
@@ -475,12 +507,11 @@ class Batch:
                 return result
             assert trace.latest
             try:
-                usage = self._stage(ticket, scope, trace, trace.latest)
+                self._stage(ticket, scope, trace, trace.latest)
                 self._journal().append(
                     Event(
                         action="stage",
                         intent=trace.intent,
-                        local=usage,
                         at=self.service.now(),
                     ),
                     self._live(scope, ticket, "STAGING"),

@@ -70,3 +70,33 @@ def test_no_release_with_unverified_local_cleanup(
     assert not lab.store.winner(t.task, 1)
     for directory in retained:
         directory.cleanup()
+
+
+def test_missing_worker_receipt_keeps_reservation_after_takeover(tmp_path: Path) -> None:
+    class Interrupted(Exception):
+        pass
+
+    enabled = False
+    count = 0
+
+    def stop(point: str) -> None:
+        nonlocal count
+        if enabled and point == "before_domain_commit":
+            count += 1
+            if count == 3:
+                raise Interrupted
+
+    mock = MockProvider()
+    lab = Rig(tmp_path, mock, hook=stop)
+    t = lab.lease()
+    identity = lab.batch.submit(t, uid(501)).payload["provider_task_id"]
+    enabled = True
+    with pytest.raises(Interrupted):
+        lab.batch.retrieve_outputs(identity, t)
+    enabled = False
+    assert json.loads(lab.store.domain_read(STREAM)[1] or b"{}")["action"] == "verify"
+    recovered = Rig(tmp_path, mock, retained=lab.store.prefix(), takeover=True)
+    with pytest.raises(Refusal, match="TERMINATION_UNVERIFIED"):
+        recovered.batch.verify_cleanup(identity)
+    assert recovered.batch.balance() == (0, 180) and Reservations(recovered.store).active()
+    assert not recovered.store.winner(t.task, 1)
