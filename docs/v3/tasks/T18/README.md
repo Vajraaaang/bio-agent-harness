@@ -170,3 +170,26 @@ with a surviving mock or explicitly missing inventory. They do not demonstrate
 real host crash survival, external retention, deployment security or live TES
 conformance. T19b owns integrated acceptance. I07 remains open for live use.
 `clinical_release_allowed = false` permanently.
+
+### Withdrawal after coordinator loss
+
+Before the handoff marker, a coordinator can stop after the T18 reservation,
+the T10 hold or T09 dispatch. T09 may already have settled or replaced that
+attempt when recovery begins. Use the original attempt, reservation and
+invocation to find its cancellation, interruption, supersession or settlement
+in T09 history. The current task may belong to a different worker. Never
+interrupt or release that worker to reconcile an older reservation.
+
+For this cut the host Evidence port must also confirm `no_handoff` for the
+original Job and SubmissionIntent digest. Check that exact intent and attempt
+against the authoritative fixture inventory. Unrelated jobs and their invoices
+remain intact. A missing provider response alone cannot establish non-delivery.
+Any durable handoff marker, including one without a returned ID, prohibits
+withdrawal. A live unfenced lease also prohibits it.
+
+The owner-only `tes.withdraw.lock` in the disposable domain serializes concurrent
+withdrawals through release of the original T10 hold. The WAL retains authority.
+Replaying an already committed withdrawal can finish that release once. The
+[withdrawal controls](../../../../tests/v3/t18/test_withdraw.py) combine A16
+takeover with A29 interruption, concurrent handles, a running replacement, lost
+withdrawal responses and a previous confirmed invoice.

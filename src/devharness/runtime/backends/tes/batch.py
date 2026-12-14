@@ -9,6 +9,7 @@ from time import monotonic_ns, thread_time_ns
 
 from pydantic import ValidationError
 
+from devharness.custody.fs import file_lock
 from devharness.custody.v3.codec import Record, Refusal, require
 from devharness.custody.v3.graph import Proposal
 from devharness.runtime.publication.fixture import snapshot
@@ -594,23 +595,17 @@ class Batch:
 
     def withdraw(self, submission_intent: str) -> None:
         """Only the pre-handoff cut proves a process loss could have had zero provider effects."""
-        with self._call():
-            try:
-                book = self._journal()
-                trace = self._find(book, submission_intent, intent=True)
-                require(trace.sent is None, "RECONCILE_FIRST")
-                if trace.charge is None:
-                    trace = self._settle(book, trace)
-                self._release(trace)
-            except Refusal as exc:
-                if str(exc) != "STALE_REVISION":
-                    raise
-                # Another handle may have won. Only reattach to that exact
-                # committed withdrawal. Never replay a fresh financial decision.
-                prior = self._find(self._journal(), submission_intent, intent=True)
-                if prior.sent is not None or prior.charge != 0:
-                    raise
-                self._release(prior)
+        # Independent handles can have disjoint mock inventories. Serialize
+        # withdrawal through the T10 release, including lost-commit recovery.
+        # This lock carries no authority. The journal CAS still fences every write.
+        with self._call(), file_lock(self.store.objects.root / "tes.withdraw.lock"):
+            self._current()
+            book = self._journal()
+            trace = self._find(book, submission_intent, intent=True)
+            require(trace.sent is None, "RECONCILE_FIRST")
+            if trace.charge is None:
+                trace = self._settle(book, trace)
+            self._release(trace)
 
     def verify_cleanup(self, provider_task_id: str) -> Record:
         with self._call():

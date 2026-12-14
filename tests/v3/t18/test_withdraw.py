@@ -113,10 +113,13 @@ def test_only_a_fenced_pre_handoff_attempt_can_withdraw(tmp_path: Path, cut: int
     assert lab.batch.balance() == (0, 0) and not Reservations(lab.store).active()
 
 
-def test_concurrent_withdrawal_after_settlement(tmp_path: Path) -> None:
-    lab, t, intent = stop_after_reservation(tmp_path)
+@pytest.mark.parametrize("cut", [1, 2, 3])
+def test_concurrent_withdrawal(tmp_path: Path, cut: int) -> None:
+    lab, t, intent = stop_after_reservation(tmp_path, cut)
     lab.service.cancel(t.task)
-    job = lab.service.settle(t.task, t.attempt, "cancelled", key("cancelled"))
+    if cut == 1:
+        lab.service.settle(t.task, t.attempt, "cancelled", key("cancelled"))
+    job = lab.service.status(t.task)
     other = Rig(tmp_path, MockProvider(), retained=lab.store.prefix())
     barrier = Barrier(2)
 
@@ -128,6 +131,7 @@ def test_concurrent_withdrawal_after_settlement(tmp_path: Path) -> None:
         list(pool.map(withdraw, [lab, other]))
     assert lab.store.domain_read(STREAM)[0] == 2 and lab.service.status(t.task) == job
     assert other.batch.balance() == lab.batch.balance() == (0, 0)
+    assert not Reservations(lab.store).active()
 
 
 @pytest.mark.parametrize("cut", [1, 2, 3, 4])
@@ -176,3 +180,36 @@ def test_takeover_retry_with_prior_confirmed_charge(tmp_path: Path, cut: int) ->
     assert c.batch.balance() == (1, 0) and not Reservations(c.store).active()
     assert c.batch.verify_cleanup(identity).payload["billing"] == "confirmed"
     assert mock.submissions == 1 and not c.store.winner(ticket.task, 1)
+
+
+@pytest.mark.parametrize("cut", [1, 2])
+def test_lose_withdrawal_commit_response(tmp_path: Path, cut: int) -> None:
+    lab, t, intent = stop_after_reservation(tmp_path, 2)
+    lab.service.cancel(t.task)
+    count = 0
+
+    def fail(point: str) -> None:
+        nonlocal count
+        if point == "after_domain_commit":
+            count += 1
+            if count == cut:
+                raise Interrupted
+
+    writer = Rig(tmp_path, lab.provider, retained=lab.store.prefix(), hook=fail)
+    with pytest.raises(Interrupted):
+        writer.batch.withdraw(intent)
+    resumed = Rig(tmp_path, lab.provider, retained=lab.store.prefix(), takeover=True)
+    resumed.batch.withdraw(intent)
+    assert resumed.store.domain_read(STREAM)[0] == 2
+    assert not Reservations(resumed.store).active() and resumed.batch.balance() == (0, 0)
+    assert resumed.provider.transfers == 0
+
+
+def test_no_handoff_needs_its_own_evidence(tmp_path: Path) -> None:
+    lab, t, intent = stop_after_reservation(tmp_path, 2)
+    lab.service.cancel(t.task)
+    # Simulate contradictory provider evidence for this intent, even with no job row.
+    lab.provider.jobs[intent] = []
+    with pytest.raises(Refusal, match="EVIDENCE_REQUIRED"):
+        lab.batch.withdraw(intent)
+    assert lab.batch.balance() == (0, 180) and Reservations(lab.store).active()
