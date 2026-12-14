@@ -97,6 +97,7 @@ def split(codec: Codec, host: Host, retained: str, *, page_size: int = 100) -> I
     lineage = ancestry(study, panels)
     current(host, study)
     diagnostics = tuple(_diagnose(study.split_seed, data) for data in panels)
+    remaining = frozen.output_limit
     for data, diagnostic in zip(panels, diagnostics, strict=True):
         panel = data.panel
         closure = union(
@@ -127,6 +128,7 @@ def split(codec: Codec, host: Host, retained: str, *, page_size: int = 100) -> I
                     _draw(study.split_seed, data, r) for r in data.cells[start : start + page_size]
                 ),
             )
-            page.encode()
+            remaining -= len(page.encode())
+            require(remaining >= 0, "RESOURCE_LIMIT")
             current(host, study)
             yield page

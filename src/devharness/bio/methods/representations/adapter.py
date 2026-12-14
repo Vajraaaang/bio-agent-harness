@@ -129,6 +129,8 @@ def compare(codec: Codec, host: Host, retained: str) -> Comparison:
             winner=winner,
             reason=reason,
         )
-        wire.artifact(report.version, report.encode())
+        raw = report.encode()
+        require(len(raw) <= frozen.output_limit, "RESOURCE_LIMIT")
+        wire.artifact(report.version, raw)
         current(host, study)
     return Comparison(report, wire.freeze())

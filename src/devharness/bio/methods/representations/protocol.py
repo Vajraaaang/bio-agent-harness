@@ -7,7 +7,8 @@ from devharness.bio.estimands.design.inputs import Benchmark, Profile, Request
 from devharness.bio.estimands.design.records import method, rule, selection
 from devharness.bio.estimands.evidence import Builder, Evidence
 from devharness.bio.measurement_v3.model import Keys
-from devharness.custody.v3.codec import Codec, canonical, digest_key, require
+from devharness.custody.v3.codec import MAX_RECORD, Codec, canonical, digest_key, require
+from devharness.custody.v3.graph import MAX_METADATA
 
 from .inputs import ALGORITHMS, TOL, Algorithm, Host, Study, current
 
@@ -29,6 +30,7 @@ class Freeze:
     protocol: str
     strategies: tuple[Strategy, ...]
     evidence: Evidence
+    output_limit: int
 
 
 def _strategy(
@@ -102,15 +104,15 @@ def register(wire: Builder, study: Study, host: Host) -> Freeze:
         and budget.raw == study.budget.encode()
         and budget.payload["max_remote_cost_microunits"] == 0
         and budget.payload["currency"] is None
+        and budget.payload["max_memory_bytes"] >= 512 * 2**20
+        and budget.payload["max_storage_bytes"] >= MAX_METADATA
         and all(
             budget.payload[k] > 0
             for k in (
-                "max_memory_bytes",
                 "max_output_bytes",
                 "max_wall_seconds",
                 "max_parallel_tasks",
                 "max_cpu_seconds",
-                "max_storage_bytes",
             )
         ),
         "RESOURCE_LIMIT",
@@ -134,7 +136,8 @@ def register(wire: Builder, study: Study, host: Host) -> Freeze:
     protocol = selection(wire, selector, benchmark, settings[0])
     raw = canonical(["representations.freeze/1", study.digest(), protocol])
     current(host, study)
-    return Freeze(sha256(raw).hexdigest(), protocol, strategies, wire.freeze())
+    cap = min(MAX_RECORD, budget.payload["max_output_bytes"])
+    return Freeze(sha256(raw).hexdigest(), protocol, strategies, wire.freeze(), cap)
 
 
 def freeze(codec: Codec, host: Host) -> Freeze:
