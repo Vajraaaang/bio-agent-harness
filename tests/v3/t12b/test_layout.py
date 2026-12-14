@@ -97,3 +97,45 @@ def test_single_correct_dense_attribute(tmp_path: Path, name: str) -> None:
 
     live = experiment(tmp_path, layer="X", mutate=matching)
     assert analyze(CODEC, live, live.key).report.spot_count == 4
+
+
+@pytest.mark.parametrize("layer", ["counts", "X"])
+@pytest.mark.parametrize("axis", ["obs", "var"])
+@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("trap", ["shape", "type", "version", "absent", "matching"])
+def test_identity_index_layout(
+    tmp_path: Path, layer: str, axis: str, custom: bool, trap: str
+) -> None:
+    def index(root: h5py.File) -> None:
+        group = root[axis]
+        name = "_index"
+        if custom:
+            name = "spot_key" if axis == "obs" else "gene_key"
+            group.move("_index", name)
+            group.attrs["_index"] = name
+            # An unused conventional column cannot substitute for the named axis.
+            group.create_dataset("_index", data=["decoy"])
+        column = group[name]
+        if trap == "matching":
+            column.attrs.update(
+                {
+                    "encoding-type": "string-array",
+                    "encoding-version": "0.2.0",
+                    "shape": column.shape,
+                }
+            )
+        elif trap == "shape":
+            column.attrs["shape"] = (7,)
+        elif trap == "type":
+            column.attrs["encoding-type"] = "array"
+        elif trap == "version":
+            column.attrs["encoding-version"] = "0.1.0"
+
+    live = experiment(tmp_path, layer=layer, mutate=index)
+    if trap in ("matching", "absent"):
+        report = analyze(CODEC, live, live.key).report
+        assert report.features == ("a", "b") and report.feature_columns == (1, 0)
+        assert [s.key for s in report.frames[0].spots] == [f"L0:{j}" for j in range(4)]
+    else:
+        with pytest.raises(DesignRefusal, match="INPUT_MISMATCH"):
+            analyze(CODEC, live, live.key)
