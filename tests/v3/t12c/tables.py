@@ -2,9 +2,9 @@
 
 from statistics import NormalDist
 
-from devharness.bio.methods.cohorts.adapter import Batch, Row, Table
-
 from devharness.bio.methods.cohorts.alignment import Prepared
+from devharness.bio.methods.cohorts.tables import Batch, Row, Table
+from devharness.bio.replication.correspondence import Status
 
 from .fixtures import Panel, digest
 
@@ -20,7 +20,13 @@ def batch(host: Panel, pre: Prepared, values: tuple[Values, ...]) -> Batch:
         for gene, outcome in zip(data.features, results, strict=True):
             trace = digest(f"{gene}-{study.basis.study}")
             if isinstance(outcome, str):
-                status = {"FILTERED": "filtered", "SINGULAR": "failed"}.get(outcome, "unavailable")
+                status: Status = (
+                    "filtered"
+                    if outcome == "FILTERED"
+                    else "failed"
+                    if outcome == "SINGULAR"
+                    else "unavailable"
+                )
                 rows.append(
                     Row(
                         feature=gene,

@@ -5,10 +5,10 @@ from statistics import NormalDist
 
 import pytest
 
+from devharness.bio.methods.cohorts.pool import pool
+
 
 def test_fixed_and_explicit_two_study_policy() -> None:
-    from devharness.bio.methods.cohorts.pool import pool
-
     pairs = ((1.0, 1.0), (3.0, 2.0))
     fixed = pool(pairs, "fixed", "none", "two_sided")
     assert fixed.k == 2 and fixed.method == "fixed" and fixed.fallback == "none"
@@ -28,8 +28,6 @@ def test_fixed_and_explicit_two_study_policy() -> None:
 
 
 def test_three_study_moments() -> None:
-    from devharness.bio.methods.cohorts.pool import pool
-
     fit = pool(((-2.0, 1.0), (0.0, 1.0), (2.0, 1.0)), "random", "none", "two_sided")
     assert fit.k == 3 and fit.method == "DL"
     row = fit.estimate
@@ -42,16 +40,12 @@ def test_three_study_moments() -> None:
 
 @pytest.mark.parametrize("pairs", [(), ((1.0, 1.0),)])
 def test_too_few(pairs: tuple[tuple[float, float], ...]) -> None:
-    from devharness.bio.methods.cohorts.pool import pool
-
     fit = pool(pairs, "fixed", "none", "positive")
     assert fit.k == len(pairs) and fit.reason == "INSUFFICIENT_STUDIES"
     assert fit.estimate is None and fit.method is None
 
 
 def test_floor_and_arithmetic_failure() -> None:
-    from devharness.bio.methods.cohorts.pool import pool
-
     fit = pool(((1.0, 1.0), (1.0, 2.0), (1.0, 3.0)), "random", "none", "negative")
     assert fit.estimate and fit.estimate.q == fit.estimate.tau2 == 0
     assert fit.estimate.se == pytest.approx(6 / 7) and "HK_FLOOR" in fit.warnings

@@ -94,6 +94,7 @@ class Freeze(Frozen):
     options: str
     parameters: str
     family: str
+    sensitivity_family: str | None
     external_family: str | None
     direction: Direction
     studies: tuple[Basis, ...]
@@ -117,6 +118,7 @@ class Prepared:
     signed: Signed
     checked: tuple[Checked, ...]
     family: Family
+    sensitivity: Family | None
     external_family: Family | None
     evidence: Evidence
 
@@ -294,7 +296,14 @@ def compatible(wire: Builder, mapping: Mapping, checks: tuple[Checked, ...]) -> 
     disjoint(wire.codec, mapping, checks)
 
 
-def hypotheses(wire: Builder, mapping: Mapping, first: Checked, *, external: bool) -> Family:
+def hypotheses(
+    wire: Builder,
+    mapping: Mapping,
+    first: Checked,
+    *,
+    external: bool = False,
+    sensitivity: bool = False,
+) -> Family:
     # Keep cohort contrasts and the two synthesis targets in separate digest domains.
     q = first.request.question
     assert q.time is not None and q.direction != "unspecified"
@@ -307,7 +316,11 @@ def hypotheses(wire: Builder, mapping: Mapping, first: Checked, *, external: boo
         null = wire.definition("at least one component null", [*scope, list(mapping.pair or ())])
         alternative = wire.definition("both component alternatives", scope)
     else:
-        target = "common log rate ratio" if mapping.estimator == "fixed" else "mean log rate ratio"
+        target = (
+            "common log rate ratio"
+            if mapping.estimator == "fixed" or sensitivity
+            else "mean log rate ratio"
+        )
         null = wire.definition("pooled null", [*scope, target, original["null_hypothesis"]])
         alternative = wire.definition("pooled alternative", [*scope, target, q.direction])
     estimand = wire.add(
@@ -340,7 +353,7 @@ def hypotheses(wire: Builder, mapping: Mapping, first: Checked, *, external: boo
 
 def parameters(
     wire: Builder, mapping: Mapping, signed: str, checks: tuple[Checked, ...]
-) -> tuple[str, Family, Family | None, str]:
+) -> tuple[str, Family, Family | None, Family | None, str]:
     source = wire.records[wire.records[signed].payload["statement"]].payload["source"]
     evidence = wire.add(
         "Evidence",
@@ -358,6 +371,9 @@ def parameters(
         overlap=mapping.overlap,
     )
     family = hypotheses(wire, mapping, checks[0], external=False)
+    sensitivity = None
+    if mapping.fallback == "exploratory_declared":
+        sensitivity = hypotheses(wire, mapping, checks[0], sensitivity=True)
     external = None
     if mapping.pair and checks[0].request.question.direction != "two_sided":
         external = hypotheses(wire, mapping, checks[0], external=True)
@@ -365,12 +381,13 @@ def parameters(
         {
             "signed_mapping": signed,
             "protocol": "cohorts.pool/1",
+            "fixed_sensitivity_family": sensitivity.key if sensitivity else None,
             "external_diagnostic_family": external.key if external else None,
         },
         options=options,
         adjustment=family.key,
     )
-    return options, family, external, params
+    return options, family, sensitivity, external, params
 
 
 def current(trust: Trust, host: Host, prepared: Prepared) -> None:
@@ -408,7 +425,7 @@ def prepare(trust: Trust, host: Host) -> Prepared:
     with audit.checking("current T07 designs, target, orientation, axes and curator closures"):
         checks = tuple(check_study(wire.codec, host, s, mapping.target) for s in mapping.studies)
         compatible(wire, mapping, checks)
-        options, family, external, params = parameters(wire, mapping, signed, checks)
+        options, family, sensitivity, external, params = parameters(wire, mapping, signed, checks)
         direction = checks[0].request.question.direction
         assert direction != "unspecified"
         frozen = Freeze(
@@ -418,10 +435,13 @@ def prepare(trust: Trust, host: Host) -> Prepared:
             parameters=params,
             direction=direction,
             family=family.key,
+            sensitivity_family=sensitivity.key if sensitivity else None,
             external_family=external.key if external else None,
             features=mapping.features,
             studies=tuple(c.basis for c in checks),
         )
-        prepared = Prepared(frozen, mapping, registered, checks, family, external, wire.freeze())
+        prepared = Prepared(
+            frozen, mapping, registered, checks, family, sensitivity, external, wire.freeze()
+        )
         current(trust, host, prepared)
     return prepared

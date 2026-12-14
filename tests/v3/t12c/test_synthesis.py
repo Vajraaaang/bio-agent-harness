@@ -1,23 +1,21 @@
 """Public entry controls. Complete feature axes are independent of method output."""
 
+from collections.abc import Mapping
 from math import erfc, sqrt
 from pathlib import Path
 from statistics import NormalDist
 
 import pytest
 
+from devharness.bio.methods.cohorts.adapter import synthesize
+from devharness.bio.methods.cohorts.alignment import prepare
 from devharness.custody.v3.codec import Refusal
 
 from .fixtures import panel
+from .tables import batch
 
 
 def test_five_matching_signs_are_not_replication(tmp_path: Path) -> None:
-    from devharness.bio.methods.cohorts.adapter import synthesize
-
-    from devharness.bio.methods.cohorts.alignment import prepare
-
-    from .tables import batch
-
     axis = tuple("abcde")
     host = panel(tmp_path, (axis, axis), direction="positive")
     frozen = prepare(host.trust, host)
@@ -45,12 +43,6 @@ def test_five_matching_signs_are_not_replication(tmp_path: Path) -> None:
 
 
 def test_opposite_zero_and_small_components(tmp_path: Path) -> None:
-    from devharness.bio.methods.cohorts.adapter import synthesize
-
-    from devharness.bio.methods.cohorts.alignment import prepare
-
-    from .tables import batch
-
     host = panel(tmp_path, (tuple("abc"),) * 2, direction="negative")
     pre = prepare(host.trust, host)
     data = batch(host, pre, (((-4.0, 1.0),) * 3, ((2.0, 1.0), (0.0, 1.0), (-3.0, 1.0))))
@@ -64,12 +56,6 @@ def test_opposite_zero_and_small_components(tmp_path: Path) -> None:
 
 
 def test_missing_k_and_leave_one_out(tmp_path: Path) -> None:
-    from devharness.bio.methods.cohorts.adapter import synthesize
-
-    from devharness.bio.methods.cohorts.alignment import prepare
-
-    from .tables import batch
-
     host = panel(tmp_path, (tuple("abc"), tuple("ab"), ("a",)))
     host.register(estimator="random", fallback="exploratory_declared")
     pre = prepare(host.trust, host)
@@ -97,12 +83,6 @@ def test_missing_k_and_leave_one_out(tmp_path: Path) -> None:
 
 
 def test_identical_study_tables_under_aliases(tmp_path: Path) -> None:
-    from devharness.bio.methods.cohorts.adapter import synthesize
-
-    from devharness.bio.methods.cohorts.alignment import prepare
-
-    from .tables import batch
-
     host = panel(tmp_path)
     pre = prepare(host.trust, host)
     values = ((1.0, 1.0), (2.0, 1.0))
@@ -117,12 +97,6 @@ def test_identical_study_tables_under_aliases(tmp_path: Path) -> None:
 
 
 def test_frozen_fallback_keeps_its_own_sensitivity_family(tmp_path: Path) -> None:
-    from devharness.bio.methods.cohorts.adapter import synthesize
-
-    from devharness.bio.methods.cohorts.alignment import prepare
-
-    from .tables import batch
-
     host = panel(tmp_path, (("a", "b"), ("a", "b"), ("a",)))
     host.register(estimator="random", fallback="exploratory_declared")
     pre = prepare(host.trust, host)
@@ -139,12 +113,6 @@ def test_frozen_fallback_keeps_its_own_sensitivity_family(tmp_path: Path) -> Non
 
 
 def test_per_feature_missingness_and_frozen_denominator(tmp_path: Path) -> None:
-    from devharness.bio.methods.cohorts.adapter import synthesize
-
-    from devharness.bio.methods.cohorts.alignment import prepare
-
-    from .tables import batch
-
     host = panel(tmp_path, (tuple("abcde"),) * 2, direction="positive", change="filter")
     pre = prepare(host.trust, host)
     tables = batch(
@@ -172,18 +140,12 @@ def test_per_feature_missingness_and_frozen_denominator(tmp_path: Path) -> None:
 
 
 def test_malformed_or_substituted_inputs(tmp_path: Path) -> None:
-    from devharness.bio.methods.cohorts.adapter import synthesize
-
-    from devharness.bio.methods.cohorts.alignment import prepare
-
-    from .tables import batch
-
     host = panel(tmp_path)
     pre = prepare(host.trust, host)
     tables = batch(host, pre, (((1.0, 1.0), (2.0, 1.0)), ((2.0, 2.0), (3.0, 1.0))))
     a, b = tables.tables
     x, y = b.rows
-    for patch in (
+    patches: tuple[Mapping[str, object], ...] = (
         dict(scale="log2_fold_change"),
         dict(design=a.design),
         dict(study=a.study),
@@ -206,7 +168,8 @@ def test_malformed_or_substituted_inputs(tmp_path: Path) -> None:
                 dict(status="filtered", reason="FILTERED", p=None, se=None, effect=None),
             )
         ),
-    ):
+    )
+    for patch in patches:
         invalid = tables.model_copy(update=dict(tables=(a, b.model_copy(update=patch))))
         host.results[tables.freeze] = invalid.digest()
         with pytest.raises(Refusal):
