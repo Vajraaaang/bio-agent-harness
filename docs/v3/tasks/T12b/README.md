@@ -7,7 +7,8 @@ The following are engineering choices for disposable public software fixtures.
 They confer no scientific authority. Keep clinical release permanently false.
 
 * Bind a host-retained design to a current T07 admission, its complete T06
-  proof/3, a T10 eligible immutable H5AD object and a pinned MethodIdentity.
+  proof, a T10 eligible immutable H5AD object and a pinned MethodIdentity.
+  The original fixture used revision 3. Current use requires revision 4.
   Use one unaggregated raw UMI root. Join by exact keys including library
   barcodes. Verify both axes and preserve permutations. Require explicit
   donor, specimen, section, frame and physical unit per spot. A repeated
@@ -106,6 +107,36 @@ before use. No method selection, comparison, registry edit or fallback.
    evidence key, original failed inputs and any exclusions with the attempt.
    A failed run emits no partial analysis. Retry only through the host.
 
+### Current admission and interrupted analysis
+
+After [T06 revision 4](../T06/README.md#revision-4-migration), require a
+fresh accepted `measurement.proof/4` with the audited primitive logical
+type. Preserve proofs 1–3, historical refusals and prior exposure. Never
+relabel an old proof or use its dependent design for a new computation.
+A contradictory raw encoding now yields a retained `INVALID_SCHEMA`
+refusal at admission for either spatial layer choice. No current pages,
+spatial source or computational grant follow. The six affected layout
+cases check the exact refusal, denied pages and denied proof-bound session.
+Independent calls to the spatial layout check still reject the same
+declarations. Later checks retain their own exact outcomes.
+
+The adapter uses the T06 decoder classification for coordinate data and
+the T06 block reader for expression. Confirmed format corruption, including
+a failed HDF5 checksum, is a data refusal. Descriptor errors, ambiguous I/O,
+timeouts, cancellation and interruption propagate to the caller. A typed
+refusal hiding an operational failure becomes an incomplete-analysis
+runtime error with its original cause. No failed analysis returns a partial
+report or writes an admission receipt. The host retains the failure with
+the attempt. An authorized retry resolves the original design and current
+authority again, including when invoked inside an earlier error handler.
+Revoked authority bars rereading. No automatic retry is performed.
+
+[Interruption controls](../../../../tests/v3/t12b/test_interruption.py)
+exercise the byte stream, both layers, coordinates, geometry, source
+lifecycle and authority checks. They compare successful retries to an
+uninterrupted analysis and require the admission, incident history and
+ledger prefix to remain unchanged.
+
 ### Supported input
 
 One admitted `rna` UMI H5AD root with integer `layers/counts`. Require
@@ -177,9 +208,9 @@ arrays and string label columns allow their matching H5AD `array` or
 and the exact two-dimensional shape, with version `0.1.0` when present.
 Every explicit shape must be a one-dimensional integer vector matching
 the physical dataset or admitted matrix dimensions. Missing optional
-declarations remain supported. A conflict returns INPUT_MISMATCH before
-normalization. The original failed controls are retained in the first
-candidate's evidence directory. Independent re-review remains separate.
+declarations remain supported. A conflict reaching the spatial layout
+check returns INPUT_MISMATCH before normalization. The original failed
+controls are retained in the first candidate's evidence directory. Independent re-review remains separate.
 
 At `2b28cc1` the same check was missing for the observation and feature
 index datasets. T06 already checked the physical values and lengths.
