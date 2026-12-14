@@ -83,7 +83,7 @@ provider, scientific handler, transfer, review verdict or seal capability.
    hold the unique reservation across all handles. Use the original ID for lookup.
    Reconcile accepted spends even after `fence`, cancellation or expiry. Never reopen
    an uncertain reservation. The fixture uses the reserved authority namespace and
-   its own closed `investigations.fixture/1` history. T03's earlier one-slot controller
+   its own closed `investigations.fixture/2` history. T03's earlier one-slot controller
    retains its own schema. Neither may enroll over the other. Keep independent T03
    floors for every committed revision and check the retained prefix on restart.
    T01 forbids new publication anchor allocation after authority enrollment.
@@ -130,3 +130,23 @@ timing channels, long-run recovery, independent identity, actual clinical or bio
 evidence, real effect estimation, external replication or method validity. D01–D09,
 T13, T14 and full T19 integration remain open. Maximum evidence here is L1 software
 execution. Clinical release is permanently false.
+
+
+## A27 review correction
+
+The initial candidate blocked an authenticated unrelated successor after the debit.
+The additional tests in `test_successors` first reproduced that refusal. The internal
+trial history now retains the complete sequence of signed extensions, with a limit
+of 64. Check each anchor against its first authenticated intent, unchanged budget,
+exposure, execution and event roots, exact predecessor and witness lookup. Reject
+local collisions with reserved or charged intent IDs, dependency vectors and fixture
+publications. A distinct digest alone cannot demonstrate independence. The host must
+also attest actual semantic disjointness for the exact scope and append through
+`t08_disjoint_scope`. Recheck this premise and the signed extension evidence on use.
+After spend, the original local commit fixes the receipt's ordinal. Every subsequent
+ordinal needs explicit verified anchor evidence. An unverified advance, changed
+lookup, revoked authority or relevant correction fences access. No slot is refunded.
+
+The pre-review disposable `investigations.fixture/1` trial cannot establish this
+history and is rejected. Preserve old evidence without importing rights or opening
+a second domain. No deployed data or T00 wire revision changes.

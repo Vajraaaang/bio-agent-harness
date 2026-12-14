@@ -65,7 +65,21 @@ class Execution:
             state["receipt"].encode(),
             h.port.clock(),
         )
-        require(signed.digest == snap.state["chain"][-1], "PREFIX_DIVERGENCE")
+        # The debit is an ancestor, not necessarily the tip. Every intervening
+        # ordinal must have separate verified disjoint evidence (History.online).
+        commit = checked(self.codec, "LocalCommit", state["commit"].encode())
+        ordinal = commit.payload["sequence"]
+        successors = {
+            self.codec.decode(row["append"].encode()).payload["domain_sequence"]
+            for row in snap.state["extensions"]
+        }
+        require(
+            ordinal <= snap.state["ordinal"]
+            and commit.payload["receipt"] == signed.digest == snap.state["chain"][ordinal]
+            and commit.payload["intent"] == self.codec.decode(state["intent"].encode()).digest
+            and set(range(ordinal + 1, snap.state["ordinal"] + 1)) <= successors,
+            "PREFIX_DIVERGENCE",
+        )
         permission = self.approval.live(
             snap, case, tuple(i.artifact for i in inputs if i.publication)
         )
@@ -350,6 +364,9 @@ class Execution:
                 for row in state["winners"]
             )
             permission = self.approval.live(snap, case, keys)
+            snap.state.setdefault("publications", []).extend(
+                self.codec.decode(w["publication"].encode()).digest for w in state["winners"]
+            )
             snap.state["closed"].append(state["slot"])
             snap.state["active"] = None
             snap.state["charges"][-1].update(

@@ -5,7 +5,7 @@ from devharness.custody.v3.authority.witness import receipt
 from devharness.custody.v3.codec import Fields, Record, Refusal, canonical, require
 
 from .approval import Approval, Trial, active, current_pair
-from .history import History, Snapshot
+from .history import History, Snapshot, digest
 
 
 class Spending:
@@ -142,6 +142,7 @@ class Spending:
                     plan=key,
                     slot=state["slot"],
                     partition=state["partition"],
+                    versions=state["versions"],
                     allocation=state["allocation"],
                     intent=intent.digest,
                     commit=commit.digest,
@@ -167,6 +168,41 @@ class Spending:
                 snap.state["stopped"] = True
                 h.save(snap, "FENCED")
 
+    def disjoint(self, snap: Snapshot, anchor: Record) -> str:
+        """Reject local collisions even before the independent proof of semantic disjointness."""
+        s = snap.state
+        state = s["active"]
+        ids = {c["id"] for c in s["charges"]}
+        versions = {c["versions"] for c in s["charges"]}
+        publications = set(s.get("publications", []))
+        if state is not None:
+            require(
+                state["phase"]
+                in (
+                    "AUTHORIZED",
+                    "AWAITING_APPROVAL",
+                    "LOCAL_COMMIT",
+                    "ACCESS_AUTHORIZED",
+                    "ACCESS_CONSUMED",
+                )
+                and state["fence"] is None,
+                "SCOPE_FENCED",
+            )
+            ids.add(state["id"])
+            versions.add(state["versions"])
+            publications.update(
+                self.codec.decode(w["publication"].encode()).digest for w in state["winners"]
+            )
+        require(
+            anchor.payload["id"] not in ids
+            and anchor.payload["dependency_versions"] not in versions
+            and anchor.payload["publication"] not in publications,
+            "SCOPE_FENCED",
+        )
+        return digest(
+            [state["plan"] if state else None, sorted(ids), sorted(versions), sorted(publications)]
+        )
+
     def unrelated(self, anchor: bytes, append: bytes) -> None:
         """Adopt one authenticated external fixture anchor under an explicit disjointness check."""
         h = self.history
@@ -174,13 +210,17 @@ class Spending:
         request = checked(self.codec, "WitnessAppend", append)
         with h.command("unrelated_anchor", request.digest) as snap:
             s = snap.state
-            state = s["active"]
-            if state:
-                require(
-                    state["phase"] in ("AUTHORIZED", "AWAITING_APPROVAL")
-                    and state["id"] != item.payload["id"],
-                    "SCOPE_FENCED",
-                )
+            for entry in s["extensions"]:
+                if self.codec.decode(entry["anchor"].encode()).payload["id"] == item.payload["id"]:
+                    require(
+                        entry["anchor"].encode() == anchor and entry["append"].encode() == append,
+                        "KEY_CONFLICT",
+                    )
+                    h.online(snap)
+                    return
+            scope = self.disjoint(snap, item)
+            cut = h.store.prefix()
+            h.ancestors(snap)
             prefix = snap.floor.prefix
             require(
                 request.payload
@@ -199,9 +239,16 @@ class Spending:
             raw = h.witness.lookup(h.domain, item.payload["id"])
             if raw is None:
                 raise Refusal("WITNESS_UNCERTAIN")
-            signed = receipt(h.port.trust, request, raw, h.port.clock())
+            require(checked(self.codec, "WitnessReceipt", raw).raw == raw, "PREFIX_DIVERGENCE")
+            extension = dict(
+                scope=scope, anchor=anchor.decode(), append=append.decode(), receipt=raw.decode()
+            )
+            signed = h.extension(s, extension)
             s["ordinal"] += 1
             s["chain"].append(signed.digest)
             require(h.witness.head(h.domain) == (s["ordinal"], signed.digest), "PREFIX_DIVERGENCE")
-            s["anchor"] = [anchor.decode(), append.decode(), raw.decode()]
-            h.save(snap, "UNRELATED_ANCHOR")
+            s["extensions"].append(extension)
+            require(
+                len(s["extensions"]) <= 64 and len(canonical(s)) <= 320 * 1024, "RESOURCE_LIMIT"
+            )
+            h.save(snap, "UNRELATED_ANCHOR", cut=cut)

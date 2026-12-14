@@ -174,6 +174,7 @@ class Approval:
             snap.state["active"] = dict(
                 plan=key,
                 family=proposed.family.digest,
+                versions=proposed.plan.payload["dependency_versions"],
                 freeze=case.pre.digest,
                 scope=trial.scope.revision,
                 slot=e.slot_id,

@@ -7,9 +7,17 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
+from devharness.bio.estimands.design.blind import checked
 from devharness.bio.selection.policy import Program, check_independence
 from devharness.custody.fs import file_lock
-from devharness.custody.v3.authority.witness import NAMESPACE, Floor, Journal, Witness, protected
+from devharness.custody.v3.authority.witness import (
+    NAMESPACE,
+    Floor,
+    Journal,
+    Witness,
+    protected,
+    receipt,
+)
 from devharness.custody.v3.codec import Fields, Record, Refusal, canonical, parse, require
 from devharness.custody.v3.ledger import Prefix, genesis
 from devharness.custody.v3.store import Store
@@ -143,7 +151,7 @@ class History:
             require(self.program.frozen_at <= self.port.clock(), "PREFIX_DIVERGENCE")
             self.allow("register", self.registration.subject)
             state = dict(
-                schema="investigations.fixture/1",
+                schema="investigations.fixture/2",
                 domain=self.domain,
                 actor=self.actor,
                 context=asdict(self.codec.context),
@@ -151,6 +159,7 @@ class History:
                 registration=self.registration.subject,
                 ordinal=cut.ordinal,
                 chain=[cut.witness],
+                extensions=[],
                 closed=[],
                 charges=[],
                 observations=[],
@@ -180,7 +189,7 @@ class History:
             )
         state = parse(raw)
         require(
-            state["schema"] == "investigations.fixture/1"
+            state["schema"] == "investigations.fixture/2"
             and state["domain"] == self.domain
             and state["actor"] == self.actor
             and state["context"] == asdict(self.codec.context)
@@ -206,8 +215,39 @@ class History:
         )
         self.hook(point)
 
+    def extension(self, state: Fields, entry: Fields) -> Record:
+        """Check the original scope cut and the exact externally retained signature."""
+        intent = checked(self.codec, "AnchorIntent", entry["anchor"].encode())
+        append = checked(self.codec, "WitnessAppend", entry["append"].encode())
+        a = append.payload
+        i = a["domain_sequence"]
+        require(
+            0 < i <= len(state["chain"])
+            and a["expected_previous_digest"] == state["chain"][i - 1]
+            and a["intent_id"] == intent.payload["id"]
+            and a["intent_digest"] == intent.digest,
+            "PREFIX_DIVERGENCE",
+        )
+        self.allow(
+            "disjoint_scope", digest([self.registration.subject, entry["scope"], append.digest])
+        )
+        raw = self.witness.lookup(self.domain, a["intent_id"])
+        if raw is None:
+            raise Refusal("WITNESS_UNCERTAIN")
+        require(raw == entry["receipt"].encode(), "PREFIX_DIVERGENCE")
+        signed = receipt(self.port.trust, append, raw, self.port.clock())
+        require(i == len(state["chain"]) or state["chain"][i] == signed.digest, "PREFIX_DIVERGENCE")
+        return signed
+
+    def ancestors(self, snap: Snapshot) -> None:
+        state = snap.state
+        require(len(state["chain"]) == state["ordinal"] + 1, "PREFIX_DIVERGENCE")
+        for entry in state["extensions"]:
+            self.extension(state, entry)
+
     def online(self, snap: Snapshot) -> None:
         s = snap.state
+        self.ancestors(snap)
         if self.witness.head(self.domain) != (s["ordinal"], s["chain"][-1]):
             if s["active"] and s["active"]["phase"] == "WITNESS_PENDING":
                 raise Refusal("RECONCILE_FIRST")
