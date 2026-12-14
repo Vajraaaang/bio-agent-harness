@@ -1,6 +1,6 @@
 """Blind paired-flip fixture. This module never accepts a T06 response or an opening."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 from typing import Literal, Protocol
 
@@ -109,16 +109,36 @@ class Preflight:
 
     @property
     def digest(self) -> str:
+        records = sha256()
+        for record in self.evidence.records:
+            records.update(
+                sha256(
+                    canonical([record.name, record.digest, sha256(record.raw).hexdigest()])
+                ).digest()
+            )
+        objects = sha256()
+        for value in self.evidence.objects:
+            objects.update(sha256(value).digest())
         return sha256(
             canonical(
                 [
-                    "blind.design/1",
+                    "blind.design/2",
                     self.request.digest(),
                     self.snapshot.digest(),
-                    self.objective.aim,
-                    self.template.design,
-                    self.family.key,
+                    asdict(self.objective),
+                    asdict(self.template),
                     self.parameters,
+                    self.law,
+                    self.commitment,
+                    self.object_commitment,
+                    self.family.key,
+                    list(self.family.ordered),
+                    self.family.definition.name,
+                    self.family.definition.digest,
+                    sha256(self.family.definition.raw).hexdigest(),
+                    asdict(self.family.resolution) if self.family.resolution else None,
+                    records.hexdigest(),
+                    objects.hexdigest(),
                 ]
             )
         ).hexdigest()
@@ -209,11 +229,23 @@ def compile_blind(codec: Codec, source: BlindSource, raw: bytes) -> Preflight:
     """Necessary design checks only. No qualification, authorization, opening or spend."""
     audit = AuditTrail(sha256(raw).hexdigest())
     with audit.checking("closed blind request and current independent roster"):
-        wire = Builder(codec)
+        require(codec.context.workspace_mode == "public_only", "PRIVATE_DENIED")
         request = BlindRequest.read(raw)
         snapshot = source.blind(digest_key(request.source))
-        require(snapshot is not None and snapshot.digest() == request.source, "INPUT_MISMATCH")
+        require(snapshot is not None, "INPUT_MISMATCH")
         assert snapshot is not None
+        result = rebuild(codec, request, snapshot, audit)
+        require(source.blind(request.source) == snapshot, "STALE_REVISION")
+        return result
+
+
+def rebuild(
+    codec: Codec, request: BlindRequest, snapshot: BlindSnapshot, audit: AuditTrail
+) -> Preflight:
+    """Derive all output fields from canonical request and independent input records."""
+    with audit.checking("canonical blind snapshot and registered method"):
+        wire = Builder(codec)
+        require(snapshot.digest() == request.source, "INPUT_MISMATCH")
         e = Enrollment.read(snapshot.enrollment.encode())
         rows = roster(codec, e)
         registered = method(wire, e.profile, snapshot.method)
@@ -255,12 +287,11 @@ def compile_blind(codec: Codec, source: BlindSource, raw: bytes) -> Preflight:
             estimand=obj.estimand,
             null=obj.null,
             contrast=frozen.contrast,
-            population=q.population,
+            population=q.testing_population,
             time=q.time or "unrestricted",
             direction=q.direction,
         )
         family = freeze_family(wire, e.features, (panel,), slot=slot)
-        require(source.blind(request.source) == snapshot, "STALE_REVISION")
     return Preflight(
         request,
         snapshot,
@@ -278,6 +309,9 @@ def compile_blind(codec: Codec, source: BlindSource, raw: bytes) -> Preflight:
 def complete_family(codec: Codec, preflight: Preflight, plan: bytes) -> Record:
     """Construct the nonrecursive reverse link. T08 owns all plan and grant decisions."""
     with AuditTrail(preflight.digest).checking("exact plan, objective, options and family binding"):
+        request = BlindRequest.read(preflight.request.encode())
+        rebuilt = rebuild(codec, request, preflight.snapshot, AuditTrail(request.digest()))
+        require(rebuilt == preflight and rebuilt.digest == preflight.digest, "FAMILY_MISMATCH")
         record = checked(codec, "FrozenPlan", plan)
         e = preflight.snapshot.enrollment
         method_record = checked(codec, "MethodIdentity", preflight.snapshot.method)

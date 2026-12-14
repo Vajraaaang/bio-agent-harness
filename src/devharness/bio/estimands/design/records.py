@@ -109,7 +109,7 @@ def identities(
                 observation=r.key,
                 unit=r.unit,
                 block=r.block,
-                population=None if q.selector is None else q.selector.population,
+                population=None if q.selector is None else q.testing_population,
                 role="repeated" if paired else "independent",
                 identity=profile.identity_evidence,
             )

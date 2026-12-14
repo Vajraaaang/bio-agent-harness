@@ -16,6 +16,7 @@ class Selector(Frozen):
 
     def check(self, wire: Builder) -> str:
         if self.mode == "selected":
+            require(self.population != "all_cells", "DESIGN_MISMATCH")
             for value in (self.annotation, self.population):
                 require(value and value.strip() == value, "DESIGN_MISMATCH")
         else:
@@ -35,6 +36,18 @@ class Question(Frozen):
     selector: Selector | None
     target: Literal["log_rate_ratio", "paired_sharp_null"]
     direction: Literal["two_sided", "positive", "negative", "unspecified"]
+
+    @property
+    def testing_population(self) -> str:
+        """The study population remains in the estimand. Cell hypotheses use verified membership."""
+        if self.selector is None:
+            return self.population
+        if self.selector.mode == "all_cells":
+            return "all_cells"
+        label = self.selector.population
+        require(label and label != "all_cells", "DESIGN_MISMATCH")
+        assert label is not None
+        return label
 
     @property
     def arms(self) -> tuple[str, str]:

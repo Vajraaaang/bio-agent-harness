@@ -81,7 +81,7 @@ def compile_design(codec: Codec, source: Source, raw: bytes) -> Candidate:
             estimand=obj.estimand,
             null=obj.null,
             contrast=frozen.contrast,
-            population=q.population,
+            population=q.testing_population,
             time=q.time or "unrestricted",
             direction=q.direction,
         )
