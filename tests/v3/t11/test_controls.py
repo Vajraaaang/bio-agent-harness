@@ -79,3 +79,28 @@ def test_a13_singular_and_exhausted(monkeypatch: pytest.MonkeyPatch) -> None:
     check("BUDGET_EXHAUSTED")
     with pytest.raises(Refusal, match="NOT_ESTIMABLE"):
         fit_counts(Method.LEGACY, y, np.ones_like(x), np.array([0.0, 1.0]), np.zeros(8), (True,))
+
+
+@pytest.mark.parametrize("n", [5, 10, 18, 21])
+def test_a13_convex_dispersion_at_floor(n: int) -> None:
+    arms = np.asarray([int(i >= n // 2) for i in range(n)])
+    y = np.asarray(10 + 10 * arms, dtype=np.uint64)[:, None]
+    x = np.column_stack([np.ones(n), arms])
+    (fit,) = fit_counts(Method.LEGACY, y, x, np.array([0.0, 1.0]), np.zeros(n), (True,))
+    assert fit.status == "estimated", fit
+    assert fit.effect == pytest.approx(np.log(2.0), abs=1e-10, rel=0)
+    d = dict(fit.diagnostics)
+    assert d["bounded"] == d["median_prior"] == d["dispersion"] == 1e-4
+
+
+@pytest.mark.parametrize(
+    "bounded,prior", [(0.0, 1.0), (10.01, 0.2), (1.0, -0.01), (1.0, 11.0), (1.0, np.nan)]
+)
+def test_a13_refuse_invalid_shrinkage_components(bounded: float, prior: float) -> None:
+    from devharness.bio.methods.bulk.diagnostics import NumericalFailure, Trace
+    from devharness.bio.methods.bulk.legacy import wald
+
+    x = np.array([[1, i // 4] for i in range(8)], dtype=float)
+    y = np.array([8, 30, 17, 9, 50, 78, 99, 26], dtype=float)
+    with pytest.raises(NumericalFailure):
+        wald(Trace("Wald F", {"bounded": bounded}), x, y, np.array([0.0, 1.0]), np.zeros(8), prior)
