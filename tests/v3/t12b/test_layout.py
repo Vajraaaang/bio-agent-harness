@@ -1,5 +1,6 @@
 """Contradictory H5AD layout declarations on either scientifically consumed matrix."""
 
+from io import BytesIO
 from pathlib import Path
 
 import h5py
@@ -7,10 +8,17 @@ import pytest
 
 from devharness.bio.estimands.evidence import DesignRefusal
 from devharness.bio.methods.spatial import analyze
+from devharness.bio.methods.spatial.measurement import matrix_layout
+from devharness.custody.v3.codec import Refusal
 
 from ..custody.fixtures import CODEC
-from .fixtures import experiment
+from .fixtures import RejectedIntake, experiment
 
+INVALID_ENCODINGS = (
+    {"encoding-type": "csc_matrix", "shape": (51, 72)},
+    {"encoding-type": "csr_matrix"},
+    {"encoding-type": ["array"]},
+)
 PATHS = (("counts", "layers/counts"), ("X", "layers/counts"), ("X", "X"))
 
 
@@ -18,13 +26,12 @@ PATHS = (("counts", "layers/counts"), ("X", "layers/counts"), ("X", "X"))
 @pytest.mark.parametrize(
     "attrs",
     [
-        {"encoding-type": "csc_matrix", "shape": (51, 72)},
-        {"encoding-type": "csr_matrix"},
+        *INVALID_ENCODINGS[:2],
         {"shape": (2, 4)},
         {"shape": (4.0, 2.0)},
         {"shape": (4, 2, 1)},
         {"encoding-version": "0.1.0"},
-        {"encoding-type": ["array"]},
+        INVALID_ENCODINGS[2],
     ],
 )
 def test_inconsistent_dense(
@@ -33,9 +40,45 @@ def test_inconsistent_dense(
     def invalid(root: h5py.File) -> None:
         root[path].attrs.update(attrs)
 
+    if path == "layers/counts" and "encoding-type" in attrs:
+        # Both layer choices require an accepted raw root. No spatial analysis can start.
+        with pytest.raises(RejectedIntake, match="^INVALID_SCHEMA$") as refusal:
+            experiment(tmp_path, layer=layer, mutate=invalid)
+        host = refusal.value.host
+        ((revision, receipt),) = host.api.history()
+        plan, proof = host.api.historical(revision)
+        assert revision == 1 and receipt.refusal == proof.refusal == "INVALID_SCHEMA"
+        assert proof.version == "measurement.proof/4" and receipt.proof == proof.digest()
+        assert not proof.signed_sources and not proof.audits
+        assert host.store.eligibility is None and not list(host.api.incidents())
+        before = host.store.prefix()
+        with (
+            pytest.raises(Refusal, match="^INPUT_MISMATCH$"),
+            host.api.pages(revision, plan.encode()),
+        ):
+            pytest.fail("refused inventory exposed computational pages")
+        with (
+            pytest.raises(Refusal, match="^COUNT_ANCESTRY$"),
+            host.api.session(revision, plan.digest(), expected_proof=receipt.proof),
+        ):
+            pytest.fail("refused proof authorized a computation")
+        assert host.store.prefix() == before
+        return
+
     live = experiment(tmp_path, layer=layer, mutate=invalid)
-    with pytest.raises(DesignRefusal, match="INPUT_MISMATCH"):
+    with pytest.raises(DesignRefusal, match="^INPUT_MISMATCH$"):
         analyze(CODEC, live, live.key)
+
+
+@pytest.mark.parametrize("attrs", INVALID_ENCODINGS)
+def test_spatial_layout_rejects_invalid_dense_encoding(attrs: dict[str, object]) -> None:
+    # Exercise the spatial check in isolation without fabricating an admission.
+    with h5py.File(BytesIO(), "w") as root:
+        counts = root.create_dataset("layers/counts", shape=(4, 2), dtype="u8")
+        matrix_layout(counts, (4, 2))
+        counts.attrs.update(attrs)
+        with pytest.raises(Refusal, match="^INPUT_MISMATCH$"):
+            matrix_layout(counts, (4, 2))
 
 
 @pytest.mark.parametrize("layer,path", PATHS)

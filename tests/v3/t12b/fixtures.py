@@ -29,6 +29,14 @@ from ..t06.test_admission import ENV, Host, matrix
 from ..t10.test_storage import current
 
 
+class RejectedIntake(Exception):
+    """A retained T06 refusal before any T02 registration or spatial source exists."""
+
+    def __init__(self, host: Host, code: str):
+        super().__init__(code)
+        self.host = host
+
+
 @dataclass
 class Live:
     host: Host
@@ -179,7 +187,9 @@ def experiment(
     assert h.binding
     h.binding = replace(h.binding, cohort=cohort)
     proof = h.api.admit(plan.encode(), END)
-    assert proof.refusal is None and proof.authority
+    if proof.refusal is not None:
+        raise RejectedIntake(h, proof.refusal)
+    assert proof.version == "measurement.proof/4" and proof.authority
     rev, receipt = next(h.api.history())
     a = Admission(rev, receipt.encode(), plan.encode(), proof.encode(), proof.authority, cohort)
     src = Source(
