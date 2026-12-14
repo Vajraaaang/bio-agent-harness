@@ -191,3 +191,59 @@ def test_corrupt_hdf5_is_a_data_refusal_inside_retry(tmp_path: Path) -> None:
         with pytest.raises(Refusal, match="^INPUT_MISMATCH$"):
             measurement.coordinates(BytesIO(corrupt), spec, live.design)
     assert history(live) == before
+
+
+def test_interrupted_hdf5_stream(tmp_path: Path) -> None:
+    live = experiment(tmp_path, layer="X")
+    before = history(live)
+    original = live.open
+
+    class InterruptedStream(BytesIO):
+        def readinto(self, buffer: object) -> int:
+            # The content hash uses read(). Interrupt the actual HDF5 file object callback.
+            raise InterruptedError
+
+    @contextmanager
+    def fail(snapshot: Snapshot) -> Iterator[BinaryIO]:
+        with original(snapshot) as file:
+            yield InterruptedStream(file.read())
+
+    with patch.object(live, "open", fail), pytest.raises(InterruptedError):
+        analyze(CODEC, live, live.key)
+    assert history(live) == before
+
+
+def test_explicit_timeout_is_not_an_ambient_retry(tmp_path: Path) -> None:
+    live = experiment(tmp_path)
+    before = history(live)
+    try:
+        raise TimeoutError
+    except TimeoutError as prior:
+        problem = wrapped(Refusal("INPUT_MISMATCH"), prior)
+        with (
+            patch.object(adapter, "coordinates", side_effect=problem),
+            pytest.raises(RuntimeError, match="incomplete spatial") as caught,
+        ):
+            analyze(CODEC, live, live.key)
+        assert caught.value.__cause__ is problem
+        assert operational(caught.value, prior) == "timeout"
+    assert history(live) == before
+
+
+def test_corrupt_selected_x_is_a_scientific_refusal(tmp_path: Path) -> None:
+    def corrupt(root: h5py.File) -> None:
+        values, metadata = root["X"][:], dict(root["X"].attrs)
+        del root["X"]
+        x = root.create_dataset("X", data=values, chunks=values.shape, fletcher32=True)
+        x.attrs.update(metadata)
+        root.flush()
+        flags, chunk = x.id.read_direct_chunk((0, 0))
+        x.id.write_direct_chunk((0, 0), chunk[:-1] + bytes([chunk[-1] ^ 1]), filter_mask=flags)
+
+    # The raw layer is intact. Only the normalized measurement has a bad checksum.
+    live = experiment(tmp_path, layer="X", mutate=corrupt)
+    before = history(live)
+    with pytest.raises(DesignRefusal, match="^INPUT_MISMATCH$") as caught:
+        analyze(CODEC, live, live.key)
+    assert caught.value.evidence == live.key and operational(caught.value, None) is None
+    assert history(live) == before

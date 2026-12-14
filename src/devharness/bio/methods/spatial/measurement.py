@@ -10,6 +10,7 @@ import h5py
 import numpy as np
 
 from devharness.bio.measurement_v3.blocks import LIMIT, backed, blocks, embedded, shared
+from devharness.bio.measurement_v3.errors import decoding
 from devharness.bio.measurement_v3.model import Keys, Matrix, Node
 from devharness.custody.v3.codec import SAFE, require
 
@@ -140,7 +141,12 @@ def declared_x(root: h5py.File, target: int, shape: tuple[int, int]) -> None:
 
 
 def coordinates(file: BinaryIO, spec: Matrix, design: Design) -> tuple[Position, ...]:
+    # Descriptor I/O is outside the decoder, even if its error mentions an HDF5 marker.
     verify_object(file, spec)
+    return tuple(decoding("h5ad", _positions(file, spec, design)))
+
+
+def _positions(file: BinaryIO, spec: Matrix, design: Design) -> Iterator[Position]:
     size = len(spec.observations)
     with h5py.File(file, "r", rdcc_nbytes=1 << 20) as root:
         obs = identity_axis(root, "obs", spec.observations)
@@ -165,10 +171,8 @@ def coordinates(file: BinaryIO, spec: Matrix, design: Design) -> tuple[Position,
         matrix_layout(backed(backed(root, "layers"), spec.layer), shape)
         if design.layer == "X":
             declared_x(root, design.target_sum, shape)
-        return tuple(
-            Position((donor[i], specimen[i], section[i], frame[i]), unit[i], (int(x), int(y)))
-            for i, (x, y) in enumerate(xy[:])
-        )
+        for i, (x, y) in enumerate(xy[:]):
+            yield Position((donor[i], specimen[i], section[i], frame[i]), unit[i], (int(x), int(y)))
 
 
 def rows(file: BinaryIO, spec: Matrix, logged: bool) -> Iterator[tuple[int | float, ...]]:

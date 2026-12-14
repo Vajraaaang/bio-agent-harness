@@ -1,13 +1,16 @@
 """Exploratory spatial method. The coordinator retains the design and all attempt evidence."""
 
+import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import BinaryIO, Literal
 
-from shapely.errors import GEOSException
 from shapely.geometry import MultiPolygon
 
 from devharness.bio.estimands.design.inputs import independent
 from devharness.bio.estimands.evidence import AuditTrail, Builder, distinct
 from devharness.bio.measurement_v3.blocks import LIMIT
+from devharness.bio.measurement_v3.errors import operational
 from devharness.bio.measurement_v3.model import Node
 from devharness.custody.v3.codec import Codec, Refusal, digest_key, require
 
@@ -116,10 +119,23 @@ def summarize(
     return tuple(results)
 
 
+@contextmanager
+def checking(audit: AuditTrail, condition: str) -> Iterator[None]:
+    """Only completed data checks can become design refusals, even on nested retries."""
+    ambient = sys.exception()
+    with audit.checking(condition):
+        try:
+            yield
+        except Refusal as exc:
+            if operational(exc, ambient):
+                raise RuntimeError("incomplete spatial analysis") from exc
+            raise
+
+
 def analyze(codec: Codec, source: Source, key: str) -> Analysis:
     """Analyze one independently pinned design. Never accept replacement options or arrays."""
     audit = AuditTrail(digest_key(key))
-    with audit.checking("current public fixture, retained design, admission and method"):
+    with checking(audit, "current public fixture, retained design, admission and method"):
         wire = Builder(codec)
         snapshot = source.resolve(key)
         require(snapshot is not None, "SOURCE_INELIGIBLE")
@@ -131,21 +147,16 @@ def analyze(codec: Codec, source: Source, key: str) -> Analysis:
         normalization: Literal["none", "library_size"] = (
             "none" if design.layer == "X" else "library_size"
         )
-    with audit.checking("physical masks, keyed coordinates, raw depth and declared layer"):
-        try:
-            polygons = masks(design.frames)
-            with source.open(snapshot) as file:
-                positions = coordinates(file, node.matrix, design)
-                groups = partition(file, node, design, positions, polygons, columns)
-            audit.excluded = tuple(
-                sorted(s.key for group in groups.values() for s in group if s.excluded)
-            )
-            frames = summarize(design, groups, polygons)
-        except Refusal:
-            raise
-        except (OSError, KeyError, ValueError, OverflowError, GEOSException) as exc:
-            raise Refusal("INPUT_MISMATCH") from exc
-    with audit.checking("bounded report, T00 references and current authority at return"):
+    with checking(audit, "physical masks, keyed coordinates, raw depth and declared layer"):
+        polygons = masks(design.frames)
+        with source.open(snapshot) as file:
+            positions = coordinates(file, node.matrix, design)
+            groups = partition(file, node, design, positions, polygons, columns)
+        audit.excluded = tuple(
+            sorted(s.key for group in groups.values() for s in group if s.excluded)
+        )
+        frames = summarize(design, groups, polygons)
+    with checking(audit, "bounded report, T00 references and current authority at return"):
         report = Report(
             design=key,
             parameters=parameters(wire, design, normalization),
