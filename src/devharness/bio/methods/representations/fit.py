@@ -69,8 +69,15 @@ def _embed(trace: Trace, matrix: dict[str, Vector], names: Keys) -> dict[str, Ve
     variance = tuple(
         fmean((matrix[r.key][j] - m) ** 2 for r in trace.train) for j, m in enumerate(center)
     )
-    ranked = sorted(range(len(names)), key=lambda i: (-variance[i], names[i]))
-    keep = [j for j in ranked if variance[j] > TOL**2][:2]
+    # A shifted mean must not reorder mathematically tied axes due to roundoff.
+    available = {j for j, v in enumerate(variance) if v > TOL**2}
+    keep: list[int] = []
+    while available and len(keep) < 2:
+        peak = max(variance[i] for i in available)
+        tied = (i for i in available if peak - variance[i] <= TOL)
+        chosen = min(tied, key=names.__getitem__)
+        keep.append(chosen)
+        available.remove(chosen)
     trace.stage(
         "embedding",
         "scale",
