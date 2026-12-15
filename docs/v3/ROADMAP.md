@@ -16,7 +16,7 @@ The graph has **25 tasks and 13 waves**. Wave equals one plus the maximum predec
 | 4 | [T04](handoffs/T04.md), [T06](handoffs/T06.md), [T09](handoffs/T09.md) | Legacy ingestion, measurement admission and synthetic scheduling. |
 | 5 | [T07](handoffs/T07.md), [T10](handoffs/T10.md) | Compile scientific designs and run bounded offline workers. |
 | 6 | [T08](handoffs/T08.md), [T11](handoffs/T11.md), [T12a](handoffs/T12a.md), [T12b](handoffs/T12b.md), [T12c](handoffs/T12c.md), [T12d](handoffs/T12d.md), [T18](handoffs/T18.md) | Protected protocol, independently owned assay adapters and mock remote integration. |
-| 7 | [T13](handoffs/T13.md) | Qualify individual candidate routes. |
+| 7 | [T13](handoffs/T13.md) | [Proposed four-stage plan and nine assignments](wave7/PLAN.md) within T13. Development evidence and an explicit scientific hold. |
 | 8 | [T14](handoffs/T14.md) | Compile reviews against actual qualification evidence. |
 | 9 | [T15](handoffs/T15.md) | Expose shared services. |
 | 10 | [T16](handoffs/T16.md), [T17](handoffs/T17.md) | Build human and agent continuation surfaces. |
