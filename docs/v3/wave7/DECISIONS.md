@@ -34,8 +34,25 @@ Each review inspected the integrated Git object above. These were architecture a
 |---|---|---|
 | A • statistics | The small-slot assurance shortfall is real. A fixed sample size must satisfy the **joint** plan. | 84,697 is a first individual crossing. Rounding to 85,000 loses it. Use the sum of actual miss probabilities at the proposed common N. Equal shortfall allocation is optional. Freeze K again if intervals are added. |
 | B • custody | Two or more assessors fit the T00 signature format, but the existing enrollment logic cannot register that roster. A separate witnessed attempt is missing. | A benchmark can exist without a qualification. It does not confer locked access. A raw artifact can carry many bytes, but cannot replace required membership. Keep v1 unchanged and defer production wire evolution. |
-| C • execution | A shared live executor is excluded by several checks. T11 start records and archives cannot prove atomic publication or recovery. | Use a serial, disposable public fixture store per active call, an independent local development journal and a separately tested T08 control. Preserve every exclusion. Defer production orchestration. |
+| C • execution | A shared live executor is excluded by several checks. T11 start records and archives cannot prove atomic publication or recovery. | Use one original-context serialized disposable public candidate store per plan, an independently retained development journal floor and a separately tested T08 control. Preserve every exclusion. Defer production orchestration. |
 | D • validity | Require imputable measured endpoints, exact consumed design and evidence independent of the candidate. | Paired coding agrees on the arm basis. Independent designs differ. Require invariant true-null component statistics under nuisance perturbations, while permitting legitimate changes to Holm decisions. Singleton families cannot demonstrate a simultaneous partial null. |
+
+## Adversarial review of the consolidated draft
+
+The first consolidated head `9d64d7cdb31b62f7e2e412913d2922107532aa33` received two independent requests for changes. The following corrections are required before dispatch. The draft PR carries the exact subsequent review revisions and dispositions.
+
+| Review | Defect | Required correction |
+|---|---|---|
+| Architecture | Duplicate writable domain or mismatched candidate identities | One serialized original-context candidate store, Q29 |
+| Architecture | Future comparisons included in an earlier seal | Separate observation and adjudication commitments, Q30 |
+| Architecture | No attempt predecessor when generation fails | Reserve before generation and support a partial aborted closure, Q31 |
+| Architecture | Rollback after access or winner despite a retained debit | Independently retained floor double throughout recovery, Q32 |
+| Architecture | Unresolved authority placeholders in a real fixture capture | Closed detached-edge role and separately resolved facts, Q33 |
+| Architecture | Parent source scope narrower than child 03 | Explicitly extend the proposed parent allowlist to the new fixture-only custody package |
+| Statistical | Correlation across studies contradicts binomial sampling | Independent studies with within-study correlation and refusal of copied units, A32 |
+| Statistical | Easiest powered subset could determine K | Mandatory externally fixed cell coverage per allocation, Q34 |
+| Statistical | A generator could authenticate its own truth error | Separate primitive-schedule reconstruction by 07, Q35 |
+| Statistical | Rounded joint planning assurance | Certified total and a common-N reversal control, Q36 |
 
 ## Evidence map for the previous assessment
 
