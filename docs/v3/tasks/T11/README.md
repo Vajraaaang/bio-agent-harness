@@ -19,7 +19,9 @@ is a mixed model. Clinical release remains false.
    fingerprint. Independent runtime attestation is outstanding.
 2. Use this environment for T06 admission. Register the exact T10 Source
    and Scope on T02. Require one T01 store and T03 curator policy, active
-   branch, current exploration permission, T06 receipt and proof revision 3,
+   branch, current exploration permission, a fresh T06 receipt and
+   [proof revision 4](../T06/README.md#revision-4-migration) with verified
+   logical type evidence for every node,
    immutable closure and T07 host Source. Include the registered MethodIdentity,
    Implementation and environment in the T07 profile. Bind authoritative
    controls, original design request, ordered axes, fixed factors, exogenous
