@@ -57,7 +57,11 @@ T11 archives expose observed diagnostics, not a full candidate trace or claim. G
 
 ## Independently generated challenges
 
-Freeze units and all potential outcomes before drawing assignment. Use separate streams for latent schedules, nuisance shifts, assignment, observation noise and sentinel selection. For a true sharp null, any coupled noise must preserve the measured endpoint across assignments. Distinguish a distributional null from a fixed measurable potential outcome. Do not give truth labels, seed material, partition phase, stratum names or sentinel identities to the candidate.
+Freeze units and all potential outcomes before drawing assignment. Use separate streams for latent schedules, nuisance shifts, assignment, observation noise and sentinel selection. T13-05 supplies primitive schedules and its reference trace. T13-07 must **independently** reconstruct truth from those primitive records after the observation seal. Do not call 05's truth, assignment or selection code to verify those facts. Verify the committed schedule and random-stream opening, both potential outcomes for each member, the null flags by endpoint, the arm law and observed mask, and the prespecified sentinel rule and draw. Rebuild `Y_observed = Y(z_observed)` by keyed member and compare the actual supplied counts, axes and candidate bytes before admitting the trace. A valid commitment can preserve an incorrectly labeled null.
+
+Distinguish generating a study under a new assignment, which realizes new outcomes under alternatives, from computing a permutation tail for one realized observation table, which holds that measured endpoint fixed while varying the legal mask. With every control value zero and every active value one in nine pairs, every newly realized study is at its maximum. In one observed table only one of 512 masks reaches that maximum. These calculations answer different questions. Exhaustive conformance masks do not add independent opportunities.
+
+For a true sharp null, any coupled noise must preserve the measured endpoint across assignments. Distinguish a distributional null from a fixed measurable potential outcome. Do not give truth labels, seed material, partition phase, stratum names or sentinel identities to the candidate.
 
 | Mechanism | Positive control and challenge | Scope |
 |---|---|---|
