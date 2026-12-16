@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Planned dependencies](ROADMAP.md) · [Verification and review](WORKFLOW.md)
 
-**Wave 7 · Stage 7.0.** Started 18/25, verified 17/25, merged 17/25 parent tasks. [T13-01](#wave-7-child-status) is verified and unmerged. Stage 7.1 is waiting. I01, I09 and I10 are closed. I02–I08 remain open. T18 stays mock-only. Locked assessment and real-data studies remain unauthorized. Clinical release is permanently prohibited.
+**Wave 7 · Stage 7.0.** Started 18/25, verified 17/25, merged 17/25 parent tasks. [T13-01](#wave-7-child-status) acceptance was **withdrawn** at f1a59fb. PRs #39 and #40 remain unmerged. Stage 7.1 is paused. I01, I09 and I10 are closed. I02–I08 remain open. T18 stays mock-only. Locked assessment and real-data studies remain unauthorized. Clinical release is permanently prohibited.
 
 [Current integration status](TRACKER.md#integration-status) · [Original integration plan](reviews/T00-2b6b1e8.md#integration-and-parallel-work) · [T01 custody prompt](prompts/T01.md) · [T05 evaluation prompt](prompts/T05.md)
 
@@ -101,11 +101,11 @@ The 121.21-second T10 control recorded six renewals and anchored its output. The
 
 [Specification #38](https://github.com/Vajraaaang/bio-agent-harness/pull/38) merged at [`207c18b3a0e953cd43a989abff421abaddc2f98d`](https://github.com/Vajraaaang/bio-agent-harness/commit/207c18b3a0e953cd43a989abff421abaddc2f98d) with parents `60df9503683e68a0b1f9c30112a03ee987b93594` and `3ea1bdfb4212acc320425ed1ddc60abc8489e492`. The 24 Markdown files, [preview `d6131800f`](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49506123589), tree and [main push run](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49718809152) matched. All three jobs passed both times, with nine Studio tests, 2,750 general and one browser test per Python runner. This is the approved T13-01 base. No scientific gate changed.
 
-Follow the [stage barriers and handoffs](wave7/PLAN.md). Only the primary thread updates this table. T13-01 has passed review for development-only use. The parent remains active until all nine children are integrated. The merge and Stage 7.1 dispatch require separate user approval. Use one newly verified upstream SHA containing the accepted T13-01 merge for every Stage 7.1 checkout.
+Follow the [stage barriers and handoffs](wave7/PLAN.md). Only the primary thread updates this table. T13-01 requires a successor development contract, independent evaluation and a new review at an exact revision. The previous decision below is historical. The parent remains active until all nine children are integrated. The merge and Stage 7.1 dispatch require separate user approval. Use one newly verified upstream SHA containing the accepted T13-01 merge for every Stage 7.1 checkout.
 
 | Stage | Assignment | Direct dependencies | Status | Branch | PR and verification |
 |---|---|---|---|---|---|
-| 7.0 | [T13-01](wave7/handoffs/T13-01.md) | T05, T08, T11 | VERIFIED | `vajraang/v3-t13-01-contracts` | [#39](https://github.com/Vajraaaang/bio-agent-harness/pull/39) · [`f1a59fb`](https://github.com/Vajraaaang/bio-agent-harness/commit/f1a59fb29ceb8ed5f1f751e803631c0baaeca179) · [CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49735407033) · [Independent review](#stage-70-independent-review) |
+| 7.0 | [T13-01](wave7/handoffs/T13-01.md) | T05, T08, T11 | CHANGES_REQUESTED | `vajraang/v3-t13-01-contracts` | [#39](https://github.com/Vajraaaang/bio-agent-harness/pull/39) · [`f1a59fb`](https://github.com/Vajraaaang/bio-agent-harness/commit/f1a59fb29ceb8ed5f1f751e803631c0baaeca179) · [CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49735407033) · [Independent review](#stage-70-independent-review) |
 | 7.1 | [T13-02](wave7/handoffs/T13-02.md) | 01 | WAITING | `vajraang/v3-t13-02-precision` | No assignment or launch approval |
 | 7.1 | [T13-03](wave7/handoffs/T13-03.md) | 01 | WAITING | `vajraang/v3-t13-03-custody` | No assignment or launch approval |
 | 7.1 | [T13-04](wave7/handoffs/T13-04.md) | 01 | WAITING | `vajraang/v3-t13-04-scope` | No assignment or launch approval |
@@ -115,7 +115,15 @@ Follow the [stage barriers and handoffs](wave7/PLAN.md). Only the primary thread
 | 7.2 | [T13-08](wave7/handoffs/T13-08.md) | 01, 02, 03, 04 | WAITING | `vajraang/v3-t13-08-verdict` | No assignment or launch approval |
 | 7.3 | [T13-09](wave7/handoffs/T13-09.md) | 01, 02, 03, 04, 05, 06, 07, 08 | WAITING | `vajraang/v3-t13-09-integration` | No assignment or launch approval |
 
+### Corrective phase
+
+On 2026-12-16 the project withdrew the previous Stage 7.0 acceptance. Six completed synthetic captures passed internal conformance with contradictory evidence. Independent numerical validation was absent. Interrupted winners, exposure, identity and role checks also failed. The disabled scientific route remained disabled. Preserve the submitted bytes, failed attempts, adjudications and spending.
+
+C01–C07 cover the register, independently frozen controls, a versioned correction on #39, separate architectural and statistical reviews, combined verification and reconciliation. U01 bulk execution and U02 measurement take priority. Serialize U03 critic and exposure after U01 because both use the workspace service. U04 owns legacy publication recovery. U05 owns reporting and must recheck identities with U02. No later T13 child is authorized. The next decision requires independent verification on the combined tree and separate user approval.
+
 ### Stage 7.0 independent review
+
+**Historical decision, superseded by the withdrawal above.** Retain these original checks and their limits.
 
 Both independent AI reviewers accepted the development contract at [`f1a59fb29ceb8ed5f1f751e803631c0baaeca179`](https://github.com/Vajraaaang/bio-agent-harness/commit/f1a59fb29ceb8ed5f1f751e803631c0baaeca179) after three corrective passes. This acceptance covers the interface and its offline controls. It confers no scientific authority. The original and superseded cases are retained in the activity log.
 
