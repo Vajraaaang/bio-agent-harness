@@ -307,3 +307,48 @@ def test_indexed_parquet_key_mismatch(tmp_path: Path) -> None:
     frame.to_parquet(path, index=True)
     with pytest.raises(ValueError, match="^KEY_MISMATCH.*explicit feature column"):
         inspect_expression_artifact(path)
+
+
+@pytest.mark.parametrize("kind", ["h5ad", "zarr"])
+@pytest.mark.parametrize("case", ["dual", "index_only", "duplicate", "foreign", "indirect"])
+def test_named_index_column(tmp_path: Path, kind: str, case: str) -> None:
+    import pandas as pd
+    import zarr
+
+    from devharness.bio.storage import ChunkedExpressionStore
+
+    keys = ["d1", "d2", "d3", "d4"]
+    obs = pd.DataFrame({"batch": [0, 1, 0, 1]}, index=pd.Index(keys, name="donor_id"))
+    if case != "index_only":
+        obs["donor_id"] = keys
+    data = ad.AnnData(np.arange(8).reshape(4, 2), obs=obs)
+    path = tmp_path / f"dual.{kind}"
+    order = ["batch", "donor_id", "donor_id" if case == "duplicate" else "foreign"]
+    if kind == "h5ad":
+        data.write_h5ad(path)
+        with h5py.File(path, "r+") as f:
+            if case in {"duplicate", "foreign"}:
+                f["obs"].attrs["column-order"] = order
+            elif case == "indirect":
+                f.move("obs/donor_id", "side")
+                f["obs/donor_id"] = h5py.SoftLink("/side")
+    else:
+        data.write_zarr(path)
+        if case in {"duplicate", "foreign"}:
+            zarr.open_group(str(path), mode="r+", use_consolidated=False)["obs"].attrs[
+                "column-order"
+            ] = order
+        elif case == "indirect":
+            child = path / "obs" / "donor_id"
+            child.rename(tmp_path / "side")
+            child.symlink_to(tmp_path / "side", target_is_directory=True)
+    if case in {"duplicate", "foreign", "indirect"}:
+        with pytest.raises(ValueError, match="axis|link|backing"):
+            ChunkedExpressionStore(path)
+        return
+    frame = ChunkedExpressionStore(path).obs_frame
+    assert list(frame.index) == keys and frame.index.name == "donor_id"
+    if case == "dual":
+        assert frame["donor_id"].tolist() == keys
+    else:
+        assert "donor_id" not in frame

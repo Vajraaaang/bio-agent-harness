@@ -128,9 +128,22 @@ def _read_nullable_axis(group: Any, size: int, remaining: int) -> tuple[Any, int
     return pd.arrays.IntegerArray(data, missing), cost
 
 
-def _check_axis_columns(group: Any, columns: dict[str, Any]) -> None:
+def _check_axis_columns(
+    group: Any, columns: dict[str, Any], index_name: str, index_values: list[str]
+) -> None:
+    """AnnData may use one physical array for a named index and the same column."""
     if "column-order" in group.attrs:
         order = [_decode_attr(key) for key in group.attrs["column-order"]]
+        if index_name in order:
+            if (
+                index_name == "_index"
+                or index_name in columns
+                or _decode_attr(group.attrs.get("_index")) != index_name
+                or len(set(index_values)) != len(index_values)
+                or not all(key.strip() for key in index_values)
+            ):
+                raise ValueError("Ambiguous named axis column")
+            columns[index_name] = index_values
         if len(order) != len(columns) or set(order) != set(columns):
             raise ValueError("Declared axis columns do not match storage")
 
@@ -183,7 +196,7 @@ def _read_h5_dataframe(frame: h5py.Group, size: int) -> pd.DataFrame:
             total_bytes += cost
         else:
             raise ValueError("Unsupported H5AD axis column")
-    _check_axis_columns(frame, cols)
+    _check_axis_columns(frame, cols, idx_name, index_vals)
     return pd.DataFrame(cols, index=pd.Index(index_vals, name=idx_name))
 
 
@@ -338,7 +351,7 @@ def _read_zarr_axis(group: zarr.Group, name: str) -> tuple[list[str], pd.DataFra
             total_bytes += cost
         else:
             raise ValueError("Unsupported Zarr axis column")
-    _check_axis_columns(sub, cols)
+    _check_axis_columns(sub, cols, idx_name, idx_vals)
     return idx_vals, pd.DataFrame(cols, index=pd.Index(idx_vals, name=idx_name))
 
 

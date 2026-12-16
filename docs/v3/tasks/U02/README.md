@@ -125,3 +125,9 @@ root, index, direct columns and categorical or nullable components. Reject
 linked Zarr trees and unsafe axis keys before selecting observations. Hold
 prior uses where an unbound side file could have changed the identities.
 Legacy files are still assumed immutable throughout inspection and use.
+
+When the AnnData index attribute and column order explicitly name the
+same unique nonempty keys, expose the validated physical index as both
+the index and the declared metadata column. Do not synthesize a column
+for an index-only declaration. Duplicate declarations, unaccounted keys
+and indirect backing remain invalid.
