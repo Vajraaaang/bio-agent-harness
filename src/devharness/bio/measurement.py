@@ -18,12 +18,12 @@ from devharness.bio.measurement_v3.blocks import shared
 from devharness.bio.measurement_v3.logical import (
     RAW,
     SCALES,
+    TRANSFORM_FLAGS,
     TRANSFORMS,
     UNS_MARKERS,
     label,
     parquet_schemas,
     scale_conflict,
-    text,
 )
 from devharness.bio.storage import ChunkedExpressionStore, list_h5ad_layers
 from devharness.custody.trust import TrustedSigner, verify_detached
@@ -671,7 +671,7 @@ def _uns_conflict(uns: Any, compatible: set[str]) -> bool:
         name = label(key)
         if name not in UNS_MARKERS:
             continue
-        if name not in SCALES:
+        if name not in SCALES and name not in TRANSFORM_FLAGS:
             return True
         if isinstance(uns, h5py.Group) and not isinstance(
             uns.get(key, getlink=True), h5py.HardLink
@@ -680,10 +680,12 @@ def _uns_conflict(uns: Any, compatible: set[str]) -> bool:
         item = uns[key]
         if not isinstance(item, (h5py.Dataset, zarr.Array)) or item.ndim != 0:
             return True
+        if isinstance(item, h5py.Dataset) and (item.is_virtual or item.external or shared(item)):
+            return True
         value = item[()]
         if isinstance(value, np.ndarray) and value.ndim == 0:
             value = value.item()
-        if text(value) not in compatible or scale_conflict(item.attrs, compatible):
+        if scale_conflict({key: value}, compatible) or scale_conflict(item.attrs, compatible):
             return True
     return False
 

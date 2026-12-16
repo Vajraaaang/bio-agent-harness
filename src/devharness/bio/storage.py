@@ -112,6 +112,11 @@ def _require_hard_link(group: Any, key: str) -> None:
         raise ValueError("H5AD selected storage requires a direct hard link")
 
 
+def _require_local_dataset(item: Any) -> None:
+    if not isinstance(item, h5py.Dataset) or item.is_virtual or item.external:
+        raise ValueError("H5AD requires local non-virtual dataset backing")
+
+
 def list_h5ad_layers(path: Path) -> list[str]:
     """Return available layer names inside an H5AD file."""
     with h5py.File(path, "r") as handle:
@@ -142,27 +147,38 @@ def _open_h5_matrix_node(handle: h5py.File, layer: str | None) -> h5py.Dataset |
     if isinstance(node, h5py.Group):
         for part in ("data", "indices", "indptr"):
             _require_hard_link(node, part)
+            _require_local_dataset(node[part])
+    else:
+        _require_local_dataset(node)
     return node
 
 
 def _h5_matrix_attrs(handle: h5py.File, layer: str | None) -> dict[str, Any]:
     node = _open_h5_matrix_node(handle, layer)
     attrs: dict[str, Any] = {str(k): _decode_attr(v) for k, v in node.attrs.items()}
+    if "uns" in handle:
+        _require_hard_link(handle, "uns")
     if "uns" in handle and isinstance(handle["uns"], h5py.Group):
         uns_grp = handle["uns"]
         attrs["uns_keys"] = sorted(str(k) for k in uns_grp.keys())
         if layer is None or layer == "X":
             for marker_key in ("transformation", "representation"):
                 if marker_key not in attrs and marker_key in uns_grp:
+                    _require_hard_link(uns_grp, marker_key)
                     sub_node = uns_grp[marker_key]
                     if isinstance(sub_node, h5py.Dataset) and sub_node.ndim == 0:
+                        _require_local_dataset(sub_node)
                         attrs[marker_key] = _decode_attr(sub_node[()])
+            if "devharness_transform" in uns_grp:
+                _require_hard_link(uns_grp, "devharness_transform")
             dt_node = uns_grp.get("devharness_transform")
             if isinstance(dt_node, h5py.Group):
                 for marker_key in ("transformation", "representation"):
                     if marker_key not in attrs and marker_key in dt_node:
+                        _require_hard_link(dt_node, marker_key)
                         sub_node = dt_node[marker_key]
                         if isinstance(sub_node, h5py.Dataset) and sub_node.ndim == 0:
+                            _require_local_dataset(sub_node)
                             attrs[marker_key] = _decode_attr(sub_node[()])
     else:
         attrs["uns_keys"] = []

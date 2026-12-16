@@ -99,3 +99,10 @@ Changes to the legacy measurement and storage modules invalidate the
 previous V2 calibration snapshot. Preserve the signed manifest and hold
 affected transitions. No recalibration or operator acknowledgement is
 part of this correction.
+
+A hard link alone cannot establish independent backing. The legacy reader
+rejects virtual or external datasets for the selected matrix and its
+sparse components before reading their values. A false scalar legacy
+`uns/is_normalized` flag has the same interpretation as the corresponding
+attribute. Unknown encodings remain ineligible. T06 reserved children of
+`uns` remain unsupported even when the legacy reader can decode them.

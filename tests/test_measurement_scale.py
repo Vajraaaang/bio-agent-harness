@@ -127,3 +127,47 @@ def test_parquet_no_feature_key(tmp_path: Path) -> None:
     pq.write_table(pa.table({"s0": [1, 2], "s1": [3, 4]}), path)
     with pytest.raises(ValueError, match="explicit feature"):
         inspect_expression_artifact(path)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+@pytest.mark.parametrize("backing", ["virtual", "external", "copy"])
+def test_independent_backing(tmp_path: Path, sparse: bool, backing: str) -> None:
+    from scipy.sparse import csr_matrix
+
+    path = tmp_path / "backing.h5ad"
+    values = np.array([[0, 3], [4, 0]], dtype=np.int64)
+    ad.AnnData(csr_matrix(values) if sparse else values).write_h5ad(path)
+    with h5py.File(path, "r+") as f:
+        f.copy("X", "layers/counts")
+        f["X"].attrs["transformation"] = "log1p"
+        src = f["X/data" if sparse else "X"]
+        target = "layers/counts/data" if sparse else "layers/counts"
+        if backing != "copy":
+            del f[target]
+        if backing == "virtual":
+            layout = h5py.VirtualLayout(shape=src.shape, dtype=src.dtype)
+            layout[:] = h5py.VirtualSource(".", src.name, shape=src.shape)
+            f.create_virtual_dataset(target, layout)
+        if backing == "external":
+            f.create_dataset(
+                target, data=src[()], external=[(str(tmp_path / "outside.bin"), 0, src.nbytes)]
+            )
+    if backing == "copy":
+        assert inspect_expression_artifact(path, layer="counts").count_1_verified
+    else:
+        with pytest.raises(ValueError, match="backing"):
+            inspect_expression_artifact(path, layer="counts")
+
+
+@pytest.mark.parametrize("kind", ["h5ad", "zarr"])
+@pytest.mark.parametrize("value", [False, True, "unknown"])
+def test_scalar_uns_flag(tmp_path: Path, kind: str, value: bool | str) -> None:
+    path = tmp_path / f"flag.{kind}"
+    data = ad.AnnData(np.array([[0, 3], [4, 0]]))
+    data.uns["is_normalized"] = value
+    data.uns["representation"] = "raw_integer_counts"
+    if kind == "h5ad":
+        data.write_h5ad(path)
+    else:
+        data.write_zarr(path)
+    assert inspect_expression_artifact(path).count_1_verified is (value is False)

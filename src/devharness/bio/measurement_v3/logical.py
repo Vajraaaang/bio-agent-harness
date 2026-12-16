@@ -87,7 +87,8 @@ def label(key: object) -> str:
 
 # Reserved names are matched in declaration scopes only. Never substring-search
 # free text, feature names or the contents of unrelated annotations.
-TRANSFORMS = frozenset(
+TRANSFORM_FLAGS = frozenset({"isnormalized", "isimputed", "istransformed", "isrounded"})
+TRANSFORMS = TRANSFORM_FLAGS | frozenset(
     label(name)
     for name in {
         "normalized_expression",
@@ -127,10 +128,6 @@ TRANSFORMS = frozenset(
         "inferred",
         "normalized_counts",
         "log_transformed",
-        "is_normalized",
-        "is_imputed",
-        "is_transformed",
-        "is_rounded",
         "log_normalized",
         "lognorm",
         "logcpm",
@@ -149,7 +146,7 @@ def scale_conflict(attrs: Any, compatible: set[str] = RAW) -> bool:
     """Every attached scale must agree, even when another key explicitly says raw."""
     for key in attrs or ():
         name = label(key)
-        if name in {"isnormalized", "isimputed", "istransformed", "isrounded"}:
+        if name in TRANSFORM_FLAGS:
             value = attrs[key]
             if (isinstance(value, (bool, np.bool_)) and not value) or text(value) == "false":
                 continue
