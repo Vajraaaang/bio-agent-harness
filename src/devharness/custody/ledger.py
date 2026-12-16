@@ -22,6 +22,7 @@ from devharness.custody.canonical import (
     sha256_json,
     utc_now_iso,
 )
+from devharness.custody.dag import EMPTY_ROOT, PENDING, ExecutionDAG, Publication, PublicationIntent
 from devharness.custody.fs import DIR_FLAGS, FILE_FLAGS, canonical_workspace_path
 from devharness.custody.trust import (
     has_valid_dual_approval_pair,
@@ -1327,12 +1328,143 @@ class CustodyLedger:
                 )
         self._enforce_private_db_perms()
 
+    @staticmethod
+    def _tip(conn: sqlite3.Connection) -> tuple[int, str]:
+        row = conn.execute(
+            "SELECT seq, event_sha256 FROM events ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        return (int(row[0]), str(row[1])) if row else (0, GENESIS_SHA256)
+
+    @staticmethod
+    def _ledger_id(conn: sqlite3.Connection) -> str:
+        return str(
+            conn.execute("SELECT ledger_id FROM ledger_meta WHERE singleton=1").fetchone()[0]
+        )
+
+    def _committed(self, conn: sqlite3.Connection, intent: PublicationIntent) -> bool:
+        """Accept only the exact predecessor or the exact committed successor."""
+        if self._ledger_id(conn) != intent.ledger_id:
+            raise ValueError("Divergent DAG publication ledger")
+        _, seq, head = self._verify_snapshot(conn)
+        if (seq, head) == (intent.before_seq, intent.before_sha256):
+            return False
+        before = conn.execute(
+            "SELECT event_sha256 FROM events WHERE seq=?", (intent.before_seq,)
+        ).fetchone()
+        prior = str(before[0]) if before else GENESIS_SHA256
+        last = conn.execute(
+            "SELECT kind, payload_json, prev_sha256 FROM events WHERE seq=?", (seq,)
+        ).fetchone()
+        if (
+            prior != intent.before_sha256
+            or seq != intent.last_seq + 1
+            or intent.last_seq <= intent.before_seq
+            or last is None
+            or last["prev_sha256"] != intent.last_sha256
+            or last["kind"] != "dag_publication"
+            or last["payload_json"] != canonical_json_str(intent.model_dump())
+        ):
+            raise ValueError("Divergent DAG publication history")
+        return True
+
+    def _check_publication(self, conn: sqlite3.Connection, *, writable: bool) -> None:
+        # Pin the WAL snapshot before checking the fence, including for deferred readers.
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'"
+        ).fetchone()
+        dag = ExecutionDAG(self.db_path.parent / "dag", read_only=True)
+        if writable and os.path.lexists(dag.root / PENDING):
+            ExecutionDAG(dag.root).reconcile(lambda intent: self._committed(conn, intent))
+        dag.require_settled()
+        if not exists:
+            return
+        row = conn.execute(
+            "SELECT payload_json FROM events WHERE kind='dag_publication' ORDER BY seq DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            self._check_legacy_references(conn, dag)
+            return
+        intent = PublicationIntent.model_validate(parse_strict_json(row[0]), strict=True)
+        if intent.ledger_id != self._ledger_id(conn):
+            raise ValueError("Divergent publication ledger identity")
+        # Unpaired V2 receipts can follow a paired publication. Never rewind
+        # through them, or accept a missing marker as proof of completion.
+        cur = dag.head()
+        while cur != EMPTY_ROOT:
+            entry = dag.read_node(cur)
+            if cur == intent.node and entry["previous"] == intent.previous:
+                return
+            cur = entry["previous"]
+        raise ValueError("Committed DAG publication is unreachable")
+
+    @staticmethod
+    def _check_legacy_references(conn: sqlite3.Connection, dag: ExecutionDAG) -> None:
+        """Never infer a repair from a pre-protocol dangling run or backtrack."""
+        required: set[str] = set()
+        for row in conn.execute(
+            "SELECT payload_json FROM events WHERE kind IN "
+            "('run_completed','run_failed','run_abstained','run_cancelled','branch_backtrack')"
+        ):
+            payload = parse_strict_json(row[0])
+            if isinstance(payload, dict) and "dag_node_sha256" in payload:
+                required.add(str(payload["dag_node_sha256"]))
+        if required:
+            dag.verify_root()
+            cur = dag.head()
+            while required and cur != EMPTY_ROOT:
+                required.discard(cur)
+                cur = dag.read_node(cur)["previous"]
+            if required:
+                raise ValueError("Unreachable legacy DAG publication requires reconciliation")
+
+    @contextmanager
+    def publication(
+        self, dag: ExecutionDAG | None, session_id: str
+    ) -> Iterator[tuple[sqlite3.Connection, Publication]]:
+        """Commit the SQL intent last, then install its exact DAG projection."""
+        if dag is not None and dag.root != self.db_path.parent / "dag":
+            raise ValueError("Paired publication requires the ledger's sibling dag directory")
+        publication = Publication(dag)
+        acknowledged = False
+        try:
+            with self.transaction() as conn:
+                before = self._tip(conn)
+                yield conn, publication
+                if publication.record is not None:
+                    last = self._tip(conn)
+                    if last == before:
+                        raise ValueError("Missing ledger event for DAG publication")
+                    intent = publication.record.prepare(self._ledger_id(conn), before, last)
+                    self.append_event(
+                        conn,
+                        session_id=session_id,
+                        kind="dag_publication",
+                        payload=intent.model_dump(),
+                    )
+            acknowledged = True
+            if publication.record is not None:
+                publication.record.commit()
+        finally:
+            record = publication.record
+            if record is not None:
+                record.abort()
+                if not acknowledged and record.intent is not None:
+                    # COMMIT can raise after becoming durable. Release dag.lock
+                    # first, then obtain a fresh, serialized view in normal order.
+                    fresh = self._connect()
+                    try:
+                        fresh.execute("BEGIN IMMEDIATE")
+                        self._check_publication(fresh, writable=True)
+                    finally:
+                        fresh.close()
+
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Execute an immediate ACID transaction (or deferred read snapshot when read_only)."""
         conn = self._connect()
         try:
             conn.execute("BEGIN" if self.read_only else "BEGIN IMMEDIATE")
+            self._check_publication(conn, writable=not self.read_only)
             yield conn
             conn.execute("COMMIT")
         except Exception:
@@ -2126,68 +2258,67 @@ class CustodyLedger:
         conn = self._connect()
         try:
             conn.execute("BEGIN")
-            try:
-                meta_workspace_mode = self._verify_triggers_and_meta(conn)
-                rows = conn.execute(
-                    "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
-                    "prev_sha256, event_sha256, created_at, clinical_release_allowed "
-                    "FROM events ORDER BY seq ASC"
-                ).fetchall()
-                session_rows = conn.execute(
-                    "SELECT session_id, title, workspace_mode, revision FROM sessions"
-                ).fetchall()
-                branch_rows = conn.execute(
-                    "SELECT branch_id, session_id, parent_branch_id, title, status FROM branches"
-                ).fetchall()
-                priv_rows = conn.execute("SELECT identifier FROM private_identifiers").fetchall()
-                family_rows = conn.execute(
-                    "SELECT family_id, session_id, procedure, status, specification_json, "
-                    "specification_sha256, release_json, release_sha256 FROM joint_families"
-                ).fetchall()
-                plan_rows = conn.execute(
-                    "SELECT plan_id, session_id, aim_id, branch_id, purpose, execution_lane, "
-                    "kernel_id, calibration_status, plan_json, plan_sha256, "
-                    "clinical_release_allowed FROM plans"
-                ).fetchall()
-                app_rows = conn.execute(
-                    "SELECT approval_id, plan_id, plan_sha256, role, key_id, signer_id, "
-                    "public_key_sha256, nonce, approval_sha256, signature, payload_json, event_seq "
-                    "FROM approvals"
-                ).fetchall()
-                review_rows = conn.execute(
-                    "SELECT review_id, session_id, aim_id, run_id, verdict, claim_tier, stale, "
-                    "report_json, report_sha256 FROM critic_reviews"
-                ).fetchall()
-                run_rows = conn.execute(
-                    "SELECT run_id, session_id, plan_id, plan_sha256, status, receipt_json, "
-                    "receipt_sha256, evidence_tier, clinical_release_allowed FROM runs"
-                ).fetchall()
-                artifact_rows = conn.execute(
-                    "SELECT artifact_id, session_id, relative_path, sha256, format, "
-                    "measurement_class, count_1_verified, tainted_noncount, privacy_class, "
-                    "source_lane, metadata_json FROM artifacts"
-                ).fetchall()
-                lineage_rows = conn.execute(
-                    "SELECT child_artifact_id, parent_artifact_id, relation FROM artifact_lineage"
-                ).fetchall()
-                aim_rows = conn.execute(
-                    "SELECT aim_id, session_id, branch_id, kind, question, estimand, claim_type, "
-                    "epistemic_state, claim_tier, disposition, definition_json, outcome_json, "
-                    "clinical_release_allowed FROM aims"
-                ).fetchall()
-                edge_rows = conn.execute(
-                    "SELECT session_id, source_kind, source_id, target_kind, target_id, edge_use "
-                    "FROM dependency_edges"
-                ).fetchall()
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-            else:
-                if conn.in_transaction:
-                    conn.execute("COMMIT")
+            # Detached read-only migration snapshots verify the relational
+            # chain separately, before the corresponding DAG is copied.
+            if not self.read_only or os.path.lexists(self.db_path.parent / "dag"):
+                self._check_publication(conn, writable=False)
+            return self._verify_snapshot(conn)
         finally:
             conn.close()
+
+    def _verify_snapshot(self, conn: sqlite3.Connection) -> tuple[bool, int, str]:
+        meta_workspace_mode = self._verify_triggers_and_meta(conn)
+        rows = conn.execute(
+            "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
+            "prev_sha256, event_sha256, created_at, clinical_release_allowed "
+            "FROM events ORDER BY seq ASC"
+        ).fetchall()
+        session_rows = conn.execute(
+            "SELECT session_id, title, workspace_mode, revision FROM sessions"
+        ).fetchall()
+        branch_rows = conn.execute(
+            "SELECT branch_id, session_id, parent_branch_id, title, status FROM branches"
+        ).fetchall()
+        priv_rows = conn.execute("SELECT identifier FROM private_identifiers").fetchall()
+        family_rows = conn.execute(
+            "SELECT family_id, session_id, procedure, status, specification_json, "
+            "specification_sha256, release_json, release_sha256 FROM joint_families"
+        ).fetchall()
+        plan_rows = conn.execute(
+            "SELECT plan_id, session_id, aim_id, branch_id, purpose, execution_lane, "
+            "kernel_id, calibration_status, plan_json, plan_sha256, "
+            "clinical_release_allowed FROM plans"
+        ).fetchall()
+        app_rows = conn.execute(
+            "SELECT approval_id, plan_id, plan_sha256, role, key_id, signer_id, "
+            "public_key_sha256, nonce, approval_sha256, signature, payload_json, event_seq "
+            "FROM approvals"
+        ).fetchall()
+        review_rows = conn.execute(
+            "SELECT review_id, session_id, aim_id, run_id, verdict, claim_tier, stale, "
+            "report_json, report_sha256 FROM critic_reviews"
+        ).fetchall()
+        run_rows = conn.execute(
+            "SELECT run_id, session_id, plan_id, plan_sha256, status, receipt_json, "
+            "receipt_sha256, evidence_tier, clinical_release_allowed FROM runs"
+        ).fetchall()
+        artifact_rows = conn.execute(
+            "SELECT artifact_id, session_id, relative_path, sha256, format, "
+            "measurement_class, count_1_verified, tainted_noncount, privacy_class, "
+            "source_lane, metadata_json FROM artifacts"
+        ).fetchall()
+        lineage_rows = conn.execute(
+            "SELECT child_artifact_id, parent_artifact_id, relation FROM artifact_lineage"
+        ).fetchall()
+        aim_rows = conn.execute(
+            "SELECT aim_id, session_id, branch_id, kind, question, estimand, claim_type, "
+            "epistemic_state, claim_tier, disposition, definition_json, outcome_json, "
+            "clinical_release_allowed FROM aims"
+        ).fetchall()
+        edge_rows = conn.execute(
+            "SELECT session_id, source_kind, source_id, target_kind, target_id, edge_use "
+            "FROM dependency_edges"
+        ).fetchall()
         head_sha, index = self._verify_events_chain(rows)
         self._verify_sessions_and_mode(
             session_rows,

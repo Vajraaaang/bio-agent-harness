@@ -7,13 +7,18 @@ import hashlib
 import os
 import secrets
 import stat
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import Field
 
 from devharness.custody.canonical import (
     DIGEST_RE,
     MAX_JSON_BYTES,
+    Digest,
+    FrozenContract,
     canonical_json_bytes,
     parse_strict_json,
     sha256_bytes,
@@ -38,11 +43,11 @@ def _file_stat_signature(fd: int) -> tuple[int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def _atomic_link_bytes(path: Path, data: bytes) -> bool:
+def _atomic_link_bytes(path: Path, data: bytes, *, mode: int = 0o444) -> bool:
     if path.exists():
         return False
     tmp = path.parent / f".{path.name}-{secrets.token_hex(8)}"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS, 0o444)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS, mode)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
@@ -93,6 +98,32 @@ def _copy_to_object(source: Path, dest: Path, expected_sha256: str) -> None:
         os.close(fd)
 
 
+PENDING = ".publication.pending"
+
+
+class PublicationIntent(FrozenContract):
+    """The same canonical bytes are in the SQL chain and the durable DAG fence."""
+
+    schema_version: Literal["devharness.publication/1"]
+    ledger_id: str
+    before_seq: int = Field(ge=0)
+    before_sha256: Digest
+    last_seq: int = Field(gt=0)
+    last_sha256: Digest
+    previous: Digest
+    node: Digest
+    created_node: bool
+    temporary: str = Field(pattern=r"^\.root\.sha256\.[0-9a-f]{16}\.tmp$")
+
+
+def _sync_directory(directory: Path) -> None:
+    fd = os.open(directory, DIR_FLAGS)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 class StagedDagRecord:
     """Two-phase staged ExecutionDAG append holding dag.lock until commit() or abort()."""
 
@@ -113,6 +144,36 @@ class StagedDagRecord:
         self._tmp_name = tmp_name
         self._lock_cm = lock_cm
         self._finished = False
+        self.intent: PublicationIntent | None = None
+
+    def prepare(
+        self, ledger_id: str, before: tuple[int, str], last: tuple[int, str]
+    ) -> PublicationIntent:
+        """Fence readers and independent DAG writers before SQLite can commit."""
+        if self._finished or self.intent is not None:
+            raise RuntimeError("Invalid publication stage")
+        dag = self._dag
+        previous = dag.head()
+        intent = PublicationIntent(
+            schema_version="devharness.publication/1",
+            ledger_id=ledger_id,
+            before_seq=before[0],
+            before_sha256=before[1],
+            last_seq=last[0],
+            last_sha256=last[1],
+            previous=previous,
+            node=self.node_sha,
+            temporary=self._tmp_name,
+            created_node=self._created_node,
+        )
+        dag._check_candidate(intent)
+        _sync_directory(dag.objects_dir)
+        _sync_directory(dag.nodes_dir)
+        self.intent = intent
+        if not _atomic_link_bytes(dag.root / PENDING, canonical_json_bytes(intent.model_dump())):
+            raise RuntimeError("DAG publication already pending")
+        _sync_directory(dag.root)
+        return intent
 
     def _cleanup_staged(self) -> None:
         try:
@@ -138,16 +199,15 @@ class StagedDagRecord:
             raise RuntimeError("StagedDagRecord already finalized")
         self._finished = True
         try:
-            root_fd = os.open(self._dag.root, DIR_FLAGS)
-            try:
-                os.replace(self._tmp_name, "root.sha256", src_dir_fd=root_fd, dst_dir_fd=root_fd)
-                os.fsync(root_fd)
-            finally:
-                os.close(root_fd)
-        except Exception:
-            self._cleanup_staged()
-            raise
+            if self.intent is None:
+                self._dag._install(self._tmp_name, self.node_sha)
+            else:
+                if self._dag._pending() != self.intent:
+                    raise RuntimeError("DAG publication identity changed")
+                self._dag._complete(self.intent)
         finally:
+            # A failed rename or fsync may already have installed the root.
+            # Preserve its evidence and leave paired writes fenced for restart.
             self._lock_cm.__exit__(None, None, None)
         return self.node_sha
 
@@ -157,9 +217,33 @@ class StagedDagRecord:
             return
         self._finished = True
         try:
-            self._cleanup_staged()
+            if self.intent is None:
+                self._cleanup_staged()
         finally:
             self._lock_cm.__exit__(None, None, None)
+
+
+class Publication:
+    """One optional staged record owned by a single ledger transaction."""
+
+    def __init__(self, dag: ExecutionDAG | None) -> None:
+        self.dag = dag
+        self.record: StagedDagRecord | None = None
+
+    def stage(
+        self,
+        *,
+        kind: str,
+        payload: dict[str, Any],
+        parents: tuple[str, ...] = (),
+        object_digests: tuple[str, ...] = (),
+    ) -> str:
+        if self.record is not None or self.dag is None:
+            raise RuntimeError("Invalid DAG publication")
+        self.record = self.dag.begin_staged_record(
+            kind=kind, payload=payload, parents=parents, object_digests=object_digests
+        )
+        return self.record.node_sha
 
 
 class ExecutionDAG:
@@ -272,13 +356,122 @@ class ExecutionDAG:
 
     def head(self) -> str:
         """Return the current DAG root digest, or EMPTY_ROOT if empty."""
-        if not self.root_file.exists():
+        self.require_settled()
+        head = self._head()
+        self.require_settled()
+        return head
+
+    def record_attempt(self, run_id: str, request_sha256: str) -> None:
+        """Retain an unresolved identity even when subsequent SQL work rolls back."""
+        if self.read_only:
+            raise PermissionError("ExecutionDAG is read-only")
+        data = canonical_json_bytes(
+            {
+                "schema_version": "devharness.run-attempt/1",
+                "run_id": run_id,
+                "request_sha256": request_sha256,
+            }
+        )
+        if not _atomic_link_bytes(
+            self.root.parent / f".attempt-{sha256_bytes(data)}", data, mode=0o400
+        ):
+            raise ValueError("Duplicate run attempt")
+        _sync_directory(self.root.parent)
+
+    def require_settled(self) -> None:
+        if os.path.lexists(self.root / PENDING):
+            raise RuntimeError("Pending DAG publication requires writable ledger recovery")
+
+    def _head(self) -> str:
+        if not os.path.lexists(self.root_file):
             return EMPTY_ROOT
         raw_root = self._read_regular_bounded(self.root, "root.sha256", limit=256)
         value = raw_root.decode("ascii").strip()
         if not DIGEST_RE.fullmatch(value):
             raise ValueError("Corrupt ExecutionDAG root.sha256")
         return value
+
+    def _pending(self) -> PublicationIntent:
+        data = self._read_regular_bounded(self.root, PENDING, limit=4096)
+        intent = PublicationIntent.model_validate(parse_strict_json(data), strict=True)
+        if canonical_json_bytes(intent.model_dump()) != data:
+            raise ValueError("Noncanonical DAG publication")
+        return intent
+
+    def _check_candidate(self, intent: PublicationIntent) -> None:
+        if self._read_node(intent.node)["previous"] != intent.previous:
+            raise ValueError("Divergent DAG predecessor")
+        self._verify_chain(intent.node)
+
+    def _install(self, name: str, node: str) -> None:
+        raw = self._read_regular_bounded(self.root, name, limit=256)
+        if raw != (node + "\n").encode("ascii"):
+            raise ValueError("Divergent staged DAG root")
+        fd = os.open(self.root, DIR_FLAGS)
+        try:
+            os.replace(name, "root.sha256", src_dir_fd=fd, dst_dir_fd=fd)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if self._head() != node:
+            raise ValueError("DAG installation mismatch")
+
+    def _clear(self) -> None:
+        os.unlink(self.root / PENDING)
+        _sync_directory(self.root)
+
+    def _complete(self, intent: PublicationIntent) -> None:
+        head = self._head()
+        if head not in (intent.previous, intent.node):
+            raise ValueError("Divergent DAG publication root")
+        self._check_candidate(intent)
+        if head == intent.previous:
+            self._install(intent.temporary, intent.node)
+        else:
+            _sync_directory(self.root)
+        self._clear()
+
+    def reconcile(self, committed: Callable[[PublicationIntent], bool]) -> None:
+        """Called only under BEGIN IMMEDIATE, always before yielding the SQL writer."""
+        if not os.path.lexists(self.root / PENDING):
+            return
+        if self.read_only:
+            self.require_settled()
+            return
+        with file_lock(self.lock_file):
+            if not os.path.lexists(self.root / PENDING):
+                return  # previous writer finished while we waited
+            intent = self._pending()
+            if committed(intent):
+                self._complete(intent)
+            else:
+                if self._head() != intent.previous:
+                    raise ValueError("Uncommitted publication changed the DAG root")
+                self._quarantine(intent)
+
+    def _quarantine(self, intent: PublicationIntent) -> None:
+        """Retain interrupted bytes outside the DAG. Restart tolerates a prior move."""
+        incident = self.root.parent / f".uncommitted-{intent.node}"
+        data = canonical_json_bytes(intent.model_dump())
+        if not _atomic_link_bytes(incident, data, mode=0o400):
+            if self._read_regular_bounded(incident.parent, incident.name, limit=4096) != data:
+                raise ValueError("Divergent uncommitted publication")
+        if intent.created_node:
+            source = self.nodes_dir / f"{intent.node}.json"
+            target = incident.with_suffix(".node")
+            if os.path.lexists(source):
+                # Only the freshly staged successor can have this predecessor.
+                self._check_candidate(intent)
+                if os.path.lexists(target):
+                    raise ValueError("Ambiguous uncommitted node")
+                os.rename(source, target)
+            self._read_regular_bounded(
+                target.parent, target.name, limit=1_048_576, expected_sha256=intent.node
+            )
+            _sync_directory(self.nodes_dir)
+        _sync_directory(self.root.parent)
+        self._unlink_root_entry(intent.temporary)
+        self._clear()
 
     def store_bytes(self, data: bytes) -> str:
         """Persist raw bytes in objects/ and return their SHA-256 digest."""
@@ -467,7 +660,9 @@ class ExecutionDAG:
         """Walk the entire chain from head back to EMPTY_ROOT and verify every digest/object."""
         if self.read_only and not self.root.exists():
             return True, 0
-        cur = self.head()
+        return self._verify_chain(self.head())
+
+    def _verify_chain(self, cur: str) -> tuple[bool, int]:
         count = 0
         seen: set[str] = set()
         verified_nodes: set[str] = set()
@@ -505,6 +700,10 @@ class ExecutionDAG:
 
     def read_node(self, node_sha: str) -> dict[str, Any]:
         """Read and verify a single DAG node JSON by its SHA-256 digest."""
+        self.require_settled()
+        return self._read_node(node_sha)
+
+    def _read_node(self, node_sha: str) -> dict[str, Any]:
         if not DIGEST_RE.fullmatch(node_sha):
             raise ValueError(f"Invalid DAG node digest: {node_sha!r}")
         raw = self._read_regular_bounded(self.nodes_dir, f"{node_sha}.json", limit=1_048_576)

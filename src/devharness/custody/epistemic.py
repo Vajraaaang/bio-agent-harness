@@ -15,7 +15,7 @@ from devharness.custody.canonical import (
     parse_strict_json,
     sha256_bytes,
 )
-from devharness.custody.dag import ExecutionDAG, StagedDagRecord
+from devharness.custody.dag import ExecutionDAG
 from devharness.custody.ledger import (
     ALLOWED_EPISTEMIC_TRANSITIONS,
     CustodyLedger,
@@ -1070,88 +1070,81 @@ def fork_branch(
             "fork_branch with from_run_id or from_artifact_ids requires parent_branch_id"
         )
 
-    staged: StagedDagRecord | None = None
-    try:
-        with ledger.transaction() as conn:
-            if parent_branch_id is not None:
-                prow = conn.execute(
-                    "SELECT 1 FROM branches WHERE session_id = ? AND branch_id = ?",
-                    (session_id, parent_branch_id),
-                ).fetchone()
-                if prow is None:
-                    raise KeyError(
-                        f"Unknown parent_branch_id {parent_branch_id!r} in session {session_id!r}"
-                    )
-
-            resolved_dag_node = from_dag_node
-            if from_run_id is not None:
-                rrow = conn.execute(
-                    "SELECT 1 FROM runs WHERE session_id = ? AND run_id = ?",
-                    (session_id, from_run_id),
-                ).fetchone()
-                if rrow is None:
-                    raise KeyError(f"Unknown from_run_id {from_run_id!r} in session {session_id!r}")
-                assert parent_branch_id is not None
-                ledger.branch_visible_run_ids(
-                    session_id,
-                    parent_branch_id,
-                    up_to_run_id=from_run_id,
-                    conn=conn,
-                )
-                if resolved_dag_node is None:
-                    resolved_dag_node = _resolve_run_dag_node(
-                        conn, session_id=session_id, run_id=from_run_id
-                    )
-
-            _validate_dag_node_ref(dag, resolved_dag_node, label="from_dag_node")
-            if artifact_ids:
-                assert parent_branch_id is not None
-                _validate_checkpoint_artifacts(
-                    conn,
-                    ledger,
-                    session_id=session_id,
-                    branch_id=parent_branch_id,
-                    from_run_id=from_run_id,
-                    artifact_ids=artifact_ids,
+    with ledger.publication(dag, session_id) as (conn, publication):
+        if parent_branch_id is not None:
+            prow = conn.execute(
+                "SELECT 1 FROM branches WHERE session_id = ? AND branch_id = ?",
+                (session_id, parent_branch_id),
+            ).fetchone()
+            if prow is None:
+                raise KeyError(
+                    f"Unknown parent_branch_id {parent_branch_id!r} in session {session_id!r}"
                 )
 
-            created = ledger.create_branch(
-                session_id=session_id,
-                branch_id=branch_id,
-                parent_branch_id=parent_branch_id,
-                title=title,
-                fork_from_run_id=from_run_id,
-                fork_from_dag_node=resolved_dag_node,
-                reason=clean_reason,
+        resolved_dag_node = from_dag_node
+        if from_run_id is not None:
+            rrow = conn.execute(
+                "SELECT 1 FROM runs WHERE session_id = ? AND run_id = ?",
+                (session_id, from_run_id),
+            ).fetchone()
+            if rrow is None:
+                raise KeyError(f"Unknown from_run_id {from_run_id!r} in session {session_id!r}")
+            assert parent_branch_id is not None
+            ledger.branch_visible_run_ids(
+                session_id,
+                parent_branch_id,
+                up_to_run_id=from_run_id,
                 conn=conn,
             )
-            _record_branch_dependency_edges(
+            if resolved_dag_node is None:
+                resolved_dag_node = _resolve_run_dag_node(
+                    conn, session_id=session_id, run_id=from_run_id
+                )
+
+        _validate_dag_node_ref(dag, resolved_dag_node, label="from_dag_node")
+        if artifact_ids:
+            assert parent_branch_id is not None
+            _validate_checkpoint_artifacts(
                 conn,
+                ledger,
                 session_id=session_id,
-                parent_branch_id=parent_branch_id,
-                branch_id=branch_id,
+                branch_id=parent_branch_id,
                 from_run_id=from_run_id,
                 artifact_ids=artifact_ids,
             )
-            dag_parents = (resolved_dag_node,) if resolved_dag_node is not None else ()
-            staged = dag.begin_staged_record(
-                kind="branch_created",
-                payload={
-                    "session_id": session_id,
-                    "branch_id": branch_id,
-                    "parent_branch_id": parent_branch_id,
-                    "from_run_id": from_run_id,
-                    "from_artifact_ids": list(artifact_ids),
-                    "reason": clean_reason,
-                    "clinical_release_allowed": False,
-                },
-                parents=dag_parents,
-            )
-        dag_node_sha = staged.commit()
-    except Exception:
-        if staged is not None:
-            staged.abort()
-        raise
+
+        created = ledger.create_branch(
+            session_id=session_id,
+            branch_id=branch_id,
+            parent_branch_id=parent_branch_id,
+            title=title,
+            fork_from_run_id=from_run_id,
+            fork_from_dag_node=resolved_dag_node,
+            reason=clean_reason,
+            conn=conn,
+        )
+        _record_branch_dependency_edges(
+            conn,
+            session_id=session_id,
+            parent_branch_id=parent_branch_id,
+            branch_id=branch_id,
+            from_run_id=from_run_id,
+            artifact_ids=artifact_ids,
+        )
+        dag_parents = (resolved_dag_node,) if resolved_dag_node is not None else ()
+        dag_node_sha = publication.stage(
+            kind="branch_created",
+            payload={
+                "session_id": session_id,
+                "branch_id": branch_id,
+                "parent_branch_id": parent_branch_id,
+                "from_run_id": from_run_id,
+                "from_artifact_ids": list(artifact_ids),
+                "reason": clean_reason,
+                "clinical_release_allowed": False,
+            },
+            parents=dag_parents,
+        )
 
     return {
         **created,
@@ -1175,83 +1168,74 @@ def retire_branch_with_invalidation(
     clean_reason = reason.strip() or "branch_retired"
     extra_aim_ids = tuple(dict.fromkeys(str(a) for a in invalidate_aim_ids if str(a).strip()))
 
-    staged: StagedDagRecord | None = None
     dag_node_sha: str | None = None
-    try:
-        with ledger.transaction() as conn:
-            for aim_id in extra_aim_ids:
-                aim_row = conn.execute(
-                    "SELECT 1 FROM aims WHERE session_id = ? AND aim_id = ?",
-                    (session_id, aim_id),
-                ).fetchone()
-                if aim_row is None:
-                    raise KeyError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
+    with ledger.publication(dag, session_id) as (conn, publication):
+        for aim_id in extra_aim_ids:
+            aim_row = conn.execute(
+                "SELECT 1 FROM aims WHERE session_id = ? AND aim_id = ?",
+                (session_id, aim_id),
+            ).fetchone()
+            if aim_row is None:
+                raise KeyError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
 
-            retired = ledger.retire_branch(
+        retired = ledger.retire_branch(
+            session_id=session_id,
+            branch_id=branch_id,
+            reason=clean_reason,
+            superseded_by_branch_id=superseded_by_branch_id,
+            conn=conn,
+        )
+        run_rows = conn.execute(
+            "SELECT r.run_id FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+            "WHERE r.session_id = ? AND p.branch_id = ? "
+            "ORDER BY r.created_at ASC, r.run_id ASC",
+            (session_id, branch_id),
+        ).fetchall()
+        retired_runs = [str(r["run_id"]) for r in run_rows]
+        aim_rows = conn.execute(
+            "SELECT aim_id FROM aims WHERE session_id = ? AND branch_id = ? ORDER BY aim_id ASC",
+            (session_id, branch_id),
+        ).fetchall()
+        branch_aims = [str(r["aim_id"]) for r in aim_rows]
+        branch_fams = _collect_branch_joint_families(
+            conn, session_id=session_id, branch_id=branch_id
+        )
+
+        raw_seeds: list[tuple[str, str, Literal["compute", "claim"]]] = []
+        for rid in retired_runs:
+            raw_seeds.append(("run", rid, "compute"))
+        for aid in [*branch_aims, *extra_aim_ids]:
+            raw_seeds.append(("aim", aid, "compute"))
+        for fid in branch_fams:
+            raw_seeds.append(("joint_bh_family", fid, "compute"))
+        dedup_seeds = list(dict.fromkeys(raw_seeds))
+
+        invalidation_impact: list[dict[str, str]] = []
+        if dedup_seeds:
+            rep = propagate_invalidation(
+                ledger,
                 session_id=session_id,
-                branch_id=branch_id,
-                reason=clean_reason,
-                superseded_by_branch_id=superseded_by_branch_id,
+                seeds=dedup_seeds,
+                reason=f"retire:{branch_id}:{clean_reason}",
                 conn=conn,
             )
-            run_rows = conn.execute(
-                "SELECT r.run_id FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
-                "WHERE r.session_id = ? AND p.branch_id = ? "
-                "ORDER BY r.created_at ASC, r.run_id ASC",
-                (session_id, branch_id),
-            ).fetchall()
-            retired_runs = [str(r["run_id"]) for r in run_rows]
-            aim_rows = conn.execute(
-                "SELECT aim_id FROM aims WHERE session_id = ? AND branch_id = ? "
-                "ORDER BY aim_id ASC",
-                (session_id, branch_id),
-            ).fetchall()
-            branch_aims = [str(r["aim_id"]) for r in aim_rows]
-            branch_fams = _collect_branch_joint_families(
-                conn, session_id=session_id, branch_id=branch_id
+            invalidation_impact = [
+                {"kind": k, "id": ident, "use": use}
+                for (k, ident), use in sorted(rep.impact.items())
+            ]
+
+        if dag is not None:
+            dag_node_sha = publication.stage(
+                kind="branch_retired",
+                payload={
+                    "session_id": session_id,
+                    "branch_id": branch_id,
+                    "superseded_by_branch_id": superseded_by_branch_id,
+                    "retired_runs": retired_runs,
+                    "reason": clean_reason,
+                    "clinical_release_allowed": False,
+                },
             )
-
-            raw_seeds: list[tuple[str, str, Literal["compute", "claim"]]] = []
-            for rid in retired_runs:
-                raw_seeds.append(("run", rid, "compute"))
-            for aid in [*branch_aims, *extra_aim_ids]:
-                raw_seeds.append(("aim", aid, "compute"))
-            for fid in branch_fams:
-                raw_seeds.append(("joint_bh_family", fid, "compute"))
-            dedup_seeds = list(dict.fromkeys(raw_seeds))
-
-            invalidation_impact: list[dict[str, str]] = []
-            if dedup_seeds:
-                rep = propagate_invalidation(
-                    ledger,
-                    session_id=session_id,
-                    seeds=dedup_seeds,
-                    reason=f"retire:{branch_id}:{clean_reason}",
-                    conn=conn,
-                )
-                invalidation_impact = [
-                    {"kind": k, "id": ident, "use": use}
-                    for (k, ident), use in sorted(rep.impact.items())
-                ]
-
-            if dag is not None:
-                staged = dag.begin_staged_record(
-                    kind="branch_retired",
-                    payload={
-                        "session_id": session_id,
-                        "branch_id": branch_id,
-                        "superseded_by_branch_id": superseded_by_branch_id,
-                        "retired_runs": retired_runs,
-                        "reason": clean_reason,
-                        "clinical_release_allowed": False,
-                    },
-                )
-        if staged is not None:
-            dag_node_sha = staged.commit()
-    except Exception:
-        if staged is not None:
-            staged.abort()
-        raise
 
     return {
         **retired,
@@ -1331,158 +1315,149 @@ def backtrack_branch(
     aim_ids = tuple(dict.fromkeys(str(a) for a in invalidate_aim_ids if str(a).strip()))
 
     from_dag_node: str | None = None
-    staged: StagedDagRecord | None = None
     clean_trigger: BacktrackTrigger | None = None
     clean_defect: str | None = None
     bt_event_seq: int | None = None
-    try:
-        with ledger.transaction() as conn:
-            src_row = conn.execute(
-                "SELECT status FROM branches WHERE session_id = ? AND branch_id = ?",
-                (session_id, source_branch_id),
-            ).fetchone()
-            if src_row is None:
-                raise KeyError(
-                    f"Unknown source_branch_id {source_branch_id!r} in session {session_id!r}"
-                )
-            source_is_active = str(src_row["status"]) == "active"
+    with ledger.publication(dag, session_id) as (conn, publication):
+        src_row = conn.execute(
+            "SELECT status FROM branches WHERE session_id = ? AND branch_id = ?",
+            (session_id, source_branch_id),
+        ).fetchone()
+        if src_row is None:
+            raise KeyError(
+                f"Unknown source_branch_id {source_branch_id!r} in session {session_id!r}"
+            )
+        source_is_active = str(src_row["status"]) == "active"
 
-            clean_trigger, clean_defect = _validate_backtrack_metadata(
-                conn,
-                ledger,
-                session_id=session_id,
-                source_branch_id=source_branch_id,
-                from_run_id=from_run_id,
-                backtrack_trigger=backtrack_trigger,
-                failed_run_id=failed_run_id,
-                defect_code=defect_code,
+        clean_trigger, clean_defect = _validate_backtrack_metadata(
+            conn,
+            ledger,
+            session_id=session_id,
+            source_branch_id=source_branch_id,
+            from_run_id=from_run_id,
+            backtrack_trigger=backtrack_trigger,
+            failed_run_id=failed_run_id,
+            defect_code=defect_code,
+        )
+
+        if from_run_id is not None:
+            rrow = conn.execute(
+                "SELECT 1 FROM runs WHERE session_id = ? AND run_id = ?",
+                (session_id, from_run_id),
+            ).fetchone()
+            if rrow is None:
+                raise KeyError(f"Unknown from_run_id {from_run_id!r} in session {session_id!r}")
+            kept_runs = ledger.branch_visible_run_ids(
+                session_id,
+                source_branch_id,
+                up_to_run_id=from_run_id,
+                conn=conn,
+            )
+            from_dag_node = _resolve_run_dag_node(conn, session_id=session_id, run_id=from_run_id)
+            _validate_dag_node_ref(dag, from_dag_node, label="from_dag_node")
+        else:
+            kept_runs = (
+                set()
+                if retire_source
+                else ledger.branch_visible_run_ids(session_id, source_branch_id, conn=conn)
             )
 
-            if from_run_id is not None:
-                rrow = conn.execute(
-                    "SELECT 1 FROM runs WHERE session_id = ? AND run_id = ?",
-                    (session_id, from_run_id),
-                ).fetchone()
-                if rrow is None:
-                    raise KeyError(f"Unknown from_run_id {from_run_id!r} in session {session_id!r}")
-                kept_runs = ledger.branch_visible_run_ids(
-                    session_id,
-                    source_branch_id,
-                    up_to_run_id=from_run_id,
-                    conn=conn,
-                )
-                from_dag_node = _resolve_run_dag_node(
-                    conn, session_id=session_id, run_id=from_run_id
-                )
-                _validate_dag_node_ref(dag, from_dag_node, label="from_dag_node")
-            else:
-                kept_runs = (
-                    set()
-                    if retire_source
-                    else ledger.branch_visible_run_ids(session_id, source_branch_id, conn=conn)
-                )
+        _validate_checkpoint_artifacts(
+            conn,
+            ledger,
+            session_id=session_id,
+            branch_id=source_branch_id,
+            from_run_id=from_run_id,
+            artifact_ids=artifact_ids,
+        )
 
-            _validate_checkpoint_artifacts(
-                conn,
-                ledger,
+        for aim_id in aim_ids:
+            aim_row = conn.execute(
+                "SELECT 1 FROM aims WHERE session_id = ? AND aim_id = ?",
+                (session_id, aim_id),
+            ).fetchone()
+            if aim_row is None:
+                raise KeyError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
+
+        created = ledger.create_branch(
+            session_id=session_id,
+            branch_id=new_branch_id,
+            parent_branch_id=source_branch_id,
+            title=title,
+            fork_from_run_id=from_run_id,
+            fork_from_dag_node=from_dag_node,
+            reason=clean_reason,
+            conn=conn,
+        )
+
+        retired: dict[str, Any] | None = None
+        if retire_source and source_is_active:
+            retired = ledger.retire_branch(
                 session_id=session_id,
                 branch_id=source_branch_id,
-                from_run_id=from_run_id,
-                artifact_ids=artifact_ids,
-            )
-
-            for aim_id in aim_ids:
-                aim_row = conn.execute(
-                    "SELECT 1 FROM aims WHERE session_id = ? AND aim_id = ?",
-                    (session_id, aim_id),
-                ).fetchone()
-                if aim_row is None:
-                    raise KeyError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
-
-            created = ledger.create_branch(
-                session_id=session_id,
-                branch_id=new_branch_id,
-                parent_branch_id=source_branch_id,
-                title=title,
-                fork_from_run_id=from_run_id,
-                fork_from_dag_node=from_dag_node,
                 reason=clean_reason,
+                superseded_by_branch_id=new_branch_id,
                 conn=conn,
             )
 
-            retired: dict[str, Any] | None = None
-            if retire_source and source_is_active:
-                retired = ledger.retire_branch(
-                    session_id=session_id,
-                    branch_id=source_branch_id,
-                    reason=clean_reason,
-                    superseded_by_branch_id=new_branch_id,
-                    conn=conn,
-                )
+        _record_branch_dependency_edges(
+            conn,
+            session_id=session_id,
+            parent_branch_id=source_branch_id,
+            branch_id=new_branch_id,
+            from_run_id=from_run_id,
+            artifact_ids=artifact_ids,
+        )
 
-            _record_branch_dependency_edges(
-                conn,
+        dedup_seeds = _collect_backtrack_seeds(
+            conn,
+            session_id=session_id,
+            source_branch_id=source_branch_id,
+            from_run_id=from_run_id,
+            kept_runs=kept_runs,
+            retire_source=retire_source,
+            aim_ids=aim_ids,
+        )
+        invalidation_impact: list[dict[str, str]] = []
+        if dedup_seeds:
+            rep = propagate_invalidation(
+                ledger,
                 session_id=session_id,
-                parent_branch_id=source_branch_id,
-                branch_id=new_branch_id,
-                from_run_id=from_run_id,
-                artifact_ids=artifact_ids,
+                seeds=dedup_seeds,
+                reason=f"backtrack:{new_branch_id}:{clean_reason}",
+                conn=conn,
             )
+            invalidation_impact = [
+                {"kind": k, "id": ident, "use": use}
+                for (k, ident), use in sorted(rep.impact.items())
+            ]
 
-            dedup_seeds = _collect_backtrack_seeds(
-                conn,
-                session_id=session_id,
-                source_branch_id=source_branch_id,
-                from_run_id=from_run_id,
-                kept_runs=kept_runs,
-                retire_source=retire_source,
-                aim_ids=aim_ids,
-            )
-            invalidation_impact: list[dict[str, str]] = []
-            if dedup_seeds:
-                rep = propagate_invalidation(
-                    ledger,
-                    session_id=session_id,
-                    seeds=dedup_seeds,
-                    reason=f"backtrack:{new_branch_id}:{clean_reason}",
-                    conn=conn,
-                )
-                invalidation_impact = [
-                    {"kind": k, "id": ident, "use": use}
-                    for (k, ident), use in sorted(rep.impact.items())
-                ]
-
-            bt_payload: dict[str, Any] = {
-                "session_id": session_id,
-                "source_branch_id": source_branch_id,
-                "new_branch_id": new_branch_id,
-                "title": str(created["title"]),
-                "from_run_id": from_run_id,
-                "from_artifact_ids": list(artifact_ids),
-                "retire_source": bool(retired is not None),
-                "reason": clean_reason,
-                "backtrack_trigger": clean_trigger,
-                "failed_run_id": failed_run_id,
-                "defect_code": clean_defect,
-                "clinical_release_allowed": False,
-            }
-            dag_parents = (from_dag_node,) if from_dag_node is not None else ()
-            staged = dag.begin_staged_record(
-                kind="branch_backtrack",
-                payload=bt_payload,
-                parents=dag_parents,
-            )
-            bt_event_seq, _ = ledger.append_event(
-                conn,
-                session_id=session_id,
-                kind="branch_backtrack",
-                payload={**bt_payload, "dag_node_sha256": staged.node_sha},
-            )
-        dag_node_sha = staged.commit()
-    except Exception:
-        if staged is not None:
-            staged.abort()
-        raise
+        bt_payload: dict[str, Any] = {
+            "session_id": session_id,
+            "source_branch_id": source_branch_id,
+            "new_branch_id": new_branch_id,
+            "title": str(created["title"]),
+            "from_run_id": from_run_id,
+            "from_artifact_ids": list(artifact_ids),
+            "retire_source": bool(retired is not None),
+            "reason": clean_reason,
+            "backtrack_trigger": clean_trigger,
+            "failed_run_id": failed_run_id,
+            "defect_code": clean_defect,
+            "clinical_release_allowed": False,
+        }
+        dag_parents = (from_dag_node,) if from_dag_node is not None else ()
+        dag_node_sha = publication.stage(
+            kind="branch_backtrack",
+            payload=bt_payload,
+            parents=dag_parents,
+        )
+        bt_event_seq, _ = ledger.append_event(
+            conn,
+            session_id=session_id,
+            kind="branch_backtrack",
+            payload={**bt_payload, "dag_node_sha256": dag_node_sha},
+        )
 
     return {
         "branch": created,

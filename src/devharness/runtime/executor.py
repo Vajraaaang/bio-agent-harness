@@ -33,7 +33,7 @@ from devharness.custody.canonical import (
     sha256_json,
     utc_now_iso,
 )
-from devharness.custody.dag import ExecutionDAG, StagedDagRecord
+from devharness.custody.dag import ExecutionDAG
 from devharness.custody.epistemic import add_dependency_edge
 from devharness.custody.failure_memory import (
     FailureLoopCheckResult,
@@ -913,134 +913,127 @@ class RuntimeExecutor:
             ledger_status = "cancelled"
         obj_digest = self.dag.store_bytes(canonical_json_bytes(payload))
         extra_parents = (cache_source_dag_node,) if cache_source_dag_node else ()
-        staged: StagedDagRecord | None = None
-        try:
-            with self.ledger.transaction() as conn:
-                parent_dag_nodes = self._resolve_parent_dag_nodes(
-                    session_id=request.session_id,
-                    parent_run_id=request.parent_run_id,
-                    input_aids=all_input_aids,
-                    branch_id=request.branch_id,
-                    extra_parent_nodes=extra_parents,
-                    conn=conn,
+        with self.ledger.publication(self.dag, request.session_id) as (conn, publication):
+            self._validate_branch_execution_inputs(request, check_aim=False, conn=conn)
+            parent_dag_nodes = self._resolve_parent_dag_nodes(
+                session_id=request.session_id,
+                parent_run_id=request.parent_run_id,
+                input_aids=all_input_aids,
+                branch_id=request.branch_id,
+                extra_parent_nodes=extra_parents,
+                conn=conn,
+            )
+            existing_plan = conn.execute(
+                "SELECT 1 FROM plans WHERE plan_id = ?", (plan_id,)
+            ).fetchone()
+            if existing_plan is None:
+                auto_body = (
+                    dict(auto_plan_body)
+                    if auto_plan_body is not None
+                    else _canonical_plan_body(request, plan_id=plan_id)
                 )
-                existing_plan = conn.execute(
-                    "SELECT 1 FROM plans WHERE plan_id = ?", (plan_id,)
-                ).fetchone()
-                if existing_plan is None:
-                    auto_body = (
-                        dict(auto_plan_body)
-                        if auto_plan_body is not None
-                        else _canonical_plan_body(request, plan_id=plan_id)
-                    )
-                    conn.execute(
-                        "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-                        "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-                        "clinical_release_allowed, created_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-                        (
-                            plan_id,
-                            request.session_id,
-                            request.aim_id,
-                            request.branch_id,
-                            request.purpose,
-                            request.execution_lane,
-                            request.kernel_id,
-                            calibration_status,
-                            canonical_json_str(auto_body),
-                            plan_sha256,
-                            now,
-                        ),
-                    )
-                    self.ledger.append_event(
-                        conn,
-                        session_id=request.session_id,
-                        kind="plan_auto_recorded",
-                        payload={
-                            "plan_id": plan_id,
-                            "plan_sha256": plan_sha256,
-                            "aim_id": request.aim_id,
-                            "branch_id": request.branch_id,
-                            "purpose": request.purpose,
-                            "calibration_status": calibration_status,
-                        },
-                    )
                 conn.execute(
-                    "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
-                    "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
-                    "clinical_release_allowed, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                    "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
+                    "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
+                    "clinical_release_allowed, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
                     (
-                        run_id,
-                        request.session_id,
                         plan_id,
+                        request.session_id,
+                        request.aim_id,
+                        request.branch_id,
+                        request.purpose,
+                        request.execution_lane,
+                        request.kernel_id,
+                        calibration_status,
+                        canonical_json_str(auto_body),
                         plan_sha256,
-                        ledger_status,
-                        backend,
-                        canonical_json_str(
-                            [
-                                {
-                                    "step": request.step_name or request.kernel_id,
-                                    "kernel_id": request.kernel_id,
-                                    "status": status,
-                                }
-                            ]
-                        ),
-                        canonical_json_str(receipt_body),
-                        receipt_sha,
-                        evidence_tier,
-                        now,
                         now,
                     ),
                 )
-                staged = self.dag.begin_staged_record(
-                    kind=f"run_{status}",
-                    payload=receipt_body,
-                    parents=parent_dag_nodes,
-                    object_digests=(obj_digest,),
-                )
-                dag_node_sha = staged.node_sha
-                run_event_payload: dict[str, Any] = {
-                    "run_id": run_id,
-                    "plan_id": plan_id,
-                    "plan_sha256": plan_sha256,
-                    "branch_id": request.branch_id,
-                    "receipt_sha256": receipt_sha,
-                    "dag_node_sha256": dag_node_sha,
-                    "status": status,
-                    "evidence_tier": evidence_tier,
-                    "calibration_status": calibration_status,
-                }
-                if request.parent_run_id:
-                    run_event_payload["parent_run_id"] = request.parent_run_id
-                if request.step_name:
-                    run_event_payload["step_name"] = request.step_name
-                if cache_hit:
-                    run_event_payload["cache_hit"] = True
-                    if cache_source_run_id:
-                        run_event_payload["cache_source_run_id"] = cache_source_run_id
-                if loop_blocked:
-                    run_event_payload["loop_blocked"] = True
                 self.ledger.append_event(
                     conn,
                     session_id=request.session_id,
-                    kind=f"run_{status}",
-                    payload=run_event_payload,
+                    kind="plan_auto_recorded",
+                    payload={
+                        "plan_id": plan_id,
+                        "plan_sha256": plan_sha256,
+                        "aim_id": request.aim_id,
+                        "branch_id": request.branch_id,
+                        "purpose": request.purpose,
+                        "calibration_status": calibration_status,
+                    },
                 )
-                self._record_run_dependency_edges(
-                    conn,
-                    request=request,
-                    run_id=run_id,
-                    all_input_aids=all_input_aids,
-                    all_output_aids=all_output_aids,
-                    skip_output_artifact_edges=skip_output_artifact_edges,
-                    cache_source_run_id=cache_source_run_id,
-                )
-            dag_node_sha = staged.commit()
-        except Exception:
-            if staged is not None:
-                staged.abort()
-            raise
+            conn.execute(
+                "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
+                "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
+                "clinical_release_allowed, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                (
+                    run_id,
+                    request.session_id,
+                    plan_id,
+                    plan_sha256,
+                    ledger_status,
+                    backend,
+                    canonical_json_str(
+                        [
+                            {
+                                "step": request.step_name or request.kernel_id,
+                                "kernel_id": request.kernel_id,
+                                "status": status,
+                            }
+                        ]
+                    ),
+                    canonical_json_str(receipt_body),
+                    receipt_sha,
+                    evidence_tier,
+                    now,
+                    now,
+                ),
+            )
+            dag_node_sha = publication.stage(
+                kind=f"run_{status}",
+                payload=receipt_body,
+                parents=parent_dag_nodes,
+                object_digests=(obj_digest,),
+            )
+            run_event_payload: dict[str, Any] = {
+                "run_id": run_id,
+                "plan_id": plan_id,
+                "plan_sha256": plan_sha256,
+                "branch_id": request.branch_id,
+                "receipt_sha256": receipt_sha,
+                "dag_node_sha256": dag_node_sha,
+                "status": status,
+                "evidence_tier": evidence_tier,
+                "calibration_status": calibration_status,
+            }
+            if request.parent_run_id:
+                run_event_payload["parent_run_id"] = request.parent_run_id
+            if request.step_name:
+                run_event_payload["step_name"] = request.step_name
+            if cache_hit:
+                run_event_payload["cache_hit"] = True
+                if cache_source_run_id:
+                    run_event_payload["cache_source_run_id"] = cache_source_run_id
+            if loop_blocked:
+                run_event_payload["loop_blocked"] = True
+            self.ledger.append_event(
+                conn,
+                session_id=request.session_id,
+                kind=f"run_{status}",
+                payload=run_event_payload,
+            )
+            self._record_run_dependency_edges(
+                conn,
+                request=request,
+                run_id=run_id,
+                all_input_aids=all_input_aids,
+                all_output_aids=all_output_aids,
+                skip_output_artifact_edges=skip_output_artifact_edges,
+                cache_source_run_id=cache_source_run_id,
+            )
         return ExecutionResult(
             run_id=run_id,
             plan_id=plan_id,
@@ -1075,60 +1068,53 @@ class RuntimeExecutor:
         body = _canonical_plan_body(request, plan_id=plan_id)
         plan_sha = sha256_json(body)
         now = utc_now_iso()
-        staged: StagedDagRecord | None = None
-        try:
-            with self.ledger.transaction() as conn:
-                self._validate_branch_execution_inputs(request, check_aim=True, conn=conn)
-                conn.execute(
-                    "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-                    "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-                    "clinical_release_allowed, created_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-                    (
-                        plan_id,
-                        request.session_id,
-                        request.aim_id,
-                        request.branch_id,
-                        request.purpose,
-                        request.execution_lane,
-                        request.kernel_id,
-                        cal_status,
-                        canonical_json_str(body),
-                        plan_sha,
-                        now,
-                    ),
-                )
-                self.ledger.append_event(
-                    conn,
-                    session_id=request.session_id,
-                    kind="plan_frozen",
-                    payload={
-                        "plan_id": plan_id,
-                        "plan_sha256": plan_sha,
-                        "kernel_id": spec.kernel_id,
-                        "aim_id": request.aim_id,
-                        "branch_id": request.branch_id,
-                        "purpose": request.purpose,
-                        "calibration_status": cal_status,
-                    },
-                )
-                staged = self.dag.begin_staged_record(
-                    kind="plan_frozen",
-                    payload={
-                        "plan_id": plan_id,
-                        "plan_sha256": plan_sha,
-                        "kernel_id": spec.kernel_id,
-                        "aim_id": request.aim_id,
-                        "branch_id": request.branch_id,
-                        "purpose": request.purpose,
-                        "calibration_status": cal_status,
-                    },
-                )
-            staged.commit()
-        except Exception:
-            if staged is not None:
-                staged.abort()
-            raise
+        with self.ledger.publication(self.dag, request.session_id) as (conn, publication):
+            self._validate_branch_execution_inputs(request, check_aim=True, conn=conn)
+            conn.execute(
+                "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
+                "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
+                "clinical_release_allowed, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+                (
+                    plan_id,
+                    request.session_id,
+                    request.aim_id,
+                    request.branch_id,
+                    request.purpose,
+                    request.execution_lane,
+                    request.kernel_id,
+                    cal_status,
+                    canonical_json_str(body),
+                    plan_sha,
+                    now,
+                ),
+            )
+            self.ledger.append_event(
+                conn,
+                session_id=request.session_id,
+                kind="plan_frozen",
+                payload={
+                    "plan_id": plan_id,
+                    "plan_sha256": plan_sha,
+                    "kernel_id": spec.kernel_id,
+                    "aim_id": request.aim_id,
+                    "branch_id": request.branch_id,
+                    "purpose": request.purpose,
+                    "calibration_status": cal_status,
+                },
+            )
+            publication.stage(
+                kind="plan_frozen",
+                payload={
+                    "plan_id": plan_id,
+                    "plan_sha256": plan_sha,
+                    "kernel_id": spec.kernel_id,
+                    "aim_id": request.aim_id,
+                    "branch_id": request.branch_id,
+                    "purpose": request.purpose,
+                    "calibration_status": cal_status,
+                },
+            )
         return {
             "plan_id": plan_id,
             "plan_sha256": plan_sha,
@@ -1487,6 +1473,7 @@ class RuntimeExecutor:
         self._validate_branch_execution_inputs(request, check_aim=(request.plan_id is None))
         spec = get_kernel(request.kernel_id)
         run_id = f"run-{uuid.uuid4().hex[:16]}"
+        self.dag.record_attempt(run_id, sha256_json(request.model_dump(mode="json")))
         auto_plan_body: dict[str, Any] | None = None
         if request.plan_id is not None:
             plan_id, plan_sha, exec_params, cal_status_str = self._load_and_verify_frozen_plan(
@@ -2035,6 +2022,7 @@ class RuntimeExecutor:
             raise ValueError("inline_code is required for Tier 2 exploratory execution")
 
         run_id = f"run-{uuid.uuid4().hex[:16]}"
+        self.dag.record_attempt(run_id, sha256_json(request.model_dump(mode="json")))
         plan_id = f"plan-{uuid.uuid4().hex[:16]}"
         code_sha = hashlib.sha256(request.inline_code.encode("utf-8")).hexdigest()
         plan_body = _canonical_plan_body(request, plan_id=plan_id)
