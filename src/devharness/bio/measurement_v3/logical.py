@@ -12,6 +12,13 @@ from devharness.custody.v3.codec import parse, require
 SCALES = {
     "representation",
     "transformation",
+    "transform",
+    "valuescale",
+    "expressionscale",
+    "measurementclass",
+    "datascale",
+    "normalizationmethod",
+    "transformationmethod",
     "scale",
     "declaredscale",
     "measurementkind",
@@ -54,8 +61,6 @@ TYPES = {
     "numpytype",
 }
 ENCODINGS = {"encodingtype", "encoding"}
-TRANSFORMS = {"log1p", "normalized", "normalization", "transformed", "imputed", "rounded"}
-UNS_MARKERS = SCALES | CODES | TYPES | TRANSFORMS | ENCODINGS
 ZARR_TYPES = {f"<{k}{s}" for k in "iuf" for s in (2, 4, 8)} | {"|u1", "|i1"}
 
 
@@ -75,7 +80,91 @@ def text(value: object) -> str:
 
 
 def label(key: object) -> str:
-    return text(key).replace("-", "").replace("_", "").replace(" ", "")
+    return (
+        text(key).replace("-", "").replace("_", "").replace(" ", "").replace("normalis", "normaliz")
+    )
+
+
+# Reserved names are matched in declaration scopes only. Never substring-search
+# free text, feature names or the contents of unrelated annotations.
+TRANSFORM_FLAGS = frozenset({"isnormalized", "isimputed", "istransformed", "isrounded"})
+TRANSFORMS = TRANSFORM_FLAGS | frozenset(
+    label(name)
+    for name in {
+        "normalized_expression",
+        "corrected_expression",
+        "imputed_expression",
+        "continuous_normalized",
+        "imputed",
+        "rounded",
+        "normalized",
+        "tmm",
+        "rle",
+        "combat",
+        "harmony",
+        "batch_corrected",
+        "log",
+        "ln",
+        "log1p",
+        "log1p_cpm",
+        "log1p_cp10k",
+        "log2",
+        "log2(1+x)",
+        "log10",
+        "log10(1+x)",
+        "cpm",
+        "cp10k",
+        "tpm",
+        "rpkm",
+        "fpkm",
+        "rlog",
+        "vst",
+        "sct",
+        "sctransform",
+        "zscore",
+        "scaled",
+        "normalization",
+        "transformed",
+        "inferred",
+        "normalized_counts",
+        "log_transformed",
+        "log_normalized",
+        "lognorm",
+        "logcpm",
+        "logcounts",
+        "normalize_total",
+        "length_scaled_abundance",
+        "ambient_adjusted",
+        "expected_counts",
+        "devharness_transform",
+    }
+)
+UNS_MARKERS = SCALES | CODES | TYPES | TRANSFORMS | ENCODINGS
+
+
+def scale_conflict(attrs: Any, compatible: set[str] = RAW) -> bool:
+    """Every attached scale must agree, even when another key explicitly says raw."""
+    for key in attrs or ():
+        name = label(key)
+        if name in TRANSFORM_FLAGS:
+            value = attrs[key]
+            if (isinstance(value, (bool, np.bool_)) and not value) or text(value) == "false":
+                continue
+        if name in TRANSFORMS or (name in SCALES and text(attrs[key]) not in compatible):
+            return True
+    return False
+
+
+def parquet_schemas(pf: Any) -> tuple[Any, ...]:
+    """Arrow projection may hide original field metadata or dictionary types."""
+    schema = pf.schema_arrow
+    footer = pf.metadata.metadata or {}
+    if b"ARROW:schema" not in footer:
+        return (schema,)
+    source = pa.BufferReader(b64decode(footer[b"ARROW:schema"], validate=True))
+    original = pa.ipc.read_schema(source)
+    require(source.tell() == source.size() and original.equals(schema, check_metadata=False))
+    return schema, original
 
 
 @dataclass(frozen=True)
@@ -86,7 +175,6 @@ class Declarations:
 
     def metadata(self, attrs: Any, dtype: np.dtype[Any], encoding: str = "") -> bool:
         """Reject unsupported logical types. Report conflicting scales separately."""
-        taint = False
         if attrs is None:
             return False
         compatible = {"numeric", dtype.name, dtype.str}
@@ -103,11 +191,7 @@ class Declarations:
                 require(encoding and text(attrs[key]) == encoding)
             elif name in TYPES:
                 require(text(attrs[key]) in compatible)
-            elif name in SCALES:
-                taint |= text(attrs[key]) not in (LENGTHS if self.lengths else RAW)
-            elif name in TRANSFORMS:
-                taint = True
-        return taint
+        return scale_conflict(attrs, LENGTHS if self.lengths else RAW)
 
     def pandas_metadata(self, raw: bytes, schema: Any, dtype: np.dtype[Any]) -> bool:
         """Column indexes describe names. Only the data columns describe measurements."""
@@ -144,16 +228,7 @@ class Declarations:
             require(pf.schema.column(i).logical_type.type in {"NONE", "INT", "FLOAT16"})
         dtype = np.dtype(first.to_pandas_dtype())
         taint = self.arrow_metadata(footer, schema, dtype)
-        schemas = [schema]
-        # schema_arrow can silently project an integer dictionary onto its value type.
-        if b"ARROW:schema" in footer:
-            source = pa.BufferReader(b64decode(footer[b"ARROW:schema"], validate=True))
-            original = pa.ipc.read_schema(source)
-            require(
-                source.tell() == source.size() and original.equals(schema, check_metadata=False)
-            )
-            schemas.append(original)
-        for declared in schemas:
+        for declared in parquet_schemas(pf):
             taint |= self.arrow_metadata(declared.metadata, schema, dtype)
             for field in declared:
                 taint |= self.arrow_metadata(field.metadata, schema, dtype)
