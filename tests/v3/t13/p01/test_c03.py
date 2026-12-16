@@ -123,7 +123,9 @@ def test_two_notices_same_reason() -> None:
             checked(c, "Hold")
 
 
-@pytest.mark.parametrize("role", ["Interventions", "Checks", "Items", "Opportunities"])
+@pytest.mark.parametrize(
+    "role", ["Interventions", "Checks", "Items", "Opportunities", "Journal", "Path", "Orphans"]
+)
 def test_empty_syntax_vs_graph(role: str) -> None:
     c = Corpus()
     empty = c.put(role, [])

@@ -152,6 +152,7 @@ def interrupted(c: Corpus, stage: str) -> Row:
     changes = c.put("Interventions", [dict(subject=uid(40), incident=incident)])
     fence = dict(events[-2], action="FENCE", subject=changes["content"], cancelled=True)
     log = [*events[: position + 1], fence, dict(events[-1], cancelled=True)]
+    c.review_key = None
     if stage != "SEAL":
         c.ids.pop("ObservationSeal")
         if stage == "CHARGE":

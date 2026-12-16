@@ -56,9 +56,11 @@ class Corpus:
         *,
         source_key: str = "7" * 64,
         mode: str = "LITERAL",
+        constant_active: int = 2,
     ):
         self.source_key = source_key
         self.mode = mode
+        self.constant_active = constant_active
         self.actuals: dict[int, Row] = {}
         self.all_completed = False
         self.admission_only = False
@@ -227,7 +229,7 @@ class Corpus:
                     justification="public arithmetic control",
                     effects=[
                         dict(feature="a", active=1, control=1),
-                        dict(feature="b", active=2, control=1),
+                        dict(feature="b", active=self.constant_active, control=1),
                     ],
                 ),
             ),
@@ -596,10 +598,14 @@ class Corpus:
                 for k in PURPOSES
             ]
             powered = cell["alternative"] is not None
-            potential = [
+            potential: list[Row] = [
                 dict(observation=name, active=[1, 2 if powered else 1], control=[1, 1])
                 for name in names
             ]
+            vary = attack == "null-level" and not powered
+            if vary:
+                for v in potential:
+                    v["control"][0] = v["active"][0] = 3
             seed = hashlib.sha256(b"public").digest()
             draws: list[Row] = []
             for stream in streams:
@@ -612,7 +618,9 @@ class Corpus:
                 draws.append(dict(stream, counter=0, words=[struct.unpack_from("<I", block)[0]]))
             mask = draws[2]["words"][0] & 511
             counts = struct.pack("<Q", 18) + b"".join(
-                struct.pack("<QQ", 1, 2 if powered and j % 2 == (mask >> (j // 2)) & 1 else 1)
+                struct.pack(
+                    "<QQ", 3 if vary else 1, 2 if powered and j % 2 == (mask >> (j // 2)) & 1 else 1
+                )
                 for j in range(18)
             )
             blind = self.put(

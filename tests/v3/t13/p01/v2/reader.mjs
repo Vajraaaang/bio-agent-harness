@@ -416,7 +416,7 @@ function verifyExact(measured,mask,trace,comparison,check) {
 }
 
 function reconcileCensus(origins,reach) {
-  const donors=new Set(),units=new Set(),blocks=new Set(),physical=new Set(),innovations=new Set()
+  const donors=new Set(),units=new Set(),blocks=new Set(),physical=new Map(),innovations=new Set()
   eq(origins.length,inv.length);eq(reach.length,inv.length)
   eq(lineage.links,[]);eq(lineage.reservation,inv.reservation);eq(lineage.partition,inv.partition)
   for(const [i,row] of origins.entries()){
@@ -446,7 +446,11 @@ function reconcileCensus(origins,reach) {
           eq(m[k],meta.get(m.observation)[k])
           if(m[k]!==null) {
             const identity=jcs([row.namespace,k,m[k]])
-            assert(!physical.has(identity));physical.add(identity)
+            if (physical.has(identity)) {
+              assert(k==="specimen" || k==="aliquot")
+              eq(physical.get(identity),a.donor)
+            }
+            physical.set(identity,a.donor)
           }
         }
       }
@@ -467,7 +471,6 @@ function checkCompleted(){
   const origins=lineage.rows
   eq(new Set(origins.map(x=>x.acquisition)).size,6)
   eq(new Set(origins.flatMap(x=>x.latent)).size,6)
-  eq(new Set(origins.flatMap(x=>x.members.map(m=>m.specimen))).size,108)
   for (const [i,o] of opportunities.entries()){
     eq(o.index,0);eq(o.cell,sortedCells[i].id)
     const shard=follow('Shard',shards[i]),[item]=file(shard.items)
@@ -539,6 +542,10 @@ function limits(a,planning) {
   eq(a.plan,ids.Plan);eq(a.judgment,ids.Judgment)
   eq(planning.plan,ids.Plan);eq(planning.status,"INSUFFICIENT")
   eq(planning.n,plan.n)
+  const roster=file(a.roster)
+  const latest=file(file(seal.accounting).path).filter(row=>row.winner).at(-1).won
+  assert(roster.instant>=latest)
+  for(const s of roster.subjects) assert(latest<=s.issued && s.issued<=s.admitted && s.admitted<=roster.instant)
   assert(planning.searched_from<=plan.n && plan.n<=planning.cap)
   eq(planning.misses.length,21);eq(a.limits.length,21)
   for(const [i,limit] of a.limits.entries()) {

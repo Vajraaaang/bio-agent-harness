@@ -164,28 +164,9 @@ def test_slot_reuse_and_n_two() -> None:
 @pytest.mark.parametrize("mode", ["STUDY", "LITERAL", "CONDITIONAL"])
 def test_independently_committed_variation(mode: str) -> None:
     c = Corpus(mode=mode)
-    c.cases("hidden")
-    # Bring the external table commitment to the proposed schedule. Literal
-    # and conditional modes still require the exact original point schedule.
-    case = next(i for i, v in enumerate(c.order) if v["alternative"])
-    truth = c.truth[case]
-    origin = c.origins[case]
-    binding = [
-        truth[k]
-        for k in (
-            "plan",
-            "cell",
-            "index",
-            "opportunity",
-            "generator",
-            "innovation",
-            "nuisance",
-            "nonce",
-            "potential",
-        )
-    ]
-    origin["schedule"] = h(b"devharness.qualification.schedule/2\0" + text(binding))
-    c.retain_lineage()
+    c.cases("null-level")
+    # Two equal potentials at each member retain the global sharp null.
+    # Only STUDY has a separate per-study global-null level commitment.
     c.seal()
     seal = c.objects[c.ids["ObservationSeal"]]
     snap = restrict_seal(seal, cut(c))

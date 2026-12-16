@@ -356,3 +356,66 @@ def test_proposed_journal_does_not_make_a_forged_archive_true(cause: str) -> Non
     c.journal = (original[0], (2, original[1][1], text(end)), *original[2:])
     with pytest.raises(Refusal, match="INVALID_RESULT|INPUT_MISMATCH"):
         validate_capture(text(cap), c.snapshot())
+
+
+@pytest.mark.parametrize("which", ["roster", "actors", "equal"])
+def test_completed_review_must_follow_final_winner(which: str) -> None:
+    c = Packet()
+    a = c.body("Assessment")
+    s = c.body("ObservationSeal")
+    acc = c.value(s["accounting"])
+    path = c.rows("Path", acc["path"])
+    stamp = "2030-01-01T00:00:00.500000Z"
+    path[-1]["won"] = stamp
+    acc["path"] = c.put("Path", path)
+    c.floor["path"] = acc["path"]["content"]
+    s["accounting"] = c.put("Accounting", acc)
+    sealed = c.update("ObservationSeal", s)
+    seal = h(b"devharness.qualification.development/2/ObservationSeal\0" + sealed)
+    c.raw[seal] = sealed
+    c.floor.update(seal=seal, closed=None, retained=None)
+    j = c.update("Judgment", dict(c.body("Judgment"), seal=seal))
+    key = h(b"devharness.qualification.development/2/Judgment\0" + j)
+    c.raw[key] = j
+    a.update(
+        judgment=key,
+        diagnostic_evidence=c.put(
+            "Diagnostics", dict(c.value(a["diagnostic_evidence"]), judgment=key)
+        ),
+    )
+    roster = c.value(a["roster"])
+    roster.update(judgment=key)
+    if which != "roster":
+        roster["instant"] = stamp
+    for actor in roster["subjects"]:
+        actor["reviewed"] = key
+        if which == "equal":
+            actor.update(issued=stamp, admitted=stamp)
+        actor["prefix"] = h(
+            b"devharness.qualification.review/2\0"
+            + text(
+                [
+                    c.policy["domain"],
+                    c.policy["workspace"],
+                    c.policy["account"],
+                    a["plan"],
+                    c.ids["Debit"],
+                    seal,
+                    key,
+                    roster["policy"],
+                    roster["purpose"],
+                    actor["actor"],
+                    actor["key"],
+                    actor["issued"],
+                    actor["admitted"],
+                ]
+            )
+        )
+    a["roster"] = c.put("Roster", roster)
+    c.floor["review"] = a["roster"]["content"]
+    raw = c.update("Assessment", a)
+    if which == "equal":
+        assert validate_artifact(raw, c.snapshot(), "Assessment").raw == raw
+    else:
+        with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+            validate_artifact(raw, c.snapshot(), "Assessment")

@@ -288,3 +288,71 @@ def test_orphan_prefix_requires_all_deltas() -> None:
     ):
         with pytest.raises(Refusal, match="JOURNAL_GAP|UNKNOWN_HISTORY"):
             validate_artifact(raw, forged, "Closure")
+
+
+@pytest.mark.parametrize("label", ["RESERVED", "ENROLLED", "INTENT", "PENDING"])
+def test_retained_state_matches_all_present_fields(label: str) -> None:
+    c = Corpus()
+    c.cases()
+    c.charge()
+    c.ids.pop("Debit")
+    snap = replace(cut(c), floors=(text(dict(c.floor(), disposition=label)),))
+    raw = c.objects[c.ids["Intent"]]
+    if label == "INTENT":
+        assert validate_artifact(raw, snap, "Intent").raw == raw
+    else:
+        with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+            validate_artifact(raw, snap, "Intent")
+
+
+@pytest.mark.parametrize("material", ["sample", "library", "specimen"])
+def test_same_pair_physical_identity(material: str) -> None:
+    c = Corpus()
+    c.cases()
+    pair = c.origins[0]["members"]
+    assert pair[0]["donor"] == pair[1]["donor"]
+    pair[1][material] = pair[0][material]
+    c.retain_lineage()
+    if material == "specimen":
+        checked(c, "CaseInventory")
+    else:
+        with pytest.raises(Refusal, match="UNIT_UNVERIFIED"):
+            checked(c, "CaseInventory")
+
+
+@pytest.mark.parametrize("active", [0, 2])
+def test_precommitted_constant_cannot_reverse_effect(active: int) -> None:
+    c = Corpus(mode="STUDY", constant_active=active)
+    c.cases()
+    c.seal()
+    c.judge()
+    if active == 2:
+        checked(c, "Judgment")
+    else:
+        with pytest.raises(Refusal, match="INPUT_MISMATCH"):
+            checked(c, "Judgment")
+
+
+def test_assessment_must_follow_all_winners() -> None:
+    c = Corpus()
+    c.cases()
+    c.seal()
+    seal = payload(c.objects, c.ids["ObservationSeal"])
+    accounting = json.loads(c.objects[seal["accounting"]["content"]])
+    c.path[-1]["won"] = "2030-01-01T00:00:00.500000Z"
+    c.path_file = c.put("Path", c.path)
+    c.add(
+        "ObservationSeal",
+        dict(seal, accounting=c.put("Accounting", dict(accounting, path=c.path_file))),
+    )
+    c.judge()
+    c.assess()
+    with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+        checked(c, "Assessment")
+    assessment = payload(c.objects, c.ids["Assessment"])
+    roster = json.loads(c.objects[assessment["roster"]["content"]])
+    roster["instant"] = c.path[-1]["won"]
+    assessment["roster"] = c.put("Roster", roster)
+    c.review_key = assessment["roster"]["content"]
+    c.add("Assessment", assessment)
+    checked(c, "Assessment")
