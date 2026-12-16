@@ -4,6 +4,7 @@ from devharness.custody.v3.codec import Fields, Record, canonical, require
 
 from .capture import admission
 from .graph import Graph
+from .lifecycle import path_events
 from .matrix import unique
 from .wire import DESIGN_FIELDS, row_root, sha
 
@@ -104,6 +105,7 @@ def captured(g: Graph, s: Fields, e: Fields) -> None:
         and g.value(cap["journal"]["terminal"])["attempt"] == e["method_attempt"]
         and enrollment["allocation_ppb"] == cell["allocation_ppb"]
         and enrollment["slot_id"] == cell["slot"]
+        and enrollment["partition"] == g.body(i["inventory"])["partition"]
         and enrollment["profile"]["method"] == g.value(s["request"])["method"]
         and g.value(e["admission"])["matrix"] == g.value(s["inputs"])["content"]
         and enrollment["pairs"]["pairs"]
@@ -250,7 +252,16 @@ def accounting(g: Graph, items: list[Fields], log: Fields) -> None:
         for v in (*(g.value(g.body(key)["prior"]) if g.body(key)["prior"] else ()), key)
     ]
     starts = [g.body(k)["start"] for k in keys]
-    require(log["winners"] == winners and log["starts"] == starts, "UNKNOWN_HISTORY")
+    path = g.value(log["path"])
+    require(
+        log["winners"] == winners
+        and sorted(log["starts"]) == sorted(starts)
+        and log["starts"] == [r["start"] for r in path]
+        and all(r["terminal"] for r in path)
+        and sorted(keys) == sorted(r["terminal"] for r in path)
+        and sorted(winners) == sorted(r["terminal"] for r in path if r["winner"]),
+        "UNKNOWN_HISTORY",
+    )
     unique([g.body(k)["id"] for k in starts])
     unique([g.body(k)["method_attempt"] for k in keys if g.body(k)["method_attempt"]])
     unique([g.value(g.body(k)["lease"])["access"] for k in starts])
@@ -283,6 +294,7 @@ def seal(g: Graph, record: Record) -> None:
         items.extend(g.value(shard["items"]))
         rows.extend(g.rows[key])
     require([item["opportunity"] for item in items] == [r["id"] for r in planned], "INPUT_MISMATCH")
+    path_events(g, v["debit"], g.value(v["accounting"])["path"])
     accounting(g, items, g.value(v["accounting"]))
     history = (
         dict(plan=i["plan"], cell=r["cell"], index=r["index"], item=item)

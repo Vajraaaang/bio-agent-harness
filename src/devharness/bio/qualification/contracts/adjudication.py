@@ -3,15 +3,36 @@
 from fractions import Fraction
 from struct import unpack_from
 
-from devharness.custody.v3.codec import Fields, Record, require
+from devharness.custody.v3.codec import Fields, Record, canonical, require
 
 from .graph import Graph
-from .matrix import unique
+from .matrix import scheduled, unique
 from .observations import commitment
-from .wire import row_root
+from .wire import row_root, sha
 
 
-def opening(g: Graph, row: Fields, truth: Fields, cell: Fields) -> None:
+def draws(g: Graph, truth: Fields, cell: Fields, scope: Fields) -> None:
+    seed = bytes.fromhex(g.value(scope["stream_policy"])["seed"])
+    b = g.value(cell["definition"])["pairs"]
+    for draw in truth["draws"]:
+        # Verify the single precommitted counter block. Never search for a favorable draw.
+        digest = sha(
+            b"devharness.qualification.draw/1\0" + seed + bytes.fromhex(draw["key"]) + bytes(8)
+        )
+        word = int.from_bytes(bytes.fromhex(digest)[:4], "little")
+        require(draw["counter"] == 0 and draw["words"] == [word], "INPUT_MISMATCH")
+        if draw["purpose"] == "assignment":
+            require(truth["mask"] == word % (1 << b), "INPUT_MISMATCH")
+        if draw["purpose"] == "sentinel" and cell["alternative"]:
+            choices = g.value(cell["sentinel_rule"])["features"]
+            n = len(choices)
+            require(
+                word < (1 << 32) // n * n and truth["sentinel"] == choices[word % n],
+                "INPUT_MISMATCH",
+            )
+
+
+def opening(g: Graph, row: Fields, truth: Fields, cell: Fields, execution: Fields) -> None:
     require(
         truth["opportunity"] == row["id"]
         and commitment("truth", truth["nonce"], truth) == row["truth_commitment"]
@@ -35,12 +56,25 @@ def opening(g: Graph, row: Fields, truth: Fields, cell: Fields) -> None:
         [dict(key=v["key"], purpose=v["purpose"]) for v in truth["draws"]] == streams,
         "INPUT_MISMATCH",
     )
+    start = g.body(execution["start"])
+    intent = g.body(g.body(start["debit"])["intent"])
+    scope = g.body(g.body(intent["plan"])["scope"])
+    draws(g, truth, cell, scope)
+    if execution["capture"]:
+        facts = g.value(g.value(execution["capture"])["facts"])
+        require(facts["mask"] == truth["mask"], "INPUT_MISMATCH")
+    model = g.value(cell["alternative"] or cell["truth_rule"])
+    schedule = scheduled(model, features, len(names))
     actual = g.data(data["content"])
     nulls = [True] * len(features)
     for i, member in enumerate(truth["potential"]):
         require(len(member["control"]) == len(features) == len(member["active"]))
         active = (truth["mask"] >> (i // 2)) & 1 == i % 2
         for j, value in enumerate(member["active"] if active else member["control"]):
+            require(
+                (member["control"][j], member["active"][j]) == schedule[i, features[j]],
+                "INPUT_MISMATCH",
+            )
             nulls[j] &= member["control"][j] == member["active"][j]
             require(
                 unpack_from(
@@ -77,6 +111,7 @@ def trace(components: list[Fields], n: int, available: bool) -> None:
                 and all(feature[k] is not None for k in ("p", "q", "holm", "statistic", "extreme")),
                 "INPUT_MISMATCH",
             )
+            require(n % Fraction(feature["statistic"]).denominator == 0, "INPUT_MISMATCH")
             p = Fraction(*feature["p"])
             require(
                 p == Fraction(feature["extreme"], feature["support"])
@@ -89,7 +124,7 @@ def trace(components: list[Fields], n: int, available: bool) -> None:
 def check_row(g: Graph, c: Fields, cell: Fields, row: Fields, item: Fields) -> None:
     require(c["opportunity"] == row["id"] and c["execution"] == item["execution"], "INPUT_MISMATCH")
     truth = g.value(c["truth"])
-    opening(g, row, truth, cell)
+    opening(g, row, truth, cell, g.body(item["execution"]))
     comparison = g.value(c["comparison"])
     rebuilt = g.value(c["reconstruction"])
     data = g.value(row["blind_input"])
@@ -158,6 +193,26 @@ def totals(cell: str, rows: list[Fields]) -> Fields:
     )
 
 
+def reach_row(g: Graph, item: Fields, c: Fields, reach: Fields) -> None:
+    terminal = g.body(item["execution"])
+    rows = g.value(item["evidence"])["rows"]
+    statuses = [r["status"] for r in rows]
+    unavailable = statuses.count("unavailable")
+    failed = statuses.count("failed")
+    filtered = statuses.count("filtered")
+    require(
+        reach["reached"]
+        and reach["attempted"] == (terminal["method_attempt"] is not None)
+        and reach["complete"] == (terminal["outcome"] == "COMPLETED")
+        and reach["failed"] == failed
+        and reach["unavailable"] == unavailable
+        and reach["filtered"] == filtered == c["exclusions"]
+        and failed + unavailable == c["omissions"]
+        and len(rows) == statuses.count("estimated") + c["omissions"] + c["exclusions"],
+        "INPUT_MISMATCH",
+    )
+
+
 def census(g: Graph, j: Fields, rows: list[Fields], p: Fields) -> None:
     n = p["n"]
     expected = [totals(cell["id"], rows[i * n : i * n + n]) for i, cell in enumerate(p["cells"])]
@@ -169,6 +224,7 @@ def census(g: Graph, j: Fields, rows: list[Fields], p: Fields) -> None:
         )
     for i, c in enumerate(rows):
         reach = g.value(j["reach"])[i]
+        reach_row(g, g.rows[j["seal"]][i], c, reach)
         require(
             reach["no_call"] == c["no_call"]
             and Fraction(*reach["fdp"]) == Fraction(c["false_count"], max(1, c["rejection_count"])),
@@ -222,9 +278,14 @@ def judgment(g: Graph, record: Record) -> None:
                 dict(
                     observations_root=seal["observations_root"],
                     opening=c["truth"]["content"],
-                    check=c,
+                    check=dict(
+                        c,
+                        execution=sha(
+                            canonical([inv["plan"], row["cell"], row["index"], row["id"]])
+                        ),
+                    ),
                 )
-                for c in rows
+                for c, row in zip(rows, expected, strict=True)
             ),
         ),
         "INPUT_MISMATCH",
@@ -295,18 +356,20 @@ def bound(g: Graph, gate: Fields, limit: Fields, total: Fields, p: Fields) -> No
         == (20 << p["attempt"]) * p["k"],
         "INPUT_MISMATCH",
     )
+    lower = gate["side"] == "lower"
+    shown = Fraction(limit["bound"])
+    passed = exact["status"] == "PROVED" and cutoff is not None and bad <= cutoff
+    target = Fraction(*gate["target"])
     require(
-        limit["pass"] == (exact["status"] == "PROVED" and cutoff is not None and bad <= cutoff)
-        and (
-            not limit["pass"]
-            or (
-                limit["bound"] >= Fraction(*gate["target"])
-                if gate["side"] == "lower"
-                else limit["bound"] <= Fraction(*gate["target"])
-            )
-        ),
+        limit["pass"] == passed and ((shown >= target if lower else shown <= target) == passed),
         "INPUT_MISMATCH",
     )
+    if exact["status"] == "UNRESOLVED" or bad == n:
+        require(shown == (0 if lower else 1), "INPUT_MISMATCH")
+    else:
+        require(
+            shown <= Fraction(value, n) if lower else shown >= Fraction(value, n), "INPUT_MISMATCH"
+        )
 
 
 def assessment(g: Graph, a: Fields) -> None:

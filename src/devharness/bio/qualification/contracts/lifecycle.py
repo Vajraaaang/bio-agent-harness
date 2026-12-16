@@ -198,11 +198,101 @@ def partial(g: Graph, c: Fields, r: Fields) -> None:
     if part["index"]:
         inventory_rows(g, part["index"], r, part["generated"])
     progress(g, r, part["pages"], part["index"])
-    unique([*part["pending"], *(p["issued"] for p in part["pages"])])
+    unique(
+        [
+            *part["pending"],
+            *(p["issued"] for p in part["pages"]),
+            *(p["retained"] for p in part["pages"]),
+        ]
+    )
+
+
+def path_events(g: Graph, debit_key: str, path: Fields) -> list[tuple[str, str]]:
+    """Reconcile an independently retained serial prefix, including an unfinished final access."""
+    d = g.body(debit_key)
+    inv = g.body(d["intent"])["inventory"]
+    roster = {r["id"] for r in g.rows[inv]}
+    last = g.value(d["receipt"])["instant"]
+    done: set[str] = set()
+    ids = []
+    events = []
+    rows = g.value(path)
+    previous: dict[str, list[str]] = {}
+    for index, row in enumerate(rows):
+        opportunity = row["opportunity"]
+        lease = g.value(row["lease"])
+        require(
+            row["debit"] == debit_key
+            and opportunity in roster - done
+            and last <= lease["consumed"] < lease["expires"],
+            "UNKNOWN_HISTORY",
+        )
+        last = lease["consumed"]
+        ids.append(lease["access"])
+        events.append(("ACCESS", sha(canonical(lease["access"]))))
+        if row["start"]:
+            start = g.body(row["start"])
+            require(
+                start["debit"] == debit_key
+                and start["lease"] == row["lease"]
+                and start["opportunity"] == opportunity
+                and start["ordinal"] == len(previous.get(opportunity, [])) + 1,
+                "UNKNOWN_HISTORY",
+            )
+            ids.append(start["id"])
+            events.append(("START", row["start"]))
+        if row["terminal"]:
+            e = g.body(row["terminal"])
+            prior = g.value(e["prior"]) if e["prior"] else ()
+            require(
+                e["start"] == row["start"] and list(prior) == previous.get(opportunity, []),
+                "UNKNOWN_HISTORY",
+            )
+            previous.setdefault(opportunity, []).append(row["terminal"])
+            if row["winner"]:
+                events.append(("WINNER", row["terminal"]))
+                done.add(opportunity)
+            else:
+                require(e["outcome"] in ("INTERRUPTED", "CANCELLED"), "UNKNOWN_HISTORY")
+        else:
+            require(index == len(rows) - 1 and not row["winner"], "UNKNOWN_HISTORY")
+    unique(ids)
+    return events
+
+
+def charged(g: Graph, c: Fields) -> list[tuple[str, str]]:
+    d = g.body(c["debit"])
+    require(d["intent"] == c["intent"], "UNKNOWN_HISTORY")
+    charges = g.value(c["charges"])
+    steps = [("PENDING", c["intent"]), ("CONFIRM", d["receipt"]["content"]), ("CHARGE", c["debit"])]
+    if charges["path"]:
+        steps.extend(path_events(g, c["debit"], charges["path"]))
+    if charges["seal"]:
+        seal = g.body(charges["seal"])
+        require(
+            seal["debit"] == c["debit"] and g.value(seal["accounting"])["path"] == charges["path"],
+            "UNKNOWN_HISTORY",
+        )
+        steps.append(("SEAL", charges["seal"]))
+    if c["assessment"]:
+        a = g.body(c["assessment"])
+        j = g.body(a["judgment"])
+        require(
+            j["seal"] == charges["seal"] and a["decision"] == c["disposition"], "UNKNOWN_HISTORY"
+        )
+        steps.extend([("RECONSTRUCT", a["judgment"]), ("ASSESS", c["assessment"])])
+    else:
+        require(
+            c["disposition"] in ("FAIL", "HOLD", "QUARANTINED") and g.value(c["interventions"]),
+            "UNKNOWN_HISTORY",
+        )
+        steps.append(("FENCE", c["interventions"]["content"]))
+    return steps
 
 
 def closure_steps(g: Graph, c: Fields, r: Fields) -> list[tuple[str, str]]:
     steps = [("RESERVE", c["reservation"])]
+    pending = []
     if c["intent"]:
         i = g.body(c["intent"])
         require(
@@ -212,46 +302,73 @@ def closure_steps(g: Graph, c: Fields, r: Fields) -> list[tuple[str, str]]:
         pages = g.value(i["policy"])["pages"]
     else:
         partial(g, c, r)
-        pages = g.value(c["partial_inventory"])["pages"]
+        part = g.value(c["partial_inventory"])
+        pages = part["pages"]
+        pending = part["pending"]
     for event in pages:
         steps.extend([("ISSUE", sha(canonical(event["issued"]))), ("RETAIN", event["page"])])
+    steps.extend(("ISSUE", sha(canonical(key))) for key in pending)
     if c["intent"]:
         steps.extend([("ENROLL", i["inventory"]), ("INTENT", c["intent"])])
-    if not c["debit"]:
+    if c["debit"]:
+        steps.extend(charged(g, c))
+    else:
+        charge = g.value(c["charges"])
         require(
-            not c["assessment"]
+            not charge["seal"]
+            and not charge["path"]
+            and not c["assessment"]
             and c["disposition"] in ("QUARANTINED", "HOLD", "FAIL")
             and g.value(c["interventions"]),
             "UNKNOWN_HISTORY",
         )
         steps.extend([("FENCE", c["interventions"]["content"]), ("FORFEIT", c["reservation"])])
-    else:
-        d = g.body(c["debit"])
-        require(d["intent"] == c["intent"], "UNKNOWN_HISTORY")
-        steps.extend(
-            [("PENDING", c["intent"]), ("CONFIRM", d["receipt"]["content"]), ("CHARGE", c["debit"])]
-        )
-        if c["assessment"]:
-            a = g.body(c["assessment"])
-            j = g.body(a["judgment"])
-            seal = g.body(j["seal"])
+    return [*steps, ("CLOSE", c["reservation"])]
+
+
+def chronology(g: Graph, c: Fields, r: Fields, log: tuple[Fields, ...]) -> None:
+    approval = g.value(r["approval"])
+    p = g.body(r["plan"])
+    review = g.value(g.body(p["scope"])["review_policy"])
+    path = g.value(c["charges"])["path"]
+    accesses = iter(g.value(path) if path else ())
+    pages = g.value(g.body(c["intent"])["policy"] if c["intent"] else c["partial_inventory"])[
+        "pages"
+    ]
+    retained = iter(pages)
+    fenced = False
+    last = approval["instant"]
+    for event in log:
+        action = event["action"]
+        instant = event["instant"]
+        if action == "FENCE":
+            fenced = True
             require(
-                seal["debit"] == c["debit"] and a["decision"] == c["disposition"], "UNKNOWN_HISTORY"
-            )
-            for start in g.value(seal["accounting"])["starts"]:
-                lease = g.value(g.body(start)["lease"])
-                steps.extend([("ACCESS", sha(canonical(lease["access"]))), ("START", start)])
-            steps.extend(("WINNER", key) for key in g.value(seal["accounting"])["winners"])
-            steps.extend(
-                [("SEAL", j["seal"]), ("RECONSTRUCT", a["judgment"]), ("ASSESS", c["assessment"])]
-            )
-        else:
-            require(
-                c["disposition"] in ("FAIL", "HOLD", "QUARANTINED") and g.value(c["interventions"]),
+                all(
+                    approval["instant"] <= g.value(x["incident"])["instant"] <= instant
+                    for x in g.value(c["interventions"])
+                ),
                 "UNKNOWN_HISTORY",
             )
-            steps.append(("FENCE", c["interventions"]["content"]))
-    return [*steps, ("CLOSE", c["reservation"])]
+        if action == "RETAIN":
+            require(next(retained)["instant"] == instant, "UNKNOWN_HISTORY")
+        if action == "ACCESS":
+            require(g.value(next(accesses)["lease"])["consumed"] == instant, "UNKNOWN_HISTORY")
+        if action == "CONFIRM":
+            require(g.value(g.body(c["debit"])["receipt"])["instant"] == instant, "UNKNOWN_HISTORY")
+        require(
+            instant >= last
+            and (action != "RESERVE" or instant == last)
+            and event["actor"] == approval["officer"]
+            and event["cancelled"] == fenced
+            and event["authority_revision"] == review["revision"]
+            and event["epoch"] == event["generation"] == 0
+            and event["lease"] is None
+            and event["usage"] is None
+            and event["evidence"] == [],
+            "UNKNOWN_HISTORY",
+        )
+        last = instant
 
 
 def closure(g: Graph, c: Fields) -> None:
@@ -286,9 +403,4 @@ def closure(g: Graph, c: Fields) -> None:
         last = event["instant"]
         predecessor = sha(b"event/1\0" + canonical(event))
     require(charge["retained"] == predecessor, "UNKNOWN_HISTORY")
-    if not c["debit"]:
-        require(
-            all(event["cancelled"] for event in log[-3:])
-            and all(not event["cancelled"] for event in log[:-3]),
-            "UNKNOWN_HISTORY",
-        )
+    chronology(g, c, r, log)

@@ -119,7 +119,7 @@ def challenge(s: Fields, r: Fields, p: Fields, option: Fields | None) -> Fields:
     )
 
 
-def bounds(cell: Fields, p: Fields) -> list[Fields]:
+def bounds(cell: Fields, p: Fields, option_index: int) -> list[Fields]:
     result = []
     slot = Fraction(p["allocation_ppb"], 10**9)
     metrics = [
@@ -131,7 +131,8 @@ def bounds(cell: Fields, p: Fields) -> list[Fields]:
         metrics.append(("power", Fraction(4, 5), "power"))
     for metric, target, rule in metrics:
         lower = metric == "power"
-        rate = Fraction(*p[rule])
+        planning = p["powers"][option_index - 1]["rate"] if lower else p[rule]
+        rate = Fraction(*planning)
         require(target < rate <= 1 if lower else rate < target, "SCOPE_CHANGED")
         result.append(
             dict(
@@ -142,10 +143,26 @@ def bounds(cell: Fields, p: Fields) -> list[Fields]:
                 alternative=cell["alternative"] if lower else None,
                 side="lower" if lower else "upper",
                 target=[target.numerator, target.denominator],
-                planning_rate=p[rule],
+                planning_rate=planning,
             )
         )
     return result
+
+
+def scheduled(
+    model: Fields, features: list[str], members: int
+) -> dict[tuple[int, str], tuple[int, int]]:
+    """Finite declared values only. Feature defaults and ordered member overrides."""
+    require([e["feature"] for e in model["effects"]] == features, "FAMILY_MISMATCH")
+    defaults = {v["feature"]: (v["control"], v["active"]) for v in model["effects"]}
+    require(model.get("mechanism") != "constant" or not model["changes"], "INVALID_PROCEDURE")
+    changes: dict[tuple[int, str], tuple[int, int]] = {}
+    for v in model["changes"]:
+        k = (v["member"], v["feature"])
+        require(k[0] < members and k[1] in defaults and k not in changes, "FAMILY_MISMATCH")
+        changes[k] = (v["control"], v["active"])
+    require(list(changes) == sorted(changes), "FAMILY_MISMATCH")
+    return {(i, f): changes.get((i, f), defaults[f]) for i in range(members) for f in features}
 
 
 def regime(g: Graph, s: Fields, r: Fields) -> None:
@@ -159,18 +176,30 @@ def regime(g: Graph, s: Fields, r: Fields) -> None:
     )
     require(g.value(r["selection_rule"])["candidates"] == [s["method"]], "SCOPE_CHANGED")
     require([p["allocation_ppb"] for p in r["programs"]] == ALLOCATIONS, "FAMILY_MISMATCH")
-    unique([g.value(a["alternative"])["id"] for a in r["alternatives"]])
+    ids = [g.value(a["alternative"])["id"] for a in r["alternatives"]]
+    unique(ids)
+    for program in r["programs"]:
+        require([x["alternative"] for x in program["powers"]] == ids, "FAMILY_MISMATCH")
     unique(
         [
-            sha(canonical([g.value(a["alternative"])["effects"], a["sentinel"]]))
+            sha(
+                canonical(
+                    [
+                        g.value(a["alternative"])["effects"],
+                        g.value(a["alternative"])["changes"],
+                        a["sentinel"],
+                    ]
+                )
+            )
             for a in r["alternatives"]
         ]
     )
     require(len(features) * 5 * 10**9 <= 4 * ALLOCATIONS[0] * (1 << b), "RESOLUTION_UNATTAINABLE")
+    base = scheduled(g.value(r["truth_rule"]), features, 2 * b)
+    require(all(a == b0 for a, b0 in base.values()), "INVALID_PROCEDURE")
     for option in r["alternatives"]:
-        effects = g.value(option["alternative"])["effects"]
-        require([e["feature"] for e in effects] == features, "FAMILY_MISMATCH")
-        changed = {e["feature"] for e in effects if e["control"] != e["active"]}
+        schedule = scheduled(g.value(option["alternative"]), features, 2 * b)
+        changed = {f for (_, f), (a, b0) in schedule.items() if a != b0}
         rule = g.value(option["sentinel"])
         require(
             0 < len(changed) < len(features)
@@ -217,11 +246,11 @@ def proposal(g: Graph, p: Fields) -> None:
         regime(g, s, r)
         for program in r["programs"]:
             programs.extend([program["program"], program["slot"]])
-            for option in [None, *r["alternatives"]]:
+            for index, option in enumerate([None, *r["alternatives"]]):
                 require(len(cells) < len(p["cells"]), "FAMILY_MISMATCH")
                 cell = challenge(s, r, program, option)
                 cells.append(cell)
-                gates.extend(bounds(cell, program))
+                gates.extend(bounds(cell, program, index))
     unique(programs)
     unique([x["id"] for x in cells + gates])
     require(

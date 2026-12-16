@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Iterable, Iterator
+from fractions import Fraction
 from functools import cache
 from hashlib import sha256
 from math import gcd
@@ -85,12 +86,14 @@ def specification() -> bytes:
             layouts=TABLES,
             roots=ROOTS,
             design_projection=DESIGN_FIELDS,
+            check_execution_projection=["plan", "cell", "index", "opportunity"],
             transitions=[
-                "RESERVE (ISSUE RETAIN)* FENCE FORFEIT CLOSE",
+                "RESERVE (ISSUE RETAIN)* ISSUE* FENCE FORFEIT CLOSE",
                 "RESERVE (ISSUE RETAIN)+ ENROLL INTENT FENCE FORFEIT CLOSE",
-                "RESERVE (ISSUE RETAIN)+ ENROLL INTENT PENDING CONFIRM CHARGE FENCE CLOSE",
                 "RESERVE (ISSUE RETAIN)+ ENROLL INTENT PENDING CONFIRM CHARGE "
-                "(ACCESS START)+ WINNER+ SEAL RECONSTRUCT ASSESS CLOSE",
+                "(ACCESS START? WINNER?)* SEAL? FENCE CLOSE",
+                "RESERVE (ISSUE RETAIN)+ ENROLL INTENT PENDING CONFIRM CHARGE "
+                "(ACCESS START WINNER?)+ SEAL RECONSTRUCT ASSESS CLOSE",
             ],
             actions=ACTIONS.split(),
             reasons=REASONS.split(),
@@ -163,6 +166,13 @@ def primitive(kind: str, value: Any) -> None:
         require(type(value) is bool)
     elif kind in ("true", "false"):
         require(value is (kind == "true"))
+    elif kind == "Q":
+        require(
+            type(value) is str
+            and len(value) <= 64
+            and re.fullmatch(r"-?[0-9]+(/[1-9][0-9]*)?", value)
+            and str(Fraction(value)) == value
+        )
     elif kind == "R":
         require(rational(value))
     elif kind in ("Reason", "Action"):

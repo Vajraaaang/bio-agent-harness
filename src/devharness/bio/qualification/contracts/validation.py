@@ -78,7 +78,8 @@ def floors(g: Graph) -> None:
         floor = g.floors[ordinal]
         require(floor["reservation"] == key, "UNKNOWN_HISTORY")
         require(
-            (not floor["seal"] or floor["debit"])
+            (not floor["seal"] or floor["path"])
+            and (not floor["path"] or floor["debit"])
             and (not floor["debit"] or floor["intent"])
             and (not floor["intent"] or floor["inventory"])
             and bool(floor["closed"]) == bool(floor["retained"]),
@@ -94,6 +95,13 @@ def floors(g: Graph) -> None:
                     require(record.digest == floor[column], "UNKNOWN_HISTORY")
                     if name == "Closure":
                         body = record.payload
+                        charge = g.value(body["charges"])
+                        path = charge["path"]
+                        require(
+                            floor["seal"] == charge["seal"]
+                            and floor["path"] == (path["content"] if path else None),
+                            "UNKNOWN_HISTORY",
+                        )
                         require(
                             body["intent"] == floor["intent"]
                             and body["debit"] == floor["debit"]
@@ -105,18 +113,36 @@ def floors(g: Graph) -> None:
             if record.name == "Debit" and record.payload["intent"] == floor["intent"]:
                 require(record.digest == floor["debit"], "UNKNOWN_HISTORY")
             if record.name == "ObservationSeal" and record.payload["debit"] == floor["debit"]:
-                require(record.digest == floor["seal"], "UNKNOWN_HISTORY")
+                require(
+                    record.digest == floor["seal"]
+                    and g.value(record.payload["accounting"])["path"]["content"] == floor["path"],
+                    "UNKNOWN_HISTORY",
+                )
 
 
 def reconcile(g: Graph) -> None:
     attempts = g.policy["attempts"]
     require(len(g.floors) <= len(attempts) <= 48, "UNKNOWN_HISTORY")
+    require(
+        len(attempts) <= attempts[0]["max_attempts"] <= 48
+        and all(a["max_attempts"] == attempts[0]["max_attempts"] for a in attempts),
+        "UNKNOWN_HISTORY",
+    )
+    partitions = {a["partition"] for a in attempts}
+    require(
+        all(
+            d["partition"] not in partitions
+            for key, d in g.files.items()
+            if g.roles[key] == "%Discovery"
+        ),
+        "EXPOSURE_UNSAFE",
+    )
     matrix.unique([k for a in attempts for k in (a["reservation"], a["partition"])])
-    for key, role in g.roles.items():
+    for identity, role in g.roles.items():
         if role == "%Capture":
-            g.rows[key] = capture(g, g.files[key])
+            g.rows[identity[0]] = capture(g, g.files[identity])
         elif role == "%Enclosure":
-            enc = g.files[key]
+            enc = g.files[identity]
             low, high, den = (
                 int.from_bytes(g.data(enc[k]), "little") for k in ("low", "high", "denominator")
             )
@@ -133,7 +159,13 @@ def reconcile(g: Graph) -> None:
             [x["attempt"] for x in plans] == list(range(1, len(attempts) + 1)), "UNKNOWN_HISTORY"
         )
     else:
-        require(attempts[-1]["scope"] in g.records, "SCOPE_CHANGED")
+        expected = attempts[-1]
+        require(
+            expected["scope"] in g.records
+            and g.records[expected["scope"]].name == "Scope"
+            and g.body(expected["scope"])["support_matrix"]["content"] == expected["matrix"],
+            "SCOPE_CHANGED",
+        )
     for kind in ("EnrollmentReservation", "Intent", "Debit", "Closure"):
         records = [r.payload for r in g.records.values() if r.name == kind]
         field_name = {

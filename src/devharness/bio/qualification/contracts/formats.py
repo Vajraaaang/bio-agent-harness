@@ -59,7 +59,9 @@ E Hold scope:@Scope closure:@Closure? reasons:^Reason evidence:+%Notice
     estimator_qualification:=NOT_EVALUATED authority:=NONE enabled:false
 
 V Floor domain:I account:I ordinal:P reservation:D inventory:D? intent:D? debit:D?
-    seal:D? closed:D? retained:D? pending:B
+    path:D? seal:D? closed:D? retained:D? pending:B
+V SubjectCut actor:I revision:P subject:D method:D design:D preflight:D premises:D
+    admission_revision:P receipt:D proof:D assignment:D
 V Policy domain:I workspace:I account:I lineage:I attempts:+Mandate
 V Mandate scope:D matrix:D n:P phase:DEVELOPMENT|CALIBRATION max_attempts:P
     protocol:D predecessor:D reservation:I partition:I
@@ -67,16 +69,22 @@ F Matrix regimes:+Regime
 V Regime definition:%Definition family:%Family truth_rule:%TruthRule failure_rule:%Failure
     selection_rule:%Selection alternatives:+Option programs:+Program
 V Option alternative:%Alternative sentinel:%Sentinel
-V Program program:I slot:I allocation_ppb:P risk:R numerical:R power:R
+V Program program:I slot:I allocation_ppb:P risk:R numerical:R powers:+Power
+V Power alternative:I rate:R
 F Definition assay:=rna source:=software_fixture scale:=raw_integer_counts
     design:=paired pairs:P nuisance:S history:=fixed preprocessing:=none
     law:=paired_flip mass:R coding:=half exposure:=none dispersion:=none
     estimand:=paired_sharp_null tail:=upper ties:=inclusive comparison:=exact
-F Family features:+S population:S time:S contrast:=active_minus_control
+F Family features:+S population:S time:S? contrast:=active_minus_control
+    assay:=rna observations:=bulk layer:S unit:S unit_field:S exposure:S
+    numerator:=active denominator:=control target:=paired_sharp_null
     direction:=unspecified namespace:S build:S
 F TruthRule endpoint:=raw_gene_count null:=invariant interference:=none
+    effects:+Effect changes:*Change
 F Alternative id:I effects:+Effect mechanism:constant|sparse|heterogeneous justification:S
-V Effect feature:S active:F control:F
+    changes:*Change
+V Effect feature:S active:U control:U
+V Change member:U feature:S active:U control:U
 F Sentinel rule:fixed|uniform features:^S
 F Failure numerical:^Reason abstention:*Reason missing:=retain fallback:=none
 F Selection candidates:^@MethodIdentity rule:=fixed exclusion:=none discovery:*%Discovery
@@ -135,7 +143,9 @@ V ResourceRow execution:@Execution usage:Usage scratch_bytes:U wal_bytes:U
     retained_bytes:U cleanup:COMPLETE|PENDING
 P ShardIndex Range:ShardEntry
 P ShardEntry @Shard
-F Accounting starts:+@Start winners:+@Execution interventions:%Interventions
+P Path Access
+V Access debit:@Debit opportunity:I lease:%Lease start:@Start? terminal:@Execution? winner:B
+F Accounting path:%Path starts:+@Start winners:+@Execution interventions:%Interventions
     unknown:U cpu_s:U wall_s:U peak_bytes:U read_bytes:U written_bytes:U
 F Truth opportunity:I nonce:D realization_nonce:D mask:U potential:+Potential
     nulls:+B sentinel:S? draws:+Draw
@@ -143,7 +153,7 @@ V Potential observation:S control:+U active:+U
 V Draw purpose:S key:D counter:U words:+U
 F Reconstruction opportunity:I mask:U members:+S results:+TraceRow
     disposition:REBUILT|UNAVAILABLE
-V TraceRow feature:S statistic:F? extreme:U? support:P p:R? q:R? holm:R? reason:Reason?
+V TraceRow feature:S statistic:Q? extreme:U? support:P p:R? q:R? holm:R? reason:Reason?
 F Comparison opportunity:I features:+Agreement threshold:R missing_effect:Reason?
 V Agreement feature:S component:B diagnostic:B threshold:B family:B rejected:B
 P CheckIndex Range:Checks
@@ -175,7 +185,7 @@ V Event id:I sequence:P predecessor:D actor:I instant:T account:I attempt:P
     action:Action subject:D authority_revision:P epoch:U generation:U lease:I?
     cancelled:B usage:Usage? evidence:*D
 F Charges account:I ordinal:P amount:R state:FORFEITED|CHARGED retained:D
-    acceptance:NONE|DENIED|CONFIRMED
+    acceptance:NONE|DENIED|CONFIRMED path:%Path? seal:@ObservationSeal?
 P Interventions IncidentRow
 V IncidentRow subject:I incident:%Incident
 F Partial reservation:@EnrollmentReservation partition:I generated:U

@@ -8,10 +8,10 @@ from io import BytesIO
 from struct import unpack_from
 
 from devharness.bio.estimands.design.blind import BlindSnapshot, Enrollment
-from devharness.bio.estimands.design.inputs import Admission
+from devharness.bio.estimands.design.inputs import Admission, object_reference
 from devharness.bio.estimands.design.opened import Consumed, realize_fixture
 from devharness.bio.estimands.design.realization import Candidate
-from devharness.bio.estimands.evidence import AuditTrail
+from devharness.bio.estimands.evidence import AuditTrail, Builder
 from devharness.bio.measurement_v3.verify import scan
 from devharness.bio.methods.bulk.diagnostics import Fit
 from devharness.bio.methods.bulk.results import Report, report
@@ -146,6 +146,7 @@ def admission(g: Graph, d: Fields) -> Admission:
         and src["actor_id"] == att.payload["actor_id"]
         and src["source"] == "fixture"
         and src["attribution"] == "observed"
+        and src["original"] == object_reference(Builder(g.codec), node.matrix)
         and obj["content_sha256"] == node.matrix.content
         and obj["byte_length"] == node.matrix.size,
         "COUNT_ANCESTRY",
@@ -166,6 +167,11 @@ def replay(g: Graph, c: Fields) -> Replay:
         and e.mechanism == "a" * 64
         and e.randomization == "b" * 64
         and e.selection_protocol == "e" * 64,
+        "INPUT_MISMATCH",
+    )
+    scope = g.body(c["scope"])
+    require(
+        all(getattr(e.profile, k) == scope[k] for k in ("method", "environment", "implementation")),
         "INPUT_MISMATCH",
     )
     snap = BlindSnapshot(e, **{k: v.encode() for k, v in c["snapshot"].items()})
@@ -230,6 +236,28 @@ def journal(g: Graph, c: Fields) -> str:
         "UNKNOWN_HISTORY",
     )
     return str(end["attempt"])
+
+
+def subject(g: Graph, c: Fields, source: Replay) -> None:
+    j = c["journal"]
+    data = source.cut.admission
+    require(
+        g.subjects.get(j["revision"])
+        == dict(
+            actor=j["actor"],
+            revision=j["revision"],
+            subject=g.value(j["start"])["subject"],
+            method=g.body(c["scope"])["method"],
+            design=c["actual"]["content"],
+            preflight=source.cut.freeze,
+            premises=c["premises"]["content"],
+            admission_revision=data.revision,
+            receipt=sha(data.receipt),
+            proof=sha(data.proof),
+            assignment=sha(source.cut.assignment),
+        ),
+        "UNKNOWN_HISTORY",
+    )
 
 
 @dataclass(frozen=True)
@@ -368,6 +396,15 @@ def facts(g: Graph, c: Fields, source: Replay, design: Candidate) -> None:
     d = design.inputs
     definition = g.value(stated["definition"])
     family = g.value(stated["family"])
+    # The 8-pair conformance example may differ in shape, never endpoint semantics.
+    regimes = g.value(scope["support_matrix"])["regimes"]
+    require(
+        any(
+            all(v == g.value(regime["family"])[k] for k, v in family.items() if k != "features")
+            for regime in regimes
+        ),
+        "SCOPE_CHANGED",
+    )
     admitted = g.value(g.value(c["consumed"])["admission"])
     require(
         all(stated[k] == scope[k] for k in ("method", "environment", "implementation"))
@@ -381,7 +418,22 @@ def facts(g: Graph, c: Fields, source: Replay, design: Candidate) -> None:
         and family["namespace"] == e.profile.scope.namespace
         and family["build"] == e.profile.scope.build
         and family["population"] == g.value(c["request"])["question"]["population"]
-        and family["time"] == (g.value(c["request"])["question"]["time"] or "unrestricted"),
+        and all(
+            family[k] == getattr(e.profile.scope, k)
+            for k in ("assay", "observations", "unit_field", "unit", "layer")
+        )
+        and all(
+            family[k] == g.value(c["request"])["question"][k]
+            for k in (
+                "time",
+                "exposure",
+                "numerator",
+                "denominator",
+                "unit_field",
+                "direction",
+                "target",
+            )
+        ),
         "INPUT_MISMATCH",
     )
 
@@ -395,6 +447,8 @@ def capture(g: Graph, c: Fields) -> list[Fields]:
     design = realize_fixture(g.codec, source, req, source.cut.freeze)
     require(design.inputs.encode() == g.data(c["actual"]), "INPUT_MISMATCH")
     facts(g, c, source, design)
+    subject(g, c, source)
+    reconcile_edges(g, source, design)
     if c["archive"] is None:
         return []
     a = unpack(g, c, attempt, source.cut.freeze)
@@ -425,3 +479,51 @@ def capture(g: Graph, c: Fields) -> list[Fields]:
         )
         for r, f in zip(result.rows, fits, strict=True)
     ]
+
+
+def reconcile_edges(g: Graph, source: Replay, design: Candidate) -> None:
+    """Account for every original typed and raw link in the reconstructed T07 evidence."""
+    s = source.snapshot
+    d = source.cut
+    supplied = [
+        s.method,
+        s.law,
+        s.options,
+        s.commitment,
+        s.object_commitment,
+        s.validity,
+        d.plan,
+        d.family,
+        d.assignment_opening,
+        d.object_opening,
+    ]
+    records = {r.digest: r for r in design.evidence.records}
+    for raw in supplied:
+        decoded = g.codec.decode(raw)
+        require(decoded.raw == raw, "INPUT_MISMATCH")
+        records[decoded.digest] = decoded
+    raw_keys = {sha(x) for x in design.evidence.objects} | {
+        sha(d.assignment),
+        design.inputs.response,
+    }
+    reachable = g.records | records
+    missing: Counter[tuple[str, str, str]] = Counter()
+    for rec in records.values():
+        for edge in g.codec.links(rec):
+            if edge.targets:
+                if edge.key in reachable:
+                    require(reachable[edge.key].name in edge.targets, "WRONG_DOMAIN")
+                else:
+                    require(len(edge.targets) == 1, "WRONG_DOMAIN")
+                    missing[rec.name, edge.targets[0], edge.key] += 1
+            else:
+                require(edge.key in raw_keys, "REFERENCE_MISSING")
+    expected: Counter[tuple[str, str, str]] = Counter()
+    for pin in detached(len(s.enrollment.pairs.pairs)):
+        kind = pin["record"].split("[")[0]
+        if kind in ("Enrollment", "Consumed", "DesignInputs", "ParameterValue"):
+            continue
+        if kind == "DesignRealization.diagnostics":
+            kind = "Diagnostics"
+        expected[kind, pin["role"], pin["expected"]] += 1
+    require(missing == expected, "REFERENCE_MISSING")

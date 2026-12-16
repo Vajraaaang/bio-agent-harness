@@ -56,6 +56,7 @@ class Snapshot:
     objects: tuple[tuple[str, bytes], ...]
     journal: tuple[tuple[int, str, bytes], ...] = ()
     floors: tuple[bytes, ...] = ()
+    subjects: tuple[bytes, ...] = ()
 
 
 def native(role: str, raw: bytes) -> Any:
@@ -144,9 +145,20 @@ class Graph:
                 "UNKNOWN_HISTORY",
             )
             self.floors[i] = floor
+        require(
+            type(snapshot.subjects) is tuple and len(snapshot.subjects) <= MAX_RECORDS,
+            "RESOURCE_LIMIT",
+        )
+        self.subjects: dict[int, Fields] = {}
+        for bound in snapshot.subjects:
+            require(type(bound) is bytes and len(bound) <= 4096, "RESOURCE_LIMIT")
+            fact = original(bound)
+            shape("SubjectCut", fact)
+            require(fact["revision"] not in self.subjects, "DUPLICATE_ID")
+            self.subjects[fact["revision"]] = fact
         self.records: dict[str, Record] = {}
-        self.files: dict[str, Any] = {}
-        self.roles: dict[str, str] = {}
+        self.files: dict[tuple[str, str], Any] = {}
+        self.roles: dict[tuple[str, str], str] = {}
         self.active: set[str] = set()
         self.count = 0
         self.rows: dict[str, list[Fields]] = {}
@@ -160,11 +172,14 @@ class Graph:
         self.count += 1
         require(self.count <= MAX_LINKS and len(self.active) < MAX_DEPTH, "RESOURCE_LIMIT")
         require(key not in self.active, "CYCLE")
-        if key in self.roles:
-            require(self.roles[key] == role, "WRONG_DOMAIN")
+        # A content hash may be valid under several independently checked File schemas.
+        # Typed digests, by contrast, have a unique envelope kind.
+        identity = (key, schema_id(role[1:]) if role.startswith("%") else "@")
+        if identity in self.roles:
+            require(self.roles[identity] == role, "WRONG_DOMAIN")
             return False
         self.active.add(key)
-        self.roles[key] = role
+        self.roles[identity] = role
         return True
 
     def walk(self, kind: str, obj: Any) -> None:
@@ -224,9 +239,9 @@ class Graph:
             else:
                 value = original(data)
                 self.walk(role, value)
-            self.files[key] = value
+            self.files[key, desc["schema"]] = value
             self.active.remove(key)
-        return self.files[key]
+        return self.files[key, desc["schema"]]
 
     def page(self, role: str, data: bytes) -> tuple[Any, ...]:
         rows = decode_page(role, data)
@@ -261,7 +276,7 @@ class Graph:
         return self.records[key].payload
 
     def value(self, descriptor: Fields) -> Any:
-        return self.files[descriptor["content"]]
+        return self.files[descriptor["content"], descriptor["schema"]]
 
     def data(self, descriptor: Fields) -> bytes:
         return self.raw[descriptor["content"]]
