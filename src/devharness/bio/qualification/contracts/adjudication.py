@@ -63,6 +63,16 @@ def opening(g: Graph, row: Fields, truth: Fields, cell: Fields, execution: Field
     if execution["capture"]:
         facts = g.value(g.value(execution["capture"])["facts"])
         require(facts["mask"] == truth["mask"], "INPUT_MISMATCH")
+    if execution["admission"]:
+        manifest = g.value(g.value(execution["admission"])["manifest"])
+        arms = {r["key"]: r["arm"] for r in manifest["nodes"][0]["metadata"]}
+        require(
+            all(
+                (arms[k] == "active") == (((truth["mask"] >> (i // 2)) & 1) == i % 2)
+                for i, k in enumerate(names)
+            ),
+            "INPUT_MISMATCH",
+        )
     model = g.value(cell["alternative"] or cell["truth_rule"])
     schedule = scheduled(model, features, len(names))
     actual = g.data(data["content"])

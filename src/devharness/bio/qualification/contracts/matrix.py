@@ -94,7 +94,8 @@ def scope(g: Graph, s: Fields) -> None:
     implementation(g, s, dep)
     for key in ("modules", "native"):
         unique([x["name"] for x in dep[key]])
-    require(g.value(s["stream_policy"])["components"] == PURPOSES, "SCOPE_CHANGED")
+    if not g.view:
+        require(g.value(s["stream_policy"])["components"] == PURPOSES, "SCOPE_CHANGED")
     review = g.value(s["review_policy"])
     unique([review["developer"], review["investigator"], *review["assessors"], *review["officers"]])
     require(len(review["assessors"]) >= 2, "ROLE_CONFLICT")
@@ -180,20 +181,7 @@ def regime(g: Graph, s: Fields, r: Fields) -> None:
     unique(ids)
     for program in r["programs"]:
         require([x["alternative"] for x in program["powers"]] == ids, "FAMILY_MISMATCH")
-    unique(
-        [
-            sha(
-                canonical(
-                    [
-                        g.value(a["alternative"])["effects"],
-                        g.value(a["alternative"])["changes"],
-                        a["sentinel"],
-                    ]
-                )
-            )
-            for a in r["alternatives"]
-        ]
-    )
+    effective: list[str] = []
     require(len(features) * 5 * 10**9 <= 4 * ALLOCATIONS[0] * (1 << b), "RESOLUTION_UNATTAINABLE")
     base = scheduled(g.value(r["truth_rule"]), features, 2 * b)
     require(all(a == b0 for a, b0 in base.values()), "INVALID_PROCEDURE")
@@ -201,12 +189,16 @@ def regime(g: Graph, s: Fields, r: Fields) -> None:
         schedule = scheduled(g.value(option["alternative"]), features, 2 * b)
         changed = {f for (_, f), (a, b0) in schedule.items() if a != b0}
         rule = g.value(option["sentinel"])
+        # Uniform and fixed singletons induce exactly the same measure.
+        effective.append(sha(canonical([[list(x) for x in schedule.values()], rule["features"]])))
         require(
             0 < len(changed) < len(features)
             and set(rule["features"]) <= changed
             and (rule["rule"] != "fixed" or len(rule["features"]) == 1),
             "UNSUPPORTED_DESIGN",
         )
+
+    unique(effective)
 
 
 def proposal(g: Graph, p: Fields) -> None:

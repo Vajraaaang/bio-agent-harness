@@ -57,6 +57,7 @@ class Snapshot:
     journal: tuple[tuple[int, str, bytes], ...] = ()
     floors: tuple[bytes, ...] = ()
     subjects: tuple[bytes, ...] = ()
+    view: bytes | None = None
 
 
 def native(role: str, raw: bytes) -> Any:
@@ -163,9 +164,67 @@ class Graph:
         self.count = 0
         self.rows: dict[str, list[Fields]] = {}
         self.seen: set[str] = set()
+        self.used: set[str] = set()
+        self.view: Fields | None = None
+        self.views: dict[str, Fields] = {}
+        if snapshot.view is not None:
+            self.bind(snapshot.view, snapshot.policy)
+
+    def bind(self, raw: bytes, policy: bytes) -> None:
+        """The custodian retained this projection before generation, independently of the seal."""
+        view: Fields = original(raw)
+        shape("Freeze", view)
+        n = len(self.policy["attempts"])
+        require(
+            n in self.floors
+            and len(self.floors) == n
+            and self.floors[n]["freeze"] == sha(raw)
+            and view["policy"] == sha(policy)
+            and all(view[k] == self.policy[k] for k in ("domain", "workspace", "account")),
+            "UNKNOWN_HISTORY",
+        )
+        plan = view["projected"]
+        mandate = self.policy["attempts"][-1]
+        require(
+            mandate["public"] == sha(canonical([view["plan"], plan, view["scope"]]))
+            and plan["attempt"] == n <= plan["max_attempts"]
+            and all(plan[k] == mandate[k] for k in ("scope", "phase", "n", "max_attempts"))
+            and plan["attempt_budget"] == [1, 20 << n]
+            and plan["previous"] == (self.floors[n - 1]["closed"] if n > 1 else None)
+            and (
+                n == 1
+                or plan["previous"]
+                and self.floors[n - 1]["retained"] == mandate["predecessor"]
+            ),
+            "SCOPE_CHANGED",
+        )
+        self.view = view
+        self.views = {view["plan"]: plan, plan["scope"]: view["scope"]}
+        require(len(self.views) == 2, "DUPLICATE_ID")
+        self.walk("Freeze", view)
+
+    def projected(self, parent: str, kind: str, key: str) -> bool:
+        if self.view is None:
+            return False
+        # Only these exact edges terminate at the externally retained projection.
+        if kind == "@Plan" and parent in (
+            "EnrollmentReservation",
+            "CaseInventory",
+            "Intent",
+            "Approval",
+        ):
+            require(key == self.view["plan"], "SCOPE_CHANGED")
+        elif kind == "@Scope" and parent == "Capture":
+            require(key == self.view["projected"]["scope"], "SCOPE_CHANGED")
+        elif kind == "@Closure" and parent == "EnrollmentReservation":
+            require(key == self.view["projected"]["previous"], "UNKNOWN_HISTORY")
+        else:
+            return False
+        return True
 
     def fetch(self, key: str) -> bytes:
         require(key in self.raw, "REFERENCE_MISSING")
+        self.used.add(key)
         return self.raw[key]
 
     def visit(self, key: str, role: str) -> bool:
@@ -185,7 +244,8 @@ class Graph:
     def walk(self, kind: str, obj: Any) -> None:
         for target, value in links(kind, obj):
             if target.startswith("@"):
-                self.record(value, target[1:])
+                if not self.projected(kind, target, value):
+                    self.record(value, target[1:])
             else:
                 self.file(value, target[1:])
 
@@ -273,6 +333,8 @@ class Graph:
         return rows
 
     def body(self, key: str) -> Fields:
+        if key in self.views:
+            return self.views[key]
         return self.records[key].payload
 
     def value(self, descriptor: Fields) -> Any:

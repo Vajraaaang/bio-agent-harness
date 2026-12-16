@@ -53,6 +53,9 @@ def prior(g: Graph, s: Fields, e: Fields) -> None:
             and old["outcome"] == "INTERRUPTED"
             and termination
             and g.value(termination)["status"] == "STOPPED"
+            and g.value(old["refusal"])["instant"]
+            <= g.value(termination)["instant"]
+            <= g.value(s["lease"])["consumed"]
             and g.value(old["refusal"])["cause"] == "TRANSIENT",
             "UNKNOWN_HISTORY",
         )
@@ -88,6 +91,7 @@ def captured(g: Graph, s: Fields, e: Fields) -> None:
     consumed = g.value(cap["consumed"])
     enrollment = g.value(cap["enrollment"])
     units = g.value(row["units"])["members"]
+    admission_match(g, s, g.value(e["admission"]), cell)
     require(
         cap["scope"] == g.body(i["plan"])["scope"]
         and g.value(cap["facts"])["definition"] == cell["definition"]
@@ -112,6 +116,38 @@ def captured(g: Graph, s: Fields, e: Fields) -> None:
         == [{k: m[k] for k in ("unit", "block", "first", "second")} for m in units],
         "INPUT_MISMATCH",
     )
+
+
+def admission_match(g: Graph, s: Fields, data: Fields, cell: Fields) -> None:
+    i, _, row = locate(g, s["debit"], s["cell"], s["index"])
+    manifest = g.value(data["manifest"])
+    node = manifest["nodes"][0]
+    family = g.value(cell["family"])
+    blind = g.value(s["inputs"])
+    alignment = g.value(data["proof"])["alignments"][0]
+    require(
+        manifest["partition"] == g.body(i["inventory"])["partition"]
+        and all(node[k] == family[k] for k in ("namespace", "build", "unit", "assay"))
+        and node["matrix"]["layer"] == family["layer"]
+        and all(alignment[k] == blind[k] for k in ("features", "observations"))
+        and alignment["expression_rows"] == blind["source_rows"]
+        and alignment["expression_columns"] == blind["source_columns"],
+        "SCOPE_CHANGED",
+    )
+    keyed = {r["key"]: r for r in node["metadata"]}
+    for m in g.value(row["units"])["members"]:
+        pair = [keyed.get(m[k]) for k in ("first", "second")]
+        require(
+            all(
+                r
+                and r["unit"] == m["unit"]
+                and r["block"] == m["block"]
+                and r["time"] == family["time"]
+                for r in pair
+            )
+            and {r["arm"] for r in pair if r} == {"active", "control"},
+            "KEY_MISMATCH",
+        )
 
 
 def refusal(g: Graph, s: Fields, e: Fields, cell: Fields) -> None:
@@ -147,6 +183,7 @@ def refusal(g: Graph, s: Fields, e: Fields, cell: Fields) -> None:
         )
         data = g.value(e["admission"])
         admission(g, data)
+        admission_match(g, s, data, cell)
         require(
             data["matrix"] == g.value(s["inputs"])["content"]
             and g.value(data["manifest"])["environment"] == s["environment"],

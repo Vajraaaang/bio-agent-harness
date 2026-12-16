@@ -58,14 +58,24 @@ E Closure reservation:@EnrollmentReservation intent:@Intent? debit:@Debit? asses
 E Hold scope:@Scope closure:@Closure? reasons:^Reason evidence:+%Notice
     estimator_qualification:=NOT_EVALUATED authority:=NONE enabled:false
 
-V Floor domain:I account:I ordinal:P reservation:D inventory:D? intent:D? debit:D?
+V Freeze domain:I workspace:I account:I policy:D plan:D projected:PublicPlan
+    scope:PublicScope
+V PublicPlan scope:D phase:DEVELOPMENT|CALIBRATION attempt:P previous:D? cells:+PublicCell
+    n:P attempt_budget:R max_attempts:P
+V PublicCell id:I definition:%Definition family:%Family slot:I allocation_ppb:P
+    failure_rule:%Failure
+V PublicScope lineage:I method:@MethodIdentity environment:@Environment
+    implementation:@Implementation closure:%Dependencies predicate:@EligibilityPredicate
+    assumptions:@Assumptions claims:@ClaimClasses diagnostics:@DiagnosticPolicy
+    tolerance:@Tolerance review_policy:%Review resources:%Resources generator_version:S
+V Floor freeze:D domain:I account:I ordinal:P reservation:D inventory:D? intent:D? debit:D?
     path:D? seal:D? closed:D? retained:D? pending:B
 V SubjectCut actor:I revision:P subject:D method:D design:D preflight:D premises:D
     admission_revision:P receipt:D proof:D assignment:D
 V Policy domain:I workspace:I account:I lineage:I attempts:+Mandate
-V Mandate scope:D matrix:D n:P phase:DEVELOPMENT|CALIBRATION max_attempts:P
+V Mandate public:D scope:D matrix:D n:P phase:DEVELOPMENT|CALIBRATION max_attempts:P
     protocol:D predecessor:D reservation:I partition:I
-F Matrix regimes:+Regime
+F Matrix nonce:D regimes:+Regime
 V Regime definition:%Definition family:%Family truth_rule:%TruthRule failure_rule:%Failure
     selection_rule:%Selection alternatives:+Option programs:+Program
 V Option alternative:%Alternative sentinel:%Sentinel
@@ -79,13 +89,13 @@ F Family features:+S population:S time:S? contrast:=active_minus_control
     assay:=rna observations:=bulk layer:S unit:S unit_field:S exposure:S
     numerator:=active denominator:=control target:=paired_sharp_null
     direction:=unspecified namespace:S build:S
-F TruthRule endpoint:=raw_gene_count null:=invariant interference:=none
+F TruthRule nonce:D endpoint:=raw_gene_count null:=invariant interference:=none
     effects:+Effect changes:*Change
-F Alternative id:I effects:+Effect mechanism:constant|sparse|heterogeneous justification:S
+F Alternative nonce:D id:I effects:+Effect mechanism:constant|sparse|heterogeneous justification:S
     changes:*Change
 V Effect feature:S active:U control:U
 V Change member:U feature:S active:U control:U
-F Sentinel rule:fixed|uniform features:^S
+F Sentinel nonce:D rule:fixed|uniform features:^S
 F Failure numerical:^Reason abstention:*Reason missing:=retain fallback:=none
 F Selection candidates:^@MethodIdentity rule:=fixed exclusion:=none discovery:*%Discovery
 F Discovery partition:I lineage:^D used_for:labels|features|choice
@@ -144,7 +154,7 @@ V ResourceRow execution:@Execution usage:Usage scratch_bytes:U wal_bytes:U
 P ShardIndex Range:ShardEntry
 P ShardEntry @Shard
 P Path Access
-V Access debit:@Debit opportunity:I lease:%Lease start:@Start? terminal:@Execution? winner:B
+V Access won:T? debit:@Debit opportunity:I lease:%Lease start:@Start? terminal:@Execution? winner:B
 F Accounting path:%Path starts:+@Start winners:+@Execution interventions:%Interventions
     unknown:U cpu_s:U wall_s:U peak_bytes:U read_bytes:U written_bytes:U
 F Truth opportunity:I nonce:D realization_nonce:D mask:U potential:+Potential

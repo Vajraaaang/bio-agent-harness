@@ -397,7 +397,9 @@ def facts(g: Graph, c: Fields, source: Replay, design: Candidate) -> None:
     definition = g.value(stated["definition"])
     family = g.value(stated["family"])
     # The 8-pair conformance example may differ in shape, never endpoint semantics.
-    regimes = g.value(scope["support_matrix"])["regimes"]
+    regimes = (
+        g.view["projected"]["cells"] if g.view else g.value(scope["support_matrix"])["regimes"]
+    )
     require(
         any(
             all(v == g.value(regime["family"])[k] for k, v in family.items() if k != "features")

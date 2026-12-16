@@ -75,10 +75,9 @@ def opportunity(g: Graph, row: Fields, cell: Fields, plan: str) -> None:
         row["cell"],
         row["index"],
     ]
-    generator = g.value(g.body(p["scope"])["generator"])
-    streams = [
-        dict(purpose=t, key=sha(canonical([*prefix, t, generator["version"]]))) for t in PURPOSES
-    ]
+    scope = g.body(p["scope"])
+    version = scope["generator_version"] if g.view else g.value(scope["generator"])["version"]
+    streams = [dict(purpose=t, key=sha(canonical([*prefix, t, version]))) for t in PURPOSES]
     require(units["streams"] == streams, "INPUT_MISMATCH")
     remember(g, [v["key"] for v in streams])
 
@@ -230,6 +229,7 @@ def path_events(g: Graph, debit_key: str, path: Fields) -> list[tuple[str, str]]
         last = lease["consumed"]
         ids.append(lease["access"])
         events.append(("ACCESS", sha(canonical(lease["access"]))))
+        require(row["winner"] == (row["won"] is not None), "UNKNOWN_HISTORY")
         if row["start"]:
             start = g.body(row["start"])
             require(
@@ -250,6 +250,8 @@ def path_events(g: Graph, debit_key: str, path: Fields) -> list[tuple[str, str]]
             )
             previous.setdefault(opportunity, []).append(row["terminal"])
             if row["winner"]:
+                require(last <= row["won"] < lease["expires"], "UNKNOWN_HISTORY")
+                last = row["won"]
                 events.append(("WINNER", row["terminal"]))
                 done.add(opportunity)
             else:
@@ -332,6 +334,7 @@ def chronology(g: Graph, c: Fields, r: Fields, log: tuple[Fields, ...]) -> None:
     review = g.value(g.body(p["scope"])["review_policy"])
     path = g.value(c["charges"])["path"]
     accesses = iter(g.value(path) if path else ())
+    winners = iter(row for row in (g.value(path) if path else ()) if row["winner"])
     pages = g.value(g.body(c["intent"])["policy"] if c["intent"] else c["partial_inventory"])[
         "pages"
     ]
@@ -354,6 +357,8 @@ def chronology(g: Graph, c: Fields, r: Fields, log: tuple[Fields, ...]) -> None:
             require(next(retained)["instant"] == instant, "UNKNOWN_HISTORY")
         if action == "ACCESS":
             require(g.value(next(accesses)["lease"])["consumed"] == instant, "UNKNOWN_HISTORY")
+        if action == "WINNER":
+            require(next(winners)["won"] == instant, "UNKNOWN_HISTORY")
         if action == "CONFIRM":
             require(g.value(g.body(c["debit"])["receipt"])["instant"] == instant, "UNKNOWN_HISTORY")
         require(

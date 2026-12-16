@@ -10,7 +10,7 @@ from devharness.custody.v3.codec import Fields, Record, Refusal, canonical, requ
 from . import adjudication, lifecycle, matrix, observations
 from .capture import capture
 from .graph import Graph, Snapshot
-from .wire import decode_artifact, descriptor, shape
+from .wire import FIELDS, decode_artifact, descriptor, sha, shape
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +68,30 @@ BY_RECORD: dict[str, Callable[[Graph, Record], None]] = {
 }
 
 
+def projection(g: Graph, key: str) -> bytes:
+    plan = g.body(key)
+    s = g.body(plan["scope"])
+    public = {k: plan[k] for k in FIELDS["PublicPlan"] if k != "cells"}
+    public["cells"] = [{k: cell[k] for k in FIELDS["PublicCell"]} for cell in plan["cells"]]
+    visible = {k: s[k] for k in FIELDS["PublicScope"] if k != "generator_version"}
+    visible["generator_version"] = g.value(s["generator"])["version"]
+    prefix = dict(g.policy, attempts=g.policy["attempts"][: plan["attempt"]])
+    require(
+        prefix["attempts"][-1]["public"] == sha(canonical([key, public, visible])), "SCOPE_CHANGED"
+    )
+    return canonical(
+        dict(
+            domain=g.policy["domain"],
+            workspace=g.policy["workspace"],
+            account=g.policy["account"],
+            policy=sha(canonical(prefix)),
+            plan=key,
+            projected=public,
+            scope=visible,
+        )
+    )
+
+
 def floors(g: Graph) -> None:
     """The independently supplied floor is never derived from submitted records."""
     for key, r in g.records.items():
@@ -77,6 +101,8 @@ def floors(g: Graph) -> None:
         require(ordinal in g.floors, "UNKNOWN_HISTORY")
         floor = g.floors[ordinal]
         require(floor["reservation"] == key, "UNKNOWN_HISTORY")
+        if not g.view:
+            require(floor["freeze"] == sha(projection(g, r.payload["plan"])), "UNKNOWN_HISTORY")
         require(
             (not floor["seal"] or floor["path"])
             and (not floor["path"] or floor["debit"])
@@ -150,11 +176,20 @@ def reconcile(g: Graph) -> None:
     for r in g.records.values():
         if r.name in BY_BODY:
             BY_BODY[r.name](g, r.payload)
+            if r.name == "Plan":
+                projection(g, r.digest)
         elif r.name in BY_RECORD:
             BY_RECORD[r.name](g, r)
     floors(g)
     plans = [r.payload for r in g.records.values() if r.name == "Plan"]
-    if plans:
+    if g.view:
+        require(
+            not plans
+            and len([r for r in g.records.values() if r.name == "EnrollmentReservation"]) == 1,
+            "UNKNOWN_HISTORY",
+        )
+        matrix.scope(g, g.view["scope"])
+    elif plans:
         require(
             [x["attempt"] for x in plans] == list(range(1, len(attempts) + 1)), "UNKNOWN_HISTORY"
         )
@@ -178,6 +213,7 @@ def reconcile(g: Graph) -> None:
 
 
 def resolve(raw: bytes, schema: str, snapshot: Snapshot) -> tuple[Graph, Record]:
+    require(snapshot.view is None or schema == "ObservationSeal", "FORBIDDEN")
     record = decode_artifact(raw, snapshot.context, schema)
     g = Graph(snapshot)
     if record.digest not in g.raw:
@@ -189,6 +225,8 @@ def resolve(raw: bytes, schema: str, snapshot: Snapshot) -> tuple[Graph, Record]
 
 def validate_artifact(raw: bytes, snapshot: Snapshot, schema: str) -> Record:
     """Reverify all reachable bytes. Supplies engineering evidence only."""
+    if schema == "ObservationSeal":
+        return validate_seal(raw, snapshot)
     return resolve(raw, schema, snapshot)[1]
 
 
@@ -199,6 +237,46 @@ def validate_plan(plan: bytes, snapshot: Snapshot) -> FrozenScope:
     return FrozenScope(
         r, s, g.data(s.payload["support_matrix"]), Fraction(*p["attempt_budget"]) / p["k"]
     )
+
+
+def freeze_view(plan: bytes, snapshot: Snapshot) -> bytes:
+    """Custodian only. Check the complete matrix and produce the value to retain before drawing."""
+    g, record = resolve(plan, "Plan", snapshot)
+    return projection(g, record.digest)
+
+
+def journal_keys(g: Graph) -> tuple[set[int], set[int]]:
+    starts = {
+        value["journal"]["revision"] for key, value in g.files.items() if g.roles[key] == "%Capture"
+    }
+    return starts, starts | {k + 1 for k in starts}
+
+
+def restrict_seal(seal: bytes, snapshot: Snapshot) -> Snapshot:
+    """Custodian export. Hand only this returned immutable snapshot to the observation reader."""
+    full, record = resolve(seal, "ObservationSeal", snapshot)
+    plan = full.body(record.payload["inventory"])["plan"]
+    public = replace(snapshot, view=projection(full, plan))
+    limited, _ = resolve(seal, "ObservationSeal", public)
+    subjects, journal = journal_keys(limited)
+    return replace(
+        public,
+        objects=tuple((k, limited.raw[k]) for k in sorted(limited.used)),
+        subjects=tuple(canonical(limited.subjects[k]) for k in sorted(subjects)),
+        journal=tuple((k, *limited.journal[k]) for k in sorted(journal)),
+    )
+
+
+def validate_seal(seal: bytes, snapshot: Snapshot) -> Record:
+    """No access to the complete freeze or truth. Reject even unreferenced extra objects."""
+    require(snapshot.view is not None, "UNKNOWN_HISTORY")
+    g, record = resolve(seal, "ObservationSeal", snapshot)
+    subjects, journal = journal_keys(g)
+    require(
+        g.used == g.raw.keys() and g.journal.keys() == journal and g.subjects.keys() == subjects,
+        "FORBIDDEN",
+    )
+    return record
 
 
 def validate_capture(raw: bytes, snapshot: Snapshot) -> bytes:
@@ -220,7 +298,7 @@ def validate_judgment(
     seal: bytes, snapshot: Snapshot, read_openings: Callable[[], tuple[bytes, Openings]]
 ) -> Record:
     """Double validation at the isolation boundary. A bad seal never calls the reader."""
-    _, original = resolve(seal, "ObservationSeal", snapshot)
+    original = validate_seal(seal, snapshot)
     raw, extra = read_openings()
     j = decode_artifact(raw, snapshot.context, "Judgment")
     require(j.payload["seal"] == original.digest, "INPUT_MISMATCH")
@@ -228,7 +306,11 @@ def validate_judgment(
     if not any(k == original.digest for k, _ in entries):
         entries = (*entries, (original.digest, seal))
     require(type(extra) is tuple and len(extra) <= 4096, "RESOURCE_LIMIT")
-    return validate_artifact(raw, replace(snapshot, objects=entries + extra), "Judgment")
+    full = replace(snapshot, view=None, objects=entries + extra)
+    g, verified = resolve(raw, "Judgment", full)
+    plan = g.body(original.payload["inventory"])["plan"]
+    require(projection(g, plan) == snapshot.view, "SCOPE_CHANGED")
+    return verified
 
 
 def resolve_scope(raw: bytes | None, snapshot: Snapshot) -> Record | Refused:
