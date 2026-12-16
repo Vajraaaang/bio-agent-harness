@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
 import math
 import os
@@ -38,7 +39,11 @@ from devharness.bio.critic import (
     evaluate_forking_paths_holds,
     validate_claim_scope,
 )
-from devharness.bio.design import check_answerability, extract_biological_units
+from devharness.bio.design import (
+    check_answerability,
+    check_embedded_bulk_design,
+    extract_biological_units,
+)
 from devharness.bio.forking_paths import (
     ArtifactNode,
     BranchSummary,
@@ -259,6 +264,97 @@ def read_tabular_file(path: Path) -> pd.DataFrame:
     if low.endswith(".csv"):
         return pd.read_csv(path)
     raise ValueError(f"Unsupported tabular file format: {path.name}")
+
+
+def _bulk_keys(values: Iterable[Any]) -> list[str]:
+    keys = [str(value) for value in values]
+    if (
+        not keys
+        or len(set(keys)) != len(keys)
+        or any(
+            k != k.strip() or k.casefold() in {"", "na", "nan", "none", "null", "<na>", "unknown"}
+            for k in keys
+        )
+    ):
+        raise ValueError("KEY_MISMATCH: bulk keys must be unique and known")
+    return keys
+
+
+def _bulk_positions(source: list[str], expected: list[str]) -> list[int]:
+    positions = {key: i for i, key in enumerate(source)}
+    if positions.keys() != set(expected):
+        raise ValueError("KEY_MISMATCH: bulk axes differ")
+    return [positions[key] for key in expected]
+
+
+def _bulk_frame(path: Path, *, metadata: bool = False) -> pd.DataFrame:
+    """Read key columns lexically and reject duplicate headers before pandas mangles them."""
+    if path.suffix.lower() in {".csv", ".tsv"}:
+        sep = "\t" if path.suffix.lower() == ".tsv" else ","
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            header = next(csv.reader(stream, delimiter=sep), [])
+        _bulk_keys(header)
+        key_columns = ["sample_id", "sample"] if metadata else [header[0]]
+        frame = pd.read_csv(path, sep=sep, dtype={key: str for key in key_columns})
+        if list(frame.columns) != header or not isinstance(frame.index, pd.RangeIndex):
+            raise ValueError("KEY_MISMATCH: inconsistent bulk header")
+    else:
+        frame = read_tabular_file(path)
+    _bulk_keys(frame.columns)
+    return frame
+
+
+def _bulk_metadata_keys(frame: pd.DataFrame) -> list[str]:
+    keys = [_bulk_keys(frame[col]) for col in ("sample_id", "sample") if col in frame]
+    if frame.index.name in ("sample_id", "sample"):
+        keys.append(_bulk_keys(frame.index))
+    if not keys or any(axis != keys[0] for axis in keys):
+        raise ValueError("KEY_MISMATCH: require unambiguous sample_id metadata")
+    return keys[0]
+
+
+def _bulk_matrix(frame: pd.DataFrame) -> tuple[list[str], list[str], np.ndarray]:
+    if frame.index.name in ("feature_id", "gene_id", "sample_id"):
+        row_keys = _bulk_keys(frame.index)
+        values = frame
+    else:
+        row_keys = _bulk_keys(frame.iloc[:, 0])
+        values = frame.iloc[:, 1:]
+    return row_keys, _bulk_keys(values.columns), np.asarray(values, dtype=float)
+
+
+def _bulk_expression(
+    path: Path, layer: str, metadata: pd.DataFrame, meta_keys: list[str], unit_column: str | None
+) -> tuple[list[str], list[str], np.ndarray]:
+    if path.name.lower().endswith((".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc")):
+        return _bulk_matrix(_bulk_frame(path))
+    store = ChunkedExpressionStore(path, layer=layer)
+    genes = _bulk_keys(store.var_names)
+    samples = _bulk_keys(store.obs_names)
+    for frame, names, axis in (
+        (store.obs_frame, ("sample_id", "sample"), samples),
+        (store.var_frame, ("feature_id", "gene_id"), genes),
+    ):
+        if any(_bulk_keys(frame[c]) != axis for c in names if c in frame):
+            raise ValueError("KEY_MISMATCH: conflicting embedded axis")
+    aligned = metadata.iloc[_bulk_positions(meta_keys, samples)]
+    check_embedded_bulk_design(store.obs_frame, aligned, unit_column)
+    return genes, samples, sp.vstack(list(store.iter_csr_blocks())).toarray().T
+
+
+def _align_bulk_lengths(
+    path: Path, samples: list[str], genes: list[str], alignment: dict[str, list[int]]
+) -> np.ndarray:
+    frame = _bulk_frame(path)
+    rows, cols, values = _bulk_matrix(frame)
+    row_name = frame.index.name if frame.index.name is not None else frame.columns[0]
+    if row_name in ("sample_id", "sample"):
+        rows, cols, values = cols, rows, values.T
+    alignment["length_features"] = _bulk_positions(rows, genes)
+    alignment["length_samples"] = _bulk_positions(cols, samples)
+    if not np.isfinite(values).all() or np.any(values <= 0):
+        raise ValueError("effective_lengths must be strictly positive and finite")
+    return values[np.ix_(alignment["length_features"], alignment["length_samples"])]
 
 
 def is_de_result_columns(columns: Iterable[Any]) -> bool:
@@ -1022,18 +1118,24 @@ class WorkspaceKernelService:
         }
 
     def handle_bulk_de(self, **kwargs: Any) -> dict[str, Any]:
-        expr_path, expr_aid, _ = self.resolve_input_artifact(str(kwargs["expression"]))
-        meta_path, meta_aid, _ = self.resolve_input_artifact(str(kwargs["metadata"]))
-        meta_df = read_tabular_file(meta_path)
+        sources: dict[str, str] = {}
+
+        def resolve(role: str) -> tuple[Path, str | None]:
+            path, aid, digest = self.resolve_input_artifact(str(kwargs[role]))
+            if aid is not None and self.resolve_artifact(aid) != (path, digest):
+                raise PermissionError("Bulk input binding mismatch")
+            sources[role] = digest
+            return path, aid
+
+        expr_path, expr_aid = resolve("expression")
+        meta_path, meta_aid = resolve("metadata")
+        meta_df = _bulk_frame(meta_path, metadata=True)
         self.record_sensitive_ids_from_df(meta_df, unit_column=kwargs.get("unit_column"))
+        meta_keys = _bulk_metadata_keys(meta_df)
         eff_path: Path | None = None
         eff_aid: str | None = None
         if kwargs.get("effective_lengths"):
-            eff_path, eff_aid, _ = self.resolve_input_artifact(str(kwargs["effective_lengths"]))
-        eff_lengths: np.ndarray | None = None
-        if eff_path is not None:
-            eff_df = read_tabular_file(eff_path)
-            eff_lengths = np.asarray(eff_df.select_dtypes(include=["number"]), dtype=float)
+            eff_path, eff_aid = resolve("effective_lengths")
         insp = inspect_expression_artifact(
             expr_path,
             layer=kwargs.get("layer"),
@@ -1049,47 +1151,60 @@ class WorkspaceKernelService:
             if not insp.count_1_verified:
                 raise PermissionError(f"COUNT-1 verification failed: {insp.reasons}")
             self._assert_count_1_ancestry([expr_aid], context="bulk_de")
-        if expr_path.name.lower().endswith((".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc")):
-            df = read_tabular_file(expr_path)
-            id_col = df.columns[0]
-            gene_ids = df[id_col].astype(str).tolist()
-            sample_ids = [str(c) for c in df.columns[1:]]
-            mat = np.asarray(df.iloc[:, 1:], dtype=float)
-            (
-                input_matrix_sha256,
-                input_matrix_values_sha256,
-                input_matrix_centered_sha256,
-                input_matrix_feature_sketch,
-                input_matrix_sample_sketch,
-            ) = _canonical_csr_blocks_matrix_fingerprints(
-                [sp.csr_matrix(mat.T)], sample_ids, gene_ids
-            )
-        else:
-            store = ChunkedExpressionStore(expr_path, layer=insp.selected_layer)
-            gene_ids = store.var_names
-            csr_blocks = list(store.iter_csr_blocks())
-            (
-                input_matrix_sha256,
-                input_matrix_values_sha256,
-                input_matrix_centered_sha256,
-                input_matrix_feature_sketch,
-                input_matrix_sample_sketch,
-            ) = _canonical_csr_blocks_matrix_fingerprints(
-                csr_blocks, store.obs_names, store.var_names
-            )
-            blocks = [b.toarray() for b in csr_blocks]
-            mat = np.vstack(blocks).T if blocks else np.zeros((len(gene_ids), len(meta_df)))
+        gene_ids, sample_ids, mat = _bulk_expression(
+            expr_path, insp.selected_layer, meta_df, meta_keys, kwargs.get("unit_column")
+        )
+        samples, genes = sorted(sample_ids), sorted(gene_ids)
+        alignment = {
+            "expression_samples": _bulk_positions(sample_ids, samples),
+            "expression_features": _bulk_positions(gene_ids, genes),
+            "metadata_samples": _bulk_positions(meta_keys, samples),
+        }
+        meta_df = meta_df.iloc[alignment["metadata_samples"]].copy()
+        meta_df.index = pd.Index(samples)
+        eff_lengths = _align_bulk_lengths(eff_path, samples, genes, alignment) if eff_path else None
+        if mat.shape != (len(genes), len(samples)):
+            raise ValueError("KEY_MISMATCH: expression shape differs from axes")
+        mat = mat[np.ix_(alignment["expression_features"], alignment["expression_samples"])]
+        gene_ids = genes
+        (
+            input_matrix_sha256,
+            input_matrix_values_sha256,
+            input_matrix_centered_sha256,
+            input_matrix_feature_sketch,
+            input_matrix_sample_sketch,
+        ) = _canonical_csr_blocks_matrix_fingerprints([sp.csr_matrix(mat.T)], samples, genes)
+        for role, path in (
+            ("expression", expr_path),
+            ("metadata", meta_path),
+            ("effective_lengths", eff_path),
+        ):
+            if (
+                path is not None
+                and (_dir_tree_sha256(path) if path.is_dir() else sha256_file(path))
+                != sources[role]
+            ):
+                raise PermissionError("Bulk input binding changed during read")
         ans = check_answerability(
             meta_df,
+            bulk_fit=True,
             formula=str(kwargs["formula"]),
             target_column=str(kwargs["target_term"]),
             batch_columns=list(kwargs.get("batch_columns") or ()),
             unit_column=kwargs.get("unit_column"),
         )
         if not ans["answerable"]:
-            raise ValueError(f"Design rejected by answerability gate: {ans['refusal_codes']}")
+            raise ValueError(
+                f"Design rejected by answerability gate: {ans['refusal_codes']}, "
+                f"diagnostics={ans['diagnostics']}"
+            )
         units_bulk, _ = extract_biological_units(meta_df, unit_column=kwargs.get("unit_column"))
         cohort_prov: dict[str, Any] = {
+            "clinical_release_allowed": False,
+            "bulk_alignment": alignment,
+            "bulk_sources_sha256": sources,
+            "bulk_design_sha256": ans["bulk_design_sha256"],
+            "bulk_design_diagnostics": ans["diagnostics"],
             "input_matrix_sha256": input_matrix_sha256,
             "input_matrix_values_sha256": input_matrix_values_sha256,
             "input_matrix_centered_sha256": input_matrix_centered_sha256,
@@ -1104,6 +1219,8 @@ class WorkspaceKernelService:
             meta_df,
             formula=str(kwargs["formula"]),
             target_term=str(kwargs["target_term"]),
+            unit_column=ans["biological_unit_column"],
+            audited_design_sha256=ans["bulk_design_sha256"],
             measurement_class=meas_class,  # type: ignore[arg-type]
             effective_lengths=eff_lengths,
             control_genes=(

@@ -17,8 +17,9 @@ from scipy.stats import t as t_dist
 from devharness.bio.design import (
     BIOLOGICAL_UNIT_COLUMNS,
     build_design_matrix,
+    bulk_design_digest,
     extract_biological_units,
-    extract_formula_columns,
+    parse_safe_formula,
     require_design_condition,
 )
 from devharness.bio.kernels.nb_irls import DenseDesign, FixedEffectDesign, fit_statsmodels_nb
@@ -334,8 +335,19 @@ def _assert_no_pseudoreplication(
     units, resolved_unit_col = extract_biological_units(metadata, unit_column=unit_column)
     if len(set(units)) >= len(metadata):
         return
-    used_cols = extract_formula_columns(rhs or "1", [str(c) for c in metadata.columns])
-    if resolved_unit_col not in used_cols:
+    _, terms = parse_safe_formula(rhs or "1", [str(c) for c in metadata.columns])
+    if (
+        not any(
+            len(term) == 1
+            and term[0].column == resolved_unit_col
+            and (
+                term[0].categorical
+                or not pd.api.types.is_numeric_dtype(metadata[resolved_unit_col])
+            )
+            for term in terms
+        )
+        or metadata[resolved_unit_col].astype(str).tolist() != units
+    ):
         raise ValueError(
             f"Pseudoreplication refused: repeated biological units in "
             f"'{resolved_unit_col}' require unit blocking in formula"
@@ -361,6 +373,22 @@ def _assert_no_pseudoreplication(
         )
 
 
+def _validate_lengths(
+    arr: np.ndarray, effective_lengths: np.ndarray | None, measurement_class: str
+) -> None:
+    if effective_lengths is not None:
+        if measurement_class == "continuous_normalized":
+            raise ValueError("Continuous model cannot consume effective_lengths")
+        if (
+            effective_lengths.shape != arr.shape
+            or not np.isfinite(effective_lengths).all()
+            or np.any(effective_lengths <= 0)
+        ):
+            raise ValueError(
+                "effective_lengths must match counts and be strictly positive and finite"
+            )
+
+
 def run_bulk_de(
     counts: np.ndarray,
     gene_ids: Sequence[str],
@@ -380,6 +408,7 @@ def run_bulk_de(
     use_pydeseq2: bool = False,
     count_1_verified: bool | None = None,
     unit_column: str | None = None,
+    audited_design_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Run audited bulk DE on counts, tximport expected counts, or continuous data."""
     arr = np.asarray(counts, dtype=float)
@@ -392,6 +421,11 @@ def run_bulk_de(
         metadata, rhs=rhs, target_term=target_term, unit_column=unit_column
     )
     design_df = build_design_matrix("~ " + rhs, metadata)
+    if audited_design_sha256 is not None:
+        units, column = extract_biological_units(metadata, unit_column=unit_column)
+        if bulk_design_digest(design_df, units, column, target_term) != audited_design_sha256:
+            raise ValueError("DESIGN_MISMATCH: consumed design differs from audit")
+    _validate_lengths(arr, effective_lengths, measurement_class)
     if target_term not in design_df.columns:
         matching = [
             c

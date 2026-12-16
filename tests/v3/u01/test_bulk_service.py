@@ -2,13 +2,17 @@
 
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from devharness.bio.design import build_design_matrix
+from devharness.bio.kernels import bulk_de, nb_irls
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.ledger import CustodyLedger
+from devharness.interfaces import workspace_ops
 from devharness.interfaces.workspace_ops import WorkspaceKernelService
 
 
@@ -90,6 +94,12 @@ def test_custom_repeats(service: WorkspaceKernelService) -> None:
     meta["batch"] = ["B1", "B2"] * 10
     with pytest.raises(ValueError, match="Pseudoreplication"):
         execute(service, y, meta, formula="~ arm + C(batch)")
+    # Four independent aggregate rows, with distinct synthetic sample keys.
+    aggregated = pd.DataFrame(
+        y.to_numpy().reshape(3, 4, 5).sum(axis=2), index=y.index, columns=["a1", "a2", "a3", "a4"]
+    )
+    unique = meta.iloc[::5].drop(columns="batch").assign(sample_id=aggregated.columns)
+    assert execute(service, aggregated, unique)["biological_unit_count"] == 4
 
 
 def test_batch(service: WorkspaceKernelService) -> None:
@@ -101,3 +111,221 @@ def test_batch(service: WorkspaceKernelService) -> None:
     )
     with pytest.raises(ValueError, match="DESIGN_MISMATCH"):
         execute(service, y, meta, batch_columns=["batch"])
+
+
+@pytest.mark.parametrize("axis", ["y_rows", "y_cols", "meta", "length_rows", "length_cols"])
+@pytest.mark.parametrize("fault", ["duplicate", "drop", "extra", "foreign", "blank"])
+def test_key_mismatch(
+    service: WorkspaceKernelService, axis: str, fault: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    y, meta, lengths = inputs()
+    table = y if axis.startswith("y") else lengths
+    keys = list(
+        meta["sample_id"]
+        if axis == "meta"
+        else table.index
+        if axis.endswith("rows")
+        else table.columns
+    )
+    keys[0] = {
+        "duplicate": keys[1],
+        "drop": keys[0],
+        "extra": keys[0],
+        "foreign": "other",
+        "blank": "",
+    }[fault]
+    if axis == "meta":
+        meta["sample_id"] = keys
+        source = meta
+    else:
+        source = table if axis.endswith("rows") else table.T
+        source.index = keys
+    if fault == "drop":
+        source = source.iloc[1:]
+    if fault == "extra":
+        extra = source.iloc[[0]].copy()
+        extra.index = ["other"]
+        if axis == "meta":
+            extra["sample_id"] = "other"
+        source = pd.concat([source, extra])
+    if axis.endswith("cols"):
+        source = source.T
+    monkeypatch.setattr(bulk_de, "fit_statsmodels_nb", forbid_fit)
+    with pytest.raises(ValueError, match="KEY_MISMATCH"):
+        execute(
+            service,
+            source if axis.startswith("y") else y,
+            source if axis == "meta" else meta,
+            source if axis.startswith("length") else lengths,
+        )
+    assert not list(service.outputs_dir.iterdir())
+
+
+def forbid_fit(*args: Any, **kwargs: Any) -> None:
+    pytest.fail("unexpected fit")
+
+
+@pytest.mark.parametrize("value", [0, -1, np.nan, np.inf])
+def test_invalid_lengths_on_filtered_gene(
+    service: WorkspaceKernelService, value: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    y, meta, lengths = inputs()
+    y.iloc[2] = 0
+    lengths.iloc[2, 1] = value
+    monkeypatch.setattr(bulk_de, "fit_statsmodels_nb", forbid_fit)
+    with pytest.raises(ValueError, match="effective_lengths"):
+        execute(service, y, meta, lengths)
+
+
+def test_consumption(service: WorkspaceKernelService, monkeypatch: pytest.MonkeyPatch) -> None:
+    y, meta, lengths = inputs()
+    meta["batch"] = [0, 0, 0, 1, 0, 1, 1, 1]
+    log_length = np.log(lengths.to_numpy())
+    log_length -= log_length.mean(axis=1, keepdims=True)
+    adjusted = np.log(y.to_numpy()) - log_length
+    ratios = np.median(adjusted - adjusted.mean(axis=1, keepdims=True), axis=0)
+    expected = log_length + ratios - ratios.mean()
+    with patch.object(bulk_de, "fit_statsmodels_nb", wraps=nb_irls.fit_statsmodels_nb) as fit:
+        result = execute(
+            service,
+            y.iloc[::-1, ::-1],
+            meta.iloc[::-1],
+            lengths.iloc[[2, 0, 1]],
+            formula='~ C(batch) + C(arm, Treatment(reference="C"))',
+            measurement_class="length_scaled_expected_counts",
+        )
+    design, counts, _, offset = fit.call_args_list[0].args
+    np.testing.assert_array_equal(counts, y.to_numpy())
+    np.testing.assert_array_equal(
+        design.matrix.T @ design.matrix, [[8, 4, 4], [4, 4, 3], [4, 3, 4]]
+    )
+    np.testing.assert_allclose(offset, expected, rtol=0, atol=1e-14)
+    diag = result["bulk_design_diagnostics"]
+    assert diag["residual_df"] == 5 and diag["rank"] == 3
+    assert diag["raw_condition_number"] == pytest.approx(3.63027662111309, abs=1e-10)
+    assert diag["standardized_condition_number"] == pytest.approx(np.sqrt(3), abs=1e-10)
+    assert result["clinical_release_allowed"] is False
+
+    # Substitute a different full-rank realization after the independent audit.
+
+    def substitute(formula: str, df: pd.DataFrame) -> pd.DataFrame:
+        matrix = build_design_matrix(formula, df)
+        matrix.iloc[:, 1] = 1 - matrix.iloc[:, 1]
+        return matrix
+
+    monkeypatch.setattr(bulk_de, "build_design_matrix", substitute)
+    monkeypatch.setattr(bulk_de, "fit_statsmodels_nb", forbid_fit)
+    with pytest.raises(ValueError, match="DESIGN_MISMATCH"):
+        execute(service, y, meta, lengths, formula="~ batch + arm")
+
+
+def test_repeats_and_minimum(service: WorkspaceKernelService) -> None:
+    y, meta, _ = inputs()
+    meta["mouse"] = ["u1", "u2", "u3", "u4"] * 2
+    with pytest.raises(ValueError, match="Pseudoreplication"):
+        execute(service, y, meta)
+    with patch.object(workspace_ops, "run_bulk_de", wraps=bulk_de.run_bulk_de) as kernel:
+        result = execute(service, y, meta, formula="~ mouse + arm")
+    assert kernel.call_args.kwargs["unit_column"] == "mouse"
+    assert result["biological_unit_count"] == 4
+    assert result["bulk_design_diagnostics"]["residual_df"] == 3
+    keep = meta["mouse"] != "u4"
+    with pytest.raises(ValueError, match="insufficient_total_biological_units.*residual_df': 2"):
+        execute(service, y.loc[:, keep.tolist()], meta.loc[keep], formula="~ mouse + arm")
+    meta["donor_id"] = meta["mouse"]
+    with pytest.raises(ValueError, match="UNIT_UNVERIFIED"):
+        execute(service, y, meta, unit_column="sample_id")
+    meta["custom"] = meta["sample_id"]
+    with pytest.raises(ValueError, match="UNIT_UNVERIFIED"):
+        execute(service, y, meta, unit_column="custom")
+    meta["mouse"] = [1, 2, 3, 4] * 2
+    with pytest.raises(ValueError, match="Pseudoreplication"):
+        execute(service, y, meta, formula="~ mouse + arm")
+    assert execute(service, y, meta, formula="~ C(mouse) + arm")["biological_unit_count"] == 4
+
+
+def test_aggregate_and_batch_controls(service: WorkspaceKernelService) -> None:
+    y, meta, _ = inputs(4)
+    with pytest.raises(ValueError, match="KEY_MISMATCH"):
+        execute(service, y, meta.drop(columns="sample_id"))
+    meta["batch"] = "constant"
+    assert execute(service, y, meta)["biological_unit_count"] == 4
+    meta["batch"] = meta["arm"]
+    with pytest.raises(ValueError, match="rank_deficient_or_confounded_design"):
+        execute(service, y, meta, formula="~ batch + arm")
+    with pytest.raises(ValueError, match="DESIGN_MISMATCH"):
+        execute(service, y, meta)
+    meta["batch"] = "unknown"
+    with pytest.raises(ValueError, match="DESIGN_MISMATCH"):
+        execute(service, y, meta)
+
+
+def test_scaling_policy(service: WorkspaceKernelService) -> None:
+    y, meta, _ = inputs()
+    meta["age"] = [62, 66, 70, 74] * 2
+    with pytest.raises(
+        ValueError, match="ill_conditioned_design.*1040.95.*standardized_condition_number"
+    ):
+        execute(service, y, meta, formula="~ arm + age")
+    meta["centered"] = meta["age"] - 68
+    diag = execute(service, y, meta, formula="~ arm + centered")["bulk_design_diagnostics"]
+    assert diag["standardized_condition_number"] == pytest.approx(1, abs=1e-10)
+    assert diag["condition_number_validated"]
+
+
+def test_registered_lengths_cannot_change(service: WorkspaceKernelService) -> None:
+    y, meta, lengths = inputs()
+    path = service.workspace / "lengths.csv"
+    lengths.to_csv(path, index_label="gene_id")
+    service.register_derived_artifact(
+        artifact_id="lens",
+        session_id="_workspace",
+        path=path,
+        fmt="csv",
+        source_lane="intake",
+        metadata={},
+    )
+    lengths.iloc[:, [0, 1]] = lengths.iloc[:, [1, 0]].to_numpy()
+    with pytest.raises(PermissionError, match="SHA-256 mismatch"):
+        execute(service, y, meta, lengths)
+
+
+def test_embedded_bindings(service: WorkspaceKernelService) -> None:
+    import anndata as ad
+
+    y, meta, _ = inputs()
+    expected = execute(service, y, meta)
+    meta.iloc[::-1].to_csv(service.workspace / "meta.csv", index=False)
+
+    def run(obs: pd.DataFrame) -> dict[str, Any]:
+        ad.AnnData(X=y.to_numpy().T, obs=obs, var=pd.DataFrame(index=y.index)).write_h5ad(
+            service.workspace / "matrix.h5ad"
+        )
+        return service.handle_bulk_de(
+            expression="matrix.h5ad",
+            metadata="meta.csv",
+            formula="~ arm",
+            target_term="arm",
+            unit_column="mouse",
+        )
+
+    obs = meta.set_index("sample_id")
+    pd.testing.assert_frame_equal(rows(service, expected), rows(service, run(obs)))
+    with pytest.raises(ValueError, match="KEY_MISMATCH"):
+        run(obs.assign(arm=obs.arm.tolist()[::-1]))
+    with pytest.raises(ValueError, match="DESIGN_MISMATCH"):
+        run(obs.assign(batch=["a", "b"] * 4))
+    with pytest.raises(ValueError, match="UNIT_UNVERIFIED"):
+        run(obs.assign(donor_id=["u1", "u2"] * 4))
+
+
+def test_continuous_and_transposed_lengths(service: WorkspaceKernelService) -> None:
+    y, meta, lengths = inputs()
+    expected = execute(service, y, meta, lengths)
+    lengths.T.iloc[::-1, ::-1].to_csv(service.workspace / "lengths.csv", index_label="sample_id")
+    result = execute(service, y, meta.iloc[::-1], effective_lengths="lengths.csv")
+    pd.testing.assert_frame_equal(rows(service, expected), rows(service, result))
+    model = execute(service, y, meta, measurement_class="continuous_normalized")
+    assert model["model"] == "gaussian_ols"
+    with pytest.raises(ValueError, match="cannot consume effective_lengths"):
+        execute(service, y, meta, lengths, measurement_class="continuous_normalized")
