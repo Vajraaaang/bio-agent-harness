@@ -5,31 +5,12 @@ from struct import unpack_from
 
 from devharness.custody.v3.codec import Fields, Record, canonical, require
 
+from .comparison import compare, differences, outward
 from .graph import Graph
-from .matrix import scheduled, unique
+from .matrix import observation_order, scheduled
 from .observations import commitment
+from .openings import check_study
 from .wire import row_root, sha
-
-
-def draws(g: Graph, truth: Fields, cell: Fields, scope: Fields) -> None:
-    seed = bytes.fromhex(g.value(scope["stream_policy"])["seed"])
-    b = g.value(cell["definition"])["pairs"]
-    for draw in truth["draws"]:
-        # Verify the single precommitted counter block. Never search for a favorable draw.
-        digest = sha(
-            b"devharness.qualification.draw/1\0" + seed + bytes.fromhex(draw["key"]) + bytes(8)
-        )
-        word = int.from_bytes(bytes.fromhex(digest)[:4], "little")
-        require(draw["counter"] == 0 and draw["words"] == [word], "INPUT_MISMATCH")
-        if draw["purpose"] == "assignment":
-            require(truth["mask"] == word % (1 << b), "INPUT_MISMATCH")
-        if draw["purpose"] == "sentinel" and cell["alternative"]:
-            choices = g.value(cell["sentinel_rule"])["features"]
-            n = len(choices)
-            require(
-                word < (1 << 32) // n * n and truth["sentinel"] == choices[word % n],
-                "INPUT_MISMATCH",
-            )
 
 
 def opening(g: Graph, row: Fields, truth: Fields, cell: Fields, execution: Fields) -> None:
@@ -59,7 +40,7 @@ def opening(g: Graph, row: Fields, truth: Fields, cell: Fields, execution: Field
     start = g.body(execution["start"])
     intent = g.body(g.body(start["debit"])["intent"])
     scope = g.body(g.body(intent["plan"])["scope"])
-    draws(g, truth, cell, scope)
+    mode = check_study(g, truth, cell, scope, row, intent["plan"])
     if execution["capture"]:
         facts = g.value(g.value(execution["capture"])["facts"])
         require(facts["mask"] == truth["mask"], "INPUT_MISMATCH")
@@ -81,10 +62,11 @@ def opening(g: Graph, row: Fields, truth: Fields, cell: Fields, execution: Field
         require(len(member["control"]) == len(features) == len(member["active"]))
         active = (truth["mask"] >> (i // 2)) & 1 == i % 2
         for j, value in enumerate(member["active"] if active else member["control"]):
-            require(
-                (member["control"][j], member["active"][j]) == schedule[i, features[j]],
-                "INPUT_MISMATCH",
-            )
+            if mode != "STUDY":
+                require(
+                    (member["control"][j], member["active"][j]) == schedule[i, features[j]],
+                    "INPUT_MISMATCH",
+                )
             nulls[j] &= member["control"][j] == member["active"][j]
             require(
                 unpack_from(
@@ -95,7 +77,10 @@ def opening(g: Graph, row: Fields, truth: Fields, cell: Fields, execution: Field
                 == value,
                 "INPUT_MISMATCH",
             )
-    require(nulls == truth["nulls"] and any(nulls), "INPUT_MISMATCH")
+    prescribed = [
+        all(schedule[i, f][0] == schedule[i, f][1] for i in range(len(names))) for f in features
+    ]
+    require(nulls == truth["nulls"] == prescribed and any(nulls), "INPUT_MISMATCH")
     if cell["alternative"]:
         require(
             truth["sentinel"] in g.value(cell["sentinel_rule"])["features"]
@@ -112,17 +97,30 @@ def trace(components: list[Fields], n: int, available: bool) -> None:
         if not available:
             require(
                 feature["reason"]
-                and all(feature[k] is None for k in ("p", "q", "holm", "statistic", "extreme")),
+                and all(
+                    feature[k] is None
+                    for k in ("p", "q", "holm", "statistic", "extreme", "minimum", "hypothesis")
+                ),
                 "INPUT_MISMATCH",
             )
         else:
             require(
                 feature["reason"] is None
-                and all(feature[k] is not None for k in ("p", "q", "holm", "statistic", "extreme")),
+                and all(
+                    feature[k] is not None
+                    for k in ("p", "q", "holm", "statistic", "extreme", "minimum", "hypothesis")
+                ),
                 "INPUT_MISMATCH",
             )
             require(n % Fraction(feature["statistic"]).denominator == 0, "INPUT_MISMATCH")
             p = Fraction(*feature["p"])
+            minimum = Fraction(*feature["minimum"])
+            require(
+                0 < minimum <= p
+                and minimum.numerator == 1
+                and feature["support"] % minimum.denominator == 0,
+                "INVALID_RESULT",
+            )
             require(
                 p == Fraction(feature["extreme"], feature["support"])
                 and 0 < p <= Fraction(*feature["q"]) <= 1
@@ -152,6 +150,7 @@ def check_row(g: Graph, c: Fields, cell: Fields, row: Fields, item: Fields) -> N
     rejects = [v["rejected"] for v in comparison["features"]]
     false = sum(x and y for x, y in zip(rejects, truth["nulls"], strict=True))
     detected = rejects[features.index(truth["sentinel"])] if cell["alternative"] else None
+    require(c["effect_error"] is None, "INAPPLICABLE")
     require(
         c["false_count"] == false
         and c["program_false"] == c["slot_false"] == bool(false)
@@ -170,12 +169,19 @@ def check_row(g: Graph, c: Fields, cell: Fields, row: Fields, item: Fields) -> N
             and not c["exclusions"]
             and not c["no_call"]
             and not c["numerical_failure"]
-            and rejects == [r["holm"] <= threshold for r in actual],
+            and comparison["missing_effect"] == "INAPPLICABLE"
+            and comparison["features"] == compare(actual, rebuilt, threshold),
             "INPUT_MISMATCH",
         )
     else:
         require(
             not any(rejects)
+            and comparison["missing_effect"] == "NO_ESTIMATE"
+            and all(
+                not v[k]
+                for v in comparison["features"]
+                for k in ("component", "diagnostic", "threshold", "family")
+            )
             and c["no_call"]
             and c["omissions"] == len(features)
             and c["effect_error"] is None
@@ -225,7 +231,11 @@ def reach_row(g: Graph, item: Fields, c: Fields, reach: Fields) -> None:
 
 def census(g: Graph, j: Fields, rows: list[Fields], p: Fields) -> None:
     n = p["n"]
-    expected = [totals(cell["id"], rows[i * n : i * n + n]) for i, cell in enumerate(p["cells"])]
+    by_id = {
+        cell["id"]: totals(cell["id"], rows[i * n : i * n + n])
+        for i, cell in enumerate(observation_order(p))
+    }
+    expected = [by_id[cell["id"]] for cell in p["cells"]]
     require(list(g.value(j["totals"])) == expected, "INPUT_MISMATCH")
     for role in ("reach", "failures", "discrepancies"):
         require(
@@ -242,17 +252,13 @@ def census(g: Graph, j: Fields, rows: list[Fields], p: Fields) -> None:
         )
         e = g.body(c["execution"])
         comparison = g.value(c["comparison"])
-        if not all(
-            all(v[k] for k in ("component", "diagnostic", "threshold", "family"))
-            for v in comparison["features"]
-        ):
-            require(g.value(j["discrepancies"])[i]["discrepancies"], "INPUT_MISMATCH")
-        if e["refusal"]:
-            require(
-                g.value(e["refusal"])["cause"] in g.value(j["failures"])[i]["reasons"]
-                and not reach["complete"],
-                "INPUT_MISMATCH",
-            )
+        defects = differences(comparison, g.value(c["reconstruction"]))
+        reasons = [g.value(e["refusal"])["cause"]] if e["refusal"] else []
+        require(
+            g.value(j["discrepancies"])[i]["discrepancies"] == defects
+            and g.value(j["failures"])[i]["reasons"] == reasons,
+            "ORACLE_MISMATCH",
+        )
 
 
 def judgment(g: Graph, record: Record) -> None:
@@ -273,10 +279,11 @@ def judgment(g: Graph, record: Record) -> None:
     indexed = g.indexed(j["checks"])
     expected = g.rows[seal["inventory"]]
     require(len(indexed) == len(expected), "INPUT_MISMATCH")
+    ordered = observation_order(p)
     for pos, (cell, i, c) in enumerate(indexed):
         row = expected[pos]
         require((cell, i) == (row["cell"], row["index"]), "INPUT_MISMATCH")
-        check_row(g, c, p["cells"][pos // p["n"]], row, g.rows[j["seal"]][pos])
+        check_row(g, c, ordered[pos // p["n"]], row, g.rows[j["seal"]][pos])
     rows = [c for _, _, c in indexed]
     census(g, j, rows, p)
     require(
@@ -311,75 +318,62 @@ def enclosure(g: Graph, ref: Fields) -> tuple[Fraction, Fraction]:
 
 
 def assurance(g: Graph, plan: Fields) -> None:
-    low = high = Fraction()
-    for ref in plan["misses"]:
-        a, b = enclosure(g, ref)
-        require(b <= 1, "INPUT_MISMATCH")
-        low += a
-        high += b
+    # At n=1, F(0) >= 4/5 for every supported gate, so the pass set is empty.
+    # General binomial proofs and search are outside this interface.
+    if plan["status"] == "UNRESOLVED":
         require(
-            max(low.denominator.bit_length(), high.denominator.bit_length()) <= 524288,
-            "RESOURCE_LIMIT",
-        )
-    a, b = enclosure(g, plan["total"])
-    require(a <= low <= high <= b <= len(plan["misses"]), "INPUT_MISMATCH")
-    if plan["status"] == "FEASIBLE":
-        require(b <= Fraction(1, 10), "INPUT_MISMATCH")
-    if plan["status"] == "INSUFFICIENT":
-        require(a > Fraction(1, 10), "INPUT_MISMATCH")
-
-
-def adjacent(g: Graph, exact: Fields, p: Fields) -> None:
-    delta = Fraction(1, (20 << p["attempt"]) * p["k"])
-    if exact["status"] == "UNRESOLVED":
-        require(
-            exact["cutoff"] is None and not exact["left"] and not exact["right"], "INPUT_MISMATCH"
+            all(enclosure(g, x) == (Fraction(), Fraction(1)) for x in plan["misses"])
+            and enclosure(g, plan["total"]) == (Fraction(), Fraction(len(plan["misses"]))),
+            "INPUT_MISMATCH",
         )
         return
+    require(plan["n"] == 1, "UNCERTIFIED_PLANNING")
+    k = len(plan["misses"])
     require(
-        bool(exact["left"]) == (exact["cutoff"] is not None) and exact["right"], "INPUT_MISMATCH"
+        plan["status"] == "INSUFFICIENT"
+        and all(enclosure(g, x) == (Fraction(1), Fraction(1)) for x in plan["misses"])
+        and enclosure(g, plan["total"]) == (Fraction(k), Fraction(k)),
+        "INPUT_MISMATCH",
     )
-    if exact["left"]:
-        require(enclosure(g, exact["left"])[1] <= delta, "INPUT_MISMATCH")
-    a, b = enclosure(g, exact["right"])
-    require(delta < a <= b <= 1, "INPUT_MISMATCH")
 
 
-def bound(g: Graph, gate: Fields, limit: Fields, total: Fields, p: Fields) -> None:
+def bound(g: Graph, gate: Fields, limit: Fields, total: Fields, p: Fields, plan: str) -> None:
     n = p["n"]
     metric: str = gate["metric"]
     value = total[{"power": "detected", "numerical_failure": "numerical"}.get(metric, metric)]
     exact = g.value(limit["exact_check"])
-    adjacent(g, exact, p)
-    bad = n - value if gate["side"] == "lower" else value
-    cutoff = limit["cutoff"]
+    lower = gate["side"] == "lower"
+    bad = n - value if lower else value
+    denom = (20 << p["attempt"]) * p["k"]
     require(
         gate["id"] == limit["gate"] == exact["gate"]
+        and exact["plan"] == plan
+        and exact["metric"] == metric
+        and exact["k"] == p["k"]
+        and exact["attempt"] == p["attempt"]
         and n == limit["denominator"] == exact["n"]
         and value == limit["numerator"]
-        and gate["target"] == exact["target"]
+        and exact["target"] == gate["target"]
         and exact["bad"] == bad
-        and exact["cutoff"] == cutoff
-        and (cutoff is None or cutoff < n)
-        and 0 <= limit["bound"] <= 1
-        and int.from_bytes(g.data(exact["delta_denominator"]), "little")
-        == (20 << p["attempt"]) * p["k"],
+        and int.from_bytes(g.data(exact["delta_denominator"]), "little") == denom,
         "INPUT_MISMATCH",
     )
-    lower = gate["side"] == "lower"
-    shown = Fraction(limit["bound"])
-    passed = exact["status"] == "PROVED" and cutoff is not None and bad <= cutoff
-    target = Fraction(*gate["target"])
     require(
-        limit["pass"] == passed and ((shown >= target if lower else shown <= target) == passed),
-        "INPUT_MISMATCH",
+        not limit["pass"] and exact["cutoff"] is limit["cutoff"] is None and not exact["left"],
+        "UNCERTIFIED_LIMIT",
     )
-    if exact["status"] == "UNRESOLVED" or bad == n:
-        require(shown == (0 if lower else 1), "INPUT_MISMATCH")
+    endpoint = Fraction(0 if lower else 1)
+    if exact["status"] == "PROVED":
+        require(n == 1 and exact["right"], "UNCERTIFIED_LIMIT")
+        target = Fraction(*gate["target"])
+        cdf = target if lower else 1 - target
+        lo, hi = enclosure(g, exact["right"])
+        require(Fraction(1, denom) < lo <= cdf <= hi <= 1, "UNCERTIFIED_LIMIT")
+        if not bad:
+            endpoint = Fraction(1 if lower else denom - 1, denom)
     else:
-        require(
-            shown <= Fraction(value, n) if lower else shown >= Fraction(value, n), "INPUT_MISMATCH"
-        )
+        require(exact["right"] is None, "UNCERTIFIED_LIMIT")
+    require(limit["bound"] == outward(endpoint, gate["side"]), "INPUT_MISMATCH")
 
 
 def assessment(g: Graph, a: Fields) -> None:
@@ -391,7 +385,7 @@ def assessment(g: Graph, a: Fields) -> None:
     plan = g.value(a["planning"])
     roster = g.value(a["roster"])
     require(
-        inv["plan"] == a["plan"]
+        inv["plan"] == a["plan"] == plan["plan"]
         and diag["judgment"] == a["judgment"]
         and roster["policy"] == g.body(p["scope"])["review_policy"]
         and len(a["limits"]) == len(plan["misses"]) == p["k"]
@@ -401,35 +395,18 @@ def assessment(g: Graph, a: Fields) -> None:
     assurance(g, plan)
     totals_by_id = {t["cell"]: t for t in g.value(j["totals"])}
     for gate, limit in zip(p["gates"], a["limits"], strict=True):
-        bound(g, gate, limit, totals_by_id[gate["challenge"]], p)
-    subjects = roster["subjects"]
-    unique([g.body(s["key"])["key"] for s in subjects])
-    require(
-        [s["actor"] for s in subjects] == g.value(roster["policy"])["assessors"], "ROLE_CONFLICT"
+        bound(g, gate, limit, totals_by_id[gate["challenge"]], p, a["plan"])
+    from .review import check_roster
+
+    check_roster(g, a, j, seal, roster)
+    discrepancies = g.value(j["discrepancies"])
+    missing = [
+        x["opportunity"] for x in discrepancies if "MISSING_DIAGNOSTIC" in x["discrepancies"]
+    ]
+    violations = sorted(
+        {v for row in discrepancies for v in row["discrepancies"]}
+        | {v for row in g.value(j["failures"]) for v in row["reasons"]}
     )
-    if a["decision"] == "CONFORMANT":
-        require(
-            all(x["pass"] for x in a["limits"])
-            and plan["status"] == "FEASIBLE"
-            and roster["status"] == "MODEL_ONLY"
-            and all(
-                s["admitted"] <= roster["instant"] < s["expires"]
-                and (not s["revoked"] or s["revoked"] > roster["instant"])
-                for s in subjects
-            )
-            and all(
-                g.value(x["reconstruction"])["disposition"] == "REBUILT"
-                for x in g.rows[a["judgment"]]
-            )
-            and not diag["missing"]
-            and not diag["violations"]
-            and not g.value(seal["accounting"])["unknown"]
-            and all(not x["discrepancies"] for x in g.value(j["discrepancies"]))
-            and all(not x["reasons"] for x in g.value(j["failures"]))
-            and all(
-                g.body(x["execution"])["outcome"] == "COMPLETED"
-                and not (x["omissions"] or x["exclusions"] or x["no_call"])
-                for x in g.rows[a["judgment"]]
-            ),
-            "UNQUALIFIED_METHODOLOGY",
-        )
+    require(diag["missing"] == missing and diag["violations"] == violations, "INPUT_MISMATCH")
+    hard = bool({"ORACLE_MISMATCH", "NUMERICAL_FAILURE"}.intersection(violations))
+    require(a["decision"] == ("FAIL" if hard else "HOLD"), "UNQUALIFIED_METHODOLOGY")

@@ -7,7 +7,7 @@ from typing import Literal
 
 from devharness.custody.v3.codec import Fields, Record, Refusal, canonical, require
 
-from . import adjudication, lifecycle, matrix, observations
+from . import adjudication, history, lifecycle, lineage, matrix, observations
 from .capture import capture
 from .graph import Graph, Snapshot
 from .wire import FIELDS, decode_artifact, descriptor, original, sha, shape
@@ -45,7 +45,12 @@ def hold(g: Graph, h: Fields) -> None:
         closure = g.body(h["closure"])
         plan = g.body(g.body(closure["reservation"])["plan"])
         require(h["scope"] == plan["scope"], "SCOPE_CHANGED")
-    require([g.value(e)["reason"] for e in h["evidence"]] == h["reasons"], "INPUT_MISMATCH")
+    notes = [g.value(e) for e in h["evidence"]]
+    require(
+        sorted({n["reason"] for n in notes}) == h["reasons"]
+        and all(n["count"] == len(notes) and n["ordinal"] == i for i, n in enumerate(notes, 1)),
+        "INPUT_MISMATCH",
+    )
 
 
 BY_BODY: dict[str, Callable[[Graph, Fields], None]] = {
@@ -72,7 +77,9 @@ def projection(g: Graph, key: str) -> bytes:
     plan = g.body(key)
     s = g.body(plan["scope"])
     public = {k: plan[k] for k in FIELDS["PublicPlan"] if k != "cells"}
-    public["cells"] = [{k: cell[k] for k in FIELDS["PublicCell"]} for cell in plan["cells"]]
+    public["cells"] = [
+        {k: cell[k] for k in FIELDS["PublicCell"]} for cell in matrix.observation_order(plan)
+    ]
     visible = {k: s[k] for k in FIELDS["PublicScope"] if k != "generator_version"}
     visible["generator_version"] = g.value(s["generator"])["version"]
     prefix = dict(g.policy, attempts=g.policy["attempts"][: plan["attempt"]])
@@ -101,6 +108,11 @@ def floors(g: Graph) -> None:
         require(ordinal in g.floors, "UNKNOWN_HISTORY")
         floor = g.floors[ordinal]
         require(floor["reservation"] == key, "UNKNOWN_HISTORY")
+        require(
+            (floor["debit"] is not None) == (floor["disposition"] == "CONFIRMED")
+            and (floor["evidence"] is not None) == (floor["disposition"] in ("NONE", "DENIED")),
+            "UNKNOWN_HISTORY",
+        )
         if not g.view:
             require(floor["freeze"] == sha(projection(g, r.payload["plan"])), "UNKNOWN_HISTORY")
         require(
@@ -131,7 +143,7 @@ def floors(g: Graph) -> None:
                         require(
                             body["intent"] == floor["intent"]
                             and body["debit"] == floor["debit"]
-                            and (body["intent"] is not None or not floor["inventory"])
+                            and charge["acceptance"] == floor["disposition"]
                             and g.value(body["charges"])["retained"] == floor["retained"],
                             "UNKNOWN_HISTORY",
                         )
@@ -181,6 +193,7 @@ def reconcile(g: Graph) -> None:
         elif r.name in BY_RECORD:
             BY_RECORD[r.name](g, r)
     floors(g)
+    lineage.influence(g)
     plans = [r.payload for r in g.records.values() if r.name == "Plan"]
     if g.view:
         require(
@@ -274,6 +287,9 @@ def validate_seal(seal: bytes, snapshot: Snapshot) -> Record:
     require(snapshot.view is not None, "UNKNOWN_HISTORY")
     g, record = resolve(seal, "ObservationSeal", snapshot)
     subjects, journal = journal_keys(g)
+    history.prefix(g, len(g.floors))
+    span = g.floors[len(g.floors)]["span"]
+    require(journal == set(range(span["first"], span["last"] + 1)), "JOURNAL_GAP")
     require(
         g.used == g.raw.keys() and g.journal.keys() == journal and g.subjects.keys() == subjects,
         "FORBIDDEN",
@@ -335,7 +351,7 @@ def restore(snapshot: Snapshot, opened: OpenedJudgment) -> tuple[Snapshot, dict[
             and type(cut.closure) is str
             and type(cut.journal) is tuple
             and type(cut.subjects) is tuple
-            and 0 < len(cut.subjects) * 2 == len(cut.journal),
+            and 0 < len(cut.subjects) <= len(cut.journal) <= 2 * len(cut.subjects),
             "UNKNOWN_HISTORY",
         )
         require(len(journal) + len(cut.journal) + len(snapshot.journal) <= 4096, "RESOURCE_LIMIT")
@@ -358,25 +374,34 @@ def restore(snapshot: Snapshot, opened: OpenedJudgment) -> tuple[Snapshot, dict[
 
 
 def check_history(g: Graph, supplied: dict[int, list[int]] | None) -> None:
-    expected: dict[int, list[int]] = {}
+    expected: dict[int, list[tuple[int, int]]] = {}
     for record in g.records.values():
+        if record.name == "Closure" and record.payload["debit"]:
+            for pair in history.orphan_entries(g, record.payload):
+                ordinal = g.body(record.payload["debit"])["ordinal"]
+                expected.setdefault(ordinal, []).append(pair)
         if record.name != "Execution" or not record.payload["capture"]:
             continue
         e = record.payload
         ordinal = g.body(g.body(e["start"])["debit"])["ordinal"]
         rev = g.value(e["capture"])["journal"]["revision"]
-        expected.setdefault(ordinal, []).append(rev)
+        expected.setdefault(ordinal, []).append((rev, rev + 1))
     current = len(g.floors)
     if supplied is not None:
         require(set(supplied) == set(expected) - {current}, "UNKNOWN_HISTORY")
     revisions: list[int] = []
     starts = []
-    for ordinal in sorted(expected):
+    for ordinal in range(1, current + 1):
         begin = len(revisions)
-        for rev in sorted(expected[ordinal]):
+        if g.floors[ordinal]["reservation"] not in g.records:
+            continue
+        history.prefix(g, ordinal)
+        for rev, end in sorted(expected.get(ordinal, [])):
             starts.append(rev)
-            revisions.extend([rev, rev + 1])
-        if ordinal != current and supplied is not None:
+            revisions.extend(range(rev, end + 1))
+        span = g.floors[ordinal]["span"]
+        require(revisions[begin:] == list(range(span["first"], span["last"] + 1)), "JOURNAL_GAP")
+        if ordinal in expected and ordinal != current and supplied is not None:
             require(supplied[ordinal] == [begin, len(revisions)], "UNKNOWN_HISTORY")
     require(
         revisions == sorted(revisions) == list(g.journal) and starts == list(g.subjects),
@@ -421,3 +446,41 @@ def resolve_scope(raw: bytes | None, snapshot: Snapshot) -> Record | Refused:
         if str(exc) != "REFERENCE_MISSING":
             raise
         return Refused(("REFERENCE_MISSING",), (expected,))
+
+
+@dataclass(frozen=True, slots=True)
+class DevelopmentDisposition:
+    assessment: str
+    decision: Literal["FAIL", "HOLD"]
+    reasons: tuple[str, ...]
+    enabled: Literal[False] = field(default=False, init=False)
+    authority: Literal["NONE"] = field(default="NONE", init=False)
+    estimator_qualification: Literal["NOT_EVALUATED"] = field(default="NOT_EVALUATED", init=False)
+    clinical_release_allowed: Literal[False] = field(default=False, init=False)
+
+
+def assessment_disposition(
+    raw: bytes, snapshot: Snapshot, *, as_of: str | None = None
+) -> DevelopmentDisposition:
+    """Return a disabled status, distinguishing observed defects from absent certification."""
+    g, record = resolve(raw, "Assessment", snapshot)
+    a = record.payload
+    reasons = set(g.value(a["diagnostic_evidence"])["violations"])
+    planning = g.value(a["planning"])
+    if planning["status"] == "UNRESOLVED":
+        reasons.add("UNCERTIFIED_PLANNING")
+    else:
+        reasons.add("INSUFFICIENT_PRECISION")
+    if any(g.value(x["exact_check"])["status"] == "UNRESOLVED" for x in a["limits"]):
+        reasons.add("UNCERTIFIED_LIMIT")
+    roster = g.value(a["roster"])
+    if as_of is not None:
+        shape("T", as_of)
+        require(as_of >= roster["instant"], "UNKNOWN_HISTORY")
+        for subject in roster["subjects"]:
+            if subject["expires"] <= as_of:
+                reasons.add("EXPIRED")
+            if subject["revoked"] and subject["revoked"] <= as_of:
+                reasons.add("REVOKED")
+    reasons.add("AUTHORITY_UNAVAILABLE")
+    return DevelopmentDisposition(record.digest, a["decision"], tuple(sorted(reasons)))
