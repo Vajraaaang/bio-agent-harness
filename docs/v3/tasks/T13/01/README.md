@@ -1,3 +1,7 @@
+> **Revision 1 withdrawn.** Use the [current C03 handoff](C03.md), [revision 2 machine table](v2/formats.json) and [revision 2 evidence](v2/EVIDENCE.md).
+>
+> Read the historical material below only under the exact original revision `f1a59fb29ceb8ed5f1f751e803631c0baaeca179`. Its prior acceptance cannot establish current conformance, trust, spending or authorization.
+
 # T13-01 · Development records and controls
 
 [Approved contract](../../../wave7/CONTRACTS.md) · [Protocol](PROTOCOL.md) · [Machine table](formats.json) · [Detached paths](detached-eight.json) · [Evidence](EVIDENCE.md)
