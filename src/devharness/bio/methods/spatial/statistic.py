@@ -1,6 +1,7 @@
 """Component-wise descriptive Moran statistic and relabeling reference, without tests."""
 
 from math import fsum, isfinite
+from sys import float_info
 
 from devharness.bio.measurement_v3.model import Keys
 from devharness.custody.v3.codec import require
@@ -45,7 +46,8 @@ def _moran(n: int, edges: tuple[Edge, ...], values: dict[str, float], low: float
         mean = fsum(v - low for v in values.values()) / n
         z = {key: (v - low) - mean for key, v in values.items()}
         energy = fsum(v * v for v in z.values())
-        if energy == 0 or not isfinite(energy):
+        # Subnormal sums of squares can lose the precision needed for the ratio.
+        if energy < float_info.min or not isfinite(energy):
             return None
         product = fsum(z[i] * z[j] for i, j in edges)
     except OverflowError:

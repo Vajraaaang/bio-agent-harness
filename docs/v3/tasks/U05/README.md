@@ -135,3 +135,11 @@ and (0,1e308,1e308). All four now return `unavailable` with reason
 calculation and relative-error threshold. Direct checks at (0,1,0) and
 (0,3,0) each gave −1 before and after. The focused command above now
 includes five additional cases. No new expression scale is admitted.
+
+A second review found that a positive subnormal sum of squares can still
+give a misleading finite result. For peaks 3e−162, 4e−162 and 6e−162
+the first arithmetic fix yielded 0, −3 and −1.2. The helper now withholds
+the ratio when energy falls below the smallest normal binary64 value.
+The statistical rules remain unchanged. These three
+cases return `unresolved` and a fourth control at 1e−153 retains −1 within
+1e−10. The final focused set contains 45 cases.
