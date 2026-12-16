@@ -410,26 +410,17 @@ def corroborate_external_cohort(
     null_mde_log2fc: float = 0.50,
 ) -> dict[str, Any]:
     """Evaluate L3 external replication on the intersected tested universe (positive or null)."""
-    prim: dict[str, Mapping[str, Any]] = {}
-    for row in primary_rows:
-        fid = str(row["feature_id"])
-        if fid in prim:
+    for cohort in (primary_rows, external_rows):
+        if any(row.get("status", "estimated") != "estimated" for row in cohort):
             return {
                 "corroborated": False,
-                "reason": "duplicate_feature_id",
+                "reason": "unavailable_estimates",
                 "shared_universe_size": 0,
             }
-        prim[fid] = row
-    ext: dict[str, Mapping[str, Any]] = {}
-    for row in external_rows:
-        fid = str(row["feature_id"])
-        if fid in ext:
-            return {
-                "corroborated": False,
-                "reason": "duplicate_feature_id",
-                "shared_universe_size": 0,
-            }
-        ext[fid] = row
+    prim = {str(row["feature_id"]): row for row in primary_rows}
+    ext = {str(row["feature_id"]): row for row in external_rows}
+    if len(prim) != len(primary_rows) or len(ext) != len(external_rows):
+        return {"corroborated": False, "reason": "duplicate_feature_id", "shared_universe_size": 0}
     shared_ids = sorted(prim.keys() & ext.keys())
     if len(shared_ids) < min_overlap_features:
         return {

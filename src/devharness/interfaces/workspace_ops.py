@@ -73,6 +73,7 @@ from devharness.bio.kernels.scrna_pseudobulk import (
 )
 from devharness.bio.kernels.spatial import build_tissue_graph, run_sparse_spatial_svg
 from devharness.bio.measurement import inspect_expression_artifact
+from devharness.bio.multiplicity import validate_dataframe_integrity
 from devharness.bio.probes import (
     run_ambient_probe,
     run_composition_probe,
@@ -2852,6 +2853,13 @@ class WorkspaceKernelService:
             sha256_file(ext_path) == sha256_file(prim_path)
         ):
             return True
+        return False
+
+    @classmethod
+    def _requires_similarity_review(
+        cls, primary_rows: list[dict[str, Any]], ext_rows: list[dict[str, Any]]
+    ) -> bool:
+        """Concordance is a reason for independent review, never proof of copying."""
         if (
             primary_rows
             and ext_rows
@@ -2947,14 +2955,15 @@ class WorkspaceKernelService:
             or not ext_prov.centered_sha256
         ):
             return False, "L3_external_cohort_requires_input_matrix_digest"
+        if prim_prov.matrix_sha256 == ext_prov.matrix_sha256:
+            return False, "L3_external_cohort_must_use_independent_expression_input"
         if (
-            prim_prov.matrix_sha256 == ext_prov.matrix_sha256
-            or prim_prov.values_sha256 == ext_prov.values_sha256
+            prim_prov.values_sha256 == ext_prov.values_sha256
             or prim_prov.centered_sha256 == ext_prov.centered_sha256
             or cls._sketches_overlap(prim_prov.feature_sketch, ext_prov.feature_sketch)
             or cls._sketches_overlap(prim_prov.sample_sketch, ext_prov.sample_sketch)
         ):
-            return False, "L3_external_cohort_must_use_independent_expression_input"
+            return False, "L3_similarity_requires_independent_review"
         if not prim_prov.metadata_sha256 or not ext_prov.metadata_sha256:
             return False, "L3_external_cohort_requires_input_metadata_digest"
         if prim_prov.metadata_sha256 == ext_prov.metadata_sha256:
@@ -3126,22 +3135,132 @@ class WorkspaceKernelService:
                 return ok_cand, err_cand, rec_tsha, (str(er["run_id"]) if ok_cand else None)
         return False, "L3_external_cohort_requires_independent_completed_run", None, None
 
+    @staticmethod
+    def _critic_expression_store(path: Path, params: dict[str, Any]) -> ChunkedExpressionStore:
+        inspection = inspect_expression_artifact(path, layer=params.get("layer"))
+        return ChunkedExpressionStore(path, layer=inspection.selected_layer)
+
+    def _critic_de_family(
+        self, session_id: str, plan: dict[str, Any], receipt: dict[str, Any]
+    ) -> tuple[tuple[str, ...], frozenset[str]]:
+        """Replay only the source axis and pre-fit zero filter, never the fit."""
+        params = plan["parameters"]
+        path, _, digest = self.resolve_input_artifact(params["expression"], session_id=session_id)
+        if plan["kernel_id"] == "bulk_de":
+            metadata = self._load_artifact_metadata(
+                session_id=session_id, artifact_id=receipt["table_id"]
+            )
+            sources = metadata["bulk_sources_sha256"]
+            if (
+                sources["expression"] != digest
+                or metadata["input_matrix_sha256"] != receipt["input_matrix_sha256"]
+                or metadata["model"] != receipt["model"]
+            ):
+                raise ValueError("Changed DE expression")
+            if path.suffix.lower() in {".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc"}:
+                genes, _, values = _bulk_matrix(_bulk_frame(path))
+                expressed = np.any(values != 0, axis=1)
+            else:
+                store = self._critic_expression_store(path, params)
+                genes = list(store.var_names)
+                expressed = np.zeros(len(genes), dtype=bool)
+                for block in store.iter_csr_blocks():
+                    expressed |= np.asarray(block.sum(axis=0)).ravel() > 0
+            if receipt["model"] == "gaussian_ols":
+                expressed[:] = True
+            elif receipt["model"] != "negative_binomial_irls_lrt":
+                raise ValueError("Unknown bulk family")
+            keys = tuple(sorted(genes))
+        else:
+            store = self._critic_expression_store(path, params)
+            genes = list(store.var_names)
+            fingerprint = _canonical_csr_blocks_matrix_fingerprints(
+                store.iter_csr_blocks(), store.obs_names, genes
+            )[0]
+            if (
+                fingerprint != receipt["input_matrix_sha256"]
+                or _canonical_metadata_sha256(store.obs_frame) != receipt["input_metadata_sha256"]
+            ):
+                raise ValueError("Changed pseudobulk source")
+            cond = params["condition_column"]
+            counts, meta = aggregate_donor_pseudobulk(
+                store,
+                condition_column=cond,
+                unit_column=params.get("unit_column"),
+                cell_type_column=params.get("cell_type_column"),
+                target_cell_type=params.get("target_cell_type"),
+                covariates=tuple(params.get("covariates") or ()),
+                min_cells_per_donor=int(params.get("min_cells_per_donor", 5)),
+            )
+            keep = meta[cond].isin([params["numerator"], params["denominator"]]).to_numpy()
+            expressed = np.any(counts[:, keep] != 0, axis=1)
+            keys = tuple(genes)
+        if (_dir_tree_sha256(path) if path.is_dir() else sha256_file(path)) != digest:
+            raise ValueError("Changed DE input during review")
+        return keys, frozenset(k for k, ok in zip(genes, expressed, strict=True) if not ok)
+
+    def _verify_critic_family(
+        self, df: pd.DataFrame, *, session_id: str, run_id: str, census: dict[str, Any]
+    ) -> None:
+        with self.ledger.transaction() as conn:
+            record = conn.execute(
+                "SELECT p.kernel_id,p.plan_json,p.plan_sha256,r.receipt_json,r.receipt_sha256 "
+                "FROM runs r JOIN plans p ON p.plan_id=r.plan_id AND p.session_id=r.session_id "
+                "WHERE r.session_id=? AND r.run_id=? AND p.plan_sha256=r.plan_sha256",
+                (session_id, run_id),
+            ).fetchone()
+        if record is None:
+            raise ValueError("Missing critic run")
+        kernel = record["kernel_id"]
+        if kernel not in ("bulk_de", "scrna_pseudobulk_dreamlet"):
+            return
+        plan = self._safe_dict_json(record["plan_json"])
+        receipt = self._safe_dict_json(record["receipt_json"])
+        if (
+            sha256_json(plan) != record["plan_sha256"]
+            or sha256_json(receipt) != record["receipt_sha256"]
+            or plan.get("kernel_id") != kernel
+            or receipt.get("kernel_id") != kernel
+        ):
+            raise ValueError("Inconsistent DE bindings")
+        keys, excluded = self._critic_de_family(session_id, plan, receipt)
+        census.update(method="BH", expected=len(keys), family_size=len(keys) - len(excluded))
+        validate_dataframe_integrity(df, method="BH", expected_features=keys, prefiltered=excluded)
+        census["adjustment_verified"] = True
+
     def _load_critic_table_rows(
-        self, path: Path, *, claim_type: ClaimType
+        self,
+        path: Path,
+        *,
+        claim_type: ClaimType,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        census: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         df = read_tabular_file(path)
-        if "status" in df.columns:
-            df = df.loc[df["status"].astype(str) == "estimated"]
-        if claim_type == "null_finding":
-            rows = df.to_dict(orient="records")
-            return rows, bool(rows) and self._has_non_finite_stats(rows, require_se=True)
-        if "effect" in df.columns and "q_value" in df.columns:
-            raw_recs = df.to_dict(orient="records")
-            if "status" in df.columns and self._has_non_finite_stats(raw_recs):
-                return raw_recs, True
-            rows = df.dropna(subset=["effect", "q_value"]).to_dict(orient="records")
-            return rows, self._has_non_finite_stats(rows)
-        return df.to_dict(orient="records"), False
+        rows = df.astype(object).where(df.notna(), None).to_dict(orient="records")
+        counts = census if census is not None else {}
+        estimated = [r for r in rows if r.get("status", "estimated") == "estimated"]
+        failed = sum(r.get("status") == "failed" for r in rows)
+        filtered = sum(r.get("status") == "filtered" for r in rows)
+        unknown = len(rows) - len(estimated) - failed - filtered
+        counts.update(
+            rows=len(rows),
+            estimated=len(estimated),
+            failed=failed,
+            filtered=filtered,
+            unknown=unknown,
+            adjustment_verified=False,
+        )
+        try:
+            if session_id is not None and run_id is not None:
+                self._verify_critic_family(df, session_id=session_id, run_id=run_id, census=counts)
+            validate_dataframe_integrity(df)
+        except (ValueError, KeyError, TypeError, OSError):
+            counts["integrity_hold"] = True
+            return rows, True
+        invalid = self._has_non_finite_stats(estimated, require_se=claim_type == "null_finding")
+        return rows, bool(unknown or failed or invalid or not estimated)
 
     def _evaluate_l3_corroboration(
         self,
@@ -3157,6 +3276,7 @@ class WorkspaceKernelService:
         primary_nonfinite: bool,
         fp_input: ForkingPathsInput,
         holds: list[str],
+        census: dict[str, Any],
     ) -> tuple[dict[str, Any] | None, ForkingPathsAudit | None]:
         if not external_table_id or not primary_rows or prim_path is None or eff_tid is None:
             holds.append("L3_requires_external_cohort_table")
@@ -3184,7 +3304,15 @@ class WorkspaceKernelService:
         ext_path = self.resolve_table(external_table_id, session_id=session_id)
         if not ext_rec_sha or sha256_file(ext_path) != ext_rec_sha:
             raise PermissionError("External table digest disagrees with run receipt table_sha256")
-        ext_rows, ext_nonfinite = self._load_critic_table_rows(ext_path, claim_type=claim_type)
+        census["external"] = {}
+        ext_all, ext_nonfinite = self._load_critic_table_rows(
+            ext_path,
+            claim_type=claim_type,
+            session_id=session_id,
+            run_id=ext_run_id,
+            census=census["external"],
+        )
+        ext_rows = [r for r in ext_all if r.get("status", "estimated") == "estimated"]
         if primary_nonfinite or ext_nonfinite:
             holds.append("L3_corroboration_failed:non_finite_or_invalid_stats")
             return None, external_fp_audit
@@ -3197,6 +3325,9 @@ class WorkspaceKernelService:
             ext_rows=ext_rows,
         ):
             holds.append("L3_external_cohort_must_be_distinct_from_primary")
+            return None, external_fp_audit
+        if self._requires_similarity_review(primary_rows, ext_rows):
+            holds.append("L3_similarity_requires_independent_review")
             return None, external_fp_audit
         corrob = corroborate_external_cohort(
             primary_rows=primary_rows,
@@ -3246,13 +3377,22 @@ class WorkspaceKernelService:
             holds.append("confirmatory_plan_required_for_L2_L3")
         primary_rows: list[dict[str, Any]] = []
         primary_nonfinite = False
+        census: dict[str, Any] = {}
         if prim_path is not None:
-            primary_rows, primary_nonfinite = self._load_critic_table_rows(
-                prim_path, claim_type=claim_type
+            census["primary"] = {}
+            primary_all, primary_nonfinite = self._load_critic_table_rows(
+                prim_path,
+                claim_type=claim_type,
+                session_id=session_id,
+                run_id=run_id,
+                census=census["primary"],
             )
+            primary_rows = [r for r in primary_all if r.get("status", "estimated") == "estimated"]
         if requested_tier in ("L2", "L3") and (prim_path is None or not primary_rows):
             holds.append("L2_L3_requires_non_empty_estimated_primary_table")
-        if primary_nonfinite and requested_tier in ("L2", "L3"):
+        if primary_nonfinite and (
+            requested_tier in ("L2", "L3") or census["primary"].get("integrity_hold")
+        ):
             holds.append("primary_table_contains_non_finite_or_invalid_stats")
 
         probes, probe_holds = self._collect_critic_probes(
@@ -3284,6 +3424,7 @@ class WorkspaceKernelService:
                 primary_nonfinite=primary_nonfinite,
                 fp_input=fp_input,
                 holds=holds,
+                census=census,
             )
 
         verdict = "VETO" if holds else "PASS"
@@ -3296,6 +3437,7 @@ class WorkspaceKernelService:
             "holds": sorted(set(holds)),
             "probes": probes,
             "corroboration": corrob,
+            "table_census": census,
             "forking_paths_audit": primary_fp_audit.to_report_dict(),
             "clinical_release_allowed": False,
         }
