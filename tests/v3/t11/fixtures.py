@@ -137,12 +137,19 @@ def observations(paired: bool, missing: bool, alias: bool) -> tuple[Observation,
 
 
 def aggregate(
-    host: Host, rows: tuple[Observation, ...], truth: Values, cells: bool, shuffle: bool
+    host: Host,
+    rows: tuple[Observation, ...],
+    truth: Values,
+    cells: bool,
+    shuffle: bool,
+    *,
+    features: Keys = FEATURES,
+    balanced: bool = False,
 ) -> tuple[Node, Node]:
     members = []
     values = []
     for i, (row, counts) in enumerate(zip(rows, truth, strict=True)):
-        n = 2 + i % 2 if cells else 2
+        n = 2 + i % 2 if cells and not balanced else 2
         for j in range(n):
             key = f"lib{row.key}:{j}"
             members.append(
@@ -155,8 +162,8 @@ def aggregate(
                 )
             )
             values.append(tuple(v // n + int(j < v % n) for v in counts))
-    parent = keyed(host, "root", tuple(members), FEATURES, tuple(values), shuffle)
-    target = keyed(host, "total", rows, FEATURES, truth, not shuffle)
+    parent = keyed(host, "root", tuple(members), features, tuple(values), shuffle)
+    target = keyed(host, "total", rows, features, truth, not shuffle)
     groups = tuple(
         group(k, *(("root", m.key) for m in members if m.specimen == k))
         for k in target.matrix.observations
