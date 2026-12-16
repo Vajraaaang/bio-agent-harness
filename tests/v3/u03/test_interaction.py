@@ -7,7 +7,9 @@ import pandas as pd
 import pytest
 from evals.cohorts import build_calibrated_bulk_cohort, write_calibrated_scrna_cohort_h5ad
 
-from devharness.custody.epistemic import propose_aim
+from devharness.bio.kernels.bulk_de import run_bulk_de
+from devharness.bio.kernels.registry import BulkDEParams
+from devharness.custody.epistemic import propose_aim, transition_aim
 from devharness.custody.policy import init_workspace_policy
 from devharness.interfaces import workspace_ops
 from devharness.interfaces.mcp_server import DevHarnessMcpController
@@ -51,7 +53,7 @@ def test_registered_family(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, muta
             cell_type_column="cell_type",
             target_cell_type="T_cell",
         )
-    actual = workspace_ops.run_bulk_de
+    actual = run_bulk_de
 
     def candidate(*args: Any, **kwargs: Any) -> dict[str, Any]:
         result = actual(*args, **kwargs)
@@ -124,6 +126,8 @@ def test_registered_family(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, muta
             assert census["null_supported"] is False
         assert report["verdict"] == ("PASS" if mutation in {"none", "pb"} else "VETO")
         assert report["clinical_release_allowed"] is False
+        if mutation == "none":
+            exercise_seal(ctl, res.run_id, report["review_id"])
         assert ctl.ledger.verify_chain()[0]
     finally:
         ctl.close()
@@ -168,7 +172,7 @@ def test_independent_scopes_and_source_freeze(tmp_path: Path) -> None:
                 claim_type="differential_expression",
                 definition={},
             )
-            params = dict(
+            params: dict[str, Any] = dict(
                 expression=y,
                 metadata=x,
                 formula=f"~ {target} + batch",
@@ -176,6 +180,15 @@ def test_independent_scopes_and_source_freeze(tmp_path: Path) -> None:
                 batch_columns=["batch"],
                 fdr=fdr,
             )
+            if name == "default":
+                params.update(
+                    BulkDEParams(formula=params["formula"], target_term=target).model_dump()
+                )
+            if name in {"explicit", "reverse"}:
+                params.update(
+                    numerator="stim" if name == "explicit" else "ctrl",
+                    denominator="ctrl" if name == "explicit" else "stim",
+                )
             res = ctl.executor.execute_tier1(
                 ExecutionRequest(
                     session_id="s",
@@ -195,12 +208,15 @@ def test_independent_scopes_and_source_freeze(tmp_path: Path) -> None:
                 claim_type="differential_expression",
                 requested_tier="L1",
             )
-            assert report["verdict"] == "PASS"
+            assert report["verdict"] == ("VETO" if name == "reverse" else "PASS")
             return dict(report["table_census"]["primary"])
 
         a, b = review("a"), review("bb")
         assert a["sources_sha256"] != b["sources_sha256"]
         assert a["comparison_sha256"] == b["comparison_sha256"]
+        for mode in ("default", "explicit"):
+            assert review(mode)["comparison_sha256"] == a["comparison_sha256"]
+        assert review("reverse")["integrity_hold"]
         for bad in (
             review("other", target="sex"),
             review("level", levels=("alt", "stim")),
@@ -234,3 +250,85 @@ def test_independent_scopes_and_source_freeze(tmp_path: Path) -> None:
         assert ctl.ledger.verify_chain()[0]
     finally:
         ctl.close()
+
+
+def exercise_seal(ctl: DevHarnessMcpController, run_id: str, review_id: str) -> None:
+    ctl.ops.transition_aim_with_approvals(session_id="s", aim_id="a", target_state="E1")
+    ctl.ops.transition_aim_with_approvals(session_id="s", aim_id="a", target_state="E2")
+    ctl.ops.transition_aim_with_approvals(
+        session_id="s", aim_id="a", target_state="E3", run_id=run_id
+    )
+    with ctl.ledger.transaction() as conn:
+        assert (
+            conn.execute(
+                "SELECT stale FROM critic_reviews WHERE review_id=?", (review_id,)
+            ).fetchone()[0]
+            == 0
+        )
+
+    ctl.ops.run_critic_review(
+        session_id="s",
+        aim_id="a",
+        run_id=run_id,
+        claim_type="differential_expression",
+        requested_tier="L3",
+    )
+
+    def seal() -> dict[str, Any]:
+        return ctl.ops.transition_aim_with_approvals(
+            session_id="s",
+            aim_id="a",
+            target_state="E6",
+            run_id=run_id,
+            review_id=review_id,
+            requested_tier="L1",
+        )
+
+    with ctl.ledger.transaction() as conn:
+        assert (
+            conn.execute(
+                "SELECT stale FROM critic_reviews WHERE review_id=?", (review_id,)
+            ).fetchone()[0]
+            == 0
+        )
+    (table,) = ctl.outputs_dir.glob("tbl_bulk_de_*.parquet")
+    data = table.read_bytes()
+    table.write_bytes(data + b"x")
+    with pytest.raises((PermissionError, ValueError)):
+        seal()
+    table.write_bytes(data)
+    path = ctl.workspace / "x.csv"
+    original = path.read_bytes()
+    path.write_text("sample_id,arm\n")
+    with pytest.raises((PermissionError, ValueError)):
+        seal()
+    veto = ctl.ops.run_critic_review(
+        session_id="s",
+        aim_id="a",
+        run_id=run_id,
+        claim_type="differential_expression",
+        requested_tier="L1",
+    )
+    assert veto["verdict"] == "VETO"
+    path.write_bytes(original)
+    with pytest.raises(ValueError, match="non-stale"):
+        transition_aim(
+            ctl.ledger,
+            session_id="s",
+            aim_id="a",
+            target_state="E6",
+            run_id=run_id,
+            review_id=review_id,
+            requested_tier="L1",
+        )
+    with pytest.raises((PermissionError, ValueError)):
+        seal()
+    fresh = ctl.ops.run_critic_review(
+        session_id="s",
+        aim_id="a",
+        run_id=run_id,
+        claim_type="differential_expression",
+        requested_tier="L1",
+    )
+    review_id = fresh["review_id"]
+    assert seal()["epistemic_state"] == "E6"

@@ -57,20 +57,43 @@ equivalence bound across all tested rows, including those outside a shared
 intersection. The L1 workspace controls exercise actual ledger review.
 The comparison predicates are tested separately from calibrated L3 grants.
 
-## Open current-use dependency
+## Current-use reproduction before the workspace correction
 
-On the corrected critic, an offline exploratory L1 run with 120 estimates
+At `add10edadfbf3c9d7e44eb93700903d79c60b3ba`, an offline exploratory L1 run with 120 estimates
 and one prefilter passed review. Replacing its synthetic sample sheet
 with just the header produced a new VETO. The original PASS still sealed
 at E6 via `custody/epistemic.py::_verify_e6_sealed`. The unchanged control
 passed both reviews and sealed. This demonstrates L1 stale use only. No
 L2/L3 grant or downstream publication was tested.
 
-A separate custody change must fence a superseded PASS for the same run
-and aim and require current evidence at the sealing cut. The workspace
-owner can revalidate source and table digests against immutable inputs and
-supply a bound current-use record. Custody can compare review, aim, plan,
-run and evidence identities and reject missing or changed proof in the
-transition transaction without importing the interface. A latest-review
-check alone cannot detect drift without re-review. Keep publication and
-dependent claims held until the responsible owners verify this boundary.
+## Workspace E6 correction and residual dependency
+
+The DE review now records its requested scope and the original proposal,
+plan, receipt, source, table, family and contrast bindings. Before E6,
+the workspace service reads the committed ledger under its writer lock,
+checks the original review and both applicable cohorts, and looks up
+the current files again. It does not refit. A missing binding or changed
+digest blocks use. Verified DE reviews predating this record cannot
+support workspace sealing without a fresh review.
+
+A later VETO on the same scope, or a broken DE binding on which an
+earlier PASS depends, invokes existing transactional invalidation. The
+append-only event retains the old review and marks it stale. An unrelated
+higher-tier refusal alone does not revoke the lower-tier review. A fresh
+PASS after restoration can seal. Source checks do not lock arbitrary
+external writers or guarantee future availability.
+
+Direct custody callers still have no file resolver. A stale record is
+rejected by the lower layer, but unreported drift without invalidation
+can escape direct calls. Until separately addressed, require a current
+workspace check for reliance and hold downstream publication. No live
+L2 or L3 grant was established. The workspace rejects causal claims
+without verified assignment evidence. The legacy declarations alone do
+not supply it.
+
+Null review reconstructs residual degrees of freedom and checks the
+emitted two-sided t interval at every estimate before applying the
+existing ±0.50 bound. At six degrees of freedom and effect zero, SE .23
+fails while SE .10 passes. Missing or inconsistent endpoints hold.
+Null optional direction parameters are treated as omitted. An explicit
+direction must agree with the consumed coefficient.
