@@ -118,3 +118,10 @@ The consuming service must align the observation keys, reconcile external
 and embedded batch and donor evidence and refuse missing, confounded or
 unsupported designs before fitting. Include prior runs where a grouped
 design column may have been omitted in the targeted hold.
+
+Keep design evidence within the hashed source. Reject HDF5 links outside
+the file, shared or virtual axis storage and external backing at the axis
+root, index, direct columns and categorical or nullable components. Reject
+linked Zarr trees and unsafe axis keys before selecting observations. Hold
+prior uses where an unbound side file could have changed the identities.
+Legacy files are still assumed immutable throughout inspection and use.

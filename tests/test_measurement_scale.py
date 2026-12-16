@@ -215,3 +215,85 @@ def test_design_axis(tmp_path: Path, kind: str, case: str) -> None:
     pd.testing.assert_frame_equal(frame[obs.columns], obs, check_names=False)
     if case == "absent":
         assert not len(frame.columns)
+
+
+@pytest.mark.parametrize("kind", ["h5ad", "zarr"])
+@pytest.mark.parametrize(
+    "location",
+    [
+        "local",
+        "obs",
+        "var",
+        "obs/_index",
+        "var/_index",
+        "obs/batch",
+        "obs/donor/categories",
+        "obs/donor/codes",
+        "obs/run/values",
+        "obs/run/mask",
+    ],
+)
+def test_design_backing(tmp_path: Path, kind: str, location: str) -> None:
+    import pandas as pd
+
+    from devharness.bio.storage import ChunkedExpressionStore
+
+    obs = pd.DataFrame(
+        {
+            "batch": [0, 1, 0, 1],
+            "donor": pd.Categorical(["a", "a", "b", "b"]),
+            "run": pd.array([1, 2, 3, 4], dtype="Int64"),
+        },
+        index=["s1", "s2", "s3", "s4"],
+    )
+    data = ad.AnnData(np.arange(8).reshape(4, 2), obs=obs)
+    path = tmp_path / f"axes.{kind}"
+    outside = tmp_path / "other"
+    if kind == "h5ad":
+        data.write_h5ad(path)
+        if location != "local":
+            with h5py.File(path, "r+") as f, h5py.File(outside, "w") as g:
+                f.copy(location, g, name="side")
+                del f[location]
+                f[location] = h5py.ExternalLink(str(outside), "/side")
+    else:
+        data.write_zarr(path)
+        if location != "local":
+            entry = path / location
+            entry.rename(outside)
+            entry.symlink_to(outside, target_is_directory=True)
+    if location != "local":
+        with pytest.raises(ValueError, match="link|backing"):
+            ChunkedExpressionStore(path)
+        return
+    store = ChunkedExpressionStore(path)
+    assert store.obs_names == list(obs.index)
+    assert store.obs_frame["batch"].tolist() == [0, 1, 0, 1]
+    assert store.obs_frame["donor"].tolist() == ["a", "a", "b", "b"]
+    assert store.obs_frame["run"].tolist() == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("location", ["obs/batch", "obs/donor/codes", "obs/run/mask"])
+def test_virtual_design(tmp_path: Path, location: str) -> None:
+    import pandas as pd
+
+    from devharness.bio.storage import ChunkedExpressionStore
+
+    path = tmp_path / "design.h5ad"
+    obs = pd.DataFrame(
+        {
+            "batch": [0, 1],
+            "donor": pd.Categorical(["a", "b"]),
+            "run": pd.array([1, 2], dtype="Int64"),
+        },
+        index=["s1", "s2"],
+    )
+    ad.AnnData(np.array([[0, 3], [4, 0]]), obs=obs).write_h5ad(path)
+    with h5py.File(path, "r+") as f:
+        f.move(location, "side")
+        source = f["side"]
+        layout = h5py.VirtualLayout(shape=source.shape, dtype=source.dtype)
+        layout[:] = h5py.VirtualSource(".", "/side", shape=source.shape)
+        f.create_virtual_dataset(location, layout)
+    with pytest.raises(ValueError, match="backing"):
+        ChunkedExpressionStore(path)

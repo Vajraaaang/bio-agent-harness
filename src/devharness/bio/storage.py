@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import gzip
+import stat
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Literal
@@ -48,10 +49,37 @@ def detect_expression_format(path: Path) -> ExpressionFormat:
     raise ValueError(f"Unsupported expression file suffix: {p.name}")
 
 
+def _axis_key(key: str) -> None:
+    if key in {"", ".", ".."} or "/" in key or "\x00" in key:
+        raise ValueError("Invalid axis key")
+
+
+def _axis_member(group: Any, key: str) -> Any:
+    """Check the link before dereferencing it and the backing before any values."""
+    _axis_key(key)
+    _require_hard_link(group, key)
+    item = group[key]
+    if h5py.h5o.get_info(item.id).rc != 1:
+        raise ValueError("Ambiguous H5AD axis link")
+    if not isinstance(item, h5py.Group):
+        _require_local_dataset(item)
+    return item
+
+
+def _local_zarr_tree(path: Path) -> None:
+    """A directory link can hide an entire axis from the directory digest."""
+    mode = path.lstat().st_mode
+    if stat.S_ISDIR(mode):
+        for child in path.iterdir():
+            _local_zarr_tree(child)
+    elif not stat.S_ISREG(mode) or path.stat().st_nlink != 1:
+        raise ValueError("Zarr backing requires local unaliased files without links")
+
+
 def _read_h5_index(frame: h5py.Group, size: int) -> list[str]:
     idx_attr = frame.attrs.get("_index", "_index")
     idx_name = idx_attr.decode("utf-8") if isinstance(idx_attr, bytes) else str(idx_attr)
-    ds = frame[idx_name]
+    ds = _axis_member(frame, idx_name)
     if not isinstance(ds, h5py.Dataset) or ds.shape != (size,):
         raise ValueError("H5AD axis index shape mismatch")
     out: list[str] = []
@@ -75,10 +103,9 @@ def _read_nullable_axis(group: Any, size: int, remaining: int) -> tuple[Any, int
     ):
         raise ValueError("Unsupported grouped axis encoding")
     if isinstance(group, h5py.Group):
-        for key in ("values", "mask"):
-            _require_hard_link(group, key)
-            _require_local_dataset(group[key])
-    values, mask = group["values"], group["mask"]
+        values, mask = _axis_member(group, "values"), _axis_member(group, "mask")
+    else:
+        values, mask = group["values"], group["mask"]
     for item in (values, mask):
         if not isinstance(item, (h5py.Dataset, zarr.Array)) or item.shape != (size,):
             raise ValueError("Invalid nullable axis shape")
@@ -117,8 +144,7 @@ def _read_h5_dataframe(frame: h5py.Group, size: int) -> pd.DataFrame:
     for key in frame:
         if key == idx_name:
             continue
-        _require_hard_link(frame, key)
-        node = frame[key]
+        node = _axis_member(frame, key)
         if isinstance(node, h5py.Dataset) and node.shape == (size,):
             if h5py.check_string_dtype(node.dtype) or node.dtype.kind == "S":
                 vals: list[str] = []
@@ -139,8 +165,8 @@ def _read_h5_dataframe(frame: h5py.Group, size: int) -> pd.DataFrame:
             and set(node.keys()) == {"categories", "codes"}
             and node.attrs.get("encoding-type") == "categorical"
         ):
-            cat_ds = node["categories"]
-            code_ds = node["codes"]
+            cat_ds = _axis_member(node, "categories")
+            code_ds = _axis_member(node, "codes")
             if not isinstance(cat_ds, h5py.Dataset) or not isinstance(code_ds, h5py.Dataset):
                 raise ValueError("H5AD categorical axis must contain datasets")
             if h5py.check_string_dtype(cat_ds.dtype) or cat_ds.dtype.kind == "S":
@@ -257,6 +283,7 @@ def _read_zarr_axis(group: zarr.Group, name: str) -> tuple[list[str], pd.DataFra
         raise ValueError(f"Zarr '{name}' must be a group")
     idx_attr = sub.attrs.get("_index", "_index")
     idx_name = str(idx_attr)
+    _axis_key(idx_name)
     idx_node = sub[idx_name]
     if not isinstance(idx_node, zarr.Array):
         raise ValueError(f"Zarr '{name}/{idx_name}' must be an array")
@@ -269,6 +296,7 @@ def _read_zarr_axis(group: zarr.Group, name: str) -> tuple[list[str], pd.DataFra
     for key in sub.keys():
         if key == idx_name:
             continue
+        _axis_key(key)
         item = sub[key]
         if isinstance(item, zarr.Array):
             vals = np.asarray(item[:])
@@ -431,8 +459,8 @@ class ChunkedExpressionStore:
     def _load_metadata(self) -> None:
         if self.format == "h5ad":
             with h5py.File(self.path, "r") as handle:
-                obs_group = handle["obs"]
-                var_group = handle["var"]
+                obs_group = _axis_member(handle, "obs")
+                var_group = _axis_member(handle, "var")
                 if not isinstance(obs_group, h5py.Group) or not isinstance(var_group, h5py.Group):
                     raise ValueError("H5AD obs and var must be groups")
                 node = _open_h5_matrix_node(handle, self.layer)
@@ -445,6 +473,8 @@ class ChunkedExpressionStore:
                 self.matrix_attrs = _h5_matrix_attrs(handle, self.layer)
                 return
         if self.format == "zarr":
+            _local_zarr_tree(self.path)
+            _axis_key(self.layer or "X")
             grp = zarr.open_group(str(self.path), mode="r")
             # A stale consolidated catalog must not hide a direct design column.
             direct = zarr.open_group(str(self.path), mode="r", use_consolidated=False)
