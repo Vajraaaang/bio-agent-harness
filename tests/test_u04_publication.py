@@ -13,17 +13,20 @@ from typing import Any
 
 import pytest
 
-from devharness.custody.canonical import canonical_json_bytes
+from devharness.custody.canonical import canonical_json_bytes, sha256_json
 from devharness.custody.dag import PENDING, ExecutionDAG, Publication, StagedDagRecord
 from devharness.custody.epistemic import (
     backtrack_branch,
     fork_branch,
     propagate_invalidation,
+    propose_aim,
     retire_branch_with_invalidation,
+    transition_aim,
 )
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.legacy_v2.reader import inspect_archive
 from devharness.custody.policy import init_workspace_policy, load_workspace_policy
+from devharness.custody.v3.codec import Refusal
 from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor
 
 
@@ -117,6 +120,14 @@ def crash_worker(root: Path, kind: str, checkpoint: str, cut: str) -> None:
         policy=load_workspace_policy(root),
         tier1_handlers={"bulk_de": lambda: {"ok": True}},
     )
+    if cut == "draft":
+
+        def exit_before_prepare(*args: Any, **kw: Any) -> None:
+            os._exit(73)
+
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(StagedDagRecord, "prepare", exit_before_prepare)
+            publish(ex, kind, checkpoint)
     transaction = ledger.transaction
     replace = os.replace
     sync = os.fsync
@@ -638,3 +649,214 @@ def test_explicit_ledger_only_transitions(tmp_path: Path) -> None:
     ex.ledger.retire_branch(session_id="s", branch_id="D")
     assert CustodyLedger(ex.ledger.db_path).verify_chain()[0]
     assert ex.dag.verify_root() == (True, 0)
+
+
+def test_draft_crash_and_later_child(tmp_path: Path) -> None:
+    ex = workspace((tmp_path / "ws").resolve())
+    p = ex.execute_tier1(request())
+    head = ex.ledger.verify_chain()
+    crash(ex, "run_completed", p.run_id, "draft")
+    reopened = CustodyLedger(ex.ledger.db_path)
+    assert reopened.verify_chain() == head
+    assert len(reopened.unresolved_attempts()) == 1
+    assert inspect_archive(ex.workspace, tmp_path).count == 1
+    ex.execute_tier1(request(p.run_id))
+    assert inspect_archive(ex.workspace, tmp_path).count == 2
+    assert len(reopened.unresolved_attempts()) == 1
+
+
+def test_nested_ledger_only_branch(tmp_path: Path) -> None:
+    ex = workspace(tmp_path.resolve())
+    with ex.ledger.transaction() as conn:
+        ex.ledger.create_branch(session_id="s", branch_id="D", title="D", conn=conn)
+    ledger = CustodyLedger(ex.ledger.db_path)
+    with ledger.transaction() as conn:
+        ledger.retire_branch(session_id="s", branch_id="D", conn=conn)
+    assert CustodyLedger(ex.ledger.db_path).verify_chain()[0]
+
+
+def test_explicit_node_cutoff_and_discarded_invalid_suffix(tmp_path: Path) -> None:
+    ex = workspace(tmp_path.resolve())
+    p = ex.execute_tier1(request())
+    q = ex.execute_tier1(request(p.run_id))
+    for bid, parent in (("B", q), ("S", p)):
+        fork_branch(
+            ex.ledger,
+            ex.dag,
+            session_id="s",
+            branch_id=bid,
+            title=bid,
+            parent_branch_id="s:main",
+            from_dag_node=parent.dag_node_sha256,
+        )
+    assert ex.ledger.branch_visible_run_ids("s", "S") == {p.run_id}
+    propagate_invalidation(
+        ex.ledger, session_id="s", seeds=[("run", q.run_id, "compute")], reason="bad q"
+    )
+    backtrack_branch(
+        ex.ledger,
+        ex.dag,
+        session_id="s",
+        source_branch_id="B",
+        new_branch_id="C",
+        title="C",
+        reason="retain p",
+        from_run_id=p.run_id,
+    )
+    for bid in ("C", "S"):
+        assert ex.ledger.branch_visible_run_ids("s", bid) == {p.run_id}
+        assert (
+            ex.execute_tier1(request(p.run_id).model_copy(update={"branch_id": bid})).status
+            == "completed"
+        )
+    propagate_invalidation(
+        ex.ledger, session_id="s", seeds=[("run", p.run_id, "compute")], reason="bad p"
+    )
+    with pytest.raises(PermissionError, match="compute checkpoint"):
+        ex.execute_tier1(request().model_copy(update={"branch_id": "S"}))
+
+
+def test_withdrawal_prevents_new_evidence(tmp_path: Path) -> None:
+    ex = workspace(tmp_path.resolve())
+    propose_aim(
+        ex.ledger,
+        session_id="s",
+        aim_id="a",
+        kind="bulk_de",
+        question="synthetic",
+        estimand="fixture",
+        claim_type="differential_expression",
+        definition={},
+    )
+    for state in ("E1", "E2"):
+        transition_aim(ex.ledger, session_id="s", aim_id="a", target_state=state)
+    p = ex.execute_tier1(request().model_copy(update={"aim_id": "a"}))
+    transition_aim(ex.ledger, session_id="s", aim_id="a", target_state="E3", run_id=p.run_id)
+    propagate_invalidation(
+        ex.ledger, session_id="s", seeds=[("run", p.run_id, "compute")], reason="bad"
+    )
+    transition_aim(ex.ledger, session_id="s", aim_id="a", target_state="E2")
+    with pytest.raises(ValueError, match="Invalidated compute"):
+        transition_aim(ex.ledger, session_id="s", aim_id="a", target_state="E3", run_id=p.run_id)
+    with pytest.raises(ValueError, match="Invalidated compute"), ex.ledger.transaction() as conn:
+        ex.ledger.append_event(
+            conn,
+            session_id="s",
+            kind="critic_reviewed",
+            payload={"run_id": p.run_id, "verdict": "PASS"},
+        )
+
+
+def test_migration_requires_exact_publication(tmp_path: Path) -> None:
+    ex = workspace((tmp_path / "ws").resolve())
+    ex.freeze_plan(request())
+    assert inspect_archive(ex.workspace, tmp_path).count == 1
+    old = ex.dag.nodes_dir / (ex.dag.head() + ".json")
+    data = json.loads(old.read_bytes())
+    data["recorded_at"] = "2020-01-01T00:00:00Z"
+    new = sha256_json(data)
+    old.rename(tmp_path / "saved")
+    (ex.dag.nodes_dir / (new + ".json")).write_bytes(canonical_json_bytes(data))
+    ex.dag.root_file.write_text(new + "\n")
+    assert ex.dag.verify_root() == (True, 1)
+    with pytest.raises(Refusal):
+        inspect_archive(ex.workspace, tmp_path)
+
+
+@pytest.mark.parametrize("cut", ["clean", "run_completed", "dag_publication"])
+def test_studio_and_export_only_receive_committed_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: str
+) -> None:
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    from devharness.interfaces.studio_api import StudioRuntime
+    from devharness.interfaces.studio_report import build_session_package_zip, build_session_report
+    from devharness.interfaces.workspace_ops import WorkspaceKernelService
+
+    ex = workspace(tmp_path.resolve())
+    ops = WorkspaceKernelService(
+        workspace=ex.workspace,
+        ledger=ex.ledger,
+        dag=ex.dag,
+        outputs_dir=ex.dag.root.parent / "outputs",
+    )
+    independent, _, _ = ops.save_result_table("separate", [{"item": 1}], session_id="s")
+    emitted = []
+
+    def handler() -> dict[str, str]:
+        aid, path, digest = ops.save_result_table(
+            "research_findings", [{"finding": "Synthetic result", "value": 42}]
+        )
+        emitted.append((aid, path))
+        return {"table_id": aid, "table_sha256": digest}
+
+    runner = RuntimeExecutor(
+        workspace=ex.workspace,
+        policy=ex.policy,
+        dag=ex.dag,
+        ledger=ex.ledger,
+        tier1_handlers={"bulk_de": handler},
+    )
+    append = ex.ledger.append_event
+
+    def fail(conn: sqlite3.Connection, **kwargs: Any) -> tuple[int, str]:
+        if kwargs["kind"] == cut:
+            raise OSError("cut")
+        return append(conn, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ex.ledger, "append_event", fail)
+        if cut == "clean":
+            assert runner.execute_tier1(request()).status == "completed"
+        else:
+            with pytest.raises(OSError, match="cut"):
+                runner.execute_tier1(request())
+    aid, path = emitted[0]
+    assert path.is_file()
+    runtime = StudioRuntime(workspace=ex.workspace, read_only=True)
+    report = build_session_report(
+        policy=ex.policy,
+        ledger=runtime.ledger,
+        dag=runtime.dag,
+        ops=runtime.ops,
+        session_id="s",
+        read_only=True,
+        scrub_fn=lambda v: v,
+    )
+    assert independent in json.dumps(report)
+    clean = cut == "clean"
+    assert (aid in json.dumps(report)) == clean
+    data, _ = build_session_package_zip(
+        report=report, ledger=runtime.ledger, ops=runtime.ops, session_id="s", scrub_fn=lambda v: v
+    )
+    with ZipFile(BytesIO(data)) as bundle:
+        assert any(aid.encode() in bundle.read(name) for name in bundle.namelist()) == clean
+    if not clean:
+        for ref in (aid, str(path)):
+            with pytest.raises(PermissionError, match="Unpublished"):
+                runner.execute_tier1(
+                    request().model_copy(update={"parameters": {"expression": ref}})
+                )
+        assert len(emitted) == 1
+        assert runtime.ledger.unresolved_attempts()
+
+
+def test_invalidated_parameter_stops_before_handler(tmp_path: Path) -> None:
+    from devharness.interfaces.workspace_ops import WorkspaceKernelService
+
+    ex = workspace(tmp_path.resolve())
+    ops = WorkspaceKernelService(
+        workspace=ex.workspace,
+        ledger=ex.ledger,
+        dag=ex.dag,
+        outputs_dir=ex.dag.root.parent / "outputs",
+    )
+    aid, path, _ = ops.save_result_table("input", [{"item": 1}], session_id="s")
+    propagate_invalidation(
+        ex.ledger, session_id="s", seeds=[("artifact", aid, "compute")], reason="bad"
+    )
+    for ref in (aid, str(path.relative_to(ex.workspace)), str(path)):
+        with pytest.raises(PermissionError, match="Invalidated"):
+            ex.execute_tier1(request().model_copy(update={"parameters": {"expression": ref}}))
+    assert not ex.ledger.unresolved_attempts()

@@ -37,3 +37,13 @@ The process matrix exits without cleanup at six boundaries for each writer, reop
 The protocol assumes cooperative V2 callers, a local filesystem honoring locks, atomic rename and sync, and SQLite WAL durability. Raw file or SQL access is outside the publication API. Existing APIs assign a new run ID to a new execution request. After a lost reply use the original ledger identity. Resubmitting a request starts a separate attempt. Full chain checks cost time proportional to retained history and object bytes. Process exit tests do not establish physical power-loss behavior or protect against coordinated rollback of both stores without an external anchor.
 
 This is synthetic engineering evidence only. Proof 4, T00, spending, historical records and scientific holds remain unchanged. I04 and I05 stay open, T18 remains mock-only, estimator qualification is unevaluated and clinical release stays disabled.
+
+## Review corrections
+
+Paired drafts stay outside the DAG until the marker is durable. An exit before preparation can leave a private candidate and an unresolved start. Neither enters migration inventory. Recovery never removes pre-existing objects. The detached migration reader checks exact post-protocol node identities and order in addition to its original independent checks. An empty archive with unresolved branches remains ineligible for migration.
+
+A handler's synchronous artifact registrations and the OCI harvest registrations are staged as private declarations. The run transaction registers them with the original lineage and dependency edges. On rollback their files and declarations remain outside the published inventory. Session reports and ZIP exports therefore see only committed registrations. Independently registered artifacts retain their normal path. Parameter validation checks invalidated artifact IDs and workspace paths before handler dispatch. These guarantees apply to the supported executor context. Arbitrary external writers and detached threads are outside this protocol.
+
+Forks with a DAG checkpoint resolve the associated visible run or refuse. Backtracking before an invalidated checkpoint excludes it from the retained set. Compute withdrawal prevents renewed E3 use and new critic registration for the withdrawn run. Historical observations remain available. Claim-only changes retain the existing compute semantics.
+
+The local verifier reuses content hashes on unchanged open file signatures. It still checks reachable metadata and does not establish protection against coordinated replacement of the local state. Private candidates, outcomes, registrations and retained results add storage overhead. No garbage collection or evidence deletion is part of this correction.
