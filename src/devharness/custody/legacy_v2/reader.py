@@ -105,7 +105,7 @@ def read_copy(source: Path, root: Path, policy: WorkspacePolicy, keys: KeyHistor
             db.execute("PRAGMA integrity_check(1)").fetchone()[0] == "ok"
             and db.execute("PRAGMA foreign_key_check").fetchone() is None
         )
-        ok, events, head = CustodyLedger(path, read_only=True).verify_chain()
+        ok, events, head = CustodyLedger(path, read_only=True).verify_detached_migration_ledger()
         require(ok)
         require(
             not db.execute("""SELECT 1 FROM plans p LEFT JOIN aims a ON

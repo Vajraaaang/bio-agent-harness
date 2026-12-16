@@ -696,8 +696,7 @@ class DevHarnessMcpController:
     def _tool_workspace_status(
         self, _args: dict[str, Any]
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
-        ok_chain, n_events, head_sha = self.ledger.verify_chain()
-        ok_dag, n_nodes = self.dag.verify_root()
+        n_events, head_sha, n_nodes, unresolved = self.ledger.verify_workspace(self.dag)
         engines: list[dict[str, Any]] = []
         for probe in probe_engines():
             if probe.engine not in _SUPPORTED_OCI_ENGINES:
@@ -711,10 +710,11 @@ class DevHarnessMcpController:
                 "workspace_status",
                 {
                     "workspace_mode": self.policy.workspace_mode,
-                    "ledger_verified": ok_chain,
+                    "ledger_verified": True,
+                    "unresolved_attempts": unresolved,
                     "ledger_events": n_events,
                     "ledger_head_sha256": head_sha,
-                    "dag_verified": ok_dag,
+                    "dag_verified": True,
                     "dag_nodes": n_nodes,
                     "oci_engines": engines,
                 },
