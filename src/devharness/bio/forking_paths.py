@@ -18,6 +18,7 @@ CohortMatchReason = Literal[
     "biological_unit_hashes_overlap",
     "shared_root_intake_lineage",
     "shared_root_intake_sha256",
+    "unverified_peer_independence",
 ]
 ExemptionKind = Literal["countsplit_disjoint_fold", "prefrozen_outcome_blind_e4"]
 PeekingOrigin = Literal[
@@ -101,6 +102,8 @@ class PlanSummary(FrozenContract):
     kernel_id: str
     calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"]
     frozen_event_seq: int | None = None
+    # Missing proof of original input identity cannot establish joint commitment.
+    inputs_precommitted: bool = False
 
 
 class EpistemicTransitionSummary(FrozenContract):
@@ -345,6 +348,16 @@ class _AuditIndex:
         self.plans_by_id: dict[str, PlanSummary] = {p.plan_id: p for p in data.plans}
         self.runs_by_id: dict[str, RunAuditRecord] = {r.run_id: r for r in data.runs}
         self.artifacts_by_id: dict[str, ArtifactNode] = {a.artifact_id: a for a in data.artifacts}
+        freezes = [p.frozen_event_seq for p in data.plans if p.frozen_event_seq is not None]
+        if (
+            len(self.plans_by_id) != len(data.plans)
+            or len(self.branches_by_id) != len(data.branches)
+            or len(self.runs_by_id) != len(data.runs)
+            or len(self.artifacts_by_id) != len(data.artifacts)
+            or len(set(freezes)) != len(freezes)
+            or any(not p.plan_id.strip() for p in data.plans)
+        ):
+            raise ValueError("Ambiguous audit identities or freeze chronology")
         self.artifacts_by_sha: dict[str, set[str]] = {}
         for art in data.artifacts:
             self.artifacts_by_sha.setdefault(art.sha256, set()).add(art.artifact_id)
@@ -939,7 +952,7 @@ def _build_selection_bias_disclosure(
     return (
         f"Confirmatory run {target_run.run_id} on branch {target_run.branch_id} is capped at L1: "
         f"{len(unexempted)} prior unexempted outcome-revealing runs ({run_ids}) across "
-        f"branches ({branch_ids}) observed overlapping biological units or cohort lineage "
+        f"branches ({branch_ids}) had overlapping or unresolved biological units or lineage "
         "before confirmatory execution."
     )
 
@@ -956,6 +969,8 @@ def _jointly_frozen(index: _AuditIndex, peer: RunAuditRecord, target: RunAuditRe
             or branch.status != "active"
             or plan is None
             or plan.frozen_event_seq is None
+            or not plan.inputs_precommitted
+            or (branch.created_seq is not None and branch.created_seq >= plan.frozen_event_seq)
             or not 0 < plan.frozen_event_seq < peer.event_seq
             or plan.branch_id != run.branch_id
             or plan.aim_id != run.aim_id
@@ -998,6 +1013,12 @@ def _audit_confirmatory_run(
     for cand in prior_runs:
         cand_prof = index.profile_for_run(cand)
         reasons = _cohort_match_reasons(cand_prof, target_prof)
+        if (
+            not reasons
+            and cand.purpose == "confirmatory"
+            and (not cand_prof.unit_hashes or not target_prof.unit_hashes)
+        ):
+            reasons = ("unverified_peer_independence",)
         if not reasons:
             continue
         if not is_outcome_revealing_run(cand):

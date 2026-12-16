@@ -32,6 +32,7 @@ def snapshot(
             execution_lane="tier1_curated",
             calibration_status="uncalibrated_L1",
             frozen_event_seq=seq,
+            inputs_precommitted=True,
         )
         for name, seq in (("a", peer), ("b", target))
     )
@@ -82,6 +83,14 @@ def test_joint_freeze_disjoint_and_missing_proof() -> None:
     peer, target = data.runs
     for bad in (
         data.model_copy(update={"plans": ()}),
+        data.model_copy(
+            update={
+                "plans": (
+                    data.plans[0],
+                    data.plans[1].model_copy(update={"inputs_precommitted": False}),
+                )
+            }
+        ),
         data.model_copy(update={"runs": (peer.model_copy(update={"aim_id": "other"}), target)}),
         data.model_copy(update={"runs": (peer.model_copy(update={"event_seq": None}), target)}),
         data.model_copy(update={"runs": (peer.model_copy(update={"event_seq": 10}), target)}),

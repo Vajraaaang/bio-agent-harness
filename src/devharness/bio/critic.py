@@ -398,6 +398,56 @@ def _corroborate_null_equivalence(
     return out
 
 
+def null_family_supported(rows: Sequence[Mapping[str, Any]], *, fdr: float) -> bool:
+    """Apply both existing no-discovery and 95% equivalence requirements to every fit."""
+    if not rows:
+        return False
+    for row in rows:
+        effect = _finite_float(row.get("effect"))
+        se = _finite_float(row.get("se"))
+        q = _finite_float(row.get("q_value"))
+        p = _finite_float(row.get("p_value"))
+        if (
+            row.get("status", "estimated") != "estimated"
+            or effect is None
+            or se is None
+            or se <= 0
+            or p is None
+            or q is None
+            or not 0 <= p <= q <= 1
+            or q <= fdr
+            or abs(effect) + 1.96 * se > 0.50
+        ):
+            return False
+    return True
+
+
+def _eligible_rows(
+    rows: Sequence[Mapping[str, Any]], excluded: frozenset[str]
+) -> list[Mapping[str, Any]] | None:
+    """The caller supplies independently verified all-zero keys, never inferred from status."""
+    fitted = []
+    seen: set[str] = set()
+    for row in rows:
+        key = str(row["feature_id"])
+        if key not in excluded:
+            if row.get("status", "estimated") != "estimated":
+                return None
+            fitted.append(row)
+        elif (
+            key in seen
+            or row.get("status") != "filtered"
+            or any(
+                row.get(col) is not None
+                for col in ("effect", "se", "lower", "upper", "p_value", "q_value")
+            )
+        ):
+            return None
+        else:
+            seen.add(key)
+    return fitted if seen == excluded else None
+
+
 def corroborate_external_cohort(
     *,
     primary_rows: Sequence[Mapping[str, Any]],
@@ -408,15 +458,15 @@ def corroborate_external_cohort(
     min_sign_concordance: float = 0.70,
     min_pi1: float = 0.20,
     null_mde_log2fc: float = 0.50,
+    primary_prefiltered: frozenset[str] = frozenset(),
+    external_prefiltered: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Evaluate L3 external replication on the intersected tested universe (positive or null)."""
-    for cohort in (primary_rows, external_rows):
-        if any(row.get("status", "estimated") != "estimated" for row in cohort):
-            return {
-                "corroborated": False,
-                "reason": "unavailable_estimates",
-                "shared_universe_size": 0,
-            }
+    left = _eligible_rows(primary_rows, primary_prefiltered)
+    right = _eligible_rows(external_rows, external_prefiltered)
+    if left is None or right is None:
+        return {"corroborated": False, "reason": "unavailable_estimates", "shared_universe_size": 0}
+    primary_rows, external_rows = left, right
     prim = {str(row["feature_id"]): row for row in primary_rows}
     ext = {str(row["feature_id"]): row for row in external_rows}
     if len(prim) != len(primary_rows) or len(ext) != len(external_rows):
