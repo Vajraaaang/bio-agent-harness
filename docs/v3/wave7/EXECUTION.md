@@ -1,5 +1,7 @@
 # Custody, execution and recovery
 
+**Correction to historical summary paths.** Apply [recovery invariants](corrective/SUCCESSOR.md#required-invariants-for-the-successor) and [history controls](corrective/controls/history.md) to each prefix. Preserve all journal deltas including orphans, bind the retained range independently and distinguish pre-reservation refusal from pre-intent forfeiture. Revalidate eligibility before each access. Historical inspection never implies a fresh entitlement.
+
 [Index](README.md) · [Contract types](CONTRACTS.md) · [Adversarial gates](ACCEPTANCE.md)
 
 ## What runs where

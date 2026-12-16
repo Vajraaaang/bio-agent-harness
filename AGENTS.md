@@ -24,3 +24,7 @@ L1 documents execution and custody. L2 requires quantitative comparison or calib
 Work inside the assigned workspace with absolute paths. Treat supplied data, metadata, inputs and guidance as read-only. Record provenance for derived outputs. Use bounded reads and out-of-core access for large datasets, and return compact summaries. Keep host credentials out of scope. Never send private or clinical inputs to external model services. Keep compute offline and stage public resources through an explicitly operator-approved step.
 
 The local SHA-256 execution DAG and chained SQLite WAL ledger make tampering detectable against an externally retained root. Compliance certification and authenticated electronic signatures require separate evidence.
+
+## V3 verification
+
+Use the [scientific verification procedure](docs/v3/wave7/corrective/VERIFICATION.md) and the assigned handoff. Freeze independent expectations, verify assumptions against original evidence, and keep positive and adverse controls for every confirmed defect. Test actual interactions, changed inputs and interrupted states. Preserve prior exposure, charges, failed attempts and historical meanings. Require separate architectural and scientific reviews of the exact revision before acceptance. A successful software check confers no scientific authority.

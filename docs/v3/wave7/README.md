@@ -1,5 +1,7 @@
 # Wave 7 • T13 estimator qualification
 
+**Corrective decision.** Prior T13-01 acceptance was withdrawn. The [development successor requirements](corrective/SUCCESSOR.md), [35-item register](corrective/REGISTER.md), [reproductions](corrective/REPRODUCTIONS.md), [independent controls](corrective/controls/README.md), [verification procedure](corrective/VERIFICATION.md) and [migration rules](corrective/MIGRATION.md) govern the corrective phase. Stage 7.1 remains unauthorized.
+
 [Project index](../README.md) · [R2.1](../SPECIFICATION.md) · [T13 assignment](../handoffs/T13.md) · [Task register](PLAN.md) · [Tracker](../TRACKER.md)
 
 **For review. No implementation or study is authorized by this document.** This is the proposed R2.1 addendum for T13. The first deliverable is a verified, development-only assessment path that can tell T14 exactly why a route is held. Its strongest scientific output is a documented hold. Clinical release is permanently prohibited. I04 and I05 stay open. T18 stays mock-only.

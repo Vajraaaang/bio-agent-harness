@@ -1,5 +1,7 @@
 # Common instructions for a fresh implementation chat
 
+**Pause at Stage 7.0.** Read the [successor decision](corrective/SUCCESSOR.md), applicable [register](corrective/REGISTER.md) rows, scoped [independent expectations](corrective/controls/README.md), [migration plan](corrective/MIGRATION.md) and [evidence protocol](corrective/VERIFICATION.md). A later child requires an independently verified common upstream SHA containing its dependencies and separate user approval. Existing approvals on historical inputs do not carry forward.
+
 [Index](README.md) · [Task register](PLAN.md) · [Parent verification commands](../WORKFLOW.md#26-verification-gates)
 
 Each [child handoff](PLAN.md#implementation-register) incorporates this document. Read both before acting. The primary chat supplies the child ID, separately authorized full implementation base SHA, reviewed prerequisite revisions and publication permission. No chat history is required. No work has been assigned by this proposal.

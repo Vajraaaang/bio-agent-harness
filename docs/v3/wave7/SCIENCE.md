@@ -1,5 +1,7 @@
 # Scientific scope, generators and independent truth
 
+**Corrective interpretation.** Require the actual keyed axes, every biological dependency and applicable scale evidence. Compare candidate and oracle against independent evidence. Keep raw-count sharp-null meaning distinct from absolute abundance. Untied, tied and nuisance-shift controls must all be represented at their appropriate levels. A literal schedule supplies no evidence of study-varying calibration. See [reviewed scenarios](corrective/REPRODUCTIONS.md) and [required successor](corrective/SUCCESSOR.md).
+
 [Index](README.md) · [Statistical requirements](STATISTICS.md) · [Contracts](CONTRACTS.md)
 
 ## What can be assessed

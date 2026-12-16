@@ -1,5 +1,7 @@
 # Dependency-ordered Wave 7 plan
 
+**Corrective prerequisite.** Keep the nine owners below. Require the versioned successor, corrected upstream method-identity reconciliation, both fresh reviews, exact integrated verification and separate authorization before dispatch. See [ordering and dependencies](corrective/MIGRATION.md#ownership-and-barriers). No branch is an approved implementation base by its name.
+
 [Index](README.md) · [All parent waves](../ROADMAP.md) · [Common dispatch instructions](HANDOFF.md)
 
 **Recommendation awaiting user approval.** Preserve the parent graph of 25 tasks and 13 waves. Decompose the T13 implementation and review workload into nine individually gated draft PRs. The parent is the integration milestone. No tenth umbrella implementation branch is needed. A handoff is a future assignment template, never permission to start.

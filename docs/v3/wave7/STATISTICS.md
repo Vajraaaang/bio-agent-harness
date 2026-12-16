@@ -1,5 +1,7 @@
 # Fixed-sample qualification and precision policy
 
+**Corrective interpretation.** Bind exact decisions separately from their outward displays. Never compare a rounded endpoint with a target to reverse an exact certified decision. Require [independent number controls](corrective/controls/numbers.md) and the [successor requirements](corrective/SUCCESSOR.md). The proposed scalar bias example is conditional arithmetic only. No new effect estimand is authorized. No-calls and numerical failures require disjoint evidence. Interrupted studies never enter favorable scientific denominators.
+
 [Index](README.md) · [R2.1 gates](../QUALIFICATION.md#proposed-numerical-gates) · [Scientific scope](SCIENCE.md) · [Acceptance](ACCEPTANCE.md)
 
 This proposed policy freezes the development reference and future planning rule. It grants no permission to run a locked study. All counts below are analytical test vectors. No performance, timing or biological result is implied.
