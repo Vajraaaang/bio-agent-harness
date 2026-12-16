@@ -82,15 +82,35 @@ def test_event_bindings() -> None:
 
 
 def test_verified_prefilter_and_full_null() -> None:
+    from scipy.stats import t
+
     from devharness.bio.critic import corroborate_external_cohort, null_family_supported
 
-    rows = [dict(r, effect=0.0, se=0.1, p_value=0.8, q_value=0.8) for r in fitted([0.0] * 60)]
+    critical = float(t.ppf(0.975, 6))
+    rows = [
+        dict(
+            r,
+            effect=0.0,
+            se=0.1,
+            lower=-critical * 0.1,
+            upper=critical * 0.1,
+            p_value=1.0,
+            q_value=1.0,
+        )
+        for r in fitted([0.0] * 60)
+    ]
     zero = dict(feature_id="zero", effect=None, status="filtered", p_value=None, q_value=None)
-    assert null_family_supported(rows, fdr=0.05)
+    assert null_family_supported(rows, fdr=0.05, df_resid=6)
+    for bad in (
+        dict(rows[0], se=0.23, lower=-critical * 0.23, upper=critical * 0.23),
+        dict(rows[0], lower=None),
+        dict(rows[0], upper=0.196),
+    ):
+        assert not null_family_supported([bad], fdr=0.05, df_resid=6)
     assert not null_family_supported(
-        rows + [dict(rows[0], feature_id="x", q_value=0.01, p_value=0.001)], fdr=0.05
+        rows + [dict(rows[0], feature_id="x", q_value=0.01, p_value=0.001)], fdr=0.05, df_resid=6
     )
-    assert not null_family_supported([dict(rows[0], se=0.4)], fdr=0.05)
+    assert not null_family_supported([dict(rows[0], se=0.4)], fdr=0.05, df_resid=6)
     for excluded in (frozenset(), frozenset({"zero"})):
         out = corroborate_external_cohort(
             primary_rows=rows + [zero],

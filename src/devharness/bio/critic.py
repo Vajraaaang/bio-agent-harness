@@ -356,8 +356,20 @@ def _corroborate_null_equivalence(
             if se_p is None or se_p <= 0.0 or se_e is None or se_e <= 0.0:
                 missing_se = True
                 break
-            prim_bounds.append(abs(prim_eff[fid]) + 1.96 * se_p)
-            tost_bounds.append(abs(ext_eff[fid]) + 1.96 * se_e)
+            for row, effect, se, bounds in (
+                (prim[fid], prim_eff[fid], se_p, prim_bounds),
+                (ext[fid], ext_eff[fid], se_e, tost_bounds),
+            ):
+                # Generic legacy rows may lack intervals. Never replace an emitted
+                # interval with a narrower normal approximation.
+                bound = abs(effect) + 1.96 * se
+                if "lower" in row or "upper" in row:
+                    lo, hi = _finite_float(row.get("lower")), _finite_float(row.get("upper"))
+                    if lo is None or hi is None or not lo <= effect <= hi:
+                        missing_se = True
+                        break
+                    bound = max(bound, abs(lo), abs(hi))
+                bounds.append(bound)
     max_prim_ci = max(prim_bounds) if (prim_bounds and not missing_se) else float("inf")
     max_ci_bound = max(tost_bounds) if (tost_bounds and not missing_se) else float("inf")
     corroborated = (
@@ -398,11 +410,16 @@ def _corroborate_null_equivalence(
     return out
 
 
-def null_family_supported(rows: Sequence[Mapping[str, Any]], *, fdr: float) -> bool:
+def null_family_supported(
+    rows: Sequence[Mapping[str, Any]], *, fdr: float, df_resid: int | None = None
+) -> bool:
     """Apply both existing no-discovery and 95% equivalence requirements to every fit."""
-    if not rows:
+    if not rows or df_resid is None or df_resid <= 0:
         return False
+    critical = float(stats.t.ppf(0.975, df_resid))
     for row in rows:
+        lower = _finite_float(row.get("lower"))
+        upper = _finite_float(row.get("upper"))
         effect = _finite_float(row.get("effect"))
         se = _finite_float(row.get("se"))
         q = _finite_float(row.get("q_value"))
@@ -416,7 +433,11 @@ def null_family_supported(rows: Sequence[Mapping[str, Any]], *, fdr: float) -> b
             or q is None
             or not 0 <= p <= q <= 1
             or q <= fdr
-            or abs(effect) + 1.96 * se > 0.50
+            or lower is None
+            or upper is None
+            or not -0.50 <= lower <= effect <= upper <= 0.50
+            or lower != effect - critical * se
+            or upper != effect + critical * se
         ):
             return False
     return True
