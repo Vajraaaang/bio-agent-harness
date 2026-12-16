@@ -365,6 +365,8 @@ def _assert_no_pseudoreplication(
         if target_meta_col is not None
         else [""] * len(metadata)
     )
+    if min(Counter(units).values()) < 2:
+        raise ValueError("PAIR_INCOMPLETE: blocked units require within-unit contrasts")
     pair_counts = Counter(zip(units, target_vals, strict=True))
     if max(pair_counts.values(), default=0) > 1:
         raise ValueError(
@@ -387,6 +389,16 @@ def _validate_lengths(
             raise ValueError(
                 "effective_lengths must match counts and be strictly positive and finite"
             )
+
+
+def _main_target(design: pd.DataFrame, term: str) -> str:
+    """An interaction is never a substitute for a missing main effect."""
+    if term in design.columns and ":" not in term:
+        return term
+    matching = [str(c) for c in design.columns if c.startswith((f"{term}[", f"C({term})["))]
+    if len(matching) != 1 or ":" in matching[0]:
+        raise ValueError(f"Ambiguous or missing target term '{term}' in {list(design.columns)}")
+    return matching[0]
 
 
 def run_bulk_de(
@@ -426,19 +438,7 @@ def run_bulk_de(
         if bulk_design_digest(design_df, units, column, target_term) != audited_design_sha256:
             raise ValueError("DESIGN_MISMATCH: consumed design differs from audit")
     _validate_lengths(arr, effective_lengths, measurement_class)
-    if target_term not in design_df.columns:
-        matching = [
-            c
-            for c in design_df.columns
-            if c.startswith((f"{target_term}[", f"C({target_term})")) or c == target_term
-        ]
-        if len(matching) != 1:
-            raise ValueError(
-                f"Ambiguous or missing target term '{target_term}' in {list(design_df.columns)}"
-            )
-        target_col = matching[0]
-    else:
-        target_col = target_term
+    target_col = _main_target(design_df, target_term)
 
     if measurement_class == "continuous_normalized":
         design_mat = np.asarray(design_df, dtype=float)

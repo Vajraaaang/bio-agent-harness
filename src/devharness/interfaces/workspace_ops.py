@@ -40,6 +40,7 @@ from devharness.bio.critic import (
     validate_claim_scope,
 )
 from devharness.bio.design import (
+    bulk_identity_columns,
     check_answerability,
     check_embedded_bulk_design,
     extract_biological_units,
@@ -307,6 +308,28 @@ def _bulk_frame(path: Path, *, metadata: bool = False) -> pd.DataFrame:
             _bulk_keys(str(name).casefold() for name in [*levels, *frame.columns])
             frame = frame.reset_index(level=levels)
     _bulk_keys(frame.columns)
+    return frame
+
+
+def _bulk_metadata(path: Path, options: dict[str, Any]) -> pd.DataFrame:
+    frame = _bulk_frame(path, metadata=True)
+    if path.suffix.lower() in {".csv", ".tsv"}:
+        columns = bulk_identity_columns(
+            list(frame.columns),
+            options.get("unit_column"),
+            options.get("batch_columns") or (),
+            str(options["target_term"]),
+        )
+        lexical = pd.read_csv(
+            path,
+            sep="\t" if path.suffix.lower() == ".tsv" else ",",
+            dtype=str,
+            keep_default_na=False,
+            usecols=columns,
+        )
+        for col in columns:
+            if lexical[col].nunique() != frame[col].nunique(dropna=False):
+                raise ValueError("KEY_MISMATCH: parsing collapsed distinct design labels")
     return frame
 
 
@@ -1138,7 +1161,7 @@ class WorkspaceKernelService:
 
         expr_path, expr_aid = resolve("expression")
         meta_path, meta_aid = resolve("metadata")
-        meta_df = _bulk_frame(meta_path, metadata=True)
+        meta_df = _bulk_metadata(meta_path, kwargs)
         self.record_sensitive_ids_from_df(meta_df, unit_column=kwargs.get("unit_column"))
         meta_keys = _bulk_metadata_keys(meta_df)
         eff_path: Path | None = None

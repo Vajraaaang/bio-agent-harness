@@ -424,3 +424,42 @@ def test_parquet_metadata_levels(service: WorkspaceKernelService) -> None:
     conflict.index = pd.Index(["m1", "m2"] * 4, name="mouse")
     with pytest.raises(ValueError, match="KEY_MISMATCH"):
         run(conflict)
+
+
+def test_incomplete_after_minimum(service: WorkspaceKernelService) -> None:
+    y, meta, _ = inputs(9)
+    meta["donor_id"] = list("aabbccdde")
+    meta["arm"] = list("ABABABABA")
+    with pytest.raises(ValueError, match="PAIR_INCOMPLETE"):
+        execute(service, y, meta, formula="~ donor_id + arm", unit_column="donor_id")
+
+
+@pytest.mark.parametrize("column", ["batch", "custom_batch", "mouse", "donor_id", "arm"])
+def test_lexical_labels(service: WorkspaceKernelService, column: str) -> None:
+    y, meta, _ = inputs()
+    batches = [column] if "batch" in column else []
+    unit = column if column in ("mouse", "donor_id") else "mouse"
+    meta[column] = ["01"] * 4 + ["1"] * 4
+    with pytest.raises(ValueError, match="KEY_MISMATCH"):
+        execute(service, y, meta, batch_columns=batches, unit_column=unit)
+
+
+def test_interaction_is_not_main_target(service: WorkspaceKernelService) -> None:
+    y, meta, _ = inputs()
+    meta["arm"] = list("AAAABBBB")
+    meta["batch"] = [1] * 4 + [2] * 4
+    meta["age"] = [1, 2, 3, 4] * 2
+    formula = "~ batch + arm:age"
+    with pytest.raises(ValueError, match="target_column_absent_from_formula"):
+        execute(service, y, meta, formula=formula, batch_columns=["batch"])
+    with pytest.raises(ValueError, match="target term"):
+        bulk_de.run_bulk_de(
+            y.to_numpy(),
+            y.index.tolist(),
+            meta,
+            formula=formula,
+            unit_column="mouse",
+            target_term="arm",
+        )
+    meta["batch"] = [1, 2, 1, 2] * 2
+    assert execute(service, y, meta, formula="~ batch + arm + age")["n_rows"] == 3

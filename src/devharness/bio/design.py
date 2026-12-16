@@ -531,6 +531,20 @@ def check_embedded_bulk_design(
                 raise ValueError("UNIT_UNVERIFIED: conflicting embedded units")
 
 
+def bulk_identity_columns(
+    columns: Sequence[str], unit: str | None, batches: Sequence[str], target: str
+) -> list[str]:
+    """Find CSV identity fields, including potential evidence outside the formula."""
+    declared = {unit, target, *batches}
+    return [
+        name
+        for name in columns
+        if name in declared
+        or name.casefold() in BIOLOGICAL_UNIT_COLUMNS
+        or name.casefold() in _NUISANCE_CANDIDATES
+    ]
+
+
 def _bulk_batch_identification(
     df: pd.DataFrame,
     formula: str,
@@ -566,6 +580,8 @@ def _bulk_design_refusals(
     refusals = []
     _, terms = parse_safe_formula(formula, list(df.columns))
     main = {term[0].column: term[0] for term in terms if len(term) == 1}
+    if target not in main:
+        refusals.append("target_column_absent_from_formula")
     candidates = {str(c) for c in df.columns if str(c).casefold() in _NUISANCE_CANDIDATES}
     batches = candidates.union(batch_columns)
     for col in batches:
@@ -595,6 +611,8 @@ def _bulk_design_refusals(
         diagnostics["paired_biological_units"] = paired
         if paired < minimum_units:
             refusals.append("insufficient_paired_biological_units")
+        if paired != len(distinct):
+            refusals.append("PAIR_INCOMPLETE")
         block = main.get(unit_column)
         if (
             block is None
