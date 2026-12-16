@@ -180,6 +180,13 @@ def inspect_matrix(files: Snapshots, matrix: Matrix, *, lengths: bool = False) -
         return scan(file, matrix, lengths=lengths)
 
 
+def require_length_storage(audit: Audit) -> None:
+    require(
+        audit.finite and audit.positive and not audit.transformed and not audit.aliased,
+        "KEY_MISMATCH",
+    )
+
+
 def inspect_plan(policy: Port, files: Snapshots, plan: Plan, binding: Binding | None) -> Proof:
     ambient = sys.exception()
     audits: list[Audit] = []
@@ -200,14 +207,7 @@ def inspect_plan(policy: Port, files: Snapshots, plan: Plan, binding: Binding | 
             maps.append(align(node))
             audits.append(inspect_matrix(files, node.matrix))
             if node.lengths:
-                lengths = inspect_matrix(files, node.lengths, lengths=True)
-                require(
-                    lengths.finite
-                    and lengths.positive
-                    and not lengths.transformed
-                    and not lengths.aliased,
-                    "KEY_MISMATCH",
-                )
+                require_length_storage(inspect_matrix(files, node.lengths, lengths=True))
         topology(plan)
         if binding is None:
             raise Refusal("UNIT_UNVERIFIED")
@@ -283,13 +283,27 @@ def retain(
     preserve(store, files, proof.encode())
 
 
-def verify_inputs(files: Snapshots, plan: Plan, binding: Binding) -> None:
+def verify_inputs(files: Snapshots, plan: Plan, binding: Binding, proof: Proof) -> None:
     """Bind all retained originals to this pin, including dependencies of a derived target."""
-    for node in plan.nodes:
-        for matrix in (node.matrix, node.lengths):
-            if matrix is not None:
-                with files.open(matrix.content, matrix.size):
-                    pass
+    # Hash equality preserves the historical input, including declarations an
+    # older reader missed. Reinspect each distinct annotated selection once per
+    # pin, before either a page or an existing cache entry can be served.
+    checked: dict[tuple[Matrix, bool], Audit] = {}
+    for node, prior in zip(plan.nodes, proof.audits, strict=True):
+        for matrix, lengths in ((node.matrix, False), (node.lengths, True)):
+            if matrix is None:
+                continue
+            with files.open(matrix.content, matrix.size) as file:
+                if matrix.format in ("u64", "f64"):
+                    continue  # Native bytes have no embedded declarations.
+                key = matrix, lengths
+                if key not in checked:
+                    checked[key] = scan(file, matrix, lengths=lengths)
+                actual = checked[key]
+                if lengths:
+                    require_length_storage(actual)
+                else:
+                    require(actual == prior and actual.count_storage(), "COUNT_ANCESTRY")
     for raw in (evidence(binding), *binding.sources):
         with files.open(sha256(raw).hexdigest(), len(raw)):
             pass
@@ -445,7 +459,11 @@ class Admission:
                 )
 
             require(allowed(), "FORBIDDEN")
-            verify_inputs(files, plan, binding)
+            verify_inputs(files, plan, binding, proof)
+            require(
+                authorize(self.policy, plan, binding, list(proof.audits)) == proof.signed_sources,
+                "COUNT_ANCESTRY",
+            )
             with files.open(spec.content, spec.size) as file:
 
                 def page(start: int, count: int) -> tuple[Block, ...]:
