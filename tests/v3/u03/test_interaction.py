@@ -14,7 +14,10 @@ from devharness.interfaces.mcp_server import DevHarnessMcpController
 from devharness.runtime.executor import ExecutionRequest
 
 
-@pytest.mark.parametrize("mutation", ["none", "omit", "wrong_q", "substitute", "pb"])
+@pytest.mark.parametrize(
+    "mutation",
+    ["none", "omit", "wrong_q", "substitute", "pb", "metadata", "lengths", "causal", "null"],
+)
 def test_registered_family(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str) -> None:
     ws = tmp_path / "ws"
     init_workspace_policy(ws, "public_only")
@@ -33,6 +36,9 @@ def test_registered_family(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, muta
     df.loc["zero"] = 0
     df.iloc[::-1].to_csv(ws / "y.csv", index_label="feature_id")
     meta.to_csv(ws / "x.csv", index=False)
+    if mutation == "lengths":
+        params["effective_lengths"] = "lengths.csv"
+        (df + 100).to_csv(ws / "lengths.csv", index_label="feature_id")
     if mutation == "pb":
         kernel = "scrna_pseudobulk_dreamlet"
         write_calibrated_scrna_cohort_h5ad(ws / "a.h5ad")
@@ -69,7 +75,9 @@ def test_registered_family(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, muta
             kind=kernel,
             question="test",
             estimand="log2FC",
-            claim_type="differential_expression",
+            claim_type={"causal": "perturbation_causal", "null": "null_finding"}.get(
+                mutation, "differential_expression"
+            ),
             definition={},
         )
         res = ctl.executor.execute_tier1(
@@ -84,19 +92,145 @@ def test_registered_family(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, muta
             )
         )
         assert res.status == "completed", res.error
+        if mutation in {"metadata", "lengths"}:
+            path = ws / ("x.csv" if mutation == "metadata" else "lengths.csv")
+            path.write_text(path.read_text().splitlines()[0] + "\n")
         report = ctl.ops.run_critic_review(
             session_id="s",
             aim_id="a",
             run_id=res.run_id,
-            claim_type="differential_expression",
-            requested_tier="L1",
+            claim_type="null_finding" if mutation == "null" else "differential_expression",
+            requested_tier="L2" if mutation == "null" else "L1",
         )
         census = report["table_census"]["primary"]
-        assert census["expected"] == (100 if mutation == "pb" else 121)
-        assert census["family_size"] == (100 if mutation == "pb" else 120)
-        assert census["adjustment_verified"] == (mutation in {"none", "pb"})
+        if mutation in {"metadata", "lengths"}:
+            assert census["integrity_hold"]
+        else:
+            assert census["expected"] == (100 if mutation == "pb" else 121)
+            assert census["family_size"] == (100 if mutation == "pb" else 120)
+        assert census["adjustment_verified"] == (mutation in {"none", "pb", "causal", "null"})
+        if mutation == "causal":
+            assert "critic_claim_or_design_disagrees_with_original_aim" in report["holds"]
+            altered = ctl.ops.run_critic_review(
+                session_id="s",
+                aim_id="a",
+                run_id=res.run_id,
+                claim_type="perturbation_causal",
+                design_kind="perturbation",
+                requested_tier="L1",
+            )
+            assert altered["verdict"] == "VETO"
+        if mutation == "null":
+            assert census["null_supported"] is False
         assert report["verdict"] == ("PASS" if mutation in {"none", "pb"} else "VETO")
         assert report["clinical_release_allowed"] is False
+        assert ctl.ledger.verify_chain()[0]
+    finally:
+        ctl.close()
+
+
+def test_independent_scopes_and_source_freeze(tmp_path: Path) -> None:
+    from devharness.custody.canonical import sha256_file
+
+    ws = tmp_path / "cohorts"
+    init_workspace_policy(ws, "public_only")
+    ctl = DevHarnessMcpController(ws)
+    try:
+        ctl.ledger.create_session(session_id="s", title="scope", workspace_mode="public_only")
+
+        def review(
+            name: str,
+            *,
+            target: str = "arm",
+            question: str = "same",
+            estimand: str = "log2FC",
+            levels: tuple[str, str] = ("ctrl", "stim"),
+            fdr: float = 0.05,
+        ) -> dict[str, Any]:
+            raw = build_calibrated_bulk_cohort(seed=2026 + len(name))
+            meta = raw["metadata"].rename(columns={"arm": target})
+            meta["donor_id"] = name + meta.donor_id
+            meta["sample_id"] = meta.donor_id
+            meta[target] = [levels[0]] * 5 + [levels[1]] * 5
+            y = f"{name}y.csv"
+            x = f"{name}x.csv"
+            pd.DataFrame(raw["counts"], columns=meta.sample_id, index=raw["genes"]).to_csv(
+                ws / y, index_label="feature_id"
+            )
+            meta.to_csv(ws / x, index=False)
+            propose_aim(
+                ctl.ledger,
+                session_id="s",
+                aim_id=name,
+                kind="bulk_de",
+                question=question,
+                estimand=estimand,
+                claim_type="differential_expression",
+                definition={},
+            )
+            params = dict(
+                expression=y,
+                metadata=x,
+                formula=f"~ {target} + batch",
+                target_term=target,
+                batch_columns=["batch"],
+                fdr=fdr,
+            )
+            res = ctl.executor.execute_tier1(
+                ExecutionRequest(
+                    session_id="s",
+                    branch_id="s:main",
+                    aim_id=name,
+                    kernel_id="bulk_de",
+                    execution_lane="tier1_curated",
+                    purpose="exploratory",
+                    parameters=params,
+                )
+            )
+            assert res.status == "completed", res.error
+            report = ctl.ops.run_critic_review(
+                session_id="s",
+                aim_id=name,
+                run_id=res.run_id,
+                claim_type="differential_expression",
+                requested_tier="L1",
+            )
+            assert report["verdict"] == "PASS"
+            return dict(report["table_census"]["primary"])
+
+        a, b = review("a"), review("bb")
+        assert a["sources_sha256"] != b["sources_sha256"]
+        assert a["comparison_sha256"] == b["comparison_sha256"]
+        for bad in (
+            review("other", target="sex"),
+            review("level", levels=("alt", "stim")),
+            review("q", question="changed"),
+            review("est", estimand="other"),
+            review("fdr", fdr=0.005),
+        ):
+            assert bad["comparison_sha256"] != a["comparison_sha256"]
+        plan = dict(kernel_id="bulk_de", parameters=dict(expression="ay.csv", metadata="ax.csv"))
+        assert not ctl.ops._peer_inputs_bound("s", plan, 100, {})
+        registered: dict[str, tuple[int, str]] = {}
+        for key in ("ay", "ax"):
+            digest = sha256_file(ws / (key + ".csv"))
+            ctl.ledger.register_artifact(
+                artifact_id=key,
+                session_id="s",
+                relative_path=key + ".csv",
+                sha256=digest,
+                fmt="csv",
+                measurement_class="metadata_only",
+                count_1_verified=False,
+                tainted_noncount=False,
+                privacy_class="public",
+                source_lane="intake",
+                metadata={},
+            )
+            registered[key] = (ctl.ledger.verify_chain()[1], digest)
+        last = registered["ax"][0]
+        assert not ctl.ops._peer_inputs_bound("s", plan, last, registered)
+        assert ctl.ops._peer_inputs_bound("s", plan, last + 1, registered)
         assert ctl.ledger.verify_chain()[0]
     finally:
         ctl.close()
