@@ -30,6 +30,7 @@ from devharness.custody.canonical import (
     canonical_json_bytes,
     canonical_json_str,
     parse_strict_json,
+    sha256_file,
     sha256_json,
     utc_now_iso,
 )
@@ -438,6 +439,24 @@ class RuntimeExecutor:
                         refs.append(item)
         return refs
 
+    def _check_artifact_checkpoints(
+        self, conn: sqlite3.Connection, request: ExecutionRequest, invalid: frozenset[str]
+    ) -> None:
+        """A retained artifact depends on its producer until a cut excludes it."""
+        sid, bid = request.session_id, request.branch_id
+        ancestors = {b["branch_id"] for b in self.ledger.branch_ancestry(sid, bid, conn=conn)}
+        for aid, branch in conn.execute(
+            "SELECT source_id,target_id FROM dependency_edges WHERE session_id=? "
+            "AND source_kind='artifact' AND target_kind='branch' AND edge_use='compute'",
+            (sid,),
+        ):
+            if branch not in ancestors or aid not in invalid:
+                continue
+            if branch == bid or self.ledger.is_artifact_visible_on_branch(
+                sid, bid, aid, allow_explicit_checkpoints=False, conn=conn
+            ):
+                raise PermissionError("Invalidated compute artifact checkpoint")
+
     def _require_compute_checkpoint(
         self,
         conn: sqlite3.Connection,
@@ -457,9 +476,14 @@ class RuntimeExecutor:
             )
             if runs.intersection((retained & visible) | {request.parent_run_id, source}):
                 raise PermissionError("Invalidated compute checkpoint")
-        references = set(
-            (*request.input_artifact_ids, *inputs, *self._collect_param_artifact_refs(request))
-        )
+        references = {
+            ref.strip()
+            for ref in (
+                *request.input_artifact_ids,
+                *inputs,
+                *self._collect_param_artifact_refs(request),
+            )
+        }
         for ref in tuple(references):
             if not ref or "\x00" in ref:
                 continue
@@ -475,6 +499,7 @@ class RuntimeExecutor:
                 },
             )
         if artifacts:
+            self._check_artifact_checkpoints(conn, request, artifacts)
             for aid, path_ref in conn.execute(
                 "SELECT artifact_id,relative_path FROM artifacts WHERE session_id=?",
                 (request.session_id,),
@@ -493,7 +518,6 @@ class RuntimeExecutor:
     ) -> None:
         def _validate(tx_conn: sqlite3.Connection) -> None:
             self._assert_branch_active(request.session_id, request.branch_id, conn=tx_conn)
-            self._require_compute_checkpoint(tx_conn, request)
             if check_aim:
                 self._assert_aim_exists(tx_conn, request.session_id, request.aim_id)
             if request.parent_run_id is not None:
@@ -526,6 +550,7 @@ class RuntimeExecutor:
                     branch_id=request.branch_id,
                     raw_ref=raw_ref,
                 )
+            self._require_compute_checkpoint(tx_conn, request)
 
         if conn is not None:
             _validate(conn)
@@ -1961,7 +1986,8 @@ class RuntimeExecutor:
         if not prepared:
             return []
 
-        # Phase 2: write validated outputs to dest_root and stage in DAG before ledger registration
+        # Harvest bytes are bound by the run receipt and artifact registration.
+        # The DAG object inventory contains the receipt result, not a second loose file.
         staged_writes: list[dict[str, Any]] = []
         dest_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
@@ -1974,7 +2000,7 @@ class RuntimeExecutor:
                 else:
                     shutil.copyfile(Path(entry["source"]), target)
                 target.chmod(0o600)
-                digest = self.dag.store_file(target)
+                digest = sha256_file(target)
                 aid = f"t2_{uuid.uuid4().hex[:12]}"
                 staged_writes.append({**entry, "artifact_id": aid, "digest": digest})
         except Exception:

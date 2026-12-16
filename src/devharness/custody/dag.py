@@ -43,10 +43,12 @@ def _file_stat_signature(fd: int) -> tuple[int, int, int, int]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
-def _atomic_link_bytes(path: Path, data: bytes, *, mode: int = 0o444) -> bool:
+def _atomic_link_bytes(
+    path: Path, data: bytes, *, mode: int = 0o444, transfer: Path | None = None
+) -> bool:
     if path.exists():
         return False
-    tmp = path.parent / f".{path.name}-{secrets.token_hex(8)}"
+    tmp = transfer or path.parent / f".{path.name}-{secrets.token_hex(8)}"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | FILE_FLAGS, mode)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -171,11 +173,17 @@ class StagedDagRecord:
             result=result,
         )
         self.intent = intent
-        if not _atomic_link_bytes(dag.root / PENDING, canonical_json_bytes(intent.model_dump())):
+        if not _atomic_link_bytes(
+            dag.root / PENDING,
+            canonical_json_bytes(intent.model_dump()),
+            transfer=dag.root.parent / f".marker-{self.node_sha}",
+        ):
             raise RuntimeError("DAG publication already pending")
         _sync_directory(dag.root)
         if self._draft is not None:
-            _atomic_link_bytes(self._node_path, self._draft)
+            _atomic_link_bytes(
+                self._node_path, self._draft, transfer=dag.root.parent / f".node-{self.node_sha}"
+            )
             dag._write_staged_root(self._tmp_name, self.node_sha)
         dag._check_candidate(intent, preparing=True)
         _sync_directory(dag.objects_dir)
@@ -515,9 +523,34 @@ class ExecutionDAG:
                 expected_sha256=intent.result,
             )
             if not preparing:
-                self.store_bytes(data)
-                _sync_directory(self.objects_dir)
+                self._publish_result(intent.node, intent.result, data)
         self._verify_chain(intent.node, staged=intent.result if preparing else None)
+
+    def _publish_result(self, node: str, digest: str, data: bytes) -> None:
+        """Only finish a transfer attributable to this exact committed intent."""
+        transfer = self.root.parent / f".transfer-{node}"
+        target = self.objects_dir / digest
+        if os.path.lexists(transfer):
+            # A process died immediately before or after link. Never adopt
+            # another inode or remove the only copy of uncommitted evidence.
+            self._read_regular_bounded(
+                transfer.parent, transfer.name, limit=MAX_JSON_BYTES, expected_sha256=digest
+            )
+            if not os.path.lexists(target):
+                if transfer.lstat().st_nlink != 1:
+                    raise ValueError("Unresolved result transfer")
+                os.link(transfer, target)
+            info = target.lstat()
+            if info.st_nlink != 2 or not os.path.samestat(info, transfer.lstat()):
+                raise ValueError("Unresolved result transfer")
+            # The published name and retained private result both survive.
+            transfer.unlink()
+            _sync_directory(transfer.parent)
+        else:
+            _atomic_link_bytes(target, data, transfer=transfer)
+        if target.lstat().st_nlink != 1:
+            raise ValueError("Unexpected result links")
+        _sync_directory(self.objects_dir)
 
     def _install(self, name: str, node: str) -> None:
         raw = self._read_regular_bounded(self.root, name, limit=256)

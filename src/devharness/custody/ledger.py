@@ -2893,6 +2893,12 @@ class CustodyLedger:
             raise PermissionError(f"Invalid branch_id format: {branch_id!r}")
         if conn is not None and not conn.in_transaction:
             raise RuntimeError("create_branch with explicit conn requires an active transaction")
+        if fork_from_dag_node is not None and fork_from_run_id is None:
+            node = self._verification_dag.read_node(fork_from_dag_node)
+            run_id = node["payload"].get("run_id")
+            if node["kind"] not in _RUN_EVENT_KINDS or not isinstance(run_id, str):
+                raise ValueError("Expected an unambiguous run checkpoint")
+            fork_from_run_id = run_id
         clean_title = title.strip() or branch_id
         now = utc_now_iso()
         with self._use_conn(conn) as tx_conn:
@@ -3157,7 +3163,7 @@ class CustodyLedger:
         if not SAFE_ARTIFACT_ID_RE.fullmatch(artifact_id):
             raise PermissionError(f"Invalid artifact_id format: {artifact_id!r}")
         active = _OUTPUTS.get()
-        if active and active[0] == self.db_path and conn is None:
+        if active and active[0] == self.db_path:
             _, dag, run_id, outputs = active
             registration: dict[str, Any] = dict(
                 artifact_id=artifact_id,
