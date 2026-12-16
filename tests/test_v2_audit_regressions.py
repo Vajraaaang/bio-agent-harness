@@ -3404,12 +3404,31 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
             assert hdr_inv["evidence_level"] == "L1"
             assert hdr_inv["epistemic_status"] == "exploratory"
 
+            before_retry = ctrl.ledger.verify_chain()
+            with pytest.raises(PermissionError, match="Invalidated compute input"):
+                ctrl.executor.execute_tier1(
+                    ExecutionRequest(
+                        session_id="s1",
+                        branch_id="s1:main",
+                        execution_lane="tier1_curated",
+                        kernel_id="bulk_de",
+                        purpose="exploratory",
+                        parameters=params,
+                    )
+                )
+            assert ctrl.ledger.verify_chain() == before_retry
+
             # 3) E6 sealed with requested_tier='none' MUST stay L1/exploratory
             _, r_none = _approve_and_run_confirmatory_mcp(
                 ctrl,
                 session_id="s1",
                 aim_id="a_e6_none",
-                params=params,
+                # The independent synthetic cohort is unaffected by the retraction.
+                params={
+                    **params,
+                    "expression": "data/ext_counts.csv",
+                    "metadata": "data/ext_meta.csv",
+                },
                 sa=sa,
                 priv_a=priv_a,
                 sr=sr,
