@@ -297,3 +297,13 @@ def test_virtual_design(tmp_path: Path, location: str) -> None:
         f.create_virtual_dataset(location, layout)
     with pytest.raises(ValueError, match="backing"):
         ChunkedExpressionStore(path)
+
+
+def test_indexed_parquet_key_mismatch(tmp_path: Path) -> None:
+    import pandas as pd
+
+    path = tmp_path / "indexed.parquet"
+    frame = pd.DataFrame({"s0": [0, 3], "s1": [4, 0]}, index=pd.Index(["a", "b"], name="gene_id"))
+    frame.to_parquet(path, index=True)
+    with pytest.raises(ValueError, match="^KEY_MISMATCH.*explicit feature column"):
+        inspect_expression_artifact(path)

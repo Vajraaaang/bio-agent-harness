@@ -377,7 +377,10 @@ def _zarr_matrix_attrs(grp: zarr.Group, layer: str | None) -> dict[str, Any]:
 def _parquet_columns(pf: Any) -> list[str]:
     """Only an explicit first feature column is shared by the legacy readers."""
     names: list[str] = pf.schema_arrow.names
-    error = "Parquet expression requires an explicit feature column and unique sample keys"
+    error = (
+        "KEY_MISMATCH: Parquet expression requires an explicit feature column "
+        "and unique sample keys"
+    )
     if len(names) < 2 or len(set(names)) != len(names) or not all(n.strip() for n in names):
         raise ValueError(error)
     first = pf.schema_arrow.field(0).type
