@@ -21,7 +21,7 @@ from devharness.custody.v3.codec import Fields, Refusal, canonical
 from ...custody.test_codec import CONTEXT, PIN
 
 HERE = Path(__file__).parent
-LITERAL = json.loads((HERE / "literal.json").read_bytes())
+LITERAL = json.loads((HERE / "v2/literal.json").read_bytes())
 
 
 def entries(values: dict[str, str]) -> dict[str, bytes]:
@@ -46,7 +46,7 @@ def snapshot(data: Fields) -> Snapshot:
 
 
 def test_machine_table() -> None:
-    path = HERE.parents[3] / "docs/v3/tasks/T13/01/formats.json"
+    path = HERE.parents[3] / "docs/v3/tasks/T13/01/v2/formats.json"
     assert path.read_bytes() == specification() + b"\n"
 
 
@@ -114,7 +114,7 @@ def test_q30_no_early_opening() -> None:
 
 
 @pytest.mark.parametrize(
-    "case", json.loads((HERE / "adverse.json").read_bytes()), ids=lambda v: v["case"]
+    "case", json.loads((HERE / "v2/adverse.json").read_bytes()), ids=lambda v: v["case"]
 )
 def test_adverse(case: Fields) -> None:
     from hashlib import sha256
@@ -133,11 +133,12 @@ def test_adverse(case: Fields) -> None:
 
 @pytest.mark.parametrize("old", json.loads((HERE / "superseded.json").read_bytes()))
 def test_superseded_role_tables_rejected(old: Fields) -> None:
-    from devharness.bio.qualification.contracts import decode_artifact
+    from devharness.bio.qualification.contracts.historical import inspect_original
 
     raw = old["raw"].encode()
-    assert decode_artifact(raw, CONTEXT, "Scope").digest == old["digest"]
-    with pytest.raises(Refusal, match="WRONG_DOMAIN"):
+    table = (HERE.parents[3] / "docs/v3/tasks/T13/01/formats.json").read_bytes().rstrip()
+    assert inspect_original(raw, CONTEXT, "Scope", table).digest == old["digest"]
+    with pytest.raises(Refusal, match="UNKNOWN_VERSION"):
         validate_artifact(raw, snapshot(LITERAL), "Scope")
 
 
@@ -147,7 +148,7 @@ def test_recheck_private_plan_against_retained_view() -> None:
     seal = dict(full.objects)[data["ids"]["ObservationSeal"]]
     exposed = restrict_seal(seal, full)
     assert dict(exposed.objects) == entries(
-        json.loads((HERE / "pre_open.json").read_bytes())["objects"]
+        json.loads((HERE / "v2/pre_open.json").read_bytes())["objects"]
     )
     private = {k: v for k, v in full.objects if k not in dict(exposed.objects)}
 

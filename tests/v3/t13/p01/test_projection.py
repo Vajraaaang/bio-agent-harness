@@ -13,7 +13,7 @@ from ...custody.test_codec import CONTEXT, PIN
 
 
 def test_standalone_pre_open_packet() -> None:
-    packet = json.loads(Path(__file__).with_name("pre_open.json").read_bytes())
+    packet = json.loads(Path(__file__).with_name("v2").joinpath("pre_open.json").read_bytes())
     entries = {
         k: bytes.fromhex(v[4:]) if v.startswith("hex:") else v.encode()
         for k, v in packet["objects"].items()

@@ -38,12 +38,13 @@ def test_reproduce() -> None:
     from .adverse import render
     from .vectors import restricted
 
-    assert (HERE / "pre_open.json").read_bytes() == restricted()
+    assert (HERE / "v2/pre_open.json").read_bytes() == restricted()
 
-    assert (HERE / "adverse.json").read_bytes() == render()
-    assert (HERE / "literal.json").read_bytes() == Corpus().render()
+    assert (HERE / "v2/adverse.json").read_bytes() == render()
+    assert (HERE / "v2/literal.json").read_bytes() == Corpus().render()
     assert (
-        h((HERE.parents[3] / "docs/v3/tasks/T13/01/formats.json").read_bytes().rstrip()) == FORMAT
+        h((HERE.parents[3] / "docs/v3/tasks/T13/01/v2/formats.json").read_bytes().rstrip())
+        == FORMAT
     )
 
 
@@ -248,7 +249,7 @@ def test_q31_abort_preserves_spend(zero: bool) -> None:
 
 def test_q30_observations_ignore_worker_but_preserve_history() -> None:
     values = []
-    for worker in (50, 51):
+    for worker in (50, 52):
         c = Corpus()
         c.cases()
         c.seal(worker)
@@ -381,8 +382,9 @@ def test_q19_markers_reference_imports() -> None:
 def test_a36_no_false_conformance() -> None:
     snap = snapshot(LITERAL)
     raw = dict(snap.objects)[LITERAL["ids"]["Assessment"]]
-    for name in ("FAIL", "HOLD"):
-        assert validate_artifact(raw.replace(b'"HOLD"', text(name)), snap, "Assessment")
+    assert validate_artifact(raw, snap, "Assessment").payload["decision"] == "HOLD"
+    with pytest.raises(Refusal, match="UNQUALIFIED_METHODOLOGY"):
+        validate_artifact(raw.replace(b'"HOLD"', b'"FAIL"'), snap, "Assessment")
     with pytest.raises(Refusal, match="UNQUALIFIED_METHODOLOGY"):
         validate_artifact(raw.replace(b'"HOLD"', b'"CONFORMANT"'), snap, "Assessment")
 

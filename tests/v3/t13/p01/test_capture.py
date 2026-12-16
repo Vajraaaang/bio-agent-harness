@@ -50,24 +50,26 @@ from .test_baseline import records
 from .vectors import HERE, Corpus, Row, h, text, uid
 
 
-def nine(path: Path, c: Corpus, flip: bool, existing: Host | None = None) -> Sharp:
+def nine(path: Path, c: Corpus, flip: bool, existing: Host | None = None, index: int = 0) -> Sharp:
     """One charged development control, exact first cell. All potential counts are one."""
     c.physical = True
     partition = uid(500 + c.ordinal - 1)
     c.policy["attempts"][-1]["partition"] = partition
-    c.cases()
-    c.charge()
-    mask = c.truth[0]["mask"] ^ int(flip)
+    if not c.host_rows:
+        c.cases()
+        c.charge()
+    origin = c.origins[index]["members"]
+    mask = c.truth[index]["mask"] ^ int(flip)
     bits = mask.to_bytes(2, "little")
     rows = tuple(
         BlindRow(
             key=k,
-            sample=k,
-            library=k,
-            specimen=k,
+            sample=origin[i]["sample"],
+            library=origin[i]["library"],
+            specimen=origin[i]["specimen"],
             aliquot=None,
-            unit=uid(c.offset + 1000 + i // 2),
-            block=uid(c.offset + 2000 + i // 2),
+            unit=origin[i]["unit"],
+            block=origin[i]["block"],
             time=None,
         )
         for i, k in enumerate(c.names())
@@ -78,12 +80,34 @@ def nine(path: Path, c: Corpus, flip: bool, existing: Host | None = None) -> Sha
     )
     host = existing or Host(path.resolve())
     features = ("a", "b")
-    node = keyed(host, "fixture", measured, features, ((1, 1),) * 18, shuffle=c.reordered)
+    values = tuple(
+        (1, 2 if c.order[index]["alternative"] and m.arm == "active" else 1) for m in measured
+    )
+    node = keyed(host, "fixture", measured, features, values, shuffle=c.reordered)
+    # Equal count matrices can have distinct retained synthetic acquisition receipts.
+    if c.offset or index:
+        number = c.offset + index
+        source_record = CODEC.make(
+            "SourceRecord",
+            dict(
+                CODEC.decode(host.sources["fixture"]).payload,
+                recorded_at=f"2029-12-31T23:59:59.{number:06d}Z",
+            ),
+        )
+        host.sources["fixture"] = source_record.raw
+        node = node.model_copy(update=dict(source=source_record.digest))
+        att = host.key.sign(
+            "Attestation",
+            purpose="source",
+            subject=statement(CODEC, node).digest,
+            actor_id=host.key.pin.actor,
+        )
+        node = node.model_copy(update=dict(attestation=att.raw.decode()))
     pins = pin(CODEC, Method.FISHER)
-    if c.ordinal == 1:
+    if c.ordinal == 1 and index == c.probe == 0:
         cut, worker = admitted(host, (node,), pins, units=9)
     else:
-        cut, worker = admit_next(host, node, partition, pins, c.offset)
+        cut, worker = admit_next(host, node, partition, pins, c.offset + index * 100)
     source, req, _, obj = setup_blind(
         features, content=reference(CODEC, node.matrix).digest, bits=bits
     )
@@ -111,10 +135,10 @@ def nine(path: Path, c: Corpus, flip: bool, existing: Host | None = None) -> Sha
             pairs=pairs,
             source_features=node.matrix.features,
             partition=partition,
-            intent=uid(c.offset + 88),
+            intent=uid(c.offset + 88 + index),
             source_observations=node.matrix.observations,
-            slot_id=c.cells[0]["slot"],
-            allocation_ppb=5000000,
+            slot_id=c.order[index]["slot"],
+            allocation_ppb=c.order[index]["allocation_ppb"],
         )
     )
     wire = Builder(CODEC)
@@ -190,17 +214,31 @@ def live(
     existing: Host | None = None,
     reorder: bool = False,
     wrong_axis: str = "",
+    series: Corpus | None = None,
+    all_completed: bool = False,
+    index: int = 0,
 ) -> tuple[Corpus, Row, tuple[tuple[int, str, bytes], ...]]:
     wire = Builder(CODEC)
     wire.add("ClaimClasses", permitted=["fisher_sharp_null"])
     pins = pin(CODEC, Method.FISHER)
     original = records(wire.freeze(), pins.evidence, pins.registration.evidence)
-    c = Corpus({k: v.encode() for k, v in original.items()})
+    if not full:
+        s = synthetic(path.resolve())
+        assert s.source.live
+        existing = s.source.live.host
+    existing = existing or Host(path.resolve())
+    c = series or Corpus(
+        {k: v.encode() for k, v in original.items()}, source_key=existing.key.public.payload["key"]
+    )
     if previous:
         c.advance(previous, uid(500 + previous.ordinal))
+    if not all_completed and series is None:
+        index = c.probe
+    c.all_completed = all_completed or series is not None
     c.reordered = reorder
     c.wrong_axis = wrong_axis
-    s = nine(path, c, flip, existing) if full else synthetic(path.resolve())
+    if full:
+        s = nine(path, c, flip, existing, index)
     result = s.evaluate()
     obs = s.source.observation
     assert obs and s.source.live and s.trial.premises
@@ -310,7 +348,7 @@ def live(
             build="v1",
         ),
     )
-    spec = json.loads(c.objects[c.cells[0]["definition"]["content"]])
+    spec = json.loads(c.objects[c.order[index]["definition"]["content"]])
     definition = put("Definition", dict(spec, pairs=8, mass=[1, 256]))
     schedule = [
         dict(
@@ -322,8 +360,8 @@ def live(
         for i in range(8)
     ]
     if full:
-        family = c.cells[0]["family"]
-        definition = c.cells[0]["definition"]
+        family = c.order[index]["family"]
+        definition = c.order[index]["definition"]
         schedule = [p.model_dump(mode="json") for p in b.enrollment.pairs.pairs]
     control = json.loads(c.objects[admission["content"]])
     facts = put(
@@ -342,7 +380,7 @@ def live(
     )
     cap = dict(
         facts=facts,
-        version="expression.fixture.capture/1",
+        version="expression.fixture.capture/2",
         scope=c.ids["Scope"],
         snapshot=snap,
         enrollment=put("Enrollment", b.enrollment.encode()),
@@ -383,11 +421,12 @@ def live(
         observed = [
             dict(
                 feature=r.payload["feature_id"],
+                hypothesis=r.payload["hypothesis_digest"],
                 status="estimated",
-                effect=0,
-                p=1,
-                q=1,
-                holm=1,
+                effect=r.payload["effect"],
+                p=r.payload["p_value"],
+                q=r.payload["q_bh"],
+                holm=r.payload["adjusted_p_holm"],
                 convergence="exact",
                 reason=None,
                 diagnostic=diagnostic(result, i)["details"],
@@ -396,9 +435,9 @@ def live(
         ]
         raw = json.loads(s.actual)
         projection = json.loads(
-            (HERE.parents[3] / "docs/v3/tasks/T13/01/formats.json").read_bytes()
+            (HERE.parents[3] / "docs/v3/tasks/T13/01/v2/formats.json").read_bytes()
         )
-        c.actual = dict(
+        current = dict(
             request=cap["request"],
             rows=observed,
             projection={k: raw[k] for k in projection["design_projection"]},
@@ -414,6 +453,12 @@ def live(
                 refusal=None,
             ),
         )
+        if series is not None:
+            c.actuals[index] = current
+        else:
+            c.actual = current
+        c.host_rows.extend(journal)
+        c.host_subjects[rev - 1] = c.subject
     return c, cap, journal
 
 
@@ -553,10 +598,19 @@ def test_admission_only_same_bytes_different_roster(tmp_path: Path) -> None:
 
     c, _, journal = live(tmp_path, True)
     c.seal()
-    matched = payload(c.objects, c.winners[0])
-    other = payload(c.objects, c.winners[2])
-    assert c.rows[0]["blind_input"] == c.rows[2]["blind_input"]
-    assert c.rows[0]["units"] != c.rows[2]["units"]
+    matched = payload(c.objects, c.winners[c.probe])
+    received = Corpus({k: c.objects[k] for k in c.original}, source_key=c.source_key)
+    received.objects.update(c.objects)
+    received.physical = True
+    received.admission_only = True
+    received.policy["attempts"][0]["partition"] = uid(500)
+    received.cases()
+    received.seal()
+    c = received
+    foreign = next(i for i in (2, 3) if not c.order[i]["alternative"])
+    other = payload(c.objects, c.winners[foreign])
+    assert c.rows[c.probe]["blind_input"] == c.rows[foreign]["blind_input"]
+    assert c.rows[c.probe]["units"] != c.rows[foreign]["units"]
     cause = c.put(
         "Incident",
         dict(
@@ -566,6 +620,8 @@ def test_admission_only_same_bytes_different_roster(tmp_path: Path) -> None:
             cause="UNAVAILABLE",
             affected=["a", "b"],
             original=None,
+            native=None,
+            trace=None,
         ),
     )
     for same in (True, False):
@@ -574,7 +630,7 @@ def test_admission_only_same_bytes_different_roster(tmp_path: Path) -> None:
             admission=matched["admission"],
             proof=matched["proof"],
             refusal=cause,
-            start=(matched if same else other)["start"],
+            start=payload(c.objects, c.winners[c.probe if same else foreign])["start"],
         )
         key = c.add("Execution", changed)
         snap = Snapshot(
@@ -584,7 +640,7 @@ def test_admission_only_same_bytes_different_roster(tmp_path: Path) -> None:
             tuple(c.objects.items()),
             journal,
             floors=(text(c.floor()),),
-            subjects=(c.subject,),
+            subjects=(),
         )
         if same:
             assert validate_artifact(c.objects[key], snap, "Execution").digest == key
@@ -602,8 +658,8 @@ def admit_next(
     )
     cohort = Cohort(
         partition,
-        tuple(uid(offset + 1000 + i) for i in range(9)),
-        tuple(uid(offset + 2000 + i) for i in range(9)),
+        tuple(sorted({str(m.unit) for m in node.metadata})),
+        tuple(sorted({str(m.block) for m in node.metadata})),
         (node.matrix.content,),
         "known",
     )

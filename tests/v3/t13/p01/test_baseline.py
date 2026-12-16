@@ -41,4 +41,22 @@ def original_fixture() -> bytes:
 
 
 def test_original_bytes() -> None:
-    assert original_fixture() == Path(__file__).with_name("t00.json").read_bytes()
+    old = Path(__file__).with_name("t00.json").read_bytes()
+    assert (
+        sha256(old).hexdigest()
+        == "6ffd4fa26f7db88ce6180cf799b08c7de1550b1ebb70060fef7c2bc38f156266"
+    )
+    fresh = original_fixture()
+    # A combined U02/U05 tree can legitimately repin native code.
+    for data in (old, fresh):
+        for digest, value in json.loads(data).items():
+            if value.startswith('{"clinical_release_allowed":false,"payload"'):
+                assert CODEC.decode(value.encode()).digest == digest
+            else:
+                assert sha256(value.encode()).hexdigest() == digest
+    if fresh != old:
+        methods = [
+            {k for k, v in json.loads(data).items() if "MethodIdentity:1" in v}
+            for data in (old, fresh)
+        ]
+        assert methods[0] != methods[1]

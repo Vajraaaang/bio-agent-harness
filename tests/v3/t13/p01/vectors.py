@@ -9,7 +9,7 @@ from typing import Any
 
 type Row = dict[str, Any]
 HERE = Path(__file__).parent
-FORMAT = "36719c42c2f0f47f173864b87070c5541dde1d885f3d740a5ea1a41e54dc238b"
+FORMAT = "ac3f9d82456f0618b6a9d51b734e4f1c5ee647f7271454fb7db548c63ea981e7"
 CLOCK = "2030-01-01T00:00:00.000000Z"
 PURPOSES = ["parameters", "biology", "assignment", "nuisance", "measurement", "sentinel"]
 FEATURES = ["a", "b"]
@@ -28,7 +28,7 @@ def uid(i: int) -> str:
 
 
 def logical(*parts: object) -> str:
-    b = hashlib.sha256(b"devharness.qualification.id/1\0" + text(parts)).digest()
+    b = hashlib.sha256(b"devharness.qualification.id/2\0" + text(parts)).digest()
     return str(uuid.UUID(bytes=b[:16], version=4))
 
 
@@ -41,7 +41,7 @@ def page(rows: list[Any]) -> bytes:
 
 
 def root(kind: str, rows: list[Row]) -> str:
-    return h(b"devharness.qualification.rows/1/" + kind.encode() + b"\0" + page(rows))
+    return h(b"devharness.qualification.rows/2/" + kind.encode() + b"\0" + page(rows))
 
 
 def payload(objects: dict[str, bytes], key: str) -> Row:
@@ -50,7 +50,26 @@ def payload(objects: dict[str, bytes], key: str) -> Row:
 
 
 class Corpus:
-    def __init__(self, originals: dict[str, bytes] | None = None):
+    def __init__(
+        self,
+        originals: dict[str, bytes] | None = None,
+        *,
+        source_key: str = "7" * 64,
+        mode: str = "LITERAL",
+    ):
+        self.source_key = source_key
+        self.mode = mode
+        self.actuals: dict[int, Row] = {}
+        self.all_completed = False
+        self.admission_only = False
+        self.failed: set[int] = set()
+        self.origins: list[Row] = []
+        self.lineage: str | None = None
+        self.negative: str | None = None
+        self.prior_span: Row = dict(last=0, head="0" * 64)
+        self.host_rows: list[tuple[int, str, bytes]] = []
+        self.host_subjects: dict[int, bytes] = {}
+        self.review_key: str | None = None
         self.objects = originals or {
             k: v.encode() for k, v in json.loads((HERE / "t00.json").read_bytes()).items()
         }
@@ -66,11 +85,18 @@ class Corpus:
         self.original = set(self.objects)
         self.roles: dict[str, str] = {}
         self.policy: Row = dict(
-            workspace=uid(1), domain=uid(2), account=uid(3), lineage=uid(4), attempts=[]
+            version="qualification.development/2",
+            workspace=uid(1),
+            domain=uid(2),
+            account=uid(3),
+            lineage=uid(4),
+            attempts=[],
         )
         self.ids: dict[str, str] = {}
         self.roots: dict[str, list[Row]] = {}
         self.matrix()
+        self.order = sorted(self.cells, key=lambda x: (x["allocation_ppb"], x["id"]))
+        self.probe = next(i for i, c in enumerate(self.order) if c["alternative"] is None)
 
     def put(self, role: str, body: Any) -> Row:
         media = "application/json"
@@ -87,14 +113,14 @@ class Corpus:
         self.objects[key] = raw
         self.roles[key] = role
         schema = h(
-            b"devharness.qualification.file/1\0" + bytes.fromhex(FORMAT) + b"\0" + role.encode()
+            b"devharness.qualification.file/2\0" + bytes.fromhex(FORMAT) + b"\0" + role.encode()
         )
         return dict(schema=schema, media=media, bytes=len(raw), content=key)
 
     def add(self, kind: str, body: Row) -> str:
         raw = text(
             dict(
-                format="qualification.development/1",
+                format="qualification.development/2",
                 workspace=uid(1),
                 domain=uid(2),
                 clinical_release_allowed=False,
@@ -102,10 +128,41 @@ class Corpus:
                 payload=body,
             )
         )
-        key = h(b"devharness.qualification.development/1/" + kind.encode() + b"\0" + raw)
+        key = h(b"devharness.qualification.development/2/" + kind.encode() + b"\0" + raw)
         self.objects[key] = raw
         self.ids[kind] = key
         return key
+
+    def directory(self) -> list[Row]:
+        roles = {
+            31: "investigator",
+            32: "developer",
+            33: "officer",
+            34: "assessor",
+            35: "assessor",
+            50: "worker",
+            51: "journal",
+            52: "worker",
+            700: "source",
+        }
+        keys = {
+            34: "1cf0020d0e10d1ad5e893cc9990550dbcbc9c1da3c03e4066426ed45a8f9c6d1",
+            35: "70c6d105d526533907eeac7146d7b9d9f5d442e27eba02d725d14d700cc6511d",
+            700: self.source_key,
+        }
+        return sorted(
+            [
+                dict(
+                    actor=uid(i),
+                    accountable=uid(i),
+                    duty=duty,
+                    key=keys.get(i),
+                    kind="SERVICE" if duty in ("worker", "journal") else "HUMAN",
+                )
+                for i, duty in roles.items()
+            ],
+            key=text,
+        )
 
     def matrix(self) -> None:
         keys = {
@@ -289,6 +346,9 @@ class Corpus:
                 developer=uid(32),
                 officers=[uid(33)],
                 assessors=[uid(34), uid(35)],
+                namespace=uid(97),
+                shared=[h(b"fixed reference")],
+                directory=self.directory(),
             ),
         )
         method = dict(
@@ -324,7 +384,8 @@ class Corpus:
             generator=put(
                 "Generator",
                 dict(
-                    algorithm="public schedule",
+                    algorithm="committed-table" if self.mode == "STUDY" else "public schedule",
+                    mode=self.mode,
                     version="1",
                     source=h(b"g"),
                     order=PURPOSES,
@@ -402,6 +463,8 @@ class Corpus:
                         "Notice",
                         dict(
                             reason="AUTHORITY_UNAVAILABLE",
+                            ordinal=1,
+                            count=1,
                             actor=uid(34),
                             instant=CLOCK,
                             known=[scope],
@@ -419,6 +482,7 @@ class Corpus:
         self.offset = (self.ordinal - 1) * 10000
         self.previous = earlier.ids["Closure"]
         self.prefix = earlier.floor()["retained"]
+        self.prior_span = earlier.floor()["span"]
         self.objects.update(earlier.objects)
         self.plan.update(
             attempt=self.ordinal, attempt_budget=[1, 20 << self.ordinal], previous=self.previous
@@ -464,6 +528,21 @@ class Corpus:
             ),
         )
 
+    def member_name(self, cell: int, k: str) -> str:
+        return f"s{self.offset + cell}_{k}"
+
+    def retain_lineage(self, links: list[Row] | None = None) -> None:
+        self.lineage = self.put(
+            "Lineage",
+            dict(
+                reservation=self.ids["EnrollmentReservation"],
+                partition=self.policy["attempts"][-1]["partition"],
+                nonce=h(text(["lineage", self.ordinal])),
+                rows=self.origins,
+                links=links or [],
+            ),
+        )["content"]
+
     def cases(self, attack: str = "") -> None:
         self.reserve()
         plan = self.ids["Plan"]
@@ -474,14 +553,15 @@ class Corpus:
         memberships = []
         relations = []
         uses = []
-        for i, cell in enumerate(self.cells):
+        for i, cell in enumerate(self.order):
             ident = uid(self.offset + 100 + i)
             names = self.names()
             members = [
                 dict(
                     unit=uid(self.offset + i * 100 + 1000 + j),
                     block=uid(
-                        self.offset + (2000 + j if self.physical and i == 0 else i * 100 + 1020 + j)
+                        self.offset
+                        + (2000 + j if self.physical and i == self.probe else i * 100 + 1020 + j)
                     ),
                     first=names[2 * j],
                     second=names[2 * j + 1],
@@ -515,7 +595,7 @@ class Corpus:
                 )
                 for k in PURPOSES
             ]
-            powered = i % 2 == 1
+            powered = cell["alternative"] is not None
             potential = [
                 dict(observation=name, active=[1, 2 if powered else 1], control=[1, 1])
                 for name in names
@@ -524,7 +604,7 @@ class Corpus:
             draws: list[Row] = []
             for stream in streams:
                 block = hashlib.sha256(
-                    b"devharness.qualification.draw/1\0"
+                    b"devharness.qualification.draw/2\0"
                     + seed
                     + bytes.fromhex(stream["key"])
                     + bytes(8)
@@ -540,10 +620,10 @@ class Corpus:
                 dict(
                     observations=names,
                     source_rows=list(reversed(range(18)))
-                    if self.reordered and i == 0 and self.wrong_axis != "rows"
+                    if self.reordered and i == self.probe and self.wrong_axis != "rows"
                     else list(range(18)),
                     source_columns=[1, 0]
-                    if self.reordered and i == 0 and self.wrong_axis != "columns"
+                    if self.reordered and i == self.probe and self.wrong_axis != "columns"
                     else [0, 1],
                     features=FEATURES,
                     orientation="observation_by_feature",
@@ -552,8 +632,49 @@ class Corpus:
             )
             nonce = h(text(["truth", self.offset + i]))
             salt = h(text(["salt", self.offset + i]))
+            physical = []
+            for j, name in enumerate(names):
+                label = self.member_name(i, name)
+                m = members[j // 2]
+                physical.append(
+                    dict(
+                        observation=name,
+                        unit=m["unit"],
+                        block=m["block"],
+                        donor=m["unit"],
+                        specimen=label,
+                        sample=label,
+                        library=label,
+                        aliquot=None,
+                    )
+                )
+            nuisance = h(text(["nuisance", self.offset + i]))
+            generator = self.scope["generator"]["content"]
+            basis = [plan, cell["id"], 0, ident, generator, latent[0], nuisance, nonce, potential]
+            self.origins.append(
+                dict(
+                    opportunity=ident,
+                    acquisition=uid(5000 + self.offset + i),
+                    namespace=uid(97),
+                    members=physical,
+                    latent=latent,
+                    innovation=latent[0],
+                    nuisance=nuisance,
+                    schedule=h(b"devharness.qualification.schedule/2\0" + text(basis)),
+                    plan=plan,
+                    branch=uid(990),
+                    basis="independent_fixture",
+                    influences=[],
+                )
+            )
             truth = dict(
                 opportunity=ident,
+                plan=plan,
+                cell=cell["id"],
+                index=0,
+                generator=generator,
+                innovation=latent[0],
+                nuisance=nuisance,
                 nonce=nonce,
                 realization_nonce=salt,
                 mask=mask,
@@ -566,20 +687,36 @@ class Corpus:
                 potential[mask & 1]["control"][1] = 100
             if attack == "draw" and i == 1:
                 draws[2]["words"][0] ^= 511
-            if attack == "sentinel" and i == 1:
+            if attack == "sentinel" and i < 2 and powered:
                 truth["sentinel"] = "a"
             self.truth.append(truth)
             row = dict(
                 cell=cell["id"],
                 index=0,
                 id=ident,
-                units=self.put("Units", dict(members=members, latent=latent, streams=streams)),
+                units=self.put(
+                    "Units",
+                    dict(
+                        members=members,
+                        latent=latent,
+                        streams=streams,
+                        availability=(
+                            "EXHAUSTED"
+                            if i in self.failed
+                            else "READY"
+                            if self.physical
+                            and not self.admission_only
+                            and (i == self.probe or self.all_completed)
+                            else "UNAVAILABLE"
+                        ),
+                    ),
+                ),
                 blind_input=blind,
                 truth_commitment=h(
-                    b"devharness.qualification.truth/1\0" + bytes.fromhex(nonce) + text(truth)
+                    b"devharness.qualification.truth/2\0" + bytes.fromhex(nonce) + text(truth)
                 ),
                 realization_commitment=h(
-                    b"devharness.qualification.realization/1\0" + bytes.fromhex(salt) + text(blind)
+                    b"devharness.qualification.realization/2\0" + bytes.fromhex(salt) + text(blind)
                 ),
             )
             self.rows.append(row)
@@ -595,6 +732,7 @@ class Corpus:
                 )
             )
             if attack == "abort":
+                self.retain_lineage()
                 return
             memberships.append(dict(opportunity=ident, members=members))
             relations.append(
@@ -612,6 +750,7 @@ class Corpus:
                     partition=self.policy["attempts"][-1]["partition"],
                 )
             )
+        self.retain_lineage()
         self.roots["inventory"] = [dict(plan=plan, opportunity=r) for r in self.rows]
         self.add(
             "CaseInventory",
@@ -635,7 +774,7 @@ class Corpus:
             "Progress",
             dict(reservation=r, inventory=inv, predecessor=self.prefix, pages=self.events),
         )
-        prefix = h(b"enrolled/1\0" + self.objects[log["content"]])
+        prefix = h(b"enrolled/2\0" + self.objects[log["content"]])
         intent = self.add(
             "Intent",
             dict(
@@ -671,7 +810,7 @@ class Corpus:
                 receipt=receipt,
                 ordinal=self.ordinal,
                 amount=[1, 20 << self.ordinal],
-                prefix=h(b"charged/1\0" + self.objects[receipt["content"]]),
+                prefix=h(b"charged/2\0" + self.objects[receipt["content"]]),
             ),
         )
 
@@ -686,6 +825,8 @@ class Corpus:
                 cause="CANCELLED",
                 affected=[],
                 original=None,
+                native=None,
+                trace=None,
             ),
         )
         changes = self.put("Interventions", [dict(subject=uid(40), incident=cause)])
@@ -717,7 +858,7 @@ class Corpus:
                 evidence=[],
             )
             events.append(event)
-            prev = h(b"event/1\0" + text(event))
+            prev = h(b"event/2\0" + text(event))
         charges = self.put(
             "Charges",
             dict(
@@ -725,6 +866,8 @@ class Corpus:
                 ordinal=1,
                 amount=[1, 40],
                 state="FORFEITED",
+                orphans=None,
+                nonacceptance=None,
                 path=None,
                 seal=None,
                 retained=prev,
@@ -742,6 +885,24 @@ class Corpus:
                 pending=[uid(61)] if pending else [],
                 quarantine=True,
             ),
+        )
+        negative = self.put(
+            "NegativeReceipt",
+            dict(
+                account=uid(3),
+                reservation=r,
+                inventory=None,
+                intent=None,
+                officer=uid(33),
+                instant=CLOCK,
+                prefix=h(text(["0" * 64, r, None, partial])),
+                result="NONE",
+                pages=[],
+            ),
+        )
+        self.negative = negative["content"]
+        charges = self.put(
+            "Charges", dict(json.loads(self.objects[charges["content"]]), nonacceptance=negative)
         )
         closure = self.add(
             "Closure",
@@ -779,6 +940,19 @@ class Corpus:
         self.roots["history"] = []
         for i, row in enumerate(self.rows):
             common = dict(worker=uid(worker), epoch=1, generation=1)
+            capture = self.actuals.get(i, self.actual if i == self.probe else {})
+            physical = bool(capture)
+            failed = i in self.failed
+            req = self.put(
+                "Request",
+                dict(
+                    method=self.scope["method"],
+                    input=row["blind_input"],
+                    disposition="FIXTURE",
+                    original=capture["request"] if physical else None,
+                    availability="EXHAUSTED" if failed else "READY" if physical else "UNAVAILABLE",
+                ),
+            )
             lease = self.put(
                 "Lease",
                 dict(
@@ -787,16 +961,9 @@ class Corpus:
                     authority_revision=1,
                     access=uid(self.offset + 200 + i),
                     consumed=CLOCK,
-                ),
-            )
-            physical = i == 0 and bool(self.actual)
-            req = self.put(
-                "Request",
-                dict(
-                    method=self.scope["method"],
-                    input=row["blind_input"],
-                    disposition="FIXTURE",
-                    original=self.actual["request"] if physical else None,
+                    retry=None,
+                    target=row["id"],
+                    request=req,
                 ),
             )
             start = self.add(
@@ -826,8 +993,23 @@ class Corpus:
                     cause="UNAVAILABLE",
                     affected=FEATURES,
                     original=None,
+                    native=None,
+                    trace=None,
                 ),
             )
+            if failed:
+                trace = self.put(
+                    "FailureTrace",
+                    dict(request=req, solver="fixture", iterations=8, maximum=8, stage="EXHAUSTED"),
+                )
+                refusal = self.put(
+                    "Incident",
+                    dict(
+                        json.loads(self.objects[refusal["content"]]),
+                        cause="NUMERICAL_FAILURE",
+                        trace=trace,
+                    ),
+                )
             usage = dict(
                 cpu_s=0,
                 wall_s=0,
@@ -841,7 +1023,7 @@ class Corpus:
                 "Execution",
                 dict(
                     start=start,
-                    outcome="ABSTAINED",
+                    outcome="FAILED" if failed else "ABSTAINED",
                     method_attempt=None,
                     admission=None,
                     proof=None,
@@ -856,7 +1038,7 @@ class Corpus:
             )
             if physical:
                 values = payload(self.objects, e)
-                values.update(self.actual["execution"])
+                values.update(capture["execution"])
                 e = self.add("Execution", values)
             self.path.append(
                 dict(
@@ -884,29 +1066,30 @@ class Corpus:
             rows = [
                 dict(
                     feature=name,
-                    status="unavailable",
+                    hypothesis=None,
+                    status="failed" if failed else "unavailable",
                     effect=None,
                     p=None,
                     q=None,
                     holm=None,
-                    convergence="not_run",
-                    reason="UNAVAILABLE",
+                    convergence="failed" if failed else "not_run",
+                    reason="NUMERICAL_FAILURE" if failed else "UNAVAILABLE",
                     diagnostic=None,
                 )
                 for name in FEATURES
             ]
             design = None
             if physical:
-                rows = self.actual["rows"]
-                design = self.actual["execution"]["realization"]
+                rows = capture["rows"]
+                design = capture["execution"]["realization"]
             obs = self.put("Observation", dict(input=row["blind_input"], design=design, rows=rows))
             item = dict(opportunity=row["id"], execution=e, history=hist, evidence=obs)
             logical = dict(plan=self.ids["Plan"], cell=row["cell"], index=0)
             science = dict(
                 logical,
                 input=json.loads(self.objects[row["blind_input"]["content"]]),
-                design=self.actual["projection"] if physical else None,
-                outcome="COMPLETED" if physical else "ABSTAINED",
+                design=capture["projection"] if physical else None,
+                outcome="COMPLETED" if physical else "FAILED" if failed else "ABSTAINED",
                 rows=rows,
             )
             history = dict(logical, item=item)
@@ -974,6 +1157,7 @@ class Corpus:
         differences = []
         self.roots["adjudication"] = []
         for i, row in enumerate(self.rows):
+            powered = self.order[i]["alternative"] is not None
             truth = self.put("Truth", self.truth[i])
             opp = row["id"]
             reconstruction = self.put(
@@ -987,6 +1171,8 @@ class Corpus:
                         dict(
                             feature=f,
                             statistic=None,
+                            minimum=None,
+                            hypothesis=None,
                             extreme=None,
                             support=512,
                             p=None,
@@ -1007,9 +1193,9 @@ class Corpus:
                         dict(
                             feature=f,
                             component=False,
-                            diagnostic=True,
+                            diagnostic=False,
                             threshold=False,
-                            family=True,
+                            family=False,
                             rejected=False,
                         )
                         for f in FEATURES
@@ -1025,9 +1211,9 @@ class Corpus:
                 comparison=comparison,
                 program_false=False,
                 slot_false=False,
-                detected=False if i % 2 else None,
+                detected=False if powered else None,
                 covered=None,
-                numerical_failure=False,
+                numerical_failure=i in self.failed,
                 no_call=True,
                 omissions=2,
                 exclusions=0,
@@ -1035,16 +1221,34 @@ class Corpus:
                 rejection_count=0,
                 effect_error=None,
             )
-            if i == 0 and self.actual:
+            capture = self.actuals.get(i, self.actual if i == self.probe else {})
+            if capture:
                 trace = json.loads(self.objects[reconstruction["content"]])
                 trace["disposition"] = "REBUILT"
-                for result in trace["results"]:
+                for result, actual in zip(trace["results"], capture["rows"], strict=True):
+                    active = powered and result["feature"] == "b"
                     result.update(
-                        statistic="0", extreme=512, p=[1, 1], q=[1, 1], holm=[1, 1], reason=None
+                        statistic="1" if active else "0",
+                        extreme=1 if active else 512,
+                        p=[1, 512 if active else 1],
+                        minimum=[1, 512 if active else 1],
+                        q=[1, 256 if active else 1],
+                        holm=[1, 256 if active else 1],
+                        hypothesis=actual["hypothesis"],
+                        reason=None,
                     )
                 compare = json.loads(self.objects[comparison["content"]])
+                compare["missing_effect"] = "INAPPLICABLE"
                 for match in compare["features"]:
-                    match.update(component=True, threshold=True)
+                    match.update(
+                        component=True,
+                        diagnostic=True,
+                        family=True,
+                        threshold=True,
+                        rejected=powered and match["feature"] == "b",
+                    )
+                if powered:
+                    check.update(rejection_count=1, detected=True)
                 check.update(
                     reconstruction=self.put("Reconstruction", trace),
                     comparison=self.put("Comparison", compare),
@@ -1088,11 +1292,17 @@ class Corpus:
                 )
             )
             differences.append(dict(opportunity=opp, discrepancies=["MISSING_DIAGNOSTIC"]))
-            if i == 0 and self.actual:
+            if i in self.failed:
+                failures[-1]["reasons"] = ["NUMERICAL_FAILURE"]
+                reach[-1].update(failed=2, unavailable=0)
+                totals[-1].update(numerical=1)
+            if capture:
                 differences[-1]["discrepancies"] = []
                 failures[-1]["reasons"] = []
                 reach[-1].update(complete=True, attempted=True, unavailable=0, no_call=False)
-                totals[-1].update(no_call=0, omitted=0)
+                totals[-1].update(no_call=0, omitted=0, detected=int(powered))
+        by_id = {r["cell"]: r for r in totals}
+        totals = [by_id[v["id"]] for v in self.cells]
         inv = payload(self.objects, self.ids["CaseInventory"])
         ind = self.put(
             "Independence",
@@ -1130,29 +1340,46 @@ class Corpus:
             )
 
         limits = []
+        honest = len(self.actuals) == 6 and self.ordinal == 1
         for gate in self.gates:
             lower = gate["metric"] == "power"
+            target = gate["target"]
+            num = target[0] if lower else target[1] - target[0]
+            right = (
+                self.put(
+                    "Enclosure",
+                    dict(low=integer(num), high=integer(num), denominator=integer(target[1])),
+                )
+                if honest
+                else None
+            )
             exact = self.put(
                 "Exact",
                 dict(
                     gate=gate["id"],
                     n=1,
-                    bad=int(lower),
+                    bad=int(lower and not self.actuals),
+                    plan=self.ids["Plan"],
+                    metric=gate["metric"],
+                    k=21,
+                    attempt=self.ordinal,
                     cutoff=None,
                     target=gate["target"],
                     delta_denominator=integer(840 << (self.ordinal - 1)),
                     left=None,
-                    right=None,
-                    status="UNRESOLVED",
+                    right=right,
+                    status="PROVED" if honest else "UNRESOLVED",
                 ),
             )
             limits.append(
                 dict(
                     gate=gate["id"],
-                    numerator=0,
+                    numerator=int(lower and bool(self.actuals)),
                     denominator=1,
                     cutoff=None,
-                    bound=0 if lower else 1,
+                    bound=(0.0011904761904761904 if lower else 0.9988095238095238)
+                    if honest
+                    else (0 if lower else 1),
                     exact_check=exact,
                     **{"pass": False},
                 )
@@ -1163,6 +1390,7 @@ class Corpus:
                 n=1,
                 cap=1,
                 searched_from=1,
+                plan=self.ids["Plan"],
                 misses=[interval(1)] * 21,
                 total=interval(21),
                 status="INSUFFICIENT",
@@ -1196,7 +1424,28 @@ class Corpus:
                     admitted=CLOCK,
                     expires="2031-01-01T00:00:00.000000Z",
                     revoked=None,
-                    prefix=self.ids["Debit"],
+                    prefix=h(
+                        b"devharness.qualification.review/2\0"
+                        + text(
+                            [
+                                uid(2),
+                                uid(1),
+                                uid(3),
+                                self.ids["Plan"],
+                                self.ids["Debit"],
+                                self.ids["ObservationSeal"],
+                                self.ids["Judgment"],
+                                self.scope["review_policy"],
+                                "DEVELOPMENT",
+                                uid(34 + i),
+                                digest,
+                                CLOCK,
+                                CLOCK,
+                            ]
+                        )
+                    ),
+                    reviewed=self.ids["Judgment"],
+                    issued=CLOCK,
                 )
             )
         roster = self.put(
@@ -1204,16 +1453,24 @@ class Corpus:
             dict(
                 policy=self.scope["review_policy"],
                 instant=CLOCK,
-                subjects=subjects,
-                status="MISSING",
+                subjects=subjects if honest else [],
+                status="MODEL_ONLY" if honest else "MISSING",
+                judgment=self.ids["Judgment"],
+                purpose="DEVELOPMENT",
             ),
         )
+        self.review_key = roster["content"]
+        missing = [
+            r["id"]
+            for index, r in enumerate(self.rows)
+            if index not in self.actuals and not (index == self.probe and self.actual)
+        ]
         diag = self.put(
             "Diagnostics",
             dict(
                 judgment=self.ids["Judgment"],
-                missing=[x["id"] for x in self.rows],
-                violations=["MISSING_DIAGNOSTIC"],
+                missing=missing,
+                violations=["MISSING_DIAGNOSTIC", "UNAVAILABLE"] if missing else [],
             ),
         )
         self.add(
@@ -1282,7 +1539,7 @@ class Corpus:
                 evidence=[],
             )
             log.append(event)
-            prev = h(b"event/1\0" + text(event))
+            prev = h(b"event/2\0" + text(event))
         charges = self.put(
             "Charges",
             dict(
@@ -1290,6 +1547,8 @@ class Corpus:
                 ordinal=self.ordinal,
                 amount=[1, 20 << self.ordinal],
                 state="CHARGED",
+                nonacceptance=None,
+                orphans=None,
                 path=self.path_file,
                 seal=self.ids["ObservationSeal"],
                 retained=prev,
@@ -1330,7 +1589,7 @@ class Corpus:
         surface = project(body, "scope phase attempt previous n attempt_budget max_attempts")
         surface["cells"] = [
             project(x, "id definition family slot allocation_ppb failure_rule")
-            for x in body["cells"]
+            for x in sorted(body["cells"], key=lambda v: (v["allocation_ppb"], v["id"]))
         ]
         scope = project(
             payload(self.objects, body["scope"]),
@@ -1347,6 +1606,22 @@ class Corpus:
             policy=h(text(prefix)),
             projected=surface,
             scope=scope,
+        )
+
+    def span(self) -> Row:
+        head = self.prior_span["head"]
+        first = self.prior_span["last"] + 1
+        for rev, actor, delta in self.host_rows:
+            subject = json.loads(self.host_subjects[rev]) if rev in self.host_subjects else None
+            head = h(
+                b"devharness.qualification.journal/2\0"
+                + text([head, uid(2), uid(1), self.ordinal, rev, actor, h(delta), subject])
+            )
+        return dict(
+            first=first,
+            last=first - 1 + len(self.host_rows),
+            previous=self.prior_span["head"],
+            head=head,
         )
 
     def floor(self) -> Row:
@@ -1369,6 +1644,21 @@ class Corpus:
             closed=closed,
             retained=retained,
             pending=False,
+            lineage=self.lineage,
+            span=self.span(),
+            review=self.review_key,
+            evidence=self.negative,
+            disposition="CONFIRMED"
+            if "Debit" in self.ids
+            else ("DENIED" if "Intent" in self.ids else "NONE")
+            if self.negative
+            else (
+                "INTENT"
+                if "Intent" in self.ids
+                else "ENROLLED"
+                if "CaseInventory" in self.ids
+                else "RESERVED"
+            ),
         )
 
     def raw_objects(self) -> dict[str, str]:
@@ -1387,6 +1677,7 @@ class Corpus:
         self.seal()
         private = {
             "TruthRule",
+            "Lineage",
             "Alternative",
             "Sentinel",
             "Matrix",

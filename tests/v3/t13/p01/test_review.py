@@ -77,7 +77,7 @@ def rewrite(c: Corpus, body: Row, events: list[Row], **changes: object) -> None:
     prev = "0" * 64
     for i, event in enumerate(events):
         event.update(sequence=i + 1, predecessor=prev)
-        prev = h(b"event/1\0" + text(event))
+        prev = h(b"event/2\0" + text(event))
     charges = json.loads(c.objects[body["charges"]["content"]])
     charges.update(changes, retained=prev)
     c.add("Closure", dict(body, log=c.put("Journal", events), charges=c.put("Charges", charges)))
@@ -145,6 +145,8 @@ def interrupted(c: Corpus, stage: str) -> Row:
             cause="CANCELLED",
             affected=[],
             original=None,
+            native=None,
+            trace=None,
         ),
     )
     changes = c.put("Interventions", [dict(subject=uid(40), incident=incident)])
@@ -351,7 +353,10 @@ def test_termination_precedes_retry(year: int) -> None:
             usage=dict(first["usage"], termination=stop),
         ),
     )
-    retry = c.put("Lease", dict(lease, access=uid(3011), generation=2))
+    evidence = c.put(
+        "Retry", dict(terminal=old, request=start["request"], officer=uid(33), issued=CLOCK)
+    )
+    retry = c.put("Lease", dict(lease, access=uid(3011), generation=2, retry=evidence))
     next_start = c.add("Start", dict(start, id=uid(3012), ordinal=2, generation=2, lease=retry))
     c.add("Execution", dict(first, start=next_start, prior=c.put("Attempts", [old])))
     if year == 2030:
@@ -386,7 +391,10 @@ def test_no_winner_must_close_after_incident(when: str) -> None:
     first = payload(c.objects, c.winners[0])
     incident = json.loads(c.objects[first["refusal"]["content"]])
     refusal = c.put("Incident", dict(incident, instant=when, cause="CANCELLED"))
-    cancelled = c.add("Execution", dict(first, outcome="CANCELLED", refusal=refusal))
+    cancelled = c.add(
+        "Execution",
+        dict(first, outcome="CANCELLED", refusal=refusal, usage=dict(first["usage"], wall_s=None)),
+    )
     c.path_file = c.put("Path", [dict(c.path[0], terminal=cancelled, winner=False, won=None)])
     rewrite(c, body, events, path=c.path_file)
     if when == CLOCK:

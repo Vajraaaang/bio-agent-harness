@@ -7,7 +7,7 @@ from typing import Any
 
 
 def render() -> bytes:
-    corpus = json.loads((Path(__file__).parent / "literal.json").read_bytes())
+    corpus = json.loads((Path(__file__).parent / "v2/literal.json").read_bytes())
     rows = []
     ids = corpus["ids"]
 

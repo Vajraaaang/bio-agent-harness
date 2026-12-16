@@ -26,9 +26,13 @@ STUB = (
 
 def test_independent_control() -> None:
     assert (
-        hashlib.sha256(b"devharness.qualification.development/1/Hold\0" + STUB).hexdigest()
+        hashlib.sha256(b"devharness.qualification.development/1/Hold\0" + ORIGINAL_STUB).hexdigest()
         == "14f127eaf9bcbcb03f34f77518db8efb2af79464e9fa91755a4ef032bf34273b"
     )
+
+
+ORIGINAL_STUB = STUB
+STUB = STUB.replace(b"development/1", b"development/2")
 
 
 def test_disabled_wire() -> None:
@@ -36,12 +40,12 @@ def test_disabled_wire() -> None:
 
     assert (
         decode_artifact(STUB, CONTEXT, "Hold").digest
-        == "14f127eaf9bcbcb03f34f77518db8efb2af79464e9fa91755a4ef032bf34273b"
+        == hashlib.sha256(b"devharness.qualification.development/2/Hold\0" + STUB).hexdigest()
     )
     for bad in (
         STUB + b"\n",
         STUB.replace(b"false", b"true"),
-        STUB.replace(b'/1"', b'/2"'),
+        ORIGINAL_STUB,
         STUB.replace(b'"domain"', b'"extra":null,"domain"'),
         STUB.replace(b'"enabled"', b'"enabled":false,"enabled"'),
         STUB.replace(b"NONE", b"GRANTED"),
