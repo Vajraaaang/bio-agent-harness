@@ -531,6 +531,27 @@ def check_embedded_bulk_design(
                 raise ValueError("UNIT_UNVERIFIED: conflicting embedded units")
 
 
+def _bulk_batch_identification(
+    df: pd.DataFrame,
+    formula: str,
+    batches: set[str],
+    diagnostics: dict[str, Any],
+) -> bool:
+    """Check batch identity regardless of numeric coding, without changing the fit."""
+    numeric = {
+        col: "category"
+        for col in batches
+        if pd.api.types.is_numeric_dtype(df[col]) and df[col].nunique() > 1
+    }
+    if not numeric:
+        return True
+    nominal = build_design_matrix(formula, df.astype(numeric))
+    audit = design_matrix_diagnostics(nominal)
+    diagnostics["nominal_batch_rank"] = audit["rank"]
+    diagnostics["nominal_batch_columns"] = audit["column_count"]
+    return bool(audit["rank"] == audit["standardized_rank"] == audit["column_count"])
+
+
 def _bulk_design_refusals(
     df: pd.DataFrame,
     units: list[str],
@@ -538,13 +559,16 @@ def _bulk_design_refusals(
     formula: str,
     batch_columns: Sequence[str],
     target: str,
+    minimum_units: int,
+    diagnostics: dict[str, Any],
 ) -> list[str]:
     """The legacy bulk estimator consumes one row per observation without aggregation."""
     refusals = []
     _, terms = parse_safe_formula(formula, list(df.columns))
     main = {term[0].column: term[0] for term in terms if len(term) == 1}
     candidates = {str(c) for c in df.columns if str(c).casefold() in _NUISANCE_CANDIDATES}
-    for col in candidates.union(batch_columns):
+    batches = candidates.union(batch_columns)
+    for col in batches:
         labels = df[col].astype(str).str.strip().str.casefold()
         if (
             df[col].isna().any()
@@ -553,6 +577,8 @@ def _bulk_design_refusals(
         ):
             refusals.append("DESIGN_MISMATCH")
             break
+    if not refusals and not _bulk_batch_identification(df, formula, batches, diagnostics):
+        refusals.append("rank_deficient_or_confounded_design")
     if unit_column.casefold() in {"sample", "sample_id"} or df[unit_column].isna().any():
         refusals.append("UNIT_UNVERIFIED")
     # A library or specimen key cannot split a known repeated donor into independent units.
@@ -563,6 +589,12 @@ def _bulk_design_refusals(
                 refusals.append("UNIT_UNVERIFIED")
                 break
     if len(set(units)) < len(df):
+        # Only units with within-unit variation contribute to a blocked contrast.
+        distinct = df[target].groupby(units).nunique()
+        paired = int(distinct.gt(1).sum())
+        diagnostics["paired_biological_units"] = paired
+        if paired < minimum_units:
+            refusals.append("insufficient_paired_biological_units")
         block = main.get(unit_column)
         if (
             block is None
@@ -679,11 +711,20 @@ def check_answerability(
         "insufficient_total_biological_units",
     }
     bulk_refusals = (
-        _bulk_design_refusals(df, units, resolved_unit_col, formula, batch_columns, target_column)
+        _bulk_design_refusals(
+            df,
+            units,
+            resolved_unit_col,
+            formula,
+            batch_columns,
+            target_column,
+            2 * min_units_per_arm,
+            diag,
+        )
         if bulk_fit
         else []
     )
-    refusal_codes.extend(bulk_refusals)
+    refusal_codes.extend(code for code in bulk_refusals if code not in refusal_codes)
     answerable = not bulk_refusals and not any(code in fatal for code in refusal_codes)
     return {
         "answerable": bool(answerable),

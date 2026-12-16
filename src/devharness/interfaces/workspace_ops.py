@@ -327,7 +327,12 @@ def _bulk_expression(
     path: Path, layer: str, metadata: pd.DataFrame, meta_keys: list[str], unit_column: str | None
 ) -> tuple[list[str], list[str], np.ndarray]:
     if path.name.lower().endswith((".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc")):
-        return _bulk_matrix(_bulk_frame(path))
+        frame = _bulk_frame(path)
+        if path.suffix.lower() in {".pq", ".parquet"}:
+            physical = pq.ParquetFile(path).schema_arrow.names
+            if physical != list(frame.columns) or not isinstance(frame.index, pd.RangeIndex):
+                raise ValueError("KEY_MISMATCH: ambiguous Parquet expression projection")
+        return _bulk_matrix(frame)
     store = ChunkedExpressionStore(path, layer=layer)
     genes = _bulk_keys(store.var_names)
     samples = _bulk_keys(store.obs_names)
@@ -1154,6 +1159,8 @@ class WorkspaceKernelService:
         gene_ids, sample_ids, mat = _bulk_expression(
             expr_path, insp.selected_layer, meta_df, meta_keys, kwargs.get("unit_column")
         )
+        if (insp.n_obs, insp.n_vars) != (len(sample_ids), len(gene_ids)):
+            raise ValueError("KEY_MISMATCH: inspection and bulk axes differ")
         samples, genes = sorted(sample_ids), sorted(gene_ids)
         alignment = {
             "expression_samples": _bulk_positions(sample_ids, samples),

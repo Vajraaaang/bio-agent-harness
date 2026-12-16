@@ -36,7 +36,7 @@ def inputs(n: int = 8) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         {
             "sample_id": samples,
             "mouse": [f"u{i}" for i in x],
-            "arm": ["C"] * (n // 2) + ["A"] * (n // 2),
+            "arm": ["C"] * (n // 2) + ["A"] * (n - n // 2),
         }
     )
     return y, meta, lengths
@@ -329,3 +329,67 @@ def test_continuous_and_transposed_lengths(service: WorkspaceKernelService) -> N
     assert model["model"] == "gaussian_ols"
     with pytest.raises(ValueError, match="cannot consume effective_lengths"):
         execute(service, y, meta, lengths, measurement_class="continuous_normalized")
+
+
+def test_nominal_batch_identification(service: WorkspaceKernelService) -> None:
+    y, meta, _ = inputs(12)
+    meta["batch"] = np.repeat([0, 1, 2], 4)
+    meta["arm"] = list("AAAABBBBAAAA")
+    with pytest.raises(ValueError, match="rank_deficient_or_confounded_design"):
+        execute(service, y, meta, formula="~ C(batch) + arm", batch_columns=["batch"])
+    with pytest.raises(ValueError, match="rank_deficient_or_confounded_design"):
+        execute(service, y, meta, formula="~ batch + arm", batch_columns=["batch"])
+    meta["arm"] = list("ABAB" * 3)
+    for formula, rank in (("~ batch + arm", 3), ("~ C(batch) + arm", 4)):
+        result = execute(service, y, meta, formula=formula, batch_columns=["batch"])
+        assert result["bulk_design_diagnostics"]["rank"] == rank
+
+
+def test_singleton_cannot_supply_pair(service: WorkspaceKernelService) -> None:
+    y, meta, _ = inputs(7)
+    meta["donor_id"] = list("aabbccd")
+    meta["arm"] = list("ABABABA")
+    with pytest.raises(ValueError, match="insufficient_paired_biological_units"):
+        execute(service, y, meta, formula="~ donor_id + arm", unit_column="donor_id")
+    y, meta, _ = inputs(8)
+    meta["donor_id"] = list("aabbccdd")
+    meta["arm"] = list("ABABABAB")
+    assert (
+        execute(service, y, meta, formula="~ donor_id + arm", unit_column="donor_id")[
+            "biological_unit_count"
+        ]
+        == 4
+    )
+
+
+def test_numeric_batch_crosscheck(service: WorkspaceKernelService) -> None:
+    y, meta, _ = inputs()
+    meta["arm"] = list("AAAABBBB")
+    meta["batch"] = [1, 1, 3, 3, 2, 2, 4, 4]
+    with pytest.raises(ValueError, match="rank_deficient_or_confounded_design"):
+        execute(service, y, meta, formula="~ batch + arm")
+    meta["batch"] = [1, 2, 3, 4] * 2
+    result = execute(service, y, meta, formula="~ C(batch) + arm")
+    assert result["bulk_design_diagnostics"]["rank"] == 5
+
+
+def test_parquet_projection(service: WorkspaceKernelService) -> None:
+    y, meta, _ = inputs()
+    y.index = pd.Index([101, 102, 103], name="gene_id")
+    meta.to_csv(service.workspace / "meta.csv", index=False)
+    path = service.workspace / "matrix.parquet"
+
+    def run() -> dict[str, Any]:
+        return service.handle_bulk_de(
+            expression="matrix.parquet",
+            metadata="meta.csv",
+            formula="~ arm",
+            target_term="arm",
+            unit_column="mouse",
+        )
+
+    y.reset_index().to_parquet(path, index=False)
+    assert run()["n_rows"] == 3
+    y.to_parquet(path, index=True)
+    with pytest.raises(ValueError, match="KEY_MISMATCH"):
+        run()
