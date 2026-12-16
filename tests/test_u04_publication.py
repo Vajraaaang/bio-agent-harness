@@ -109,6 +109,24 @@ def test_publication(tmp_path: Path, kind: str, cut: str) -> None:
         )
 
 
+def crash_link(ex: RuntimeExecutor, cut: str) -> None:
+    link = os.link
+
+    def interrupted_link(src: Path, dst: Path, **kwargs: Any) -> None:
+        role = {ex.dag.nodes_dir: "node", ex.dag.objects_dir: "result"}.get(Path(dst).parent)
+        if Path(dst).name == PENDING:
+            role = "marker"
+        if cut == f"link-before-{role}":
+            os._exit(73)
+        link(src, dst, **kwargs)
+        if cut == f"link-after-{role}":
+            os._exit(73)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(os, "link", interrupted_link)
+        ex.execute_tier1(request())
+
+
 def crash_worker(root: Path, kind: str, checkpoint: str, cut: str) -> None:
     """Run in a disposable interpreter. Hard exits deliberately skip all finally blocks."""
     state = root / ".devharness-daemon"
@@ -120,6 +138,9 @@ def crash_worker(root: Path, kind: str, checkpoint: str, cut: str) -> None:
         policy=load_workspace_policy(root),
         tier1_handlers={"bulk_de": lambda: {"ok": True}},
     )
+    if cut.startswith("link-"):
+        crash_link(ex, cut)
+        return
     if cut == "draft":
 
         def exit_before_prepare(*args: Any, **kw: Any) -> None:
@@ -833,7 +854,7 @@ def test_studio_and_export_only_receive_committed_output(
     with ZipFile(BytesIO(data)) as bundle:
         assert any(aid.encode() in bundle.read(name) for name in bundle.namelist()) == clean
     if not clean:
-        for ref in (aid, str(path)):
+        for ref in (aid, str(path), f"  {aid}  ", f"  {path}  "):
             with pytest.raises(PermissionError, match="Unpublished"):
                 runner.execute_tier1(
                     request().model_copy(update={"parameters": {"expression": ref}})
@@ -843,20 +864,222 @@ def test_studio_and_export_only_receive_committed_output(
 
 
 def test_invalidated_parameter_stops_before_handler(tmp_path: Path) -> None:
+    from devharness.custody.canonical import sha256_file
+
+    ex = workspace(tmp_path.resolve())
+    aid = "A"
+    path = ex.workspace / "stub.csv"
+    path.write_text("id,value\nx,42\n")
+    ex.ledger.register_artifact(
+        artifact_id=aid,
+        session_id="s",
+        relative_path=path.name,
+        sha256=sha256_file(path),
+        fmt="csv",
+        measurement_class="metadata_only",
+        count_1_verified=False,
+        tainted_noncount=False,
+        privacy_class="public",
+        source_lane="intake",
+        metadata={},
+    )
+    assert ex.ledger.is_artifact_visible_on_branch("s", "s:main", aid)
+    propagate_invalidation(
+        ex.ledger, session_id="s", seeds=[("artifact", aid, "compute")], reason="bad"
+    )
+    for ref in (
+        aid,
+        str(path.relative_to(ex.workspace)),
+        str(path),
+        f" {aid} ",
+        f" {path} ",
+        f" ./{path.relative_to(ex.workspace)} ",
+    ):
+        with pytest.raises(PermissionError, match="Invalidated"):
+            ex.execute_tier1(request().model_copy(update={"parameters": {"expression": ref}}))
+    assert not ex.ledger.unresolved_attempts()
+
+
+@pytest.mark.parametrize("role", ["node", "marker", "result"])
+@pytest.mark.parametrize("side", ["before", "after"])
+def test_crash_during_link(tmp_path: Path, role: str, side: str) -> None:
+    ex = workspace((tmp_path / "ws").resolve())
+    crash(ex, "run_completed", "", f"link-{side}-{role}")
+    ledger = CustodyLedger(ex.ledger.db_path)
+    count = 1 if role == "result" else 0
+    assert inspect_archive(ex.workspace, tmp_path).count == count
+    assert len(ledger.unresolved_attempts()) == 1 - count
+    ex.execute_tier1(request())
+    assert inspect_archive(ex.workspace, tmp_path).count == count + 1
+
+
+@pytest.mark.parametrize("rollback", [False, True])
+def test_offline_harvest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollback: bool) -> None:
+    from devharness.runtime.oci import OciEngine, OciExecutionResult, OciExecutionSpec
+
+    ex = workspace((tmp_path / "ws").resolve())
+    engine = OciEngine(engine="docker", binary="unused")
+
+    def fake(spec: OciExecutionSpec, **kwargs: Any) -> OciExecutionResult:
+        assert spec.output_dir
+        (Path(spec.output_dir) / "fixture.csv").write_text("id,value\nx,42\n")
+        return OciExecutionResult(
+            engine="docker",
+            container_id="local-stub",
+            returncode=0,
+            stdout="",
+            stderr="",
+            timed_out=False,
+        )
+
+    monkeypatch.setattr(engine, "run", fake)
+    runner = RuntimeExecutor(
+        workspace=ex.workspace,
+        ledger=ex.ledger,
+        policy=ex.policy,
+        dag=ex.dag,
+        oci_engine_factory=lambda: engine,
+    )
+    req = ExecutionRequest(
+        session_id="s",
+        branch_id="s:main",
+        kernel_id="exploratory_python",
+        execution_lane="tier2_exploratory",
+        purpose="exploratory",
+        inline_code="pass",
+    )
+    if rollback:
+        append = ex.ledger.append_event
+
+        def cut(conn: sqlite3.Connection, **kwargs: Any) -> tuple[int, str]:
+            if kwargs["kind"] == "dag_publication":
+                raise OSError("cut")
+            return append(conn, **kwargs)
+
+        monkeypatch.setattr(ex.ledger, "append_event", cut)
+        with pytest.raises(OSError, match="cut"):
+            runner.execute_tier2_oci(req)
+    else:
+        result = runner.execute_tier2_oci(req)
+        assert result.status == "completed"
+        assert len(result.payload["harvested_outputs"]) == 1
+    assert inspect_archive(ex.workspace, tmp_path).count == int(not rollback)
+    assert len(list(ex.dag.objects_dir.iterdir())) == int(not rollback)
+    with ex.ledger.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM artifacts").fetchone()[0] == int(not rollback)
+
+
+def test_explicit_registration_during_failed_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from devharness.custody.canonical import sha256_file
+
+    ex = workspace((tmp_path / "ws").resolve())
+    path = ex.workspace / "outputs" / "stub.csv"
+    path.parent.mkdir()
+
+    def handler(**kw: Any) -> dict[str, str]:
+        path.write_text("id,value\nx,42\n")
+        with ex.ledger.transaction() as c:
+            ex.ledger.register_artifact(
+                conn=c,
+                artifact_id="T",
+                session_id="s",
+                relative_path="outputs/stub.csv",
+                sha256=sha256_file(path),
+                fmt="csv",
+                measurement_class="derived_result",
+                count_1_verified=False,
+                tainted_noncount=True,
+                privacy_class="public",
+                source_lane="tier1_curated",
+                metadata={},
+            )
+        return {"table_id": "T", "table_sha256": sha256_file(path)}
+
+    runner = RuntimeExecutor(
+        workspace=ex.workspace,
+        ledger=ex.ledger,
+        dag=ex.dag,
+        policy=ex.policy,
+        tier1_handlers={"bulk_de": handler},
+    )
+    append = ex.ledger.append_event
+
+    def cut(conn: sqlite3.Connection, **kwargs: Any) -> tuple[int, str]:
+        if kwargs["kind"] == "run_completed":
+            raise OSError("cut")
+        return append(conn, **kwargs)
+
+    monkeypatch.setattr(ex.ledger, "append_event", cut)
+    with pytest.raises(OSError, match="cut"):
+        runner.execute_tier1(request())
+    assert inspect_archive(ex.workspace, tmp_path).paths == ()
+    with ex.ledger.transaction() as conn:
+        assert conn.execute("SELECT count(*) FROM artifacts").fetchone()[0] == 0
+    for ref in (" T ", " ./outputs/stub.csv  ", "outputs/../outputs/stub.csv"):
+        with pytest.raises(PermissionError, match="Unpublished"):
+            runner.execute_tier1(request().model_copy(update={"parameters": {"expression": ref}}))
+
+
+def test_retained_artifact_and_ledger_dag_cutoff(tmp_path: Path) -> None:
     from devharness.interfaces.workspace_ops import WorkspaceKernelService
 
     ex = workspace(tmp_path.resolve())
     ops = WorkspaceKernelService(
         workspace=ex.workspace,
-        ledger=ex.ledger,
         dag=ex.dag,
+        ledger=ex.ledger,
         outputs_dir=ex.dag.root.parent / "outputs",
     )
-    aid, path, _ = ops.save_result_table("input", [{"item": 1}], session_id="s")
-    propagate_invalidation(
-        ex.ledger, session_id="s", seeds=[("artifact", aid, "compute")], reason="bad"
+
+    def handler() -> dict[str, str]:
+        aid, _, digest = ops.save_result_table("result", [{"value": 42}])
+        return {"table_id": aid, "table_sha256": digest}
+
+    runner = RuntimeExecutor(
+        workspace=ex.workspace,
+        ledger=ex.ledger,
+        dag=ex.dag,
+        policy=ex.policy,
+        tier1_handlers={"bulk_de": handler},
     )
-    for ref in (aid, str(path.relative_to(ex.workspace)), str(path)):
-        with pytest.raises(PermissionError, match="Invalidated"):
-            ex.execute_tier1(request().model_copy(update={"parameters": {"expression": ref}}))
-    assert not ex.ledger.unresolved_attempts()
+    p = runner.execute_tier1(request())
+    q = runner.execute_tier1(request(p.run_id))
+    fork_branch(
+        ex.ledger,
+        ex.dag,
+        session_id="s",
+        parent_branch_id="s:main",
+        branch_id="B",
+        title="B",
+        from_artifact_ids=[q.payload["table_id"]],
+    )
+    ex.ledger.create_branch(
+        session_id="s",
+        parent_branch_id="s:main",
+        branch_id="S",
+        title="S",
+        fork_from_dag_node=p.dag_node_sha256,
+    )
+    assert ex.ledger.branch_visible_run_ids("s", "S") == {p.run_id}
+    propagate_invalidation(
+        ex.ledger, session_id="s", seeds=[("run", q.run_id, "compute")], reason="bad"
+    )
+    with pytest.raises(PermissionError, match="artifact checkpoint"):
+        runner.execute_tier1(request().model_copy(update={"branch_id": "B"}))
+    backtrack_branch(
+        ex.ledger,
+        ex.dag,
+        session_id="s",
+        source_branch_id="B",
+        new_branch_id="C",
+        title="C",
+        reason="retain p",
+        from_run_id=p.run_id,
+    )
+    for bid in ("S", "C"):
+        assert (
+            runner.execute_tier1(request(p.run_id).model_copy(update={"branch_id": bid})).status
+            == "completed"
+        )

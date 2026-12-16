@@ -47,3 +47,7 @@ A handler's synchronous artifact registrations and the OCI harvest registrations
 Forks with a DAG checkpoint resolve the associated visible run or refuse. Backtracking before an invalidated checkpoint excludes it from the retained set. Compute withdrawal prevents renewed E3 use and new critic registration for the withdrawn run. Historical observations remain available. Claim-only changes retain the existing compute semantics.
 
 The local verifier reuses content hashes on unchanged open file signatures. It still checks reachable metadata and does not establish protection against coordinated replacement of the local state. Private candidates, outcomes, registrations and retained results add storage overhead. No garbage collection or evidence deletion is part of this correction.
+
+Transfer names for paired marker, node and result links are private to the candidate and outside the exportable DAG. After an interrupted result link, recovery checks the recorded digest, file identity and link count before completing the transfer. A conflicting link remains fenced. The Tier 2 CSV stub exercises the ordinary harvested file path locally. The artifact registration and receipt bind the retained file by digest, so no extra unreferenced DAG object is needed.
+
+The parameter check uses stripped identifiers and resolved workspace paths before dispatch. Retained artifact checkpoints are checked alongside run checkpoints. An explicit SQL connection during a synchronous handler does not exempt registrations from staging.
