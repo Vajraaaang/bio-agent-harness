@@ -2,7 +2,7 @@
 
 [Contract and handoff](README.md) · [Expectations before implementation](PROTOCOL.md) · [Public records](../../../../../tests/v3/t13/p01/literal.json) · [Original T00 fixture](../../../../../tests/v3/t13/p01/t00.json) · [Refusal vectors](../../../../../tests/v3/t13/p01/adverse.json)
 
-The focused local Python 3.13 run passed 107 tests with zero skips. These are software controls. The six allocated development opportunities are explicitly constructed abstentions with two unavailable features each, zero detections and no favorable inference. The precision checks remain unresolved, the mock roster lacks approval, and the assessment and charged closure are held. T11's real local public conformance call is separate. No locked evaluation, external replication, study, account service or clinical assessment was run. The final revision, full gates, hosted preview and pending independent reviews are recorded outside the frozen tree in the return packet.
+The focused local Python 3.13 run passed 117 tests with zero skips. These are software controls. The six allocated development opportunities are explicitly constructed abstentions with two unavailable features each, zero detections and no favorable inference. The precision checks remain unresolved, the mock roster lacks approval, and the assessment and charged closure are held. T11's real local public conformance call is separate. No locked evaluation, external replication, study, account service or clinical assessment was run. The final revision, full gates, hosted preview and pending independent reviews are recorded outside the frozen tree in the return packet.
 
 ## Reproduction
 
@@ -14,14 +14,15 @@ export UV_OFFLINE=1
 checkout="$(git rev-parse --show-toplevel)"
 t="$checkout/tests/v3/t13/p01"
 uv run --frozen python "$t/vectors.py" | cmp - "$t/literal.json"
+uv run --frozen python "$t/vectors.py" --pre-open | cmp - "$t/pre_open.json"
 uv run --frozen python "$t/adverse.py" | cmp - "$t/adverse.json"
 node "$t/recheck.mjs"
 uv run --frozen pytest "$t" -W error::RuntimeWarning
 ```
 
-Use the union of t00.json and **one** scenario's objects. Decode each map value as UTF-8 bytes unless prefixed by `hex:`, which identifies literal binary bytes. Verify original type and hash before following any edge. The outer JSON transport is separate from the hashed inner bytes. Select the initial scenario's pre_open list and seal_floor for the sealed graph, then add openings for Judgment, then final for Assessment, Closure and Hold using floor. The aborted subobject replaces the entire scenario. It has one retained generation page, no intent, no debit, no assessment and a separately approved successor plan. It cannot be joined to the charged history. The two scenarios intentionally share a genesis and demonstrate divergent histories. The isolated opaque Hold shape in test_wire.py must fail graph validation.
+Use the union of t00.json and **one** scenario's objects. Decode each map value as UTF-8 bytes unless prefixed by `hex:`, which identifies literal binary bytes. Verify original type and hash before following any edge. The outer JSON transport is separate from the hashed inner bytes. For the observation verifier deliver only [the standalone cut](../../../../../tests/v3/t13/p01/pre_open.json). Its 189 identities comprise exactly 90 t00_pre_open and 99 pre_open entries. Withhold the rest of the transport. Add the 43 openings for Judgment, then final for Assessment, Closure and Hold using floor. The Node consumer separately inventories all original T00 examples on later reads. The aborted subobject replaces the entire scenario. It has one retained generation page, no intent, no debit, no assessment and a separately approved successor plan. It cannot be joined to the charged history. The two scenarios intentionally share a genesis and demonstrate divergent histories. The isolated opaque Hold shape in test_wire.py must fail graph validation.
 
-The Python constructor uses standard-library arithmetic and a small canonical literal subset. Original T00 registration and environment inputs are frozen separately. The independent Node consumer reads only serialized data, uses ECMAScript canonical scalar spelling, validates the typed edges and reconstructs both commitment preimages, all four roots and every shard. It checks 203 byte identities before opening, 234 through Judgment, 270 in the final scenario and 124 in the aborted scenario. The literal Python tests load these same files without calling the constructor.
+The Python constructor uses standard-library arithmetic and a small canonical literal subset. Original T00 registration and environment inputs are frozen separately. The independent Node consumer reads only serialized data, uses ECMAScript canonical scalar spelling, validates the typed edges and reconstructs both commitment preimages, all four roots and every shard. It checks 189 byte identities before opening, 233 through Judgment, 270 in the final scenario and 124 in the aborted scenario. The literal Python tests load these same files without calling the constructor.
 
 ## Case ledger
 
@@ -48,19 +49,23 @@ The primary thread and independent architectural and statistical reviewers requi
 - [Original capture controls](../../../../../tests/v3/t13/p01/test_capture.py) preserve the eight-pair positive case. A separate nine-pair two-feature .005 first-cell fixture runs the original T11 public worker once per control. One COMPLETED row and five explicit software abstentions reconcile through seal, assessment and disabled Hold. A different physical arm assignment with identical counts seals but contradicts the hidden mask at adjudication. A signed f64 source substitution fails against u64. Reused subject, changed design, original revision, assignment, implementation, units, exposure and layer are challenged. These public fixtures give no scientific qualification.
 - The first full gate caught an ambiguous test-module import. The corrected independent AST controls have no cross-root import. The initial private logging wrapper also changed the test subprocess file mode. The two V2 failures reproduced at mask 077 and both passed at the original 022. Directory permissions keep logs private without changing test permissions. No gate or V2 test was weakened.
 
+The second reviews at `b8824000dc8887e2d8e822ad909af8436efb48eb` confirmed the first corrections and identified four further gaps. The full gates passed on that superseded SHA but it exposed the schedule through the mandatory verification inputs. The next revision separates the full custodian freeze from a restricted pre-opening packet, binds admission-only failures to the ordered roster, verifies retry and winner timing, and rejects alternative encodings with identical expanded laws. The first restricted run uncovered an Approval edge to Plan. That occurrence now checks the retained Plan digest. The [standalone verification test](../../../../../tests/v3/t13/p01/test_projection.py) needs no hidden records. The live nine-pair tests now use this same restricted opening boundary. Both [superseded scope examples](../../../../../tests/v3/t13/p01/superseded.json) retain valid original hashes but fail current File identity validation. The new candidate requires fresh reviews.
+
 ## Identity and intervention record
 
 | Artifact | SHA-256 |
 |---|---|
 | PROTOCOL.md | `9de01348ab7836f54ea5dfd9e32944c2a43fc5679a3f9e77f375e4315a331cb5` |
-| formats.json including LF | `60f90236acbce3b280826535d81fbee8ffd64fb93171d07aeff463ab49e74482` |
+| formats.json including LF | `625e2150f4aa6cd38e4ea59f163275d87331f6b9c4f7d8befd9b7993694d826f` |
 | detached-eight.json | `846192fccdc59485f90c184d7b3fd38d9f1c3ef55a4ce2a4431327b7b3f5469d` |
 | t00.json | `6ffd4fa26f7db88ce6180cf799b08c7de1550b1ebb70060fef7c2bc38f156266` |
-| literal.json | `e7719bcddbb6b0c1e1907e3fce2763351b307ff9d4b4632adf8fe19040b79b95` |
-| adverse.json | `ca211b801dfa50a4d5b5d41ae756d93fefe30bdf28e32dd5b9192ca8cd191d3c` |
-| Inventory root | `f141210553052918914c853b70c84bf57bf9fdffbce07f88763fc7e423117b0f` |
-| Observation root | `c0de282303ec599dad9aed7255285d84a14516c596c0bfb53d8b20744a5ae429` |
-| History root | `671000bfc944efa3d0e53d82bc1311c5adc657ef410c986362421401fecbf157` |
-| Adjudication root | `d637cc3f806aca39a0af8e094b546f275123a7aa4704df293201310230095477` |
+| literal.json | `fff24a1fb3391eccbbc8ba1ddebbf11d17bc524d751292c3dc067f5db47b83c6` |
+| adverse.json | `7e5a0b1d234ffa3f7a66acb0bf0a28bb809e590f6c080f2f12f518586996945d` |
+| pre_open.json | `ebea718ddbfe0fdb20df8f3ec00b32bc02ddc6d24836900369cdb96fcced3487` |
+| superseded.json | `00607bb2c7893e0633a6bb6e1c3e6b496dca794bd8a328e092d6b82a083459b5` |
+| Inventory root | `aee4a52f4d3eb8da841d9e82bc18766fc5bc80a21af8b0958522e45b60ed760c` |
+| Observation root | `91ec085822d9e60ea2d55a1072d0edaaf7a8337f08a08674e076c8f0112c93f1` |
+| History root | `10271fc20ef3d268ee1fc4e73e8629e1e9cff84a84972be28a486494fa0e845d` |
+| Adjudication root | `e53ba86b9ea742c5ad6ec0c8b4f47cbf5ec586968ce904d375424b7158d79af4` |
 
 The literal digest control passed before implementation while the missing decoder failed. The first T11 probe refused a nonphysical temporary path. Resolving it to the physical directory succeeded without changing the guard. Strict typing caught a swapped method and arms argument. An early export omitted initial records already in the in-memory constructor. The corrected literal consumer verifies the transport itself and separates both histories. The independent ECMAScript reader first confused T00 Definition with the development File role. It now dispatches on the envelope identity. Failed attempts and final gate outputs remain in private local logs. Independent architectural and statistical review are required separately.
