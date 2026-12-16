@@ -14,13 +14,15 @@ from typing import Any
 import pytest
 
 from devharness.custody.canonical import canonical_json_bytes
-from devharness.custody.dag import PENDING, ExecutionDAG, StagedDagRecord
+from devharness.custody.dag import PENDING, ExecutionDAG, Publication, StagedDagRecord
 from devharness.custody.epistemic import (
     backtrack_branch,
     fork_branch,
+    propagate_invalidation,
     retire_branch_with_invalidation,
 )
 from devharness.custody.ledger import CustodyLedger
+from devharness.custody.legacy_v2.reader import inspect_archive
 from devharness.custody.policy import init_workspace_policy, load_workspace_policy
 from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor
 
@@ -442,3 +444,197 @@ def test_unpaired_legacy_reference_cannot_authorize_a_branch(tmp_path: Path) -> 
     with pytest.raises(ValueError, match="legacy DAG publication"):
         ex.ledger.list_branches("s")
     assert not ex.dag.root_file.exists()
+
+
+def test_sql_rollback_cannot_hide_newer_dag(tmp_path: Path) -> None:
+    ex = workspace(tmp_path.resolve())
+    p = ex.execute_tier1(request())
+    saved = tmp_path / "prefix"
+    with closing(sqlite3.connect(ex.ledger.db_path)) as db, closing(sqlite3.connect(saved)) as copy:
+        db.backup(copy)
+    publish(ex, "branch_created", p.run_id)
+    with closing(sqlite3.connect(ex.ledger.db_path)) as db, closing(sqlite3.connect(saved)) as copy:
+        copy.backup(db)
+    with pytest.raises(ValueError, match="Unmatched"):
+        CustodyLedger(ex.ledger.db_path, read_only=True).verify_chain()
+    with pytest.raises(ValueError, match="Unmatched"):
+        ex.freeze_plan(request())
+    assert ex.dag.verify_root() == (True, 2)
+
+
+@pytest.mark.parametrize("cut", ["missing", "mixed", "report"])
+def test_studio_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: str) -> None:
+    ex = workspace(tmp_path.resolve())
+    p = ex.execute_tier1(request())
+    from starlette.testclient import TestClient
+
+    from devharness.interfaces.studio_api import COOKIE_NAME, StudioRuntime, create_studio_app
+
+    rt = StudioRuntime(workspace=ex.workspace, read_only=True)
+    origin = "http://127.0.0.1:8765"
+    client = TestClient(create_studio_app(rt), base_url=origin)
+    client.cookies.set(COOKIE_NAME, rt.create_session_cookie(origin))
+    url = "/api/sessions/s/report" if cut == "report" else "/api/workspace"
+    assert client.get(url).status_code == 200
+    with monkeypatch.context() as patch:
+        if cut == "missing":
+            ex.dag.root.rename(tmp_path / "withheld")
+            with pytest.raises(ValueError):
+                rt.dag.verify_root()
+        elif cut == "mixed":
+            verify = rt.ledger.verify_chain
+
+            def fork_between_reads() -> tuple[bool, int, str]:
+                result = verify()
+                publish(ex, "branch_created", p.run_id)
+                return result
+
+            patch.setattr(rt.ledger, "verify_chain", fork_between_reads)
+        else:
+            audit = rt.ops.audit_forking_paths
+
+            def retire_between_reads(sid: str) -> Any:
+                publish(ex, "branch_retired", p.run_id)
+                return audit(sid)
+
+            patch.setattr(rt.ops, "audit_forking_paths", retire_between_reads)
+        response = client.get(url)
+        assert (
+            response.status_code == 409 and response.json()["error_code"] == "CUSTODY_INCONCLUSIVE"
+        )
+    if cut == "missing":
+        (tmp_path / "withheld").rename(ex.dag.root)
+    stable = client.get(url)
+    assert stable.status_code == 200
+    if cut == "report":
+        assert stable.json()["branches"][0]["status"] == "retired"
+
+
+def test_checkpoint_binding_and_later_compute_invalidation(tmp_path: Path) -> None:
+    ex = workspace(tmp_path.resolve())
+    p = ex.execute_tier1(request())
+    q = ex.execute_tier1(request(p.run_id))
+    with pytest.raises(ValueError, match="does not match"):
+        fork_branch(
+            ex.ledger,
+            ex.dag,
+            session_id="s",
+            parent_branch_id="s:main",
+            branch_id="B",
+            title="B",
+            from_run_id=p.run_id,
+            from_dag_node=q.dag_node_sha256,
+        )
+    fork_branch(
+        ex.ledger,
+        ex.dag,
+        session_id="s",
+        parent_branch_id="s:main",
+        branch_id="B",
+        title="B",
+        from_run_id=p.run_id,
+        from_dag_node=p.dag_node_sha256,
+    )
+    publish(ex, "branch_backtrack", p.run_id)
+    propagate_invalidation(
+        ex.ledger, session_id="s", seeds=[("run", p.run_id, "claim")], reason="claim"
+    )
+    for bid in ("B", "C"):
+        ex.execute_tier1(request(p.run_id).model_copy(update={"branch_id": bid}))
+    propagate_invalidation(
+        ex.ledger, session_id="s", seeds=[("run", p.run_id, "compute")], reason="defect"
+    )
+    saved = ex.ledger.verify_chain()
+    for bid in ("B", "C"):
+        assert p.run_id in ex.ledger.branch_visible_run_ids("s", bid)
+        for parent in (p.run_id, None):
+            with pytest.raises(PermissionError, match="compute checkpoint"):
+                ex.execute_tier1(request(parent).model_copy(update={"branch_id": bid}))
+    assert ex.ledger.verify_chain() == saved
+
+
+def test_settled_object_required(tmp_path: Path) -> None:
+    ex = workspace(tmp_path.resolve())
+    p = ex.execute_tier1(request())
+    publish(ex, "branch_created", p.run_id)
+    assert ex.ledger.verify_chain()[0]
+    obj = next(ex.dag.objects_dir.iterdir())
+    obj.rename(tmp_path / "missing")
+    with pytest.raises(FileNotFoundError):
+        CustodyLedger(ex.ledger.db_path)
+    with pytest.raises(FileNotFoundError):
+        ex.ledger.list_branches("s")
+
+
+@pytest.mark.parametrize("event", ["run_failed", "dag_publication"])
+def test_failed_attempt_held_outside_migration_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, event: str
+) -> None:
+    ex = workspace((tmp_path / "ws").resolve())
+    failed = RuntimeExecutor(workspace=ex.workspace, ledger=ex.ledger, dag=ex.dag, policy=ex.policy)
+    append = ex.ledger.append_event
+
+    def interrupt(conn: sqlite3.Connection, **kwargs: Any) -> tuple[int, str]:
+        if kwargs["kind"] == event:
+            raise OSError("append cut")
+        return append(conn, **kwargs)
+
+    monkeypatch.setattr(ex.ledger, "append_event", interrupt)
+    before = ex.ledger.verify_chain()
+    with pytest.raises(OSError, match="append cut"):
+        failed.execute_tier1(request())
+    ledger = CustodyLedger(ex.ledger.db_path)
+    assert ledger.verify_chain() == before
+    (rid,) = ledger.unresolved_attempts()
+    outcome = json.loads(next(ex.dag.root.parent.glob(".outcome-*")).read_bytes())
+    assert outcome["run_id"] == rid and outcome["status"] == "failed" and outcome["error"]
+    assert not list(ex.dag.objects_dir.iterdir())
+    assert inspect_archive(ex.workspace, tmp_path).count == 0
+
+
+@pytest.mark.parametrize("kind", ["plan_frozen", "branch_created", "branch_retired"])
+@pytest.mark.parametrize("installed", [True, False])
+def test_pre_protocol_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, installed: bool
+) -> None:
+    """Exercise the original SQL-first order with genuine V2 payloads and no marker."""
+    ex = workspace(tmp_path.resolve())
+
+    @contextmanager
+    def original(
+        dag: ExecutionDAG, session_id: str
+    ) -> Iterator[tuple[sqlite3.Connection, Publication]]:
+        stage = Publication(dag)
+        with ex.ledger.transaction() as conn:
+            yield conn, stage
+        assert stage.record is not None
+        if installed:
+            stage.record.commit()
+        else:
+            stage.record.abort()
+
+    monkeypatch.setattr(ex.ledger, "publication", original)
+    if kind == "plan_frozen":
+        ex.freeze_plan(request().model_copy(update={"purpose": "benchmark"}))
+    elif kind == "branch_created":
+        fork_branch(
+            ex.ledger, ex.dag, session_id="s", branch_id="B", title="B", parent_branch_id="s:main"
+        )
+    else:
+        publish(ex, kind, "")
+    if installed:
+        assert CustodyLedger(ex.ledger.db_path).verify_chain()[0]
+    else:
+        with pytest.raises(ValueError, match="Unreachable"):
+            CustodyLedger(ex.ledger.db_path)
+        with pytest.raises(ValueError, match="Unreachable"):
+            ex.ledger.list_branches("s")
+        assert not ex.dag.root_file.exists()
+
+
+def test_explicit_ledger_only_transitions(tmp_path: Path) -> None:
+    ex = workspace(tmp_path.resolve())
+    ex.ledger.create_branch(session_id="s", branch_id="D", title="D")
+    ex.ledger.retire_branch(session_id="s", branch_id="D")
+    assert CustodyLedger(ex.ledger.db_path).verify_chain()[0]
+    assert ex.dag.verify_root() == (True, 0)
