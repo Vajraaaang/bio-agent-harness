@@ -1,5 +1,6 @@
 """Bounded original-byte graph traversal. No store, resolver callback or ambient authority."""
 
+import json
 from dataclasses import dataclass
 from struct import unpack_from
 from typing import Any
@@ -125,6 +126,7 @@ class Graph:
             require(key not in self.raw, "DUPLICATE_ID")
             self.raw[key] = raw
         self.codec = Codec(snapshot.context, snapshot.t00_schema)
+        self.definitions: dict[str, Fields] = json.loads(snapshot.t00_schema)["$defs"]
         self.policy: Fields = original(snapshot.policy)
         shape("Policy", self.policy)
         require(
@@ -142,7 +144,8 @@ class Graph:
                 floor["domain"] == self.policy["domain"]
                 and floor["account"] == self.policy["account"]
                 and floor["ordinal"] == i
-                and not floor["pending"],
+                and not floor["pending"]
+                and floor["disposition"] != "PENDING",
                 "UNKNOWN_HISTORY",
             )
             self.floors[i] = floor
@@ -170,6 +173,10 @@ class Graph:
         self.count = 0
         self.rows: dict[str, list[Fields]] = {}
         self.seen: set[str] = set()
+        self.origins: dict[str, Fields] = {}
+        self.identities: dict[str, Fields] = {}
+        self.sources: dict[str, set[str]] = {}
+        self.operations = 0
         self.used: set[str] = set()
         self.view: Fields | None = None
         self.views: dict[str, Fields] = {}

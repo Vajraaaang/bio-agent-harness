@@ -2,12 +2,13 @@
 
 import re
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 from fractions import Fraction
 from functools import cache
 from hashlib import sha256
 from math import gcd
 from struct import pack, unpack_from
-from typing import Any
+from typing import Any, Literal
 
 from devharness.custody.v3.codec import (
     MAX_RECORD,
@@ -26,7 +27,7 @@ from devharness.custody.v3.graph import MAX_METADATA, MAX_RECORDS
 
 from .formats import ACTIONS, LAYOUT, REASONS
 
-VERSION = "qualification.development/1"
+VERSION = "qualification.development/2"
 MAX_ROWS = 4096
 MAX_DEPTH = 192
 MAX_LINKS = 65536
@@ -85,17 +86,26 @@ def specification() -> bytes:
             t00=SCHEMA,
             layouts=TABLES,
             roots=ROOTS,
+            public_cell_order=["allocation_ppb", "id"],
             design_projection=DESIGN_FIELDS,
             check_execution_projection=["plan", "cell", "index", "opportunity"],
             transitions=[
                 "RESERVE (ISSUE RETAIN)* ISSUE* FENCE FORFEIT CLOSE",
-                "RESERVE (ISSUE RETAIN)+ ENROLL INTENT FENCE FORFEIT CLOSE",
+                "RESERVE (ISSUE RETAIN)+ ENROLL INTENT? FENCE FORFEIT CLOSE",
                 "RESERVE (ISSUE RETAIN)+ ENROLL INTENT PENDING CONFIRM CHARGE "
                 "(ACCESS START? WINNER?)* SEAL? FENCE CLOSE",
                 "RESERVE (ISSUE RETAIN)+ ENROLL INTENT PENDING CONFIRM CHARGE "
                 "(ACCESS START WINNER?)+ SEAL RECONSTRUCT ASSESS CLOSE",
             ],
             actions=ACTIONS.split(),
+            cardinality={
+                name: dict(minimum=0 if name == "Interventions" else 1, maximum=MAX_ROWS)
+                for name in TABLES["P"]
+            },
+            compatible_native=["T00/1", "measurement.proof/4", "expression.archive/1"],
+            eligibility="development_evidence_only",
+            certificates="one_trial_identity_only",
+            modes=["LITERAL", "CONDITIONAL", "STUDY"],
             reasons=REASONS.split(),
             limits=dict(
                 record=MAX_RECORD,
@@ -118,7 +128,7 @@ def specification() -> bytes:
 def schema_id(role: str) -> str:
     require(role in ROLES, "UNKNOWN_VERSION")
     return sha(
-        b"devharness.qualification.file/1\0"
+        b"devharness.qualification.file/2\0"
         + bytes.fromhex(sha(specification()))
         + b"\0"
         + role.encode()
@@ -213,7 +223,39 @@ def shape(kind: str, value: Any) -> None:
         pass
 
 
-def decode_artifact(raw: bytes, context: Context, schema: str) -> Record:
+@dataclass(frozen=True, slots=True)
+class Submission:
+    """Transport evidence only, including unsuccessful and disputed submissions."""
+
+    kind: str
+    raw: bytes
+    digest: str
+    disposition: Literal["UNVERIFIED"] = field(init=False, default="UNVERIFIED")
+    authority: Literal["NONE"] = field(init=False, default="NONE")
+    enabled: Literal[False] = field(init=False, default=False)
+    clinical_release_allowed: Literal[False] = field(init=False, default=False)
+
+
+def inspect_precision(raw: bytes, role: str) -> Submission:
+    """Standalone 02/07/08 transport. The caller receives no conclusion about the proof."""
+    require(role in ("Exact", "Limit", "Enclosure", "Planning", "Integer"), "WRONG_DOMAIN")
+    require(type(raw) is bytes and 0 < len(raw) <= LIMITS.get(role, MAX_RECORD), "LOCAL_LIMIT")
+    if role == "Integer":
+        require(len(raw) == 1 or raw[-1] != 0)
+    else:
+        for target, x in links(role, original(raw)):
+            if target.startswith("%"):
+                r = target[1:]
+                require(
+                    x["schema"] == schema_id(r)
+                    and x["media"] == media(r)
+                    and 0 < x["bytes"] <= LIMITS.get(r, MAX_RECORD),
+                    "WRONG_DOMAIN",
+                )
+    return Submission(role, raw, sha(raw))
+
+
+def inspect_submission(raw: bytes, context: Context, schema: str) -> Submission:
     """Shape and original byte identity only, including opaque shape test vectors."""
     require(context.workspace_mode == "public_only", "FORBIDDEN")
     obj = original(raw)
@@ -233,7 +275,18 @@ def decode_artifact(raw: bytes, context: Context, schema: str) -> Record:
     shape("I", obj["domain"])
     shape("I", obj["workspace"])
     shape(schema, obj["payload"])
-    return Record(schema, raw, sha(f"devharness.{VERSION}/{schema}".encode() + b"\0" + raw))
+    return Submission(schema, raw, sha(f"devharness.{VERSION}/{schema}".encode() + b"\0" + raw))
+
+
+def decode_artifact(raw: bytes, context: Context, schema: str) -> Record:
+    framed = inspect_submission(raw, context, schema)
+    if schema in ("Assessment", "Closure"):
+        obj = original(raw)
+        require(
+            "CONFORMANT" not in (obj["payload"].get("decision"), obj["payload"].get("disposition")),
+            "UNQUALIFIED_METHODOLOGY",
+        )
+    return Record(schema, raw, framed.digest)
 
 
 def frame(raw: bytes) -> bytes:
@@ -283,7 +336,7 @@ def row_root(role: str, total: int, rows: Iterable[Fields]) -> str:
     """Hash a projection stream, with no dependence on page boundaries."""
     require(role in ROOTS, "UNKNOWN_VERSION")
     shape("U", total)
-    digest = sha256(f"devharness.qualification.rows/1/{role}".encode() + b"\0" + pack("<Q", total))
+    digest = sha256(f"devharness.qualification.rows/2/{role}".encode() + b"\0" + pack("<Q", total))
     count = 0
     for row in rows:
         require(count < total and set(row) == set(ROOTS[role].split()))
