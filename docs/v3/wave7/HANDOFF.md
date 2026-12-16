@@ -6,6 +6,10 @@
 
 Each [child handoff](PLAN.md#implementation-register) incorporates this document. Read both before acting. The primary chat supplies the child ID, separately authorized full implementation base SHA, reviewed prerequisite revisions and publication permission. No chat history is required. No work has been assigned by this proposal.
 
+## Existing C03 checkout
+
+For the authorized C03 correction only, reuse the registered T13-01 owner, branch and checkout on draft #39. Verify that its original tip `f1a59fb29ceb8ed5f1f751e803631c0baaeca179` descends from `207c18b3a0e953cd43a989abff421abaddc2f98d`, that any subsequent commits and local changes belong to the assigned owner, and that the approved C01/C02 inputs at `62631e54190a7271b2644c61ade25c12468c8c98` and the assigned amendments are present. Verify both remote heads and retain the original vectors. Do not repeat initial branch setup, replace the branch, change a predecessor or treat an unmerged candidate as a later-stage base. Stop on unexpected drift.
+
 ## Preflight
 
 1. Verify explicit task authority and the pinned release of this addendum. The architecture reference is `60df9503683e68a0b1f9c30112a03ee987b93594`. The first implementation base must include the approved documentation merge. Later stages also include every required predecessor. Never choose a floating branch head or an arbitrary preview as a substitute.

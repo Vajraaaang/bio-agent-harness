@@ -1,12 +1,12 @@
 # Dependency-ordered Wave 7 plan
 
-**Corrective prerequisite.** Keep the nine owners below. Require the versioned successor, corrected upstream method-identity reconciliation, both fresh reviews, exact integrated verification and separate authorization before dispatch. See [ordering and dependencies](corrective/MIGRATION.md#ownership-and-barriers). No branch is an approved implementation base by its name.
+**Corrective prerequisite.** Keep the nine owners below. Require the versioned successor, corrected upstream method-identity reconciliation, both fresh reviews, exact integrated verification and separate authorization before Stage 7.1 dispatch. C03 itself uses the already assigned #39 path under [corrective preflight](HANDOFF.md#existing-c03-checkout). See [ordering and dependencies](corrective/MIGRATION.md#ownership-and-barriers). No branch is an approved implementation base by its name.
 
 [Index](README.md) · [All parent waves](../ROADMAP.md) · [Common dispatch instructions](HANDOFF.md)
 
-**Recommendation awaiting user approval.** Preserve the parent graph of 25 tasks and 13 waves. Decompose the T13 implementation and review workload into nine individually gated draft PRs. The parent is the integration milestone. No tenth umbrella implementation branch is needed. A handoff is a future assignment template, never permission to start.
+**Approved decomposition.** Preserve the parent graph of 25 tasks and 13 waves. Decompose the T13 implementation and review workload into nine individually gated draft PRs. The parent is the integration milestone. No tenth umbrella implementation branch is needed. A handoff is a future assignment template, never permission to start.
 
-The integrated [baseline](DECISIONS.md#integrated-revision) contains T05, T08 and T11 and their upstream prerequisites. Accept this addendum by separate review and user-approved merge before dispatch. Confirm the final scope and assumptions on the actual base. The current tracker marks dependency readiness only.
+The integrated [baseline](DECISIONS.md#integrated-revision) contains T05, T08 and T11 and their upstream prerequisites. The original addendum was integrated by #38. Require the corrective decisions and reviewed implementation on the actual upstream base before any later stage. Confirm the final scope and assumptions on the actual base. The current tracker marks dependency readiness only.
 
 ## Implementation register
 
