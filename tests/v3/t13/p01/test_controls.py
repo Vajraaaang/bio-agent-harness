@@ -15,6 +15,7 @@ from devharness.bio.qualification.contracts import (
     descriptor,
     encode_page,
     resolve_scope,
+    restrict_seal,
     row_root,
     validate_artifact,
     validate_plan,
@@ -35,6 +36,9 @@ def cut(c: Corpus) -> Snapshot:
 
 def test_reproduce() -> None:
     from .adverse import render
+    from .vectors import restricted
+
+    assert (HERE / "pre_open.json").read_bytes() == restricted()
 
     assert (HERE / "adverse.json").read_bytes() == render()
     assert (HERE / "literal.json").read_bytes() == Corpus().render()
@@ -248,7 +252,11 @@ def test_q30_observations_ignore_worker_but_preserve_history() -> None:
         c = Corpus()
         c.cases()
         c.seal(worker)
-        seal = validate_artifact(c.objects[c.ids["ObservationSeal"]], cut(c), "ObservationSeal")
+        seal = validate_artifact(
+            c.objects[c.ids["ObservationSeal"]],
+            restrict_seal(c.objects[c.ids["ObservationSeal"]], cut(c)),
+            "ObservationSeal",
+        )
         c.judge()
         judgment = validate_artifact(c.objects[c.ids["Judgment"]], cut(c), "Judgment")
         values.append(
@@ -271,7 +279,7 @@ def test_q30_opening_rebound_after_seal() -> None:
     c.judge()
     with pytest.raises(Refusal, match="INPUT_MISMATCH"):
         validate_artifact(c.objects[c.ids["Judgment"]], cut(c), "Judgment")
-    assert validate_artifact(seal, cut(c), "ObservationSeal").raw == seal
+    assert validate_artifact(seal, restrict_seal(seal, cut(c)), "ObservationSeal").raw == seal
 
 
 def test_q21_byte_caps_and_offsets() -> None:
@@ -427,10 +435,13 @@ def test_q30_tampered_shard_calls_no_opening_reader() -> None:
     c = Corpus()
     c.cases()
     c.seal()
-    c.objects[c.ids["Shard"]] = b"{}"
+    view = restrict_seal(c.objects[c.ids["ObservationSeal"]], cut(c))
+    view = replace(
+        view, objects=tuple((k, b"{}" if k == c.ids["Shard"] else v) for k, v in view.objects)
+    )
 
     def forbidden() -> tuple[bytes, tuple[tuple[str, bytes], ...]]:
         raise AssertionError("unexpected opening")
 
     with pytest.raises(Refusal):
-        validate_judgment(c.objects[c.ids["ObservationSeal"]], cut(c), forbidden)
+        validate_judgment(c.objects[c.ids["ObservationSeal"]], view, forbidden)

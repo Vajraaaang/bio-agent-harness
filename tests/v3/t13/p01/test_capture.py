@@ -19,8 +19,10 @@ from devharness.bio.methods.registry import Method
 from devharness.bio.qualification.contracts import (
     Snapshot,
     detached,
+    restrict_seal,
     validate_artifact,
     validate_capture,
+    validate_judgment,
 )
 from devharness.custody.v3.codec import Refusal
 from devharness.runtime.backends.expression.pins import pin
@@ -441,12 +443,21 @@ def test_completed_and_contradictory_mask(tmp_path: Path, flip: bool) -> None:
 
     # Both physical fixtures are legitimate captures. Only one matches the hidden opening.
     seal = c.objects[c.ids["ObservationSeal"]]
-    validate_artifact(seal, snapshot(), "ObservationSeal")
+    exposed = restrict_seal(seal, snapshot())
+    validate_artifact(seal, exposed, "ObservationSeal")
     c.judge()
+
+    def open_cut() -> tuple[bytes, tuple[tuple[str, bytes], ...]]:
+        known = dict(exposed.objects)
+        return c.objects[c.ids["Judgment"]], tuple(
+            (k, v) for k, v in c.objects.items() if k not in known
+        )
+
     if flip:
         with pytest.raises(Refusal, match="INPUT_MISMATCH"):
-            validate_artifact(c.objects[c.ids["Judgment"]], snapshot(), "Judgment")
+            validate_judgment(seal, exposed, open_cut)
     else:
+        assert validate_judgment(seal, exposed, open_cut).digest == c.ids["Judgment"]
         c.assess()
         c.close()
         held = validate_artifact(c.objects[c.ids["Hold"]], snapshot(), "Hold")
@@ -507,3 +518,48 @@ def test_capture_against_independent_subject_and_endpoint(tmp_path: Path) -> Non
         facts_file = c.put("Eligibility", dict(facts, family=wrong))
         with pytest.raises(Refusal, match="SCOPE_CHANGED"):
             validate_capture(text(dict(failed, facts=facts_file)), snapshot())
+
+
+def test_admission_only_same_bytes_different_roster(tmp_path: Path) -> None:
+    from .vectors import CLOCK, payload
+
+    c, _, journal = live(tmp_path, True)
+    c.seal()
+    matched = payload(c.objects, c.winners[0])
+    other = payload(c.objects, c.winners[2])
+    assert c.rows[0]["blind_input"] == c.rows[2]["blind_input"]
+    assert c.rows[0]["units"] != c.rows[2]["units"]
+    cause = c.put(
+        "Incident",
+        dict(
+            actor=uid(50),
+            instant=CLOCK,
+            stage="ADMISSION",
+            cause="UNAVAILABLE",
+            affected=["a", "b"],
+            original=None,
+        ),
+    )
+    for same in (True, False):
+        changed = dict(
+            other,
+            admission=matched["admission"],
+            proof=matched["proof"],
+            refusal=cause,
+            start=(matched if same else other)["start"],
+        )
+        key = c.add("Execution", changed)
+        snap = Snapshot(
+            CONTEXT,
+            PIN,
+            text(c.policy),
+            tuple(c.objects.items()),
+            journal,
+            floors=(text(c.floor()),),
+            subjects=(c.subject,),
+        )
+        if same:
+            assert validate_artifact(c.objects[key], snap, "Execution").digest == key
+        else:
+            with pytest.raises(Refusal, match="KEY_MISMATCH"):
+                validate_artifact(c.objects[key], snap, "Execution")

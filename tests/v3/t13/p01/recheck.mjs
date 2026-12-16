@@ -53,7 +53,9 @@ function consume(scenario, cut, entry) {
   const seen = new Set()
   const active = new Set()
   const {E,V,F,P,N} = spec.layouts
-  for (const key of [...Object.keys(originals), ...cut]) {
+  const first = entry === 'ObservationSeal'
+  const common = first ? scenario.t00_pre_open : Object.keys(originals)
+  for (const key of [...common, ...cut]) {
     const str = originals[key] ?? scenario.objects[key]
     const raw = str.startsWith('hex:') ? Buffer.from(str.slice(4),'hex') : Buffer.from(str)
     const role = scenario.roles[key]
@@ -99,6 +101,11 @@ function consume(scenario, cut, entry) {
     }
   }
   function follow(key,type) {
+    if (first && type==='Plan') {
+      assert.equal(key,scenario.view.plan)
+      assert(!objects.has(key))
+      return
+    }
     assert(!active.has(key))
     const x=take(key)
     const role=objects.get(key).role
@@ -117,6 +124,20 @@ function consume(scenario, cut, entry) {
   }
   const body = key => take(key).payload
   const file = d => take(d.content)
+  if (first) {
+    const standalone = read("pre_open.json")
+    assert.deepEqual(standalone.view,scenario.view)
+    assert.deepEqual(Object.keys(standalone.objects).sort(),[...objects.keys()].sort())
+    for (const [key,value] of objects) {
+      const x=standalone.objects[key]
+      assert.deepEqual(value.raw,x.startsWith("hex:") ? Buffer.from(x.slice(4),"hex") : Buffer.from(x))
+    }
+    const view=scenario.view
+    assert.equal(hash(jcs([view.plan,view.projected,view.scope])),scenario.policy.attempts[0].public)
+    assert.equal(hash(jcs(scenario.view)),scenario.seal_floor.freeze)
+    assert.equal(hash(jcs(scenario.policy)),scenario.view.policy)
+    checkValue("Freeze",scenario.view)
+  }
   follow(scenario.ids[entry],entry)
   if (scenario.roots) {
     const inv = body(scenario.ids.CaseInventory)

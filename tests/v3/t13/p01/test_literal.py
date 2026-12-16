@@ -8,10 +8,13 @@ import pytest
 
 from devharness.bio.qualification.contracts import (
     Snapshot,
+    freeze_view,
+    restrict_seal,
     specification,
     validate_artifact,
     validate_judgment,
     validate_plan,
+    validate_seal,
 )
 from devharness.custody.v3.codec import Fields, Refusal, canonical
 
@@ -53,9 +56,11 @@ def test_closed_literal() -> None:
     assert len(set(LITERAL["ids"])) >= 14
     for kind, key in LITERAL["ids"].items():
         expected = "Hold" if kind == "early_hold" else kind
-        assert validate_artifact(objects[key], snap, expected).digest == key
+        view = restrict_seal(objects[key], snap) if expected == "ObservationSeal" else snap
+        assert validate_artifact(objects[key], view, expected).digest == key
     plan = validate_plan(objects[LITERAL["ids"]["Plan"]], snap)
     assert plan.delta == Fraction(1, 840) and plan.enabled is False
+    assert freeze_view(plan.plan.raw, snap) == canonical(LITERAL["view"])
 
 
 def test_abort_literal() -> None:
@@ -79,10 +84,14 @@ def test_q30_no_early_opening() -> None:
         CONTEXT,
         PIN,
         canonical(data["policy"]),
-        tuple((original() | before).items()),
+        tuple(
+            ({k: v for k, v in original().items() if k in data["t00_pre_open"]} | before).items()
+        ),
+        view=canonical(data["view"]),
         floors=(canonical(data["seal_floor"]),),
     )
     seal = before[data["ids"]["ObservationSeal"]]
+    assert validate_seal(seal, snap).digest == data["ids"]["ObservationSeal"]
     called = []
 
     def reader() -> tuple[bytes, tuple[tuple[str, bytes], ...]]:
@@ -111,6 +120,8 @@ def test_adverse(case: Fields) -> None:
     from hashlib import sha256
 
     snap = snapshot(LITERAL)
+    if case["kind"] == "ObservationSeal":
+        snap = restrict_seal(dict(snap.objects)[case["control"]], snap)
     obj = json.loads(dict(snap.objects)[case["control"]])
     obj["payload"].update(case["replace"])
     raw = canonical(obj)
@@ -118,3 +129,35 @@ def test_adverse(case: Fields) -> None:
     with pytest.raises(Refusal) as failure:
         validate_artifact(raw, snap, case["kind"])
     assert str(failure.value) == case["reason"]
+
+
+@pytest.mark.parametrize("old", json.loads((HERE / "superseded.json").read_bytes()))
+def test_superseded_role_tables_rejected(old: Fields) -> None:
+    from devharness.bio.qualification.contracts import decode_artifact
+
+    raw = old["raw"].encode()
+    assert decode_artifact(raw, CONTEXT, "Scope").digest == old["digest"]
+    with pytest.raises(Refusal, match="WRONG_DOMAIN"):
+        validate_artifact(raw, snapshot(LITERAL), "Scope")
+
+
+def test_recheck_private_plan_against_retained_view() -> None:
+    data = LITERAL
+    full = snapshot(data)
+    seal = dict(full.objects)[data["ids"]["ObservationSeal"]]
+    exposed = restrict_seal(seal, full)
+    assert dict(exposed.objects) == entries(
+        json.loads((HERE / "pre_open.json").read_bytes())["objects"]
+    )
+    private = {k: v for k, v in full.objects if k not in dict(exposed.objects)}
+
+    def opening() -> tuple[bytes, tuple[tuple[str, bytes], ...]]:
+        return private[data["ids"]["Judgment"]], tuple(private.items())
+
+    key = data["ids"]["Plan"]
+    private[key] = private[key].replace(b'"k":21', b'"k":20')
+    with pytest.raises(Refusal, match="INPUT_MISMATCH"):
+        validate_judgment(seal, exposed, opening)
+    del private[key]
+    with pytest.raises(Refusal, match="REFERENCE_MISSING"):
+        validate_judgment(seal, exposed, opening)

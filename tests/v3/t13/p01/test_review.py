@@ -8,6 +8,7 @@ import pytest
 
 from devharness.bio.qualification.contracts import (
     decode_page,
+    restrict_seal,
     validate_artifact,
     validate_plan,
 )
@@ -20,7 +21,8 @@ from .vectors import CLOCK, Corpus, Row, h, payload, text, uid
 
 def checked(c: Corpus, kind: str) -> None:
     key = c.ids[kind]
-    assert validate_artifact(c.objects[key], cut(c), kind).digest == key
+    snap = restrict_seal(c.objects[key], cut(c)) if kind == "ObservationSeal" else cut(c)
+    assert validate_artifact(c.objects[key], snap, kind).digest == key
 
 
 def page_rows(c: Corpus, body: Row, field: str) -> list[Row]:
@@ -153,7 +155,7 @@ def interrupted(c: Corpus, stage: str) -> Row:
         if stage == "CHARGE":
             del c.path_file
         else:
-            prefix = dict(c.path[0], terminal=None, winner=False)
+            prefix = dict(c.path[0], terminal=None, winner=False, won=None)
             if stage == "ACCESS":
                 prefix["start"] = None
             c.path_file = c.put("Path", [prefix])
@@ -236,14 +238,20 @@ def test_shared_file_bytes_are_checked_for_each_role() -> None:
         g.file(c.put("Mask", b"abc"), "Mask")
 
 
-def test_separate_power_assumptions() -> None:
+@pytest.mark.parametrize("duplicate", ["distinct", "overrides", "singleton"])
+def test_separate_power_assumptions(duplicate: str) -> None:
     c = Corpus()
     support = json.loads(c.objects[c.scope["support_matrix"]["content"]])
     r = support["regimes"][0]
     a = dict(json.loads(c.objects[r["alternatives"][0]["alternative"]["content"]]), id=uid(26))
-    a["effects"][1]["active"] = 3
+    a["effects"][1]["active"] = 2 if duplicate == "singleton" else 3
+    a["nonce"] = h(b"distinct-opening")
+    if duplicate == "overrides":
+        a["mechanism"] = "heterogeneous"
+        a["changes"] = [dict(feature="b", member=i, control=1, active=2) for i in range(18)]
     alt = c.put("Alternative", a)
-    r["alternatives"].append(dict(r["alternatives"][0], alternative=alt))
+    second = c.put("Sentinel", dict(nonce=h(b"second"), rule="uniform", features=["b"]))
+    r["alternatives"].append(dict(sentinel=second, alternative=alt))
     for program in r["programs"]:
         program["powers"].append(dict(alternative=uid(26), rate=[9, 10]))
     support_file = c.put("Matrix", support)
@@ -263,7 +271,7 @@ def test_separate_power_assumptions() -> None:
         key = logical(
             uid(4), core, program["program"], program["slot"], program["allocation_ppb"], alt
         )
-        cells.append(dict(cells[-1], id=key, alternative=alt))
+        cells.append(dict(cells[-1], id=key, alternative=alt, sentinel_rule=second))
         for gate in gates[-4:]:
             new = dict(gate, id=logical(key, gate["metric"]), challenge=key)
             if gate["metric"] == "power":
@@ -271,6 +279,11 @@ def test_separate_power_assumptions() -> None:
             gates.append(new)
     proposal = dict(c.plan, scope=scope, cells=cells, gates=gates, k=33)
     key = c.add("Plan", proposal)
+    c.approve_view(key)
+    if duplicate != "distinct":
+        with pytest.raises(Refusal, match="DUPLICATE_ID"):
+            validate_plan(c.objects[key], cut(c))
+        return
     assert validate_plan(c.objects[key], cut(c)).delta == Fraction(1, 1320)
     gates[-1]["planning_rate"] = [41, 50]
     c.add("Plan", proposal)
@@ -308,3 +321,58 @@ def test_exact_signed_statistics() -> None:
         f = c.put("Reconstruction", obj)
         with pytest.raises(Refusal):
             Graph(cut(c)).file(f, "Reconstruction")
+
+
+@pytest.mark.parametrize("year", [2030, 2031])
+def test_termination_precedes_retry(year: int) -> None:
+    c = Corpus()
+    c.cases()
+    c.seal()
+    first = payload(c.objects, c.winners[0])
+    start = payload(c.objects, first["start"])
+    lease = json.loads(c.objects[start["lease"]["content"]])
+    incident = json.loads(c.objects[first["refusal"]["content"]])
+    cause = c.put("Incident", dict(incident, cause="TRANSIENT"))
+    stop = c.put(
+        "Termination",
+        dict(
+            worker=start["worker"],
+            instant=CLOCK.replace("2030", str(year)),
+            status="STOPPED",
+            incident=cause,
+        ),
+    )
+    old = c.add(
+        "Execution",
+        dict(
+            first,
+            outcome="INTERRUPTED",
+            refusal=cause,
+            usage=dict(first["usage"], termination=stop),
+        ),
+    )
+    retry = c.put("Lease", dict(lease, access=uid(3011), generation=2))
+    next_start = c.add("Start", dict(start, id=uid(3012), ordinal=2, generation=2, lease=retry))
+    c.add("Execution", dict(first, start=next_start, prior=c.put("Attempts", [old])))
+    if year == 2030:
+        checked(c, "Execution")
+    else:
+        with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+            checked(c, "Execution")
+
+
+def test_invalid_winner_after_expiry() -> None:
+    c = Corpus()
+    c.cases()
+    c.seal()
+    checked(c, "ObservationSeal")
+    seal = payload(c.objects, c.ids["ObservationSeal"])
+    accounting = json.loads(c.objects[seal["accounting"]["content"]])
+    c.path[-1]["won"] = "2030-01-01T00:00:01.000000Z"
+    c.path_file = c.put("Path", c.path)
+    c.add(
+        "ObservationSeal",
+        dict(seal, accounting=c.put("Accounting", dict(accounting, path=c.path_file))),
+    )
+    with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+        checked(c, "ObservationSeal")

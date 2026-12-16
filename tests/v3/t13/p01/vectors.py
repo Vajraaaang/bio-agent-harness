@@ -9,7 +9,7 @@ from typing import Any
 
 type Row = dict[str, Any]
 HERE = Path(__file__).parent
-FORMAT = "ad514e5ca6c31998713cabf34d4849ca5d58ea60f862da744b2db24cd72112b8"
+FORMAT = "36719c42c2f0f47f173864b87070c5541dde1d885f3d740a5ea1a41e54dc238b"
 CLOCK = "2030-01-01T00:00:00.000000Z"
 PURPOSES = ["parameters", "biology", "assignment", "nuisance", "measurement", "sentinel"]
 FEATURES = ["a", "b"]
@@ -158,6 +158,7 @@ class Corpus:
                 "Alternative",
                 dict(
                     id=uid(25),
+                    nonce=h(b"alternative-salt"),
                     mechanism="constant",
                     changes=[],
                     justification="public arithmetic control",
@@ -167,7 +168,7 @@ class Corpus:
                     ],
                 ),
             ),
-            sentinel=put("Sentinel", dict(rule="fixed", features=["b"])),
+            sentinel=put("Sentinel", dict(nonce=h(b"sentinel-salt"), rule="fixed", features=["b"])),
         )
         core = dict(
             definition=definition,
@@ -175,6 +176,7 @@ class Corpus:
             truth_rule=put(
                 "TruthRule",
                 dict(
+                    nonce=h(b"truth-salt"),
                     endpoint="raw_gene_count",
                     null="invariant",
                     interference="none",
@@ -252,7 +254,13 @@ class Corpus:
                             planning_rate=rate,
                         )
                     )
-        matrix = put("Matrix", dict(regimes=[dict(core, programs=programs, alternatives=[option])]))
+        matrix = put(
+            "Matrix",
+            dict(
+                nonce=h(b"matrix-salt"),
+                regimes=[dict(core, programs=programs, alternatives=[option])],
+            ),
+        )
         resources = put(
             "Resources",
             dict(
@@ -349,7 +357,7 @@ class Corpus:
                 min_release=10000,
             ),
         )
-        self.plan = dict(
+        self.plan: Row = dict(
             scope=scope,
             phase="DEVELOPMENT",
             attempt=1,
@@ -376,7 +384,7 @@ class Corpus:
                 partition=uid(41),
             )
         )
-        self.add("Plan", self.plan)
+        self.approve_view(self.add("Plan", self.plan))
         self.add(
             "Hold",
             dict(
@@ -706,7 +714,9 @@ class Corpus:
                 self.policy["attempts"][0], predecessor=prev, reservation=uid(45), partition=uid(46)
             )
         )
-        self.add("Plan", dict(self.plan, previous=closure, attempt=2, attempt_budget=[1, 80]))
+        self.approve_view(
+            self.add("Plan", dict(self.plan, previous=closure, attempt=2, attempt_budget=[1, 80]))
+        )
 
     def seal(self, worker: int = 50) -> None:
         if "Debit" not in self.ids:
@@ -803,6 +813,7 @@ class Corpus:
                     start=start,
                     terminal=e,
                     winner=True,
+                    won=CLOCK,
                 )
             )
             self.winners.append(e)
@@ -1247,6 +1258,41 @@ class Corpus:
         self.ids["early_hold"] = self.ids["Hold"]
         self.add("Hold", dict(payload(self.objects, self.ids["Hold"]), closure=self.ids["Closure"]))
 
+    def approve_view(self, plan: str) -> None:
+        view = self.view(plan)
+        ordinal = view["projected"]["attempt"]
+        self.policy["attempts"][ordinal - 1]["public"] = h(
+            text([plan, view["projected"], view["scope"]])
+        )
+
+    def view(self, plan: str = "") -> Row:
+        def project(obj: Row, keys: str) -> Row:
+            return {k: obj[k] for k in keys.split()}
+
+        plan = plan or payload(self.objects, self.ids["EnrollmentReservation"])["plan"]
+        body = payload(self.objects, plan)
+        surface = project(body, "scope phase attempt previous n attempt_budget max_attempts")
+        surface["cells"] = [
+            project(x, "id definition family slot allocation_ppb failure_rule")
+            for x in body["cells"]
+        ]
+        scope = project(
+            payload(self.objects, body["scope"]),
+            "lineage method environment implementation closure predicate "
+            "assumptions claims diagnostics tolerance review_policy resources",
+        )
+        scope["generator_version"] = "1"
+        prefix = dict(self.policy, attempts=self.policy["attempts"][:1])
+        return dict(
+            domain=uid(2),
+            workspace=uid(1),
+            account=uid(3),
+            plan=plan,
+            policy=h(text(prefix)),
+            projected=surface,
+            scope=scope,
+        )
+
     def floor(self) -> Row:
         closed = self.ids.get("Closure")
         retained = None
@@ -1257,6 +1303,7 @@ class Corpus:
             domain=uid(2),
             account=uid(3),
             ordinal=1,
+            freeze=h(text(self.view())),
             reservation=self.ids["EnrollmentReservation"],
             inventory=self.ids.get("CaseInventory"),
             intent=self.ids.get("Intent"),
@@ -1282,7 +1329,23 @@ class Corpus:
     def render(self) -> bytes:
         self.cases()
         self.seal()
-        before = set(self.objects)
+        private = {
+            "TruthRule",
+            "Alternative",
+            "Sentinel",
+            "Matrix",
+            "Selection",
+            "Generator",
+            "Oracle",
+            "Protocol",
+            "Streams",
+            "Notice",
+        }
+        withheld = {self.ids[name] for name in ("Scope", "Plan", "Hold")}
+        before = {k for k in self.objects if self.roles.get(k) not in private and k not in withheld}
+        before_original = [
+            k for k in self.original if b"urn:devharness:v3:MethodManifest:1" not in self.objects[k]
+        ]
         seal_floor = self.floor()
         self.judge()
         graded = set(self.objects)
@@ -1293,9 +1356,11 @@ class Corpus:
             ids=self.ids,
             roles=self.roles,
             roots=self.roots,
+            view=self.view(),
             pre_open=sorted(before - self.original),
-            openings=sorted(graded - before),
-            final=sorted(set(self.objects) - graded),
+            t00_pre_open=sorted(before_original),
+            openings=sorted(graded - before - withheld.intersection({self.ids["early_hold"]})),
+            final=sorted((set(self.objects) - graded) | {self.ids["early_hold"]}),
             seal_floor=seal_floor,
             floor=self.floor(),
             objects=self.raw_objects(),
@@ -1314,7 +1379,23 @@ class Corpus:
         return (json.dumps(data, sort_keys=True, indent=2) + "\n").encode()
 
 
+def restricted() -> bytes:
+    """Export the standalone public cut by positive selection of retained object identities."""
+    source = json.loads(Corpus().render())
+    t00 = json.loads((HERE / "t00.json").read_bytes())
+    values = {k: t00[k] for k in source["t00_pre_open"]}
+    values.update({k: source["objects"][k] for k in source["pre_open"]})
+    out = dict(
+        objects=values,
+        policy=source["policy"],
+        view=source["view"],
+        floor=source["seal_floor"],
+        seal=source["ids"]["ObservationSeal"],
+    )
+    return (json.dumps(out, sort_keys=True, indent=2) + "\n").encode()
+
+
 if __name__ == "__main__":
     import sys
 
-    sys.stdout.buffer.write(Corpus().render())
+    sys.stdout.buffer.write(restricted() if sys.argv[1:] == ["--pre-open"] else Corpus().render())
