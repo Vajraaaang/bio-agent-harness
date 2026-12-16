@@ -7,13 +7,13 @@ from pathlib import Path
 import pytest
 
 from devharness.bio.estimands.design.blind import BlindRow, compile_blind, complete_family
-from devharness.bio.estimands.design.inputs import Controls, object_reference
+from devharness.bio.estimands.design.inputs import Admission, Controls, object_reference
 from devharness.bio.estimands.design.inputs import Snapshot as InputSnapshot
 from devharness.bio.estimands.design.opened import Consumed, realize_fixture
 from devharness.bio.estimands.design.records import relationships
 from devharness.bio.estimands.evidence import Builder
 from devharness.bio.estimands.support import Pair, PairedLaw, assignment_law
-from devharness.bio.measurement_v3.model import Plan
+from devharness.bio.measurement_v3.model import Node, Plan
 from devharness.bio.methods.fisher.candidate import Premises
 from devharness.bio.methods.registry import Method
 from devharness.bio.qualification.contracts import (
@@ -24,17 +24,25 @@ from devharness.bio.qualification.contracts import (
     validate_capture,
     validate_judgment,
 )
+from devharness.custody.v3.authority.identity import Cohort
+from devharness.custody.v3.checkpoints.model import Admit, Asset
 from devharness.custody.v3.codec import Refusal
-from devharness.runtime.backends.expression.pins import pin
-from devharness.runtime.backends.expression.worker import STREAM, Trial
+from devharness.custody.v3.domain import ELIGIBILITY
+from devharness.runtime.backends.expression.pins import Pins, pin
+from devharness.runtime.backends.expression.worker import STREAM, FixtureWorker, Trial
+from devharness.runtime.eligibility.service import Coordinator
+from devharness.runtime.storage import Counts, Scope, Source
 from devharness.runtime.storage.admission import evidence, reference, statement
 
-from ...custody.fixtures import CODEC
+from ...custody.fixtures import ACTOR, CODEC
 from ...custody.test_codec import CONTEXT, PIN
-from ...t03.fixtures import PART
+from ...t02.test_paths import Policy, V, use
+from ...t02.test_paths import key as fixture_key
+from ...t03.fixtures import END, make
 from ...t06.test_admission import Host
 from ...t07.fixtures import Live
 from ...t07.test_blind import plan, setup_blind
+from ...t10.test_storage import current
 from ...t11.fixtures import admitted, keyed
 from ...t11.test_fisher import Sharp, synthetic
 from ...t11.test_worker import diagnostic
@@ -42,10 +50,11 @@ from .test_baseline import records
 from .vectors import HERE, Corpus, Row, h, text, uid
 
 
-def nine(path: Path, c: Corpus, flip: bool) -> Sharp:
+def nine(path: Path, c: Corpus, flip: bool, existing: Host | None = None) -> Sharp:
     """One charged development control, exact first cell. All potential counts are one."""
     c.physical = True
-    c.policy["attempts"][0]["partition"] = PART
+    partition = uid(500 + c.ordinal - 1)
+    c.policy["attempts"][-1]["partition"] = partition
     c.cases()
     c.charge()
     mask = c.truth[0]["mask"] ^ int(flip)
@@ -57,21 +66,24 @@ def nine(path: Path, c: Corpus, flip: bool) -> Sharp:
             library=k,
             specimen=k,
             aliquot=None,
-            unit=uid(1000 + i // 2),
-            block=uid(2000 + i // 2),
+            unit=uid(c.offset + 1000 + i // 2),
+            block=uid(c.offset + 2000 + i // 2),
             time=None,
         )
-        for i, k in enumerate(f"row{i:02}" for i in range(18))
+        for i, k in enumerate(c.names())
     )
     measured = tuple(
         r.assigned("active" if i % 2 == ((mask >> (i // 2)) & 1) else "control")
         for i, r in enumerate(rows)
     )
-    host = Host(path.resolve())
+    host = existing or Host(path.resolve())
     features = ("a", "b")
-    node = keyed(host, "fixture", measured, features, ((1, 1),) * 18)
+    node = keyed(host, "fixture", measured, features, ((1, 1),) * 18, shuffle=c.reordered)
     pins = pin(CODEC, Method.FISHER)
-    cut, worker = admitted(host, (node,), pins, units=9)
+    if c.ordinal == 1:
+        cut, worker = admitted(host, (node,), pins, units=9)
+    else:
+        cut, worker = admit_next(host, node, partition, pins, c.offset)
     source, req, _, obj = setup_blind(
         features, content=reference(CODEC, node.matrix).digest, bits=bits
     )
@@ -97,8 +109,10 @@ def nine(path: Path, c: Corpus, flip: bool) -> Sharp:
             profile=profile,
             rows=rows,
             pairs=pairs,
-            source_features=features,
-            source_observations=tuple(r.key for r in rows),
+            source_features=node.matrix.features,
+            partition=partition,
+            intent=uid(c.offset + 88),
+            source_observations=node.matrix.observations,
             slot_id=c.cells[0]["slot"],
             allocation_ppb=5000000,
         )
@@ -119,9 +133,11 @@ def nine(path: Path, c: Corpus, flip: bool) -> Sharp:
             secret="a3" * 32,
         ),
     )
+    obj = CODEC.make("ProtectedObjectOpening", dict(obj.payload, partition_id=partition))
     source.snapshot = replace(
         snap,
         enrollment=e,
+        object_commitment=CODEC.make("ProtectedObjectCommitment", dict(commitment=obj.digest)).raw,
         method=ident.raw,
         law=wire.records[law].raw,
         options=options.raw,
@@ -165,20 +181,32 @@ def nine(path: Path, c: Corpus, flip: bool) -> Sharp:
 
 
 def live(
-    path: Path, full: bool = False, flip: bool = False, forged_source: bool = False
+    path: Path,
+    full: bool = False,
+    flip: bool = False,
+    forged_source: bool = False,
+    *,
+    previous: Corpus | None = None,
+    existing: Host | None = None,
+    reorder: bool = False,
+    wrong_axis: str = "",
 ) -> tuple[Corpus, Row, tuple[tuple[int, str, bytes], ...]]:
     wire = Builder(CODEC)
     wire.add("ClaimClasses", permitted=["fisher_sharp_null"])
     pins = pin(CODEC, Method.FISHER)
     original = records(wire.freeze(), pins.evidence, pins.registration.evidence)
     c = Corpus({k: v.encode() for k, v in original.items()})
-    s = nine(path, c, flip) if full else synthetic(path.resolve())
+    if previous:
+        c.advance(previous, uid(500 + previous.ordinal))
+    c.reordered = reorder
+    c.wrong_axis = wrong_axis
+    s = nine(path, c, flip, existing) if full else synthetic(path.resolve())
     result = s.evaluate()
     obs = s.source.observation
     assert obs and s.source.live and s.trial.premises
     host = s.source.live.host
     assert host.binding
-    journal = tuple(host.store.domain_history(STREAM))
+    journal = tuple(host.store.domain_history(STREAM))[-2:]
     (_, actor, _), (rev, _, end) = journal
     archive = json.loads(end)["archive"]
     cut = obs.admission
@@ -563,3 +591,51 @@ def test_admission_only_same_bytes_different_roster(tmp_path: Path) -> None:
         else:
             with pytest.raises(Refusal, match="KEY_MISMATCH"):
                 validate_artifact(c.objects[key], snap, "Execution")
+
+
+def admit_next(
+    host: Host, node: Node, partition: str, pins: Pins, offset: int
+) -> tuple[Admission, FixtureWorker]:
+    """Fresh T06 fixture admission in the same original-context disposable store."""
+    plan = host.approve(node).model_copy(
+        update=dict(partition=partition, environment=pins.environment)
+    )
+    cohort = Cohort(
+        partition,
+        tuple(uid(offset + 1000 + i) for i in range(9)),
+        tuple(uid(offset + 2000 + i) for i in range(9)),
+        (node.matrix.content,),
+        "known",
+    )
+    assert host.binding
+    host.binding = replace(
+        host.binding, cohort=cohort, manifest=plan.digest(), environment=pins.environment
+    )
+    proof = host.api.admit(plan.encode(), END)
+    assert proof.authority and proof.refusal is None
+    rev, receipt = list(host.api.history())[-1]
+    cut = Admission(rev, receipt.encode(), plan.encode(), proof.encode(), proof.authority, cohort)
+    artifact = Source(
+        id=uid(offset + 11),
+        content=node.matrix.content,
+        size=node.matrix.size,
+        counts=Counts(revision=rev, manifest=plan.digest(), proof=proof.digest()),
+    )
+    if host.store.domain_read(ELIGIBILITY)[0]:
+        coordinator = Coordinator(host.store, Policy())
+        branch = make("Branch", id=uid(offset + 42), study_id=uid(offset + 21))
+        digest = artifact.artifact(CODEC).digest
+        coordinator.execute(
+            ACTOR,
+            uid(offset + 400),
+            coordinator.revision,
+            Admit(
+                branch=branch.digest,
+                admission=fixture_key(f"root-{offset}"),
+                roots=(Asset(key=digest, versions=V),),
+            ),
+        )
+        scope = Scope(branch=branch.raw.decode(), request=use(digest, branch.digest))
+    else:
+        coordinator, scope = current(host, artifact)
+    return cut, FixtureWorker(coordinator, host.api, scope, artifact)

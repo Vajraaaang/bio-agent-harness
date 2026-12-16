@@ -376,3 +376,35 @@ def test_invalid_winner_after_expiry() -> None:
     )
     with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
         checked(c, "ObservationSeal")
+
+
+@pytest.mark.parametrize("when", ["2030-01-01T00:00:00.000000Z", "2031-01-01T00:00:00.000000Z"])
+def test_no_winner_must_close_after_incident(when: str) -> None:
+    c = complete()
+    body = interrupted(c, "START")
+    events = page_rows(c, body, "log")
+    first = payload(c.objects, c.winners[0])
+    incident = json.loads(c.objects[first["refusal"]["content"]])
+    refusal = c.put("Incident", dict(incident, instant=when, cause="CANCELLED"))
+    cancelled = c.add("Execution", dict(first, outcome="CANCELLED", refusal=refusal))
+    c.path_file = c.put("Path", [dict(c.path[0], terminal=cancelled, winner=False, won=None)])
+    rewrite(c, body, events, path=c.path_file)
+    if when == CLOCK:
+        checked(c, "Closure")
+    else:
+        with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+            checked(c, "Closure")
+
+
+def test_rehashed_late_refusal_cannot_precede_winner() -> None:
+    c = complete()
+    body = payload(c.objects, c.ids["Closure"])
+    log = page_rows(c, body, "log")
+    original = payload(c.objects, c.winners[0])
+    incident = json.loads(c.objects[original["refusal"]["content"]])
+    late = c.put("Incident", dict(incident, instant="2031-01-01T00:00:00.000000Z"))
+    c.path[0]["terminal"] = c.add("Execution", dict(original, refusal=late))
+    c.path_file = c.put("Path", c.path)
+    rewrite(c, body, log, path=c.path_file)
+    with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+        checked(c, "Closure")

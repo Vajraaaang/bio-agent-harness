@@ -57,6 +57,12 @@ class Corpus:
         self.subject = b""
         self.actual: Row = {}
         self.physical = False
+        self.reordered = False
+        self.wrong_axis = ""
+        self.offset = 0
+        self.ordinal = 1
+        self.prefix = "0" * 64
+        self.previous: str | None = None
         self.original = set(self.objects)
         self.roles: dict[str, str] = {}
         self.policy: Row = dict(
@@ -408,6 +414,28 @@ class Corpus:
             ),
         )
 
+    def advance(self, earlier: "Corpus", partition: str) -> None:
+        self.ordinal = earlier.ordinal + 1
+        self.offset = (self.ordinal - 1) * 10000
+        self.previous = earlier.ids["Closure"]
+        self.prefix = earlier.floor()["retained"]
+        self.objects.update(earlier.objects)
+        self.plan.update(
+            attempt=self.ordinal, attempt_budget=[1, 20 << self.ordinal], previous=self.previous
+        )
+        mandate = dict(
+            self.policy["attempts"][0],
+            reservation=uid(self.offset + 40),
+            predecessor=self.prefix,
+            partition=partition,
+        )
+        self.policy["attempts"] = [*earlier.policy["attempts"], mandate]
+        self.approve_view(self.add("Plan", self.plan))
+
+    def names(self) -> list[str]:
+        names = [f"row{j:02}" for j in range(18)]
+        return names[2:] + names[:2] if self.reordered else names
+
     def reserve(self) -> None:
         plan = self.ids["Plan"]
         approval = self.put(
@@ -415,8 +443,8 @@ class Corpus:
             dict(
                 plan=plan,
                 account=uid(3),
-                predecessor="0" * 64,
-                ordinal=1,
+                predecessor=self.prefix,
+                ordinal=self.ordinal,
                 officer=uid(33),
                 instant=CLOCK,
                 disposition="RESERVED",
@@ -425,13 +453,13 @@ class Corpus:
         self.add(
             "EnrollmentReservation",
             dict(
-                id=uid(40),
+                id=uid(self.offset + 40),
                 plan=plan,
                 account=uid(3),
-                attempt=1,
-                previous=None,
-                predecessor="0" * 64,
-                amount=[1, 40],
+                attempt=self.ordinal,
+                previous=self.previous,
+                predecessor=self.prefix,
+                amount=[1, 20 << self.ordinal],
                 approval=approval,
             ),
         )
@@ -447,19 +475,21 @@ class Corpus:
         relations = []
         uses = []
         for i, cell in enumerate(self.cells):
-            ident = uid(100 + i)
-            names = [f"row{j:02}" for j in range(18)]
+            ident = uid(self.offset + 100 + i)
+            names = self.names()
             members = [
                 dict(
-                    unit=uid(i * 100 + 1000 + j),
-                    block=uid(2000 + j if self.physical and i == 0 else i * 100 + 1020 + j),
+                    unit=uid(self.offset + i * 100 + 1000 + j),
+                    block=uid(
+                        self.offset + (2000 + j if self.physical and i == 0 else i * 100 + 1020 + j)
+                    ),
                     first=names[2 * j],
                     second=names[2 * j + 1],
-                    aliases=[uid(i * 100 + 1040 + j)],
+                    aliases=[uid(self.offset + i * 100 + 1040 + j)],
                 )
                 for j in range(9)
             ]
-            latent = [h(text(["latent", i]))]
+            latent = [h(text(["latent", self.offset + i]))]
             if i == 1 and attack == "alias":
                 members[0]["aliases"] = [uid(1000)]
             if i == 1 and attack == "latent":
@@ -467,7 +497,21 @@ class Corpus:
             streams = [
                 dict(
                     purpose=k,
-                    key=h(text([uid(2), uid(4), "DEVELOPMENT", 1, plan, cell["id"], 0, k, "1"])),
+                    key=h(
+                        text(
+                            [
+                                uid(2),
+                                uid(4),
+                                "DEVELOPMENT",
+                                self.ordinal,
+                                plan,
+                                cell["id"],
+                                0,
+                                k,
+                                "1",
+                            ]
+                        )
+                    ),
                 )
                 for k in PURPOSES
             ]
@@ -495,15 +539,19 @@ class Corpus:
                 "Blind",
                 dict(
                     observations=names,
-                    source_rows=list(range(18)),
-                    source_columns=[0, 1],
+                    source_rows=list(reversed(range(18)))
+                    if self.reordered and i == 0 and self.wrong_axis != "rows"
+                    else list(range(18)),
+                    source_columns=[1, 0]
+                    if self.reordered and i == 0 and self.wrong_axis != "columns"
+                    else [0, 1],
                     features=FEATURES,
                     orientation="observation_by_feature",
                     content=self.put("Counts", counts),
                 ),
             )
-            nonce = h(text(["truth", i]))
-            salt = h(text(["salt", i]))
+            nonce = h(text(["truth", self.offset + i]))
+            salt = h(text(["salt", self.offset + i]))
             truth = dict(
                 opportunity=ident,
                 nonce=nonce,
@@ -540,8 +588,8 @@ class Corpus:
             self.events.append(
                 dict(
                     ordinal=i + 1,
-                    issued=uid(60 + i),
-                    retained=uid(70 + i),
+                    issued=uid(self.offset + 60 + i),
+                    retained=uid(self.offset + 70 + i),
                     page=data["content"],
                     instant=CLOCK,
                 )
@@ -561,7 +609,7 @@ class Corpus:
                 dict(
                     opportunity=ident,
                     prior="fresh",
-                    partition=self.policy["attempts"][0]["partition"],
+                    partition=self.policy["attempts"][-1]["partition"],
                 )
             )
         self.roots["inventory"] = [dict(plan=plan, opportunity=r) for r in self.rows]
@@ -570,7 +618,7 @@ class Corpus:
             dict(
                 reservation=self.ids["EnrollmentReservation"],
                 plan=plan,
-                partition=self.policy["attempts"][0]["partition"],
+                partition=self.policy["attempts"][-1]["partition"],
                 length=6,
                 page_index=self.put("InventoryIndex", self.index),
                 membership=self.put("Membership", memberships),
@@ -584,18 +632,19 @@ class Corpus:
         r = self.ids["EnrollmentReservation"]
         inv = self.ids["CaseInventory"]
         log = self.put(
-            "Progress", dict(reservation=r, inventory=inv, predecessor="0" * 64, pages=self.events)
+            "Progress",
+            dict(reservation=r, inventory=inv, predecessor=self.prefix, pages=self.events),
         )
         prefix = h(b"enrolled/1\0" + self.objects[log["content"]])
         intent = self.add(
             "Intent",
             dict(
-                id=uid(42),
+                id=uid(self.offset + 42),
                 reservation=r,
                 plan=self.ids["Plan"],
                 inventory=inv,
                 account=uid(3),
-                attempt=1,
+                attempt=self.ordinal,
                 predecessor=prefix,
                 policy=log,
                 officers=self.scope["review_policy"],
@@ -608,8 +657,8 @@ class Corpus:
                 intent=intent,
                 predecessor=prefix,
                 account=uid(3),
-                ordinal=1,
-                amount=[1, 40],
+                ordinal=self.ordinal,
+                amount=[1, 20 << self.ordinal],
                 officer=uid(33),
                 instant=CLOCK,
                 disposition="CHARGED",
@@ -620,8 +669,8 @@ class Corpus:
             dict(
                 intent=intent,
                 receipt=receipt,
-                ordinal=1,
-                amount=[1, 40],
+                ordinal=self.ordinal,
+                amount=[1, 20 << self.ordinal],
                 prefix=h(b"charged/1\0" + self.objects[receipt["content"]]),
             ),
         )
@@ -733,7 +782,11 @@ class Corpus:
             lease = self.put(
                 "Lease",
                 dict(
-                    common, expires=date, authority_revision=1, access=uid(200 + i), consumed=CLOCK
+                    common,
+                    expires=date,
+                    authority_revision=1,
+                    access=uid(self.offset + 200 + i),
+                    consumed=CLOCK,
                 ),
             )
             physical = i == 0 and bool(self.actual)
@@ -750,7 +803,7 @@ class Corpus:
                 "Start",
                 dict(
                     common,
-                    id=uid(300 + i),
+                    id=uid(self.offset + 300 + i),
                     debit=self.ids["Debit"],
                     cell=row["cell"],
                     index=0,
@@ -822,8 +875,8 @@ class Corpus:
                 dict(
                     start=start,
                     execution=e,
-                    access=uid(200 + i),
-                    winner=uid(400 + i),
+                    access=uid(self.offset + 200 + i),
+                    winner=uid(self.offset + 400 + i),
                     retained=h(text([start, e])),
                     prior=None,
                 ),
@@ -928,7 +981,7 @@ class Corpus:
                 dict(
                     opportunity=opp,
                     mask=self.truth[i]["mask"],
-                    members=[f"row{j:02}" for j in range(18)],
+                    members=self.names(),
                     disposition="UNAVAILABLE",
                     results=[
                         dict(
@@ -1087,7 +1140,7 @@ class Corpus:
                     bad=int(lower),
                     cutoff=None,
                     target=gate["target"],
-                    delta_denominator=integer(840),
+                    delta_denominator=integer(840 << (self.ordinal - 1)),
                     left=None,
                     right=None,
                     status="UNRESOLVED",
@@ -1193,7 +1246,10 @@ class Corpus:
         )
         for i, w in enumerate(self.winners):
             steps.extend(
-                [("ACCESS", h(text(uid(200 + i)))), ("START", payload(self.objects, w)["start"])]
+                [
+                    ("ACCESS", h(text(uid(self.offset + 200 + i)))),
+                    ("START", payload(self.objects, w)["start"]),
+                ]
             )
             steps.append(("WINNER", w))
         steps.extend(
@@ -1205,16 +1261,16 @@ class Corpus:
             ]
         )
         log = []
-        prev = "0" * 64
+        prev = self.prefix
         for i, (action, subject) in enumerate(steps):
             event = dict(
-                id=uid(800 + i),
+                id=uid(self.offset + 800 + i),
                 sequence=i + 1,
                 predecessor=prev,
                 actor=uid(33),
                 instant=CLOCK,
                 account=uid(3),
-                attempt=1,
+                attempt=self.ordinal,
                 action=action,
                 subject=subject,
                 authority_revision=1,
@@ -1231,8 +1287,8 @@ class Corpus:
             "Charges",
             dict(
                 account=uid(3),
-                ordinal=1,
-                amount=[1, 40],
+                ordinal=self.ordinal,
+                amount=[1, 20 << self.ordinal],
                 state="CHARGED",
                 path=self.path_file,
                 seal=self.ids["ObservationSeal"],
@@ -1252,7 +1308,7 @@ class Corpus:
                 charges=charges,
                 interventions=self.put("Interventions", []),
                 partial_inventory=None,
-                previous=None,
+                previous=self.previous,
             ),
         )
         self.ids["early_hold"] = self.ids["Hold"]
@@ -1282,7 +1338,7 @@ class Corpus:
             "assumptions claims diagnostics tolerance review_policy resources",
         )
         scope["generator_version"] = "1"
-        prefix = dict(self.policy, attempts=self.policy["attempts"][:1])
+        prefix = dict(self.policy, attempts=self.policy["attempts"][: body["attempt"]])
         return dict(
             domain=uid(2),
             workspace=uid(1),
@@ -1302,7 +1358,7 @@ class Corpus:
         return dict(
             domain=uid(2),
             account=uid(3),
-            ordinal=1,
+            ordinal=self.ordinal,
             freeze=h(text(self.view())),
             reservation=self.ids["EnrollmentReservation"],
             inventory=self.ids.get("CaseInventory"),
