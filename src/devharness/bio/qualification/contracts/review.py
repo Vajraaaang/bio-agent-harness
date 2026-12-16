@@ -79,10 +79,14 @@ def check_roster(g: Graph, a: Fields, j: Fields, seal: Fields, roster: Fields) -
     receipt = g.value(g.body(seal["debit"])["receipt"])
     floor = g.floors[g.body(seal["debit"])["ordinal"]]
     review = g.value(scope["review_policy"])
+    path = g.value(g.value(seal["accounting"])["path"])
+    winners = [row["won"] for row in path if row["winner"]]
+    require(winners, "UNKNOWN_HISTORY")
+    reached = max(winners)
     require(
         roster["judgment"] == a["judgment"]
         and floor["review"] == a["roster"]["content"]
-        and receipt["instant"] <= roster["instant"],
+        and receipt["instant"] <= reached <= roster["instant"],
         "UNKNOWN_HISTORY",
     )
     subjects = roster["subjects"]
@@ -93,11 +97,7 @@ def check_roster(g: Graph, a: Fields, j: Fields, seal: Fields, roster: Fields) -
         require(
             v["reviewed"] == a["judgment"]
             and v["prefix"] == review_prefix(g, roster, v)
-            and receipt["instant"]
-            <= v["issued"]
-            <= v["admitted"]
-            <= roster["instant"]
-            < v["expires"],
+            and reached <= v["issued"] <= v["admitted"] <= roster["instant"] < v["expires"],
             "UNKNOWN_HISTORY",
         )
         require(not v["revoked"] or v["revoked"] > roster["instant"], "REVOKED")

@@ -56,7 +56,9 @@ def members(origin: Fields, units: Fields) -> set[str]:
     for i, m in enumerate(pairs):
         left, right = rows[2 * i : 2 * i + 2]
         require(
-            left["donor"] == right["donor"]
+            left["sample"] != right["sample"]
+            and left["library"] != right["library"]
+            and left["donor"] == right["donor"]
             and (left["observation"], right["observation"]) == (m["first"], m["second"]),
             "UNIT_UNVERIFIED",
         )

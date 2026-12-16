@@ -136,6 +136,9 @@ def floors(g: Graph) -> None:
                         charge = g.value(body["charges"])
                         path = charge["path"]
                         require(
+                            bool(body["assessment"]) == bool(floor["review"]), "UNKNOWN_HISTORY"
+                        )
+                        require(
                             floor["seal"] == charge["seal"]
                             and floor["path"] == (path["content"] if path else None),
                             "UNKNOWN_HISTORY",

@@ -63,7 +63,9 @@ def opening(g: Graph, row: Fields, truth: Fields, cell: Fields, execution: Field
         require(len(member["control"]) == len(features) == len(member["active"]))
         active = (truth["mask"] >> (i // 2)) & 1 == i % 2
         for j, value in enumerate(member["active"] if active else member["control"]):
-            if mode != "STUDY":
+            # An alternative is a declared measured endpoint, even when the
+            # custodian supplies a separate schedule commitment for each study.
+            if mode != "STUDY" or cell["alternative"] is not None:
                 require(
                     (member["control"][j], member["active"][j]) == schedule[i, features[j]],
                     "INPUT_MISMATCH",

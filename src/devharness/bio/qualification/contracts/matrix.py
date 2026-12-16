@@ -242,6 +242,12 @@ def proposal(g: Graph, p: Fields) -> None:
             and g.value(last["charges"])["retained"] == a["predecessor"],
             "UNKNOWN_HISTORY",
         )
+    generator = g.value(s["generator"])
+    expected = "committed-table" if generator["mode"] == "STUDY" else "public schedule"
+    require(
+        generator["algorithm"] == expected and generator["order"] == PURPOSES,
+        "UNSUPPORTED_GENERATION",
+    )
     cells: list[Fields] = []
     gates: list[Fields] = []
     programs: list[str] = []

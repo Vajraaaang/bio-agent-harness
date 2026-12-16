@@ -304,6 +304,7 @@ def chunks(raw: bytes, offset: int = 0, *, maximum: int = MAX_RECORD) -> Iterato
 
 
 def decode_page(role: str, raw: bytes) -> tuple[Any, ...]:
+    """Framing only. Graph.page enforces the table's evidence minimum by role."""
     require(role in TABLES["P"], "UNKNOWN_VERSION")
     require(type(raw) is bytes and 8 <= len(raw) <= MAX_RECORD, "RESOURCE_LIMIT")
     count = unpack_from("<Q", raw)[0]
@@ -320,6 +321,7 @@ def decode_page(role: str, raw: bytes) -> tuple[Any, ...]:
 
 
 def encode_page(role: str, rows: Iterable[object]) -> bytes:
+    """Frame rows, including the empty transport control. This never establishes evidence."""
     result = bytearray(8)
     count = 0
     for row in rows:

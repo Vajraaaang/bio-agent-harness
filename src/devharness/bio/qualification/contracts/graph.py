@@ -87,6 +87,37 @@ def native(role: str, raw: bytes) -> Any:
     return raw
 
 
+def retained_stage(floor: Fields) -> None:
+    """Check the complete retained cut, even when only its durable intent is requested."""
+    state = floor["disposition"]
+    expected = {
+        "RESERVED": (False, False, False),
+        "ENROLLED": (True, False, False),
+        "INTENT": (True, True, False),
+        "DENIED": (True, True, False),
+        "NONE": (bool(floor["inventory"]), False, False),
+        "CONFIRMED": (True, True, True),
+    }
+    require(not floor["pending"] and state in expected, "UNKNOWN_HISTORY")
+    reached = tuple(floor[k] is not None for k in ("inventory", "intent", "debit"))
+    require(
+        reached == expected[state] and (not floor["inventory"] or floor["lineage"]),
+        "UNKNOWN_HISTORY",
+    )
+    closed = floor["closed"] is not None
+    negative = state in ("NONE", "DENIED")
+    require(
+        closed == bool(floor["retained"])
+        and negative == bool(floor["evidence"])
+        and (not closed or negative or state == "CONFIRMED")
+        and (not negative or closed)
+        and (not floor["path"] or state == "CONFIRMED")
+        and (not floor["seal"] or floor["path"])
+        and (not floor["review"] or floor["seal"]),
+        "UNKNOWN_HISTORY",
+    )
+
+
 class Graph:
     """Per-call scratch state. Commit nothing. Never return mutable verified facts."""
 
@@ -148,6 +179,7 @@ class Graph:
                 and floor["disposition"] != "PENDING",
                 "UNKNOWN_HISTORY",
             )
+            retained_stage(floor)
             self.floors[i] = floor
         require(
             type(snapshot.subjects) is tuple and len(snapshot.subjects) <= MAX_RECORDS,
