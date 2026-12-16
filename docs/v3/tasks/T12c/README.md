@@ -2,6 +2,11 @@
 
 ## Frozen development protocol
 
+The proof version below records the original fixture baseline. Current use
+requires fresh [T06 proof 4](../T06/README.md#revision-4-migration) with
+verified logical types, updated downstream identities and renewed eligibility.
+Preserve historical inputs, attempts, exposure and spend.
+
 Base 6064dca16cf643ca1ffcc37646ae94f6839c10b8, R2.1, T00 revision 1,
 T03 identity and trust, T06 proof 3, T07 design inputs 1. See the
 [assignment](../../handoffs/T12c.md) and [science policy](../../SCIENCE.md).

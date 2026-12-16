@@ -4,7 +4,7 @@
 
 [T00 acceptance and integration order](reviews/T00-2b6b1e8.md) · [All 25 tasks and 13 waves](ROADMAP.md) · [Live tracker](TRACKER.md) · [Git and review procedure](WORKFLOW.md)
 
-Wave 2 is ready for separate assignments after project authorization on a common verified base. Use the [T01 custody prompt](prompts/T01.md) and [T05 independent evaluation prompt](prompts/T05.md). The [initial T00 findings](reviews/T00-3b10279.md) remain as history.
+**Wave 7 design proposal.** Read the [T13 addendum](wave7/README.md), [nine child handoffs](wave7/PLAN.md) and [adversarial controls](wave7/ACCEPTANCE.md). No child is dispatched. The [T01 custody prompt](prompts/T01.md), [T05 evaluation prompt](prompts/T05.md) and [initial T00 findings](reviews/T00-3b10279.md) remain as history.
 
 ## For an implementation chat
 
