@@ -86,3 +86,31 @@ def test_procedure_is_explicit() -> None:
         multiplicity.validate_dataframe_integrity(df, method="BH", expected_features=keys)
     df.loc[:2, "q_value"] = [0.036, 0.036, 2 / 3]
     multiplicity.validate_dataframe_integrity(df, method="BH", expected_features=keys)
+
+
+def test_prefilter_and_by() -> None:
+    rows = [
+        row("a", 0.01, 0.02),
+        row("b", None, None),
+        dict(row("c", None, None), status="filtered"),
+    ]
+    keys = tuple("abc")
+    excluded = frozenset({"c"})
+    census = multiplicity.validate_dataframe_integrity(
+        pd.DataFrame(rows), method="BH", expected_features=keys, prefiltered=excluded
+    )
+    assert (census["estimated"], census["failed"], census["filtered"], census["family_size"]) == (
+        1,
+        1,
+        1,
+        2,
+    )
+    graders._validate_de_rows_integrity(rows, expected_features=keys, prefiltered=excluded)
+    with pytest.raises(ValueError, match="mismatch"):
+        multiplicity.validate_dataframe_integrity(
+            pd.DataFrame(rows), method="BY", expected_features=keys, prefiltered=excluded
+        )
+    rows[0]["q_value"] = 0.03
+    multiplicity.validate_dataframe_integrity(
+        pd.DataFrame(rows), method="BY", expected_features=keys, prefiltered=excluded
+    )
