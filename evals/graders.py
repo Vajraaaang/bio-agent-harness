@@ -8,7 +8,7 @@ import math
 import sys
 from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anndata as ad
 import h5py
@@ -18,7 +18,7 @@ import pyarrow.parquet as pq
 import scipy.sparse as sp
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-from scipy.stats import chi2, spearmanr
+from scipy.stats import chi2, f, spearmanr, t
 
 from devharness.bio.design import check_answerability, extract_biological_units
 from devharness.bio.kernels.bulk_de import run_bulk_de
@@ -205,6 +205,11 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
         filtered = frozenset(
             k for k, y in zip(keys, cohort["counts"], strict=True) if not np.any(y)
         )
+        separated = frozenset(
+            k
+            for k, y in zip(keys, cohort["counts"], strict=True)
+            if bool(np.any(y[:5])) != bool(np.any(y[5:]))
+        )
         res = run_bulk_de(
             cohort["counts"],
             cohort["genes"],
@@ -221,7 +226,7 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
                 detail="clinical_release_allowed must be False",
             )
         rows: list[dict[str, Any]] = res["rows"]
-        if invalid := _integrity_failure(rows, keys, filtered, bulk=True):
+        if invalid := _integrity_failure(rows, keys, filtered, bulk=True, separated=separated):
             return invalid
         is_de: np.ndarray = cohort["is_de"]
         n_est = sum(
@@ -345,14 +350,46 @@ def _validate_de_rows_integrity(
             raise ValueError("DE full-family BH mismatch")
 
 
+def _verify_fixture_fits(rows: list[dict[str, Any]], separated: frozenset[str], df: int) -> None:
+    """Verify the synthetic fixtures' one-coefficient F tests and t intervals."""
+    critical = float(t.ppf(0.975, df))
+    for row in rows:
+        if row["status"] != "estimated":
+            continue
+        if row["feature_id"] in separated:
+            if any(row.get(k) is not None for k in ("se", "lower", "upper")):
+                raise ValueError("Unexpected separated Wald fields")
+            continue
+        effect, se = _de_number(row["effect"]), _de_number(row.get("se"))
+        if se <= 0 or not math.isfinite(effect / se):
+            raise ValueError("Invalid fixture uncertainty")
+        ratio = effect / se
+        expected = (
+            effect - critical * se,
+            effect + critical * se,
+            float(f.sf(ratio * ratio, 1, df)),
+        )
+        for key, value in zip(("lower", "upper", "p_value"), expected, strict=True):
+            if not math.isclose(_de_number(row.get(key)), value, rel_tol=1e-10, abs_tol=0):
+                raise ValueError("Inconsistent synthetic Wald evidence")
+
+
 def _integrity_failure(
-    rows: list[dict[str, Any]], keys: tuple[str, ...], filtered: frozenset[str], *, bulk: bool
+    rows: list[dict[str, Any]],
+    keys: tuple[str, ...],
+    filtered: frozenset[str],
+    *,
+    bulk: bool,
+    separated: frozenset[str],
 ) -> EvalCaseResult | None:
     try:
         _validate_de_rows_integrity(rows, expected_features=keys, prefiltered=filtered)
+        _verify_fixture_fits(rows, separated, 7 if bulk else 6)
     except ValueError as error:
         n = sum(r.get("status") == "estimated" for r in rows)
-        category = "calibrated_bulk_de" if bulk else "calibrated_scrna_de"
+        category: Literal["calibrated_bulk_de", "calibrated_scrna_de"] = (
+            "calibrated_bulk_de" if bulk else "calibrated_scrna_de"
+        )
         label = "min_est" if bulk else "est"
         return EvalCaseResult(
             case_id=f"bench_{category}",
@@ -380,7 +417,11 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
     # This disposable fixture contains only eligible T cells in the two arms.
     with h5py.File(h5_path, "r") as source:
         keys = tuple(source["var/_index"].asstr()[:])
-        observed = set(source["layers/counts/indices"][:])
+        indices = source["layers/counts/indices"][:]
+        # Four control then four stimulated donors, 75 cells per donor.
+        middle = source["layers/counts/indptr"][4 * 75]
+        separated = frozenset(keys[i] for i in set(indices[:middle]) ^ set(indices[middle:]))
+        observed = set(indices)
         filtered = frozenset(k for i, k in enumerate(keys) if i not in observed)
     res = run_scrna_pseudobulk_dreamlet(
         h5_path,
@@ -395,7 +436,7 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
     )
     _ = canonical_json_bytes(res)
     rows: list[dict[str, Any]] = res["rows"]
-    if invalid := _integrity_failure(rows, keys, filtered, bulk=False):
+    if invalid := _integrity_failure(rows, keys, filtered, bulk=False, separated=separated):
         return invalid
     donor_obs = ChunkedExpressionStore(h5_path, layer=insp.selected_layer).obs_frame
     donor_meta = donor_obs.groupby("donor_id", sort=True)[["arm"]].first().reset_index()
