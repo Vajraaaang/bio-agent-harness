@@ -58,6 +58,8 @@ E Closure reservation:@EnrollmentReservation intent:@Intent? debit:@Debit? asses
 E Hold scope:@Scope closure:@Closure? reasons:^Reason evidence:+%Notice
     estimator_qualification:=NOT_EVALUATED authority:=NONE enabled:false
 
+V Floor domain:I account:I ordinal:P reservation:D inventory:D? intent:D? debit:D?
+    seal:D? closed:D? retained:D? pending:B
 V Policy domain:I workspace:I account:I lineage:I attempts:+Mandate
 V Mandate scope:D matrix:D n:P phase:DEVELOPMENT|CALIBRATION max_attempts:P
     protocol:D predecessor:D reservation:I partition:I
@@ -97,7 +99,8 @@ F Approval plan:@Plan account:I predecessor:D ordinal:P officer:I instant:T
 F Units members:+Member latent:^D streams:+Stream
 V Member unit:I block:I first:S second:S aliases:^I
 V Stream purpose:S key:D
-F Blind observations:+S features:+S content:%Counts orientation:=observation_by_feature
+F Blind observations:+S features:+S source_rows:+U source_columns:+U
+    content:%Counts orientation:=observation_by_feature
 N Counts u64.matrix/1
 P InventoryIndex Range:Opportunities
 P Opportunities Opportunity
@@ -155,7 +158,8 @@ V ReachRow opportunity:I reached:B attempted:B complete:B unavailable:U failed:U
     filtered:U no_call:B fdp:R
 F Independence inventory:@CaseInventory generator:%Generator membership:%Membership
     relatedness:%Relatedness prior_use:%PriorUse reused:*I
-P Discrepancies FailureRow
+P Discrepancies Difference
+V Difference opportunity:I discrepancies:*Reason
 F Exact gate:I n:P bad:U cutoff:U? target:R delta_denominator:%Integer
     left:%Enclosure? right:%Enclosure? status:PROVED|UNRESOLVED
 N Integer unsigned_le/1
@@ -195,16 +199,18 @@ V Cohort partition_id:I units:+I relationships:+I provenance:+D prior:=known
 F Consumption spend:D freeze:D plan:S family:S admission:%Admission
     assignment_opening:S object_opening:S assignment:%Mask
 N Mask paired.mask/1
-F Capture version:=expression.fixture.capture/1 enrollment:%Enrollment snapshot:Snapshot
+F Eligibility method:@MethodIdentity environment:@Environment implementation:@Implementation
+    family:%Family definition:%Definition schedule:+Pair mask:U matrix:%Counts
+    receipt:%AdmissionReceipt proof:%Proof design:%Design source:@SourceRecord key:@PublicKey
+V Pair unit:I block:I first:S second:S
+F Capture scope:@Scope facts:%Eligibility version:=expression.fixture.capture/1
+    enrollment:%Enrollment
+    snapshot:Snapshot
     request:%BlindRequest consumed:%Consumption premises:%Premises actual:%Design
-    archive:%Archive journal:Cut scope:HostScope detached:+Detached
+    archive:%Archive? journal:Cut detached:+Detached
     authority:=NONE clinical_release_allowed:false
 V Snapshot method:S law:S options:S commitment:S object_commitment:S validity:S
 V Cut actor:I revision:P start:%Delta terminal:%Delta
-V HostScope branch:S request:Use
-V Use principal:I artifact:D target_branch:D intended_purpose:=exploration
-    dependency_revision:+Version authorization_context:D
-V Version entity_id:I revision:U
 V Detached record:S path:S expected:D role:S status:=UNAVAILABLE
 V Header version:=expression.archive/1 clinical_release_allowed:false attempt:D
     preflight:D records:P objects:P results:+D
@@ -221,7 +227,8 @@ REFERENCE_MISSING INVALID_SCHEMA UNKNOWN_VERSION WRONG_DOMAIN INPUT_MISMATCH
 DUPLICATE_ID KEY_CONFLICT SCOPE_CHANGED STALE_REVISION CYCLE RESOURCE_LIMIT
 INVALID_SIGNATURE ROLE_CONFLICT FORBIDDEN UNSUPPORTED_DESIGN UNQUALIFIED_METHODOLOGY
 COUNT_ANCESTRY INVALID_PROCEDURE RESOLUTION_UNATTAINABLE FAMILY_MISMATCH
-UNKNOWN_HISTORY EXPOSURE_UNSAFE NUMERICAL_FAILURE NO_ESTIMATE UNAVAILABLE
+UNKNOWN_HISTORY EXPOSURE_UNSAFE INVALID_RESULT DESIGN_MISMATCH STALE_INPUT
+NUMERICAL_FAILURE NO_ESTIMATE UNAVAILABLE
 INTERRUPTED CANCELLED TRANSIENT MISSING_DIAGNOSTIC ORACLE_MISMATCH
 INSUFFICIENT_PRECISION UNRESOLVED AUTHORITY_UNAVAILABLE
 """

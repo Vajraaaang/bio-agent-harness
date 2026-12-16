@@ -1,7 +1,6 @@
 """Bounded original-byte graph traversal. No store, resolver callback or ambient authority."""
 
 from dataclasses import dataclass
-from graphlib import CycleError, TopologicalSorter
 from struct import unpack_from
 from typing import Any
 
@@ -16,7 +15,7 @@ from devharness.custody.v3.codec import (
     Context,
     Fields,
     Record,
-    Refusal,
+    canonical,
     digest_key,
     require,
 )
@@ -55,6 +54,8 @@ class Snapshot:
     t00_schema: bytes
     policy: bytes
     objects: tuple[tuple[str, bytes], ...]
+    journal: tuple[tuple[int, str, bytes], ...] = ()
+    floors: tuple[bytes, ...] = ()
 
 
 def native(role: str, raw: bytes) -> Any:
@@ -83,13 +84,6 @@ def native(role: str, raw: bytes) -> Any:
     return raw
 
 
-def check_cycles(edges: dict[str, set[str]]) -> None:
-    try:
-        tuple(TopologicalSorter(edges).static_order())
-    except CycleError as exc:
-        raise Refusal("CYCLE") from exc
-
-
 class Graph:
     """Per-call scratch state. Commit nothing. Never return mutable verified facts."""
 
@@ -99,9 +93,29 @@ class Graph:
             type(snapshot.objects) is tuple and len(snapshot.objects) <= MAX_RECORDS,
             "RESOURCE_LIMIT",
         )
+        require(
+            type(snapshot.journal) is tuple and len(snapshot.journal) <= MAX_RECORDS,
+            "RESOURCE_LIMIT",
+        )
+        self.journal: dict[int, tuple[str, bytes]] = {}
+        for cut in snapshot.journal:
+            require(type(cut) is tuple and len(cut) == 3)
+            revision, actor, entry = cut
+            shape("P", revision)
+            shape("I", actor)
+            require(
+                revision not in self.journal
+                and type(entry) is bytes
+                and len(entry) <= LIMITS["Delta"],
+                "UNKNOWN_HISTORY",
+            )
+            self.journal[revision] = (actor, entry)
         self.raw: dict[str, bytes] = {}
-        total = 0
-        for key, raw in snapshot.objects:
+        total = sum(len(e) for a, e in self.journal.values())
+        require(total <= MAX_METADATA, "RESOURCE_LIMIT")
+        for entry_pair in snapshot.objects:
+            require(type(entry_pair) is tuple and len(entry_pair) == 2)
+            key, raw = entry_pair
             digest_key(key)
             require(type(raw) is bytes)
             total += len(raw)
@@ -116,6 +130,20 @@ class Graph:
             and self.policy["workspace"] == snapshot.context.workspace_id,
             "WRONG_DOMAIN",
         )
+        require(type(snapshot.floors) is tuple and len(snapshot.floors) <= 48, "RESOURCE_LIMIT")
+        self.floors: dict[int, Fields] = {}
+        for i, raw in enumerate(snapshot.floors, 1):
+            require(type(raw) is bytes and len(raw) <= 4096, "RESOURCE_LIMIT")
+            floor = original(raw)
+            shape("Floor", floor)
+            require(
+                floor["domain"] == self.policy["domain"]
+                and floor["account"] == self.policy["account"]
+                and floor["ordinal"] == i
+                and not floor["pending"],
+                "UNKNOWN_HISTORY",
+            )
+            self.floors[i] = floor
         self.records: dict[str, Record] = {}
         self.files: dict[str, Any] = {}
         self.roles: dict[str, str] = {}
@@ -207,6 +235,8 @@ class Graph:
         previous: Fields | None = None
         for row in rows:
             self.walk(rule, row)
+            if role == "Journal":
+                require(len(canonical(row)) <= LIMITS["Delta"], "RESOURCE_LIMIT")
             if child:
                 start = 0
                 if previous and row["cell"] == previous["cell"]:

@@ -6,7 +6,7 @@ from uuid import UUID
 from devharness.custody.v3.codec import SAFE, Fields, canonical, require
 
 from .graph import Graph
-from .wire import sha
+from .wire import original, sha
 
 PURPOSES = ["parameters", "biology", "assignment", "nuisance", "measurement", "sentinel"]
 ALLOCATIONS = [5_000_000, 10_000_000, 50_000_000]
@@ -20,6 +20,34 @@ def identity(*parts: object) -> str:
 
 def unique(items: list[str]) -> None:
     require(len(set(items)) == len(items), "DUPLICATE_ID")
+
+
+def implementation(g: Graph, s: Fields, dep: Fields) -> None:
+    impl = g.body(s["implementation"])
+    code = g.body(impl["code"])
+    require(g.body(code["format_schema"])["name"] == "expression-sources", "SCOPE_CHANGED")
+    sources = original(g.fetch(code["content_sha256"]))
+    expected = sorted([[c["name"], c["sha256"]] for c in dep["modules"]])
+    require(
+        type(sources) is list
+        and all(type(x) is list and len(x) == 2 and all(type(v) is str for v in x) for x in sources)
+        and sorted(sources) == expected,
+        "SCOPE_CHANGED",
+    )
+    adapter = original(g.fetch(g.body(impl["adapter"])["content_sha256"]))
+    require(adapter == [METHOD, impl["code"]], "SCOPE_CHANGED")
+    require(not impl["native_dependencies"] and not impl["reference_data"], "UNSUPPORTED_DESIGN")
+    policy = g.body(g.body(s["predicate"])["regimes"])
+    require(
+        (
+            policy["minimum_units"],
+            policy["maximum_units"],
+            policy["minimum_df"],
+            policy["maximum_condition"],
+        )
+        == (2, 16, 1, 1000),
+        "SCOPE_CHANGED",
+    )
 
 
 def scope(g: Graph, s: Fields) -> None:
@@ -63,6 +91,7 @@ def scope(g: Graph, s: Fields) -> None:
         and g.body(s["implementation"])["adapter"] == m["adapter_digest"],
         "SCOPE_CHANGED",
     )
+    implementation(g, s, dep)
     for key in ("modules", "native"):
         unique([x["name"] for x in dep[key]])
     require(g.value(s["stream_policy"])["components"] == PURPOSES, "SCOPE_CHANGED")
@@ -71,7 +100,7 @@ def scope(g: Graph, s: Fields) -> None:
     require(len(review["assessors"]) >= 2, "ROLE_CONFLICT")
 
 
-def challenge(g: Graph, s: Fields, r: Fields, p: Fields, option: Fields | None) -> Fields:
+def challenge(s: Fields, r: Fields, p: Fields, option: Fields | None) -> Fields:
     core = {
         k: r[k] for k in ("definition", "family", "truth_rule", "failure_rule", "selection_rule")
     }
@@ -131,6 +160,13 @@ def regime(g: Graph, s: Fields, r: Fields) -> None:
     require(g.value(r["selection_rule"])["candidates"] == [s["method"]], "SCOPE_CHANGED")
     require([p["allocation_ppb"] for p in r["programs"]] == ALLOCATIONS, "FAMILY_MISMATCH")
     unique([g.value(a["alternative"])["id"] for a in r["alternatives"]])
+    unique(
+        [
+            sha(canonical([g.value(a["alternative"])["effects"], a["sentinel"]]))
+            for a in r["alternatives"]
+        ]
+    )
+    require(len(features) * 5 * 10**9 <= 4 * ALLOCATIONS[0] * (1 << b), "RESOLUTION_UNATTAINABLE")
     for option in r["alternatives"]:
         effects = g.value(option["alternative"])["effects"]
         require([e["feature"] for e in effects] == features, "FAMILY_MISMATCH")
@@ -175,13 +211,15 @@ def proposal(g: Graph, p: Fields) -> None:
     cells: list[Fields] = []
     gates: list[Fields] = []
     programs: list[str] = []
-    for r in g.value(s["support_matrix"])["regimes"]:
+    regimes = g.value(s["support_matrix"])["regimes"]
+    unique([sha(canonical([r["definition"], r["family"], r["selection_rule"]])) for r in regimes])
+    for r in regimes:
         regime(g, s, r)
         for program in r["programs"]:
             programs.extend([program["program"], program["slot"]])
             for option in [None, *r["alternatives"]]:
                 require(len(cells) < len(p["cells"]), "FAMILY_MISMATCH")
-                cell = challenge(g, s, r, program, option)
+                cell = challenge(s, r, program, option)
                 cells.append(cell)
                 gates.extend(bounds(cell, program))
     unique(programs)

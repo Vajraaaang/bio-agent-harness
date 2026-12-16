@@ -27,10 +27,16 @@ from .formats import ACTIONS, LAYOUT, REASONS
 
 VERSION = "qualification.development/1"
 MAX_ROWS = 4096
-MAX_DEPTH = 128
+MAX_DEPTH = 192
 MAX_LINKS = 65536
 MAX_DELTA = 384 * 1024
 LIMITS = {"Mask": 2, "Archive": MAX_METADATA, "Delta": MAX_DELTA, "Integer": 65536}
+DESIGN_FIELDS = (
+    "layer observations source_rows units blocks arms membership excluded features "
+    "source_columns included coefficients x c log_offsets rank residual_df condition denominators"
+).split()
+
+
 ROOTS = {
     "inventory": "plan opportunity",
     "observations": "plan cell index input design outcome rows",
@@ -78,6 +84,14 @@ def specification() -> bytes:
             t00=SCHEMA,
             layouts=TABLES,
             roots=ROOTS,
+            design_projection=DESIGN_FIELDS,
+            transitions=[
+                "RESERVE (ISSUE RETAIN)* FENCE FORFEIT CLOSE",
+                "RESERVE (ISSUE RETAIN)+ ENROLL INTENT FENCE FORFEIT CLOSE",
+                "RESERVE (ISSUE RETAIN)+ ENROLL INTENT PENDING CONFIRM CHARGE FENCE CLOSE",
+                "RESERVE (ISSUE RETAIN)+ ENROLL INTENT PENDING CONFIRM CHARGE "
+                "(ACCESS START)+ WINNER+ SEAL RECONSTRUCT ASSESS CLOSE",
+            ],
             actions=ACTIONS.split(),
             reasons=REASONS.split(),
             limits=dict(
@@ -216,12 +230,12 @@ def frame(raw: bytes) -> bytes:
     return pack("<Q", len(raw)) + raw
 
 
-def chunks(raw: bytes, offset: int = 0) -> Iterator[bytes]:
+def chunks(raw: bytes, offset: int = 0, *, maximum: int = MAX_RECORD) -> Iterator[bytes]:
     while offset < len(raw):
         require(len(raw) - offset >= 8)
         n = unpack_from("<Q", raw, offset)[0]
         offset += 8
-        require(n <= len(raw) - offset and n <= MAX_RECORD, "RESOURCE_LIMIT")
+        require(n <= len(raw) - offset and n <= maximum, "RESOURCE_LIMIT")
         yield raw[offset : offset + n]
         offset += n
 
