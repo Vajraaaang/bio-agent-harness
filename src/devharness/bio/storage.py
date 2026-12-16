@@ -65,6 +65,49 @@ def _read_h5_index(frame: h5py.Group, size: int) -> list[str]:
     return out
 
 
+def _read_nullable_axis(group: Any, size: int, remaining: int) -> tuple[Any, int]:
+    """Decode AnnData's typed value/mask pair without rounding identifiers."""
+    encoding = group.attrs.get("encoding-type")
+    if (
+        encoding not in ("nullable-integer", "nullable-boolean")
+        or group.attrs.get("encoding-version") != "0.1.0"
+        or set(group.keys()) != {"values", "mask"}
+    ):
+        raise ValueError("Unsupported grouped axis encoding")
+    if isinstance(group, h5py.Group):
+        for key in ("values", "mask"):
+            _require_hard_link(group, key)
+            _require_local_dataset(group[key])
+    values, mask = group["values"], group["mask"]
+    for item in (values, mask):
+        if not isinstance(item, (h5py.Dataset, zarr.Array)) or item.shape != (size,):
+            raise ValueError("Invalid nullable axis shape")
+    dtype = values.dtype
+    boolean = encoding == "nullable-boolean"
+    if (
+        mask.dtype.kind != "b"
+        or dtype.kind not in ("b" if boolean else "iu")
+        or dtype.metadata is not None
+        or dtype.itemsize > 8
+    ):
+        raise ValueError("Invalid nullable axis type")
+    cost = size * (dtype.itemsize + 1)
+    if cost > remaining:
+        raise ValueError("Nullable axis exceeds metadata budget")
+    data = np.asarray(values[:], dtype=dtype.newbyteorder("="))
+    missing = np.asarray(mask[:])
+    if boolean:
+        return pd.arrays.BooleanArray(data, missing), cost
+    return pd.arrays.IntegerArray(data, missing), cost
+
+
+def _check_axis_columns(group: Any, columns: dict[str, Any]) -> None:
+    if "column-order" in group.attrs:
+        order = [_decode_attr(key) for key in group.attrs["column-order"]]
+        if len(order) != len(columns) or set(order) != set(columns):
+            raise ValueError("Declared axis columns do not match storage")
+
+
 def _read_h5_dataframe(frame: h5py.Group, size: int) -> pd.DataFrame:
     index_vals = _read_h5_index(frame, size)
     idx_attr = frame.attrs.get("_index", "_index")
@@ -74,6 +117,7 @@ def _read_h5_dataframe(frame: h5py.Group, size: int) -> pd.DataFrame:
     for key in frame:
         if key == idx_name:
             continue
+        _require_hard_link(frame, key)
         node = frame[key]
         if isinstance(node, h5py.Dataset) and node.shape == (size,):
             if h5py.check_string_dtype(node.dtype) or node.dtype.kind == "S":
@@ -90,7 +134,11 @@ def _read_h5_dataframe(frame: h5py.Group, size: int) -> pd.DataFrame:
                 if total_bytes > _MAX_AXIS_BYTES:
                     raise ValueError("H5AD axis metadata exceeds budget")
                 cols[key] = np.asarray(node[:])
-        elif isinstance(node, h5py.Group) and "categories" in node and "codes" in node:
+        elif (
+            isinstance(node, h5py.Group)
+            and set(node.keys()) == {"categories", "codes"}
+            and node.attrs.get("encoding-type") == "categorical"
+        ):
             cat_ds = node["categories"]
             code_ds = node["codes"]
             if not isinstance(cat_ds, h5py.Dataset) or not isinstance(code_ds, h5py.Dataset):
@@ -104,6 +152,12 @@ def _read_h5_dataframe(frame: h5py.Group, size: int) -> pd.DataFrame:
                 raise ValueError("H5AD axis metadata exceeds budget")
             codes = np.asarray(code_ds[:], dtype=np.int64)
             cols[key] = [cats[c] if 0 <= c < len(cats) else "" for c in codes]
+        elif isinstance(node, h5py.Group):
+            cols[key], cost = _read_nullable_axis(node, size, _MAX_AXIS_BYTES - total_bytes)
+            total_bytes += cost
+        else:
+            raise ValueError("Unsupported H5AD axis column")
+    _check_axis_columns(frame, cols)
     return pd.DataFrame(cols, index=pd.Index(index_vals, name=idx_name))
 
 
@@ -231,7 +285,11 @@ def _read_zarr_axis(group: zarr.Group, name: str) -> tuple[list[str], pd.DataFra
                 if total_bytes > _MAX_AXIS_BYTES:
                     raise ValueError("Zarr axis metadata exceeds budget")
                 cols[key] = vals
-        elif isinstance(item, zarr.Group) and "categories" in item and "codes" in item:
+        elif (
+            isinstance(item, zarr.Group)
+            and set(item.keys()) == {"categories", "codes"}
+            and item.attrs.get("encoding-type") == "categorical"
+        ):
             cats_node = item["categories"]
             codes_node = item["codes"]
             if not isinstance(cats_node, zarr.Array) or not isinstance(codes_node, zarr.Array):
@@ -245,6 +303,14 @@ def _read_zarr_axis(group: zarr.Group, name: str) -> tuple[list[str], pd.DataFra
             if total_bytes > _MAX_AXIS_BYTES:
                 raise ValueError("Zarr axis metadata exceeds budget")
             cols[key] = [cats[c] if 0 <= c < len(cats) else "" for c in codes]
+        elif isinstance(item, zarr.Group):
+            cols[key], cost = _read_nullable_axis(
+                item, len(idx_vals), _MAX_AXIS_BYTES - total_bytes
+            )
+            total_bytes += cost
+        else:
+            raise ValueError("Unsupported Zarr axis column")
+    _check_axis_columns(sub, cols)
     return idx_vals, pd.DataFrame(cols, index=pd.Index(idx_vals, name=idx_name))
 
 
@@ -380,7 +446,14 @@ class ChunkedExpressionStore:
                 return
         if self.format == "zarr":
             grp = zarr.open_group(str(self.path), mode="r")
-            obs_names, obs_df = _read_zarr_axis(grp, "obs")
+            # A stale consolidated catalog must not hide a direct design column.
+            direct = zarr.open_group(str(self.path), mode="r", use_consolidated=False)
+            obs_names, obs_df = _read_zarr_axis(direct, "obs")
+            if grp.metadata.consolidated_metadata is not None:
+                _, indexed = _read_zarr_axis(grp, "obs")
+                same_columns = set(indexed) == set(obs_df)
+                if not same_columns or not indexed[obs_df.columns].equals(obs_df):
+                    raise ValueError("Conflicting Zarr observation axis metadata")
             var_names, var_df = _read_zarr_axis(grp, "var")
             self.obs_names = obs_names
             self.var_names = var_names

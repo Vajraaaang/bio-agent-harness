@@ -106,3 +106,15 @@ sparse components before reading their values. A false scalar legacy
 `uns/is_normalized` flag has the same interpretation as the corresponding
 attribute. Unknown encodings remain ineligible. T06 reserved children of
 `uns` remain unsupported even when the legacy reader can decode them.
+
+## Observation metadata handoff
+
+For H5AD and directory Zarr, carry AnnData nullable integer and Boolean
+columns, including their masks, into the keyed observation frame. Reject
+unsupported grouped columns, inconsistent declared column sets and
+disagreement between Zarr observation catalogs. Missing entries remain
+missing. Absent fields provide no evidence of balance or independence.
+The consuming service must align the observation keys, reconcile external
+and embedded batch and donor evidence and refuse missing, confounded or
+unsupported designs before fitting. Include prior runs where a grouped
+design column may have been omitted in the targeted hold.

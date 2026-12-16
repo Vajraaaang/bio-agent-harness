@@ -171,3 +171,47 @@ def test_scalar_uns_flag(tmp_path: Path, kind: str, value: bool | str) -> None:
     else:
         data.write_zarr(path)
     assert inspect_expression_artifact(path).count_1_verified is (value is False)
+
+
+@pytest.mark.parametrize("kind", ["h5ad", "zarr"])
+@pytest.mark.parametrize(
+    "case", ["balanced", "confounded", "repeated", "absent", "unknown", "missing"]
+)
+def test_design_axis(tmp_path: Path, kind: str, case: str) -> None:
+    import pandas as pd
+    import zarr
+
+    from devharness.bio.storage import ChunkedExpressionStore
+
+    obs = pd.DataFrame(index=[f"s{i}" for i in range(8)])
+    if case != "absent":
+        obs["batch"] = pd.array(
+            [0] * 4 + [1] * 4 if case == "confounded" else [0, 1] * 4, dtype="Int64"
+        )
+        obs["donor_id"] = pd.array(
+            [i // 2 if case == "repeated" else i for i in range(8)], dtype="UInt32"
+        )
+        obs["blocked"] = pd.array([True, False] * 4, dtype="boolean")
+    if case == "missing":
+        obs.loc["s0", "batch"] = pd.NA
+    data = ad.AnnData(np.arange(48).reshape(8, 6), obs=obs)
+    path = tmp_path / f"axes.{kind}"
+    if kind == "h5ad":
+        data.write_h5ad(path)
+        with h5py.File(path, "r+") as f:
+            if case == "unknown":
+                f["obs/batch"].attrs["encoding-type"] = "unrecognized"
+    else:
+        data.write_zarr(path)
+        if case == "unknown":
+            zarr.open_group(str(path), mode="r+", use_consolidated=False)["obs/batch"].attrs[
+                "encoding-type"
+            ] = "unrecognized"
+    if case == "unknown":
+        with pytest.raises(ValueError, match="axis"):
+            ChunkedExpressionStore(path)
+        return
+    frame = ChunkedExpressionStore(path).obs_frame
+    pd.testing.assert_frame_equal(frame[obs.columns], obs, check_names=False)
+    if case == "absent":
+        assert not len(frame.columns)
