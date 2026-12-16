@@ -1,0 +1,492 @@
+[
+  {
+    "expected": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "path": "qualification_scope",
+    "record": "FrozenPlan",
+    "role": "QualificationManifest",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "workflow",
+    "record": "FrozenPlan",
+    "role": "WorkflowTemplate",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "path": "selection_protocol",
+    "record": "FrozenPlan",
+    "role": "SelectionProtocol",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "approval_policy",
+    "record": "FrozenPlan",
+    "role": "ApprovalPolicy",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "disclosure_policy",
+    "record": "FrozenPlan",
+    "role": "DisclosurePolicy",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "dependency_versions",
+    "record": "FrozenPlan",
+    "role": "DependencyVersions",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "path": "profile.scope.requirements[0]",
+    "record": "Enrollment",
+    "role": "Requirement",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "profile.identity_evidence",
+    "record": "Enrollment",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "3333333333333333333333333333333333333333333333333333333333333333",
+    "path": "profile.overlap_evidence",
+    "record": "Enrollment",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "4444444444444444444444444444444444444444444444444444444444444444",
+    "path": "profile.blind_evidence",
+    "record": "Enrollment",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "4444444444444444444444444444444444444444444444444444444444444444",
+    "path": "partition_manifest",
+    "record": "Enrollment",
+    "role": "PartitionManifest",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "mechanism",
+    "record": "Enrollment",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "path": "randomization",
+    "record": "Enrollment",
+    "role": "Randomization",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "path": "selection_protocol",
+    "record": "Enrollment",
+    "role": "SelectionProtocol",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "path": "requirements[0]",
+    "record": "Aim",
+    "role": "Requirement",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "mechanism",
+    "record": "AssignmentLaw",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "path": "randomization",
+    "record": "AssignmentLaw",
+    "role": "Randomization",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "3333333333333333333333333333333333333333333333333333333333333333",
+    "path": "overlap_evidence",
+    "record": "Cohort",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "4444444444444444444444444444444444444444444444444444444444444444",
+    "path": "partition_manifest",
+    "record": "Cohort",
+    "role": "PartitionManifest",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "4444444444444444444444444444444444444444444444444444444444444444",
+    "path": "evidence[0]",
+    "record": "DesignRealization.diagnostics",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "4444444444444444444444444444444444444444444444444444444444444444",
+    "path": "value.content",
+    "record": "ParameterValue[blind_evidence]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "blocks[0].evidence",
+    "record": "Relatedness",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "blocks[1].evidence",
+    "record": "Relatedness",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "blocks[2].evidence",
+    "record": "Relatedness",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "blocks[3].evidence",
+    "record": "Relatedness",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "blocks[4].evidence",
+    "record": "Relatedness",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "blocks[5].evidence",
+    "record": "Relatedness",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "blocks[6].evidence",
+    "record": "Relatedness",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "blocks[7].evidence",
+    "record": "Relatedness",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[0].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[0]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[1].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[1]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[2].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[2]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[3].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[3]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[4].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[4]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[5].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[5]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[6].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[6]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[7].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[7]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[8].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[8]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[9].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[9]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[10].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[10]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[11].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[11]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[12].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[12]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[13].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[13]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[14].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[14]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "rows[15].identity",
+    "record": "Membership",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "1111111111111111111111111111111111111111111111111111111111111111",
+    "path": "identity_evidence",
+    "record": "BlindedObservation[15]",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "attrition",
+    "record": "ValidityArgument",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "conditional_validity",
+    "record": "ValidityArgument",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "no_interference",
+    "record": "ValidityArgument",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "nuisance",
+    "record": "ValidityArgument",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "partial_null_invariance",
+    "record": "ValidityArgument",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "power",
+    "record": "ValidityArgument",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "path": "randomization",
+    "record": "ValidityArgument",
+    "role": "Evidence",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "path": "selection",
+    "record": "DesignInputs",
+    "role": "SelectionProtocol",
+    "status": "UNAVAILABLE"
+  },
+  {
+    "expected": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "path": "spend",
+    "record": "Consumed",
+    "role": "SpendToken",
+    "status": "UNAVAILABLE"
+  }
+]
