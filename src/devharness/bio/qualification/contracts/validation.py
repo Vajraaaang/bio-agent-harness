@@ -10,7 +10,7 @@ from devharness.custody.v3.codec import Fields, Record, Refusal, canonical, requ
 from . import adjudication, lifecycle, matrix, observations
 from .capture import capture
 from .graph import Graph, Snapshot
-from .wire import FIELDS, decode_artifact, descriptor, sha, shape
+from .wire import FIELDS, decode_artifact, descriptor, original, sha, shape
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +220,8 @@ def resolve(raw: bytes, schema: str, snapshot: Snapshot) -> tuple[Graph, Record]
         g = Graph(replace(snapshot, objects=(*snapshot.objects, (record.digest, raw))))
     require(g.record(record.digest, schema) == record, "INPUT_MISMATCH")
     reconcile(g)
+    if schema in ("ObservationSeal", "Judgment", "Assessment", "Closure", "Hold") and not g.view:
+        check_history(g, None)
     return g, record
 
 
@@ -292,23 +294,117 @@ def validate_capture(raw: bytes, snapshot: Snapshot) -> bytes:
 
 
 type Openings = tuple[tuple[str, bytes], ...]
+type Journal = tuple[tuple[int, str, bytes], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HistoricalCut:
+    """Independently retained earlier host records. Never part of an observation export."""
+
+    ordinal: int
+    closure: str
+    journal: Journal
+    subjects: tuple[bytes, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OpenedJudgment:
+    raw: bytes
+    objects: Openings
+    history: tuple[HistoricalCut, ...] = ()
+
+
+def restore(snapshot: Snapshot, opened: OpenedJudgment) -> tuple[Snapshot, dict[int, list[int]]]:
+    require(
+        type(opened.history) is tuple and len(opened.history) < len(snapshot.floors),
+        "UNKNOWN_HISTORY",
+    )
+    require(
+        type(opened.objects) is tuple and len(snapshot.objects) + len(opened.objects) <= 4096,
+        "RESOURCE_LIMIT",
+    )
+    journal: list[tuple[int, str, bytes]] = []
+    subjects: list[bytes] = []
+    supplied: dict[int, list[int]] = {}
+    last = 0
+    for cut in opened.history:
+        require(
+            type(cut) is HistoricalCut
+            and type(cut.ordinal) is int
+            and last < cut.ordinal < len(snapshot.floors)
+            and type(cut.closure) is str
+            and type(cut.journal) is tuple
+            and type(cut.subjects) is tuple
+            and 0 < len(cut.subjects) * 2 == len(cut.journal),
+            "UNKNOWN_HISTORY",
+        )
+        require(len(journal) + len(cut.journal) + len(snapshot.journal) <= 4096, "RESOURCE_LIMIT")
+        floor = original(snapshot.floors[cut.ordinal - 1])
+        require(
+            floor["closed"] == cut.closure and floor["closed"] and floor["path"], "UNKNOWN_HISTORY"
+        )
+        last = cut.ordinal
+        journal.extend(cut.journal)
+        subjects.extend(cut.subjects)
+        supplied[last] = [len(journal) - len(cut.journal), len(journal)]
+    full = replace(
+        snapshot,
+        view=None,
+        objects=snapshot.objects + opened.objects,
+        journal=tuple(journal) + snapshot.journal,
+        subjects=tuple(subjects) + snapshot.subjects,
+    )
+    return full, supplied
+
+
+def check_history(g: Graph, supplied: dict[int, list[int]] | None) -> None:
+    expected: dict[int, list[int]] = {}
+    for record in g.records.values():
+        if record.name != "Execution" or not record.payload["capture"]:
+            continue
+        e = record.payload
+        ordinal = g.body(g.body(e["start"])["debit"])["ordinal"]
+        rev = g.value(e["capture"])["journal"]["revision"]
+        expected.setdefault(ordinal, []).append(rev)
+    current = len(g.floors)
+    if supplied is not None:
+        require(set(supplied) == set(expected) - {current}, "UNKNOWN_HISTORY")
+    revisions: list[int] = []
+    starts = []
+    for ordinal in sorted(expected):
+        begin = len(revisions)
+        for rev in sorted(expected[ordinal]):
+            starts.append(rev)
+            revisions.extend([rev, rev + 1])
+        if ordinal != current and supplied is not None:
+            require(supplied[ordinal] == [begin, len(revisions)], "UNKNOWN_HISTORY")
+    require(
+        revisions == sorted(revisions) == list(g.journal) and starts == list(g.subjects),
+        "UNKNOWN_HISTORY",
+    )
 
 
 def validate_judgment(
-    seal: bytes, snapshot: Snapshot, read_openings: Callable[[], tuple[bytes, Openings]]
+    seal: bytes,
+    snapshot: Snapshot,
+    read_openings: Callable[[], OpenedJudgment | tuple[bytes, Openings]],
 ) -> Record:
-    """Double validation at the isolation boundary. A bad seal never calls the reader."""
-    original = validate_seal(seal, snapshot)
-    raw, extra = read_openings()
-    j = decode_artifact(raw, snapshot.context, "Judgment")
-    require(j.payload["seal"] == original.digest, "INPUT_MISMATCH")
-    entries = snapshot.objects
-    if not any(k == original.digest for k, _ in entries):
-        entries = (*entries, (original.digest, seal))
-    require(type(extra) is tuple and len(extra) <= 4096, "RESOURCE_LIMIT")
-    full = replace(snapshot, view=None, objects=entries + extra)
-    g, verified = resolve(raw, "Judgment", full)
-    plan = g.body(original.payload["inventory"])["plan"]
+    """No prior journal, subject or opening is read until the restricted seal verifies."""
+    validated = validate_seal(seal, snapshot)
+    result = read_openings()
+    if isinstance(result, OpenedJudgment):
+        opened = result
+    else:
+        require(type(result) is tuple and len(result) == 2)
+        opened = OpenedJudgment(*result)
+    j = decode_artifact(opened.raw, snapshot.context, "Judgment")
+    require(j.payload["seal"] == validated.digest, "INPUT_MISMATCH")
+    if not any(k == validated.digest for k, _ in snapshot.objects):
+        snapshot = replace(snapshot, objects=(*snapshot.objects, (validated.digest, seal)))
+    full, supplied = restore(snapshot, opened)
+    g, verified = resolve(opened.raw, "Judgment", full)
+    check_history(g, supplied)
+    plan = g.body(validated.payload["inventory"])["plan"]
     require(projection(g, plan) == snapshot.view, "SCOPE_CHANGED")
     return verified
 

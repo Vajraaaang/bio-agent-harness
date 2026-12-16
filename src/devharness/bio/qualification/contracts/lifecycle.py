@@ -20,6 +20,9 @@ def reservation(g: Graph, r: Fields) -> None:
     a = mandate(g, r)
     review = g.value(g.body(p["scope"])["review_policy"])
     approval = g.value(r["approval"])
+    if r["previous"] and not g.view:
+        prior = g.value(g.body(r["previous"])["log"])
+        require(prior[-1]["instant"] <= approval["instant"], "UNKNOWN_HISTORY")
     require(
         r["account"] == g.policy["account"]
         and r["id"] == a["reservation"]
@@ -206,6 +209,38 @@ def partial(g: Graph, c: Fields, r: Fields) -> None:
     )
 
 
+def timing(g: Graph, e: Fields) -> tuple[str, str]:
+    """First and last evidenced operations within a start, without inventing an end."""
+    lease = g.value(g.body(e["start"])["lease"])
+    first = lease["consumed"]
+    latest = first
+    if e["capture"]:
+        capture = g.value(e["capture"])
+        first = g.value(capture["journal"]["start"])["started"]
+        require(lease["consumed"] <= first < lease["expires"], "UNKNOWN_HISTORY")
+        latest = g.reported[e["archive"]["content"]] if e["archive"] else first
+    if e["refusal"]:
+        instant = g.value(e["refusal"])["instant"]
+        require(latest <= instant, "UNKNOWN_HISTORY")
+        latest = instant
+        if not e["capture"]:
+            first = instant
+    if e["admission"]:
+        original = g.body(g.value(e["admission"])["source"])["recorded_at"]
+        require(original <= first, "UNKNOWN_HISTORY")
+    termination = e["usage"]["termination"]
+    if termination:
+        stop = g.value(termination)
+        require(latest <= stop["instant"], "UNKNOWN_HISTORY")
+        if stop["incident"]:
+            require(
+                lease["consumed"] <= g.value(stop["incident"])["instant"] <= stop["instant"],
+                "UNKNOWN_HISTORY",
+            )
+        latest = stop["instant"]
+    return first, latest
+
+
 def path_events(g: Graph, debit_key: str, path: Fields) -> list[tuple[str, str]]:
     """Reconcile an independently retained serial prefix, including an unfinished final access."""
     d = g.body(debit_key)
@@ -217,6 +252,7 @@ def path_events(g: Graph, debit_key: str, path: Fields) -> list[tuple[str, str]]
     events = []
     rows = g.value(path)
     previous: dict[str, list[str]] = {}
+    last_revision = 0
     for index, row in enumerate(rows):
         opportunity = row["opportunity"]
         lease = g.value(row["lease"])
@@ -249,6 +285,11 @@ def path_events(g: Graph, debit_key: str, path: Fields) -> list[tuple[str, str]]
                 "UNKNOWN_HISTORY",
             )
             previous.setdefault(opportunity, []).append(row["terminal"])
+            _, last = timing(g, e)
+            if e["capture"]:
+                rev = g.value(e["capture"])["journal"]["revision"]
+                require(rev > last_revision, "UNKNOWN_HISTORY")
+                last_revision = rev + 1
             if row["winner"]:
                 require(last <= row["won"] < lease["expires"], "UNKNOWN_HISTORY")
                 last = row["won"]
@@ -334,6 +375,7 @@ def chronology(g: Graph, c: Fields, r: Fields, log: tuple[Fields, ...]) -> None:
     review = g.value(g.body(p["scope"])["review_policy"])
     path = g.value(c["charges"])["path"]
     accesses = iter(g.value(path) if path else ())
+    starts = iter(row for row in (g.value(path) if path else ()) if row["start"])
     winners = iter(row for row in (g.value(path) if path else ()) if row["winner"])
     pages = g.value(g.body(c["intent"])["policy"] if c["intent"] else c["partial_inventory"])[
         "pages"
@@ -357,6 +399,15 @@ def chronology(g: Graph, c: Fields, r: Fields, log: tuple[Fields, ...]) -> None:
             require(next(retained)["instant"] == instant, "UNKNOWN_HISTORY")
         if action == "ACCESS":
             require(g.value(next(accesses)["lease"])["consumed"] == instant, "UNKNOWN_HISTORY")
+        if action == "START":
+            row = next(starts)
+            lease = g.value(row["lease"])
+            require(lease["consumed"] <= instant < lease["expires"], "UNKNOWN_HISTORY")
+            if row["terminal"]:
+                first, end = timing(g, g.body(row["terminal"]))
+                require(instant <= first and end <= log[-1]["instant"], "UNKNOWN_HISTORY")
+                if not row["winner"]:
+                    require(end <= log[event["sequence"]]["instant"], "UNKNOWN_HISTORY")
         if action == "WINNER":
             require(next(winners)["won"] == instant, "UNKNOWN_HISTORY")
         if action == "CONFIRM":

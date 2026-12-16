@@ -157,6 +157,12 @@ class Graph:
             shape("SubjectCut", fact)
             require(fact["revision"] not in self.subjects, "DUPLICATE_ID")
             self.subjects[fact["revision"]] = fact
+        require(
+            list(self.journal) == sorted(self.journal)
+            and list(self.subjects) == sorted(self.subjects),
+            "UNKNOWN_HISTORY",
+        )
+        self.reported: dict[str, str] = {}
         self.records: dict[str, Record] = {}
         self.files: dict[tuple[str, str], Any] = {}
         self.roles: dict[tuple[str, str], str] = {}

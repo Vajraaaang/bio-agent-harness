@@ -4,7 +4,7 @@ from devharness.custody.v3.codec import Fields, Record, canonical, require
 
 from .capture import admission
 from .graph import Graph
-from .lifecycle import path_events
+from .lifecycle import path_events, timing
 from .matrix import unique
 from .wire import DESIGN_FIELDS, row_root, sha
 
@@ -82,6 +82,7 @@ def execution(g: Graph, e: Fields) -> None:
     else:
         require(e["refusal"], "REFERENCE_MISSING")
         refusal(g, s, e, cell)
+    timing(g, e)
 
 
 def captured(g: Graph, s: Fields, e: Fields) -> None:
@@ -118,6 +119,12 @@ def captured(g: Graph, s: Fields, e: Fields) -> None:
     )
 
 
+def mapping(keys: list[str], positions: list[int]) -> dict[str, int]:
+    unique(keys)
+    require(sorted(positions) == list(range(len(keys))), "KEY_MISMATCH")
+    return dict(zip(keys, positions, strict=True))
+
+
 def admission_match(g: Graph, s: Fields, data: Fields, cell: Fields) -> None:
     i, _, row = locate(g, s["debit"], s["cell"], s["index"])
     manifest = g.value(data["manifest"])
@@ -129,9 +136,10 @@ def admission_match(g: Graph, s: Fields, data: Fields, cell: Fields) -> None:
         manifest["partition"] == g.body(i["inventory"])["partition"]
         and all(node[k] == family[k] for k in ("namespace", "build", "unit", "assay"))
         and node["matrix"]["layer"] == family["layer"]
-        and all(alignment[k] == blind[k] for k in ("features", "observations"))
-        and alignment["expression_rows"] == blind["source_rows"]
-        and alignment["expression_columns"] == blind["source_columns"],
+        and mapping(alignment["observations"], alignment["expression_rows"])
+        == mapping(blind["observations"], blind["source_rows"])
+        and mapping(alignment["features"], alignment["expression_columns"])
+        == mapping(blind["features"], blind["source_columns"]),
         "SCOPE_CHANGED",
     )
     keyed = {r["key"]: r for r in node["metadata"]}

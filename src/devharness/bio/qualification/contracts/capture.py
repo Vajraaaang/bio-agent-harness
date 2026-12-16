@@ -348,6 +348,7 @@ def retained_fits(a: Archive, design: Candidate, premises: str) -> tuple[tuple[F
 def retained_report(g: Graph, a: Archive, design: Candidate, c: Fields) -> Report:
     fits, stamp = retained_fits(a, design, c["premises"]["content"])
     require(g.value(c["journal"]["start"])["started"] <= stamp, "UNKNOWN_HISTORY")
+    g.reported[c["archive"]["content"]] = stamp
     d = design.inputs
     raw = g.data(g.value(g.value(c["consumed"])["admission"])["matrix"])
     rows = tuple(

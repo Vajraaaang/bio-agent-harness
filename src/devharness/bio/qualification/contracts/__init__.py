@@ -5,6 +5,8 @@ from .graph import Snapshot
 from .observations import commitment
 from .validation import (
     FrozenScope,
+    HistoricalCut,
+    OpenedJudgment,
     Refused,
     freeze_view,
     resolve_scope,
@@ -27,6 +29,8 @@ from .wire import (
 
 __all__ = [
     "FrozenScope",
+    "HistoricalCut",
+    "OpenedJudgment",
     "Refused",
     "Snapshot",
     "commitment",
