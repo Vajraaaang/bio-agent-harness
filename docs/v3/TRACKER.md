@@ -202,6 +202,63 @@ All eight handoffs now have specific controls, dependencies and independently re
 
 The 02, 03, 04 and 05 ownership roots do not overlap. There is no implementation edge among the four. Do not assign any of them before approval of an integrated base, verified pins, unresolved release decisions and separate launch authorization. No real or locked trials, no live T18 and no clinical release. I04 and I05 remain open.
 
+### C06 and C07 verification record
+
+**BLOCKED for integration.** This records the eight-head combined software check. No qualification, signed change, real input, new study, branch integration or merge resulted. The original T13-01 acceptance remains withdrawn.
+
+### Exact combined check
+
+The primary verifier exported `207c18b3a0e953cd43a989abff421abaddc2f98d` and applied only the Git blob and executable-mode deltas of the seven corrective heads above plus the prior tracker `551e2ffca46adea12279eb1eefb776860307d44a`. U03 contributes only its delta from `ae951fc6d5c82bc8b2c61ec34261fad6d125bbf3`. The U01 and U04 edits to `tests/test_v2_audit_regressions.py` used separate fixture sections. Both application orders produced identical bytes. No merge commit was created. The 690 tracked files matched the intended bytes both before and after verification. SHA-256 of the sorted path-to-[mode, Git blob] JSON with default Python separators is `5a9d612fb289870ad1eee16d90d2641e20d3aeba6fe615962cedb1d544dc6f23`. This manifest is an engineering preview. It is not an upstream commit. Later #40 entries update this Markdown file only.
+
+| Gate | Observed outcome |
+|---|---|
+| Preflight | Python 3.13, Node 24.19.0, offline frozen dependency sync, lock check and package check passed. Real input directories absent. |
+| Static | Ruff format and lint passed. Strict mypy passed on 441 files. The earlier preview reported a U03 test import error. The corrected test did not change the implementation. |
+| General | **3,392 passed, 31 failed, 0 skipped** of 3,423. The initial eight-head preview had 34 failures of 3,351. The extra failures in peer evidence, aggregate-to-bulk alignment and the cross-branch refusal diagnostic were addressed. The totals changed as regressions were added. |
+| Browser | **One failed, zero skipped.** Chromium waited for E5 / L2 on the uncalibrated snapshot. No pass inferred. |
+| Local OCI | **5 passed, zero skipped** with live local verification required. Original main’s [scheduled job](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49864163901) recorded an image availability failure, a separate infrastructure result. |
+| Synthetic evals | **Failed** at the expected E5 transition in `evals/graders.py`. No aggregate pass or later coverage is implied. |
+| Packaging | Installed the wheel in an isolated target. All 239 entries passed isolation, asset and Python source checks. SHA-256 `3ff9756c123edc2c4da1518aa7d5871a192af82251e30d548fedeee798d03ba7`. |
+| Studio | Offline install, typecheck, 9 component tests and build passed. Tracked assets matched. Gzipped initial assets 144,660 bytes. |
+| Independent C06 | All original and successor published controls preserved. Both Node readers passed. Revision two checked 393 identities, six completed captures, four roots, 21 correctly nonpassing bounds, five standalone arithmetic cases, 15 mutations and 14 syntax refusals. Mark this as vector-specific verification. |
+
+**Failure adjudication.** Both original manifest entries matched the original main identity. The final combined V2 snapshot is `c2f59e244e385b119b56420a50fc119cae12281725eccc447647e1c09acdcb90`. Both lookups correctly returned uncalibrated L1. The combined failing test ID set exactly equals the 31 failures in each of [#43 checks](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49900604276) and [#42 checks](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49901817533) on Ubuntu. The primary thread reran those unchanged tests with passive event observation. Twenty-one failed after an explicit E5 calibration refusal. Seven observed an L1 calibration or evidence status where a higher status was required. One standard-I/O test asserted the frozen L2 label. Two standard-I/O consumers indexed absent E5 results. A second observation confirmed both actually received the calibration refusal with L1. No authority, test, approval, enforcement or result was substituted. Statements following each failure remain unverified. Signed V2 calibration is a real integration dependency. A gate that expects L2 must not be weakened or counted as passed.
+
+**Method identity.** The version 2 table has canonical digest `ac3f9d82456f0618b6a9d51b734e4f1c5ee647f7271454fb7db548c63ea981e7`. The six-call original candidate packet retains T11 identity `6f35847ffd53f3e7c0418c2904720840dc03ada283aa212a76364f08871a98cf`. Fresh capture on the exact combined source used `972542ad8e5fa8dcb602a41aa0d7f02a46f3c74e92f92809a80d2834cd4f66f6`. Its disposable gzip SHA-256 is `8b8d655c904e700f47c46124da7a89544f658db4d3021ecb022eb424b6be1d61`. The original packet remained byte-identical. Fresh and original masks differed as expected. Independent keyed enumeration of all 512 assignments for each feature in each packet reproduced all exact statistics, probabilities, Holm/BH values and one-trial bounds. Both packets had 12 retained journal entries, 393 objects and disabled HOLD. The separate Node reader accepted the new capture from a private copy without any change to the published evidence. No method identity may inherit current applicability from the other.
+
+**Independent records.** For future reconciliation, SHA-256 digests of private verification evidence follow. No raw signed material, private control text or ephemeral execution logs are committed.
+
+| Evidence | SHA-256 |
+|---|---|
+| General JUnit | `fc05740fa2f380b428027a4385697132f6dfa21a0aef82bd677fb1a58ba3707d` |
+| Failed-test rerun JUnit | `6aaf67ab31837fb8bd8c29a8767e67bf5ad804ad291cb6967e3b70ec01638840` |
+| Sorted failing class names joined to test names by double colon, LF-terminated | `bb7dfec93b5d43dcfd69ca197f79908eaa4a4f231026e8ec9238cd935d1ac2af` |
+| Browser JUnit | `c3b22e6b8332dbf6edfe825f30d9739d70e5a6932e693f0381c75a7b67225a92` |
+| Live local OCI JUnit | `8a0615a8c3fbaeeb054461e12a99f0385274f857dc3adf4647bf82cba6979203` |
+| Independent composed controls | `d01914031d3b306fd1399a3bf6b05a2b2d8e78e8d0280ba2f96e010f72dd7f8b` |
+| Combined gate summary | `ffa771abd7474af523fa293ab882b358a995ef3f5bf3348cc049306950980911` |
+
+### Withheld review
+
+The separate [reviewer pilot](https://github.com/Vajraaaang/bio-agent-harness/blob/0593b16e0fec7b3c60cee9a44ba17bcd4d575105/docs/v3/wave7/corrective/PILOT.md) measured reviewer behavior. The four C02 authors then scored their independently retained pairs once. All eight pairs are consumed. No hidden answer was supplied to an implementation owner or used for tuning. A pair receives credit only if its valid member survives at the requested scope and its adverse member is correctly distinguished. The exercise cannot estimate population-level efficacy.
+
+| Packet | Full pair decisions | SHA-256 of private adjudication |
+|---|---|---|
+| Biology | 2 passed on the earlier combined 7b80ecb, f10238e and b23eea9 snapshot. No transfer to changed revisions. | `e2c303ba789dfc5cd80a589693a507bc5ca89a1adfffa042ff18fab1824e3328` |
+| Exposure | 1 passed, 1 NOT_EVALUATED. A scoped influence and access evaluation remains unavailable. | `bc34dc7845f8d90c7e845d1fa1f3e552eb537936794ec441457bb2dd752f2de6` |
+| Numerical | 2 NOT_EVALUATED. Eight arithmetic checks passed, but an unsupported effect-error target is not representable and a future 02/07 decision cannot be scored from uniform refusal. | `8d8f1c493c0e8c43190da4c8e72897a6e103419c11462c11ffa4728981a841a3` |
+| History | 2 NOT_EVALUATED. Actual advancement and durable recovery require 03/06. Authenticated review requires 03/08. | `a8501fc50aba6f5906029bf2915ffee3133ed78753db9f831898dfe9e8f9bcee` |
+
+Only the last three packets used the 690-file manifest. The three demonstrated and five unevaluated outcomes span two snapshots. They are neither a single-revision pass rate nor a reason to count disabled capabilities as working.
+
+### Next integration decision
+
+Remain blocked. Resolving the V2 source-identity decision requires separate authorization and an independent calibration owner. Keep views of old PASS decisions historical until workspace checks and any applicable reassessment. In particular, the lower custody function alone has no file resolver. Do not use it to bypass current workspace verification. Changed inputs require explicit reinspection and withdrawal of obsolete claims. Preserve failed attempts, charges, notices and original bindings.
+
+If later authorized, integrate the reviewed specification first, then the independent reporting and publication corrections after their own checks. Require a coordinated review of U01, U02 and U03 against the final verified identity and all affected gates before integration. Do not rely on the current uncalibrated intermediate heads. Keep U01 before the dependent U03. Recheck #46’s diff and main-targeted CI after retargeting. Recheck the resulting T11 implementation identity and complete capture before #39. Update and merge #40 last. Every step needs separate approval, preserved ancestry, exact preview and post-merge verification. No implementation SHA is authorized for Stage 7.1.
+
+CI references for these exact heads are [#39 checks](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49902703323), [#41 checks](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49892642186), [#42 checks](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49901817533), [#43 checks](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49900604276), [#44 checks](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49893890458), [#45 checks](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49901534105). The earlier #40 head is covered by [#40 checks](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49896750533). A new tracker head has its own checks. Hosted results and branch-specific runs are independent of the composed export. The stacked #46 has no automatic main-targeted run yet.
+
 ### Stage 7.0 independent review
 
 **Historical decision, superseded by the withdrawal above.** Retain these original checks and their limits.
