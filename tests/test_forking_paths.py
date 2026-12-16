@@ -210,6 +210,38 @@ def test_clean_workflows_have_zero_false_positives() -> None:
             ),
         ),
     )
+    uncommitted = audit_run_forking_paths(data, target_run_id="r_target")
+    assert uncommitted.requires_l1_cap
+    assert uncommitted.max_supported_tier == "L1"
+    assert uncommitted.holds == (HOLD_UNSPLIT_COHORT_PEEKING,)
+    assert tuple(r.run_id for r in uncommitted.unexempted_peeking_runs) == ("r_peer",)
+
+    # Independent fixture declarations precede any outcomes. Reserve sequence 1
+    # for intake and 2–3 for commitments, preserving the original run order.
+    intake = {"in_a": (1, "sha_a")}
+    commitments = (("plan_r_peer", "aim1", 2), ("plan_r_target", "aim2", 3))
+    plans = tuple(
+        PlanSummary(
+            plan_id=pid,
+            aim_id=aim,
+            branch_id="b_main",
+            purpose="confirmatory",
+            execution_lane="tier1_curated",
+            kernel_id="bulk_de",
+            calibration_status="uncalibrated_L1",
+            frozen_event_seq=seq,
+            inputs_precommitted=intake["in_a"][0] < seq
+            and intake["in_a"][1] == data.artifacts[0].sha256,
+        )
+        for pid, aim, seq in commitments
+    )
+    runs = tuple(
+        run.model_copy(update={"event_seq": run.event_seq + 3})
+        if run.event_seq is not None
+        else run
+        for run in data.runs
+    )
+    data = data.model_copy(update={"plans": plans, "runs": runs})
     audit = audit_run_forking_paths(data, target_run_id="r_target")
     assert not audit.requires_l1_cap
     assert audit.max_supported_tier == "L3"

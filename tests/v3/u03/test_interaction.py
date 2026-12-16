@@ -467,7 +467,7 @@ def test_null_sealing_requires_all_eligible_fits(
 
     def partial(*args: Any, **kwargs: Any) -> dict[str, Any]:
         result = run_scrna_pseudobulk_dreamlet(*args, **kwargs)
-        kept = []
+        kept: list[dict[str, Any]] = []
         for row in result["rows"]:
             if (
                 len(kept) < 25
