@@ -3,9 +3,12 @@
 from devharness.custody.v3.codec import Fields, Record, canonical, require
 
 from .capture import admission
+from .causes import classify
 from .graph import Graph
 from .lifecycle import path_events, timing
-from .matrix import unique
+from .lineage import admission_origin
+from .matrix import observation_order, unique
+from .review import role
 from .wire import DESIGN_FIELDS, row_root, sha
 
 SUPPORT = ("method_attempt", "admission", "proof", "realization", "consumed", "archive", "capture")
@@ -15,10 +18,11 @@ AMOUNTS = ("cpu_s", "wall_s", "peak_bytes", "read_bytes", "written_bytes")
 def locate(g: Graph, debit: str, cell: str, index: int) -> tuple[Fields, Fields, Fields]:
     i = g.body(g.body(debit)["intent"])
     p = g.body(i["plan"])
-    cells = [c["id"] for c in p["cells"]]
+    ordered = observation_order(p)
+    cells = [c["id"] for c in ordered]
     require(cell in cells and index < p["n"], "INPUT_MISMATCH")
     position = cells.index(cell)
-    return i, p["cells"][position], g.rows[i["inventory"]][position * p["n"] + index]
+    return i, ordered[position], g.rows[i["inventory"]][position * p["n"] + index]
 
 
 def start(g: Graph, s: Fields) -> None:
@@ -26,6 +30,13 @@ def start(g: Graph, s: Fields) -> None:
     scope = g.body(g.body(i["plan"])["scope"])
     lease = g.value(s["lease"])
     req = g.value(s["request"])
+    role(g, scope, s["worker"], "worker")
+    require(
+        lease["authority_revision"] == g.value(scope["review_policy"])["revision"]
+        and lease["request"] == s["request"]
+        and lease["target"] == s["opportunity"],
+        "UNKNOWN_HISTORY",
+    )
     receipt = g.value(g.body(s["debit"])["receipt"])
     require(
         receipt["instant"] <= lease["consumed"] < lease["expires"]
@@ -33,6 +44,7 @@ def start(g: Graph, s: Fields) -> None:
         and s["opportunity"] == row["id"]
         and s["inputs"] == row["blind_input"] == req["input"]
         and req["method"] == scope["method"]
+        and req["availability"] == g.value(row["units"])["availability"]
         and s["implementation"] == scope["implementation"]
         and s["environment"] == scope["environment"],
         "INPUT_MISMATCH",
@@ -74,9 +86,12 @@ def execution(g: Graph, e: Fields) -> None:
             all(usage[k] is None or usage[k] <= g.value(usage["reserved"])[k] for k in AMOUNTS),
             "RESOURCE_LIMIT",
         )
+    if e["outcome"] in ("INTERRUPTED", "CANCELLED") and not usage["termination"]:
+        require(any(usage[k] is None for k in AMOUNTS), "UNKNOWN_TERMINATION")
     if usage["termination"]:
         require(g.value(usage["termination"])["worker"] == s["worker"], "INPUT_MISMATCH")
     if e["outcome"] == "COMPLETED":
+        require(g.value(s["request"])["availability"] == "READY", "INVALID_PROCEDURE")
         require(all(e[k] for k in SUPPORT) and not e["refusal"], "REFERENCE_MISSING")
         captured(g, s, e)
     else:
@@ -142,6 +157,13 @@ def admission_match(g: Graph, s: Fields, data: Fields, cell: Fields) -> None:
         == mapping(blind["features"], blind["source_columns"]),
         "SCOPE_CHANGED",
     )
+    role(
+        g,
+        g.body(g.body(i["plan"])["scope"]),
+        g.body(data["source"])["actor_id"],
+        "source",
+        g.body(data["key"])["key"],
+    )
     keyed = {r["key"]: r for r in node["metadata"]}
     for m in g.value(row["units"])["members"]:
         pair = [keyed.get(m[k]) for k in ("first", "second")]
@@ -156,6 +178,8 @@ def admission_match(g: Graph, s: Fields, data: Fields, cell: Fields) -> None:
             and {r["arm"] for r in pair if r} == {"active", "control"},
             "KEY_MISMATCH",
         )
+
+    admission_origin(g, row, data, node)
 
 
 def refusal(g: Graph, s: Fields, e: Fields, cell: Fields) -> None:
@@ -172,13 +196,46 @@ def refusal(g: Graph, s: Fields, e: Fields, cell: Fields) -> None:
         "INPUT_MISMATCH",
     )
     stage = incident["stage"]
+    predicate = g.value(s["request"])["availability"]
+    if e["outcome"] == "FAILED" and stage == "PREPARE":
+        require(incident["trace"], "MISSING_DIAGNOSTIC")
+        trace = g.value(incident["trace"])
+        require(
+            trace["request"] == s["request"] and trace["iterations"] == trace["maximum"],
+            "INVALID_PROCEDURE",
+        )
+    else:
+        require(incident["trace"] is None, "INVALID_PROCEDURE")
+    if e["outcome"] in ("FAILED", "ABSTAINED"):
+        if stage == "PREPARE":
+            require(
+                predicate == ("EXHAUSTED" if e["outcome"] == "FAILED" else "UNAVAILABLE"),
+                "INVALID_PROCEDURE",
+            )
+        else:
+            require(
+                stage == "STARTED"
+                or stage == "ADMISSION"
+                and e["outcome"] == "ABSTAINED"
+                and predicate == "UNAVAILABLE",
+                "INVALID_PROCEDURE",
+            )
+    if stage != "STARTED":
+        require(incident["native"] is None)
+    else:
+        require(incident["native"], "REFERENCE_MISSING")
+        mapped = classify(incident["native"])
+        require(
+            mapped.reason == incident["cause"] and mapped.disposition == e["outcome"],
+            "INVALID_PROCEDURE",
+        )
     if stage == "STARTED":
         captured(g, s, e)
         cap = g.value(e["capture"])
         require(
             e["archive"] is None
             and incident["original"] == cap["journal"]["terminal"]
-            and g.value(incident["original"])["reason"] == incident["cause"],
+            and g.value(incident["original"])["reason"] == incident["native"],
             "INPUT_MISMATCH",
         )
     elif stage == "ADMISSION":
@@ -226,7 +283,8 @@ def science(g: Graph, plan: str, s: Fields, e: Fields, observation: Fields) -> F
             require(
                 r["status"] == ("failed" if e["outcome"] == "FAILED" else "unavailable")
                 and r["reason"] == reason
-                and r["convergence"] == "not_run"
+                and r["hypothesis"] is None
+                and r["convergence"] == ("failed" if e["outcome"] == "FAILED" else "not_run")
                 and all(r[k] is None for k in ("effect", "p", "q", "holm", "diagnostic")),
                 "INPUT_MISMATCH",
             )
@@ -249,6 +307,7 @@ def shard(g: Graph, record: Record) -> None:
     rows = []
     for offset, (item, cost) in enumerate(zip(items, costs, strict=True)):
         e = g.body(item["execution"])
+        require(e["outcome"] not in ("INTERRUPTED", "CANCELLED"), "UNKNOWN_HISTORY")
         s = g.body(e["start"])
         history = g.value(item["history"])
         require(
@@ -312,6 +371,10 @@ def accounting(g: Graph, items: list[Fields], log: Fields) -> None:
     unique([g.value(g.body(k)["lease"])["access"] for k in starts])
     unique([g.value(x["history"])["winner"] for x in items])
     uses = [g.body(v)["usage"] for v in keys]
+    require(
+        all(g.body(v)["outcome"] not in ("INTERRUPTED", "CANCELLED") for v in winners),
+        "UNKNOWN_HISTORY",
+    )
     unknown = sum(
         any(u[k] is None for k in AMOUNTS)
         or bool(u["termination"] and g.value(u["termination"])["status"] == "UNKNOWN")
@@ -358,7 +421,7 @@ def commitment(purpose: str, nonce: str, value: Fields) -> str:
     return sha(
         b"devharness.qualification."
         + purpose.encode()
-        + b"/1\0"
+        + b"/2\0"
         + bytes.fromhex(nonce)
         + canonical(value)
     )

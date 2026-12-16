@@ -6,6 +6,7 @@ from uuid import UUID
 from devharness.custody.v3.codec import SAFE, Fields, canonical, require
 
 from .graph import Graph
+from .review import directory
 from .wire import original, sha
 
 PURPOSES = ["parameters", "biology", "assignment", "nuisance", "measurement", "sentinel"]
@@ -14,7 +15,7 @@ METHOD = "devharness.paired-sharp-null"
 
 
 def identity(*parts: object) -> str:
-    raw = bytes.fromhex(sha(b"devharness.qualification.id/1\0" + canonical(list(parts))))
+    raw = bytes.fromhex(sha(b"devharness.qualification.id/2\0" + canonical(list(parts))))
     return str(UUID(bytes=raw[:16], version=4))
 
 
@@ -99,6 +100,12 @@ def scope(g: Graph, s: Fields) -> None:
     review = g.value(s["review_policy"])
     unique([review["developer"], review["investigator"], *review["assessors"], *review["officers"]])
     require(len(review["assessors"]) >= 2, "ROLE_CONFLICT")
+    directory(review)
+
+
+def observation_order(p: Fields) -> list[Fields]:
+    """Canonical pre-opening order independent of the confidential regime classification."""
+    return sorted(p["cells"], key=lambda cell: (cell["allocation_ppb"], cell["id"]))
 
 
 def challenge(s: Fields, r: Fields, p: Fields, option: Fields | None) -> Fields:
@@ -167,6 +174,11 @@ def scheduled(
 
 
 def regime(g: Graph, s: Fields, r: Fields) -> None:
+    failure = g.value(r["failure_rule"])
+    require(
+        failure["numerical"] == ["NUMERICAL_FAILURE"] and failure["abstention"] == ["UNAVAILABLE"],
+        "INVALID_PROCEDURE",
+    )
     definition = g.value(r["definition"])
     b = definition["pairs"]
     features = g.value(r["family"])["features"]
@@ -224,6 +236,7 @@ def proposal(g: Graph, p: Fields) -> None:
     require((p["previous"] is None) == (attempt == 1), "UNKNOWN_HISTORY")
     if p["previous"]:
         last = g.body(p["previous"])
+        require(not g.value(last["charges"])["orphans"], "UNKNOWN_HISTORY")
         require(
             g.body(last["reservation"])["attempt"] == attempt - 1
             and g.value(last["charges"])["retained"] == a["predecessor"],

@@ -4,8 +4,9 @@ from struct import unpack_from
 
 from devharness.custody.v3.codec import Fields, Record, canonical, require
 
+from . import history, lineage, review
 from .graph import Graph
-from .matrix import PURPOSES, unique
+from .matrix import PURPOSES, observation_order, unique
 from .wire import MAX_ROWS, row_root, sha
 
 
@@ -21,7 +22,10 @@ def reservation(g: Graph, r: Fields) -> None:
     review = g.value(g.body(p["scope"])["review_policy"])
     approval = g.value(r["approval"])
     if r["previous"] and not g.view:
-        prior = g.value(g.body(r["previous"])["log"])
+        previous = g.body(r["previous"])
+        charge = g.value(previous["charges"])
+        require(not charge["orphans"], "UNKNOWN_HISTORY")
+        prior = g.value(previous["log"])
         require(prior[-1]["instant"] <= approval["instant"], "UNKNOWN_HISTORY")
     require(
         r["account"] == g.policy["account"]
@@ -63,6 +67,7 @@ def opportunity(g: Graph, row: Fields, cell: Fields, plan: str) -> None:
         "INPUT_MISMATCH",
     )
     unique(data["observations"])
+    g.identities[row["id"]] = units
     remember(
         g, [row["id"], row["realization_commitment"], row["truth_commitment"], *units["latent"]]
     )
@@ -90,8 +95,9 @@ def inventory_rows(g: Graph, index: Fields, res: Fields, n: int) -> list[Fields]
     require(n <= min(MAX_ROWS, p["n"] * len(p["cells"])), "RESOURCE_LIMIT")
     rows = g.indexed(index)
     require(len(rows) == n, "INPUT_MISMATCH")
+    ordered = observation_order(p)
     for ordinal, (cell, i, row) in enumerate(rows):
-        expected = p["cells"][ordinal // p["n"]]
+        expected = ordered[ordinal // p["n"]]
         require(
             cell == row["cell"] == expected["id"] and i == row["index"] == ordinal % p["n"],
             "INPUT_MISMATCH",
@@ -113,6 +119,7 @@ def inventory(g: Graph, record: Record) -> None:
     )
     rows = inventory_rows(g, inv["page_index"], res, n)
     g.rows[record.digest] = rows
+    lineage.bind(g, inv["reservation"], rows)
     require(
         inv["root"]
         == row_root("inventory", n, (dict(plan=inv["plan"], opportunity=v) for v in rows)),
@@ -163,7 +170,7 @@ def intent(g: Graph, v: Fields) -> None:
         and v["reservation"] == inv["reservation"] == log["reservation"]
         and v["inventory"] == log["inventory"]
         and log["predecessor"] == res["predecessor"]
-        and v["predecessor"] == sha(b"enrolled/1\0" + g.data(v["policy"]))
+        and v["predecessor"] == sha(b"enrolled/2\0" + g.data(v["policy"]))
         and v["officers"] == scope["review_policy"]
         and v["ceiling"] == scope["resources"],
         "UNKNOWN_HISTORY",
@@ -183,7 +190,7 @@ def debit(g: Graph, v: Fields) -> None:
         and receipt["account"] == i["account"]
         and receipt["officer"] in g.value(i["officers"])["officers"]
         and receipt["instant"] >= g.value(i["policy"])["pages"][-1]["instant"]
-        and v["prefix"] == sha(b"charged/1\0" + g.data(v["receipt"])),
+        and v["prefix"] == sha(b"charged/2\0" + g.data(v["receipt"])),
         "UNKNOWN_HISTORY",
     )
 
@@ -198,7 +205,8 @@ def partial(g: Graph, c: Fields, r: Fields) -> None:
         "UNKNOWN_HISTORY",
     )
     if part["index"]:
-        inventory_rows(g, part["index"], r, part["generated"])
+        rows = inventory_rows(g, part["index"], r, part["generated"])
+        lineage.bind(g, c["reservation"], rows)
     progress(g, r, part["pages"], part["index"])
     unique(
         [
@@ -245,7 +253,7 @@ def path_events(g: Graph, debit_key: str, path: Fields) -> list[tuple[str, str]]
     """Reconcile an independently retained serial prefix, including an unfinished final access."""
     d = g.body(debit_key)
     inv = g.body(d["intent"])["inventory"]
-    roster = {r["id"] for r in g.rows[inv]}
+    roster = {r["id"]: r["blind_input"] for r in g.rows[inv]}
     last = g.value(d["receipt"])["instant"]
     done: set[str] = set()
     ids = []
@@ -258,10 +266,18 @@ def path_events(g: Graph, debit_key: str, path: Fields) -> list[tuple[str, str]]
         lease = g.value(row["lease"])
         require(
             row["debit"] == debit_key
-            and opportunity in roster - done
+            and opportunity in roster
+            and opportunity not in done
             and last <= lease["consumed"] < lease["expires"],
             "UNKNOWN_HISTORY",
         )
+        request = g.value(lease["request"])
+        require(
+            request["availability"] == g.identities[opportunity]["availability"],
+            "INVALID_PROCEDURE",
+        )
+        require(request["input"] == roster[opportunity], "INPUT_MISMATCH")
+        history.access(g, row, previous.get(opportunity, []), request, g.body(inv))
         last = lease["consumed"]
         ids.append(lease["access"])
         events.append(("ACCESS", sha(canonical(lease["access"]))))
@@ -291,12 +307,18 @@ def path_events(g: Graph, debit_key: str, path: Fields) -> list[tuple[str, str]]
                 require(rev > last_revision, "UNKNOWN_HISTORY")
                 last_revision = rev + 1
             if row["winner"]:
-                require(last <= row["won"] < lease["expires"], "UNKNOWN_HISTORY")
+                require(
+                    e["outcome"] in ("COMPLETED", "FAILED", "ABSTAINED")
+                    and last <= row["won"] < lease["expires"],
+                    "UNKNOWN_HISTORY",
+                )
                 last = row["won"]
                 events.append(("WINNER", row["terminal"]))
                 done.add(opportunity)
             else:
                 require(e["outcome"] in ("INTERRUPTED", "CANCELLED"), "UNKNOWN_HISTORY")
+                if e["outcome"] == "CANCELLED":
+                    require(index == len(rows) - 1, "UNKNOWN_HISTORY")
         else:
             require(index == len(rows) - 1 and not row["winner"], "UNKNOWN_HISTORY")
     unique(ids)
@@ -307,6 +329,8 @@ def charged(g: Graph, c: Fields) -> list[tuple[str, str]]:
     d = g.body(c["debit"])
     require(d["intent"] == c["intent"], "UNKNOWN_HISTORY")
     charges = g.value(c["charges"])
+    require(not charges["nonacceptance"], "UNKNOWN_HISTORY")
+    history.orphan_entries(g, c)
     steps = [("PENDING", c["intent"]), ("CONFIRM", d["receipt"]["content"]), ("CHARGE", c["debit"])]
     if charges["path"]:
         steps.extend(path_events(g, c["debit"], charges["path"]))
@@ -343,16 +367,28 @@ def closure_steps(g: Graph, c: Fields, r: Fields) -> list[tuple[str, str]]:
             "UNKNOWN_HISTORY",
         )
         pages = g.value(i["policy"])["pages"]
-    else:
+    elif c["partial_inventory"]:
         partial(g, c, r)
         part = g.value(c["partial_inventory"])
         pages = part["pages"]
         pending = part["pending"]
+    else:
+        proof = history.nonacceptance(g, c, r)
+        require(
+            proof["inventory"]
+            and g.body(proof["inventory"])["reservation"] == c["reservation"]
+            and c["disposition"] == "QUARANTINED",
+            "UNKNOWN_HISTORY",
+        )
+        pages = proof["pages"]
+        progress(g, r, pages, g.body(proof["inventory"])["page_index"])
     for event in pages:
         steps.extend([("ISSUE", sha(canonical(event["issued"]))), ("RETAIN", event["page"])])
     steps.extend(("ISSUE", sha(canonical(key))) for key in pending)
     if c["intent"]:
         steps.extend([("ENROLL", i["inventory"]), ("INTENT", c["intent"])])
+    elif not c["partial_inventory"]:
+        steps.append(("ENROLL", proof["inventory"]))
     if c["debit"]:
         steps.extend(charged(g, c))
     else:
@@ -377,9 +413,12 @@ def chronology(g: Graph, c: Fields, r: Fields, log: tuple[Fields, ...]) -> None:
     accesses = iter(g.value(path) if path else ())
     starts = iter(row for row in (g.value(path) if path else ()) if row["start"])
     winners = iter(row for row in (g.value(path) if path else ()) if row["winner"])
-    pages = g.value(g.body(c["intent"])["policy"] if c["intent"] else c["partial_inventory"])[
-        "pages"
-    ]
+    if c["intent"]:
+        pages = g.value(g.body(c["intent"])["policy"])["pages"]
+    elif c["partial_inventory"]:
+        pages = g.value(c["partial_inventory"])["pages"]
+    else:
+        pages = history.nonacceptance(g, c, r)["pages"]
     retained = iter(pages)
     fenced = False
     last = approval["instant"]
@@ -457,6 +496,16 @@ def closure(g: Graph, c: Fields) -> None:
             "UNKNOWN_HISTORY",
         )
         last = event["instant"]
-        predecessor = sha(b"event/1\0" + canonical(event))
+        predecessor = sha(b"event/2\0" + canonical(event))
     require(charge["retained"] == predecessor, "UNKNOWN_HISTORY")
     chronology(g, c, r, log)
+    history.interventions(g, c, r, log)
+    if not c["debit"]:
+        proof = history.nonacceptance(g, c, r)
+        require(
+            proof["instant"] >= log[-3]["instant"]
+            and (not c["partial_inventory"] or not proof["inventory"])
+            and (not (c["partial_inventory"] or c["intent"]) or not proof["pages"]),
+            "UNKNOWN_HISTORY",
+        )
+    review.at_closure(g, c, log)

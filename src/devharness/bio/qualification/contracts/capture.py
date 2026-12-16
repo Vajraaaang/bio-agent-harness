@@ -2,6 +2,7 @@
 
 import re
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from fractions import Fraction
 from io import BytesIO
@@ -16,6 +17,7 @@ from devharness.bio.measurement_v3.verify import scan
 from devharness.bio.methods.bulk.diagnostics import Fit
 from devharness.bio.methods.bulk.results import Report, report
 from devharness.bio.methods.fisher.candidate import screen_fixture
+from devharness.bio.methods.fisher.statistic import paired
 from devharness.bio.methods.pseudobulk.membership import Projection
 from devharness.bio.methods.registry import Method
 from devharness.custody.v3.authority.identity import Cohort
@@ -23,6 +25,7 @@ from devharness.custody.v3.codec import Fields, Record, canonical, require
 from devharness.custody.v3.graph import MAX_METADATA, MAX_RECORDS
 
 from .graph import Graph
+from .review import role as verify_role
 from .wire import chunks, original, sha, shape
 
 STREAM = "offline.expression.fixtures.v1"
@@ -357,6 +360,19 @@ def retained_report(g: Graph, a: Archive, design: Candidate, c: Fields) -> Repor
         )
         for i in d.source_rows
     )
+    # Replay the existing public arithmetic. No independent scientific credit.
+    b = len(rows) // 2
+    require(len(fits) * (1 << b) <= 2**21, "LOCAL_LIMIT")
+    mask = g.value(c["facts"])["mask"]
+    for j, fit in enumerate(fits):
+        tail = paired(tuple((rows[i][j], rows[i + 1][j]) for i in range(0, 2 * b, 2)), mask)
+        details = dict(fit.diagnostics)
+        require(
+            details["statistic"] == str(tail.statistic)
+            and fit.p == tail.p
+            and details["minimum_with_ties"] == str(tail.minimum),
+            "INVALID_RESULT",
+        )
     result = report(
         g.codec,
         a.header["attempt"],
@@ -443,6 +459,10 @@ def facts(g: Graph, c: Fields, source: Replay, design: Candidate) -> None:
 
 def capture(g: Graph, c: Fields) -> list[Fields]:
     """Rebuild original T07 evidence and compare the complete archive to the supplied cut."""
+    scope = g.body(c["scope"])
+    verify_role(g, scope, c["journal"]["actor"], "journal")
+    data = g.value(g.value(c["consumed"])["admission"])
+    verify_role(g, scope, g.body(data["source"])["actor_id"], "source", g.body(data["key"])["key"])
     attempt = journal(g, c)
     source = replay(g, c)
     req = g.data(c["request"])
@@ -471,6 +491,7 @@ def capture(g: Graph, c: Fields) -> list[Fields]:
     return [
         dict(
             feature=r.payload["feature_id"],
+            hypothesis=r.payload["hypothesis_digest"],
             status="estimated",
             effect=r.payload["effect"],
             p=r.payload["p_value"],
@@ -509,24 +530,84 @@ def reconcile_edges(g: Graph, source: Replay, design: Candidate) -> None:
         sha(d.assignment),
         design.inputs.response,
     }
-    reachable = g.records | records
-    missing: Counter[tuple[str, str, str]] = Counter()
+    # An unrelated submitted record cannot supply or displace a detached leaf.
+    registration_keys, _ = registration(g, design.inputs.method)
+    reachable = {k: g.records[k] for k in registration_keys if k in g.records} | records
+    expected = occurrences(records, design, s)
+    missing = set()
     for rec in records.values():
-        for edge in g.codec.links(rec):
-            if edge.targets:
-                if edge.key in reachable:
-                    require(reachable[edge.key].name in edge.targets, "WRONG_DOMAIN")
-                else:
-                    require(len(edge.targets) == 1, "WRONG_DOMAIN")
-                    missing[rec.name, edge.targets[0], edge.key] += 1
+        for path, key, targets in typed_edges(g, rec.name, rec.payload):
+            if key in reachable:
+                require(reachable[key].name in targets, "WRONG_DOMAIN")
             else:
+                require(key not in g.raw and len(targets) == 1, "WRONG_DOMAIN")
+                missing.add((rec.digest, path, targets[0], key))
+        for edge in g.codec.links(rec):
+            if not edge.targets:
                 require(edge.key in raw_keys, "REFERENCE_MISSING")
-    expected: Counter[tuple[str, str, str]] = Counter()
-    for pin in detached(len(s.enrollment.pairs.pairs)):
-        kind = pin["record"].split("[")[0]
-        if kind in ("Enrollment", "Consumed", "DesignInputs", "ParameterValue"):
-            continue
-        if kind == "DesignRealization.diagnostics":
-            kind = "Diagnostics"
-        expected[kind, pin["role"], pin["expected"]] += 1
     require(missing == expected, "REFERENCE_MISSING")
+    blind = [
+        r
+        for r in records.values()
+        if r.name == "ParameterValue" and r.payload["name"] == "blind_evidence"
+    ]
+    require(len(blind) == 1, "REFERENCE_MISSING")
+    value = records[blind[0].payload["value"]]
+    require(
+        value.payload["content_sha256"] == sha(canonical("4" * 64))
+        and design.inputs.selection == "e" * 64,
+        "INPUT_MISMATCH",
+    )
+
+
+def typed_edges(
+    g: Graph, name: str, body: Fields, prefix: str = ""
+) -> Iterator[tuple[str, str, list[str]]]:
+    """Follow the exact pinned T00 properties, retaining every nested array index."""
+    for field, rule in g.definitions[name]["properties"].items():
+        if body[field] is None:
+            continue
+        rule = rule["anyOf"][0] if "anyOf" in rule else rule
+        array = "items" in rule
+        item = rule["items"] if array else rule
+        for i, value in enumerate(body[field] if array else [body[field]]):
+            path = prefix + field + (f"[{i}]" if array else "")
+            if "x-targets" in item:
+                yield path, value, item["x-targets"]
+            elif "x-raw" not in item:
+                target = item["$ref"].split("/")[-1]
+                if "properties" in g.definitions[target]:
+                    yield from typed_edges(g, target, value, path + ".")
+
+
+def occurrences(
+    records: dict[str, Record], design: Candidate, s: BlindSnapshot
+) -> set[tuple[str, str, str, str]]:
+    def single(kind: str) -> str:
+        keys = [x for x, r in records.items() if r.name == kind]
+        require(len(keys) == 1, "REFERENCE_MISSING")
+        return keys[0]
+
+    template = records[design.inputs.template].payload
+    cohort = records[template["cohort"]].payload
+    mapped = records[cohort["observations"]].payload["observations"]
+    realization = records[design.inputs.realization].payload
+    parents = {
+        "DesignRealization.diagnostics": realization["diagnostics"],
+        "Membership": cohort["unit_membership"],
+        "Relatedness": cohort["relatedness_map"],
+        "Aim": design.inputs.aim,
+        "Cohort": template["cohort"],
+    }
+    require(len(mapped) == len(s.enrollment.rows), "KEY_MISMATCH")
+    for i, key in enumerate(mapped):
+        require(records[key].payload["observation_id"] == s.enrollment.rows[i].key, "KEY_MISMATCH")
+        parents[f"BlindedObservation[{i}]"] = key
+    expected = set()
+    for pin in detached(len(s.enrollment.pairs.pairs)):
+        name = pin["record"]
+        if name in ("Enrollment", "Consumed", "DesignInputs", "ParameterValue[blind_evidence]"):
+            continue
+        key = parents[name] if name in parents else single(name)
+        expected.add((key, pin["path"], pin["role"], pin["expected"]))
+    return expected
