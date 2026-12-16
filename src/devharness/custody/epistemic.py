@@ -20,6 +20,7 @@ from devharness.custody.ledger import (
     ALLOWED_EPISTEMIC_TRANSITIONS,
     CustodyLedger,
     append_ledger_event,
+    require_current_run,
 )
 from devharness.custody.trust import has_valid_dual_approval_pair
 
@@ -606,6 +607,8 @@ def _verify_transition_from_db(
     )
     if target_state in ("E1", "E2"):
         return "none" if target_state == "E1" else "L1"
+    if target_state == "E3" and run_id is not None:
+        require_current_run(conn, session_id, run_id)
     if target_state in ("E3", "E4", "E5"):
         return _verify_e3_e4_e5_transition(
             conn,
@@ -1082,6 +1085,15 @@ def fork_branch(
                 )
 
         resolved_dag_node = from_dag_node
+        if from_dag_node is not None and from_run_id is None:
+            _validate_dag_node_ref(dag, from_dag_node, label="from_dag_node")
+            node = dag.read_node(from_dag_node)
+            rid = node["payload"].get("run_id")
+            if parent_branch_id is None or not isinstance(rid, str):
+                raise ValueError(
+                    "A DAG checkpoint requires a unique retained run and parent branch"
+                )
+            from_run_id = rid
         if from_run_id is not None:
             rrow = conn.execute(
                 "SELECT 1 FROM runs WHERE session_id = ? AND run_id = ?",
@@ -1121,6 +1133,7 @@ def fork_branch(
             fork_from_run_id=from_run_id,
             fork_from_dag_node=resolved_dag_node,
             reason=clean_reason,
+            publication=publication,
             conn=conn,
         )
         _record_branch_dependency_edges(
@@ -1184,7 +1197,7 @@ def retire_branch_with_invalidation(
             reason=clean_reason,
             superseded_by_branch_id=superseded_by_branch_id,
             conn=conn,
-            ledger_only=dag is None,
+            publication=publication,
         )
         run_rows = conn.execute(
             "SELECT r.run_id FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
@@ -1388,6 +1401,7 @@ def backtrack_branch(
             fork_from_run_id=from_run_id,
             fork_from_dag_node=from_dag_node,
             reason=clean_reason,
+            publication=publication,
             conn=conn,
         )
 
@@ -1398,6 +1412,7 @@ def backtrack_branch(
                 branch_id=source_branch_id,
                 reason=clean_reason,
                 superseded_by_branch_id=new_branch_id,
+                publication=publication,
                 conn=conn,
             )
 

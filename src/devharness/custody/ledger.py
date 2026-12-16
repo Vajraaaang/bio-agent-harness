@@ -10,6 +10,7 @@ import stat
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,12 @@ from devharness.custody.trust import (
     has_valid_dual_approval_pair,
     validate_canonical_ed25519_b64,
 )
+
+type Registrations = list[dict[str, Any]]
+_OUTPUTS: ContextVar[tuple[Path, ExecutionDAG, str, Registrations] | None] = ContextVar(
+    "devharness_outputs", default=None
+)
+
 
 GENESIS_SHA256 = sha256_bytes(b"devharness.ledger.v2.genesis")
 SCHEMA_VERSION = "devharness.ledger/2"
@@ -1082,6 +1089,17 @@ def _compute_event_sha256(
     )
 
 
+def require_current_run(conn: sqlite3.Connection, session_id: str, run_id: str) -> None:
+    """A compute withdrawal survives later requests to rely on the same completed row."""
+    for row in conn.execute(
+        "SELECT payload_json FROM events WHERE session_id=? AND kind='epistemic_invalidation'",
+        (session_id,),
+    ):
+        for item in parse_strict_json(row[0])["impact"]:
+            if item["kind"] == "run" and item["id"] == run_id and item["use"] == "compute":
+                raise ValueError("Invalidated compute checkpoint cannot support new evidence")
+
+
 def append_ledger_event(
     conn: sqlite3.Connection,
     *,
@@ -1092,6 +1110,8 @@ def append_ledger_event(
     """Append a chained event row within an active SQLite ledger transaction."""
     if not conn.in_transaction:
         raise RuntimeError("append_event requires an active transaction")
+    if kind == "critic_reviewed" and payload.get("run_id") is not None:
+        require_current_run(conn, session_id, str(payload["run_id"]))
     payload_str = canonical_json_str(payload)
     payload_sha = sha256_bytes(payload_str.encode("utf-8"))
     prev_row = conn.execute("SELECT event_sha256 FROM events ORDER BY seq DESC LIMIT 1").fetchone()
@@ -1156,6 +1176,7 @@ class CustodyLedger:
             raise PermissionError("Ledger database path must not be a symlink")
         self.db_path = resolved
         self._proof: VerifiedPublication | None = None
+        self._verification_dag = ExecutionDAG(self.db_path.parent / "dag", read_only=True)
         if self.read_only:
             if not self.db_path.exists():
                 raise FileNotFoundError(f"Custody ledger not found: {self.db_path}")
@@ -1374,7 +1395,7 @@ class CustodyLedger:
         exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'"
         ).fetchone()
-        dag = ExecutionDAG(self.db_path.parent / "dag", read_only=True)
+        dag = self._verification_dag
         if writable and os.path.lexists(dag.root / PENDING):
             ExecutionDAG(dag.root).reconcile(lambda intent: self._committed(conn, intent))
         dag.require_settled()
@@ -2266,7 +2287,9 @@ class CustodyLedger:
         """Bracket both verifiers with immutable heads. Changes make this read inconclusive."""
         root = dag.head()
         ok, events, head = self.verify_chain()
-        valid, nodes = dag.verify_root()
+        # The paired ledger check above rejects every required missing node.
+        # A never-executed ledger-only workspace may have no DAG directory yet.
+        valid, nodes = dag.verify_root() if dag.root.exists() else (True, 0)
         with self.transaction() as conn:
             runs = {str(row[0]) for row in conn.execute("SELECT run_id FROM runs")}
             unresolved = len(dag.unresolved_attempts(runs))
@@ -2863,6 +2886,7 @@ class CustodyLedger:
         fork_from_dag_node: str | None = None,
         reason: str = "",
         conn: sqlite3.Connection | None = None,
+        publication: Publication | None = None,
     ) -> dict[str, Any]:
         """Create a new active branch chained to an existing session and optional parent branch."""
         if not SAFE_BRANCH_ID_RE.fullmatch(branch_id):
@@ -2895,7 +2919,7 @@ class CustodyLedger:
                 "parent_branch_id": parent_branch_id,
                 "title": clean_title,
             }
-            if conn is None:
+            if publication is None or publication.dag is None:
                 ev_payload["ledger_only"] = True
             if fork_from_run_id:
                 ev_payload["fork_from_run_id"] = fork_from_run_id
@@ -2931,7 +2955,7 @@ class CustodyLedger:
         reason: str = "",
         superseded_by_branch_id: str | None = None,
         conn: sqlite3.Connection | None = None,
-        ledger_only: bool = False,
+        publication: Publication | None = None,
     ) -> dict[str, Any]:
         """Monotonically retire an active branch while keeping all custody history intact."""
         if conn is not None and not conn.in_transaction:
@@ -2968,7 +2992,7 @@ class CustodyLedger:
                 (session_id, branch_id),
             )
             ev_payload: dict[str, Any] = {"branch_id": branch_id}
-            if conn is None or ledger_only:
+            if publication is None or publication.dag is None:
                 ev_payload["ledger_only"] = True
             if reason:
                 ev_payload["reason"] = reason
@@ -3102,6 +3126,16 @@ class CustodyLedger:
             raise KeyError(f"Unknown session {session_id}")
         return int(row["revision"])
 
+    @contextmanager
+    def stage_outputs(self, dag: ExecutionDAG, run_id: str) -> Iterator[Registrations]:
+        """Delay synchronous handler registrations until their run commits."""
+        outputs: Registrations = []
+        token = _OUTPUTS.set((self.db_path, dag, run_id, outputs))
+        try:
+            yield outputs
+        finally:
+            _OUTPUTS.reset(token)
+
     def register_artifact(
         self,
         *,
@@ -3117,12 +3151,33 @@ class CustodyLedger:
         source_lane: str,
         metadata: dict[str, Any],
         parents: tuple[tuple[str, str], ...] = (),
+        conn: sqlite3.Connection | None = None,
     ) -> dict[str, Any]:
         """Register an artifact and enforce sticky ancestry tainting."""
         if not SAFE_ARTIFACT_ID_RE.fullmatch(artifact_id):
             raise PermissionError(f"Invalid artifact_id format: {artifact_id!r}")
+        active = _OUTPUTS.get()
+        if active and active[0] == self.db_path and conn is None:
+            _, dag, run_id, outputs = active
+            registration: dict[str, Any] = dict(
+                artifact_id=artifact_id,
+                session_id=session_id,
+                relative_path=relative_path,
+                sha256=sha256,
+                fmt=fmt,
+                measurement_class=measurement_class,
+                count_1_verified=count_1_verified,
+                tainted_noncount=tainted_noncount,
+                privacy_class=privacy_class,
+                source_lane=source_lane,
+                metadata=parse_strict_json(canonical_json_str(metadata)),
+                parents=parents,
+            )
+            dag.retain_registration(run_id, registration)
+            outputs.append(registration)
+            return {"artifact_id": artifact_id, "pending": True}
         now = utc_now_iso()
-        with self.transaction() as conn:
+        with self._use_conn(conn) as conn:
             sticky_count = bool(count_1_verified) and not bool(tainted_noncount)
             sticky_taint = bool(tainted_noncount)
             sticky_privacy = privacy_class

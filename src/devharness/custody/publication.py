@@ -85,14 +85,31 @@ def _legacy_events(
             row = conn.execute(
                 "SELECT plan_json FROM plans WHERE plan_id=?", (payload["plan_id"],)
             ).fetchone()
-            if row and "design_regime" in parse_strict_json(row[0]):
+            if row and "branch_id" in payload and "design_regime" in parse_strict_json(row[0]):
                 plans.add(sha256_json(payload))
         elif payload.get("ledger_only") is not True:
             branches[kind, sid, payload["branch_id"]] = payload
     return references, plans, branches
 
 
-def _cover_branch(branches: BranchEvents, kind: str, payload: dict[str, Any]) -> None:
+def _check_fork(dag: ExecutionDAG, node: dict[str, Any], event: dict[str, Any]) -> None:
+    rid = event.get("fork_from_run_id")
+    digest = event.get("fork_from_dag_node")
+    if node["parents"] != ([digest] if digest else []) or node["payload"].get("from_run_id") != rid:
+        raise ValueError("Divergent legacy checkpoint")
+    if digest:
+        parent = dag.read_node(digest)
+        if (
+            not rid
+            or parent["kind"] not in _RUNS
+            or parent["payload"].get("run_id") != rid
+            or parent["payload"].get("session_id") != node["payload"]["session_id"]
+        ):
+            raise ValueError("Mismatched legacy checkpoint identity")
+
+
+def _cover_branch(dag: ExecutionDAG, branches: BranchEvents, node: dict[str, Any]) -> None:
+    kind, payload = node["kind"], node["payload"]
     if kind in _BRANCHES:
         event = branches.pop((kind, payload["session_id"], payload["branch_id"]), None)
         if event is None or event.get("reason", "") != payload["reason"]:
@@ -103,8 +120,15 @@ def _cover_branch(branches: BranchEvents, kind: str, payload: dict[str, Any]) ->
             or event.get("superseded_by_branch_id") != payload.get("superseded_by_branch_id")
         ):
             raise ValueError("Divergent legacy branch publication")
+        if kind == "branch_created":
+            _check_fork(dag, node, event)
     if kind == "branch_backtrack":
-        branches.pop(("branch_created", payload["session_id"], payload["new_branch_id"]), None)
+        created = branches.pop(
+            ("branch_created", payload["session_id"], payload["new_branch_id"]), None
+        )
+        if created is None:
+            raise ValueError("Missing legacy backtrack branch")
+        _check_fork(dag, node, created)
         if payload["retire_source"]:
             branches.pop(
                 ("branch_retired", payload["session_id"], payload["source_branch_id"]), None
@@ -140,7 +164,12 @@ def _track(files: dict[Path, Stamp], directory: Path, digest: str, suffix: str =
 
 
 def _match_legacy(
-    node: dict[str, Any], key: str, required: set[str], plans: set[str], branches: BranchEvents
+    dag: ExecutionDAG,
+    node: dict[str, Any],
+    key: str,
+    required: set[str],
+    plans: set[str],
+    branches: BranchEvents,
 ) -> None:
     kind, body = node["kind"], node["payload"]
     if "publication_ledger" in node:
@@ -155,7 +184,7 @@ def _match_legacy(
     ) and key not in required:
         raise ValueError("Missing SQL run or backtrack publication")
     required.discard(key)
-    _cover_branch(branches, kind, body)
+    _cover_branch(dag, branches, node)
 
 
 def check_history(
@@ -179,7 +208,7 @@ def check_history(
         elif bindings and not _standalone(node):
             raise ValueError("Unmatched DAG publication")
         else:
-            _match_legacy(node, cur, required, plans, branches)
+            _match_legacy(dag, node, cur, required, plans, branches)
         for obj in node["objects"]:
             _track(files, dag.objects_dir, obj)
         cur = node["previous"]

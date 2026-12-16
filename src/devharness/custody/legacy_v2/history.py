@@ -159,6 +159,27 @@ def link_node(
     return digest_key(key)
 
 
+def _check_paired_nodes(db: sqlite3.Connection, chain: dict[str, Fields]) -> None:
+    """Require the exact V2 publication bytes when the writer supplied a binding."""
+    ledger_id = db.execute("SELECT ledger_id FROM ledger_meta WHERE singleton=1").fetchone()[0]
+    expected = []
+    for (raw,) in db.execute(
+        "SELECT payload_json FROM events WHERE kind='dag_publication' ORDER BY seq DESC"
+    ):
+        intent = parse_strict_json(raw)
+        key = intent["node"]
+        require(intent["ledger_id"] == ledger_id and key in chain, "UNKNOWN_HISTORY")
+        require(chain[key]["previous"] == intent["previous"], "INPUT_MISMATCH")
+        expected.append(key)
+    bound = set(expected)
+    actual = [key for key, node in chain.items() if "publication_ledger" in node or key in bound]
+    require(
+        actual == expected
+        and all(chain[key].get("publication_ledger", ledger_id) == ledger_id for key in actual),
+        "UNKNOWN_HISTORY",
+    )
+
+
 def reconcile(
     db: sqlite3.Connection, chain: dict[str, Fields], hashes: dict[str, str]
 ) -> tuple[str, ...]:
@@ -217,4 +238,9 @@ def reconcile(
         branches.direct(key)
     for event, outer in wrappers:
         branches.wrapper(event, outer)
-    return branches.unresolved()
+    unresolved = branches.unresolved()
+    # Preserve the original unresolved (non-migratable) disposition for
+    # parentless branches in an empty archive. No node is inferred.
+    if chain or not unresolved:
+        _check_paired_nodes(db, chain)
+    return unresolved

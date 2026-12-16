@@ -137,11 +137,13 @@ class StagedDagRecord:
         created_node: bool,
         tmp_name: str,
         lock_cm: AbstractContextManager[int],
+        draft: bytes | None,
     ) -> None:
         self._dag = dag
         self.node_sha = node_sha
         self._node_path = node_path
         self._created_node = created_node
+        self._draft = draft
         self._tmp_name = tmp_name
         self._lock_cm = lock_cm
         self._finished = False
@@ -165,16 +167,19 @@ class StagedDagRecord:
             previous=previous,
             node=self.node_sha,
             temporary=self._tmp_name,
-            created_node=self._created_node,
+            created_node=not os.path.lexists(self._node_path),
             result=result,
         )
-        dag._check_candidate(intent, preparing=True)
-        _sync_directory(dag.objects_dir)
-        _sync_directory(dag.nodes_dir)
         self.intent = intent
         if not _atomic_link_bytes(dag.root / PENDING, canonical_json_bytes(intent.model_dump())):
             raise RuntimeError("DAG publication already pending")
         _sync_directory(dag.root)
+        if self._draft is not None:
+            _atomic_link_bytes(self._node_path, self._draft)
+            dag._write_staged_root(self._tmp_name, self.node_sha)
+        dag._check_candidate(intent, preparing=True)
+        _sync_directory(dag.objects_dir)
+        _sync_directory(dag.nodes_dir)
         return intent
 
     def _cleanup_staged(self) -> None:
@@ -267,6 +272,7 @@ class ExecutionDAG:
         self.objects_dir = self.root / "objects"
         self.root_file = self.root / "root.sha256"
         self.lock_file = self.root / "dag.lock"
+        self._object_checks: dict[str, tuple[tuple[int, ...], str]] = {}
         if not self.read_only:
             for directory in (self.root, self.nodes_dir, self.objects_dir):
                 directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -353,12 +359,20 @@ class ExecutionDAG:
                 info = os.fstat(fd)
                 if info.st_uid != os.getuid() or not stat.S_ISREG(info.st_mode):
                     raise PermissionError(f"DAG entry {name!r} must be an owner regular file")
+                signature = (*_file_stat_signature(fd), info.st_ctime_ns)
+                cached = self._object_checks.get(name)
+                if cached and cached[0] == signature:
+                    return cached[1]
                 digest = hashlib.sha256()
                 with os.fdopen(fd, "rb") as stream:
                     opened = True
                     while chunk := stream.read(chunk_size):
                         digest.update(chunk)
-                return digest.hexdigest()
+                    if (*_file_stat_signature(fd), os.fstat(fd).st_ctime_ns) != signature:
+                        raise ValueError("Object changed during verification")
+                value = digest.hexdigest()
+                self._object_checks[name] = (signature, value)
+                return value
             finally:
                 if not opened:
                     os.close(fd)
@@ -390,6 +404,40 @@ class ExecutionDAG:
         ):
             raise ValueError("Duplicate run attempt")
         _sync_directory(self.root.parent)
+
+    def retain_registration(self, run_id: str, registration: dict[str, Any]) -> None:
+        """Retain the original output declaration independently of SQL rollback."""
+        if self.read_only:
+            raise PermissionError("ExecutionDAG is read-only")
+        raw = canonical_json_bytes(
+            dict(
+                schema_version="devharness.staged-artifact/1",
+                run_id=run_id,
+                registration={
+                    **registration,
+                    "parents": [list(pair) for pair in registration["parents"]],
+                },
+            )
+        )
+        if not _atomic_link_bytes(
+            self.root.parent / f".output-{sha256_bytes(raw)}", raw, mode=0o400
+        ):
+            raise ValueError("Duplicate staged artifact")
+        _sync_directory(self.root.parent)
+
+    def check_unpublished_inputs(self, references: set[str], published: set[str]) -> None:
+        for path in self.root.parent.glob(".output-*"):
+            raw = self._read_regular_bounded(
+                path.parent,
+                path.name,
+                limit=MAX_JSON_BYTES,
+                expected_sha256=path.name.removeprefix(".output-"),
+            )
+            data = parse_strict_json(raw)
+            if data["run_id"] not in published:
+                artifact = data["registration"]
+                if references.intersection((artifact["artifact_id"], artifact["relative_path"])):
+                    raise PermissionError("Unpublished run output cannot be reused")
 
     def retain_outcome(self, receipt: dict[str, Any], data: bytes) -> str:
         """Stage evidence outside the published inventory, including failed outcomes."""
@@ -533,6 +581,9 @@ class ExecutionDAG:
                 if os.path.lexists(target):
                     raise ValueError("Ambiguous uncommitted node")
                 os.rename(source, target)
+            if not os.path.lexists(target):
+                # The fence may have reached disk before the new node.
+                target = self.root.parent / f".candidate-{intent.node}"
             self._read_regular_bounded(
                 target.parent, target.name, limit=1_048_576, expected_sha256=intent.node
             )
@@ -653,8 +704,13 @@ class ExecutionDAG:
             raw = canonical_json_bytes(node)
             node_sha = sha256_bytes(raw)
             node_path = self.nodes_dir / f"{node_sha}.json"
-            created_node = _atomic_link_bytes(node_path, raw)
-            self._write_staged_root(tmp_name, node_sha)
+            if publication_ledger is None:
+                created_node = _atomic_link_bytes(node_path, raw)
+                self._write_staged_root(tmp_name, node_sha)
+            else:
+                # Before a durable intent, no draft belongs in the exportable DAG.
+                _atomic_link_bytes(self.root.parent / f".candidate-{node_sha}", raw, mode=0o400)
+                _sync_directory(self.root.parent)
         except Exception:
             self._unlink_root_entry(tmp_name)
             if created_node and node_path is not None:
@@ -671,6 +727,7 @@ class ExecutionDAG:
             created_node=created_node,
             tmp_name=tmp_name,
             lock_cm=lock_cm,
+            draft=raw if publication_ledger is not None else None,
         )
 
     def record(

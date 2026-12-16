@@ -42,7 +42,7 @@ from devharness.custody.failure_memory import (
     compute_failure_fingerprint,
     match_deterministic_failure_loop,
 )
-from devharness.custody.ledger import CustodyLedger
+from devharness.custody.ledger import CustodyLedger, Registrations
 from devharness.custody.policy import WorkspacePolicy
 from devharness.custody.trust import (
     has_valid_dual_approval_pair,
@@ -452,9 +452,36 @@ class RuntimeExecutor:
         if runs:
             ancestry = self.ledger.branch_ancestry(request.session_id, request.branch_id, conn=conn)
             retained = {entry.get("fork_from_run_id") for entry in ancestry}
-            if runs.intersection(retained | {request.parent_run_id, source}):
+            visible = self.ledger.branch_visible_run_ids(
+                request.session_id, request.branch_id, conn=conn
+            )
+            if runs.intersection((retained & visible) | {request.parent_run_id, source}):
                 raise PermissionError("Invalidated compute checkpoint")
-        if artifacts.intersection((*request.input_artifact_ids, *inputs)):
+        references = set(
+            (*request.input_artifact_ids, *inputs, *self._collect_param_artifact_refs(request))
+        )
+        for ref in tuple(references):
+            if not ref or "\x00" in ref:
+                continue
+            path = (self.workspace / ref).resolve()
+            if path.is_relative_to(self.workspace):
+                references.add(path.relative_to(self.workspace).as_posix())
+        if references:
+            self.dag.check_unpublished_inputs(
+                references,
+                {
+                    str(row[0])
+                    for row in conn.execute("SELECT run_id FROM runs WHERE status='completed'")
+                },
+            )
+        if artifacts:
+            for aid, path_ref in conn.execute(
+                "SELECT artifact_id,relative_path FROM artifacts WHERE session_id=?",
+                (request.session_id,),
+            ):
+                if path_ref in references:
+                    references.add(aid)
+        if artifacts.intersection(references):
             raise PermissionError("Invalidated compute input")
 
     def _validate_branch_execution_inputs(
@@ -901,11 +928,16 @@ class RuntimeExecutor:
         returncode: int | None = None,
         force_retry_reason: str | None = None,
         loop_blocked: bool = False,
+        outputs: Registrations | None = None,
         skip_output_artifact_edges: bool = False,
     ) -> ExecutionResult:
         now = utc_now_iso()
         all_input_aids = self._collect_run_input_artifact_ids(request, payload)
         all_output_aids = self._collect_run_output_artifact_ids(payload)
+        if outputs:
+            all_output_aids = tuple(
+                dict.fromkeys((*all_output_aids, *(o["artifact_id"] for o in outputs)))
+            )
         receipt_body = self._build_receipt_body(
             request=request,
             run_id=run_id,
@@ -939,6 +971,8 @@ class RuntimeExecutor:
             self._require_compute_checkpoint(
                 conn, request, source=cache_source_run_id, inputs=all_input_aids
             )
+            for registration in outputs or ():
+                self.ledger.register_artifact(conn=conn, **registration)
             parent_dag_nodes = self._resolve_parent_dag_nodes(
                 session_id=request.session_id,
                 parent_run_id=request.parent_run_id,
@@ -1594,7 +1628,8 @@ class RuntimeExecutor:
         branch_token = _CURRENT_BRANCH_ID.set(request.branch_id)
         try:
             self._validate_kernel_parameters(spec.kernel_id, exec_params)
-            output = handler(**exec_params)
+            with self.ledger.stage_outputs(self.dag, run_id) as outputs:
+                output = handler(**exec_params)
         except Exception as exc:
             return self._record_tier1_failure(
                 request=request,
@@ -1657,6 +1692,7 @@ class RuntimeExecutor:
             backend="tier1_python",
             evidence_tier=tier,
             payload=output,
+            outputs=outputs,
             error=None,
             auto_plan_body=auto_plan_body,
             cache_key_sha256=cache_key,
@@ -1993,6 +2029,7 @@ class RuntimeExecutor:
         auto_plan_body: dict[str, Any],
         exec_fp: str | None,
         timed_out: bool = False,
+        outputs: Registrations | None = None,
         returncode: int | None = None,
     ) -> ExecutionResult:
         failure_class: str | None = None
@@ -2017,6 +2054,7 @@ class RuntimeExecutor:
             backend=backend,
             evidence_tier="L1" if status == "completed" else "none",
             payload=payload,
+            outputs=outputs,
             error=error,
             auto_plan_body=auto_plan_body,
             execution_fingerprint=exec_fp,
@@ -2192,18 +2230,19 @@ class RuntimeExecutor:
                     cancel_event=cancel_event,
                 )
                 is_cancelled = cancel_event is not None and cancel_event.is_set()
-                harvested = (
-                    self._register_harvested_outputs(
-                        run_id=run_id,
-                        session_id=request.session_id,
-                        harvest_dir=Path(out_tmp),
-                        input_artifact_ids=request.input_artifact_ids,
-                        branch_id=request.branch_id,
-                        aim_id=request.aim_id,
+                with self.ledger.stage_outputs(self.dag, run_id) as outputs:
+                    harvested = (
+                        self._register_harvested_outputs(
+                            run_id=run_id,
+                            session_id=request.session_id,
+                            harvest_dir=Path(out_tmp),
+                            input_artifact_ids=request.input_artifact_ids,
+                            branch_id=request.branch_id,
+                            aim_id=request.aim_id,
+                        )
+                        if not is_cancelled and oci_res.returncode == 0 and not oci_res.timed_out
+                        else []
                     )
-                    if not is_cancelled and oci_res.returncode == 0 and not oci_res.timed_out
-                    else []
-                )
             except Exception as exc:
                 is_cancelled = cancel_event is not None and cancel_event.is_set()
                 return self._record_tier2_outcome(
@@ -2254,6 +2293,7 @@ class RuntimeExecutor:
             plan_sha256=plan_sha,
             calibration_status=cal_status,
             status="completed" if ok else "failed",
+            outputs=outputs,
             backend=f"oci:{engine.engine}",
             payload={
                 "container_id": oci_res.container_id,
