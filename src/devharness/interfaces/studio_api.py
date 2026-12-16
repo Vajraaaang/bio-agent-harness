@@ -1186,21 +1186,32 @@ class _StudioHandlers:
         resp.delete_cookie(key=COOKIE_NAME, path="/")
         return resp
 
+    @staticmethod
+    def _inconclusive() -> JSONResponse:
+        # Do not query a fenced ledger to construct the error response.
+        return JSONResponse(
+            {"ok": False, "error_code": "CUSTODY_INCONCLUSIVE", "clinical_release_allowed": False},
+            status_code=409,
+        )
+
     async def workspace_info(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
             return err
-        ok_chain, n_events, head = self.rt.ledger.verify_chain()
-        ok_dag, n_nodes = self.rt.dag.verify_root()
+        try:
+            n_events, head, n_nodes, unresolved = self.rt.ledger.verify_workspace(self.rt.dag)
+        except (ValueError, OSError, RuntimeError, sqlite3.Error):
+            return self._inconclusive()
         return JSONResponse(
             {
                 "ok": True,
                 "workspace_id": self.rt.policy.workspace_id,
                 "workspace_mode": self.rt.policy.workspace_mode,
                 "read_only": self.rt.read_only,
-                "ledger_verified": ok_chain,
+                "unresolved_attempts": unresolved,
+                "ledger_verified": True,
                 "ledger_events": n_events,
                 "ledger_head_sha256": head,
-                "dag_verified": ok_dag,
+                "dag_verified": True,
                 "dag_nodes": n_nodes,
                 "clinical_release_allowed": False,
             }
@@ -1378,8 +1389,8 @@ class _StudioHandlers:
             self._validate_session_id(sid)
         except PermissionError as exc:
             return self._err(400, "INVALID_SESSION_ID", str(exc))
-        priv = self.rt.ledger.list_private_identifiers()
         try:
+            priv = self.rt.ledger.list_private_identifiers()
             report = build_session_report(
                 policy=self.rt.policy,
                 ledger=self.rt.ledger,
@@ -1393,6 +1404,8 @@ class _StudioHandlers:
             )
         except KeyError:
             return self._err(404, "NOT_FOUND", "Unknown session")
+        except (ValueError, OSError, RuntimeError, sqlite3.Error):
+            return self._inconclusive()
         return Response(_ordered_json_bytes(report), media_type="application/json")
 
     async def vendor_plotly_js(self, request: Request) -> Response:
@@ -1811,8 +1824,8 @@ class _StudioHandlers:
             self._validate_session_id(sid)
         except PermissionError as exc:
             return self._err(400, "INVALID_SESSION_ID", str(exc))
-        priv = self.rt.ledger.list_private_identifiers()
         try:
+            priv = self.rt.ledger.list_private_identifiers()
             report = build_session_report(
                 policy=self.rt.policy,
                 ledger=self.rt.ledger,
@@ -1839,6 +1852,8 @@ class _StudioHandlers:
             return self._err(404, "MISSING_FILE", str(exc))
         except PermissionError as exc:
             return self._err(409, "INTEGRITY_ERROR", str(exc))
+        except (ValueError, OSError, RuntimeError, sqlite3.Error):
+            return self._inconclusive()
         return Response(
             zip_bytes,
             media_type="application/zip",

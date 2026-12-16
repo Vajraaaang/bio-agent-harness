@@ -1623,6 +1623,7 @@ def build_session_report(
 ) -> dict[str, Any]:
     """Assemble a custody-verified report payload for a Studio session."""
     with ledger.transaction() as conn:
+        snapshot = ledger.snapshot_identity(conn, dag)
         srow = conn.execute(
             "SELECT session_id, title, workspace_mode, revision, created_at, updated_at "
             "FROM sessions WHERE session_id = ? AND session_id != '_workspace'",
@@ -1705,8 +1706,6 @@ def build_session_report(
     )
 
     stopping = evaluate_stopping(ledger, session_id=session_id)
-    ok_chain, n_events, head_sha = ledger.verify_chain()
-    ok_dag, n_nodes = dag.verify_root()
 
     expr_datasets = [d for d in datasets if d["measurement_class"] != "metadata_only"]
     subtitle_datasets = [str(d["name"]) for d in (expr_datasets if expr_datasets else datasets)]
@@ -1743,6 +1742,7 @@ def build_session_report(
         for r in approval_rows
     ]
 
+    n_events, head_sha, n_nodes, unresolved = ledger.verify_workspace(dag, expected=snapshot)
     report_raw: dict[str, Any] = {
         "ok": True,
         "read_only": read_only,
@@ -1813,10 +1813,11 @@ def build_session_report(
         "references": {
             "citations": citations,
             "custody": {
-                "ledger_verified": ok_chain,
+                "unresolved_attempts": unresolved,
+                "ledger_verified": True,
                 "ledger_events": n_events,
                 "ledger_head_sha256": head_sha,
-                "dag_verified": ok_dag,
+                "dag_verified": True,
                 "dag_nodes": n_nodes,
                 "approvals": approvals,
             },
