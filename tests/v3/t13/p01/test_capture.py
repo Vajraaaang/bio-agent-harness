@@ -214,6 +214,7 @@ def live(
     existing: Host | None = None,
     reorder: bool = False,
     wrong_axis: str = "",
+    fault: str = "",
     series: Corpus | None = None,
     all_completed: bool = False,
     index: int = 0,
@@ -239,14 +240,24 @@ def live(
     c.wrong_axis = wrong_axis
     if full:
         s = nine(path, c, flip, existing, index)
-    result = s.evaluate()
+    if fault:
+        from unittest.mock import patch
+
+        error = RuntimeError("power loss") if fault == "crash" else Refusal("INPUT_MISMATCH")
+        with patch.object(existing.store, "stage", side_effect=error), pytest.raises(type(error)):
+            s.evaluate()
+        result = None
+    else:
+        result = s.evaluate()
     obs = s.source.observation
     assert obs and s.source.live and s.trial.premises
     host = s.source.live.host
     assert host.binding
     journal = tuple(host.store.domain_history(STREAM))[-2:]
-    (_, actor, _), (rev, _, end) = journal
-    archive = json.loads(end)["archive"]
+    start_revision, actor, _ = journal[0]
+    rev = start_revision + 1
+    end = journal[1][2] if len(journal) == 2 else None
+    archive = json.loads(end).get("archive") if end else None
     cut = obs.admission
     put = c.put
     node = Plan.read(cut.manifest).nodes[0]
@@ -388,12 +399,12 @@ def live(
         consumed=consumed,
         premises=put("Premises", s.trial.premises),
         actual=put("Design", s.actual),
-        archive=put("Archive", (root / archive).read_bytes()),
+        archive=put("Archive", (root / archive).read_bytes()) if archive else None,
         journal=dict(
             actor=actor,
             revision=rev - 1,
             start=put("Delta", journal[0][2]),
-            terminal=put("Delta", end),
+            terminal=put("Delta", end) if end else None,
         ),
         detached=json.loads(
             (HERE.parents[3] / "docs/v3/tasks/T13/01/detached-eight.json").read_bytes()
@@ -418,6 +429,10 @@ def live(
     )
     if full:
         cap["detached"] = detached(9)
+        if not result:
+            c.host_rows.extend(journal)
+            c.host_subjects[start_revision] = c.subject
+            return c, cap, journal
         observed = [
             dict(
                 feature=r.payload["feature_id"],

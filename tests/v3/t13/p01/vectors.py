@@ -683,7 +683,7 @@ class Corpus:
                 sentinel="b" if powered else None,
                 draws=draws,
             )
-            if attack == "hidden" and i == 1:
+            if attack == "hidden" and i < 2 and powered:
                 potential[mask & 1]["control"][1] = 100
             if attack == "draw" and i == 1:
                 draws[2]["words"][0] ^= 511

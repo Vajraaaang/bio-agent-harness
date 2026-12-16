@@ -415,7 +415,51 @@ function verifyExact(measured,mask,trace,comparison,check) {
   eq(check.omissions+check.exclusions,0)
 }
 
+function reconcileCensus(origins,reach) {
+  const donors=new Set(),units=new Set(),blocks=new Set(),physical=new Set(),innovations=new Set()
+  eq(origins.length,inv.length);eq(reach.length,inv.length)
+  eq(lineage.links,[]);eq(lineage.reservation,inv.reservation);eq(lineage.partition,inv.partition)
+  for(const [i,row] of origins.entries()){
+    const o=opportunities[i],u=file(o.units),c=checks[i]
+    eq(row.plan,ids.Plan);eq(row.opportunity,o.id)
+    eq(row.namespace,file(scope.review_policy).namespace)
+    eq(row.basis,"independent_fixture");eq(row.influences,[])
+    eq(row.latent,u.latent);assert(row.latent.includes(row.innovation))
+    assert(!innovations.has(row.innovation));innovations.add(row.innovation)
+    eq(row.members.length,18);eq(u.members.length,9)
+    eq(file(inv.membership)[i],{opportunity:o.id,members:u.members})
+    eq(file(inv.relatedness)[i],{opportunity:o.id,blocks:u.members.map(x=>x.block),
+                                latent:u.latent,related:[]})
+    eq(file(inv.prior_use)[i],{opportunity:o.id,partition:inv.partition,prior:"fresh"})
+    const admission=file(follow('Execution',c.execution).admission)
+    const meta=new Map(file(admission.manifest).nodes[0].metadata.map(m=>[m.key,m]))
+    for(const [index,pair] of u.members.entries()){
+      const [a,b]=row.members.slice(2*index,2*index+2)
+      eq([a.observation,b.observation],[pair.first,pair.second])
+      eq(a.donor,b.donor)
+      for(const [k,set] of [[a.donor,donors],[pair.unit,units],[pair.block,blocks]]){
+        assert(!set.has(k));set.add(k)
+      }
+      for (const m of [a,b]) {
+        eq(m.unit,pair.unit);eq(m.block,pair.block)
+        for (const k of ["sample","specimen","library","aliquot"]) {
+          eq(m[k],meta.get(m.observation)[k])
+          if(m[k]!==null) {
+            const identity=jcs([row.namespace,k,m[k]])
+            assert(!physical.has(identity));physical.add(identity)
+          }
+        }
+      }
+    }
+    eq(reach[i],{opportunity:o.id,reached:true,attempted:true,complete:true,unavailable:0,
+                  failed:0,filtered:0,no_call:false,fdp:fraction(c.false_count,Math.max(1,c.rejection_count))})
+    eq(file(judgment.failures)[i],{opportunity:o.id,reasons:[]})
+    eq(file(judgment.discrepancies)[i],{opportunity:o.id,discrepancies:[]})
+  }
+  eq(donors.size,54)
+}
 function checkCompleted(){
+  reconcileCensus(lineage.rows,file(judgment.reach))
   const observed=[],history=[],judged=[],measured=[]
   const shards=indexed(seal.shard_index)
   const ledger=file(seal.accounting)
@@ -493,7 +537,9 @@ function enclosing(desc) {
 function limits(a,planning) {
   eq(a.decision,'HOLD')
   eq(a.plan,ids.Plan);eq(a.judgment,ids.Judgment)
-  eq(planning.plan,ids.Plan);eq(planning.status,'INSUFFICIENT')
+  eq(planning.plan,ids.Plan);eq(planning.status,"INSUFFICIENT")
+  eq(planning.n,plan.n)
+  assert(planning.searched_from<=plan.n && plan.n<=planning.cap)
   eq(planning.misses.length,21);eq(a.limits.length,21)
   for(const [i,limit] of a.limits.entries()) {
     const gate=plan.gates[i],proof=file(limit.exact_check)
@@ -556,4 +602,11 @@ for(const [rule,bad] of [['D','x'],['U',true],['P',0],['U',2**53],['B',0],['Q','
    ['Reason','UNKNOWN_SUCCESS'],['F',Infinity],['+U',[]],['=NONE','OK']]){
   assert.throws(()=>shape(rule,bad))
 }
-console.log('verified 21 nonpassing bounds, 5 arithmetic cases, 12 mutations and 14 syntax refusals')
+const reused=structuredClone(lineage.rows)
+for(const m of reused[1].members.slice(0,2))m.donor=reused[0].members[0].donor
+assert.throws(()=>reconcileCensus(reused,file(judgment.reach)))
+const reach=structuredClone(file(judgment.reach))
+reach[checks.findIndex(c=>c.detected)].fdp=[1,1]
+assert.throws(()=>reconcileCensus(lineage.rows,reach))
+assert.throws(()=>limits(assessment,{...file(assessment.planning),n:2}))
+console.log('verified 21 nonpassing bounds, 5 arithmetic cases, 15 mutations and 14 syntax refusals')
