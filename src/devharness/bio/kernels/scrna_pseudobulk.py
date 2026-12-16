@@ -283,6 +283,8 @@ def run_pseudobulk_aggregate(
         )
     ):
         raise ValueError("KEY_MISMATCH: conflicting or duplicate pseudobulk observation keys")
+    # Keep the index dataset distinct from the named unit data column.
+    pb_meta_out.index = pb_meta_out.index.rename(None)
     pb_meta_out["sample_id"] = sample_keys
     pb_meta_out["total_counts"] = int_counts.sum(axis=0).astype(np.int64)
     pb_mat = sparse.csr_matrix(int_counts.T)

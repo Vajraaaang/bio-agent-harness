@@ -512,7 +512,9 @@ def test_pseudobulk_keys_and_collisions(service: WorkspaceKernelService) -> None
     result = aggregate(result_path)
     sheet = pd.DataFrame(result["metadata_rows"])
     stored = ad.read_h5ad(result_path)
+    assert stored.obs_names.name is None
     assert sheet["sample_id"].tolist() == stored.obs_names.tolist() == sheet["mouse"].tolist()
+    assert stored.obs["mouse"].tolist() == sheet["mouse"].tolist()
 
     def fit(table: pd.DataFrame) -> pd.DataFrame:
         table.to_parquet(service.workspace / "sheet.parquet", index=False)
