@@ -9,7 +9,7 @@ from typing import Any
 
 type Row = dict[str, Any]
 HERE = Path(__file__).parent
-FORMAT = "eafb3d6bc829db89c2cbc942f23fcfff2b1425c4aa7d69c6f291bd5a3c98e826"
+FORMAT = "ad514e5ca6c31998713cabf34d4849ca5d58ea60f862da744b2db24cd72112b8"
 CLOCK = "2030-01-01T00:00:00.000000Z"
 PURPOSES = ["parameters", "biology", "assignment", "nuisance", "measurement", "sentinel"]
 FEATURES = ["a", "b"]
@@ -54,6 +54,9 @@ class Corpus:
         self.objects = originals or {
             k: v.encode() for k, v in json.loads((HERE / "t00.json").read_bytes()).items()
         }
+        self.subject = b""
+        self.actual: Row = {}
+        self.physical = False
         self.original = set(self.objects)
         self.roles: dict[str, str] = {}
         self.policy: Row = dict(
@@ -134,7 +137,16 @@ class Corpus:
             dict(
                 features=FEATURES,
                 population="observed",
-                time="unrestricted",
+                time=None,
+                assay="rna",
+                observations="bulk",
+                unit="UMI",
+                layer="X",
+                unit_field="mouse_tag",
+                exposure="arm",
+                numerator="active",
+                denominator="control",
+                target="paired_sharp_null",
                 contrast="active_minus_control",
                 direction="unspecified",
                 namespace="genes",
@@ -147,6 +159,7 @@ class Corpus:
                 dict(
                     id=uid(25),
                     mechanism="constant",
+                    changes=[],
                     justification="public arithmetic control",
                     effects=[
                         dict(feature="a", active=1, control=1),
@@ -160,7 +173,14 @@ class Corpus:
             definition=definition,
             family=family,
             truth_rule=put(
-                "TruthRule", dict(endpoint="raw_gene_count", null="invariant", interference="none")
+                "TruthRule",
+                dict(
+                    endpoint="raw_gene_count",
+                    null="invariant",
+                    interference="none",
+                    changes=[],
+                    effects=[dict(feature=x, active=1, control=1) for x in FEATURES],
+                ),
             ),
             selection_rule=put(
                 "Selection",
@@ -195,7 +215,7 @@ class Corpus:
                     allocation_ppb=allocation,
                     risk=[1, risk],
                     numerical=[1, 200],
-                    power=[41, 50],
+                    powers=[dict(alternative=uid(25), rate=[41, 50])],
                 )
             )
             for powered in (False, True):
@@ -424,7 +444,7 @@ class Corpus:
             members = [
                 dict(
                     unit=uid(i * 100 + 1000 + j),
-                    block=uid(i * 100 + 1020 + j),
+                    block=uid(2000 + j if self.physical and i == 0 else i * 100 + 1020 + j),
                     first=names[2 * j],
                     second=names[2 * j + 1],
                     aliases=[uid(i * 100 + 1040 + j)],
@@ -448,7 +468,21 @@ class Corpus:
                 dict(observation=name, active=[1, 2 if powered else 1], control=[1, 1])
                 for name in names
             ]
-            counts = struct.pack("<Q", 18) + struct.pack("<4Q", 1, 2 if powered else 1, 1, 1) * 9
+            seed = hashlib.sha256(b"public").digest()
+            draws: list[Row] = []
+            for stream in streams:
+                block = hashlib.sha256(
+                    b"devharness.qualification.draw/1\0"
+                    + seed
+                    + bytes.fromhex(stream["key"])
+                    + bytes(8)
+                ).digest()
+                draws.append(dict(stream, counter=0, words=[struct.unpack_from("<I", block)[0]]))
+            mask = draws[2]["words"][0] & 511
+            counts = struct.pack("<Q", 18) + b"".join(
+                struct.pack("<QQ", 1, 2 if powered and j % 2 == (mask >> (j // 2)) & 1 else 1)
+                for j in range(18)
+            )
             blind = self.put(
                 "Blind",
                 dict(
@@ -466,12 +500,18 @@ class Corpus:
                 opportunity=ident,
                 nonce=nonce,
                 realization_nonce=salt,
-                mask=0,
+                mask=mask,
                 potential=potential,
                 nulls=[True, not powered],
                 sentinel="b" if powered else None,
-                draws=[dict(s, counter=0, words=[0]) for s in streams],
+                draws=draws,
             )
+            if attack == "hidden" and i == 1:
+                potential[mask & 1]["control"][1] = 100
+            if attack == "draw" and i == 1:
+                draws[2]["words"][0] ^= 511
+            if attack == "sentinel" and i == 1:
+                truth["sentinel"] = "a"
             self.truth.append(truth)
             row = dict(
                 cell=cell["id"],
@@ -509,14 +549,20 @@ class Corpus:
                     related=[],
                 )
             )
-            uses.append(dict(opportunity=ident, prior="fresh", partition=uid(41)))
+            uses.append(
+                dict(
+                    opportunity=ident,
+                    prior="fresh",
+                    partition=self.policy["attempts"][0]["partition"],
+                )
+            )
         self.roots["inventory"] = [dict(plan=plan, opportunity=r) for r in self.rows]
         self.add(
             "CaseInventory",
             dict(
                 reservation=self.ids["EnrollmentReservation"],
                 plan=plan,
-                partition=uid(41),
+                partition=self.policy["attempts"][0]["partition"],
                 length=6,
                 page_index=self.put("InventoryIndex", self.index),
                 membership=self.put("Membership", memberships),
@@ -572,7 +618,7 @@ class Corpus:
             ),
         )
 
-    def abort(self, zero: bool = False) -> None:
+    def abort(self, zero: bool = False, pending: bool = False) -> None:
         r = self.ids["EnrollmentReservation"]
         cause = self.put(
             "Incident",
@@ -589,6 +635,8 @@ class Corpus:
         steps = [("RESERVE", r)]
         if not zero:
             steps.extend([("ISSUE", h(text(uid(60)))), ("RETAIN", self.events[0]["page"])])
+        if pending:
+            steps.append(("ISSUE", h(text(uid(61)))))
         steps.extend([("FENCE", changes["content"]), ("FORFEIT", r), ("CLOSE", r)])
         events = []
         prev = "0" * 64
@@ -620,6 +668,8 @@ class Corpus:
                 ordinal=1,
                 amount=[1, 40],
                 state="FORFEITED",
+                path=None,
+                seal=None,
                 retained=prev,
                 acceptance="NONE",
             ),
@@ -632,7 +682,7 @@ class Corpus:
                 generated=int(not zero),
                 index=None if zero else self.put("InventoryIndex", self.index[:1]),
                 pages=[] if zero else self.events[:1],
-                pending=[],
+                pending=[uid(61)] if pending else [],
                 quarantine=True,
             ),
         )
@@ -659,9 +709,11 @@ class Corpus:
         self.add("Plan", dict(self.plan, previous=closure, attempt=2, attempt_budget=[1, 80]))
 
     def seal(self, worker: int = 50) -> None:
-        self.charge()
+        if "Debit" not in self.ids:
+            self.charge()
         date = "2030-01-01T00:00:01.000000Z"
         starts = []
+        self.path: list[Row] = []
         self.winners: list[str] = []
         shards = []
         self.roots["observations"] = []
@@ -674,13 +726,14 @@ class Corpus:
                     common, expires=date, authority_revision=1, access=uid(200 + i), consumed=CLOCK
                 ),
             )
+            physical = i == 0 and bool(self.actual)
             req = self.put(
                 "Request",
                 dict(
                     method=self.scope["method"],
                     input=row["blind_input"],
                     disposition="FIXTURE",
-                    original=None,
+                    original=self.actual["request"] if physical else None,
                 ),
             )
             start = self.add(
@@ -738,6 +791,20 @@ class Corpus:
                     prior=None,
                 ),
             )
+            if physical:
+                values = payload(self.objects, e)
+                values.update(self.actual["execution"])
+                e = self.add("Execution", values)
+            self.path.append(
+                dict(
+                    debit=self.ids["Debit"],
+                    opportunity=row["id"],
+                    lease=lease,
+                    start=start,
+                    terminal=e,
+                    winner=True,
+                )
+            )
             self.winners.append(e)
             hist = self.put(
                 "History",
@@ -764,14 +831,18 @@ class Corpus:
                 )
                 for name in FEATURES
             ]
-            obs = self.put("Observation", dict(input=row["blind_input"], design=None, rows=rows))
+            design = None
+            if physical:
+                rows = self.actual["rows"]
+                design = self.actual["execution"]["realization"]
+            obs = self.put("Observation", dict(input=row["blind_input"], design=design, rows=rows))
             item = dict(opportunity=row["id"], execution=e, history=hist, evidence=obs)
             logical = dict(plan=self.ids["Plan"], cell=row["cell"], index=0)
             science = dict(
                 logical,
                 input=json.loads(self.objects[row["blind_input"]["content"]]),
-                design=None,
-                outcome="ABSTAINED",
+                design=self.actual["projection"] if physical else None,
+                outcome="COMPLETED" if physical else "ABSTAINED",
                 rows=rows,
             )
             history = dict(logical, item=item)
@@ -803,9 +874,11 @@ class Corpus:
                 ),
             )
             shards.append(dict(part, data=self.put("ShardEntry", [shard])))
+        self.path_file = self.put("Path", self.path)
         accounting = self.put(
             "Accounting",
             dict(
+                path=self.path_file,
                 starts=starts,
                 winners=self.winners,
                 interventions=self.put("Interventions", []),
@@ -843,7 +916,7 @@ class Corpus:
                 "Reconstruction",
                 dict(
                     opportunity=opp,
-                    mask=0,
+                    mask=self.truth[i]["mask"],
                     members=[f"row{j:02}" for j in range(18)],
                     disposition="UNAVAILABLE",
                     results=[
@@ -898,11 +971,27 @@ class Corpus:
                 rejection_count=0,
                 effect_error=None,
             )
+            if i == 0 and self.actual:
+                trace = json.loads(self.objects[reconstruction["content"]])
+                trace["disposition"] = "REBUILT"
+                for result in trace["results"]:
+                    result.update(
+                        statistic="0", extreme=512, p=[1, 1], q=[1, 1], holm=[1, 1], reason=None
+                    )
+                compare = json.loads(self.objects[comparison["content"]])
+                for match in compare["features"]:
+                    match.update(component=True, threshold=True)
+                check.update(
+                    reconstruction=self.put("Reconstruction", trace),
+                    comparison=self.put("Comparison", compare),
+                    no_call=False,
+                    omissions=0,
+                )
             self.roots["adjudication"].append(
                 dict(
                     observations_root=root("observations", self.roots["observations"]),
                     opening=truth["content"],
-                    check=check,
+                    check=dict(check, execution=h(text([self.ids["Plan"], row["cell"], 0, opp]))),
                 )
             )
             rows.append(dict(cell=row["cell"], start=0, count=1, data=self.put("Checks", [check])))
@@ -935,6 +1024,11 @@ class Corpus:
                 )
             )
             differences.append(dict(opportunity=opp, discrepancies=["MISSING_DIAGNOSTIC"]))
+            if i == 0 and self.actual:
+                differences[-1]["discrepancies"] = []
+                failures[-1]["reasons"] = []
+                reach[-1].update(complete=True, attempted=True, unavailable=0, no_call=False)
+                totals[-1].update(no_call=0, omitted=0)
         inv = payload(self.objects, self.ids["CaseInventory"])
         ind = self.put(
             "Independence",
@@ -1090,7 +1184,7 @@ class Corpus:
             steps.extend(
                 [("ACCESS", h(text(uid(200 + i)))), ("START", payload(self.objects, w)["start"])]
             )
-        steps.extend(("WINNER", w) for w in self.winners)
+            steps.append(("WINNER", w))
         steps.extend(
             [
                 ("SEAL", self.ids["ObservationSeal"]),
@@ -1129,6 +1223,8 @@ class Corpus:
                 ordinal=1,
                 amount=[1, 40],
                 state="CHARGED",
+                path=self.path_file,
+                seal=self.ids["ObservationSeal"],
                 retained=prev,
                 acceptance="CONFIRMED",
             ),
@@ -1165,6 +1261,7 @@ class Corpus:
             inventory=self.ids.get("CaseInventory"),
             intent=self.ids.get("Intent"),
             debit=self.ids.get("Debit"),
+            path=self.path_file["content"] if hasattr(self, "path_file") else None,
             seal=self.ids.get("ObservationSeal"),
             closed=closed,
             retained=retained,

@@ -6,9 +6,15 @@ from pathlib import Path
 
 import pytest
 
-from devharness.bio.estimands.design.inputs import object_reference
+from devharness.bio.estimands.design.blind import BlindRow, compile_blind, complete_family
+from devharness.bio.estimands.design.inputs import Controls, object_reference
+from devharness.bio.estimands.design.inputs import Snapshot as InputSnapshot
+from devharness.bio.estimands.design.opened import Consumed, realize_fixture
+from devharness.bio.estimands.design.records import relationships
 from devharness.bio.estimands.evidence import Builder
+from devharness.bio.estimands.support import Pair, PairedLaw, assignment_law
 from devharness.bio.measurement_v3.model import Plan
+from devharness.bio.methods.fisher.candidate import Premises
 from devharness.bio.methods.registry import Method
 from devharness.bio.qualification.contracts import (
     Snapshot,
@@ -18,19 +24,154 @@ from devharness.bio.qualification.contracts import (
 )
 from devharness.custody.v3.codec import Refusal
 from devharness.runtime.backends.expression.pins import pin
-from devharness.runtime.backends.expression.worker import STREAM
-from devharness.runtime.storage.admission import evidence
+from devharness.runtime.backends.expression.worker import STREAM, Trial
+from devharness.runtime.storage.admission import evidence, reference, statement
 
 from ...custody.fixtures import CODEC
 from ...custody.test_codec import CONTEXT, PIN
-from ...t11.test_fisher import synthetic
+from ...t03.fixtures import PART
+from ...t06.test_admission import Host
+from ...t07.fixtures import Live
+from ...t07.test_blind import plan, setup_blind
+from ...t11.fixtures import admitted, keyed
+from ...t11.test_fisher import Sharp, synthetic
+from ...t11.test_worker import diagnostic
 from .test_baseline import records
-from .vectors import HERE, Corpus, Row, text
+from .vectors import HERE, Corpus, Row, h, text, uid
 
 
-def live(path: Path) -> tuple[Corpus, Row, tuple[tuple[int, str, bytes], ...]]:
-    s = synthetic(path.resolve())
-    s.evaluate()
+def nine(path: Path, c: Corpus, flip: bool) -> Sharp:
+    """One charged development control, exact first cell. All potential counts are one."""
+    c.physical = True
+    c.policy["attempts"][0]["partition"] = PART
+    c.cases()
+    c.charge()
+    mask = c.truth[0]["mask"] ^ int(flip)
+    bits = mask.to_bytes(2, "little")
+    rows = tuple(
+        BlindRow(
+            key=k,
+            sample=k,
+            library=k,
+            specimen=k,
+            aliquot=None,
+            unit=uid(1000 + i // 2),
+            block=uid(2000 + i // 2),
+            time=None,
+        )
+        for i, k in enumerate(f"row{i:02}" for i in range(18))
+    )
+    measured = tuple(
+        r.assigned("active" if i % 2 == ((mask >> (i // 2)) & 1) else "control")
+        for i, r in enumerate(rows)
+    )
+    host = Host(path.resolve())
+    features = ("a", "b")
+    node = keyed(host, "fixture", measured, features, ((1, 1),) * 18)
+    pins = pin(CODEC, Method.FISHER)
+    cut, worker = admitted(host, (node,), pins, units=9)
+    source, req, _, obj = setup_blind(
+        features, content=reference(CODEC, node.matrix).digest, bits=bits
+    )
+    snap = source.snapshot
+    e = snap.enrollment
+    ident = pins.registration.identity
+    profile = e.profile.model_copy(
+        update=dict(
+            method=ident.digest,
+            environment=pins.environment,
+            implementation=ident.payload["implementation_digest"],
+        )
+    )
+    pairs = PairedLaw(
+        pairs=tuple(
+            Pair(unit=r.unit, block=r.block, first=r.key, second=rows[i + 1].key)
+            for i, r in enumerate(rows)
+            if i % 2 == 0
+        )
+    )
+    e = e.model_copy(
+        update=dict(
+            profile=profile,
+            rows=rows,
+            pairs=pairs,
+            source_features=features,
+            source_observations=tuple(r.key for r in rows),
+            slot_id=c.cells[0]["slot"],
+            allocation_ppb=5000000,
+        )
+    )
+    wire = Builder(CODEC)
+    blocks = relationships(wire, profile, measured)
+    law = assignment_law(
+        wire, pairs, blocks=blocks, mechanism=e.mechanism, randomization=e.randomization
+    )
+    options = CODEC.make("FisherOptions", dict(CODEC.decode(snap.options).payload, law=law))
+    opening = CODEC.make(
+        "AssignmentOpening",
+        dict(
+            intent_id=e.intent,
+            partition_id=e.partition,
+            assignment_law=law,
+            assignment=h(bits),
+            secret="a3" * 32,
+        ),
+    )
+    source.snapshot = replace(
+        snap,
+        enrollment=e,
+        method=ident.raw,
+        law=wire.records[law].raw,
+        options=options.raw,
+        commitment=CODEC.make("AssignmentCommitment", dict(commitment=opening.digest)).raw,
+    )
+    raw = req.model_copy(update=dict(source=source.snapshot.digest())).encode()
+    pre = compile_blind(CODEC, source, raw)
+    fixed = plan(pre)
+    premises = Premises(
+        law=law,
+        validity=CODEC.decode(snap.validity).digest,
+        endpoint="raw_gene_count",
+        labels="fixed",
+        normalization="none",
+        inclusion="complete",
+        interference="none",
+        partial_null="endpoint_fixed_for_every_assignment",
+    )
+    controls = Controls(
+        profile=profile,
+        incomplete_units=(),
+        exposures=(),
+        annotation=None,
+        included_features=features,
+        minimum_cells=0,
+    )
+    source.live = Live(host, InputSnapshot(cut, controls, ident.raw))
+    source.observation = Consumed(
+        "c" * 64,
+        pre.digest,
+        fixed.raw,
+        complete_family(CODEC, pre, fixed.raw).raw,
+        cut,
+        opening.raw,
+        obj.raw,
+        bits,
+    )
+    actual = realize_fixture(CODEC, source, raw, pre.digest)
+    trial = Trial(Method.FISHER, actual.digest, preflight=pre.digest, premises=premises.encode())
+    return Sharp(worker, source, trial, raw, actual.inputs.encode())
+
+
+def live(
+    path: Path, full: bool = False, flip: bool = False, forged_source: bool = False
+) -> tuple[Corpus, Row, tuple[tuple[int, str, bytes], ...]]:
+    wire = Builder(CODEC)
+    wire.add("ClaimClasses", permitted=["fisher_sharp_null"])
+    pins = pin(CODEC, Method.FISHER)
+    original = records(wire.freeze(), pins.evidence, pins.registration.evidence)
+    c = Corpus({k: v.encode() for k, v in original.items()})
+    s = nine(path, c, flip) if full else synthetic(path.resolve())
+    result = s.evaluate()
     obs = s.source.observation
     assert obs and s.source.live and s.trial.premises
     host = s.source.live.host
@@ -39,17 +180,53 @@ def live(path: Path) -> tuple[Corpus, Row, tuple[tuple[int, str, bytes], ...]]:
     (_, actor, _), (rev, _, end) = journal
     archive = json.loads(end)["archive"]
     cut = obs.admission
-    wire = Builder(CODEC)
-    wire.add("ClaimClasses", permitted=["fisher_sharp_null"])
-    pins = pin(CODEC, Method.FISHER)
-    original = records(wire.freeze(), pins.evidence, pins.registration.evidence)
-    c = Corpus({k: v.encode() for k, v in original.items()})
     put = c.put
     node = Plan.read(cut.manifest).nodes[0]
     root = host.store.objects.path
     object_reference(wire, node.matrix)
     c.objects.update({k: v.encode() for k, v in records(wire.freeze()).items()})
-    for raw in [host.key.public.raw, *host.binding.sources]:
+    binding = host.binding
+    if forged_source:
+        # A valid fixture signature over the true u64 statement, yet the source claims f64.
+        bad = object_reference(wire, node.matrix.model_copy(update=dict(format="f64")))
+        source = CODEC.make(
+            "SourceRecord", dict(CODEC.decode(binding.sources[0]).payload, original=bad)
+        )
+        node = node.model_copy(update=dict(source=source.digest))
+        att = host.key.sign(
+            "Attestation",
+            purpose="source",
+            subject=statement(CODEC, node).digest,
+            actor_id=host.key.pin.actor,
+        )
+        node = node.model_copy(update=dict(attestation=att.raw.decode()))
+        manifest = Plan.read(cut.manifest).model_copy(update=dict(nodes=(node,)))
+        binding = replace(
+            binding, manifest=manifest.digest(), sources=(source.raw,), scales=(node.digest(),)
+        )
+        signed = CODEC.make(
+            "SignedSource", dict(statement=statement(CODEC, node).digest, attestation=att.digest)
+        )
+        proof = text(
+            dict(
+                json.loads(cut.proof),
+                manifest=manifest.digest(),
+                authority=h(evidence(binding)),
+                signed_sources=[signed.digest],
+            )
+        )
+        receipt = text(
+            dict(
+                json.loads(cut.receipt),
+                manifest=manifest.digest(),
+                proof=h(proof),
+                length=len(proof),
+                manifest_length=len(manifest.encode()),
+            )
+        )
+        cut = replace(cut, manifest=manifest.encode(), proof=proof, receipt=receipt)
+        c.objects.update({k: v.encode() for k, v in records(wire.freeze()).items()})
+    for raw in [host.key.public.raw, *binding.sources]:
         c.objects[CODEC.decode(raw).digest] = raw
     admission = put(
         "Admission",
@@ -58,7 +235,7 @@ def live(path: Path) -> tuple[Corpus, Row, tuple[tuple[int, str, bytes], ...]]:
             receipt=put("AdmissionReceipt", cut.receipt),
             manifest=put("Manifest", cut.manifest),
             proof=put("Proof", cut.proof),
-            authority=put("Binding", evidence(host.binding)),
+            authority=put("Binding", evidence(binding)),
             source=node.source,
             key=host.key.public.digest,
             matrix=put("Counts", (root / node.matrix.content).read_bytes()),
@@ -87,7 +264,16 @@ def live(path: Path) -> tuple[Corpus, Row, tuple[tuple[int, str, bytes], ...]]:
         dict(
             features=list("abcde"),
             population="observed",
-            time="unrestricted",
+            time=None,
+            assay="rna",
+            observations="bulk",
+            unit="UMI",
+            layer="X",
+            unit_field="mouse_tag",
+            exposure="arm",
+            numerator="active",
+            denominator="control",
+            target="paired_sharp_null",
             contrast="active_minus_control",
             direction="unspecified",
             namespace="genes",
@@ -105,6 +291,10 @@ def live(path: Path) -> tuple[Corpus, Row, tuple[tuple[int, str, bytes], ...]]:
         )
         for i in range(8)
     ]
+    if full:
+        family = c.cells[0]["family"]
+        definition = c.cells[0]["definition"]
+        schedule = [p.model_dump(mode="json") for p in b.enrollment.pairs.pairs]
     control = json.loads(c.objects[admission["content"]])
     facts = put(
         "Eligibility",
@@ -115,7 +305,7 @@ def live(path: Path) -> tuple[Corpus, Row, tuple[tuple[int, str, bytes], ...]]:
             family=family,
             definition=definition,
             schedule=schedule,
-            mask=2,
+            mask=int.from_bytes(obs.assignment, "little"),
             design=put("Design", s.actual),
             **{k: control[k] for k in ("proof", "receipt", "matrix", "source", "key")},
         ),
@@ -143,12 +333,65 @@ def live(path: Path) -> tuple[Corpus, Row, tuple[tuple[int, str, bytes], ...]]:
         authority="NONE",
         clinical_release_allowed=False,
     )
+    c.subject = text(
+        dict(
+            actor=actor,
+            revision=rev - 1,
+            subject=s.trial.subject(s.worker.scope),
+            method=pins.registration.identity.digest,
+            design=s.trial.design,
+            preflight=s.trial.preflight,
+            premises=h(s.trial.premises),
+            admission_revision=cut.revision,
+            receipt=h(cut.receipt),
+            proof=h(cut.proof),
+            assignment=h(obs.assignment),
+        )
+    )
+    if full:
+        cap["detached"] = detached(9)
+        observed = [
+            dict(
+                feature=r.payload["feature_id"],
+                status="estimated",
+                effect=0,
+                p=1,
+                q=1,
+                holm=1,
+                convergence="exact",
+                reason=None,
+                diagnostic=diagnostic(result, i)["details"],
+            )
+            for i, r in enumerate(result.rows)
+        ]
+        raw = json.loads(s.actual)
+        projection = json.loads(
+            (HERE.parents[3] / "docs/v3/tasks/T13/01/formats.json").read_bytes()
+        )
+        c.actual = dict(
+            request=cap["request"],
+            rows=observed,
+            projection={k: raw[k] for k in projection["design_projection"]},
+            execution=dict(
+                outcome="COMPLETED",
+                method_attempt=result.attempt,
+                admission=admission,
+                proof=control["proof"],
+                realization=cap["actual"],
+                consumed=consumed,
+                archive=cap["archive"],
+                capture=put("Capture", cap),
+                refusal=None,
+            ),
+        )
     return c, cap, journal
 
 
 def test_q33_original_fixture(tmp_path: Path) -> None:
     c, cap, journal = live(tmp_path)
-    snap = Snapshot(CONTEXT, PIN, text(c.policy), tuple(c.objects.items()), journal)
+    snap = Snapshot(
+        CONTEXT, PIN, text(c.policy), tuple(c.objects.items()), journal, subjects=(c.subject,)
+    )
     assert len(cap["detached"]) == 70 and cap["detached"] == detached(8)
     raw = text(cap)
     result = json.loads(validate_capture(raw, snap))
@@ -178,3 +421,89 @@ def test_q33_original_fixture(tmp_path: Path) -> None:
         validate_capture(
             text(dict(cap, consumed=moved)), replace(snap, objects=tuple(c.objects.items()))
         )
+
+
+@pytest.mark.parametrize("flip", [False, True])
+def test_completed_and_contradictory_mask(tmp_path: Path, flip: bool) -> None:
+    c, cap, journal = live(tmp_path, True, flip)
+    c.seal()
+
+    def snapshot() -> Snapshot:
+        return Snapshot(
+            CONTEXT,
+            PIN,
+            text(c.policy),
+            tuple(c.objects.items()),
+            journal,
+            floors=(text(c.floor()),),
+            subjects=(c.subject,),
+        )
+
+    # Both physical fixtures are legitimate captures. Only one matches the hidden opening.
+    seal = c.objects[c.ids["ObservationSeal"]]
+    validate_artifact(seal, snapshot(), "ObservationSeal")
+    c.judge()
+    if flip:
+        with pytest.raises(Refusal, match="INPUT_MISMATCH"):
+            validate_artifact(c.objects[c.ids["Judgment"]], snapshot(), "Judgment")
+    else:
+        c.assess()
+        c.close()
+        held = validate_artifact(c.objects[c.ids["Hold"]], snapshot(), "Hold")
+        assert not held.payload["enabled"]
+
+
+def test_original_object_reference_is_mandatory(tmp_path: Path) -> None:
+    c, cap, journal = live(tmp_path, forged_source=True)
+    snap = Snapshot(
+        CONTEXT, PIN, text(c.policy), tuple(c.objects.items()), journal, subjects=(c.subject,)
+    )
+    with pytest.raises(Refusal, match="COUNT_ANCESTRY"):
+        validate_capture(text(cap), snap)
+
+
+def test_capture_against_independent_subject_and_endpoint(tmp_path: Path) -> None:
+    c, cap, journal = live(tmp_path)
+    start = journal[0]
+    # A closed refusal double with the original subject, no fabricated output.
+    refusal = text(dict(json.loads(start[2]), state="refused", reason="INVALID_RESULT"))
+    failed = dict(cap, journal=dict(cap["journal"], terminal=c.put("Delta", refusal)), archive=None)
+    log = (start, (start[0] + 1, start[1], refusal))
+
+    def snapshot() -> Snapshot:
+        return Snapshot(
+            CONTEXT, PIN, text(c.policy), tuple(c.objects.items()), log, subjects=(c.subject,)
+        )
+
+    assert validate_capture(text(failed), snapshot()) == b"[]"
+    with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+        validate_capture(text(failed), replace(snapshot(), subjects=()))
+    for k, v in (
+        ("design", "a" * 64),
+        ("admission_revision", 2),
+        ("assignment", h(b"\x03")),
+        ("method", "b" * 64),
+        ("preflight", "e" * 64),
+        ("subject", "f" * 64),
+    ):
+        binding = text(dict(json.loads(c.subject), **{k: v}))
+        with pytest.raises(Refusal, match="UNKNOWN_HISTORY"):
+            validate_capture(text(failed), replace(snapshot(), subjects=(binding,)))
+    original = json.loads(c.objects[cap["consumed"]["content"]])
+    prior = json.loads(c.objects[original["admission"]["content"]])
+    changed = c.put("Admission", dict(prior, revision=prior["revision"] + 1))
+    consumed = c.put("Consumption", dict(original, admission=changed))
+    with pytest.raises(Refusal):
+        validate_capture(text(dict(failed, consumed=consumed)), snapshot())
+    enrollment = json.loads(c.objects[cap["enrollment"]["content"]])
+    enrollment["profile"]["implementation"] = "f" * 64
+    altered = c.put("Enrollment", enrollment)
+    with pytest.raises(Refusal, match="INPUT_MISMATCH"):
+        validate_capture(text(dict(failed, enrollment=altered)), snapshot())
+    facts = json.loads(c.objects[cap["facts"]["content"]])
+    family = json.loads(c.objects[facts["family"]["content"]])
+    for key, value in (("unit", "reads"), ("layer", "Y"), ("exposure", "drug")):
+        wrong = c.put("Family", dict(family, **{key: value}))
+        facts_file = c.put("Eligibility", dict(facts, family=wrong))
+        with pytest.raises(Refusal, match="SCOPE_CHANGED"):
+            validate_capture(text(dict(failed, facts=facts_file)), snapshot())

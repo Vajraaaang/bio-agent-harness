@@ -159,7 +159,9 @@ function consume(scenario, cut, entry) {
         assert.equal(hash('devharness.qualification.realization/1\0',
           Buffer.from(truth.realization_nonce,'hex'),jcs(opportunity.blind_input)),
           opportunity.realization_commitment)
-        return {observations_root:seal.observations_root,opening:check.truth.content,check}
+        const logical=hash(jcs([inv.plan,opportunity.cell,opportunity.index,opportunity.id]))
+        return {observations_root:seal.observations_root,opening:check.truth.content,
+          check:{...check,execution:logical}}
       })
       assert.equal(root('adjudication',judgments),j.adjudication_root)
     }

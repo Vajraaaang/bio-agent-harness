@@ -98,7 +98,7 @@ def test_q30_no_early_opening() -> None:
     assert validate_judgment(seal, snap, reader).digest == data["ids"]["Judgment"]
     assert called == [1]
     key = next(k for k in data["openings"] if data["roles"].get(k) == "Truth")
-    objects[key] = objects[key].replace(b'"mask":0', b'"mask":1')
+    objects[key] = canonical(dict(json.loads(objects[key]), mask=512))
     with pytest.raises(Refusal, match="INPUT_MISMATCH"):
         validate_judgment(seal, snap, reader)
     assert called == [1, 1] and seal == before[data["ids"]["ObservationSeal"]]

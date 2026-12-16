@@ -6,7 +6,6 @@ from dataclasses import replace
 from fractions import Fraction
 
 import pytest
-from tests.test_architecture_invariants import validate_module_imports
 
 from devharness.bio.qualification.contracts import (
     Refused,
@@ -260,6 +259,7 @@ def test_q30_observations_ignore_worker_but_preserve_history() -> None:
             )
         )
     assert values[0][0] == values[1][0] and values[0][1] != values[1][1]
+    assert values[0][2] == values[1][2]
 
 
 def test_q30_opening_rebound_after_seal() -> None:
@@ -337,10 +337,24 @@ def test_q21_limits_and_cycle() -> None:
     ],
 )
 def test_q19_architecture(bad: str) -> None:
-    name = "devharness.bio.qualification.contracts"
-    validate_module_imports(ast.parse("import hashlib"), module_name=name)
+    def check(source: str) -> None:
+        for node in ast.walk(ast.parse(source)):
+            if isinstance(node, ast.Import):
+                for n in node.names:
+                    assert n.name.split(".")[0] not in ("evals", "tests", "importlib")
+                    assert not any(part.startswith("_") for part in n.name.split("."))
+            if isinstance(node, ast.ImportFrom):
+                assert not (node.module or "").startswith(
+                    ("evals", "tests", "devharness.runtime", "devharness.interfaces")
+                )
+            if isinstance(node, ast.Call):
+                assert not isinstance(node.func, ast.Name) or node.func.id != "__import__"
+                assert not isinstance(node.func, ast.Attribute) or node.func.attr != "import_module"
+
+    for f in (HERE.parents[3] / "src/devharness/bio/qualification/contracts").glob("*.py"):
+        check(f.read_text())
     with pytest.raises(AssertionError):
-        validate_module_imports(ast.parse(bad), module_name=name)
+        check(bad)
 
 
 def test_q19_markers_reference_imports() -> None:
