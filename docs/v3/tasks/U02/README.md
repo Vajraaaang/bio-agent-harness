@@ -78,3 +78,24 @@ Run the [workflow gates](../../WORKFLOW.md) and the dedicated T06 and
 legacy measurement tests. These tests establish synthetic engineering
 behavior only. Scientific qualification remains on hold, I04/I05 remain
 open, T18 stays mock-only and clinical release stays disabled.
+
+## Legacy compatibility after review
+
+Require an explicit feature column followed by uniquely named samples.
+Reject a stored pandas index, including a named gene index, because legacy
+readers can otherwise disagree on sample zero. A metadata-only range index
+may accompany the explicit column. Compare the projected sample keys on
+every block. Require direct HDF5 hard links through each selected path.
+Reject shared selected storage even with compatible integer values.
+
+Both spellings of normalization use the same rules. A false Boolean
+`is_normalized` flag does not clear any other declaration. The legacy
+reader accepts compatible scalar `uns/representation` values and checks
+length-scaled expected counts against their declared class when requested.
+Effective lengths and existing empirical checks remain mandatory. T06
+retains its stricter reserved-child rule.
+
+Changes to the legacy measurement and storage modules invalidate the
+previous V2 calibration snapshot. Preserve the signed manifest and hold
+affected transitions. No recalibration or operator acknowledgement is
+part of this correction.

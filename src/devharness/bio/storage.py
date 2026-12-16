@@ -11,11 +11,14 @@ from typing import Any, Literal
 import h5py
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import zarr
 from scipy import sparse
 
+from devharness.bio.measurement_v3.logical import parquet_schemas
 from devharness.custody.canonical import sha256_file
+from devharness.custody.v3.codec import parse
 
 ExpressionFormat = Literal["h5ad", "zarr", "parquet", "csv", "tsv", "mtx"]
 _MAX_AXIS_BYTES = 64 * 1024 * 1024
@@ -104,24 +107,41 @@ def _read_h5_dataframe(frame: h5py.Group, size: int) -> pd.DataFrame:
     return pd.DataFrame(cols, index=pd.Index(index_vals, name=idx_name))
 
 
+def _require_hard_link(group: Any, key: str) -> None:
+    if not isinstance(group.get(key, getlink=True), h5py.HardLink):
+        raise ValueError("H5AD selected storage requires a direct hard link")
+
+
 def list_h5ad_layers(path: Path) -> list[str]:
     """Return available layer names inside an H5AD file."""
     with h5py.File(path, "r") as handle:
-        if "layers" not in handle or not isinstance(handle["layers"], h5py.Group):
+        if "layers" not in handle:
+            return []
+        _require_hard_link(handle, "layers")
+        if not isinstance(handle["layers"], h5py.Group):
             return []
         return sorted(str(k) for k in handle["layers"].keys())
 
 
 def _open_h5_matrix_node(handle: h5py.File, layer: str | None) -> h5py.Dataset | h5py.Group:
     if layer is None or layer == "X":
+        _require_hard_link(handle, "X")
         node = handle["X"]
     else:
+        if not layer or "/" in layer or "\x00" in layer or layer in (".", ".."):
+            raise ValueError("Invalid H5AD layer")
+        if "layers" in handle:
+            _require_hard_link(handle, "layers")
         layers = handle.get("layers")
         if not isinstance(layers, h5py.Group) or layer not in layers:
             raise KeyError(f"H5AD layer '{layer}' not found")
+        _require_hard_link(layers, layer)
         node = layers[layer]
     if not isinstance(node, (h5py.Dataset, h5py.Group)):
         raise ValueError("H5AD matrix node must be a Dataset or sparse Group")
+    if isinstance(node, h5py.Group):
+        for part in ("data", "indices", "indptr"):
+            _require_hard_link(node, part)
     return node
 
 
@@ -244,6 +264,42 @@ def _zarr_matrix_attrs(grp: zarr.Group, layer: str | None) -> dict[str, Any]:
     return attrs
 
 
+def _parquet_columns(pf: Any) -> list[str]:
+    """Only an explicit first feature column is shared by the legacy readers."""
+    names: list[str] = pf.schema_arrow.names
+    error = "Parquet expression requires an explicit feature column and unique sample keys"
+    if len(names) < 2 or len(set(names)) != len(names) or not all(n.strip() for n in names):
+        raise ValueError(error)
+    first = pf.schema_arrow.field(0).type
+    if not (pa.types.is_string(first) or pa.types.is_large_string(first)) and names[0] not in {
+        "gene_id",
+        "feature_id",
+        "gene",
+        "feature",
+    }:
+        raise ValueError(error)
+    # pandas may materialize a physical index last, then silently drop it
+    # when converting a selected batch. Never treat sample zero as a feature.
+    for metadata in (pf.metadata.metadata, *(schema.metadata for schema in parquet_schemas(pf))):
+        if not metadata or b"pandas" not in metadata:
+            continue
+        frame = parse(metadata[b"pandas"])
+        indexes = frame.get("index_columns") if isinstance(frame, dict) else None
+        if not isinstance(indexes, list) or any(
+            not isinstance(index, dict) or index.get("kind") != "range" for index in indexes
+        ):
+            raise ValueError(error)
+        columns = frame.get("columns")
+        if (
+            not isinstance(columns, list)
+            or len(columns) != len(names)
+            or [col.get("field_name") for col in columns if isinstance(col, dict)] != names
+            or [col.get("name") for col in columns if isinstance(col, dict)] != names
+        ):
+            raise ValueError(error)
+    return names
+
+
 class ChunkedExpressionStore:
     """Bounded streaming reader for H5AD, Zarr v3/v2, Parquet, CSV/TSV, and 10x MTX."""
 
@@ -320,11 +376,7 @@ class ChunkedExpressionStore:
             self._samples_are_columns = True
             if self.format == "parquet":
                 pf = pq.ParquetFile(self.path)
-                cols = list(pf.schema_arrow.names)
-                if len(cols) < 2:
-                    raise ValueError(
-                        "Expression matrix table requires feature column and >=1 sample"
-                    )
+                cols = _parquet_columns(pf)
                 feature_col = str(cols[0])
                 col0_tbl = pf.read(columns=[feature_col])
                 self.var_names = [str(v) for v in col0_tbl.column(0).to_pylist()]
@@ -365,10 +417,15 @@ class ChunkedExpressionStore:
         # Stream tabular gene-by-sample in bounded column slices (block_rows samples per chunk).
         if self.format == "parquet":
             pf = pq.ParquetFile(self.path)
-            sample_cols = [c for c in pf.schema_arrow.names[1:]]
+            sample_cols = _parquet_columns(pf)[1:]
+            if sample_cols != self.obs_names:
+                raise ValueError("Parquet sample keys changed")
             for start in range(0, len(sample_cols), block_rows):
                 chunk_cols = sample_cols[start : start + block_rows]
-                vals = pf.read(columns=chunk_cols).to_pandas().to_numpy(dtype=np.float64).T
+                frame = pf.read(columns=chunk_cols).to_pandas()
+                if list(frame.columns) != chunk_cols:
+                    raise ValueError("Parquet sample projection mismatch")
+                vals = frame.to_numpy(dtype=np.float64).T
                 yield sparse.csr_matrix(vals)
             return
         sep = "\t" if self.format == "tsv" else ","

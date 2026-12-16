@@ -14,7 +14,7 @@ from devharness.bio.measurement import inspect_expression_artifact
 
 @pytest.mark.parametrize("kind", ["h5ad", "zarr", "parquet"])
 @pytest.mark.parametrize(
-    "marker", ["notes", "scale", "ComBat", "batch-corrected", "measurement_scale"]
+    "marker", ["notes", "scale", "ComBat", "batch-corrected", "measurement_scale", "is_normalised"]
 )
 def test_selected_declaration(tmp_path: Path, kind: str, marker: str) -> None:
     path = tmp_path / f"counts.{kind}"
@@ -55,3 +55,75 @@ def test_auto_discovery_and_alias(tmp_path: Path, alias: bool) -> None:
     assert result.selected_layer == "counts" and result.count_1_verified is not alias
     if alias:
         assert result.reasons == ("ambiguous_hdf_layer",)
+
+
+@pytest.mark.parametrize("indexed", [True, False])
+@pytest.mark.parametrize("tainted", [True, False])
+def test_parquet_sample_zero(tmp_path: Path, indexed: bool, tainted: bool) -> None:
+    import pandas as pd
+
+    from devharness.bio.storage import ChunkedExpressionStore
+
+    sample_names = [f"s{i}" for i in range(8)]
+    frame = pd.DataFrame(
+        np.arange(48).reshape(6, 8),
+        columns=sample_names,
+        index=pd.Index([f"g{i}" for i in range(6)], name="gene_id"),
+    )
+    table = pa.Table.from_pandas(frame if indexed else frame.reset_index(), preserve_index=indexed)
+    i = table.schema.get_field_index("s0")
+    if tainted:
+        table = table.set_column(
+            i, table.field(i).with_metadata({"scale": "normalized"}), table.column(i)
+        )
+    path = tmp_path / "counts.parquet"
+    pq.write_table(table, path)
+    if indexed:
+        with pytest.raises(ValueError, match="explicit feature"):
+            inspect_expression_artifact(path)
+        return
+    store = ChunkedExpressionStore(path)
+    assert store.obs_names == sample_names
+    np.testing.assert_array_equal(
+        np.vstack([b.toarray() for b in store.iter_csr_blocks()]), frame.to_numpy().T
+    )
+    assert inspect_expression_artifact(path).count_1_verified is not tainted
+
+
+def test_soft_link(tmp_path: Path) -> None:
+    path = tmp_path / "soft.h5ad"
+    ad.AnnData(np.array([[0, 6], [8, 0]])).write_h5ad(path)
+    with h5py.File(path, "r+") as f:
+        f.create_group("uns/log1p")
+        f["layers/counts"] = h5py.SoftLink("/X")
+    with pytest.raises(ValueError, match="link"):
+        inspect_expression_artifact(path, layer="counts")
+
+
+@pytest.mark.parametrize("kind", ["h5ad", "zarr"])
+@pytest.mark.parametrize("scale", ["raw_integer_counts", "length_scaled_expected_counts"])
+def test_compatible_legacy(tmp_path: Path, kind: str, scale: str) -> None:
+    path = tmp_path / f"data.{kind}"
+    data = ad.AnnData(np.array([[1, 6], [8, 2]]))
+    data.uns["representation"] = scale
+    if kind == "h5ad":
+        data.write_h5ad(path)
+    else:
+        data.write_zarr(path)
+    lengths = tmp_path / "lengths.csv"
+    lengths.write_text("a,b\n10,20\n30,40\n")
+    if scale == "raw_integer_counts":
+        assert inspect_expression_artifact(path).count_1_verified
+    else:
+        assert not inspect_expression_artifact(path).count_1_verified
+        result = inspect_expression_artifact(
+            path, declared_class="length_scaled_expected_counts", effective_lengths_path=lengths
+        )
+        assert result.count_1_verified and result.requires_effective_lengths
+
+
+def test_parquet_no_feature_key(tmp_path: Path) -> None:
+    path = tmp_path / "samples.parquet"
+    pq.write_table(pa.table({"s0": [1, 2], "s1": [3, 4]}), path)
+    with pytest.raises(ValueError, match="explicit feature"):
+        inspect_expression_artifact(path)

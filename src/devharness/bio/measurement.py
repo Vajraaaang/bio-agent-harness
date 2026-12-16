@@ -16,11 +16,14 @@ from scipy.stats import chi2
 
 from devharness.bio.measurement_v3.blocks import shared
 from devharness.bio.measurement_v3.logical import (
+    RAW,
+    SCALES,
     TRANSFORMS,
     UNS_MARKERS,
     label,
     parquet_schemas,
     scale_conflict,
+    text,
 )
 from devharness.bio.storage import ChunkedExpressionStore, list_h5ad_layers
 from devharness.custody.trust import TrustedSigner, verify_detached
@@ -662,7 +665,30 @@ class ExpressionInspection:
     reasons: tuple[str, ...]
 
 
-def _matrix_conflict(root: Any, layer: str, *, hdf: bool) -> str | None:
+def _uns_conflict(uns: Any, compatible: set[str]) -> bool:
+    """Legacy AnnData may store the representation as a scalar in uns."""
+    for key in uns.keys():
+        name = label(key)
+        if name not in UNS_MARKERS:
+            continue
+        if name not in SCALES:
+            return True
+        if isinstance(uns, h5py.Group) and not isinstance(
+            uns.get(key, getlink=True), h5py.HardLink
+        ):
+            return True
+        item = uns[key]
+        if not isinstance(item, (h5py.Dataset, zarr.Array)) or item.ndim != 0:
+            return True
+        value = item[()]
+        if isinstance(value, np.ndarray) and value.ndim == 0:
+            value = value.item()
+        if text(value) not in compatible or scale_conflict(item.attrs, compatible):
+            return True
+    return False
+
+
+def _matrix_conflict(root: Any, layer: str, compatible: set[str], *, hdf: bool) -> str | None:
     """Inspect every selected scope independently, including sparse components."""
     container = root if layer == "X" else root["layers"]
     matrix = container[layer]
@@ -671,74 +697,78 @@ def _matrix_conflict(root: Any, layer: str, *, hdf: bool) -> str | None:
         scopes.append(container)
     elif "uns" in root:
         uns = root["uns"]
-        if any(label(key) in UNS_MARKERS for key in uns.keys()):
+        if _uns_conflict(uns, compatible):
             return _DECLARED_TRANSFORM
         scopes.append(uns)
     if isinstance(matrix, (h5py.Group, zarr.Group)):
         scopes.extend(matrix[key] for key in ("data", "indices", "indptr"))
     if hdf and any(shared(item) for item in scopes):
         return "ambiguous_hdf_layer"
-    if any(scale_conflict(item.attrs) for item in scopes):
+    if any(scale_conflict(item.attrs, compatible) for item in scopes):
         return _DECLARED_TRANSFORM
     return None
 
 
-def _table_conflict(attrs: Any, columns: list[str]) -> bool:
+def _table_conflict(attrs: Any, columns: list[str], compatible: set[str]) -> bool:
     """Legacy tables have feature identifiers in column zero."""
-    if scale_conflict(attrs):
+    if scale_conflict(attrs, compatible):
         return True
     for key in attrs or ():
         if label(key) != "pandas":
             continue
         frame = parse(attrs[key])
         require(isinstance(frame, dict) and isinstance(frame.get("columns"), list))
-        if scale_conflict(frame.get("attributes")):
+        if scale_conflict(frame.get("attributes"), compatible):
             return True
         for column in frame["columns"]:
             require(isinstance(column, dict))
             if column.get("field_name") in columns and (
-                scale_conflict(column) or scale_conflict(column.get("metadata"))
+                scale_conflict(column, compatible)
+                or scale_conflict(column.get("metadata"), compatible)
             ):
                 return True
     return False
 
 
-def _parquet_conflict(path: Path) -> bool:
+def _parquet_conflict(path: Path, compatible: set[str]) -> bool:
     with pq.ParquetFile(
         path, thrift_string_size_limit=2**20, thrift_container_size_limit=65536
     ) as pf:
         names = pf.schema_arrow.names[1:]
         require(pf.metadata.num_columns == len(names) + 1)
-        if _table_conflict(pf.metadata.metadata, names):
+        if _table_conflict(pf.metadata.metadata, names, compatible):
             return True
         for schema in parquet_schemas(pf):
-            if _table_conflict(schema.metadata, names):
+            if _table_conflict(schema.metadata, names, compatible):
                 return True
             for index in range(1, len(schema)):
-                if _table_conflict(schema.field(index).metadata, names):
+                if _table_conflict(schema.field(index).metadata, names, compatible):
                     return True
         for i in range(pf.num_row_groups):
             group = pf.metadata.row_group(i)
             for j in range(1, group.num_columns):
-                if _table_conflict(group.column(j).metadata, names):
+                if _table_conflict(group.column(j).metadata, names, compatible):
                     return True
     return False
 
 
-def _declared_conflict(store: ChunkedExpressionStore) -> str | None:
+def _declared_conflict(
+    store: ChunkedExpressionStore, declared: MeasurementClass | None = None
+) -> str | None:
+    compatible: set[str] = {declared} if declared == "length_scaled_expected_counts" else RAW
     layer = store.layer or "X"
     if store.format in ("h5ad", "zarr"):
         require(layer not in (".", "..") and "/" not in layer and "\x00" not in layer)
     if store.format == "h5ad":
         with h5py.File(store.path, "r") as root:
-            return _matrix_conflict(root, layer, hdf=True)
+            return _matrix_conflict(root, layer, compatible, hdf=True)
     if store.format == "zarr":
         # The default consolidated view can mask a direct declaration and vice versa.
         for mode in (None, False):
             group = zarr.open_group(str(store.path), mode="r", use_consolidated=mode)
-            if reason := _matrix_conflict(group, layer, hdf=False):
+            if reason := _matrix_conflict(group, layer, compatible, hdf=False):
                 return reason
-    if store.format == "parquet" and _parquet_conflict(store.path):
+    if store.format == "parquet" and _parquet_conflict(store.path, compatible):
         return _DECLARED_TRANSFORM
     return None
 
@@ -864,7 +894,7 @@ def inspect_expression_artifact(
     all_nonneg, all_int, suspected, const_sum_depths = _scan_expression_store(store)
 
     reasons: list[str] = []
-    conflict = _declared_conflict(store)
+    conflict = _declared_conflict(store, declared_class)
     if not all_nonneg:
         reasons.append("negative_or_nonfinite_values")
     if not all_int:

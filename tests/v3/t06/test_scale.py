@@ -257,7 +257,9 @@ def test_interrupted_current_check(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("fmt", ["h5ad", "zarr2-zip", "consolidated", "parquet"])
-@pytest.mark.parametrize("marker", ["notes", "RLE", "ComBat", "log1p_cpm", "measurement_class"])
+@pytest.mark.parametrize(
+    "marker", ["notes", "RLE", "ComBat", "log1p_cpm", "measurement_class", "is_normalised"]
+)
 def test_selected_values(tmp_path: Path, fmt: str, marker: str) -> None:
     attrs = {marker: "normalized"}
     if fmt == "h5ad":
@@ -302,3 +304,14 @@ def test_current_signed_closure(tmp_path: Path) -> None:
     current_proof = h.api.admit(plan.encode(), END)
     assert len(current_proof.signed_sources) == 2 and current_proof.refusal is None
     assert h.api.historical(1)[1].encode() == incomplete.encode()
+
+
+@pytest.mark.parametrize("flag", ["is_normalised", "is_normalized"])
+@pytest.mark.parametrize("value", [True, False])
+def test_normalization_flags(tmp_path: Path, flag: str, value: bool) -> None:
+    stream = BytesIO()
+    with h5py.File(stream, "w") as f:
+        f["X"] = [[0, 3], [4, 0]]
+        f["X"].attrs[flag] = value
+        f["X"].attrs["representation"] = "raw_integer_counts"
+    check(Host(tmp_path), stream.getvalue(), "h5ad", "X", value)

@@ -18,7 +18,6 @@ SCALES = {
     "measurementclass",
     "datascale",
     "normalizationmethod",
-    "normalisationmethod",
     "transformationmethod",
     "scale",
     "declaredscale",
@@ -81,7 +80,9 @@ def text(value: object) -> str:
 
 
 def label(key: object) -> str:
-    return text(key).replace("-", "").replace("_", "").replace(" ", "")
+    return (
+        text(key).replace("-", "").replace("_", "").replace(" ", "").replace("normalis", "normaliz")
+    )
 
 
 # Reserved names are matched in declaration scopes only. Never substring-search
@@ -122,8 +123,6 @@ TRANSFORMS = frozenset(
         "zscore",
         "scaled",
         "normalization",
-        "normalised",
-        "normalisation",
         "transformed",
         "inferred",
         "normalized_counts",
@@ -150,6 +149,10 @@ def scale_conflict(attrs: Any, compatible: set[str] = RAW) -> bool:
     """Every attached scale must agree, even when another key explicitly says raw."""
     for key in attrs or ():
         name = label(key)
+        if name in {"isnormalized", "isimputed", "istransformed", "isrounded"}:
+            value = attrs[key]
+            if (isinstance(value, (bool, np.bool_)) and not value) or text(value) == "false":
+                continue
         if name in TRANSFORMS or (name in SCALES and text(attrs[key]) not in compatible):
             return True
     return False
