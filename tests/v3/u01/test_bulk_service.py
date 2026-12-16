@@ -393,3 +393,34 @@ def test_parquet_projection(service: WorkspaceKernelService) -> None:
     y.to_parquet(path, index=True)
     with pytest.raises(ValueError, match="KEY_MISMATCH"):
         run()
+
+
+def test_parquet_metadata_levels(service: WorkspaceKernelService) -> None:
+    y, meta, _ = inputs()
+    reference = execute(service, y, meta)
+
+    def run(frame: pd.DataFrame) -> dict[str, Any]:
+        frame.to_parquet(service.workspace / "design.parquet", index=True)
+        return service.handle_bulk_de(
+            expression="y.csv",
+            metadata="design.parquet",
+            formula="~ arm",
+            target_term="arm",
+            unit_column="mouse",
+        )
+
+    for col, labels, reason in (
+        ("donor_id", ["d1", "d2", "d3", "d4"] * 2, "UNIT_UNVERIFIED"),
+        ("batch", meta.arm.tolist(), "DESIGN_MISMATCH"),
+    ):
+        sheet = meta.assign(**{col: labels})
+        for frame in (sheet, sheet.set_index(col), sheet.set_index(["sample_id", col])):
+            with pytest.raises(ValueError, match=reason):
+                run(frame)
+    for key in ("sample_id", "mouse", ["sample_id", "mouse"]):
+        valid = run(meta.iloc[::-1].set_index(key))
+        pd.testing.assert_frame_equal(rows(service, reference), rows(service, valid))
+    conflict = meta.copy()
+    conflict.index = pd.Index(["m1", "m2"] * 4, name="mouse")
+    with pytest.raises(ValueError, match="KEY_MISMATCH"):
+        run(conflict)

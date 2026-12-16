@@ -300,14 +300,18 @@ def _bulk_frame(path: Path, *, metadata: bool = False) -> pd.DataFrame:
             raise ValueError("KEY_MISMATCH: inconsistent bulk header")
     else:
         frame = read_tabular_file(path)
+    if metadata:
+        # Keep named index levels as evidence before canonical sample reindexing.
+        levels = [name for name in frame.index.names if name is not None]
+        if levels:
+            _bulk_keys(str(name).casefold() for name in [*levels, *frame.columns])
+            frame = frame.reset_index(level=levels)
     _bulk_keys(frame.columns)
     return frame
 
 
 def _bulk_metadata_keys(frame: pd.DataFrame) -> list[str]:
     keys = [_bulk_keys(frame[col]) for col in ("sample_id", "sample") if col in frame]
-    if frame.index.name in ("sample_id", "sample"):
-        keys.append(_bulk_keys(frame.index))
     if not keys or any(axis != keys[0] for axis in keys):
         raise ValueError("KEY_MISMATCH: require unambiguous sample_id metadata")
     return keys[0]
