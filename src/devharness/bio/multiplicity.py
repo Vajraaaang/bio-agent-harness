@@ -91,8 +91,80 @@ def adjust_stage_r_ofdr(
     return parent_q, child_q
 
 
-def validate_dataframe_integrity(df: pd.DataFrame) -> dict[str, Any]:
-    """Ensure finite estimates and valid 0 <= p <= q <= 1; filtered/failed rows allow NULL."""
+FlatProcedure = Literal["BH", "BY", "holm"]
+
+
+def _verify_family(
+    df: pd.DataFrame,
+    expected_features: Sequence[str],
+    method: FlatProcedure,
+    prefiltered: frozenset[str],
+) -> dict[str, int]:
+    """Verify one ordered DE contrast, with eligibility supplied independently of results."""
+    required = {"feature_id", "status", "effect", "p_value", "q_value"}
+    if not df.columns.is_unique or not required.issubset(df.columns):
+        raise ValueError("Missing or ambiguous DE columns")
+    keys = tuple(expected_features)
+    if (
+        not keys
+        or any(not isinstance(k, str) or not k.strip() for k in keys)
+        or len(set(keys)) != len(keys)
+        or not prefiltered.issubset(keys)
+        or tuple(df["feature_id"]) != keys
+    ):
+        raise ValueError("DE family census mismatch")
+    if method not in ("BH", "BY", "holm"):
+        raise ValueError("Unsupported flat adjustment")
+    if not df["status"].isin(("estimated", "failed", "filtered")).all():
+        raise ValueError("Unknown DE status")
+    if not (df["feature_id"].isin(prefiltered) == df["status"].eq("filtered")).all():
+        raise ValueError("DE prefilter mismatch")
+    estimates = df["status"].eq("estimated")
+    numeric = [
+        "effect",
+        "p_value",
+        "q_value",
+        *sorted(_OPTIONAL_WALD_COLUMNS.intersection(df.columns)),
+    ]
+    if df.loc[~estimates, numeric].notna().any().any():
+        raise ValueError("Unavailable DE rows must have null statistics")
+    for col in numeric:
+        for value in df.loc[estimates, col].dropna():
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+            ):
+                raise ValueError("Invalid DE number")
+    if df.loc[estimates, ["effect", "p_value", "q_value"]].isna().any().any():
+        raise ValueError("Missing DE estimate")
+    tested = df.loc[~df["status"].eq("filtered")]
+    ps = [float(v) if pd.notna(v) else None for v in tested["p_value"]]
+    adjusted = adjust_probabilities(ps, method=method)
+    for actual, expected in zip(tested["q_value"], adjusted, strict=True):
+        if expected is not None and actual != expected:
+            raise ValueError("DE adjusted probability mismatch")
+    return {
+        "estimated": int(estimates.sum()),
+        "failed": int((df["status"] == "failed").sum()),
+        "filtered": len(prefiltered),
+        "family_size": len(tested),
+    }
+
+
+def validate_dataframe_integrity(
+    df: pd.DataFrame,
+    *,
+    expected_features: Sequence[str] | None = None,
+    method: FlatProcedure | None = None,
+    prefiltered: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Check generic bounds. Verify DE arithmetic only with a frozen family and procedure."""
+    census: dict[str, int] = {}
+    if expected_features is not None or method is not None or prefiltered:
+        if expected_features is None or method is None:
+            raise ValueError("Both DE family and adjustment method are required")
+        census = _verify_family(df, expected_features, method, prefiltered)
     lower_cols = {str(c).casefold(): str(c) for c in df.columns}
     p_col = next((lower_cols[k] for k in _P_COLUMNS if k in lower_cols), None)
     q_col = next((lower_cols[k] for k in _Q_COLUMNS if k in lower_cols), None)
@@ -135,7 +207,13 @@ def validate_dataframe_integrity(df: pd.DataFrame) -> dict[str, Any]:
             p_vals = pd.to_numeric(est_df[p_col], errors="raise")
             if (q_vals < p_vals * (1.0 - 1e-12)).any():
                 raise ValueError(f"Multiplicity invariant violated: {q_col} < {p_col}")
-    return {"rows": int(len(df)), "p_column": p_col, "q_column": q_col, "finite_verified": True}
+    return {
+        **census,
+        "rows": int(len(df)),
+        "p_column": p_col,
+        "q_column": q_col,
+        "finite_verified": True,
+    }
 
 
 def validate_result_table(path: Path) -> dict[str, Any]:

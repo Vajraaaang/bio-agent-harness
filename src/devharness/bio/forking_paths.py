@@ -18,9 +18,12 @@ CohortMatchReason = Literal[
     "biological_unit_hashes_overlap",
     "shared_root_intake_lineage",
     "shared_root_intake_sha256",
+    "unverified_peer_independence",
 ]
 ExemptionKind = Literal["countsplit_disjoint_fold", "prefrozen_outcome_blind_e4"]
-PeekingOrigin = Literal["exploratory", "unfrozen_benchmark", "retired_branch"]
+PeekingOrigin = Literal[
+    "exploratory", "unfrozen_benchmark", "retired_branch", "active_confirmatory_peer"
+]
 
 HOLD_UNSPLIT_COHORT_PEEKING = "forking_paths_unsplit_cohort_peeked_L1_cap"
 HOLD_RETIRED_BRANCH_PEEKING = "forking_paths_retired_branch_peeked_L1_cap"
@@ -99,6 +102,8 @@ class PlanSummary(FrozenContract):
     kernel_id: str
     calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"]
     frozen_event_seq: int | None = None
+    # Missing proof of original input identity cannot establish joint commitment.
+    inputs_precommitted: bool = False
 
 
 class EpistemicTransitionSummary(FrozenContract):
@@ -343,6 +348,16 @@ class _AuditIndex:
         self.plans_by_id: dict[str, PlanSummary] = {p.plan_id: p for p in data.plans}
         self.runs_by_id: dict[str, RunAuditRecord] = {r.run_id: r for r in data.runs}
         self.artifacts_by_id: dict[str, ArtifactNode] = {a.artifact_id: a for a in data.artifacts}
+        freezes = [p.frozen_event_seq for p in data.plans if p.frozen_event_seq is not None]
+        if (
+            len(self.plans_by_id) != len(data.plans)
+            or len(self.branches_by_id) != len(data.branches)
+            or len(self.runs_by_id) != len(data.runs)
+            or len(self.artifacts_by_id) != len(data.artifacts)
+            or len(set(freezes)) != len(freezes)
+            or any(not p.plan_id.strip() for p in data.plans)
+        ):
+            raise ValueError("Ambiguous audit identities or freeze chronology")
         self.artifacts_by_sha: dict[str, set[str]] = {}
         for art in data.artifacts:
             self.artifacts_by_sha.setdefault(art.sha256, set()).add(art.artifact_id)
@@ -887,6 +902,8 @@ def _peeking_origins(
         origins.append("exploratory")
     elif run.purpose == "benchmark":
         origins.append("unfrozen_benchmark")
+    elif branch_status == "active":
+        origins.append("active_confirmatory_peer")
     if branch_status == "retired":
         origins.append("retired_branch")
     return tuple(origins)
@@ -935,8 +952,41 @@ def _build_selection_bias_disclosure(
     return (
         f"Confirmatory run {target_run.run_id} on branch {target_run.branch_id} is capped at L1: "
         f"{len(unexempted)} prior unexempted outcome-revealing runs ({run_ids}) across "
-        f"branches ({branch_ids}) observed overlapping biological units or cohort lineage "
+        f"branches ({branch_ids}) had overlapping or unresolved biological units or lineage "
         "before confirmatory execution."
+    )
+
+
+def _jointly_frozen(index: _AuditIndex, peer: RunAuditRecord, target: RunAuditRecord) -> bool:
+    """Require both matching commitments in the ledger prefix before the peer outcome."""
+    if peer.event_seq is None or target.event_seq is None or peer.event_seq >= target.event_seq:
+        return False
+    for run in (peer, target):
+        plan = index.plans_by_id.get(run.plan_id)
+        branch = index.branches_by_id.get(run.branch_id)
+        if (
+            branch is None
+            or branch.status != "active"
+            or plan is None
+            or plan.frozen_event_seq is None
+            or not plan.inputs_precommitted
+            or (branch.created_seq is not None and branch.created_seq >= plan.frozen_event_seq)
+            or not 0 < plan.frozen_event_seq < peer.event_seq
+            or plan.branch_id != run.branch_id
+            or plan.aim_id != run.aim_id
+            or plan.kernel_id != run.kernel_id
+            or plan.purpose != "confirmatory"
+            or plan.execution_lane != "tier1_curated"
+            or run.execution_lane != plan.execution_lane
+        ):
+            return False
+    return True
+
+
+def _potential_prior(run: RunAuditRecord, target: RunAuditRecord) -> bool:
+    # Creation time cannot establish a reveal order for concurrent runs.
+    return run.run_id != target.run_id and (
+        run.event_seq is None or target.event_seq is None or run.event_seq <= target.event_seq
     )
 
 
@@ -952,7 +1002,7 @@ def _audit_confirmatory_run(
     )
 
     prior_runs = sorted(
-        (r for r in index.data.runs if _is_strictly_prior(r, target_run)),
+        (r for r in index.data.runs if _potential_prior(r, target_run)),
         key=_run_sort_key,
     )
     outcome_blind_prior_count = 0
@@ -963,6 +1013,12 @@ def _audit_confirmatory_run(
     for cand in prior_runs:
         cand_prof = index.profile_for_run(cand)
         reasons = _cohort_match_reasons(cand_prof, target_prof)
+        if (
+            not reasons
+            and cand.purpose == "confirmatory"
+            and (not cand_prof.unit_hashes or not target_prof.unit_hashes)
+        ):
+            reasons = ("unverified_peer_independence",)
         if not reasons:
             continue
         if not is_outcome_revealing_run(cand):
@@ -977,7 +1033,8 @@ def _audit_confirmatory_run(
             and cand_status == "active"
         ):
             active_confirmatory_peer_count += 1
-            continue
+            if _jointly_frozen(index, cand, target_run):
+                continue
         peeking_candidates.append((cand, reasons))
 
     countsplit_exempt: dict[str, Literal[1, 2]] = {}
@@ -1032,7 +1089,9 @@ def _audit_confirmatory_run(
 
     holds_list: list[str] = []
     if any(
-        "exploratory" in link.origins or "unfrozen_benchmark" in link.origins
+        "active_confirmatory_peer" in link.origins
+        or "exploratory" in link.origins
+        or "unfrozen_benchmark" in link.origins
         for link in unexempted_links
     ):
         holds_list.append(HOLD_UNSPLIT_COHORT_PEEKING)

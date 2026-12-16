@@ -37,9 +37,12 @@ from devharness.bio.critic import (
     ClaimType,
     corroborate_external_cohort,
     evaluate_forking_paths_holds,
+    null_family_supported,
     validate_claim_scope,
 )
 from devharness.bio.design import (
+    build_design_matrix,
+    bulk_design_digest,
     bulk_identity_columns,
     check_answerability,
     check_embedded_bulk_design,
@@ -73,6 +76,7 @@ from devharness.bio.kernels.scrna_pseudobulk import (
 )
 from devharness.bio.kernels.spatial import build_tissue_graph, run_sparse_spatial_svg
 from devharness.bio.measurement import inspect_expression_artifact
+from devharness.bio.multiplicity import validate_dataframe_integrity
 from devharness.bio.probes import (
     run_ambient_probe,
     run_composition_probe,
@@ -96,6 +100,7 @@ from devharness.custody.epistemic import (
     BacktrackTrigger,
     add_dependency_edge,
     calibrated_abstention,
+    propagate_invalidation,
     transition_aim,
 )
 from devharness.custody.epistemic import backtrack_branch as custody_backtrack_branch
@@ -2291,6 +2296,101 @@ class WorkspaceKernelService:
         expected_rev = int(srow["revision"]) if srow is not None else 1
         return str(prow["plan_sha256"]), expected_rev
 
+    def _check_de_seal(
+        self, conn: Any, session_id: str, aim_id: str, run_id: str | None, review_id: str | None
+    ) -> None:
+        """Recheck the exact recorded evidence while custody holds the writer transaction."""
+        row = conn.execute(
+            "SELECT p.kernel_id,c.report_json,c.report_sha256,c.stale,c.verdict,c.claim_tier "
+            "FROM critic_reviews c JOIN runs r ON r.run_id=c.run_id AND r.session_id=c.session_id "
+            "JOIN plans p ON p.plan_id=r.plan_id WHERE c.session_id=? AND c.aim_id=? "
+            "AND c.run_id=? AND c.review_id=?",
+            (session_id, aim_id, run_id, review_id),
+        ).fetchone()
+        if row is None or row["stale"] or row["verdict"] != "PASS" or not run_id:
+            raise ValueError("E6 requires a non-stale matching PASS")
+        if row["kernel_id"] not in ("bulk_de", "scrna_pseudobulk_dreamlet"):
+            return
+        report = self._safe_dict_json(row["report_json"])
+        scope = report.get("review_scope")
+        if (
+            sha256_json(report) != row["report_sha256"]
+            or report.get("review_id") != review_id
+            or not isinstance(scope, dict)
+            or scope.get("version") != 1
+            or scope.get("run_id") != run_id
+            or scope.get("aim_id") != aim_id
+            or scope.get("requested_tier") != row["claim_tier"]
+        ):
+            raise ValueError("E6 requires a bound DE review")
+        # A second BEGIN IMMEDIATE here would deadlock. All lookups on this reader
+        # see the committed prefix protected by the outer BEGIN IMMEDIATE.
+        reader = WorkspaceKernelService(
+            workspace=self.workspace,
+            ledger=CustodyLedger(self.ledger.db_path, read_only=True),
+            dag=self.dag,
+            outputs_dir=self.outputs_dir,
+            allowed_managed_dirs=self._allowed_managed_dirs,
+            allowed_input_managed_dirs=self._allowed_input_managed_dirs,
+            privacy_class=self.privacy_class,
+            create_dirs=False,
+        )
+        if not reader.ledger.verify_chain()[0]:
+            raise ValueError("Invalid DE review chain")
+        reader._recheck_review(session_id, scope, report)
+
+    def _recheck_review(
+        self, session_id: str, scope: dict[str, Any], report: dict[str, Any]
+    ) -> None:
+        aim = self._review_aim(session_id, scope["aim_id"])
+        if (
+            not aim
+            or sha256_json(aim) != report["reviewed_aim_sha256"]
+            or aim["claim_type"] != scope["claim_type"]
+            or aim["design_kind"] != scope["design_kind"]
+        ):
+            raise ValueError("E6 aim or claim changed")
+        _, _, path, tid, branch = self._load_run_for_critic(
+            session_id=session_id,
+            aim_id=scope["aim_id"],
+            run_id=scope["run_id"],
+            table_id=scope["table_id"],
+        )
+        if not path or not tid:
+            raise ValueError("Missing E6 DE table")
+        expected = report["table_census"]
+        self._recheck_cohort(
+            session_id, scope["run_id"], path, scope["claim_type"], expected["primary"]
+        )
+        if scope["requested_tier"] == "L3":
+            ext = scope["external_table_id"]
+            ok, _, sha, rid = self._external_l3_provenance_valid(
+                session_id=session_id,
+                aim_branch_id=branch,
+                primary_run_id=scope["run_id"],
+                primary_table_id=tid,
+                external_table_id=ext,
+            )
+            if not ok or not rid or sha != expected["external"]["table_sha256"]:
+                raise ValueError("E6 external cohort provenance changed")
+            self._recheck_cohort(
+                session_id,
+                rid,
+                self.resolve_table(ext, session_id=session_id),
+                scope["claim_type"],
+                expected["external"],
+            )
+
+    def _recheck_cohort(
+        self, session_id: str, run_id: str, path: Path, claim: ClaimType, expected: dict[str, Any]
+    ) -> None:
+        current: dict[str, Any] = {}
+        self._load_critic_table_rows(
+            path, claim_type=claim, session_id=session_id, run_id=run_id, census=current
+        )
+        if not current.get("adjustment_verified") or sha256_json(current) != sha256_json(expected):
+            raise ValueError("DE evidence changed since review")
+
     def transition_aim_with_approvals(
         self,
         *,
@@ -2427,6 +2527,8 @@ class WorkspaceKernelService:
                         "from currently trusted signers matching the active session revision"
                     )
 
+            if target_state == "E6":
+                self._check_de_seal(conn, session_id, aim_id, run_id, review_id)
             return transition_aim(
                 self.ledger,
                 session_id=session_id,
@@ -2852,6 +2954,13 @@ class WorkspaceKernelService:
             sha256_file(ext_path) == sha256_file(prim_path)
         ):
             return True
+        return False
+
+    @classmethod
+    def _requires_similarity_review(
+        cls, primary_rows: list[dict[str, Any]], ext_rows: list[dict[str, Any]]
+    ) -> bool:
+        """Concordance is a reason for independent review, never proof of copying."""
         if (
             primary_rows
             and ext_rows
@@ -2874,15 +2983,11 @@ class WorkspaceKernelService:
             e_vec = np.asarray([x[1] for x in paired], dtype=float)
             if float(np.max(np.abs(p_vec - e_vec))) <= 1e-4:
                 return True
-            if (
-                float(np.std(p_vec)) > 1e-12
-                and float(np.std(e_vec)) > 1e-12
-                and len(set(p_vec.tolist())) > 1
-                and len(set(e_vec.tolist())) > 1
-            ):
-                corr = float(np.corrcoef(p_vec, e_vec)[0, 1])
-                if math.isfinite(corr) and corr >= 0.99:
-                    return True
+            if len(set(p_vec.tolist())) > 1 and len(set(e_vec.tolist())) > 1:
+                if float(np.std(p_vec)) > 1e-12 and float(np.std(e_vec)) > 1e-12:
+                    corr = float(np.corrcoef(p_vec, e_vec)[0, 1])
+                    if math.isfinite(corr) and corr >= 0.99:
+                        return True
                 sp_res: Any = sp_stats.spearmanr(p_vec, e_vec)
                 sp_rho = float(getattr(sp_res, "statistic", sp_res[0]))
                 if math.isfinite(sp_rho) and sp_rho >= 0.99:
@@ -2947,14 +3052,15 @@ class WorkspaceKernelService:
             or not ext_prov.centered_sha256
         ):
             return False, "L3_external_cohort_requires_input_matrix_digest"
+        if prim_prov.matrix_sha256 == ext_prov.matrix_sha256:
+            return False, "L3_external_cohort_must_use_independent_expression_input"
         if (
-            prim_prov.matrix_sha256 == ext_prov.matrix_sha256
-            or prim_prov.values_sha256 == ext_prov.values_sha256
+            prim_prov.values_sha256 == ext_prov.values_sha256
             or prim_prov.centered_sha256 == ext_prov.centered_sha256
             or cls._sketches_overlap(prim_prov.feature_sketch, ext_prov.feature_sketch)
             or cls._sketches_overlap(prim_prov.sample_sketch, ext_prov.sample_sketch)
         ):
-            return False, "L3_external_cohort_must_use_independent_expression_input"
+            return False, "L3_similarity_requires_independent_review"
         if not prim_prov.metadata_sha256 or not ext_prov.metadata_sha256:
             return False, "L3_external_cohort_requires_input_metadata_digest"
         if prim_prov.metadata_sha256 == ext_prov.metadata_sha256:
@@ -3126,22 +3232,289 @@ class WorkspaceKernelService:
                 return ok_cand, err_cand, rec_tsha, (str(er["run_id"]) if ok_cand else None)
         return False, "L3_external_cohort_requires_independent_completed_run", None, None
 
+    @staticmethod
+    def _critic_expression_store(path: Path, params: dict[str, Any]) -> ChunkedExpressionStore:
+        inspection = inspect_expression_artifact(path, layer=params.get("layer"))
+        return ChunkedExpressionStore(path, layer=inspection.selected_layer)
+
+    def _bulk_review_direction(
+        self,
+        session_id: str,
+        params: dict[str, Any],
+        metadata: dict[str, Any],
+        census: dict[str, Any],
+    ) -> list[str]:
+        """Resolve the actual coefficient and reference against original input bytes."""
+        sources = metadata["bulk_sources_sha256"]
+        roles = {"expression", "metadata"}
+        if params.get("effective_lengths"):
+            roles.add("effective_lengths")
+        if set(sources) != roles:
+            raise ValueError("Incomplete bulk source set")
+        for role in roles - {"expression"}:
+            _, _, digest = self.resolve_input_artifact(params[role], session_id=session_id)
+            if digest != sources[role]:
+                raise ValueError("Changed bulk source")
+        path, _, _ = self.resolve_input_artifact(params["metadata"], session_id=session_id)
+        frame = _bulk_metadata(path, params)
+        samples = _bulk_metadata_keys(frame)
+        frame = frame.iloc[_bulk_positions(samples, sorted(samples))].copy()
+        frame.index = pd.Index(sorted(samples))
+        target = params["target_term"]
+        design = build_design_matrix(params["formula"], frame)
+        census["df_resid"] = len(frame) - len(design.columns)
+        units, column = extract_biological_units(frame, unit_column=params.get("unit_column"))
+        if (
+            bulk_design_digest(design, units, column, target) != metadata["bulk_design_sha256"]
+            or sha256_file(path) != sources["metadata"]
+        ):
+            raise ValueError("Changed bulk design")
+        cols = [
+            c
+            for c in design.columns
+            if c == target or c.startswith((target + "[", "C(" + target + ")["))
+        ]
+        if len(cols) != 1:
+            raise ValueError("Unresolved bulk target")
+        levels = sorted(set(frame[target].astype(str)))
+        if len(levels) != 2:
+            return []
+        levels.sort(
+            key=lambda x: float(design.loc[frame[target].astype(str) == x, cols[0]].iloc[0])
+        )
+        if any(
+            params.get(k) is not None and str(params[k]) != level
+            for k, level in zip(("denominator", "numerator"), levels, strict=True)
+        ):
+            raise ValueError("Conflicting target direction")
+        return [cols[0], *levels]
+
+    def _review_aim(self, session_id: str, aim_id: str) -> dict[str, Any]:
+        """Read the proposed claim, preserving the original question digest and design."""
+        with self.ledger.transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM aims WHERE session_id=? AND aim_id=?", (session_id, aim_id)
+            ).fetchone()
+            events = conn.execute(
+                "SELECT payload_json FROM events WHERE session_id=? AND kind='aim_proposed'",
+                (session_id,),
+            ).fetchall()
+        proposed = [
+            ev
+            for e in events
+            if (ev := self._safe_dict_json(e["payload_json"])).get("aim_id") == aim_id
+        ]
+        if row is None or len(proposed) != 1:
+            return {}
+        event = proposed[0]
+        definition = self._safe_dict_json(row["definition_json"])
+        if (
+            any(event.get(k) != row[k] for k in ("branch_id", "kind", "claim_type", "estimand"))
+            or event.get("question_sha256") != sha256_bytes(row["question"].encode())
+            or event.get("definition_sha256") != sha256_json(definition)
+            or not row["question"].strip()
+            or not row["estimand"].strip()
+        ):
+            return {}
+        return {**event, "design_kind": definition.get("design_kind", "observational")}
+
+    def _review_spec(
+        self, session_id: str, plan: dict[str, Any], direction: list[str], census: dict[str, Any]
+    ) -> None:
+        params = plan["parameters"]
+        fdr = params.get("fdr", 0.05)
+        if isinstance(fdr, bool) or not isinstance(fdr, (float, int)) or not 0 < fdr < 1:
+            raise ValueError("Invalid frozen FDR")
+        census["fdr"] = float(fdr)
+        aim = self._review_aim(session_id, plan["aim_id"])
+        census["aim_sha256"] = sha256_json(aim)
+        if not aim or not direction or aim["branch_id"] != plan["branch_id"]:
+            return
+        comparable = {
+            k: v
+            for k, v in params.items()
+            if k not in ("expression", "metadata", "effective_lengths", "fdr")
+            and not (plan["kernel_id"] == "bulk_de" and k in ("numerator", "denominator"))
+        }
+        if plan["kernel_id"] == "bulk_de":
+            comparable.setdefault("rank_sensitivity", False)
+            comparable.setdefault("use_pydeseq2", False)
+        census["comparison_sha256"] = sha256_json(
+            {
+                "aim": {k: v for k, v in aim.items() if k not in ("aim_id", "branch_id")},
+                "kernel": plan["kernel_id"],
+                "regime": plan["design_regime"],
+                "direction": direction,
+                "parameters": comparable,
+                "fdr": float(fdr),
+                "lengths": bool(params.get("effective_lengths")),
+            }
+        )
+
+    def _critic_de_family(
+        self, session_id: str, plan: dict[str, Any], receipt: dict[str, Any], census: dict[str, Any]
+    ) -> tuple[tuple[str, ...], frozenset[str]]:
+        """Replay only the source axis and pre-fit zero filter, never the fit."""
+        params = plan["parameters"]
+        path, _, digest = self.resolve_input_artifact(params["expression"], session_id=session_id)
+        if plan["kernel_id"] == "bulk_de":
+            metadata = self._load_artifact_metadata(
+                session_id=session_id, artifact_id=receipt["table_id"]
+            )
+            sources = metadata["bulk_sources_sha256"]
+            census["sources_sha256"] = sha256_json(sources)
+            if (
+                sources["expression"] != digest
+                or metadata["input_matrix_sha256"] != receipt["input_matrix_sha256"]
+                or metadata["model"] != receipt["model"]
+            ):
+                raise ValueError("Changed DE expression")
+            if path.suffix.lower() in {".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc"}:
+                genes, _, values = _bulk_matrix(_bulk_frame(path))
+                expressed = np.any(values != 0, axis=1)
+            else:
+                store = self._critic_expression_store(path, params)
+                genes = list(store.var_names)
+                expressed = np.zeros(len(genes), dtype=bool)
+                for block in store.iter_csr_blocks():
+                    expressed |= np.asarray(block.sum(axis=0)).ravel() > 0
+            if receipt["model"] == "gaussian_ols":
+                expressed[:] = True
+            elif receipt["model"] != "negative_binomial_irls_lrt":
+                raise ValueError("Unknown bulk family")
+            keys = tuple(sorted(genes))
+            direction = self._bulk_review_direction(session_id, params, metadata, census)
+        else:
+            store = self._critic_expression_store(path, params)
+            genes = list(store.var_names)
+            fingerprint = _canonical_csr_blocks_matrix_fingerprints(
+                store.iter_csr_blocks(), store.obs_names, genes
+            )[0]
+            if (
+                fingerprint != receipt["input_matrix_sha256"]
+                or _canonical_metadata_sha256(store.obs_frame) != receipt["input_metadata_sha256"]
+            ):
+                raise ValueError("Changed pseudobulk source")
+            census["sources_sha256"] = sha256_json(
+                [digest, fingerprint, receipt["input_metadata_sha256"]]
+            )
+            cond = params["condition_column"]
+            counts, meta = aggregate_donor_pseudobulk(
+                store,
+                condition_column=cond,
+                unit_column=params.get("unit_column"),
+                cell_type_column=params.get("cell_type_column"),
+                target_cell_type=params.get("target_cell_type"),
+                covariates=tuple(params.get("covariates") or ()),
+                min_cells_per_donor=int(params.get("min_cells_per_donor", 5)),
+            )
+            keep = meta[cond].isin([params["numerator"], params["denominator"]]).to_numpy()
+            expressed = np.any(counts[:, keep] != 0, axis=1)
+            selected = meta.loc[keep].copy()
+            selected["_arm"] = (selected[cond].astype(str) == params["numerator"]).astype(int)
+            terms = [
+                k
+                if pd.api.types.is_numeric_dtype(selected[k])
+                and not pd.api.types.is_bool_dtype(selected[k])
+                else f"C({k})"
+                for k in (params.get("covariates") or ())
+                if selected[k].nunique() >= 2
+            ]
+            design = build_design_matrix(
+                "~ _arm" + "".join(f" + {term}" for term in terms), selected
+            )
+            census["df_resid"] = len(selected) - len(design.columns)
+            keys = tuple(genes)
+            direction = [cond, params["denominator"], params["numerator"]]
+        self._review_spec(session_id, plan, direction, census)
+        if (_dir_tree_sha256(path) if path.is_dir() else sha256_file(path)) != digest:
+            raise ValueError("Changed DE input during review")
+        return keys, frozenset(k for k, ok in zip(genes, expressed, strict=True) if not ok)
+
+    def _verify_critic_family(
+        self, df: pd.DataFrame, *, session_id: str, run_id: str, census: dict[str, Any]
+    ) -> None:
+        with self.ledger.transaction() as conn:
+            record = conn.execute(
+                "SELECT p.kernel_id,p.plan_json,p.plan_sha256,r.receipt_json,r.receipt_sha256 "
+                "FROM runs r JOIN plans p ON p.plan_id=r.plan_id AND p.session_id=r.session_id "
+                "WHERE r.session_id=? AND r.run_id=? AND p.plan_sha256=r.plan_sha256",
+                (session_id, run_id),
+            ).fetchone()
+        if record is None:
+            raise ValueError("Missing critic run")
+        kernel = record["kernel_id"]
+        if kernel not in ("bulk_de", "scrna_pseudobulk_dreamlet"):
+            return
+        plan = self._safe_dict_json(record["plan_json"])
+        receipt = self._safe_dict_json(record["receipt_json"])
+        if (
+            sha256_json(plan) != record["plan_sha256"]
+            or sha256_json(receipt) != record["receipt_sha256"]
+            or plan.get("kernel_id") != kernel
+            or receipt.get("kernel_id") != kernel
+        ):
+            raise ValueError("Inconsistent DE bindings")
+        census.update(
+            run_id=run_id,
+            plan_sha256=record["plan_sha256"],
+            receipt_sha256=record["receipt_sha256"],
+            table_sha256=receipt["table_sha256"],
+        )
+        keys, excluded = self._critic_de_family(session_id, plan, receipt, census)
+        census.update(method="BH", expected=len(keys), family_size=len(keys) - len(excluded))
+        validate_dataframe_integrity(df, method="BH", expected_features=keys, prefiltered=excluded)
+        census["adjustment_verified"] = True
+
     def _load_critic_table_rows(
-        self, path: Path, *, claim_type: ClaimType
+        self,
+        path: Path,
+        *,
+        claim_type: ClaimType,
+        session_id: str | None = None,
+        run_id: str | None = None,
+        census: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], bool]:
         df = read_tabular_file(path)
-        if "status" in df.columns:
-            df = df.loc[df["status"].astype(str) == "estimated"]
+        rows = df.astype(object).where(df.notna(), None).to_dict(orient="records")
+        counts = census if census is not None else {}
+        estimated = [r for r in rows if r.get("status", "estimated") == "estimated"]
+        failed = sum(r.get("status") == "failed" for r in rows)
+        filtered = sum(r.get("status") == "filtered" for r in rows)
+        unknown = len(rows) - len(estimated) - failed - filtered
+        counts.update(
+            rows=len(rows),
+            estimated=len(estimated),
+            failed=failed,
+            filtered=filtered,
+            unknown=unknown,
+            adjustment_verified=False,
+        )
         if claim_type == "null_finding":
-            rows = df.to_dict(orient="records")
-            return rows, bool(rows) and self._has_non_finite_stats(rows, require_se=True)
-        if "effect" in df.columns and "q_value" in df.columns:
-            raw_recs = df.to_dict(orient="records")
-            if "status" in df.columns and self._has_non_finite_stats(raw_recs):
-                return raw_recs, True
-            rows = df.dropna(subset=["effect", "q_value"]).to_dict(orient="records")
-            return rows, self._has_non_finite_stats(rows)
-        return df.to_dict(orient="records"), False
+            counts["null_supported"] = False
+        try:
+            if session_id is not None and run_id is not None:
+                self._verify_critic_family(df, session_id=session_id, run_id=run_id, census=counts)
+                if counts.get("table_sha256") and sha256_file(path) != counts["table_sha256"]:
+                    raise ValueError("Changed table during review")
+            validate_dataframe_integrity(df)
+            if claim_type == "null_finding":
+                counts["null_supported"] = bool(
+                    counts["adjustment_verified"]
+                    and not (failed or unknown)
+                    and len(estimated) == counts["family_size"]
+                    and null_family_supported(
+                        estimated, fdr=counts["fdr"], df_resid=counts.get("df_resid")
+                    )
+                )
+        except (ValueError, KeyError, TypeError, OSError):
+            counts["integrity_hold"] = True
+            counts["adjustment_verified"] = False
+            return rows, True
+        invalid = self._has_non_finite_stats(estimated, require_se=claim_type == "null_finding")
+        return rows, bool(
+            unknown or failed or invalid or not estimated or counts.get("null_supported") is False
+        )
 
     def _evaluate_l3_corroboration(
         self,
@@ -3157,6 +3530,7 @@ class WorkspaceKernelService:
         primary_nonfinite: bool,
         fp_input: ForkingPathsInput,
         holds: list[str],
+        census: dict[str, Any],
     ) -> tuple[dict[str, Any] | None, ForkingPathsAudit | None]:
         if not external_table_id or not primary_rows or prim_path is None or eff_tid is None:
             holds.append("L3_requires_external_cohort_table")
@@ -3184,7 +3558,15 @@ class WorkspaceKernelService:
         ext_path = self.resolve_table(external_table_id, session_id=session_id)
         if not ext_rec_sha or sha256_file(ext_path) != ext_rec_sha:
             raise PermissionError("External table digest disagrees with run receipt table_sha256")
-        ext_rows, ext_nonfinite = self._load_critic_table_rows(ext_path, claim_type=claim_type)
+        census["external"] = {}
+        ext_all, ext_nonfinite = self._load_critic_table_rows(
+            ext_path,
+            claim_type=claim_type,
+            session_id=session_id,
+            run_id=ext_run_id,
+            census=census["external"],
+        )
+        ext_rows = [r for r in ext_all if r.get("status", "estimated") == "estimated"]
         if primary_nonfinite or ext_nonfinite:
             holds.append("L3_corroboration_failed:non_finite_or_invalid_stats")
             return None, external_fp_audit
@@ -3198,14 +3580,98 @@ class WorkspaceKernelService:
         ):
             holds.append("L3_external_cohort_must_be_distinct_from_primary")
             return None, external_fp_audit
-        corrob = corroborate_external_cohort(
+        if self._requires_similarity_review(primary_rows, ext_rows):
+            holds.append("L3_similarity_requires_independent_review")
+            return None, external_fp_audit
+        corrob = self._corroborate_reviewed(primary_rows, ext_rows, claim_type, census)
+        if not corrob["corroborated"]:
+            holds.append(f"L3_corroboration_failed:{corrob.get('reason', 'discordant')}")
+        return corrob, external_fp_audit
+
+    @staticmethod
+    def _corroborate_reviewed(
+        primary_rows: list[dict[str, Any]],
+        ext_rows: list[dict[str, Any]],
+        claim_type: ClaimType,
+        census: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Only compare reviewed fits with the same frozen question and actual contrast."""
+        primary, external = census["primary"], census["external"]
+        if (
+            not primary.get("comparison_sha256")
+            or primary["comparison_sha256"] != external.get("comparison_sha256")
+            or not primary.get("adjustment_verified")
+            or not external.get("adjustment_verified")
+            or primary.get("fdr") is None
+            or primary.get("fdr") != external.get("fdr")
+        ):
+            return {"corroborated": False, "reason": "unresolved_or_incompatible_approved_contrast"}
+        return corroborate_external_cohort(
+            fdr=primary["fdr"],
             primary_rows=primary_rows,
             external_rows=ext_rows,
             claim_type=claim_type,
         )
-        if not corrob["corroborated"]:
-            holds.append(f"L3_corroboration_failed:{corrob.get('reason', 'discordant')}")
-        return corrob, external_fp_audit
+
+    def _current_seal_aims(self, conn: Any, session_id: str, reviews: set[str]) -> list[str]:
+        """Match only the latest transition of an aim still sealed by an affected review."""
+        sealed = {
+            r["aim_id"]
+            for r in conn.execute(
+                "SELECT aim_id FROM aims WHERE session_id=? AND epistemic_state='E6' "
+                "AND disposition='sealed'",
+                (session_id,),
+            )
+        }
+        affected = []
+        for row in conn.execute(
+            "SELECT payload_json FROM events WHERE session_id=? "
+            "AND kind='epistemic_transition' ORDER BY seq DESC",
+            (session_id,),
+        ):
+            if not sealed:
+                break
+            event = self._safe_dict_json(row["payload_json"])
+            aim = event.get("aim_id")
+            if aim in sealed:
+                sealed.remove(aim)
+                if event.get("to_state") == "E6" and event.get("review_id") in reviews:
+                    affected.append(str(aim))
+        return affected
+
+    def _invalidate_superseded_reviews(
+        self, conn: Any, session_id: str, report: dict[str, Any]
+    ) -> None:
+        """Invalidate exact repeat refusals and any PASS relying on a broken DE binding."""
+        scope = report["review_scope"]
+        broken = {
+            c["run_id"]
+            for c in report["table_census"].values()
+            if c.get("integrity_hold") and c.get("run_id")
+        }
+        seeds: list[tuple[str, str, Literal["compute", "claim"]]] = []
+        for previous in conn.execute(
+            "SELECT review_id,run_id,report_json FROM critic_reviews "
+            "WHERE session_id=? AND verdict='PASS' AND stale=0",
+            (session_id,),
+        ):
+            prior = self._safe_dict_json(previous["report_json"])
+            affected = {previous["run_id"]} | {
+                c.get("run_id") for c in prior.get("table_census", {}).values()
+            }
+            if affected & broken or prior.get("review_scope") == scope:
+                seeds.append(("critic_review", previous["review_id"], "claim"))
+        if seeds:
+            reviews = {ident for _, ident, _ in seeds}
+            for aim in self._current_seal_aims(conn, session_id, reviews):
+                seeds.append(("aim", aim, "claim"))
+            propagate_invalidation(
+                self.ledger,
+                session_id=session_id,
+                seeds=seeds,
+                reason="DE review contradicted by " + report["review_id"],
+                conn=conn,
+            )
 
     def run_critic_review(
         self,
@@ -3242,17 +3708,34 @@ class WorkspaceKernelService:
             requested_tier=requested_tier,
             forking_paths_audit=primary_fp_audit,
         )
+        aim = self._review_aim(session_id, aim_id)
+        if claim_type == "perturbation_causal":
+            # Legacy DE has no verified intervention-assignment evidence.
+            holds.append("critic_requires_verified_perturbation_assignment")
+        if aim.get("claim_type") != claim_type or aim.get("design_kind") != design_kind:
+            holds.append("critic_claim_or_design_disagrees_with_original_aim")
         if requested_tier in ("L2", "L3") and plan_purpose != "confirmatory":
             holds.append("confirmatory_plan_required_for_L2_L3")
         primary_rows: list[dict[str, Any]] = []
         primary_nonfinite = False
+        census: dict[str, Any] = {}
         if prim_path is not None:
-            primary_rows, primary_nonfinite = self._load_critic_table_rows(
-                prim_path, claim_type=claim_type
+            census["primary"] = {}
+            primary_all, primary_nonfinite = self._load_critic_table_rows(
+                prim_path,
+                claim_type=claim_type,
+                session_id=session_id,
+                run_id=run_id,
+                census=census["primary"],
             )
+            primary_rows = [r for r in primary_all if r.get("status", "estimated") == "estimated"]
         if requested_tier in ("L2", "L3") and (prim_path is None or not primary_rows):
             holds.append("L2_L3_requires_non_empty_estimated_primary_table")
-        if primary_nonfinite and requested_tier in ("L2", "L3"):
+        if primary_nonfinite and (
+            requested_tier in ("L2", "L3")
+            or census["primary"].get("integrity_hold")
+            or census["primary"].get("null_supported") is False
+        ):
             holds.append("primary_table_contains_non_finite_or_invalid_stats")
 
         probes, probe_holds = self._collect_critic_probes(
@@ -3284,6 +3767,7 @@ class WorkspaceKernelService:
                 primary_nonfinite=primary_nonfinite,
                 fp_input=fp_input,
                 holds=holds,
+                census=census,
             )
 
         verdict = "VETO" if holds else "PASS"
@@ -3296,6 +3780,18 @@ class WorkspaceKernelService:
             "holds": sorted(set(holds)),
             "probes": probes,
             "corroboration": corrob,
+            "table_census": census,
+            "reviewed_aim_sha256": sha256_json(aim),
+            "review_scope": {
+                "version": 1,
+                "aim_id": aim_id,
+                "run_id": run_id,
+                "table_id": eff_tid,
+                "requested_tier": requested_tier,
+                "claim_type": claim_type,
+                "design_kind": design_kind,
+                "external_table_id": external_table_id if requested_tier == "L3" else None,
+            },
             "forking_paths_audit": primary_fp_audit.to_report_dict(),
             "clinical_release_allowed": False,
         }
@@ -3303,6 +3799,13 @@ class WorkspaceKernelService:
             report["external_forking_paths_audit"] = external_fp_audit.to_report_dict()
         report_sha = sha256_json(report)
         with self.ledger.transaction() as conn:
+            # Aim propagation stales its prior reviews. Append the new refusal
+            # afterwards, in this same transaction, so it remains current.
+            if verdict == "VETO" and primary_fp_audit.target_kernel_id in (
+                "bulk_de",
+                "scrna_pseudobulk_dreamlet",
+            ):
+                self._invalidate_superseded_reviews(conn, session_id, report)
             conn.execute(
                 "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
                 "claim_tier, stale, report_json, report_sha256, created_at) "
@@ -3405,6 +3908,81 @@ class WorkspaceKernelService:
         return tuple(dict.fromkeys(out))
 
     @staticmethod
+    def _verify_audit_events(ev_rows: Sequence[Any]) -> None:
+        hashes: dict[str, str] = {}
+        ends: set[str] = set()
+        freezes: set[str] = set()
+        previous = 0
+        for ev in ev_rows:
+            seq = int(ev["seq"])
+            if seq <= previous:
+                raise ValueError("Ambiguous audit sequence")
+            previous = seq
+            kind = ev["kind"]
+            if kind not in (
+                "plan_frozen",
+                "run_completed",
+                "run_failed",
+                "run_abstained",
+                "run_cancelled",
+            ):
+                continue
+            payload = WorkspaceKernelService._safe_dict_json(ev["payload_json"])
+            pid = payload.get("plan_id")
+            digest = payload.get("plan_sha256")
+            if (
+                not isinstance(pid, str)
+                or not pid.strip()
+                or not isinstance(digest, str)
+                or not digest
+            ):
+                raise ValueError("Missing audit plan binding")
+            if hashes.setdefault(pid, digest) != digest:
+                raise ValueError("Conflicting plan hashes")
+            if kind == "plan_frozen":
+                if pid in freezes:
+                    raise ValueError("Duplicate plan freeze")
+                freezes.add(pid)
+            else:
+                rid = payload.get("run_id")
+                if not isinstance(rid, str) or not rid.strip() or rid in ends:
+                    raise ValueError("Missing or duplicate terminal run identity")
+                ends.add(rid)
+
+    def _peer_inputs_bound(
+        self,
+        session_id: str,
+        plan: dict[str, Any],
+        freeze: int | None,
+        registrations: dict[str, tuple[int, str]],
+    ) -> bool:
+        """Only independently registered, intact inputs predating commitment qualify."""
+        if freeze is None or plan.get("kernel_id") not in ("bulk_de", "scrna_pseudobulk_dreamlet"):
+            return False
+        params = plan.get("parameters")
+        if not isinstance(params, dict):
+            return False
+        roles = ["expression"]
+        if plan["kernel_id"] == "bulk_de":
+            roles.append("metadata")
+            if params.get("effective_lengths"):
+                roles.append("effective_lengths")
+        for role in roles:
+            ref = params.get(role)
+            if not isinstance(ref, str):
+                return False
+            try:
+                _, aid, digest = self.resolve_input_artifact(ref, session_id=session_id)
+            except (OSError, ValueError, KeyError):
+                return False
+            if not aid or aid not in registrations:
+                return False
+            seq, original = registrations[aid]
+            if seq >= freeze or original != digest:
+                return False
+        return True
+
+    @staticmethod
     def _collect_event_maps(
         ev_rows: Sequence[Any],
     ) -> tuple[
@@ -3414,6 +3992,7 @@ class WorkspaceKernelService:
         dict[str, int],
         list[EpistemicTransitionSummary],
     ]:
+        WorkspaceKernelService._verify_audit_events(ev_rows)
         branch_forks: dict[str, tuple[str | None, int | None]] = {}
         branch_retired: dict[str, int] = {}
         plan_frozen_seqs: dict[str, int] = {}
@@ -3439,10 +4018,6 @@ class WorkspaceKernelService:
             elif kind in ("run_completed", "run_failed", "run_abstained", "run_cancelled"):
                 rid = str(pay.get("run_id") or "")
                 if rid:
-                    run_seqs[rid] = seq
-            elif kind == "run_started":
-                rid = str(pay.get("run_id") or "")
-                if rid and rid not in run_seqs:
                     run_seqs[rid] = seq
             elif kind == "epistemic_transition":
                 aim_id = str(pay.get("aim_id") or "")
@@ -3553,7 +4128,7 @@ class WorkspaceKernelService:
                 "SELECT seq, kind, payload_json FROM events WHERE session_id = ? "
                 "AND kind IN ('branch_created', 'branch_retired', 'plan_frozen', "
                 "'run_started', 'run_completed', 'run_failed', 'run_abstained', "
-                "'run_cancelled', 'epistemic_transition') ORDER BY seq ASC",
+                "'run_cancelled', 'epistemic_transition','artifact_registered') ORDER BY seq ASC",
                 (session_id,),
             ).fetchall()
             branch_rows = conn.execute(
@@ -3563,7 +4138,8 @@ class WorkspaceKernelService:
             ).fetchall()
             plan_rows = conn.execute(
                 "SELECT plan_id, branch_id, aim_id, purpose, execution_lane, kernel_id, "
-                "calibration_status FROM plans WHERE session_id = ? ORDER BY created_at ASC",
+                "plan_json,plan_sha256,calibration_status FROM plans "
+                "WHERE session_id = ? ORDER BY created_at ASC",
                 (session_id,),
             ).fetchall()
             art_rows = conn.execute(
@@ -3584,7 +4160,8 @@ class WorkspaceKernelService:
             ).fetchall()
             run_rows = conn.execute(
                 "SELECT r.run_id, r.plan_id, r.status, r.evidence_tier, r.receipt_json, "
-                "r.created_at, p.branch_id, p.aim_id, p.purpose, p.execution_lane, "
+                "r.created_at,r.receipt_sha256,r.plan_sha256,p.branch_id, "
+                "p.aim_id,p.purpose,p.execution_lane, "
                 "p.kernel_id, p.plan_json "
                 "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
                 "WHERE r.session_id = ? ORDER BY r.created_at ASC, r.rowid ASC",
@@ -3594,6 +4171,26 @@ class WorkspaceKernelService:
         branch_forks, branch_retired, plan_frozen_seqs, run_seqs, transitions = (
             self._collect_event_maps(ev_rows)
         )
+        events = {int(e["seq"]): self._safe_dict_json(e["payload_json"]) for e in ev_rows}
+        registrations = {
+            str(events[e["seq"]]["artifact_id"]): (int(e["seq"]), str(events[e["seq"]]["sha256"]))
+            for e in ev_rows
+            if e["kind"] == "artifact_registered"
+        }
+        for pr in plan_rows:
+            freeze = plan_frozen_seqs.get(pr["plan_id"])
+            if freeze is not None and (
+                events[freeze]["plan_sha256"] != pr["plan_sha256"]
+                or sha256_json(self._safe_dict_json(pr["plan_json"])) != pr["plan_sha256"]
+            ):
+                raise ValueError("Unbound freeze event")
+        for rr in run_rows:
+            terminal = run_seqs.get(rr["run_id"])
+            if terminal is not None and any(
+                events[terminal].get(k) != rr[k]
+                for k in ("plan_id", "plan_sha256", "receipt_sha256")
+            ):
+                raise ValueError("Unbound terminal event")
         branches = tuple(
             BranchSummary(
                 branch_id=str(br["branch_id"]),
@@ -3617,6 +4214,14 @@ class WorkspaceKernelService:
                 kernel_id=str(pr["kernel_id"]),
                 calibration_status=pr["calibration_status"],
                 frozen_event_seq=plan_frozen_seqs.get(str(pr["plan_id"])),
+                inputs_precommitted=self._peer_inputs_bound(
+                    session_id,
+                    self._safe_dict_json(pr["plan_json"]),
+                    plan_frozen_seqs.get(pr["plan_id"]),
+                    registrations,
+                )
+                if pr["purpose"] == "confirmatory"
+                else False,
             )
             for pr in plan_rows
         )
