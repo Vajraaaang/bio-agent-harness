@@ -97,3 +97,23 @@ existing ±0.50 bound. At six degrees of freedom and effect zero, SE .23
 fails while SE .10 passes. Missing or inconsistent endpoints hold.
 Null optional direction parameters are treated as omitted. An explicit
 direction must agree with the consumed coefficient.
+
+## Complete null family and post-seal withdrawal
+
+At `974f5aa877a0ee16cdff8d1cd33966c1938a4e0a`, checking only estimated
+rows allowed incomplete null support at L1. A valid adjustment does not
+make an absent estimate available. Review now requires one bounded fit
+for every eligible key. Synthetic controls retain the verified all-zero
+prefilter and distinguish 120/120 from 119/120 and a 25/100 pseudobulk
+subset with 75 failed rows. Unknown status and wide intervals also veto.
+Ordinary execution custody is separate from a null claim.
+
+That revision also left the sealed aim active after invalidating its
+review. The workspace now matches the latest E6 transition to its exact
+review and seeds existing claim invalidation for that aim. It appends
+the new VETO in the same transaction after invalidation so the refusal
+remains current. The paired L1 control checks loss of readiness and tier,
+an independent aim still at E6, an unrelated higher-tier refusal, and
+ledger replay. Existing propagation can stale other reviews of the
+invalidated aim. Direct unreported drift and downstream current use
+remain outside this workspace correction.

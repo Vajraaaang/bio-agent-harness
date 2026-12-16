@@ -3490,6 +3490,8 @@ class WorkspaceKernelService:
             unknown=unknown,
             adjustment_verified=False,
         )
+        if claim_type == "null_finding":
+            counts["null_supported"] = False
         try:
             if session_id is not None and run_id is not None:
                 self._verify_critic_family(df, session_id=session_id, run_id=run_id, census=counts)
@@ -3499,6 +3501,8 @@ class WorkspaceKernelService:
             if claim_type == "null_finding":
                 counts["null_supported"] = bool(
                     counts["adjustment_verified"]
+                    and not (failed or unknown)
+                    and len(estimated) == counts["family_size"]
                     and null_family_supported(
                         estimated, fdr=counts["fdr"], df_resid=counts.get("df_resid")
                     )
@@ -3609,6 +3613,32 @@ class WorkspaceKernelService:
             claim_type=claim_type,
         )
 
+    def _current_seal_aims(self, conn: Any, session_id: str, reviews: set[str]) -> list[str]:
+        """Match only the latest transition of an aim still sealed by an affected review."""
+        sealed = {
+            r["aim_id"]
+            for r in conn.execute(
+                "SELECT aim_id FROM aims WHERE session_id=? AND epistemic_state='E6' "
+                "AND disposition='sealed'",
+                (session_id,),
+            )
+        }
+        affected = []
+        for row in conn.execute(
+            "SELECT payload_json FROM events WHERE session_id=? "
+            "AND kind='epistemic_transition' ORDER BY seq DESC",
+            (session_id,),
+        ):
+            if not sealed:
+                break
+            event = self._safe_dict_json(row["payload_json"])
+            aim = event.get("aim_id")
+            if aim in sealed:
+                sealed.remove(aim)
+                if event.get("to_state") == "E6" and event.get("review_id") in reviews:
+                    affected.append(str(aim))
+        return affected
+
     def _invalidate_superseded_reviews(
         self, conn: Any, session_id: str, report: dict[str, Any]
     ) -> None:
@@ -3632,6 +3662,9 @@ class WorkspaceKernelService:
             if affected & broken or prior.get("review_scope") == scope:
                 seeds.append(("critic_review", previous["review_id"], "claim"))
         if seeds:
+            reviews = {ident for _, ident, _ in seeds}
+            for aim in self._current_seal_aims(conn, session_id, reviews):
+                seeds.append(("aim", aim, "claim"))
             propagate_invalidation(
                 self.ledger,
                 session_id=session_id,
@@ -3766,6 +3799,13 @@ class WorkspaceKernelService:
             report["external_forking_paths_audit"] = external_fp_audit.to_report_dict()
         report_sha = sha256_json(report)
         with self.ledger.transaction() as conn:
+            # Aim propagation stales its prior reviews. Append the new refusal
+            # afterwards, in this same transaction, so it remains current.
+            if verdict == "VETO" and primary_fp_audit.target_kernel_id in (
+                "bulk_de",
+                "scrna_pseudobulk_dreamlet",
+            ):
+                self._invalidate_superseded_reviews(conn, session_id, report)
             conn.execute(
                 "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
                 "claim_tier, stale, report_json, report_sha256, created_at) "
@@ -3795,11 +3835,6 @@ class WorkspaceKernelService:
                     "report_sha256": report_sha,
                 },
             )
-            if verdict == "VETO" and primary_fp_audit.target_kernel_id in (
-                "bulk_de",
-                "scrna_pseudobulk_dreamlet",
-            ):
-                self._invalidate_superseded_reviews(conn, session_id, report)
             add_dependency_edge(
                 conn,
                 session_id=session_id,
