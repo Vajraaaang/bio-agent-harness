@@ -37,3 +37,21 @@ def test_selected_declaration(tmp_path: Path, kind: str, marker: str) -> None:
     assert not result.suspected_transform
     assert result.count_1_verified == (marker == "notes")
     assert ("declared_transformed_metadata" in result.reasons) == (marker != "notes")
+
+
+@pytest.mark.parametrize("alias", [False, True])
+def test_auto_discovery_and_alias(tmp_path: Path, alias: bool) -> None:
+    path = tmp_path / "raw.h5ad"
+    ad.AnnData(np.array([[0, 6], [8, 0]])).write_h5ad(path)
+    with h5py.File(path, "r+") as f:
+        f["uns/ComBat"] = "applied"
+        if alias:
+            f["layers/counts"] = f["X"]
+        else:
+            f.copy("X", "layers/counts")
+        f["layers/counts"].attrs["scale"] = "counts"
+    assert not inspect_expression_artifact(path, layer="X").count_1_verified
+    result = inspect_expression_artifact(path)
+    assert result.selected_layer == "counts" and result.count_1_verified is not alias
+    if alias:
+        assert result.reasons == ("ambiguous_hdf_layer",)

@@ -7,12 +7,24 @@ from math import exp, factorial, fsum, sqrt
 from pathlib import Path
 from typing import Any, Literal
 
+import h5py
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
+import zarr
 from scipy.stats import chi2
 
+from devharness.bio.measurement_v3.blocks import shared
+from devharness.bio.measurement_v3.logical import (
+    TRANSFORMS,
+    UNS_MARKERS,
+    label,
+    parquet_schemas,
+    scale_conflict,
+)
 from devharness.bio.storage import ChunkedExpressionStore, list_h5ad_layers
 from devharness.custody.trust import TrustedSigner, verify_detached
+from devharness.custody.v3.codec import parse, require
 
 MeasurementClass = Literal[
     "raw_integer_counts",
@@ -21,6 +33,7 @@ MeasurementClass = Literal[
     "continuous_normalized",
 ]
 
+_DECLARED_TRANSFORM = "declared_transformed_metadata"
 SUSPECTED_TRANSFORM = "suspected_transformed_integer_counts"
 _MAX_LEVEL = 20
 _MAX_LIBRARIES = 128
@@ -28,50 +41,10 @@ _BLOCK_ENTRIES = 65_536
 _MAX_VMR_FEATURES = 2000
 _MAX_VMR_ROWS = 4096
 
-_TRANSFORM_MARKERS = frozenset(
-    {
-        "normalized_expression",
-        "corrected_expression",
-        "imputed_expression",
-        "continuous_normalized",
-        "imputed",
-        "rounded",
-        "normalized",
-        "tmm",
-        "rle",
-        "combat",
-        "harmony",
-        "batch_corrected",
-        "log",
-        "ln",
-        "log1p",
-        "log1p_cpm",
-        "log1p_cp10k",
-        "log2",
-        "log2(1+x)",
-        "log10",
-        "log10(1+x)",
-        "cpm",
-        "cp10k",
-        "tpm",
-        "rpkm",
-        "fpkm",
-        "rlog",
-        "vst",
-        "sct",
-        "sctransform",
-        "zscore",
-        "scaled",
-    }
-)
-
 
 def declares_count_transform(representation: Any, transformation: Any) -> bool:
     """Return True if attached metadata declares normalization, transformation, or imputation."""
-    return any(
-        isinstance(label, str) and label.strip().casefold() in _TRANSFORM_MARKERS
-        for label in (representation, transformation)
-    )
+    return any(label(value) in TRANSFORMS for value in (representation, transformation))
 
 
 def _ztp_min_vmr(nz_mean: float) -> float:
@@ -689,6 +662,87 @@ class ExpressionInspection:
     reasons: tuple[str, ...]
 
 
+def _matrix_conflict(root: Any, layer: str, *, hdf: bool) -> str | None:
+    """Inspect every selected scope independently, including sparse components."""
+    container = root if layer == "X" else root["layers"]
+    matrix = container[layer]
+    scopes = [root, matrix]
+    if container is not root:
+        scopes.append(container)
+    elif "uns" in root:
+        uns = root["uns"]
+        if any(label(key) in UNS_MARKERS for key in uns.keys()):
+            return _DECLARED_TRANSFORM
+        scopes.append(uns)
+    if isinstance(matrix, (h5py.Group, zarr.Group)):
+        scopes.extend(matrix[key] for key in ("data", "indices", "indptr"))
+    if hdf and any(shared(item) for item in scopes):
+        return "ambiguous_hdf_layer"
+    if any(scale_conflict(item.attrs) for item in scopes):
+        return _DECLARED_TRANSFORM
+    return None
+
+
+def _table_conflict(attrs: Any, columns: list[str]) -> bool:
+    """Legacy tables have feature identifiers in column zero."""
+    if scale_conflict(attrs):
+        return True
+    for key in attrs or ():
+        if label(key) != "pandas":
+            continue
+        frame = parse(attrs[key])
+        require(isinstance(frame, dict) and isinstance(frame.get("columns"), list))
+        if scale_conflict(frame.get("attributes")):
+            return True
+        for column in frame["columns"]:
+            require(isinstance(column, dict))
+            if column.get("field_name") in columns and (
+                scale_conflict(column) or scale_conflict(column.get("metadata"))
+            ):
+                return True
+    return False
+
+
+def _parquet_conflict(path: Path) -> bool:
+    with pq.ParquetFile(
+        path, thrift_string_size_limit=2**20, thrift_container_size_limit=65536
+    ) as pf:
+        names = pf.schema_arrow.names[1:]
+        require(pf.metadata.num_columns == len(names) + 1)
+        if _table_conflict(pf.metadata.metadata, names):
+            return True
+        for schema in parquet_schemas(pf):
+            if _table_conflict(schema.metadata, names):
+                return True
+            for index in range(1, len(schema)):
+                if _table_conflict(schema.field(index).metadata, names):
+                    return True
+        for i in range(pf.num_row_groups):
+            group = pf.metadata.row_group(i)
+            for j in range(1, group.num_columns):
+                if _table_conflict(group.column(j).metadata, names):
+                    return True
+    return False
+
+
+def _declared_conflict(store: ChunkedExpressionStore) -> str | None:
+    layer = store.layer or "X"
+    if store.format in ("h5ad", "zarr"):
+        require(layer not in (".", "..") and "/" not in layer and "\x00" not in layer)
+    if store.format == "h5ad":
+        with h5py.File(store.path, "r") as root:
+            return _matrix_conflict(root, layer, hdf=True)
+    if store.format == "zarr":
+        # The default consolidated view can mask a direct declaration and vice versa.
+        for mode in (None, False):
+            group = zarr.open_group(str(store.path), mode="r", use_consolidated=mode)
+            if reason := _matrix_conflict(group, layer, hdf=False):
+                return reason
+    if store.format == "parquet" and _parquet_conflict(store.path):
+        return _DECLARED_TRANSFORM
+    return None
+
+
 def resolve_h5ad_layer(path: Path, requested_layer: str | None) -> str:
     """Resolve explicit H5AD layer, or auto-discover layers/counts when X is transformed."""
     if requested_layer is not None:
@@ -697,13 +751,7 @@ def resolve_h5ad_layer(path: Path, requested_layer: str | None) -> str:
     for candidate in ("counts", "raw_counts"):
         if candidate in layers:
             store_x = ChunkedExpressionStore(path, layer="X")
-            x_log = bool(store_x.matrix_attrs.get("log1p_applies_to_selected")) or (
-                declares_count_transform(
-                    store_x.matrix_attrs.get("representation"),
-                    store_x.matrix_attrs.get("transformation"),
-                )
-            )
-            if x_log:
+            if _declared_conflict(store_x):
                 return candidate
             all_nonneg, all_int, suspected_x, _ = _scan_expression_store(store_x)
             if not all_nonneg or not all_int or suspected_x:
@@ -816,25 +864,21 @@ def inspect_expression_artifact(
     all_nonneg, all_int, suspected, const_sum_depths = _scan_expression_store(store)
 
     reasons: list[str] = []
-    rep_attr = store.matrix_attrs.get("representation")
-    tx_attr = store.matrix_attrs.get("transformation")
-    explicit_tx = declares_count_transform(rep_attr, tx_attr) or bool(
-        store.matrix_attrs.get("log1p_applies_to_selected")
-    )
+    conflict = _declared_conflict(store)
     if not all_nonneg:
         reasons.append("negative_or_nonfinite_values")
     if not all_int:
         reasons.append("fractional_values")
-    if explicit_tx:
-        reasons.append("declared_transformed_metadata")
+    if conflict:
+        reasons.append(conflict)
     if suspected:
         reasons.append(SUSPECTED_TRANSFORM)
 
     if declared_class == "length_scaled_expected_counts":
         if not all_nonneg:
             raise ValueError("length_scaled_expected_counts must be nonnegative and finite")
-        if explicit_tx:
-            raise ValueError("length_scaled_expected_counts cannot declare normalized transform")
+        if conflict:
+            raise ValueError(f"length_scaled_expected_counts incompatible with {conflict}")
         if effective_lengths_path is None or not Path(effective_lengths_path).exists():
             raise ValueError("length_scaled_expected_counts requires an effective_lengths matrix")
         _validate_effective_lengths_matrix(
@@ -907,7 +951,7 @@ def inspect_expression_artifact(
             reasons=("ambient_adjusted_requires_fp_ambient_concordance",),
         )
 
-    if declared_class == "continuous_normalized" or not all_nonneg or not all_int or explicit_tx:
+    if declared_class == "continuous_normalized" or not all_nonneg or not all_int or conflict:
         return ExpressionInspection(
             path=str(p),
             sha256=store.content_sha256(),
