@@ -1012,6 +1012,7 @@ def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq()
         df_cnt.to_parquet(ws / "counts.pq", index=False)
         pd.DataFrame(
             {
+                "sample_id": df_cnt.columns[1:],
                 "donor_id": [f"D{i}" for i in range(n_samples)],
                 "arm": ["ctrl"] * 3 + ["stim"] * 3,
                 "batch": ["B1", "B2"] * 3,

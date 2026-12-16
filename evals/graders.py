@@ -395,6 +395,7 @@ async def _run_stdio_governance_async(
     df_counts.to_csv(data_dir / "counts.csv", index=False)
     pd.DataFrame(
         {
+            "sample_id": df_counts.columns[1:],
             "donor_id": [f"EVAL_DONOR_{i:02d}" for i in range(n_donors)],
             "arm": ["ctrl"] * 4 + ["stim"] * 4,
             "batch": ["B1", "B2"] * 4,

@@ -17,8 +17,9 @@ from scipy.stats import t as t_dist
 from devharness.bio.design import (
     BIOLOGICAL_UNIT_COLUMNS,
     build_design_matrix,
+    bulk_design_digest,
     extract_biological_units,
-    extract_formula_columns,
+    parse_safe_formula,
     require_design_condition,
 )
 from devharness.bio.kernels.nb_irls import DenseDesign, FixedEffectDesign, fit_statsmodels_nb
@@ -334,8 +335,19 @@ def _assert_no_pseudoreplication(
     units, resolved_unit_col = extract_biological_units(metadata, unit_column=unit_column)
     if len(set(units)) >= len(metadata):
         return
-    used_cols = extract_formula_columns(rhs or "1", [str(c) for c in metadata.columns])
-    if resolved_unit_col not in used_cols:
+    _, terms = parse_safe_formula(rhs or "1", [str(c) for c in metadata.columns])
+    if (
+        not any(
+            len(term) == 1
+            and term[0].column == resolved_unit_col
+            and (
+                term[0].categorical
+                or not pd.api.types.is_numeric_dtype(metadata[resolved_unit_col])
+            )
+            for term in terms
+        )
+        or metadata[resolved_unit_col].astype(str).tolist() != units
+    ):
         raise ValueError(
             f"Pseudoreplication refused: repeated biological units in "
             f"'{resolved_unit_col}' require unit blocking in formula"
@@ -353,12 +365,56 @@ def _assert_no_pseudoreplication(
         if target_meta_col is not None
         else [""] * len(metadata)
     )
+    if min(Counter(units).values()) < 2:
+        raise ValueError("PAIR_INCOMPLETE: blocked units require within-unit contrasts")
     pair_counts = Counter(zip(units, target_vals, strict=True))
     if max(pair_counts.values(), default=0) > 1:
         raise ValueError(
             f"Pseudoreplication refused: repeated observations per "
             f"({resolved_unit_col}, {target_term}) pair cannot be fit without aggregation"
         )
+
+
+def _validate_lengths(
+    arr: np.ndarray, effective_lengths: np.ndarray | None, measurement_class: str
+) -> None:
+    if effective_lengths is not None:
+        if measurement_class == "continuous_normalized":
+            raise ValueError("Continuous model cannot consume effective_lengths")
+        if (
+            effective_lengths.shape != arr.shape
+            or not np.isfinite(effective_lengths).all()
+            or np.any(effective_lengths <= 0)
+        ):
+            raise ValueError(
+                "effective_lengths must match counts and be strictly positive and finite"
+            )
+
+
+def _main_target(design: pd.DataFrame, metadata: pd.DataFrame, rhs: str, term: str) -> str:
+    """Resolve only parsed main effects, preserving punctuation in observed levels."""
+    _, terms = parse_safe_formula(rhs, list(metadata.columns))
+    candidates = (
+        [term]
+        if term in design.columns
+        else [str(c) for c in design.columns if c.startswith((f"{term}[", f"C({term})["))]
+    )
+    if len(candidates) == 1:
+        candidate = candidates[0]
+        for factors in terms:
+            if len(factors) != 1:
+                continue
+            factor = factors[0]
+            column = factor.column
+            if candidate == column:
+                return candidate
+            prefix = f"C({column})" if factor.categorical else column
+            if candidate.startswith(f"{prefix}[") and any(
+                candidate in (f"{prefix}[T.{level}]", f"{prefix}[{level}]")
+                for level in metadata[column].astype(str).unique()
+            ):
+                return candidate
+    raise ValueError(f"Ambiguous or missing target term '{term}' in {list(design.columns)}")
 
 
 def run_bulk_de(
@@ -380,6 +436,7 @@ def run_bulk_de(
     use_pydeseq2: bool = False,
     count_1_verified: bool | None = None,
     unit_column: str | None = None,
+    audited_design_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Run audited bulk DE on counts, tximport expected counts, or continuous data."""
     arr = np.asarray(counts, dtype=float)
@@ -392,19 +449,12 @@ def run_bulk_de(
         metadata, rhs=rhs, target_term=target_term, unit_column=unit_column
     )
     design_df = build_design_matrix("~ " + rhs, metadata)
-    if target_term not in design_df.columns:
-        matching = [
-            c
-            for c in design_df.columns
-            if c.startswith((f"{target_term}[", f"C({target_term})")) or c == target_term
-        ]
-        if len(matching) != 1:
-            raise ValueError(
-                f"Ambiguous or missing target term '{target_term}' in {list(design_df.columns)}"
-            )
-        target_col = matching[0]
-    else:
-        target_col = target_term
+    if audited_design_sha256 is not None:
+        units, column = extract_biological_units(metadata, unit_column=unit_column)
+        if bulk_design_digest(design_df, units, column, target_term) != audited_design_sha256:
+            raise ValueError("DESIGN_MISMATCH: consumed design differs from audit")
+    _validate_lengths(arr, effective_lengths, measurement_class)
+    target_col = _main_target(design_df, metadata, rhs, target_term)
 
     if measurement_class == "continuous_normalized":
         design_mat = np.asarray(design_df, dtype=float)

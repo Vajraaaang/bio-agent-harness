@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from collections import Counter
@@ -500,6 +502,129 @@ def _audit_unit_level_between_design(
     return alias_witness
 
 
+def bulk_design_digest(
+    design: pd.DataFrame, units: Sequence[str], unit_column: str, target: str
+) -> str:
+    """Bind the audited numeric design to ordered samples, unit assignment and target."""
+    header = [list(design.columns), list(design.index), list(units), unit_column, target]
+    digest = hashlib.sha256(json.dumps(header, separators=(",", ":")).encode())
+    digest.update(np.asarray(design, dtype="<f8").tobytes())
+    return digest.hexdigest()
+
+
+def check_embedded_bulk_design(
+    embedded: pd.DataFrame, aligned: pd.DataFrame, unit_column: str | None
+) -> None:
+    """Do not let an external sample sheet erase known batch or repeated-unit evidence."""
+    for col in embedded.columns.intersection(aligned.columns):
+        if embedded[col].astype(str).tolist() != aligned[col].astype(str).tolist():
+            raise ValueError("KEY_MISMATCH: conflicting embedded metadata")
+    for col in embedded.columns.difference(aligned.columns):
+        if str(col).casefold() in _NUISANCE_CANDIDATES and (
+            embedded[col].isna().any() or embedded[col].nunique() != 1
+        ):
+            raise ValueError("DESIGN_MISMATCH: unresolved embedded batch")
+        if str(col).casefold() in BIOLOGICAL_UNIT_COLUMNS:
+            units, _ = extract_biological_units(aligned, unit_column=unit_column)
+            groups = embedded[col].astype(str).str.strip().tolist()
+            if pd.Series(units).groupby(groups).nunique().gt(1).any():
+                raise ValueError("UNIT_UNVERIFIED: conflicting embedded units")
+
+
+def bulk_identity_columns(
+    columns: Sequence[str], unit: str | None, batches: Sequence[str], target: str
+) -> list[str]:
+    """Find CSV identity fields, including potential evidence outside the formula."""
+    declared = {unit, target, *batches}
+    return [
+        name
+        for name in columns
+        if name in declared
+        or name.casefold() in BIOLOGICAL_UNIT_COLUMNS
+        or name.casefold() in _NUISANCE_CANDIDATES
+    ]
+
+
+def _bulk_batch_identification(
+    df: pd.DataFrame,
+    formula: str,
+    batches: set[str],
+    diagnostics: dict[str, Any],
+) -> bool:
+    """Check batch identity regardless of numeric coding, without changing the fit."""
+    numeric = {
+        col: "category"
+        for col in batches
+        if pd.api.types.is_numeric_dtype(df[col]) and df[col].nunique() > 1
+    }
+    if not numeric:
+        return True
+    nominal = build_design_matrix(formula, df.astype(numeric))
+    audit = design_matrix_diagnostics(nominal)
+    diagnostics["nominal_batch_rank"] = audit["rank"]
+    diagnostics["nominal_batch_columns"] = audit["column_count"]
+    return bool(audit["rank"] == audit["standardized_rank"] == audit["column_count"])
+
+
+def _bulk_design_refusals(
+    df: pd.DataFrame,
+    units: list[str],
+    unit_column: str,
+    formula: str,
+    batch_columns: Sequence[str],
+    target: str,
+    minimum_units: int,
+    diagnostics: dict[str, Any],
+) -> list[str]:
+    """The legacy bulk estimator consumes one row per observation without aggregation."""
+    refusals = []
+    _, terms = parse_safe_formula(formula, list(df.columns))
+    main = {term[0].column: term[0] for term in terms if len(term) == 1}
+    if target not in main:
+        refusals.append("target_column_absent_from_formula")
+    candidates = {str(c) for c in df.columns if str(c).casefold() in _NUISANCE_CANDIDATES}
+    batches = candidates.union(batch_columns)
+    for col in batches:
+        labels = df[col].astype(str).str.strip().str.casefold()
+        if (
+            df[col].isna().any()
+            or labels.isin({"", "na", "none", "unknown", "nan"}).any()
+            or (df[col].nunique() > 1 and (col not in main or col == target or col == unit_column))
+        ):
+            refusals.append("DESIGN_MISMATCH")
+            break
+    if not refusals and not _bulk_batch_identification(df, formula, batches, diagnostics):
+        refusals.append("rank_deficient_or_confounded_design")
+    if unit_column.casefold() in {"sample", "sample_id"} or df[unit_column].isna().any():
+        refusals.append("UNIT_UNVERIFIED")
+    # A library or specimen key cannot split a known repeated donor into independent units.
+    for col in df.columns:
+        if str(col).casefold() in BIOLOGICAL_UNIT_COLUMNS and col != unit_column:
+            known = df[col].astype(str).str.strip()
+            if pd.Series(units, index=df.index).groupby(known).nunique().gt(1).any():
+                refusals.append("UNIT_UNVERIFIED")
+                break
+    if len(set(units)) < len(df):
+        # Only units with within-unit variation contribute to a blocked contrast.
+        distinct = df[target].groupby(units).nunique()
+        paired = int(distinct.gt(1).sum())
+        diagnostics["paired_biological_units"] = paired
+        if paired < minimum_units:
+            refusals.append("insufficient_paired_biological_units")
+        if paired != len(distinct):
+            refusals.append("PAIR_INCOMPLETE")
+        block = main.get(unit_column)
+        if (
+            block is None
+            or unit_column == target
+            or (pd.api.types.is_numeric_dtype(df[unit_column]) and not block.categorical)
+            or df[unit_column].astype(str).tolist() != units
+            or len(set(zip(units, df[target].astype(str), strict=True))) < len(df)
+        ):
+            refusals.append("Pseudoreplication")
+    return refusals
+
+
 def check_answerability(
     metadata: Path | pd.DataFrame,
     *,
@@ -508,6 +633,7 @@ def check_answerability(
     batch_columns: Sequence[str] = (),
     unit_column: str | None = None,
     require_independent_donors: bool = True,
+    bulk_fit: bool = False,
     min_units_per_arm: int = 2,
     condition_number_limit: float = DESIGN_CONDITION_NUMBER_LIMIT,
 ) -> dict[str, Any]:
@@ -602,11 +728,35 @@ def check_answerability(
         "insufficient_biological_units_per_arm",
         "insufficient_total_biological_units",
     }
-    answerable = not any(code in fatal for code in refusal_codes)
+    bulk_refusals = (
+        _bulk_design_refusals(
+            df,
+            units,
+            resolved_unit_col,
+            formula,
+            batch_columns,
+            target_column,
+            2 * min_units_per_arm,
+            diag,
+        )
+        if bulk_fit
+        else []
+    )
+    refusal_codes.extend(code for code in bulk_refusals if code not in refusal_codes)
+    answerable = not bulk_refusals and not any(code in fatal for code in refusal_codes)
     return {
         "answerable": bool(answerable),
         "epistemic_state": "E1" if answerable else "E_ABSTAIN",
         "formula_checked": full_formula,
+        **(
+            {
+                "bulk_design_sha256": bulk_design_digest(
+                    design_df, units, resolved_unit_col, target_column
+                )
+            }
+            if bulk_fit and answerable
+            else {}
+        ),
         "forced_batch_columns": forced_batches,
         "undeclared_batch_warnings": sorted(undeclared),
         "biological_unit_column": resolved_unit_col,
