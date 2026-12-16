@@ -233,7 +233,10 @@ def resolve(raw: bytes, schema: str, snapshot: Snapshot) -> tuple[Graph, Record]
         g = Graph(replace(snapshot, objects=(*snapshot.objects, (record.digest, raw))))
     require(g.record(record.digest, schema) == record, "INPUT_MISMATCH")
     reconcile(g)
-    if schema in ("ObservationSeal", "Judgment", "Assessment", "Closure", "Hold") and not g.view:
+    if not g.view and (
+        schema in ("ObservationSeal", "Judgment", "Assessment", "Closure", "Hold")
+        or any(r.name == "Closure" for r in g.records.values())
+    ):
         check_history(g, None)
     return g, record
 
@@ -286,6 +289,8 @@ def validate_seal(seal: bytes, snapshot: Snapshot) -> Record:
     """No access to the complete freeze or truth. Reject even unreferenced extra objects."""
     require(snapshot.view is not None, "UNKNOWN_HISTORY")
     g, record = resolve(seal, "ObservationSeal", snapshot)
+    current = g.floors[len(g.floors)]
+    require(not current["closed"] or current["review"], "UNKNOWN_HISTORY")
     subjects, journal = journal_keys(g)
     history.prefix(g, len(g.floors))
     span = g.floors[len(g.floors)]["span"]

@@ -123,11 +123,17 @@ def interventions(g: Graph, c: Fields, r: Fields, events: tuple[Fields, ...]) ->
                 ),
                 "UNKNOWN_HISTORY",
             )
-    if c["assessment"]:
+    if charge["seal"]:
         seal = g.body(charge["seal"])
+        earlier = g.value(g.value(seal["accounting"])["interventions"])
+        require(earlier == changes[: len(earlier)], "UNKNOWN_HISTORY")
+        seal_time = next(x["instant"] for x in events if x["action"] == "SEAL")
         require(
-            g.value(seal["accounting"])["interventions"] == c["interventions"], "UNKNOWN_HISTORY"
+            all(g.value(x["incident"])["instant"] >= seal_time for x in changes[len(earlier) :]),
+            "UNKNOWN_HISTORY",
         )
+        if c["assessment"]:
+            require(earlier == changes, "UNKNOWN_HISTORY")
 
 
 def prefix(g: Graph, ordinal: int) -> None:
@@ -177,13 +183,24 @@ def orphan_entries(g: Graph, c: Fields) -> list[tuple[int, int]]:
     inv = g.body(g.body(g.body(c["debit"])["intent"])["inventory"])
     scope = g.body(g.body(inv["plan"])["scope"])
     path = g.value(charge["path"]) if charge["path"] else ()
-    used = {x["start"] for x in path}
+    used = {x["start"] for x in path if x["terminal"]}
+    active = {x["start"] for x in path if x["start"] and not x["terminal"]}
+    entered = {x["subject"]: x["instant"] for x in g.value(c["log"]) if x["action"] == "START"}
+    last = 0
     result = []
     for row in g.value(charge["orphans"]):
         rev = row["revision"]
         start = g.body(row["start"])
         delta = g.value(row["delta"])
         host = g.subjects.get(rev)
+        lease = g.value(start["lease"])
+        require(
+            last < rev
+            and lease["consumed"] <= delta["started"] < lease["expires"]
+            and delta["started"] <= g.value(c["log"])[-1]["instant"]
+            and (row["start"] not in active or entered.get(row["start"], "~") <= delta["started"]),
+            "UNKNOWN_HISTORY",
+        )
         require(
             row["start"] not in used
             and start["debit"] == c["debit"]
@@ -211,5 +228,70 @@ def orphan_entries(g: Graph, c: Fields) -> list[tuple[int, int]]:
                 and terminal.get("archive") == (row["stage"]["content"] if row["stage"] else None),
                 "UNKNOWN_HISTORY",
             )
+        last = end
         result.append((rev, end))
     return result
+
+
+def retry_guard(g: Graph, start: Fields, lease: Fields, scope: Fields) -> None:
+    """An unfinished Start has no Execution.prior yet. Verify the lease chain on its own."""
+    if not lease["retry"]:
+        require(start["ordinal"] == start["generation"] == 1, "UNKNOWN_HISTORY")
+        return
+    approval = g.value(lease["retry"])
+    old = g.body(approval["terminal"])
+    parent = g.body(old["start"])
+    stop = old["usage"]["termination"]
+    require(
+        all(
+            start[k] == parent[k]
+            for k in ("debit", "cell", "index", "opportunity", "inputs", "request")
+        )
+        and start["ordinal"] == parent["ordinal"] + 1
+        and start["generation"] == parent["generation"] + 1
+        and start["epoch"] >= parent["epoch"]
+        and old["outcome"] == "INTERRUPTED"
+        and g.value(old["refusal"])["cause"] == "TRANSIENT"
+        and stop
+        and g.value(stop)["status"] == "STOPPED"
+        and g.value(stop)["incident"] == old["refusal"]
+        and g.value(stop)["instant"] <= approval["issued"] <= lease["consumed"]
+        and approval["officer"] in g.value(scope["review_policy"])["officers"]
+        and approval["request"] == start["request"],
+        "UNKNOWN_HISTORY",
+    )
+
+
+def check_sealed_events(g: Graph, intent: Fields, accounting: Fields) -> None:
+    """No opening on a cancellation or an intervention that lacks an accounted subject."""
+    policy = g.value(intent["officers"])
+    r = g.body(intent["reservation"])
+    first = g.value(r["approval"])["instant"]
+    earliest = {r["id"]: first, intent["id"]: g.value(intent["policy"])["pages"][-1]["instant"]}
+    path = g.value(accounting["path"])
+    for row in path:
+        instant = g.value(row["lease"])["consumed"]
+        earliest.setdefault(row["opportunity"], instant)
+        earliest[g.body(row["start"])["id"]] = instant
+    last = first
+    seen = set()
+    for event in g.value(accounting["interventions"]):
+        d = event["incident"]
+        record = g.value(d)
+        require(
+            event["subject"] in earliest
+            and d["content"] not in seen
+            and record["actor"] in policy["officers"]
+            and earliest[event["subject"]] <= record["instant"] <= path[-1]["won"]
+            and last <= record["instant"]
+            and not record["native"]
+            and not record["original"]
+            and not record["trace"],
+            "UNKNOWN_HISTORY",
+        )
+        require(
+            record["stage"] != "CANCELLED" and record["cause"] not in ("CANCELLED", "INTERRUPTED"),
+            "UNKNOWN_HISTORY",
+        )
+        last = record["instant"]
+        seen.add(d["content"])

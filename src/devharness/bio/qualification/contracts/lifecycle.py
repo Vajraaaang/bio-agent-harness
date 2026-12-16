@@ -334,6 +334,16 @@ def charged(g: Graph, c: Fields) -> list[tuple[str, str]]:
     steps = [("PENDING", c["intent"]), ("CONFIRM", d["receipt"]["content"]), ("CHARGE", c["debit"])]
     if charges["path"]:
         steps.extend(path_events(g, c["debit"], charges["path"]))
+        for entry in g.value(charges["path"]):
+            if entry["terminal"]:
+                e = g.body(entry["terminal"])
+                if e["outcome"] == "INTERRUPTED" and e["capture"]:
+                    require(
+                        c["disposition"] == "QUARANTINED"
+                        and not c["assessment"]
+                        and not charges["seal"],
+                        "UNKNOWN_HISTORY",
+                    )
     if charges["seal"]:
         seal = g.body(charges["seal"])
         require(

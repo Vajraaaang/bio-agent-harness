@@ -5,11 +5,12 @@ from struct import unpack_from
 
 from devharness.custody.v3.codec import Fields, Record, canonical, require
 
-from .comparison import compare, differences, outward
+from .comparison import compare, differences, outward, reconcile_reference
 from .graph import Graph
 from .matrix import observation_order, scheduled
 from .observations import commitment
 from .openings import check_study
+from .review import check_roster
 from .wire import row_root, sha
 
 
@@ -127,6 +128,9 @@ def trace(components: list[Fields], n: int, available: bool) -> None:
                 and p <= Fraction(*feature["holm"]) <= 1,
                 "INPUT_MISMATCH",
             )
+
+    if available:
+        reconcile_reference(components)
 
 
 def check_row(g: Graph, c: Fields, cell: Fields, row: Fields, item: Fields) -> None:
@@ -396,7 +400,6 @@ def assessment(g: Graph, a: Fields) -> None:
     totals_by_id = {t["cell"]: t for t in g.value(j["totals"])}
     for gate, limit in zip(p["gates"], a["limits"], strict=True):
         bound(g, gate, limit, totals_by_id[gate["challenge"]], p, a["plan"])
-    from .review import check_roster
 
     check_roster(g, a, j, seal, roster)
     discrepancies = g.value(j["discrepancies"])

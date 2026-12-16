@@ -475,6 +475,9 @@ def capture(g: Graph, c: Fields) -> list[Fields]:
     if c["archive"] is None:
         return []
     a = unpack(g, c, attempt, source.cut.freeze)
+    g.archived[c["archive"]["content"]] = {r.digest for r in a.records} | {
+        sha(x) for x in a.objects
+    }
     result = retained_report(g, a, design, c)
     records, objects = registration(g, design.inputs.method)
     evidence = (design.evidence, result.evidence)

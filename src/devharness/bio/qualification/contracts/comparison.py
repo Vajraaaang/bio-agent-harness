@@ -78,6 +78,17 @@ def observed(rows: list[Fields]) -> tuple[Adjustment, ...]:
     return adjusted
 
 
+def reconcile_reference(components: list[Fields]) -> tuple[Adjustment, ...]:
+    keys = tuple(v["hypothesis"] for v in components)
+    expected = adjust_family(keys, tuple((v["hypothesis"], Fraction(*v["p"])) for v in components))
+    for row, checked in zip(components, expected, strict=True):
+        require(
+            Fraction(*row["q"]) == checked.bh and Fraction(*row["holm"]) == checked.holm,
+            "ORACLE_MISMATCH",
+        )
+    return expected
+
+
 def compare(rows: list[Fields], reference: Fields, threshold: Fraction) -> list[Fields]:
     actual = observed(rows)
     keys = tuple(x.key for x in actual)
@@ -85,9 +96,7 @@ def compare(rows: list[Fields], reference: Fields, threshold: Fraction) -> list[
     available = reference["disposition"] == "REBUILT"
     if available:
         require([v["hypothesis"] for v in computed] == list(keys), "FAMILY_MISMATCH")
-        expected = adjust_family(
-            keys, tuple((v["hypothesis"], Fraction(*v["p"])) for v in computed)
-        )
+        expected = reconcile_reference(computed)
     result = []
     for i, (row, v, a) in enumerate(zip(rows, computed, actual, strict=True)):
         detail = row["diagnostic"]
@@ -95,7 +104,6 @@ def compare(rows: list[Fields], reference: Fields, threshold: Fraction) -> list[
         if available:
             b = expected[i]
             assert a.probability is not None
-            require(Fraction(*v["q"]) == b.bh and Fraction(*v["holm"]) == b.holm, "ORACLE_MISMATCH")
             component = (
                 detail["statistic"] == v["statistic"]
                 and a.probability == b.probability
@@ -122,7 +130,7 @@ def compare(rows: list[Fields], reference: Fields, threshold: Fraction) -> list[
 
 
 def differences(comparison: Fields, reference: Fields) -> list[str]:
-    if reference["disposition"] == "UNAVAILABLE":
+    if reference["disposition"] == "UNAVAILABLE" or comparison["missing_effect"] == "NO_ESTIMATE":
         return ["MISSING_DIAGNOSTIC"]
     if not all(
         all(v[k] for k in ("component", "diagnostic", "threshold", "family"))

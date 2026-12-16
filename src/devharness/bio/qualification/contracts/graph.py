@@ -177,6 +177,7 @@ class Graph:
         self.identities: dict[str, Fields] = {}
         self.sources: dict[str, set[str]] = {}
         self.operations = 0
+        self.archived: dict[str, set[str]] = {}
         self.used: set[str] = set()
         self.view: Fields | None = None
         self.views: dict[str, Fields] = {}

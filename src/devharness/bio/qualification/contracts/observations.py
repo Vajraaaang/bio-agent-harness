@@ -5,6 +5,7 @@ from devharness.custody.v3.codec import Fields, Record, canonical, require
 from .capture import admission
 from .causes import classify
 from .graph import Graph
+from .history import check_sealed_events, retry_guard
 from .lifecycle import path_events, timing
 from .lineage import admission_origin
 from .matrix import observation_order, unique
@@ -37,6 +38,7 @@ def start(g: Graph, s: Fields) -> None:
         and lease["target"] == s["opportunity"],
         "UNKNOWN_HISTORY",
     )
+    retry_guard(g, s, lease, scope)
     receipt = g.value(g.body(s["debit"])["receipt"])
     require(
         receipt["instant"] <= lease["consumed"] < lease["expires"]
@@ -186,8 +188,12 @@ def refusal(g: Graph, s: Fields, e: Fields, cell: Fields) -> None:
     incident = g.value(e["refusal"])
     rule = g.value(cell["failure_rule"])
     causes = rule["abstention"] if e["outcome"] == "ABSTAINED" else rule["numerical"]
-    if e["outcome"] in ("INTERRUPTED", "CANCELLED"):
-        causes = [e["outcome"], "TRANSIENT"]
+    if e["outcome"] == "INTERRUPTED":
+        causes = ["INTERRUPTED", "TRANSIENT"]
+        if incident["stage"] == "STARTED" and incident["native"]:
+            causes = [classify(incident["native"]).reason]
+    if e["outcome"] == "CANCELLED":
+        causes = ["CANCELLED"]
     require(
         incident["cause"] in causes
         and incident["actor"] == s["worker"]
@@ -226,7 +232,8 @@ def refusal(g: Graph, s: Fields, e: Fields, cell: Fields) -> None:
         require(incident["native"], "REFERENCE_MISSING")
         mapped = classify(incident["native"])
         require(
-            mapped.reason == incident["cause"] and mapped.disposition == e["outcome"],
+            mapped.reason == incident["cause"]
+            and e["outcome"] == ("FAILED" if mapped.disposition == "FAILED" else "INTERRUPTED"),
             "INVALID_PROCEDURE",
         )
     if stage == "STARTED":
@@ -404,6 +411,7 @@ def seal(g: Graph, record: Record) -> None:
     require([item["opportunity"] for item in items] == [r["id"] for r in planned], "INPUT_MISMATCH")
     path_events(g, v["debit"], g.value(v["accounting"])["path"])
     accounting(g, items, g.value(v["accounting"]))
+    check_sealed_events(g, i, g.value(v["accounting"]))
     history = (
         dict(plan=i["plan"], cell=r["cell"], index=r["index"], item=item)
         for r, item in zip(planned, items, strict=True)
