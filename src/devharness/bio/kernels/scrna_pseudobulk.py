@@ -268,6 +268,22 @@ def run_pseudobulk_aggregate(
     )
     int_counts = np.rint(pb_counts).astype(np.int64)
     pb_meta_out = pb_meta.copy()
+    # The aggregate index is the H5AD observation key. Carry it on the
+    # separate metadata table without replacing the biological unit column.
+    sample_keys = pb_meta_out.index.astype(str)
+    units, resolved_column = extract_biological_units(pb_meta_out, unit_column=unit_column)
+    if (
+        resolved_column.casefold() in {"sample", "sample_id"}
+        or not sample_keys.is_unique
+        or sample_keys.tolist() != units
+        or any(
+            pb_meta_out[c].astype(str).tolist() != units
+            for c in pb_meta_out.columns
+            if str(c).casefold() in {"sample", "sample_id"}
+        )
+    ):
+        raise ValueError("KEY_MISMATCH: conflicting or duplicate pseudobulk observation keys")
+    pb_meta_out["sample_id"] = sample_keys
     pb_meta_out["total_counts"] = int_counts.sum(axis=0).astype(np.int64)
     pb_mat = sparse.csr_matrix(int_counts.T)
     out_ad = ad.AnnData(

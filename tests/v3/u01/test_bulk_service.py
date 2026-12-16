@@ -481,3 +481,62 @@ def test_punctuation_in_main_level(service: WorkspaceKernelService) -> None:
         unit_column="mouse",
     )
     assert direct["design_columns"] == ["Intercept", "arm[T.B:20]"]
+
+
+def test_pseudobulk_keys_and_collisions(service: WorkspaceKernelService) -> None:
+    import anndata as ad
+
+    from devharness.bio.kernels import scrna_pseudobulk as pb
+
+    source = service.workspace / "cells.h5ad"
+    result_path = service.workspace / "aggregate.h5ad"
+    cells = ad.AnnData(
+        X=np.random.default_rng(819).poisson(12, (48, 15)),
+        obs=pd.DataFrame(
+            {
+                "mouse": np.repeat(list("abcdefgh"), 6),
+                "arm": np.repeat(["A", "B"], 24),
+                "sample_id": ["foreign"] * 48,
+            },
+            index=[f"cell{i}" for i in range(48)],
+        ),
+        var=pd.DataFrame(index=[f"g{i}" for i in range(15)]),
+    )
+    cells.write_h5ad(source)
+
+    def aggregate(path: Path, **kwargs: Any) -> dict[str, Any]:
+        return pb.run_pseudobulk_aggregate(
+            source, output_h5ad_path=path, condition_column="arm", unit_column="mouse", **kwargs
+        )
+
+    result = aggregate(result_path)
+    sheet = pd.DataFrame(result["metadata_rows"])
+    stored = ad.read_h5ad(result_path)
+    assert sheet["sample_id"].tolist() == stored.obs_names.tolist() == sheet["mouse"].tolist()
+
+    def fit(table: pd.DataFrame) -> pd.DataFrame:
+        table.to_parquet(service.workspace / "sheet.parquet", index=False)
+        return rows(
+            service,
+            service.handle_bulk_de(
+                expression=result_path.name,
+                metadata="sheet.parquet",
+                formula="~ arm",
+                target_term="arm",
+                unit_column="mouse",
+            ),
+        )
+
+    pd.testing.assert_frame_equal(fit(sheet), fit(sheet.iloc[::-1]))
+    bad = service.workspace / "bad.h5ad"
+    with pytest.raises(ValueError, match="KEY_MISMATCH"):
+        aggregate(bad, covariates=("sample_id",))
+    assert not bad.exists()
+    corrupt = sheet.drop(columns="sample_id").set_index("mouse", drop=False)
+    corrupt.index = pd.Index(["a"] * len(sheet), name="mouse")
+    with patch.object(
+        pb, "aggregate_donor_pseudobulk", return_value=(stored.X.toarray().T, corrupt)
+    ):
+        with pytest.raises(ValueError, match="KEY_MISMATCH"):
+            aggregate(bad)
+    assert not bad.exists()
