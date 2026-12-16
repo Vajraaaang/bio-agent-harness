@@ -3,7 +3,7 @@
 import re
 from collections import Counter
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from io import BytesIO
 from struct import unpack_from
@@ -457,6 +457,60 @@ def facts(g: Graph, c: Fields, source: Replay, design: Candidate) -> None:
     )
 
 
+def archived_design(
+    g: Graph, c: Fields, source: Replay, design: Candidate, archive: Archive
+) -> Candidate:
+    """Rebuild an independently retained T07 realization with its original SVD diagnostic."""
+    e = source.snapshot.enrollment
+    pairs = e.pairs.pairs
+    n = len(pairs)
+    mask = int.from_bytes(source.cut.assignment, "little")
+    d = design.inputs
+    # The two rows of each block have opposite half-codes. Raw Gram is
+    # diag(2, ..., 2, n/2), so uncentered RMS scaling gives 2n I exactly.
+    require(2 <= n <= 16 and mask < 1 << n, "INPUT_MISMATCH")
+    expected = tuple(
+        (*(float(j == i) for j in range(n)), float(row == ((mask >> i) & 1)) - 0.5)
+        for i in range(n)
+        for row in (0, 1)
+    )
+    require(
+        d.coefficients == (*(p.unit for p in pairs), "active_minus_control")
+        and d.observations == tuple(k for p in pairs for k in (p.first, p.second))
+        and d.x == expected
+        and d.c == (0.0,) * n + (1.0,)
+        and d.denominators == (n, n)
+        and d.rank == n + 1
+        and d.residual_df == n - 1
+        and d.log_offsets is None
+        and not d.excluded,
+        "INPUT_MISMATCH",
+    )
+    condition = g.value(c["actual"])["condition"]
+    require(
+        all(1 <= v <= e.profile.max_condition and v - 1 <= 1e-10 for v in (condition, d.condition)),
+        "INPUT_MISMATCH",
+    )
+    records = design.evidence.records
+    originals = [r for r in records if r.name == "DesignRealization"]
+    require(len(originals) == 1, "INPUT_MISMATCH")
+    local = originals[0]
+    require(
+        local.digest == d.realization
+        and local.payload["standardized_condition_number"] == d.condition,
+        "INPUT_MISMATCH",
+    )
+    retained = g.codec.make(
+        local.name, dict(local.payload, standardized_condition_number=condition)
+    )
+    require([r for r in archive.records if r.name == local.name] == [retained], "INPUT_MISMATCH")
+    inputs = d.model_copy(update=dict(condition=condition, realization=retained.digest))
+    evidence = replace(
+        design.evidence, records=tuple(retained if r is local else r for r in records)
+    )
+    return replace(design, inputs=inputs, evidence=evidence)
+
+
 def capture(g: Graph, c: Fields) -> list[Fields]:
     """Rebuild original T07 evidence and compare the complete archive to the supplied cut."""
     scope = g.body(c["scope"])
@@ -468,13 +522,16 @@ def capture(g: Graph, c: Fields) -> list[Fields]:
     req = g.data(c["request"])
     screen_fixture(g.codec, source, req, g.data(c["premises"]))
     design = realize_fixture(g.codec, source, req, source.cut.freeze)
-    require(design.inputs.encode() == g.data(c["actual"]), "INPUT_MISMATCH")
-    facts(g, c, source, design)
     subject(g, c, source)
+    a = unpack(g, c, attempt, source.cut.freeze) if c["archive"] is not None else None
+    actual = g.data(c["actual"])
+    if a is not None and design.inputs.encode() != actual:
+        design = archived_design(g, c, source, design, a)
+    require(design.inputs.encode() == actual, "INPUT_MISMATCH")
+    facts(g, c, source, design)
     reconcile_edges(g, source, design)
-    if c["archive"] is None:
+    if a is None:
         return []
-    a = unpack(g, c, attempt, source.cut.freeze)
     g.archived[c["archive"]["content"]] = {r.digest for r in a.records} | {
         sha(x) for x in a.objects
     }
