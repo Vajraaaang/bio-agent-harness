@@ -398,3 +398,47 @@ def test_retirement_during_computation_fences_publication(tmp_path: Path) -> Non
         concurrent.execute_tier1(request())
     assert ex.dag.verify_root() == (True, 1)
     assert ex.ledger.branch_visible_run_ids("s", "s:main") == set()
+
+
+def test_two_writers_and_replayed_marker(tmp_path: Path) -> None:
+    ex = workspace(tmp_path.resolve())
+    p = ex.execute_tier1(request())
+    interrupt_install(ex, "branch_created", p.run_id)
+    marker = ex.dag.root / PENDING
+    saved = marker.read_bytes()
+
+    def writer(title: str) -> str:
+        return str(
+            fork_branch(
+                ex.ledger,
+                ex.dag,
+                session_id="s",
+                branch_id=title,
+                title=title,
+                parent_branch_id="C",
+            )["dag_node_sha256"]
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        siblings = set(pool.map(writer, ("D", "E")))
+    assert ex.dag.verify_root() == (True, 4)
+    chain = ex.dag.list_chain()
+    assert {node["node_sha256"] for node in chain[-2:]} == siblings
+    assert chain[1]["node_sha256"] == json.loads(saved)["node"]
+    assert {b["branch_id"] for b in ex.ledger.list_branches("s")} == {"s:main", "C", "D", "E"}
+    current = ex.dag.root_file.read_bytes()
+    marker.write_bytes(saved)
+    with pytest.raises(ValueError, match="Divergent"):
+        ex.ledger.list_branches("s")
+    assert ex.dag.root_file.read_bytes() == current and marker.read_bytes() == saved
+
+
+def test_unpaired_legacy_reference_cannot_authorize_a_branch(tmp_path: Path) -> None:
+    ex = workspace(tmp_path.resolve())
+    with ex.ledger.transaction() as conn:
+        ex.ledger.append_event(
+            conn, session_id="s", kind="branch_backtrack", payload={"dag_node_sha256": "a" * 64}
+        )
+    with pytest.raises(ValueError, match="legacy DAG publication"):
+        ex.ledger.list_branches("s")
+    assert not ex.dag.root_file.exists()
