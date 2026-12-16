@@ -123,3 +123,15 @@ open, T18 stays mock-only and `clinical_release_allowed = false`.
   `t12b/test_statistic.py` and `t12d/test_programs.py`.
 - This file is the only documentation change. No T06, proof 4, contract,
   registry, estimator, threshold, workflow or dependency edits.
+
+## Spatial arithmetic follow-up
+
+Review identified finite helper inputs outside the usual admitted scale
+that exhausted binary64 arithmetic. On the three-node path, direct probes
+of the original correction reproduced division by zero at (0,1e−200,0),
+a NaN estimate at (0,1e200,0) and summation overflow at (0,1.8e154,0)
+and (0,1e308,1e308). All four now return `unavailable` with reason
+`unresolved` and both numbers null. The helper retains the original
+calculation and relative-error threshold. Direct checks at (0,1,0) and
+(0,3,0) each gave −1 before and after. The focused command above now
+includes five additional cases. No new expression scale is admitted.

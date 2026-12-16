@@ -28,17 +28,31 @@ def pattern(keys: Keys, edges: tuple[Edge, ...], values: dict[str, float]) -> Pa
             moran_i=None,
             reference_mean=None,
         )
-    # Subtract the minimum before centering to retain differences on large baselines.
-    mean = fsum(v - low for v in values.values()) / n
-    z = {key: (v - low) - mean for key, v in values.items()}
-    energy = fsum(v * v for v in z.values())
-    product = fsum(z[i] * z[j] for i, j in edges)
+    statistic = _moran(n, edges, values, low)
+    if statistic is None:
+        return Pattern(status="unavailable", reason="unresolved", moran_i=None, reference_mean=None)
     return Pattern(
         status="estimated",
         reason=None,
-        moran_i=(n / m) * product / energy,
+        moran_i=statistic,
         reference_mean=-1 / (n - 1),
     )
+
+
+def _moran(n: int, edges: tuple[Edge, ...], values: dict[str, float], low: float) -> float | None:
+    # Subtract the minimum before centering to retain differences on large baselines.
+    try:
+        mean = fsum(v - low for v in values.values()) / n
+        z = {key: (v - low) - mean for key, v in values.items()}
+        energy = fsum(v * v for v in z.values())
+        if energy == 0 or not isfinite(energy):
+            return None
+        product = fsum(z[i] * z[j] for i, j in edges)
+    except OverflowError:
+        # fsum can overflow even when every individual term is finite.
+        return None
+    statistic = (n / len(edges)) * product / energy
+    return statistic if isfinite(statistic) else None
 
 
 def components(
