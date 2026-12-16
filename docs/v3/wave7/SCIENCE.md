@@ -1,5 +1,7 @@
 # Scientific scope, generators and independent truth
 
+**Corrective interpretation.** Require the actual keyed axes, every biological dependency and applicable scale evidence. Compare candidate and oracle against independent evidence. Keep raw-count sharp-null meaning distinct from absolute abundance. Untied, tied and nuisance-shift controls must all be represented at their appropriate levels. A literal schedule supplies no evidence of study-varying calibration. See [reviewed scenarios](corrective/REPRODUCTIONS.md) and [required successor](corrective/SUCCESSOR.md).
+
 [Index](README.md) · [Statistical requirements](STATISTICS.md) · [Contracts](CONTRACTS.md)
 
 ## What can be assessed
@@ -54,6 +56,10 @@ These are optimistic mathematical ceilings `floor(0.8 × slot × 2^b)`. Actual l
 Blind screen using the law and only allowed information. Incorporate known structural ties when independently determined blind. With k realized zero differences, the component minimum is `2^(k−b)`. Never inspect protected outcomes to screen before spend. After opening, preserve valid computed estimates and record a resolution restriction if **no** hypothesis can pass the first Holm step. Keep the spent opportunity with zero detections. Do not demand every component clear the first cutoff. Keep the T05 grader's independent refusal and T11 arithmetic result distinct.
 
 T11 archives expose observed diagnostics, not a full candidate trace or claim. Generate the oracle trace independently and compare observable quantities to retained T11 evidence. For small public controls, vary the candidate's observed mask across the finite support and verify each actual result. Never populate an absent candidate field using expected values. The adjudicator derives the candidate decision independently. No candidate-issued scientific verdict is accepted.
+
+### Interpreting the recovery controls
+
+The original T00 `absent_population` is an administrative count of empty roster entries with no selected members. It cannot establish biological absence. Preserve that field with the original digest and show the linked collection, post-QC and selection evidence at every consumption boundary. For the [biology controls](corrective/controls/biology.md), D9/A (2, 0, 0) contributes one empty entry and one `zero_recovery`. A separate **named population** with (8, 6, 0) contributes one empty entry and one `no_selected_members`. The pooled all-cells profile requires selected equal to post-QC and therefore cannot use this second control. A (0, 0, 0) group is `not_collected`. A measured zero is counted only for an included, observed aggregate. Missing or contradictory membership stays held. No unconditional biological comparison can follow from conditional recovery.
 
 ## Independently generated challenges
 

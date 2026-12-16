@@ -1,5 +1,7 @@
 # Wave 7 verification register
 
+**Additional mandatory matched controls.** Apply the [corrective register](corrective/REGISTER.md) and [frozen public cases](corrective/controls/README.md) alongside the existing A and Q cases. IDs within C02 are qualified by packet name. Use the [independent verification procedure](corrective/VERIFICATION.md). Record each applicable case as failed, blocked, independently demonstrated at a named scope or explicitly unsupported with tested refusal. A row in this table confers no demonstrated coverage.
+
 [Index](README.md) · [Parent cases](../ACCEPTANCE.md) · [Owners](PLAN.md)
 
 These cases are **required, unevaluated** implementation gates. Each child delivers positive and adversarial controls through public entry points. T13-09 repeats cross-task cases and proves the hold projection. T19a still owns full investigation-policy trials. Preserve the original 49-case register. Child numbers below use the T13 prefix.

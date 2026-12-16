@@ -1,5 +1,7 @@
 # Evidence contracts and authority boundaries
 
+**Development amendment.** Apply the [successor invariants and compatibility rules](corrective/SUCCESSOR.md) before interpreting the original proposed fields below. Retain the old version and T00 bytes. Freeze a distinct canonical table and reject mixtures. A packet can be validly encoded while containing false scientific claims. Do not derive authority, current applicability or independent assessment from the submitted packet alone.
+
 [Index](README.md) · [Execution](EXECUTION.md) · [R2.1 contracts](../CONTRACTS.md#qualification-release-and-migration-records) · [T00 wire](../decisions/wire.md)
 
 ## Two separate identities
