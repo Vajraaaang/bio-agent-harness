@@ -375,6 +375,7 @@ def test_e2e_confirmatory_l2_to_l3_and_confounded_abstention_stdio_mcp() -> None
 
             pd.DataFrame(
                 {
+                    "sample_id": df.columns[1:],
                     "donor_id": [f"D_{tag}_{i}" for i in range(n_donors)],
                     "arm": ["ctrl"] * 5 + ["stim"] * 5,
                     "batch": ["B1", "B2"] * 5,

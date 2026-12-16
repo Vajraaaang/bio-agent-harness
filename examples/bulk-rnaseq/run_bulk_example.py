@@ -59,6 +59,7 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
 
         meta_df = pd.DataFrame(
             {
+                "sample_id": count_df.columns[1:],
                 "donor_id": [f"DONOR_{i:02d}" for i in range(n_donors)],
                 "arm": ["ctrl"] * 4 + ["stim"] * 4,
                 "batch": ["B1", "B2"] * 4,

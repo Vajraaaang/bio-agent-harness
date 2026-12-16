@@ -259,6 +259,7 @@ def test_p1_4_all_10_literature_pii_payloads_fail_closed_and_p1_9_relative_paths
         df_c.to_csv(nested_dir / "nested_counts.csv", index=False)
         pd.DataFrame(
             {
+                "sample_id": df_c.columns[1:],
                 "donor_id": [f"D{i}" for i in range(n_samples)],
                 "arm": ["ctrl"] * 3 + ["stim"] * 3,
                 "batch": ["B1", "B2"] * 3,
@@ -408,6 +409,7 @@ def test_p1_a_all_25_pii_egress_bypasses_dict_keys_sha256_and_filenames() -> Non
         df_c.to_csv(sub / "sample_counts.csv", index=False)
         pd.DataFrame(
             {
+                "sample_id": df_c.columns[1:],
                 "donor_id": ["CLINIC_ALPHA_9911", "SUBJ_PRIV_42", "d00", "d01", "d02", "d03"],
                 "arm": ["ctrl"] * 3 + ["stim"] * 3,
                 "batch": ["B1", "B2"] * 3,

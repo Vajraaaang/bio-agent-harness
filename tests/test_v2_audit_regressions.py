@@ -101,6 +101,7 @@ def _setup_counts_and_meta(ws: Path, *, donor_prefix: str = "D") -> tuple[Path, 
     mp = ws / "data" / "meta.csv"
     pd.DataFrame(
         {
+            "sample_id": cdf.columns[1:],
             "donor_id": [f"{donor_prefix}{i}" for i in range(n_donors)],
             "arm": ["ctrl"] * 4 + ["stim"] * 4,
             "batch": ["B1", "B2"] * 4,
@@ -2139,6 +2140,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
         mp = ws / "data" / "meta.csv"
         pd.DataFrame(
             {
+                "sample_id": df_prim.columns[1:],
                 "donor_id": [f"PRIM_D{i}" for i in range(n_donors)],
                 "arm": ["ctrl"] * 4 + ["stim"] * 4,
                 "batch": ["B1", "B2"] * 4,
@@ -2161,6 +2163,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
         meta_renamed = ws / "data" / "meta_renamed.csv"
         pd.DataFrame(
             {
+                "sample_id": df_jit.columns[1:],
                 "donor_id": [f"FAKE_D{i}" for i in range(n_donors)],
                 "arm": ["ctrl"] * 4 + ["stim"] * 4,
                 "batch": ["B1", "B2"] * 4,
@@ -2176,6 +2179,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
         (ws / "data" / "ext_counts.csv").write_text(df_ext.to_csv(index=False), encoding="utf-8")
         pd.DataFrame(
             {
+                "sample_id": df_ext.columns[1:],
                 "donor_id": [f"EXT_D{i}" for i in range(n_donors)],
                 "arm": ["ctrl"] * 4 + ["stim"] * 4,
                 "batch": ["B1", "B2"] * 4,
@@ -2365,7 +2369,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
             prim_tid = prim_run["payload"]["table_id"]
             prim_df = pd.read_parquet(ctrl.ops.resolve_table(prim_tid, session_id="s1"))
 
-            # Vector 1a: counts.csv + "\n" + exploratory bulk_de dropping batch
+            # Vector 1a: counts.csv + "\n" + exploratory bulk_de with reordered terms
             v1a = parse_strict_json(
                 ctrl.call_tool(
                     "kernel_run",
@@ -2376,7 +2380,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                         "parameters": {
                             "expression": "data/counts_nl.csv",
                             "metadata": "data/meta.csv",
-                            "formula": "~ arm",
+                            "formula": "~ batch + arm",
                             "target_term": "arm",
                         },
                     },
@@ -2391,7 +2395,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                 {
                     "expression": "data/counts_nl.csv",
                     "metadata": "data/meta_renamed.csv",
-                    "formula": "~ arm",
+                    "formula": "~ batch + arm",
                     "target_term": "arm",
                 },
             )
@@ -2845,10 +2849,17 @@ def _seed_stage2_bulk_cohorts(ws: Path) -> None:
         df.insert(0, "feature_id", gids)
         df.to_csv(ws / "data" / name, index=False)
 
-    def _write_meta(name: str, donors: list[str], arms: list[str], batches: list[str]) -> None:
-        pd.DataFrame({"donor_id": donors, "arm": arms, "batch": batches}).to_csv(
-            ws / "data" / name, index=False
-        )
+    def _write_meta(
+        name: str, donors: list[str], arms: list[str], batches: list[str], prefix: str = "S"
+    ) -> None:
+        pd.DataFrame(
+            {
+                "sample_id": [f"{prefix}{i}" for i in range(len(donors))],
+                "donor_id": donors,
+                "arm": arms,
+                "batch": batches,
+            }
+        ).to_csv(ws / "data" / name, index=False)
 
     arms = ["ctrl"] * 4 + ["stim"] * 4
     batches = ["B1", "B2"] * 4
@@ -2861,7 +2872,7 @@ def _seed_stage2_bulk_cohorts(ws: Path) -> None:
     _write_csv(
         "float_cont.csv",
         np.log2(c_prim.astype(float) + 1.0) + rng_f.normal(0.0, 0.05, size=c_prim.shape),
-        [f"F{i}" for i in range(n_donors)],
+        samples,
         genes,
     )
     _write_meta("ext_ols_meta.csv", [f"OLS_D{i}" for i in range(n_donors)], arms, batches)
@@ -2888,11 +2899,14 @@ def _seed_stage2_bulk_cohorts(ws: Path) -> None:
         [f"PERM_D{i}" for i in range(n_donors)],
         [arms[i] for i in s_perm],
         [batches[i] for i in s_perm],
+        prefix="R",
     )
 
     # Constant-offset clone (counts + 250) with renamed donors
     _write_csv("offset_counts.csv", c_prim + 250, [f"O{i}" for i in range(n_donors)], genes)
-    _write_meta("offset_meta.csv", [f"OFF_D{i}" for i in range(n_donors)], arms, batches)
+    _write_meta(
+        "offset_meta.csv", [f"OFF_D{i}" for i in range(n_donors)], arms, batches, prefix="O"
+    )
 
     # Discordant independent cohort (inverted effect on G000..G011)
     rng_d = np.random.default_rng(3030)
@@ -3510,26 +3524,39 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
             df.insert(0, "feature_id", gids)
             df.to_csv(ws / "data" / name, index=False)
 
-        def _write_meta(name: str, donors: list[str], arm_l: list[str], bat_l: list[str]) -> None:
-            pd.DataFrame({"donor_id": donors, "arm": arm_l, "batch": bat_l}).to_csv(
-                ws / "data" / name, index=False
-            )
+        def _write_meta(
+            name: str, donors: list[str], arm_l: list[str], bat_l: list[str], prefix: str = "HS"
+        ) -> None:
+            pd.DataFrame(
+                {
+                    "sample_id": [f"{prefix}{i}" for i in range(len(donors))],
+                    "donor_id": donors,
+                    "arm": arm_l,
+                    "batch": bat_l,
+                }
+            ).to_csv(ws / "data" / name, index=False)
 
         _write_csv("prim.csv", c_prim, samples, genes)
         _write_meta("prim_meta.csv", [f"p{i:02d}" for i in range(n_donors)], arms, batches)
 
         # Attack 1: global +250 with renamed donors
         _write_csv("shift250.csv", c_prim + 250, [f"A{i}" for i in range(n_donors)], genes)
-        _write_meta("shift250_meta.csv", [f"A_D{i:02d}" for i in range(n_donors)], arms, batches)
+        _write_meta(
+            "shift250_meta.csv", [f"A_D{i:02d}" for i in range(n_donors)], arms, batches, prefix="A"
+        )
 
         # Attack 2: global +500 with renamed donors
         _write_csv("shift500.csv", c_prim + 500, [f"B{i}" for i in range(n_donors)], genes)
-        _write_meta("shift500_meta.csv", [f"B_D{i:02d}" for i in range(n_donors)], arms, batches)
+        _write_meta(
+            "shift500_meta.csv", [f"B_D{i:02d}" for i in range(n_donors)], arms, batches, prefix="B"
+        )
 
         # Attack 3: per-gene +c_g with renamed donors
         cg = rng.integers(5, 600, size=(n_genes, 1), dtype=np.int64)
         _write_csv("per_gene.csv", c_prim + cg, [f"C{i}" for i in range(n_donors)], genes)
-        _write_meta("per_gene_meta.csv", [f"C_D{i:02d}" for i in range(n_donors)], arms, batches)
+        _write_meta(
+            "per_gene_meta.csv", [f"C_D{i:02d}" for i in range(n_donors)], arms, batches, prefix="C"
+        )
 
         # Attack 4: integer scale + shift (2 * counts + 250) + row/col permutation + renamed donors
         g_perm = np.arange(n_genes)[::-1]
@@ -3545,6 +3572,7 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
             [f"D_D{i:02d}" for i in range(n_donors)],
             [arms[i] for i in s_perm],
             [batches[i] for i in s_perm],
+            prefix="D",
         )
 
         # Attack 5: AnnData H5AD (obs x vars) with per-gene +c_g and renamed donors
@@ -3561,7 +3589,9 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
             ),
             var=pd.DataFrame(index=genes),
         ).write_h5ad(h5_path)
-        _write_meta("h5_meta.csv", [f"H5_D{i:02d}" for i in range(n_donors)], arms, batches)
+        _write_meta(
+            "h5_meta.csv", [f"H5_D{i:02d}" for i in range(n_donors)], arms, batches, prefix="H5S"
+        )
 
         # Genuine independent heterogeneous biological cohort (fresh RNG draw, same biology)
         rng_ind = np.random.default_rng(999111)
@@ -3569,7 +3599,9 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
         c_ind[:10, 4:] *= 4
         c_ind[10:20, :4] *= 4
         _write_csv("indep.csv", c_ind, [f"I{i}" for i in range(n_donors)], genes)
-        _write_meta("indep_meta.csv", [f"IND_D{i:02d}" for i in range(n_donors)], arms, batches)
+        _write_meta(
+            "indep_meta.csv", [f"IND_D{i:02d}" for i in range(n_donors)], arms, batches, prefix="I"
+        )
 
         # Direct digest invariants across chunked CSR, per-gene shifts, scales, and signed floats
         _, _, c_base, _, _ = _canonical_csr_blocks_matrix_fingerprints(
@@ -3738,7 +3770,7 @@ def _write_bulk_pair_for_stage2(
     df = pd.DataFrame(mat, columns=samples)
     df.insert(0, "feature_id", genes)
     df.to_csv(data_dir / f"{stem}.csv", index=False)
-    pd.DataFrame({"donor_id": donors, "arm": arms, "batch": batches}).to_csv(
+    pd.DataFrame({"sample_id": samples, "donor_id": donors, "arm": arms, "batch": batches}).to_csv(
         data_dir / f"{stem}_meta.csv", index=False
     )
     return f"data/{stem}.csv", f"data/{stem}_meta.csv"
@@ -3920,6 +3952,7 @@ def test_stage2_p1_1_l3_partial_edit_drop_one_float_boundary_and_scrna_pb() -> N
         ).write_h5ad(data_dir / "a6_h5_1cell.h5ad")
         pd.DataFrame(
             {
+                "sample_id": [f"A6S{i}" for i in range(n_donors)],
                 "donor_id": [f"A6D{i:02d}" for i in range(n_donors)],
                 "arm": arms12,
                 "batch": batches12,

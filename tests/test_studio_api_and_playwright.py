@@ -313,6 +313,7 @@ def test_studio_api_mode_lock_integrity_and_private_workflow() -> None:
             )
             pd.DataFrame(
                 {
+                    "sample_id": df_counts.columns[1:],
                     "donor_id": [f"PRIV_DONOR_{i}" for i in range(n_donors)],
                     "arm": ["ctrl"] * 4 + ["stim"] * 4,
                     "batch": ["B1", "B2"] * 4,
@@ -653,6 +654,7 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
             df_c.to_csv(ws / "data" / "p18_counts.csv", index=False)
             pd.DataFrame(
                 {
+                    "sample_id": df_c.columns[1:],
                     "donor_id": [f"P18_D{i}" for i in range(n_donors)],
                     "arm": ["ctrl"] * 4 + ["stim"] * 4,
                     "batch": ["B1", "B2"] * 4,
@@ -1424,6 +1426,7 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
         df_c.to_csv(ws / "data" / "pw_counts.csv", index=False)
         pd.DataFrame(
             {
+                "sample_id": df_c.columns[1:],
                 "donor_id": [f"PW_DONOR_{i}" for i in range(n_donors)],
                 "arm": ["ctrl"] * 4 + ["stim"] * 4,
                 "batch": ["B1", "B2"] * 4,

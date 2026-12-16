@@ -614,7 +614,7 @@ def test_g6_branch_compare_query_plot_g3_refusal_and_chain_verify() -> None:
                         "parameters": {
                             "expression": "c_in",
                             "metadata": "m_in",
-                            "formula": "~ arm",
+                            "formula": "~ batch + arm",
                             "target_term": "arm",
                         },
                     },
