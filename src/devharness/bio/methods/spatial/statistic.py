@@ -1,6 +1,6 @@
 """Component-wise descriptive Moran statistic and relabeling reference, without tests."""
 
-from math import fsum
+from math import fsum, isfinite
 
 from devharness.bio.measurement_v3.model import Keys
 from devharness.custody.v3.codec import require
@@ -11,6 +11,7 @@ RELATIVE_ERROR = 1e-12
 
 
 def pattern(keys: Keys, edges: tuple[Edge, ...], values: dict[str, float]) -> Pattern:
+    require(all(isfinite(v) and v >= 0 for v in values.values()), "UNSUPPORTED_SCALE")
     n, m = len(keys), len(edges)
     if not m or 2 * m == n * (n - 1):
         return Pattern(
