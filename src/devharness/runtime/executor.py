@@ -494,8 +494,15 @@ class RuntimeExecutor:
             self.dag.check_unpublished_inputs(
                 references,
                 {
-                    str(row[0])
-                    for row in conn.execute("SELECT run_id FROM runs WHERE status='completed'")
+                    (str(row[0]), str(row[1]), str(row[2]))
+                    for row in conn.execute(
+                        "SELECT r.run_id, a.artifact_id, a.relative_path FROM runs r "
+                        "JOIN dependency_edges e ON e.source_id=r.run_id "
+                        "AND e.session_id=r.session_id JOIN artifacts a "
+                        "ON a.artifact_id=e.target_id "
+                        "AND a.session_id=e.session_id WHERE r.status='completed' "
+                        "AND e.source_kind='run' AND e.target_kind='artifact'"
+                    )
                 },
             )
         if artifacts:

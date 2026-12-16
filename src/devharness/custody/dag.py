@@ -433,7 +433,9 @@ class ExecutionDAG:
             raise ValueError("Duplicate staged artifact")
         _sync_directory(self.root.parent)
 
-    def check_unpublished_inputs(self, references: set[str], published: set[str]) -> None:
+    def check_unpublished_inputs(
+        self, references: set[str], published: set[tuple[str, str, str]]
+    ) -> None:
         for path in self.root.parent.glob(".output-*"):
             raw = self._read_regular_bounded(
                 path.parent,
@@ -442,10 +444,10 @@ class ExecutionDAG:
                 expected_sha256=path.name.removeprefix(".output-"),
             )
             data = parse_strict_json(raw)
-            if data["run_id"] not in published:
-                artifact = data["registration"]
-                if references.intersection((artifact["artifact_id"], artifact["relative_path"])):
-                    raise PermissionError("Unpublished run output cannot be reused")
+            artifact = data["registration"]
+            identity = (data["run_id"], artifact["artifact_id"], artifact["relative_path"])
+            if identity not in published and references.intersection(identity[1:]):
+                raise PermissionError("Unpublished run output cannot be reused")
 
     def retain_outcome(self, receipt: dict[str, Any], data: bytes) -> str:
         """Stage evidence outside the published inventory, including failed outcomes."""

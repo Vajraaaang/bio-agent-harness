@@ -1457,8 +1457,23 @@ class CustodyLedger:
         try:
             conn.execute("BEGIN" if self.read_only else "BEGIN IMMEDIATE")
             self._check_publication(conn, writable=not self.read_only)
+            active = _OUTPUTS.get()
+            staged = (
+                active[3] if active and active[0] == self.db_path and not self.read_only else None
+            )
+            if staged is not None:
+                # Use SQLite's own rollback and savepoint semantics for registrations
+                # explicitly made through this connection. No durable schema change.
+                conn.execute("CREATE TEMP TABLE run_outputs (declaration TEXT NOT NULL)")
             yield conn
             conn.execute("COMMIT")
+            if staged is not None:
+                staged.extend(
+                    parse_strict_json(row[0])
+                    for row in conn.execute(
+                        "SELECT declaration FROM temp.run_outputs ORDER BY rowid"
+                    )
+                )
         except Exception:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -3180,7 +3195,17 @@ class CustodyLedger:
                 parents=parents,
             )
             dag.retain_registration(run_id, registration)
-            outputs.append(registration)
+            if conn is None:
+                outputs.append(registration)
+            else:
+                if not conn.in_transaction:
+                    raise RuntimeError(
+                        "Explicit output registration requires an active transaction"
+                    )
+                registration["parents"] = [list(pair) for pair in parents]
+                conn.execute(
+                    "INSERT INTO temp.run_outputs VALUES (?)", (canonical_json_str(registration),)
+                )
             return {"artifact_id": artifact_id, "pending": True}
         now = utc_now_iso()
         with self._use_conn(conn) as conn:

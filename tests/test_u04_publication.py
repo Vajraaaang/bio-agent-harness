@@ -1083,3 +1083,73 @@ def test_retained_artifact_and_ledger_dag_cutoff(tmp_path: Path) -> None:
             runner.execute_tier1(request(p.run_id).model_copy(update={"branch_id": bid})).status
             == "completed"
         )
+
+
+@pytest.mark.parametrize("rollback", ["transaction", "savepoint", "none"])
+def test_nested_output_commit_boundary(tmp_path: Path, rollback: str) -> None:
+    from devharness.custody.canonical import sha256_file
+
+    ex = workspace((tmp_path / "ws").resolve())
+
+    def register(c: sqlite3.Connection, aid: str) -> None:
+        path = ex.workspace / f"{aid}.csv"
+        path.write_text(f"id,value\n{aid},42\n")
+        ex.ledger.register_artifact(
+            conn=c,
+            artifact_id=aid,
+            session_id="s",
+            relative_path=path.name,
+            sha256=sha256_file(path),
+            fmt="csv",
+            measurement_class="derived_result",
+            count_1_verified=False,
+            tainted_noncount=True,
+            privacy_class="public",
+            source_lane="tier1_curated",
+            metadata={},
+        )
+
+    def handler() -> dict[str, bool]:
+        try:
+            with ex.ledger.transaction() as conn:
+                conn.execute("SAVEPOINT first_output")
+                register(conn, "first")
+                if rollback == "transaction":
+                    raise OSError("abort first")
+                if rollback == "savepoint":
+                    conn.execute("ROLLBACK TO first_output")
+                conn.execute("RELEASE first_output")
+        except OSError as exc:
+            assert str(exc) == "abort first"
+        with ex.ledger.transaction() as conn:
+            register(conn, "second")
+        return {"ok": True}
+
+    runner = RuntimeExecutor(
+        workspace=ex.workspace,
+        ledger=ex.ledger,
+        dag=ex.dag,
+        policy=ex.policy,
+        tier1_handlers={"bulk_de": handler},
+    )
+    result = runner.execute_tier1(request())
+    assert result.status == "completed"
+    expected = {"first", "second"} if rollback == "none" else {"second"}
+    ledger = CustodyLedger(ex.ledger.db_path)
+    with ledger.transaction() as conn:
+        assert {row[0] for row in conn.execute("SELECT artifact_id FROM artifacts")} == expected
+        assert {
+            row[0]
+            for row in conn.execute(
+                "SELECT target_id FROM dependency_edges WHERE source_id=? "
+                "AND target_kind='artifact'",
+                (result.run_id,),
+            )
+        } == expected
+    assert set(inspect_archive(ex.workspace, tmp_path).paths) == {f"{aid}.csv" for aid in expected}
+    if rollback != "none":
+        assert (ex.workspace / "first.csv").is_file()
+        with pytest.raises(PermissionError, match="Unpublished"):
+            runner.execute_tier1(
+                request().model_copy(update={"parameters": {"expression": " first.csv "}})
+            )
