@@ -391,14 +391,30 @@ def _validate_lengths(
             )
 
 
-def _main_target(design: pd.DataFrame, term: str) -> str:
-    """An interaction is never a substitute for a missing main effect."""
-    if term in design.columns and ":" not in term:
-        return term
-    matching = [str(c) for c in design.columns if c.startswith((f"{term}[", f"C({term})["))]
-    if len(matching) != 1 or ":" in matching[0]:
-        raise ValueError(f"Ambiguous or missing target term '{term}' in {list(design.columns)}")
-    return matching[0]
+def _main_target(design: pd.DataFrame, metadata: pd.DataFrame, rhs: str, term: str) -> str:
+    """Resolve only parsed main effects, preserving punctuation in observed levels."""
+    _, terms = parse_safe_formula(rhs, list(metadata.columns))
+    candidates = (
+        [term]
+        if term in design.columns
+        else [str(c) for c in design.columns if c.startswith((f"{term}[", f"C({term})["))]
+    )
+    if len(candidates) == 1:
+        candidate = candidates[0]
+        for factors in terms:
+            if len(factors) != 1:
+                continue
+            factor = factors[0]
+            column = factor.column
+            if candidate == column:
+                return candidate
+            prefix = f"C({column})" if factor.categorical else column
+            if candidate.startswith(f"{prefix}[") and any(
+                candidate in (f"{prefix}[T.{level}]", f"{prefix}[{level}]")
+                for level in metadata[column].astype(str).unique()
+            ):
+                return candidate
+    raise ValueError(f"Ambiguous or missing target term '{term}' in {list(design.columns)}")
 
 
 def run_bulk_de(
@@ -438,7 +454,7 @@ def run_bulk_de(
         if bulk_design_digest(design_df, units, column, target_term) != audited_design_sha256:
             raise ValueError("DESIGN_MISMATCH: consumed design differs from audit")
     _validate_lengths(arr, effective_lengths, measurement_class)
-    target_col = _main_target(design_df, target_term)
+    target_col = _main_target(design_df, metadata, rhs, target_term)
 
     if measurement_class == "continuous_normalized":
         design_mat = np.asarray(design_df, dtype=float)

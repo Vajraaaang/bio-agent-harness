@@ -463,3 +463,21 @@ def test_interaction_is_not_main_target(service: WorkspaceKernelService) -> None
         )
     meta["batch"] = [1, 2, 1, 2] * 2
     assert execute(service, y, meta, formula="~ batch + arm + age")["n_rows"] == 3
+
+
+def test_punctuation_in_main_level(service: WorkspaceKernelService) -> None:
+    y, meta, _ = inputs()
+    meta["arm"] = ["A"] * 4 + ["B"] * 4
+    expected = execute(service, y, meta)
+    meta["arm"] = ["A"] * 4 + ["B:20"] * 4
+    result = execute(service, y, meta)
+    pd.testing.assert_frame_equal(rows(service, expected), rows(service, result))
+    direct = bulk_de.run_bulk_de(
+        y.to_numpy(),
+        y.index.tolist(),
+        meta,
+        formula="~ arm",
+        target_term="arm[T.B:20]",
+        unit_column="mouse",
+    )
+    assert direct["design_columns"] == ["Intercept", "arm[T.B:20]"]
