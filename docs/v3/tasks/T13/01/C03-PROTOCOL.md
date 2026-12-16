@@ -1,0 +1,15 @@
+# C03 · Development revision 2 controls
+
+The engineering acceptance of `f1a59fb29ceb8ed5f1f751e803631c0baaeca179` is withdrawn. Its original files, observations, prior failures and review remain evidence of what ran. No old decision can establish current conformance or access. The frozen register, successor and four public control documents at `62631e54190a7271b2644c61ade25c12468c8c98` govern the correction. Reviewers retain the separate unpublished challenges.
+
+## Prior expectations
+
+Use isolated public software fixtures and check exact original byte identities before interpretation. Rehash changed dependent records independently and keep external originals fixed unless testing a newly retained fixture. Require the specific reason at the relevant boundary. No private data, authorization, external computation, regulatory approval, biological evaluation or clinical inference. For every denial preserve the input, earlier spend, exposure, risk, pending work and costs. No new ledger, access or publication effects from validation.
+
+- **P0-01, P1-07, P1-15.** Six completed nine-pair, two-feature controls. Global tails one. Partial b has statistic one, one extreme, raw 1/512 and both adjustments 1/256. Only b rejects in the partial cells. Reject false agreement, altered hits, minimum, adjustment, diagnostic, omission, reported p for a failed feature and an invented population error. Keep zero as a descriptive value. Fisher calibration is inapplicable even where the numbers packet proposes a scalar.
+- **P0-02, P1-08.** At one trial, r=1, K=21 and δ=1/840, no count passes. Zero bad gives upper 839/840 and power lower 1/840. Every miss is one. Reject unsupported favorable certificates and inward rounding. An unresolved limit remains held. A bound calculator and independent scientific certification belong to future owners.
+- **P0-03, P1-01–05.** Preserve a replayable no-call and recorded numerical failure separately. Deny interrupted or cancelled winners, false stage labels, overlapping causes, unverified retry, missing journal prefixes, unproved nonacceptance, orphan grading and late or foreign interventions. Compare unsupported, partial and full enrollment, pending, forfeiture and charged stops at each cut.
+- **P0-04, P0-05, P1-06, P1-10.** Permit identical values for disjoint declared sources. Refuse shared physical identities or innovations, transitive selection leakage, learned labels, actor or key aliases, wrong review prefix or timing and altered openings. Preserve the first admissible sentinel word. Keep literal, conditional and committed study variation separate.
+- **P1-09, P2-07/09/11.** Preserve native and local reasons and multiple notices. Empty framing cannot prove a mandatory table. Reject moved detached occurrences, graph shadowing, downgrade and version mixing. Cross-feed both table readers and independently check the portable completed artifact.
+
+Target software evidence only. Keep I04 and I05 open and T18 mock-only. The T14 disposition remains disabled, with no authority and estimator qualification NOT_EVALUATED.

@@ -1,0 +1,135 @@
+[
+  {
+    "case": "Q05",
+    "control": "4d7b8ad275947f6ef1121042eaed565752da474d81aeb452c518ee9dd9de991d",
+    "kind": "EnrollmentReservation",
+    "raw_sha256": "d84e9f3f551d2894bf4a3b8e59c9892c9b36a29d35b9b3d9d9cc9a32519e6a56",
+    "reason": "UNKNOWN_HISTORY",
+    "replace": {
+      "account": "00000000-0000-4000-8000-000000000007"
+    }
+  },
+  {
+    "case": "Q09",
+    "control": "e2cabf7b11cf274a2cb9ca3fd12992aafc4900e2fb7e61aa667e91d0f0a598b1",
+    "kind": "Plan",
+    "raw_sha256": "b525f5ec39970f49fae3655298d3fdbe0cdb7ce4458c7dbb9c78244979240d60",
+    "reason": "FAMILY_MISMATCH",
+    "replace": {
+      "k": 20
+    }
+  },
+  {
+    "case": "A32",
+    "control": "e2cabf7b11cf274a2cb9ca3fd12992aafc4900e2fb7e61aa667e91d0f0a598b1",
+    "kind": "Plan",
+    "raw_sha256": "f32c128b16890719b46b741d6e0aab35d2575bf4a432fce94f7c2e8227bd301b",
+    "reason": "SCOPE_CHANGED",
+    "replace": {
+      "attempt_budget": [
+        1,
+        20
+      ]
+    }
+  },
+  {
+    "case": "A08",
+    "control": "bc5476cf4e77357ce7c1ba546a4f711a01cda8200eeee05768eff8533a57e0fa",
+    "kind": "Scope",
+    "raw_sha256": "764e47cb06c7d2b777a094342050efdc12113eb3e61a102095ba0c31d417e702",
+    "reason": "WRONG_DOMAIN",
+    "replace": {
+      "environment": "0dc31fda9a6b72a2d3818e4ab59f2adbe87bf217548c6f8396b982078001334a"
+    }
+  },
+  {
+    "case": "Q03",
+    "control": "b0e56ff0005968e9e872f4813f92711f9fdbfe08ac29e2ac175521acf0b2fd04",
+    "kind": "CaseInventory",
+    "raw_sha256": "a68d65ffe9234bc4876a9fa31a2d4e1cf8e70a2f0914211aefbbb740670f3fc9",
+    "reason": "INPUT_MISMATCH",
+    "replace": {
+      "length": 5
+    }
+  },
+  {
+    "case": "A36",
+    "control": "fb4ee49bbbf1d924c63806a46598100d9135c562b2afc6aa01138b3e0c042e38",
+    "kind": "Shard",
+    "raw_sha256": "3d112dd9f16cefa2f481eaa278b38ac6404d071e183ea50ae0fdbdf46439178e",
+    "reason": "INPUT_MISMATCH",
+    "replace": {
+      "count": 2
+    }
+  },
+  {
+    "case": "Q30",
+    "control": "7beae2adcc64928b10bbf88d8e80eb0fa59aa8e14608b039b22dfa63c321982e",
+    "kind": "ObservationSeal",
+    "raw_sha256": "3033d1a927602b2dc6883fbe70a20438dd3b2348ad209ba539e6f40c95ea8b20",
+    "reason": "INPUT_MISMATCH",
+    "replace": {
+      "observations_root": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  {
+    "case": "Q30",
+    "control": "6457749bebe7c561ab0abd02ab8777de32155d4d8cab8b347e918092f8983e86",
+    "kind": "Judgment",
+    "raw_sha256": "b2d746d3c9cf795ab240a4227d7fa59855229b4bf85a4e1a8df1d1022953f414",
+    "reason": "INPUT_MISMATCH",
+    "replace": {
+      "adjudication_root": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  {
+    "case": "Q24",
+    "control": "e2cabf7b11cf274a2cb9ca3fd12992aafc4900e2fb7e61aa667e91d0f0a598b1",
+    "kind": "Plan",
+    "raw_sha256": "4606cc7071716a0bc7134f1c3f6528c7fbf504aa903bd64fc211846d9fc79407",
+    "reason": "SCOPE_CHANGED",
+    "replace": {
+      "phase": "CALIBRATION"
+    }
+  },
+  {
+    "case": "Q31",
+    "control": "1e88c381d42622cad9bc43a533f31cc113c3a09c9bebf9d9576a2a01f6f2747f",
+    "kind": "Closure",
+    "raw_sha256": "ae1bfd2fa6c781e6d2be69f8e5fda6c3629eb75f198ac61d12d3ad56a29dcaff",
+    "reason": "UNKNOWN_HISTORY",
+    "replace": {
+      "debit": null
+    }
+  },
+  {
+    "case": "S02",
+    "control": "69f9a76bb2c9509b90bf48a875a7be2af001d522aa9797f1b6071a7e601d0895",
+    "kind": "Hold",
+    "raw_sha256": "1915a9464f56615fdd9547908ba6398fd1e2effb8c0a5d68dfb591af9d6e310c",
+    "reason": "INVALID_SCHEMA",
+    "replace": {
+      "enabled": true
+    }
+  },
+  {
+    "case": "Q21",
+    "control": "69f9a76bb2c9509b90bf48a875a7be2af001d522aa9797f1b6071a7e601d0895",
+    "kind": "Hold",
+    "raw_sha256": "3079fb3bf68e2af2e27c98b55382559003790ec3feb5fcc595a42803e22e3aed",
+    "reason": "REFERENCE_MISSING",
+    "replace": {
+      "scope": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+  },
+  {
+    "case": "A36",
+    "control": "b62850172f3d3ada3b606898f4dba49c3006997b144442682c571b0e00168b7d",
+    "kind": "Assessment",
+    "raw_sha256": "50ffc5eaa511dac53a01ad50b32fe28c04fbebb696c04f85f0be378519ba137b",
+    "reason": "UNQUALIFIED_METHODOLOGY",
+    "replace": {
+      "decision": "CONFORMANT"
+    }
+  }
+]

@@ -1,0 +1,14 @@
+[
+  {"case":"statistic","role":"trace","values":{"statistic":"8/9"},"expected":"INPUT_MISMATCH"},
+  {"case":"extreme","role":"trace","values":{"extreme":2,"p":[1,256],"q":[1,128],"holm":[1,128]},"expected":"INPUT_MISMATCH"},
+  {"case":"adjusted","role":"trace","values":{"q":[1,128]},"expected":"ORACLE_MISMATCH"},
+  {"case":"holm","role":"trace","values":{"holm":[1,128]},"expected":"ORACLE_MISMATCH"},
+  {"case":"minimum","role":"trace","values":{"minimum":[1,1024]},"expected":"INVALID_RESULT"},
+  {"case":"missing","role":"comparison","values":{"missing_effect":"NO_ESTIMATE"},"expected":"INPUT_MISMATCH"},
+  {"case":"effect","role":"check","values":{"effect_error":999},"expected":"INAPPLICABLE"},
+  {"case":"precision","role":"limit","values":{"bound":0},"expected":"INPUT_MISMATCH"},
+  {"case":"pass","role":"limit","values":{"pass":true},"expected":"UNCERTIFIED_LIMIT"},
+  {"case":"cutoff","role":"limit","values":{"cutoff":0},"expected":"UNCERTIFIED_LIMIT"},
+  {"case":"assurance","role":"planning","values":{"status":"FEASIBLE"},"expected":"INPUT_MISMATCH"},
+  {"case":"promotion","role":"assessment","values":{"decision":"CONFORMANT"},"expected":"UNQUALIFIED_METHODOLOGY"}
+]
