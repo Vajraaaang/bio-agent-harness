@@ -20,7 +20,9 @@ CohortMatchReason = Literal[
     "shared_root_intake_sha256",
 ]
 ExemptionKind = Literal["countsplit_disjoint_fold", "prefrozen_outcome_blind_e4"]
-PeekingOrigin = Literal["exploratory", "unfrozen_benchmark", "retired_branch"]
+PeekingOrigin = Literal[
+    "exploratory", "unfrozen_benchmark", "retired_branch", "active_confirmatory_peer"
+]
 
 HOLD_UNSPLIT_COHORT_PEEKING = "forking_paths_unsplit_cohort_peeked_L1_cap"
 HOLD_RETIRED_BRANCH_PEEKING = "forking_paths_retired_branch_peeked_L1_cap"
@@ -887,6 +889,8 @@ def _peeking_origins(
         origins.append("exploratory")
     elif run.purpose == "benchmark":
         origins.append("unfrozen_benchmark")
+    elif branch_status == "active":
+        origins.append("active_confirmatory_peer")
     if branch_status == "retired":
         origins.append("retired_branch")
     return tuple(origins)
@@ -940,6 +944,37 @@ def _build_selection_bias_disclosure(
     )
 
 
+def _jointly_frozen(index: _AuditIndex, peer: RunAuditRecord, target: RunAuditRecord) -> bool:
+    """Require both matching commitments in the ledger prefix before the peer outcome."""
+    if peer.event_seq is None or target.event_seq is None or peer.event_seq >= target.event_seq:
+        return False
+    for run in (peer, target):
+        plan = index.plans_by_id.get(run.plan_id)
+        branch = index.branches_by_id.get(run.branch_id)
+        if (
+            branch is None
+            or branch.status != "active"
+            or plan is None
+            or plan.frozen_event_seq is None
+            or not 0 < plan.frozen_event_seq < peer.event_seq
+            or plan.branch_id != run.branch_id
+            or plan.aim_id != run.aim_id
+            or plan.kernel_id != run.kernel_id
+            or plan.purpose != "confirmatory"
+            or plan.execution_lane != "tier1_curated"
+            or run.execution_lane != plan.execution_lane
+        ):
+            return False
+    return True
+
+
+def _potential_prior(run: RunAuditRecord, target: RunAuditRecord) -> bool:
+    # Creation time cannot establish a reveal order for concurrent runs.
+    return run.run_id != target.run_id and (
+        run.event_seq is None or target.event_seq is None or run.event_seq <= target.event_seq
+    )
+
+
 def _audit_confirmatory_run(
     index: _AuditIndex,
     target_run: RunAuditRecord,
@@ -952,7 +987,7 @@ def _audit_confirmatory_run(
     )
 
     prior_runs = sorted(
-        (r for r in index.data.runs if _is_strictly_prior(r, target_run)),
+        (r for r in index.data.runs if _potential_prior(r, target_run)),
         key=_run_sort_key,
     )
     outcome_blind_prior_count = 0
@@ -977,7 +1012,8 @@ def _audit_confirmatory_run(
             and cand_status == "active"
         ):
             active_confirmatory_peer_count += 1
-            continue
+            if _jointly_frozen(index, cand, target_run):
+                continue
         peeking_candidates.append((cand, reasons))
 
     countsplit_exempt: dict[str, Literal[1, 2]] = {}
@@ -1032,7 +1068,9 @@ def _audit_confirmatory_run(
 
     holds_list: list[str] = []
     if any(
-        "exploratory" in link.origins or "unfrozen_benchmark" in link.origins
+        "active_confirmatory_peer" in link.origins
+        or "exploratory" in link.origins
+        or "unfrozen_benchmark" in link.origins
         for link in unexempted_links
     ):
         holds_list.append(HOLD_UNSPLIT_COHORT_PEEKING)
