@@ -38,6 +38,7 @@ from devharness.custody.epistemic import add_dependency_edge
 from devharness.custody.failure_memory import (
     FailureLoopCheckResult,
     classify_failure,
+    collect_invalidated_compute_ids,
     compute_failure_fingerprint,
     match_deterministic_failure_loop,
 )
@@ -437,6 +438,25 @@ class RuntimeExecutor:
                         refs.append(item)
         return refs
 
+    def _require_compute_checkpoint(
+        self,
+        conn: sqlite3.Connection,
+        request: ExecutionRequest,
+        *,
+        source: str | None = None,
+        inputs: tuple[str, ...] = (),
+    ) -> None:
+        runs, artifacts = collect_invalidated_compute_ids(
+            self.ledger, session_id=request.session_id, conn=conn
+        )
+        if runs:
+            ancestry = self.ledger.branch_ancestry(request.session_id, request.branch_id, conn=conn)
+            retained = {entry.get("fork_from_run_id") for entry in ancestry}
+            if runs.intersection(retained | {request.parent_run_id, source}):
+                raise PermissionError("Invalidated compute checkpoint")
+        if artifacts.intersection((*request.input_artifact_ids, *inputs)):
+            raise PermissionError("Invalidated compute input")
+
     def _validate_branch_execution_inputs(
         self,
         request: ExecutionRequest,
@@ -446,6 +466,7 @@ class RuntimeExecutor:
     ) -> None:
         def _validate(tx_conn: sqlite3.Connection) -> None:
             self._assert_branch_active(request.session_id, request.branch_id, conn=tx_conn)
+            self._require_compute_checkpoint(tx_conn, request)
             if check_aim:
                 self._assert_aim_exists(tx_conn, request.session_id, request.aim_id)
             if request.parent_run_id is not None:
@@ -911,10 +932,13 @@ class RuntimeExecutor:
         ledger_status = "completed" if status == "completed" else "failed"
         if status == "cancelled":
             ledger_status = "cancelled"
-        obj_digest = self.dag.store_bytes(canonical_json_bytes(payload))
+        obj_digest = self.dag.retain_outcome(receipt_body, canonical_json_bytes(payload))
         extra_parents = (cache_source_dag_node,) if cache_source_dag_node else ()
         with self.ledger.publication(self.dag, request.session_id) as (conn, publication):
-            self._validate_branch_execution_inputs(request, check_aim=False, conn=conn)
+            self._assert_branch_active(request.session_id, request.branch_id, conn=conn)
+            self._require_compute_checkpoint(
+                conn, request, source=cache_source_run_id, inputs=all_input_aids
+            )
             parent_dag_nodes = self._resolve_parent_dag_nodes(
                 session_id=request.session_id,
                 parent_run_id=request.parent_run_id,

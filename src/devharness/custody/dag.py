@@ -113,6 +113,7 @@ class PublicationIntent(FrozenContract):
     previous: Digest
     node: Digest
     created_node: bool
+    result: Digest | None = None
     temporary: str = Field(pattern=r"^\.root\.sha256\.[0-9a-f]{16}\.tmp$")
 
 
@@ -147,7 +148,7 @@ class StagedDagRecord:
         self.intent: PublicationIntent | None = None
 
     def prepare(
-        self, ledger_id: str, before: tuple[int, str], last: tuple[int, str]
+        self, ledger_id: str, before: tuple[int, str], last: tuple[int, str], result: str | None
     ) -> PublicationIntent:
         """Fence readers and independent DAG writers before SQLite can commit."""
         if self._finished or self.intent is not None:
@@ -165,8 +166,9 @@ class StagedDagRecord:
             node=self.node_sha,
             temporary=self._tmp_name,
             created_node=self._created_node,
+            result=result,
         )
-        dag._check_candidate(intent)
+        dag._check_candidate(intent, preparing=True)
         _sync_directory(dag.objects_dir)
         _sync_directory(dag.nodes_dir)
         self.intent = intent
@@ -229,6 +231,8 @@ class Publication:
     def __init__(self, dag: ExecutionDAG | None) -> None:
         self.dag = dag
         self.record: StagedDagRecord | None = None
+        self.result: str | None = None
+        self.ledger_id: str | None = None
 
     def stage(
         self,
@@ -240,8 +244,15 @@ class Publication:
     ) -> str:
         if self.record is not None or self.dag is None:
             raise RuntimeError("Invalid DAG publication")
+        if kind.startswith("run_"):
+            (self.result,) = object_digests
         self.record = self.dag.begin_staged_record(
-            kind=kind, payload=payload, parents=parents, object_digests=object_digests
+            kind=kind,
+            payload=payload,
+            parents=parents,
+            object_digests=object_digests,
+            staged_result=self.result,
+            publication_ledger=self.ledger_id,
         )
         return self.record.node_sha
 
@@ -370,6 +381,8 @@ class ExecutionDAG:
                 "schema_version": "devharness.run-attempt/1",
                 "run_id": run_id,
                 "request_sha256": request_sha256,
+                "status": "unresolved",
+                "clinical_release_allowed": False,
             }
         )
         if not _atomic_link_bytes(
@@ -377,6 +390,45 @@ class ExecutionDAG:
         ):
             raise ValueError("Duplicate run attempt")
         _sync_directory(self.root.parent)
+
+    def retain_outcome(self, receipt: dict[str, Any], data: bytes) -> str:
+        """Stage evidence outside the published inventory, including failed outcomes."""
+        if self.read_only:
+            raise PermissionError("ExecutionDAG is read-only")
+        digest = sha256_bytes(data)
+        if receipt["result_sha256"] != digest:
+            raise ValueError("Result does not match receipt")
+        raw = canonical_json_bytes(receipt)
+        for name, content in ((f".outcome-{sha256_bytes(raw)}", raw), (f".result-{digest}", data)):
+            if not _atomic_link_bytes(self.root.parent / name, content, mode=0o400):
+                self._read_regular_bounded(
+                    self.root.parent,
+                    name,
+                    limit=MAX_JSON_BYTES,
+                    expected_sha256=sha256_bytes(content),
+                )
+        _sync_directory(self.root.parent)
+        return digest
+
+    def unresolved_attempts(self, published: set[str]) -> list[str]:
+        """An attempt resolves only through a verified SQL and DAG publication."""
+        pending = []
+        for path in self.root.parent.glob(".attempt-*"):
+            raw = self._read_regular_bounded(
+                path.parent,
+                path.name,
+                limit=4096,
+                expected_sha256=path.name.removeprefix(".attempt-"),
+            )
+            data = parse_strict_json(raw)
+            if (
+                data["status"] != "unresolved"
+                or data["schema_version"] != "devharness.run-attempt/1"
+            ):
+                raise ValueError("Invalid attempt record")
+            if data["run_id"] not in published:
+                pending.append(str(data["run_id"]))
+        return sorted(pending)
 
     def require_settled(self) -> None:
         if os.path.lexists(self.root / PENDING):
@@ -398,10 +450,26 @@ class ExecutionDAG:
             raise ValueError("Noncanonical DAG publication")
         return intent
 
-    def _check_candidate(self, intent: PublicationIntent) -> None:
-        if self._read_node(intent.node)["previous"] != intent.previous:
+    def _check_candidate(self, intent: PublicationIntent, *, preparing: bool = False) -> None:
+        node = self._read_node(intent.node)
+        if node["previous"] != intent.previous:
             raise ValueError("Divergent DAG predecessor")
-        self._verify_chain(intent.node)
+        if intent.result is not None:
+            if (
+                node["objects"] != [intent.result]
+                or node["payload"]["result_sha256"] != intent.result
+            ):
+                raise ValueError("Divergent run result")
+            data = self._read_regular_bounded(
+                self.root.parent,
+                f".result-{intent.result}",
+                limit=MAX_JSON_BYTES,
+                expected_sha256=intent.result,
+            )
+            if not preparing:
+                self.store_bytes(data)
+                _sync_directory(self.objects_dir)
+        self._verify_chain(intent.node, staged=intent.result if preparing else None)
 
     def _install(self, name: str, node: str) -> None:
         raw = self._read_regular_bounded(self.root, name, limit=256)
@@ -461,7 +529,7 @@ class ExecutionDAG:
             target = incident.with_suffix(".node")
             if os.path.lexists(source):
                 # Only the freshly staged successor can have this predecessor.
-                self._check_candidate(intent)
+                self._check_candidate(intent, preparing=True)
                 if os.path.lexists(target):
                     raise ValueError("Ambiguous uncommitted node")
                 os.rename(source, target)
@@ -546,6 +614,8 @@ class ExecutionDAG:
         payload: dict[str, Any],
         parents: tuple[str, ...] = (),
         object_digests: tuple[str, ...] = (),
+        staged_result: str | None = None,
+        publication_ledger: str | None = None,
     ) -> StagedDagRecord:
         """Stage and fsync a DAG node + temp root under dag.lock prior to atomic commit."""
         if self.read_only:
@@ -566,7 +636,7 @@ class ExecutionDAG:
                 if not (self.nodes_dir / f"{p}.json").exists():
                     raise FileNotFoundError(f"Missing DAG parent node for digest {p}")
             for o in object_digests:
-                if not (self.objects_dir / o).exists():
+                if o != staged_result and not (self.objects_dir / o).exists():
                     raise FileNotFoundError(f"Missing DAG object for digest {o}")
             previous = self.head()
             node = {
@@ -578,6 +648,8 @@ class ExecutionDAG:
                 "payload": payload,
                 "recorded_at": utc_now_iso(),
             }
+            if publication_ledger is not None:
+                node["publication_ledger"] = publication_ledger
             raw = canonical_json_bytes(node)
             node_sha = sha256_bytes(raw)
             node_path = self.nodes_dir / f"{node_sha}.json"
@@ -658,15 +730,15 @@ class ExecutionDAG:
 
     def verify_root(self) -> tuple[bool, int]:
         """Walk the entire chain from head back to EMPTY_ROOT and verify every digest/object."""
-        if self.read_only and not self.root.exists():
-            return True, 0
+        if not self.root.is_dir():
+            raise ValueError("Missing execution DAG directory")
         return self._verify_chain(self.head())
 
-    def _verify_chain(self, cur: str) -> tuple[bool, int]:
+    def _verify_chain(self, cur: str, *, staged: str | None = None) -> tuple[bool, int]:
         count = 0
         seen: set[str] = set()
         verified_nodes: set[str] = set()
-        verified_objects: set[str] = set()
+        verified_objects: set[str] = {staged} if staged else set()
         all_parents: set[str] = set()
         while cur != EMPTY_ROOT:
             if cur in seen:

@@ -22,8 +22,9 @@ from devharness.custody.canonical import (
     sha256_json,
     utc_now_iso,
 )
-from devharness.custody.dag import EMPTY_ROOT, PENDING, ExecutionDAG, Publication, PublicationIntent
+from devharness.custody.dag import PENDING, ExecutionDAG, Publication, PublicationIntent
 from devharness.custody.fs import DIR_FLAGS, FILE_FLAGS, canonical_workspace_path
+from devharness.custody.publication import VerifiedPublication, check_history
 from devharness.custody.trust import (
     has_valid_dual_approval_pair,
     validate_canonical_ed25519_b64,
@@ -1154,6 +1155,7 @@ class CustodyLedger:
         if resolved.is_symlink():
             raise PermissionError("Ledger database path must not be a symlink")
         self.db_path = resolved
+        self._proof: VerifiedPublication | None = None
         if self.read_only:
             if not self.db_path.exists():
                 raise FileNotFoundError(f"Custody ledger not found: {self.db_path}")
@@ -1378,44 +1380,10 @@ class CustodyLedger:
         dag.require_settled()
         if not exists:
             return
-        row = conn.execute(
-            "SELECT payload_json FROM events WHERE kind='dag_publication' ORDER BY seq DESC LIMIT 1"
-        ).fetchone()
-        if row is None:
-            self._check_legacy_references(conn, dag)
-            return
-        intent = PublicationIntent.model_validate(parse_strict_json(row[0]), strict=True)
-        if intent.ledger_id != self._ledger_id(conn):
-            raise ValueError("Divergent publication ledger identity")
-        # Unpaired V2 receipts can follow a paired publication. Never rewind
-        # through them, or accept a missing marker as proof of completion.
-        cur = dag.head()
-        while cur != EMPTY_ROOT:
-            entry = dag.read_node(cur)
-            if cur == intent.node and entry["previous"] == intent.previous:
-                return
-            cur = entry["previous"]
-        raise ValueError("Committed DAG publication is unreachable")
-
-    @staticmethod
-    def _check_legacy_references(conn: sqlite3.Connection, dag: ExecutionDAG) -> None:
-        """Never infer a repair from a pre-protocol dangling run or backtrack."""
-        required: set[str] = set()
-        for row in conn.execute(
-            "SELECT payload_json FROM events WHERE kind IN "
-            "('run_completed','run_failed','run_abstained','run_cancelled','branch_backtrack')"
-        ):
-            payload = parse_strict_json(row[0])
-            if isinstance(payload, dict) and "dag_node_sha256" in payload:
-                required.add(str(payload["dag_node_sha256"]))
-        if required:
-            dag.verify_root()
-            cur = dag.head()
-            while required and cur != EMPTY_ROOT:
-                required.discard(cur)
-                cur = dag.read_node(cur)["previous"]
-            if required:
-                raise ValueError("Unreachable legacy DAG publication requires reconciliation")
+        tip, root, ledger_id = self._tip(conn), dag.head(), self._ledger_id(conn)
+        proof = self._proof
+        if proof is None or not proof.current(tip, root, ledger_id):
+            self._proof = check_history(conn, dag, ledger_id, tip, root)
 
     @contextmanager
     def publication(
@@ -1428,13 +1396,16 @@ class CustodyLedger:
         acknowledged = False
         try:
             with self.transaction() as conn:
+                publication.ledger_id = self._ledger_id(conn)
                 before = self._tip(conn)
                 yield conn, publication
                 if publication.record is not None:
                     last = self._tip(conn)
                     if last == before:
                         raise ValueError("Missing ledger event for DAG publication")
-                    intent = publication.record.prepare(self._ledger_id(conn), before, last)
+                    intent = publication.record.prepare(
+                        self._ledger_id(conn), before, last, publication.result
+                    )
                     self.append_event(
                         conn,
                         session_id=session_id,
@@ -2254,17 +2225,60 @@ class CustodyLedger:
             raise ValueError("Chained joint_family_frozen event missing joint_families row")
 
     def verify_chain(self) -> tuple[bool, int, str]:
-        """Verify immutability triggers, event chain, and cross-table chained bindings."""
+        """Verify relational integrity and publication consistency in a workspace."""
         conn = self._connect()
         try:
             conn.execute("BEGIN")
-            # Detached read-only migration snapshots verify the relational
-            # chain separately, before the corresponding DAG is copied.
-            if not self.read_only or os.path.lexists(self.db_path.parent / "dag"):
-                self._check_publication(conn, writable=False)
+            self._check_publication(conn, writable=False)
             return self._verify_snapshot(conn)
         finally:
             conn.close()
+
+    def verify_detached_migration_ledger(self) -> tuple[bool, int, str]:
+        """Relational pass only. Migration must independently reconcile the copied DAG."""
+        if not self.read_only or self.db_path.name != "ledger.sqlite3":
+            raise ValueError("Expected a detached read-only migration copy")
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN")
+            return self._verify_snapshot(conn)
+        finally:
+            conn.close()
+
+    def snapshot_identity(
+        self, conn: sqlite3.Connection, dag: ExecutionDAG
+    ) -> tuple[int, str, str]:
+        if not conn.in_transaction or dag.root != self.db_path.parent / "dag":
+            raise ValueError("Expected a paired workspace snapshot")
+        return (*self._tip(conn), dag.head())
+
+    def unresolved_attempts(self) -> list[str]:
+        """Return only run IDs, without disclosing request or result bytes."""
+        with self.transaction() as conn:
+            runs = {str(row[0]) for row in conn.execute("SELECT run_id FROM runs")}
+            return ExecutionDAG(self.db_path.parent / "dag", read_only=True).unresolved_attempts(
+                runs
+            )
+
+    def verify_workspace(
+        self, dag: ExecutionDAG, *, expected: tuple[int, str, str] | None = None
+    ) -> tuple[int, str, int, int]:
+        """Bracket both verifiers with immutable heads. Changes make this read inconclusive."""
+        root = dag.head()
+        ok, events, head = self.verify_chain()
+        valid, nodes = dag.verify_root()
+        with self.transaction() as conn:
+            runs = {str(row[0]) for row in conn.execute("SELECT run_id FROM runs")}
+            unresolved = len(dag.unresolved_attempts(runs))
+            current = self.snapshot_identity(conn, dag)
+        if (
+            not ok
+            or not valid
+            or current != (events, head, root)
+            or (expected is not None and expected != current)
+        ):
+            raise ValueError("Workspace changed during verification")
+        return events, head, nodes, unresolved
 
     def _verify_snapshot(self, conn: sqlite3.Connection) -> tuple[bool, int, str]:
         meta_workspace_mode = self._verify_triggers_and_meta(conn)
@@ -2829,12 +2843,14 @@ class CustodyLedger:
         if fork_from_dag_node is not None:
             if not DIGEST_RE.fullmatch(fork_from_dag_node):
                 raise ValueError(f"Invalid fork_from_dag_node digest: {fork_from_dag_node!r}")
-            return fork_from_dag_node
         if fork_from_run_id is not None:
-            return self._resolve_run_dag_node_in_conn(
+            actual = self._resolve_run_dag_node_in_conn(
                 conn, session_id=session_id, run_id=fork_from_run_id
             )
-        return None
+            if fork_from_dag_node is not None and actual != fork_from_dag_node:
+                raise ValueError("fork_from_dag_node does not match fork_from_run_id")
+            return actual
+        return fork_from_dag_node
 
     def create_branch(
         self,
@@ -2879,6 +2895,8 @@ class CustodyLedger:
                 "parent_branch_id": parent_branch_id,
                 "title": clean_title,
             }
+            if conn is None:
+                ev_payload["ledger_only"] = True
             if fork_from_run_id:
                 ev_payload["fork_from_run_id"] = fork_from_run_id
             if resolved_dag_node:
@@ -2913,6 +2931,7 @@ class CustodyLedger:
         reason: str = "",
         superseded_by_branch_id: str | None = None,
         conn: sqlite3.Connection | None = None,
+        ledger_only: bool = False,
     ) -> dict[str, Any]:
         """Monotonically retire an active branch while keeping all custody history intact."""
         if conn is not None and not conn.in_transaction:
@@ -2949,6 +2968,8 @@ class CustodyLedger:
                 (session_id, branch_id),
             )
             ev_payload: dict[str, Any] = {"branch_id": branch_id}
+            if conn is None or ledger_only:
+                ev_payload["ledger_only"] = True
             if reason:
                 ev_payload["reason"] = reason
             if superseded_by_branch_id:

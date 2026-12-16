@@ -1096,10 +1096,10 @@ def fork_branch(
                 up_to_run_id=from_run_id,
                 conn=conn,
             )
-            if resolved_dag_node is None:
-                resolved_dag_node = _resolve_run_dag_node(
-                    conn, session_id=session_id, run_id=from_run_id
-                )
+            run_node = _resolve_run_dag_node(conn, session_id=session_id, run_id=from_run_id)
+            if resolved_dag_node is not None and resolved_dag_node != run_node:
+                raise ValueError("from_dag_node does not match from_run_id")
+            resolved_dag_node = run_node
 
         _validate_dag_node_ref(dag, resolved_dag_node, label="from_dag_node")
         if artifact_ids:
@@ -1184,6 +1184,7 @@ def retire_branch_with_invalidation(
             reason=clean_reason,
             superseded_by_branch_id=superseded_by_branch_id,
             conn=conn,
+            ledger_only=dag is None,
         )
         run_rows = conn.execute(
             "SELECT r.run_id FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
