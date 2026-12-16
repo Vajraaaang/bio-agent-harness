@@ -140,6 +140,15 @@ All remote reviews remain drafts. Nothing is merged by this decision. The primar
 
 The earlier #40 [run](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49888245049) passed Studio and Ubuntu. GitHub reported no macOS runner was acquired. Keep that gate unavailable on the old run. A later revision requires its own checks.
 
+### First successor preview
+
+**Provisional evidence only.** Separate C04 and C05 reviewers started at `71e142d14f9fe34717e8abe32952370a222a8e01`. The architectural reviewer did not receive the defect inventory. No completed review is assumed below. The corrected draft still needs original and current identity checks on its final head.
+
+- A combined export at manifest SHA-256 `e59c4c987fe55de9796369c920ea1522f2f3ff1dc9949ee477a61fdd44fc556a` contains 684 verified files at [#39](https://github.com/Vajraaaang/bio-agent-harness/pull/39) 71e142d, #44 0593b16, #43 7b80ecb, #42 f10238e, #41 b23eea9, #45 d75f410 and #46 992699f. These are immutable interim checks. The prior 629-file preview had 374 passing and one failing focused control. U02 caught ambiguous Parquet earlier and lacked the required KEY_MISMATCH disposition. f10238e added the missing code with the original explanatory text. No assertion was loosened.
+- The primary review recomputed all six completed studies directly from the portable observed values using an independent enumeration of 512 assignments, full two-key arithmetic, expected exact values and all 21 directed limits. The nominal record remained HOLD with no authority. An initial local probe assumed alternating cell order. The blinded order differed. Rejoining by cell identity resolved the probe without changing candidate data. Incorrect component, Holm, BH, apparent no-estimate, arbitrary error, dropped journal rows, changed display and proposed conformance failed. An accurately reported comparison disagreement remained inspectable.
+- Subsequent U01 and U02 checks covered self-contained observation and feature axes, typed nullable groups, chronological prespecification limits and ordered categorical contrasts. Historical test outcomes and synthetic calibration mismatch are separate. U03 remains under correction for claim, fit and timing integrity. U04 d75f410 corrected legacy omissions but independent review found further issues with incomplete backtracking visibility, migration, abandoned artifacts, snapshots, failed attempts and invalidated input reuse.
+- All five upstream drafts are unmerged. The combined branch state above is not a new implementation base. Stage 7.1 remains blocked, including 02 and 05. Do not run the withheld reviewer challenges as development examples.
+
 ### Stage 7.0 independent review
 
 **Historical decision, superseded by the withdrawal above.** Retain these original checks and their limits.
