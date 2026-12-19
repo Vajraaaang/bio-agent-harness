@@ -1,5 +1,7 @@
 # Git, implementation and independent review procedure
 
+All remaining assignments follow the [scientific verification procedure](wave7/corrective/VERIFICATION.md). Use independent expectations and paired public controls, preserve historical evidence and require separate exact-revision reviews. Keep evaluation cases outside author tuning. A code check alone cannot establish scientific validity.
+
 [Project index](README.md) · [Task order](ROADMAP.md) · [Evidence tracker](TRACKER.md)
 
 ## Project ownership

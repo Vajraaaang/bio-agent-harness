@@ -1,5 +1,7 @@
 # Adversarial acceptance register
 
+For the corrective phase also apply the [additional scientific requirements](wave7/corrective/REGISTER.md), [independent engineering controls](wave7/corrective/controls/README.md) and [verification procedure](wave7/corrective/VERIFICATION.md). These extend the original cases without changing T00 identities or the status of historical evidence.
+
 [Specification](SPECIFICATION.md) · Section 23 · [Qualification and scale limits](QUALIFICATION.md)
 
 These are required future tests. Every ID needs a positive control and a minimal counterexample, exercised through the relevant public entry points. Keep independent expected outcomes and assert the absence of prohibited side effects. Record exact fixture digest, triggering operation, expected and observed result, durable history and retained artifacts, reviewer, tested commit and evidence link. All cases begin unevaluated.

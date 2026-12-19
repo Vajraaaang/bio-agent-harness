@@ -1,8 +1,14 @@
 # Common instructions for a fresh implementation chat
 
+**Pause at Stage 7.0.** Read the [successor decision](corrective/SUCCESSOR.md), applicable [register](corrective/REGISTER.md) rows, scoped [independent expectations](corrective/controls/README.md), [migration plan](corrective/MIGRATION.md) and [evidence protocol](corrective/VERIFICATION.md). A later child requires an independently verified common upstream SHA containing its dependencies and separate user approval. Existing approvals on historical inputs do not carry forward.
+
 [Index](README.md) · [Task register](PLAN.md) · [Parent verification commands](../WORKFLOW.md#26-verification-gates)
 
 Each [child handoff](PLAN.md#implementation-register) incorporates this document. Read both before acting. The primary chat supplies the child ID, separately authorized full implementation base SHA, reviewed prerequisite revisions and publication permission. No chat history is required. No work has been assigned by this proposal.
+
+## Existing C03 checkout
+
+For the authorized C03 correction only, reuse the registered T13-01 owner, branch and checkout on draft #39. Verify that its original tip `f1a59fb29ceb8ed5f1f751e803631c0baaeca179` descends from `207c18b3a0e953cd43a989abff421abaddc2f98d`, that any subsequent commits and local changes belong to the assigned owner, and that the approved C01/C02 inputs at `62631e54190a7271b2644c61ade25c12468c8c98` and the assigned amendments are present. Verify both remote heads and retain the original vectors. Do not repeat initial branch setup, replace the branch, change a predecessor or treat an unmerged candidate as a later-stage base. Stop on unexpected drift.
 
 ## Preflight
 
