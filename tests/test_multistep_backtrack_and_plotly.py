@@ -1280,6 +1280,20 @@ def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq()
             )
             assert seal["ok"] and seal["claim_tier"] == "L1"
 
+            # A current L1 plot remains usable before its run is withdrawn.
+            t_path = ctrl.ops.resolve_table(post_tid, session_id=sid)
+            hdr = ctrl.ops.derive_plot_epistemic_header(
+                session_id=sid,
+                aim_id="aim_main",
+                run_id=r_post["run_id"],
+                df=pd.read_parquet(t_path),
+                artifact_id=post_tid,
+                artifact_sha256=sha256_file(t_path),
+            )
+            assert hdr.evidence_level == "L1"
+            assert hdr.epistemic_status == "exploratory"
+
+            original_digest = sha256_file(t_path)
             # Backtrack at r_cp retiring main -> s_g3:b_clean
             bt = _call_json(
                 ctrl,
@@ -1297,24 +1311,25 @@ def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq()
             )
             assert bt["ok"]
 
-            # Review rev_post is staled and plot epistemic header for retired aim stays L1
+            # The historical plot survives. Reissuing it would use withdrawn evidence.
             with ctrl.ledger.transaction() as conn:
                 rrow = conn.execute(
                     "SELECT stale FROM critic_reviews WHERE review_id = ?",
                     (rev_post["review_id"],),
                 ).fetchone()
                 assert int(rrow["stale"]) == 1
-            t_path = ctrl.ops.resolve_table(post_tid, session_id=sid)
-            hdr = ctrl.ops.derive_plot_epistemic_header(
-                session_id=sid,
-                aim_id="aim_main",
-                run_id=r_post["run_id"],
-                df=pd.read_parquet(t_path),
-                artifact_id=post_tid,
-                artifact_sha256=sha256_file(t_path),
-            )
-            assert hdr.evidence_level == "L1"
-            assert hdr.epistemic_status == "exploratory"
+            assert sha256_file(t_path) == original_digest
+            with pytest.raises(PermissionError, match="compute_evidence_withdrawn"):
+                ctrl.ops.resolve_table(post_tid, session_id=sid)
+            with pytest.raises(PermissionError, match="compute_evidence_withdrawn"):
+                ctrl.ops.derive_plot_epistemic_header(
+                    session_id=sid,
+                    aim_id="aim_main",
+                    run_id=r_post["run_id"],
+                    df=pd.read_parquet(t_path),
+                    artifact_id=post_tid,
+                    artifact_sha256=original_digest,
+                )
 
             # Retired-branch aim_propose is blocked
             assert not _call_json(
