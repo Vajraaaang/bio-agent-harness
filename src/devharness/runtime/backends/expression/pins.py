@@ -1,11 +1,13 @@
 """Reproducibility pins for the installed offline fixture worker."""
 
 import csv
+import os
 import platform
 import sys
 from base64 import urlsafe_b64encode
+from collections.abc import Iterator
 from dataclasses import dataclass
-from importlib.metadata import PackageNotFoundError, distribution, version
+from importlib.metadata import Distribution, PackageNotFoundError, distribution, version
 from pathlib import Path
 
 import numpy
@@ -43,40 +45,97 @@ class Pins:
     evidence: Evidence
 
 
-def _native(name: str, origin: Path) -> dict[str, str]:
-    """Observe numerical wheel binaries. RECORD is local metadata, not attestation."""
-    dist = distribution(name)
+def _record(dist: Distribution) -> Iterator[tuple[str, str]]:
     record = dist.read_text("RECORD")
     require(record, "INPUT_MISMATCH")
     assert record
+    for row in csv.reader(record.splitlines(), strict=True):
+        require(len(row) == 3, "INPUT_MISMATCH")
+        yield row[0], row[1]
+
+
+def _sha256_field(digest: str) -> str:
+    value = urlsafe_b64encode(bytes.fromhex(digest)).decode().rstrip("=")
+    return f"sha256={value}"
+
+
+def _lock_source(runtime: Path) -> str:
+    base = runtime.parents[1]
+    if base.name == "src":
+        require(fingerprint(base.parent / "uv.lock") == LOCK, "INPUT_MISMATCH")
+        return "expression-lock"
+
+    # Wheels carry the reviewed digest in this module, not the checkout lock file.
+    dist = distribution("devharness")
+    require(
+        Path(str(dist.locate_file(""))).resolve() == base and dist.read_text("WHEEL"),
+        "INPUT_MISMATCH",
+    )
+    source = Path(__file__).resolve()
+    key = source.relative_to(base).as_posix()
+    hashes = [digest for path, digest in _record(dist) if path == key]
+    require(hashes == [_sha256_field(fingerprint(source))], "INPUT_MISMATCH")
+    return "expression-wheel-lock-reference"
+
+
+def _binary(path: Path) -> bool:
+    return path.suffix in {".so", ".dylib", ".dll", ".pyd"} or ".so." in path.name
+
+
+def _installed(directory: Path) -> Iterator[Path]:
+    """Enumerate even unloaded extensions and bundled libraries. Propagate read errors."""
+    require(not directory.is_symlink(), "INPUT_MISMATCH")
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if entry.is_dir():
+                yield from _installed(Path(entry.path))
+            elif _binary(Path(entry.name)):
+                require(entry.is_file(follow_symlinks=False), "INPUT_MISMATCH")
+                yield Path(entry.path)
+
+
+def _loaded(name: str) -> Iterator[Path]:
+    # The import set varies by process. It constrains coverage, never the pin bytes.
+    for key, module in tuple(sys.modules.items()):
+        if not key.startswith(name + "."):
+            continue
+        filename = getattr(module, "__file__", None)
+        origin = getattr(getattr(module, "__spec__", None), "origin", None)
+        for location in (filename, origin):
+            if location and _binary(path := Path(location)):
+                yield path.resolve(strict=True)
+
+
+def _native(name: str, origin: Path) -> dict[str, str]:
+    """Observe numerical wheel binaries. RECORD is local metadata, not attestation."""
+    dist = distribution(name)
     root = Path(str(dist.locate_file(""))).resolve()
     require(origin.resolve() == root / name / "__init__.py", "INPUT_MISMATCH")
+    installed = set(_installed(root / name))
+    libraries = root / f"{name}.libs"
+    if libraries.exists() or libraries.is_symlink():
+        installed.update(_installed(libraries))
+    require(installed and installed.issuperset(_loaded(name)), "INPUT_MISMATCH")
     observed: dict[str, str] = {}
-    for row in csv.reader(record.splitlines()):
-        require(len(row) == 3, "INPUT_MISMATCH")
-        key, expected, _ = row
+    for key, expected in _record(dist):
         path = Path(key)
-        if path.suffix not in {".so", ".dylib", ".dll", ".pyd"} and ".so." not in path.name:
+        if not _binary(path):
             continue
+        binary = root / path
         require(
-            key not in observed
-            and path.as_posix() == key
-            and path.parts[0] in {name, f"{name}.libs"}
-            and ".." not in path.parts,
+            path.as_posix() == key and not path.is_absolute() and binary in installed,
             "INPUT_MISMATCH",
         )
-        binary = (root / path).resolve(strict=True)
-        require(binary.is_relative_to(root / path.parts[0]), "INPUT_MISMATCH")
+        installed.remove(binary)
         digest = fingerprint(binary)
-        value = urlsafe_b64encode(bytes.fromhex(digest)).decode().rstrip("=")
-        require(expected == f"sha256={value}", "INPUT_MISMATCH")
+        require(expected == _sha256_field(digest), "INPUT_MISMATCH")
         observed[key] = digest
-    require(observed, "INPUT_MISMATCH")
+    require(not installed, "INPUT_MISMATCH")
     return observed
 
 
 def pin(codec: Codec, method: Method) -> Pins:
-    """Fingerprint this offline source checkout before T06 intake, for fixtures only."""
+    """Fingerprint the offline fixture installation before T06 intake."""
     try:
         return _pin(codec, method)
     except (OSError, PackageNotFoundError, csv.Error, UnicodeError) as exc:
@@ -89,12 +148,11 @@ def _pin(codec: Codec, method: Method) -> Pins:
 
     wire = Builder(codec)
     runtime = Path(__file__).resolve().parents[2]
-    checkout = runtime.parents[2]
+    lock_source = _lock_source(runtime)
     versions = {name: version(name) for name in VERSIONS}
     require(
         sys.version_info[:2] == (3, 13)
         and versions == VERSIONS
-        and fingerprint(checkout / "uv.lock") == LOCK
         and fingerprint(Path(utils.__file__)) == UPSTREAM
         and fingerprint(Path(grid_search.__file__)) == GRID_SEARCH,
         "INPUT_MISMATCH",
@@ -111,7 +169,7 @@ def _pin(codec: Codec, method: Method) -> Pins:
     )
     native = _native("numpy", Path(numpy.__file__)) | _native("scipy", Path(scipy.__file__))
     library = wire.artifact("expression-native", canonical(native))
-    lock = wire.artifact("expression-lock", canonical([LOCK, versions, UPSTREAM]))
+    lock = wire.artifact(lock_source, canonical([LOCK, versions, UPSTREAM]))
     interpreter = wire.artifact(
         "expression-python", canonical([sys.version, fingerprint(executable("python"))])
     )
