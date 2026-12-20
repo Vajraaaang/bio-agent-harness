@@ -10,9 +10,10 @@ import tomllib
 from base64 import urlsafe_b64encode
 from hashlib import sha256
 from importlib.machinery import EXTENSION_SUFFIXES
-from importlib.metadata import version
+from importlib.metadata import distribution, version
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -102,6 +103,149 @@ def test_installed_environment() -> None:
         for path in loaded:
             key = path.relative_to(path.parents[2]).as_posix()
             assert native[key] == sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize("module", ["scipy.linalg._fblas", "numpy.linalg._umath_linalg"])
+def test_missing_loaded_row(tmp_path: Path, module: str) -> None:
+    package = module.split(".")[0]
+    dist = distribution(package)
+    record = dist.read_text("RECORD")
+    assert record
+    path = Path(str(sys.modules[module].__file__)).resolve(strict=True)
+    key = path.relative_to(Path(str(dist.locate_file(""))).resolve()).as_posix()
+    rows = record.splitlines(keepends=True)
+    remaining = [row for row in rows if not row.startswith(key + ",")]
+    assert len(remaining) == len(rows) - 1 and len(remaining) > 1
+    original = pins.pin(CODEC, Method.LEGACY)
+    sample = case(tmp_path)
+    store = sample.live.host.store
+    with (
+        patch.object(dist, "read_text", return_value="".join(remaining)),
+        patch.object(
+            pins, "distribution", lambda name: dist if name == package else distribution(name)
+        ),
+    ):
+        with pytest.raises(Refusal, match="^INPUT_MISMATCH$"):
+            pins.pin(CODEC, Method.LEGACY)
+        with pytest.raises(Refusal, match="^INPUT_MISMATCH$"):
+            sample.run()
+    assert store.domain_read(STREAM)[0] == 0
+    assert pins.pin(CODEC, Method.LEGACY) == original
+    assert_family(sample.run(), Method.LEGACY)
+    assert store.domain_read(STREAM)[0] == 2
+
+
+def test_loaded_outside_inventory(tmp_path: Path) -> None:
+    original = pins.pin(CODEC, Method.FISHER)
+    module = sys.modules["scipy.linalg._fblas"]
+    external = tmp_path / Path(str(module.__file__)).name
+    shutil.copyfile(str(module.__file__), external)
+    with patch.object(module, "__file__", str(external)):
+        with pytest.raises(Refusal, match="^INPUT_MISMATCH$"):
+            pins.pin(CODEC, Method.FISHER)
+    assert pins.pin(CODEC, Method.FISHER) == original
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        "r05fixture/sub/unloaded.so",
+        "r05fixture.libs/libblas.so.3",
+        "r05fixture/.dylibs/libblas.dylib",
+    ],
+)
+def test_unloaded_binary(tmp_path: Path, extra: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(tmp_path))
+    origin = tmp_path / "r05fixture/__init__.py"
+    origin.parent.mkdir()
+    origin.touch()
+    metadata = tmp_path / "r05fixture-1.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: r05fixture\nVersion: 1\n")
+    record = metadata / "RECORD"
+    record.touch()
+    expected: dict[str, str] = {}
+    for key in ("r05fixture/main.so", extra):
+        path = tmp_path / key
+        path.parent.mkdir(exist_ok=True)
+        data = key.encode()
+        path.write_bytes(data)
+        if expected:
+            with pytest.raises(Refusal, match="^INPUT_MISMATCH$"):
+                pins._native("r05fixture", origin)
+        digest = sha256(data)
+        value = urlsafe_b64encode(digest.digest()).decode().rstrip("=")
+        with record.open("a") as file:
+            file.write(f"{key},sha256={value},{len(data)}\n")
+        expected[key] = digest.hexdigest()
+        assert pins._native("r05fixture", origin) == expected
+
+
+def test_import_independent_pins() -> None:
+    controller = pins.pin(CODEC, Method.FISHER)
+    worker = """
+import sys
+from tests.v3.t11.test_retirement_pins import CODEC, Method, pins
+before = pins.pin(CODEC, Method.FISHER)
+assert "numpy.linalg.lapack_lite" not in sys.modules
+import numpy.linalg.lapack_lite
+assert "numpy.linalg.lapack_lite" in sys.modules
+after = pins.pin(CODEC, Method.FISHER)
+assert before == after
+print(after.environment, after.registration.identity.digest)
+"""
+    result = subprocess.check_output(
+        [sys.executable, "-B", "-c", worker],
+        env=dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, (ROOT / "src", ROOT)))),
+        text=True,
+        timeout=90,
+    )
+    assert result.split() == [controller.environment, controller.registration.identity.digest]
+
+
+def test_installed_wheel(tmp_path: Path) -> None:
+    site = tmp_path / "site-packages"
+    shutil.copytree(
+        ROOT / "src/devharness",
+        site / "devharness",
+        ignore=shutil.ignore_patterns("__pycache__", "studio_static", "studio_vendor"),
+    )
+    metadata = site / "devharness-2.0.0.dev0.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: devharness\nVersion: 2.0.0.dev0\n")
+    (metadata / "WHEEL").write_text("Wheel-Version: 1.0\n")
+    key = "devharness/runtime/backends/expression/pins.py"
+    data = (site / key).read_bytes()
+    digest = urlsafe_b64encode(sha256(data).digest()).decode().rstrip("=")
+    (metadata / "RECORD").write_text(f"{key},sha256={digest},{len(data)}\n")
+    controller = pins.pin(CODEC, Method.FISHER)
+    worker = """
+from pathlib import Path
+import pytest
+from tests.v3.t11.test_retirement_pins import CODEC, Method, Refusal, pins
+site = Path.cwd() / "site-packages"
+assert Path(pins.__file__).is_relative_to(site)
+assert not (Path.cwd() / "uv.lock").exists()
+current = pins.pin(CODEC, Method.FISHER)
+assert current == pins.pin(CODEC, Method.FISHER)
+assert current.registration.manifest.payload["qualification_manifests"] == []
+print(current.environment)
+record = next(site.glob("devharness-*.dist-info/RECORD"))
+record.write_text(record.read_text().replace("sha256=", "sha256=wrong"))
+with pytest.raises(Refusal, match="^INPUT_MISMATCH$"):
+    pins.pin(CODEC, Method.FISHER)
+record.unlink()
+with pytest.raises(Refusal, match="^INPUT_MISMATCH$"):
+    pins.pin(CODEC, Method.FISHER)
+"""
+    result = subprocess.check_output(
+        [sys.executable, "-B", "-c", worker],
+        cwd=tmp_path,
+        env=dict(os.environ, PYTHONPATH=os.pathsep.join(map(str, (site, ROOT)))),
+        text=True,
+        timeout=90,
+    )
+    assert result.strip() != controller.environment
 
 
 def exercise_binary(root: Path) -> None:
