@@ -202,10 +202,6 @@ class WorkspaceDaemon:
         secondary_approval: SignedApproval | None = None,
     ) -> dict[str, Any]:
         """Cryptographically verify Ed25519 approval(s) and record in immutable ledger."""
-        # A supplied registry may restrict the caller, never replace workspace trust.
-        workspace_signers = load_trust_store(self.workspace, required=True)
-        if any(workspace_signers.get(k) != v for k, v in trusted_signers.items()):
-            raise PermissionError("Approval signer not currently trusted in workspace")
         verified_receipts: list[dict[str, Any]]
         if secondary_approval is not None:
             verified_receipts = verify_dual_approvals(
@@ -243,6 +239,10 @@ class WorkspaceDaemon:
                 )
             if str(prow["plan_sha256"]) != plan_sha256:
                 raise PermissionError(f"plan_sha256 mismatch for plan_id {plan_id!r}")
+            # A supplied registry may restrict the caller, never replace workspace trust.
+            workspace_signers = load_trust_store(self.workspace, required=True)
+            if any(workspace_signers.get(k) != v for k, v in trusted_signers.items()):
+                raise PermissionError("Approval signer not currently trusted in workspace")
             self.ledger._verify_snapshot(conn)
             self.ledger.require_current_plan(
                 conn, session_id=session_id, plan_id=plan_id, frozen=True

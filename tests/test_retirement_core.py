@@ -403,6 +403,64 @@ def test_old_receipt_can_be_read_but_never_reused(trial: Trial, historical_statu
         )
         is None
     )
+    with pytest.raises(PermissionError, match="historical parent"):
+        t.exe.execute_tier1(req.model_copy(update={"plan_id": None, "parent_run_id": "prior"}))
     assert t.calls == 0 and ledger.verify_chain() == before
     assert t.exe.execute_tier1(req.model_copy(update={"plan_id": None})).status == "completed"
     assert ledger.verify_chain()[0] and t.calls == 1
+
+
+def test_direct_dual_approval_requires_live_scope(trial: Trial) -> None:
+    t = trial
+    plan = t.exe.freeze_plan(t.req)
+    for role in t.trust:
+        t.approve(plan, role)
+    signed = t.req.model_copy(update={"plan_id": plan["plan_id"]})
+    for mutation in ({"operator_acknowledged_l1": False}, {"step_name": "different"}):
+        with pytest.raises(PermissionError):
+            t.exe.execute_tier1(signed.model_copy(update=mutation))
+    assert t.calls == 0
+    assert t.exe.execute_tier1(signed).evidence_tier == "L1"
+    transition_aim(t.d.ledger, session_id="s", aim_id="a", target_state="E1")
+    with pytest.raises(PermissionError, match="revision"):
+        t.exe.execute_tier1(signed)
+    assert t.calls == 1 and t.d.ledger.verify_chain()[0]
+
+
+def test_refuse_wrong_plan_before_execution_and_commit(trial: Trial) -> None:
+    t = trial
+    t.rev = transition_aim(t.d.ledger, session_id="s", aim_id="a", target_state="E1")["revision"]
+    active, other = (t.exe.freeze_plan(t.req) for _ in range(2))
+    for plan in (active, other):
+        for role in t.trust:
+            t.approve(plan, role)
+    transition_aim(
+        t.d.ledger, session_id="s", aim_id="a", target_state="E5", plan_id=active["plan_id"]
+    )
+    before = t.d.ledger.verify_chain()
+    with pytest.raises(PermissionError, match="current E5"):
+        t.exe.execute_tier1(t.req.model_copy(update={"plan_id": other["plan_id"]}))
+    assert t.calls == 0 and t.d.ledger.verify_chain() == before
+    run = t.exe.execute_tier1(t.req.model_copy(update={"plan_id": active["plan_id"]}))
+    assert run.evidence_tier == "L1" and t.calls == 1
+    init_trust_store(t.d.workspace, [t.trust["author"]], overwrite=True)
+    with pytest.raises(PermissionError, match="approved aim|dual verified"):
+        t.ops.run_critic_review(
+            session_id="s",
+            aim_id="a",
+            run_id=run.run_id,
+            claim_type="correlative_program",
+            requested_tier="L1",
+        )
+    with t.d.ledger.transaction() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM critic_reviews").fetchone()[0] == 0
+    assert t.d.ledger.verify_chain()[0]
+
+
+def test_explicit_tier_two_confirmation_refused_before_oci(trial: Trial) -> None:
+    t = trial
+    denied = t.req.model_copy(update={"execution_lane": "tier2_exploratory", "inline_code": "pass"})
+    before = t.d.ledger.verify_chain()
+    with pytest.raises(PermissionError, match="confirmatory"):
+        t.exe.execute_tier2_oci(denied)
+    assert t.d.ledger.verify_chain() == before

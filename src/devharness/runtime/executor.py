@@ -436,6 +436,18 @@ class RuntimeExecutor:
                         refs.append(item)
         return refs
 
+    @staticmethod
+    def _check_parent_scope(conn: sqlite3.Connection, session_id: str, run_id: str) -> None:
+        row = conn.execute(
+            "SELECT receipt_json FROM runs WHERE session_id=? AND run_id=?",
+            (session_id, run_id),
+        ).fetchone()
+        if row is not None:
+            receipt = parse_strict_json(row[0])
+            if receipt.get("retirement_policy") != RETIREMENT_POLICY:
+                raise PermissionError(f"{RETIRED}: historical parent run")
+            require_l1_scope(receipt)
+
     def _validate_branch_execution_inputs(
         self,
         request: ExecutionRequest,
@@ -446,6 +458,8 @@ class RuntimeExecutor:
         def _validate(tx_conn: sqlite3.Connection) -> None:
             self._assert_branch_active(request.session_id, request.branch_id, conn=tx_conn)
             self.ledger._verify_snapshot(tx_conn)
+            if request.parent_run_id is not None:
+                self._check_parent_scope(tx_conn, request.session_id, request.parent_run_id)
             if check_aim:
                 self._assert_aim_exists(tx_conn, request.session_id, request.aim_id)
             if request.parent_run_id is not None:
@@ -875,6 +889,35 @@ class RuntimeExecutor:
                 edge_use="compute",
             )
 
+    def _check_cache_commit(
+        self,
+        conn: sqlite3.Connection,
+        request: ExecutionRequest,
+        receipt: dict[str, Any],
+        source_node: str | None,
+    ) -> None:
+        """Recheck visibility, invalidation and output bytes inside the committing snapshot."""
+        if not request.use_cache or request.purpose == "confirmatory":
+            raise PermissionError("Cache delivery requires explicit exploratory reuse")
+        hit = lookup_cached_run(
+            workspace=self.workspace,
+            ledger=self.ledger,
+            dag=self.dag,
+            session_id=request.session_id,
+            branch_id=request.branch_id,
+            kernel_id=request.kernel_id,
+            cache_key_sha256=str(receipt.get("cache_key_sha256")),
+            conn=conn,
+        )
+        if (
+            hit is None
+            or hit.source_run_id != receipt.get("cache_source_run_id")
+            or hit.source_dag_node_sha256 != source_node
+            or hit.result_sha256 != receipt["result_sha256"]
+            or hit.calibration_status != receipt["calibration_status"]
+        ):
+            raise PermissionError("Stale or substituted cache origin at commit")
+
     def _check_run_commit(
         self,
         conn: sqlite3.Connection,
@@ -970,6 +1013,8 @@ class RuntimeExecutor:
         try:
             with self.ledger.transaction() as conn:
                 self._check_run_commit(conn, request, plan_id, plan_sha256, auto_plan_body)
+                if cache_hit:
+                    self._check_cache_commit(conn, request, receipt_body, cache_source_dag_node)
                 parent_dag_nodes = self._resolve_parent_dag_nodes(
                     session_id=request.session_id,
                     parent_run_id=request.parent_run_id,
@@ -1238,7 +1283,7 @@ class RuntimeExecutor:
         if tuple(parsed_plan.get("input_artifact_ids") or ()) != tuple(request.input_artifact_ids):
             raise PermissionError("Frozen plan input_artifact_ids mutation rejected")
         frozen_params = dict(parsed_plan.get("parameters") or {})
-        if request.parameters and request.parameters != frozen_params:
+        if request.parameters and sha256_json(request.parameters) != sha256_json(frozen_params):
             raise PermissionError("Frozen plan parameter mutation rejected")
         expected = _canonical_plan_body(request, plan_id=str(request.plan_id))
         expected["parameters"] = frozen_params
@@ -1602,6 +1647,9 @@ class RuntimeExecutor:
                 cache_key=cache_key,
             )
 
+        if is_frozen_confirmatory:
+            # Input resolution can be long. Recheck live authority immediately before use.
+            self._load_and_verify_frozen_plan(request)
         token = _CURRENT_SESSION_ID.set(request.session_id)
         branch_token = _CURRENT_BRANCH_ID.set(request.branch_id)
         try:

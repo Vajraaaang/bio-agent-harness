@@ -1228,6 +1228,19 @@ def _install_write_ceiling(conn: sqlite3.Connection) -> None:
         return
     for table, action, test in (
         ("plans", "INSERT", "NEW.calibration_status='calibrated_L2'"),
+        (
+            "approvals",
+            "INSERT",
+            "NOT EXISTS(SELECT 1 FROM plans p JOIN events e "
+            "ON p.session_id=e.session_id WHERE p.plan_id=NEW.plan_id "
+            "AND p.plan_sha256=NEW.plan_sha256 AND e.kind='plan_frozen' "
+            "AND json_extract(e.payload_json,'$.plan_id')=p.plan_id "
+            "AND json_extract(p.plan_json,'$.predecessor_sha256')=e.prev_sha256 "
+            f"AND json_extract(p.plan_json,'$.retirement_policy')='{RETIREMENT_POLICY}' "
+            "AND (p.purpose!='confirmatory' OR "
+            "(p.calibration_status='operator_acknowledged_L1' AND "
+            "json_type(p.plan_json,'$.operator_acknowledged_l1')='true')))",
+        ),
         ("aims", "INSERT", "NEW.claim_tier IN ('L2','L3')"),
         ("aims", "UPDATE", "NEW.claim_tier IN ('L2','L3')"),
         (
@@ -1549,6 +1562,19 @@ class CustodyLedger:
         payload: dict[str, Any],
     ) -> tuple[int, str]:
         """Append a chained event row within an active transaction."""
+        require_l1_scope(payload)
+        if kind == "approval_verified":
+            self.require_current_plan(
+                conn, session_id=session_id, plan_id=str(payload.get("plan_id")), frozen=True
+            )
+        if kind == "critic_reviewed" and payload.get("verdict") == "PASS":
+            plan = self.require_current_run(
+                conn, session_id=session_id, run_id=str(payload.get("run_id"))
+            )
+            if plan["purpose"] == "confirmatory":
+                if plan["aim_id"] != payload.get("aim_id"):
+                    raise PermissionError("Review does not match the approved aim")
+                self.require_current_approvals(conn, plan=plan, run_id=payload["run_id"])
         return append_ledger_event(conn, session_id=session_id, kind=kind, payload=payload)
 
     def require_current_plan(
