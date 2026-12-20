@@ -180,12 +180,15 @@ def test_oci_live_harvests_outputs_tempfile_threads_and_python_execution() -> No
                     session_id="s1",
                     branch_id="s1:main",
                     execution_lane="tier2_exploratory",
+                    purpose="exploratory",
                     kernel_id="exploratory_python",
                     inline_code="open('/outputs/result.csv', 'w').write('g,v\\nA,1\\n')\n",
                     language="python",
                 )
             )
             assert run_res.status == "completed"
+            assert run_res.evidence_tier == "L1"
+            assert run_res.calibration_status == "uncalibrated_L1"
             harvested = run_res.payload["harvested_outputs"]
             assert len(harvested) == 1
             aid = harvested[0]["artifact_id"]
@@ -199,6 +202,7 @@ def test_oci_live_harvests_outputs_tempfile_threads_and_python_execution() -> No
                     session_id="s1",
                     branch_id="s1:main",
                     execution_lane="tier2_exploratory",
+                    purpose="exploratory",
                     kernel_id="exploratory_r",
                     inline_code="cat('hi')\n",
                     language="r",

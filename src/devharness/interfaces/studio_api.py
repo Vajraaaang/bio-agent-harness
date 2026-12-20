@@ -68,11 +68,11 @@ from devharness.interfaces.retirement import (
     retired_session,
 )
 from devharness.interfaces.studio_report import (
-    _read_provenance_sidecar,
     build_plotly_spec_for_artifact,
     build_session_package_zip,
     build_session_report,
     load_vendored_plotly_bytes,
+    read_provenance_sidecar,
     render_plotly_iframe_html,
     sort_dataframe_naturally,
 )
@@ -1814,7 +1814,7 @@ class _StudioHandlers:
         }
         if ext not in media_map:
             return self._err(400, "UNSUPPORTED_FIGURE_FORMAT", f"Not a figure artifact: {ext!r}")
-        if historical(_read_provenance_sidecar(path)):
+        if historical(read_provenance_sidecar(path)):
             return self._err(
                 409, "HISTORICAL_ONLY", "Historical V2 figure has no current authority"
             )

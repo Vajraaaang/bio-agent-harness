@@ -191,7 +191,7 @@ def _read_bounded_json_file(
     return parsed if isinstance(parsed, dict) else {}
 
 
-def _read_provenance_sidecar(fig_path: Path) -> dict[str, Any]:
+def read_provenance_sidecar(fig_path: Path) -> dict[str, Any]:
     return _read_bounded_json_file(Path(f"{fig_path}.provenance.json"))
 
 
@@ -640,7 +640,7 @@ def _build_figure_card(
     sha_to_table: dict[str, dict[str, Any]],
     id_to_table: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    sidecar = _read_provenance_sidecar(resolved_path) if resolved_path else {}
+    sidecar = read_provenance_sidecar(resolved_path) if resolved_path else {}
     plotly_doc = _read_companion_plotly_json(resolved_path) if resolved_path else {}
     if fmt_low == "plotly_json" and resolved_path and not plotly_doc:
         plotly_doc = _read_bounded_json_file(resolved_path, limit=4 * 1024 * 1024)
@@ -2047,7 +2047,7 @@ def build_plotly_spec_for_artifact(
             raise KeyError(f"Unknown artifact: {artifact_id}")
         fmt_low = str(arow["format"]).lower()
         meta = _parse_json_obj(arow["metadata_json"])
-        sidecar = _read_provenance_sidecar(resolved)
+        sidecar = read_provenance_sidecar(resolved)
         plotly_doc = _read_companion_plotly_json(resolved)
         if fmt_low == "plotly_json" and not plotly_doc:
             plotly_doc = _read_bounded_json_file(resolved, limit=4 * 1024 * 1024)
@@ -2602,7 +2602,7 @@ def build_session_package_zip(
             if not aid:
                 continue
             path, expected_sha = ops.resolve_artifact(aid, session_id=session_id)
-            require_current(_read_provenance_sidecar(path))
+            require_current(read_provenance_sidecar(path))
             file_size = int(path.stat().st_size)
             source_lane = str(item.get("source_lane") or "")
             meas_class = str(item.get("measurement_class") or "")
