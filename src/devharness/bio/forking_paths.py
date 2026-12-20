@@ -408,6 +408,25 @@ class _AuditIndex:
             return plan
         return None
 
+    def consistent_origin(self, branch: BranchSummary) -> bool:
+        """A child must have been created while every direct parent existed."""
+        seen = {branch.branch_id}
+        while branch.parent_branch_id is not None:
+            parent = self.branches_by_id.get(branch.parent_branch_id)
+            born = branch.created_seq
+            if parent is None or parent.branch_id in seen or born is None or born <= 0:
+                return False
+            if parent.created_seq is not None and not 0 <= parent.created_seq < born:
+                return False
+            if parent.status == "retired":
+                if parent.retired_seq is None or parent.retired_seq <= born:
+                    return False
+            elif parent.retired_seq is not None:
+                return False
+            seen.add(parent.branch_id)
+            branch = parent
+        return True
+
     def has_pre_access_closure(self, run: RunAuditRecord) -> bool:
         if run.status not in ("failed", "cancelled") or is_outcome_revealing_run(run):
             return False
@@ -433,7 +452,7 @@ class _AuditIndex:
         closure = rows[0]
         plan = self.bound_plan(run)
         branch = self.branches_by_id.get(run.branch_id)
-        if branch is None or plan is None:
+        if branch is None or plan is None or not self.consistent_origin(branch):
             return False
         first = plan.frozen_event_seq if plan.frozen_event_seq is not None else closure.queued_seq
         if branch.created_seq is not None and not 0 <= branch.created_seq < first:
@@ -971,6 +990,7 @@ def _find_valid_e4_transition(
         if (
             plan.branch_id not in target_ancestry
             or branch is None
+            or not index.consistent_origin(branch)
             or branch.status != "active"
             or branch.retired_seq is not None
             or (
@@ -1038,6 +1058,7 @@ def _evaluate_e4_protocol(
             reasons.append("post_e4_unfrozen_benchmark_plan")
         elif (
             (branch := index.branches_by_id.get(plan.branch_id)) is None
+            or not index.consistent_origin(branch)
             or (branch.status == "active" and branch.retired_seq is not None)
             or (
                 branch.status == "retired"
@@ -1164,6 +1185,7 @@ def _jointly_frozen(
         branch = index.branches_by_id.get(run.branch_id)
         if (
             branch is None
+            or not index.consistent_origin(branch)
             or branch.status != "active"
             or branch.retired_seq is not None
             or plan is None

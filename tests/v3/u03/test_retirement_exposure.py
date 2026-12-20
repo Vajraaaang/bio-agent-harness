@@ -291,6 +291,29 @@ def test_benchmark_requires_bound_pre_access_protocol() -> None:
             }
         )
         assert _held(child_history) == (() if seq == 4 else ("a",))
+    for created, parent_created, parent_end, permitted in (
+        (4, 1, None, True),
+        (4, 6, None, False),
+        (None, 6, None, False),
+        (4, 4, None, False),
+        (4, 1, 3, False),
+        (4, 1, 4, False),
+        (4, 1, 7, True),
+    ):
+        parent = first.model_copy(
+            update={
+                "created_seq": parent_created,
+                "retired_seq": parent_end,
+                "status": "active" if parent_end is None else "retired",
+            }
+        )
+        related = child.model_copy(
+            update={"created_seq": created, "parent_branch_id": parent.branch_id}
+        )
+        candidate = child_history.model_copy(
+            update={"branches": (parent, benchmark_branch, related)}
+        )
+        assert _held(candidate) == (() if permitted else ("a",))
     for seq in (1, 2, 6):
         branch = benchmark_branch.model_copy(update={"created_seq": seq})
         decision = _held(data.model_copy(update={"branches": (first, branch)}))
