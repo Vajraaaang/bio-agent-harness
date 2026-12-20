@@ -237,3 +237,21 @@ The sole warning concerned AnnData's future Zarr default.
 These are focused checks. Full composed gates, source pin reconciliation,
 independent review and release decisions remain with integration. No
 signature, scientific recalibration, locked qualification or clinical use.
+
+### Gaussian variance review · frozen at parent b20d301
+
+The independent reviewer found that equivalent formula orientations can
+turn exact separation into an apparently precise estimate through QR
+roundoff. Before changing OLS, test six synthetic donors per arm,
+(20 × 6, 10 × 6), an all-20 null control, and residuals (−1,1,0,0,0,0)
+within both arms. Test numeric and reversed treatment coding. Repeat at
+unit scales 1, 1e−180 and 1e180. Exact nonconstant fits must fail with
+no estimate, interval or probability, retaining their place in BH.
+Require the matched noisy effect ±10 and SE sqrt(2/15) after undoing
+the unit change. Preserve the original zero and constant null controls
+from tests/test_bio_kernels.py. The explicitly named Gaussian mean is
+not a null arm contrast. The original paired and nuisance-interaction
+examples at b20d301 also have exact additive fits. Keep those inputs
+as adverse checks and add nonzero residuals orthogonal to the target
+for matched positives. Keep tolerance 1e−10, with no absolute floor on
+the input scale. Existing evidence and all prior restrictions stand.

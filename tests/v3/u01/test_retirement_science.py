@@ -646,3 +646,37 @@ def test_flagged_pydeseq2_dispersion() -> None:
     assert rows[0]["status"] == "failed" and rows[0]["failure_reason"] == "dispersion_unavailable"
     assert all(rows[0][k] is None for k in ("effect", "se", "lower", "upper", "p_value", "q_value"))
     assert all(row["status"] == "estimated" for row in rows[1:])
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e-180, 1e180])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_gaussian_residual_resolution(scale: float, reverse: bool) -> None:
+    meta = pd.DataFrame({"donor_id": list("abcdefghijkl"), "arm": [0] * 6 + [1] * 6})
+    formula = '~ C(arm, Treatment(reference="1"))' if reverse else "~ arm"
+    audit = check_answerability(meta, formula=formula, target_column="arm", bulk_fit=True)
+    assert audit["answerable"]
+    step = np.array([20] * 6 + [10] * 6)
+    noisy = step + [-1, 1, 0, 0, 0, 0] * 2
+    values = scale * np.array([[20] * 12, step, noisy])
+    names = ["constant", "exact", "noisy"]
+    rows = run_bulk_de(
+        values,
+        names,
+        meta,
+        formula=formula,
+        target_term="arm",
+        measurement_class="continuous_normalized",
+        audited_design_sha256=audit["bulk_design_sha256"],
+    )["rows"]
+    assert [r["feature_id"] for r in rows] == names
+    null, failed, fitted = rows
+    assert (
+        failed["status"] == "failed" and failed["failure_reason"] == "unresolved_residual_variance"
+    )
+    assert all(failed[k] is None for k in ("effect", "se", "lower", "upper", "p_value", "q_value"))
+    assert null["status"] == "estimated" and null["effect"] == 0 and null["p_value"] == 1
+    assert fitted["status"] == "estimated"
+    assert fitted["effect"] / scale == pytest.approx(10 if reverse else -10, abs=1e-10)
+    assert fitted["se"] / scale == pytest.approx(np.sqrt(2 / 15), abs=1e-10)
+    assert 0 < fitted["p_value"] < 1e-9
+    assert fitted["q_value"] == pytest.approx(3 * fitted["p_value"], rel=1e-10, abs=0)
