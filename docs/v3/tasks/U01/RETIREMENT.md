@@ -292,3 +292,18 @@ nuisance interactions, identical in consumed digest and fitted results
 to a single declaration. For eight donors with four per arm, rates 10
 then 20 and a constant 20 control, require ±1 log2 as determined by the
 single unambiguous reference at tolerance 1e−10. Synthetic checks only.
+
+At `79a5cc6` all eight adverse tests failed on their first conflict,
+and both genuine-repeat controls passed. The parser now compares the
+entire parsed factor tuple before dropping a repeat of the same ordered
+term. It rejects inconsistent coding or references with
+`conflicting_formula_coding` in both audit and fit, independent of which
+declaration appears first. Matching repeats preserve column order,
+design digest and fitted output, including ±1 in the positive controls.
+The 110 U01 tests and 16 adjacent tests passed with no skips. The only
+warning concerned the future AnnData Zarr default. Ruff format, Ruff
+check and strict mypy passed on the two changed Python files.
+Local JUnit SHA-256
+`02c94926ac5f344044cf9e9504235e47d5740a59e03a6eefa7c35c2bf2db3382`.
+These are targeted controls, still subject to composed verification and
+independent review.

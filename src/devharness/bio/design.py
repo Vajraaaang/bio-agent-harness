@@ -199,8 +199,7 @@ def parse_safe_formula(
 
     col_set = {str(c) for c in columns}
     has_intercept = True
-    seen_terms: list[tuple[_FormulaFactor, ...]] = []
-    seen_keys: set[tuple[str, ...]] = set()
+    seen_terms: dict[tuple[str, ...], tuple[_FormulaFactor, ...]] = {}
 
     for op, raw_term in _split_top_level(text, {"+", "-"}):
         term = raw_term.strip()
@@ -214,12 +213,13 @@ def parse_safe_formula(
             continue
         for merged in _expand_term_factors(term, col_set):
             key = tuple(f.column for f in merged)
-            if key not in seen_keys:
-                seen_keys.add(key)
-                seen_terms.append(merged)
-                if len(seen_terms) > 64:
-                    raise ValueError("Expanded formula exceeds maximum term count (64)")
-    return has_intercept, seen_terms
+            # A repeat may be collapsed only if its coding and references
+            # agree. Otherwise term order would select the fitted contrast.
+            if seen_terms.setdefault(key, merged) != merged:
+                raise ValueError("conflicting_formula_coding: inconsistent repeated term")
+            if len(seen_terms) > 64:
+                raise ValueError("Expanded formula exceeds maximum term count (64)")
+    return has_intercept, list(seen_terms.values())
 
 
 def extract_formula_columns(formula: str, columns: Sequence[str]) -> set[str]:
