@@ -1015,6 +1015,10 @@ class RuntimeExecutor:
                 self._check_run_commit(conn, request, plan_id, plan_sha256, auto_plan_body)
                 if cache_hit:
                     self._check_cache_commit(conn, request, receipt_body, cache_source_dag_node)
+                elif status == "completed" and request.execution_lane == "tier1_curated":
+                    all_output_aids = self.ledger.check_curated_outputs(
+                        conn, run_id, all_output_aids
+                    )
                 parent_dag_nodes = self._resolve_parent_dag_nodes(
                     session_id=request.session_id,
                     parent_run_id=request.parent_run_id,
@@ -1654,7 +1658,12 @@ class RuntimeExecutor:
         branch_token = _CURRENT_BRANCH_ID.set(request.branch_id)
         try:
             self._validate_kernel_parameters(spec.kernel_id, exec_params)
-            output = handler(**exec_params)
+            with self.ledger.curated_output_attempt(run_id):
+                output = handler(**exec_params)
+                declared = self._collect_run_output_artifact_ids(output)
+                if declared:
+                    with self.ledger.transaction() as conn:
+                        self.ledger.check_curated_outputs(conn, run_id, declared)
         except Exception as exc:
             return self._record_tier1_failure(
                 request=request,

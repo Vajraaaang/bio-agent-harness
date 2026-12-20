@@ -10,6 +10,7 @@ import stat
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,10 @@ from devharness.custody.trust import (
     verify_approval,
 )
 from devharness.custody.v2_scope import RETIRED, RETIREMENT_POLICY, require_l1_scope
+
+_OUTPUT_ATTEMPT: ContextVar[tuple[Path, str] | None] = ContextVar(
+    "devharness_output_attempt", default=None
+)
 
 GENESIS_SHA256 = sha256_bytes(b"devharness.ledger.v2.genesis")
 SCHEMA_VERSION = "devharness.ledger/2"
@@ -3581,6 +3586,75 @@ class CustodyLedger:
             raise KeyError(f"Unknown session {session_id}")
         return int(row["revision"])
 
+    @contextmanager
+    def curated_output_attempt(self, run_id: str) -> Iterator[None]:
+        """Bind even registrations whose handler later fails or whose receipt is rejected."""
+        token = _OUTPUT_ATTEMPT.set((self.db_path, run_id))
+        try:
+            yield
+        finally:
+            _OUTPUT_ATTEMPT.reset(token)
+
+    def _output_file(self, relative_path: str) -> tuple[str, str]:
+        root = self.db_path.parent
+        if root.name == ".devharness-daemon":
+            root = root.parent
+        path = (root / relative_path).resolve(strict=True)
+        if not path.is_relative_to(root):
+            raise PermissionError("Curated output escapes workspace")
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise PermissionError("Curated output requires an independent regular file")
+        identity = sha256_json([info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", None)])
+        return path.relative_to(root).as_posix(), identity
+
+    def _bind_curated_output(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        relative_path: str,
+        digest: str,
+        metadata: dict[str, Any],
+    ) -> dict[str, Any]:
+        path, identity = self._output_file(relative_path)
+        # Include all sessions, including orphan registrations with no run row. A digest
+        # narrows the search for renamed files but is never evidence of aliasing by itself.
+        if conn.execute(
+            "SELECT 1 FROM artifacts WHERE relative_path=? OR (sha256=? AND "
+            "json_extract(metadata_json,'$._output_file')=?) LIMIT 1",
+            (path, digest, identity),
+        ).fetchone():
+            raise PermissionError("Curated output aliases an earlier registration")
+        bound = metadata | {"_output_attempt": run_id, "_output_file": identity}
+        bound.setdefault("run_id", run_id)
+        return bound
+
+    def check_curated_outputs(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        artifact_ids: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        """Only this handler's files may acquire its compute edges."""
+        registered = []
+        for aid in artifact_ids:
+            row = conn.execute(
+                "SELECT relative_path,metadata_json FROM artifacts WHERE artifact_id=?", (aid,)
+            ).fetchone()
+            if row is None:
+                # A receipt-only declaration must never bind a future registration.
+                continue
+            meta = parse_strict_json(row["metadata_json"])
+            attempt = meta.get("_output_attempt")
+            if attempt is not None or _OUTPUT_ATTEMPT.get() is not None:
+                if attempt != run_id:
+                    raise PermissionError("Curated output belongs to another attempt")
+                _, identity = self._output_file(row["relative_path"])
+                if identity != meta.get("_output_file"):
+                    raise PermissionError("Curated output changed after registration")
+            registered.append(aid)
+        return tuple(registered)
+
     def register_artifact(
         self,
         *,
@@ -3636,6 +3710,11 @@ class CustodyLedger:
                 sticky_count = False
                 if measurement_class in ("continuous_normalized", "ambient_adjusted_counts"):
                     sticky_taint = True
+            attempt = _OUTPUT_ATTEMPT.get()
+            if attempt and attempt[0] == self.db_path:
+                metadata = self._bind_curated_output(
+                    conn, attempt[1], relative_path, sha256, metadata
+                )
             metadata_str = canonical_json_str(metadata)
             metadata_sha = sha256_bytes(metadata_str.encode("utf-8"))
             conn.execute(
