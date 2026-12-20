@@ -453,23 +453,36 @@ class ExecutionDAG:
             raise ValueError("Duplicate staged artifact")
         _sync_directory(self.root.parent)
 
-    def _verify_output_identity(self, data: dict[str, Any]) -> None:
+    def _verify_output_identity(self, data: dict[str, Any], claimed: set[tuple[int, ...]]) -> None:
         """Check the retained declaration without inferring identity from equal bytes."""
         recorded = data.get("file_identity")
         if not recorded:
             return  # Older declarations still undergo the unpublished alias check.
         path = data["registration"]["relative_path"]
-        if self._output_file(path) != tuple(recorded):
-            raise PermissionError("Unpublished run output cannot be reused: file replaced")
-        target = (self.output_workspace / path).resolve(strict=True)
+        observed = self._output_file(path)
+        destination = self.output_workspace / path
+        target = destination.resolve()
         if not target.is_relative_to(self.output_workspace):
+            raise PermissionError("Unpublished run output cannot be reused: file replaced")
+        if observed is None:
+            raise FileNotFoundError("Committed output is missing")
+        # A settled output can be restored from its exact bytes at the
+        # original path. Never accept another declaration's inode, a link
+        # or any replacement during publication or restart.
+        if observed != tuple(recorded) and (
+            os.path.lexists(self.root / PENDING)
+            or observed in claimed
+            or target != destination
+            or not target.is_file()
+            or target.stat().st_nlink != 1
+        ):
             raise PermissionError("Unpublished run output cannot be reused: file replaced")
         if (
             target.is_file()
             and self._hash_regular_streaming(target.parent, target.name)
             != data["registration"]["sha256"]
         ):
-            raise PermissionError("Unpublished run output cannot be reused: file changed")
+            raise PermissionError("Unpublished run output cannot be reused: file digest changed")
 
     def check_unpublished_inputs(
         self,
@@ -479,6 +492,8 @@ class ExecutionDAG:
         verify: set[tuple[str, str, str]] | None = None,
     ) -> None:
         files = {key for ref in references if (key := self._output_file(ref)) is not None}
+        claimed: set[tuple[int, ...]] = set()
+        selected = []
         for path in self.root.parent.glob(".output-*"):
             raw = self._read_regular_bounded(
                 path.parent,
@@ -489,9 +504,11 @@ class ExecutionDAG:
             data = parse_strict_json(raw)
             artifact = data["registration"]
             identity = (data["run_id"], artifact["artifact_id"], artifact["relative_path"])
+            if verify and data.get("file_identity"):
+                claimed.add(tuple(data["file_identity"]))
             if identity in published:
                 if verify and identity in verify:
-                    self._verify_output_identity(data)
+                    selected.append(data)
                 continue
             # Older declarations lack a stored file identity. Always check the
             # retained path as well, including hard links and normalized aliases.
@@ -501,6 +518,8 @@ class ExecutionDAG:
                 or self._output_file(identity[2]) in files
             ):
                 raise PermissionError("Unpublished run output cannot be reused")
+        for declaration in selected:
+            self._verify_output_identity(declaration, claimed)
 
     def retain_outcome(self, receipt: dict[str, Any], data: bytes) -> str:
         """Stage evidence outside the published inventory, including failed outcomes."""

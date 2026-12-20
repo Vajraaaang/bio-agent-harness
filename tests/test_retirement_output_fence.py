@@ -251,3 +251,24 @@ def test_direct_input_and_current_output_recheck_equal_bytes(tmp_path: Path) -> 
     with pytest.raises(PermissionError, match="Unpublished run output cannot be reused"):
         t.runner.execute_tier1(t.request.model_copy(update={"input_artifact_ids": (t.aid,)}))
     assert t.ledger.verify_workspace(t.dag) == before
+
+
+def test_settled_exact_restoration_cannot_use_another_declaration(tmp_path: Path) -> None:
+    t = Case(tmp_path.resolve() / "ws")
+    good = t.runner.execute_tier1(t.request)
+    original = t.first.read_bytes()
+    t.first.unlink()
+    with pytest.raises(FileNotFoundError, match="missing"):
+        t.ledger.require_no_unpublished_input(t.aid)
+    t.first.write_bytes(original)
+    t.ledger.require_no_unpublished_input(t.aid)
+    with t.ledger.transaction() as conn:
+        t.ledger.require_current_run_outputs(conn, good.run_id)
+    t.aid = "independent_table"
+    t.path = t.workspace / "fresh.csv"
+    t.path.write_bytes(original)
+    other = t.runner.execute_tier1(t.request)
+    assert other.status == "completed"
+    t.path.replace(t.first)
+    with pytest.raises(PermissionError, match="Unpublished"):
+        t.ledger.require_no_unpublished_input("first")
