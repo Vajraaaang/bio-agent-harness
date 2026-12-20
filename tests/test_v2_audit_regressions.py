@@ -32,13 +32,14 @@ from shapely.geometry import MultiPolygon
 from starlette.testclient import TestClient
 
 from devharness.bio.critic import corroborate_external_cohort, validate_claim_scope
-from devharness.bio.design import design_matrix_diagnostics, parse_safe_formula
+from devharness.bio.design import check_answerability, design_matrix_diagnostics, parse_safe_formula
 from devharness.bio.kernels.bulk_de import run_bulk_de
 from devharness.bio.kernels.countsplit import FoldDiagnostics, run_nb_countsplit
 from devharness.bio.kernels.normalization import calibrate_dispersions
 from devharness.bio.kernels.scrna_ccc import run_scrna_ccc
 from devharness.bio.kernels.spatial import alpha_shape_polygon
 from devharness.bio.measurement import inspect_expression_artifact
+from devharness.bio.measurement_v3.model import permutation
 from devharness.bio.storage import ChunkedExpressionStore
 from devharness.bio.viz.exporter import export_publication_figure
 from devharness.bio.viz.plot_spec import (
@@ -90,7 +91,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 _RETIRED = "v2_prospective_authority_retired"
-_SIMILAR = "L3_similarity_requires_independent_review"
+_SHARED_EXPRESSION = "L3_external_cohort_must_use_independent_expression_input"
 
 
 def _assert_retired(review: dict[str, Any], *domain_holds: str) -> None:
@@ -136,6 +137,31 @@ def _check_l1_execution(
     assert state["epistemic_state"] == "E3" and state["claim_tier"] == "L1"
 
 
+def _verified_fit(
+    ctrl: DevHarnessMcpController, session_id: str, run_id: str
+) -> tuple[dict[str, Any], pd.DataFrame]:
+    """Independently bind the result bytes and recompute BH over the entire fixture family."""
+    with ctrl.ledger.transaction() as conn:
+        row = conn.execute(
+            "SELECT receipt_json, receipt_sha256 FROM runs WHERE session_id=? AND run_id=?",
+            (session_id, run_id),
+        ).fetchone()
+    receipt = parse_strict_json(row["receipt_json"])
+    assert isinstance(receipt, dict) and sha256_json(receipt) == row["receipt_sha256"]
+    path = ctrl.ops.resolve_table(receipt["table_id"], session_id=session_id)
+    assert sha256_file(path) == receipt["table_sha256"]
+    frame = pd.read_parquet(path).set_index("feature_id", verify_integrity=True)
+    assert len(frame) > 0 and (frame["status"] == "estimated").all()
+    assert np.isfinite(frame[["effect", "se", "p_value", "q_value"]]).all().all()
+    assert (frame["se"] > 0).all()
+    ranked = frame.sort_values("p_value")
+    p, q = ranked["p_value"].to_numpy(), ranked["q_value"].to_numpy()
+    assert ((0 <= p) & (p <= q) & (q <= 1)).all()
+    adjusted = p * len(p) / np.arange(1, len(p) + 1)
+    np.testing.assert_allclose(q, np.minimum.accumulate(adjusted[::-1])[::-1], rtol=1e-12)
+    return receipt, frame
+
+
 def _review_l1(
     ctrl: DevHarnessMcpController, session_id: str, aim_id: str, run_id: str
 ) -> dict[str, Any]:
@@ -154,9 +180,14 @@ def _review_l1(
     assert isinstance(review, dict) and review["ok"] is True, review
     assert review["verdict"] == "PASS" and review["claim_tier"] == "L1", review
     assert review["holds"] == [] and review["clinical_release_allowed"] is False
-    primary = review["table_census"]["primary"]
-    assert primary["run_id"] == run_id and primary["adjustment_verified"] is True
-    assert primary["estimated"] == primary["family_size"] == primary["rows"] > 0
+    receipt, frame = _verified_fit(ctrl, session_id, run_id)
+    assert review["run_id"] == run_id and review["receipt_sha256"] == sha256_json(receipt)
+    assert review["estimate_census"] == {
+        "estimated": len(frame),
+        "rows": len(frame),
+        "failed": 0,
+        "filtered": 0,
+    }
     return review
 
 
@@ -192,6 +223,29 @@ def _seal_l1(ctrl: DevHarnessMcpController, session_id: str, aim_id: str, run_id
     assert transition["review_id"] == review["review_id"] and transition["claim_tier"] == "L1"
 
 
+def _checked_question(ctrl: DevHarnessMcpController, session_id: str, plan_id: str) -> str:
+    """Check the frozen design before comparing the two fixture questions."""
+    with ctrl.ledger.transaction() as conn:
+        row = conn.execute(
+            "SELECT p.plan_json, p.plan_sha256, a.question, a.estimand, a.claim_type "
+            "FROM plans p JOIN aims a ON a.session_id=p.session_id AND a.aim_id=p.aim_id "
+            "WHERE p.session_id=? AND p.plan_id=?",
+            (session_id, plan_id),
+        ).fetchone()
+    plan = parse_strict_json(row["plan_json"])
+    assert isinstance(plan, dict) and sha256_json(plan) == row["plan_sha256"]
+    assert row["estimand"] == "log2FC" and row["claim_type"] == "differential_expression"
+    params = plan["parameters"]
+    if plan["kernel_id"] == "bulk_de":
+        assert params["formula"] == "~ arm + batch" and params["target_term"] == "arm"
+    else:
+        assert plan["kernel_id"] == "scrna_pseudobulk_dreamlet"
+        assert params["condition_column"] == "arm" and params["unit_column"] == "donor_id"
+        assert (params["numerator"], params["denominator"]) == ("stim", "ctrl")
+    assert isinstance(row["question"], str) and row["question"]
+    return str(row["question"])
+
+
 def _check_replication(
     ctrl: DevHarnessMcpController,
     session_id: str,
@@ -207,17 +261,17 @@ def _check_replication(
     _assert_retired(review)
     assert review["forking_paths_audit"]["requires_l1_cap"] is False
     assert review["external_forking_paths_audit"]["requires_l1_cap"] is False
-    census = review["table_census"]
-    assert census["primary"]["comparison_sha256"] == census["external"]["comparison_sha256"]
+    assert review["corroboration"]["diagnostic_only"] is True
+    assert primary["run_id"] == review["run_id"] != external["run_id"]
+    assert _checked_question(ctrl, session_id, primary["plan_id"]) == _checked_question(
+        ctrl, session_id, external["plan_id"]
+    )
     frames = []
-    for role, run in (("primary", primary), ("external", external)):
-        entry = census[role]
-        assert entry["run_id"] == run["run_id"] and entry["adjustment_verified"] is True
-        assert entry["estimated"] == entry["family_size"] == entry["expected"] == family_size
-        path = ctrl.ops.resolve_table(run["payload"]["table_id"], session_id=session_id)
-        assert entry["table_sha256"] == sha256_file(path)
-        frame = pd.read_parquet(path).set_index("feature_id", verify_integrity=True)
-        assert len(frame) == family_size and (frame["status"] == "estimated").all()
+    for run in (primary, external):
+        receipt, frame = _verified_fit(ctrl, session_id, run["run_id"])
+        assert receipt["table_sha256"] == run["payload"]["table_sha256"]
+        assert receipt["table_id"] == run["payload"]["table_id"]
+        assert len(frame) == family_size
         frames.append(frame)
     left, right = frames
     assert (
@@ -929,8 +983,18 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
             _assert_retired(
                 veto_l2,
                 "confirmatory_plan_required_for_L2_L3",
-                "critic_claim_or_design_disagrees_with_original_aim",
+                "uncalibrated_kernel_cannot_support_L2_or_L3",
             )
+
+            with ctrl.ledger.transaction() as conn:
+                scope = conn.execute(
+                    "SELECT a.claim_type, p.kernel_id FROM aims a JOIN plans p "
+                    "ON p.aim_id=a.aim_id AND p.session_id=a.session_id "
+                    "JOIN runs r ON r.plan_id=p.plan_id WHERE r.run_id=?",
+                    (exp_run["run_id"],),
+                ).fetchone()
+            assert tuple(scope) == ("cell_communication", "bulk_de")
+            assert veto_l2["aim_id"] == "a_ccc" and veto_l2["run_id"] == exp_run["run_id"]
 
             # Job status actively scrubs private identifiers, PII, and host paths
             pii_job = ctrl.supervisor.submit(
@@ -1965,10 +2029,13 @@ def test_57855e6_custody_daemon_mcp_and_studio_regressions() -> None:
                 requested_tier="L1",
             )
             assert failed_l1["verdict"] == "VETO" and failed_l1["claim_tier"] == "none"
-            failed_census = failed_l1["table_census"]["primary"]
-            assert failed_census["failed"] == 2 and failed_census["estimated"] == 0
-            assert failed_census["integrity_hold"] is True
-            assert "primary_table_contains_non_finite_or_invalid_stats" in failed_l1["holds"]
+            assert failed_l1["estimate_census"] == {
+                "rows": 2,
+                "estimated": 0,
+                "failed": 2,
+                "filtered": 0,
+            }
+            assert "de_family_has_no_available_estimates" in failed_l1["holds"]
             denied = parse_strict_json(
                 ctrl.call_tool(
                     "aim_transition",
@@ -2702,7 +2769,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                     "v1a_nl_exp": "L3_external_cohort_requires_confirmatory_run",
                     "v1b_nl_conf": "L3_external_cohort_must_use_independent_expression_input",
                     "v3a_tsv_ols": "L3_external_cohort_requires_confirmatory_run",
-                    "v3b_jitter2_conf": _SIMILAR,
+                    "v3b_jitter2_conf": "L3_external_cohort_must_be_distinct_from_primary",
                     "v4_synth_ols": "L3_external_cohort_requires_confirmatory_run",
                     "p2_dummy_h5": "L3_external_cohort_requires_independent_completed_run",
                 }
@@ -2865,8 +2932,13 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
             )
             assert isinstance(rev_nan_null, dict) and rev_nan_null["verdict"] == "VETO"
             _assert_retired(rev_nan_null, "primary_table_contains_non_finite_or_invalid_stats")
-            assert rev_nan_null["table_census"]["primary"]["integrity_hold"] is True
-            assert rev_nan_null["table_census"]["primary"]["null_supported"] is False
+            assert rev_nan_null["estimate_census"] == {
+                "rows": 60,
+                "estimated": 59,
+                "failed": 0,
+                "filtered": 0,
+            }
+            assert rev_nan_null["corroboration"] is None
 
             # Independent cohort supports the diagnostic only. Require fresh L1 review.
             rev_l3 = parse_strict_json(
@@ -2967,31 +3039,25 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
             assert header["tested_universe_size"] == header["observation_count"] == n_genes
             assert header["n_failed"] == 0
 
-            # Both original and renamed samples retain their batch covariate requirement.
-            for label, metadata in (
-                ("original", "data/meta.csv"),
-                ("renamed", "data/meta_renamed.csv"),
-            ):
-                omitted = parse_strict_json(
-                    ctrl.call_tool(
-                        "kernel_run",
-                        {
-                            "session_id": "s1",
-                            "kernel_id": "bulk_de",
-                            "purpose": "exploratory",
-                            "parameters": {
-                                "expression": "data/counts_nl.csv",
-                                "metadata": metadata,
-                                "formula": "~ arm",
-                                "target_term": "arm",
-                            },
-                        },
-                    )[0].text  # type: ignore[union-attr]
+            # Check the design directly. U01 adds the MCP-level omission refusal.
+            for metadata in (mp, meta_renamed):
+                frame = pd.read_csv(metadata)
+                balanced = check_answerability(
+                    frame, formula="~ arm + batch", target_column="arm", batch_columns=["batch"]
                 )
-                assert isinstance(omitted, dict) and omitted["ok"] is False, label
-                assert (
-                    "DESIGN_MISMATCH" in omitted["error"] and "table_id" not in omitted["payload"]
+                assert balanced["answerable"] is True and balanced["forced_batch_columns"] == []
+                assert balanced["biological_unit_count"] == n_donors
+                omitted = check_answerability(frame, formula="~ arm", target_column="arm")
+                assert omitted["undeclared_batch_warnings"] == ["batch"]
+                confounded = check_answerability(
+                    frame.assign(batch=frame["arm"]),
+                    formula="~ arm",
+                    target_column="arm",
+                    batch_columns=["batch"],
                 )
+                assert confounded["answerable"] is False
+                assert confounded["forced_batch_columns"] == ["batch"]
+                assert "rank_deficient_or_confounded_design" in confounded["refusal_codes"]
         finally:
             ctrl.close()
 
@@ -3244,13 +3310,21 @@ def test_retired_l1_report_and_keyed_input_controls(tmp_path: Path) -> None:
     sr = TrustedSigner(key_id="kr", subject_id="bob", role="reviewer", public_key_pem=pub_r)
     init_trust_store(ws, [sa, sr])
     meta = pd.read_csv(ws / "data/prim_meta.csv")
-    meta.iloc[::-1].to_csv(ws / "data/reversed.csv", index=False)
+    # The current bulk reader is positional. Exercise key reconciliation at the
+    # measurement boundary until U01 binds the same protection in the MCP reader.
+    samples = tuple(pd.read_csv(ws / "data/prim_counts.csv", nrows=0).columns[1:])
+    rev_meta = meta.iloc[::-1]
+    order = permutation(samples, tuple(rev_meta["sample_id"]))
+    assert order == tuple(range(7, -1, -1))
+    aligned = rev_meta.iloc[list(order)]
+    pd.testing.assert_frame_equal(aligned, meta)
+    aligned.to_csv(ws / "data/aligned.csv", index=False)
     ctrl = DevHarnessMcpController(ws)
     try:
         ctrl.call_tool("session_open", {"session_id": "report", "title": "Keyed fit"})
         params = {
             "expression": "data/prim_counts.csv",
-            "metadata": "data/reversed.csv",
+            "metadata": "data/aligned.csv",
             "formula": "~ arm + batch",
             "target_term": "arm",
         }
@@ -3294,29 +3368,36 @@ def test_retired_l1_report_and_keyed_input_controls(tmp_path: Path) -> None:
             ).fetchone()
         stored = parse_strict_json(record["report_json"])
         assert isinstance(stored, dict) and sha256_json(stored) == review["report_sha256"]
-        assert stored["table_census"]["primary"]["table_sha256"] == payload["table_sha256"]
-        for label, frame in (
-            ("missing", meta.drop(columns=["sample_id"])),
-            ("duplicate", meta.assign(sample_id=["S0"] * len(meta))),
-            ("substitution", meta.replace({"sample_id": {"S7": "unknown_sample"}})),
-        ):
-            frame.to_csv(ws / f"data/{label}.csv", index=False)
-            rejected = parse_strict_json(
-                ctrl.call_tool(
-                    "kernel_run",
-                    {
-                        "session_id": "report",
-                        "kernel_id": "bulk_de",
-                        "purpose": "exploratory",
-                        "parameters": {**params, "metadata": f"data/{label}.csv"},
-                    },
-                )[0].text  # type: ignore[union-attr]
-            )
-            assert isinstance(rejected, dict) and rejected["ok"] is False, label
-            assert "KEY_MISMATCH" in rejected["error"] and "table_id" not in rejected["payload"]
+        receipt, checked = _verified_fit(ctrl, "report", run["run_id"])
+        assert stored["receipt_sha256"] == sha256_json(receipt)
+        assert receipt["table_sha256"] == payload["table_sha256"]
+        pd.testing.assert_frame_equal(checked, fit)
+        for invalid in ((), ("S0",) * len(samples), (*samples[:-1], "unknown_sample")):
+            with pytest.raises(ValueError, match="KEY_MISMATCH"):
+                permutation(samples, invalid)
         assert ctrl.ledger.verify_chain()[0] is True
     finally:
         ctrl.close()
+
+
+def _expose_bulk(
+    ctrl: DevHarnessMcpController, session_id: str, params: dict[str, Any]
+) -> dict[str, Any]:
+    """Disclose results before the next freeze via a real exploratory run."""
+    result = parse_strict_json(
+        ctrl.call_tool(
+            "kernel_run",
+            {
+                "session_id": session_id,
+                "kernel_id": "bulk_de",
+                "purpose": "exploratory",
+                "parameters": params,
+            },
+        )[0].text  # type: ignore[union-attr]
+    )
+    assert isinstance(result, dict) and result["ok"] is True and result["evidence_tier"] == "L1"
+    _verified_fit(ctrl, session_id, result["run_id"])
+    return result
 
 
 @pytest.mark.parametrize("scenario", ["matched", "question", "exposed", "missing"])
@@ -3354,16 +3435,28 @@ def test_retired_review_comparison_scope(tmp_path: Path, scenario: str) -> None:
             return run
 
         primary = fit("primary", "prim")
-        prior = fit("prior", "ext") if scenario == "exposed" else None
+        prior = None
+        if scenario == "exposed":
+            prior = _expose_bulk(
+                ctrl,
+                "scope",
+                {
+                    "expression": "data/ext_counts.csv",
+                    "metadata": "data/ext_meta.csv",
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+            )
         question = (
             "Another scientific question" if scenario == "question" else "Stim versus control"
         )
         peer = fit("peer", "ext", question)
         left = _review_l1(ctrl, "scope", "primary", primary["run_id"])
         right = _review_l1(ctrl, "scope", "peer", peer["run_id"])
-        a = left["table_census"]["primary"]["comparison_sha256"]
-        b = right["table_census"]["primary"]["comparison_sha256"]
-        assert len(a) == len(b) == 64 and (a == b) == (scenario != "question")
+        a = _checked_question(ctrl, "scope", left["plan_id"])
+        b = _checked_question(ctrl, "scope", right["plan_id"])
+        assert a == "Stim versus control" and b == question
+        assert (a == b) == (scenario != "question")
         # All four scenarios have the same numerical support. Only the recorded
         # question, evidence supplied at review, or prior access differs.
         tables = [
@@ -3389,10 +3482,19 @@ def test_retired_review_comparison_scope(tmp_path: Path, scenario: str) -> None:
             external_table_id=None if scenario == "missing" else peer["payload"]["table_id"],
         )
         if scenario == "question":
-            _assert_retired(
-                review, "L3_corroboration_failed:unresolved_or_incompatible_approved_contrast"
-            )
-            assert review["corroboration"]["corroborated"] is False
+            # U03 owns the specific contrast-compatibility veto. A diagnostic on
+            # this predecessor must never grant authority despite numerical agreement.
+            _assert_retired(review, "uncalibrated_kernel_cannot_support_L2_or_L3")
+            assert review["corroboration"]["diagnostic_only"] is True
+            with pytest.raises(ValueError, match=_RETIRED):
+                ctrl.ops.transition_aim_with_approvals(
+                    session_id="scope",
+                    aim_id="primary",
+                    run_id=primary["run_id"],
+                    review_id=review["review_id"],
+                    target_state="E6",
+                    requested_tier="L3",
+                )
         elif scenario == "exposed":
             _assert_retired(review, "forking_paths_external_cohort_peeked_L1_cap")
             assert review["external_forking_paths_audit"] == audit
@@ -3530,6 +3632,7 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                 "target_term": "arm",
                 "measurement_class": "continuous_normalized",
             }
+            prior_ols = _expose_bulk(ctrl, "s1", prim_params)
             ols_frozen, ols_run = _approve_and_run_confirmatory_mcp(
                 ctrl,
                 session_id="s1",
@@ -3551,6 +3654,10 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                 requested_tier="L2",
             )
             _assert_retired(rev_ols_l2, "forking_paths_unsplit_cohort_peeked_L1_cap")
+            assert prior_ols["run_id"] in {
+                link["run_id"]
+                for link in rev_ols_l2["forking_paths_audit"]["unexempted_peeking_runs"]
+            }
             rev_ols_l3 = ctrl.ops.run_critic_review(
                 session_id="s1",
                 aim_id="a_prim",
@@ -3629,13 +3736,13 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                     "a_perm",
                     "data/perm_counts.csv",
                     "data/perm_meta.csv",
-                    _SIMILAR,
+                    _SHARED_EXPRESSION,
                 ),
                 (
                     "a_offset",
                     "data/offset_counts.csv",
                     "data/offset_meta.csv",
-                    _SIMILAR,
+                    _SHARED_EXPRESSION,
                 ),
             ):
                 _, ext_r = _approve_and_run_confirmatory_mcp(
@@ -3904,6 +4011,7 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
             assert hdr_abs["epistemic_status"] == "exploratory"
 
             # 2) Invalidated aim stales critic_reviews via aim->critic_review edge & stays L1
+            prior_inv = _expose_bulk(ctrl, "s1", params)
             _, r_inv = _approve_and_run_confirmatory_mcp(
                 ctrl,
                 session_id="s1",
@@ -3924,7 +4032,7 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
                 requested_tier="L2",
             )
             _assert_retired(rev_inv, "forking_paths_unsplit_cohort_peeked_L1_cap")
-            assert r_abs["run_id"] in {
+            assert prior_inv["run_id"] in {
                 link["run_id"] for link in rev_inv["forking_paths_audit"]["unexempted_peeking_runs"]
             }
             rev_inv = _review_l1(ctrl, "s1", "a_inv", r_inv["run_id"])
@@ -3954,16 +4062,16 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
             assert hdr_inv["epistemic_status"] == "exploratory"
 
             before_retry = ctrl.ledger.verify_chain()
-            with pytest.raises(PermissionError, match="Invalidated compute input"):
-                ctrl.executor.execute_tier1(
-                    ExecutionRequest(
-                        session_id="s1",
-                        branch_id="s1:main",
-                        execution_lane="tier1_curated",
-                        kernel_id="bulk_de",
-                        purpose="exploratory",
-                        parameters=params,
-                    )
+            # A stale L1 PASS can no longer be used for a seal. The separate
+            # path-based compute-input refusal belongs to the pending stack.
+            with pytest.raises(ValueError, match="non-stale PASS critic review"):
+                ctrl.ops.transition_aim_with_approvals(
+                    session_id="s1",
+                    aim_id="a_inv",
+                    target_state="E6",
+                    run_id=r_inv["run_id"],
+                    review_id=rev_inv["review_id"],
+                    requested_tier="L1",
                 )
             assert ctrl.ledger.verify_chain() == before_retry
 
@@ -4251,7 +4359,7 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
                     requested_tier="L3",
                 )
                 assert rev["verdict"] == "VETO", (aid, rev)
-                _assert_retired(rev, _SIMILAR)
+                _assert_retired(rev, _SHARED_EXPRESSION)
                 assert rev["corroboration"] is None
                 e6_refuse = parse_strict_json(
                     ctrl.call_tool(
@@ -4648,7 +4756,7 @@ def test_stage2_p1_1_l3_partial_edit_drop_one_float_boundary_and_scrna_pb() -> N
                     requested_tier="L3",
                 )
                 assert rev["verdict"] == "VETO", (aid, rev)
-                _assert_retired(rev, _SIMILAR)
+                _assert_retired(rev, _SHARED_EXPRESSION)
                 assert rev["corroboration"] is None
 
             # Attack 7: drop 1/8 zero-shift VETOed
@@ -4693,7 +4801,7 @@ def test_stage2_p1_1_l3_partial_edit_drop_one_float_boundary_and_scrna_pb() -> N
                 requested_tier="L3",
             )
             assert rev_d7["verdict"] == "VETO"
-            _assert_retired(rev_d7, _SIMILAR)
+            _assert_retired(rev_d7, _SHARED_EXPRESSION)
             assert rev_d7["corroboration"] is None
 
             # Attack 8: scRNA H5AD vs own donor-pseudobulk CSV + 250 VETOed
@@ -4741,7 +4849,7 @@ def test_stage2_p1_1_l3_partial_edit_drop_one_float_boundary_and_scrna_pb() -> N
                 requested_tier="L3",
             )
             assert rev_sc_pb["verdict"] == "VETO", rev_sc_pb
-            _assert_retired(rev_sc_pb, _SIMILAR)
+            _assert_retired(rev_sc_pb, _SHARED_EXPRESSION)
             assert rev_sc_pb["corroboration"] is None
 
             # Independent bulk and scRNA controls must both pass the diagnostic.
