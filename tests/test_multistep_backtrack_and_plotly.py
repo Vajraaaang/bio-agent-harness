@@ -459,8 +459,22 @@ def test_tier2_derived_staging_manifest_plotly_harvest_and_security() -> None:
                     source_lane="tier1_curated",
                     metadata={"n_rows": 3},
                 )
-                with pytest.raises(PermissionError, match="committed L1 producer"):
+                # A deferred registration has no row until commit. An eager
+                # registration is present but cannot be consumed before its producer.
+                with ctrl.ops.ledger.transaction() as conn:
+                    registered = conn.execute(
+                        "SELECT 1 FROM artifacts WHERE artifact_id=?", ("der_step1",)
+                    ).fetchone()
+                with pytest.raises((KeyError, PermissionError)) as refused:
                     ctrl.ops.resolve_artifact("der_step1", session_id=sid)
+                if registered is None:
+                    assert isinstance(
+                        refused.value, KeyError
+                    ) and "Unknown table_id or artifact_id" in str(refused.value)
+                else:
+                    assert isinstance(
+                        refused.value, PermissionError
+                    ) and "committed L1 producer" in str(refused.value)
                 with pytest.raises(PermissionError, match="not visible"):
                     ctrl.executor._fetch_staged_artifact_rows(sid, ("der_step1",))
                 return {"table_id": "der_step1", "table_sha256": digest}
