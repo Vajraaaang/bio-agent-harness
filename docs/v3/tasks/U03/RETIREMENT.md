@@ -90,3 +90,26 @@ the independently disjoint input. The uncommitted, ambiguous and clean
 scenarios now run in the original test. All 68 focused tests passed with the
 original scientific holds preserved. The prospective authority retirement is
 a separate prerequisite.
+
+### R04 re-review · split publication and identity
+
+RET-06 and the G5 chronology and lineage rows above apply to this correction
+on `7fb267a103bfb35e6b9e17b9aa95380edc4e45f6`. The original fixture in
+`tests/v3/u03/test_retirement_exposure.py` has SHA-256
+`1c95b4aff5707c4734dfd1e64904ba48ec5968df6b3a3054da06e06c8215b6c3`.
+Its inputs are shared by the new controls and its original assertions remain.
+The public control file before implementation has SHA-256
+`b24cfe18ce5034655385541c3c8709c8cd1deaa3ce0b106f72484edc2762f976`.
+
+| Added controls in that file | Expected result at the run and session audits |
+|---|---|
+| `test_publication_precedes_exploration_and_sets_peer_boundary`, `test_publication_precedes_target_first_view` | The completed split event must precede each consumer's earliest view. Access by the producer at 3 cannot publish folds at 3. Publication at 4 permits a read at 5. Publication at 5 or 8 keeps that read and the peer frozen at 6 under the hold, in all 24 delivery orders. |
+| `test_staged_opposite_fold_survives_receipt_conflict`, `test_prefixed_fold_identity_matches_staged_files` | On either side, staging the opposite artifact keeps the hold. A supplied receipt must agree with the artifact, including equivalent SHA-256 prefix notation. Omitted optional digests and matching digests preserve the clean pair. |
+| `test_split_needs_both_outputs_from_recorded_parent`, `test_split_rejects_unreconciled_publication` | Require both curated outputs and their explicit countsplit edges to the same recorded expression input. Missing, contradictory or unresolved evidence cannot establish separation. A diagnostic summary may accompany the two outputs. |
+
+The single expression parent and output identities follow
+`WorkspaceKernelService.handle_scrna_nb_countsplit` and the terminal event
+projection in `interfaces/workspace_ops.py`. The supplied session stipulates
+these records. This check cannot independently authenticate publication.
+The first 23 added cases gave 14 failures and 77 passes including the original
+suites. The final 30 gave 21 failures and 77 passes on unchanged source.

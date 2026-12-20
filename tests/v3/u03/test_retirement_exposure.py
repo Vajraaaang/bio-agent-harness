@@ -263,7 +263,7 @@ def test_benchmark_requires_bound_pre_access_protocol() -> None:
     assert not _held(_prior(data, status="cancelled", first_access_seq=4))
 
 
-def test_disjoint_folds_share_source_but_require_prior_split() -> None:
+def _separated_folds() -> ForkingPathsInput:
     data = snapshot(1, 2)
     raw = ArtifactNode(
         artifact_id="raw",
@@ -307,15 +307,144 @@ def test_disjoint_folds_share_source_but_require_prior_split() -> None:
     target = data.runs[1].model_copy(
         update=dict(input_matrix_sha256=None, input_artifact_ids=("right",))
     )
-    data = data.model_copy(
+    return data.model_copy(
         update=dict(runs=(prior, target, split), artifact_lineage=edges, artifacts=(raw, *folds))
     )
+
+
+def _split(data: ForkingPathsInput, **changes: Any) -> ForkingPathsInput:
+    prior, target, split = data.runs
+    return data.model_copy(update={"runs": (prior, target, split.model_copy(update=changes))})
+
+
+def test_disjoint_folds_share_source_but_require_prior_split() -> None:
+    data = _separated_folds()
     clean = audit_run_forking_paths(data, target_run_id="b")
     assert clean.countsplit_proof.exempt_prior_run_ids == ("a",)
     assert not clean.requires_l1_cap
     assert _held(_prior(data, first_access_seq=2)) == ("a",)
     assert _held(_prior(data, event_seq=None, created_at="later")) == ("a",)
     assert _held(_prior(data, input_artifact_ids=("right",))) == ("a",)
+
+
+@pytest.mark.parametrize(
+    "publication,first_access,exempt",
+    [(4, 3, True), (5, 3, False), (8, None, False), (8, 3, False), (None, 3, False)],
+)
+def test_publication_precedes_exploration_and_sets_peer_boundary(
+    publication: int | None, first_access: int | None, exempt: bool
+) -> None:
+    data = _split(_separated_folds(), event_seq=publication, first_access_seq=first_access)
+    prior, target, split = data.runs
+    peer = target.model_copy(update=dict(run_id="c", plan_id="c", event_seq=9))
+    plan = data.plans[1].model_copy(update=dict(plan_id="c", frozen_event_seq=6))
+    # At 6 the peer can still commit before its own read at 9, but not before 5.
+    for order in permutations((prior, target, split, peer)):
+        session = data.model_copy(update=dict(runs=order, plans=(*data.plans, plan)))
+        audit = audit_run_forking_paths(session, target_run_id="b")
+        assert audit.countsplit_proof.exempt_prior_run_ids == (("a",) if exempt else ())
+        assert _held(session) == (() if exempt else ("a", "c"))
+        assert audit.requires_l1_cap is not exempt
+
+
+@pytest.mark.parametrize("publication", [4, 5, 8, 10, 11])
+def test_publication_precedes_target_first_view(publication: int) -> None:
+    data = _split(_separated_folds(), event_seq=publication, first_access_seq=3)
+    prior, target, split = data.runs
+    target = target.model_copy(update={"first_access_seq": 5})
+    data = data.model_copy(update={"runs": (prior, target, split)})
+    proof = audit_run_forking_paths(data, target_run_id="b").countsplit_proof
+    assert proof.verified is (publication < 5)
+    assert _held(data) == (() if publication < 5 else ("a",))
+
+
+@pytest.mark.parametrize("side", ["prior", "target"])
+@pytest.mark.parametrize("receipt", ["matching", "conflicting", "absent"])
+def test_staged_opposite_fold_survives_receipt_conflict(side: str, receipt: str) -> None:
+    data = _separated_folds()
+    if receipt != "absent":
+        left, right = "left", "right"
+        if receipt == "conflicting":
+            if side == "prior":
+                right = "alt"
+            else:
+                left = "alt"
+        data = _split(data, fold_1_sha256=left, fold_2_sha256=right)
+    prior, target, split = data.runs
+    prior = prior.model_copy(
+        update={"input_file_sha256s": ("right" if side == "prior" else "left",)}
+    )
+    target = target.model_copy(
+        update={"input_file_sha256s": ("left" if side == "target" else "right",)}
+    )
+    staged = data.model_copy(update={"runs": (prior, target, split)})
+    assert _held(staged) == ("a",)
+    summary = summarize_session_forking_paths(data)
+    if receipt == "conflicting":
+        assert not summary.verified_countsplit_runs
+        assert _held(data) == ("a",)
+    else:
+        assert summary.verified_countsplit_runs == ("split",)
+        assert not _held(data)
+
+
+@pytest.mark.parametrize(
+    "fault",
+    ["no_edges", "one_edge", "wrong_source", "missing_source", "missing_output", "wrong_lane"],
+)
+def test_split_needs_both_outputs_from_recorded_parent(fault: str) -> None:
+    data = _separated_folds()
+    raw, left, right = data.artifacts
+    if fault == "no_edges":
+        data = data.model_copy(update={"artifact_lineage": ()})
+    elif fault == "one_edge":
+        data = data.model_copy(update={"artifact_lineage": data.artifact_lineage[:1]})
+    elif fault == "wrong_source":
+        other = raw.model_copy(update=dict(artifact_id="other", sha256="other"))
+        data = _split(data, input_artifact_ids=("other",))
+        data = data.model_copy(update={"artifacts": (*data.artifacts, other)})
+    elif fault == "missing_source":
+        data = data.model_copy(update={"artifacts": (left, right)})
+    elif fault == "missing_output":
+        data = _split(data, output_artifact_ids=("left",))
+    else:
+        right = right.model_copy(update={"source_lane": "tier2_exploratory"})
+        data = data.model_copy(update={"artifacts": (raw, left, right)})
+    assert _held(data) == ("a",)
+    summary = summarize_session_forking_paths(data)
+    assert summary.verified_countsplit_runs == ()
+    assert summary.flagged_confirmatory_run_ids == ("b",)
+    assert summary.confirmatory_audits[0].countsplit_proof.rejection_reasons
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"fold_1_sha256": ""},
+        {"fold_2_sha256": " "},
+        {"input_file_sha256s": ("other",)},
+        {"input_artifact_ids": ()},
+        {"input_artifact_ids": ("raw", "other")},
+        {"first_access_seq": 4},
+        {"event_seq": None},
+    ],
+)
+def test_split_rejects_unreconciled_publication(changes: dict[str, Any]) -> None:
+    data = _split(_separated_folds(), **changes)
+    assert _held(data) == ("a",)
+    assert not summarize_session_forking_paths(data).verified_countsplit_runs
+
+
+def test_prefixed_fold_identity_matches_staged_files() -> None:
+    data = _split(
+        _separated_folds(),
+        fold_2_sha256="sha256:right",
+        input_file_sha256s=("sha256:raw",),
+        output_artifact_ids=("right", "summary", "left"),
+    )
+    clean = _prior(data, input_file_sha256s=("sha256:left",))
+    assert not _held(clean)
+    assert _held(_prior(data, input_file_sha256s=("sha256:right",))) == ("a",)
 
 
 def test_reconciled_failure_preserves_independent_peer_check() -> None:
