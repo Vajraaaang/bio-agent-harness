@@ -461,6 +461,8 @@ def test_tier2_derived_staging_manifest_plotly_harvest_and_security() -> None:
                 )
                 with pytest.raises(PermissionError, match="committed L1 producer"):
                     ctrl.ops.resolve_artifact("der_step1", session_id=sid)
+                with pytest.raises(PermissionError, match="not visible"):
+                    ctrl.executor._fetch_staged_artifact_rows(sid, ("der_step1",))
                 return {"table_id": "der_step1", "table_sha256": digest}
 
             producer = RuntimeExecutor(
