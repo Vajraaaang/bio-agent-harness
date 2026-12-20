@@ -323,3 +323,50 @@ def test_registered_output_cannot_return_as_raw_input(tmp_path: Path, mode: str)
         == "completed"
     )
     assert called == [independent.name]
+
+
+@pytest.mark.parametrize("published", [True, False])
+@pytest.mark.parametrize(
+    "before,after", [(None, 17123), (17123, None), (None, None), (17123, 17123)]
+)
+def test_missing_generation_never_proves_a_new_raw_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    published: bool,
+    before: int | None,
+    after: int | None,
+) -> None:
+    case = Case(tmp_path)
+    source = case.first.stat()
+    alias = case.first.with_name("renamed.csv")
+    generation = before
+
+    def observe(path: Path, info: os.stat_result) -> int | None:
+        return generation if (info.st_dev, info.st_ino) == (source.st_dev, source.st_ino) else None
+
+    monkeypatch.setattr("devharness.custody.dag.output_birth_ns", observe)
+    if published:
+        assert case.runner.execute_tier1(case.request).status == "completed"
+    else:
+        case.interrupt("failed")
+    case.first.rename(alias)
+    generation = after
+    with pytest.raises(PermissionError, match="Unpublished"):
+        case.ledger.require_no_unpublished_input(alias.name)
+    independent = alias.with_name("fresh.csv")
+    independent.write_bytes(alias.read_bytes())
+    case.ledger.require_no_unpublished_input(independent.name)
+
+
+def test_only_distinct_known_birth_times_prove_inode_recycling() -> None:
+    from devharness.custody import dag
+
+    for previous, new, ambiguous in (
+        (0, 0, True),
+        (0, 9, True),
+        (9, 0, True),
+        (9, 9, True),
+        (9, 10, False),
+    ):
+        assert dag.possible_output_alias((7, 8, previous), {(7, 8, new)}) is ambiguous
+    assert not dag.possible_output_alias((7, 8, 0), {(7, 9, 0), (6, 8, 0)})

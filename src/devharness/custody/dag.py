@@ -7,7 +7,7 @@ import hashlib
 import os
 import secrets
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Set
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any, Literal
@@ -35,6 +35,16 @@ from devharness.custody.fs import (
 EMPTY_ROOT = sha256_bytes(b"")
 DEFAULT_OBJECT_READ_LIMIT: int = MAX_JSON_BYTES
 _READ_CHUNK_BYTES = 1024 * 1024
+
+
+def possible_output_alias(recorded: tuple[int, ...], observed: Set[tuple[int, ...]]) -> bool:
+    """An unavailable birth time is not evidence of inode recycling."""
+    if not recorded:
+        return False
+    dev, ino, birth = recorded
+    if birth:
+        return recorded in observed or (dev, ino, 0) in observed
+    return any(pair[:2] == (dev, ino) for pair in observed)
 
 
 def _file_stat_signature(fd: int) -> tuple[int, int, int, int]:
@@ -472,7 +482,7 @@ class ExecutionDAG:
         # or any replacement during publication or restart.
         if observed != tuple(recorded) and (
             os.path.lexists(self.root / PENDING)
-            or observed in claimed
+            or possible_output_alias(observed, claimed)
             or target != destination
             or not target.is_file()
             or target.stat().st_nlink != 1
@@ -512,7 +522,7 @@ class ExecutionDAG:
                 # raw-input route. This includes outputs withdrawn since commit.
                 # Equal contents on a separate file are not an alias.
                 if not references.intersection(identity[1:]) and (
-                    tuple(data.get("file_identity") or ()) in files
+                    possible_output_alias(tuple(data.get("file_identity") or ()), files)
                     or self._output_file(identity[2]) in files
                 ):
                     raise PermissionError(
@@ -525,7 +535,7 @@ class ExecutionDAG:
             # retained path as well, including hard links and normalized aliases.
             if (
                 references.intersection(identity[1:])
-                or tuple(data.get("file_identity") or ()) in files
+                or possible_output_alias(tuple(data.get("file_identity") or ()), files)
                 or self._output_file(identity[2]) in files
             ):
                 raise PermissionError("Unpublished run output cannot be reused")
