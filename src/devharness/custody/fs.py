@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import fcntl
 import os
 import secrets
 import stat
+import struct
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -142,3 +146,41 @@ def file_lock(lock_path: Path, *, blocking: bool = True) -> Iterator[int]:
             fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
+
+
+def output_birth_ns(path: Path, info: os.stat_result) -> int | None:
+    """Return a stable birth time when available. A rename must not change identity."""
+    native = getattr(info, "st_birthtime_ns", None)
+    if native is not None:
+        return int(native)
+    if sys.platform != "linux":
+        return None
+    # Linux CPython stat lacks btime. Use the published struct statx UAPI:
+    # https://man7.org/linux/man-pages/man2/statx.2.html
+    # The kernel mask, not a zero-filled field, tells us whether it is known.
+    query = getattr(ctypes.CDLL(None, use_errno=True), "statx", None)
+    if query is None:
+        return None
+    statx_ino, statx_btime = 0x100, 0x800
+    data = ctypes.create_string_buffer(256)
+    # AT_FDCWD and AT_SYMLINK_NOFOLLOW on the caller's resolved path.
+    if query(-100, os.fsencode(path), 0x100, statx_ino | statx_btime, data) != 0:
+        code = ctypes.get_errno()
+        if code in (errno.ENOSYS, errno.EOPNOTSUPP):
+            return None
+        raise OSError(code, os.strerror(code))
+    mask = struct.unpack_from("=I", data, 0)[0]
+    if not mask & statx_btime:
+        return None
+    inode = struct.unpack_from("=Q", data, 32)[0]
+    major, minor = struct.unpack_from("=II", data, 136)
+    if not mask & statx_ino or (inode, major, minor) != (
+        info.st_ino,
+        os.major(info.st_dev),
+        os.minor(info.st_dev),
+    ):
+        raise PermissionError("Output changed while observing its file identity")
+    seconds, nanos = struct.unpack_from("=qI", data, 80)
+    if not 0 <= nanos < 1_000_000_000:
+        raise ValueError("Invalid output creation time")
+    return int(seconds) * 1_000_000_000 + int(nanos)

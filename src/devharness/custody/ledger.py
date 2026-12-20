@@ -25,7 +25,7 @@ from devharness.custody.canonical import (
     utc_now_iso,
 )
 from devharness.custody.dag import DagBinding, ExecutionDAG
-from devharness.custody.fs import DIR_FLAGS, FILE_FLAGS, canonical_workspace_path
+from devharness.custody.fs import DIR_FLAGS, FILE_FLAGS, canonical_workspace_path, output_birth_ns
 from devharness.custody.trust import (
     has_valid_dual_approval_pair,
     load_trust_store,
@@ -3616,8 +3616,8 @@ class CustodyLedger:
             _OUTPUT_ATTEMPT.reset(token)
 
     @staticmethod
-    def _file_identity(info: os.stat_result) -> str:
-        return sha256_json([info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", None)])
+    def _file_identity(path: Path, info: os.stat_result) -> str:
+        return sha256_json([info.st_dev, info.st_ino, output_birth_ns(path, info)])
 
     def _output_workspace(self) -> Path:
         root = self.db_path.parent
@@ -3643,7 +3643,7 @@ class CustodyLedger:
             except (FileNotFoundError, NotADirectoryError):
                 # Preserve the caller's ordinary missing-input diagnostics.
                 return
-            identity = self._file_identity(info)
+            identity = self._file_identity(path, info)
             relative = path.relative_to(root).as_posix()
             for owner in tx.execute(
                 "SELECT artifact_id,session_id,relative_path,sha256,metadata_json FROM artifacts "
@@ -3675,7 +3675,7 @@ class CustodyLedger:
         info = path.stat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise PermissionError("Curated output requires an independent regular file")
-        return path.relative_to(root).as_posix(), self._file_identity(info)
+        return path.relative_to(root).as_posix(), self._file_identity(path, info)
 
     def _bind_curated_output(
         self,
