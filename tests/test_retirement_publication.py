@@ -250,11 +250,15 @@ def test_an_inline_alias_cannot_replace_the_recorded_parent(runner: RuntimeExecu
     run = ex.execute_tier1(_request())
     receipt = ex.dag.read_node(run.dag_node_sha256)["payload"]
     alias = ex.dag.record(
-        kind="run_completed", payload={k: v for k, v in receipt.items() if k != "recorded_at"}
+        kind="run_completed",
+        payload={k: v for k, v in receipt.items() if k not in ("recorded_at", "result_sha256")},
     )
     stage = Publication.stage
 
+    substitutions: list[tuple[str, ...]] = []
+
     def substitute(self: Publication, *, parents: tuple[str, ...], **kwargs: Any) -> str:
+        substitutions.append(parents)
         assert parents == (run.dag_node_sha256,)
         return stage(self, parents=(alias,), **kwargs)
 
@@ -263,6 +267,7 @@ def test_an_inline_alias_cannot_replace_the_recorded_parent(runner: RuntimeExecu
         patch.setattr(Publication, "stage", substitute)
         with pytest.raises(ValueError, match="publication"):
             ex.execute_tier1(child)
+    assert substitutions == [(run.dag_node_sha256,)]
     assert ex.dag.head() == alias and ex.ledger.verify_chain()[0]
     result = ex.execute_tier1(child)
     assert ex.dag.read_node(result.dag_node_sha256)["parents"] == [run.dag_node_sha256]
