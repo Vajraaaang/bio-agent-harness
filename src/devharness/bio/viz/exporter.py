@@ -633,6 +633,9 @@ def export_publication_figure(
     spatial_image_path: Path | None = None,
 ) -> dict[str, Any]:
     """Export a deterministic SVG/PDF/PNG figure with compact SHA-256 provenance sidecar."""
+    # model_copy(update=...) does not validate nested changes. Recheck the
+    # exact document before opening data or creating any output directory.
+    spec = PlotSpecV2.model_validate(spec.model_dump(mode="python"))
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
     df = _load_plot_dataframe(spec, data, verify_data_sha256=verify_data_sha256)

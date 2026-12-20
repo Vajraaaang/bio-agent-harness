@@ -45,15 +45,22 @@ from devharness.custody.canonical import sha256_file
 
 
 def _assert_retired_export_refused(spec: PlotSpecV2, data: Path, output: Path) -> None:
-    historical = spec.epistemic_header.model_copy(update={"evidence_level": "L2"})
-    retired = spec.model_copy(update={"epistemic_header": historical})
-    assert retired.epistemic_header.evidence_level == "L2"
-    before = set(output.parent.iterdir())
-    with pytest.raises((ValueError, PermissionError), match="retired|L1"):
-        export_publication_figure(
-            retired, output_path=output, fmt="png" if output.suffix == ".png" else "svg", data=data
-        )
-    assert set(output.parent.iterdir()) == before
+    for change in (
+        {"evidence_level": "L2"},
+        {"evidence_level": "L3"},
+        {"epistemic_status": "confirmatory"},
+    ):
+        historical = spec.epistemic_header.model_copy(update=change)
+        retired = spec.model_copy(update={"epistemic_header": historical})
+        before = set(output.parent.iterdir())
+        with pytest.raises(ValueError, match="v2_prospective_authority_retired"):
+            export_publication_figure(
+                retired,
+                output_path=output,
+                fmt="png" if output.suffix == ".png" else "svg",
+                data=data,
+            )
+        assert set(output.parent.iterdir()) == before
 
 
 def test_calibration_manifest_loaded_and_verified() -> None:
@@ -376,7 +383,7 @@ def test_bulk_de_modes_ccc_annotation_pathways_and_plotspec2() -> None:
             feature_field="feature_id",
             epistemic_header=EpistemicPlotHeader(
                 evidence_level="L1",
-                epistemic_status="confirmatory",
+                epistemic_status="exploratory",
                 biological_unit_count=8,
                 observation_count=8,
                 tested_universe_size=3,
@@ -554,7 +561,7 @@ def test_phase3_exporter_all_chart_types_arrow_and_determinism() -> None:
         tmp = Path(tmpdir)
         hdr = EpistemicPlotHeader(
             evidence_level="L1",
-            epistemic_status="confirmatory",
+            epistemic_status="exploratory",
             biological_unit_count=8,
             observation_count=6,
             tested_universe_size=6,
