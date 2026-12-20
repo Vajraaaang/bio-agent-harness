@@ -9,6 +9,7 @@ from typing import Any, Literal
 from devharness.bio.kernels.registry import KERNEL_CATALOG
 from devharness.custody.canonical import FrozenContract, check_finite_json_value
 
+RunStatus = Literal["queued", "running", "completed", "failed", "abstained", "cancelled"]
 KernelEpistemicRole = Literal["outcome_revealing", "outcome_blind"]
 CohortMatchReason = Literal[
     "input_matrix_sha256",
@@ -127,9 +128,11 @@ class RunAuditRecord(FrozenContract):
     kernel_id: str
     execution_lane: Literal["tier1_curated", "tier2_exploratory"] = "tier1_curated"
     purpose: Literal["exploratory", "confirmatory", "benchmark"]
-    status: Literal["queued", "running", "completed", "failed", "abstained", "cancelled"]
+    status: RunStatus
     evidence_tier: Literal["none", "L1", "L2", "L3"] = "none"
     event_seq: int | None = None
+    # Independent first potential view, when retained separately from termination.
+    first_access_seq: int | None = None
     created_at: str = ""
     input_artifact_ids: tuple[str, ...] = ()
     output_artifact_ids: tuple[str, ...] = ()
@@ -146,6 +149,22 @@ class RunAuditRecord(FrozenContract):
     fold_2_sha256: str | None = None
 
 
+class PreAccessClosure(FrozenContract):
+    """Independent queue history for a job closed without dispatch.
+
+    Supplied by a verifier, never inferred from a missing output or a run status.
+    The legacy workspace has no such queue proof and leaves the inventory empty.
+    """
+
+    session_id: str
+    run_id: str
+    plan_id: str
+    branch_id: str
+    status: Literal["failed", "cancelled"]
+    queued_seq: int
+    closed_seq: int
+
+
 class ForkingPathsInput(FrozenContract):
     """Complete PII-free session snapshot for G5 forking-paths auditing."""
 
@@ -156,6 +175,7 @@ class ForkingPathsInput(FrozenContract):
     artifacts: tuple[ArtifactNode, ...] = ()
     artifact_lineage: tuple[LineageEdge, ...] = ()
     transitions: tuple[EpistemicTransitionSummary, ...] = ()
+    pre_access_closures: tuple[PreAccessClosure, ...] = ()
 
 
 class PriorRunLink(FrozenContract):
@@ -169,6 +189,9 @@ class PriorRunLink(FrozenContract):
     execution_lane: Literal["tier1_curated", "tier2_exploratory"]
     purpose: Literal["exploratory", "confirmatory", "benchmark"]
     event_seq: int | None = None
+    first_access_seq: int | None = None
+    attempt_status: RunStatus | None = None
+    access_unresolved: bool = False
     origins: tuple[PeekingOrigin, ...]
     match_reasons: tuple[CohortMatchReason, ...]
     exemption: ExemptionKind | None = None
@@ -249,6 +272,7 @@ class SessionForkingPathsSummary(FrozenContract):
     total_runs: int
     completed_runs: int
     non_completed_runs_excluded: int
+    unresolved_access_run_ids: tuple[str, ...] = ()
     outcome_revealing_runs: int
     outcome_blind_runs: int
     exploratory_outcome_revealing_runs: int
@@ -371,6 +395,54 @@ class _AuditIndex:
                 )
         self.profiles_by_run: dict[str, _RunCohortProfile] = {}
 
+    def bound_plan(self, run: RunAuditRecord) -> PlanSummary | None:
+        plan = self.plans_by_id.get(run.plan_id)
+        if (
+            plan is not None
+            and plan.branch_id == run.branch_id
+            and plan.aim_id == run.aim_id
+            and plan.kernel_id == run.kernel_id
+            and plan.purpose == run.purpose
+            and plan.execution_lane == run.execution_lane
+        ):
+            return plan
+        return None
+
+    def has_pre_access_closure(self, run: RunAuditRecord) -> bool:
+        if run.status not in ("failed", "cancelled") or is_outcome_revealing_run(run):
+            return False
+        # Computed fingerprints contradict a claim of no dispatch. Input references
+        # and unit assignments alone may have been registered before queueing.
+        if any(
+            (
+                run.input_matrix_sha256,
+                run.input_matrix_values_sha256,
+                run.input_matrix_centered_sha256,
+                run.input_matrix_feature_sketch,
+                run.input_matrix_sample_sketch,
+                run.fold_1_artifact_id,
+                run.fold_2_artifact_id,
+                run.fold_1_sha256,
+                run.fold_2_sha256,
+            )
+        ):
+            return False
+        rows = [c for c in self.data.pre_access_closures if c.run_id == run.run_id]
+        if len(rows) != 1:
+            return False
+        closure = rows[0]
+        plan = self.bound_plan(run)
+        return (
+            closure.session_id == self.data.session_id
+            and closure.plan_id == run.plan_id
+            and closure.branch_id == run.branch_id
+            and closure.status == run.status
+            and closure.closed_seq == run.event_seq
+            and 0 < closure.queued_seq < closure.closed_seq
+            and plan is not None
+            and (plan.frozen_event_seq is None or 0 < plan.frozen_event_seq < closure.queued_seq)
+        )
+
     def branch_status(self, branch_id: str) -> Literal["active", "retired"]:
         branch = self.branches_by_id.get(branch_id)
         return branch.status if branch is not None else "active"
@@ -416,7 +488,8 @@ class _AuditIndex:
         if run.input_matrix_centered_sha256:
             centered_shas.add(run.input_matrix_centered_sha256)
 
-        for aid in (*run.input_artifact_ids, *run.output_artifact_ids):
+        ancestors = self.ancestors_inclusive(run.input_artifact_ids)
+        for aid in ancestors.union(run.output_artifact_ids):
             art = self.artifacts_by_id.get(aid)
             if art is None:
                 continue
@@ -430,7 +503,6 @@ class _AuditIndex:
             sample_sketch.update(art.input_matrix_sample_sketch)
             unit_hashes.update(art.biological_unit_hashes)
 
-        ancestors = self.ancestors_inclusive(run.input_artifact_ids)
         root_ids = {aid for aid in ancestors if not self.parents_map.get(aid)}
         root_shas = {
             self.artifacts_by_id[aid].sha256 for aid in root_ids if aid in self.artifacts_by_id
@@ -447,7 +519,7 @@ class _AuditIndex:
             centered_shas=centered_shas,
             feature_sketch=feature_sketch,
             sample_sketch=sample_sketch,
-            unit_hashes=unit_hashes,
+            unit_hashes={u.strip() for u in unit_hashes},
             root_ids=root_ids,
             root_and_file_shas=root_and_file_shas,
         )
@@ -485,20 +557,38 @@ def classify_kernel(
 
 
 def is_outcome_revealing_run(run: RunAuditRecord) -> bool:
-    """Return True iff the run can reveal outcome information to the investigator."""
-    if not _run_produced_results(run):
-        return False
-    return classify_kernel(run.kernel_id, execution_lane=run.execution_lane) == "outcome_revealing"
+    """Check positive evidence of a result or view. False does not prove non-access."""
+    return classify_kernel(
+        run.kernel_id, execution_lane=run.execution_lane
+    ) == "outcome_revealing" and (
+        run.status == "completed"
+        or bool(run.output_artifact_ids)
+        or run.first_access_seq is not None
+        or run.evidence_tier != "none"
+    )
+
+
+def _possible_exposure(index: _AuditIndex, run: RunAuditRecord) -> bool:
+    return classify_kernel(
+        run.kernel_id, execution_lane=run.execution_lane
+    ) == "outcome_revealing" and not index.has_pre_access_closure(run)
+
+
+def _access_seq(run: RunAuditRecord) -> int | None:
+    """A partial attempt's end is not proof that no information escaped earlier."""
+    seq = run.first_access_seq
+    if seq is None and run.status == "completed":
+        seq = run.event_seq
+    if seq is None or seq <= 0 or run.event_seq is None or seq > run.event_seq:
+        return None
+    return seq
 
 
 def _is_strictly_prior(cand: RunAuditRecord, target: RunAuditRecord) -> bool:
-    if cand.run_id == target.run_id:
-        return False
-    if cand.event_seq is not None and target.event_seq is not None:
-        return cand.event_seq < target.event_seq
-    if cand.created_at and target.created_at and cand.created_at != target.created_at:
-        return cand.created_at < target.created_at
-    return False
+    prior, later = _access_seq(cand), _access_seq(target)
+    return (
+        cand.run_id != target.run_id and prior is not None and later is not None and prior < later
+    )
 
 
 def _run_sort_key(run: RunAuditRecord) -> tuple[bool, int, str, str]:
@@ -527,12 +617,19 @@ def _cohort_match_reasons(
         prior.sample_sketch, target.sample_sketch
     ):
         reasons.append("input_matrix_sketch_overlap")
-    if prior.unit_hashes & target.unit_hashes:
+    if (prior.unit_hashes & target.unit_hashes) - {""}:
         reasons.append("biological_unit_hashes_overlap")
     if prior.root_ids & target.root_ids:
         reasons.append("shared_root_intake_lineage")
     if prior.root_and_file_shas & target.root_and_file_shas:
         reasons.append("shared_root_intake_sha256")
+    if not reasons and (
+        not prior.unit_hashes
+        or not target.unit_hashes
+        or "" in prior.unit_hashes
+        or "" in target.unit_hashes
+    ):
+        reasons.append("unverified_peer_independence")
     return tuple(reasons)
 
 
@@ -756,16 +853,28 @@ def _can_exempt_via_countsplit(
     target_split: _VerifiedSplit | None,
     target_fold: Literal[1, 2] | None,
 ) -> Literal[1, 2] | None:
-    if target_split is None or target_fold is None:
+    if (
+        target_split is None
+        or target_fold is None
+        or not _is_strictly_prior(target_split.run, cand)
+    ):
         return None
     cand_fold, _ = _bind_run_to_verified_split(index, cand, target_split)
     if cand_fold is None or cand_fold == target_fold:
         return None
-    cand_prof = index.profile_for_run(cand)
-    target_prof = index.profile_for_run(target)
-    if cand_prof.matrix_shas and target_prof.matrix_shas:
-        if cand_prof.matrix_shas == target_prof.matrix_shas:
-            return None
+
+    # Both folds inherit the original source. Compare direct evidence only
+    # here, after proving the cuts and checking for source contamination.
+    def direct_matrices(run: RunAuditRecord) -> set[str]:
+        matrices = {run.input_matrix_sha256} if run.input_matrix_sha256 else set()
+        for aid in (*run.input_artifact_ids, *run.output_artifact_ids):
+            art = index.artifacts_by_id.get(aid)
+            if art and art.input_matrix_sha256:
+                matrices.add(art.input_matrix_sha256)
+        return matrices
+
+    if direct_matrices(cand) & direct_matrices(target):
+        return None
     return cand_fold
 
 
@@ -773,15 +882,14 @@ def _find_valid_e4_transition(
     index: _AuditIndex,
     target_run: RunAuditRecord,
 ) -> tuple[EpistemicTransitionSummary | None, PlanSummary | None, list[str]]:
-    if target_run.aim_id is None or target_run.event_seq is None:
+    target_seq = _access_seq(target_run)
+    if target_run.aim_id is None or target_seq is None:
         return None, None, []
     target_ancestry = index.branch_ancestry(target_run.branch_id)
     e4_candidates = [
         t
         for t in index.data.transitions
-        if t.aim_id == target_run.aim_id
-        and t.to_state == "E4"
-        and t.event_seq < target_run.event_seq
+        if t.aim_id == target_run.aim_id and t.to_state == "E4" and 0 < t.event_seq < target_seq
     ]
     if not e4_candidates:
         return None, None, []
@@ -794,7 +902,10 @@ def _find_valid_e4_transition(
         if plan.execution_lane != "tier1_curated" or plan.purpose != "benchmark":
             rejection_reasons.append("e4_plan_not_tier1_benchmark")
             continue
-        if plan.frozen_event_seq is None or plan.frozen_event_seq > trans.event_seq:
+        if plan.aim_id != trans.aim_id:
+            rejection_reasons.append("e4_plan_aim_mismatch")
+            continue
+        if plan.frozen_event_seq is None or not 0 < plan.frozen_event_seq < trans.event_seq:
             rejection_reasons.append("e4_plan_not_prefrozen")
             continue
         if plan.branch_id not in target_ancestry or index.branch_status(plan.branch_id) != "active":
@@ -808,6 +919,7 @@ def _evaluate_e4_protocol(
     index: _AuditIndex,
     target_run: RunAuditRecord,
     non_countsplit_candidates: Sequence[RunAuditRecord],
+    first_view: int,
 ) -> tuple[E4ProtocolProof, set[str]]:
     trans, e4_plan, init_reasons = _find_valid_e4_transition(index, target_run)
     if trans is None or e4_plan is None:
@@ -822,10 +934,7 @@ def _evaluate_e4_protocol(
             set(),
         )
 
-    pre_e4_peeks = [
-        c for c in non_countsplit_candidates if c.event_seq is None or c.event_seq < trans.event_seq
-    ]
-    if pre_e4_peeks:
+    if non_countsplit_candidates and first_view <= trans.event_seq:
         return (
             E4ProtocolProof(
                 verified=False,
@@ -837,8 +946,7 @@ def _evaluate_e4_protocol(
             set(),
         )
 
-    seqs = [c.event_seq for c in non_countsplit_candidates if c.event_seq is not None]
-    if not seqs:
+    if not non_countsplit_candidates:
         return (
             E4ProtocolProof(
                 verified=True,
@@ -849,18 +957,17 @@ def _evaluate_e4_protocol(
             ),
             set(),
         )
-    earliest_seq = min(seqs)
     reasons: list[str] = []
     eligible_ids: set[str] = set()
     for cand in non_countsplit_candidates:
-        plan = index.plans_by_id.get(cand.plan_id)
+        plan = index.bound_plan(cand)
         if cand.purpose != "benchmark" or cand.execution_lane != "tier1_curated":
             reasons.append("post_e4_non_benchmark_or_tier2_peek")
-        elif plan is None or plan.purpose != "benchmark" or plan.execution_lane != "tier1_curated":
+        elif plan is None or plan.aim_id != trans.aim_id:
             reasons.append("post_e4_invalid_plan_metadata")
-        elif plan.frozen_event_seq is None:
+        elif plan.frozen_event_seq is None or plan.frozen_event_seq <= 0:
             reasons.append("post_e4_unfrozen_benchmark_plan")
-        elif plan.frozen_event_seq >= earliest_seq:
+        elif plan.frozen_event_seq >= first_view:
             reasons.append("post_e4_adaptive_plan_frozen_after_outcome_revelation")
         else:
             eligible_ids.add(cand.run_id)
@@ -930,6 +1037,9 @@ def _build_prior_link(
         execution_lane=cand.execution_lane,
         purpose=cand.purpose,
         event_seq=cand.event_seq,
+        first_access_seq=_access_seq(cand),
+        attempt_status=cand.status,
+        access_unresolved=not is_outcome_revealing_run(cand),
         origins=origins,
         match_reasons=match_reasons,
         exemption=exemption,
@@ -951,33 +1061,32 @@ def _build_selection_bias_disclosure(
     branch_ids = ", ".join(sorted({link.branch_id for link in unexempted}))
     return (
         f"Confirmatory run {target_run.run_id} on branch {target_run.branch_id} is capped at L1: "
-        f"{len(unexempted)} prior unexempted outcome-revealing runs ({run_ids}) across "
-        f"branches ({branch_ids}) had overlapping or unresolved biological units or lineage "
-        "before confirmatory execution."
+        f"{len(unexempted)} attempts ({run_ids}) across branches ({branch_ids}) may have "
+        "revealed outcomes on overlapping or unresolved units before confirmation. "
+        "Interpret results as conditional on prior exploration and selection."
     )
 
 
-def _jointly_frozen(index: _AuditIndex, peer: RunAuditRecord, target: RunAuditRecord) -> bool:
-    """Require both matching commitments in the ledger prefix before the peer outcome."""
-    if peer.event_seq is None or target.event_seq is None or peer.event_seq >= target.event_seq:
+def _jointly_frozen(
+    index: _AuditIndex, peer: RunAuditRecord, target: RunAuditRecord, first_view: int
+) -> bool:
+    """Require matching commitments before the first related view, across branches."""
+    if not _is_strictly_prior(peer, target) or peer.purpose != "confirmatory":
         return False
     for run in (peer, target):
-        plan = index.plans_by_id.get(run.plan_id)
+        plan = index.bound_plan(run)
         branch = index.branches_by_id.get(run.branch_id)
         if (
             branch is None
             or branch.status != "active"
+            or branch.retired_seq is not None
             or plan is None
             or plan.frozen_event_seq is None
             or not plan.inputs_precommitted
             or (branch.created_seq is not None and branch.created_seq >= plan.frozen_event_seq)
-            or not 0 < plan.frozen_event_seq < peer.event_seq
-            or plan.branch_id != run.branch_id
-            or plan.aim_id != run.aim_id
-            or plan.kernel_id != run.kernel_id
-            or plan.purpose != "confirmatory"
+            or not 0 < plan.frozen_event_seq < first_view
+            or not (plan.aim_id and plan.aim_id.strip())
             or plan.execution_lane != "tier1_curated"
-            or run.execution_lane != plan.execution_lane
         ):
             return False
     return True
@@ -985,9 +1094,7 @@ def _jointly_frozen(index: _AuditIndex, peer: RunAuditRecord, target: RunAuditRe
 
 def _potential_prior(run: RunAuditRecord, target: RunAuditRecord) -> bool:
     # Creation time cannot establish a reveal order for concurrent runs.
-    return run.run_id != target.run_id and (
-        run.event_seq is None or target.event_seq is None or run.event_seq <= target.event_seq
-    )
+    return run.run_id != target.run_id and not _is_strictly_prior(target, run)
 
 
 def _audit_confirmatory_run(
@@ -1013,15 +1120,9 @@ def _audit_confirmatory_run(
     for cand in prior_runs:
         cand_prof = index.profile_for_run(cand)
         reasons = _cohort_match_reasons(cand_prof, target_prof)
-        if (
-            not reasons
-            and cand.purpose == "confirmatory"
-            and (not cand_prof.unit_hashes or not target_prof.unit_hashes)
-        ):
-            reasons = ("unverified_peer_independence",)
         if not reasons:
             continue
-        if not is_outcome_revealing_run(cand):
+        if not _possible_exposure(index, cand):
             if _run_produced_results(cand):
                 outcome_blind_prior_count += 1
             continue
@@ -1033,8 +1134,6 @@ def _audit_confirmatory_run(
             and cand_status == "active"
         ):
             active_confirmatory_peer_count += 1
-            if _jointly_frozen(index, cand, target_run):
-                continue
         peeking_candidates.append((cand, reasons))
 
     countsplit_exempt: dict[str, Literal[1, 2]] = {}
@@ -1046,7 +1145,19 @@ def _audit_confirmatory_run(
         else:
             non_countsplit_cands.append(cand)
 
-    e4_proof, e4_exempt_ids = _evaluate_e4_protocol(index, target_run, non_countsplit_cands)
+    # Exclude proven disjoint folds before finding the first view. A jointly
+    # committed peer still sets the boundary. Unknown timing prevents exemption.
+    first_view = min((_access_seq(c) or 0 for c in non_countsplit_cands), default=0)
+    joint_ids = {
+        c.run_id for c in non_countsplit_cands if _jointly_frozen(index, c, target_run, first_view)
+    }
+    peeking_candidates = [(c, r) for c, r in peeking_candidates if c.run_id not in joint_ids]
+    e4_proof, e4_exempt_ids = _evaluate_e4_protocol(
+        index,
+        target_run,
+        [c for c in non_countsplit_cands if c.run_id not in joint_ids],
+        first_view,
+    )
 
     exempt_links: list[PriorRunLink] = []
     unexempted_links: list[PriorRunLink] = []
@@ -1189,8 +1300,9 @@ def summarize_session_forking_paths(data: ForkingPathsInput) -> SessionForkingPa
     verified_splits, rejected_splits = _collect_verified_splits(index)
 
     completed_runs = sum(1 for r in data.runs if r.status == "completed")
-    non_completed_excluded = sum(1 for r in data.runs if not _run_produced_results(r))
-    outcome_revealing_runs = sum(1 for r in data.runs if is_outcome_revealing_run(r))
+    exposures = [r for r in data.runs if _possible_exposure(index, r)]
+    unresolved = tuple(sorted(r.run_id for r in exposures if not is_outcome_revealing_run(r)))
+    outcome_revealing_runs = len(exposures)
     outcome_blind_runs = sum(
         1
         for r in data.runs
@@ -1199,15 +1311,10 @@ def summarize_session_forking_paths(data: ForkingPathsInput) -> SessionForkingPa
     )
     exploratory_or_runs = sum(
         1
-        for r in data.runs
-        if is_outcome_revealing_run(r)
-        and (r.purpose == "exploratory" or r.execution_lane == "tier2_exploratory")
+        for r in exposures
+        if r.purpose == "exploratory" or r.execution_lane == "tier2_exploratory"
     )
-    retired_or_runs = sum(
-        1
-        for r in data.runs
-        if is_outcome_revealing_run(r) and index.branch_status(r.branch_id) == "retired"
-    )
+    retired_or_runs = sum(1 for r in exposures if index.branch_status(r.branch_id) == "retired")
 
     confirmatory_runs = sorted(
         (r for r in data.runs if r.purpose == "confirmatory" and _run_produced_results(r)),
@@ -1225,14 +1332,16 @@ def summarize_session_forking_paths(data: ForkingPathsInput) -> SessionForkingPa
         flagged_str = ", ".join(flagged)
         disclosure = (
             f"Session {data.session_id} has {len(flagged)} confirmatory runs capped at L1 "
-            f"due to unexempted prior outcome-revealing cohort peeking ({flagged_str})."
+            f"due to possible prior cohort exposure ({flagged_str}). Interpretation is conditional "
+            "on exploration and selection."
         )
 
     return SessionForkingPathsSummary(
         session_id=data.session_id,
         total_runs=len(data.runs),
         completed_runs=completed_runs,
-        non_completed_runs_excluded=non_completed_excluded,
+        non_completed_runs_excluded=len(data.runs) - outcome_revealing_runs - outcome_blind_runs,
+        unresolved_access_run_ids=unresolved,
         outcome_revealing_runs=outcome_revealing_runs,
         outcome_blind_runs=outcome_blind_runs,
         exploratory_outcome_revealing_runs=exploratory_or_runs,
