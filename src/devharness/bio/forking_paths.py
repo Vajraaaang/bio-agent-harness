@@ -427,6 +427,26 @@ class _AuditIndex:
             branch = parent
         return True
 
+    def valid_target_origin(self, run: RunAuditRecord, first_access: int) -> bool:
+        branch = self.branches_by_id.get(run.branch_id)
+        if branch is None or branch.status != "active" or branch.retired_seq is not None:
+            return False
+        if not self.consistent_origin(branch):
+            return False
+        start = first_access
+        # Some historical root snapshots omit the target plan entirely. A
+        # declared plan or a derived branch must prove its own binding.
+        if run.plan_id in self.plans_by_id or branch.parent_branch_id is not None:
+            plan = self.bound_plan(run)
+            if (
+                plan is None
+                or plan.frozen_event_seq is None
+                or not 0 < plan.frozen_event_seq < first_access
+            ):
+                return False
+            start = plan.frozen_event_seq
+        return branch.created_seq is None or 0 <= branch.created_seq < start
+
     def has_pre_access_closure(self, run: RunAuditRecord) -> bool:
         if run.status not in ("failed", "cancelled") or is_outcome_revealing_run(run):
             return False
@@ -971,6 +991,8 @@ def _find_valid_e4_transition(
     ]
     if not e4_candidates:
         return None, None, []
+    if not index.valid_target_origin(target_run, target_seq):
+        return None, None, ["e4_invalid_target_origin"]
     rejection_reasons: list[str] = []
     for trans in sorted(e4_candidates, key=lambda t: (t.event_seq, t.plan_id or "")):
         if not trans.plan_id or trans.plan_id not in index.plans_by_id:

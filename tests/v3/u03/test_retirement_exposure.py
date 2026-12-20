@@ -599,3 +599,54 @@ def test_alias_of_same_direct_matrix_is_not_a_disjoint_view() -> None:
 
     assert not same("sha256:" + "c" * 64)
     assert same("b" * 64) == same("sha256:" + "b" * 64) == ("a",)
+
+
+@pytest.mark.parametrize(
+    "birth, target_birth, retired, valid",
+    [
+        (1, 4, None, True),
+        (4, 4, None, False),
+        (6, 4, None, False),
+        (1, 4, 4, False),
+        (1, 4, 6, True),
+        (1, 5, None, False),
+        (1, 6, None, False),
+    ],
+)
+def test_target_branch_lifetime_for_benchmark(
+    birth: int, target_birth: int, retired: int | None, valid: bool
+) -> None:
+    data = snapshot(1, 2)
+    root = data.branches[1].model_copy(update={"created_seq": 0})
+    parent = data.branches[0].model_copy(
+        update={
+            "parent_branch_id": "b",
+            "created_seq": birth,
+            "retired_seq": retired,
+            "status": "active" if retired is None else "retired",
+        }
+    )
+    target_branch = root.model_copy(
+        update={"branch_id": "c", "parent_branch_id": "a", "created_seq": target_birth}
+    )
+    benchmark = data.plans[1].model_copy(update={"plan_id": "p", "purpose": "benchmark"})
+    target_plan = data.plans[1].model_copy(
+        update={"plan_id": "q", "branch_id": "c", "frozen_event_seq": 5}
+    )
+    prior = data.runs[1].model_copy(
+        update={"run_id": "a", "plan_id": "p", "purpose": "benchmark", "event_seq": 8}
+    )
+    target = data.runs[1].model_copy(update={"plan_id": "q", "branch_id": "c"})
+    transition = EpistemicTransitionSummary(
+        aim_id="b", from_state="E2", to_state="E4", plan_id="p", event_seq=3
+    )
+    packet = ForkingPathsInput(
+        session_id="s",
+        branches=(root, parent, target_branch),
+        plans=(benchmark, target_plan),
+        runs=(prior, target),
+        transitions=(transition,),
+    )
+    assert _held(packet) == (() if valid else ("a",))
+    assert audit_run_forking_paths(packet, target_run_id="b").e4_protocol_proof.verified is valid
+    assert ("b" in summarize_session_forking_paths(packet).clean_confirmatory_run_ids) is valid
