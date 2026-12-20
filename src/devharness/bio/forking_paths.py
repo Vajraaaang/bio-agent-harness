@@ -432,6 +432,17 @@ class _AuditIndex:
             return False
         closure = rows[0]
         plan = self.bound_plan(run)
+        branch = self.branches_by_id.get(run.branch_id)
+        if branch is None or plan is None:
+            return False
+        first = plan.frozen_event_seq if plan.frozen_event_seq is not None else closure.queued_seq
+        if branch.created_seq is not None and not 0 <= branch.created_seq < first:
+            return False
+        if branch.status == "retired":
+            if branch.retired_seq is None or branch.retired_seq <= closure.closed_seq:
+                return False
+        elif branch.retired_seq is not None:
+            return False
         return (
             closure.session_id == self.data.session_id
             and closure.plan_id == run.plan_id
@@ -439,7 +450,6 @@ class _AuditIndex:
             and closure.status == run.status
             and closure.closed_seq == run.event_seq
             and 0 < closure.queued_seq < closure.closed_seq
-            and plan is not None
             and (plan.frozen_event_seq is None or 0 < plan.frozen_event_seq < closure.queued_seq)
         )
 

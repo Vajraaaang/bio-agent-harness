@@ -95,6 +95,20 @@ def test_independent_pre_access_closure(status: str) -> None:
 
     clean = recorded()
     assert not _held(clean)
+    branch, other = clean.branches
+    for dates in (
+        {"created_seq": 8},
+        {"created_seq": 2},
+        {"status": "retired", "retired_seq": 2},
+        {"status": "retired", "retired_seq": 5},
+        {"status": "retired"},
+        {"retired_seq": 9},
+    ):
+        changed = branch.model_copy(update=dates)
+        assert _held(clean.model_copy(update={"branches": (changed, other)})) == ("a",)
+    late = branch.model_copy(update={"status": "retired", "retired_seq": 8})
+    assert not _held(clean.model_copy(update={"branches": (late, other)}))
+    assert _held(clean.model_copy(update={"branches": (other,)})) == ("a",)
     summary = summarize_session_forking_paths(clean)
     assert summary.total_runs == 2 and summary.non_completed_runs_excluded == 1
     assert summary.clean_confirmatory_run_ids == ("b",)
