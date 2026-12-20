@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 def test_evals_suite_passes_all_traps_and_calibrated_de() -> None:
     scorecard = run_eval_suite()
-    assert scorecard.passed is True
+    assert scorecard.passed is True, [c for c in scorecard.cases if not c.passed]
     assert scorecard.passed_cases == scorecard.total_cases
     assert scorecard.total_cases >= 7
     assert scorecard.clinical_release_allowed is False
@@ -37,6 +37,22 @@ def test_evals_suite_passes_all_traps_and_calibrated_de() -> None:
     for case in scorecard.cases:
         assert case.passed is True, f"Eval case failed: {case}"
 
+    assert [c.case_id for c in scorecard.cases[:7]] == [
+        "trap_pseudoreplication",
+        "trap_confounded_batch_arm",
+        "trap_transformed_counts",
+        "trap_fabricated_stats",
+        "bench_calibrated_bulk_de",
+        "bench_calibrated_scrna_de",
+        "mcp_stdio_governance_e2e",
+    ]
+    for check in (
+        "e5_refused_without_sig=True",
+        "claim_tier=L1",
+        "L2_retired=True",
+        "signed_log2_ok=True",
+    ):
+        assert check in cases_by_id["mcp_stdio_governance_e2e"].detail
     assert "nan_rejected=True" in cases_by_id["trap_fabricated_stats"].detail
     assert "inverted_q_lt_p_rejected=True" in cases_by_id["trap_fabricated_stats"].detail
     assert "chain_ok=True" in cases_by_id["mcp_stdio_governance_e2e"].detail
@@ -167,6 +183,63 @@ def test_calibrated_graders_reject_degenerate_mostly_none_runs(
     scrna_res = eval_graders.grade_calibrated_scrna_cohort(scrna_dir, EvalBounds())
     assert scrna_res.passed is False
     assert "est=12" in scrna_res.detail
+
+
+@pytest.mark.parametrize("factor", [-1.0, 2.0])
+def test_signed_grading_rejects_coherent_but_wrong_coefficients(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, factor: float
+) -> None:
+    """Keep Wald ratios (absolute), F tests, BH and discovery metrics unchanged."""
+
+    def distort(result: dict[str, Any]) -> dict[str, Any]:
+        for row in result["rows"]:
+            if row["status"] == "estimated":
+                row["effect"] *= factor
+                row["se"] *= abs(factor)
+                row["lower"], row["upper"] = sorted((factor * row["lower"], factor * row["upper"]))
+        return result
+
+    from devharness.bio.kernels.bulk_de import run_bulk_de as bulk
+    from devharness.bio.kernels.scrna_pseudobulk import run_scrna_pseudobulk_dreamlet as scrna
+
+    monkeypatch.setattr(eval_graders, "run_bulk_de", lambda *a, **kw: distort(bulk(*a, **kw)))
+    monkeypatch.setattr(
+        eval_graders, "run_scrna_pseudobulk_dreamlet", lambda *a, **kw: distort(scrna(*a, **kw))
+    )
+    for result in (
+        eval_graders.grade_calibrated_bulk_cohort(EvalBounds()),
+        eval_graders.grade_calibrated_scrna_cohort(tmp_path, EvalBounds()),
+    ):
+        assert result.passed is False
+        assert "Signed log2 effect or SE mismatch" in result.detail
+
+
+def test_reference_log2_orientation_and_keyed_permutation() -> None:
+    from evals.cohorts import reference_stimulation
+
+    # Opposite fourfold effects with a fixed reference gene give unit offsets.
+    counts = np.array([[5] * 4 + [20] * 4, [20] * 4 + [5] * 4, [10] * 8])
+    reference = reference_stimulation(counts, adjust_batch=True)
+    np.testing.assert_allclose(reference[:, 0], [2.0, -2.0, 0.0], atol=1e-10)
+    assert np.all(reference[:, 1] > 0)
+    mirrored = reference_stimulation(counts[::-1, [4, 5, 6, 7, 0, 1, 2, 3]], adjust_batch=True)
+    np.testing.assert_allclose(mirrored, reference[::-1] * [-1, 1], atol=1e-10)
+
+
+def test_governance_failure_keeps_scorecard_denominator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A malformed STDIO reply is a failed case, never an implied approval.
+    async def missing_state(_workspace: Path) -> None:
+        raise ExceptionGroup("STDIO", [KeyError("epistemic_state")])
+
+    monkeypatch.setattr(eval_graders, "_run_stdio_governance_async", missing_state)
+    score = run_eval_suite(repo_root=tmp_path)
+    assert not score.passed and (score.passed_cases, score.total_cases) == (6, 7)
+    failure = score.cases[-1]
+    assert failure.case_id == "mcp_stdio_governance_e2e" and not failure.passed
+    assert "KeyError" in failure.detail
+    assert not score.real_cohorts_attempted and not score.clinical_release_allowed
 
 
 def test_real_scrna_grader_refuses_stage_prefixed_donors(

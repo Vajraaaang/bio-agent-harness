@@ -124,3 +124,49 @@ def write_calibrated_scrna_cohort_h5ad(dest: Path, *, seed: int = 2027) -> tuple
     adata.uns["transformation"] = "log1p"
     adata.write_h5ad(dest)
     return dest, is_de
+
+
+def reference_stimulation(counts: np.ndarray, *, adjust_batch: bool) -> np.ndarray:
+    """Solve NB2 score equations directly for the fixed positive synthetic fixtures.
+
+    Inputs have equal arm sizes, controls first, and (for bulk) alternating B1/B2.
+    Return stim minus ctrl in log2 units and model SE. No candidate design, solver,
+    normalization code, truth flags or result statistics are used here.
+    """
+    from scipy.optimize import root
+
+    n = counts.shape[1]
+    if n % 2 or not np.all(counts > 0):
+        raise ValueError("Expected balanced, positive synthetic donor counts")
+    columns = [np.ones(n), np.arange(n) >= n // 2]
+    if adjust_batch:
+        columns.append(np.arange(n) % 2)
+    x = np.column_stack(columns)
+    log_y = np.log(counts.astype(float))
+    offset = np.median(log_y - log_y.mean(axis=1, keepdims=True), axis=0)
+    offset -= offset.mean()
+
+    def fit(y: np.ndarray, alpha: float) -> tuple[np.ndarray, np.ndarray]:
+        def score(beta: np.ndarray) -> np.ndarray:
+            mu = np.exp(x @ beta + offset)
+            return np.asarray(x.T @ ((y - mu) / (1 + alpha * mu)))
+
+        start = np.linalg.lstsq(x, np.log(y) - offset, rcond=None)[0]
+        solution = root(score, start, tol=1e-11)
+        if not solution.success or not np.max(np.abs(score(solution.x))) <= 1e-6:
+            raise ValueError("Reference NB score did not converge")
+        return solution.x, np.exp(x @ solution.x + offset)
+
+    # Frozen V2 design-adjusted Pearson moments and ten prior degrees of freedom.
+    residual = np.diag(np.eye(n) - x @ np.linalg.pinv(x))
+    df = n - x.shape[1]
+    initial = np.stack([fit(y, 0.001)[1] for y in counts])
+    moment = ((counts - initial) ** 2).sum(axis=1) - initial @ residual
+    raw = np.clip(moment / (initial**2 @ residual), 0.0001, 10.0)
+    dispersions = (df * raw + 10 * np.median(raw)) / (df + 10)
+    expected = []
+    for y, alpha in zip(counts, dispersions, strict=True):
+        beta, mu = fit(y, alpha)
+        information = x.T @ np.diag(mu / (1 + alpha * mu)) @ x
+        expected.append((beta[1], np.sqrt(np.linalg.inv(information)[1, 1])))
+    return np.asarray(expected) / float(np.log(2.0))

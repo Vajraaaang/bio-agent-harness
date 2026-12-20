@@ -17,6 +17,7 @@ import scipy.sparse as sp
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+import devharness
 from devharness.custody.policy import init_workspace_policy
 
 
@@ -52,6 +53,8 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
         adata.write_h5ad(ws / "data" / "pbmc.h5ad")
 
         params = StdioServerParameters(
+            # MCP strips PYTHONPATH by default. Run the same source as this client.
+            env={"PYTHONPATH": str(Path(devharness.__file__).resolve().parents[1])},
             command=sys.executable,
             args=["-m", "devharness.interfaces.cli", "mcp", "--workspace", str(ws)],
         )

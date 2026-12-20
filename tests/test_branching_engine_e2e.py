@@ -134,12 +134,14 @@ def _run_confirmatory_bulk_de(
                 "aim_id": aim_id,
                 "kernel_id": "bulk_de",
                 "purpose": "confirmatory",
+                "operator_acknowledged_l1": True,
                 "design_regime": "two_arm_independent_counts",
                 "parameters": params,
             },
         )
     )
     assert frozen["ok"] is True
+    assert frozen["calibration_status"] == "operator_acknowledged_L1"
     app_a = sign_approval(
         build_approval_payload(
             plan_sha256=frozen["plan_sha256"],
@@ -183,13 +185,16 @@ def _run_confirmatory_bulk_de(
                 "plan_id": frozen["plan_id"],
                 "kernel_id": "bulk_de",
                 "purpose": "confirmatory",
+                "operator_acknowledged_l1": True,
                 "design_regime": "two_arm_independent_counts",
                 "parameters": params,
             },
         )
     )
     assert run_res["ok"] is True
-    _json_res(
+    assert run_res["calibration_status"] == "operator_acknowledged_L1"
+    assert run_res["evidence_tier"] == "L1"
+    e3 = _json_res(
         ctrl.call_tool(
             "aim_transition",
             {
@@ -200,6 +205,7 @@ def _run_confirmatory_bulk_de(
             },
         )
     )
+    assert e3["epistemic_state"] == "E3"
     return frozen, run_res
 
 
@@ -360,8 +366,27 @@ def test_g5_peeking_l2_veto_l1_pass_and_scrubbed_reports_with_pii_canaries() -> 
                 for canary in ("DONOR_SECRET_0", "MRN-99887700", "secretuser_ws"):
                     assert canary not in rep_json
                     assert canary not in methods_md
+            assert "v2_prospective_authority_retired" in veto["holds"]
         finally:
             ctrl.close()
+
+
+def _check_clean_reviews(
+    ctrl: DevHarnessMcpController, sid: str, aim: str, run_id: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    subject = {
+        "session_id": sid,
+        "aim_id": aim,
+        "run_id": run_id,
+        "claim_type": "differential_expression",
+    }
+    denied = _json_res(ctrl.call_tool("critic_review", {**subject, "requested_tier": "L2"}))
+    assert denied["verdict"] == "VETO" and denied["claim_tier"] == "none"
+    assert denied["forking_paths_audit"]["requires_l1_cap"] is False
+    review = _json_res(ctrl.call_tool("critic_review", {**subject, "requested_tier": "L1"}))
+    assert review["verdict"] == "PASS" and review["claim_tier"] == "L1"
+    assert review["forking_paths_audit"]["requires_l1_cap"] is False
+    return denied, review
 
 
 def test_g5_clean_countsplit_and_direct_confirmatory_posthoc_l2_pass() -> None:
@@ -475,23 +500,11 @@ def test_g5_clean_countsplit_and_direct_confirmatory_posthoc_l2_pass() -> None:
                 priv_r=priv_r,
                 signer_r=signer_r,
             )
-            rev_cs = _json_res(
-                ctrl.call_tool(
-                    "critic_review",
-                    {
-                        "session_id": sid_cs,
-                        "aim_id": "aim_f2",
-                        "run_id": conf2["run_id"],
-                        "claim_type": "differential_expression",
-                        "requested_tier": "L2",
-                    },
-                )
-            )
-            assert rev_cs["verdict"] == "PASS"
-            assert rev_cs["claim_tier"] == "L2"
+            denied_cs, rev_cs = _check_clean_reviews(ctrl, sid_cs, "aim_f2", conf2["run_id"])
+            assert denied_cs["forking_paths_audit"]["countsplit_proof"]["verified"] is True
             assert rev_cs["forking_paths_audit"]["countsplit_proof"]["verified"] is True
 
-            # Part B: Direct confirmatory run followed by post-hoc exploratory run -> still L2 PASS
+            # Part B: Direct confirmatory run followed by post-hoc exploratory run -> no prior peek
             sid_dir = "s_direct"
             _json_res(ctrl.call_tool("session_open", {"session_id": sid_dir, "title": "Direct"}))
             _json_res(
@@ -535,20 +548,9 @@ def test_g5_clean_countsplit_and_direct_confirmatory_posthoc_l2_pass() -> None:
                     },
                 )
             )
-            rev_dir = _json_res(
-                ctrl.call_tool(
-                    "critic_review",
-                    {
-                        "session_id": sid_dir,
-                        "aim_id": "aim_dir",
-                        "run_id": conf_dir["run_id"],
-                        "claim_type": "differential_expression",
-                        "requested_tier": "L2",
-                    },
-                )
-            )
-            assert rev_dir["verdict"] == "PASS"
-            assert rev_dir["claim_tier"] == "L2"
+            denied_dir, _ = _check_clean_reviews(ctrl, sid_dir, "aim_dir", conf_dir["run_id"])
+            for denied in (denied_cs, denied_dir):
+                assert "v2_prospective_authority_retired" in denied["holds"]
         finally:
             ctrl.close()
 
@@ -614,12 +616,13 @@ def test_g6_branch_compare_query_plot_g3_refusal_and_chain_verify() -> None:
                         "parameters": {
                             "expression": "c_in",
                             "metadata": "m_in",
-                            "formula": "~ arm",
+                            "formula": "~ batch + arm",
                             "target_term": "arm",
                         },
                     },
                 )
             )
+            assert r1["ok"] and r2["ok"]
             cmp_b = _json_res(
                 ctrl.call_tool(
                     "branch_manage",
@@ -647,6 +650,9 @@ def test_g6_branch_compare_query_plot_g3_refusal_and_chain_verify() -> None:
             assert pair["pearson_r"] is not None and pair["spearman_rho"] is not None
             assert 0.0 <= pair["sign_concordance"] <= 1.0
             assert 0.0 <= pair["top_k_jaccard"] <= 1.0
+            # Reordering the two terms preserves the adjusted arm estimand.
+            assert np.isclose(pair["pearson_r"], 1.0)
+            assert pair["sign_concordance"] == 1.0
 
             cmp_tid = cmp_b["table_id"]
             assert _classify_table_role(cmp_tid, False) == ("sensitivity", 28)

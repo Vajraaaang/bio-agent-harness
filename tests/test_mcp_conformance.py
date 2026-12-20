@@ -49,7 +49,9 @@ def test_mcp_tools_list_count_size_and_typed_ports() -> None:
             assert "bulk_de" in by_id
             assert len(by_id["bulk_de"]["input_ports"]) >= 2
             assert "de_table" in by_id["bulk_de"]["output_ports"]
-            assert by_id["bulk_de"]["calibration_status"] == "calibrated_L2"
+            for kernel in ("bulk_de", "scrna_pseudobulk_dreamlet"):
+                assert by_id[kernel]["calibration_status"] == "uncalibrated_L1"
+            assert all(k["calibration_status"] != "calibrated_L2" for k in cat["kernels"])
 
             ws_stat = json.loads(ctrl.call_tool("workspace_status", {})[0].text)  # type: ignore[union-attr]
             assert ws_stat["ok"] is True

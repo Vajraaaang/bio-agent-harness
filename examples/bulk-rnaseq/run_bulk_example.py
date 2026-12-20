@@ -15,6 +15,7 @@ import pandas as pd
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+import devharness
 from devharness.custody.canonical import canonical_json_bytes
 from devharness.custody.policy import init_workspace_policy
 from devharness.custody.trust import (
@@ -31,6 +32,71 @@ def _text_json(res: mcp_types.CallToolResult) -> dict[str, Any]:
         if isinstance(block, mcp_types.TextContent):
             return dict(json.loads(block.text))
     raise AssertionError("Expected TextContent in MCP tool response")
+
+
+async def _exploratory_seal(session: ClientSession, params: dict[str, Any]) -> str:
+    """Demonstrate the separate exploratory route after the approved run is sealed."""
+    aim = {"session_id": "bulk-ex", "aim_id": "explore"}
+    proposed = _text_json(
+        await session.call_tool(
+            "aim_propose",
+            {
+                **aim,
+                "question": "Explore stimulation effect adjusted for batch",
+                "estimand": "log2FC",
+                "kind": "bulk_de",
+                "claim_type": "differential_expression",
+            },
+        )
+    )
+    assert proposed["epistemic_state"] == "E0"
+    for state in ("E1", "E2"):
+        transition = _text_json(
+            await session.call_tool("aim_transition", {**aim, "target_state": state})
+        )
+        assert transition["epistemic_state"] == state
+    run = _text_json(
+        await session.call_tool(
+            "kernel_run",
+            {
+                **aim,
+                "purpose": "exploratory",
+                "kernel_id": "bulk_de",
+                "parameters": params,
+                "operator_acknowledged_l1": True,
+                "wait_sec": 30.0,
+            },
+        )
+    )
+    assert run["ok"] and run["evidence_tier"] == "L1"
+    subject = {**aim, "run_id": run["run_id"]}
+    e3 = _text_json(await session.call_tool("aim_transition", {**subject, "target_state": "E3"}))
+    assert e3["epistemic_state"] == "E3"
+    review = _text_json(
+        await session.call_tool(
+            "critic_review",
+            {
+                **subject,
+                "table_id": run["payload"]["table_id"],
+                "claim_type": "differential_expression",
+                "requested_tier": "L1",
+            },
+        )
+    )
+    assert review["verdict"] == "PASS" and review["claim_tier"] == "L1"
+    sealed = _text_json(
+        await session.call_tool(
+            "aim_transition",
+            {
+                **subject,
+                "target_state": "E6",
+                "review_id": review["review_id"],
+                "requested_tier": "L1",
+            },
+        )
+    )
+    assert sealed["epistemic_state"] == "E6" and sealed["clinical_release_allowed"] is False
+    return str(sealed["claim_tier"])
 
 
 async def _run_stdio_walkthrough() -> dict[str, Any]:
@@ -59,6 +125,7 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
 
         meta_df = pd.DataFrame(
             {
+                "sample_id": count_df.columns[1:],
                 "donor_id": [f"DONOR_{i:02d}" for i in range(n_donors)],
                 "arm": ["ctrl"] * 4 + ["stim"] * 4,
                 "batch": ["B1", "B2"] * 4,
@@ -67,6 +134,8 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
         meta_df.to_csv(ws / "data" / "metadata.csv", index=False)
 
         params = StdioServerParameters(
+            # MCP strips PYTHONPATH by default. Run the same source as this client.
+            env={"PYTHONPATH": str(Path(devharness.__file__).resolve().parents[1])},
             command=sys.executable,
             args=["-m", "devharness.interfaces.cli", "mcp", "--workspace", str(ws)],
         )
@@ -137,11 +206,23 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                             "aim_id": "aim_bulk",
                             "kernel_id": "bulk_de",
                             "purpose": "confirmatory",
+                            "operator_acknowledged_l1": True,
                             "design_regime": "two_arm_independent_counts",
                             "parameters": de_params,
                         },
                     )
                 )
+                assert frozen["calibration_status"] == "operator_acknowledged_L1"
+                unsigned = await session.call_tool(
+                    "aim_transition",
+                    {
+                        "session_id": "bulk-ex",
+                        "aim_id": "aim_bulk",
+                        "target_state": "E5",
+                        "plan_id": frozen["plan_id"],
+                    },
+                )
+                assert unsigned.isError and "approval" in str(unsigned.content).lower()
                 app_a = sign_approval(
                     build_approval_payload(
                         plan_sha256=frozen["plan_sha256"],
@@ -188,6 +269,7 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                             "plan_id": frozen["plan_id"],
                             "kernel_id": "bulk_de",
                             "purpose": "confirmatory",
+                            "operator_acknowledged_l1": True,
                             "design_regime": "two_arm_independent_counts",
                             "parameters": de_params,
                             "wait_sec": 30.0,
@@ -195,6 +277,8 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                     )
                 )
                 assert run_out["ok"] is True
+                assert run_out["calibration_status"] == "operator_acknowledged_L1"
+                assert run_out["evidence_tier"] == "L1"
                 e3 = _text_json(
                     await session.call_tool(
                         "aim_transition",
@@ -224,7 +308,7 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                         "table_id": table_id,
                     },
                 )
-                rev = _text_json(
+                denied = _text_json(
                     await session.call_tool(
                         "critic_review",
                         {
@@ -237,6 +321,20 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                         },
                     )
                 )
+                assert denied["verdict"] == "VETO" and denied["claim_tier"] == "none"
+                rev = _text_json(
+                    await session.call_tool(
+                        "critic_review",
+                        {
+                            "session_id": "bulk-ex",
+                            "aim_id": "aim_bulk",
+                            "run_id": run_out["run_id"],
+                            "table_id": table_id,
+                            "claim_type": "differential_expression",
+                            "requested_tier": "L1",
+                        },
+                    )
+                )
                 sealed = _text_json(
                     await session.call_tool(
                         "aim_transition",
@@ -246,14 +344,23 @@ async def _run_stdio_walkthrough() -> dict[str, Any]:
                             "target_state": "E6",
                             "run_id": run_out["run_id"],
                             "review_id": rev["review_id"],
-                            "requested_tier": "L2",
+                            "requested_tier": "L1",
                         },
                     )
                 )
+                assert sealed["epistemic_state"] == "E6" and sealed["claim_tier"] == "L1"
+                assert rev["verdict"] == "PASS" and rev["claim_tier"] == "L1"
+                assert not plot_res.isError
+                exploratory = await _exploratory_seal(session, de_params)
+                assert "v2_prospective_authority_retired" in denied["holds"]
                 return {
+                    "calibration_status": run_out["calibration_status"],
+                    "e5_refused_without_sig": unsigned.isError,
+                    "exploratory_seal": exploratory,
+                    "retired_tier_holds": denied["holds"],
                     "tools_count": len(listed.tools),
                     "tools_list_bytes": len(tools_bytes),
-                    "epistemic_path": ["E0", "E5", "E3", sealed["epistemic_state"]],
+                    "epistemic_path": ["E0", "E1", "E5", "E3", sealed["epistemic_state"]],
                     "table_rows_preview": page["rows"],
                     "plot_content_types": [b.type for b in plot_res.content],
                     "critic_verdict": rev["verdict"],

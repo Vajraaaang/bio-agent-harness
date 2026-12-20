@@ -170,6 +170,19 @@ def test_mcp_native_examples_run_end_to_end() -> None:
         spec.loader.exec_module(mod)
         summary = mod.run_walkthrough()
         assert summary["clinical_release_allowed"] is False
+        assert summary["calibration_status"] == "operator_acknowledged_L1"
+        if "bulk-rnaseq" in rel_script:
+            assert summary["epistemic_path"] == ["E0", "E1", "E5", "E3", "E6"]
+            assert summary["exploratory_seal"] == "L1"
+            assert summary["e5_refused_without_sig"] is True
+            assert "v2_prospective_authority_retired" in summary["retired_tier_holds"]
+            assert summary["critic_verdict"] == "PASS"
+            assert summary["sealed_state"] == "E6" and summary["claim_tier"] == "L1"
+            assert len(summary["table_rows_preview"]) == 5
+            assert "image" in summary["plot_content_types"]
+        else:
+            assert summary["selected_layer"] == "counts" and summary["donor_count"] == 6
+            assert len(summary["top_genes"]) == 5
 
 
 def test_cli_verify_readonly_missing_and_tampered_exit_nonzero(

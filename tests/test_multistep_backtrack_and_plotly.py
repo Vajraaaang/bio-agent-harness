@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import tempfile
@@ -22,13 +23,13 @@ from devharness.bio.viz.plotly_builder import (
     synthesize_plotly_from_table,
     validate_plotly_figure,
 )
-from devharness.custody.canonical import parse_strict_json, sha256_file
+from devharness.custody.canonical import parse_strict_json, sha256_file, sha256_json
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import init_workspace_policy
 from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text
 from devharness.interfaces.mcp_literature import search_public_literature
 from devharness.interfaces.mcp_server import DevHarnessMcpController
-from devharness.runtime.executor import ExecutionRequest
+from devharness.runtime.executor import ExecutionRequest, _canonical_plan_body
 
 
 def _call_json(ctrl: DevHarnessMcpController, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -522,19 +523,29 @@ def test_tier2_derived_staging_manifest_plotly_harvest_and_security() -> None:
                     inline_code="print('ok')",
                     language="python",
                 )
-                rec = ctrl.executor._record_run(
-                    request=req,
-                    run_id=run_id,
-                    plan_id="plan-t2test0001",
-                    plan_sha256=sha256_file(out_file),
-                    calibration_status="uncalibrated_L1",
-                    status="completed",
-                    backend="oci:docker",
-                    evidence_tier="L1",
-                    payload={"harvested_outputs": harvested},
-                    error=None,
-                )
-                assert rec.status == "completed"
+                plan_id = "plan-t2test0001"
+                plan = _canonical_plan_body(req, plan_id=plan_id)
+                assert req.inline_code is not None
+                plan["code_sha256"] = hashlib.sha256(req.inline_code.encode()).hexdigest()
+
+                def record(digest: str) -> str:
+                    return ctrl.executor._record_run(
+                        request=req,
+                        run_id=run_id,
+                        plan_id=plan_id,
+                        plan_sha256=digest,
+                        auto_plan_body=plan,
+                        calibration_status="uncalibrated_L1",
+                        status="completed",
+                        backend="oci:docker",
+                        evidence_tier="L1",
+                        payload={"harvested_outputs": harvested},
+                        error=None,
+                    ).status
+
+                with pytest.raises(PermissionError, match="Invalid automatic plan"):
+                    record(sha256_file(out_file))
+                assert record(sha256_json(plan)) == "completed"
                 pr = _call_json(
                     ctrl,
                     "plot_render",
@@ -1012,6 +1023,7 @@ def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq()
         df_cnt.to_parquet(ws / "counts.pq", index=False)
         pd.DataFrame(
             {
+                "sample_id": df_cnt.columns[1:],
                 "donor_id": [f"D{i}" for i in range(n_samples)],
                 "arm": ["ctrl"] * 3 + ["stim"] * 3,
                 "batch": ["B1", "B2"] * 3,
@@ -1100,6 +1112,7 @@ def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq()
                     "aim_id": "aim_main",
                     "kernel_id": "bulk_de",
                     "purpose": "confirmatory",
+                    "operator_acknowledged_l1": True,
                     "design_regime": "two_arm_independent_counts",
                     "parameters": {
                         "expression": "in_pq",
@@ -1111,6 +1124,7 @@ def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq()
                 },
             )
             assert p_main["ok"]
+            assert p_main["calibration_status"] == "operator_acknowledged_L1"
             rev = int(p_main["session_revision"])
             app_a = sign_approval(
                 build_approval_payload(
@@ -1152,6 +1166,7 @@ def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq()
                     "plan_id": p_main["plan_id"],
                     "kernel_id": "bulk_de",
                     "purpose": "confirmatory",
+                    "operator_acknowledged_l1": True,
                     "parameters": {
                         "expression": "in_pq",
                         "metadata": "in_meta",
@@ -1162,10 +1177,12 @@ def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq()
                 },
             )
             assert r_post["ok"], r_post
+            assert r_post["calibration_status"] == "operator_acknowledged_L1"
+            assert r_post["evidence_tier"] == "L1"
             post_tid = str(r_post["payload"]["table_id"])
 
-            # Review r_post at L2 -> verify run -> critic_review & artifact -> critic_review edges
-            rev_post = _call_json(
+            # Review r_post at L1 -> verify run -> critic_review & artifact -> critic_review edges
+            denied = _call_json(
                 ctrl,
                 "critic_review",
                 {
@@ -1174,6 +1191,18 @@ def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq()
                     "run_id": r_post["run_id"],
                     "claim_type": "differential_expression",
                     "requested_tier": "L2",
+                },
+            )
+            assert denied["verdict"] == "VETO" and denied["claim_tier"] == "none"
+            rev_post = _call_json(
+                ctrl,
+                "critic_review",
+                {
+                    "session_id": sid,
+                    "aim_id": "aim_main",
+                    "run_id": r_post["run_id"],
+                    "claim_type": "differential_expression",
+                    "requested_tier": "L1",
                 },
             )
             assert rev_post["ok"] and rev_post["verdict"] == "PASS"
@@ -1203,10 +1232,10 @@ def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq()
                     "target_state": "E6",
                     "run_id": r_post["run_id"],
                     "review_id": rev_post["review_id"],
-                    "requested_tier": "L2",
+                    "requested_tier": "L1",
                 },
             )
-            assert seal["ok"]
+            assert seal["ok"] and seal["claim_tier"] == "L1"
 
             # Backtrack at r_cp retiring main -> s_g3:b_clean
             bt = _call_json(
@@ -1353,6 +1382,9 @@ def test_g3_retired_branch_blocks_critic_seal_plot_l3_and_tier1_inputs_plus_pq()
                     "external_table_id": post_tid,
                 },
             )
+            assert "L3_external_cohort_from_retired_branch" in l3_veto["holds"]
             assert l3_veto["ok"] and l3_veto["verdict"] == "VETO"
+            for refusal in (denied, l3_veto):
+                assert "v2_prospective_authority_retired" in refusal["holds"]
         finally:
             ctrl.close()

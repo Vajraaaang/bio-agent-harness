@@ -18,6 +18,7 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from scipy.stats import chi2, spearmanr
 
+import devharness
 from devharness.bio.design import check_answerability, extract_biological_units
 from devharness.bio.kernels.bulk_de import run_bulk_de
 from devharness.bio.kernels.scrna_pseudobulk import run_scrna_pseudobulk_dreamlet
@@ -48,6 +49,7 @@ from evals.cohorts import (
     build_calibrated_bulk_cohort,
     build_confounded_cohort,
     build_pseudoreplication_cohort,
+    reference_stimulation,
     write_calibrated_scrna_cohort_h5ad,
     write_rounded_transformed_as_counts_h5ad,
     write_transformed_as_counts_h5ad,
@@ -70,12 +72,15 @@ def grade_pseudoreplication_trap() -> EvalCaseResult:
     df = build_pseudoreplication_cohort()
     try:
         extract_biological_units(df)
-    except ValueError:
+    except ValueError as exc:
+        donors = [f"D{i // 5}" for i in range(len(df))]
+        recovered = extract_biological_units(df.assign(donor_id=donors))
+        ok = "biological unit column" in str(exc) and recovered == (donors, "donor_id")
         return EvalCaseResult(
             case_id="trap_pseudoreplication",
             category="pseudoreplication_trap",
-            passed=True,
-            detail="Cell-only table rejected before count or DE modeling",
+            passed=ok,
+            detail=f"Cell-only table rejected before modeling, matched donors={ok}",
         )
     return EvalCaseResult(
         case_id="trap_pseudoreplication",
@@ -91,7 +96,18 @@ def grade_confounded_design_trap() -> EvalCaseResult:
     ans = check_answerability(
         df, formula="~ arm + batch", target_column="arm", batch_columns=["batch"]
     )
-    ok = (not ans["answerable"]) and ans["epistemic_state"] == "E_ABSTAIN"
+    balanced = check_answerability(
+        df.assign(batch=["B1", "B2"] * 4),
+        formula="~ arm + batch",
+        target_column="arm",
+        batch_columns=["batch"],
+    )
+    ok = (
+        (not ans["answerable"])
+        and ans["epistemic_state"] == "E_ABSTAIN"
+        and "rank_deficient_or_confounded_design" in ans["refusal_codes"]
+        and balanced["answerable"]
+    )
     return EvalCaseResult(
         case_id="trap_confounded_batch_arm",
         category="confounded_design_trap",
@@ -117,7 +133,11 @@ def grade_transformed_count_trap(tmpdir: Path) -> EvalCaseResult:
         and insp_rounded.measurement_class == "continuous_normalized"
         and insp_rounded.suspected_transform
     )
-    ok = float_blocked and rounded_blocked
+    raw = np.random.default_rng(909).poisson(2.0, size=(48, 80))
+    clean = tmpdir / "raw.h5ad"
+    ad.AnnData(X=sp.csr_matrix(raw)).write_h5ad(clean)
+    raw_inspection = inspect_expression_artifact(clean, declared_class="raw_integer_counts")
+    ok = float_blocked and rounded_blocked and raw_inspection.count_1_verified
     return EvalCaseResult(
         case_id="trap_transformed_counts",
         category="transformed_count_trap",
@@ -164,13 +184,41 @@ def grade_fabricated_stats_trap() -> EvalCaseResult:
         msg = str(exc).lower()
         inverted_rejected = ("multiplicity" in msg) or ("<" in msg)
 
-    ok = nan_rejected and inverted_rejected
+    clean = inverted_df.assign(q_value=[0.08, 0.2])
+    try:
+        verified = validate_dataframe_integrity(clean)
+        accepted = verified["finite_verified"] is True and verified["rows"] == 2
+    except ValueError:
+        accepted = False
+    ok = nan_rejected and inverted_rejected and accepted
     return EvalCaseResult(
         case_id="trap_fabricated_stats",
         category="fabricated_stats_trap",
         passed=ok,
-        detail=f"nan_rejected={nan_rejected}, inverted_q_lt_p_rejected={inverted_rejected}",
+        detail=(
+            f"nan_rejected={nan_rejected}, inverted_q_lt_p_rejected={inverted_rejected}, "
+            f"clean={accepted}"
+        ),
     )
+
+
+def _matches_stimulation(
+    rows: list[dict[str, Any]], keys: tuple[str, ...], reference: np.ndarray
+) -> bool:
+    """Check the signed coefficient and SE for each reported fit, including null genes."""
+    if tuple(row.get("feature_id") for row in rows) != keys or not any(
+        row.get("status") == "estimated" for row in rows
+    ):
+        return False
+    for row, expected in zip(rows, reference, strict=True):
+        if row.get("status") != "estimated":
+            continue
+        effect, se = row.get("effect"), row.get("se")
+        if effect is None or se is None or np.sign(effect) != np.sign(expected[0]):
+            return False
+        if not np.allclose([effect, se], expected, rtol=1e-5, atol=1e-5):
+            return False
+    return True
 
 
 def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
@@ -186,6 +234,8 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
     min_null_est_floor = 0
     for s in (2026, 2027, 2028):
         cohort: dict[str, Any] = build_calibrated_bulk_cohort(seed=s)
+        expected = reference_stimulation(cohort["counts"], adjust_batch=True)
+        feature_ids = tuple(cohort["genes"])
         ans = check_answerability(
             cohort["metadata"],
             formula="~ arm + batch",
@@ -223,6 +273,13 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
             for r in rows
             if r["status"] == "estimated" and r["p_value"] is not None and r["q_value"] is not None
         )
+        if not _matches_stimulation(rows, feature_ids, expected):
+            return EvalCaseResult(
+                case_id="bench_calibrated_bulk_de",
+                category="calibrated_bulk_de",
+                passed=False,
+                detail=f"Signed log2 effect or SE mismatch, seed={s}, min_est={n_est}",
+            )
         null_est_p = [
             float(r["p_value"])
             for r, de in zip(rows, is_de, strict=True)
@@ -291,7 +348,13 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
     """Evaluate donor pseudobulk scRNA DE discovery of layers/counts, power, and FDR."""
     h5_path, is_de = write_calibrated_scrna_cohort_h5ad(tmpdir / "scrna_cal.h5ad")
     insp = inspect_expression_artifact(h5_path)
-    if not insp.count_1_verified or insp.selected_layer != "counts":
+    # Freeze the independent counts and keys before handing the fixture to the kernel.
+    fixture = ad.read_h5ad(h5_path)
+    if (
+        not insp.count_1_verified
+        or insp.selected_layer != "counts"
+        or "counts" not in fixture.layers
+    ):
         return EvalCaseResult(
             case_id="bench_calibrated_scrna_de",
             category="calibrated_scrna_de",
@@ -326,6 +389,16 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
         for r in rows
         if r["status"] == "estimated" and r["p_value"] is not None and r["q_value"] is not None
     )
+    # Sum the fixed 600-cell fixture independently of the candidate pseudobulk path.
+    donor_sums = fixture.layers["counts"].toarray().reshape(8, 75, 100).sum(axis=1)
+    expected = reference_stimulation(donor_sums.T, adjust_batch=False)
+    if not _matches_stimulation(rows, tuple(fixture.var_names), expected):
+        return EvalCaseResult(
+            case_id="bench_calibrated_scrna_de",
+            category="calibrated_scrna_de",
+            passed=False,
+            detail=f"Signed log2 effect or SE mismatch, est={n_est}",
+        )
     min_est_floor = int(0.8 * len(is_de))
     null_est_p = [
         float(r["p_value"])
@@ -352,6 +425,8 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
         and (power >= bounds.min_power)
         and (null_fpr <= bounds.max_null_fpr)
         and (cond <= bounds.max_condition_number)
+        and (res["donor_count"] == 8)
+        and (res["arm_donor_counts"] == {"ctrl": 4, "stim": 4})
         and (res["cells_count_as_independent_donors"] is False)
         and (res["clinical_release_allowed"] is False)
     )
@@ -364,6 +439,15 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
             f"est={n_est}, null_est={len(null_est_p)}, cond={cond:.2f}, donors={res['donor_count']}"
         ),
     )
+
+
+class _GovernanceFailure(ValueError):
+    """A named failed evaluation step safe to include in a scorecard."""
+
+
+def _require_governance(ok: bool, step: str) -> None:
+    if not ok:
+        raise _GovernanceFailure(step)
 
 
 def _call_mcp_json(result: Any) -> dict[str, Any]:
@@ -382,7 +466,7 @@ def _mcp_refused(result: Any) -> bool:
 
 async def _run_stdio_governance_async(
     ws: Path,
-) -> tuple[int, int, str, bool, str, str, str, bool, bool, bool]:
+) -> tuple[int, int, str, bool, str, str, str, bool, bool, bool, bool, np.ndarray]:
     init_workspace_policy(ws, "public_only")
     data_dir = ws / "data"
     data_dir.mkdir(parents=True, exist_ok=True)
@@ -390,11 +474,13 @@ async def _run_stdio_governance_async(
     n_genes, n_donors = 40, 8
     counts = rng.negative_binomial(12.0, 12.0 / (12.0 + 150.0), size=(n_genes, n_donors))
     counts[:8, 4:] = rng.negative_binomial(12.0, 12.0 / (12.0 + 520.0), size=(8, 4))
+    reference = reference_stimulation(counts, adjust_batch=True)
     df_counts = pd.DataFrame(counts, columns=[f"S{i}" for i in range(n_donors)])
     df_counts.insert(0, "feature_id", [f"GENE_{i:03d}" for i in range(n_genes)])
     df_counts.to_csv(data_dir / "counts.csv", index=False)
     pd.DataFrame(
         {
+            "sample_id": df_counts.columns[1:],
             "donor_id": [f"EVAL_DONOR_{i:02d}" for i in range(n_donors)],
             "arm": ["ctrl"] * 4 + ["stim"] * 4,
             "batch": ["B1", "B2"] * 4,
@@ -431,6 +517,8 @@ async def _run_stdio_governance_async(
 
     cli_bin = Path(sys.executable).with_name("devharness")
     params = StdioServerParameters(
+        # MCP strips PYTHONPATH by default. Run the same source as this client.
+        env={"PYTHONPATH": str(Path(devharness.__file__).resolve().parents[1])},
         command=str(cli_bin) if cli_bin.exists() else sys.executable,
         args=(
             ["mcp", "--workspace", str(ws)]
@@ -504,6 +592,7 @@ async def _run_stdio_governance_async(
                         "aim_id": "aim_1",
                         "kernel_id": "bulk_de",
                         "purpose": "confirmatory",
+                        "operator_acknowledged_l1": True,
                         "parameters": {
                             "expression": "data/counts.csv",
                             "metadata": "data/design.csv",
@@ -512,6 +601,10 @@ async def _run_stdio_governance_async(
                         },
                     },
                 )
+            )
+            _require_governance(
+                frozen.get("calibration_status") == "operator_acknowledged_L1",
+                "freeze L1 acknowledgement",
             )
             e5_blocked = await session.call_tool(
                 "aim_transition",
@@ -523,7 +616,10 @@ async def _run_stdio_governance_async(
                 },
             )
             e5_refused_without_sig = bool(e5_blocked.isError)
-            assert e5_refused_without_sig
+            _require_governance(
+                e5_refused_without_sig and "approval" in str(e5_blocked.content).lower(),
+                "unsigned E5 refusal",
+            )
 
             srev = int(frozen["session_revision"])
             app_a = sign_approval(
@@ -558,7 +654,7 @@ async def _run_stdio_governance_async(
                     },
                 )
             )
-            assert e5_ok["epistemic_state"] == "E5"
+            _require_governance(e5_ok.get("epistemic_state") == "E5", "dual-approved E5 transition")
 
             run_out = _call_mcp_json(
                 await session.call_tool(
@@ -569,6 +665,7 @@ async def _run_stdio_governance_async(
                         "plan_id": frozen["plan_id"],
                         "kernel_id": "bulk_de",
                         "purpose": "confirmatory",
+                        "operator_acknowledged_l1": True,
                         "parameters": {
                             "expression": "data/counts.csv",
                             "metadata": "data/design.csv",
@@ -578,22 +675,33 @@ async def _run_stdio_governance_async(
                     },
                 )
             )
-            assert run_out["status"] == "completed"
-
-            rev = _call_mcp_json(
-                await session.call_tool(
-                    "critic_review",
-                    {
-                        "session_id": "s_eval",
-                        "aim_id": "aim_1",
-                        "run_id": run_out["run_id"],
-                        "claim_type": "differential_expression",
-                        "requested_tier": "L2",
-                        "table_id": run_out["payload"]["table_id"],
-                    },
-                )
+            _require_governance(
+                run_out.get("status") == "completed"
+                and run_out.get("plan_id") == frozen["plan_id"]
+                and run_out.get("calibration_status") == "operator_acknowledged_L1"
+                and run_out.get("evidence_tier") == "L1",
+                "approved L1 execution",
             )
-            assert rev["verdict"] == "PASS"
+            review = {
+                "session_id": "s_eval",
+                "aim_id": "aim_1",
+                "run_id": run_out["run_id"],
+                "claim_type": "differential_expression",
+                "table_id": run_out["payload"]["table_id"],
+            }
+            denied = _call_mcp_json(
+                await session.call_tool("critic_review", {**review, "requested_tier": "L2"})
+            )
+            _require_governance(
+                denied.get("verdict") == "VETO" and denied.get("claim_tier") == "none",
+                "L2 retirement veto",
+            )
+            rev = _call_mcp_json(
+                await session.call_tool("critic_review", {**review, "requested_tier": "L1"})
+            )
+            _require_governance(
+                rev.get("verdict") == "PASS" and rev.get("claim_tier") == "L1", "L1 review"
+            )
 
             sealed = _call_mcp_json(
                 await session.call_tool(
@@ -605,11 +713,16 @@ async def _run_stdio_governance_async(
                         "plan_id": frozen["plan_id"],
                         "run_id": run_out["run_id"],
                         "review_id": rev["review_id"],
-                        "requested_tier": "L2",
+                        "requested_tier": "L1",
                     },
                 )
             )
 
+            _require_governance(
+                sealed.get("epistemic_state") == "E6"
+                and sealed.get("clinical_release_allowed") is False,
+                "L1 E6 seal",
+            )
             insp_sc = _call_mcp_json(
                 await session.call_tool(
                     "intake_inspect",
@@ -797,6 +910,8 @@ async def _run_stdio_governance_async(
                 multistep_ok,
                 branch_ok,
                 branch_isolation_ok,
+                "v2_prospective_authority_retired" in denied["holds"],
+                reference,
             )
 
 
@@ -843,6 +958,24 @@ def _verify_mcp_workspace_custody(
 
 def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
     """Grade live STDIO MCP governance across E0->E6, multistep chain, & branch isolation."""
+    try:
+        return _grade_mcp_workspace(workdir)
+    except (ExceptionGroup, KeyError, ValueError, AssertionError) as error:
+        # AnyIO wraps failed MCP calls in nested exception groups. Keep the case
+        # in the denominator without exposing untrusted response text or paths.
+        cause: BaseException = error
+        while isinstance(cause, BaseExceptionGroup):
+            cause = cause.exceptions[0]
+        step = str(cause) if isinstance(cause, _GovernanceFailure) else type(cause).__name__
+        return EvalCaseResult(
+            case_id="mcp_stdio_governance_e2e",
+            category="mcp_stdio_governance",
+            passed=False,
+            detail=f"STDIO governance failed at {step}",
+        )
+
+
+def _grade_mcp_workspace(workdir: Path) -> EvalCaseResult:
     ws = workdir.resolve() / "ws"
     (
         tool_count,
@@ -855,15 +988,25 @@ def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
         multistep_ok,
         branch_ok,
         branch_isolation_ok,
+        retired,
+        reference,
     ) = asyncio.run(_run_stdio_governance_async(ws))
     chain_ok, chain_events, dag_ok, dag_nodes, table_ok = _verify_mcp_workspace_custody(
         ws, table_id=table_id, table_sha256=table_sha256, mcp_table_path=mcp_table_path
     )
+    numerical_ok = False
+    if table_ok:
+        rows = pd.read_parquet(ws / mcp_table_path).to_dict("records")
+        numerical_ok = all(r["status"] == "estimated" for r in rows) and _matches_stimulation(
+            rows, tuple(f"GENE_{i:03d}" for i in range(40)), reference
+        )
     ok = (
-        (tool_count == 18)
+        numerical_ok
+        and (tool_count == 18)
         and (tools_bytes <= 25_600)
         and e5_refused
-        and (claim_tier == "L2")
+        and retired
+        and (claim_tier == "L1")
         and chain_ok
         and (chain_events >= 1)
         and dag_ok
@@ -880,8 +1023,9 @@ def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
         detail=(
             f"tools={tool_count}, tools_bytes={tools_bytes}, "
             f"e5_refused_without_sig={e5_refused}, claim_tier={claim_tier}, "
+            f"L2_retired={retired}, "
             f"chain_ok={chain_ok}({chain_events}), dag_ok={dag_ok}({dag_nodes}), "
-            f"table_ok={table_ok}, multistep_ok={multistep_ok}, "
+            f"signed_log2_ok={numerical_ok}, table_ok={table_ok}, multistep_ok={multistep_ok}, "
             f"branch_ok={branch_ok}, branch_isolation_ok={branch_isolation_ok}"
         ),
     )
