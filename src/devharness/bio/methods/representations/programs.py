@@ -48,17 +48,21 @@ def _correlation(x: Vector, y: Vector) -> float | None:
 def _summarize(trace: Trace, rows: tuple[Point, ...]) -> DonorSummary:
     p = trace.study.program
     axis = trace.application.design.features
-    x = tuple(r.normalized[axis.index(p.regulator)] for r in rows)
-    y = tuple(fmean(r.normalized[axis.index(k)] for k in p.targets) for r in rows)
-    association = _correlation(x, y)
+    missing = []
+    if p.regulator in p.targets:
+        association = None
+        missing.append("regulator_target_overlap")
+    else:
+        x = tuple(r.normalized[axis.index(p.regulator)] for r in rows)
+        y = tuple(fmean(r.normalized[axis.index(k)] for k in p.targets) for r in rows)
+        association = _correlation(x, y)
+        if association is None:
+            missing.append("constant_profile")
     score = fmean(r.normalized[axis.index(k)] for r in rows for k in p.members)
     states = trace.study.states
     sender = [r.normalized[axis.index(p.ligand)] for r in rows if r.predicted == states[0]]
     receiver = [r.normalized[axis.index(p.receptor)] for r in rows if r.predicted == states[-1]]
     interaction = fmean(sender) * fmean(receiver) if sender and receiver else None
-    missing = []
-    if association is None:
-        missing.append("constant_profile")
     if interaction is None:
         missing.append("unresolved_sender_or_recipient")
     return DonorSummary(

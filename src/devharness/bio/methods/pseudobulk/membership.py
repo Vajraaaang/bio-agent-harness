@@ -29,9 +29,38 @@ class Recovery(Frozen):
     selected: int
 
 
+class EmptyGroups(Frozen):
+    """Administrative reasons for missing aggregates, never biological absence."""
+
+    group: str
+    not_collected: int
+    zero_recovery: int
+    no_selected_members: int
+
+    @property
+    def total(self) -> int:
+        return self.not_collected + self.zero_recovery + self.no_selected_members
+
+
+class RecoverySummary(Frozen):
+    scope: Literal["inventory_only"] = "inventory_only"
+    roster: str
+    groups: tuple[EmptyGroups, EmptyGroups]
+
+
 class Roster(Frozen):
     version: Literal["expression.recovery/1"] = "expression.recovery/1"
     groups: tuple[Recovery, ...]
+
+    def empty_groups(self, arm: str) -> EmptyGroups:
+        """Partition the validated zero-selection groups by the first empty stage."""
+        empty = [g for g in self.groups if g.arm == arm and g.selected == 0]
+        return EmptyGroups(
+            group=arm,
+            not_collected=sum(g.collected == 0 for g in empty),
+            zero_recovery=sum(g.collected > 0 and g.after_qc == 0 for g in empty),
+            no_selected_members=sum(g.after_qc > 0 for g in empty),
+        )
 
 
 @dataclass(frozen=True, slots=True)

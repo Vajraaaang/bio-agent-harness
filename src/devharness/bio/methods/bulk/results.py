@@ -8,7 +8,7 @@ from devharness.bio.estimands.design.binding import DesignInputs
 from devharness.bio.estimands.design.realization import Candidate
 from devharness.bio.estimands.evidence import Builder, Evidence
 from devharness.bio.estimands.family import Adjusted, Probability, adjust
-from devharness.bio.methods.pseudobulk.membership import Projection
+from devharness.bio.methods.pseudobulk.membership import Projection, RecoverySummary
 from devharness.bio.methods.registry import Method
 from devharness.custody.v3.codec import Codec, Record, canonical, digest_key, require
 
@@ -30,20 +30,23 @@ class Report:
 
 
 def _denominators(
-    wire: Builder, data: DesignInputs, counts: Projection, arms: tuple[str, str], index: int
+    wire: Builder,
+    data: DesignInputs,
+    counts: Projection,
+    arms: tuple[str, str],
+    recovery: RecoverySummary | None,
+    index: int,
 ) -> str:
-    roster = counts.roster
     groups = []
-    for arm, n in zip(arms, data.denominators, strict=True):
+    for j, (arm, n) in enumerate(zip(arms, data.denominators, strict=True)):
         keys = [i for i, a in enumerate(data.arms) if a == arm]
-        absent = sum(g.arm == arm and g.selected == 0 for g in roster.groups) if roster else 0
         require(len(keys) == n, "DESIGN_MISMATCH")
         groups.append(
             dict(
                 group=arm,
                 independent_units=n,
                 observations=n,
-                absent_population=absent,
+                absent_population=recovery.groups[j].total if recovery else 0,
                 missing_measurement=0,
                 observed_zero=sum(counts.values[i][index] == 0 for i in keys),
             )
@@ -59,8 +62,11 @@ def _diagnostic(
     key: str,
     method: Method,
     data: DesignInputs,
+    recovery: RecoverySummary | None,
 ) -> str:
-    details = dict(fit.diagnostics)
+    details: dict[str, object] = dict(fit.diagnostics)
+    if recovery is not None:
+        details["recovery"] = recovery.model_dump(mode="json")
     item = wire.artifact(
         "expression-diagnostics",
         canonical(
@@ -146,11 +152,18 @@ def report(
         options=data.parameters,
         test="fisher_sharp_null" if sharp else "wald",
     )
+    roster = counts.roster
+    recovery = None
+    if roster:
+        recovery = RecoverySummary(
+            roster=roster.digest(),
+            groups=(roster.empty_groups(arms[0]), roster.empty_groups(arms[1])),
+        )
     rows = []
     for i, (key, fit, a) in enumerate(zip(hypotheses, fits, adjusted, strict=True)):
         hyp = records[key].payload
         require(hyp["feature"] == data.features[i], "FAMILY_MISMATCH")
-        diagnostics = _diagnostic(wire, attempt, timestamp, fit, key, method, data)
+        diagnostics = _diagnostic(wire, attempt, timestamp, fit, key, method, data, recovery)
         row = wire.add(
             "FeatureResult",
             hypothesis_digest=key,
@@ -161,7 +174,7 @@ def report(
             status=fit.status,
             reason_code=fit.reason,
             biological_unit_count=len(set(data.units)),
-            group_denominators=_denominators(wire, data, counts, arms, i),
+            group_denominators=_denominators(wire, data, counts, arms, recovery, i),
             effect_scale="observed paired difference" if sharp else "natural log rate ratio",
             effect=fit.effect,
             standard_error=fit.se,

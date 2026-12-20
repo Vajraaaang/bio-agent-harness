@@ -56,3 +56,90 @@ def test_a14h_adverse_states_and_recovery(tmp_path: Path, case: str) -> None:
         assert centered.failure == "missing_reference_gap" and centered.programs
         assert all(x.network_association is None for x in centered.programs.donors)
         assert "collapse" in centered.reasons
+
+
+@pytest.mark.parametrize("targets", [("a",), ("a", "b"), ("b", "a")])
+def test_circular_targets_preserve_original_program(
+    tmp_path: Path, targets: tuple[str, ...]
+) -> None:
+    host = study(tmp_path)
+    program = host.pins.program.model_copy(update=dict(targets=targets))
+    result = run(host, program=program).report
+    assert not result.independent
+    for candidate in result.candidates:
+        for panel in candidate.panels:
+            summary = panel.programs
+            assert summary and summary.scope == "descriptive_association_only"
+            assert summary.curated_targets == targets and summary.members == ("a", "b")
+            assert summary.motif_hit_frequency_ratio == 1.25
+            for donor in summary.donors:
+                assert donor.network_association is None
+                assert "regulator_target_overlap" in donor.missing
+                assert "constant_profile" not in donor.missing
+                assert ("unresolved_sender_or_recipient" in donor.missing) == (
+                    donor.candidate_interaction is None
+                )
+
+
+@pytest.mark.parametrize("targets", [("G",), ("R",), ("R", "G")])
+@pytest.mark.parametrize("variant", ["base", "constant", "no_recipient"])
+def test_conditional_donor_arithmetic(targets: tuple[str, ...], variant: str) -> None:
+    """C02-06 supplies normalized points and predicted labels at the summary boundary."""
+    from math import log1p
+    from unittest.mock import Mock
+
+    from devharness.bio.methods.representations.fit import Point
+    from devharness.bio.methods.representations.inputs import Program
+    from devharness.bio.methods.representations.programs import describe
+
+    trace = Mock()
+    trace.application.design.features = trace.application.design.included = ("R", "G", "L", "P")
+    trace.study.states = ("S", "T")
+    trace.study.program = Program(
+        reference="a" * 64,
+        members=("G", "L"),
+        regulator="R",
+        targets=targets,
+        motif_hits=("G", "P"),
+        ligand="L",
+        receptor="P",
+    )
+    points = []
+    for i, (r, g, ligand, p) in enumerate(((0, 1, 1, 1), (1, 0, 3, 1), (3, 7, 1, 3), (7, 3, 3, 7))):
+        state = "S" if r < 3 or variant == "no_recipient" else "T"
+        counts = (r, 1 if variant == "constant" else g, ligand, p)
+        points.append(
+            Point(
+                key=str(i),
+                unit="D",
+                batch="A",
+                collection_reference=None,
+                normalized=tuple(map(log1p, counts)),
+                coordinates=(),
+                predicted=state,
+                inferred_order=None,
+                known_state=state,
+            )
+        )
+    result = describe(trace, tuple(points))
+    trace.stage.assert_called_once_with(
+        "program", "annotate", trace.study.program.model_dump(mode="json")
+    )
+    assert result.curated_targets == targets and result.motif_hit_frequency_ratio == 1
+    (donor,) = result.donors
+    assert donor.observations == 4
+    if variant != "constant":
+        assert donor.program_mean == pytest.approx(1.5 * log(2), abs=1e-10)
+    if "R" in targets:
+        assert donor.network_association is None and "regulator_target_overlap" in donor.missing
+    elif variant == "constant":
+        assert donor.network_association is None and "constant_profile" in donor.missing
+    else:
+        assert donor.network_association == pytest.approx(0.6, abs=1e-10)
+    if variant == "no_recipient":
+        assert (
+            donor.candidate_interaction is None
+            and "unresolved_sender_or_recipient" in donor.missing
+        )
+    else:
+        assert donor.candidate_interaction == pytest.approx(3.75 * log(2) ** 2, abs=1e-10)
