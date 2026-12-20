@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from starlette.testclient import TestClient
 
-from devharness.custody.canonical import sha256_file
+from devharness.custody import dag, fs
+from devharness.custody import ledger as ledger_module
+from devharness.custody.canonical import sha256_file, sha256_json
 from devharness.runtime.executor import RuntimeExecutor
 
 if TYPE_CHECKING:
@@ -228,7 +232,31 @@ def test_alias_swap_after_run_event_aborts_publication(
     assert owner.ledger.verify_chain()[0] and owner.dag.verify_root()[0]
 
 
+def _mock_birth(monkeypatch: pytest.MonkeyPatch, birth: int | None) -> None:
+    # Eager and deferred publication import the same birth-time helper in different layers.
+    for module in (fs, ledger_module, dag):
+        if hasattr(module, "output_birth_ns"):
+            monkeypatch.setattr(module, "output_birth_ns", lambda path, info: birth)
+
+
 def test_swapped_committed_file_cannot_reenter_by_id_or_path(owner: quarantine.Owner) -> None:
+    _assert_swap_refused(owner)
+
+
+@pytest.mark.parametrize(("before", "after"), [(7, 7), (None, 7), (7, None), (None, None)])
+def test_delivery_with_variable_birth_time(
+    owner: quarantine.Owner,
+    monkeypatch: pytest.MonkeyPatch,
+    before: int | None,
+    after: int | None,
+) -> None:
+    _mock_birth(monkeypatch, before)
+    _assert_swap_refused(owner, lambda: _mock_birth(monkeypatch, after))
+
+
+def _assert_swap_refused(
+    owner: quarantine.Owner, after_swap: Callable[[], None] | None = None
+) -> None:
     paths: list[Path] = []
     request = quarantine._request("matrix_audit")
     assert _file_executor(owner, paths, succeed=False).execute_tier1(request).status == "failed"
@@ -242,6 +270,8 @@ def test_swapped_committed_file_cannot_reenter_by_id_or_path(owner: quarantine.O
     with owner.ledger.transaction() as conn:
         owner.ledger.require_current_run(conn, session_id="s", run_id=good.run_id)
     paths[0].replace(paths[1])
+    if after_swap is not None:
+        after_swap()
     with owner.ledger.transaction() as conn:
         with pytest.raises(PermissionError, match="output"):
             owner.ledger.require_current_run(conn, session_id="s", run_id=good.run_id)
@@ -252,3 +282,92 @@ def test_swapped_committed_file_cannot_reenter_by_id_or_path(owner: quarantine.O
         executor.execute_tier1(quarantine._request("matrix_audit", input_artifact_ids=(aid,)))
     assert len(paths) == 2
     assert owner.ledger.verify_chain()[0] and owner.dag.verify_root()[0]
+
+
+@pytest.mark.parametrize(("before", "after"), [(None, 7), (7, None), (7, 7), (None, None)])
+def test_renamed_file_never_acquires_a_new_birth(
+    owner: quarantine.Owner,
+    monkeypatch: pytest.MonkeyPatch,
+    before: int | None,
+    after: int | None,
+) -> None:
+    _mock_birth(monkeypatch, before)
+    paths: list[Path] = []
+    request = quarantine._request("matrix_audit")
+    executor = _file_executor(owner, paths, succeed=False)
+    assert executor.execute_tier1(request).status == "failed"
+    moved = paths[0].rename(owner.workspace / "moved.parquet")
+    _mock_birth(monkeypatch, after)
+    with pytest.raises(PermissionError, match="Unpublished run output"):
+        owner.ledger.require_no_unpublished_input(str(moved))
+
+    def retry() -> dict[str, Any]:
+        digest = owner.ops.register_derived_artifact(
+            artifact_id="renamed",
+            session_id="s",
+            path=moved,
+            fmt="parquet",
+            source_lane="tier1_curated",
+            metadata={},
+        )
+        return {"table_id": "renamed", "table_sha256": digest}
+
+    executor._tier1_handlers["matrix_audit"] = retry
+    result = executor.execute_tier1(request)
+    assert result.status == "failed" and "output" in str(result.error)
+    assert owner.ledger.verify_chain()[0] and owner.dag.verify_root()[0]
+
+
+def test_known_new_birth_can_reuse_an_inode(
+    owner: quarantine.Owner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_birth(monkeypatch, 7)
+    paths: list[Path] = []
+    request = quarantine._request("matrix_audit")
+    assert _file_executor(owner, paths, succeed=False).execute_tier1(request).status == "failed"
+    previous = paths[0].stat()
+    previous_digest = sha256_file(paths[0])
+    # Inode recycling is possible only once the previous file is gone.
+    paths[0].unlink()
+    actual_stat = Path.stat
+
+    def recycled(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        info = actual_stat(path, follow_symlinks=follow_symlinks)
+        if path.parent == paths[0].parent and path.suffix == ".parquet" and path != paths[0]:
+            fields = list(info)
+            fields[1] = previous.st_ino
+            return os.stat_result(fields)
+        return info
+
+    _mock_birth(monkeypatch, 8)
+    monkeypatch.setattr(Path, "stat", recycled)
+    run = _file_executor(owner, paths, succeed=True).execute_tier1(request)
+    assert run.status == "completed", run.error
+    assert not paths[0].exists() and paths[1].stat().st_ino == previous.st_ino
+    assert sha256_file(paths[1]) == previous_digest
+    owner.ledger.require_no_unpublished_input(run.payload["table_id"])
+    with owner.ledger.transaction() as conn:
+        owner.ledger.require_current_run(conn, session_id="s", run_id=run.run_id)
+
+
+def test_legacy_missing_birth_digest_blocks_renamed_input(
+    owner: quarantine.Owner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = owner.workspace / "legacy.csv"
+    old.write_text("metric,value\nold,12\n")
+    info = old.stat()
+    owner.ops.register_derived_artifact(
+        artifact_id="legacy",
+        session_id="s",
+        path=old,
+        fmt="csv",
+        source_lane="tier1_curated",
+        metadata={
+            "_output_attempt": "abandoned",
+            "_output_file": sha256_json([info.st_dev, info.st_ino, None]),
+        },
+    )
+    moved = old.rename(owner.workspace / "new.csv")
+    _mock_birth(monkeypatch, 7)
+    with pytest.raises(PermissionError, match="Unpublished run output"):
+        owner.ledger.require_no_unpublished_input(str(moved))

@@ -38,6 +38,29 @@ _OUTPUT_ATTEMPT: ContextVar[tuple[Path, str] | None] = ContextVar(
     "devharness_output_attempt", default=None
 )
 
+# A missing birth time cannot establish that the inode has been recycled.
+# Older registrations stored only the exact digest, including a null birth.
+_OUTPUT_ALIAS = (
+    "(json_extract(metadata_json,'$._output_file') IN (?,?) "
+    "OR json_extract(metadata_json,'$._output_inode')=?)"
+)
+
+
+@dataclass(frozen=True)
+class _OutputIdentity:
+    exact: str
+    inode: str
+    unknown_birth: str
+
+    def bindings(self) -> tuple[str, str, str | None]:
+        # Match a missing birth on either side. Two known generations must match exactly.
+        return (
+            self.exact,
+            self.unknown_birth,
+            self.inode if self.exact == self.unknown_birth else None,
+        )
+
+
 GENESIS_SHA256 = sha256_bytes(b"devharness.ledger.v2.genesis")
 SCHEMA_VERSION = "devharness.ledger/2"
 MIN_SQLITE_VERSION = (3, 51, 3)
@@ -3616,8 +3639,13 @@ class CustodyLedger:
             _OUTPUT_ATTEMPT.reset(token)
 
     @staticmethod
-    def _file_identity(path: Path, info: os.stat_result) -> str:
-        return sha256_json([info.st_dev, info.st_ino, output_birth_ns(path, info)])
+    def _file_identity(path: Path, info: os.stat_result) -> _OutputIdentity:
+        inode = [info.st_dev, info.st_ino]
+        return _OutputIdentity(
+            exact=sha256_json([*inode, output_birth_ns(path, info)]),
+            inode=sha256_json(inode),
+            unknown_birth=sha256_json([*inode, None]),
+        )
 
     def _output_workspace(self) -> Path:
         root = self.db_path.parent
@@ -3646,10 +3674,11 @@ class CustodyLedger:
             identity = self._file_identity(path, info)
             relative = path.relative_to(root).as_posix()
             for owner in tx.execute(
-                "SELECT artifact_id,session_id,relative_path,sha256,metadata_json FROM artifacts "
-                "WHERE json_extract(metadata_json,'$._output_attempt') IS NOT NULL AND "
-                "(relative_path=? OR json_extract(metadata_json,'$._output_file')=?)",
-                (relative, identity),
+                "SELECT * FROM (SELECT artifact_id,session_id,relative_path,sha256,metadata_json, "
+                f"{_OUTPUT_ALIAS} AS alias_match FROM artifacts "
+                "WHERE json_extract(metadata_json,'$._output_attempt') IS NOT NULL) "
+                "WHERE relative_path=? OR alias_match",
+                (*identity.bindings(), relative),
             ):
                 meta = parse_strict_json(owner["metadata_json"])
                 if (
@@ -3658,8 +3687,8 @@ class CustodyLedger:
                     or not stat.S_ISREG(info.st_mode)
                     or info.st_nlink != 1
                     or (
-                        meta.get("_output_file") != identity
-                        and sha256_file(path) != owner["sha256"]
+                        meta.get("_output_file") != identity.exact
+                        and (owner["alias_match"] or sha256_file(path) != owner["sha256"])
                     )
                 ):
                     raise PermissionError("Unpublished run output cannot be reused")
@@ -3667,7 +3696,7 @@ class CustodyLedger:
                 if not self._current_producers(tx, owner["session_id"], {producer}):
                     raise PermissionError("Derived output lacks a matching committed L1 producer")
 
-    def _output_file(self, relative_path: str) -> tuple[str, str]:
+    def _output_file(self, relative_path: str) -> tuple[str, _OutputIdentity]:
         root = self._output_workspace()
         path = (root / relative_path).resolve(strict=True)
         if not path.is_relative_to(root):
@@ -3689,12 +3718,16 @@ class CustodyLedger:
         # Include all sessions, including orphan registrations with no run row. A digest
         # narrows the search for renamed files but is never evidence of aliasing by itself.
         if conn.execute(
-            "SELECT 1 FROM artifacts WHERE relative_path=? OR (sha256=? AND "
-            "json_extract(metadata_json,'$._output_file')=?) LIMIT 1",
-            (path, digest, identity),
+            "SELECT 1 FROM artifacts WHERE relative_path=? OR "
+            f"(sha256=? AND {_OUTPUT_ALIAS}) LIMIT 1",
+            (path, digest, *identity.bindings()),
         ).fetchone():
             raise PermissionError("Curated output aliases an earlier registration")
-        bound = metadata | {"_output_attempt": run_id, "_output_file": identity}
+        bound = metadata | {
+            "_output_attempt": run_id,
+            "_output_file": identity.exact,
+            "_output_inode": identity.inode,
+        }
         bound.setdefault("run_id", run_id)
         return bound
 
@@ -3722,15 +3755,14 @@ class CustodyLedger:
                 if attempt != run_id:
                     raise PermissionError("Curated output belongs to another attempt")
                 path, identity = self._output_file(row["relative_path"])
-                if identity != meta.get("_output_file"):
+                if identity.exact != meta.get("_output_file"):
                     # Historical custody allows byte-for-byte restoration at the committed
                     # path, never substitution with another attempt's file.
                     if (
                         not published
                         or conn.execute(
-                            "SELECT 1 FROM artifacts WHERE json_extract(metadata_json, "
-                            "'$._output_file')=? LIMIT 1",
-                            (identity,),
+                            f"SELECT 1 FROM artifacts WHERE {_OUTPUT_ALIAS} LIMIT 1",
+                            identity.bindings(),
                         ).fetchone()
                         or sha256_file(self._output_workspace() / path) != row["sha256"]
                     ):
