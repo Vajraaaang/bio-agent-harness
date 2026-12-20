@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from devharness.bio.design import check_answerability
 from devharness.bio.kernels.bulk_de import _fit_separated_gene_lrt, run_bulk_de
 from devharness.bio.kernels.nb_irls import DenseDesign
 from devharness.bio.kernels.scrna_pseudobulk import (
@@ -322,3 +323,181 @@ def test_lodo_census(tmp_path: Path) -> None:
         assert [row["feature_id"] for row in rows] == list(cells.var_names)
         assert rows[-1]["status"] == "filtered" and rows[-1]["effect"] is None
         assert all(row["status"] == "estimated" for row in rows[:-1])
+
+
+def _arm_matrix() -> tuple[np.ndarray, pd.DataFrame]:
+    meta = pd.DataFrame({"donor_id": list("abcdefgh"), "arm": [0] * 4 + [1] * 4})
+    return np.array([[19, 20, 21, 20, 9, 10, 11, 10], [20] * 8]), meta
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        "~ 0 + arm",
+        "~ arm - 1",
+        "~ 0 + arm + age",
+        "~ 0 + C(arm)",
+        "~ arm * age",
+        "~ age + arm + age:arm",
+        "~ C(arm) * age",
+    ],
+)
+def test_unsupported_arm_difference(formula: str) -> None:
+    counts, meta = _arm_matrix()
+    meta["age"] = [1, 2, 3, 4] * 2
+    audit = check_answerability(meta, formula=formula, target_column="arm", bulk_fit=True)
+    assert not audit["answerable"] and "bulk_design_sha256" not in audit
+    assert "unsupported_arm_contrast" in audit["refusal_codes"]
+    for continuous in (True, False):
+        with pytest.raises(ValueError, match="unsupported_arm_contrast"):
+            run_bulk_de(
+                counts,
+                ["g", "ctrl"],
+                meta,
+                formula=formula,
+                target_term="arm",
+                measurement_class="continuous_normalized" if continuous else "raw_integer_counts",
+                control_genes=["ctrl"],
+            )
+
+
+@pytest.mark.parametrize("continuous", [True, False])
+@pytest.mark.parametrize("paired", [True, False])
+def test_arm_difference_bases(continuous: bool, paired: bool) -> None:
+    counts, meta = _arm_matrix()
+    if paired:
+        meta["donor_id"] = list("abcd") * 2
+        block = "C(donor_id)"
+    else:
+        meta["group"] = list("aabb") * 2
+        block = "C(group)"
+    for formula in (
+        f"~ {block} + arm",
+        f"~ 0 + {block} + arm",
+        f"~ arm + {block} - 1",
+        f"~ 0 + {block} + C(arm)",
+    ):
+        audit = check_answerability(meta, formula=formula, target_column="arm", bulk_fit=True)
+        assert audit["answerable"]
+        row = run_bulk_de(
+            counts,
+            ["g", "ctrl"],
+            meta,
+            formula=formula,
+            target_term="arm",
+            measurement_class="continuous_normalized" if continuous else "raw_integer_counts",
+            control_genes=["ctrl"],
+            audited_design_sha256=audit["bulk_design_sha256"],
+        )["rows"][0]
+        assert row["status"] == "estimated"
+        assert row["effect"] == pytest.approx(-10 if continuous else -1, abs=1e-10)
+
+
+def test_nuisance_interaction_and_named_mean() -> None:
+    counts, meta = _arm_matrix()
+    meta["x"] = [0, 0, 1, 1] * 2
+    meta["z"] = [0, 1, 0, 1] * 2
+    audit = check_answerability(meta, formula="~ arm + x*z", target_column="arm", bulk_fit=True)
+    assert audit["answerable"]
+    row = run_bulk_de(
+        counts,
+        ["g", "ctrl"],
+        meta,
+        formula="~ arm + x*z",
+        target_term="arm",
+        measurement_class="continuous_normalized",
+        audited_design_sha256=audit["bulk_design_sha256"],
+    )["rows"][0]
+    assert row["effect"] == pytest.approx(-10, abs=1e-10)
+    meta["arm"] = list("aaaabbbb")
+    named = run_bulk_de(
+        counts,
+        ["g", "ctrl"],
+        meta,
+        formula="~ 0 + arm",
+        target_term="arm[b]",
+        measurement_class="continuous_normalized",
+    )
+    assert named["estimand"] == "explicit_level_mean"
+    assert named["rows"][0]["effect"] == pytest.approx(10, abs=1e-10)
+    with pytest.raises(ValueError, match="unsupported_arm_contrast"):
+        run_bulk_de(counts, ["g", "ctrl"], meta, formula="~ 0 + arm", target_term="arm[b]")
+
+
+@pytest.mark.parametrize(
+    "formula",
+    [
+        "~ arm + batch",
+        '~ C(batch, Treatment(reference="1")) + arm',
+        "~ 0 + batch + arm",
+        "~ arm + x + z",
+    ],
+)
+def test_finite_nb_maximum(formula: str) -> None:
+    _, meta = _arm_matrix()
+    batch = np.array([0, 0, 1, 1] * 2)
+    if "batch" in formula:
+        meta["batch"] = batch
+    else:
+        meta["x"] = [1, 2] * 4
+        meta["z"] = meta["x"] + batch
+    counts = np.array(
+        [
+            [19, 21, 0, 0, 9, 11, 0, 0],
+            [0, 0, 19, 21, 0, 0, 9, 11],
+            [0, 0, 0, 0, 9, 11, 0, 0],
+            [19, 21, 0, 0, 0, 0, 9, 11],
+            [0] * 4 + [20] * 4,
+            [20] * 4 + [10] * 4,
+            [20] * 8,
+        ]
+    )
+    names = ["empty1", "empty0", "double", "diagonal", "arm_only", "ok", "ctrl"]
+    rows = run_bulk_de(
+        counts, names, meta, formula=formula, target_term="arm", control_genes=["ctrl"]
+    )["rows"]
+    assert [r["feature_id"] for r in rows] == names
+    for row in rows[:3]:
+        assert row["status"] == "failed" and row["failure_reason"]
+        assert all(row[k] is None for k in ("effect", "se", "lower", "upper", "p_value", "q_value"))
+    assert all(r["status"] == "estimated" for r in rows[3:])
+    assert rows[3]["se"] > 0
+    assert rows[4]["se"] is None and rows[4]["effect"] > 5
+    assert rows[5]["effect"] == pytest.approx(-1, abs=1e-10)
+    assert rows[4]["q_value"] == pytest.approx(7 * rows[4]["p_value"], rel=1e-9, abs=0)
+
+
+@pytest.mark.parametrize("alias", [True, False])
+def test_known_pseudobulk_batch(tmp_path: Path, alias: bool) -> None:
+    source = tmp_path / "cells.h5ad"
+    cells = _cells(source)
+    if alias:
+        cells.obs["batch"] = cells.obs["arm"]
+    cells.write_h5ad(source)
+
+    def fit(covs: list[str]) -> dict[str, Any]:
+        return run_scrna_pseudobulk_dreamlet(
+            source,
+            condition_column="arm",
+            numerator="B",
+            denominator="A",
+            covariates=covs,
+        )
+
+    output = tmp_path / "sums.h5ad"
+    with pytest.raises(ValueError, match="DESIGN_MISMATCH"):
+        fit([])
+    if alias:
+        with pytest.raises(ValueError, match="rank_deficient_design"):
+            fit(["batch"])
+    else:
+        adjusted = fit(["batch"])
+        assert adjusted["formula"] == "~ _arm + C(batch)"
+        assert len(adjusted["rows"]) == 10 and len(adjusted["lodo_fits"]) == 12
+    run_pseudobulk_aggregate(source, output_h5ad_path=output, condition_column="arm")
+    summed = ad.read_h5ad(output)
+    np.testing.assert_array_equal(summed.X.toarray(), cells.X.reshape(12, 12, 10).sum(axis=1))
+    assert summed.obs["batch"].tolist() == cells.obs["batch"].tolist()[::12]
+    cells.obs["batch"] = 0
+    cells.write_h5ad(source)
+    assert fit([])["formula"] == "~ _arm"
