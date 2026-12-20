@@ -1,5 +1,6 @@
 """Synthetic matched design and access projections across R01 and R04."""
 
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -251,7 +252,8 @@ def test_registration_chronology(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("term", ["batch", "C(batch)"])
 def test_consumed_bulk_review(tmp_path: Path, term: str) -> None:
-    service = _service(tmp_path)
+    ws = tmp_path / "ws"
+    init_workspace_policy(ws, "public_only")
     keys = [f"x{i:02}" for i in range(12)]
     arm = np.array([0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1])
     batch = np.repeat([0, 1, 2], 4)
@@ -259,10 +261,10 @@ def test_consumed_bulk_review(tmp_path: Path, term: str) -> None:
     values = 10 + 5 * arm + np.repeat([0, 30, 2], 4)
     values[:3] += [3, -1, -2]
     pd.DataFrame(dict(sample_id=keys, donor_id=keys, arm=arm, batch=batch)).iloc[::-1].to_csv(
-        tmp_path / "meta.csv", index=False
+        ws / "meta.csv", index=False
     )
     pd.DataFrame([values, np.arange(12)], columns=keys, index=["g", "h"]).to_csv(
-        tmp_path / "y.csv", index_label="gene_id"
+        ws / "y.csv", index_label="gene_id"
     )
     params = dict(
         metadata="meta.csv",
@@ -272,21 +274,40 @@ def test_consumed_bulk_review(tmp_path: Path, term: str) -> None:
         batch_columns=["batch"],
         measurement_class="continuous_normalized",
     )
-    result = service.handle_bulk_de(**params)
-    census: dict[str, Any] = {}
-    table = pd.read_parquet(service.resolve_table(result["table_id"]))
-    # A standalone legacy bare slope consumes three columns. Independent
-    # nominal indicator bytes and four-column df are required for acceptance.
-    legacy = pd.DataFrame(dict(Intercept=1.0, arm=arm, batch=batch), index=keys)
-    if result["bulk_design_sha256"] == bulk_design_digest(legacy, keys, "donor_id", "arm"):
-        assert term == "batch"
-        with pytest.raises(ValueError, match="Changed bulk design"):
-            service._bulk_review_direction("_workspace", params, result, census)
-    else:
-        assert table.iloc[0].effect == pytest.approx(5, abs=1e-10, rel=0)
-        assert service._bulk_review_direction("_workspace", params, result, census) == [
-            "arm",
-            "0",
-            "1",
-        ]
-        assert census["df_resid"] == 8
+    # Resolve through a committed L1 producer, preserving quarantine of orphan outputs.
+    with closing(DevHarnessMcpController(ws)) as ctl:
+        ctl.ledger.create_session(session_id="s", title="bulk", workspace_mode="public_only")
+        run = ctl.executor.execute_tier1(
+            ExecutionRequest(
+                session_id="s",
+                branch_id="s:main",
+                kernel_id="bulk_de",
+                execution_lane="tier1_curated",
+                purpose="exploratory",
+                parameters=params,
+            )
+        )
+        assert run.status == "completed" and run.evidence_tier == "L1", run.error
+        result = run.payload
+        service = ctl.ops
+        census: dict[str, Any] = {}
+        path = service.resolve_table(result["table_id"], session_id="s")
+        assert sha256_file(path) == result["table_sha256"]
+        table = pd.read_parquet(path)
+        assert table.feature_id.tolist() == ["g", "h"]
+        assert ctl.ledger.verify_chain()[0]
+        # A standalone legacy bare slope consumes three columns. Independent
+        # nominal indicator bytes and four-column df are required for acceptance.
+        legacy = pd.DataFrame(dict(Intercept=1.0, arm=arm, batch=batch), index=keys)
+        if result["bulk_design_sha256"] == bulk_design_digest(legacy, keys, "donor_id", "arm"):
+            assert term == "batch"
+            with pytest.raises(ValueError, match="Changed bulk design"):
+                service._bulk_review_direction("s", params, result, census)
+        else:
+            assert table.iloc[0].effect == pytest.approx(5, abs=1e-10, rel=0)
+            assert service._bulk_review_direction("s", params, result, census) == [
+                "arm",
+                "0",
+                "1",
+            ]
+            assert census["df_resid"] == 8
