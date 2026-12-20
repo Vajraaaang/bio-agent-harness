@@ -175,3 +175,65 @@ failures. The caller discards them on this base. Before correcting that
 path, inject one NaN in the real synthetic MAP output. Require a failed
 row with no effect, uncertainty or probabilities for that feature and
 retain successful rows. Successful optimizer retries alone are not failures.
+
+### Follow-up engineering record
+
+Initial controls at `08e25b4`, `fd68f51` and `a993b55` preceded source
+edits. The amended run failed 20 of 37 tests on the unchanged source.
+The added PyDESeq2 case at `a099da1` then failed before that adapter
+correction. The other four dispersion and cell subset checks passed.
+Implementation `28f11ba67cdedc842faeeeac332d6d96b61f678d` changes only
+the three biology modules in this assignment.
+
+- An audited binary arm must have a single additive coefficient at unit
+  distance, and the remaining columns must span the constant vector.
+  Refuse target interactions and ambiguous or through-origin arm requests.
+  The unblocked comparison gives −10 continuous units and −1 log2 unit.
+  Complete paired and independent full block bases agree with their
+  corresponding intercept bases. A direct, unaudited Gaussian request for
+  an explicit group coefficient alone retains its named level mean,
+  labelled `explicit_level_mean`. It is outside the arm-difference path.
+- A direction that vanishes at positive counts and decreases the predictor
+  at some zero counts without increasing it elsewhere prevents a finite
+  unpenalized NB maximum. Check positive-row rank first. If deficient,
+  require weights orthogonal to the design and strictly positive on zero
+  rows. This rules out such a direction by taking the inner product.
+  In the existing completely separated LRT only the arm receives a ridge
+  penalty. Require this support check on the remaining design and a
+  converged reduced fit. The bounded initial mean calculation there is
+  only a dispersion step. It cannot certify a finite ordinary arm fit.
+  No failed pilot contributes to the empirical prior. Suppress unresolved
+  or imputed optional PyDESeq2 estimates using the adapter diagnostics.
+  The crossed seven-row family keeps three failures in BH, retains the
+  sparse diagonal Wald case and the arm-only ridge fit, and gives −1 for
+  the ordinary twofold control. With zero pilot iterations every eligible
+  estimate fails. A single nonfinite pilot leaves the other two estimates
+  equal to a separate fit with that row absent and fixed size controls.
+- The donor table retains recognized batch identities. Inference rejects
+  omitted varying batch and explicit confounding. A crossed batch retains
+  all 12 donor omission fits. Missing categorical donor, arm, nuisance
+  and cell selection labels cannot become levels or disappear as an
+  unrequested exclusion. A target type requires a column. Selecting C
+  retains the exact six-cell sums per donor. A column alone gives the
+  exact 12-cell sums and preserves the separate cell count table.
+
+Offline author verification on Python 3.13 with one OpenBLAS thread,
+RuntimeWarning as error. Ruff format, Ruff check and strict mypy passed
+on the four changed Python files. The 93 U01 tests, six adjacent synthetic
+kernel cases, three measurement/design cases, two multistep cases and five
+architecture invariants passed (109 total). A disposable source copy
+with the four U02 production deltas at
+`523640030832da4dd2a3e261ad1404fe3ee6a1ed` relative to `207c18b`
+passed the same 104 non-architecture cases. Neither run skipped tests.
+The sole warning concerned AnnData's future Zarr default.
+
+| Local record | SHA-256 |
+|---|---|
+| First review failures | `5c0f4f6d1ed687f59a6a4b6a69904b54b3fe1f6ffa709df69670c33390cdf306` |
+| Amended review failures | `7420f493b35ca91925d8f409385711c9e28982216b8811841a53bbe66087b8b2` |
+| Standalone JUnit | `70e6d05a3df321783320248fdab74d2481d0b7a288239d5bcc1424f653997677` |
+| U02 overlay JUnit | `8b616617d6fd943a0e2106afa477f64e9a4b3b7439574be5c92c15a387c1e272` |
+
+These are focused checks. Full composed gates, source pin reconciliation,
+independent review and release decisions remain with integration. No
+signature, scientific recalibration, locked qualification or clinical use.
