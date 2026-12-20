@@ -1,0 +1,243 @@
+"""Disclosed R01 numerical and donor controls. No live calibration or authority."""
+
+from pathlib import Path
+from typing import Any
+
+import anndata as ad
+import numpy as np
+import pandas as pd
+import pytest
+
+from devharness.bio.kernels.bulk_de import _fit_separated_gene_lrt, run_bulk_de
+from devharness.bio.kernels.nb_irls import DenseDesign
+from devharness.bio.kernels.scrna_pseudobulk import (
+    run_pseudobulk_aggregate,
+    run_scrna_pseudobulk_dreamlet,
+)
+from devharness.custody.dag import ExecutionDAG
+from devharness.custody.ledger import CustodyLedger
+from devharness.interfaces.workspace_ops import WorkspaceKernelService
+
+
+def _service(path: Path) -> WorkspaceKernelService:
+    return WorkspaceKernelService(
+        workspace=path,
+        ledger=CustodyLedger(path / "db.sqlite3", workspace_mode="public_only"),
+        dag=ExecutionDAG(path / "dag"),
+        outputs_dir=path / "outputs",
+    )
+
+
+def test_nominal_basis(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    arm = np.array([0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1])
+    age = np.array([3, 1, 4, 2, 1, 4, 3, 5, 3, 4, 1, 2])
+    keys = [f"s{i:02}" for i in range(12)]
+    signals = 10 + 5 * arm + 2 * age + np.repeat([0, 30, 2], 4)
+    signals[:3] += [3, -1, -2]  # Orthogonal to the arm, age, batch and intercept.
+    pd.DataFrame([signals, np.arange(12)], columns=keys, index=["g", "h"]).to_csv(
+        tmp_path / "y.csv", index_label="gene_id"
+    )
+
+    def fit(labels: list[int], name: str, term: str) -> tuple[pd.DataFrame, dict[str, Any]]:
+        meta = pd.DataFrame(dict(sample_id=keys, donor_id=keys, arm=arm, age=age))
+        meta[name] = np.repeat(labels, 4)
+        meta.iloc[::-1].to_csv(tmp_path / "meta.csv", index=False)
+        result = service.handle_bulk_de(
+            expression="y.csv",
+            metadata="meta.csv",
+            target_term="arm",
+            formula=f"~ arm + {term} + age",
+            batch_columns=[name],
+            measurement_class="continuous_normalized",
+        )
+        return pd.read_parquet(service.resolve_table(result["table_id"])), result
+
+    reference, _ = fit([0, 1, 2], "batch", "C(batch)")
+    assert reference.iloc[0]["effect"] == pytest.approx(5.0, abs=1e-10)
+    for labels in ([0, 1, 2], [2, 0, 1], [1, 2, 0]):
+        rows, result = fit(labels, "batch", "batch")
+        pd.testing.assert_frame_equal(rows, reference, atol=1e-10, rtol=0)
+        actual = result["bulk_design_diagnostics"]["consumed_design"]
+        assert actual["rank"] == 5 and actual["residual_df"] == 7
+    custom, _ = fit([0, 1, 2], "facility", "C(facility)")
+    pd.testing.assert_frame_equal(custom, reference, atol=1e-10, rtol=0)
+    with pytest.raises(ValueError, match="DESIGN_MISMATCH"):
+        fit([0, 1, 2], "facility", "facility")
+
+
+@pytest.mark.parametrize("continuous", [True, False])
+def test_arm_scale(tmp_path: Path, continuous: bool) -> None:
+    service = _service(tmp_path)
+    keys = [f"s{i}" for i in range(8)]
+    values = np.array([[9, 10, 10, 11, 19, 20, 20, 21], [10] * 8])
+    meta = pd.DataFrame(dict(sample_id=keys, donor_id=keys, arm=[0] * 4 + [2] * 4))
+    meta.to_csv(tmp_path / "meta.csv", index=False)
+    pd.DataFrame(values, columns=keys, index=["g", "ctrl"]).to_csv(
+        tmp_path / "y.csv", index_label="gene_id"
+    )
+    scale = "continuous_normalized" if continuous else "raw_integer_counts"
+
+    def fit(formula: str) -> pd.Series:
+        result = service.handle_bulk_de(
+            expression="y.csv",
+            metadata="meta.csv",
+            target_term="arm",
+            formula=formula,
+            measurement_class=scale,
+            control_genes=["ctrl"],
+        )
+        return (
+            pd.read_parquet(service.resolve_table(result["table_id"]))
+            .set_index("feature_id")
+            .loc["g"]
+        )
+
+    pos = fit('~ C(arm, Treatment(reference="0"))')
+    neg = fit('~ C(arm, Treatment(reference="2"))')
+    expected = 10 if continuous else 1
+    assert pos.effect == pytest.approx(expected, abs=1e-10)
+    assert neg.effect == pytest.approx(-expected, abs=1e-10)
+    assert pos.se == pytest.approx(neg.se, abs=1e-10)
+    assert pos.lower == pytest.approx(-neg.upper, abs=1e-10)
+    assert pos.p_value == pytest.approx(neg.p_value, abs=1e-10)
+    with pytest.raises(ValueError, match="unsupported_binary_target_scale"):
+        fit("~ arm")
+    with pytest.raises(ValueError, match="unsupported_binary_target_scale"):
+        run_bulk_de(values, ["g", "ctrl"], meta, formula="~ arm", target_term="arm")
+
+
+def _cells(path: Path) -> ad.AnnData:
+    donor = np.repeat(np.arange(12), 12)
+    obs = pd.DataFrame(
+        {
+            "donor_id": [f"d{i:02}" for i in donor],
+            "sample_id": [f"lib{i // 6}" for i in range(len(donor))],
+            "arm": np.where(donor % 2, "B", "A"),
+            "batch": donor // 4,
+            "age": np.repeat([3, 1, 4, 2, 1, 4, 3, 5, 3, 4, 1, 2], 12),
+        },
+        index=[f"cell{i}" for i in range(len(donor))],
+    )
+    matrix = np.random.default_rng(103).poisson(12, (len(obs), 10))
+    cells = ad.AnnData(X=matrix, obs=obs)
+    cells.write_h5ad(path)
+    return cells
+
+
+def _dream(path: Path, unit: str) -> dict[str, Any]:
+    return run_scrna_pseudobulk_dreamlet(
+        path,
+        condition_column="arm",
+        numerator="B",
+        denominator="A",
+        unit_column=unit,
+        covariates=["age", "batch"],
+    )
+
+
+@pytest.mark.parametrize("label", ["sample_id", "aliquot", "specimen_id"])
+def test_donor_identity(tmp_path: Path, label: str) -> None:
+    path = tmp_path / "cells.h5ad"
+    cells = _cells(path)
+    cells.obs[label] = cells.obs["sample_id"]
+    cells.write_h5ad(path)
+    output = tmp_path / "summed.h5ad"
+
+    def aggregate(unit: str) -> dict[str, Any]:
+        return run_pseudobulk_aggregate(
+            path,
+            output_h5ad_path=output,
+            unit_column=unit,
+            condition_column="arm",
+            covariates=["age", "batch"],
+        )
+
+    with pytest.raises(ValueError, match="UNIT_UNVERIFIED"):
+        _dream(path, label)
+    with pytest.raises(ValueError, match="UNIT_UNVERIFIED"):
+        aggregate(label)
+    assert not output.exists()
+    assert aggregate("donor_id")["donor_count"] == 12
+    np.testing.assert_array_equal(
+        ad.read_h5ad(output).X.toarray(), cells.X.reshape(12, 12, 10).sum(axis=1)
+    )
+    assert _dream(path, "donor_id")["arm_donor_counts"] == {"B": 6, "A": 6}
+
+
+@pytest.mark.parametrize("column", ["age", "batch"])
+def test_covariates(tmp_path: Path, column: str) -> None:
+    path = tmp_path / "cells.h5ad"
+    cells = _cells(path)
+    cells.obs.loc["cell0", column] = 7
+    cells.write_h5ad(path)
+    with pytest.raises(ValueError, match="spans multiple values"):
+        _dream(path, "donor_id")
+    cells = _cells(path)
+    original = _dream(path, "donor_id")
+    assert original["formula"] == "~ _arm + age + C(batch)"
+    assert len(original["lodo_fits"]) == 12
+    cells.obs["batch"] = (cells.obs["batch"] + 1) % 3
+    cells[::-1].copy().write_h5ad(path)
+    moved = _dream(path, "donor_id")
+    for a, b in [
+        (original["rows"], moved["rows"]),
+        *[(rows, moved["lodo_fits"][donor]) for donor, rows in original["lodo_fits"].items()],
+    ]:
+        pd.testing.assert_frame_equal(pd.DataFrame(a), pd.DataFrame(b), atol=1e-10, rtol=0)
+
+
+def test_separation_solver() -> None:
+    arm = np.repeat([0, 1], 4)
+    y = arm * 20
+    intercept = np.ones(8)
+
+    def solve(x: np.ndarray, start: list[float]) -> tuple[float, float] | None:
+        return _fit_separated_gene_lrt(
+            y_row=y,
+            alpha_slice=np.array([0.1]),
+            design_mat=np.column_stack([x, arm]),
+            red_design=DenseDesign(x),
+            red_params=np.array(start),
+            off_row=np.zeros(8),
+            target_idx=x.shape[1],
+            log2_inv=1 / np.log(2),
+        )
+
+    result = solve(intercept[:, None], [np.log(10)])
+    assert result is not None
+    effect, p = result
+    # Score equations for a balanced design with one all-zero arm.
+    penalty = 0.01 * effect * np.log(2)
+    mu_low = penalty / (4 - 0.1 * penalty)
+    mu_high = (80 - penalty) / (4 + 0.1 * penalty)
+    assert effect == pytest.approx(np.log2(mu_high / mu_low), abs=1e-6)
+    assert 0 < p < 0.01
+    assert solve(np.column_stack([intercept, intercept]), [np.log(10), 0]) is None
+    # An unpenalized empty stratum has no finite intercept, even after 25 steps.
+    assert solve(np.column_stack([intercept, np.arange(8) < 2]), [np.log(10), 0]) is None
+
+
+def test_failure_census() -> None:
+    meta = pd.DataFrame({"arm": [0] * 4 + [1] * 4, "z": [0, 0] + [1] * 6})
+    counts = np.array(
+        [
+            [20, 20, 0, 0, 20, 20, 20, 20],
+            [0] * 4 + [20] * 4,
+            [20] * 4 + [40] * 4,
+            [20] * 8,
+            [0] * 8,
+        ]
+    )
+    names = ["ordinary", "exhausted", "ok", "ctrl", "zero"]
+    result = run_bulk_de(
+        counts, names, meta, formula="~ arm + z", target_term="arm", control_genes=["ctrl"]
+    )
+    rows = result["rows"]
+    assert [r["feature_id"] for r in rows] == names
+    assert [r["status"] for r in rows] == ["failed", "failed", "estimated", "estimated", "filtered"]
+    for row in rows[:2]:
+        assert all(row[k] is None for k in ("effect", "se", "lower", "upper", "p_value", "q_value"))
+    assert rows[2]["effect"] == pytest.approx(1, abs=1e-10)
+    assert rows[2]["se"] > 0
+    assert rows[2]["q_value"] == pytest.approx(4 * rows[2]["p_value"], abs=1e-10)
