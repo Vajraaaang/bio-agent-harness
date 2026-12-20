@@ -41,12 +41,15 @@ from devharness.bio.critic import (
     validate_claim_scope,
 )
 from devharness.bio.design import (
+    BIOLOGICAL_UNIT_COLUMNS,
     build_design_matrix,
     bulk_design_digest,
     bulk_identity_columns,
     check_answerability,
     check_embedded_bulk_design,
     extract_biological_units,
+    parse_safe_formula,
+    require_design_condition,
 )
 from devharness.bio.forking_paths import (
     ArtifactNode,
@@ -336,6 +339,77 @@ def _bulk_metadata(path: Path, options: dict[str, Any]) -> pd.DataFrame:
             if lexical[col].nunique() != frame[col].nunique(dropna=False):
                 raise ValueError("KEY_MISMATCH: parsing collapsed distinct design labels")
     return frame
+
+
+def _review_batches(columns: Sequence[str]) -> set[str]:
+    """Use the public identity vocabulary, independently of the fitted formula."""
+    return {
+        name
+        for name in bulk_identity_columns(columns, None, (), "")
+        if name.casefold() not in BIOLOGICAL_UNIT_COLUMNS
+    }
+
+
+def _check_review_labels(values: pd.Series) -> None:
+    if (
+        values.isna().any()
+        or values.astype(str)
+        .str.strip()
+        .str.lower()
+        .isin({"", "none", "na", "nan", "unknown", "<na>"})
+        .any()
+    ):
+        raise ValueError("Missing design labels")
+
+
+def _review_bulk_basis(frame: pd.DataFrame, params: dict[str, Any]) -> pd.DataFrame:
+    target = params["target_term"]
+    formula = params["formula"]
+    _check_review_labels(frame[target])
+    _, terms = parse_safe_formula(formula, list(frame.columns))
+    main = {term[0].column: term[0] for term in terms if len(term) == 1}
+    if target not in main or any(len(t) > 1 and any(f.column == target for f in t) for t in terms):
+        raise ValueError("Unsupported arm contrast")
+    # A technical identity is a label even if it was serialized as an integer.
+    # Preserve the bare factor name and the original frame for unit verification.
+    modeled = frame.copy()
+    for col in _review_batches(list(frame.columns)).union(params.get("batch_columns") or ()):
+        _check_review_labels(frame[col])
+        if frame[col].nunique() > 1:
+            if col not in main or col == target:
+                raise ValueError("Unresolved batch identity")
+            modeled[col] = frame[col].astype(str)
+    design = build_design_matrix(formula, modeled)
+    require_design_condition(design)
+    return design
+
+
+def _review_donor_basis(
+    selected: pd.DataFrame, covariates: Sequence[str], formula: str | None
+) -> int:
+    """Count independent donor contrasts directly, without replaying the fit formula."""
+    columns = [np.ones(len(selected)), selected["_arm"].to_numpy(dtype=float)]
+    terms = ["_arm"]
+    technical = _review_batches(list(selected.columns))
+    for name in technical.difference(covariates):
+        _check_review_labels(selected[name])
+        if selected[name].nunique() > 1:
+            raise ValueError("Unresolved batch identity")
+    for name in covariates:
+        values = selected[name]
+        _check_review_labels(values)
+        if values.nunique() < 2:
+            continue
+        if name not in technical and values.dtype.kind in "iuf":
+            columns.append(values.to_numpy(dtype=float))
+            terms.append(name)
+        else:
+            labels = values.astype(str).to_numpy()
+            columns.extend((labels == value).astype(float) for value in sorted(set(labels))[1:])
+            terms.append(f"C({name})")
+    if formula != "~ " + " + ".join(terms):
+        raise ValueError("Unresolved pseudobulk design")
+    return int(require_design_condition(np.column_stack(columns))["residual_df"])
 
 
 def _bulk_metadata_keys(frame: pd.DataFrame) -> list[str]:
@@ -1387,6 +1461,7 @@ class WorkspaceKernelService:
             | set(pb_agg_samp_sketch[: _SAMPLE_SKETCH_LIMIT // 2])
         )
         cohort_prov: dict[str, Any] = {
+            "pseudobulk_formula": res["formula"],
             "input_matrix_sha256": pb_mat_sha,
             "input_matrix_values_sha256": pb_mat_val_sha,
             "input_matrix_centered_sha256": pb_mat_centered_sha,
@@ -3261,7 +3336,7 @@ class WorkspaceKernelService:
         frame = frame.iloc[_bulk_positions(samples, sorted(samples))].copy()
         frame.index = pd.Index(sorted(samples))
         target = params["target_term"]
-        design = build_design_matrix(params["formula"], frame)
+        design = _review_bulk_basis(frame, params)
         census["df_resid"] = len(frame) - len(design.columns)
         units, column = extract_biological_units(frame, unit_column=params.get("unit_column"))
         if (
@@ -3282,6 +3357,14 @@ class WorkspaceKernelService:
         levels.sort(
             key=lambda x: float(design.loc[frame[target].astype(str) == x, cols[0]].iloc[0])
         )
+        # Binary differences require a baseline in the nuisance span. A full
+        # block of indicators can supply it without a named intercept.
+        nuisance = design.drop(columns=cols).to_numpy(dtype=float)
+        augmented = np.column_stack((nuisance, np.ones(len(frame))))
+        if np.linalg.matrix_rank(augmented) != nuisance.shape[1]:
+            raise ValueError("Unsupported arm contrast without a reference baseline")
+        if float(design[cols[0]].max()) - float(design[cols[0]].min()) != 1.0:
+            raise ValueError("Unsupported binary target scale")
         if any(
             params.get(k) is not None and str(params[k]) != level
             for k, level in zip(("denominator", "numerator"), levels, strict=True)
@@ -3399,31 +3482,32 @@ class WorkspaceKernelService:
                 [digest, fingerprint, receipt["input_metadata_sha256"]]
             )
             cond = params["condition_column"]
+            covariates = tuple(params.get("covariates") or ())
+            known = _review_batches(list(store.obs_frame.columns))
+            if params.get("cell_type_column") is not None:
+                _check_review_labels(store.obs_frame[params["cell_type_column"]])
+            elif params.get("target_cell_type") is not None:
+                raise ValueError("Missing cell type column")
             counts, meta = aggregate_donor_pseudobulk(
                 store,
                 condition_column=cond,
                 unit_column=params.get("unit_column"),
                 cell_type_column=params.get("cell_type_column"),
                 target_cell_type=params.get("target_cell_type"),
-                covariates=tuple(params.get("covariates") or ()),
+                covariates=(*covariates, *sorted(known.difference(covariates))),
                 min_cells_per_donor=int(params.get("min_cells_per_donor", 5)),
             )
+            _check_review_labels(meta[cond])
             keep = meta[cond].isin([params["numerator"], params["denominator"]]).to_numpy()
             expressed = np.any(counts[:, keep] != 0, axis=1)
             selected = meta.loc[keep].copy()
             selected["_arm"] = (selected[cond].astype(str) == params["numerator"]).astype(int)
-            terms = [
-                k
-                if pd.api.types.is_numeric_dtype(selected[k])
-                and not pd.api.types.is_bool_dtype(selected[k])
-                else f"C({k})"
-                for k in (params.get("covariates") or ())
-                if selected[k].nunique() >= 2
-            ]
-            design = build_design_matrix(
-                "~ _arm" + "".join(f" + {term}" for term in terms), selected
+            metadata = self._load_artifact_metadata(
+                session_id=session_id, artifact_id=receipt["table_id"]
             )
-            census["df_resid"] = len(selected) - len(design.columns)
+            census["df_resid"] = _review_donor_basis(
+                selected, covariates, metadata.get("pseudobulk_formula")
+            )
             keys = tuple(genes)
             direction = [cond, params["denominator"], params["numerator"]]
         self._review_spec(session_id, plan, direction, census)
@@ -4034,12 +4118,30 @@ class WorkspaceKernelService:
                     )
         return branch_forks, branch_retired, plan_frozen_seqs, run_seqs, transitions
 
+    @staticmethod
+    def _first_output_registration(
+        receipt: dict[str, Any],
+        outputs: Sequence[str],
+        registrations: dict[str, tuple[int, str]],
+        terminal: int,
+    ) -> int:
+        for aid in outputs:
+            if aid not in registrations or not 0 < registrations[aid][0] < terminal:
+                raise ValueError("Missing or late output registration")
+        for key, value in receipt.items():
+            if key.endswith("_id") and isinstance(value, str) and value in outputs:
+                expected = receipt.get(key.removesuffix("_id") + "_sha256")
+                if expected is not None and registrations[value][1] != expected:
+                    raise ValueError("Unbound output registration")
+        return min(registrations[aid][0] for aid in outputs)
+
     def _build_audit_run_record(
         self,
         row: Any,
         *,
         session_id: str,
         run_seqs: dict[str, int],
+        registrations: dict[str, tuple[int, str]],
         edge_inputs: dict[str, list[str]],
         edge_outputs: dict[str, list[str]],
     ) -> RunAuditRecord:
@@ -4076,6 +4178,13 @@ class WorkspaceKernelService:
                         out_aids.append(haid)
         file_shas = self._safe_plan_input_file_shas(plan_obj, session_id=session_id)
         aim_val = rec.get("aim_id") or row["aim_id"]
+        # A registered result may be visible before completion. On incomplete
+        # attempts an observed artifact cannot rule out an even earlier disclosure.
+        first_access = None
+        if row["status"] == "completed" and rid in run_seqs and out_aids:
+            first_access = self._first_output_registration(
+                rec, out_aids, registrations, run_seqs[rid]
+            )
         return RunAuditRecord(
             run_id=rid,
             plan_id=str(row["plan_id"]),
@@ -4087,6 +4196,7 @@ class WorkspaceKernelService:
             status=row["status"],
             evidence_tier=row["evidence_tier"],
             event_seq=run_seqs.get(rid),
+            first_access_seq=first_access,
             created_at=str(row["created_at"]),
             input_artifact_ids=tuple(in_aids),
             output_artifact_ids=tuple(out_aids),
@@ -4177,6 +4287,10 @@ class WorkspaceKernelService:
             for e in ev_rows
             if e["kind"] == "artifact_registered"
         }
+        if len(registrations) != sum(e["kind"] == "artifact_registered" for e in ev_rows) or any(
+            registrations.get(a["artifact_id"], (None, None))[1] != a["sha256"] for a in art_rows
+        ):
+            raise ValueError("Ambiguous artifact registration")
         for pr in plan_rows:
             freeze = plan_frozen_seqs.get(pr["plan_id"])
             if freeze is not None and (
@@ -4288,6 +4402,7 @@ class WorkspaceKernelService:
                 r,
                 session_id=session_id,
                 run_seqs=run_seqs,
+                registrations=registrations,
                 edge_inputs=edge_inputs,
                 edge_outputs=edge_outputs,
             )
