@@ -275,6 +275,13 @@ def test_benchmark_requires_bound_pre_access_protocol() -> None:
     ):
         assert _held(_prior(data, **change)) == ("a",)
     assert not _held(_prior(data, status="cancelled", first_access_seq=4))
+    first, benchmark_branch = data.branches
+    for seq in (1, 2, 6):
+        branch = benchmark_branch.model_copy(update={"created_seq": seq})
+        decision = _held(data.model_copy(update={"branches": (first, branch)}))
+        assert decision == (() if seq == 1 else ("a",))
+    impossible = benchmark_branch.model_copy(update={"retired_seq": 2})
+    assert _held(data.model_copy(update={"branches": (first, impossible)})) == ("a",)
 
 
 def _separated_folds() -> ForkingPathsInput:

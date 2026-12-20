@@ -967,7 +967,17 @@ def _find_valid_e4_transition(
         if plan.frozen_event_seq is None or not 0 < plan.frozen_event_seq < trans.event_seq:
             rejection_reasons.append("e4_plan_not_prefrozen")
             continue
-        if plan.branch_id not in target_ancestry or index.branch_status(plan.branch_id) != "active":
+        branch = index.branches_by_id.get(plan.branch_id)
+        if (
+            plan.branch_id not in target_ancestry
+            or branch is None
+            or branch.status != "active"
+            or branch.retired_seq is not None
+            or (
+                branch.created_seq is not None
+                and not 0 <= branch.created_seq < plan.frozen_event_seq
+            )
+        ):
             rejection_reasons.append("e4_plan_not_on_active_ancestry")
             continue
         return trans, plan, []
