@@ -114,6 +114,7 @@ from devharness.custody.v2_scope import RETIREMENT_POLICY as POLICY
 from devharness.interfaces.mcp_diagnostics import to_opaque_workspace_path
 from devharness.interfaces.retirement import (
     DE_KERNELS,
+    INVALID_FAMILY,
     NO_ESTIMATE,
     UnverifiedFamily,
     de_census,
@@ -1849,6 +1850,16 @@ class WorkspaceKernelService:
         sid = receipt["session_id"]
         path, _, digest = self.resolve_input_artifact(params["expression"], session_id=sid)
         bulk = receipt["kernel_id"] == "bulk_de"
+        if bulk:
+            meta_path, _, meta_digest = self.resolve_input_artifact(
+                params["metadata"], session_id=sid
+            )
+            if (
+                _canonical_metadata_sha256(read_tabular_file(meta_path))
+                != receipt["input_metadata_sha256"]
+                or sha256_file(meta_path) != meta_digest
+            ):
+                raise ValueError("Changed bulk design metadata")
         if bulk and path.suffix.lower() in {".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc"}:
             matrix = read_tabular_file(path)
             genes = matrix.iloc[:, 0].astype(str).tolist()
@@ -2493,6 +2504,8 @@ class WorkspaceKernelService:
         if not census["estimated"]:
             raise ValueError(NO_ESTIMATE)
         reader._verify_de_subject(conn, session_id, aim_id, report)
+        if reader.verify_display_families(session_id, tid) != census:
+            raise ValueError("DE seal requires the verified source family")
         # U03 adds a keyed family recheck. Invoke it even for direct transitions,
         # and never accept an extended review without its matching verifier.
         if hasattr(reader, "_check_de_seal"):
@@ -3391,6 +3404,12 @@ class WorkspaceKernelService:
                 estimate_census = de_census(read_tabular_file(prim_path))
             if not estimate_census.get("estimated"):
                 holds.append(NO_ESTIMATE)
+            elif eff_tid:
+                try:
+                    if self.verify_display_families(session_id, eff_tid) != estimate_census:
+                        holds.append(INVALID_FAMILY)
+                except UnverifiedFamily:
+                    holds.append(INVALID_FAMILY)
         return binding, estimate_census
 
     def _review_aim(self, session_id: str, aim_id: str) -> dict[str, Any]:

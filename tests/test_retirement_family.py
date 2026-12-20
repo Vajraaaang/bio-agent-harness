@@ -267,3 +267,32 @@ def test_old_plot_and_pass_cannot_replace_changed_family_source(
         assert all(aid not in name and tid not in name for name in archive.namelist())
     # Registered bytes remain readable as diagnostics in custody.
     assert len(pd.read_parquet(ctrl.ops.resolve_table(tid, session_id="s"))) == 1001
+
+
+@pytest.mark.parametrize(
+    "mutation", ["adjustment", "missing", "rekey", "filter", "surrogate", "arms", "valid"]
+)
+def test_family_integrity_also_precedes_l1_review(
+    ctrl: DevHarnessMcpController, mutation: str
+) -> None:
+    run = _produce(ctrl, "a", mutation)
+    if mutation == "arms":
+        path = ctrl.workspace / "unitsa.csv"
+        metadata = pd.read_csv(path)
+        metadata["arm"] = metadata["arm"].iloc[::-1].to_numpy()
+        metadata.to_csv(path, index=False)
+        assert not ports._report(ctrl)["key_findings"]
+    report = ports._call(
+        ctrl,
+        "critic_review",
+        aim_id="a",
+        run_id=run.run_id,
+        claim_type="differential_expression",
+        requested_tier="L1",
+    )
+    assert report["ok"]
+    if mutation == "valid":
+        assert report["verdict"] == "PASS" and report["claim_tier"] == "L1"
+    else:
+        assert report["verdict"] == "VETO" and HOLD in report["holds"]
+        assert report["claim_tier"] == "none"
