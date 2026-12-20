@@ -6,6 +6,104 @@
 
 [Current integration status](TRACKER.md#integration-status) · [Original integration plan](reviews/T00-2b6b1e8.md#integration-and-parallel-work) · [T01 custody prompt](prompts/T01.md) · [T05 evaluation prompt](prompts/T05.md)
 
+[Current corrective integration and scientific hold](#first-corrective-integration-tranche)
+
+## First corrective integration tranche
+
+**2026-12-20 UTC · Current checkpoint.** This section supersedes earlier integration recommendations. All dated evidence and prior decisions below remain historical. The original T13-01 acceptance is withdrawn. Stage 7.1 is **BLOCKED**. There is no approved implementation base.
+
+| Order | Approved head and scope | Tested GitHub checkout | Verified two-parent merge and push CI |
+|---|---|---|---|
+| 1 · [#44](https://github.com/Vajraaaang/bio-agent-harness/pull/44) C01/C02 | `0593b16e0fec7b3c60cee9a44ba17bcd4d575105` · 34 files, specification, instructions and trace test | [4533701de791ded202ec7a2a63842167efbe12e3](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49893890458) | [`8a7c88310094fdde2a61644dafc7eac887f7aa25`](https://github.com/Vajraaaang/bio-agent-harness/commit/8a7c88310094fdde2a61644dafc7eac887f7aa25) · [passed](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/50554951458) |
+| 2 · [#41](https://github.com/Vajraaaang/bio-agent-harness/pull/41) U05 | `b23eea9a5ea5942ae585d5a56d7f06b89b3eef49` · nine reporting, fixture, test and documentation files | [dbbfbdd46399abef60fa996fff5e2cff4dd43c21](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/50555104893) | [`ab23fc4bebf214a931be164196b37ae8140dd80c`](https://github.com/Vajraaaang/bio-agent-harness/commit/ab23fc4bebf214a931be164196b37ae8140dd80c) · [passed](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/50556890719) |
+
+Starting main was `207c18b3a0e953cd43a989abff421abaddc2f98d`. Each first parent is the preceding upstream SHA and each second parent is the exact approved head. Both branches remain. #44 tree `469878391bc5e42a4a282ab9f77caeecf273d17c` equals its preview. After #44 the older #41 checks targeted the previous main. Reopening #41 triggered a new run without modifying any of its six commits. All jobs checked out the SHA above. The regenerated preview `d10e87aec6ced11396a8f80f2c3ce8f223e2af92` has the same two parents and tree `eb9753fd367bb27b23a5a4e45dd68d9d50ad0847` as that checkout and the fetched #41 merge. The old #41 green run is excluded from this decision.
+
+**Checks.** Verified the actual checkout in Studio, Ubuntu and macOS logs on both previews and both pushes. Each Python platform passed 2,753 general tests for #44 and 2,792 for #41, one browser test per revision, synthetic evaluations and package checks. No real cohorts were evaluated. Both history-preserving merges are complete. Current upstream is `ab23fc4bebf214a931be164196b37ae8140dd80c`.
+
+**Infrastructure evidence.** The #41 export passed 2,792 ordinary tests, one browser, seven synthetic evaluations, static, Studio and installed-wheel checks. The required local image tag was missing. Four container creations and one image inspection failed. The initial offline rebuild missed the cache. Docker queried base metadata. The successful build used cached layers with the pinned base, Dockerfile and arm64 lock. The same five mandatory live OCI tests then passed without skips on image `559b25d44b51b8a410f25ec1ee63623c716bf25b1852243386a3c340a3ef284d`. First and retry JUnit SHA-256 values `d0244f9ef26199cee21f8e69622bda4c35b224a92316f9f03d188e72359d9834` and `6627159338c1d92d1bf3b26e22a6ffcd8d3775a64113d1b5f9684c1f7b5db6b4`. All 616 tracked files were rechecked. Separate scheduled OCI runs on the earlier main ([17 Dec](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/50070736997), [18 Dec](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/50307436198), [19 Dec](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/50490320499)) had image availability failures. CI/runtime owners must verify the staged image on the executing engine. A local pass cannot clear hosted failures.
+
+### Remaining PRs
+
+These are locally reconstructed trees on the new main except the #46 dependency check. Prior hosted runs are evidence only for the commits actually checked out. No other merge is approved.
+
+| PR | Exact head | Local tree | Dependency and hosted evidence |
+|---|---|---|---|
+| [#39](https://github.com/Vajraaaang/bio-agent-harness/pull/39) C03 | `1f07d8e2210577c0fd4d75fee1d092a207f7faed` | `36e61f6c7b1fb6e7d870d013f8c6fa8bc9a1fe08` | [Prior CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49909265698) · Requires current C01/C02 and U05 review. Earlier Studio and Ubuntu passed, macOS cancelled without steps. |
+| [#45](https://github.com/Vajraaaang/bio-agent-harness/pull/45) U04 | `b855e83a6683aa6e90a39e908272dad53955f8b2` | `197d7a3bfd2ce7a69dc6fd4e83497ccbc02616bc` | [Prior CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49901534105) · Independent publication path. Earlier Studio and Ubuntu passed, macOS cancelled without steps. |
+| [#43](https://github.com/Vajraaaang/bio-agent-harness/pull/43) U01 | `bda2646d64f5199b1f97c0e24b139dcacf811b5b` | `ba56973c4c7b024c621e209bbedc5b7ce61c98e9` | [Prior CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49907951850) · Earlier Ubuntu failed 31, macOS cancelled without steps. Needs scientific and calibration decisions. |
+| [#42](https://github.com/Vajraaaang/bio-agent-harness/pull/42) U02 | `523640030832da4dd2a3e261ad1404fe3ee6a1ed` | `9ed3fddb0a7d3e666dbc3bb7a93e44de9dffd114` | [Prior CI](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49901817533) · Earlier Ubuntu and macOS failed 31. Recheck proof 4, T07, T10, T11, T12 and C03. |
+| [#46](https://github.com/Vajraaaang/bio-agent-harness/pull/46) U03 | `ccd7b34c991e4dad7bd3d7e82b283de3119b4be8` | `c3bca88c9d0e9f51a674f8a39ecf021814c765da` | Stacked on U01, no main CI. Local tree uses current #43 plus the 13-file delta from ae951fc. |
+
+At 00:22 UTC, GitHub still exposed previews with #44 as first parent for #39, #40, #42, #43 and #45. Require fresh main-targeted CI and exact parent and tree verification on every candidate. The #46 merge base is `ae951fc6d5c82bc8b2c61ec34261fad6d125bbf3`. The observed hosted #46 preview used U01 `14299629ef83cad28fe6f1667edb795e7ae082ad`, followed on U01 by a documentation-only change. The previous [#40](https://github.com/Vajraaaang/bio-agent-harness/pull/40) head `b9934eabec3bd0585f8aff14bcc8a099565db23e` finished [green](https://github.com/Vajraaaang/bio-agent-harness/actions/runs/49914369394). Recheck this tracker commit separately.
+
+### Disposable integrations
+
+No additional merge commits or worktrees were created. Matched Git blobs and modes in both exports.
+
+- **#45 + #39 on the new main.** Tree `30556151d61eef976adcd8ca858fb97c49df24de`, 679 tracked files rechecked. **3,148 general, one browser, five mandatory local OCI and seven synthetic eval cases passed** with zero unexpected skips. Frozen dependencies, Ruff, strict mypy, wheel, installed imports and Studio checks passed. Summary SHA-256 `84fb78b252f3991db732edc56ea6e83b6d25d769f2a40cd4370d9543608acb6b`, ordinary JUnit `e72256e69fe2c628b4b9397533a2ba48d7c8b45542b3b0c5dbc64d1ba5cf52ff`. This checks software compatibility only.
+- **All five candidates plus prior tracker.** Starting with the independently reconstructed #41 tree and again from fetched main gave identical 691-file inventories. Tree `13dc285f6265fc3a34b6517ddf9b8bab454c36e7`, sorted path/mode/blob SHA-256 `035aeef86387fab53555f6b3c0727d224d4da35fe56f02c02c1f0c3f4d8cb90c`. Applied the #46 delta only. The overlapping U01/U04 audit fixture edits produced identical bytes in both orders. **3,403 ordinary passed, 31 failed, zero skipped**. Failing IDs exactly matched the previous combined JUnit by class and test name. Sorted LF-joined identifiers without final LF hash to `3f3192fc53bc85adf478bbf52b491e17492056c9df76f832e50673768d466a53`. Browser failed at E5 / L2 and evals failed at `evals/graders.py:684`. No complete scorecard. Five required local OCI, both Ruff gates, strict typing, lock, Studio, build and wheel checks passed. JUnit SHA-256 ordinary `7d6fb6f2249d868d7ec3a629df933a5cf58842ccb890f9c57da970e7bc0af3e9`, browser `2b01691b0545845eee0a69a87f7ba94c939daad3fa0f1fec798ed9891075c9b7`, OCI `9c87df20689902fdaf1b1a2be0e29f72107ddd96cdf1626578efea7b48dfaaf4`. Gate summary `6af91f8496de58d4bc804a1d8e7f6445d453b802d300eeab1fcaccb74e7af87a`.
+
+### Disposition after integration
+
+The [35 original decisions](https://github.com/Vajraaaang/bio-agent-harness/blob/ab23fc4bebf214a931be164196b37ae8140dd80c/docs/v3/wave7/corrective/REGISTER.md) retain their original scientific classifications and evidence obligations. Use this status alongside the [earlier item-level dispositions](#disposition-of-all-35-decisions). The new probes below add constraints, without erasing prior controls or counting as additional resolved items.
+
+| Decisions | Status and remaining responsibility |
+|---|---|
+| P0-01 through P0-05, P1-01 through P1-10, P1-15, P2-07, P2-09, P2-11 | 19 · C03 candidate on #39. Contract and fixture checks only. Original 01 remains withdrawn. Require refreshed platform evidence, actual authority, scope, independent reconstruction and downstream acceptance where applicable. STUDY mode fixes alternative potentials in this version. |
+| P0-06 through P0-08, P2-01, P2-02 | 5 · #43 blocked. Keyed correction is scoped. Keep conservative restrictions. Reconcile nominal nuisance coding, contrast scale, library versus donor identity and solver termination before reliance. |
+| P1-13, P2-03 | 2 · #42 blocked. Reinspect affected ancestry, axes, proof-4 consumers, U05 interactions and T11 identities. Unsupported layouts remain refused. |
+| P1-11, P1-12, P2-04 | 3 · #46 blocked behind current #43 and the shared hold. Check exposure, comparison, valid controls, failure inventory and full-family adjustment past E5. |
+| P1-14 | 1 · #45 unmerged. Verify publication and recovery independently of present scientific reliance. |
+| P1-16, P2-06, P2-08 | 3 · #41 merged for scoped recovery, spatial domain and circularity safeguards. Keep U02 interaction and release obligations open. |
+| P2-05, P2-10 | 2 · Limits and downstream controls remain with family policy and 04, and clock/custody tests in 03, 06 and 09. |
+
+### Recomputed identities
+
+Both legacy entries depend on the same source snapshot. These are source hashes only. No new manifest was generated.
+
+| Export | V2 SHA-256 |
+|---|---|
+| Integrated main, also unchanged by #39 and #45 | `1df6181b8f80b083d93160dc4722658e5104f9282bea0724f9540d05a388a627` |
+| #43 | `855f3b241bf6f94591d5a0f9d0fb96e116359a4494786e5471b74627356b2814` |
+| #42 | `eb31b82806122209f22d0d9b8cf2816a16dc8e013ed55355fac0dca96cfc677b` |
+| Raw #46 with the old U01 dependency | `70bc6c021b8dc4e70075a46380475f7c61557741c33b0354c76f645357f16a65` |
+| #43 and #46 delta | `7ce8beddc358dc2f889ceb2eadddfd0b768c00f914361abb02d11e563858ff9d` |
+| #43 and #42 | `3e92b1fdcbfc19ce6775fe04d6547e55789930dd52a827a12922ec26e38957bb` |
+| #43, #42 and #46 delta | `c2f59e244e385b119b56420a50fc119cae12281725eccc447647e1c09acdcb90` |
+
+T11 fixture implementation digests (integrated main and #45 + #39 agree). The last column includes #42. Rebuild any active evidence on its own revision and preserve every archive.
+
+| Method | Main | Full composition |
+|---|---|---|
+| `pydeseq2.genewise.wald` | `6136f354fa6ef839c02bd4d6664601c07fd534e60bad54585a361e35dbaed342` | `10dc9273de5e950a5b5dd7f984415815c48121857851ba78f1ab9f0cb2ed2cec` |
+| `devharness.nb-irls.wald-f` | `6ed9a6e65f803b2d310dc3bf6492dd255731dd93fe89b8041072420f7b96c084` | `83e234cfc87e8d9070c9facc8db37ef6c5d2dc9c16dfd7a3d5e206e52f6c55e8` |
+| `devharness.paired-sharp-null` | `c9d63cfe65548f146f9eb19877c48461c245352f51d5319c28f077ef98fce8c1` | `32944898c3411a86e1124b3acacef0bd26d48e6d642e0e668499f78d6db66e0e` |
+
+### Scientific reliance after the first tranche
+
+**Decision pending.** The owner authorized the two merges above and a calibration investigation only. The [approved migration rule](https://github.com/Vajraaaang/bio-agent-harness/blob/ab23fc4bebf214a931be164196b37ae8140dd80c/docs/v3/wave7/corrective/MIGRATION.md#independent-v2-calibration-hold) and every original L2 assertion remain binding. No new signing, recalibration, gate changes, scientific release, Stage 7.1 dispatch or implementation authority. Keep T00, proof 4, the four-layer graph, historical records, failed attempts, exposures, charges and the exploration boundary intact. I04 and I05 remain open. T18 stays mock-only. Clinical release is permanently prohibited.
+
+Four independent investigations started at `207c18b3a0e953cd43a989abff421abaddc2f98d` with the exact heads in this checkpoint. Two fresh adversarial reviewers independently reconstructed the tested #44 + #41 tree. The primary checked findings against the integrated source and the separate composed export below. These are engineering observations. No scientific assessment, hidden-case rescore or operational authority was produced.
+
+| Investigation | Finding and disposition |
+|---|---|
+| A · Scientific procedure | Three bulk and two pseudobulk null/signal pairs measure available raw null p-values, mean false discovery proportion after BH adjustment and detection of large spikes. They do not bound complete-study risk. Input selection, realized design, measured layer and the decision policy can change applicability without a new estimator formula. |
+| B · Custody | V2 hashes 20 files across both estimators. It misses service, policy and environment changes. Frozen execution reads recorded calibration and approval evidence. Require present applicability separately from historical verification. T11 inventory changes with U05 and U02 but misses the imported design diagnostics module. Native and installed closure remain unproven. |
+| C · Failure reconstruction | The same 31 ordinary failures include eight direct tier or calibration dependencies and 23 E5-dependent stops. The latter include refusals surfaced as missing state. Ten of 31 are T04 fixture construction, not ten demonstrated migration defects. The original #46 stack also lacked a keyed aggregate. The updated U01 dependency removes that extra failure. |
+| D · Scientific challenge | Nominal batch recoding can change a full-rank treatment coefficient. A set-level concordance pass permits one reversed component. A sharp null cannot authorize a mean effect. Failed or cancelled observations and jointly frozen peers need separate disclosure and family accounting. |
+| Independent architecture and statistics re-review | Both recommend HOLD. Recovery may complete a committed historical publication without renewing reliance. Check present authority at every new use. Bind contrast magnitude as well as direction, verify fallback convergence, retain fixed alternative-table limits in development/2 and recompute precision for every expanded family. |
+
+**Matched engineering checks.** In the disposable composition, two donors with four library labels produced two donor aggregates but four sample aggregates. Four actual donors produced four. A forced linear-solve failure returned a finite (0, 1) instead of missing while a normal solve returned a positive estimate. Two numeric recodings of identical nominal batches gave treatment coefficients 1.3714 and 0.4138, versus approximately zero with categorical coding. At target span two the ±0.30 unit interval met the equivalence predicate while the ±0.60 arm interval failed. Nine concordant discoveries and one reversal passed the set criterion, as did ten concordant. One concordant discovery alone did not. These are component probes, not observations of an approved claim or a sealed bypass.
+
+The actual STDIO test questions give different U03 comparison digests. Matched questions with distinct sources agree and FDR drift breaks the match. Joint peer commitment before outcome passed the ordering predicate, equal or later commitment failed. The outcome predicate excluded failed and cancelled attempts even with artifact identifiers. Reconcile actual disclosures, joint family budget, five additional favorable audit assertions with aim-specific wording and sequential overlapping peers before trusting any restored path. Preserve incompatible negatives and demonstrate real matched positives. Browser assertions after E5, complete evaluations, E6, plots, export and downstream history checks remain outstanding on affected sources.
+
+**Independent precision check.** At the first attempt and 10,000 opportunities the exact K=21 count limits are 29, 70 and 434, with at least 8,122 power successes. K=24 gives 29, 70 and 433, with 8,123 power and 9,473 coverage successes. Increasing the challenge set to K=33 changes planning. A nine-pair, two-endpoint .005 arithmetic control with a final tie has tail 2/512 versus 1/512 without that tie. Replication cannot repair resolution or low power. No qualification run was performed.
+
+**Recommendation awaiting approval.** Retain V2 evidence for history. Withhold prospective scientific reliance even on matching legacy bytes. Main still reports the historical software tier where matched. New lookups on the changed stack return L1. Historical status cannot establish fresh use. Do not grant interim authority. A retirement decision and an independently reviewed release transition would be required to end prospective V2 support. If positive legacy support is required, independently assess only the final corrected scope, with separately authorized assessment and signing. The current gates continue to block the changed stack. Neither strategy is authorized here.
+
+**Dispatch.** The [stage barrier](https://github.com/Vajraaaang/bio-agent-harness/blob/ab23fc4bebf214a931be164196b37ae8140dd80c/docs/v3/wave7/PLAN.md#integration-barriers) remains binding. No approved Stage 7.1 SHA. Any proposal to isolate nonrelease 02, 03 and 05 on a separately verified merged 01 successor requires a prior roadmap amendment and user approval. Hold 04 for corrected admission, realized method identity and refreshed evidence. Keep 06–09 behind composition. The original 01 acceptance stays withdrawn and development/2 remains non-authorizing.
+
 ## Who updates this file
 
 The primary architecture and project-management thread reconciles accepted evidence, worktree ownership, prerequisites and current upstream state before dispatch. Implementation chats return the evidence packet below instead of concurrently rewriting this file. Preserve previous decisions and failed attempts in the activity log. The project thread records tracker changes through reviewed documentation commits. Verify live Git and PR state even if this snapshot lags.
