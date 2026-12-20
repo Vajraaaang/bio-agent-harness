@@ -61,6 +61,7 @@ from devharness.custody.policy import WorkspacePolicy, load_workspace_policy
 from devharness.interfaces.mcp_diagnostics import TextScrubber, scrub_sensitive_text
 from devharness.interfaces.retirement import (
     acknowledged,
+    current_artifact_rows,
     display_record,
     historical,
     require_current,
@@ -1325,15 +1326,12 @@ class _StudioHandlers:
                     (sid,),
                 ).fetchall()
             ]
-            artifacts = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT artifact_id, relative_path, sha256, format, measurement_class, "
-                    "count_1_verified, source_lane, metadata_json "
-                    "FROM artifacts WHERE session_id = ?",
-                    (sid,),
-                ).fetchall()
-            ]
+            artifact_rows = conn.execute(
+                "SELECT artifact_id, relative_path, sha256, format, measurement_class, "
+                "count_1_verified, source_lane, metadata_json "
+                "FROM artifacts WHERE session_id = ?",
+                (sid,),
+            ).fetchall()
             plans = [
                 dict(r)
                 for r in conn.execute(
@@ -1362,6 +1360,11 @@ class _StudioHandlers:
                 ).fetchall()
             ]
             archived = retired_session(conn, sid)
+            artifacts = (
+                [dict(r) for r in artifact_rows]
+                if archived
+                else current_artifact_rows(conn, artifact_rows)
+            )
         stop = evaluate_stopping(self.rt.ledger, session_id=sid)
         priv = self.rt.ledger.list_private_identifiers()
         payload_out = self._scrub_value(
@@ -1591,7 +1594,7 @@ class _StudioHandlers:
                 p_m = parse_strict_json(str(ar["metadata_json"]))
                 if isinstance(p_m, dict):
                     ameta = p_m
-            if ameta.get("run_id") == rid:
+            if ar["producer_run_id"] == rid:
                 name = Path(str(ar["relative_path"])).name
                 fmt_l = str(ar["format"]).lower()
                 output_arts.append(
@@ -1617,28 +1620,32 @@ class _StudioHandlers:
             self.rt.ops.validate_identifier(rid, label="run_id")
         except PermissionError as exc:
             return self._err(400, "INVALID_IDENTIFIER", str(exc))
-        with self.rt.ledger.transaction() as conn:
-            row = conn.execute(
-                "SELECT r.run_id, r.plan_id, r.plan_sha256, r.status, p.kernel_id, "
-                "p.execution_lane, p.plan_json "
-                "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
-                "WHERE r.session_id = ? AND r.run_id = ?",
-                (sid, rid),
-            ).fetchone()
-            if row is None:
-                return self._err(404, "RUN_NOT_FOUND", f"Unknown run_id {rid!r}")
-            art_rows = conn.execute(
-                "SELECT artifact_id, relative_path, sha256, format, metadata_json "
-                "FROM artifacts WHERE session_id = ? ORDER BY created_at ASC",
-                (sid,),
-            ).fetchall()
         plan_obj: dict[str, Any] = {}
         try:
+            with self.rt.ledger.transaction() as conn:
+                row = conn.execute(
+                    "SELECT r.run_id, r.plan_id, r.plan_sha256, r.status, p.kernel_id, "
+                    "p.execution_lane, p.plan_json "
+                    "FROM runs r JOIN plans p ON r.plan_id = p.plan_id "
+                    "WHERE r.session_id = ? AND r.run_id = ?",
+                    (sid, rid),
+                ).fetchone()
+                if row is None:
+                    return self._err(404, "RUN_NOT_FOUND", f"Unknown run_id {rid!r}")
+                art_rows = conn.execute(
+                    "SELECT artifact_id, relative_path, sha256, format, metadata_json "
+                    "FROM artifacts WHERE session_id = ? ORDER BY created_at ASC",
+                    (sid,),
+                ).fetchall()
+                archived = retired_session(conn, sid)
+                visible_outputs = [] if archived else current_artifact_rows(conn, art_rows)
             if row["plan_json"]:
                 parsed = parse_strict_json(str(row["plan_json"]))
                 if isinstance(parsed, dict):
                     plan_obj = parsed
-            output_arts, fallback_code_aid = self._collect_run_code_outputs(art_rows, rid=rid)
+            output_arts, fallback_code_aid = self._collect_run_code_outputs(
+                visible_outputs, rid=rid
+            )
         except ValueError as exc:
             return self._err(409, "INTEGRITY_ERROR", f"Corrupt stored custody JSON: {exc}")
         raw_code = plan_obj.get("inline_code")
@@ -1689,8 +1696,6 @@ class _StudioHandlers:
         )
         if isinstance(payload_out, dict):
             payload_out["clinical_release_allowed"] = False
-        with self.rt.ledger.transaction() as conn:
-            archived = retired_run(conn, sid, rid)
         return Response(
             canonical_json_bytes(display_record(payload_out, archived=archived)),
             media_type="application/json",

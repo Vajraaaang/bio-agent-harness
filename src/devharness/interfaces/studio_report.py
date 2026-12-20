@@ -37,6 +37,7 @@ from devharness.custody.v2_scope import RETIRED as RETIRED_AUTHORITY
 from devharness.custody.v2_scope import RETIREMENT_POLICY as POLICY
 from devharness.interfaces.retirement import (
     NO_ESTIMATE,
+    current_artifact_rows,
     estimate_mask,
     require_current,
     retired_session,
@@ -793,13 +794,15 @@ def _collect_artifact_sections(
         meta = _parse_json_obj(r["metadata_json"])
         name = Path(rel_path).name or aid
         resolved_path, disk_size = _stat_workspace_file(ops, rel_path)
+        if source_lane != "intake":
+            resolved_path, _ = ops.resolve_artifact(aid, session_id=session_id)
         meta_bytes = meta.get("bytes")
         size_bytes = (
             disk_size
             if disk_size is not None
             else (int(meta_bytes) if isinstance(meta_bytes, (int, float)) else None)
         )
-        run_id = str(meta.get("run_id") or "") or None
+        run_id = r["producer_run_id"]
         role = _classify_artifact_role(source_lane, meas_class, fmt_low)
         n_obs, n_vars, cols = _resolve_row_dims(meta, fmt_low, resolved_path, size_bytes)
 
@@ -978,6 +981,7 @@ def _extract_findings_and_verification(
                                 "category": _categorize_finding(lbl, det),
                                 "evidence_level": evidence_tier,
                                 "source_artifact_id": str(findings_tbl["artifact_id"]),
+                                "source_run_id": findings_tbl["run_id"],
                             }
                         )
         except PermissionError:
@@ -1055,6 +1059,7 @@ def _synthesize_fallback_findings(
                                 "category": "primary",
                                 "evidence_level": evidence_tier,
                                 "source_artifact_id": str(de_tbl["artifact_id"]),
+                                "source_run_id": de_tbl["run_id"],
                             }
                         )
         except PermissionError:
@@ -1501,6 +1506,7 @@ def _build_workflow_structures(
         for r in runs
     ]
 
+    visible = {item["artifact_id"] for item in inventory}
     lineage_edges = [
         {
             "parent_artifact_id": str(lr["parent_artifact_id"]),
@@ -1509,6 +1515,7 @@ def _build_workflow_structures(
             "count_1_verified": bool(int(lr["count_1_verified"])),
         }
         for lr in lineage_rows
+        if lr["child_artifact_id"] in visible and lr["parent_artifact_id"] in visible
     ]
     dependency_edges = [
         {
@@ -1519,8 +1526,9 @@ def _build_workflow_structures(
             "edge_use": str(dr["edge_use"]),
         }
         for dr in dep_rows
+        if (dr["source_kind"] != "artifact" or dr["source_id"] in visible)
+        and (dr["target_kind"] != "artifact" or dr["target_id"] in visible)
     ]
-    _ = inventory
     workflow_graph = {
         "steps": steps,
         "lineage_edges": lineage_edges,
@@ -1655,6 +1663,7 @@ def build_session_report(
             "FROM artifacts WHERE session_id = ? ORDER BY created_at ASC, artifact_id ASC",
             (session_id,),
         ).fetchall()
+        visible_artifacts = current_artifact_rows(conn, art_rows)
         plan_rows = conn.execute(
             "SELECT plan_id, aim_id, branch_id, kernel_id, purpose, execution_lane, "
             "calibration_status, plan_json, plan_sha256, created_at "
@@ -1695,7 +1704,7 @@ def build_session_report(
         table_previews,
         outputs_by_run,
         metadata_files,
-    ) = _collect_artifact_sections(art_rows=art_rows, ops=ops, session_id=session_id)
+    ) = _collect_artifact_sections(art_rows=visible_artifacts, ops=ops, session_id=session_id)
 
     methods, runs, primary_runs, execution_diagnostics = _process_plans_and_runs(
         plan_rows, run_rows, outputs_by_run, session_id
@@ -1732,7 +1741,10 @@ def build_session_report(
         unmet_gates=unmet_gates,
     )
     key_findings, verification_checks = _extract_findings_and_verification(
-        tables=tables, ops=ops, session_id=session_id, evidence_tier=best_tier
+        tables=[t for t in tables if t["run_id"]],
+        ops=ops,
+        session_id=session_id,
+        evidence_tier=best_tier,
     )
     de_tables = [t for t in tables if t.get("is_de_table")]
     no_estimates = bool(de_tables) and all(
@@ -2647,6 +2659,8 @@ def build_session_package_zip(
                 member_base = f"{aid}_{safe_name}"
             arcname = f"{folder}/{member_base}"
             file_bytes = path.read_bytes()
+            if sha256_bytes(file_bytes) != expected_sha:
+                raise PermissionError("Artifact SHA-256 changed during export")
             bundled_bytes += len(file_bytes)
             _write_zip_entry(zf, arcname, file_bytes, sha256sums)
             bundled_files.append(

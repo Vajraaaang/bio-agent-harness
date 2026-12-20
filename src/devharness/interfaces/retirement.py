@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from graphlib import CycleError, TopologicalSorter
 from typing import Any
 
 import pandas as pd
@@ -10,6 +11,7 @@ import pandas as pd
 from devharness.custody.canonical import parse_strict_json, sha256_json
 from devharness.custody.v2_scope import RETIRED as RETIRED_AUTHORITY
 from devharness.custody.v2_scope import RETIREMENT_POLICY as POLICY
+from devharness.runtime.cache import TIER1_OUTPUT_ID_SHA_PAIRS
 
 NO_ESTIMATE = "de_family_has_no_available_estimates"
 DE_KERNELS = ("bulk_de", "scrna_pseudobulk_dreamlet")
@@ -163,20 +165,244 @@ def retired_session(conn: sqlite3.Connection, session_id: str) -> bool:
     return False
 
 
-def require_current_artifact(conn: sqlite3.Connection, artifact_id: str) -> None:
-    """Check the producing run even when the caller omits run_id or uses a descendant."""
-    rows = conn.execute(
-        "WITH RECURSIVE ancestry(id) AS (SELECT ? UNION SELECT parent_artifact_id "
-        "FROM artifact_lineage JOIN ancestry ON child_artifact_id=ancestry.id) "
-        "SELECT a.session_id,a.metadata_json,d.source_id FROM ancestry "
-        "JOIN artifacts a ON a.artifact_id=ancestry.id LEFT JOIN dependency_edges d "
-        "ON d.session_id=a.session_id AND d.target_id=a.artifact_id AND d.target_kind='artifact' "
-        "AND d.source_kind='run'",
-        (artifact_id,),
+class QuarantinedOutput(PermissionError):
+    """Registration alone does not publish an execution result."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            f"{RETIRED_AUTHORITY}: derived output lacks a matching committed L1 producer"
+        )
+
+
+def _completed_receipt(conn: sqlite3.Connection, sid: str, rid: str) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT p.*,r.receipt_json,r.receipt_sha256,e.payload_json FROM runs r "
+        "JOIN plans p ON p.plan_id=r.plan_id AND p.session_id=r.session_id "
+        "JOIN branches b ON b.session_id=p.session_id AND b.branch_id=p.branch_id "
+        "JOIN events e ON e.session_id=r.session_id AND e.kind='run_completed' "
+        "AND json_extract(e.payload_json,'$.run_id')=r.run_id "
+        "WHERE r.session_id=? AND r.run_id=? AND r.status='completed' "
+        "AND r.evidence_tier='L1'",
+        (sid, rid),
+    ).fetchone()
+    if row is None or retired_run(conn, sid, rid):
+        raise QuarantinedOutput
+    receipt = parse_strict_json(row["receipt_json"])
+    plan = parse_strict_json(row["plan_json"])
+    event = parse_strict_json(row["payload_json"])
+    if (
+        receipt.get("status") != "completed"
+        or receipt.get("clinical_release_allowed") is not False
+        or event.get("receipt_sha256") != row["receipt_sha256"]
+        or event.get("plan_sha256") != row["plan_sha256"]
+        or event.get("plan_id") != row["plan_id"]
+        or event.get("branch_id") != row["branch_id"]
+        or event.get("status") != "completed"
+        or event.get("evidence_tier") != "L1"
+        or event.get("retirement_policy") != POLICY
+        or event.get("parent_run_id") != receipt.get("parent_run_id")
+        or not event.get("dag_node_sha256")
+        or plan.get("session_id") != sid
+        or plan.get("parent_run_id") != receipt.get("parent_run_id")
+        or any(
+            receipt.get(k) != row[k] or plan.get(k) != row[k]
+            for k in ("aim_id", "branch_id", "kernel_id", "execution_lane")
+        )
+    ):
+        raise QuarantinedOutput
+    return dict(receipt)
+
+
+def _producer_receipt(conn: sqlite3.Connection, sid: str, rid: str) -> dict[str, Any]:
+    receipt = _completed_receipt(conn, sid, rid)
+    # A cache delivery references the original output. It cannot create one.
+    if receipt.get("cache_hit") or receipt.get("cache_source_run_id"):
+        raise QuarantinedOutput
+    seen = {rid}
+    parent = receipt.get("parent_run_id")
+    while parent is not None:
+        if (
+            not isinstance(parent, str)
+            or parent in seen
+            or not conn.execute(
+                "SELECT 1 FROM dependency_edges WHERE session_id=? AND source_kind='run' "
+                "AND source_id=? AND target_kind='run' AND target_id=? AND edge_use='compute'",
+                (sid, parent, rid),
+            ).fetchone()
+        ):
+            raise QuarantinedOutput
+        seen.add(parent)
+        rid = parent
+        parent = _completed_receipt(conn, sid, rid).get("parent_run_id")
+    return receipt
+
+
+def _check_output(
+    row: sqlite3.Row, meta: dict[str, Any], receipt: dict[str, Any], parents: set[str]
+) -> set[str]:
+    aid = row["artifact_id"]
+    if row["source_lane"] != receipt["execution_lane"] or any(
+        meta.get(k) is not None and meta[k] != receipt.get(k)
+        for k in ("run_id", "branch_id", "aim_id", "session_id")
+    ):
+        raise QuarantinedOutput
+    inputs = receipt.get("input_artifact_ids", [])
+    if not isinstance(inputs, list) or not all(isinstance(i, str) for i in inputs):
+        raise QuarantinedOutput
+    expected = set(inputs)
+    if row["source_lane"] == "tier2_exploratory":
+        outputs = receipt.get("harvested_outputs")
+        if not isinstance(outputs, list) or meta.get("run_id") != receipt["run_id"]:
+            raise QuarantinedOutput
+        matches = [o for o in outputs if isinstance(o, dict) and o.get("artifact_id") == aid]
+        if (
+            len(matches) != 1
+            or any(matches[0].get(k) != row[k] for k in ("sha256", "format", "measurement_class"))
+            or matches[0].get("filename") != meta.get("filename")
+        ):
+            raise QuarantinedOutput
+    else:
+        keys = {
+            key: sha_key for key, sha_key in TIER1_OUTPUT_ID_SHA_PAIRS if receipt.get(key) == aid
+        }
+        # Countsplit uses summary_table_id paired with table_sha256.
+        if not keys or any(
+            receipt.get(sha_key or "table_sha256") != row["sha256"] for sha_key in keys.values()
+        ):
+            raise QuarantinedOutput
+        # Some curated outputs are children of another output of the same run.
+        if "transform_summary_table_id" in keys:
+            expected = {receipt.get("transformed_dataset_id")}
+        elif "pseudobulk_metadata_id" in keys:
+            expected = {receipt.get("pseudobulk_counts_id")}
+        elif keys.keys() == {"rank_sensitivity_table_id"} and not parents:
+            # The rank diagnostic records its parents only on the run.
+            return expected
+    if parents != expected:
+        raise QuarantinedOutput
+    return parents
+
+
+def _receipt_names_source(receipt: dict[str, Any], source: str, digest: str) -> bool:
+    if receipt["execution_lane"] == "tier2_exploratory":
+        return any(
+            isinstance(item, dict)
+            and item.get("artifact_id") == source
+            and item.get("sha256") == digest
+            for item in receipt.get("harvested_outputs", [])
+        )
+    return any(
+        receipt.get(key) == source and receipt.get(sha_key or "table_sha256") == digest
+        for key, sha_key in TIER1_OUTPUT_ID_SHA_PAIRS
     )
+
+
+def _check_export(
+    conn: sqlite3.Connection, row: sqlite3.Row, meta: dict[str, Any], parents: set[str]
+) -> None:
+    if not parents:
+        raise QuarantinedOutput
+    if row["measurement_class"] == "plot_spec":
+        source = meta.get("source_artifact_id")
+        if (
+            row["format"] not in ("png", "pdf", "svg")
+            or not isinstance(source, str)
+            or parents != {source}
+        ):
+            raise QuarantinedOutput
+        if meta.get("run_id"):
+            receipt = _completed_receipt(conn, row["session_id"], str(meta["run_id"]))
+            parent = conn.execute(
+                "SELECT sha256 FROM artifacts WHERE session_id=? AND artifact_id=?",
+                (row["session_id"], source),
+            ).fetchone()
+            if parent is None or not _receipt_names_source(receipt, source, parent["sha256"]):
+                raise QuarantinedOutput
+        return
+    event = conn.execute(
+        "SELECT payload_json FROM events WHERE session_id=? AND kind='branch_compared' "
+        "AND json_extract(payload_json,'$.table_id')=?",
+        (row["session_id"], row["artifact_id"]),
+    ).fetchone()
+    if event is None or meta.get("kind") != "branch_comparison":
+        raise QuarantinedOutput
+    data = parse_strict_json(event["payload_json"])
+    if (
+        data.get("table_sha256") != row["sha256"]
+        or data.get("source_table_ids") != meta.get("source_table_ids")
+        or not isinstance(data.get("source_table_ids"), list)
+        or set(data["source_table_ids"]) != parents
+    ):
+        raise QuarantinedOutput
+
+
+def _artifact_binding(
+    conn: sqlite3.Connection, row: sqlite3.Row, parents: set[str]
+) -> tuple[str | None, set[str]]:
+    sid, aid = row["session_id"], row["artifact_id"]
+    meta = parse_strict_json(row["metadata_json"])
+    require_current(meta)
+    if not isinstance(meta, dict):
+        raise QuarantinedOutput
+    if row["source_lane"] == "intake":
+        # Uploaded DE tables can be original inputs. Never infer a producer from their schema.
+        if meta.get("run_id") and retired_run(conn, sid, str(meta["run_id"])):
+            raise PermissionError(RETIRED_AUTHORITY)
+        return None, parents
+    if row["source_lane"] == "export":
+        _check_export(conn, row, meta, parents)
+        return meta.get("run_id"), parents
+    producers = conn.execute(
+        "SELECT source_id FROM dependency_edges WHERE session_id=? AND target_id=? "
+        "AND source_kind='run' AND target_kind='artifact' AND edge_use='compute'",
+        (sid, aid),
+    ).fetchall()
+    if len(producers) != 1:
+        raise QuarantinedOutput
+    rid = str(producers[0]["source_id"])
+    receipt = _producer_receipt(conn, sid, rid)
+    return rid, _check_output(row, meta, receipt, parents)
+
+
+def require_current_artifact(conn: sqlite3.Connection, artifact_id: str) -> str | None:
+    """Verify every lineage node, including when no run was specified by the caller."""
+    pending = [artifact_id]
+    graph: dict[str, set[str]] = {}
+    session = producer = None
+    while pending:
+        aid = pending.pop()
+        if aid in graph:
+            continue
+        row = conn.execute("SELECT * FROM artifacts WHERE artifact_id=?", (aid,)).fetchone()
+        if row is None or (session is not None and row["session_id"] != session):
+            raise QuarantinedOutput
+        session = row["session_id"]
+        parents = {
+            str(p[0])
+            for p in conn.execute(
+                "SELECT parent_artifact_id FROM artifact_lineage WHERE child_artifact_id=?", (aid,)
+            )
+        }
+        rid, graph[aid] = _artifact_binding(conn, row, parents)
+        if aid == artifact_id:
+            producer = rid
+        pending.extend(graph[aid])
+    try:
+        TopologicalSorter(graph).prepare()
+    except CycleError as exc:
+        raise QuarantinedOutput from exc
+    return producer
+
+
+def current_artifact_rows(
+    conn: sqlite3.Connection, rows: list[sqlite3.Row]
+) -> list[dict[str, Any]]:
+    """Keep diagnostics in custody, outside Studio's inventory of usable artifacts."""
+    visible = []
     for row in rows:
-        meta = parse_strict_json(row["metadata_json"] or "{}")
-        require_current(meta)
-        for rid in (row["source_id"], meta.get("run_id") if isinstance(meta, dict) else None):
-            if rid and retired_run(conn, row["session_id"], str(rid)):
-                raise PermissionError(RETIRED_AUTHORITY)
+        try:
+            producer = require_current_artifact(conn, row["artifact_id"])
+        except QuarantinedOutput:
+            continue
+        visible.append({**dict(row), "producer_run_id": producer})
+    return visible

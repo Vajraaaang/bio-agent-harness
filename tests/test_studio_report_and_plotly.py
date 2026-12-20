@@ -21,14 +21,15 @@ from starlette.testclient import TestClient
 from devharness.bio.viz.exporter import export_publication_figure
 from devharness.bio.viz.plot_spec import EpistemicPlotHeader, PlotSpecV2
 from devharness.bio.viz.plotly_builder import build_plotly_figure
-from devharness.custody.canonical import canonical_json_str, sha256_bytes, sha256_file, sha256_json
+from devharness.custody.canonical import sha256_bytes, sha256_file, sha256_json
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.epistemic import propose_aim, transition_aim
 from devharness.custody.ledger import CustodyLedger
-from devharness.custody.policy import init_workspace_policy
+from devharness.custody.policy import init_workspace_policy, load_workspace_policy
 from devharness.interfaces.studio_api import StudioRuntime, create_studio_app
 from devharness.interfaces.studio_report import load_vendored_plotly_bytes
 from devharness.interfaces.workspace_ops import WorkspaceKernelService
+from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor, _canonical_plan_body
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _REF_MOTOR_NEURON_WS = _REPO_ROOT / "results" / "codex-public-v2-20261206"
@@ -73,6 +74,9 @@ def _write_h5ad(path: Path, *, seed: int, n_cells: int = 12) -> None:
     adata.write_h5ad(path)
 
 
+# RET-04 fixture predecessor at a614656db0fb24578a2721d722a36a47e3ada5ad
+# tests/test_studio_report_and_plotly.py
+# SHA-256 f27b788994af114cef29afc3901c542266a370c4a403ae38417027dfa0932211
 def _seed_rich_session(
     ws: Path,
     *,
@@ -105,6 +109,8 @@ def _seed_rich_session(
         workspace_mode=mode,
     )
 
+    step2_inputs = ("in_motor_e09", "in_motor_e10", "in_motor_e11")
+    step3_inputs = ("tbl_prog",)
     # Seed 3 H5AD intake datasets OUT OF ORDER (E10, E09, E11) with unverified layers/counts
     for idx, fname in enumerate(("motor_e10.h5ad", "motor_e09.h5ad", "motor_e11.h5ad")):
         h5_path = data_dir / fname
@@ -233,7 +239,8 @@ def _seed_rich_session(
         fmt="csv",
         source_lane="tier2_exploratory",
         measurement_class="derived_result",
-        metadata={"run_id": "run_step2"},
+        parents=tuple((aid, "tier2_input") for aid in step2_inputs),
+        metadata={"run_id": "run_step2", "filename": findings_csv.name},
     )
 
     verif_csv = out_dir / "independent_verification.csv"
@@ -251,7 +258,8 @@ def _seed_rich_session(
         fmt="csv",
         source_lane="tier2_exploratory",
         measurement_class="derived_result",
-        metadata={"run_id": "run_step2"},
+        parents=tuple((aid, "tier2_input") for aid in step2_inputs),
+        metadata={"run_id": "run_step2", "filename": verif_csv.name},
     )
 
     # Stage summary out of order (E10, E9, E11) to test natural sort
@@ -270,7 +278,8 @@ def _seed_rich_session(
         fmt="csv",
         source_lane="tier2_exploratory",
         measurement_class="derived_result",
-        metadata={"run_id": "run_step2"},
+        parents=tuple((aid, "tier2_input") for aid in step2_inputs),
+        metadata={"run_id": "run_step2", "filename": stage_csv.name},
     )
 
     prog_csv = out_dir / "program_detection_percent.csv"
@@ -290,7 +299,8 @@ def _seed_rich_session(
         fmt="csv",
         source_lane="tier2_exploratory",
         measurement_class="derived_result",
-        metadata={"run_id": "run_step2"},
+        parents=tuple((aid, "tier2_input") for aid in step2_inputs),
+        metadata={"run_id": "run_step2", "filename": prog_csv.name},
     )
 
     # Low-priority capture dump to verify preview prioritization
@@ -303,7 +313,8 @@ def _seed_rich_session(
         fmt="csv",
         source_lane="tier2_exploratory",
         measurement_class="derived_result",
-        metadata={"run_id": "run_step2"},
+        parents=tuple((aid, "tier2_input") for aid in step2_inputs),
+        metadata={"run_id": "run_step2", "filename": cap_csv.name},
     )
 
     # DE result table + Figure B with stored Plotly JSON sidecar
@@ -326,7 +337,8 @@ def _seed_rich_session(
         fmt="csv",
         source_lane="tier2_exploratory",
         measurement_class="derived_result",
-        metadata={"run_id": "run_step3"},
+        parents=tuple((aid, "tier2_input") for aid in step3_inputs),
+        metadata={"run_id": "run_step3", "filename": de_csv.name},
     )
 
     # Analysis summary JSON & Python analysis script for code/metadata packaging + /text
@@ -351,7 +363,8 @@ def _seed_rich_session(
         fmt="json",
         source_lane="tier2_exploratory",
         measurement_class="derived_result",
-        metadata={"run_id": "run_step2"},
+        parents=tuple((aid, "tier2_input") for aid in step2_inputs),
+        metadata={"run_id": "run_step2", "filename": summary_json.name},
     )
 
     script_py = out_dir / "analyze_programs.py"
@@ -371,7 +384,8 @@ def _seed_rich_session(
         fmt="py",
         source_lane="tier2_exploratory",
         measurement_class="derived_result",
-        metadata={"run_id": "run_step2"},
+        parents=tuple((aid, "tier2_input") for aid in step2_inputs),
+        metadata={"run_id": "run_step2", "filename": script_py.name},
     )
 
     # Figure A: PNG without stored .plotly.json (forces on-the-fly Plotly synthesis from prog_csv)
@@ -407,7 +421,8 @@ def _seed_rich_session(
         fmt="png",
         source_lane="export",
         measurement_class="plot_spec",
-        metadata={"run_id": "run_step2", "chart_type": "line"},
+        parents=(("tbl_prog", "plot_source"),),
+        metadata={"source_artifact_id": "tbl_prog", "run_id": "run_step2", "chart_type": "line"},
     )
 
     # Figure B: PNG WITH stored .plotly.json sidecar (volcano from de_csv)
@@ -432,7 +447,8 @@ def _seed_rich_session(
         fmt="png",
         source_lane="export",
         measurement_class="plot_spec",
-        metadata={"run_id": "run_step3", "chart_type": "volcano"},
+        parents=(("tbl_de", "plot_source"),),
+        metadata={"source_artifact_id": "tbl_de", "run_id": "run_step3", "chart_type": "volcano"},
     )
 
     # Seed 3 runs in plans+runs+events: failed attempt, primary step 2, chained step 3
@@ -446,166 +462,78 @@ def _seed_rich_session(
         + "\nprint('done')\n"
     )
     assert len(long_code) > 600
-    run_specs: list[tuple[str, str, str, str, dict[str, Any], dict[str, Any]]] = [
-        (
-            "run_step1_fail",
-            "plan_step1",
-            "failed",
-            "2026-12-06T10:00:01Z",
-            {
-                "plan_id": "plan_step1",
-                "session_id": session_id,
-                "aim_id": "aim_mn",
-                "branch_id": f"{session_id}:main",
-                "purpose": "exploratory",
-                "execution_lane": "tier2_exploratory",
-                "kernel_id": "tier2_exploratory",
-                "inline_code": "raise KeyError('missing_col')",
-                "language": "python",
-            },
-            {
-                "run_id": "run_step1_fail",
-                "plan_id": "plan_step1",
-                "session_id": session_id,
-                "branch_id": f"{session_id}:main",
-                "status": "failed",
-                "evidence_tier": "L1",
-                "calibration_status": "uncalibrated_L1",
-                "error": "KeyError: 'missing_col' at /Users/secretuser/fail.py",
-                "clinical_release_allowed": False,
-            },
-        ),
-        (
-            "run_step2",
-            "plan_step2",
-            "completed",
-            "2026-12-06T10:00:02Z",
-            {
-                "plan_id": "plan_step2",
-                "session_id": session_id,
-                "aim_id": "aim_mn",
-                "branch_id": f"{session_id}:main",
-                "purpose": "exploratory",
-                "execution_lane": "tier2_exploratory",
-                "kernel_id": "tier2_exploratory",
-                "inline_code": long_code,
-                "language": "python",
-                "input_artifact_ids": ["in_motor_e09", "in_motor_e10", "in_motor_e11"],
-            },
-            {
-                "run_id": "run_step2",
-                "plan_id": "plan_step2",
-                "session_id": session_id,
-                "branch_id": f"{session_id}:main",
-                "status": "completed",
-                "evidence_tier": "L1",
-                "calibration_status": "uncalibrated_L1",
-                "input_artifact_ids": ["in_motor_e09", "in_motor_e10", "in_motor_e11"],
-                "clinical_release_allowed": False,
-            },
-        ),
-        (
-            "run_step3",
-            "plan_step3",
-            "completed",
-            "2026-12-06T10:00:03Z",
-            {
-                "plan_id": "plan_step3",
-                "session_id": session_id,
-                "aim_id": "aim_mn",
-                "branch_id": f"{session_id}:main",
-                "purpose": "exploratory",
-                "parent_run_id": "run_step2",
-                "step_name": "Differential Expression Sensitivity",
-                "execution_lane": "tier2_exploratory",
-                "kernel_id": "tier2_exploratory",
-                "inline_code": "print('step 3 sensitivity')",
-                "language": "python",
-                "input_artifact_ids": ["tbl_prog"],
-            },
-            {
-                "run_id": "run_step3",
-                "plan_id": "plan_step3",
-                "session_id": session_id,
-                "branch_id": f"{session_id}:main",
-                "parent_run_id": "run_step2",
-                "step_name": "Differential Expression Sensitivity",
-                "status": "completed",
-                "evidence_tier": "L1",
-                "calibration_status": "uncalibrated_L1",
-                "input_artifact_ids": ["tbl_prog"],
-                "clinical_release_allowed": False,
-            },
-        ),
-    ]
+    # Exercise real plan, receipt, dependency and DAG publication for synthetic files.
+    executor = RuntimeExecutor(
+        workspace=ws, ledger=ledger, dag=dag, policy=load_workspace_policy(ws)
+    )
+
+    def publish(
+        run_id: str,
+        plan_id: str,
+        code: str,
+        inputs: tuple[str, ...],
+        *,
+        error: str | None = None,
+        parent: str | None = None,
+        step_name: str | None = None,
+    ) -> None:
+        request = ExecutionRequest(
+            session_id=session_id,
+            branch_id=f"{session_id}:main",
+            aim_id="aim_mn",
+            kernel_id="tier2_exploratory",
+            execution_lane="tier2_exploratory",
+            purpose="exploratory",
+            inline_code=code,
+            input_artifact_ids=inputs,
+            parent_run_id=parent,
+            step_name=step_name,
+        )
+        plan = _canonical_plan_body(request, plan_id=plan_id)
+        plan["code_sha256"] = sha256_bytes(code.encode())
+        with ledger.transaction() as conn:
+            harvested = [
+                dict(row)
+                for row in conn.execute(
+                    "SELECT artifact_id,sha256,format,measurement_class,"
+                    "json_extract(metadata_json,'$.filename') AS filename FROM artifacts "
+                    "WHERE session_id=? AND source_lane='tier2_exploratory' "
+                    "AND json_extract(metadata_json,'$.run_id')=? ORDER BY artifact_id",
+                    (session_id, run_id),
+                )
+            ]
+        executor._record_run(
+            request=request,
+            run_id=run_id,
+            plan_id=plan_id,
+            plan_sha256=sha256_json(plan),
+            auto_plan_body=plan,
+            calibration_status="uncalibrated_L1",
+            status="failed" if error else "completed",
+            backend="oci",
+            evidence_tier="none" if error else "L1",
+            error=error,
+            payload={"harvested_outputs": harvested},
+            returncode=1 if error else 0,
+        )
+
+    publish(
+        "run_step1_fail",
+        "plan_step1",
+        "raise KeyError('missing_col')",
+        (),
+        error="KeyError: 'missing_col' at /Users/secretuser/fail.py",
+    )
+    publish("run_step2", "plan_step2", long_code, step2_inputs)
+    publish(
+        "run_step3",
+        "plan_step3",
+        "print('step 3 sensitivity')",
+        step3_inputs,
+        parent="run_step2",
+        step_name="Differential Expression Sensitivity",
+    )
     with ledger.transaction() as conn:
-        for run_id, plan_id, status, ts, plan_doc, receipt_doc in run_specs:
-            policy = "devharness.v2.retirement/1"
-            plan_doc.update(retirement_policy=policy, operator_acknowledged_l1=False)
-            p_json = canonical_json_str(plan_doc)
-            p_sha = sha256_json(plan_doc)
-            receipt_doc.update(
-                retirement_policy=policy,
-                plan_sha256=p_sha,
-                execution_lane=plan_doc["execution_lane"],
-                kernel_id=plan_doc["kernel_id"],
-                purpose=plan_doc["purpose"],
-                evidence_tier="L1" if status == "completed" else "none",
-            )
-            r_json = canonical_json_str(receipt_doc)
-            r_sha = sha256_json(receipt_doc)
-            conn.execute(
-                "INSERT INTO plans(plan_id, session_id, aim_id, branch_id, purpose, "
-                "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-                "clinical_release_allowed, created_at) "
-                "VALUES (?, ?, ?, ?, 'exploratory', 'tier2_exploratory', 'tier2_exploratory', "
-                "'uncalibrated_L1', ?, ?, 0, ?)",
-                (plan_id, session_id, "aim_mn", f"{session_id}:main", p_json, p_sha, ts),
-            )
-            ledger.append_event(
-                conn,
-                session_id=session_id,
-                kind="plan_auto_recorded",
-                payload={
-                    "retirement_policy": policy,
-                    "branch_id": plan_doc["branch_id"],
-                    "plan_id": plan_id,
-                    "plan_sha256": p_sha,
-                    "aim_id": "aim_mn",
-                    "kernel_id": "tier2_exploratory",
-                    "purpose": "exploratory",
-                    "calibration_status": "uncalibrated_L1",
-                },
-            )
-            conn.execute(
-                "INSERT INTO runs(run_id, session_id, plan_id, plan_sha256, status, backend, "
-                "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
-                "clinical_release_allowed, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'oci', '[]', ?, ?, ?, 0, ?, ?)",
-                (
-                    run_id,
-                    session_id,
-                    plan_id,
-                    p_sha,
-                    status,
-                    r_json,
-                    r_sha,
-                    receipt_doc["evidence_tier"],
-                    ts,
-                    ts,
-                ),
-            )
-            ev_kind = "run_failed" if status == "failed" else "run_completed"
-            ledger.append_event(
-                conn,
-                session_id=session_id,
-                kind=ev_kind,
-                payload={
-                    **receipt_doc,
-                    "plan_sha256": p_sha,
-                    "receipt_sha256": r_sha,
-                },
-            )
         ledger.append_event(
             conn,
             session_id=session_id,
