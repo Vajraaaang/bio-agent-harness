@@ -126,3 +126,29 @@ paths. Primary integration must retain those bindings, preserve failures
 in critic input and enforce the no-estimate restriction through seal,
 display and export. The composed source, full gates and independent reviews
 remain pending. No release or scientific clearance.
+
+## Independent review follow-up · controls frozen before correction
+
+Base `ad04b6d22b3735dadd58e9582ce929788d1b6872`. These are disclosed
+synthetic author checks prompted by independent review. Retain all earlier
+gates. No statistical qualification, estimator, estimand or approval change.
+
+- Eight donors, four in each arm (0 then 1). Use values
+  (19,20,21,20,9,10,11,10) with an independent constant 20 control.
+  Require −10 continuous units or −1 log2 unit under an intercept and
+  equivalent full categorical block bases. Refuse through-origin binary
+  slopes, implicit arm means and target interactions in audit and fit.
+  Preserve nuisance interactions and legitimate complete pairs. Keep the
+  separate explicitly named direct Gaussian coefficient diagnostic of
+  tests/test_bio_kernels.py distinct from an audited difference.
+- Cross batch (0,0,1,1) twice. For (19,21,0,0,9,11,0,0) require no
+  estimate under either reference or a full batch basis. Check both
+  empty-nuisance and ordinary arm separation. Keep finite supported
+  ordinary, sparse crossed and penalized arm controls, with all eligible
+  failures in BH. A small change in deviance alone cannot establish a
+  finite maximum. Check a combined nuisance direction too.
+- For the 12-donor fixture require refusal of omitted varying known
+  technical identities in donor DE, even under an alias of arm. Explicit
+  adjustment must fail for the alias and succeed for crossed batches.
+  Keep a constant nuisance harmless and preserve valid donor sums and
+  batch evidence in exploratory aggregation.
