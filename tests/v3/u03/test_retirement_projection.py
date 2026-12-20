@@ -7,6 +7,7 @@ import anndata as ad
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.stats import t
 
 from devharness.bio.design import bulk_design_digest
 from devharness.custody.canonical import sha256_file
@@ -15,7 +16,7 @@ from devharness.custody.epistemic import propose_aim
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import init_workspace_policy
 from devharness.interfaces.mcp_server import DevHarnessMcpController
-from devharness.interfaces.workspace_ops import WorkspaceKernelService
+from devharness.interfaces.workspace_ops import WorkspaceKernelService, _review_donor_basis
 from devharness.runtime.executor import ExecutionRequest
 
 
@@ -160,9 +161,14 @@ def test_registered_donor_basis(tmp_path: Path, numeric: bool) -> None:
         )
         census = report["table_census"]["primary"]
         # #46 alone still fits a numeric slope. Only the composed kernel fixes it.
-        if numeric and res.payload["pseudobulk_formula"] == "~ _arm + age + batch":
+        table = pd.read_parquet(ctl.ops.resolve_table(res.payload["table_id"]))
+        widths = (table.upper - table.lower) / (2 * table.se)
+        assert len(widths) == 10 and np.isfinite(widths).all()
+        if numeric and np.allclose(widths, t.ppf(0.975, 8), atol=1e-10, rtol=0):
+            assert res.payload["pseudobulk_formula"] == "~ _arm + age + batch"
             assert report["verdict"] == "VETO" and census["integrity_hold"]
         else:
+            np.testing.assert_allclose(widths, t.ppf(0.975, 7), atol=1e-10, rtol=0)
             assert res.payload["pseudobulk_formula"] == "~ _arm + age + C(batch)"
             assert report["verdict"] == "PASS" and census["adjustment_verified"]
             assert census["df_resid"] == 7 and census["family_size"] == 10
@@ -181,3 +187,61 @@ def test_registered_donor_basis(tmp_path: Path, numeric: bool) -> None:
         assert ctl.ledger.verify_chain()[0]
     finally:
         ctl.close()
+
+
+def test_donor_basis_proof() -> None:
+    donors = pd.DataFrame(
+        dict(
+            _arm=np.arange(12) % 2,
+            batch=np.repeat([2, 0, 1], 4),
+            age=[3, 1, 4, 2, 1, 4, 3, 5, 3, 4, 1, 2],
+            site=1,
+        )
+    )
+    fields = ["age", "batch"]
+    formula = "~ _arm + age + C(batch)"
+    assert _review_donor_basis(donors, fields, formula) == 7
+    for wrong in (None, "~ _arm + age + batch", "~ _arm + C(age) + batch"):
+        with pytest.raises(ValueError, match="Unresolved pseudobulk design"):
+            _review_donor_basis(donors, fields, wrong)
+    with pytest.raises(ValueError, match="Unresolved batch identity"):
+        _review_donor_basis(donors, ["age"], "~ _arm + age")
+    with pytest.raises(ValueError, match="rank_deficient_design"):
+        _review_donor_basis(donors.assign(batch=donors["_arm"]), fields, formula)
+    for missing in ("unknown", "", None):
+        with pytest.raises(ValueError, match="Missing"):
+            _review_donor_basis(donors.assign(site=missing), fields, formula)
+
+
+def test_registration_chronology(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    row = dict(
+        run_id="r",
+        plan_id="p",
+        branch_id="s:main",
+        aim_id="a",
+        kernel_id="bulk_de",
+        execution_lane="tier1_curated",
+        purpose="exploratory",
+        evidence_tier="L1",
+        created_at="",
+        plan_json="{}",
+        receipt_json='{"table_id":"t","table_sha256":"sha"}',
+    )
+
+    def first(status: str, registered: dict[str, tuple[int, str]]) -> int | None:
+        return service._build_audit_run_record(
+            dict(row, status=status),
+            session_id="s",
+            run_seqs={"r": 8},
+            edge_inputs={},
+            edge_outputs={"r": ["t"]},
+            registrations=registered,
+        ).first_access_seq
+
+    assert first("completed", {"t": (3, "sha")}) == 3
+    for status in ("failed", "cancelled", "abstained"):
+        assert first(status, {"t": (3, "sha")}) is None
+    for wrong in ({}, {"t": (3, "other")}, {"t": (9, "sha")}):
+        with pytest.raises(ValueError, match="registration"):
+            first("completed", wrong)
