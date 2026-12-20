@@ -76,17 +76,27 @@ def _schema(wire: Builder, name: str) -> str:
 
 def _code(wire: Builder, method: Method, handler: str) -> tuple[str, str]:
     root = Path(__file__).resolve().parent
-    files = [Path(__file__).resolve(), root.parent / "kernels/nb_irls.py"]
+    # T07 matrix diagnostics and the legacy solver live outside the T11 subpackages.
+    bio = root.parent
+    files = [
+        Path(__file__).resolve(),
+        root / "__init__.py",
+        bio / "__init__.py",
+        bio / "design.py",
+        bio / "storage.py",
+        bio / "kernels/__init__.py",
+        bio / "kernels/nb_irls.py",
+    ]
     for folder in (
         root / "bulk",
         root / "pseudobulk",
         root / "fisher",
-        root.parent / "estimands",
-        root.parent / "estimands/design",
-        root.parent / "measurement_v3",
+        bio / "estimands",
+        bio / "estimands/design",
+        bio / "measurement_v3",
     ):
         files.extend(sorted(folder.glob("*.py")))
-    hashes = [[str(f.relative_to(root.parent)), sha256(f.read_bytes()).hexdigest()] for f in files]
+    hashes = [[f.relative_to(bio).as_posix(), sha256(f.read_bytes()).hexdigest()] for f in files]
     code = wire.artifact("expression-sources", canonical(hashes))
     adapter = wire.artifact("expression-adapter", canonical([method.value, code]))
     implementation = wire.add(
