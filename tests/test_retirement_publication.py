@@ -402,18 +402,37 @@ def test_later_producer_edge_does_not_change_earlier_parents(runner: RuntimeExec
         update={"input_artifact_ids": ("T",), "parameters": {"expression": "T"}}
     )
     prior = ex.execute_tier1(child)
-    # An independent run declares the same stored result in a later operation.
-    other = RuntimeExecutor(
-        workspace=ex.workspace,
-        ledger=ex.ledger,
-        dag=ex.dag,
-        policy=ex.policy,
-        tier1_handlers={"matrix_audit": lambda: dict(first.payload)},
-    )
-    later = other.execute_tier1(_request())
+    # Reproduce a historical dependency added after a real bound delivery.
+    # Both receipts must name the exact output. A cache hit alone adds no such edge.
+    from devharness.custody.epistemic import add_dependency_edge
+
+    later = ex.execute_tier1(_request().model_copy(update={"use_cache": True}))
+    assert later.cache_hit and later.cache_source_run_id == first.run_id
+    assert later.payload == first.payload
+    with ex.ledger.transaction() as conn:
+        add_dependency_edge(
+            conn,
+            session_id="s",
+            source_kind="run",
+            source_id=later.run_id,
+            target_kind="artifact",
+            target_id="T",
+            edge_use="compute",
+        )
     assert ex.dag.read_node(prior.dag_node_sha256)["parents"] == [first.dag_node_sha256]
     assert ex.ledger.verify_workspace(ex.dag)[2] == 3
+    stage = Publication.stage
+
+    def omit(self: Publication, *, parents: tuple[str, ...], **kwargs: Any) -> str:
+        assert set(parents) == {first.dag_node_sha256, later.dag_node_sha256}
+        return stage(self, parents=(first.dag_node_sha256,), **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Publication, "stage", omit)
+        with pytest.raises(ValueError, match="publication"):
+            ex.execute_tier1(child)
     new = ex.execute_tier1(child)
+    assert new.status == "completed"
     assert set(ex.dag.read_node(new.dag_node_sha256)["parents"]) == {
         first.dag_node_sha256,
         later.dag_node_sha256,
