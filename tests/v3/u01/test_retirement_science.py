@@ -391,18 +391,20 @@ def test_arm_difference_bases(continuous: bool, paired: bool) -> None:
     ):
         audit = check_answerability(meta, formula=formula, target_column="arm", bulk_fit=True)
         assert audit["answerable"]
-        original.append(
-            run_bulk_de(
-                counts,
-                ["g", "ctrl"],
-                meta,
-                formula=formula,
-                target_term="arm",
-                measurement_class="continuous_normalized" if continuous else "raw_integer_counts",
-                control_genes=["ctrl"],
-                audited_design_sha256=audit["bulk_design_sha256"],
-            )["rows"][0]["effect"]
-        )
+        original_row = run_bulk_de(
+            counts,
+            ["g", "ctrl"],
+            meta,
+            formula=formula,
+            target_term="arm",
+            measurement_class="continuous_normalized" if continuous else "raw_integer_counts",
+            control_genes=["ctrl"],
+            audited_design_sha256=audit["bulk_design_sha256"],
+        )["rows"][0]
+        if paired and continuous:
+            assert original_row["status"] == "failed" and original_row["effect"] is None
+        else:
+            original.append(original_row["effect"])
         proportional = counts.copy()
         proportional[0, :4] = [18, 20, 22, 20]
         row = run_bulk_de(
@@ -418,7 +420,8 @@ def test_arm_difference_bases(continuous: bool, paired: bool) -> None:
         assert row["status"] == "estimated"
         assert row["effect"] == pytest.approx(-10 if continuous else -1, abs=1e-10)
 
-    np.testing.assert_allclose(original, original[0], atol=1e-10, rtol=0)
+    if not (paired and continuous):
+        np.testing.assert_allclose(original, original[0], atol=1e-10, rtol=0)
 
 
 def test_nuisance_interaction_and_named_mean() -> None:
@@ -427,16 +430,26 @@ def test_nuisance_interaction_and_named_mean() -> None:
     meta["z"] = [0, 1, 0, 1] * 2
     audit = check_answerability(meta, formula="~ arm + x*z", target_column="arm", bulk_fit=True)
     assert audit["answerable"]
-    row = run_bulk_de(
-        counts,
-        ["g", "ctrl"],
-        meta,
-        formula="~ arm + x*z",
-        target_term="arm",
-        measurement_class="continuous_normalized",
-        audited_design_sha256=audit["bulk_design_sha256"],
-    )["rows"][0]
+
+    def fit(values: np.ndarray) -> dict[str, Any]:
+        result: dict[str, Any] = run_bulk_de(
+            values,
+            ["g", "ctrl"],
+            meta,
+            formula="~ arm + x*z",
+            target_term="arm",
+            measurement_class="continuous_normalized",
+            audited_design_sha256=audit["bulk_design_sha256"],
+        )["rows"][0]
+        return result
+
+    exact = fit(counts)
+    assert exact["status"] == "failed" and exact["effect"] is None
+    noisy = counts.copy()
+    noisy[0] += [1, -1, 0, 0, -1, 1, 0, 0]
+    row = fit(noisy)
     assert row["effect"] == pytest.approx(-10, abs=1e-10)
+    assert row["se"] > 0
     meta["arm"] = list("aaaabbbb")
     named = run_bulk_de(
         counts,
