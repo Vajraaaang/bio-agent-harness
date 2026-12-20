@@ -1784,10 +1784,11 @@ class RuntimeExecutor:
             ordered.append(aid)
         if not ordered:
             return []
+        branch_id = branch_id if branch_id is not None else f"{session_id}:main"
         fetched: list[tuple[str, dict[str, Any]]] = []
         with self.ledger.transaction() as conn:
             for aid in ordered:
-                if branch_id is not None and not self.ledger.is_artifact_visible_on_branch(
+                if not self.ledger.is_artifact_visible_on_branch(
                     session_id, branch_id, aid, conn=conn
                 ):
                     raise PermissionError(

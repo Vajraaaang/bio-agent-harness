@@ -168,10 +168,10 @@ def retired_session(conn: sqlite3.Connection, session_id: str) -> bool:
 class QuarantinedOutput(PermissionError):
     """Registration alone does not publish an execution result."""
 
-    def __init__(self) -> None:
-        super().__init__(
-            f"{RETIRED_AUTHORITY}: derived output lacks a matching committed L1 producer"
-        )
+    def __init__(
+        self, reason: str = "derived output lacks a matching committed L1 producer"
+    ) -> None:
+        super().__init__(f"{RETIRED_AUTHORITY}: {reason}")
 
 
 def _completed_receipt(conn: sqlite3.Connection, sid: str, rid: str) -> dict[str, Any]:
@@ -266,10 +266,14 @@ def _check_output(
             key: sha_key for key, sha_key in TIER1_OUTPUT_ID_SHA_PAIRS if receipt.get(key) == aid
         }
         # Countsplit uses summary_table_id paired with table_sha256.
-        if not keys or any(
-            receipt.get(sha_key or "table_sha256") != row["sha256"] for sha_key in keys.values()
-        ):
+        if not keys:
             raise QuarantinedOutput
+        for sha_key in keys.values():
+            digest_key = sha_key or "table_sha256"
+            if receipt.get(digest_key) != row["sha256"]:
+                raise QuarantinedOutput(
+                    f"artifact digest differs from committed receipt {digest_key}"
+                )
         # Some curated outputs are children of another output of the same run.
         if "transform_summary_table_id" in keys:
             expected = {receipt.get("transformed_dataset_id")}

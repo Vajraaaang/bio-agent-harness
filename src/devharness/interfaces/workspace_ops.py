@@ -3320,6 +3320,24 @@ class WorkspaceKernelService:
             return {}
         return {**event, "design_kind": definition.get("design_kind", "observational")}
 
+    def _verify_external_table_digest(self, session_id: str, external_table_id: str) -> None:
+        # Check digest correspondence before selecting eligible peers. A
+        # damaged table is not evidence that no comparison was supplied.
+        with self.ledger.transaction() as conn:
+            candidates = conn.execute(
+                "SELECT a.sha256, r.receipt_json FROM artifacts a JOIN runs r "
+                "ON a.session_id=r.session_id AND "
+                "json_extract(r.receipt_json,'$.table_id')=a.artifact_id "
+                "WHERE a.session_id=? AND a.artifact_id=? AND r.status='completed'",
+                (session_id, external_table_id),
+            )
+            for candidate in candidates:
+                receipt = self._safe_dict_json(candidate["receipt_json"])
+                if receipt.get("table_sha256") != candidate["sha256"]:
+                    raise PermissionError(
+                        "External table disagrees with committed receipt table_sha256"
+                    )
+
     def run_critic_review(
         self,
         *,
@@ -3346,6 +3364,8 @@ class WorkspaceKernelService:
             run_id=run_id,
             table_id=table_id,
         )
+        if external_table_id and requested_tier == "L3":
+            self._verify_external_table_digest(session_id, external_table_id)
         fp_input = self._load_forking_paths_input(session_id)
         primary_fp_audit = audit_run_forking_paths(fp_input, target_run_id=run_id)
         holds = validate_claim_scope(
