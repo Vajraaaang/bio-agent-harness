@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -145,4 +146,109 @@ def test_attempt_cannot_relabel_an_unpublished_file(
     cached = executor().execute_tier1(corrected.model_copy(update={"use_cache": True}))
     assert cached.cache_hit and cached.cache_source_run_id == fresh.run_id
     assert cached.payload["table_id"] == aid
+    assert owner.ledger.verify_chain()[0] and owner.dag.verify_root()[0]
+
+
+def _file_executor(owner: quarantine.Owner, paths: list[Path], *, succeed: bool) -> RuntimeExecutor:
+    def produce(**_kwargs: Any) -> dict[str, Any]:
+        aid, path, digest = owner.ops.save_result_table("audit", [{"metric": "test", "value": 4}])
+        paths.append(path)
+        if not succeed:
+            raise ValueError("failure after registration")
+        return {"table_id": aid, "table_sha256": digest}
+
+    return RuntimeExecutor(
+        workspace=owner.workspace,
+        ledger=owner.ledger,
+        dag=owner.dag,
+        policy=owner.policy,
+        tier1_handlers={"matrix_audit": produce},
+    )
+
+
+@pytest.mark.parametrize("variant", ["rename", "hardlink"])
+def test_raw_alias_refused_before_handler(owner: quarantine.Owner, variant: str) -> None:
+    paths: list[Path] = []
+    failed = _file_executor(owner, paths, succeed=False).execute_tier1(
+        quarantine._request("matrix_audit")
+    )
+    assert failed.status == "failed" and len(paths) == 1
+    alias = owner.workspace / "alias.parquet"
+    if variant == "hardlink":
+        alias.hardlink_to(paths[0])
+    else:
+        paths[0].rename(alias)
+    executor = _file_executor(owner, paths, succeed=True)
+    request = quarantine._request("matrix_audit", parameters={"expression": alias.name})
+    with pytest.raises(PermissionError, match="Unpublished run output cannot be reused"):
+        owner.ledger.require_no_unpublished_input(str(alias))
+    with pytest.raises(PermissionError, match="Unpublished run output cannot be reused"):
+        executor.execute_tier1(request)
+    assert len(paths) == 1
+    fresh = owner.workspace / "independent.csv"
+    fresh.write_text("gene_id,A,B\ng,4,5\n")
+    good = executor.execute_tier1(
+        quarantine._request("matrix_audit", parameters={"expression": fresh.name})
+    )
+    assert good.status == "completed" and len(paths) == 2
+    owner.ledger.require_no_unpublished_input(good.payload["table_id"])
+    owner.ledger.require_no_unpublished_input(str(paths[1]))
+    assert owner.ledger.verify_chain()[0] and owner.dag.verify_root()[0]
+
+
+def test_alias_swap_after_run_event_aborts_publication(
+    owner: quarantine.Owner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths: list[Path] = []
+    request = quarantine._request("matrix_audit")
+    failed = _file_executor(owner, paths, succeed=False).execute_tier1(request)
+    assert failed.status == "failed"
+    append = owner.ledger.append_event
+    swapped: list[str] = []
+
+    def swap(*args: Any, **kwargs: Any) -> tuple[int, str]:
+        result = append(*args, **kwargs)
+        if kwargs["kind"] == "run_completed":
+            assert sha256_file(paths[0]) == sha256_file(paths[1])
+            assert not paths[0].samefile(paths[1])
+            paths[0].replace(paths[1])
+            swapped.append(kwargs["payload"]["run_id"])
+        return result
+
+    monkeypatch.setattr(owner.ledger, "append_event", swap)
+    with pytest.raises(PermissionError, match="output"):
+        _file_executor(owner, paths, succeed=True).execute_tier1(request)
+    assert len(swapped) == 1
+    with owner.ledger.transaction() as conn:
+        assert not conn.execute("SELECT 1 FROM runs WHERE run_id=?", swapped).fetchone()
+        assert (
+            conn.execute("SELECT status FROM runs WHERE run_id=?", (failed.run_id,)).fetchone()[0]
+            == "failed"
+        )
+    assert owner.ledger.verify_chain()[0] and owner.dag.verify_root()[0]
+
+
+def test_swapped_committed_file_cannot_reenter_by_id_or_path(owner: quarantine.Owner) -> None:
+    paths: list[Path] = []
+    request = quarantine._request("matrix_audit")
+    assert _file_executor(owner, paths, succeed=False).execute_tier1(request).status == "failed"
+    executor = _file_executor(owner, paths, succeed=True)
+    good = executor.execute_tier1(request)
+    assert good.status == "completed"
+    aid = good.payload["table_id"]
+    assert sha256_file(paths[0]) == sha256_file(paths[1])
+    owner.ledger.require_no_unpublished_input(aid)
+    owner.ledger.require_no_unpublished_input(str(paths[1]))
+    with owner.ledger.transaction() as conn:
+        owner.ledger.require_current_run(conn, session_id="s", run_id=good.run_id)
+    paths[0].replace(paths[1])
+    with owner.ledger.transaction() as conn:
+        with pytest.raises(PermissionError, match="output"):
+            owner.ledger.require_current_run(conn, session_id="s", run_id=good.run_id)
+        for ref in (aid, str(paths[1])):
+            with pytest.raises(PermissionError, match="Unpublished run output cannot be reused"):
+                owner.ledger.require_no_unpublished_input(ref, conn=conn)
+    with pytest.raises(PermissionError, match="Unpublished run output cannot be reused"):
+        executor.execute_tier1(quarantine._request("matrix_audit", input_artifact_ids=(aid,)))
+    assert len(paths) == 2
     assert owner.ledger.verify_chain()[0] and owner.dag.verify_root()[0]

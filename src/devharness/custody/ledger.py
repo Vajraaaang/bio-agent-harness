@@ -20,6 +20,7 @@ from devharness.custody.canonical import (
     canonical_json_str,
     parse_strict_json,
     sha256_bytes,
+    sha256_file,
     sha256_json,
     utc_now_iso,
 )
@@ -1683,7 +1684,26 @@ class CustodyLedger:
             )
         ):
             raise PermissionError(f"{RETIRED}: receipt does not match current plan")
+        self.require_current_run_outputs(conn, run_id)
         return plan
+
+    def require_current_run_outputs(self, conn: sqlite3.Connection, run_id: str) -> None:
+        """Recheck registered files before relying on a run or its cached delivery."""
+        rows = conn.execute(
+            "SELECT e.source_id,e.target_id FROM runs r JOIN dependency_edges e "
+            "ON e.session_id=r.session_id AND e.source_kind='run' "
+            "AND e.source_id=COALESCE("
+            "json_extract(r.receipt_json,'$.cache_source_run_id'),r.run_id) "
+            "AND e.target_kind='artifact' AND e.edge_use='compute' WHERE r.run_id=?",
+            (run_id,),
+        ).fetchall()
+        if rows:
+            try:
+                self.check_curated_outputs(
+                    conn, rows[0][0], tuple(row[1] for row in rows), published=True
+                )
+            except FileNotFoundError as exc:
+                raise FileNotFoundError("Curated output file missing") from exc
 
     def require_current_approvals(
         self,
@@ -3595,18 +3615,67 @@ class CustodyLedger:
         finally:
             _OUTPUT_ATTEMPT.reset(token)
 
-    def _output_file(self, relative_path: str) -> tuple[str, str]:
+    @staticmethod
+    def _file_identity(info: os.stat_result) -> str:
+        return sha256_json([info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", None)])
+
+    def _output_workspace(self) -> Path:
         root = self.db_path.parent
-        if root.name == ".devharness-daemon":
-            root = root.parent
+        return root.parent if root.name == ".devharness-daemon" else root
+
+    def require_no_unpublished_input(
+        self, reference: str, *, conn: sqlite3.Connection | None = None
+    ) -> None:
+        """Check physical output ownership in addition to ID, branch and digest checks."""
+        ref = reference.strip()
+        if not ref or "\x00" in ref:
+            return
+        with self._use_conn(conn) as tx:
+            row = tx.execute(
+                "SELECT relative_path FROM artifacts WHERE artifact_id=?", (ref,)
+            ).fetchone()
+            root = self._output_workspace()
+            path = (root / (row[0] if row else ref)).resolve()
+            if not path.is_relative_to(root):
+                return
+            try:
+                info = path.stat()
+            except (FileNotFoundError, NotADirectoryError):
+                # Preserve the caller's ordinary missing-input diagnostics.
+                return
+            identity = self._file_identity(info)
+            relative = path.relative_to(root).as_posix()
+            for owner in tx.execute(
+                "SELECT artifact_id,session_id,relative_path,sha256,metadata_json FROM artifacts "
+                "WHERE json_extract(metadata_json,'$._output_attempt') IS NOT NULL AND "
+                "(relative_path=? OR json_extract(metadata_json,'$._output_file')=?)",
+                (relative, identity),
+            ):
+                meta = parse_strict_json(owner["metadata_json"])
+                if (
+                    owner["relative_path"] != relative
+                    or (row is not None and owner["artifact_id"] != ref)
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_nlink != 1
+                    or (
+                        meta.get("_output_file") != identity
+                        and sha256_file(path) != owner["sha256"]
+                    )
+                ):
+                    raise PermissionError("Unpublished run output cannot be reused")
+                producer = (meta["_output_attempt"], owner["artifact_id"], owner["sha256"])
+                if not self._current_producers(tx, owner["session_id"], {producer}):
+                    raise PermissionError("Derived output lacks a matching committed L1 producer")
+
+    def _output_file(self, relative_path: str) -> tuple[str, str]:
+        root = self._output_workspace()
         path = (root / relative_path).resolve(strict=True)
         if not path.is_relative_to(root):
             raise PermissionError("Curated output escapes workspace")
         info = path.stat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise PermissionError("Curated output requires an independent regular file")
-        identity = sha256_json([info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", None)])
-        return path.relative_to(root).as_posix(), identity
+        return path.relative_to(root).as_posix(), self._file_identity(info)
 
     def _bind_curated_output(
         self,
@@ -3634,12 +3703,15 @@ class CustodyLedger:
         conn: sqlite3.Connection,
         run_id: str,
         artifact_ids: tuple[str, ...],
+        *,
+        published: bool = False,
     ) -> tuple[str, ...]:
         """Only this handler's files may acquire its compute edges."""
         registered = []
         for aid in artifact_ids:
             row = conn.execute(
-                "SELECT relative_path,metadata_json FROM artifacts WHERE artifact_id=?", (aid,)
+                "SELECT relative_path,metadata_json,sha256 FROM artifacts WHERE artifact_id=?",
+                (aid,),
             ).fetchone()
             if row is None:
                 # A receipt-only declaration must never bind a future registration.
@@ -3649,9 +3721,20 @@ class CustodyLedger:
             if attempt is not None or _OUTPUT_ATTEMPT.get() is not None:
                 if attempt != run_id:
                     raise PermissionError("Curated output belongs to another attempt")
-                _, identity = self._output_file(row["relative_path"])
+                path, identity = self._output_file(row["relative_path"])
                 if identity != meta.get("_output_file"):
-                    raise PermissionError("Curated output changed after registration")
+                    # Historical custody allows byte-for-byte restoration at the committed
+                    # path, never substitution with another attempt's file.
+                    if (
+                        not published
+                        or conn.execute(
+                            "SELECT 1 FROM artifacts WHERE json_extract(metadata_json, "
+                            "'$._output_file')=? LIMIT 1",
+                            (identity,),
+                        ).fetchone()
+                        or sha256_file(self._output_workspace() / path) != row["sha256"]
+                    ):
+                        raise PermissionError("Curated output changed after registration")
             registered.append(aid)
         return tuple(registered)
 

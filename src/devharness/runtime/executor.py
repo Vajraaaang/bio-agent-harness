@@ -485,6 +485,7 @@ class RuntimeExecutor:
                         f"Artifact {aid!r} is not visible on branch {request.branch_id!r} "
                         f"in session {request.session_id!r}"
                     )
+                self.ledger.require_no_unpublished_input(aid, conn=tx_conn)
             for raw_ref in self._collect_param_artifact_refs(request):
                 self._validate_param_artifact_ref(
                     tx_conn,
@@ -492,6 +493,7 @@ class RuntimeExecutor:
                     branch_id=request.branch_id,
                     raw_ref=raw_ref,
                 )
+                self.ledger.require_no_unpublished_input(raw_ref, conn=tx_conn)
 
         if conn is not None:
             _validate(conn)
@@ -1141,6 +1143,15 @@ class RuntimeExecutor:
                     skip_output_artifact_edges=skip_output_artifact_edges,
                     cache_source_run_id=cache_source_run_id,
                 )
+                # Event and edge writers can run after initial validation. Recheck the
+                # same files at the last SQL barrier, including a cache delivery.
+                if status == "completed" and request.execution_lane == "tier1_curated":
+                    self.ledger.check_curated_outputs(
+                        conn,
+                        cache_source_run_id if cache_hit and cache_source_run_id else run_id,
+                        all_output_aids,
+                        published=cache_hit,
+                    )
             dag_node_sha = staged.commit()
         except Exception:
             if staged is not None:
