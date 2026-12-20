@@ -460,16 +460,16 @@ class ExecutionDAG:
             return  # Older declarations still undergo the unpublished alias check.
         path = data["registration"]["relative_path"]
         if self._output_file(path) != tuple(recorded):
-            raise PermissionError("Unpublished or replaced run output")
+            raise PermissionError("Unpublished run output cannot be reused: file replaced")
         target = (self.output_workspace / path).resolve(strict=True)
         if not target.is_relative_to(self.output_workspace):
-            raise PermissionError("Unpublished or replaced run output")
+            raise PermissionError("Unpublished run output cannot be reused: file replaced")
         if (
             target.is_file()
             and self._hash_regular_streaming(target.parent, target.name)
             != data["registration"]["sha256"]
         ):
-            raise PermissionError("Unpublished or changed run output")
+            raise PermissionError("Unpublished run output cannot be reused: file changed")
 
     def check_unpublished_inputs(
         self,

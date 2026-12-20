@@ -248,4 +248,6 @@ def test_direct_input_and_current_output_recheck_equal_bytes(tmp_path: Path) -> 
         for ref in (t.aid, t.path.name, str(t.path)):
             with pytest.raises(PermissionError, match="Unpublished"):
                 t.ledger.require_no_unpublished_input(ref, conn=conn)
+    with pytest.raises(PermissionError, match="Unpublished run output cannot be reused"):
+        t.runner.execute_tier1(t.request.model_copy(update={"input_artifact_ids": (t.aid,)}))
     assert t.ledger.verify_workspace(t.dag) == before

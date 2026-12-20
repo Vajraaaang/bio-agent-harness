@@ -487,13 +487,10 @@ class RuntimeExecutor:
         for ref in tuple(references):
             if not ref or "\x00" in ref:
                 continue
+            self.ledger.require_no_unpublished_input(ref, conn=conn)
             path = (self.workspace / ref).resolve()
             if path.is_relative_to(self.workspace):
                 references.add(path.relative_to(self.workspace).as_posix())
-        if references:
-            self.dag.check_unpublished_inputs(
-                references, self.ledger.completed_output_bindings(conn)
-            )
         if artifacts:
             self._check_artifact_checkpoints(conn, request, artifacts)
             for aid, path_ref in conn.execute(
