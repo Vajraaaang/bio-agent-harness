@@ -545,25 +545,56 @@ def bulk_identity_columns(
     ]
 
 
-def _bulk_batch_identification(
-    df: pd.DataFrame,
-    formula: str,
-    batches: set[str],
-    diagnostics: dict[str, Any],
-) -> bool:
-    """Check batch identity regardless of numeric coding, without changing the fit."""
-    numeric = {
+def is_batch_identity(column: str) -> bool:
+    """Names reserved for nominal technical identities by the bulk audit."""
+    return column.casefold() in _NUISANCE_CANDIDATES
+
+
+def bulk_model_metadata(df: pd.DataFrame) -> pd.DataFrame:
+    """Interpret recognized batch IDs as labels at both audit and fit."""
+    nominal = {
         col: "category"
-        for col in batches
-        if pd.api.types.is_numeric_dtype(df[col]) and df[col].nunique() > 1
+        for col in df.columns
+        if is_batch_identity(str(col))
+        and pd.api.types.is_numeric_dtype(df[col])
+        and df[col].nunique() > 1
     }
-    if not numeric:
+    return df.astype(nominal) if nominal else df
+
+
+def unsupported_binary_target_scale(design: pd.DataFrame, target: str) -> bool:
+    """A one-coefficient contrast only spans both numeric arms at unit distance."""
+    if target not in design:
+        return False
+    levels = np.unique(design[target].to_numpy(dtype=float))
+    return bool(len(levels) == 2 and levels[1] - levels[0] != 1.0)
+
+
+def _ambiguous_numeric_batch(
+    df: pd.DataFrame, col: str, terms: Sequence[tuple[_FormulaFactor, ...]]
+) -> bool:
+    # Custom names are only known to the audit. Require an explicit formula
+    # that also carries their nominal semantics to the kernel.
+    return (
+        not is_batch_identity(col)
+        and pd.api.types.is_numeric_dtype(df[col])
+        and not pd.api.types.is_bool_dtype(df[col])
+        and df[col].nunique() > 1
+        and any(f.column == col and not f.categorical for term in terms for f in term)
+    )
+
+
+def conflicting_unit_labels(df: pd.DataFrame, units: Sequence[str], column: str) -> bool:
+    """Do not split a known biological unit into independent rows by renaming it."""
+    if column.casefold() in {"sample", "sample_id"} or df[column].isna().any():
         return True
-    nominal = build_design_matrix(formula, df.astype(numeric))
-    audit = design_matrix_diagnostics(nominal)
-    diagnostics["nominal_batch_rank"] = audit["rank"]
-    diagnostics["nominal_batch_columns"] = audit["column_count"]
-    return bool(audit["rank"] == audit["standardized_rank"] == audit["column_count"])
+    selected = pd.Series(units, index=df.index)
+    for name in df.columns:
+        if str(name).casefold() in BIOLOGICAL_UNIT_COLUMNS and name != column:
+            known = df[name].astype(str).str.strip()
+            if selected.groupby(known).nunique().gt(1).any():
+                return True
+    return False
 
 
 def _bulk_design_refusals(
@@ -574,6 +605,7 @@ def _bulk_design_refusals(
     batch_columns: Sequence[str],
     target: str,
     minimum_units: int,
+    design: pd.DataFrame,
     diagnostics: dict[str, Any],
 ) -> list[str]:
     """The legacy bulk estimator consumes one row per observation without aggregation."""
@@ -582,6 +614,8 @@ def _bulk_design_refusals(
     main = {term[0].column: term[0] for term in terms if len(term) == 1}
     if target not in main:
         refusals.append("target_column_absent_from_formula")
+    elif unsupported_binary_target_scale(design, target):
+        refusals.append("unsupported_binary_target_scale")
     candidates = {str(c) for c in df.columns if str(c).casefold() in _NUISANCE_CANDIDATES}
     batches = candidates.union(batch_columns)
     for col in batches:
@@ -589,21 +623,13 @@ def _bulk_design_refusals(
         if (
             df[col].isna().any()
             or labels.isin({"", "na", "none", "unknown", "nan"}).any()
+            or _ambiguous_numeric_batch(df, col, terms)
             or (df[col].nunique() > 1 and (col not in main or col == target or col == unit_column))
         ):
             refusals.append("DESIGN_MISMATCH")
             break
-    if not refusals and not _bulk_batch_identification(df, formula, batches, diagnostics):
-        refusals.append("rank_deficient_or_confounded_design")
-    if unit_column.casefold() in {"sample", "sample_id"} or df[unit_column].isna().any():
+    if conflicting_unit_labels(df, units, unit_column):
         refusals.append("UNIT_UNVERIFIED")
-    # A library or specimen key cannot split a known repeated donor into independent units.
-    for col in df.columns:
-        if str(col).casefold() in BIOLOGICAL_UNIT_COLUMNS and col != unit_column:
-            known = df[col].astype(str).str.strip()
-            if pd.Series(units, index=df.index).groupby(known).nunique().gt(1).any():
-                refusals.append("UNIT_UNVERIFIED")
-                break
     if len(set(units)) < len(df):
         # Only units with within-unit variation contribute to a blocked contrast.
         distinct = df[target].groupby(units).nunique()
@@ -623,6 +649,29 @@ def _bulk_design_refusals(
         ):
             refusals.append("Pseudoreplication")
     return refusals
+
+
+def _design_report(
+    diag: dict[str, Any],
+    requested: pd.DataFrame,
+    modeled: pd.DataFrame,
+    formula: str,
+    limit: float,
+) -> dict[str, Any]:
+    """Keep legacy requested diagnostics separate from the nominal matrix used by every gate."""
+    if requested is modeled:
+        return diag
+    original = design_matrix_diagnostics(
+        build_design_matrix(formula, requested), condition_number_limit=limit
+    )
+    return {
+        **diag,
+        **original,
+        "diagnostic_scope": "requested_formula",
+        "nominal_batch_rank": diag["rank"],
+        "nominal_batch_columns": diag["column_count"],
+        "consumed_design": diag,
+    }
 
 
 def check_answerability(
@@ -666,7 +715,8 @@ def check_answerability(
         extract_formula_columns(full_formula, [str(c) for c in df.columns]) | {target_column}
     )
     eval_df = _collapse_constant_units(df, units, model_cols)
-    design_df = build_design_matrix(full_formula, eval_df)
+    model_df = bulk_model_metadata(eval_df) if bulk_fit else eval_df
+    design_df = build_design_matrix(full_formula, model_df)
     diag = design_matrix_diagnostics(
         np.asarray(design_df, dtype=float), condition_number_limit=condition_number_limit
     )
@@ -687,7 +737,7 @@ def check_answerability(
 
     if len(unique_units) < len(df) and len(eval_df) == len(df) and model_cols:
         alias_witness = _audit_unit_level_between_design(
-            df,
+            model_df,
             units,
             model_cols,
             full_formula=full_formula,
@@ -737,6 +787,7 @@ def check_answerability(
             batch_columns,
             target_column,
             2 * min_units_per_arm,
+            design_df,
             diag,
         )
         if bulk_fit
@@ -764,7 +815,9 @@ def check_answerability(
         "observation_count": int(len(df)),
         "level_unit_counts": level_unit_counts,
         "alias_proof": alias_witness,
-        "diagnostics": diag,
+        "diagnostics": _design_report(
+            diag, eval_df, model_df, full_formula, condition_number_limit
+        ),
         "refusal_codes": refusal_codes,
     }
 

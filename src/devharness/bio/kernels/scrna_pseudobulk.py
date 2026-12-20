@@ -10,7 +10,11 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
-from devharness.bio.design import extract_biological_units
+from devharness.bio.design import (
+    conflicting_unit_labels,
+    extract_biological_units,
+    is_batch_identity,
+)
 from devharness.bio.kernels.bulk_de import run_bulk_de
 from devharness.bio.measurement import inspect_expression_artifact
 from devharness.bio.storage import ChunkedExpressionStore
@@ -28,6 +32,8 @@ def _build_donor_metadata(
     meta_rows: list[dict[str, Any]] = []
     for d in eligible_donors:
         sub_obs = obs.loc[keep_mask & (obs["_unit_id"] == d)]
+        if sub_obs[condition_column].isna().any():
+            raise ValueError(f"Donor '{d}' has missing condition values")
         conds = sub_obs[condition_column].astype(str).unique().tolist()
         if len(conds) != 1:
             raise ValueError(f"Donor '{d}' spans multiple condition levels: {conds}")
@@ -37,15 +43,12 @@ def _build_donor_metadata(
             "cell_count": int(len(sub_obs)),
         }
         for cov in covariates:
-            vals = sub_obs[cov].unique().tolist()
-            if len(vals) == 1:
-                row_meta[cov] = vals[0]
-            elif pd.api.types.is_numeric_dtype(sub_obs[cov]) and not pd.api.types.is_bool_dtype(
-                sub_obs[cov]
-            ):
-                row_meta[cov] = float(sub_obs[cov].mean())
-            else:
-                raise ValueError(f"Donor '{d}' spans multiple values for covariate '{cov}'")
+            vals = sub_obs[cov].unique()
+            if len(vals) != 1 or pd.isna(vals[0]):
+                raise ValueError(
+                    f"Donor '{d}' spans multiple values or missing data for covariate '{cov}'"
+                )
+            row_meta[cov] = vals[0]
         meta_rows.append(row_meta)
     return pd.DataFrame(meta_rows).set_index(resolved_unit_col, drop=False)
 
@@ -68,6 +71,13 @@ def aggregate_donor_pseudobulk(
         if cov not in obs.columns:
             raise KeyError(f"Covariate column '{cov}' missing from obs")
     units, resolved_unit_col = extract_biological_units(obs, unit_column=unit_column)
+    if conflicting_unit_labels(obs, units, resolved_unit_col):
+        raise ValueError("UNIT_UNVERIFIED: conflicting pseudobulk unit assignments")
+    fields = [condition_column, resolved_unit_col, *covariates]
+    if len(fields) != len(set(fields)) or set(fields).intersection(
+        {"_unit_id", "_arm", "cell_count", "total_counts"}
+    ):
+        raise ValueError("DESIGN_MISMATCH: conflicting pseudobulk metadata roles")
     obs["_unit_id"] = units
 
     if cell_type_column is not None and target_cell_type is not None:
@@ -117,6 +127,20 @@ def aggregate_donor_pseudobulk(
     return pb_matrix, pb_meta
 
 
+def _pseudobulk_formula(metadata: pd.DataFrame, covariates: Sequence[str]) -> str:
+    """Preserve quantitative donor values and nominal batch IDs in every fold."""
+    terms = ["_arm"]
+    for cov in covariates:
+        if metadata[cov].nunique() < 2:
+            continue
+        numeric = pd.api.types.is_numeric_dtype(metadata[cov])
+        if is_batch_identity(cov) or not numeric or pd.api.types.is_bool_dtype(metadata[cov]):
+            terms.append(f"C({cov})")
+        else:
+            terms.append(cov)
+    return "~ " + " + ".join(terms)
+
+
 def run_scrna_pseudobulk_dreamlet(
     expression_path: Path,
     *,
@@ -162,18 +186,7 @@ def run_scrna_pseudobulk_dreamlet(
             "cells do not count as independent donors"
         )
 
-    cov_terms: list[str] = []
-    for cov in covariates:
-        if pb_meta[cov].nunique(dropna=True) < 2:
-            continue
-        if pd.api.types.is_numeric_dtype(pb_meta[cov]) and not pd.api.types.is_bool_dtype(
-            pb_meta[cov]
-        ):
-            cov_terms.append(cov)
-        else:
-            cov_terms.append(f"C({cov})")
-    pb_formula = "~ _arm" + ("".join(f" + {t}" for t in cov_terms))
-
+    pb_formula = _pseudobulk_formula(pb_meta, covariates)
     primary = run_bulk_de(
         pb_counts,
         store.var_names,
@@ -192,17 +205,7 @@ def run_scrna_pseudobulk_dreamlet(
             if min(int((sub_meta["_arm"] == 1).sum()), int((sub_meta["_arm"] == 0).sum())) < 2:
                 skipped_lodo_donors.append(omitted)
                 continue
-            sub_cov_terms: list[str] = []
-            for cov in covariates:
-                if sub_meta[cov].nunique(dropna=True) < 2:
-                    continue
-                if pd.api.types.is_numeric_dtype(sub_meta[cov]) and not pd.api.types.is_bool_dtype(
-                    sub_meta[cov]
-                ):
-                    sub_cov_terms.append(cov)
-                else:
-                    sub_cov_terms.append(f"C({cov})")
-            sub_formula = "~ _arm" + ("".join(f" + {t}" for t in sub_cov_terms))
+            sub_formula = _pseudobulk_formula(sub_meta, covariates)
             sub_counts = np.delete(pb_counts, idx, axis=1)
             try:
                 fit = run_bulk_de(
@@ -217,7 +220,7 @@ def run_scrna_pseudobulk_dreamlet(
             except ValueError:
                 skipped_lodo_donors.append(omitted)
                 continue
-            lodo_results[omitted] = [r for r in fit["rows"] if r["status"] == "estimated"]
+            lodo_results[omitted] = fit["rows"]
 
     return {
         "kernel_id": "scrna_pseudobulk_dreamlet",

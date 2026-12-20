@@ -18,9 +18,12 @@ from devharness.bio.design import (
     BIOLOGICAL_UNIT_COLUMNS,
     build_design_matrix,
     bulk_design_digest,
+    bulk_model_metadata,
+    conflicting_unit_labels,
     extract_biological_units,
     parse_safe_formula,
     require_design_condition,
+    unsupported_binary_target_scale,
 )
 from devharness.bio.kernels.nb_irls import DenseDesign, FixedEffectDesign, fit_statsmodels_nb
 from devharness.bio.kernels.normalization import calibrate_dispersions
@@ -118,6 +121,8 @@ def _fit_separated_gene_lrt(
     log2_inv: float,
 ) -> tuple[float, float] | None:
     """Covariate-preserving Firth/ridge-stabilized NB LRT for completely separated genes."""
+    if not np.isfinite(red_params).all() or not np.isfinite(off_row).all():
+        return None
     mu_red = np.exp(np.clip(red_design.predict(red_params[None, :])[0] + off_row, -20.0, 20.0))
     ll_red = float(_nb_llf_per_gene(y_row[None, :], mu_red[None, :], alpha_slice)[0])
     beta_full = np.insert(red_params.copy(), target_idx, 0.0)
@@ -133,12 +138,18 @@ def _fit_separated_gene_lrt(
         try:
             step = np.linalg.solve(hess, score)
         except np.linalg.LinAlgError:
-            break
+            return None
+        if not np.isfinite(step).all():
+            return None
         beta_full += np.clip(step, -2.0, 2.0)
         if float(np.max(np.abs(step))) < 1e-6:
             break
+    else:
+        return None
     mu_full = np.exp(np.clip(design_mat @ beta_full + off_row, -20.0, 20.0))
     ll_full = float(_nb_llf_per_gene(y_row[None, :], mu_full[None, :], alpha_slice)[0])
+    if not math.isfinite(ll_full) or not math.isfinite(ll_red):
+        return None
     lr = max(0.0, 2.0 * (ll_full - ll_red))
     p_lr = float(chi2.sf(lr, 1))
     eff_sep = float(beta_full[target_idx]) * log2_inv
@@ -238,23 +249,22 @@ def _nb_de_matrix(
     uppers: list[float | None] = []
     p_vals: list[float | None] = []
     statuses: list[str] = []
+    failures: dict[int, str] = {}
 
     log2_inv = 1.0 / math.log(2.0)
     crit = float(t_dist.ppf(0.975, max(1, sub_counts.shape[1] - design_mat.shape[1])))
 
     target_vals = design_mat[:, target_idx]
-    midpoint = 0.5 * (float(np.min(target_vals)) + float(np.max(target_vals)))
-    mask_hi = target_vals > midpoint
+    levels = np.unique(target_vals)
+    binary = len(levels) == 2
+    mask_hi = target_vals == levels[-1]
     mask_lo = ~mask_hi
 
     for idx in range(len(sub_counts)):
         off_row = offset[idx] if offset.ndim == 2 else offset
         g_res = batch[idx]
-        norm_row = sub_counts[idx] / factors
-        mean_hi = float(np.mean(norm_row[mask_hi])) if np.any(mask_hi) else 0.0
-        mean_lo = float(np.mean(norm_row[mask_lo])) if np.any(mask_lo) else 0.0
-        separated = bool(
-            np.any(mask_hi) and np.any(mask_lo) and ((mean_hi == 0.0) != (mean_lo == 0.0))
+        separated = binary and (
+            bool(np.any(sub_counts[idx, mask_hi])) != bool(np.any(sub_counts[idx, mask_lo]))
         )
 
         if bool(batch.converged[idx]) and not separated and np.isfinite(g_res.params).all():
@@ -284,7 +294,7 @@ def _nb_de_matrix(
                 target_idx=target_idx,
                 log2_inv=log2_inv,
             )
-            if bool(red_batch.converged[idx])
+            if separated and bool(red_batch.converged[idx])
             else None
         )
         if sep_fit is not None:
@@ -302,6 +312,7 @@ def _nb_de_matrix(
         uppers.append(None)
         p_vals.append(None)
         statuses.append("failed")
+        failures[idx] = "separation_lrt_unavailable" if separated else "wald_estimate_unavailable"
 
     q_vals = adjust_probabilities(p_vals, method="BH")
     return {
@@ -313,6 +324,7 @@ def _nb_de_matrix(
         "p_values": p_vals,
         "q_values": q_vals,
         "statuses": statuses,
+        "failures": failures,
         "normalization": norm_method,
         "fit_type": fit_type_used,
         "alpha_fdr": alpha_fdr,
@@ -333,6 +345,8 @@ def _assert_no_pseudoreplication(
     if not has_unit_col:
         return
     units, resolved_unit_col = extract_biological_units(metadata, unit_column=unit_column)
+    if conflicting_unit_labels(metadata, units, resolved_unit_col):
+        raise ValueError("UNIT_UNVERIFIED: conflicting biological unit assignments")
     if len(set(units)) >= len(metadata):
         return
     _, terms = parse_safe_formula(rhs or "1", [str(c) for c in metadata.columns])
@@ -448,13 +462,15 @@ def run_bulk_de(
     _assert_no_pseudoreplication(
         metadata, rhs=rhs, target_term=target_term, unit_column=unit_column
     )
-    design_df = build_design_matrix("~ " + rhs, metadata)
+    design_df = build_design_matrix("~ " + rhs, bulk_model_metadata(metadata))
     if audited_design_sha256 is not None:
         units, column = extract_biological_units(metadata, unit_column=unit_column)
         if bulk_design_digest(design_df, units, column, target_term) != audited_design_sha256:
             raise ValueError("DESIGN_MISMATCH: consumed design differs from audit")
     _validate_lengths(arr, effective_lengths, measurement_class)
     target_col = _main_target(design_df, metadata, rhs, target_term)
+    if unsupported_binary_target_scale(design_df, target_col):
+        raise ValueError("unsupported_binary_target_scale: specify categorical arm coding")
 
     if measurement_class == "continuous_normalized":
         design_mat = np.asarray(design_df, dtype=float)
@@ -544,6 +560,8 @@ def run_bulk_de(
             "p_value": res["p_values"][pos],
             "q_value": res["q_values"][pos],
         }
+        if pos in res["failures"]:
+            rows_out[int(idx)]["failure_reason"] = res["failures"][pos]
     return {
         "kernel_id": "bulk_de",
         "model": "negative_binomial_irls_lrt",

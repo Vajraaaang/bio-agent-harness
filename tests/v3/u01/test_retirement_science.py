@@ -1,7 +1,10 @@
 """Disclosed R01 numerical and donor controls. No live calibration or authority."""
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import anndata as ad
 import numpy as np
@@ -60,6 +63,13 @@ def test_nominal_basis(tmp_path: Path) -> None:
         pd.testing.assert_frame_equal(rows, reference, atol=1e-10, rtol=0)
         actual = result["bulk_design_diagnostics"]["consumed_design"]
         assert actual["rank"] == 5 and actual["residual_df"] == 7
+        # Reconstruct the matrix bytes independently of the formula builder.
+        batch = np.repeat(labels, 4)
+        expected = np.column_stack([np.ones(12), arm, batch == 1, batch == 2, age])
+        columns = ["Intercept", "arm", "batch[T.1]", "batch[T.2]", "age"]
+        header = json.dumps([columns, keys, keys, "donor_id", "arm"], separators=(",", ":"))
+        digest = hashlib.sha256(header.encode() + expected.astype("<f8").tobytes())
+        assert result["bulk_design_sha256"] == digest.hexdigest()
     custom, _ = fit([0, 1, 2], "facility", "C(facility)")
     pd.testing.assert_frame_equal(custom, reference, atol=1e-10, rtol=0)
     with pytest.raises(ValueError, match="DESIGN_MISMATCH"):
@@ -184,6 +194,7 @@ def test_covariates(tmp_path: Path, column: str) -> None:
         (original["rows"], moved["rows"]),
         *[(rows, moved["lodo_fits"][donor]) for donor, rows in original["lodo_fits"].items()],
     ]:
+        assert len(a) == 10 and all(row["status"] == "estimated" for row in a)
         pd.testing.assert_frame_equal(pd.DataFrame(a), pd.DataFrame(b), atol=1e-10, rtol=0)
 
 
@@ -213,6 +224,12 @@ def test_separation_solver() -> None:
     mu_high = (80 - penalty) / (4 + 0.1 * penalty)
     assert effect == pytest.approx(np.log2(mu_high / mu_low), abs=1e-6)
     assert 0 < p < 0.01
+    # Inject numerical faults only, leaving all authority paths real.
+    with patch.object(np.linalg, "solve", side_effect=InterruptedError("interrupted solve")):
+        with pytest.raises(InterruptedError, match="interrupted solve"):
+            solve(intercept[:, None], [np.log(10)])
+    with patch.object(np.linalg, "solve", return_value=np.array([np.inf, 0.0])):
+        assert solve(intercept[:, None], [np.log(10)]) is None
     assert solve(np.column_stack([intercept, intercept]), [np.log(10), 0]) is None
     # An unpenalized empty stratum has no finite intercept, even after 25 steps.
     assert solve(np.column_stack([intercept, np.arange(8) < 2]), [np.log(10), 0]) is None
@@ -241,3 +258,67 @@ def test_failure_census() -> None:
     assert rows[2]["effect"] == pytest.approx(1, abs=1e-10)
     assert rows[2]["se"] > 0
     assert rows[2]["q_value"] == pytest.approx(4 * rows[2]["p_value"], abs=1e-10)
+
+
+def test_all_failed_service_table(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    keys = [f"s{i}" for i in range(8)]
+    metadata = pd.DataFrame(
+        {
+            "sample_id": keys,
+            "donor_id": keys,
+            "arm": [0] * 4 + [1] * 4,
+            "z": [0, 0] + [1] * 6,
+        }
+    )
+    metadata.to_csv(tmp_path / "meta.csv", index=False)
+    # Positive counts in every library, with different non-estimable strata per gene.
+    y = pd.DataFrame(
+        [[20, 20, 0, 0, 20, 20, 20, 20], [0, 0, 20, 20, 0, 0, 0, 0]],
+        columns=keys,
+        index=["ordinary", "separated"],
+    )
+    y.iloc[::-1, ::-1].to_csv(tmp_path / "y.csv", index_label="gene_id")
+    result = service.handle_bulk_de(
+        expression="y.csv",
+        metadata="meta.csv",
+        target_term="arm",
+        formula="~ arm + z",
+    )
+    table = pd.read_parquet(service.resolve_table(result["table_id"])).set_index("feature_id")
+    assert table["status"].to_dict() == {"ordinary": "failed", "separated": "failed"}
+    assert table[["effect", "se", "lower", "upper", "p_value", "q_value"]].isna().all().all()
+    assert table["failure_reason"].to_dict() == {
+        "ordinary": "wald_estimate_unavailable",
+        "separated": "separation_lrt_unavailable",
+    }
+    assert result["clinical_release_allowed"] is False
+
+
+def test_signed_separation() -> None:
+    meta = pd.DataFrame({"arm": [0] * 4 + [1] * 4})
+    counts = np.array([[0] * 4 + [20] * 4, [20] * 4 + [0] * 4, [10] * 8])
+    names = ["up", "down", "ctrl"]
+    rows = run_bulk_de(
+        counts, names, meta, formula="~ arm", target_term="arm", control_genes=["ctrl"]
+    )["rows"]
+    up, down, control = rows
+    assert up["status"] == down["status"] == control["status"] == "estimated"
+    assert up["effect"] > 5 and up["effect"] == pytest.approx(-down["effect"], abs=1e-10)
+    assert up["se"] is None and down["se"] is None and control["se"] > 0
+    assert 0 < up["p_value"] < 0.01
+    assert up["p_value"] == pytest.approx(down["p_value"], abs=1e-10)
+
+
+def test_lodo_census(tmp_path: Path) -> None:
+    path = tmp_path / "cells.h5ad"
+    cells = _cells(path)
+    cells.X = np.random.default_rng(103).negative_binomial(4, 0.25, cells.shape)
+    cells.X[:, -1] = 0
+    cells.write_h5ad(path)
+    fits = _dream(path, "donor_id")
+    assert len(fits["lodo_fits"]) == 12
+    for rows in [fits["rows"], *fits["lodo_fits"].values()]:
+        assert [row["feature_id"] for row in rows] == list(cells.var_names)
+        assert rows[-1]["status"] == "filtered" and rows[-1]["effect"] is None
+        assert all(row["status"] == "estimated" for row in rows[:-1])
