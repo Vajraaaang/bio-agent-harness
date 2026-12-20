@@ -41,8 +41,9 @@ from devharness.custody.failure_memory import (
     compute_failure_fingerprint,
     match_deterministic_failure_loop,
 )
-from devharness.custody.ledger import RETIRED, RETIREMENT_POLICY, CustodyLedger, require_l1_scope
+from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import WorkspacePolicy
+from devharness.custody.v2_scope import RETIRED, RETIREMENT_POLICY, require_l1_scope
 from devharness.runtime.cache import (
     InputFingerprintResolution,
     compute_tier1_cache_key,

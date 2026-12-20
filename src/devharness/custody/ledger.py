@@ -29,9 +29,8 @@ from devharness.custody.trust import (
     validate_canonical_ed25519_b64,
     verify_approval,
 )
+from devharness.custody.v2_scope import RETIRED, RETIREMENT_POLICY, require_l1_scope
 
-RETIREMENT_POLICY = "devharness.v2.retirement/1"
-RETIRED = "v2_prospective_authority_retired"
 GENESIS_SHA256 = sha256_bytes(b"devharness.ledger.v2.genesis")
 SCHEMA_VERSION = "devharness.ledger/2"
 MIN_SQLITE_VERSION = (3, 51, 3)
@@ -1082,20 +1081,6 @@ def _compute_event_sha256(
             "created_at": created_at,
         }
     )
-
-
-def require_l1_scope(payload: dict[str, Any]) -> None:
-    """A current writer cannot repeat a historical grant or assert a stronger scope."""
-    if (
-        any(
-            payload.get(k, "none") not in ("none", "L1")
-            for k in ("evidence_tier", "claim_tier", "evidence_level")
-        )
-        or payload.get("calibration_status", "uncalibrated_L1")
-        not in ("operator_acknowledged_L1", "uncalibrated_L1")
-        or payload.get("clinical_release_allowed", False) is not False
-    ):
-        raise ValueError(RETIRED)
 
 
 def _install_write_ceiling(conn: sqlite3.Connection) -> None:

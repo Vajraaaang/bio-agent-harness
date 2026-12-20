@@ -25,7 +25,8 @@ from devharness.custody.canonical import (
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.failure_memory import collect_invalidated_compute_ids
 from devharness.custody.fs import DIR_FLAGS
-from devharness.custody.ledger import RETIREMENT_POLICY, CustodyLedger, require_l1_scope
+from devharness.custody.ledger import CustodyLedger
+from devharness.custody.v2_scope import RETIREMENT_POLICY, require_l1_scope
 
 ARTIFACT_BINDING_PARAM_KEYS: frozenset[str] = frozenset(
     {

@@ -25,6 +25,7 @@ from devharness.custody.fs import (
     canonical_workspace_path,
     file_lock,
 )
+from devharness.custody.v2_scope import require_l1_scope
 
 EMPTY_ROOT = sha256_bytes(b"")
 DEFAULT_OBJECT_READ_LIMIT: int = MAX_JSON_BYTES
@@ -357,6 +358,7 @@ class ExecutionDAG:
         """Stage and fsync a DAG node + temp root under dag.lock prior to atomic commit."""
         if self.read_only:
             raise PermissionError("ExecutionDAG is read-only")
+        require_l1_scope(payload)
         for p in parents:
             if not DIGEST_RE.fullmatch(p):
                 raise ValueError(f"Invalid parent digest: {p}")

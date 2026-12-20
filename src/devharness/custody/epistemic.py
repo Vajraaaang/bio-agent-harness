@@ -18,12 +18,10 @@ from devharness.custody.canonical import (
 from devharness.custody.dag import ExecutionDAG, StagedDagRecord
 from devharness.custody.ledger import (
     ALLOWED_EPISTEMIC_TRANSITIONS,
-    RETIRED,
-    RETIREMENT_POLICY,
     CustodyLedger,
     append_ledger_event,
-    require_l1_scope,
 )
+from devharness.custody.v2_scope import RETIRED, RETIREMENT_POLICY, require_l1_scope
 
 EpistemicState = Literal["E0", "E1", "E2", "E3", "E4", "E5", "E6", "E_ABSTAIN"]
 ClaimTier = Literal["none", "L1", "L2", "L3"]
