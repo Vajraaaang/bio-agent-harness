@@ -89,3 +89,29 @@ environment and realized scope, and freeze any successor captures separately.
 Historical readers must retain their original meanings. A08 qualification
 and Q19/Q29 integration remain open. No qualification manifest, confirmation,
 clinical release or Stage 7.1 authority follows from these checks.
+
+## R05 follow-up controls frozen at 07c7ed2dc04622c1a8dbfec149b73d8685e67aad
+
+RET-08 and A03 apply at the same T11 runtime boundary, on the same software
+fixture and with the same restrictions above. The review reproduced a fresh
+pin after omitting only loaded SciPy BLAS from a nonempty local RECORD.
+Rejecting an old registration alone misses this defect. Before changing
+the runtime, require these additional public controls.
+
+* Remove one real loaded NumPy or SciPy extension row in memory, keeping
+  the file and every other row. Fresh registration and worker intake must
+  refuse with INPUT_MISMATCH before a journal start. Restore the record
+  and require the original pin and a complete six-feature report.
+* Reject a loaded extension outside the measured tree even with an intact
+  inventory. Reject omitted, unloaded package binaries and bundled
+  libraries in Linux and macOS layouts. Check their hashes when present.
+  Compare full identities across processes with different import sets.
+  Imported subsets must never define the environment.
+* The [host instructions](README.md#host-integration) require comparing
+  the checkout lock. Keep the missing and changed checkout controls.
+  Before R05, 25811ee pinned the reviewed lock digest with installed
+  versions and sources. [Package data](../../../../pyproject.toml) omits
+  uv.lock. Preserve offline fixture use from an installed wheel, requiring
+  wheel metadata bound to the active pins source and distinguishing its
+  embedded lock reference from an observed checkout lock. Reject missing
+  or inconsistent source evidence. Neither form authenticates the host.
