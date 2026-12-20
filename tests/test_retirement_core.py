@@ -14,7 +14,12 @@ from devharness.bio.calibration import (
     lookup_calibration_status,
 )
 from devharness.bio.kernels.registry import list_kernels
-from devharness.custody.canonical import parse_strict_json
+from devharness.custody.canonical import (
+    canonical_json_bytes,
+    canonical_json_str,
+    parse_strict_json,
+    sha256_json,
+)
 from devharness.custody.epistemic import propose_aim, transition_aim
 from devharness.custody.policy import init_workspace_policy
 from devharness.custody.trust import (
@@ -31,6 +36,7 @@ from devharness.runtime import (
     RuntimeExecutor,
     WorkspaceDaemon,
 )
+from devharness.runtime.cache import lookup_cached_run
 
 POLICY = "devharness.v2.retirement/1"
 
@@ -97,7 +103,7 @@ class Trial:
             outputs_dir=d.workspace / ".devharness-daemon" / "outputs",
         )
         d.ledger.create_session(session_id="s", title="test", workspace_mode="public_only")
-        propose_aim(
+        self.rev = propose_aim(
             d.ledger,
             session_id="s",
             aim_id="a",
@@ -106,10 +112,7 @@ class Trial:
             estimand="test",
             claim_type="correlative_program",
             definition={},
-        )
-        self.rev = transition_aim(d.ledger, session_id="s", aim_id="a", target_state="E1")[
-            "revision"
-        ]
+        )["revision"]
         self.req = ExecutionRequest(
             session_id="s",
             branch_id="s:main",
@@ -168,6 +171,7 @@ def test_unacknowledged_cannot_approve_or_invoke(trial: Trial) -> None:
 @pytest.mark.parametrize("via_result", [False, True])
 def test_live_dual_approval_and_seal(trial: Trial, via_result: bool) -> None:
     t = trial
+    t.rev = transition_aim(t.d.ledger, session_id="s", aim_id="a", target_state="E1")["revision"]
     plan = t.exe.freeze_plan(t.req)
     pid = plan["plan_id"]
     req = t.req.model_copy(update={"plan_id": pid})
@@ -266,3 +270,139 @@ def test_exploration_reuse_and_lowest_writes(trial: Trial) -> None:
             conn, session_id="s", kind="critic_reviewed", payload={"claim_tier": "L3"}
         )
     assert ledger.verify_chain()[0]
+
+
+@pytest.mark.parametrize("historical_status", ["calibrated_L2", "operator_acknowledged_L1"])
+def test_old_receipt_can_be_read_but_never_reused(trial: Trial, historical_status: str) -> None:
+    """Restore a synthetic pre-policy prefix using the original event encoding."""
+    t = trial
+    ledger = t.d.ledger
+    req = t.req.model_copy(update={"plan_id": "old", "purpose": "exploratory"})
+    body = req.model_dump(mode="json", exclude={"use_cache", "force_retry_reason"})
+    plan_sha = sha256_json(body)
+    tier = "L2" if historical_status == "calibrated_L2" else "L1"
+    old_key = "1" * 64
+    result = t.d.dag.store_bytes(canonical_json_bytes({"historical": True}))
+    receipt = dict(
+        schema_version="devharness.receipt/2",
+        session_id="s",
+        branch_id="s:main",
+        plan_id="old",
+        run_id="prior",
+        aim_id="a",
+        kernel_id="matrix_audit",
+        execution_lane="tier1_curated",
+        workspace_mode="public_only",
+        calibration_status=historical_status,
+        evidence_tier=tier,
+        status="completed",
+        clinical_release_allowed=False,
+        result_sha256=result,
+        cache_key_sha256=old_key,
+    )
+    freeze = dict(
+        plan_id="old",
+        plan_sha256=plan_sha,
+        aim_id="a",
+        kernel_id="matrix_audit",
+        branch_id="s:main",
+        purpose="exploratory",
+        calibration_status=historical_status,
+    )
+    # Restore historical bytes in this disposable directory, without a live grant.
+    dag = t.d.dag
+    node = dag.head()
+    for kind, payload, objects in (
+        ("plan_frozen", freeze, []),
+        ("run_completed", receipt, [result]),
+    ):
+        data_bytes = canonical_json_bytes(
+            dict(
+                schema_version="devharness.dag-node/2",
+                kind=kind,
+                previous=node,
+                parents=[],
+                objects=objects,
+                payload=payload,
+                recorded_at="2026-01-01T00:00:00Z",
+            )
+        )
+        node = sha256(data_bytes).hexdigest()
+        path = dag.nodes_dir / f"{node}.json"
+        path.write_bytes(data_bytes)
+        path.chmod(0o600)
+    dag.root_file.write_text(node + "\n", encoding="ascii")
+    dag.root_file.chmod(0o600)
+    completed = dict(
+        run_id="prior",
+        plan_id="old",
+        plan_sha256=plan_sha,
+        branch_id="s:main",
+        status="completed",
+        evidence_tier=tier,
+        calibration_status=historical_status,
+        receipt_sha256=sha256_json(receipt),
+        dag_node_sha256=node,
+    )
+    # This isolated fixture predates the successor contract. No active writer constructs it.
+    db = sqlite3.connect(ledger.db_path)
+    try:
+        with db:
+            db.execute(
+                "INSERT INTO plans VALUES('old','s','a','s:main','exploratory',"
+                "'tier1_curated','matrix_audit',?,?,?,0,'then')",
+                (historical_status, canonical_json_str(body), plan_sha),
+            )
+            db.execute(
+                "INSERT INTO runs VALUES('prior','s','old',?,'completed','tier1_python',"
+                "'[]',?,?,?,0,'then','then')",
+                (plan_sha, canonical_json_str(receipt), sha256_json(receipt), tier),
+            )
+            for kind, data in (("plan_frozen", freeze), ("run_completed", completed)):
+                prev = db.execute(
+                    "SELECT event_sha256 FROM events ORDER BY seq DESC LIMIT 1"
+                ).fetchone()[0]
+                event = dict(
+                    event_id=kind,
+                    kind=kind,
+                    session_id="s",
+                    prev_sha256=prev,
+                    created_at="then",
+                    payload_sha256=sha256_json(data),
+                )
+                db.execute(
+                    "INSERT INTO events(event_id,session_id,kind,payload_json,"
+                    "payload_sha256,prev_sha256,event_sha256,created_at) "
+                    "VALUES(?,'s',?,?,?,?,?,'then')",
+                    (
+                        kind,
+                        kind,
+                        canonical_json_str(data),
+                        sha256_json(data),
+                        prev,
+                        sha256_json(event),
+                    ),
+                )
+    finally:
+        db.close()
+    before = ledger.verify_chain()
+    assert before[0] and t.d.dag.verify_root()[0]
+    with pytest.raises(PermissionError, match="retired"):
+        t.exe.execute_tier1(req)
+    with pytest.raises(PermissionError, match="retired"):
+        t.approve(freeze, "author")
+    assert (
+        lookup_cached_run(
+            workspace=t.d.workspace,
+            ledger=ledger,
+            dag=t.d.dag,
+            session_id="s",
+            branch_id="s:main",
+            kernel_id="matrix_audit",
+            cache_key_sha256=old_key,
+        )
+        is None
+    )
+    assert t.calls == 0 and ledger.verify_chain() == before
+    assert t.exe.execute_tier1(req.model_copy(update={"plan_id": None})).status == "completed"
+    assert ledger.verify_chain()[0] and t.calls == 1

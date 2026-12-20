@@ -512,6 +512,9 @@ class _AimReplayState:
     question_sha256: str | None = None
     definition_sha256: str | None = None
     outcome_sha256: str | None = None
+    e5_plan_id: str | None = None
+    e5_seq: int = 0
+    e3_from_e5_run: str | None = None
 
 
 @dataclass
@@ -539,6 +542,10 @@ class _JointFamilyReplayState:
 
 @dataclass
 class _ChainedEventIndex:
+    policy_started: bool = False
+    freeze_predecessors: dict[str, str] = field(default_factory=dict)
+    approval_revisions: dict[int, int] = field(default_factory=dict)
+    run_sequences: dict[str, int] = field(default_factory=dict)
     sessions: dict[str, _SessionReplayState] = field(default_factory=dict)
     session_rev_bumps: dict[str, int] = field(default_factory=dict)
     branches: dict[str, _BranchReplayState] = field(default_factory=dict)
@@ -812,6 +819,28 @@ class _ChainedEventIndex:
             or cal not in ("calibrated_L2", "operator_acknowledged_L1")
         ):
             raise ValueError(f"E5 epistemic_transition plan invariant violated at seq={seq}")
+        if self.policy_started:
+            current = self.aims[sid, aim_id]
+            revision = self.session_rev_bumps.get(sid, 0) + 1
+            if (
+                plan_id not in self.freeze_predecessors
+                or cal != "operator_acknowledged_L1"
+                or p_pay.get("branch_id") != current.branch_id
+                or parsed.get("approval_revision") != revision
+                or type(parsed.get("approval_revision")) is not int
+                or not has_valid_dual_approval_pair(
+                    [
+                        approval
+                        for n, (session, approval) in self.approvals.items()
+                        if session == sid
+                        and approval.get("plan_id") == plan_id
+                        and self.approval_revisions.get(n) == revision
+                    ]
+                )
+            ):
+                raise ValueError(f"E5 lacks current plan or revision at seq={seq}")
+            current.e5_plan_id = str(plan_id)
+            current.e5_seq = seq
         expected_tier = "L2" if cal == "calibrated_L2" else "L1"
         if claim_tier != expected_tier:
             raise ValueError(
@@ -854,6 +883,8 @@ class _ChainedEventIndex:
         p_pay = ev_plan[1]
         if p_pay.get("aim_id") is not None and str(p_pay["aim_id"]) != aim_id:
             raise ValueError(f"E6 epistemic_transition run belongs to different aim at seq={seq}")
+        if self.policy_started:
+            self._check_current_seal(sid, aim_id, parsed, p_pay, ev_run[2], ev_rev[1])
         if claim_tier in ("L2", "L3"):
             if (
                 run_plan_id not in self.plan_frozen
@@ -875,6 +906,37 @@ class _ChainedEventIndex:
                 self._plan_dual_approvals_for_replay(sid, run_plan_id, p_sha)
             ):
                 raise ValueError(f"E6 L2/L3 epistemic_transition lacks dual approvals at seq={seq}")
+
+    def _check_current_seal(
+        self,
+        sid: str,
+        aim_id: str,
+        seal: dict[str, Any],
+        plan: dict[str, Any],
+        run: dict[str, Any],
+        review: dict[str, Any],
+    ) -> None:
+        aim = self.aims[sid, aim_id]
+        if (
+            seal.get("claim_tier") != "L1"
+            or review.get("claim_tier") != "L1"
+            or run.get("evidence_tier") != "L1"
+            or review.get("run_id") != run["run_id"]
+            or seal.get("plan_id") not in (None, run["plan_id"])
+            or run.get("retirement_policy") != RETIREMENT_POLICY
+            or review.get("retirement_policy") != RETIREMENT_POLICY
+        ):
+            raise ValueError("Current seal requires matching L1 run and review")
+        if plan.get("purpose") == "confirmatory" or aim.epistemic_state == "E5":
+            if (
+                (aim.epistemic_state != "E5" and aim.e3_from_e5_run != run["run_id"])
+                or plan.get("purpose") != "confirmatory"
+                or aim.e5_plan_id != run["plan_id"]
+                or self.run_sequences[run["run_id"]] <= aim.e5_seq
+                or plan.get("branch_id") != aim.branch_id
+                or plan.get("aim_id") != aim_id
+            ):
+                raise ValueError("Current seal does not match E5 plan, aim, branch and run")
 
     def _validate_transition_evidence_replay(
         self,
@@ -901,6 +963,13 @@ class _ChainedEventIndex:
                 or ev_run is None
                 or ev_run[0] != sid
                 or ev_run[1] != "run_completed"
+                or (
+                    self.policy_started
+                    and (
+                        ev_run[2].get("retirement_policy") != RETIREMENT_POLICY
+                        or parsed.get("plan_id") not in (None, ev_run[2].get("plan_id"))
+                    )
+                )
             ):
                 raise ValueError(f"E3 epistemic_transition lacks completed run_id at seq={seq}")
             return
@@ -916,6 +985,9 @@ class _ChainedEventIndex:
                 or ev_plan is None
                 or ev_plan[0] != sid
                 or ev_plan[1].get("purpose") != "benchmark"
+                or (
+                    self.policy_started and ev_plan[1].get("retirement_policy") != RETIREMENT_POLICY
+                )
             ):
                 raise ValueError(f"E4 epistemic_transition lacks benchmark plan_id at seq={seq}")
             return
@@ -952,6 +1024,9 @@ class _ChainedEventIndex:
         )
         if "disposition" in parsed and str(parsed["disposition"]) != expected_disp:
             raise ValueError(f"Malformed epistemic_transition disposition at seq={seq}")
+        cur.e3_from_e5_run = (
+            parsed.get("run_id") if from_state == "E5" and to_state == "E3" else None
+        )
         cur.epistemic_state = to_state
         cur.claim_tier = claim_tier
         cur.disposition = expected_disp
@@ -988,6 +1063,7 @@ class _ChainedEventIndex:
                     cur = self.aims.get((sid, item_id))
                     if cur is not None:
                         reverted = _replay_revert_target(cur.epistemic_state, item_use)
+                        cur.e3_from_e5_run = None
                         cur.epistemic_state = reverted
                         cur.claim_tier = "none"
                         cur.disposition = "abstained" if reverted == "E_ABSTAIN" else "invalidated"
@@ -1004,6 +1080,15 @@ class _ChainedEventIndex:
         rev_id = str(parsed["review_id"])
         if rev_id in self.critic_reviews:
             raise ValueError(f"Duplicate critic_reviewed event for review_id={rev_id}")
+        if self.policy_started and parsed.get("verdict") == "PASS":
+            run = self.runs.get(str(parsed.get("run_id")))
+            if (
+                run is None
+                or run[0] != sid
+                or run[1] != "run_completed"
+                or run[2].get("retirement_policy") != RETIREMENT_POLICY
+            ):
+                raise ValueError(f"Current PASS lacks prior L1 run at seq={seq}")
         self.critic_reviews[rev_id] = (sid, parsed)
         if isinstance(parsed.get("aim_id"), str):
             self.active_reviews_by_aim.setdefault((sid, str(parsed["aim_id"])), set()).add(rev_id)
@@ -1014,15 +1099,69 @@ class _ChainedEventIndex:
         rid = str(parsed["run_id"])
         if rid in self.runs:
             raise ValueError(f"Duplicate run event for run_id={rid}")
+        if self.policy_started:
+            pid = parsed["plan_id"]
+            pair = self.plan_frozen.get(pid) or self.plan_auto.get(pid)
+            if (
+                pair is None
+                or pair[0] != sid
+                or pair[1].get("retirement_policy") != RETIREMENT_POLICY
+                or any(
+                    parsed.get(k) != pair[1].get(k)
+                    for k in ("plan_sha256", "branch_id", "calibration_status")
+                )
+            ):
+                raise ValueError(f"Run lacks current plan at seq={seq}")
+            if pair[1].get("purpose") == "confirmatory" and (
+                pid not in self.freeze_predecessors
+                or parsed.get("calibration_status") != "operator_acknowledged_L1"
+                or parsed.get("cache_hit")
+                or not has_valid_dual_approval_pair(
+                    self._plan_dual_approvals_for_replay(sid, pid, parsed["plan_sha256"])
+                )
+            ):
+                raise ValueError(f"Run lacks current confirmatory approvals at seq={seq}")
+        self.run_sequences[rid] = seq
         self.runs[rid] = (sid, kind, parsed)
 
     def _record_approval_verified(self, seq: int, sid: str, parsed: Any) -> None:
         if not isinstance(parsed, dict):
             raise ValueError(f"Malformed approval_verified event at seq={seq}")
         self.approvals[seq] = (sid, parsed)
+        if parsed.get("plan_id") in self.freeze_predecessors:
+            self.approval_revisions[seq] = self.session_rev_bumps.get(sid, 0) + 1
         pid = parsed.get("plan_id")
         if isinstance(pid, str) and pid:
             self.approvals_by_plan.setdefault(pid, []).append((sid, parsed))
+
+    def check_policy(self, kind: str, payload: Any, previous: str) -> None:
+        """A historical prefix may precede current policy, never restore it in reverse."""
+        if kind not in _RUN_EVENT_KINDS and kind not in (
+            "plan_frozen",
+            "plan_auto_recorded",
+            "epistemic_transition",
+            "critic_reviewed",
+            "approval_verified",
+        ):
+            return
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid authority event")
+        if "retirement_policy" in payload:
+            if payload["retirement_policy"] != RETIREMENT_POLICY:
+                raise ValueError("Unknown retirement policy")
+            self.policy_started = True
+        if not self.policy_started:
+            return
+        require_l1_scope(payload)
+        if kind != "approval_verified" and payload.get("retirement_policy") != RETIREMENT_POLICY:
+            raise ValueError("Missing current retirement policy after cutover")
+        if kind == "plan_frozen":
+            self.freeze_predecessors[payload["plan_id"]] = previous
+        if kind == "approval_verified" and (
+            payload.get("plan_id") not in self.freeze_predecessors
+            or not payload.get("approval_sha256")
+        ):
+            raise ValueError("Approval does not bind a current frozen plan")
 
     def record(self, seq: int, sid: str, kind: str, parsed: Any) -> None:
         if kind in ("plan_frozen", "plan_auto_recorded"):
@@ -1114,9 +1253,10 @@ def _install_write_ceiling(conn: sqlite3.Connection) -> None:
         (
             "events",
             "INSERT",
+            "CASE WHEN json_valid(NEW.payload_json) THEN "
             "json_extract(NEW.payload_json,'$.claim_tier') IN ('L2','L3') OR "
             "json_extract(NEW.payload_json,'$.evidence_tier') IN ('L2','L3') OR "
-            "json_extract(NEW.payload_json,'$.calibration_status')='calibrated_L2'",
+            "json_extract(NEW.payload_json,'$.calibration_status')='calibrated_L2' END",
         ),
     ):
         conn.execute(
@@ -1145,6 +1285,8 @@ def append_ledger_event(
     if not conn.in_transaction:
         raise RuntimeError("append_event requires an active transaction")
     require_l1_scope(payload)
+    if kind == "critic_reviewed":
+        payload = payload | {"retirement_policy": RETIREMENT_POLICY}
     payload_str = canonical_json_str(payload)
     payload_sha = sha256_bytes(payload_str.encode("utf-8"))
     prev_row = conn.execute("SELECT event_sha256 FROM events ORDER BY seq DESC LIMIT 1").fetchone()
@@ -1709,6 +1851,7 @@ class CustodyLedger:
             )
             if row["event_sha256"] != expected_event_sha:
                 raise ValueError(f"Event digest tamper detected at seq={row['seq']}")
+            index.check_policy(str(row["kind"]), parsed, expected_prev)
             index.record(seq, str(row["session_id"]), str(row["kind"]), parsed)
             expected_prev = expected_event_sha
             expected_seq += 1
@@ -1776,6 +1919,16 @@ class CustodyLedger:
                 or parsed_plan.get("kernel_id") != str(pr["kernel_id"])
             ):
                 raise ValueError(f"Plan columns disagree with plan_json for plan_id={pid}")
+            event = index.plan_frozen.get(pid) or index.plan_auto.get(pid)
+            if event and ("retirement_policy" in event[1] or "retirement_policy" in parsed_plan):
+                if (
+                    parsed_plan.get("retirement_policy") != RETIREMENT_POLICY
+                    or event[1].get("retirement_policy") != RETIREMENT_POLICY
+                    or _current_status(parsed_plan) != pr["calibration_status"]
+                    or event[1].get("branch_id") != pr["branch_id"]
+                    or parsed_plan.get("predecessor_sha256") != index.freeze_predecessors.get(pid)
+                ):
+                    raise ValueError(f"Current plan policy or predecessor mismatch: {pid}")
             cls._verify_single_plan_event(
                 pr,
                 ev_frozen=index.plan_frozen.get(pid),
@@ -2003,6 +2156,20 @@ class CustodyLedger:
                 raise ValueError(f"Run missing chained run event: run_id={rid}")
             ev_sid, ev_kind, ev_payload = ev_run
             ev_status = str(ev_payload.get("status"))
+            if parsed_rec and (
+                "retirement_policy" in parsed_rec or "retirement_policy" in ev_payload
+            ):
+                require_l1_scope(parsed_rec)
+                if (
+                    parsed_rec.get("retirement_policy") != RETIREMENT_POLICY
+                    or ev_payload.get("retirement_policy") != RETIREMENT_POLICY
+                    or parsed_rec.get("plan_sha256") != plan_digests[pid]
+                    or parsed_rec.get("branch_id") != ev_payload.get("branch_id")
+                    or parsed_rec.get("calibration_status") != plan_calibrations[pid]
+                    or parsed_rec.get("evidence_tier")
+                    != ("L1" if ev_status == "completed" else "none")
+                ):
+                    raise ValueError(f"Current run receipt mismatch: {rid}")
             if (
                 ev_sid != str(rr["session_id"])
                 or str(ev_payload.get("run_id")) != rid
@@ -2463,6 +2630,12 @@ class CustodyLedger:
             plan_sessions=plan_sessions,
             approval_events=index.approvals,
         )
+        for approval in app_rows:
+            revision = index.approval_revisions.get(approval["event_seq"])
+            if revision is not None:
+                signed = parse_strict_json(approval["payload_json"]).get("revision")
+                if type(signed) is not int or signed != revision:
+                    raise ValueError("Approval revision does not match its verified predecessor")
         self._verify_critic_reviews(
             review_rows,
             critic_events=index.critic_reviews,
