@@ -524,14 +524,14 @@ class _AuditIndex:
         }
         root_and_file_shas = root_shas | input_art_shas | _normalize_shas(run.input_file_sha256s)
         profile = _RunCohortProfile(
-            matrix_shas=matrix_shas,
-            values_shas=values_shas,
-            centered_shas=centered_shas,
+            matrix_shas=_normalize_shas(matrix_shas),
+            values_shas=_normalize_shas(values_shas),
+            centered_shas=_normalize_shas(centered_shas),
             feature_sketch=feature_sketch,
             sample_sketch=sample_sketch,
             unit_hashes={u.strip() for u in unit_hashes},
             root_ids=root_ids,
-            root_and_file_shas=root_and_file_shas,
+            root_and_file_shas=_normalize_shas(root_and_file_shas),
         )
         self.profiles_by_run[run.run_id] = profile
         return profile
@@ -839,7 +839,11 @@ def _bind_run_to_verified_split(
         other_fold_sha = split.fold_2_sha if fold_idx == 1 else split.fold_1_sha
         file_shas = _normalize_shas(run.input_file_sha256s)
         reasons: list[str] = []
-        if other_fold_sha in file_shas:
+        # Staging a QC derivative of the opposite fold reveals that view
+        # even if the caller supplied only its file digest. Check every alias.
+        other_id = split.fold_2_id if fold_idx == 1 else split.fold_1_id
+        staged_ids = {aid for sha in file_shas for aid in index.artifacts_by_sha.get(sha, ())}
+        if other_fold_sha in file_shas or other_id in index.ancestors_inclusive(staged_ids):
             reasons.append("other_fold_file_staged")
         if file_shas & split.source_shas:
             reasons.append("source_file_staged")
@@ -926,7 +930,7 @@ def _can_exempt_via_countsplit(
             art = index.artifacts_by_id.get(aid)
             if art and art.input_matrix_sha256:
                 matrices.add(art.input_matrix_sha256)
-        return matrices
+        return _normalize_shas(matrices)
 
     if direct_matrices(cand) & direct_matrices(target):
         return None

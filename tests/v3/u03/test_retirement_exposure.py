@@ -519,3 +519,38 @@ def test_reconciled_failure_preserves_independent_peer_check() -> None:
         requested_tier="L1",
         forking_paths_audit=audit,
     )
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_staged_derived_opposite_fold_cannot_be_exempt(side: int) -> None:
+    data = _separated_folds()
+    prior, target, split = data.runs
+    runs = [prior, target, split]
+    consumer = runs[1 - side]
+    parent = consumer.input_artifact_ids[0]
+    derived = data.artifacts[1].model_copy(update={"artifact_id": "qc", "sha256": "a" * 64})
+    edge = LineageEdge(child_artifact_id="qc", parent_artifact_id=parent, relation="qc")
+    runs[1 - side] = consumer.model_copy(update={"input_artifact_ids": ("qc",)})
+    sibling = data.model_copy(
+        update={
+            "artifacts": (*data.artifacts, derived),
+            "artifact_lineage": (*data.artifact_lineage, edge),
+            "runs": tuple(runs),
+        }
+    )
+    assert not _held(sibling)
+    runs[side] = runs[side].model_copy(update={"input_file_sha256s": ("sha256:" + derived.sha256,)})
+    assert _held(sibling.model_copy(update={"runs": tuple(runs)})) == ("a",)
+
+
+def test_alias_of_same_direct_matrix_is_not_a_disjoint_view() -> None:
+    data = _separated_folds()
+    prior, target, split = data.runs
+    a = prior.model_copy(update={"input_matrix_sha256": "b" * 64})
+
+    def same(value: str) -> tuple[str, ...]:
+        b = target.model_copy(update={"input_matrix_sha256": value})
+        return _held(data.model_copy(update={"runs": (a, b, split)}))
+
+    assert not same("sha256:" + "c" * 64)
+    assert same("b" * 64) == same("sha256:" + "b" * 64) == ("a",)
