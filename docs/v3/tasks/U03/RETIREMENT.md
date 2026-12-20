@@ -113,3 +113,23 @@ projection in `interfaces/workspace_ops.py`. The supplied session stipulates
 these records. This check cannot independently authenticate publication.
 The first 23 added cases gave 14 failures and 77 passes including the original
 suites. The final 30 gave 21 failures and 77 passes on unchanged source.
+
+Controls were committed at `434c65f1b2d9d59c0fafcc86aa5b2171f90a9ce6`.
+On `5acb7f4571c6658d22e7bf797a1aeb8991ef4dc5` all 98 tests in
+`tests/v3/u03` and `tests/test_forking_paths.py` passed. Focused Ruff and
+strict mypy passed, including the unchanged original suite. A separate
+replay without the peer retained the exploratory link for publication at 8
+with and without producer access at 3, either receipt when the opposite file
+was staged, and absent edges. The clean pair remained exempt. A split can
+be available to the target yet too late for the earlier reader. In that
+case the target binding can verify while the earlier link remains held.
+
+Local in-memory mutations exercised producer and consumer timing, strict
+order, the prior reader check, split chronology, outputs, lane, both receipt
+digests, staging, missing edges, parent correspondence, missing source,
+source digest and prefix normalization. Of 15 generated, 15 were detected
+by assertions, with zero equivalent, surviving, untested or blocked. The
+original checks passed before and after each substitution. These offline
+synthetic checks cover the diagnostic only. Independent re-review, composed
+verification and full gates remain outstanding. No estimator, authority or
+clinical release decision changed.
