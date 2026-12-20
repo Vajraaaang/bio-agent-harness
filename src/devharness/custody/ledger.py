@@ -25,7 +25,7 @@ from devharness.custody.canonical import (
 )
 from devharness.custody.dag import PENDING, ExecutionDAG, Publication, PublicationIntent
 from devharness.custody.fs import DIR_FLAGS, FILE_FLAGS, canonical_workspace_path
-from devharness.custody.publication import VerifiedPublication, check_history
+from devharness.custody.publication import VerifiedPublication, check_history, check_pending
 from devharness.custody.trust import (
     has_valid_dual_approval_pair,
     validate_canonical_ed25519_b64,
@@ -1388,6 +1388,7 @@ class CustodyLedger:
             or last["payload_json"] != canonical_json_str(intent.model_dump())
         ):
             raise ValueError("Divergent DAG publication history")
+        check_pending(conn, self._verification_dag, intent)
         return True
 
     def _check_publication(self, conn: sqlite3.Connection, *, writable: bool) -> None:
@@ -1433,6 +1434,7 @@ class CustodyLedger:
                         kind="dag_publication",
                         payload=intent.model_dump(),
                     )
+                    check_pending(conn, self._verification_dag, intent)
             acknowledged = True
             if publication.record is not None:
                 publication.record.commit()
