@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import linprog
 from scipy.special import gammaln
 from scipy.stats import chi2
 from scipy.stats import f as f_dist
@@ -19,11 +20,13 @@ from devharness.bio.design import (
     build_design_matrix,
     bulk_design_digest,
     bulk_model_metadata,
+    bulk_target_refusal,
     conflicting_unit_labels,
     extract_biological_units,
+    is_batch_identity,
+    missing_design_labels,
     parse_safe_formula,
     require_design_condition,
-    unsupported_binary_target_scale,
 )
 from devharness.bio.kernels.nb_irls import DenseDesign, FixedEffectDesign, fit_statsmodels_nb
 from devharness.bio.kernels.normalization import calibrate_dispersions
@@ -31,11 +34,54 @@ from devharness.bio.kernels.streaming_rle import streaming_median_ratio_factors
 from devharness.bio.multiplicity import adjust_probabilities
 
 
+def _finite_nb_support(x: np.ndarray, positive: np.ndarray) -> bool:
+    """Exclude likelihood improvement at infinity along an unpenalized direction.
+
+    Any such direction vanishes on positive counts and is nonpositive
+    elsewhere. Full positive-row rank rules it out. Otherwise require a
+    certificate orthogonal to X with strictly positive weights on the
+    zero rows. This also admits finite fits with sparse crossed support.
+    """
+    if positive.all() or np.linalg.matrix_rank(x[positive]) == x.shape[1]:
+        return True
+    certificate = linprog(
+        np.zeros(len(x)),
+        A_eq=x.T,
+        b_eq=np.zeros(x.shape[1]),
+        bounds=[(None, None) if pos else (1.0, None) for pos in positive],
+    )
+    return bool(
+        certificate.success
+        and np.isfinite(certificate.x).all()
+        and (certificate.x[~positive] > 0).all()
+        and np.max(np.abs(x.T @ certificate.x)) <= 1e-9
+    )
+
+
+def _nb_support(
+    counts: np.ndarray, design: np.ndarray, target: int
+) -> tuple[np.ndarray, np.ndarray]:
+    levels = np.unique(design[:, target])
+    separated = np.zeros(len(counts), dtype=bool)
+    if len(levels) == 2:
+        high = design[:, target] == levels[1]
+        separated = counts[:, high].any(axis=1) != counts[:, ~high].any(axis=1)
+    # Only complete arm separation has the existing target ridge penalty.
+    # All remaining terms must admit a finite unpenalized fit.
+    nuisance = np.delete(design, target, axis=1)
+    supported = np.ones(len(counts), dtype=bool)
+    for idx in np.flatnonzero((counts == 0).any(axis=1)):
+        x = nuisance if separated[idx] else design
+        supported[idx] = _finite_nb_support(x, counts[idx] > 0)
+    return separated, supported
+
+
 def _estimate_mom_dispersions(
     counts: np.ndarray,
     design: Any,
     design_mat: np.ndarray,
     offset: np.ndarray,
+    supported: np.ndarray,
 ) -> np.ndarray:
     """Design-conditioned residual Pearson MoM dispersions with empirical-Bayes shrinkage."""
     n_genes, n_samples = counts.shape
@@ -58,11 +104,29 @@ def _estimate_mom_dispersions(
     num = np.sum((counts - mu_hat) ** 2 - dof_weights[None, :] * mu_hat, axis=1)
     den = np.sum(dof_weights[None, :] * (mu_hat**2), axis=1)
     raw = num / np.maximum(den, 1e-12)
-    raw_clipped = np.clip(np.where(np.isfinite(raw), raw, 0.05), 1e-4, 10.0)
-    alpha_prior = float(np.median(raw_clipped)) if n_genes > 0 else 0.05
+    valid = supported & np.isfinite(raw)
+    raw_clipped = np.clip(np.where(valid, raw, np.nan), 1e-4, 10.0)
+    if not valid.any():
+        return np.asarray(raw_clipped, dtype=float)
+    alpha_prior = float(np.median(raw_clipped[valid]))
     df_prior = 10.0
     shrunk = (df_resid * raw_clipped + df_prior * alpha_prior) / (df_resid + df_prior)
     return np.asarray(np.clip(shrunk, 1e-4, 10.0), dtype=float)
+
+
+def _reported_dispersions(report: dict[str, Any], genes: Sequence[str]) -> np.ndarray:
+    """Exclude unresolved or imputed PyDESeq2 estimates, retaining successful retries."""
+    failed = {gene for gene in genes if not report["mean_converged"][gene]}
+    for issue in report["diagnostics"]:
+        if "gene_id" in issue:
+            failed.add(issue["gene_id"])
+        else:
+            failed.update(issue["gene_ids"])
+    if not failed.issubset(genes):
+        raise ValueError("Unmatched gene in dispersion diagnostics")
+    values = np.asarray(report["dispersions"], dtype=float).copy()
+    values[[gene in failed for gene in genes]] = np.nan
+    return values
 
 
 def _nb_llf_per_gene(counts: np.ndarray, mu: np.ndarray, alpha: np.ndarray) -> np.ndarray:
@@ -224,7 +288,7 @@ def _nb_de_matrix(
 
     nb_design = FixedEffectDesign.from_design(design_df) or DenseDesign(design_mat)
     fit_type_used = "nb_irls_eb"
-    alpha_vec = _estimate_mom_dispersions(sub_counts, nb_design, design_mat, offset)
+    separated_rows, supported = _nb_support(sub_counts, design_mat, target_idx)
     if use_pydeseq2 and effective_lengths is None and len(sub_counts) >= 2:
         sub_genes = [f"g{i}" for i in range(len(sub_counts))]
         cal = calibrate_dispersions(
@@ -236,8 +300,10 @@ def _nb_de_matrix(
             strict=False,
             size_factors=factors,
         )
-        alpha_vec = np.asarray(cal["dispersions"], dtype=float)
+        alpha_vec = _reported_dispersions(cal, sub_genes)
         fit_type_used = str(cal["trend_type"])
+    else:
+        alpha_vec = _estimate_mom_dispersions(sub_counts, nb_design, design_mat, offset, supported)
     batch = fit_statsmodels_nb(nb_design, sub_counts, alpha_vec, offset)
 
     red_design = DenseDesign(np.asarray(design_df.drop(columns=[target_col]), dtype=float))
@@ -254,20 +320,13 @@ def _nb_de_matrix(
     log2_inv = 1.0 / math.log(2.0)
     crit = float(t_dist.ppf(0.975, max(1, sub_counts.shape[1] - design_mat.shape[1])))
 
-    target_vals = design_mat[:, target_idx]
-    levels = np.unique(target_vals)
-    binary = len(levels) == 2
-    mask_hi = target_vals == levels[-1]
-    mask_lo = ~mask_hi
-
     for idx in range(len(sub_counts)):
         off_row = offset[idx] if offset.ndim == 2 else offset
         g_res = batch[idx]
-        separated = binary and (
-            bool(np.any(sub_counts[idx, mask_hi])) != bool(np.any(sub_counts[idx, mask_lo]))
-        )
+        separated = bool(separated_rows[idx])
+        usable = bool(supported[idx] and np.isfinite(alpha_vec[idx]) and alpha_vec[idx] >= 1e-8)
 
-        if bool(batch.converged[idx]) and not separated and np.isfinite(g_res.params).all():
+        if usable and batch.converged[idx] and not separated and np.isfinite(g_res.params).all():
             eff = float(g_res.params[target_idx]) * log2_inv
             se_raw = float(g_res.covariance[target_idx, target_idx])
             if np.isfinite(se_raw) and 0.0 < se_raw < 1e4:
@@ -294,7 +353,7 @@ def _nb_de_matrix(
                 target_idx=target_idx,
                 log2_inv=log2_inv,
             )
-            if separated and bool(red_batch.converged[idx])
+            if usable and separated and bool(red_batch.converged[idx])
             else None
         )
         if sep_fit is not None:
@@ -313,6 +372,8 @@ def _nb_de_matrix(
         p_vals.append(None)
         statuses.append("failed")
         failures[idx] = "separation_lrt_unavailable" if separated else "wald_estimate_unavailable"
+        if supported[idx] and not usable:
+            failures[idx] = "dispersion_unavailable"
 
     q_vals = adjust_probabilities(p_vals, method="BH")
     return {
@@ -431,6 +492,34 @@ def _main_target(design: pd.DataFrame, metadata: pd.DataFrame, rhs: str, term: s
     raise ValueError(f"Ambiguous or missing target term '{term}' in {list(design.columns)}")
 
 
+def _contrast_target(
+    design: pd.DataFrame, metadata: pd.DataFrame, rhs: str, term: str, *, allow_named_mean: bool
+) -> tuple[str, bool]:
+    intercept, terms = parse_safe_formula(rhs, list(metadata.columns))
+    main = {f[0].column for f in terms if len(f) == 1}
+    for col in metadata:
+        if is_batch_identity(str(col)) and (
+            missing_design_labels(metadata[col])
+            or (metadata[col].nunique() > 1 and (col not in main or col == term))
+        ):
+            raise ValueError("DESIGN_MISMATCH: unresolved batch identity")
+    for factors in terms:
+        if len(factors) != 1:
+            continue
+        target = factors[0].column
+        if target != term and not term.startswith((f"{target}[", f"C({target})[")):
+            continue
+        if missing_design_labels(metadata[target]):
+            raise ValueError("DESIGN_MISMATCH: missing target labels")
+        # The direct Gaussian API also exposes a named group mean. This is
+        # never an audited arm contrast, a log-rate difference or an LRT.
+        explicit_mean = allow_named_mean and not intercept and len(terms) == 1 and term != target
+        if not explicit_mean and (reason := bulk_target_refusal(design, target, terms)):
+            raise ValueError(reason)
+        return _main_target(design, metadata, rhs, term), explicit_mean
+    raise ValueError(f"Ambiguous or missing target term '{term}'")
+
+
 def run_bulk_de(
     counts: np.ndarray,
     gene_ids: Sequence[str],
@@ -468,9 +557,14 @@ def run_bulk_de(
         if bulk_design_digest(design_df, units, column, target_term) != audited_design_sha256:
             raise ValueError("DESIGN_MISMATCH: consumed design differs from audit")
     _validate_lengths(arr, effective_lengths, measurement_class)
-    target_col = _main_target(design_df, metadata, rhs, target_term)
-    if unsupported_binary_target_scale(design_df, target_col):
-        raise ValueError("unsupported_binary_target_scale: specify categorical arm coding")
+    target_col, explicit_mean = _contrast_target(
+        design_df,
+        metadata,
+        rhs,
+        target_term,
+        allow_named_mean=measurement_class == "continuous_normalized"
+        and audited_design_sha256 is None,
+    )
 
     if measurement_class == "continuous_normalized":
         design_mat = np.asarray(design_df, dtype=float)
@@ -498,6 +592,7 @@ def run_bulk_de(
         return {
             "kernel_id": "bulk_de",
             "model": "gaussian_ols",
+            **({"estimand": "explicit_level_mean"} if explicit_mean else {}),
             "normalization": "documented_continuous",
             "design_columns": list(design_df.columns),
             "clinical_release_allowed": False,

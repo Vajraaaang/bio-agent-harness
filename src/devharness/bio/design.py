@@ -562,12 +562,45 @@ def bulk_model_metadata(df: pd.DataFrame) -> pd.DataFrame:
     return df.astype(nominal) if nominal else df
 
 
-def unsupported_binary_target_scale(design: pd.DataFrame, target: str) -> bool:
-    """A one-coefficient contrast only spans both numeric arms at unit distance."""
-    if target not in design:
-        return False
-    levels = np.unique(design[target].to_numpy(dtype=float))
-    return bool(len(levels) == 2 and levels[1] - levels[0] != 1.0)
+def missing_design_labels(series: pd.Series) -> bool:
+    """Also catch blank labels produced by missing categorical codes in stores."""
+    return bool(
+        series.isna().any()
+        or series.astype(str)
+        .str.strip()
+        .str.casefold()
+        .isin({"", "nan", "na", "none", "unknown", "<na>"})
+        .any()
+    )
+
+
+def bulk_target_refusal(
+    design: pd.DataFrame, target: str, terms: Sequence[tuple[_FormulaFactor, ...]]
+) -> str | None:
+    """Require an additive arm difference on the actual model basis."""
+    if any(len(term) > 1 and any(f.column == target for f in term) for term in terms):
+        return "unsupported_arm_contrast"
+    columns = [
+        col for col in design if col == target or col.startswith((f"{target}[", f"C({target})["))
+    ]
+    if len(columns) != 1:
+        return "unsupported_arm_contrast"
+    levels = np.unique(design[columns[0]].to_numpy(dtype=float))
+    if len(levels) > 2 and columns[0] == target:
+        return None  # Quantitative slope.
+    if len(levels) != 2:
+        return "unsupported_arm_contrast"
+    if levels[1] - levels[0] != 1.0:
+        return "unsupported_binary_target_scale"
+    # Constant shifts in both arms must be absorbed entirely by nuisance
+    # terms. Full dummy blocks can do this without a named intercept.
+    nuisance = design.drop(columns=columns).to_numpy(dtype=float)
+    if nuisance.shape[1] == 0:
+        return "unsupported_arm_contrast"
+    augmented = np.column_stack([nuisance, np.ones(len(design))])
+    if np.linalg.matrix_rank(augmented) != np.linalg.matrix_rank(nuisance):
+        return "unsupported_arm_contrast"
+    return None
 
 
 def _ambiguous_numeric_batch(
@@ -614,15 +647,15 @@ def _bulk_design_refusals(
     main = {term[0].column: term[0] for term in terms if len(term) == 1}
     if target not in main:
         refusals.append("target_column_absent_from_formula")
-    elif unsupported_binary_target_scale(design, target):
-        refusals.append("unsupported_binary_target_scale")
+    elif missing_design_labels(df[target]):
+        refusals.append("DESIGN_MISMATCH")
+    elif reason := bulk_target_refusal(design, target, terms):
+        refusals.append(reason)
     candidates = {str(c) for c in df.columns if str(c).casefold() in _NUISANCE_CANDIDATES}
     batches = candidates.union(batch_columns)
     for col in batches:
-        labels = df[col].astype(str).str.strip().str.casefold()
         if (
-            df[col].isna().any()
-            or labels.isin({"", "na", "none", "unknown", "nan"}).any()
+            missing_design_labels(df[col])
             or _ambiguous_numeric_batch(df, col, terms)
             or (df[col].nunique() > 1 and (col not in main or col == target or col == unit_column))
         ):

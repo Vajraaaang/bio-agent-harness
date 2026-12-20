@@ -14,6 +14,7 @@ from devharness.bio.design import (
     conflicting_unit_labels,
     extract_biological_units,
     is_batch_identity,
+    missing_design_labels,
 )
 from devharness.bio.kernels.bulk_de import run_bulk_de
 from devharness.bio.measurement import inspect_expression_artifact
@@ -29,11 +30,13 @@ def _build_donor_metadata(
     condition_column: str,
     covariates: Sequence[str],
 ) -> pd.DataFrame:
+    retained = obs.loc[keep_mask & obs["_unit_id"].isin(eligible_donors)]
+    for col in (condition_column, *covariates):
+        if missing_design_labels(retained[col]):
+            raise ValueError(f"DESIGN_MISMATCH: missing donor labels for '{col}'")
     meta_rows: list[dict[str, Any]] = []
     for d in eligible_donors:
         sub_obs = obs.loc[keep_mask & (obs["_unit_id"] == d)]
-        if sub_obs[condition_column].isna().any():
-            raise ValueError(f"Donor '{d}' has missing condition values")
         conds = sub_obs[condition_column].astype(str).unique().tolist()
         if len(conds) != 1:
             raise ValueError(f"Donor '{d}' spans multiple condition levels: {conds}")
@@ -51,6 +54,20 @@ def _build_donor_metadata(
             row_meta[cov] = vals[0]
         meta_rows.append(row_meta)
     return pd.DataFrame(meta_rows).set_index(resolved_unit_col, drop=False)
+
+
+def _cell_mask(obs: pd.DataFrame, column: str | None, target: str | None) -> np.ndarray:
+    if column is None:
+        if target is not None:
+            raise ValueError("DESIGN_MISMATCH: target_cell_type requires cell_type_column")
+    else:
+        if column not in obs.columns:
+            raise KeyError(f"Cell type column '{column}' missing from obs")
+        if missing_design_labels(obs[column]):
+            raise ValueError("DESIGN_MISMATCH: missing cell type labels")
+        if target is not None:
+            return np.asarray(obs[column].astype(str) == str(target), dtype=bool)
+    return np.ones(len(obs), dtype=bool)
 
 
 def aggregate_donor_pseudobulk(
@@ -78,14 +95,12 @@ def aggregate_donor_pseudobulk(
         {"_unit_id", "_arm", "cell_count", "total_counts"}
     ):
         raise ValueError("DESIGN_MISMATCH: conflicting pseudobulk metadata roles")
+    keep_mask = _cell_mask(obs, cell_type_column, target_cell_type)
+    # Preserve recognized nuisance identities through exploratory aggregation.
+    # Inference must still explicitly declare the varying ones.
+    known = [c for c in obs if is_batch_identity(c) and c not in fields]
+    covariates = [*covariates, *known]
     obs["_unit_id"] = units
-
-    if cell_type_column is not None and target_cell_type is not None:
-        if cell_type_column not in obs.columns:
-            raise KeyError(f"Cell type column '{cell_type_column}' missing from obs")
-        keep_mask = obs[cell_type_column].astype(str).to_numpy() == str(target_cell_type)
-    else:
-        keep_mask = np.ones(len(obs), dtype=bool)
 
     kept_units = obs.loc[keep_mask, "_unit_id"].astype(str).tolist()
     donor_counts_cells = pd.Series(kept_units).value_counts()
