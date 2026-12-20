@@ -348,23 +348,54 @@ def test_studio_api_mode_lock_integrity_and_private_workflow() -> None:
                 ).status_code
                 == 200
             )
-            r_plan = client.post(
-                "/api/sessions/s_studio/plans",
+            request_body = {
+                "aim_id": "aim_1",
+                "kernel_id": "bulk_de",
+                "purpose": "confirmatory",
+                "parameters": {
+                    "expression": "data/priv_counts.csv",
+                    "metadata": "data/priv_design.csv",
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+            }
+            plans_url = "/api/sessions/s_studio/plans"
+            unack = client.post(plans_url, json=request_body)
+            assert unack.status_code == 200
+            unack_plan = unack.json()["plan"]
+            assert unack_plan["calibration_status"] == "uncalibrated_L1"
+            unack_approvals = [
+                sign_approval(
+                    build_approval_payload(
+                        plan_sha256=unack_plan["plan_sha256"],
+                        plan_id=unack_plan["plan_id"],
+                        session_id="s_studio",
+                        revision=int(unack_plan["session_revision"]),
+                        signer=signer,
+                    ),
+                    key,
+                ).model_dump(mode="json")
+                for signer, key in ((signer_a, priv_a), (signer_r, priv_r))
+            ]
+            denied_e5 = client.post(
+                "/api/sessions/s_studio/aims/aim_1/transition",
                 json={
-                    "aim_id": "aim_1",
-                    "kernel_id": "bulk_de",
-                    "purpose": "confirmatory",
-                    "parameters": {
-                        "expression": "data/priv_counts.csv",
-                        "metadata": "data/priv_design.csv",
-                        "formula": "~ arm + batch",
-                        "target_term": "arm",
-                    },
+                    "target_state": "E5",
+                    "requested_tier": "L1",
+                    "plan_id": unack_plan["plan_id"],
+                    "approvals": unack_approvals,
                 },
             )
+            assert denied_e5.status_code == 403
+            assert "acknowledg" in denied_e5.json()["error"].lower()
+            with rt.ledger.transaction() as conn:
+                assert conn.execute("SELECT epistemic_state FROM aims").fetchone()[0] == "E2"
+                assert conn.execute("SELECT count(*) FROM approvals").fetchone()[0] == 0
+            r_plan = client.post(plans_url, json={**request_body, "operator_acknowledged_l1": True})
             assert r_plan.status_code == 200
             plan = r_plan.json()["plan"]
-            assert plan["calibration_status"] == "calibrated_L2"
+            assert plan["plan_id"] != unack_plan["plan_id"]
+            assert plan["calibration_status"] == "operator_acknowledged_L1"
             s_rev = int(plan["session_revision"])
 
             app_a = sign_approval(
@@ -391,6 +422,7 @@ def test_studio_api_mode_lock_integrity_and_private_workflow() -> None:
                 "/api/sessions/s_studio/aims/aim_1/transition",
                 json={
                     "target_state": "E5",
+                    "requested_tier": "L1",
                     "plan_id": plan["plan_id"],
                     "approvals": [
                         app_a.model_dump(mode="json"),
@@ -400,24 +432,22 @@ def test_studio_api_mode_lock_integrity_and_private_workflow() -> None:
             )
             assert r_e5.status_code == 200
 
-            r_run = client.post(
-                "/api/sessions/s_studio/runs",
-                json={
-                    "aim_id": "aim_1",
-                    "plan_id": plan["plan_id"],
-                    "kernel_id": "bulk_de",
-                    "purpose": "confirmatory",
-                    "parameters": {
-                        "expression": "data/priv_counts.csv",
-                        "metadata": "data/priv_design.csv",
-                        "formula": "~ arm + batch",
-                        "target_term": "arm",
-                    },
-                },
-            )
-            assert r_run.status_code == 200
+            run_request = {**request_body, "plan_id": plan["plan_id"]}
+            runs_url = "/api/sessions/s_studio/runs"
+            denied_run = client.post(runs_url, json=run_request)
+            assert denied_run.status_code in (400, 403)
+            assert "acknowledg" in denied_run.json()["error"].lower()
+            with rt.ledger.transaction() as conn:
+                assert not conn.execute(
+                    "SELECT run_id FROM runs WHERE plan_id = ? AND status = 'completed'",
+                    (plan["plan_id"],),
+                ).fetchall()
+            r_run = client.post(runs_url, json={**run_request, "operator_acknowledged_l1": True})
+            assert r_run.status_code == 200, r_run.text
             run_body = r_run.json()
             assert run_body["status"] == "completed"
+            assert run_body["calibration_status"] == "operator_acknowledged_L1"
+            assert run_body["evidence_tier"] == "L1"
 
             # Verify GET /api/sessions/{sid}/runs/{run_id} & spoofed header / Host @ blocks
             r_det = client.get(f"/api/sessions/s_studio/runs/{run_body['run_id']}")
@@ -468,18 +498,25 @@ def test_studio_api_mode_lock_integrity_and_private_workflow() -> None:
             emb_body = r_h5emb.json()
             assert emb_body["returned_rows"] == 6 and emb_body["x_col"] == "X_umap[0]"
 
-            r_rev = client.post(
-                "/api/sessions/s_studio/reviews",
-                json={
-                    "aim_id": "aim_1",
-                    "run_id": run_body["run_id"],
-                    "claim_type": "differential_expression",
-                    "requested_tier": "L2",
-                    "table_id": run_body["payload"]["table_id"],
-                },
-            )
+            review_request = {
+                "aim_id": "aim_1",
+                "run_id": run_body["run_id"],
+                "claim_type": "differential_expression",
+                "table_id": run_body["payload"]["table_id"],
+            }
+            reviews_url = "/api/sessions/s_studio/reviews"
+            for tier in ("L2", "L3"):
+                denied = client.post(reviews_url, json={**review_request, "requested_tier": tier})
+                assert denied.status_code == 200
+                veto = denied.json()["review"]
+                assert veto["verdict"] == "VETO"
+                assert "v2_prospective_authority_retired" in veto["holds"]
+                assert "uncalibrated_kernel_cannot_support_L2_or_L3" in veto["holds"]
+                assert veto["claim_tier"] == "none"
+            r_rev = client.post(reviews_url, json={**review_request, "requested_tier": "L1"})
             assert r_rev.status_code == 200
             assert r_rev.json()["review"]["verdict"] == "PASS"
+            assert r_rev.json()["review"]["claim_tier"] == "L1"
 
             r_e6 = client.post(
                 "/api/sessions/s_studio/aims/aim_1/transition",
@@ -488,11 +525,12 @@ def test_studio_api_mode_lock_integrity_and_private_workflow() -> None:
                     "plan_id": plan["plan_id"],
                     "run_id": run_body["run_id"],
                     "review_id": r_rev.json()["review"]["review_id"],
-                    "requested_tier": "L2",
+                    "requested_tier": "L1",
                 },
             )
             assert r_e6.status_code == 200
             assert r_e6.json()["transition"]["epistemic_state"] == "E6"
+            assert r_e6.json()["transition"]["claim_tier"] == "L1"
 
             # Tamper artifact bytes on disk -> 409 SHA-256 integrity rejection on /table/
             (ws / "data" / "de_results.parquet").write_bytes(b"corrupted")
@@ -643,7 +681,7 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
             assert "TUPLE-CANARY-333" not in raw_tup
             assert str(ws) not in raw_tup
 
-            # P1-8: Seal aim_1 at E6/L2, then export exploratory L1 run_id paired with aim_1
+            # P1-8: Seal aim_1 at E6/L1, then export exploratory L1 run_id paired with aim_1
             rng = np.random.default_rng(77)
             n_genes, n_donors = 30, 8
             counts = rng.negative_binomial(12.0, 12.0 / 152.0, size=(n_genes, n_donors))
@@ -690,10 +728,12 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
                     "aim_id": "aim_1",
                     "kernel_id": "bulk_de",
                     "purpose": "confirmatory",
+                    "operator_acknowledged_l1": True,
                     "parameters": p18_params,
                 },
                 headers=orig_hdr,
             ).json()["plan"]
+            assert p_res["calibration_status"] == "operator_acknowledged_L1"
             srev = int(p_res["session_revision"])
             apps = [
                 sign_approval(
@@ -711,7 +751,12 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
             assert (
                 client.post(
                     "/api/sessions/s_studio/aims/aim_1/transition",
-                    json={"target_state": "E5", "plan_id": p_res["plan_id"], "approvals": apps},
+                    json={
+                        "target_state": "E5",
+                        "requested_tier": "L1",
+                        "plan_id": p_res["plan_id"],
+                        "approvals": apps,
+                    },
                     headers=orig_hdr,
                 ).status_code
                 == 200
@@ -723,6 +768,7 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
                     "plan_id": p_res["plan_id"],
                     "kernel_id": "bulk_de",
                     "purpose": "confirmatory",
+                    "operator_acknowledged_l1": True,
                     "parameters": p18_params,
                 },
                 headers=orig_hdr,
@@ -734,11 +780,25 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
                     "aim_id": "aim_1",
                     "run_id": conf_run["run_id"],
                     "claim_type": "differential_expression",
-                    "requested_tier": "L2",
+                    "requested_tier": "L1",
                 },
                 headers=orig_hdr,
             ).json()["review"]
             assert rev_c["verdict"] == "PASS"
+            assert rev_c["claim_tier"] == "L1"
+            denied_seal = client.post(
+                "/api/sessions/s_studio/aims/aim_1/transition",
+                json={
+                    "target_state": "E6",
+                    "plan_id": p_res["plan_id"],
+                    "run_id": conf_run["run_id"],
+                    "review_id": rev_c["review_id"],
+                    "requested_tier": "L2",
+                },
+                headers=orig_hdr,
+            )
+            assert denied_seal.status_code in (400, 403)
+            assert "retired" in denied_seal.json()["error"].lower()
             assert (
                 client.post(
                     "/api/sessions/s_studio/aims/aim_1/transition",
@@ -747,14 +807,14 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
                         "plan_id": p_res["plan_id"],
                         "run_id": conf_run["run_id"],
                         "review_id": rev_c["review_id"],
-                        "requested_tier": "L2",
+                        "requested_tier": "L1",
                     },
                     headers=orig_hdr,
                 ).status_code
                 == 200
             )
 
-            # Exploratory L1 run paired with sealed E6/L2 aim_1 MUST stay L1/exploratory
+            # Exploratory L1 run paired with sealed E6/L1 aim_1 MUST stay L1/exploratory
             exp_run = client.post(
                 "/api/sessions/s_studio/runs",
                 json={
@@ -781,7 +841,7 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
             assert exp_hdr["evidence_level"] == "L1"
             assert exp_hdr["epistemic_status"] == "exploratory"
 
-            # Genuine sealed confirmatory run gets L2/confirmatory
+            # Dual approval and a seal still permit only L1 exploratory plots.
             conf_export = client.post(
                 "/api/sessions/s_studio/export",
                 json={
@@ -794,8 +854,10 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
             )
             assert conf_export.status_code == 200
             conf_hdr = conf_export.json()["epistemic_header"]
-            assert conf_hdr["evidence_level"] == "L2"
-            assert conf_hdr["epistemic_status"] == "confirmatory"
+            assert conf_hdr["evidence_level"] == "L1"
+            assert conf_hdr["epistemic_status"] == "exploratory"
+            assert conf_hdr["tested_universe_size"] == n_genes
+            assert conf_run["run_id"] != exp_run["run_id"]
 
             # Non-dict receipt_json ("[]") with matching sha -> 403 RECEIPT_TAMPERED
             db_path = ws / ".devharness-daemon" / "devharness.sqlite3"
@@ -1406,6 +1468,7 @@ def test_studio_stage2_pii_vault_sse_cookie_table_workspace_referer() -> None:
 @pytest.mark.browser
 def test_studio_playwright_live_e2e_zero_console_errors() -> None:
     import json
+    import zipfile
 
     from playwright.sync_api import sync_playwright
 
@@ -1519,7 +1582,7 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 page.get_by_label("Upload artifact").set_input_files(str(h5_up))
                 page.get_by_text("Uploaded art_").wait_for(timeout=10_000)
 
-                # Full confirmatory browser workflow on aim_1: E1->E2->Freeze->E5->Run->L2->E6
+                # Full confirmatory browser workflow on aim_1: E1->E2->Freeze->E5->Run->L1->E6
                 page.locator("#trans-aim-id").fill("aim_1")
                 page.locator("#trans-state").select_option("E1")
                 page.get_by_role("button", name="Transition Aim").click()
@@ -1542,7 +1605,22 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                         }
                     )
                 )
-                page.get_by_role("button", name="Freeze Plan").click()
+                freeze = page.get_by_role("button", name="Freeze Plan")
+                run = page.get_by_role("button", name="Submit Kernel Run")
+                ack_freeze = page.get_by_label("I acknowledge L1 only for this freeze")
+                ack_run = page.get_by_label("I acknowledge L1 only for this run")
+                assert "prospective calibration" in page.get_by_test_id("v2-limit").inner_text()
+                assert not ack_freeze.is_checked() and not ack_run.is_checked()
+                assert freeze.is_disabled() and run.is_disabled()
+                assert page.locator("#trans-tier option").all_text_contents() == ["none", "L1"]
+                assert page.locator("#rev-tier option").all_text_contents() == ["L1"]
+                ack_freeze.check()
+                assert freeze.is_enabled() and run.is_disabled()
+                with page.expect_request("**/s_studio/plans") as plan_request:
+                    freeze.click()
+                frozen_request = plan_request.value.post_data_json
+                assert isinstance(frozen_request, dict)
+                assert frozen_request["operator_acknowledged_l1"] is True
                 page.get_by_text("Frozen plan plan-").wait_for(timeout=10_000)
                 frozen_plan_id = page.locator("#plan-id-input").input_value()
                 assert frozen_plan_id.startswith("plan-")
@@ -1581,39 +1659,74 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                         ).model_dump(mode="json"),
                     ]
                 )
+                assert not ack_freeze.is_checked() and not ack_run.is_checked()
+                # Use the same authenticated browser session and real signed payload.
+                denied = page.request.post(
+                    f"{url}/api/sessions/s_studio/aims/aim_1/transition",
+                    data={
+                        "target_state": "E5",
+                        "requested_tier": "L1",
+                        "plan_id": frozen_plan_id,
+                        "approvals": json.loads(apps_json)[:1],
+                    },
+                    headers={"Origin": url},
+                )
+                assert denied.status == 400
+                assert "Exactly two signed approvals" in denied.json()["error"]
+                with rt.ledger.transaction() as conn:
+                    assert conn.execute("SELECT epistemic_state FROM aims").fetchone()[0] == "E2"
+                    assert conn.execute("SELECT count(*) FROM approvals").fetchone()[0] == 0
                 page.locator("#approvals-json").fill(apps_json)
                 page.locator("#trans-state").select_option("E5")
-                page.get_by_role("button", name="Transition Aim").click()
-                page.get_by_text("E5 / L2").wait_for(timeout=10_000)
+                with page.expect_response("**/aims/aim_1/transition") as transition:
+                    page.get_by_role("button", name="Transition Aim").click()
+                assert transition.value.status == 200
+                assert transition.value.json()["transition"]["claim_tier"] == "L1"
+                page.get_by_text("E5 / L1").wait_for(timeout=10_000)
 
-                page.get_by_role("button", name="Submit Kernel Run").click()
+                assert run.is_disabled() and not ack_run.is_checked()
+                ack_run.check()
+                assert freeze.is_disabled()
+                with page.expect_request("**/s_studio/runs") as run_submission:
+                    run.click()
+                submitted = run_submission.value.post_data_json
+                assert isinstance(submitted, dict)
+                assert submitted["operator_acknowledged_l1"] is True
+                assert submitted["plan_id"] == frozen_plan_id
+                assert not ack_run.is_checked() and run.is_disabled()
                 page.get_by_text("status: completed").wait_for(timeout=15_000)
 
                 page.get_by_role("button", name="Inspect Receipt").first.click()
                 page.get_by_test_id("run-receipt-viewer").wait_for(timeout=10_000)
-                assert "receipt_sha256" in page.get_by_test_id("run-receipt-viewer").inner_text()
+                receipt_text = page.get_by_test_id("run-receipt-viewer").inner_text()
+                assert "receipt_sha256" in receipt_text
+                inspected_run = json.loads(receipt_text)["run"]
+                assert inspected_run["evidence_tier"] == "L1"
+                assert inspected_run["plan_sha256"] == plan_sha
                 receipt_dialog = page.get_by_role("dialog")
                 if receipt_dialog.count() > 0:
                     receipt_dialog.get_by_role("button", name="Close").click()
 
                 page.locator("#rev-aim-id").fill("aim_1")
-                page.locator("#rev-tier").select_option("L2")
+                page.locator("#rev-tier").select_option("L1")
                 page.get_by_role("button", name="Run Critic Review").click()
                 page.get_by_text("Critic review complete:").wait_for(timeout=10_000)
                 review_id_val = page.locator("#trans-review-id").input_value()
                 assert review_id_val.startswith("rev-")
 
                 page.locator("#trans-state").select_option("E6")
-                page.locator("#trans-tier").select_option("L2")
+                page.locator("#trans-tier").select_option("L1")
                 page.get_by_role("button", name="Transition Aim").click()
-                page.get_by_text("E6 / L2").wait_for(timeout=10_000)
+                page.get_by_text("E6 / L1").wait_for(timeout=10_000)
 
                 # Exercise Sessions drawer: Create Session + Propose Aim + Switch Back reset check
+                ack_freeze.check()
                 page.get_by_role("button", name="← Sessions").click()
                 page.get_by_label("New Session ID").fill("s_pw_ui")
                 page.get_by_label("Title").fill("PW UI Session")
                 page.get_by_role("button", name="Create Session").click()
                 page.get_by_text("Created session s_pw_ui").wait_for(timeout=10_000)
+                assert not ack_freeze.is_checked() and not ack_run.is_checked()
                 assert page.locator("#plan-params-json").input_value() == "{}"
                 page.get_by_label("Aim ID", exact=True).fill("aim_pw")
                 page.get_by_label("Research Question").fill("UI proposed offline aim?")
@@ -1676,11 +1789,24 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 page.get_by_role("tab", name="Overview").click()
                 page.get_by_test_id("report-overview").wait_for(timeout=10_000)
                 assert "Completed" in page.get_by_test_id("kpi-outcome").inner_text()
-                assert "L2 · Calibrated" in page.get_by_test_id("kpi-evidence").inner_text()
+                assert "L1 · Execution verified" in page.get_by_test_id("kpi-evidence").inner_text()
+                current = page.locator("#sec-conclusions li", has_text="Current")
+                assert current.count() == 1 and "L1" in (current.text_content() or "")
 
                 pkg_resp = page.request.get(f"{url}/api/sessions/s_studio/package.zip")
                 assert pkg_resp.status == 200
                 assert "application/zip" in pkg_resp.headers.get("content-type", "")
+
+                with zipfile.ZipFile(io.BytesIO(pkg_resp.body())) as archive:
+                    report = json.loads(archive.read("report.json"))
+                    assert report["clinical_release_allowed"] is False
+                    assert report["kpis"]["evidence_tier"] == "L1"
+                    assert len(report["references"]["custody"]["approvals"]) == 2
+                    review = report["conclusions_and_uncertainty"]["reviews"][0]
+                    assert review["review_id"] == review_id_val and review["claim_tier"] == "L1"
+                    reported_run = report["findings_and_figures"]["runs"][0]
+                    assert review["run_id"] == reported_run["run_id"] == inspected_run["run_id"]
+                    assert reported_run["receipt_sha256"] == inspected_run["receipt_sha256"]
 
                 # Verify live HTTP 413 oversized upload check on authenticated Studio API
                 up_413 = page.request.post(

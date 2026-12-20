@@ -1,3 +1,5 @@
+import type { SessionReportPayload } from "../types";
+
 export function formatBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "—";
   if (bytes < 1024) return `${bytes} B`;
@@ -126,61 +128,65 @@ export const EVIDENCE_LADDER: Array<{
 }> = [
   {
     code: "L1",
-    heading: "L1 · Exploratory (reproducible execution)",
-    detail:
-      "Scripts, tables, and figures ran cleanly and match verified input digests. Supports descriptive and exploratory findings.",
+    heading: "L1 · Exploratory",
+    detail: "Records execution and custody. Check failed estimates and limitations before interpreting results.",
   },
   {
     code: "L2",
-    heading: "L2 · Statistically calibrated",
-    detail:
-      "Prespecified confirmatory analysis passed quantitative calibration and independent design review within the tested cohort.",
+    heading: "L2 · Historical calibration only",
+    detail: "V2 calibration examples cannot establish validity for new analyses.",
   },
   {
     code: "L3",
-    heading: "L3 · Independently replicated",
-    detail:
-      "Findings corroborated by independent biological replication or orthogonal scientific validation.",
+    heading: "L3 · Historical corroboration only",
+    detail: "V2 cannot issue new independent replication claims.",
   },
   {
     code: "L4",
-    heading: "L4 · Clinically validated",
-    detail:
-      "Qualified clinical validation and approval (permanently disabled in DevHarness V2; clinical_release_allowed=false).",
+    heading: "L4 · Clinical validation unavailable",
+    detail: "Clinical release is permanently disabled in DevHarness V2.",
   },
 ];
 
+export function isHistoricalTier(value?: string | null): boolean {
+  return /(?:^|[^a-z0-9])L[23]\b/i.test(value ?? "");
+}
+
+export function historicalReportTier(report?: SessionReportPayload): string | undefined {
+  if (!report) return;
+  return [
+    report.kpis.evidence_tier,
+    report.conclusions_and_uncertainty.highest_evidence_tier,
+    report.kpis.evidence_label,
+    report.conclusions_and_uncertainty.evidence_label,
+  ].find(isHistoricalTier);
+}
+
+export function recordedLabel(value?: string | null): string {
+  if (!value || !isHistoricalTier(value) || /^historical/i.test(value)) return value ?? "";
+  return `Historical only · ${value}`;
+}
+
 export function describeEvidenceTier(tier: string | null | undefined): EvidenceTierInfo {
   const raw = (tier ?? "").trim().toUpperCase();
-  if (raw.startsWith("L1")) {
+  if (raw === "L1") {
     return {
       code: "L1",
       humanLabel: "Exploratory (L1 of 4)",
-      scopeSummary:
-        "Scripts, tables, and figures are execution-verified against the supplied files. Confirmatory or causal claims still require independent biological replicates and a prespecified design (L2/L3).",
+      scopeSummary: EVIDENCE_LADDER[0].detail,
     };
   }
-  if (raw.startsWith("L2")) {
+  if (isHistoricalTier(raw)) {
     return {
-      code: "L2",
-      humanLabel: "Statistically calibrated (L2 of 4)",
-      scopeSummary:
-        "Quantitative calibration checks passed for the tested design. External generalization still requires independent biological replication (L3).",
-    };
-  }
-  if (raw.startsWith("L3")) {
-    return {
-      code: "L3",
-      humanLabel: "Independently replicated (L3 of 4)",
-      scopeSummary:
-        "Supported by independent scientific assessment and biological replication. Clinical use remains permanently disabled (L4).",
+      code: raw.includes("L3") ? "L3" : "L2",
+      humanLabel: recordedLabel(raw),
+      scopeSummary: "This record preserves its original scope. It grants no current approval or scientific authority.",
     };
   }
   return {
     code: "none",
     humanLabel: "Not yet evaluated",
-    scopeSummary:
-      "Execution evidence recorded; independent biological replication and a prespecified confirmatory analysis are required before confirmatory claims.",
+    scopeSummary: "No current evidence tier has been established.",
   };
 }
 

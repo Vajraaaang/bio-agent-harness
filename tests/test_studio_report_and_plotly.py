@@ -691,6 +691,10 @@ def test_report_projection_rich_findings_sorting_untruncated_and_pii_scrubbed() 
             cu = rep["conclusions_and_uncertainty"]
             assert cu["evidence_tier_label"].startswith("Exploratory (L1")
             assert len(cu["evidence_ladder"]) == 4
+            assert [item["tier"] for item in cu["evidence_ladder"] if item["current"]] == ["L1"]
+            for item in cu["evidence_ladder"]:
+                if item["tier"] in ("L2", "L3"):
+                    assert item["representable"] is False
             l4 = next(item for item in cu["evidence_ladder"] if item["tier"] == "L4")
             assert l4["representable"] is False
             assert len(cu["competing_explanations"]) >= 2

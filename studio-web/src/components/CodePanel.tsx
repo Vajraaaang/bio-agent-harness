@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { fetchArtifactText, fetchRunCode } from "../api";
 import type { ReportArtifactRow, ReportMethodItem } from "../types";
-import { downloadTextFile, formatBytes, humanizeFilename, shortSha } from "./format";
+import { recordedLabel, downloadTextFile, formatBytes, humanizeFilename, shortSha } from "./format";
 
 interface Props {
   sessionId: string;
@@ -237,7 +237,7 @@ function CodeStepCard({
                       Lane / Calibration
                     </th>
                     <td className="font-mono text-[var(--body)]">
-                      {method.execution_lane} · {method.purpose} · {method.calibration_status}
+                      {method.execution_lane} · {method.purpose} · {recordedLabel(method.calibration_status)}
                     </td>
                   </tr>
                   {(method.input_artifact_ids?.length ?? 0) > 0 && (

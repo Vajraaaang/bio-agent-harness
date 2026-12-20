@@ -5,7 +5,7 @@ import type {
   ReportBranchItem,
   ReportWorkflowGraph,
 } from "../types";
-import { formatIsoShort, humanizeFilename, shortSha } from "./format";
+import { recordedLabel, formatIsoShort, humanizeFilename, shortSha } from "./format";
 import HarnessLifecycleVisual from "./HarnessLifecycleVisual";
 
 interface Props {
@@ -120,7 +120,7 @@ export default function WorkflowGraph({
                     <span className="font-semibold text-[var(--ink)]">
                       {step.step_name || humanizeFilename(step.kernel_id)}
                     </span>
-                    <span className="studio-badge studio-badge-good">{step.evidence_tier}</span>
+                    <span className="studio-badge">{recordedLabel(step.evidence_tier)}</span>
                   </div>
                   <div className="text-[11px] text-[var(--muted)]">
                     {step.input_artifact_ids.length} in → {step.output_artifact_ids.length} out
@@ -248,7 +248,7 @@ export default function WorkflowGraph({
                         {step.step_name || humanizeFilename(step.kernel_id)}
                       </span>
                       <span className="studio-badge studio-badge-good">
-                        {step.status} ({step.evidence_tier})
+                        {step.status} ({recordedLabel(step.evidence_tier)})
                       </span>
                       {step.branch_id && (
                         <span className="studio-badge font-mono">{step.branch_id}</span>
@@ -455,7 +455,7 @@ export default function WorkflowGraph({
                               : ""
                         }`}
                       >
-                        {tr.claim_tier}
+                        {recordedLabel(tr.claim_tier)}
                       </span>
                     </td>
                     <td className="max-w-md text-[var(--body)]">

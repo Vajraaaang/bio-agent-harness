@@ -7,7 +7,7 @@ import type {
   RunReceiptDetail,
   SessionDetail,
 } from "../types";
-import { basename, formatBytes, formatIsoShort, naturalCompare, shortSha } from "./format";
+import { recordedLabel, basename, formatBytes, formatIsoShort, naturalCompare, shortSha } from "./format";
 import WorkflowGraph from "./WorkflowGraph";
 
 interface Props {
@@ -37,14 +37,16 @@ interface Props {
   setPlanIdInput: (v: string) => void;
   planParamsJson: string;
   setPlanParamsJson: (v: string) => void;
+  l1Action: "freeze" | "run" | null;
+  setL1Action: (action: "freeze" | "run" | null) => void;
   onFreezePlan: (e: React.FormEvent) => Promise<void>;
   onSubmitRun: (e: React.FormEvent) => Promise<void>;
   transitionAimId: string;
   setTransitionAimId: (v: string) => void;
   transitionTarget: string;
   setTransitionTarget: (v: string) => void;
-  transitionTier: "none" | "L1" | "L2" | "L3";
-  setTransitionTier: (v: "none" | "L1" | "L2" | "L3") => void;
+  transitionTier: "none" | "L1";
+  setTransitionTier: (v: "none" | "L1") => void;
   transitionReviewId: string;
   setTransitionReviewId: (v: string) => void;
   transitionReason: string;
@@ -56,8 +58,6 @@ interface Props {
   setReviewAimId: (v: string) => void;
   reviewRunId: string;
   setReviewRunId: (v: string) => void;
-  reviewTier: "L1" | "L2" | "L3";
-  setReviewTier: (v: "L1" | "L2" | "L3") => void;
   reviewClaimType: string;
   setReviewClaimType: (v: string) => void;
   onSubmitReview: (e: React.FormEvent) => Promise<void>;
@@ -95,6 +95,8 @@ export default function WorkflowsPanel(props: Props) {
     setPlanIdInput,
     planParamsJson,
     setPlanParamsJson,
+    l1Action,
+    setL1Action,
     onFreezePlan,
     onSubmitRun,
     transitionAimId,
@@ -114,8 +116,6 @@ export default function WorkflowsPanel(props: Props) {
     setReviewAimId,
     reviewRunId,
     setReviewRunId,
-    reviewTier,
-    setReviewTier,
     reviewClaimType,
     setReviewClaimType,
     onSubmitReview,
@@ -222,14 +222,14 @@ export default function WorkflowsPanel(props: Props) {
               </div>
               <span
                 className={`studio-badge shrink-0 font-mono ${
-                  aim.epistemic_state === "E6"
+                  aim.epistemic_state === "E6" && aim.claim_tier === "L1"
                     ? "studio-badge-good"
                     : aim.epistemic_state === "E_ABSTAIN"
                       ? "studio-badge-warn"
                       : ""
                 }`}
               >
-                {aim.epistemic_state} / {aim.claim_tier}
+                {aim.epistemic_state} / {recordedLabel(aim.claim_tier)}
               </span>
             </li>
           ))}
@@ -346,6 +346,12 @@ export default function WorkflowsPanel(props: Props) {
 
             <form
               onSubmit={(e) => void onFreezePlan(e)}
+              onChangeCapture={(e) => {
+                const target = e.target;
+                if (!(target instanceof HTMLInputElement && target.type === "checkbox")) {
+                  setL1Action(null);
+                }
+              }}
               className="space-y-2 border-t border-[var(--border)] pt-2"
             >
               <div className="grid grid-cols-2 gap-2">
@@ -429,11 +435,35 @@ export default function WorkflowsPanel(props: Props) {
                 />
               </div>
               <div className="flex flex-wrap gap-2">
-                <button type="submit" className="studio-btn">
+                {planPurpose === "confirmatory" && (
+                  <fieldset className="w-full space-y-2 rounded-lg border border-[var(--border)] p-3">
+                    <legend className="px-1 font-semibold">L1 execution only</legend>
+                    <p>
+                      E5 requires two distinct signed approvals of the frozen plan.
+                      V2 refuses L2 and L3 claims even after approval. Acknowledge each action separately.
+                    </p>
+                    {(["freeze", "run"] as const).map((action) => (
+                      <label key={action} className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={l1Action === action}
+                          onChange={(e) => setL1Action(e.target.checked ? action : null)}
+                        />
+                        I acknowledge L1 only for this {action}
+                      </label>
+                    ))}
+                  </fieldset>
+                )}
+                <button
+                  type="submit"
+                  disabled={planPurpose === "confirmatory" && l1Action !== "freeze"}
+                  className="studio-btn"
+                >
                   Freeze Plan
                 </button>
                 <button
                   type="button"
+                  disabled={planPurpose === "confirmatory" && (l1Action !== "run" || !planIdInput.trim())}
                   onClick={(e) => void onSubmitRun(e)}
                   className="studio-btn-primary"
                 >
@@ -486,14 +516,12 @@ export default function WorkflowsPanel(props: Props) {
                     id="trans-tier"
                     value={transitionTier}
                     onChange={(e) =>
-                      setTransitionTier(e.target.value as "none" | "L1" | "L2" | "L3")
+                      setTransitionTier(e.target.value as "none" | "L1")
                     }
                     className="studio-input mt-1 w-full"
                   >
                     <option value="none">none</option>
                     <option value="L1">L1</option>
-                    <option value="L2">L2</option>
-                    <option value="L3">L3</option>
                   </select>
                 </div>
               </div>
@@ -575,13 +603,10 @@ export default function WorkflowsPanel(props: Props) {
                   </label>
                   <select
                     id="rev-tier"
-                    value={reviewTier}
-                    onChange={(e) => setReviewTier(e.target.value as "L1" | "L2" | "L3")}
+                    defaultValue="L1"
                     className="studio-input mt-1 w-full"
                   >
                     <option value="L1">L1</option>
-                    <option value="L2">L2</option>
-                    <option value="L3">L3</option>
                   </select>
                 </div>
               </div>
@@ -620,7 +645,7 @@ export default function WorkflowsPanel(props: Props) {
                     className="studio-raised flex items-center justify-between gap-2 px-2.5 py-1.5"
                   >
                     <span className="font-mono text-[var(--ink)]">
-                      {r.run_id} · {r.status} ({r.evidence_tier})
+                      {r.run_id} · {r.status} ({recordedLabel(r.evidence_tier)})
                     </span>
                     <button
                       type="button"
@@ -696,7 +721,7 @@ export default function WorkflowsPanel(props: Props) {
                   Execution Receipt · {inspectedReceipt.run.run_id}
                 </h3>
                 <div className="mt-0.5 font-mono text-[11px] text-[var(--muted)]">
-                  {inspectedReceipt.run.status} ({inspectedReceipt.run.evidence_tier}) ·{" "}
+                  {inspectedReceipt.run.status} ({recordedLabel(inspectedReceipt.run.evidence_tier)}) ·{" "}
                   {inspectedReceipt.run.backend} · {formatIsoShort(inspectedReceipt.run.created_at)}
                 </div>
               </div>

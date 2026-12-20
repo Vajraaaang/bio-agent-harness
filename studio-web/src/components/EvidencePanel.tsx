@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import type { SessionReportPayload } from "../types";
-import { formatBytes, formatIsoShort, naturalCompare, shortSha } from "./format";
+import { formatBytes, formatIsoShort, historicalReportTier, isHistoricalTier, naturalCompare, recordedLabel, shortSha } from "./format";
 
 interface Props {
   report: SessionReportPayload;
@@ -74,6 +74,9 @@ export default function EvidencePanel({ report }: Props) {
     }>;
   };
 
+  const historical = historicalReportTier(report) ||
+    (Array.isArray(stoppingObj.aims) && stoppingObj.aims.some((aim) => isHistoricalTier(aim.claim_tier)));
+
   return (
     <div className="space-y-5">
       <p className="text-xs leading-relaxed text-[var(--muted)]">
@@ -134,7 +137,8 @@ export default function EvidencePanel({ report }: Props) {
           <h2 className="text-sm font-semibold text-[var(--ink)]">
             Critic Reviews &amp; Epistemic Stopping
           </h2>
-          {typeof stoppingObj.ready_to_seal === "boolean" && (
+          {historical && <span className="studio-badge studio-badge-warn">Historical only</span>}
+          {!historical && typeof stoppingObj.ready_to_seal === "boolean" && (
             <span
               className={`studio-badge ${
                 stoppingObj.ready_to_seal ? "studio-badge-good" : "studio-badge-warn"
@@ -155,14 +159,14 @@ export default function EvidencePanel({ report }: Props) {
                 <span className="font-mono font-semibold text-[var(--ink)]">{aim.aim_id}</span>
                 <span
                   className={`studio-badge font-mono ${
-                    aim.epistemic_state === "E6"
+                    aim.epistemic_state === "E6" && aim.claim_tier === "L1"
                       ? "studio-badge-good"
                       : aim.epistemic_state === "E_ABSTAIN"
                         ? "studio-badge-warn"
                         : ""
                   }`}
                 >
-                  {aim.epistemic_state} · {aim.claim_tier} ({aim.disposition})
+                  {aim.epistemic_state} · {recordedLabel(aim.claim_tier)} ({aim.disposition})
                 </span>
               </div>
             ))}
@@ -191,7 +195,7 @@ export default function EvidencePanel({ report }: Props) {
                     <td>
                       <span
                         className={`studio-badge ${
-                          rev.verdict === "PASS" && !rev.stale
+                          rev.verdict === "PASS" && rev.claim_tier === "L1" && !rev.stale
                             ? "studio-badge-good"
                             : "studio-badge-warn"
                         }`}
@@ -200,7 +204,7 @@ export default function EvidencePanel({ report }: Props) {
                         {rev.stale ? " (stale)" : ""}
                       </span>
                     </td>
-                    <td className="font-mono">{rev.claim_tier}</td>
+                    <td className="font-mono">{recordedLabel(rev.claim_tier)}</td>
                     <td className="font-mono text-[var(--muted)]">{rev.run_id || "—"}</td>
                     <td>
                       <CopyableSha sha={rev.report_sha256} len={16} />
@@ -226,6 +230,10 @@ export default function EvidencePanel({ report }: Props) {
       {/* Ed25519 Plan Approvals */}
       <div className="studio-card space-y-2 p-4 text-xs">
         <h2 className="text-sm font-semibold text-[var(--ink)]">Ed25519 Plan Approvals</h2>
+        <p className="text-[var(--muted)]">
+          Approval history applies only to the original plan and revision.
+          Each new plan requires fresh authorization.
+        </p>
         {custody.approvals.length === 0 ? (
           <p className="text-[var(--muted)]">No dual-signer Ed25519 approvals recorded in session.</p>
         ) : (

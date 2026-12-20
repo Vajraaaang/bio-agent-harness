@@ -330,6 +330,9 @@ describe("Companion Research Studio", () => {
       if (url.endsWith("/report")) {
         const sid = decodeURIComponent(url.replace("/api/sessions/", "").split("/")[0]);
         const found = sessions.find((s) => s.session_id === sid) ?? sessions[0];
+        const historical = sid === "s_2";
+        const tier = historical ? "L2" : "L1";
+        const label = historical ? "L2 · Calibrated" : "L1 · Execution verified";
         return jsonResp({
           ok: true,
           read_only: false,
@@ -340,8 +343,8 @@ describe("Companion Research Studio", () => {
           subtitle_datasets: [`counts_${sid}.h5ad`],
           kpis: {
             outcome: "Completed",
-            evidence_tier: "L2",
-            evidence_label: "L2 · Calibrated",
+            evidence_tier: tier,
+            evidence_label: label,
             evidence_provisional: false,
             datasets: 1,
             completed_analyses: 1,
@@ -387,7 +390,7 @@ describe("Companion Research Studio", () => {
               estimand: "log2FC",
               claim_type: "differential_expression",
               epistemic_state: "E6",
-              claim_tier: "L2",
+              claim_tier: tier,
               disposition: "sealed",
               blocking_gates: [],
             },
@@ -399,7 +402,7 @@ describe("Companion Research Studio", () => {
               kernel_id: "bulk_de",
               purpose: "confirmatory",
               execution_lane: "tier1_curated",
-              calibration_status: "calibrated_L2",
+              calibration_status: historical ? "calibrated_L2" : "operator_acknowledged_L1",
               plan_sha256: "d".repeat(64),
               code_sha256: null,
               parameters: { formula: "~ arm + batch" },
@@ -413,7 +416,7 @@ describe("Companion Research Studio", () => {
                 plan_id: "plan-1",
                 status: "completed",
                 backend: "local_tier1",
-                evidence_tier: "L2",
+                evidence_tier: tier,
                 receipt_sha256: "e".repeat(64),
                 error: null,
                 created_at: "2026-12-07T00:00:00Z",
@@ -429,8 +432,8 @@ describe("Companion Research Studio", () => {
                 format: "png",
                 universe: 2000,
                 unit: 8,
-                evidence_level: "L2",
-                epistemic_status: "confirmatory",
+                evidence_level: tier,
+                epistemic_status: historical ? "confirmatory" : "exploratory",
                 figure_sha256: "f".repeat(64),
                 provenance_sha256: "a".repeat(64),
                 url: `/api/sessions/${sid}/figures/plt_1`,
@@ -449,9 +452,12 @@ describe("Companion Research Studio", () => {
             ],
           },
           conclusions_and_uncertainty: {
-            highest_evidence_tier: "L2",
-            evidence_label: "L2 · Calibrated",
+            highest_evidence_tier: tier,
+            evidence_label: label,
             evidence_provisional: false,
+            evidence_ladder: [
+              { tier, label, current: true, representable: true, description: "Recorded scope" },
+            ],
             stopping: { recommended: "seal_e6", reasons: [] },
             abstained_aims: [],
             reviews: [
@@ -460,7 +466,7 @@ describe("Companion Research Studio", () => {
                 aim_id: "aim_1",
                 run_id: "run-1",
                 verdict: "PASS",
-                claim_tier: "L2",
+                claim_tier: tier,
                 stale: false,
                 holds: [],
                 report_sha256: "1".repeat(64),
@@ -526,7 +532,8 @@ describe("Companion Research Studio", () => {
     // Default Overview loads report-first with KPI cards, datasets table, Export Package (.zip), and Appearance
     expect(await screen.findByTestId("report-overview")).toBeInTheDocument();
     expect(screen.getByTestId("kpi-outcome")).toHaveTextContent("Completed");
-    expect(screen.getByTestId("kpi-evidence")).toHaveTextContent("L2 · Calibrated");
+    expect(screen.getByTestId("kpi-evidence")).toHaveTextContent("L1 · Execution verified");
+    expect(screen.getByText("Current")).toBeInTheDocument();
     expect(screen.getByRole("rowheader", { name: "counts_s_1.h5ad" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Export Package (.zip)" })).toHaveAttribute(
       "href",
@@ -554,10 +561,25 @@ describe("Companion Research Studio", () => {
     fireEvent.mouseDown(workflowsTab, { button: 0 });
     fireEvent.click(workflowsTab);
 
+    const freezeAck = await screen.findByLabelText("I acknowledge L1 only for this freeze");
+    const runAck = screen.getByLabelText("I acknowledge L1 only for this run");
+    expect(freezeAck).not.toBeChecked();
+    expect(runAck).not.toBeChecked();
+    expect(screen.getByRole("button", { name: "Freeze Plan" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Submit Kernel Run" })).toBeDisabled();
+    fireEvent.click(freezeAck);
+    expect(screen.getByRole("button", { name: "Freeze Plan" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Submit Kernel Run" })).toBeDisabled();
+
     // Populate session-scoped inputs on s_1
     fireEvent.change(await screen.findByLabelText("Parameters JSON"), {
       target: { value: '{"expression":"data/s1_private.csv"}' },
     });
+    expect(freezeAck).not.toBeChecked();
+    fireEvent.click(runAck);
+    expect(runAck).toBeChecked();
+    fireEvent.change(screen.getByLabelText("Plan ID (for run)"), { target: { value: "other" } });
+    expect(runAck).not.toBeChecked();
     fireEvent.change(screen.getByLabelText("Aim ID"), {
       target: { value: "aim_s1_draft" },
     });
@@ -602,6 +624,17 @@ describe("Companion Research Studio", () => {
     expect(screen.getByLabelText("Aim ID")).toHaveValue("");
     expect(screen.getByLabelText("Research Question")).toHaveValue("");
 
+    const overview = screen.getByRole("tab", { name: "Overview" });
+    fireEvent.mouseDown(overview, { button: 0 });
+    fireEvent.click(overview);
+    expect(await screen.findByTestId("kpi-evidence")).toHaveTextContent("Historical only · L2 · Calibrated");
+    expect(screen.queryByText("Current")).not.toBeInTheDocument();
+    expect(screen.queryByText(/Highest supported tier/)).not.toBeInTheDocument();
+    expect(screen.getByText(/Historical only · calibrated_L2/)).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Export Package (.zip)" })).not.toBeInTheDocument();
+    fireEvent.mouseDown(workflowsTab, { button: 0 });
+    fireEvent.click(workflowsTab);
+
     // Populate inputs on s_2, then create s_3: must reset all form inputs
     fireEvent.change(screen.getByLabelText("Parameters JSON"), {
       target: { value: '{"expression":"data/s2_leak.csv"}' },
@@ -612,10 +645,12 @@ describe("Companion Research Studio", () => {
     fireEvent.change(screen.getByLabelText("Research Question"), {
       target: { value: "Private s2 question?" },
     });
+    fireEvent.click(screen.getByLabelText("I acknowledge L1 only for this freeze"));
     fireEvent.change(screen.getByLabelText("New Session ID"), { target: { value: "s_3" } });
     fireEvent.click(screen.getByRole("button", { name: "Create Session" }));
 
     await screen.findByText("Created session s_3");
+    expect(screen.getByLabelText("I acknowledge L1 only for this freeze")).not.toBeChecked();
     expect(screen.getByLabelText("Parameters JSON")).toHaveValue("{}");
     expect(screen.getByLabelText("Aim ID")).toHaveValue("");
     expect(screen.getByLabelText("Research Question")).toHaveValue("");
@@ -1234,8 +1269,35 @@ describe("Companion Research Studio", () => {
       },
       clinical_release_allowed: false,
     };
-    render(<EvidencePanel report={minimalReport} />);
+    const evidence = render(<EvidencePanel report={minimalReport} />);
     expect(screen.getByText("Ready to seal")).toBeInTheDocument();
+
+    const legacy: SessionReportPayload = {
+      ...minimalReport,
+      kpis: { ...minimalReport.kpis, evidence_tier: "L3", evidence_label: "L3 · Corroborated" },
+      conclusions_and_uncertainty: {
+        ...minimalReport.conclusions_and_uncertainty,
+        highest_evidence_tier: "L3",
+        evidence_label: "L3 · Corroborated",
+        evidence_ladder: [
+          { tier: "L3", label: "L3", current: true, representable: true, description: "Legacy" },
+        ],
+      },
+    };
+    evidence.rerender(<EvidencePanel report={legacy} />);
+    expect(screen.queryByText("Ready to seal")).not.toBeInTheDocument();
+    expect(screen.getByText("Historical only")).toBeInTheDocument();
+    evidence.rerender(
+      <ReportOverview
+        report={legacy}
+        sessionId="s1"
+        resolvedTheme="light"
+        onNavigateTab={vi.fn()}
+        onOpenTableInFindings={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("kpi-evidence")).toHaveTextContent("Historical only · L3 · Corroborated");
+    expect(screen.queryByText("Current")).not.toBeInTheDocument();
   });
 
   it("animates harness stages & backtracking, respects reduced motion, and passes axe-core", async () => {

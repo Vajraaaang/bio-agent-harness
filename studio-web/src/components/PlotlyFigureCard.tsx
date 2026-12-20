@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getFigurePlotlyUrl, getFigureUrl } from "../api";
 import type { ReportFigureCard, ReportTablePreview } from "../types";
 import {
+  recordedLabel,
   downloadRowsAsCsv,
   formatCellValue,
   isProportionColumn,
@@ -210,8 +211,10 @@ export default function PlotlyFigureCard({
   const showInteractive = interactiveAvailable && viewMode === "interactive" && !iframeFailed;
 
   const metaBits: string[] = [];
-  if (figure.evidence_level) metaBits.push(figure.evidence_level);
-  if (figure.epistemic_status) metaBits.push(figure.epistemic_status);
+  if (figure.evidence_level) metaBits.push(recordedLabel(figure.evidence_level));
+  if (figure.epistemic_status) {
+    metaBits.push(figure.epistemic_status === "confirmatory" ? "historical confirmatory status" : figure.epistemic_status);
+  }
   if (figure.unit_label) {
     metaBits.push(figure.unit_label);
   } else if (typeof figure.unit === "number" && figure.unit > 0) {

@@ -28,7 +28,7 @@ import {
 import CodePanel from "./components/CodePanel";
 import EvidencePanel from "./components/EvidencePanel";
 import FiguresGallery from "./components/FiguresGallery";
-import { basename, formatBytes, naturalCompare } from "./components/format";
+import { basename, formatBytes, historicalReportTier, naturalCompare } from "./components/format";
 import HarnessLifecycleVisual from "./components/HarnessLifecycleVisual";
 import ReportOverview from "./components/ReportOverview";
 import ResultsTable from "./components/ResultsTable";
@@ -155,17 +155,17 @@ function StudioShell() {
     "confirmatory",
   );
   const [planParamsJson, setPlanParamsJson] = useState("{}");
+  const [l1Action, setL1Action] = useState<"freeze" | "run" | null>(null);
   const [planIdInput, setPlanIdInput] = useState("");
   const [workflowMessage, setWorkflowMessage] = useState<string | null>(null);
   const [transitionAimId, setTransitionAimId] = useState("");
   const [transitionTarget, setTransitionTarget] = useState("E5");
-  const [transitionTier, setTransitionTier] = useState<"none" | "L1" | "L2" | "L3">("L2");
+  const [transitionTier, setTransitionTier] = useState<"none" | "L1">("L1");
   const [approvalsJson, setApprovalsJson] = useState("[]");
   const [transitionReviewId, setTransitionReviewId] = useState("");
   const [transitionReason, setTransitionReason] = useState("");
   const [reviewAimId, setReviewAimId] = useState("");
   const [reviewRunId, setReviewRunId] = useState("");
-  const [reviewTier, setReviewTier] = useState<"L1" | "L2" | "L3">("L2");
   const [reviewClaimType, setReviewClaimType] = useState("differential_expression");
   const [inspectedReceipt, setInspectedReceipt] = useState<RunReceiptDetail | null>(null);
 
@@ -262,6 +262,7 @@ function StudioShell() {
     enabled: authenticated && Boolean(selectedSessionId),
   });
 
+  const canExport = Boolean(reportQuery.data && !historicalReportTier(reportQuery.data));
   const readOnly = Boolean(
     wsQuery.data?.read_only ?? reportQuery.data?.read_only ?? healthQuery.data?.read_only ?? false,
   );
@@ -509,13 +510,13 @@ function StudioShell() {
     setPlanIdInput("");
     setTransitionAimId("");
     setTransitionTarget("E5");
-    setTransitionTier("L2");
+    setTransitionTier("L1");
+    setL1Action(null);
     setTransitionReviewId("");
     setTransitionReason("");
     setApprovalsJson("[]");
     setReviewAimId("");
     setReviewRunId("");
-    setReviewTier("L2");
     setReviewClaimType("differential_expression");
     setInspectedReceipt(null);
     setWorkflowMessage(null);
@@ -606,6 +607,9 @@ function StudioShell() {
   async function handleFreezePlan(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedSessionId) return;
+    const acknowledged = planPurpose === "confirmatory" && l1Action === "freeze";
+    if (planPurpose === "confirmatory" && !acknowledged) return;
+    setL1Action(null);
     setWorkflowMessage(null);
     try {
       const params = JSON.parse(planParamsJson || "{}") as Record<string, unknown>;
@@ -613,6 +617,7 @@ function StudioShell() {
         aim_id: planAimId || undefined,
         kernel_id: planKernelId,
         purpose: planPurpose,
+        operator_acknowledged_l1: acknowledged,
         parameters: params,
       });
       const planObj =
@@ -625,7 +630,10 @@ function StudioShell() {
           : typeof res.plan_id === "string"
             ? res.plan_id
             : "";
-      if (pid) setPlanIdInput(pid);
+      if (pid) {
+        setL1Action(null);
+        setPlanIdInput(pid);
+      }
       setWorkflowMessage(`Frozen plan ${pid}`);
       await invalidateSessionQueries();
     } catch (err) {
@@ -636,6 +644,10 @@ function StudioShell() {
   async function handleSubmitRun(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedSessionId) return;
+    const acknowledged =
+      planPurpose === "confirmatory" && l1Action === "run" && !!planIdInput.trim();
+    if (planPurpose === "confirmatory" && !acknowledged) return;
+    setL1Action(null);
     setWorkflowMessage(null);
     try {
       const params = JSON.parse(planParamsJson || "{}") as Record<string, unknown>;
@@ -644,6 +656,7 @@ function StudioShell() {
         plan_id: planIdInput || undefined,
         kernel_id: planKernelId,
         purpose: planPurpose,
+        operator_acknowledged_l1: acknowledged,
         parameters: params,
       });
       const rid = typeof res.run_id === "string" ? res.run_id : "";
@@ -702,15 +715,14 @@ function StudioShell() {
         aim_id: aId,
         run_id: rId,
         claim_type: reviewClaimType,
-        requested_tier: reviewTier,
+        requested_tier: "L1",
       });
       const revObj =
         res.review && typeof res.review === "object"
           ? (res.review as Record<string, unknown>)
           : undefined;
-      if (typeof revObj?.review_id === "string" && revObj.review_id) {
-        setTransitionReviewId(revObj.review_id);
-      }
+      const passed = revObj?.verdict === "PASS" && revObj.claim_tier === "L1";
+      setTransitionReviewId(passed && typeof revObj.review_id === "string" ? revObj.review_id : "");
       setWorkflowMessage(`Critic review complete: ${JSON.stringify(res.review ?? res)}`);
       await invalidateSessionQueries();
     } catch (err) {
@@ -730,7 +742,7 @@ function StudioShell() {
   }
 
   async function handleExport(fmt: "svg" | "pdf" | "png") {
-    if (!selectedSessionId || !resultArtifactId) return;
+    if (!selectedSessionId || !resultArtifactId || !canExport) return;
     setExportMessage(null);
     try {
       const out = await exportSessionFigure(selectedSessionId, resultArtifactId, fmt, {
@@ -773,6 +785,12 @@ function StudioShell() {
                   {readOnly && <span className="studio-badge">Read-Only</span>}
                 </>
               )}
+              {authenticated && (
+                <span data-testid="v2-limit">
+                  V2 retired prospective calibration because its examples cannot validate new analyses.
+                  L1 records execution and custody. L2 and L3 are historical only.
+                </span>
+              )}
               <span data-testid="clinical-banner" className="studio-clinical-banner">
                 clinical_release_allowed=false
               </span>
@@ -797,7 +815,7 @@ function StudioShell() {
                 >
                   Refresh
                 </button>
-                {selectedSessionId && (
+                {selectedSessionId && canExport && (
                   <a
                     href={getPackageDownloadUrl(selectedSessionId)}
                     download
@@ -1051,7 +1069,7 @@ function StudioShell() {
                     )}
                   </div>
 
-                  {!readOnly && (
+                  {!readOnly && canExport && (
                     <div className="flex flex-wrap items-center gap-2">
                       <label htmlFor="export-aim-select" className="text-[var(--muted)]">
                         Aim:
@@ -1294,6 +1312,8 @@ function StudioShell() {
                   setPlanIdInput={setPlanIdInput}
                   planParamsJson={planParamsJson}
                   setPlanParamsJson={setPlanParamsJson}
+                  l1Action={l1Action}
+                  setL1Action={setL1Action}
                   onFreezePlan={handleFreezePlan}
                   onSubmitRun={handleSubmitRun}
                   transitionAimId={transitionAimId}
@@ -1313,8 +1333,6 @@ function StudioShell() {
                   setReviewAimId={setReviewAimId}
                   reviewRunId={reviewRunId}
                   setReviewRunId={setReviewRunId}
-                  reviewTier={reviewTier}
-                  setReviewTier={setReviewTier}
                   reviewClaimType={reviewClaimType}
                   setReviewClaimType={setReviewClaimType}
                   onSubmitReview={handleSubmitReview}
@@ -1329,7 +1347,7 @@ function StudioShell() {
                 <FiguresGallery
                   sessionId={selectedSessionId}
                   figures={reportQuery.data?.findings_and_figures.figures ?? []}
-                  readOnly={readOnly}
+                  readOnly={readOnly || !canExport}
                   resolvedTheme={resolvedTheme}
                   resultArtifactId={resultArtifactId}
                   onExport={handleExport}

@@ -1,3 +1,4 @@
+import { recordedLabel, isHistoricalTier } from "./format";
 import { useEffect, useId, useMemo, useState } from "react";
 import type { AimRecord, ReportBranchItem, ReportWorkflowGraph } from "../types";
 
@@ -97,8 +98,8 @@ const DEMO_BEATS: LifecycleBeat[] = [
     stageBadge: "E4/E5 · Revised Branch Passes",
     title: "Forked branch passes critic review with clean sensitivity",
     description:
-      "The revised estimand or stratified transform runs on the active revised branch, clears independent verification, and gates confirmatory E5.",
-    toolCue: "critic_review(PASS) · Ed25519 (E5)",
+      "A fresh confirmatory L1 plan requires explicit acknowledgement and two distinct signed approvals at E5 before execution.",
+    toolCue: "Ed25519 (E5) · L1 execution · critic review",
     tone: "good",
   },
   {
@@ -106,7 +107,7 @@ const DEMO_BEATS: LifecycleBeat[] = [
     shortCode: "E6",
     label: "Sealed",
     stageBadge: "E6 · Custody-Sealed Report",
-    title: "Seal interactive Plotly figures, tables & signed archive",
+    title: "Seal L1 tables, figures and custody receipts",
     description:
       "Emits custody-bound interactive Plotly charts, verified tables, and a SHA-256 package.zip while keeping clinical_release_allowed=false.",
     toolCue: "aim_transition(E6) · package.zip",
@@ -247,7 +248,10 @@ export default function HarnessLifecycleVisual({
     const sealedAims = aims.filter((a) => a.epistemic_state === "E6");
     const retiredBranches = branches.filter((b) => b.status === "retired");
     const activeBranches = branches.filter((b) => b.status === "active");
-    const tierLabel = evidenceTier || (sealedAims[0]?.claim_tier ?? "L1");
+    const tier = evidenceTier || sealedAims[0]?.claim_tier;
+    const tierLabel = recordedLabel(tier) || "Pending";
+    const historical = isHistoricalTier(tier);
+    const sealed = sealedAims.length > 0 && tier === "L1";
 
     const stepNames = primarySteps
       .slice(0, 3)
@@ -344,25 +348,20 @@ export default function HarnessLifecycleVisual({
         shortCode: "E4/E5",
         label: "Revised Pass",
         stageBadge: "E4/E5 · Verification",
-        title:
-          verificationCount > 0
-            ? `${verificationCount} independent verification checks passed (${tierLabel})`
-            : `Active branch verified at ${tierLabel}`,
-        description:
-          "The surviving active branch passed independent verification and critic review within the honest scope supported by the data.",
-        toolCue: `${tierLabel} · critic_review PASS`,
-        tone: "good",
+        title: `${verificationCount} verification checks recorded (${tierLabel})`,
+        description: "See Evidence for the recorded verdicts, open gates and plan approvals.",
+        toolCue: historical ? tierLabel : "Critic review · L1 ceiling",
+        tone: historical ? "warn" : "info",
       },
       {
         id: "sealed",
         shortCode: "E6",
-        label: "Sealed",
-        stageBadge: "E6 · Custody-Sealed Report",
-        title: `Sealed ${sealedAims.length || 1} ${sealedAims.length === 1 ? "aim" : "aims"} · ${figuresCount} interactive figures`,
-        description:
-          "Verified tables, interactive Plotly figures, and cryptographic receipts are sealed in the workspace ledger with clinical_release_allowed=false.",
-        toolCue: `${figuresCount} Plotly figures · E6 (${tierLabel})`,
-        tone: "good",
+        label: sealed ? "Sealed" : "Seal status",
+        stageBadge: "E6 · Custody",
+        title: `${sealedAims.length} sealed ${sealedAims.length === 1 ? "aim" : "aims"} · ${figuresCount} interactive figures`,
+        description: "A custody seal records execution. Clinical release remains disabled.",
+        toolCue: tierLabel,
+        tone: sealed ? "good" : "warn",
       },
     ];
   }, [aims, backtracks, branches, datasetsCount, evidenceTier, figuresCount, lineageEdges.length, steps, verificationCount]);
@@ -443,7 +442,7 @@ export default function HarnessLifecycleVisual({
     { idx: 1, beatTarget: 1, x: 236, w: 116, h: 64, code: "E1", name: "Design Audit", sub: "Rank & unit check" },
     { idx: 2, beatTarget: 2, x: 394, w: 124, h: 68, code: "E2", name: "Transform", sub: "T1 → T2 chained" },
     { idx: 3, beatTarget: 3, x: 556, w: 120, h: 64, code: "E3/E4", name: "Critic Gate", sub: "Verify or veto" },
-    { idx: 4, beatTarget: 5, x: 716, w: 116, h: 64, code: "E5", name: "Sign-Off", sub: "Ed25519 / L1–L3" },
+    { idx: 4, beatTarget: 5, x: 716, w: 116, h: 64, code: "E5", name: "Sign-Off", sub: "Ed25519 / L1" },
     { idx: 5, beatTarget: 6, x: 876, w: 116, h: 64, code: "E6", name: "Sealed Report", sub: "Plotly + .zip" },
   ];
 

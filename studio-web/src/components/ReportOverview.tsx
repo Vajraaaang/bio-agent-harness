@@ -1,6 +1,9 @@
 import { useMemo } from "react";
 import type { SessionReportPayload, StudioView } from "../types";
 import {
+  recordedLabel,
+  historicalReportTier,
+  isHistoricalTier,
   describeEvidenceTier,
   EVIDENCE_LADDER,
   formatBytes,
@@ -71,23 +74,21 @@ export default function ReportOverview({
     [findings_and_figures.execution_diagnostics, findings_and_figures.runs],
   );
 
-  const tierInfo = describeEvidenceTier(kpis.evidence_tier);
-  const humanTierLabel =
-    kpis.evidence_tier_label ||
-    conclusions_and_uncertainty.evidence_tier_label ||
-    tierInfo.humanLabel;
+  const historical = historicalReportTier(report);
+  const tierInfo = describeEvidenceTier(historical || kpis.evidence_tier);
+  const evidenceLabel = recordedLabel(kpis.evidence_label);
+  const humanTierLabel = historical
+    ? tierInfo.humanLabel
+    : recordedLabel(kpis.evidence_tier_label || conclusions_and_uncertainty.evidence_tier_label ||
+        tierInfo.humanLabel);
 
-  const evidenceLadder =
-    conclusions_and_uncertainty.evidence_ladder &&
-    conclusions_and_uncertainty.evidence_ladder.length > 0
-      ? conclusions_and_uncertainty.evidence_ladder
-      : EVIDENCE_LADDER.map((entry) => ({
-          tier: entry.code,
-          label: entry.heading,
-          description: entry.detail,
-          current: entry.code === tierInfo.code,
-          representable: entry.code !== "L4",
-        }));
+  // A legacy report can carry its own "current" flags. Only L1 can be current now.
+  const evidenceLadder = EVIDENCE_LADDER.map((entry) => ({
+    tier: entry.code,
+    label: entry.heading,
+    description: entry.detail,
+    current: !historical && entry.code === "L1" && tierInfo.code === "L1",
+  }));
 
   const leadSummary =
     report.executive_summary?.lead ||
@@ -144,7 +145,7 @@ export default function ReportOverview({
         <div className="studio-card p-3.5" data-testid="kpi-outcome">
           <div className="text-[11px] font-medium text-[var(--muted)]">Outcome</div>
           <div className="mt-1 text-base font-semibold leading-snug text-[var(--ink)]">
-            {kpis.outcome}
+            {historical && "Historical only · "}{kpis.outcome}
           </div>
         </div>
 
@@ -155,9 +156,9 @@ export default function ReportOverview({
         >
           <div className="text-[11px] font-medium text-[var(--muted)]">Evidence level</div>
           <div className="mt-1 text-sm font-semibold leading-snug text-[var(--ink)]">
-            {kpis.evidence_label}
+            {evidenceLabel}
           </div>
-          {humanTierLabel !== kpis.evidence_label && (
+          {humanTierLabel !== evidenceLabel && (
             <div className="mt-0.5 text-[11px] text-[var(--muted)]">{humanTierLabel}</div>
           )}
         </div>
@@ -216,7 +217,10 @@ export default function ReportOverview({
                   className="studio-highlight-card flex flex-col justify-between gap-2"
                 >
                   <div>
-                    <div className="text-xs font-semibold text-[var(--ink)]">{item.label}</div>
+                    <div className="text-xs font-semibold text-[var(--ink)]">
+                      {isHistoricalTier(item.evidence_level) && `${recordedLabel(item.evidence_level)} · `}
+                      {item.label}
+                    </div>
                     <div className="mt-1.5 text-base font-bold leading-snug tabular-num text-[var(--ink)]">
                       {item.headline_value}
                     </div>
@@ -236,7 +240,10 @@ export default function ReportOverview({
                 {secondaryFindings.map((item) => (
                   <li key={item.id} className="studio-raised p-3 text-xs">
                     <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <span className="font-semibold text-[var(--ink)]">{item.label}</span>
+                      <span className="font-semibold text-[var(--ink)]">
+                        {isHistoricalTier(item.evidence_level) && `${recordedLabel(item.evidence_level)} · `}
+                        {item.label}
+                      </span>
                       <span className="font-mono text-[11px] font-semibold tabular-num text-[var(--accent)]">
                         {item.headline_value}
                       </span>
@@ -572,14 +579,14 @@ export default function ReportOverview({
                   </span>
                   <span
                     className={`studio-badge ${
-                      aim.epistemic_state === "E6"
+                      aim.epistemic_state === "E6" && aim.claim_tier === "L1"
                         ? "studio-badge-good"
                         : aim.epistemic_state === "E_ABSTAIN"
                           ? "studio-badge-warn"
                           : ""
                     }`}
                   >
-                    {aim.epistemic_state} / {aim.claim_tier}
+                    {aim.epistemic_state} / {recordedLabel(aim.claim_tier)}
                   </span>
                 </div>
                 <p className="mt-1.5 font-medium leading-relaxed text-[var(--ink)]">
@@ -640,7 +647,7 @@ export default function ReportOverview({
                 </div>
                 <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[var(--muted)]">
                   {m.aim_id && <span>Aim: {m.aim_id}</span>}
-                  <span>Calibration: {m.calibration_status}</span>
+                  <span>Calibration: {recordedLabel(m.calibration_status)}</span>
                   {(m.input_artifact_ids?.length ?? 0) > 0 && (
                     <span>{m.input_artifact_ids?.length} inputs</span>
                   )}
@@ -668,10 +675,12 @@ export default function ReportOverview({
         <div className="studio-card space-y-4 p-5 text-sm">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <span className="font-semibold text-[var(--ink)]">Highest supported tier: </span>
+              <span className="font-semibold text-[var(--ink)]">
+                {historical ? "Recorded tier" : "Highest supported tier"}{" "}
+              </span>
               <span className="font-semibold text-[var(--accent)]">{humanTierLabel}</span>
               <span className="ml-1.5 text-xs text-[var(--muted)]">
-                ({conclusions_and_uncertainty.evidence_label})
+                ({recordedLabel(conclusions_and_uncertainty.evidence_label)})
               </span>
             </div>
             <span className="studio-clinical-banner">clinical_release_allowed=false</span>
@@ -747,10 +756,10 @@ export default function ReportOverview({
                   <span
                     key={rev.review_id}
                     className={`studio-badge ${
-                      rev.verdict === "PASS" && !rev.stale ? "studio-badge-good" : "studio-badge-warn"
+                      rev.verdict === "PASS" && rev.claim_tier === "L1" && !rev.stale ? "studio-badge-good" : "studio-badge-warn"
                     }`}
                   >
-                    {rev.aim_id}: {rev.verdict} ({rev.claim_tier}
+                    {rev.aim_id}: {rev.verdict} ({recordedLabel(rev.claim_tier)}
                     {rev.stale ? ", stale" : ""})
                   </span>
                 ))}
