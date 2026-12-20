@@ -4182,9 +4182,13 @@ class WorkspaceKernelService:
         # attempts an observed artifact cannot rule out an even earlier disclosure.
         first_access = None
         if row["status"] == "completed" and rid in run_seqs and out_aids:
-            first_access = self._first_output_registration(
+            registered = self._first_output_registration(
                 rec, out_aids, registrations, run_seqs[rid]
             )
+            # A partial fold registration is neither an outcome view nor the
+            # completed publication used by the disjoint-fold exception.
+            if row["kernel_id"] != "scrna_nb_countsplit":
+                first_access = registered
         return RunAuditRecord(
             run_id=rid,
             plan_id=str(row["plan_id"]),

@@ -245,6 +245,8 @@ def test_registration_chronology(tmp_path: Path) -> None:
     for wrong in ({}, {"t": (3, "other")}, {"t": (9, "sha")}):
         with pytest.raises(ValueError, match="registration"):
             first("completed", wrong)
+    row["kernel_id"] = "scrna_nb_countsplit"
+    assert first("completed", {"t": (3, "sha")}) is None
 
 
 @pytest.mark.parametrize("term", ["batch", "C(batch)"])
