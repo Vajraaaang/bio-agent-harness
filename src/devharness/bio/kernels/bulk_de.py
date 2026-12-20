@@ -152,24 +152,39 @@ def _gaussian_fit(
     df_resid = n_samples - n_params
     if df_resid <= 0:
         raise ValueError("Gaussian OLS requires positive residual degrees of freedom")
+    # Change units by an exact power of two before squaring residuals.
+    # This keeps the variance test relative even for tiny or huge data.
+    _, exponent = np.frexp(np.max(np.abs(values), axis=1))
+    scaled = np.ldexp(values, -exponent[:, None])
     q, r = np.linalg.qr(design, mode="reduced")
-    beta = np.linalg.solve(r, q.T @ values.T).T
-    fitted = beta @ design.T
-    rss = np.sum((values - fitted) ** 2, axis=1)
+    beta = np.linalg.solve(r, q.T @ scaled.T).T
+    residual = scaled - beta @ design.T
+    rss = np.sum(residual**2, axis=1)
+    # A backward error on the scale of the data and model products is
+    # consistent with QR roundoff alone. Never divide by that noise.
+    magnitude = np.max(np.abs(scaled) + np.abs(beta) @ np.abs(design.T), axis=1)
+    resolution = np.finfo(float).eps * max(design.shape) * magnitude
+    unresolved = np.max(np.abs(residual), axis=1) <= resolution
     s2 = rss / df_resid
     cov_base = np.linalg.inv(design.T @ design)
     c_var = float(contrast @ cov_base @ contrast)
     se = np.sqrt(np.maximum(s2 * c_var, 0.0))
     eff = beta @ contrast
+    # Preserve the established constant-null diagnostic, including zero rows.
+    constant_null = (np.ptp(scaled, axis=1) == 0) & (np.abs(eff) <= resolution)
+    eff[constant_null] = 0.0
+    se[constant_null] = 0.0
     crit = float(t_dist.ppf(0.975, df_resid))
     t_stat = np.zeros_like(eff)
-    np.divide(eff, se, out=t_stat, where=se > 0.0)
+    np.divide(eff, se, out=t_stat, where=~unresolved & (se > 0.0))
     p = 2.0 * t_dist.sf(np.abs(t_stat), df_resid)
-    row_tol = 1e-12 * np.maximum(1.0, np.max(np.abs(values), axis=1))
-    deg_sep = (se <= 0.0) & (np.abs(eff) > row_tol)
-    p = np.where(deg_sep, np.nan, p)
-    lower = eff - crit * se
-    upper = eff + crit * se
+    with np.errstate(over="ignore", under="ignore"):
+        lower = np.ldexp(eff - crit * se, exponent)
+        upper = np.ldexp(eff + crit * se, exponent)
+        eff = np.ldexp(eff, exponent)
+        se = np.ldexp(se, exponent)
+    finite = np.isfinite([eff, se, lower, upper]).all(axis=0)
+    p = np.where(finite & (constant_null | (~unresolved & (se > 0))), p, np.nan)
     return eff, se, lower, upper, p
 
 
@@ -578,6 +593,17 @@ def run_bulk_de(
             {
                 "feature_id": gid,
                 "status": "estimated" if p is not None else "failed",
+                **(
+                    {
+                        "failure_reason": (
+                            "unresolved_residual_variance"
+                            if np.isfinite([e, s, lo, hi]).all()
+                            else "nonfinite_gaussian_estimate"
+                        )
+                    }
+                    if p is None
+                    else {}
+                ),
                 "effect": float(e) if p is not None else None,
                 "se": float(s) if p is not None else None,
                 "lower": float(lo) if p is not None else None,

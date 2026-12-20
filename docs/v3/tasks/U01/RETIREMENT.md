@@ -255,3 +255,26 @@ examples at b20d301 also have exact additive fits. Keep those inputs
 as adverse checks and add nonzero residuals orthogonal to the target
 for matched positives. Keep tolerance 1e−10, with no absolute floor on
 the input scale. Existing evidence and all prior restrictions stand.
+
+At `f9bc344` all six orientation-by-scale cases failed before the fix,
+including overflow of squared residuals at 1e180. The two additional exact
+blocked controls at `7306e1c` also reproduced the error. Original
+author controls remain recoverable at
+`b20d301769273d3905d90e48e5e200318f14b714`.
+
+The same QR fit now operates in power-of-two units per feature. The
+residual is unresolved if its largest absolute component does not
+exceed machine epsilon times the larger design dimension times the
+largest component of |y| + |X||β|. This numerical guard addresses
+roundoff. It supplies no variance estimate. Only a constant row with
+a numerically null coefficient retains the original zero-effect,
+p = 1 diagnostic. A nonfinite estimate or interval upon restoring units
+also fails, independently of other rows. The noisy controls in both
+directions retain the expected effects, standard errors and BH family.
+The 100 U01 tests and same 16 adjacent checks passed with RuntimeWarning
+as error, zero skipped. The AnnData Zarr notice remained. Ruff format,
+Ruff check and strict mypy passed on both edited Python files.
+Local JUnit SHA-256
+`a55a55ba2dd0055029e417f5008e3b62b6b5e8b3dffa1e5028f793abcba24b0d`.
+This is targeted engineering evidence. Composed checks and independent
+review are still required.

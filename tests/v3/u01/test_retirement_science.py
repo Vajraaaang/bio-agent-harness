@@ -693,3 +693,23 @@ def test_gaussian_residual_resolution(scale: float, reverse: bool) -> None:
     assert fitted["se"] / scale == pytest.approx(np.sqrt(2 / 15), abs=1e-10)
     assert 0 < fitted["p_value"] < 1e-9
     assert fitted["q_value"] == pytest.approx(3 * fitted["p_value"], rel=1e-10, abs=0)
+
+
+def test_gaussian_unrepresentable_bounds() -> None:
+    counts, meta = _arm_matrix()
+    values = np.array([[-1.0] * 4 + [1.0] * 4, counts[0] / 20.0])
+    values[0, [2, 5]] = [-0.9, 0.9]
+    failed, fitted = run_bulk_de(
+        values * 1e308,
+        ["overflow", "matched"],
+        meta,
+        formula="~ arm",
+        target_term="arm",
+        measurement_class="continuous_normalized",
+    )["rows"]
+    assert (
+        failed["status"] == "failed" and failed["failure_reason"] == "nonfinite_gaussian_estimate"
+    )
+    assert all(failed[k] is None for k in ("effect", "se", "lower", "upper", "p_value", "q_value"))
+    assert fitted["status"] == "estimated"
+    assert fitted["effect"] / 1e308 == pytest.approx(-0.5, abs=1e-10)
