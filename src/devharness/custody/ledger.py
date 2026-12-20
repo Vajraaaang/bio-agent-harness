@@ -22,6 +22,7 @@ from devharness.custody.canonical import (
     sha256_json,
     utc_now_iso,
 )
+from devharness.custody.dag import DagBinding, ExecutionDAG
 from devharness.custody.fs import DIR_FLAGS, FILE_FLAGS, canonical_workspace_path
 from devharness.custody.trust import (
     has_valid_dual_approval_pair,
@@ -546,6 +547,8 @@ class _ChainedEventIndex:
     freeze_predecessors: dict[str, str] = field(default_factory=dict)
     approval_revisions: dict[int, int] = field(default_factory=dict)
     run_sequences: dict[str, int] = field(default_factory=dict)
+    receipts: dict[str, dict[str, Any]] = field(default_factory=dict)
+    branch_publications: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
     sessions: dict[str, _SessionReplayState] = field(default_factory=dict)
     session_rev_bumps: dict[str, int] = field(default_factory=dict)
     branches: dict[str, _BranchReplayState] = field(default_factory=dict)
@@ -1170,6 +1173,8 @@ class _ChainedEventIndex:
         if kind in _RUN_EVENT_KINDS:
             self._record_run_event(seq, sid, kind, parsed)
             return
+        if kind in ("branch_backtrack", "branch_compared") and isinstance(parsed, dict):
+            self.branch_publications.append((kind, parsed))
         handlers = {
             "session_created": lambda: self._record_session_created(seq, sid, parsed),
             "branch_created": lambda: self._record_branch_created(seq, sid, parsed),
@@ -1363,6 +1368,7 @@ class CustodyLedger:
         if resolved.is_symlink():
             raise PermissionError("Ledger database path must not be a symlink")
         self.db_path = resolved
+        self._verification_dag = ExecutionDAG(self.db_path.parent / "dag", read_only=True)
         if self.read_only:
             if not self.db_path.exists():
                 raise FileNotFoundError(f"Custody ledger not found: {self.db_path}")
@@ -1638,12 +1644,13 @@ class CustodyLedger:
                 or parse_strict_json(event["payload_json"]).get("plan_sha256") != row["plan_sha256"]
             ):
                 raise PermissionError("A current frozen plan and verified predecessor are required")
+        self.require_current_ancestry(conn)
         return row
 
     def require_current_run(
         self, conn: sqlite3.Connection, *, session_id: str, run_id: str
     ) -> sqlite3.Row:
-        """Check the completed receipt against its actual plan in a verified snapshot."""
+        """Check the completed receipt and published ancestry through its actual plan."""
         run = conn.execute(
             "SELECT * FROM runs WHERE run_id=? AND session_id=? AND status='completed'",
             (run_id, session_id),
@@ -1656,6 +1663,7 @@ class CustodyLedger:
         )
         if (
             receipt is None
+            or (self._verification_dag.root.exists() and "result_sha256" not in receipt)
             or receipt.get("retirement_policy") != RETIREMENT_POLICY
             or any(
                 receipt.get(k) != plan[k]
@@ -2161,8 +2169,8 @@ class CustodyLedger:
         plan_sessions: dict[str, str],
         plan_calibrations: dict[str, str],
         run_events: dict[str, tuple[str, str, dict[str, Any]]],
-    ) -> None:
-        seen_runs: set[str] = set()
+    ) -> dict[str, dict[str, Any]]:
+        receipts: dict[str, dict[str, Any]] = {}
         for rr in run_rows:
             rid = str(rr["run_id"])
             pid = str(rr["plan_id"])
@@ -2221,9 +2229,10 @@ class CustodyLedger:
                 )
             ):
                 raise ValueError(f"Run disagrees with chained {ev_kind} event: run_id={rid}")
-            seen_runs.add(rid)
-        if seen_runs != set(run_events):
+            receipts[rid] = parsed_rec
+        if receipts.keys() != run_events.keys():
             raise ValueError("Chained run event missing runs row")
+        return receipts
 
     @staticmethod
     def _verify_artifacts(
@@ -2580,11 +2589,124 @@ class CustodyLedger:
         conn = self._connect()
         try:
             conn.execute("BEGIN")
-            return self._verify_snapshot(conn)
+            return self._verify_ledger_snapshot(conn)
         finally:
             conn.close()
 
+    def _verify_ledger_snapshot(self, conn: sqlite3.Connection) -> tuple[bool, int, str]:
+        """Historical SQL replay, including detached migration and pending recovery."""
+        result, _ = self._replay_snapshot(conn)
+        return result
+
     def _verify_snapshot(self, conn: sqlite3.Connection) -> tuple[bool, int, str]:
+        """Active execution, cache, approval and transition preflight."""
+        result, index = self._replay_snapshot(conn)
+        self._check_ancestry(conn, index)
+        return result
+
+    def require_current_ancestry(self, conn: sqlite3.Connection) -> None:
+        """Verify producers even mid-review, before the new review event is appended."""
+        self._producer_index(conn)
+
+    def _producer_index(self, conn: sqlite3.Connection) -> _ChainedEventIndex:
+        if not conn.in_transaction:
+            raise RuntimeError("DAG verification requires a ledger snapshot")
+        _, index = self._verify_events_chain(
+            conn.execute("SELECT * FROM events ORDER BY seq").fetchall()
+        )
+        digests, sessions, calibrations = self._verify_plans(
+            conn.execute("SELECT * FROM plans").fetchall(), index=index
+        )
+        index.receipts = self._verify_runs(
+            conn.execute("SELECT * FROM runs").fetchall(),
+            plan_digests=digests,
+            plan_sessions=sessions,
+            plan_calibrations=calibrations,
+            run_events=index.runs,
+        )
+        self._check_ancestry(conn, index)
+        return index
+
+    def _check_ancestry(self, conn: sqlite3.Connection, index: _ChainedEventIndex) -> None:
+        if conn.execute("PRAGMA database_list").fetchone()[2] != str(self.db_path):
+            raise ValueError("Wrong ledger for DAG ancestry")
+        chain = self._verification_dag.verified_ancestry()
+        self._check_branch_publications(chain, index)
+        plans = {sha256_json(event) for _, event in index.plan_frozen.values()}
+        required = {sha256_json(index.plan_frozen[pid][1]) for pid in index.freeze_predecessors}
+        published: set[str] = set()
+        for key, node in chain.items():
+            if node.kind == "plan_frozen":
+                if node.payload_sha256 not in plans or node.parents or node.objects:
+                    raise ValueError("Unpaired DAG plan publication")
+                plans.remove(node.payload_sha256)
+                required.discard(node.payload_sha256)
+            elif node.kind in _RUN_EVENT_KINDS and node.runtime_record:
+                published.add(key)
+        if required:
+            raise ValueError("Frozen plan outside verified DAG chain")
+        earlier: dict[str, str] = {}
+        for rid, (sid, kind, event) in index.runs.items():
+            digest = event.get("dag_node_sha256")
+            receipt = index.receipts[rid]
+            if (
+                "dag_node_sha256" not in event
+                and "recorded_at" not in receipt
+                and "result_sha256" not in receipt
+                and (
+                    not self._verification_dag.root.exists()
+                    or sha256_json({k: v for k, v in event.items() if k != "receipt_sha256"})
+                    == event["receipt_sha256"]
+                )
+            ):
+                # A relational-only inline record has no DAG publication to reconcile.
+                continue
+            if not isinstance(digest, str) or digest not in chain:
+                raise ValueError("Run outside verified DAG chain")
+            node = chain[digest]
+            if node.kind != kind or node.payload_sha256 != event["receipt_sha256"]:
+                raise ValueError("DAG node does not match committed receipt")
+            published.discard(digest)
+            if event.get("retirement_policy") == RETIREMENT_POLICY:
+                self._check_run_parents(node, receipt, earlier, index)
+                earlier[digest] = sid
+        if published:
+            raise ValueError("Missing ledger event for DAG run publication")
+
+    @staticmethod
+    def _check_branch_publications(chain: dict[str, DagBinding], index: _ChainedEventIndex) -> None:
+        for kind, payload in index.branch_publications:
+            body = dict(payload)
+            node = chain.get(str(body.pop("dag_node_sha256", "")))
+            expected = "branch_comparison" if kind == "branch_compared" else kind
+            if node is None or node.kind != expected or node.payload_sha256 != sha256_json(body):
+                raise ValueError("Divergent branch DAG publication")
+
+    @staticmethod
+    def _check_run_parents(
+        node: DagBinding,
+        receipt: dict[str, Any],
+        earlier: dict[str, str],
+        index: _ChainedEventIndex,
+    ) -> None:
+        if not node.runtime_record:
+            return
+        if node.objects != (receipt.get("result_sha256"),):
+            raise ValueError("DAG result does not match committed receipt")
+        for key in ("parent_run_id", "cache_source_run_id"):
+            if key not in receipt:
+                continue
+            parent = index.runs.get(str(receipt[key]))
+            if parent is None or parent[2].get("dag_node_sha256") not in node.parents:
+                raise ValueError("Missing committed DAG parent")
+            if key == "cache_source_run_id" and parent[1] != "run_completed":
+                raise ValueError("Missing completed DAG cache producer")
+        if any(earlier.get(digest) != receipt["session_id"] for digest in node.parents):
+            raise ValueError("Uncommitted DAG parent")
+
+    def _replay_snapshot(
+        self, conn: sqlite3.Connection
+    ) -> tuple[tuple[bool, int, str], _ChainedEventIndex]:
         meta_workspace_mode = self._verify_triggers_and_meta(conn)
         rows = conn.execute(
             "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
@@ -2667,7 +2789,7 @@ class CustodyLedger:
             critic_events=index.critic_reviews,
             invalidated_reviews=index.invalidated_reviews,
         )
-        self._verify_runs(
+        index.receipts = self._verify_runs(
             run_rows,
             plan_digests=plan_digests,
             plan_sessions=plan_sessions,
@@ -2685,7 +2807,7 @@ class CustodyLedger:
         )
         self._verify_aims(aim_rows, aim_states=index.aims)
         self._verify_dependency_edges(edge_rows, edge_events=index.dependency_edges)
-        return True, len(rows), head_sha
+        return (True, len(rows), head_sha), index
 
     def add_private_identifiers(self, identifiers: list[str]) -> int:
         """Persist workspace private donor/sample identifiers across daemon restarts."""
@@ -3032,24 +3154,49 @@ class CustodyLedger:
         return {rid for rid in visible if (s := eff_seq.get(rid)) is not None and s <= up_seq}
 
     @staticmethod
-    def _current_producers(conn: sqlite3.Connection, session_id: str, producers: list[str]) -> bool:
+    def _declares_output(receipt: dict[str, Any], aid: str, digest: str) -> bool:
+        """Runtime results bind named outputs or the full harvested file inventory."""
+        if "recorded_at" not in receipt and "result_sha256" not in receipt:
+            # Inline receipts use only the independently chained compute edge.
+            return True
+        for key in (
+            "table",
+            "lodo_table",
+            "summary_table",
+            "rank_sensitivity_table",
+            "transformed_dataset",
+            "transform_summary_table",
+            "pseudobulk_counts",
+            "pseudobulk_metadata",
+            "cell_counts_table",
+            "fold_1_table",
+            "fold_2_table",
+        ):
+            if receipt.get(f"{key}_id") == aid:
+                return bool(receipt.get(f"{key}_sha256", digest) == digest)
+        return any(
+            isinstance(item, dict)
+            and item.get("artifact_id") == aid
+            and item.get("sha256") == digest
+            for item in receipt.get("harvested_outputs", ())
+        )
+
+    def _current_producers(
+        self, conn: sqlite3.Connection, session_id: str, producers: set[tuple[str, str, str]]
+    ) -> bool:
         """A branch checkpoint cannot confer current authority on an old output."""
-        for rid in producers:
-            row = conn.execute(
-                "SELECT r.receipt_json,p.plan_json,r.evidence_tier,p.calibration_status "
-                "FROM runs r JOIN plans p ON p.plan_id=r.plan_id AND p.session_id=r.session_id "
-                "WHERE r.session_id=? AND r.run_id=?",
-                (session_id, rid),
-            ).fetchone()
-            if row is None or row["receipt_json"] is None:
-                return False
-            receipt = parse_strict_json(row["receipt_json"])
-            body = parse_strict_json(row["plan_json"])
+        index = self._producer_index(conn)
+        for rid, aid, digest in producers:
+            receipt = index.receipts.get(rid)
             if (
-                receipt.get("retirement_policy") != RETIREMENT_POLICY
-                or body.get("retirement_policy") != RETIREMENT_POLICY
-                or row["evidence_tier"] not in ("none", "L1")
-                or row["calibration_status"] != _current_status(body)
+                receipt is None
+                or receipt.get("session_id") != session_id
+                or receipt.get("status") != "completed"
+                or receipt.get("retirement_policy") != RETIREMENT_POLICY
+                or receipt.get("evidence_tier") != "L1"
+                or (session_id, "run", rid, "artifact", aid, "compute")
+                not in index.dependency_edges
+                or not self._declares_output(receipt, aid, digest)
             ):
                 return False
         return True
@@ -3073,13 +3220,14 @@ class CustodyLedger:
             )
             queue: list[str] = [artifact_id]
             visited: set[str] = set()
+            producers: set[tuple[str, str, str]] = set()
             while queue:
                 cur_aid = queue.pop(0)
                 if cur_aid in visited:
                     continue
                 visited.add(cur_aid)
                 arow = tx_conn.execute(
-                    "SELECT source_lane, metadata_json FROM artifacts "
+                    "SELECT source_lane, metadata_json, sha256 FROM artifacts "
                     "WHERE session_id = ? AND artifact_id = ?",
                     (session_id, cur_aid),
                 ).fetchone()
@@ -3112,20 +3260,20 @@ class CustodyLedger:
                     ).fetchall()
                     has_explicit_cp = any(str(r["target_id"]) in anc_ids for r in cp_rows)
 
-                bound_runs = list(
-                    dict.fromkeys([*producing_runs, *([meta_run_id] if meta_run_id else [])])
-                )
-                if bound_runs:
-                    runs_ok = all(r in visible_runs for r in bound_runs) and (
+                if producing_runs:
+                    if meta_run_id and meta_run_id not in producing_runs:
+                        return False
+                    producers.update((rid, cur_aid, arow["sha256"]) for rid in producing_runs)
+                    runs_ok = all(r in visible_runs for r in producing_runs) and (
                         meta_branch_id is None or meta_branch_id in anc_ids
                     )
-                    node_ok = (runs_ok or (has_explicit_cp and up_to_run_id is None)) and (
-                        self._current_producers(tx_conn, session_id, bound_runs)
-                    )
+                    node_ok = runs_ok or (has_explicit_cp and up_to_run_id is None)
                 else:
-                    node_ok = has_explicit_cp or (
-                        str(arow["source_lane"]) == "intake"
-                        and (meta_branch_id is None or meta_branch_id in anc_ids)
+                    # Neither metadata nor a checkpoint proves production.
+                    node_ok = (
+                        not meta_run_id
+                        and str(arow["source_lane"]) == "intake"
+                        and (has_explicit_cp or meta_branch_id is None or meta_branch_id in anc_ids)
                     )
                 if not node_ok:
                     return False
@@ -3137,6 +3285,8 @@ class CustodyLedger:
                     pid = str(pr["parent_artifact_id"])
                     if pid not in visited:
                         queue.append(pid)
+            if producers:
+                return self._current_producers(tx_conn, session_id, producers)
         return True
 
     def _validate_and_resolve_branch_fork(
@@ -3211,6 +3361,7 @@ class CustodyLedger:
             ).fetchone()
             if srow is None:
                 raise KeyError(f"Unknown session_id: {session_id}")
+            self.require_current_ancestry(tx_conn)
             resolved_dag_node = self._validate_and_resolve_branch_fork(
                 tx_conn,
                 session_id=session_id,

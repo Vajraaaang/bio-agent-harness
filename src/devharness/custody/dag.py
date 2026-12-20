@@ -8,6 +8,7 @@ import os
 import secrets
 import stat
 from contextlib import AbstractContextManager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from devharness.custody.canonical import (
     canonical_json_bytes,
     parse_strict_json,
     sha256_bytes,
+    sha256_json,
     utc_now_iso,
 )
 from devharness.custody.fs import (
@@ -163,6 +165,26 @@ class StagedDagRecord:
             self._lock_cm.__exit__(None, None, None)
 
 
+@dataclass(frozen=True)
+class DagBinding:
+    """Small immutable projection of a verified node, without its payload."""
+
+    kind: str
+    previous: str
+    parents: tuple[str, ...]
+    objects: tuple[str, ...]
+    payload_sha256: str
+    runtime_record: bool
+
+
+type _Version = tuple[int, int, int, int, int]
+
+
+def _version(path: Path) -> _Version:
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 class ExecutionDAG:
     """Append-only content-addressed local SHA-256 execution graph."""
 
@@ -173,6 +195,7 @@ class ExecutionDAG:
         self.objects_dir = self.root / "objects"
         self.root_file = self.root / "root.sha256"
         self.lock_file = self.root / "dag.lock"
+        self._checked_files: dict[Path, tuple[_Version, DagBinding | None]] = {}
         if not self.read_only:
             for directory in (self.root, self.nodes_dir, self.objects_dir):
                 directory.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -347,6 +370,74 @@ class ExecutionDAG:
         except OSError:
             pass
 
+    def _binding(self, digest: str) -> DagBinding:
+        node = self.read_node(digest)
+        payload = node.get("payload")
+        if (
+            node.get("schema_version") != "devharness.dag-node/2"
+            or node["node_sha256"] != digest
+            or not isinstance(payload, dict)
+            or not isinstance(node.get("kind"), str)
+            or not isinstance(node.get("previous"), str)
+            or not DIGEST_RE.fullmatch(node["previous"])
+        ):
+            raise ValueError("Invalid DAG node binding")
+        for key in ("parents", "objects"):
+            refs = node.get(key)
+            if not isinstance(refs, list) or any(
+                not isinstance(ref, str) or not DIGEST_RE.fullmatch(ref) for ref in refs
+            ):
+                raise ValueError(f"Invalid DAG {key}")
+        return DagBinding(
+            node["kind"],
+            node["previous"],
+            tuple(node["parents"]),
+            tuple(node["objects"]),
+            sha256_json(payload),
+            "recorded_at" in payload or "result_sha256" in payload,
+        )
+
+    def verified_ancestry(self) -> dict[str, DagBinding]:
+        """Verify the full published prefix, newest first, without the display limit.
+
+        Pin file versions on both sides of the walk. Reuse only unchanged, individually
+        checked files across appends. Neither a head nor a directory timestamp suffices.
+        """
+        root = cur = self.head()
+        previous = self._checked_files
+        checked: dict[Path, tuple[_Version, DagBinding | None]] = {}
+        chain: dict[str, DagBinding] = {}
+        pending: set[str] = set()
+        while cur != EMPTY_ROOT:
+            if cur in chain:
+                raise ValueError("Cycle detected in ExecutionDAG")
+            path = self.nodes_dir / f"{cur}.json"
+            version = _version(path)
+            cached = previous.get(path)
+            node = cached[1] if cached and cached[0] == version else None
+            if node is None:
+                node = self._binding(cur)
+            checked[path] = version, node
+            chain[cur] = node
+            pending.discard(cur)
+            pending.update(node.parents)
+            for obj in node.objects:
+                path = self.objects_dir / obj
+                if path in checked:
+                    continue
+                version = _version(path)
+                if previous.get(path) != (version, None):
+                    if self._hash_regular_streaming(self.objects_dir, obj) != obj:
+                        raise ValueError(f"Hash mismatch for DAG object {obj}")
+                checked[path] = version, None
+            cur = node.previous
+        if pending:
+            raise ValueError("DAG parent reference outside verified chain")
+        if any(_version(p) != v for p, (v, _) in checked.items()) or self.head() != root:
+            raise ValueError("DAG changed during ancestry verification")
+        self._checked_files = checked
+        return chain
+
     def begin_staged_record(
         self,
         *,
@@ -378,6 +469,10 @@ class ExecutionDAG:
                 if not (self.objects_dir / o).exists():
                     raise FileNotFoundError(f"Missing DAG object for digest {o}")
             previous = self.head()
+            if parents:
+                chain = self.verified_ancestry()
+                if previous != next(iter(chain), EMPTY_ROOT) or not set(parents) <= chain.keys():
+                    raise ValueError("DAG parent reference outside verified chain")
             node = {
                 "schema_version": "devharness.dag-node/2",
                 "kind": kind,
