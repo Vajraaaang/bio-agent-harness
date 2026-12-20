@@ -384,7 +384,7 @@ class _AuditIndex:
             raise ValueError("Ambiguous audit identities or freeze chronology")
         self.artifacts_by_sha: dict[str, set[str]] = {}
         for art in data.artifacts:
-            self.artifacts_by_sha.setdefault(art.sha256, set()).add(art.artifact_id)
+            self.artifacts_by_sha.setdefault(_normalize_sha(art.sha256), set()).add(art.artifact_id)
         self.parents_map: dict[str, set[str]] = {}
         self.countsplit_parents_map: dict[str, set[str]] = {}
         for edge in data.artifact_lineage:
@@ -527,14 +527,12 @@ class _AuditIndex:
         return profile
 
 
+def _normalize_sha(raw: str) -> str:
+    return raw.strip().removeprefix("sha256:").strip()
+
+
 def _normalize_shas(shas: Iterable[str]) -> set[str]:
-    out: set[str] = set()
-    for raw in shas:
-        val = raw.strip()
-        if not val:
-            continue
-        out.add(val[7:] if val.startswith("sha256:") else val)
-    return out
+    return {sha for raw in shas if (sha := _normalize_sha(raw))}
 
 
 def _run_produced_results(run: RunAuditRecord) -> bool:
@@ -633,6 +631,44 @@ def _cohort_match_reasons(
     return tuple(reasons)
 
 
+def _split_published_before(split: RunAuditRecord, consumer: RunAuditRecord) -> bool:
+    # The producer's first access says nothing about when its outputs existed.
+    publication = split.event_seq
+    view = _access_seq(consumer)
+    return (
+        split.run_id != consumer.run_id
+        and publication is not None
+        and view is not None
+        and 0 < publication < view
+    )
+
+
+def _split_parent_rejections(
+    index: _AuditIndex, run: RunAuditRecord, fold_ids: tuple[str, str]
+) -> list[str]:
+    # The countsplit kernel takes one expression artifact. Equal empty parent
+    # sets or a common parent unrelated to the recorded input prove nothing.
+    if len(run.input_artifact_ids) != 1:
+        return ["missing_or_ambiguous_split_input"]
+    (source_id,) = run.input_artifact_ids
+    source = index.artifacts_by_id.get(source_id)
+    source_sha = _normalize_sha(source.sha256) if source else ""
+    if not source_id.strip() or not source_sha:
+        return ["missing_split_input_artifact"]
+    if any(_normalize_sha(sha) != source_sha for sha in run.input_file_sha256s):
+        return ["split_input_digest_mismatch"]
+    parents = index.countsplit_parents_map.get(fold_ids[0], set())
+    if parents != index.countsplit_parents_map.get(fold_ids[1], set()) or any(
+        index.parents_map.get(fid, set()) != parents for fid in fold_ids
+    ):
+        return ["asymmetric_countsplit_parents"]
+    if not parents:
+        return ["missing_countsplit_parent"]
+    if parents != {source_id}:
+        return ["countsplit_parent_mismatch"]
+    return []
+
+
 def _verify_split_run(
     index: _AuditIndex, split_run: RunAuditRecord
 ) -> tuple[_VerifiedSplit | None, list[str]]:
@@ -641,9 +677,11 @@ def _verify_split_run(
         reasons.append("split_not_tier1_curated")
     if split_run.status != "completed":
         reasons.append("split_run_not_completed")
+    if _access_seq(split_run) is None:
+        reasons.append("invalid_split_chronology")
     f1_id = split_run.fold_1_artifact_id
     f2_id = split_run.fold_2_artifact_id
-    if not f1_id or not f2_id or f1_id == f2_id:
+    if not f1_id or not f2_id or not f1_id.strip() or not f2_id.strip() or f1_id == f2_id:
         reasons.append("missing_or_identical_fold_artifact_ids")
         return None, reasons
     f1_node = index.artifacts_by_id.get(f1_id)
@@ -651,6 +689,10 @@ def _verify_split_run(
     if f1_node is None or f2_node is None:
         reasons.append("missing_fold_artifact_nodes")
         return None, reasons
+    if not {f1_id, f2_id} <= set(split_run.output_artifact_ids):
+        reasons.append("missing_split_outputs")
+    if f1_node.source_lane != "tier1_curated" or f2_node.source_lane != "tier1_curated":
+        reasons.append("fold_not_tier1_curated")
     if not (f1_node.count_1_verified and f2_node.count_1_verified):
         reasons.append("fold_count1_not_verified")
     if (
@@ -660,28 +702,30 @@ def _verify_split_run(
         reasons.append("fold_measurement_class_not_raw_counts")
     if f1_node.fold_index not in (None, 1) or f2_node.fold_index not in (None, 2):
         reasons.append("fold_index_mismatch")
-    f1_sha = split_run.fold_1_sha256 or f1_node.sha256
-    f2_sha = split_run.fold_2_sha256 or f2_node.sha256
-    if not f1_sha or not f2_sha or f1_sha == f2_sha or f1_node.sha256 == f2_node.sha256:
+    # Artifact identities govern staging and descent. A receipt may corroborate
+    # those identities but cannot replace either digest.
+    f1_sha = _normalize_sha(f1_node.sha256)
+    f2_sha = _normalize_sha(f2_node.sha256)
+    if not f1_sha or not f2_sha or f1_sha == f2_sha:
         reasons.append("identical_fold_digests")
-    f1_cs_parents = index.countsplit_parents_map.get(f1_id, set())
-    f2_cs_parents = index.countsplit_parents_map.get(f2_id, set())
     if (
-        f1_cs_parents != f2_cs_parents
-        or index.parents_map.get(f1_id, set()) != f1_cs_parents
-        or index.parents_map.get(f2_id, set()) != f2_cs_parents
+        split_run.fold_1_sha256 is not None and _normalize_sha(split_run.fold_1_sha256) != f1_sha
+    ) or (
+        split_run.fold_2_sha256 is not None and _normalize_sha(split_run.fold_2_sha256) != f2_sha
     ):
-        reasons.append("asymmetric_countsplit_parents")
+        reasons.append("split_fold_digest_mismatch")
+    reasons.extend(_split_parent_rejections(index, split_run, (f1_id, f2_id)))
     if reasons:
         return None, reasons
 
-    source_inputs = f1_cs_parents | set(split_run.input_artifact_ids)
-    source_ancestors = index.ancestors_inclusive(source_inputs)
-    source_shas = {
+    source_ancestors = index.ancestors_inclusive(split_run.input_artifact_ids)
+    source_shas = _normalize_shas(
         index.artifacts_by_id[aid].sha256
         for aid in source_ancestors
         if aid in index.artifacts_by_id
-    } | _normalize_shas(split_run.input_file_sha256s)
+    )
+    if {f1_sha, f2_sha} & source_shas:
+        return None, ["source_digest_contamination"]
     source_ancestors |= {aid for sha in source_shas for aid in index.artifacts_by_sha.get(sha, ())}
     return (
         _VerifiedSplit(
@@ -730,9 +774,10 @@ def _validate_cut_node(
         return reasons
     if node.source_lane == "intake":
         reasons.append("intake_node_in_cut")
-    if node.sha256 == other_fold_sha:
+    node_sha = _normalize_sha(node.sha256)
+    if node_sha == other_fold_sha:
         reasons.append("other_fold_digest_contamination")
-    if node.sha256 in split.source_shas:
+    if node_sha in split.source_shas:
         reasons.append("source_digest_contamination")
     if node.transform_operation == "merge_cohorts":
         parents = index.parents_map.get(node_id, set())
@@ -824,7 +869,7 @@ def _resolve_target_split_binding(
     verified_splits: Sequence[_VerifiedSplit],
     rejected_splits: Mapping[str, list[str]],
 ) -> tuple[_VerifiedSplit | None, Literal[1, 2] | None, list[str]]:
-    prior_splits = [vs for vs in verified_splits if _is_strictly_prior(vs.run, target_run)]
+    prior_splits = [vs for vs in verified_splits if _split_published_before(vs.run, target_run)]
     target_all_anc = index.ancestors_inclusive(target_run.input_artifact_ids)
     partial_reasons: list[str] = []
     for vs in prior_splits:
@@ -836,7 +881,7 @@ def _resolve_target_split_binding(
     if not partial_reasons:
         for split_id, reasons in rejected_splits.items():
             split_run = index.runs_by_id[split_id]
-            if _is_strictly_prior(split_run, target_run):
+            if _split_published_before(split_run, target_run):
                 if (
                     split_run.fold_1_artifact_id in target_all_anc
                     or split_run.fold_2_artifact_id in target_all_anc
@@ -856,7 +901,7 @@ def _can_exempt_via_countsplit(
     if (
         target_split is None
         or target_fold is None
-        or not _is_strictly_prior(target_split.run, cand)
+        or not _split_published_before(target_split.run, cand)
     ):
         return None
     cand_fold, _ = _bind_run_to_verified_split(index, cand, target_split)
