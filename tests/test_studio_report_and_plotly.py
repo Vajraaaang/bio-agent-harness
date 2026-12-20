@@ -540,8 +540,18 @@ def _seed_rich_session(
     ]
     with ledger.transaction() as conn:
         for run_id, plan_id, status, ts, plan_doc, receipt_doc in run_specs:
+            policy = "devharness.v2.retirement/1"
+            plan_doc.update(retirement_policy=policy, operator_acknowledged_l1=False)
             p_json = canonical_json_str(plan_doc)
             p_sha = sha256_json(plan_doc)
+            receipt_doc.update(
+                retirement_policy=policy,
+                plan_sha256=p_sha,
+                execution_lane=plan_doc["execution_lane"],
+                kernel_id=plan_doc["kernel_id"],
+                purpose=plan_doc["purpose"],
+                evidence_tier="L1" if status == "completed" else "none",
+            )
             r_json = canonical_json_str(receipt_doc)
             r_sha = sha256_json(receipt_doc)
             conn.execute(
@@ -557,6 +567,8 @@ def _seed_rich_session(
                 session_id=session_id,
                 kind="plan_auto_recorded",
                 payload={
+                    "retirement_policy": policy,
+                    "branch_id": plan_doc["branch_id"],
                     "plan_id": plan_id,
                     "plan_sha256": p_sha,
                     "aim_id": "aim_mn",
@@ -569,8 +581,19 @@ def _seed_rich_session(
                 "INSERT INTO runs(run_id, session_id, plan_id, plan_sha256, status, backend, "
                 "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
                 "clinical_release_allowed, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, 'oci', '[]', ?, ?, 'L1', 0, ?, ?)",
-                (run_id, session_id, plan_id, p_sha, status, r_json, r_sha, ts, ts),
+                "VALUES (?, ?, ?, ?, ?, 'oci', '[]', ?, ?, ?, 0, ?, ?)",
+                (
+                    run_id,
+                    session_id,
+                    plan_id,
+                    p_sha,
+                    status,
+                    r_json,
+                    r_sha,
+                    receipt_doc["evidence_tier"],
+                    ts,
+                    ts,
+                ),
             )
             ev_kind = "run_failed" if status == "failed" else "run_completed"
             ledger.append_event(
