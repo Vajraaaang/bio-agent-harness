@@ -272,3 +272,54 @@ def test_settled_exact_restoration_cannot_use_another_declaration(tmp_path: Path
     t.path.replace(t.first)
     with pytest.raises(PermissionError, match="Unpublished"):
         t.ledger.require_no_unpublished_input("first")
+
+
+@pytest.mark.parametrize("mode", ["rename", "hardlink"])
+def test_registered_output_cannot_return_as_raw_input(tmp_path: Path, mode: str) -> None:
+    from devharness.custody.epistemic import propagate_invalidation
+
+    case = Case(tmp_path)
+    run = case.runner.execute_tier1(case.request)
+    assert run.status == "completed"
+    propagate_invalidation(
+        case.ledger,
+        session_id="s",
+        seeds=[("run", run.run_id, "compute")],
+        reason="withdraw synthetic source",
+    )
+    alias = tmp_path / "alias.csv"
+    independent = tmp_path / "independent.csv"
+    independent.write_bytes(case.first.read_bytes())
+    if mode == "rename":
+        case.first.rename(alias)
+    else:
+        alias.hardlink_to(case.first)
+
+    called: list[str] = []
+
+    def audit(expression: str) -> dict[str, Any]:
+        called.append(expression)
+        return {"audit": True}
+
+    executor = RuntimeExecutor(
+        workspace=tmp_path,
+        ledger=case.ledger,
+        dag=case.dag,
+        policy=case.policy,
+        tier1_handlers={"matrix_audit": audit},
+    )
+    with pytest.raises(PermissionError, match="alias"):
+        case.ledger.require_no_unpublished_input(alias.name)
+    with pytest.raises(PermissionError, match="alias"):
+        executor.execute_tier1(
+            case.request.model_copy(update={"parameters": {"expression": alias.name}})
+        )
+    assert called == []
+    case.ledger.require_no_unpublished_input(independent.name)
+    assert (
+        executor.execute_tier1(
+            case.request.model_copy(update={"parameters": {"expression": independent.name}})
+        ).status
+        == "completed"
+    )
+    assert called == [independent.name]

@@ -507,6 +507,16 @@ class ExecutionDAG:
             if verify and data.get("file_identity"):
                 claimed.add(tuple(data["file_identity"]))
             if identity in published:
+                # An alias of a registered output must not enter through the
+                # raw-input route. This includes outputs withdrawn since commit.
+                # Equal contents on a separate file are not an alias.
+                if not references.intersection(identity[1:]) and (
+                    tuple(data.get("file_identity") or ()) in files
+                    or self._output_file(identity[2]) in files
+                ):
+                    raise PermissionError(
+                        "Unpublished alias of a registered output cannot be reused"
+                    )
                 if verify and identity in verify:
                     selected.append(data)
                 continue
