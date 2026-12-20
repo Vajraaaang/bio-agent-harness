@@ -492,18 +492,7 @@ class RuntimeExecutor:
                 references.add(path.relative_to(self.workspace).as_posix())
         if references:
             self.dag.check_unpublished_inputs(
-                references,
-                {
-                    (str(row[0]), str(row[1]), str(row[2]))
-                    for row in conn.execute(
-                        "SELECT r.run_id, a.artifact_id, a.relative_path FROM runs r "
-                        "JOIN dependency_edges e ON e.source_id=r.run_id "
-                        "AND e.session_id=r.session_id JOIN artifacts a "
-                        "ON a.artifact_id=e.target_id "
-                        "AND a.session_id=e.session_id WHERE r.status='completed' "
-                        "AND e.source_kind='run' AND e.target_kind='artifact'"
-                    )
-                },
+                references, self.ledger.completed_output_bindings(conn)
             )
         if artifacts:
             self._check_artifact_checkpoints(conn, request, artifacts)
@@ -1124,6 +1113,7 @@ class RuntimeExecutor:
                 skip_output_artifact_edges=skip_output_artifact_edges,
                 cache_source_run_id=cache_source_run_id,
             )
+            self.ledger.require_publishable_outputs(conn, all_output_aids)
         return ExecutionResult(
             run_id=run_id,
             plan_id=plan_id,
@@ -1662,6 +1652,10 @@ class RuntimeExecutor:
             self._validate_kernel_parameters(spec.kernel_id, exec_params)
             with self.ledger.stage_outputs(self.dag, run_id) as outputs:
                 output = handler(**exec_params)
+                declared = self._collect_run_output_artifact_ids(output)
+                if declared:
+                    with self.ledger.transaction() as conn:
+                        self.ledger.require_publishable_outputs(conn, declared)
         except Exception as exc:
             return self._record_tier1_failure(
                 request=request,

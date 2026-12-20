@@ -413,6 +413,22 @@ class ExecutionDAG:
             raise ValueError("Duplicate run attempt")
         _sync_directory(self.root.parent)
 
+    def _output_file(self, reference: str) -> tuple[int, int, int] | None:
+        """Local identity only. A digest cannot distinguish independent equal results."""
+        workspace = self.root.parent
+        if workspace.name == ".devharness-daemon":
+            workspace = workspace.parent
+        if not reference or "\x00" in reference:
+            return None
+        try:
+            path = (workspace / reference).resolve()
+            if not path.is_relative_to(workspace):
+                return None
+            info = path.stat()
+        except FileNotFoundError:
+            return None
+        return info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", 0)
+
     def retain_registration(self, run_id: str, registration: dict[str, Any]) -> None:
         """Retain the original output declaration independently of SQL rollback."""
         if self.read_only:
@@ -420,6 +436,7 @@ class ExecutionDAG:
         raw = canonical_json_bytes(
             dict(
                 schema_version="devharness.staged-artifact/1",
+                file_identity=list(self._output_file(registration["relative_path"]) or ()),
                 run_id=run_id,
                 registration={
                     **registration,
@@ -436,6 +453,7 @@ class ExecutionDAG:
     def check_unpublished_inputs(
         self, references: set[str], published: set[tuple[str, str, str]]
     ) -> None:
+        files = {key for ref in references if (key := self._output_file(ref)) is not None}
         for path in self.root.parent.glob(".output-*"):
             raw = self._read_regular_bounded(
                 path.parent,
@@ -446,7 +464,15 @@ class ExecutionDAG:
             data = parse_strict_json(raw)
             artifact = data["registration"]
             identity = (data["run_id"], artifact["artifact_id"], artifact["relative_path"])
-            if identity not in published and references.intersection(identity[1:]):
+            if identity in published:
+                continue
+            # Older declarations lack a stored file identity. Always check the
+            # retained path as well, including hard links and normalized aliases.
+            if (
+                references.intersection(identity[1:])
+                or tuple(data.get("file_identity") or ()) in files
+                or self._output_file(identity[2]) in files
+            ):
                 raise PermissionError("Unpublished run output cannot be reused")
 
     def retain_outcome(self, receipt: dict[str, Any], data: bytes) -> str:

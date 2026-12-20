@@ -3159,6 +3159,39 @@ class CustodyLedger:
             raise KeyError(f"Unknown session {session_id}")
         return int(row["revision"])
 
+    @staticmethod
+    def completed_output_bindings(conn: sqlite3.Connection) -> set[tuple[str, str, str]]:
+        return {
+            (str(r[0]), str(r[1]), str(r[2]))
+            for r in conn.execute(
+                "SELECT r.run_id,a.artifact_id,a.relative_path FROM runs r "
+                "JOIN dependency_edges e ON e.source_id=r.run_id AND e.session_id=r.session_id "
+                "JOIN artifacts a ON a.artifact_id=e.target_id AND a.session_id=e.session_id "
+                "WHERE r.status='completed' AND e.source_kind='run' AND e.target_kind='artifact' "
+                "AND e.edge_use='compute'"
+            )
+        }
+
+    def require_publishable_outputs(
+        self, conn: sqlite3.Connection, output_ids: tuple[str, ...]
+    ) -> None:
+        """Recheck the proposed output edges before the publication transaction commits."""
+        if output_ids:
+            known = self.completed_output_bindings(conn)
+            ids = set(output_ids)
+            paths = {path for _, aid, path in known if aid in ids}
+            active = _OUTPUTS.get()
+            if active and active[0] == self.db_path:
+                # The handler is returning, before these declarations have SQL
+                # rows. Never exempt another run or a rolled-back registration.
+                for declaration in active[3]:
+                    aid = declaration["artifact_id"]
+                    path = declaration["relative_path"]
+                    paths.add(path)
+                    ids.add(aid)
+                    known.add((active[2], aid, path))
+            self._verification_dag.check_unpublished_inputs(ids | paths, known)
+
     @contextmanager
     def stage_outputs(self, dag: ExecutionDAG, run_id: str) -> Iterator[Registrations]:
         """Delay synchronous handler registrations until their run commits."""
@@ -3206,7 +3239,11 @@ class CustodyLedger:
                 metadata=parse_strict_json(canonical_json_str(metadata)),
                 parents=parents,
             )
-            dag.retain_registration(run_id, registration)
+            with self._use_conn(conn) as current:
+                dag.check_unpublished_inputs(
+                    {artifact_id, relative_path}, self.completed_output_bindings(current)
+                )
+                dag.retain_registration(run_id, registration)
             if conn is None:
                 outputs.append(registration)
             else:
