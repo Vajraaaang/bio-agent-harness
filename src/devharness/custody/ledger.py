@@ -1538,14 +1538,32 @@ class CustodyLedger:
             (sid, plan["aim_id"]),
         ).fetchone()
         cutoff: int | None = None
-        if not entering_e5 and aim and aim[0] == "E5":
-            event = conn.execute(
+        if not entering_e5 and aim and (aim[0] == "E5" or (run_id is not None and aim[0] == "E3")):
+            # The public workflow can record the completed run between E5 and E6.
+            # Only an immediate E5 -> E3 for this run can carry that approval.
+            events = conn.execute(
                 "SELECT seq,payload_json FROM events WHERE session_id=? "
                 "AND kind='epistemic_transition' AND json_extract(payload_json,'$.aim_id')=? "
-                "ORDER BY seq DESC LIMIT 1",
+                "ORDER BY seq DESC LIMIT 2",
                 (sid, plan["aim_id"]),
-            ).fetchone()
-            transition = parse_strict_json(event[1]) if event else {}
+            ).fetchall()
+            result_cutoff: int | None = None
+            if aim[0] == "E3":
+                result = parse_strict_json(events[0][1]) if events else {}
+                if (
+                    len(events) != 2
+                    or result.get("from_state") != "E5"
+                    or result.get("to_state") != "E3"
+                    or result.get("run_id") != run_id
+                    or result.get("plan_id") not in (None, pid)
+                    or result.get("retirement_policy") != RETIREMENT_POLICY
+                ):
+                    raise PermissionError("E3 does not bind this confirmatory run to E5")
+                result_cutoff = int(events.pop(0)[0])
+            if not events:
+                raise PermissionError("Missing current E5")
+            event = events[0]
+            transition = parse_strict_json(event[1])
             if (
                 transition.get("to_state") != "E5"
                 or transition.get("plan_id") != pid
@@ -1558,8 +1576,8 @@ class CustodyLedger:
                 run_id is not None
                 and not conn.execute(
                     "SELECT 1 FROM events WHERE session_id=? AND seq>? AND kind='run_completed' "
-                    "AND json_extract(payload_json,'$.run_id')=?",
-                    (sid, cutoff, run_id),
+                    "AND json_extract(payload_json,'$.run_id')=? AND (? IS NULL OR seq<?)",
+                    (sid, cutoff, run_id, result_cutoff, result_cutoff),
                 ).fetchone()
             ):
                 raise PermissionError("Confirmatory run must follow its current E5")

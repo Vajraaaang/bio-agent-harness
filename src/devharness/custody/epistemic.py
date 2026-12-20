@@ -538,8 +538,12 @@ def _verify_e3_e4_e5_transition(
         if run_id not in ledger.branch_visible_run_ids(session_id, aim_branch_id, conn=conn):
             raise ValueError(f"E3 run_id {run_id!r} is not visible on aim branch {aim_branch_id!r}")
         current = ledger.require_current_run(conn, session_id=session_id, run_id=run_id)
+        if plan_id is not None and current["plan_id"] != plan_id:
+            raise ValueError("E3 plan does not match completed run")
         if current["purpose"] == "confirmatory":
-            raise ValueError("E3 requires exploratory or benchmark execution")
+            if current["aim_id"] != aim_id or current["branch_id"] != aim_branch_id:
+                raise ValueError("E3 requires its own approved aim and branch")
+            ledger.require_current_approvals(conn, plan=current, run_id=run_id)
         return "L1"
     if target_state == "E4":
         if plan_id is None:

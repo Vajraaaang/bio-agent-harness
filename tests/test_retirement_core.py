@@ -165,7 +165,8 @@ def test_unacknowledged_cannot_approve_or_invoke(trial: Trial) -> None:
     assert t.d.ledger.verify_chain()[0]
 
 
-def test_live_dual_approval_and_seal(trial: Trial) -> None:
+@pytest.mark.parametrize("via_result", [False, True])
+def test_live_dual_approval_and_seal(trial: Trial, via_result: bool) -> None:
     t = trial
     plan = t.exe.freeze_plan(t.req)
     pid = plan["plan_id"]
@@ -195,6 +196,20 @@ def test_live_dual_approval_and_seal(trial: Trial) -> None:
     run = t.exe.execute_tier1(req)
     assert run.evidence_tier == "L1" and run.status == "completed"
     assert run.calibration_status == "operator_acknowledged_L1"
+    if via_result:
+        with pytest.raises((ValueError, PermissionError), match="plan"):
+            transition_aim(
+                ledger,
+                session_id="s",
+                aim_id="a",
+                target_state="E3",
+                run_id=run.run_id,
+                plan_id="unrelated",
+            )
+        result = transition_aim(
+            ledger, session_id="s", aim_id="a", target_state="E3", run_id=run.run_id
+        )
+        assert result["claim_tier"] == "L1"
     review = t.ops.run_critic_review(
         session_id="s",
         aim_id="a",
