@@ -29,6 +29,7 @@ from devharness.custody.fs import (
     FILE_FLAGS,
     canonical_workspace_path,
     file_lock,
+    output_birth_ns,
 )
 
 EMPTY_ROOT = sha256_bytes(b"")
@@ -430,7 +431,7 @@ class ExecutionDAG:
             info = path.stat()
         except FileNotFoundError:
             return None
-        return info.st_dev, info.st_ino, getattr(info, "st_birthtime_ns", 0)
+        return info.st_dev, info.st_ino, output_birth_ns(path, info) or 0
 
     def retain_registration(self, run_id: str, registration: dict[str, Any]) -> None:
         """Retain the original output declaration independently of SQL rollback."""
