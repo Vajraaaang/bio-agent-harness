@@ -15,7 +15,7 @@ import pytest
 
 from devharness.custody.canonical import sha256_bytes, sha256_file
 from devharness.custody.dag import ExecutionDAG
-from devharness.custody.epistemic import backtrack_branch, propose_aim
+from devharness.custody.epistemic import backtrack_branch, propose_aim, transition_aim
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import init_workspace_policy
 from devharness.custody.trust import (
@@ -328,7 +328,7 @@ def test_cache_resume_replay_confirmatory_guard_and_plan_sha(tmp_path: Path) -> 
         assert ok_root is True
 
         # Confirmatory rejection & plan_sha256 invariance
-        propose_aim(
+        proposed = propose_aim(
             ledger,
             session_id=sid,
             aim_id="aim_conf",
@@ -339,6 +339,8 @@ def test_cache_resume_replay_confirmatory_guard_and_plan_sha(tmp_path: Path) -> 
             claim_type="hypothesis_test",
             definition={},
         )
+        reviewed = transition_aim(ledger, session_id=sid, aim_id="aim_conf", target_state="E1")
+        assert reviewed["revision"] > proposed["revision"]
         k1, p1 = generate_ed25519_keypair()
         k2, p2 = generate_ed25519_keypair()
         s1 = TrustedSigner(key_id="op1", subject_id="alice", role="operator", public_key_pem=p1)
@@ -352,12 +354,20 @@ def test_cache_resume_replay_confirmatory_guard_and_plan_sha(tmp_path: Path) -> 
             execution_lane="tier1_curated",
             kernel_id="matrix_audit",
             purpose="confirmatory",
+            operator_acknowledged_l1=True,
             parameters={"expression": "in_expr"},
             input_artifact_ids=("in_expr",),
         )
         with pytest.raises(ValueError, match="confirmatory"):
             executor.freeze_plan(conf_req.model_copy(update={"use_cache": True}))
         frozen = executor.freeze_plan(conf_req)
+        assert frozen["calibration_status"] == "operator_acknowledged_L1"
+        with pytest.raises(PermissionError, match="operator_acknowledged_l1"):
+            executor.execute_tier1(
+                conf_req.model_copy(
+                    update={"plan_id": frozen["plan_id"], "operator_acknowledged_l1": False}
+                )
+            )
         with ledger.transaction() as conn:
             stored_plan = conn.execute(
                 "SELECT plan_json FROM plans WHERE plan_id = ?", (frozen["plan_id"],)
@@ -371,7 +381,7 @@ def test_cache_resume_replay_confirmatory_guard_and_plan_sha(tmp_path: Path) -> 
                     plan_sha256=frozen["plan_sha256"],
                     plan_id=frozen["plan_id"],
                     session_id=sid,
-                    revision=1,
+                    revision=reviewed["revision"],
                     signer=signer,
                 ),
                 priv,
@@ -387,12 +397,23 @@ def test_cache_resume_replay_confirmatory_guard_and_plan_sha(tmp_path: Path) -> 
             executor.execute_tier1(
                 conf_req.model_copy(update={"plan_id": frozen["plan_id"], "use_cache": True})
             )
+        assert (
+            transition_aim(
+                ledger,
+                session_id=sid,
+                aim_id="aim_conf",
+                target_state="E5",
+                plan_id=frozen["plan_id"],
+            )["claim_tier"]
+            == "L1"
+        )
         conf_res = executor.execute_tier1(
             conf_req.model_copy(
                 update={"plan_id": frozen["plan_id"], "force_retry_reason": "verified rerun"}
             )
         )
         assert conf_res.status == "completed" and conf_res.cache_hit is False
+        assert conf_res.evidence_tier == "L1"
     finally:
         daemon.close()
 

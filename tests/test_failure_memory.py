@@ -69,6 +69,7 @@ def _seed_run(
     code_sha256: str | None = None,
 ) -> str:
     params = parameters or {}
+    policy = "devharness.v2.retirement/1"
     plan_body: dict[str, Any] = {
         "plan_id": plan_id,
         "session_id": session_id,
@@ -77,6 +78,8 @@ def _seed_run(
         "execution_lane": execution_lane,
         "kernel_id": kernel_id,
         "parameters": params,
+        "retirement_policy": policy,
+        "operator_acknowledged_l1": False,
         "input_artifact_ids": list(input_artifact_ids),
     }
     if code_sha256 is not None:
@@ -84,12 +87,16 @@ def _seed_run(
     plan_sha = sha256_json(plan_body)
     receipt: dict[str, Any] = {
         "schema_version": "devharness.receipt/2",
+        "plan_sha256": plan_sha,
+        "kernel_id": kernel_id,
+        "execution_lane": execution_lane,
         "run_id": run_id,
         "plan_id": plan_id,
         "session_id": session_id,
         "branch_id": branch_id,
         "status": status,
         "calibration_status": "uncalibrated_L1",
+        "retirement_policy": policy,
         "evidence_tier": "L1" if status == "completed" else "none",
         "error": error,
         "clinical_release_allowed": False,
@@ -138,6 +145,7 @@ def _seed_run(
                 "branch_id": branch_id,
                 "purpose": "exploratory",
                 "calibration_status": "uncalibrated_L1",
+                "retirement_policy": policy,
             },
         )
         conn.execute(
@@ -171,6 +179,7 @@ def _seed_run(
                 "status": status,
                 "evidence_tier": receipt["evidence_tier"],
                 "calibration_status": "uncalibrated_L1",
+                "retirement_policy": policy,
             },
         )
         for in_aid in input_artifact_ids:
