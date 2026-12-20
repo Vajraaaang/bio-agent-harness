@@ -1503,9 +1503,12 @@ def synthesize_plotly_from_table(
     caption: str = "",
     chart_hint: str | None = None,
     epistemic_subtitle: str = "",
+    epistemic_header: EpistemicPlotHeader | None = None,
     theme: str = "light",
 ) -> dict[str, Any]:
     """Synthesize a validated interactive Plotly figure from a verified tabular artifact."""
+    if epistemic_header is not None and epistemic_header.observation_count != len(df):
+        raise ValueError("Plot table does not match verified row count")
     chosen = _infer_chart_type(df, chart_hint)
     x_field: str | None = None
     y_field: str | None = None
@@ -1538,7 +1541,8 @@ def synthesize_plotly_from_table(
         y_field=y_field,
         group_field=group_field,
         y_label=y_label,
-        epistemic_header=EpistemicPlotHeader(
+        epistemic_header=epistemic_header
+        or EpistemicPlotHeader(
             evidence_level="L1",
             epistemic_status="exploratory",
             biological_unit_count=0,

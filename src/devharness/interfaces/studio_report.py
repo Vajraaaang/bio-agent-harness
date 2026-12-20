@@ -22,6 +22,7 @@ from urllib.parse import quote
 import pandas as pd
 import pyarrow.parquet as pq
 
+from devharness.bio.viz.plot_spec import EpistemicPlotHeader
 from devharness.bio.viz.plotly_builder import (
     TRIMMED_PLOTLY_CONFIG,
     synthesize_plotly_from_table,
@@ -629,6 +630,51 @@ def _infer_rendered_chart_type(figure: Mapping[str, Any], fallback: str) -> str:
     return fallback
 
 
+class StaleFigureHeader(PermissionError):
+    """A stored figure does not describe its original DE source."""
+
+
+def _require_de_header(sidecar: Mapping[str, Any], census: Mapping[str, int]) -> None:
+    header = sidecar.get("epistemic_header")
+    expected = {
+        "observation_count": census["rows"],
+        "tested_universe_size": census["estimated"] + census["failed"],
+        "n_failed": census["failed"],
+    }
+    if not isinstance(header, dict) or any(
+        type(header.get(key)) is not int or header[key] != value for key, value in expected.items()
+    ):
+        raise StaleFigureHeader("de_figure_census_mismatch")
+
+
+def verify_saved_figure(
+    ops: WorkspaceKernelService, session_id: str, artifact_id: str, path: Path
+) -> None:
+    """Never reissue an old plot whose subtitle counted filtered rows as tested."""
+    if path.suffix.lower() not in {".png", ".svg", ".pdf"}:
+        return
+    with ops.ledger.transaction() as conn:
+        row = conn.execute(
+            "SELECT metadata_json FROM artifacts WHERE session_id=? AND artifact_id=? "
+            "AND source_lane='export' AND measurement_class='plot_spec'",
+            (session_id, artifact_id),
+        ).fetchone()
+    if row:
+        source = _parse_json_obj(row["metadata_json"])["source_artifact_id"]
+        census = ops.verify_display_families(session_id, source)
+        if census is not None:
+            _require_de_header(read_provenance_sidecar(path), census)
+
+
+def _de_family_note(census: Mapping[str, int]) -> str:
+    eligible = census["estimated"] + census["failed"]
+    return (
+        f"{census['rows']} rows total, {census['filtered']} prefiltered. "
+        f"The BH family included {eligible} eligible features "
+        f"({census['estimated']} estimated, {census['failed']} failed)."
+    )
+
+
 def _build_figure_card(
     *,
     session_id: str,
@@ -705,6 +751,11 @@ def _build_figure_card(
             + ")."
         )
 
+    census = None
+    if matched_tbl and matched_tbl.get("de_family_verified"):
+        census = matched_tbl["estimate_census"]
+        universe = census["estimated"] + census["failed"]
+        caption = f"{caption or ''} {_de_family_note(census)}".strip()
     has_plotly = bool(plotly_doc) or (source_artifact_id is not None)
     sid_q = quote(session_id, safe="")
     aid_q = quote(aid, safe="")
@@ -721,6 +772,7 @@ def _build_figure_card(
         "chart_type": chart_type,
         "format": fmt_low,
         "universe": int(universe) if isinstance(universe, (int, float)) else None,
+        "estimate_census": census,
         "unit": unit_val,
         "unit_label": unit_label,
         "evidence_level": ev_level or None,
@@ -769,6 +821,13 @@ def verified_studio_rows(
     for row in rows:
         try:
             census = ops.verify_display_families(session_id, row["artifact_id"])
+            if row["format"].lower() in _FIGURE_FORMATS:
+                path, _ = ops.resolve_artifact(row["artifact_id"], session_id=session_id)
+                verify_saved_figure(ops, session_id, row["artifact_id"], path)
+        except StaleFigureHeader as exc:
+            aid = row["artifact_id"]
+            failures[aid] = {"artifact_id": aid, "hold": str(exc)}
+            continue
         except UnverifiedFamily as exc:
             failures[exc.table_id] = {
                 "run_id": exc.run_id,
@@ -1083,7 +1142,11 @@ def _synthesize_fallback_findings(
                                 "id": f"de-{idx + 1}",
                                 "label": feat,
                                 "headline_value": f"effect {float(eff):+.2f} ({q_txt})",
-                                "detail": f"Top ranked feature from {de_tbl['name']}.",
+                                "detail": (
+                                    f"Top ranked feature from {de_tbl['name']}. "
+                                    + _de_family_note(de_tbl["estimate_census"])
+                                ),
+                                "estimate_census": de_tbl["estimate_census"],
                                 "category": "primary",
                                 "evidence_level": evidence_tier,
                                 "source_artifact_id": str(de_tbl["artifact_id"]),
@@ -1775,8 +1838,9 @@ def build_session_report(
         session_id=session_id,
         evidence_tier=best_tier,
     )
-    if family_holds:
-        unmet_gates.append(INVALID_FAMILY)
+    for failure in family_holds:
+        if failure["hold"] not in unmet_gates:
+            unmet_gates.append(failure["hold"])
     de_tables = [t for t in tables if t.get("de_family_verified")]
     no_estimates = bool(de_tables) and all(
         (t.get("estimate_census") or {}).get("estimated") == 0 for t in de_tables
@@ -1794,7 +1858,10 @@ def build_session_report(
         unmet_gates=unmet_gates,
         design_details=design_details,
     )
-    if family_holds and not key_findings:
+    if key_findings and key_findings[0].get("estimate_census"):
+        note = _de_family_note(key_findings[0]["estimate_census"])
+        executive_summary["lead"] = f"{note} {executive_summary['lead']}"
+    if INVALID_FAMILY in unmet_gates and not key_findings:
         executive_summary["lead"] = "DE results withheld because family verification failed."
         executive_summary["seal_summary"] = None
         executive_summary["scope_note"] = INVALID_FAMILY
@@ -2085,7 +2152,7 @@ def build_plotly_spec_for_artifact(
 ) -> dict[str, Any]:
     """Build or load a validated interactive Plotly JSON spec + sidecar table for an artifact."""
     resolved, expected_sha = ops.resolve_artifact(artifact_id, session_id=session_id)
-    ops.verify_display_families(session_id, artifact_id)
+    census = ops.verify_display_families(session_id, artifact_id)
     with ledger.transaction() as conn:
         arow = conn.execute(
             "SELECT artifact_id, relative_path, format, measurement_class, metadata_json "
@@ -2133,7 +2200,7 @@ def build_plotly_spec_for_artifact(
 
     if src_path is None and src_aid is not None:
         src_path, _ = ops.resolve_artifact(src_aid, session_id=session_id)
-        ops.verify_display_families(session_id, src_aid)
+        census = ops.verify_display_families(session_id, src_aid)
 
     require_current(sidecar, meta, plotly_doc)
     hdr = sidecar.get("epistemic_header")
@@ -2153,6 +2220,24 @@ def build_plotly_spec_for_artifact(
         plot_id=str(sidecar.get("plot_id") or artifact_id),
     )
     caption = str(sidecar.get("caption") or meta.get("caption") or "").strip() or None
+
+    verified_header = None
+    if census is not None:
+        if src_aid != artifact_id:
+            _require_de_header(sidecar, census)
+        verified_header = EpistemicPlotHeader.model_validate(
+            {
+                **hdr_obj,
+                "evidence_level": ev_level,
+                "epistemic_status": ep_status,
+                "biological_unit_count": hdr_obj.get("biological_unit_count", 0),
+                "observation_count": census["rows"],
+                "tested_universe_size": census["estimated"] + census["failed"],
+                "n_failed": census["failed"],
+            }
+        )
+        hdr_obj = verified_header.model_dump(mode="json")
+        caption = f"{caption or ''} {_de_family_note(census)}".strip()
 
     sidecar_table: dict[str, Any] | None = None
     df_src: pd.DataFrame | None = None
@@ -2184,7 +2269,8 @@ def build_plotly_spec_for_artifact(
             title=title,
             caption=caption or "",
             chart_hint=chart_hint,
-            epistemic_subtitle=ep_subtitle,
+            epistemic_header=verified_header,
+            epistemic_subtitle="" if verified_header else ep_subtitle,
             theme=theme,
         )
         chart_type = (
@@ -2211,6 +2297,7 @@ def build_plotly_spec_for_artifact(
         "chart_type": chart_type,
         "source_artifact_id": src_aid,
         "source_table_name": src_name,
+        "estimate_census": census,
         "epistemic_header": hdr_obj
         or {
             "evidence_level": ev_level,
@@ -2653,6 +2740,7 @@ def build_session_package_zip(
                 continue
             path, expected_sha = ops.resolve_artifact(aid, session_id=session_id)
             require_current(read_provenance_sidecar(path))
+            verify_saved_figure(ops, session_id, aid, path)
             file_size = int(path.stat().st_size)
             source_lane = str(item.get("source_lane") or "")
             meas_class = str(item.get("measurement_class") or "")

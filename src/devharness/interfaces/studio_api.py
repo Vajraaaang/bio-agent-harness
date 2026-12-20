@@ -77,6 +77,7 @@ from devharness.interfaces.studio_report import (
     render_plotly_iframe_html,
     sort_dataframe_naturally,
     verified_studio_rows,
+    verify_saved_figure,
 )
 from devharness.interfaces.workspace_ops import (
     SENSITIVE_PII_KEYS,
@@ -1122,6 +1123,7 @@ class _StudioHandlers:
         try:
             result = self.rt.ops.resolve_artifact(aid, session_id=sid)
             self.rt.ops.verify_display_families(sid, aid)
+            verify_saved_figure(self.rt.ops, sid, aid, result[0])
             return result
         except KeyError as exc:
             return self._err(404, "NOT_FOUND", str(exc))

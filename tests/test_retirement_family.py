@@ -42,7 +42,7 @@ def _produce(
         matrix = pd.read_csv(path)
         # A zero row is in the census but outside the family. 1,000 eligible rows follow.
         matrix = pd.concat([matrix.iloc[:1], *([matrix.iloc[1:]] * 13)], ignore_index=True)
-        matrix = matrix.iloc[:1001].copy()
+        matrix = matrix.iloc[: 16 if mutation == "three" else 1001].copy()
         matrix["gene_id"] = [f"{aim}{i:04d}" for i in range(len(matrix))]
         matrix.to_csv(path, index=False)
 
@@ -54,13 +54,19 @@ def _produce(
                 return super().save_result_table(prefix, rows, **kwargs)
             eligible = [r for r in rows if r["status"] != "filtered"]
             n = 1 if donors else 50
-            if not donors:
-                assert len(rows) == 1001 and len(eligible) == 1000
-            # Tied p-values have BH minimum at rank n. The failed tail contributes p=1.
-            q = 0.001 * (len(eligible) / n)
+            if mutation == "three":
+                assert len(rows) == 16 and len(eligible) == 15
+                # The three BH rank products increase strictly. All 12 failures contribute p=1.
+                pairs = [(0.0004, 0.006), (0.002, 0.015), (0.006, 0.03)]
+            else:
+                if not donors:
+                    assert len(rows) == 1001 and len(eligible) == 1000
+                # Tied p-values have BH minimum at rank n. The failed tail contributes p=1.
+                pairs = [(0.001, 0.001 * (len(eligible) / n))] * n
             for i, row in enumerate(eligible):
-                if i < n:
-                    row.update(status="estimated", p_value=0.001, q_value=q, effect=1.0)
+                if i < len(pairs):
+                    p, q = pairs[i]
+                    row.update(status="estimated", p_value=p, q_value=q, effect=1.0)
                 else:
                     row.update(
                         status="failed",
@@ -296,3 +302,89 @@ def test_family_integrity_also_precedes_l1_review(
     else:
         assert report["verdict"] == "VETO" and HOLD in report["holds"]
         assert report["claim_tier"] == "none"
+
+
+def test_partial_family_denominator_and_human_disclosures_before_review(
+    ctrl: DevHarnessMcpController,
+) -> None:
+    run = _produce(ctrl, "a", "three")
+    tid = run.payload["table_id"]
+    expected = dict(rows=16, estimated=3, failed=12, filtered=1)
+    plot = ports._call(
+        ctrl,
+        "plot_render",
+        table_id=tid,
+        run_id=run.run_id,
+        title="Partial family",
+        chart_type="volcano",
+    )
+    assert plot["ok"], plot
+    header = plot["epistemic_header"]
+    assert (header["observation_count"], header["tested_universe_size"], header["n_failed"]) == (
+        16,
+        15,
+        12,
+    )
+    for aid in (tid, plot["plot_id"]):
+        spec = build_plotly_spec_for_artifact(
+            ops=ctrl.ops, ledger=ctrl.ledger, session_id="s", artifact_id=aid
+        )
+        assert spec["estimate_census"] == expected
+        assert spec["sidecar_table"]["total_rows"] == 16
+        for key in ("observation_count", "tested_universe_size", "n_failed"):
+            assert spec["epistemic_header"][key] == header[key]
+        subtitle = json.dumps(spec["figure"]["layout"]["annotations"])
+        assert "n=16" in subtitle and "universe=15" in subtitle and "failed=12" in subtitle
+        assert "1 prefiltered" in spec["caption"]
+    report = ports._report(ctrl)
+    assert report["conclusions_and_uncertainty"]["reviews"] == []
+    (figure,) = report["findings_and_figures"]["figures"]
+    assert figure["universe"] == 15 and figure["estimate_census"] == expected
+    assert [f["headline_value"] for f in report["key_findings"]] == [
+        "effect +1.00 (q=0.006)",
+        "effect +1.00 (q=0.015)",
+        "effect +1.00 (q=0.03)",
+    ]
+    texts = [report["executive_summary"]["lead"], figure["caption"]]
+    for finding in report["key_findings"]:
+        assert finding["estimate_census"] == expected
+        texts.append(finding["detail"])
+    package, _ = build_session_package_zip(
+        report=report, ops=ctrl.ops, ledger=ctrl.ledger, session_id="s"
+    )
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        texts.extend(archive.read(name).decode() for name in ("summary.md", "report.html"))
+        (table_name,) = [name for name in archive.namelist() if name.endswith(".parquet")]
+        table = pd.read_parquet(io.BytesIO(archive.read(table_name)))
+        assert len(table) == 16 and table.q_value.dropna().tolist() == [0.006, 0.015, 0.03]
+    for text in texts:
+        assert "16 rows" in text and "1 prefiltered" in text and "15 eligible" in text
+        assert "3 estimated" in text and "12 failed" in text
+
+
+def test_old_plot_denominator_is_not_reissued(ctrl: DevHarnessMcpController) -> None:
+    run = _produce(ctrl, "a", "three")
+    tid = run.payload["table_id"]
+    plot = ports._call(ctrl, "plot_render", table_id=tid, title="Old plot", chart_type="volcano")
+    aid = plot["plot_id"]
+    original = ports._report(ctrl)
+    path, _ = ctrl.ops.resolve_artifact(aid, session_id="s")
+    sidecar = Path(f"{path}.provenance.json")
+    old = json.loads(sidecar.read_bytes())
+    old["epistemic_header"]["tested_universe_size"] = 16
+    sidecar.write_text(json.dumps(old))
+    current = ports._report(ctrl)
+    assert "de_figure_census_mismatch" in current["conclusions_and_uncertainty"]["unmet_gates"]
+    assert not current["findings_and_figures"]["figures"]
+    assert {f["source_artifact_id"] for f in current["key_findings"]} == {tid}
+    with pytest.raises(PermissionError, match="de_figure_census_mismatch"):
+        build_plotly_spec_for_artifact(
+            ops=ctrl.ops, ledger=ctrl.ledger, session_id="s", artifact_id=aid
+        )
+    with pytest.raises(PermissionError, match="Stale"):
+        build_session_package_zip(report=original, ops=ctrl.ops, session_id="s")
+    package, _ = build_session_package_zip(report=current, ops=ctrl.ops, session_id="s")
+    with zipfile.ZipFile(io.BytesIO(package)) as archive:
+        assert all(aid not in name for name in archive.namelist())
+        assert any(tid in name for name in archive.namelist())
+    assert path.is_file() and json.loads(sidecar.read_bytes()) == old

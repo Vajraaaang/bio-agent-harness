@@ -1966,8 +1966,11 @@ class WorkspaceKernelService:
     ) -> EpistemicPlotHeader:
         """Derive a plot epistemic header strictly from custody DB + result table."""
         require_current(artifact_metadata)
-        if artifact_id:
+        census = (
             self.verify_display_families(session_id, artifact_id, plotted=df)
+            if artifact_id
+            else None
+        )
         if is_de_result_columns(df.columns) and not estimate_mask(df).any():
             raise PermissionError(NO_ESTIMATE)
         ep_status: Literal["exploratory", "confirmatory", "descriptive"] = "exploratory"
@@ -2021,13 +2024,18 @@ class WorkspaceKernelService:
                 if arow is None:
                     raise PermissionError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
                 require_current(dict(arow))
-        n_failed = int(df["status"].eq("failed").sum()) if "status" in df.columns else 0
+        if census is not None:
+            n_failed = census["failed"]
+            universe = census["estimated"] + n_failed
+        else:
+            n_failed = int(df["status"].eq("failed").sum()) if "status" in df.columns else 0
+            universe = len(df)
         return EpistemicPlotHeader(
             evidence_level="L1",
             epistemic_status=ep_status,
             biological_unit_count=max(0, bio_units),
             observation_count=int(len(df)),
-            tested_universe_size=int(len(df)),
+            tested_universe_size=universe,
             n_failed=n_failed,
         )
 
