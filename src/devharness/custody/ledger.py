@@ -3031,6 +3031,29 @@ class CustodyLedger:
             return {up_to_run_id}
         return {rid for rid in visible if (s := eff_seq.get(rid)) is not None and s <= up_seq}
 
+    @staticmethod
+    def _current_producers(conn: sqlite3.Connection, session_id: str, producers: list[str]) -> bool:
+        """A branch checkpoint cannot confer current authority on an old output."""
+        for rid in producers:
+            row = conn.execute(
+                "SELECT r.receipt_json,p.plan_json,r.evidence_tier,p.calibration_status "
+                "FROM runs r JOIN plans p ON p.plan_id=r.plan_id AND p.session_id=r.session_id "
+                "WHERE r.session_id=? AND r.run_id=?",
+                (session_id, rid),
+            ).fetchone()
+            if row is None or row["receipt_json"] is None:
+                return False
+            receipt = parse_strict_json(row["receipt_json"])
+            body = parse_strict_json(row["plan_json"])
+            if (
+                receipt.get("retirement_policy") != RETIREMENT_POLICY
+                or body.get("retirement_policy") != RETIREMENT_POLICY
+                or row["evidence_tier"] not in ("none", "L1")
+                or row["calibration_status"] != _current_status(body)
+            ):
+                return False
+        return True
+
     def is_artifact_visible_on_branch(
         self,
         session_id: str,
@@ -3096,7 +3119,9 @@ class CustodyLedger:
                     runs_ok = all(r in visible_runs for r in bound_runs) and (
                         meta_branch_id is None or meta_branch_id in anc_ids
                     )
-                    node_ok = runs_ok or (has_explicit_cp and up_to_run_id is None)
+                    node_ok = (runs_ok or (has_explicit_cp and up_to_run_id is None)) and (
+                        self._current_producers(tx_conn, session_id, bound_runs)
+                    )
                 else:
                     node_ok = has_explicit_cp or (
                         str(arow["source_lane"]) == "intake"

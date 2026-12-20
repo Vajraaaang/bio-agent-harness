@@ -406,6 +406,26 @@ def test_old_receipt_can_be_read_but_never_reused(trial: Trial, historical_statu
     with pytest.raises(PermissionError, match="historical parent"):
         t.exe.execute_tier1(req.model_copy(update={"plan_id": None, "parent_run_id": "prior"}))
     assert t.calls == 0 and ledger.verify_chain() == before
+    artifact = b"id,metric\na,1\n"
+    (t.d.workspace / "old.csv").write_bytes(artifact)
+    ledger.register_artifact(
+        artifact_id="historical",
+        session_id="s",
+        relative_path="old.csv",
+        sha256=sha256(artifact).hexdigest(),
+        fmt="csv",
+        measurement_class="derived_result",
+        count_1_verified=False,
+        tainted_noncount=True,
+        privacy_class="public",
+        source_lane="tier1_curated",
+        metadata={"run_id": "prior", "branch_id": "s:main"},
+    )
+    with pytest.raises(PermissionError, match="not visible"):
+        t.exe.execute_tier1(
+            req.model_copy(update={"plan_id": None, "input_artifact_ids": ("historical",)})
+        )
+    assert t.calls == 0
     assert t.exe.execute_tier1(req.model_copy(update={"plan_id": None})).status == "completed"
     assert ledger.verify_chain()[0] and t.calls == 1
 
