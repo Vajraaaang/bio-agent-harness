@@ -276,6 +276,21 @@ def test_benchmark_requires_bound_pre_access_protocol() -> None:
         assert _held(_prior(data, **change)) == ("a",)
     assert not _held(_prior(data, status="cancelled", first_access_seq=4))
     first, benchmark_branch = data.branches
+    # A separate benchmark on another branch has its own creation boundary.
+    child_plan = benchmark.model_copy(
+        update={"plan_id": "q", "branch_id": "c", "frozen_event_seq": 5}
+    )
+    prior_child = prior.model_copy(update={"plan_id": "q", "branch_id": "c"})
+    child = benchmark_branch.model_copy(update={"branch_id": "c", "parent_branch_id": "b"})
+    for seq in (4, 5, 6, 9):
+        child_history = data.model_copy(
+            update={
+                "plans": (benchmark, child_plan),
+                "runs": (prior_child, data.runs[1]),
+                "branches": (*data.branches, child.model_copy(update={"created_seq": seq})),
+            }
+        )
+        assert _held(child_history) == (() if seq == 4 else ("a",))
     for seq in (1, 2, 6):
         branch = benchmark_branch.model_copy(update={"created_seq": seq})
         decision = _held(data.model_copy(update={"branches": (first, branch)}))

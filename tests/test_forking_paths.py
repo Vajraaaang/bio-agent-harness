@@ -576,7 +576,13 @@ def test_countsplit_disjoint_fold_proof_and_attacks() -> None:
 def test_prefrozen_e4_protocol_and_attacks() -> None:
     branches = (
         BranchSummary(branch_id="b_main", status="active"),
-        BranchSummary(branch_id="b_lose", parent_branch_id="b_main", status="retired"),
+        BranchSummary(
+            branch_id="b_lose",
+            parent_branch_id="b_main",
+            status="retired",
+            created_seq=2,
+            retired_seq=14,
+        ),
     )
     art = (_art("raw", "sha_raw", unit_hashes=("u1", "u2")),)
     p_b1 = PlanSummary(

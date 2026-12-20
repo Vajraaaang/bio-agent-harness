@@ -1036,6 +1036,23 @@ def _evaluate_e4_protocol(
             reasons.append("post_e4_invalid_plan_metadata")
         elif plan.frozen_event_seq is None or plan.frozen_event_seq <= 0:
             reasons.append("post_e4_unfrozen_benchmark_plan")
+        elif (
+            (branch := index.branches_by_id.get(plan.branch_id)) is None
+            or (branch.status == "active" and branch.retired_seq is not None)
+            or (
+                branch.status == "retired"
+                and (
+                    branch.retired_seq is None
+                    or cand.event_seq is None
+                    or branch.retired_seq <= cand.event_seq
+                )
+            )
+            or (
+                branch.created_seq is not None
+                and not 0 <= branch.created_seq < plan.frozen_event_seq
+            )
+        ):
+            reasons.append("post_e4_invalid_benchmark_branch")
         elif plan.frozen_event_seq >= first_view:
             reasons.append("post_e4_adaptive_plan_frozen_after_outcome_revelation")
         else:
