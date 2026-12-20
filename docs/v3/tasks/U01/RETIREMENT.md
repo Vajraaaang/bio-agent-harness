@@ -278,3 +278,17 @@ Local JUnit SHA-256
 `a55a55ba2dd0055029e417f5008e3b62b6b5e8b3dffa1e5028f793abcba24b0d`.
 This is targeted engineering evidence. Composed checks and independent
 review are still required.
+
+### Repeated formula terms · review controls at 77eba6b
+
+The independent reviewer found that repeating a term with different
+coding or a different treatment reference could silently select the
+first occurrence. Freeze both orders of numeric and string arms, bare
+versus categorical coding, opposed references and an absent reference.
+Exercise the same conflict after star expansion and in a repeated
+nuisance interaction. Require refusal in both audit and fit. Keep genuine
+repeats, including equivalent quote/space syntax and expanded supported
+nuisance interactions, identical in consumed digest and fitted results
+to a single declaration. For eight donors with four per arm, rates 10
+then 20 and a constant 20 control, require ±1 log2 as determined by the
+single unambiguous reference at tolerance 1e−10. Synthetic checks only.

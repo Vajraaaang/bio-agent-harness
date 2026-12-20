@@ -713,3 +713,73 @@ def test_gaussian_unrepresentable_bounds() -> None:
     assert all(failed[k] is None for k in ("effect", "se", "lower", "upper", "p_value", "q_value"))
     assert fitted["status"] == "estimated"
     assert fitted["effect"] / 1e308 == pytest.approx(-0.5, abs=1e-10)
+
+
+@pytest.mark.parametrize("numeric", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("audit", [False, True])
+def test_conflicting_repeated_terms(numeric: bool, reverse: bool, audit: bool) -> None:
+    counts, meta = _arm_matrix()
+    if not numeric:
+        meta["arm"] = list("aaaabbbb")
+    meta["x"] = [0, 0, 1, 1] * 2
+    meta["z"] = [0, 1, 0, 1] * 2
+    lo, hi = ("0", "1") if numeric else ("a", "b")
+    first = f'C(arm, Treatment(reference="{lo}"))'
+    last = f'C(arm, Treatment(reference="{hi}"))'
+    for left, right in [
+        ("arm", last),
+        (first, last),
+        ("C(arm)", 'C(arm, Treatment(reference="missing"))'),
+        ("arm", "C(arm)"),
+        ("arm + x", "C(x)*z"),
+        ("arm + x*C(z)", 'x:C(z, Treatment(reference="1"))'),
+    ]:
+        formula = f"~ {right} + {left}" if reverse else f"~ {left} + {right}"
+        with pytest.raises(ValueError, match="conflicting_formula_coding"):
+            if audit:
+                check_answerability(meta, formula=formula, target_column="arm", bulk_fit=True)
+            else:
+                run_bulk_de(
+                    counts,
+                    ["g", "ctrl"],
+                    meta,
+                    formula=formula,
+                    target_term="arm",
+                    control_genes=["ctrl"],
+                )
+
+
+@pytest.mark.parametrize("numeric", [False, True])
+def test_genuine_repeated_terms(numeric: bool) -> None:
+    _, meta = _arm_matrix()
+    if not numeric:
+        meta["arm"] = list("aaaabbbb")
+    meta["x"] = [0, 0, 1, 1] * 2
+    meta["z"] = [0, 1, 0, 1] * 2
+    counts = np.array([[10] * 4 + [20] * 4, [20] * 8])
+    hi = "1" if numeric else "b"
+    for arm, alternate, expected in [
+        ("arm", "arm", 1),
+        (f'C(arm, Treatment(reference="{hi}"))', f"C( arm,Treatment(reference = '{hi}'))", -1),
+    ]:
+        original = f"~ {arm} + x*C(z)"
+        repeated = f"{original} + {alternate} + x + C(z) + x:C(z)"
+        single = check_answerability(meta, formula=original, target_column="arm", bulk_fit=True)
+        duplicate = check_answerability(meta, formula=repeated, target_column="arm", bulk_fit=True)
+        assert single["answerable"] and duplicate["answerable"]
+        assert single["bulk_design_sha256"] == duplicate["bulk_design_sha256"]
+        results = [
+            run_bulk_de(
+                counts,
+                ["g", "ctrl"],
+                meta,
+                formula=formula,
+                target_term="arm",
+                control_genes=["ctrl"],
+                audited_design_sha256=single["bulk_design_sha256"],
+            )["rows"]
+            for formula in (original, repeated)
+        ]
+        assert results[0] == results[1]
+        assert results[0][0]["effect"] == pytest.approx(expected, abs=1e-10)
