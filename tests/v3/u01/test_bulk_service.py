@@ -1,5 +1,7 @@
 """Synthetic legacy bulk controls through the workspace service."""
 
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -12,18 +14,89 @@ from devharness.bio.design import build_design_matrix
 from devharness.bio.kernels import bulk_de, nb_irls
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.ledger import CustodyLedger
+from devharness.custody.policy import init_workspace_policy, load_workspace_policy
 from devharness.interfaces import workspace_ops
 from devharness.interfaces.workspace_ops import WorkspaceKernelService
+from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor
 
 
 @pytest.fixture
 def service(tmp_path: Path) -> WorkspaceKernelService:
-    return WorkspaceKernelService(
+    return make_service(tmp_path)
+
+
+def make_service(tmp_path: Path) -> WorkspaceKernelService:
+    init_workspace_policy(tmp_path, "public_only")
+    ops = WorkspaceKernelService(
         workspace=tmp_path,
         ledger=CustodyLedger(tmp_path / "db.sqlite3", workspace_mode="public_only"),
         dag=ExecutionDAG(tmp_path / "dag"),
         outputs_dir=tmp_path / "outputs",
     )
+
+    ops.ledger.create_session(session_id="bulk", title="Synthetic", workspace_mode="public_only")
+    return ops
+
+
+def run_bulk_fixture(
+    service: WorkspaceKernelService, *, publish: bool, **parameters: Any
+) -> dict[str, Any]:
+    """Select the boundary under test explicitly, before the handler runs."""
+    if not publish:
+        # Direct handler tests check exception types or fitting details only.
+        # Verify the local bytes as test data without resolving them as current.
+        result = service.handle_bulk_de(**parameters)
+        path = service.outputs_dir / f"{result['table_id']}.parquet"
+        assert path.relative_to(service.workspace).as_posix() == result["table_path"]
+        assert hashlib.sha256(path.read_bytes()).hexdigest() == result["table_sha256"]
+        frame = pd.read_parquet(path)
+        assert len(frame) == result["n_rows"] == frame["feature_id"].nunique()
+        assert set(frame["status"]) <= {"estimated", "failed", "filtered"}
+        unavailable = frame["status"] != "estimated"
+        assert frame.loc[unavailable, ["effect", "p_value", "q_value"]].isna().all().all()
+        return result
+
+    # Every table consumed through the service requires a committed L1 producer.
+    executor = RuntimeExecutor(
+        workspace=service.workspace,
+        ledger=service.ledger,
+        dag=service.dag,
+        policy=load_workspace_policy(service.workspace),
+        tier1_handlers={"bulk_de": service.handle_bulk_de},
+    )
+    run = executor.execute_tier1(
+        ExecutionRequest(
+            session_id="bulk",
+            branch_id="bulk:main",
+            execution_lane="tier1_curated",
+            purpose="exploratory",
+            kernel_id="bulk_de",
+            parameters=parameters,
+        )
+    )
+    assert run.status == "completed", run.error
+    assert run.evidence_tier == "L1" and run.clinical_release_allowed is False
+    result = run.payload
+    table = result["table_id"]
+    with service.ledger.transaction() as conn:
+        (producer,) = conn.execute(
+            "SELECT r.run_id, r.receipt_json FROM dependency_edges e JOIN runs r "
+            "ON r.session_id=e.session_id AND r.run_id=e.source_id "
+            "WHERE e.session_id='bulk' AND e.source_kind='run' AND e.target_kind='artifact' "
+            "AND e.target_id=? AND e.edge_use='compute' AND r.status='completed'",
+            (table,),
+        ).fetchall()
+    assert producer["run_id"] == run.run_id
+    receipt = json.loads(producer["receipt_json"])
+    assert receipt["table_id"] == table
+    path = service.resolve_table(table, session_id="bulk")
+    assert path == service.outputs_dir / f"{table}.parquet"
+    assert (
+        hashlib.sha256(path.read_bytes()).hexdigest()
+        == receipt["table_sha256"]
+        == result["table_sha256"]
+    )
+    return result
 
 
 def inputs(n: int = 8) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -47,6 +120,8 @@ def execute(
     y: pd.DataFrame,
     meta: pd.DataFrame,
     lengths: pd.DataFrame | None = None,
+    *,
+    publish: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
     y.to_csv(service.workspace / "y.csv", index_label="gene_id")
@@ -56,14 +131,13 @@ def execute(
         kwargs["effective_lengths"] = "lengths.csv"
     kwargs.setdefault("formula", "~ arm")
     kwargs.setdefault("unit_column", "mouse")
-    return service.handle_bulk_de(
-        expression="y.csv", metadata="meta.csv", target_term="arm", **kwargs
-    )
+    params = dict(expression="y.csv", metadata="meta.csv", target_term="arm", **kwargs)
+    return run_bulk_fixture(service, publish=publish, **params)
 
 
 def rows(service: WorkspaceKernelService, result: dict[str, Any]) -> pd.DataFrame:
     return (
-        pd.read_parquet(service.resolve_table(result["table_id"]))
+        pd.read_parquet(service.resolve_table(result["table_id"], session_id="bulk"))
         .set_index("feature_id")
         .sort_index()
     )
@@ -71,12 +145,13 @@ def rows(service: WorkspaceKernelService, result: dict[str, Any]) -> pd.DataFram
 
 def test_permutation(service: WorkspaceKernelService) -> None:
     y, meta, lengths = inputs(4)
-    control = execute(service, y, meta, lengths)
+    control = execute(service, y, meta, lengths, publish=True)
     result = execute(
         service,
         y.iloc[[2, 0, 1], [2, 0, 3, 1]],
         meta.iloc[[1, 3, 0, 2]],
         lengths.iloc[[1, 2, 0], [3, 2, 0, 1]],
+        publish=True,
     )
     pd.testing.assert_frame_equal(rows(service, control), rows(service, result), rtol=0, atol=1e-10)
     assert result["bulk_alignment"] == {
@@ -294,23 +369,24 @@ def test_embedded_bindings(service: WorkspaceKernelService) -> None:
     import anndata as ad
 
     y, meta, _ = inputs()
-    expected = execute(service, y, meta)
+    expected = execute(service, y, meta, publish=True)
     meta.iloc[::-1].to_csv(service.workspace / "meta.csv", index=False)
 
-    def run(obs: pd.DataFrame) -> dict[str, Any]:
+    def run(obs: pd.DataFrame, *, publish: bool = False) -> dict[str, Any]:
         ad.AnnData(X=y.to_numpy().T, obs=obs, var=pd.DataFrame(index=y.index)).write_h5ad(
             service.workspace / "matrix.h5ad"
         )
-        return service.handle_bulk_de(
+        params = dict(
             expression="matrix.h5ad",
             metadata="meta.csv",
             formula="~ arm",
             target_term="arm",
             unit_column="mouse",
         )
+        return run_bulk_fixture(service, publish=publish, **params)
 
     obs = meta.set_index("sample_id")
-    pd.testing.assert_frame_equal(rows(service, expected), rows(service, run(obs)))
+    pd.testing.assert_frame_equal(rows(service, expected), rows(service, run(obs, publish=True)))
     with pytest.raises(ValueError, match="KEY_MISMATCH"):
         run(obs.assign(arm=obs.arm.tolist()[::-1]))
     with pytest.raises(ValueError, match="DESIGN_MISMATCH"):
@@ -321,9 +397,9 @@ def test_embedded_bindings(service: WorkspaceKernelService) -> None:
 
 def test_continuous_and_transposed_lengths(service: WorkspaceKernelService) -> None:
     y, meta, lengths = inputs()
-    expected = execute(service, y, meta, lengths)
+    expected = execute(service, y, meta, lengths, publish=True)
     lengths.T.iloc[::-1, ::-1].to_csv(service.workspace / "lengths.csv", index_label="sample_id")
-    result = execute(service, y, meta.iloc[::-1], effective_lengths="lengths.csv")
+    result = execute(service, y, meta.iloc[::-1], effective_lengths="lengths.csv", publish=True)
     pd.testing.assert_frame_equal(rows(service, expected), rows(service, result))
     model = execute(service, y, meta, measurement_class="continuous_normalized")
     assert model["model"] == "gaussian_ols"
@@ -380,7 +456,9 @@ def test_parquet_projection(service: WorkspaceKernelService) -> None:
     path = service.workspace / "matrix.parquet"
 
     def run() -> dict[str, Any]:
-        return service.handle_bulk_de(
+        return run_bulk_fixture(
+            service,
+            publish=False,
             expression="matrix.parquet",
             metadata="meta.csv",
             formula="~ arm",
@@ -397,17 +475,18 @@ def test_parquet_projection(service: WorkspaceKernelService) -> None:
 
 def test_parquet_metadata_levels(service: WorkspaceKernelService) -> None:
     y, meta, _ = inputs()
-    reference = execute(service, y, meta)
+    reference = execute(service, y, meta, publish=True)
 
-    def run(frame: pd.DataFrame) -> dict[str, Any]:
+    def run(frame: pd.DataFrame, *, publish: bool = False) -> dict[str, Any]:
         frame.to_parquet(service.workspace / "design.parquet", index=True)
-        return service.handle_bulk_de(
+        params = dict(
             expression="y.csv",
             metadata="design.parquet",
             formula="~ arm",
             target_term="arm",
             unit_column="mouse",
         )
+        return run_bulk_fixture(service, publish=publish, **params)
 
     for col, labels, reason in (
         ("donor_id", ["d1", "d2", "d3", "d4"] * 2, "UNIT_UNVERIFIED"),
@@ -418,7 +497,7 @@ def test_parquet_metadata_levels(service: WorkspaceKernelService) -> None:
             with pytest.raises(ValueError, match=reason):
                 run(frame)
     for key in ("sample_id", "mouse", ["sample_id", "mouse"]):
-        valid = run(meta.iloc[::-1].set_index(key))
+        valid = run(meta.iloc[::-1].set_index(key), publish=True)
         pd.testing.assert_frame_equal(rows(service, reference), rows(service, valid))
     conflict = meta.copy()
     conflict.index = pd.Index(["m1", "m2"] * 4, name="mouse")
@@ -468,9 +547,9 @@ def test_interaction_is_not_main_target(service: WorkspaceKernelService) -> None
 def test_punctuation_in_main_level(service: WorkspaceKernelService) -> None:
     y, meta, _ = inputs()
     meta["arm"] = ["A"] * 4 + ["B"] * 4
-    expected = execute(service, y, meta)
+    expected = execute(service, y, meta, publish=True)
     meta["arm"] = ["A"] * 4 + ["B:20"] * 4
-    result = execute(service, y, meta)
+    result = execute(service, y, meta, publish=True)
     pd.testing.assert_frame_equal(rows(service, expected), rows(service, result))
     direct = bulk_de.run_bulk_de(
         y.to_numpy(),
@@ -520,7 +599,9 @@ def test_pseudobulk_keys_and_collisions(service: WorkspaceKernelService) -> None
         table.to_parquet(service.workspace / "sheet.parquet", index=False)
         return rows(
             service,
-            service.handle_bulk_de(
+            run_bulk_fixture(
+                service,
+                publish=True,
                 expression=result_path.name,
                 metadata="sheet.parquet",
                 formula="~ arm",

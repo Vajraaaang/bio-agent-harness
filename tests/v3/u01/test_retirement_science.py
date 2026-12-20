@@ -18,22 +18,12 @@ from devharness.bio.kernels.scrna_pseudobulk import (
     run_pseudobulk_aggregate,
     run_scrna_pseudobulk_dreamlet,
 )
-from devharness.custody.dag import ExecutionDAG
-from devharness.custody.ledger import CustodyLedger
-from devharness.interfaces.workspace_ops import WorkspaceKernelService
 
-
-def _service(path: Path) -> WorkspaceKernelService:
-    return WorkspaceKernelService(
-        workspace=path,
-        ledger=CustodyLedger(path / "db.sqlite3", workspace_mode="public_only"),
-        dag=ExecutionDAG(path / "dag"),
-        outputs_dir=path / "outputs",
-    )
+from .test_bulk_service import make_service, run_bulk_fixture
 
 
 def test_nominal_basis(tmp_path: Path) -> None:
-    service = _service(tmp_path)
+    service = make_service(tmp_path)
     arm = np.array([0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1])
     age = np.array([3, 1, 4, 2, 1, 4, 3, 5, 3, 4, 1, 2])
     keys = [f"s{i:02}" for i in range(12)]
@@ -43,11 +33,13 @@ def test_nominal_basis(tmp_path: Path) -> None:
         tmp_path / "y.csv", index_label="gene_id"
     )
 
-    def fit(labels: list[int], name: str, term: str) -> tuple[pd.DataFrame, dict[str, Any]]:
+    def fit(
+        labels: list[int], name: str, term: str, *, publish: bool = True
+    ) -> tuple[pd.DataFrame, dict[str, Any]]:
         meta = pd.DataFrame(dict(sample_id=keys, donor_id=keys, arm=arm, age=age))
         meta[name] = np.repeat(labels, 4)
         meta.iloc[::-1].to_csv(tmp_path / "meta.csv", index=False)
-        result = service.handle_bulk_de(
+        params = dict(
             expression="y.csv",
             metadata="meta.csv",
             target_term="arm",
@@ -55,7 +47,8 @@ def test_nominal_basis(tmp_path: Path) -> None:
             batch_columns=[name],
             measurement_class="continuous_normalized",
         )
-        return pd.read_parquet(service.resolve_table(result["table_id"])), result
+        result = run_bulk_fixture(service, publish=publish, **params)
+        return pd.read_parquet(service.resolve_table(result["table_id"], session_id="bulk")), result
 
     reference, _ = fit([0, 1, 2], "batch", "C(batch)")
     assert reference.iloc[0]["effect"] == pytest.approx(5.0, abs=1e-10)
@@ -74,12 +67,12 @@ def test_nominal_basis(tmp_path: Path) -> None:
     custom, _ = fit([0, 1, 2], "facility", "C(facility)")
     pd.testing.assert_frame_equal(custom, reference, atol=1e-10, rtol=0)
     with pytest.raises(ValueError, match="DESIGN_MISMATCH"):
-        fit([0, 1, 2], "facility", "facility")
+        fit([0, 1, 2], "facility", "facility", publish=False)
 
 
 @pytest.mark.parametrize("continuous", [True, False])
 def test_arm_scale(tmp_path: Path, continuous: bool) -> None:
-    service = _service(tmp_path)
+    service = make_service(tmp_path)
     keys = [f"s{i}" for i in range(8)]
     values = np.array([[9, 10, 10, 11, 19, 20, 20, 21], [10] * 8])
     meta = pd.DataFrame(dict(sample_id=keys, donor_id=keys, arm=[0] * 4 + [2] * 4))
@@ -89,8 +82,8 @@ def test_arm_scale(tmp_path: Path, continuous: bool) -> None:
     )
     scale = "continuous_normalized" if continuous else "raw_integer_counts"
 
-    def fit(formula: str) -> pd.Series:
-        result = service.handle_bulk_de(
+    def fit(formula: str, *, publish: bool = True) -> pd.Series:
+        params = dict(
             expression="y.csv",
             metadata="meta.csv",
             target_term="arm",
@@ -98,8 +91,9 @@ def test_arm_scale(tmp_path: Path, continuous: bool) -> None:
             measurement_class=scale,
             control_genes=["ctrl"],
         )
+        result = run_bulk_fixture(service, publish=publish, **params)
         return (
-            pd.read_parquet(service.resolve_table(result["table_id"]))
+            pd.read_parquet(service.resolve_table(result["table_id"], session_id="bulk"))
             .set_index("feature_id")
             .loc["g"]
         )
@@ -113,7 +107,7 @@ def test_arm_scale(tmp_path: Path, continuous: bool) -> None:
     assert pos.lower == pytest.approx(-neg.upper, abs=1e-10)
     assert pos.p_value == pytest.approx(neg.p_value, abs=1e-10)
     with pytest.raises(ValueError, match="unsupported_binary_target_scale"):
-        fit("~ arm")
+        fit("~ arm", publish=False)
     with pytest.raises(ValueError, match="unsupported_binary_target_scale"):
         run_bulk_de(values, ["g", "ctrl"], meta, formula="~ arm", target_term="arm")
 
@@ -262,7 +256,7 @@ def test_failure_census() -> None:
 
 
 def test_all_failed_service_table(tmp_path: Path) -> None:
-    service = _service(tmp_path)
+    service = make_service(tmp_path)
     keys = [f"s{i}" for i in range(8)]
     metadata = pd.DataFrame(
         {
@@ -280,13 +274,17 @@ def test_all_failed_service_table(tmp_path: Path) -> None:
         index=["ordinary", "separated"],
     )
     y.iloc[::-1, ::-1].to_csv(tmp_path / "y.csv", index_label="gene_id")
-    result = service.handle_bulk_de(
+    result = run_bulk_fixture(
+        service,
+        publish=True,
         expression="y.csv",
         metadata="meta.csv",
         target_term="arm",
         formula="~ arm + z",
     )
-    table = pd.read_parquet(service.resolve_table(result["table_id"])).set_index("feature_id")
+    table = pd.read_parquet(service.resolve_table(result["table_id"], session_id="bulk")).set_index(
+        "feature_id"
+    )
     assert table["status"].to_dict() == {"ordinary": "failed", "separated": "failed"}
     assert table[["effect", "se", "lower", "upper", "p_value", "q_value"]].isna().all().all()
     assert table["failure_reason"].to_dict() == {
