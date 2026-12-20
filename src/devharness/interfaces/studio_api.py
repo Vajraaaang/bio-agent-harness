@@ -59,7 +59,16 @@ from devharness.custody.handoff import HandoffCodes, loopback_origin
 from devharness.custody.ledger import CustodyLedger
 from devharness.custody.policy import WorkspacePolicy, load_workspace_policy
 from devharness.interfaces.mcp_diagnostics import TextScrubber, scrub_sensitive_text
+from devharness.interfaces.retirement import (
+    acknowledged,
+    display_record,
+    historical,
+    require_current,
+    retired_run,
+    retired_session,
+)
 from devharness.interfaces.studio_report import (
+    _read_provenance_sidecar,
     build_plotly_spec_for_artifact,
     build_session_package_zip,
     build_session_report,
@@ -1030,6 +1039,10 @@ def _extract_h5ad_embedding(
 _FORBIDDEN_EXPORT_HEADER_KEYS = frozenset(
     {
         "evidence_level",
+        "evidence_tier",
+        "claim_tier",
+        "calibration_status",
+        "epistemic_header",
         "epistemic_status",
         "biological_unit_count",
         "observation_count",
@@ -1348,6 +1361,7 @@ class _StudioHandlers:
                     (sid,),
                 ).fetchall()
             ]
+            archived = retired_session(conn, sid)
         stop = evaluate_stopping(self.rt.ledger, session_id=sid)
         priv = self.rt.ledger.list_private_identifiers()
         payload_out = self._scrub_value(
@@ -1368,7 +1382,7 @@ class _StudioHandlers:
         )
         if isinstance(payload_out, dict):
             payload_out["clinical_release_allowed"] = False
-        return JSONResponse(payload_out)
+        return JSONResponse(display_record(payload_out, archived=archived))
 
     async def session_report(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -1391,6 +1405,8 @@ class _StudioHandlers:
                     v, priv=priv, max_length=None, preserve_api_routes=True
                 ),
             )
+        except PermissionError as exc:
+            return self._err(409, "REPORT_DENIED", str(exc))
         except KeyError:
             return self._err(404, "NOT_FOUND", "Unknown session")
         return Response(_ordered_json_bytes(report), media_type="application/json")
@@ -1673,7 +1689,12 @@ class _StudioHandlers:
         )
         if isinstance(payload_out, dict):
             payload_out["clinical_release_allowed"] = False
-        return Response(canonical_json_bytes(payload_out), media_type="application/json")
+        with self.rt.ledger.transaction() as conn:
+            archived = retired_run(conn, sid, rid)
+        return Response(
+            canonical_json_bytes(display_record(payload_out, archived=archived)),
+            media_type="application/json",
+        )
 
     async def branches_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -1793,6 +1814,10 @@ class _StudioHandlers:
         }
         if ext not in media_map:
             return self._err(400, "UNSUPPORTED_FIGURE_FORMAT", f"Not a figure artifact: {ext!r}")
+        if historical(_read_provenance_sidecar(path)):
+            return self._err(
+                409, "HISTORICAL_ONLY", "Historical V2 figure has no current authority"
+            )
         disp = "attachment" if request.query_params.get("download") == "1" else "inline"
         safe_name = _sanitize_upload_filename(path.name)
         headers: dict[str, str] = {
@@ -1923,6 +1948,7 @@ class _StudioHandlers:
             return self._err(400, "INVALID_PARAMETERS", "parameters must be a JSON object")
         params = dict(raw_params)
         try:
+            require_current(data)
             self.rt._validate_session_upload_params(sid, params)
             req = ExecutionRequest(
                 session_id=sid,
@@ -1934,10 +1960,11 @@ class _StudioHandlers:
                 kernel_id=str(data["kernel_id"]),
                 purpose=purpose,
                 design_regime=str(data.get("design_regime", "two_arm_independent_counts")),
-                operator_acknowledged_l1=bool(data.get("operator_acknowledged_l1", False)),
+                operator_acknowledged_l1=acknowledged(data),
                 parameters=params,
             )
             frozen = self.rt.executor.freeze_plan(req)
+            require_current(frozen)
             with self.rt.ledger.transaction() as conn:
                 srow = conn.execute(
                     "SELECT revision FROM sessions WHERE session_id = ?", (sid,)
@@ -2033,6 +2060,7 @@ class _StudioHandlers:
         params = dict(raw_params)
         plan_id_val = str(data["plan_id"]) if data.get("plan_id") else None
         try:
+            require_current(data)
             self.rt._validate_session_upload_params(sid, params)
             if plan_id_val:
                 self.rt._validate_frozen_plan_upload_params(sid, plan_id_val)
@@ -2047,10 +2075,11 @@ class _StudioHandlers:
                 kernel_id=str(data["kernel_id"]),
                 purpose=purpose,
                 design_regime=str(data.get("design_regime", "two_arm_independent_counts")),
-                operator_acknowledged_l1=bool(data.get("operator_acknowledged_l1", False)),
+                operator_acknowledged_l1=acknowledged(data),
                 parameters=params,
             )
             job = self.rt.supervisor.submit(req, wait_sec=wait_sec)
+            require_current(job.result.model_dump(mode="json") if job.result else None)
         except PermissionError as exc:
             return self._err(403, "EXECUTION_DENIED", str(exc))
         except Exception as exc:
@@ -2171,7 +2200,12 @@ class _StudioHandlers:
             "tasks": self._scrub_value(tasks_list, priv=priv),
             "clinical_release_allowed": False,
         }
-        return Response(canonical_json_bytes(payload_out), media_type="application/json")
+        with self.rt.ledger.transaction() as conn:
+            archived = retired_run(conn, sid, rid)
+        return Response(
+            canonical_json_bytes(display_record(payload_out, archived=archived)),
+            media_type="application/json",
+        )
 
     async def reviews_endpoint(self, request: Request) -> Response:
         if (err := self._require_auth(request)) is not None:
@@ -2188,6 +2222,10 @@ class _StudioHandlers:
             return body_err
         if not isinstance(data, dict):
             return self._err(400, "INVALID_JSON", "Object payload expected")
+        if _FORBIDDEN_EXPORT_HEADER_KEYS.intersection(data):
+            return self._err(
+                400, "HEADER_OVERRIDE_FORBIDDEN", "Review authority is derived from custody"
+            )
         for req_k in ("aim_id", "run_id", "claim_type", "requested_tier"):
             if not data.get(req_k):
                 return self._err(400, "MISSING_FIELDS", f"{req_k} required")

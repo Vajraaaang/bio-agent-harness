@@ -17,6 +17,7 @@ from devharness.custody.canonical import (
     NonemptyText,
     check_finite_json_value,
 )
+from devharness.custody.v2_scope import RETIRED as RETIRED_AUTHORITY
 
 ChartType = Literal[
     "volcano",
@@ -64,6 +65,12 @@ class EpistemicPlotHeader(FrozenContract):
     subsampling_disclosure: str | None = None
     clipping_disclosure: str | None = None
     clinical_release_allowed: Literal[False] = False
+
+    @model_validator(mode="after")
+    def current_evidence(self) -> EpistemicPlotHeader:
+        if self.evidence_level != "L1" or self.epistemic_status == "confirmatory":
+            raise ValueError(RETIRED_AUTHORITY)
+        return self
 
 
 class KdeViolinProfile(FrozenContract):
@@ -144,6 +151,7 @@ class PlotSpecV2(FrozenContract):
 
     @model_validator(mode="after")
     def validate_contents(self) -> PlotSpecV2:
+        EpistemicPlotHeader.model_validate(self.epistemic_header.model_dump())
         if self.inline_rows:
             check_finite_json_value([dict(r) for r in self.inline_rows])
         if (

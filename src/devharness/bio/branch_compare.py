@@ -22,6 +22,7 @@ from devharness.custody.canonical import (
     NonemptyText,
     check_finite_json_value,
 )
+from devharness.custody.v2_scope import RETIRED as RETIRED_AUTHORITY
 
 COMPARABLE_KERNEL_IDS: frozenset[str] = frozenset(
     {
@@ -562,6 +563,14 @@ def select_comparable_branch_runs(
     """Deterministically select completed runs with output tables across branches or run IDs."""
     if (run_ids is None) == (compare_branch_ids is None):
         raise ValueError("Provide exactly one of run_ids or compare_branch_ids")
+    for candidate in candidates:
+        if (
+            candidate.run_id in (run_ids or ()) or candidate.branch_id in (compare_branch_ids or ())
+        ) and (
+            candidate.calibration_status == "calibrated_L2"
+            or candidate.evidence_tier not in ("none", "L1")
+        ):
+            raise ValueError(RETIRED_AUTHORITY)
     if run_ids is not None:
         return _select_by_run_ids(candidates, run_ids, kernel_id=kernel_id)
 
@@ -1445,6 +1454,8 @@ def compare_branches(
     pair_counts = Counter((inp.branch_id, inp.run_id) for inp in inputs)
     parsed: list[_ParsedBranch] = []
     for idx, inp in enumerate(inputs):
+        if inp.calibration_status == "calibrated_L2" or inp.evidence_tier not in ("none", "L1"):
+            raise ValueError(RETIRED_AUTHORITY)
         slot = f"b{idx + 1}"
         if branch_counts[inp.branch_id] == 1:
             label = inp.branch_id

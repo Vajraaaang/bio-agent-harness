@@ -230,6 +230,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         _print_json(
             {
                 "verified": True,
+                "historical_only": True,
+                "current_authority": False,
                 "calibrator_key_id": manifest.calibrator_key_id,
                 "entries": len(manifest.entries),
                 "clinical_release_allowed": False,

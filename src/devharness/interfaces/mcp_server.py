@@ -51,6 +51,13 @@ from devharness.interfaces.mcp_diagnostics import (
 )
 from devharness.interfaces.mcp_literature import search_public_literature
 from devharness.interfaces.mcp_query import query_result_table
+from devharness.interfaces.retirement import (
+    acknowledged,
+    display_record,
+    require_current,
+    retired_run,
+    retired_session,
+)
 from devharness.interfaces.workspace_ops import (
     SENSITIVE_PII_KEYS,
     WorkspaceKernelService,
@@ -661,6 +668,8 @@ class DevHarnessMcpController:
                     )
                 )
             jsonschema.validate(instance=arguments, schema=tool_spec.inputSchema)
+            if name in ("plan_freeze", "kernel_run", "plot_render", "exploratory_run"):
+                require_current(arguments)
             return handler(arguments)
         except jsonschema.ValidationError as exc:
             return list(
@@ -789,6 +798,7 @@ class DevHarnessMcpController:
                     (sid,),
                 ).fetchall()
             ]
+            archived = retired_session(conn, sid)
         branches = self.ledger.list_branches(sid)
         lineage = self.ledger.list_artifact_lineage(sid)
         edges = self.ledger.list_dependency_edges(sid)
@@ -799,20 +809,23 @@ class DevHarnessMcpController:
             self._ok(
                 sid,
                 "session_state",
-                {
-                    "session": dict(srow),
-                    "branches": branches,
-                    "artifacts": artifacts,
-                    "artifact_lineage": lineage,
-                    "dependency_edges": edges,
-                    "aims": aims,
-                    "plans": plans,
-                    "runs": runs,
-                    "reviews": reviews,
-                    "forking_paths_audit": fp_audit,
-                    "dead_ends": dead_ends,
-                    "stopping": stop,
-                },
+                display_record(
+                    {
+                        "session": dict(srow),
+                        "branches": branches,
+                        "artifacts": artifacts,
+                        "artifact_lineage": lineage,
+                        "dependency_edges": edges,
+                        "aims": aims,
+                        "plans": plans,
+                        "runs": runs,
+                        "reviews": reviews,
+                        "forking_paths_audit": fp_audit,
+                        "dead_ends": dead_ends,
+                        "stopping": stop,
+                    },
+                    archived=archived,
+                ),
             )
         )
 
@@ -950,24 +963,29 @@ class DevHarnessMcpController:
             raise ValueError("Corrupt stored run receipt JSON")
         if row["receipt_sha256"] and sha256_json(receipt_obj) != str(row["receipt_sha256"]):
             raise PermissionError("Stored run receipt SHA-256 verification failed")
+        with self.ledger.transaction() as conn:
+            archived = retired_run(conn, sid, run_id)
         tasks_obj = parse_strict_json(str(row["tasks_json"])) if row["tasks_json"] else []
         return list(
             self._ok(
                 sid,
                 "run_receipt",
-                {
-                    "run_id": str(row["run_id"]),
-                    "plan_id": str(row["plan_id"]),
-                    "plan_sha256": str(row["plan_sha256"]),
-                    "status": str(row["status"]),
-                    "backend": str(row["backend"]),
-                    "evidence_tier": str(row["evidence_tier"]),
-                    "tasks": tasks_obj,
-                    "receipt": receipt_obj,
-                    "receipt_sha256": str(row["receipt_sha256"] or ""),
-                    "created_at": str(row["created_at"]),
-                    "updated_at": str(row["updated_at"]),
-                },
+                display_record(
+                    {
+                        "run_id": str(row["run_id"]),
+                        "plan_id": str(row["plan_id"]),
+                        "plan_sha256": str(row["plan_sha256"]),
+                        "status": str(row["status"]),
+                        "backend": str(row["backend"]),
+                        "evidence_tier": str(row["evidence_tier"]),
+                        "tasks": tasks_obj,
+                        "receipt": receipt_obj,
+                        "receipt_sha256": str(row["receipt_sha256"] or ""),
+                        "created_at": str(row["created_at"]),
+                        "updated_at": str(row["updated_at"]),
+                    },
+                    archived=archived,
+                ),
             )
         )
 
@@ -1204,10 +1222,11 @@ class DevHarnessMcpController:
             kernel_id=str(args["kernel_id"]),
             purpose=purpose,
             design_regime=str(args.get("design_regime", "two_arm_independent_counts")),
-            operator_acknowledged_l1=bool(args.get("operator_acknowledged_l1", False)),
+            operator_acknowledged_l1=acknowledged(args),
             parameters=dict(args["parameters"]),
         )
         frozen = self.executor.freeze_plan(req)
+        require_current(frozen)
         with self.ledger.transaction() as conn:
             srow = conn.execute(
                 "SELECT revision FROM sessions WHERE session_id = ?", (sid,)
@@ -1239,13 +1258,15 @@ class DevHarnessMcpController:
             kernel_id=str(args["kernel_id"]),
             purpose=purpose,
             design_regime=str(args.get("design_regime", "two_arm_independent_counts")),
-            operator_acknowledged_l1=bool(args.get("operator_acknowledged_l1", False)),
+            operator_acknowledged_l1=acknowledged(args),
             parameters=dict(args["parameters"]),
             use_cache=use_cache,
             force_retry_reason=force_retry_reason,
         )
         job = self.supervisor.submit(req, wait_sec=wait_sec)
         res = job.result
+        if res is not None:
+            require_current(res.model_dump(mode="json"))
         receipt = (
             res.execution_receipt_sha256
             if res is not None
@@ -1304,6 +1325,8 @@ class DevHarnessMcpController:
         )
         job = self.supervisor.submit(req, wait_sec=float(args.get("wait_sec", 30.0)))
         res = job.result
+        if res is not None:
+            require_current(res.model_dump(mode="json"))
         receipt = (
             res.execution_receipt_sha256
             if res is not None
@@ -1327,6 +1350,8 @@ class DevHarnessMcpController:
     ) -> list[mcp_types.TextContent | mcp_types.ImageContent]:
         jid = str(args["job_id"])
         job = self.supervisor.cancel(jid) if args.get("cancel") else self.supervisor.status(jid)
+        if job.result:
+            require_current(job.result.model_dump(mode="json"))
         return list(
             self._ok(
                 job.session_id,
@@ -1545,6 +1570,7 @@ class DevHarnessMcpController:
             "chart_type": chart_type,
             "figure_sha256": exp["figure_sha256"],
             "figure_path": to_opaque_workspace_path(png_path, self.workspace),
+            "epistemic_header": header.model_dump(mode="json"),
             "plotly_path": plotly_rel,
             "plotly_sha256": exp.get("plotly_sha256"),
             "interactive_plotly": bool(plotly_rel),

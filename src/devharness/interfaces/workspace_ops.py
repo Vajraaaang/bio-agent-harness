@@ -107,7 +107,18 @@ from devharness.custody.trust import (
     verify_approval,
     verify_dual_approvals,
 )
+from devharness.custody.v2_scope import RETIRED as RETIRED_AUTHORITY
+from devharness.custody.v2_scope import RETIREMENT_POLICY as POLICY
 from devharness.interfaces.mcp_diagnostics import to_opaque_workspace_path
+from devharness.interfaces.retirement import (
+    DE_KERNELS,
+    NO_ESTIMATE,
+    de_census,
+    estimate_mask,
+    require_current,
+    require_current_artifact,
+    retired_run,
+)
 from devharness.runtime import current_execution_branch_id
 from devharness.runtime.executor import current_execution_session_id
 
@@ -545,6 +556,19 @@ def _dir_tree_sha256(directory: Path) -> str:
     return h.hexdigest()
 
 
+def _limit_audit(value: Any) -> None:
+    """Keep the selection diagnostic independent of current authority."""
+    if isinstance(value, dict):
+        if "max_supported_tier" in value:
+            value["selection_only_ceiling"] = value["max_supported_tier"]
+            value["max_supported_tier"] = "L1"
+        for child in value.values():
+            _limit_audit(child)
+    elif isinstance(value, list):
+        for child in value:
+            _limit_audit(child)
+
+
 class WorkspaceKernelService:
     """Verified artifact IO, Tier 1 kernel execution, approvals, and critic service."""
 
@@ -697,7 +721,14 @@ class WorkspaceKernelService:
         *,
         session_id: str | None = None,
     ) -> tuple[Path, str]:
-        """Resolve an artifact ID from the ledger and verify symlink/relative_to/SHA-256."""
+        """Resolve for current use only. Critic diagnostics can inspect prior bytes separately."""
+        result = self._verified_bytes(artifact_id, session_id=session_id)
+        with self.ledger.transaction() as conn:
+            require_current_artifact(conn, artifact_id)
+        return result
+
+    def _verified_bytes(self, artifact_id: str, *, session_id: str | None) -> tuple[Path, str]:
+        """Verify symlink/relative_to/SHA-256 without assigning an evidence tier."""
         self.validate_identifier(artifact_id, label="artifact_id")
         if session_id is not None:
             self.validate_identifier(session_id, label="session_id")
@@ -785,6 +816,8 @@ class WorkspaceKernelService:
                     (rel_str,),
                 ).fetchall()
             if arows:
+                for ar in arows:
+                    require_current_artifact(conn, str(ar["artifact_id"]))
                 if active_bid is not None and valid_sid and active_sid is not None:
                     for ar in arows:
                         cand_aid = str(ar["artifact_id"])
@@ -896,6 +929,7 @@ class WorkspaceKernelService:
         metadata: dict[str, Any],
     ) -> str:
         """Register a derived artifact or figure in the immutable ledger with lineage."""
+        require_current(metadata)
         digest = _dir_tree_sha256(path) if path.is_dir() else sha256_file(path)
         rel = to_opaque_workspace_path(path, self.workspace)
         clean_parents: list[tuple[str, str]] = []
@@ -941,6 +975,8 @@ class WorkspaceKernelService:
         pq.write_table(pa.Table.from_pandas(df), out_path)
         sid = session_id or current_execution_session_id()
         meta: dict[str, Any] = {"prefix": prefix, "n_rows": len(rows)}
+        if is_de_result_columns(df.columns):
+            meta["estimate_census"] = de_census(df)
         if extra_metadata:
             meta.update(extra_metadata)
         digest = self.register_derived_artifact(
@@ -1802,54 +1838,6 @@ class WorkspaceKernelService:
             "pseudobulk_aggregate": self.handle_pseudobulk_aggregate,
         }
 
-    def _resolve_reviewed_plot_tier(
-        self,
-        conn: Any,
-        *,
-        session_id: str,
-        aim_id: str,
-        run_id: str,
-        rrow: Any,
-        arow: Any,
-    ) -> Literal["L2", "L3"] | None:
-        if (
-            rrow is None
-            or arow is None
-            or str(rrow["status"]) != "completed"
-            or str(rrow["purpose"]) != "confirmatory"
-            or str(rrow["evidence_tier"]) not in ("L2", "L3")
-            or rrow["plan_aim_id"] is None
-            or str(rrow["plan_aim_id"]) != aim_id
-            or str(rrow["run_branch_status"]) != "active"
-            or str(arow["aim_branch_status"]) != "active"
-        ):
-            return None
-        if str(arow["epistemic_state"]) != "E6" or str(arow["disposition"]) != "sealed":
-            return None
-        aim_tier = str(arow["claim_tier"])
-        if aim_tier not in ("L2", "L3"):
-            return None
-        visible_runs = self.ledger.branch_visible_run_ids(
-            session_id, str(arow["aim_branch_id"]), conn=conn
-        )
-        if run_id not in visible_runs:
-            return None
-        rev_rows = conn.execute(
-            "SELECT claim_tier FROM critic_reviews "
-            "WHERE session_id = ? AND aim_id = ? AND run_id = ? "
-            "AND verdict = 'PASS' AND stale = 0",
-            (session_id, aim_id, run_id),
-        ).fetchall()
-        granted = [
-            str(rv["claim_tier"]) for rv in rev_rows if str(rv["claim_tier"]) in ("L2", "L3")
-        ]
-        if not granted:
-            return None
-        tier_rank = {"L2": 2, "L3": 3}
-        best_rev = max(granted, key=lambda t: tier_rank[t])
-        eff_tier = best_rev if tier_rank[best_rev] <= tier_rank[aim_tier] else aim_tier
-        return "L3" if eff_tier == "L3" else "L2"
-
     def derive_plot_epistemic_header(
         self,
         *,
@@ -1862,11 +1850,14 @@ class WorkspaceKernelService:
         artifact_sha256: str | None = None,
     ) -> EpistemicPlotHeader:
         """Derive a plot epistemic header strictly from custody DB + result table."""
-        ev_level: Literal["L1", "L2", "L3"] = "L1"
+        require_current(artifact_metadata)
+        if is_de_result_columns(df.columns) and not estimate_mask(df).any():
+            raise PermissionError(NO_ESTIMATE)
         ep_status: Literal["exploratory", "confirmatory", "descriptive"] = "exploratory"
         bio_units = int((artifact_metadata or {}).get("biological_unit_count") or 0)
         with self.ledger.transaction() as conn:
-            rrow: Any = None
+            if artifact_id:
+                require_current_artifact(conn, artifact_id)
             if run_id:
                 rrow = conn.execute(
                     "SELECT r.status, r.evidence_tier, r.receipt_json, r.receipt_sha256, "
@@ -1898,10 +1889,11 @@ class WorkspaceKernelService:
                 self._verify_plot_receipt_binding(
                     rec_obj, artifact_id=artifact_id, artifact_sha256=artifact_sha256
                 )
+                if retired_run(conn, session_id, run_id):
+                    raise PermissionError(RETIRED_AUTHORITY)
                 if str(rrow["purpose"]) == "benchmark":
                     ep_status = "descriptive"
-                if isinstance(rec_obj, dict) and rec_obj.get("biological_unit_count"):
-                    bio_units = max(bio_units, int(rec_obj["biological_unit_count"]))
+                bio_units = max(bio_units, int(rec_obj.get("biological_unit_count") or 0))
             if aim_id:
                 arow = conn.execute(
                     "SELECT a.epistemic_state, a.claim_tier, a.disposition, "
@@ -1913,23 +1905,10 @@ class WorkspaceKernelService:
                 ).fetchone()
                 if arow is None:
                     raise PermissionError(f"Unknown aim_id {aim_id!r} in session {session_id!r}")
-                if run_id:
-                    elevated = self._resolve_reviewed_plot_tier(
-                        conn,
-                        session_id=session_id,
-                        aim_id=aim_id,
-                        run_id=run_id,
-                        rrow=rrow,
-                        arow=arow,
-                    )
-                    if elevated is not None:
-                        ev_level = elevated
-                        ep_status = "confirmatory"
-        n_failed = 0
-        if "status" in df.columns:
-            n_failed = int((df["status"].astype(str) != "estimated").sum())
+                require_current(dict(arow))
+        n_failed = int(df["status"].eq("failed").sum()) if "status" in df.columns else 0
         return EpistemicPlotHeader(
-            evidence_level=ev_level,
+            evidence_level="L1",
             epistemic_status=ep_status,
             biological_unit_count=max(0, bio_units),
             observation_count=int(len(df)),
@@ -2155,6 +2134,8 @@ class WorkspaceKernelService:
         reason: str = "",
     ) -> dict[str, Any]:
         """Verify Ed25519 signed approvals against trust store and transition an aim atomically."""
+        if requested_tier not in ("none", "L1"):
+            raise ValueError(RETIRED_AUTHORITY)
         if target_state == "E5" and not plan_id:
             raise PermissionError("Transition to E5 requires a frozen plan_id")
         need_trust = bool(target_state == "E5" or (plan_id and (approvals or approval)))
@@ -2178,6 +2159,16 @@ class WorkspaceKernelService:
                 check_plan=bool(target_state == "E5" or approvals or approval),
             )
 
+            self._check_transition_evidence(
+                conn,
+                session_id,
+                aim_id,
+                plan_id,
+                run_id,
+                review_id,
+                need_trust=need_trust,
+                sealing=target_state == "E6",
+            )
             if plan_id and (approvals or approval):
                 assert trust_store is not None and plan_sha is not None
                 if approvals is not None:
@@ -2290,12 +2281,77 @@ class WorkspaceKernelService:
                 conn=conn,
             )
 
+    def _check_transition_evidence(
+        self,
+        conn: Any,
+        session_id: str,
+        aim_id: str,
+        plan_id: str | None,
+        run_id: str | None,
+        review_id: str | None,
+        *,
+        need_trust: bool,
+        sealing: bool,
+    ) -> None:
+        if plan_id and need_trust:
+            plan = self.ledger.require_current_plan(
+                conn, session_id=session_id, plan_id=plan_id, frozen=True
+            )
+            if plan["aim_id"] != aim_id:
+                raise PermissionError("Approval must bind the same aim")
+        if sealing and run_id:
+            self._require_bound_review(conn, session_id, aim_id, run_id, review_id, plan_id)
+
+    def _require_bound_review(
+        self,
+        conn: Any,
+        session_id: str,
+        aim_id: str,
+        run_id: str,
+        review_id: str | None,
+        plan_id: str | None,
+    ) -> None:
+        row = conn.execute(
+            "SELECT r.plan_id,r.plan_sha256,r.receipt_sha256,p.branch_id,p.kernel_id, "
+            "c.report_json,c.report_sha256 FROM runs r JOIN plans p ON p.plan_id=r.plan_id "
+            "AND p.session_id=r.session_id JOIN critic_reviews c ON c.run_id=r.run_id "
+            "AND c.session_id=r.session_id WHERE r.session_id=? AND r.run_id=? "
+            "AND c.aim_id=? AND c.review_id=? AND c.stale=0 AND c.verdict='PASS' "
+            "AND c.claim_tier='L1'",
+            (session_id, run_id, aim_id, review_id),
+        ).fetchone()
+        if not row:
+            raise ValueError("E6 requires a matching non-stale PASS critic review")
+        report = self._safe_dict_json(row["report_json"])
+        if (
+            sha256_json(report) != row["report_sha256"]
+            or report.get("retirement_policy") != POLICY
+            or report.get("session_id") != session_id
+            or report.get("aim_id") != aim_id
+            or report.get("run_id") != run_id
+            or report.get("review_id") != review_id
+            or report.get("branch_id") != row["branch_id"]
+            or report.get("requested_tier") != "L1"
+            or report.get("plan_sha256") != row["plan_sha256"]
+            or report.get("plan_id") != row["plan_id"]
+            or report.get("receipt_sha256") != row["receipt_sha256"]
+            or report.get("verdict") != "PASS"
+            or report.get("claim_tier") != "L1"
+            or report.get("holds") != []
+            or (plan_id and plan_id != row["plan_id"])
+        ):
+            raise ValueError("E6 requires the current bound L1 review")
+        if row["kernel_id"] in DE_KERNELS and not report.get("estimate_census", {}).get(
+            "estimated"
+        ):
+            raise ValueError(NO_ESTIMATE)
+
     @staticmethod
     def _effective_calibration_status(
         plan_cal: str,
         receipt: dict[str, Any],
     ) -> str:
-        """Return effective calibration status, never higher than plans.calibration_status."""
+        """Read the recorded status for historical diagnostics only."""
         rec_cal = receipt.get("calibration_status")
         if plan_cal != "calibrated_L2":
             return plan_cal
@@ -2433,18 +2489,30 @@ class WorkspaceKernelService:
         if eff_tid and not self.ledger.is_artifact_visible_on_branch(
             session_id, aim_branch_id, eff_tid
         ):
+            # The caller can see the run, but a historical producer cannot authorize
+            # a table read. Return only recorded scope so a stronger request still
+            # receives an explicit retirement veto, without reading the blocked data.
+            with self.ledger.transaction() as conn:
+                if retired_run(conn, session_id, run_id):
+                    return (
+                        str(row["calibration_status"]),
+                        str(row["purpose"]),
+                        None,
+                        None,
+                        aim_branch_id,
+                    )
             raise PermissionError(
                 f"Primary table {eff_tid!r} is not visible on aim branch {aim_branch_id!r}"
             )
-        prim_path = self.resolve_table(eff_tid, session_id=session_id) if eff_tid else None
+        # Diagnostics inspect the original table even for a retired claim. The review
+        # checks current applicability independently before any PASS can be written.
+        prim_path = self._verified_bytes(eff_tid, session_id=session_id)[0] if eff_tid else None
         if prim_path is not None and rec_sha and sha256_file(prim_path) != str(rec_sha):
             raise PermissionError("Table digest disagrees with run receipt table_sha256")
         prim_meta = self._load_artifact_metadata(session_id=session_id, artifact_id=eff_tid)
         plan_obj_raw = parse_strict_json(str(row["plan_json"])) if row["plan_json"] else {}
         plan_obj = plan_obj_raw if isinstance(plan_obj_raw, dict) else {}
         eff_cal = self._effective_calibration_status(str(row["calibration_status"]), receipt)
-        if str(row["purpose"]) == "confirmatory" and str(row["evidence_tier"]) not in ("L2", "L3"):
-            eff_cal = "uncalibrated_L1"
         if eff_cal == "calibrated_L2" and not self._is_bulk_de_calibrated_count_model(
             receipt, prim_meta, plan_obj
         ):
@@ -2829,13 +2897,17 @@ class WorkspaceKernelService:
         if str(er["purpose"]) != "confirmatory":
             return False, "L3_external_cohort_requires_confirmatory_run", None
         eff_cal = self._effective_calibration_status(str(er["calibration_status"]), rec)
-        if eff_cal != "calibrated_L2" or str(er["evidence_tier"]) not in ("L2", "L3"):
+        if eff_cal != "operator_acknowledged_L1" or str(er["evidence_tier"]) != "L1":
             return False, "L3_external_cohort_requires_calibrated_L2_run", None
         rec_tsha = rec.get("table_sha256")
         if not isinstance(rec_tsha, str) or not rec_tsha.strip():
             return False, "L3_external_cohort_missing_table_sha256", None
         eplan_raw = parse_strict_json(str(er["plan_json"])) if er["plan_json"] else {}
         eplan = eplan_raw if isinstance(eplan_raw, dict) else {}
+        if eplan.get("operator_acknowledged_l1") is not True or retired_run(
+            conn, str(eplan.get("session_id")), str(er["run_id"])
+        ):
+            return False, "L3_external_cohort_requires_calibrated_L2_run", None
         if not self._is_bulk_de_calibrated_count_model(rec, ext_meta, eplan):
             return False, "L3_external_cohort_requires_calibrated_count_model", None
         ext_plan_id = str(er["plan_id"])
@@ -2853,6 +2925,13 @@ class WorkspaceKernelService:
             "WHERE plan_id = ? AND plan_sha256 = ?",
             (ext_plan_id, ext_plan_sha),
         ).fetchall()
+        try:
+            current = self.ledger.require_current_run(
+                conn, session_id=str(eplan["session_id"]), run_id=str(er["run_id"])
+            )
+            self.ledger.require_current_approvals(conn, plan=current, run_id=str(er["run_id"]))
+        except (PermissionError, ValueError):
+            return False, "L3_external_cohort_requires_dual_approved_plan", None
         if not has_valid_dual_approval_pair(app_rows):
             return False, "L3_external_cohort_requires_dual_approved_plan", None
         ext_prov = self._extract_cohort_provenance(rec, ext_meta)
@@ -2874,7 +2953,7 @@ class WorkspaceKernelService:
         primary_table_id: str,
         external_table_id: str,
     ) -> tuple[bool, str | None, str | None, str | None]:
-        """Require independent confirmatory calibrated_L2 cohort provenance for L3."""
+        """Check independent, approved L1 inputs solely for an L3 diagnostic."""
         with self.ledger.transaction() as conn:
             ext_art = conn.execute(
                 "SELECT measurement_class, source_lane, metadata_json "
@@ -3056,6 +3135,46 @@ class WorkspaceKernelService:
             holds.append(f"L3_corroboration_failed:{corrob.get('reason', 'discordant')}")
         return corrob, external_fp_audit
 
+    def _require_review_authority(self, conn: Any, session_id: str, run_id: str) -> None:
+        plan = self.ledger.require_current_run(conn, session_id=session_id, run_id=run_id)
+        if plan["purpose"] == "confirmatory":
+            self.ledger.require_current_approvals(conn, plan=plan, run_id=run_id)
+
+    def _review_binding(
+        self,
+        session_id: str,
+        aim_id: str,
+        run_id: str,
+        eff_tid: str | None,
+        prim_path: Path | None,
+        holds: list[str],
+        requested_tier: str,
+    ) -> tuple[Any, dict[str, int]]:
+        binding, _ = self._fetch_active_run_and_aim_branch(
+            session_id=session_id, aim_id=aim_id, run_id=run_id
+        )
+        with self.ledger.transaction() as conn:
+            try:
+                self._require_review_authority(conn, session_id, run_id)
+                if retired_run(conn, session_id, run_id):
+                    holds.append(RETIRED_AUTHORITY)
+            except (ValueError, PermissionError):
+                if requested_tier == "L1":
+                    raise
+                holds.append(RETIRED_AUTHORITY)
+            if eff_tid:
+                try:
+                    require_current_artifact(conn, eff_tid)
+                except PermissionError:
+                    holds.append(RETIRED_AUTHORITY)
+        estimate_census: dict[str, int] = {}
+        if binding["kernel_id"] in DE_KERNELS:
+            if prim_path:
+                estimate_census = de_census(read_tabular_file(prim_path))
+            if not estimate_census.get("estimated"):
+                holds.append(NO_ESTIMATE)
+        return binding, estimate_census
+
     def run_critic_review(
         self,
         *,
@@ -3135,11 +3254,26 @@ class WorkspaceKernelService:
                 holds=holds,
             )
 
+        if corrob is not None:
+            corrob["diagnostic_only"] = True
+        binding, estimate_census = self._review_binding(
+            session_id, aim_id, run_id, eff_tid, prim_path, holds, requested_tier
+        )
         verdict = "VETO" if holds else "PASS"
         tier_granted = "none" if holds else requested_tier
         review_id = f"rev-{uuid.uuid4().hex[:14]}"
         report: dict[str, Any] = {
             "review_id": review_id,
+            "session_id": session_id,
+            "aim_id": aim_id,
+            "run_id": run_id,
+            "retirement_policy": POLICY,
+            "branch_id": binding["run_branch_id"],
+            "plan_id": binding["plan_id"],
+            "plan_sha256": sha256_json(self._safe_dict_json(binding["plan_json"])),
+            "receipt_sha256": binding["receipt_sha256"],
+            "estimate_census": estimate_census,
+            "requested_tier": requested_tier,
             "verdict": verdict,
             "claim_tier": tier_granted,
             "holds": sorted(set(holds)),
@@ -3150,6 +3284,7 @@ class WorkspaceKernelService:
         }
         if external_fp_audit is not None:
             report["external_forking_paths_audit"] = external_fp_audit.to_report_dict()
+        _limit_audit(report)
         report_sha = sha256_json(report)
         with self.ledger.transaction() as conn:
             conn.execute(
@@ -3216,6 +3351,11 @@ class WorkspaceKernelService:
                         target_id=review_id,
                         edge_use="claim",
                     )
+            # Verify the final snapshot, including the new review and all its edges.
+            # Any loss of authority aborts this transaction before the PASS is visible.
+            if verdict == "PASS":
+                self.ledger._verify_snapshot(conn)
+                self._require_review_authority(conn, session_id, run_id)
         return report
 
     @staticmethod
@@ -3548,6 +3688,15 @@ class WorkspaceKernelService:
         )
 
     def audit_forking_paths(
+        self, session_id: str, *, target_run_id: str | None = None, target_aim_id: str | None = None
+    ) -> dict[str, Any]:
+        result = self._audit_diagnostics(
+            session_id, target_run_id=target_run_id, target_aim_id=target_aim_id
+        )
+        _limit_audit(result)
+        return result
+
+    def _audit_diagnostics(
         self,
         session_id: str,
         *,
@@ -3597,7 +3746,8 @@ class WorkspaceKernelService:
                 (session_id,),
             ).fetchall()
             rev_rows = conn.execute(
-                "SELECT run_id, verdict, report_json FROM critic_reviews "
+                "SELECT run_id, verdict, claim_tier, report_sha256, report_json "
+                "FROM critic_reviews "
                 "WHERE session_id = ? AND stale = 0 ORDER BY created_at ASC, rowid ASC",
                 (session_id,),
             ).fetchall()
@@ -3607,9 +3757,17 @@ class WorkspaceKernelService:
         for rv in rev_rows:
             rv_rid = rv["run_id"]
             if rv_rid:
+                review = self._safe_dict_json(rv["report_json"])
+                if (
+                    review.get("retirement_policy") != POLICY
+                    or review.get("run_id") != rv_rid
+                    or sha256_json(review) != rv["report_sha256"]
+                    or rv["claim_tier"] not in ("L1", "none")
+                ):
+                    continue
                 review_by_run[str(rv_rid)] = (
                     str(rv["verdict"]),
-                    self._safe_dict_json(rv["report_json"]),
+                    review,
                 )
 
         candidates: list[BranchRunCandidate] = []
@@ -3656,6 +3814,9 @@ class WorkspaceKernelService:
         source_table_ids: list[str] = []
         for cand in selected:
             assert cand.table_id is not None
+            with self.ledger.transaction() as conn:
+                if retired_run(conn, session_id, cand.run_id):
+                    raise PermissionError(RETIRED_AUTHORITY)
             tpath = self.resolve_table(cand.table_id, session_id=session_id)
             if cand.table_sha256 and sha256_file(tpath) != cand.table_sha256:
                 raise PermissionError(f"Source table digest mismatch for {cand.table_id!r}")

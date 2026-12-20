@@ -32,7 +32,15 @@ from devharness.custody.dag import ExecutionDAG
 from devharness.custody.epistemic import evaluate_stopping
 from devharness.custody.fs import FILE_FLAGS
 from devharness.custody.ledger import CustodyLedger
-from devharness.custody.policy import WorkspacePolicy
+from devharness.custody.policy import WorkspacePolicy, load_workspace_policy
+from devharness.custody.v2_scope import RETIRED as RETIRED_AUTHORITY
+from devharness.custody.v2_scope import RETIREMENT_POLICY as POLICY
+from devharness.interfaces.retirement import (
+    NO_ESTIMATE,
+    estimate_mask,
+    require_current,
+    retired_session,
+)
 from devharness.interfaces.workspace_ops import (
     WorkspaceKernelService,
     is_de_result_columns,
@@ -636,6 +644,7 @@ def _build_figure_card(
     plotly_doc = _read_companion_plotly_json(resolved_path) if resolved_path else {}
     if fmt_low == "plotly_json" and resolved_path and not plotly_doc:
         plotly_doc = _read_bounded_json_file(resolved_path, limit=4 * 1024 * 1024)
+    require_current(sidecar, meta, plotly_doc)
     hdr = sidecar.get("epistemic_header")
     hdr_obj = hdr if isinstance(hdr, dict) else {}
     plot_id = str(sidecar.get("plot_id") or Path(rel_path).stem or aid)
@@ -860,6 +869,7 @@ def _collect_artifact_sections(
                 "role": t_role,
                 "run_id": run_id,
                 "is_de_table": is_de,
+                "estimate_census": meta.get("estimate_census"),
                 "n_rows": int(n_obs) if isinstance(n_obs, (int, float)) else None,
                 "n_columns": len(cols) if cols is not None else None,
                 "columns": cols,
@@ -875,6 +885,7 @@ def _collect_artifact_sections(
         if source_lane != "intake" and fmt_low == "json" and resolved_path is not None:
             doc = _read_bounded_json_file(resolved_path, limit=_MAX_SUMMARY_JSON_BYTES)
             if doc:
+                require_current(doc)
                 metadata_files[name.casefold()] = {"artifact_id": aid, "name": name, "doc": doc}
 
     datasets.sort(key=lambda d: natural_sort_key(str(d["name"])))
@@ -1024,7 +1035,7 @@ def _synthesize_fallback_findings(
             dpath, _ = ops.resolve_artifact(str(de_tbl["artifact_id"]), session_id=session_id)
             df = read_tabular_file(dpath)
             if "q_value" in df.columns:
-                top = df.sort_values("q_value", ascending=True, na_position="last").iloc[:4]
+                top = df.loc[estimate_mask(df)].sort_values("q_value", ascending=True).iloc[:4]
                 for idx, row in enumerate(top.to_dict(orient="records")):
                     feat = str(row.get("feature_id") or "")
                     eff = row.get("effect")
@@ -1185,9 +1196,11 @@ def _process_reviews_and_tier(
     stopping: dict[str, Any],
     unmet_gates: list[str],
 ) -> tuple[list[dict[str, Any]], str, str, str, str, bool]:
+    require_current(aims, completed_runs, [dict(row) for row in review_rows])
     reviews: list[dict[str, Any]] = []
     for r in review_rows:
         rep_obj = _parse_json_obj(r["report_json"])
+        require_current(rep_obj)
         raw_holds = rep_obj.get("holds")
         holds = [str(h) for h in raw_holds] if isinstance(raw_holds, list) else []
         for h in holds:
@@ -1202,6 +1215,7 @@ def _process_reviews_and_tier(
                 "claim_tier": str(r["claim_tier"]),
                 "stale": bool(int(r["stale"])),
                 "holds": holds,
+                "estimate_census": rep_obj.get("estimate_census"),
                 "report_sha256": str(r["report_sha256"]),
                 "created_at": str(r["created_at"]),
             }
@@ -1260,22 +1274,18 @@ def _build_evidence_ladder(best_tier: str) -> list[dict[str, Any]]:
         {
             "tier": "L2",
             "label": "Calibrated (L2 of 4)",
-            "description": (
-                "Confirmatory calibrated Tier 1 kernel with COUNT-1 ancestry, full-rank "
-                "biological units, dual Ed25519 approval, and passed falsification probes."
-            ),
-            "current": best_tier == "L2",
-            "representable": True,
+            "description": ("Historical only. V2 calibration cannot authorize a new L2 claim."),
+            "current": False,
+            "representable": False,
         },
         {
             "tier": "L3",
             "label": "Corroborated (L3 of 4)",
             "description": (
-                "Independent external-cohort replication corroborated by the critic with "
-                "distinct input fingerprints and biological units."
+                "Historical only. Cohort comparisons are diagnostic and cannot grant L3."
             ),
-            "current": best_tier == "L3",
-            "representable": True,
+            "current": False,
+            "representable": False,
         },
         {
             "tier": "L4",
@@ -1631,6 +1641,8 @@ def build_session_report(
         if srow is None:
             raise KeyError(f"Unknown session: {session_id}")
 
+        if retired_session(conn, session_id):
+            raise PermissionError(RETIRED_AUTHORITY)
         aim_rows = conn.execute(
             "SELECT aim_id, branch_id, kind, question, estimand, claim_type, epistemic_state, "
             "claim_tier, disposition, definition_json, outcome_json "
@@ -1722,6 +1734,14 @@ def build_session_report(
     key_findings, verification_checks = _extract_findings_and_verification(
         tables=tables, ops=ops, session_id=session_id, evidence_tier=best_tier
     )
+    de_tables = [t for t in tables if t.get("is_de_table")]
+    no_estimates = bool(de_tables) and all(
+        (t.get("estimate_census") or {}).get("estimated") == 0 for t in de_tables
+    )
+    if no_estimates:
+        key_findings = []
+        if NO_ESTIMATE not in unmet_gates:
+            unmet_gates.append(NO_ESTIMATE)
     executive_summary, competing_explanations = _build_executive_summary(
         headline=headline,
         outcome=outcome,
@@ -1731,6 +1751,10 @@ def build_session_report(
         unmet_gates=unmet_gates,
         design_details=design_details,
     )
+    if no_estimates:
+        executive_summary["lead"] = "No DE estimates are available. See the retained failure rows."
+        executive_summary["seal_summary"] = None
+        executive_summary["scope_note"] = NO_ESTIMATE
     approvals = [
         {
             "approval_id": str(r["approval_id"]),
@@ -1823,6 +1847,8 @@ def build_session_report(
         },
         "clinical_release_allowed": False,
     }
+    report_raw["retirement_policy"] = POLICY
+    require_current(report_raw)
     scrubbed = scrub_fn(report_raw)
     if isinstance(scrubbed, dict):
         scrubbed["clinical_release_allowed"] = False
@@ -2059,6 +2085,7 @@ def build_plotly_spec_for_artifact(
     if src_path is None and src_aid is not None:
         src_path, _ = ops.resolve_artifact(src_aid, session_id=session_id)
 
+    require_current(sidecar, meta, plotly_doc)
     hdr = sidecar.get("epistemic_header")
     hdr_obj = hdr if isinstance(hdr, dict) else {}
     ev_level = str(hdr_obj.get("evidence_level") or meta.get("evidence_level") or "L1")
@@ -2081,6 +2108,8 @@ def build_plotly_spec_for_artifact(
     df_src: pd.DataFrame | None = None
     if src_path is not None and src_aid is not None and src_name is not None:
         df_src = read_tabular_file(src_path)
+        if is_de_result_columns(df_src.columns) and not estimate_mask(df_src).any():
+            raise PermissionError(NO_ESTIMATE)
         sidecar_table = _table_preview_from_df(
             df=df_src,
             aid=src_aid,
@@ -2512,6 +2541,25 @@ def build_session_package_zip(
     max_total_bytes: int = 100 * 1024 * 1024,
 ) -> tuple[bytes, str]:
     """Build a custody-verified research package ZIP with SHA256SUMS.json and interactive HTML."""
+    require_current(report)
+    if (
+        report.get("retirement_policy") != POLICY
+        or report.get("session", {}).get("session_id") != session_id
+    ):
+        raise PermissionError("Package requires a current session report")
+    # A caller may keep an old report or alter its findings after review. Rebuild
+    # from the same verified workspace before writing any package bytes.
+    fresh = build_session_report(
+        policy=load_workspace_policy(ops.workspace),
+        ledger=ops.ledger,
+        dag=ops.dag,
+        ops=ops,
+        session_id=session_id,
+        read_only=bool(report["read_only"]),
+        scrub_fn=scrub_fn or (lambda value: value),
+    )
+    if canonical_json_bytes(fresh) != canonical_json_bytes(report):
+        raise PermissionError("Stale or altered session report")
     buf = io.BytesIO()
     sha256sums: dict[str, str] = {}
     bundled_files: list[dict[str, Any]] = []
@@ -2554,6 +2602,7 @@ def build_session_package_zip(
             if not aid:
                 continue
             path, expected_sha = ops.resolve_artifact(aid, session_id=session_id)
+            require_current(_read_provenance_sidecar(path))
             file_size = int(path.stat().st_size)
             source_lane = str(item.get("source_lane") or "")
             meas_class = str(item.get("measurement_class") or "")

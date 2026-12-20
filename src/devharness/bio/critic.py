@@ -13,6 +13,7 @@ from scipy import stats
 
 from devharness.bio.forking_paths import HOLD_EXTERNAL_COHORT_PEEKING, ForkingPathsAudit
 from devharness.bio.kernels.meta_analysis import pool_effects
+from devharness.custody.v2_scope import RETIRED as RETIRED_AUTHORITY
 
 ClaimType = Literal[
     "differential_expression",
@@ -224,6 +225,8 @@ def validate_claim_scope(
         "scrna",
     ):
         holds.append("pseudotime_design_mismatch")
+    if requested_tier in ("L2", "L3"):
+        holds.append(RETIRED_AUTHORITY)
     if requested_tier in ("L2", "L3") and calibration_status != "calibrated_L2":
         holds.append("uncalibrated_kernel_cannot_support_L2_or_L3")
     holds.extend(
