@@ -1036,95 +1036,6 @@ def test_propagate_invalidation_preserves_e_abstain_state() -> None:
         assert ledger.verify_chain()[0] is True
 
 
-def _seed_signed_dual_approvals(
-    ledger: CustodyLedger,
-    *,
-    session_id: str,
-    plan_id: str,
-    plan_sha256: str,
-    id_prefix: str = "app",
-) -> list[dict[str, object]]:
-    priv_a, pub_a = generate_ed25519_keypair()
-    priv_r, pub_r = generate_ed25519_keypair()
-    signer_a = TrustedSigner(
-        key_id=f"{id_prefix}-ka", subject_id="alice", role="author", public_key_pem=pub_a
-    )
-    signer_r = TrustedSigner(
-        key_id=f"{id_prefix}-kr", subject_id="bob", role="reviewer", public_key_pem=pub_r
-    )
-    receipts = verify_dual_approvals(
-        plan_sha256=plan_sha256,
-        plan_id=plan_id,
-        session_id=session_id,
-        approvals=[
-            sign_approval(
-                build_approval_payload(
-                    plan_sha256=plan_sha256,
-                    plan_id=plan_id,
-                    session_id=session_id,
-                    revision=1,
-                    signer=signer_a,
-                ),
-                priv_a,
-            ),
-            sign_approval(
-                build_approval_payload(
-                    plan_sha256=plan_sha256,
-                    plan_id=plan_id,
-                    session_id=session_id,
-                    revision=1,
-                    signer=signer_r,
-                ),
-                priv_r,
-            ),
-        ],
-        signers=[signer_a, signer_r],
-    )
-    out: list[dict[str, object]] = []
-    with ledger.transaction() as c:
-        for idx, rec in enumerate(receipts, start=1):
-            app_id = f"{id_prefix}_{idx}"
-            ev_seq, _ = ledger.append_event(
-                c,
-                session_id=session_id,
-                kind="approval_verified",
-                payload={
-                    "approval_id": app_id,
-                    "plan_id": plan_id,
-                    "plan_sha256": plan_sha256,
-                    "role": rec["role"],
-                    "signer_id": rec["signer_id"],
-                    "key_id": rec["key_id"],
-                    "public_key_sha256": rec["public_key_sha256"],
-                    "nonce": rec["nonce"],
-                    "signature": rec["signature"],
-                    "approval_sha256": rec["approval_sha256"],
-                },
-            )
-            c.execute(
-                "INSERT INTO approvals (approval_id, plan_id, plan_sha256, role, key_id, "
-                "signer_id, public_key_sha256, nonce, approval_sha256, signature, "
-                "payload_json, verified_at, event_seq) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'now', ?)",
-                (
-                    app_id,
-                    plan_id,
-                    plan_sha256,
-                    rec["role"],
-                    rec["key_id"],
-                    rec["signer_id"],
-                    rec["public_key_sha256"],
-                    rec["nonce"],
-                    rec["approval_sha256"],
-                    rec["signature"],
-                    rec["payload_json"],
-                    ev_seq,
-                ),
-            )
-            out.append({"approval_id": app_id, **rec})
-    return out
-
-
 def test_p0_2_trigger_lexer_comment_injection_and_table_ddl_hardening() -> None:
     # 1. Lexer-differential comment injection (`-- /*\nWHEN 0\n-- */` / `AND 0`) on EVERY trigger
     with tempfile.TemporaryDirectory(prefix="dh_p02_all_") as tmpdir:
@@ -1563,14 +1474,20 @@ def test_p1_4_aims_and_dependency_edges_tamper_detection_incl_l4() -> None:
 def test_p1_5_approvals_cryptographic_binding_tamper_detection() -> None:
     with tempfile.TemporaryDirectory(prefix="dh_p15_") as tmpdir:
         db = Path(tmpdir).resolve() / "p15.sqlite3"
-        ledger = _seed_chained_custody_db(db)
-        with ledger.transaction() as c:
-            p_sha = str(
-                c.execute("SELECT plan_sha256 FROM plans WHERE plan_id = 'p_conf'").fetchone()[0]
-            )
-        seeded = _seed_signed_dual_approvals(
-            ledger, session_id="s1", plan_id="p_conf", plan_sha256=p_sha, id_prefix="p15"
+        # A historical plan is ineligible for *new* approvals. Inspect two
+        # original, already signed approval records under their own prefix.
+        ledger = _restore_ledger(
+            db,
+            "legacy-stale.sqlite3.gz",
+            "3b1d27f10eca109038b5be82847fb969299dcd6e337c8b21a621977950a5f91a",
         )
+        with ledger.transaction() as c:
+            seeded = c.execute(
+                "SELECT * FROM approvals WHERE approval_id IN ('p_ab_1','p_ab_2') "
+                "ORDER BY approval_id"
+            ).fetchall()
+        assert [a["role"] for a in seeded] == ["author", "reviewer"]
+        assert seeded[0]["plan_sha256"] == seeded[1]["plan_sha256"]
         assert ledger.verify_chain()[0] is True
         app_id = str(seeded[0]["approval_id"])
         orig_pub = str(seeded[0]["public_key_sha256"])

@@ -504,13 +504,11 @@ def test_tier2_derived_staging_manifest_plotly_harvest_and_security() -> None:
                 assert by_name["trend.plotly.json"]["format"] == "plotly_json"
                 assert by_name["trend.plotly.json"]["measurement_class"] == "plot_spec"
 
-                # Check stamped L1 banner on harvested Plotly JSON
-                pl_path, _ = ctrl.ops.resolve_artifact(
-                    by_name["trend.plotly.json"]["artifact_id"], session_id=sid
-                )
-                stamped_fig = parse_strict_json(pl_path.read_bytes())
-                assert "clinical_release_allowed=false" in stamped_fig["layout"]["title"]["text"]
-                assert stamped_fig["layout"]["meta"]["evidence_level"] == "L1"
+                # Staged bytes alone cannot substitute for a committed producer.
+                with pytest.raises(PermissionError, match="v2_prospective_authority_retired"):
+                    ctrl.ops.resolve_artifact(
+                        by_name["trend.plotly.json"]["artifact_id"], session_id=sid
+                    )
 
                 # Record run with harvested_outputs and verify plot_render binds to run_id!
                 req = ExecutionRequest(
@@ -546,6 +544,14 @@ def test_tier2_derived_staging_manifest_plotly_harvest_and_security() -> None:
                 with pytest.raises(PermissionError, match="Invalid automatic plan"):
                     record(sha256_file(out_file))
                 assert record(sha256_json(plan)) == "completed"
+                # Check stamped L1 banner on harvested Plotly JSON
+                pl_path, _ = ctrl.ops.resolve_artifact(
+                    by_name["trend.plotly.json"]["artifact_id"], session_id=sid
+                )
+                stamped_fig = parse_strict_json(pl_path.read_bytes())
+                assert "clinical_release_allowed=false" in stamped_fig["layout"]["title"]["text"]
+                assert stamped_fig["layout"]["meta"]["evidence_level"] == "L1"
+
                 pr = _call_json(
                     ctrl,
                     "plot_render",
