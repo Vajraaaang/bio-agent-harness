@@ -245,3 +245,46 @@ def test_registration_chronology(tmp_path: Path) -> None:
     for wrong in ({}, {"t": (3, "other")}, {"t": (9, "sha")}):
         with pytest.raises(ValueError, match="registration"):
             first("completed", wrong)
+
+
+@pytest.mark.parametrize("term", ["batch", "C(batch)"])
+def test_consumed_bulk_review(tmp_path: Path, term: str) -> None:
+    service = _service(tmp_path)
+    keys = [f"x{i:02}" for i in range(12)]
+    arm = np.array([0, 0, 0, 1, 0, 1, 1, 1, 0, 0, 1, 1])
+    batch = np.repeat([0, 1, 2], 4)
+    # Within-batch residuals sum to zero and are orthogonal to arm.
+    values = 10 + 5 * arm + np.repeat([0, 30, 2], 4)
+    values[:3] += [3, -1, -2]
+    pd.DataFrame(dict(sample_id=keys, donor_id=keys, arm=arm, batch=batch)).iloc[::-1].to_csv(
+        tmp_path / "meta.csv", index=False
+    )
+    pd.DataFrame([values, np.arange(12)], columns=keys, index=["g", "h"]).to_csv(
+        tmp_path / "y.csv", index_label="gene_id"
+    )
+    params = dict(
+        metadata="meta.csv",
+        expression="y.csv",
+        formula=f"~ arm + {term}",
+        target_term="arm",
+        batch_columns=["batch"],
+        measurement_class="continuous_normalized",
+    )
+    result = service.handle_bulk_de(**params)
+    census: dict[str, Any] = {}
+    table = pd.read_parquet(service.resolve_table(result["table_id"]))
+    # A standalone legacy bare slope consumes three columns. Independent
+    # nominal indicator bytes and four-column df are required for acceptance.
+    legacy = pd.DataFrame(dict(Intercept=1.0, arm=arm, batch=batch), index=keys)
+    if result["bulk_design_sha256"] == bulk_design_digest(legacy, keys, "donor_id", "arm"):
+        assert term == "batch"
+        with pytest.raises(ValueError, match="Changed bulk design"):
+            service._bulk_review_direction("_workspace", params, result, census)
+    else:
+        assert table.iloc[0].effect == pytest.approx(5, abs=1e-10, rel=0)
+        assert service._bulk_review_direction("_workspace", params, result, census) == [
+            "arm",
+            "0",
+            "1",
+        ]
+        assert census["df_resid"] == 8
