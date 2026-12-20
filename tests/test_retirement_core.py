@@ -484,3 +484,34 @@ def test_explicit_tier_two_confirmation_refused_before_oci(trial: Trial) -> None
     with pytest.raises(PermissionError, match="confirmatory"):
         t.exe.execute_tier2_oci(denied)
     assert t.d.ledger.verify_chain() == before
+
+
+@pytest.mark.parametrize(
+    "assertion",
+    [
+        {"claim_tier": "L3"},
+        {"calibration_status": "calibrated_L2"},
+        {"evidence_level": "L2"},
+        {"clinical_release_allowed": True},
+        {"highest_evidence_tier": "L3"},
+        {"tier": "L2", "current": True},
+    ],
+)
+def test_nested_authority_is_never_current(trial: Trial, assertion: dict[str, object]) -> None:
+    req = trial.req.model_copy(
+        update={"purpose": "exploratory", "operator_acknowledged_l1": False, "use_cache": True}
+    )
+    nested = {"assessment": [{"details": (assertion,)}]}
+    trial.exe._tier1_handlers["matrix_audit"] = lambda: nested
+    with pytest.raises(ValueError, match="v2_prospective_authority_retired"):
+        trial.exe.execute_tier1(req)
+    # A refused packet must not be cached. Ordinary text and a requested tier
+    # are not grants. A valid result can still be committed and reused.
+    trial.exe._tier1_handlers["matrix_audit"] = lambda: {
+        "assessment": [{"details": {"claim_tier": "L1", "requested_tier": "L3", "notes": "L2"}}]
+    }
+    first = trial.exe.execute_tier1(req)
+    hit = trial.exe.execute_tier1(req)
+    assert first.status == hit.status == "completed"
+    assert not first.cache_hit and hit.cache_source_run_id == first.run_id
+    assert trial.d.ledger.verify_chain()[0] and trial.d.dag.verify_root()[0]

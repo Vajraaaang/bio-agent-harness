@@ -693,7 +693,12 @@ class DevHarnessMcpController:
 
     def _ok(self, session_id: str, kind: str, data: dict[str, Any]) -> list[mcp_types.TextContent]:
         scrubbed = self._scrub_value(data)
-        receipt = self._emit_receipt(session_id, kind, scrubbed)
+        # A read of historical evidence is itself a current event. Bind the
+        # unmodified scrubbed view without publishing its nested grants again.
+        audit = scrubbed
+        if scrubbed.get("historical_only") is True and scrubbed.get("current_authority") is False:
+            audit = {"historical_read_sha256": sha256_json(scrubbed), "current_authority": False}
+        receipt = self._emit_receipt(session_id, kind, audit)
         payload = {
             "ok": True,
             "clinical_release_allowed": False,
