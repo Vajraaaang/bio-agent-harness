@@ -802,7 +802,35 @@ def test_studio_and_export_only_receive_committed_output(
         dag=ex.dag,
         outputs_dir=ex.dag.root.parent / "outputs",
     )
-    independent, _, _ = ops.save_result_table("separate", [{"item": 1}], session_id="s")
+
+    def independent_table() -> dict[str, str]:
+        table, _, digest = ops.save_result_table("separate", [{"item": 1}], session_id="s")
+        return {"table_id": table, "table_sha256": digest}
+
+    # This independent positive must already be committed before fault injection.
+    producer = RuntimeExecutor(
+        workspace=ex.workspace,
+        policy=ex.policy,
+        dag=ex.dag,
+        ledger=ex.ledger,
+        tier1_handlers={"matrix_audit": independent_table},
+    )
+    prior = producer.execute_tier1(request().model_copy(update={"kernel_id": "matrix_audit"}))
+    assert prior.status == "completed" and prior.evidence_tier == "L1"
+    independent = prior.payload["table_id"]
+    receipt = ex.dag.read_node(prior.dag_node_sha256)["payload"]
+    assert receipt["table_id"] == independent and receipt["run_id"] == prior.run_id
+    with ex.ledger.transaction() as conn:
+        bindings = conn.execute(
+            "SELECT e.source_id,a.sha256 FROM dependency_edges e JOIN artifacts a "
+            "ON a.session_id=e.session_id AND a.artifact_id=e.target_id "
+            "WHERE e.session_id='s' AND e.source_kind='run' AND e.target_kind='artifact' "
+            "AND e.edge_use='compute' AND e.target_id=?",
+            (independent,),
+        ).fetchall()
+    assert [tuple(row) for row in bindings] == [(prior.run_id, receipt["table_sha256"])]
+    assert ex.ledger.verify_workspace(ex.dag)[2:] == (1, 0)
+
     emitted = []
 
     def handler() -> dict[str, str]:
@@ -852,6 +880,7 @@ def test_studio_and_export_only_receive_committed_output(
         report=report, ledger=runtime.ledger, ops=runtime.ops, session_id="s", scrub_fn=lambda v: v
     )
     with ZipFile(BytesIO(data)) as bundle:
+        assert any(independent.encode() in bundle.read(name) for name in bundle.namelist())
         assert any(aid.encode() in bundle.read(name) for name in bundle.namelist()) == clean
     if not clean:
         for ref in (aid, str(path), f"  {aid}  ", f"  {path}  "):
