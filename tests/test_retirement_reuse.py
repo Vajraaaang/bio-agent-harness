@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -25,19 +24,35 @@ client = quarantine.client
 def test_attempt_cannot_relabel_an_unpublished_file(
     owner: quarantine.Owner, client: TestClient, outcome: str, alias: str
 ) -> None:
-    generated: list[tuple[str, Path, str]] = []
-    rows = [
-        dict(
-            feature_id="SYNTHETIC_GENE", effect=2.0, p_value=0.01, q_value=0.01, status="estimated"
+    # Exercise the real estimator and its full family receipt for both attempts.
+    expression = owner.workspace / "expression.csv"
+    expression.write_text(
+        "gene_id,S0,S1,S2,S3,S4,S5,S6,S7\nSYNTHETIC_GENE,1.1,1.2,1.3,1.4,3.1,3.2,3.3,3.4\n"
+    )
+    units = owner.workspace / "units.csv"
+    units.write_text(
+        "sample_id,donor_id,arm\n" + "".join(f"S{i},D{i},{i // 4}\n" for i in range(8))
+    )
+    for path in (expression, units):
+        owner.ops.register_derived_artifact(
+            artifact_id=path.stem,
+            session_id="s",
+            path=path,
+            fmt="csv",
+            source_lane="intake",
+            metadata={},
+            measurement_class="continuous_normalized" if path == expression else "metadata_only",
         )
-    ]
-    parents = (("raw", "bulk_de_input"),)
+    inputs = ("expression", "units")
+    parents = tuple((aid, "bulk_de_input") for aid in inputs)
+    generated: list[dict[str, Any]] = []
     steps = iter(("original", "alias", "fresh"))
 
-    def handler() -> dict[str, Any]:
+    def handler(**kwargs: Any) -> dict[str, Any]:
         stage = next(steps)
         if stage == "alias":
-            aid, path, digest = generated[0]
+            result = dict(generated[0])
+            path = owner.workspace / result["table_path"]
             if alias != "original_id":
                 candidate = path.with_name("candidate.parquet")
                 if alias == "same_path":
@@ -58,20 +73,20 @@ def test_attempt_cannot_relabel_an_unpublished_file(
                     metadata={"prefix": "bulk_de"},
                     parents=parents,
                 )
+                result.update(
+                    table_id=aid,
+                    table_sha256=digest,
+                    table_path=candidate.relative_to(owner.workspace).as_posix(),
+                )
                 if alias == "swap":
                     candidate.unlink()
                     candidate.hardlink_to(path)
         else:
-            aid, path, digest = owner.ops.save_result_table("bulk_de", rows, parents=parents)
-            generated.append((aid, path, digest))
+            result = owner.ops.handle_bulk_de(**kwargs)
+            generated.append(result)
         if stage == "original" and outcome == "failed":
             raise ValueError("synthetic failure after writing")
-        return dict(
-            table_id=aid,
-            table_sha256=digest,
-            input_artifact_ids=["raw"],
-            evidence_tier="L2" if stage == "original" else "L1",
-        )
+        return result | {"evidence_tier": "L2" if stage == "original" else "L1"}
 
     def executor() -> RuntimeExecutor:
         return RuntimeExecutor(
@@ -82,7 +97,18 @@ def test_attempt_cannot_relabel_an_unpublished_file(
             tier1_handlers={"bulk_de": handler, "matrix_audit": lambda: {"audit": True}},
         )
 
-    request = quarantine._request("bulk_de", input_artifact_ids=("raw",))
+    request = quarantine._request(
+        "bulk_de",
+        input_artifact_ids=inputs,
+        parameters=dict(
+            expression="expression",
+            metadata="units",
+            measurement_class="continuous_normalized",
+            formula="~ arm",
+            target_term="arm",
+            unit_column="donor_id",
+        ),
+    )
     if outcome == "failed":
         first = executor().execute_tier1(request)
         assert first.status == "failed" and "synthetic failure" in str(first.error)
@@ -90,7 +116,8 @@ def test_attempt_cannot_relabel_an_unpublished_file(
         with pytest.raises((PermissionError, ValueError), match="retired"):
             executor().execute_tier1(request)
     quarantine._seal_audit(owner, executor())
-    old_id, old_path, old_digest = generated[0]
+    old_id, old_digest = generated[0]["table_id"], generated[0]["table_sha256"]
+    old_path = owner.workspace / generated[0]["table_path"]
     assert client.get(f"/api/sessions/s/table/{old_id}").status_code in (404, 409)
     forbidden = [old_id, "candidate.parquet", "SYNTHETIC_GENE"]
     assert not quarantine._package(client, forbidden)["key_findings"]
@@ -108,7 +135,8 @@ def test_attempt_cannot_relabel_an_unpublished_file(
     )
     fresh = executor().execute_tier1(corrected)
     assert fresh.status == "completed" and fresh.evidence_tier == "L1", fresh.error
-    aid, path, digest = generated[1]
+    aid, digest = generated[1]["table_id"], generated[1]["table_sha256"]
+    path = owner.workspace / generated[1]["table_path"]
     assert digest == old_digest and not path.samefile(retained)
     assert client.get(f"/api/sessions/s/table/{aid}").is_success
     (finding,) = quarantine._package(client, [old_id, "candidate.parquet"])["key_findings"]
