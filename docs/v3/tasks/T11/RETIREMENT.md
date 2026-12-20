@@ -43,7 +43,8 @@ relative package paths.
   with the checkout lock and checks loaded linear algebra extensions against
   the library object. The lock digest is
   `7972a90627a151d2b7e652cdca8136047ba50e63cfb95ad1966085d368951f8b`.
-  A checkout with this lock is required. A wheel alone lacks this evidence.
+  That revision required a checkout with this lock. The [follow-up](#r05-follow-up-results)
+  distinguishes installed wheels from checkouts.
   PyDESeq2 utility and grid search source checks are separate from version
   checks. NumPy and SciPy wheel records identified 128 native files on
   the observed host. Neither their names nor that count are portable pins.
@@ -115,3 +116,53 @@ the runtime, require these additional public controls.
   wheel metadata bound to the active pins source and distinguishing its
   embedded lock reference from an observed checkout lock. Reject missing
   or inconsistent source evidence. Neither form authenticates the host.
+
+## R05 follow-up results
+
+Controls at `03aa09dbf020b93854135c46e358ac3e9073a3c5`, tests at
+`00e991affeef3873f9c7bb252911bf2574ba1666` and implementation at
+`21713513a14e41d2612a85f2bb18c44bf35b9bd3`. On the preceding runtime,
+six adverse cases failed to raise and wheel registration failed on the
+absent checkout lock. The import comparison passed. The initial strict
+type check also required an annotation on the synthetic digest map.
+
+* `test_missing_loaded_row` removed SciPy `_fblas` or NumPy
+  `_umath_linalg` from RECORD alone. Both fresh pins and worker intake
+  now give INPUT_MISMATCH with zero journal entries. Both restored cases
+  returned their original identities, six features and two journal entries.
+* `test_unloaded_binary` checks a nested extension, a sibling Linux
+  `.libs` directory with a versioned shared object and an internal macOS
+  `.dylibs` directory. The runtime requires exact correspondence between
+  disk and native RECORD rows, one matching digest per regular file.
+  It refuses directory and binary symlinks in these trees.
+  `test_loaded_outside_inventory` rejects an external extension path even
+  when its bytes match. The runtime checks module file and spec origins
+  against the inventory. `test_import_independent_pins` confirms equal
+  environment and method digests across processes and after loading an
+  additional extension. Only the full inventory enters the artifact.
+* `test_installed_wheel` distinguishes the embedded reference
+  (`expression-wheel-lock-reference`) from checkout observation
+  (`expression-lock`). A source install under `src` always requires the
+  reviewed checkout lock. Elsewhere the distribution root must match,
+  WHEEL must be present and RECORD must bind the current pins module once.
+  A wrong digest or absent record refuses. Both paths check the same
+  numerical inventory, installed versions and upstream sources.
+  A separate offline build unpacked in a disposable directory loaded
+  117 DevHarness modules from that wheel, repeated all three registrations
+  without qualification and completed the six-feature legacy example.
+
+On macOS arm64, Python 3.13.18, `uv lock --check --offline`, Ruff format
+and lint, and strict mypy passed (394 Python files). With runtime warnings
+as errors, 1,019 tests passed with zero skips across T11 (86), T06 (276),
+contracts (652) and architecture (5). Five disposable mutations removed
+exact native coverage, loaded-path coverage, sibling library discovery,
+the distinct wheel label or the wheel hash comparison. The corresponding
+regressions caught all five. None survived, were equivalent, went untested
+or were blocked in that set.
+
+Linux layout coverage was synthetic. No Linux execution or independent
+attestation is claimed. Removing both an unloaded binary and its local
+record, or replacing both consistently, requires an independent inventory
+to detect reliably on fresh registration. A matching local fingerprint
+provides no confirmation authority. Full integration gates and separate
+reviews remain outstanding. T00, proof 4 and archived captures are unchanged.
