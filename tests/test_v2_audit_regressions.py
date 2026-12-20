@@ -70,6 +70,7 @@ from devharness.custody.trust import (
 from devharness.interfaces.cli import main as cli_main
 from devharness.interfaces.mcp_server import MAX_TOOLS_LIST_BYTES, TOOLS, DevHarnessMcpController
 from devharness.interfaces.studio_api import StudioRuntime, create_studio_app, serve_studio
+from devharness.interfaces.studio_report import build_session_report
 from devharness.runtime.daemon import DaemonStartupConfig, WorkspaceDaemon
 from devharness.runtime.executor import ExecutionRequest, ExecutionResult, RuntimeExecutor
 from devharness.runtime.images import load_images_lock, verify_lockfile_hashes
@@ -88,6 +89,177 @@ from devharness.runtime.supervisor import JobSupervisor
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+_RETIRED = "v2_prospective_authority_retired"
+_SIMILAR = "L3_similarity_requires_independent_review"
+
+
+def _assert_retired(review: dict[str, Any], *domain_holds: str) -> None:
+    assert review["verdict"] == "VETO" and review["claim_tier"] == "none", review
+    assert review["clinical_release_allowed"] is False
+    assert {_RETIRED, *domain_holds} <= set(review["holds"]), review["holds"]
+
+
+def _check_l1_execution(
+    ctrl: DevHarnessMcpController, session_id: str, aim_id: str, run: dict[str, Any]
+) -> None:
+    assert run["ok"] is True and run["status"] == "completed", run
+    assert run["calibration_status"] == "operator_acknowledged_L1"
+    assert run["evidence_tier"] == "L1" and run["clinical_release_allowed"] is False
+    # Bind the completed run to the approved E5 before recording the E3 result.
+    with ctrl.ledger.transaction() as conn:
+        row = conn.execute(
+            "SELECT a.epistemic_state, a.claim_tier, p.plan_json, r.receipt_json "
+            "FROM runs r JOIN plans p ON p.plan_id=r.plan_id AND p.session_id=r.session_id "
+            "JOIN aims a ON a.aim_id=p.aim_id AND a.session_id=p.session_id "
+            "WHERE r.run_id=? AND a.session_id=? AND a.aim_id=? AND p.plan_id=?",
+            (run["run_id"], session_id, aim_id, run["plan_id"]),
+        ).fetchone()
+    assert row["epistemic_state"] == "E5" and row["claim_tier"] == "L1"
+    plan = parse_strict_json(row["plan_json"])
+    receipt = parse_strict_json(row["receipt_json"])
+    assert isinstance(plan, dict) and isinstance(receipt, dict)
+    assert plan["operator_acknowledged_l1"] is True
+    assert plan["retirement_policy"] == receipt["retirement_policy"] == "devharness.v2.retirement/1"
+    state = parse_strict_json(
+        ctrl.call_tool(
+            "aim_transition",
+            {
+                "session_id": session_id,
+                "aim_id": aim_id,
+                "target_state": "E3",
+                "run_id": run["run_id"],
+                "plan_id": run["plan_id"],
+            },
+        )[0].text  # type: ignore[union-attr]
+    )
+    assert isinstance(state, dict) and state["ok"] is True, state
+    assert state["epistemic_state"] == "E3" and state["claim_tier"] == "L1"
+
+
+def _review_l1(
+    ctrl: DevHarnessMcpController, session_id: str, aim_id: str, run_id: str
+) -> dict[str, Any]:
+    review = parse_strict_json(
+        ctrl.call_tool(
+            "critic_review",
+            {
+                "session_id": session_id,
+                "aim_id": aim_id,
+                "run_id": run_id,
+                "claim_type": "differential_expression",
+                "requested_tier": "L1",
+            },
+        )[0].text  # type: ignore[union-attr]
+    )
+    assert isinstance(review, dict) and review["ok"] is True, review
+    assert review["verdict"] == "PASS" and review["claim_tier"] == "L1", review
+    assert review["holds"] == [] and review["clinical_release_allowed"] is False
+    primary = review["table_census"]["primary"]
+    assert primary["run_id"] == run_id and primary["adjustment_verified"] is True
+    assert primary["estimated"] == primary["family_size"] == primary["rows"] > 0
+    return review
+
+
+def _seal_l1(ctrl: DevHarnessMcpController, session_id: str, aim_id: str, run_id: str) -> None:
+    review = _review_l1(ctrl, session_id, aim_id, run_id)
+    args = {
+        "session_id": session_id,
+        "aim_id": aim_id,
+        "run_id": run_id,
+        "target_state": "E6",
+        "review_id": review["review_id"],
+    }
+    for tier in ("L2", "L3"):
+        denied = parse_strict_json(
+            ctrl.call_tool("aim_transition", {**args, "requested_tier": tier})[0].text  # type: ignore[union-attr]
+        )
+        assert isinstance(denied, dict) and denied["ok"] is False, denied
+        assert _RETIRED in denied["diagnostics"][0]["message"]
+    sealed = parse_strict_json(
+        ctrl.call_tool("aim_transition", {**args, "requested_tier": "L1"})[0].text  # type: ignore[union-attr]
+    )
+    assert isinstance(sealed, dict) and sealed["ok"] is True, sealed
+    assert sealed["epistemic_state"] == "E6" and sealed["claim_tier"] == "L1"
+    with ctrl.ledger.transaction() as conn:
+        event = conn.execute(
+            "SELECT payload_json FROM events WHERE session_id=? AND kind='epistemic_transition' "
+            "ORDER BY seq DESC LIMIT 1",
+            (session_id,),
+        ).fetchone()
+    transition = parse_strict_json(event["payload_json"])
+    assert isinstance(transition, dict) and transition["to_state"] == "E6"
+    assert transition["aim_id"] == aim_id and transition["run_id"] == run_id
+    assert transition["review_id"] == review["review_id"] and transition["claim_tier"] == "L1"
+
+
+def _check_replication(
+    ctrl: DevHarnessMcpController,
+    session_id: str,
+    primary: dict[str, Any],
+    external: dict[str, Any],
+    review: dict[str, Any],
+    *,
+    family_size: int,
+    gene_prefix: str = "G",
+    concordant: bool = True,
+) -> None:
+    """Check keyed signs and denominators independently of the critic's tier decision."""
+    _assert_retired(review)
+    assert review["forking_paths_audit"]["requires_l1_cap"] is False
+    assert review["external_forking_paths_audit"]["requires_l1_cap"] is False
+    census = review["table_census"]
+    assert census["primary"]["comparison_sha256"] == census["external"]["comparison_sha256"]
+    frames = []
+    for role, run in (("primary", primary), ("external", external)):
+        entry = census[role]
+        assert entry["run_id"] == run["run_id"] and entry["adjustment_verified"] is True
+        assert entry["estimated"] == entry["family_size"] == entry["expected"] == family_size
+        path = ctrl.ops.resolve_table(run["payload"]["table_id"], session_id=session_id)
+        assert entry["table_sha256"] == sha256_file(path)
+        frame = pd.read_parquet(path).set_index("feature_id", verify_integrity=True)
+        assert len(frame) == family_size and (frame["status"] == "estimated").all()
+        frames.append(frame)
+    left, right = frames
+    assert (
+        set(left.index) == set(right.index) == {f"{gene_prefix}{i:03d}" for i in range(family_size)}
+    )
+    # Each generator raises the first ten genes in stim, except the reversed peer.
+    # Cross-cohort concordance alone cannot catch two reversed contrasts.
+    stimulated = [f"{gene_prefix}{i:03d}" for i in range(10)]
+    assert left.loc[stimulated, "effect"].median() > 0
+    direction = 1 if concordant else -1
+    assert direction * right.loc[stimulated, "effect"].median() > 0
+    hits = left.index[left["q_value"] <= 0.05]
+    same = left.loc[hits, "effect"] * right.loc[hits, "effect"] > 0
+    corroboration = review["corroboration"]
+    assert corroboration["shared_universe_size"] == family_size
+    assert corroboration["primary_hit_count"] == len(hits) > 0
+    assert corroboration["same_sign_count"] == int(same.sum())
+    assert corroboration["external_supported_count"] == int(
+        (same & (right.loc[hits, "p_value"] <= 0.05)).sum()
+    )
+    assert corroboration["sign_concordance"] == pytest.approx(same.mean())
+    assert bool(same.mean() >= 0.70) is concordant
+    assert corroboration["corroborated"] is concordant
+    if concordant:
+        assert set(review["holds"]) <= {_RETIRED, "uncalibrated_kernel_cannot_support_L2_or_L3"}
+        assert corroboration["sign_binomial_p_value"] < 0.05
+        assert corroboration["external_storey_pi1"] >= 0.20
+        # Same universe and uncertainties, opposite direction. Never publish this diagnostic.
+        opposite = right.assign(effect=-right["effect"])
+        if {"lower", "upper"} <= set(right.columns):
+            opposite = opposite.assign(lower=-right["upper"], upper=-right["lower"])
+        dissent = corroborate_external_cohort(
+            primary_rows=left.reset_index().to_dict("records"),
+            external_rows=opposite.reset_index().to_dict("records"),
+            claim_type="differential_expression",
+        )
+        assert dissent["shared_universe_size"] == family_size
+        assert dissent["corroborated"] is False and dissent["sign_concordance"] < 0.70
+    else:
+        assert "L3_corroboration_failed:discordant" in review["holds"]
+
+
 def _setup_counts_and_meta(ws: Path, *, donor_prefix: str = "D") -> tuple[Path, Path]:
     (ws / "data").mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(701)
@@ -101,6 +273,7 @@ def _setup_counts_and_meta(ws: Path, *, donor_prefix: str = "D") -> tuple[Path, 
     mp = ws / "data" / "meta.csv"
     pd.DataFrame(
         {
+            "sample_id": cdf.columns[1:],
             "donor_id": [f"{donor_prefix}{i}" for i in range(n_donors)],
             "arm": ["ctrl"] * 4 + ["stim"] * 4,
             "batch": ["B1", "B2"] * 4,
@@ -514,6 +687,7 @@ def test_p0_5_custody_single_signer_triggers_and_chain_tamper() -> None:
                     execution_lane="tier1_curated",
                     kernel_id="bulk_de",
                     purpose="confirmatory",
+                    operator_acknowledged_l1=True,
                     parameters={
                         "expression": str(cp),
                         "metadata": str(mp),
@@ -567,6 +741,7 @@ def test_p0_5_custody_single_signer_triggers_and_chain_tamper() -> None:
                         execution_lane="tier1_curated",
                         kernel_id="bulk_de",
                         purpose="confirmatory",
+                        operator_acknowledged_l1=True,
                         parameters={
                             "expression": str(cp),
                             "metadata": str(mp),
@@ -751,9 +926,10 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
                     },
                 )[0].text  # type: ignore[union-attr]
             )
-            assert (
-                veto_l2["verdict"] == "VETO"
-                and "confirmatory_plan_required_for_L2_L3" in veto_l2["holds"]
+            _assert_retired(
+                veto_l2,
+                "confirmatory_plan_required_for_L2_L3",
+                "critic_claim_or_design_disagrees_with_original_aim",
             )
 
             # Job status actively scrubs private identifiers, PII, and host paths
@@ -999,15 +1175,22 @@ def test_p1_mcp_critic_design_measurement_storage_kernels_and_skills() -> None:
         assert isinstance(sidecar, dict) and sidecar["spatial_image_sha256"] == sha256_file(img_p)
 
     # Critic TOST & cell_communication claim_scope
-    assert (
-        validate_claim_scope(
+    for status in ("operator_acknowledged_L1", "calibrated_L2"):
+        assert (
+            validate_claim_scope(
+                claim_type="cell_communication",
+                design_kind="observational",
+                calibration_status=status,
+                requested_tier="L1",
+            )
+            == []
+        )
+        assert _RETIRED in validate_claim_scope(
             claim_type="cell_communication",
             design_kind="observational",
-            calibration_status="calibrated_L2",
-            requested_tier="L1",
+            calibration_status=status,
+            requested_tier="L2",
         )
-        == []
-    )
     null_corrob = corroborate_external_cohort(
         primary_rows=[{"feature_id": "G1", "effect": 0.6, "q_value": 0.4, "se": 0.1}],
         external_rows=[{"feature_id": "G1", "effect": 0.1, "q_value": 0.5, "se": 0.1}],
@@ -1244,7 +1427,7 @@ def test_57855e6_p0_l3_clone_and_literature_pii_regressions() -> None:
                         "session_id": "s1",
                         "aim_id": aid,
                         "kind": "bulk_de",
-                        "question": f"Q {aid}",
+                        "question": "Stim versus control within the donor cohort",
                         "estimand": "log2FC",
                         "claim_type": "differential_expression",
                         "definition": {},
@@ -1267,6 +1450,7 @@ def test_57855e6_p0_l3_clone_and_literature_pii_regressions() -> None:
                     execution_lane="tier1_curated",
                     kernel_id="bulk_de",
                     purpose="confirmatory",
+                    operator_acknowledged_l1=True,
                     design_regime="two_arm_independent_counts",
                     parameters={
                         "expression": expr_rel,
@@ -1277,6 +1461,7 @@ def test_57855e6_p0_l3_clone_and_literature_pii_regressions() -> None:
                     },
                 )
                 frozen = ctrl.executor.freeze_plan(req)
+                assert frozen["calibration_status"] == "operator_acknowledged_L1"
                 with ctrl.ledger.transaction() as c:
                     srev = int(
                         c.execute(
@@ -1319,21 +1504,14 @@ def test_57855e6_p0_l3_clone_and_literature_pii_regressions() -> None:
                             "plan_id": frozen["plan_id"],
                             "kernel_id": "bulk_de",
                             "purpose": "confirmatory",
+                            "operator_acknowledged_l1": True,
                             "design_regime": "two_arm_independent_counts",
                             "parameters": dict(req.parameters),
                         },
                     )[0].text  # type: ignore[union-attr]
                 )
-                assert isinstance(run_res, dict) and run_res["ok"] is True
-                ctrl.call_tool(
-                    "aim_transition",
-                    {
-                        "session_id": "s1",
-                        "aim_id": aid,
-                        "target_state": "E3",
-                        "run_id": run_res["run_id"],
-                    },
-                )
+                assert isinstance(run_res, dict)
+                _check_l1_execution(ctrl, "s1", aid, run_res)
                 return run_res
 
             prim_run = _approve_and_run("a_prim", "data/counts.csv")
@@ -1404,7 +1582,14 @@ def test_57855e6_p0_l3_clone_and_literature_pii_regressions() -> None:
                         },
                     )[0].text  # type: ignore[union-attr]
                 )
-                assert isinstance(rev, dict) and rev["verdict"] == "VETO", ext_id
+                assert isinstance(rev, dict) and rev["ok"] is True, ext_id
+                _assert_retired(
+                    rev,
+                    "L3_external_cohort_must_have_disjoint_biological_units"
+                    if ext_id == dup_run["payload"]["table_id"]
+                    else "L3_external_cohort_requires_independent_completed_run",
+                )
+                assert rev["corroboration"] is None
                 e6 = parse_strict_json(
                     ctrl.call_tool(
                         "aim_transition",
@@ -1419,6 +1604,8 @@ def test_57855e6_p0_l3_clone_and_literature_pii_regressions() -> None:
                     )[0].text  # type: ignore[union-attr]
                 )
                 assert isinstance(e6, dict) and e6["ok"] is False
+
+            _seal_l1(ctrl, "s1", "a_prim", prim_run["run_id"])
 
             # Literature search PII / path fail-closed + mRNA preservation (mocked HTTP, 0 live net)
             seen_urls: list[str] = []
@@ -1501,6 +1688,7 @@ def test_57855e6_custody_daemon_mcp_and_studio_regressions() -> None:
                         execution_lane="tier1_curated",
                         kernel_id="bulk_de",
                         purpose="confirmatory",
+                        operator_acknowledged_l1=True,
                         parameters={
                             "expression": str(cp),
                             "metadata": str(mp),
@@ -1518,6 +1706,7 @@ def test_57855e6_custody_daemon_mcp_and_studio_regressions() -> None:
                     execution_lane="tier1_curated",
                     kernel_id="bulk_de",
                     purpose="confirmatory",
+                    operator_acknowledged_l1=True,
                     design_regime="two_arm_independent_counts",
                     parameters={
                         "expression": str(cp),
@@ -1538,6 +1727,7 @@ def test_57855e6_custody_daemon_mcp_and_studio_regressions() -> None:
                         execution_lane="tier1_curated",
                         kernel_id="bulk_de",
                         purpose="confirmatory",
+                        operator_acknowledged_l1=True,
                         parameters={
                             "expression": str(cp),
                             "metadata": str(mp),
@@ -1589,6 +1779,7 @@ def test_57855e6_custody_daemon_mcp_and_studio_regressions() -> None:
                     execution_lane="tier1_curated",
                     kernel_id="bulk_de",
                     purpose="confirmatory",
+                    operator_acknowledged_l1=True,
                     design_regime="two_arm_independent_counts",
                     parameters={
                         "expression": str(cp),
@@ -1600,6 +1791,12 @@ def test_57855e6_custody_daemon_mcp_and_studio_regressions() -> None:
                 )
             )
             assert run_res.status == "completed"
+            assert (
+                frozen["calibration_status"]
+                == run_res.calibration_status
+                == "operator_acknowledged_L1"
+            )
+            assert run_res.evidence_tier == "L1"
             transition_aim(
                 ctrl.ledger, session_id="s1", aim_id="a1", target_state="E3", run_id=run_res.run_id
             )
@@ -1610,16 +1807,18 @@ def test_57855e6_custody_daemon_mcp_and_studio_regressions() -> None:
                 claim_type="differential_expression",
                 requested_tier="L2",
             )
-            assert rev["verdict"] == "PASS"
-            transition_aim(
+            _assert_retired(rev)
+            rev = _review_l1(ctrl, "s1", "a1", run_res.run_id)
+            sealed = transition_aim(
                 ctrl.ledger,
                 session_id="s1",
                 aim_id="a1",
                 target_state="E6",
                 run_id=run_res.run_id,
                 review_id=rev["review_id"],
-                requested_tier="L2",
+                requested_tier="L1",
             )
+            assert sealed["epistemic_state"] == "E6" and sealed["claim_tier"] == "L1"
 
             # aim_id-only plot (run_id=None) stays L1/exploratory; rank_sensitivity plot succeeds
             aim_only_plot = parse_strict_json(
@@ -1733,36 +1932,57 @@ def test_57855e6_custody_daemon_mcp_and_studio_regressions() -> None:
                     "summary": {"n_features": 2, "n_estimated": 0, "n_failed": 2},
                 },
             ):
-                all_fail_run = ctrl.executor.execute_tier1(
-                    ExecutionRequest(
-                        session_id="s1",
-                        branch_id="s1:main",
-                        aim_id="a1",
-                        plan_id=frozen["plan_id"],
-                        execution_lane="tier1_curated",
-                        kernel_id="bulk_de",
-                        purpose="confirmatory",
-                        design_regime="two_arm_independent_counts",
-                        parameters={
-                            "expression": str(cp),
-                            "metadata": str(mp),
-                            "formula": "~ arm + batch",
-                            "target_term": "arm",
-                            "rank_sensitivity": True,
-                        },
-                    )
+                _, all_fail_run = _approve_and_run_confirmatory_mcp(
+                    ctrl,
+                    session_id="s1",
+                    aim_id="a_failed",
+                    sa=sa,
+                    sr=sr,
+                    priv_a=priv_a,
+                    priv_r=priv_r,
+                    params={
+                        "expression": str(cp),
+                        "metadata": str(mp),
+                        "formula": "~ arm + batch",
+                        "target_term": "arm",
+                        "rank_sensitivity": True,
+                    },
                 )
-            assert all_fail_run.status == "completed"
             veto_all_fail = ctrl.ops.run_critic_review(
                 session_id="s1",
-                aim_id="a1",
-                run_id=all_fail_run.run_id,
-                table_id=all_fail_run.payload["table_id"],
+                aim_id="a_failed",
+                run_id=all_fail_run["run_id"],
+                table_id=all_fail_run["payload"]["table_id"],
                 claim_type="differential_expression",
                 requested_tier="L2",
             )
-            assert veto_all_fail["verdict"] == "VETO"
-            assert "L2_L3_requires_non_empty_estimated_primary_table" in veto_all_fail["holds"]
+            _assert_retired(veto_all_fail, "L2_L3_requires_non_empty_estimated_primary_table")
+            failed_l1 = ctrl.ops.run_critic_review(
+                session_id="s1",
+                aim_id="a_failed",
+                run_id=all_fail_run["run_id"],
+                claim_type="differential_expression",
+                requested_tier="L1",
+            )
+            assert failed_l1["verdict"] == "VETO" and failed_l1["claim_tier"] == "none"
+            failed_census = failed_l1["table_census"]["primary"]
+            assert failed_census["failed"] == 2 and failed_census["estimated"] == 0
+            assert failed_census["integrity_hold"] is True
+            assert "primary_table_contains_non_finite_or_invalid_stats" in failed_l1["holds"]
+            denied = parse_strict_json(
+                ctrl.call_tool(
+                    "aim_transition",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a_failed",
+                        "target_state": "E6",
+                        "run_id": all_fail_run["run_id"],
+                        "review_id": failed_l1["review_id"],
+                        "requested_tier": "L1",
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(denied, dict) and denied["ok"] is False
             from devharness.custody.epistemic import propagate_invalidation
 
             propagate_invalidation(
@@ -1833,7 +2053,7 @@ def test_57855e6_custody_daemon_mcp_and_studio_regressions() -> None:
         try:
             raw_conn.execute("DROP TRIGGER critic_reviews_monotonic_stale")
             raw_conn.execute(
-                "UPDATE critic_reviews SET claim_tier = 'L2' WHERE review_id = ?",
+                "UPDATE critic_reviews SET claim_tier = 'L1' WHERE review_id = ?",
                 (rev["review_id"],),
             )
             raw_conn.execute(trig_sql)
@@ -2139,6 +2359,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
         mp = ws / "data" / "meta.csv"
         pd.DataFrame(
             {
+                "sample_id": df_prim.columns[1:],
                 "donor_id": [f"PRIM_D{i}" for i in range(n_donors)],
                 "arm": ["ctrl"] * 4 + ["stim"] * 4,
                 "batch": ["B1", "B2"] * 4,
@@ -2161,6 +2382,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
         meta_renamed = ws / "data" / "meta_renamed.csv"
         pd.DataFrame(
             {
+                "sample_id": df_jit.columns[1:],
                 "donor_id": [f"FAKE_D{i}" for i in range(n_donors)],
                 "arm": ["ctrl"] * 4 + ["stim"] * 4,
                 "batch": ["B1", "B2"] * 4,
@@ -2176,6 +2398,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
         (ws / "data" / "ext_counts.csv").write_text(df_ext.to_csv(index=False), encoding="utf-8")
         pd.DataFrame(
             {
+                "sample_id": df_ext.columns[1:],
                 "donor_id": [f"EXT_D{i}" for i in range(n_donors)],
                 "arm": ["ctrl"] * 4 + ["stim"] * 4,
                 "batch": ["B1", "B2"] * 4,
@@ -2266,6 +2489,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                 params: dict[str, Any],
                 *,
                 design_regime: str = "two_arm_independent_counts",
+                claim_type: str = "differential_expression",
             ) -> dict[str, Any]:
                 ctrl.call_tool(
                     "aim_propose",
@@ -2273,9 +2497,9 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                         "session_id": "s1",
                         "aim_id": aid,
                         "kind": kernel_id,
-                        "question": f"Q {aid}",
+                        "question": "Stim versus control within the donor cohort",
                         "estimand": "log2FC",
-                        "claim_type": "differential_expression",
+                        "claim_type": claim_type,
                     },
                 )
                 ctrl.call_tool(
@@ -2292,12 +2516,14 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                             "aim_id": aid,
                             "kernel_id": kernel_id,
                             "purpose": "confirmatory",
+                            "operator_acknowledged_l1": True,
                             "design_regime": design_regime,
                             "parameters": params,
                         },
                     )[0].text  # type: ignore[union-attr]
                 )
                 assert isinstance(frozen, dict) and frozen["ok"] is True
+                assert frozen["calibration_status"] == "operator_acknowledged_L1"
                 srev = int(frozen["session_revision"])
                 apps = [
                     sign_approval(
@@ -2334,21 +2560,14 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                             "plan_id": frozen["plan_id"],
                             "kernel_id": kernel_id,
                             "purpose": "confirmatory",
+                            "operator_acknowledged_l1": True,
                             "design_regime": design_regime,
                             "parameters": params,
                         },
                     )[0].text  # type: ignore[union-attr]
                 )
-                assert isinstance(run_res, dict) and run_res["ok"] is True
-                ctrl.call_tool(
-                    "aim_transition",
-                    {
-                        "session_id": "s1",
-                        "aim_id": aid,
-                        "target_state": "E3",
-                        "run_id": run_res["run_id"],
-                    },
-                )
+                assert isinstance(run_res, dict)
+                _check_l1_execution(ctrl, "s1", aid, run_res)
                 return run_res
 
             # Primary confirmatory bulk_de run
@@ -2365,7 +2584,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
             prim_tid = prim_run["payload"]["table_id"]
             prim_df = pd.read_parquet(ctrl.ops.resolve_table(prim_tid, session_id="s1"))
 
-            # Vector 1a: counts.csv + "\n" + exploratory bulk_de dropping batch
+            # Vector 1a: counts.csv + "\n" + exploratory bulk_de with reordered terms
             v1a = parse_strict_json(
                 ctrl.call_tool(
                     "kernel_run",
@@ -2376,7 +2595,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                         "parameters": {
                             "expression": "data/counts_nl.csv",
                             "metadata": "data/meta.csv",
-                            "formula": "~ arm",
+                            "formula": "~ batch + arm",
                             "target_term": "arm",
                         },
                     },
@@ -2391,7 +2610,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                 {
                     "expression": "data/counts_nl.csv",
                     "metadata": "data/meta_renamed.csv",
-                    "formula": "~ arm",
+                    "formula": "~ batch + arm",
                     "target_term": "arm",
                 },
             )
@@ -2479,7 +2698,16 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                     )[0].text  # type: ignore[union-attr]
                 )
                 assert isinstance(rev, dict) and rev["ok"] is True, (label, rev)
-                assert rev["verdict"] == "VETO", (label, rev)
+                expected = {
+                    "v1a_nl_exp": "L3_external_cohort_requires_confirmatory_run",
+                    "v1b_nl_conf": "L3_external_cohort_must_use_independent_expression_input",
+                    "v3a_tsv_ols": "L3_external_cohort_requires_confirmatory_run",
+                    "v3b_jitter2_conf": _SIMILAR,
+                    "v4_synth_ols": "L3_external_cohort_requires_confirmatory_run",
+                    "p2_dummy_h5": "L3_external_cohort_requires_independent_completed_run",
+                }
+                _assert_retired(rev, expected[label])
+                assert rev["corroboration"] is None
                 e6_fail = parse_strict_json(
                     ctrl.call_tool(
                         "aim_transition",
@@ -2562,7 +2790,13 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                         },
                     )[0].text  # type: ignore[union-attr]
                 )
-                assert isinstance(sc_rev, dict) and sc_rev["verdict"] == "VETO", (sc_lbl, sc_rev)
+                assert isinstance(sc_rev, dict) and sc_rev["ok"] is True, (sc_lbl, sc_rev)
+                _assert_retired(
+                    sc_rev,
+                    "L3_external_cohort_requires_confirmatory_run"
+                    if sc_lbl == "v2_zarr_exp"
+                    else "L3_external_cohort_must_have_disjoint_biological_units",
+                )
 
             # P2: partially-NaN q_value in null_finding L3 must VETO (never silently dropped)
             ext_real = _run_confirmatory(
@@ -2603,6 +2837,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                         "formula": "~ arm + batch",
                         "target_term": "arm",
                     },
+                    claim_type="null_finding",
                 )
                 nan_ext = _run_confirmatory(
                     "a_null_nan_ext",
@@ -2613,6 +2848,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                         "formula": "~ arm + batch",
                         "target_term": "arm",
                     },
+                    claim_type="null_finding",
                 )
             rev_nan_null = parse_strict_json(
                 ctrl.call_tool(
@@ -2628,10 +2864,12 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                 )[0].text  # type: ignore[union-attr]
             )
             assert isinstance(rev_nan_null, dict) and rev_nan_null["verdict"] == "VETO"
-            assert any("non_finite" in h for h in rev_nan_null["holds"])
+            _assert_retired(rev_nan_null, "primary_table_contains_non_finite_or_invalid_stats")
+            assert rev_nan_null["table_census"]["primary"]["integrity_hold"] is True
+            assert rev_nan_null["table_census"]["primary"]["null_supported"] is False
 
-            # Genuine independent confirmatory cohort reaches E6/L3
-            rev_l3_ok = parse_strict_json(
+            # Independent cohort supports the diagnostic only. Require fresh L1 review.
+            rev_l3 = parse_strict_json(
                 ctrl.call_tool(
                     "critic_review",
                     {
@@ -2645,9 +2883,9 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                     },
                 )[0].text  # type: ignore[union-attr]
             )
-            assert isinstance(rev_l3_ok, dict) and rev_l3_ok["verdict"] == "PASS", rev_l3_ok
-            assert rev_l3_ok["claim_tier"] == "L3"
-            e6_ok = parse_strict_json(
+            assert isinstance(rev_l3, dict) and rev_l3["ok"] is True
+            _check_replication(ctrl, "s1", prim_run, ext_real, rev_l3, family_size=n_genes)
+            e6_denied = parse_strict_json(
                 ctrl.call_tool(
                     "aim_transition",
                     {
@@ -2655,15 +2893,15 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                         "aim_id": "a_prim",
                         "target_state": "E6",
                         "run_id": prim_run["run_id"],
-                        "review_id": rev_l3_ok["review_id"],
+                        "review_id": rev_l3["review_id"],
                         "requested_tier": "L3",
                     },
                 )[0].text  # type: ignore[union-attr]
             )
-            assert isinstance(e6_ok, dict) and e6_ok["epistemic_state"] == "E6"
-            assert e6_ok["claim_tier"] == "L3"
+            assert isinstance(e6_denied, dict) and e6_denied["ok"] is False
+            _seal_l1(ctrl, "s1", "a_prim", prim_run["run_id"])
 
-            # P1-8 MCP: exploratory L1 run_id paired with sealed E6/L3 a_prim stays L1/exploratory
+            # P1-8 MCP: exploratory L1 run_id paired with sealed E6/L1 a_prim stays L1/exploratory
             exp_same_aim = parse_strict_json(
                 ctrl.call_tool(
                     "kernel_run",
@@ -2704,7 +2942,7 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                 assert sc_exp["epistemic_header"]["evidence_level"] == "L1"
                 assert sc_exp["epistemic_header"]["epistemic_status"] == "exploratory"
 
-            # Sealed confirmatory run_id paired with a_prim DOES elevate to L3/confirmatory
+            # Sealed dual-approved run retains the complete L1 denominator.
             p_conf = parse_strict_json(
                 ctrl.call_tool(
                     "plot_render",
@@ -2723,8 +2961,37 @@ def test_p0_1_all_4_l3_bypass_vectors_p1_8_mcp_and_p2_hardening() -> None:
                 (ctrl.outputs_dir / f"{p_conf['plot_id']}.png.provenance.json").read_bytes()
             )
             assert isinstance(sc_conf, dict)
-            assert sc_conf["epistemic_header"]["evidence_level"] == "L3"
-            assert sc_conf["epistemic_header"]["epistemic_status"] == "confirmatory"
+            header = sc_conf["epistemic_header"]
+            assert header["evidence_level"] == "L1" and header["epistemic_status"] == "exploratory"
+            assert header["biological_unit_count"] == n_donors
+            assert header["tested_universe_size"] == header["observation_count"] == n_genes
+            assert header["n_failed"] == 0
+
+            # Both original and renamed samples retain their batch covariate requirement.
+            for label, metadata in (
+                ("original", "data/meta.csv"),
+                ("renamed", "data/meta_renamed.csv"),
+            ):
+                omitted = parse_strict_json(
+                    ctrl.call_tool(
+                        "kernel_run",
+                        {
+                            "session_id": "s1",
+                            "kernel_id": "bulk_de",
+                            "purpose": "exploratory",
+                            "parameters": {
+                                "expression": "data/counts_nl.csv",
+                                "metadata": metadata,
+                                "formula": "~ arm",
+                                "target_term": "arm",
+                            },
+                        },
+                    )[0].text  # type: ignore[union-attr]
+                )
+                assert isinstance(omitted, dict) and omitted["ok"] is False, label
+                assert (
+                    "DESIGN_MISMATCH" in omitted["error"] and "table_id" not in omitted["payload"]
+                )
         finally:
             ctrl.close()
 
@@ -2739,15 +3006,16 @@ def _approve_and_run_confirmatory_mcp(
     priv_a: str,
     sr: TrustedSigner,
     priv_r: str,
+    question: str = "Stim versus control within the donor cohort",
     parent_artifact_ids: list[str] | None = None,
     kernel_id: str = "bulk_de",
     design_regime: str = "two_arm_independent_counts",
-) -> tuple[dict[str, Any], dict[str, Any] | None]:
+) -> tuple[dict[str, Any], dict[str, Any]]:
     propose_args: dict[str, Any] = {
         "session_id": session_id,
         "aim_id": aim_id,
         "kind": kernel_id,
-        "question": f"Q {aim_id}",
+        "question": question,
         "estimand": "log2FC",
         "claim_type": "differential_expression",
     }
@@ -2768,12 +3036,14 @@ def _approve_and_run_confirmatory_mcp(
                 "aim_id": aim_id,
                 "kernel_id": kernel_id,
                 "purpose": "confirmatory",
+                "operator_acknowledged_l1": True,
                 "design_regime": design_regime,
                 "parameters": params,
             },
         )[0].text  # type: ignore[union-attr]
     )
     assert isinstance(frozen, dict) and frozen["ok"] is True
+    assert frozen["calibration_status"] == "operator_acknowledged_L1"
     srev = int(frozen["session_revision"])
     apps = [
         sign_approval(
@@ -2800,9 +3070,8 @@ def _approve_and_run_confirmatory_mcp(
             },
         )[0].text  # type: ignore[union-attr]
     )
-    assert isinstance(e5, dict)
-    if not e5["ok"]:
-        return frozen, None
+    assert isinstance(e5, dict) and e5["ok"] is True, e5
+    assert e5["claim_tier"] == "L1"
     run_res = parse_strict_json(
         ctrl.call_tool(
             "kernel_run",
@@ -2812,22 +3081,14 @@ def _approve_and_run_confirmatory_mcp(
                 "plan_id": frozen["plan_id"],
                 "kernel_id": kernel_id,
                 "purpose": "confirmatory",
+                "operator_acknowledged_l1": True,
                 "design_regime": design_regime,
                 "parameters": params,
             },
         )[0].text  # type: ignore[union-attr]
     )
     assert isinstance(run_res, dict)
-    if run_res["ok"]:
-        ctrl.call_tool(
-            "aim_transition",
-            {
-                "session_id": session_id,
-                "aim_id": aim_id,
-                "target_state": "E3",
-                "run_id": run_res["run_id"],
-            },
-        )
+    _check_l1_execution(ctrl, session_id, aim_id, run_res)
     return frozen, run_res
 
 
@@ -2845,10 +3106,17 @@ def _seed_stage2_bulk_cohorts(ws: Path) -> None:
         df.insert(0, "feature_id", gids)
         df.to_csv(ws / "data" / name, index=False)
 
-    def _write_meta(name: str, donors: list[str], arms: list[str], batches: list[str]) -> None:
-        pd.DataFrame({"donor_id": donors, "arm": arms, "batch": batches}).to_csv(
-            ws / "data" / name, index=False
-        )
+    def _write_meta(
+        name: str, donors: list[str], arms: list[str], batches: list[str], prefix: str = "S"
+    ) -> None:
+        pd.DataFrame(
+            {
+                "sample_id": [f"{prefix}{i}" for i in range(len(donors))],
+                "donor_id": donors,
+                "arm": arms,
+                "batch": batches,
+            }
+        ).to_csv(ws / "data" / name, index=False)
 
     arms = ["ctrl"] * 4 + ["stim"] * 4
     batches = ["B1", "B2"] * 4
@@ -2861,7 +3129,7 @@ def _seed_stage2_bulk_cohorts(ws: Path) -> None:
     _write_csv(
         "float_cont.csv",
         np.log2(c_prim.astype(float) + 1.0) + rng_f.normal(0.0, 0.05, size=c_prim.shape),
-        [f"F{i}" for i in range(n_donors)],
+        samples,
         genes,
     )
     _write_meta("ext_ols_meta.csv", [f"OLS_D{i}" for i in range(n_donors)], arms, batches)
@@ -2888,11 +3156,14 @@ def _seed_stage2_bulk_cohorts(ws: Path) -> None:
         [f"PERM_D{i}" for i in range(n_donors)],
         [arms[i] for i in s_perm],
         [batches[i] for i in s_perm],
+        prefix="R",
     )
 
     # Constant-offset clone (counts + 250) with renamed donors
     _write_csv("offset_counts.csv", c_prim + 250, [f"O{i}" for i in range(n_donors)], genes)
-    _write_meta("offset_meta.csv", [f"OFF_D{i}" for i in range(n_donors)], arms, batches)
+    _write_meta(
+        "offset_meta.csv", [f"OFF_D{i}" for i in range(n_donors)], arms, batches, prefix="O"
+    )
 
     # Discordant independent cohort (inverted effect on G000..G011)
     rng_d = np.random.default_rng(3030)
@@ -2900,6 +3171,268 @@ def _seed_stage2_bulk_cohorts(ws: Path) -> None:
     c_disc[:12, :4] *= 3
     _write_csv("disc_counts.csv", c_disc, samples, genes)
     _write_meta("disc_meta.csv", [f"DISC_D{i}" for i in range(n_donors)], arms, batches)
+
+
+@pytest.mark.parametrize("benchmark", [False, True], ids=["E3", "E4"])
+def test_retired_unacknowledged_exploration_seals_l1(tmp_path: Path, benchmark: bool) -> None:
+    """An ordinary exploratory or benchmark run keeps its own route to reviewed L1."""
+    ws = tmp_path.resolve() / "ws"
+    init_workspace_policy(ws, "public_only")
+    cp, mp = _setup_counts_and_meta(ws)
+    ctrl = DevHarnessMcpController(ws)
+    try:
+        ctrl.ledger.create_session(
+            session_id="s", title="Exploration", workspace_mode="public_only"
+        )
+        propose_aim(
+            ctrl.ledger,
+            session_id="s",
+            aim_id="a",
+            kind="bulk_de",
+            question="Stim versus control",
+            estimand="log2FC",
+            claim_type="differential_expression",
+            definition={},
+        )
+        transition_aim(ctrl.ledger, session_id="s", aim_id="a", target_state="E1")
+        transition_aim(ctrl.ledger, session_id="s", aim_id="a", target_state="E2")
+        request = ExecutionRequest(
+            session_id="s",
+            branch_id="s:main",
+            aim_id="a",
+            execution_lane="tier1_curated",
+            kernel_id="bulk_de",
+            purpose="benchmark" if benchmark else "exploratory",
+            parameters={
+                "expression": str(cp),
+                "metadata": str(mp),
+                "formula": "~ arm + batch",
+                "target_term": "arm",
+            },
+        )
+        plan = ctrl.executor.freeze_plan(request)
+        assert plan["calibration_status"] == "uncalibrated_L1"
+        if benchmark:
+            transition_aim(
+                ctrl.ledger, session_id="s", aim_id="a", target_state="E4", plan_id=plan["plan_id"]
+            )
+        result = ctrl.executor.execute_tier1(
+            request.model_copy(update={"plan_id": plan["plan_id"]})
+        )
+        assert result.status == "completed" and result.evidence_tier == "L1"
+        assert result.calibration_status == "uncalibrated_L1"
+        if not benchmark:
+            transition_aim(
+                ctrl.ledger, session_id="s", aim_id="a", target_state="E3", run_id=result.run_id
+            )
+        _seal_l1(ctrl, "s", "a", result.run_id)
+        with ctrl.ledger.transaction() as conn:
+            assert conn.execute("SELECT count(*) FROM approvals").fetchone()[0] == 0
+        assert ctrl.ledger.verify_chain()[0] is True
+    finally:
+        ctrl.close()
+
+
+def test_retired_l1_report_and_keyed_input_controls(tmp_path: Path) -> None:
+    """Verify the report refers to the actual reviewed fit and physical donor axis."""
+    ws = tmp_path.resolve() / "ws"
+    init_workspace_policy(ws, "public_only")
+    _seed_stage2_bulk_cohorts(ws)
+    priv_a, pub_a = generate_ed25519_keypair()
+    priv_r, pub_r = generate_ed25519_keypair()
+    sa = TrustedSigner(key_id="ka", subject_id="alice", role="author", public_key_pem=pub_a)
+    sr = TrustedSigner(key_id="kr", subject_id="bob", role="reviewer", public_key_pem=pub_r)
+    init_trust_store(ws, [sa, sr])
+    meta = pd.read_csv(ws / "data/prim_meta.csv")
+    meta.iloc[::-1].to_csv(ws / "data/reversed.csv", index=False)
+    ctrl = DevHarnessMcpController(ws)
+    try:
+        ctrl.call_tool("session_open", {"session_id": "report", "title": "Keyed fit"})
+        params = {
+            "expression": "data/prim_counts.csv",
+            "metadata": "data/reversed.csv",
+            "formula": "~ arm + batch",
+            "target_term": "arm",
+        }
+        _, run = _approve_and_run_confirmatory_mcp(
+            ctrl,
+            session_id="report",
+            aim_id="de",
+            params=params,
+            sa=sa,
+            sr=sr,
+            priv_a=priv_a,
+            priv_r=priv_r,
+        )
+        payload = run["payload"]
+        assert payload["biological_unit_count"] == len(set(payload["biological_unit_hashes"])) == 8
+        table = pd.read_parquet(ctrl.ops.resolve_table(payload["table_id"], session_id="report"))
+        fit = table.set_index("feature_id", verify_integrity=True)
+        assert set(fit.index) == {f"G{i:03d}" for i in range(60)}
+        assert (fit.loc[[f"G{i:03d}" for i in range(12)], "effect"] > 0).all()
+        _seal_l1(ctrl, "report", "de", run["run_id"])
+        report = build_session_report(
+            policy=ctrl.policy,
+            ledger=ctrl.ledger,
+            dag=ctrl.dag,
+            ops=ctrl.ops,
+            session_id="report",
+            read_only=True,
+            scrub_fn=ctrl._scrub_value,
+        )
+        conclusions = report["conclusions_and_uncertainty"]
+        assert report["kpis"]["evidence_tier"] == conclusions["highest_evidence_tier"] == "L1"
+        assert conclusions["clinical_release_allowed"] is False
+        (aim,) = report["questions"]
+        assert aim["epistemic_state"] == "E6" and aim["claim_tier"] == "L1"
+        (review,) = conclusions["reviews"]
+        assert review["aim_id"] == aim["aim_id"] == "de" and review["run_id"] == run["run_id"]
+        assert review["verdict"] == "PASS" and review["claim_tier"] == "L1"
+        with ctrl.ledger.transaction() as conn:
+            record = conn.execute(
+                "SELECT report_json FROM critic_reviews WHERE review_id=?", (review["review_id"],)
+            ).fetchone()
+        stored = parse_strict_json(record["report_json"])
+        assert isinstance(stored, dict) and sha256_json(stored) == review["report_sha256"]
+        assert stored["table_census"]["primary"]["table_sha256"] == payload["table_sha256"]
+        for label, frame in (
+            ("missing", meta.drop(columns=["sample_id"])),
+            ("duplicate", meta.assign(sample_id=["S0"] * len(meta))),
+            ("substitution", meta.replace({"sample_id": {"S7": "unknown_sample"}})),
+        ):
+            frame.to_csv(ws / f"data/{label}.csv", index=False)
+            rejected = parse_strict_json(
+                ctrl.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "report",
+                        "kernel_id": "bulk_de",
+                        "purpose": "exploratory",
+                        "parameters": {**params, "metadata": f"data/{label}.csv"},
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(rejected, dict) and rejected["ok"] is False, label
+            assert "KEY_MISMATCH" in rejected["error"] and "table_id" not in rejected["payload"]
+        assert ctrl.ledger.verify_chain()[0] is True
+    finally:
+        ctrl.close()
+
+
+@pytest.mark.parametrize("scenario", ["matched", "question", "exposed", "missing"])
+def test_retired_review_comparison_scope(tmp_path: Path, scenario: str) -> None:
+    """Change only the frozen question, prior peer disclosure or supplied evidence."""
+    ws = tmp_path.resolve() / "ws"
+    init_workspace_policy(ws, "public_only")
+    _seed_stage2_bulk_cohorts(ws)
+    priv_a, pub_a = generate_ed25519_keypair()
+    priv_r, pub_r = generate_ed25519_keypair()
+    sa = TrustedSigner(key_id="ka", subject_id="alice", role="author", public_key_pem=pub_a)
+    sr = TrustedSigner(key_id="kr", subject_id="bob", role="reviewer", public_key_pem=pub_r)
+    init_trust_store(ws, [sa, sr])
+    ctrl = DevHarnessMcpController(ws)
+    try:
+        ctrl.call_tool("session_open", {"session_id": "scope", "title": "Comparison scope"})
+
+        def fit(aim: str, cohort: str, question: str = "Stim versus control") -> dict[str, Any]:
+            _, run = _approve_and_run_confirmatory_mcp(
+                ctrl,
+                session_id="scope",
+                aim_id=aim,
+                question=question,
+                sa=sa,
+                sr=sr,
+                priv_a=priv_a,
+                priv_r=priv_r,
+                params={
+                    "expression": f"data/{cohort}_counts.csv",
+                    "metadata": f"data/{cohort}_meta.csv",
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+            )
+            return run
+
+        primary = fit("primary", "prim")
+        prior = fit("prior", "ext") if scenario == "exposed" else None
+        question = (
+            "Another scientific question" if scenario == "question" else "Stim versus control"
+        )
+        peer = fit("peer", "ext", question)
+        left = _review_l1(ctrl, "scope", "primary", primary["run_id"])
+        right = _review_l1(ctrl, "scope", "peer", peer["run_id"])
+        a = left["table_census"]["primary"]["comparison_sha256"]
+        b = right["table_census"]["primary"]["comparison_sha256"]
+        assert len(a) == len(b) == 64 and (a == b) == (scenario != "question")
+        # All four scenarios have the same numerical support. Only the recorded
+        # question, evidence supplied at review, or prior access differs.
+        tables = [
+            pd.read_parquet(ctrl.ops.resolve_table(r["payload"]["table_id"], session_id="scope"))
+            for r in (primary, peer)
+        ]
+        diagnostic = corroborate_external_cohort(
+            primary_rows=tables[0].to_dict("records"),
+            external_rows=tables[1].to_dict("records"),
+            claim_type="differential_expression",
+        )
+        assert diagnostic["shared_universe_size"] == 60 and diagnostic["corroborated"] is True
+        audit = right["forking_paths_audit"]
+        assert audit["requires_l1_cap"] is (prior is not None)
+        if prior is not None:
+            assert [r["run_id"] for r in audit["unexempted_peeking_runs"]] == [prior["run_id"]]
+        review = ctrl.ops.run_critic_review(
+            session_id="scope",
+            aim_id="primary",
+            run_id=primary["run_id"],
+            claim_type="differential_expression",
+            requested_tier="L3",
+            external_table_id=None if scenario == "missing" else peer["payload"]["table_id"],
+        )
+        if scenario == "question":
+            _assert_retired(
+                review, "L3_corroboration_failed:unresolved_or_incompatible_approved_contrast"
+            )
+            assert review["corroboration"]["corroborated"] is False
+        elif scenario == "exposed":
+            _assert_retired(review, "forking_paths_external_cohort_peeked_L1_cap")
+            assert review["external_forking_paths_audit"] == audit
+        elif scenario == "missing":
+            _assert_retired(review, "L3_requires_external_cohort_table")
+            assert review["corroboration"] is None
+        else:
+            _check_replication(ctrl, "scope", primary, peer, review, family_size=60)
+        assert ctrl.ledger.verify_chain()[0] is True
+    finally:
+        ctrl.close()
+
+
+def test_retired_null_diagnostic_requires_complete_statistics() -> None:
+    rows = [
+        dict(
+            feature_id=f"G{i:03d}",
+            effect=0.01,
+            se=0.05,
+            p_value=0.8,
+            q_value=0.8,
+            status="estimated",
+        )
+        for i in range(60)
+    ]
+    peer = [dict(row, effect=-0.01) for row in reversed(rows)]
+    good = corroborate_external_cohort(
+        primary_rows=rows, external_rows=peer, claim_type="null_finding", null_mde_log2fc=0.25
+    )
+    assert good["corroborated"] is True and good["shared_universe_size"] == 60
+    for value in (None, float("nan")):
+        damaged = [dict(peer[0], q_value=value), *peer[1:]]
+        rejected = corroborate_external_cohort(
+            primary_rows=rows,
+            external_rows=damaged,
+            claim_type="null_finding",
+            null_mde_log2fc=0.25,
+        )
+        assert rejected["corroborated"] is False and rejected["shared_universe_size"] == 60
+        assert rejected["reason"] == "invalid_or_missing_q_value"
 
 
 def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
@@ -2967,6 +3500,10 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                     "SELECT seq, payload_json FROM events WHERE kind = 'approval_verified'"
                 ).fetchall()
             assert len(app_rows) == 2 and len(ev_rows) == 2
+            assert {(ar["role"], ar["signer_id"]) for ar in app_rows} == {
+                ("author", "alice"),
+                ("reviewer", "bob"),
+            }
             ev_by_seq = {int(r["seq"]): parse_strict_json(str(r["payload_json"])) for r in ev_rows}
             for ar in app_rows:
                 ev_pay = ev_by_seq[int(ar["event_seq"])]
@@ -2984,26 +3521,6 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                     "approval_sha256",
                 ):
                     assert ev_pay.get(col) == str(ar[col]), (col, ev_pay)
-
-            # P0 #1a: fractional ambient_adjusted_counts refused cleanly by COUNT-1
-            amb_run = parse_strict_json(
-                ctrl.call_tool(
-                    "kernel_run",
-                    {
-                        "session_id": "s1",
-                        "kernel_id": "bulk_de",
-                        "purpose": "exploratory",
-                        "parameters": {
-                            "expression": "data/amb_frac.csv",
-                            "metadata": "data/prim_meta.csv",
-                            "formula": "~ arm + batch",
-                            "target_term": "arm",
-                            "measurement_class": "ambient_adjusted_counts",
-                        },
-                    },
-                )[0].text  # type: ignore[union-attr]
-            )
-            assert isinstance(amb_run, dict) and amb_run["ok"] is False
 
             # P0 #1b: Gaussian OLS (explicit continuous_normalized & auto-detected float CSV)
             ols_params = {
@@ -3023,28 +3540,26 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                 sr=sr,
                 priv_r=priv_r,
             )
-            if ols_run is None:
-                assert ols_frozen["calibration_status"] == "uncalibrated_L1"
-            elif ols_run["ok"]:
-                assert ols_run["payload"]["model"] == "gaussian_ols"
-                assert ols_run["payload"]["count_1_verified"] is False
-                rev_ols_l2 = ctrl.ops.run_critic_review(
-                    session_id="s1",
-                    aim_id="a_ols",
-                    run_id=ols_run["run_id"],
-                    claim_type="differential_expression",
-                    requested_tier="L2",
-                )
-                assert rev_ols_l2["verdict"] == "VETO"
-                rev_ols_l3 = ctrl.ops.run_critic_review(
-                    session_id="s1",
-                    aim_id="a_prim",
-                    run_id=prim_run["run_id"],
-                    external_table_id=ols_run["payload"]["table_id"],
-                    claim_type="differential_expression",
-                    requested_tier="L3",
-                )
-                assert rev_ols_l3["verdict"] == "VETO"
+            assert ols_frozen["calibration_status"] == "operator_acknowledged_L1"
+            assert ols_run["payload"]["model"] == "gaussian_ols"
+            assert ols_run["payload"]["count_1_verified"] is False
+            rev_ols_l2 = ctrl.ops.run_critic_review(
+                session_id="s1",
+                aim_id="a_ols",
+                run_id=ols_run["run_id"],
+                claim_type="differential_expression",
+                requested_tier="L2",
+            )
+            _assert_retired(rev_ols_l2, "forking_paths_unsplit_cohort_peeked_L1_cap")
+            rev_ols_l3 = ctrl.ops.run_critic_review(
+                session_id="s1",
+                aim_id="a_prim",
+                run_id=prim_run["run_id"],
+                external_table_id=ols_run["payload"]["table_id"],
+                claim_type="differential_expression",
+                requested_tier="L3",
+            )
+            _assert_retired(rev_ols_l3, "L3_external_cohort_requires_calibrated_count_model")
 
             float_params = {
                 "expression": "data/float_cont.csv",
@@ -3062,20 +3577,45 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                 sr=sr,
                 priv_r=priv_r,
             )
-            if float_run is not None and float_run["ok"]:
-                assert float_run["payload"]["model"] == "gaussian_ols"
-                rev_fl_l3 = ctrl.ops.run_critic_review(
-                    session_id="s1",
-                    aim_id="a_prim",
-                    run_id=prim_run["run_id"],
-                    external_table_id=float_run["payload"]["table_id"],
-                    claim_type="differential_expression",
-                    requested_tier="L3",
-                )
-                assert rev_fl_l3["verdict"] == "VETO"
-            else:
-                assert float_run is not None and float_run["ok"] is False
-                assert float_run["evidence_tier"] in ("none", "L1")
+            assert float_run["payload"]["count_1_verified"] is False
+            assert float_run["payload"]["model"] == "gaussian_ols"
+            rev_fl_l3 = ctrl.ops.run_critic_review(
+                session_id="s1",
+                aim_id="a_prim",
+                run_id=prim_run["run_id"],
+                external_table_id=float_run["payload"]["table_id"],
+                claim_type="differential_expression",
+                requested_tier="L3",
+            )
+            _assert_retired(rev_fl_l3, "L3_external_cohort_requires_calibrated_count_model")
+
+            # Review before the case-variant reuse exposes these same counts.
+            _, good_ext = _approve_and_run_confirmatory_mcp(
+                ctrl,
+                session_id="s1",
+                aim_id="a_good_ext",
+                params={
+                    "expression": "data/ext_counts.csv",
+                    "metadata": "data/ext_meta.csv",
+                    "formula": "~ arm + batch",
+                    "target_term": "arm",
+                },
+                sa=sa,
+                priv_a=priv_a,
+                sr=sr,
+                priv_r=priv_r,
+            )
+            assert good_ext is not None and good_ext["ok"] is True
+            rev_ok = ctrl.ops.run_critic_review(
+                session_id="s1",
+                aim_id="a_prim",
+                run_id=prim_run["run_id"],
+                table_id=prim_tid,
+                external_table_id=good_ext["payload"]["table_id"],
+                claim_type="differential_expression",
+                requested_tier="L3",
+            )
+            _check_replication(ctrl, "s1", prim_run, good_ext, rev_ok, family_size=60)
 
             # P1 #6: case-variant donors, permuted+renamed matrix, and counts+250 all VETOed
             for aid, expr, meta, want_hold in (
@@ -3089,13 +3629,13 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                     "a_perm",
                     "data/perm_counts.csv",
                     "data/perm_meta.csv",
-                    "L3_external_cohort_must_use_independent_expression_input",
+                    _SIMILAR,
                 ),
                 (
                     "a_offset",
                     "data/offset_counts.csv",
                     "data/offset_meta.csv",
-                    "L3_external_cohort_must_use_independent_expression_input",
+                    _SIMILAR,
                 ),
             ):
                 _, ext_r = _approve_and_run_confirmatory_mcp(
@@ -3145,36 +3685,8 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                     claim_type="differential_expression",
                     requested_tier="L3",
                 )
-                assert rev_veto["verdict"] == "VETO", (aid, rev_veto)
-                assert want_hold in rev_veto["holds"], (aid, rev_veto["holds"])
-
-            # Genuine independent cohort still reaches PASS/L3
-            _, good_ext = _approve_and_run_confirmatory_mcp(
-                ctrl,
-                session_id="s1",
-                aim_id="a_good_ext",
-                params={
-                    "expression": "data/ext_counts.csv",
-                    "metadata": "data/ext_meta.csv",
-                    "formula": "~ arm + batch",
-                    "target_term": "arm",
-                },
-                sa=sa,
-                priv_a=priv_a,
-                sr=sr,
-                priv_r=priv_r,
-            )
-            assert good_ext is not None and good_ext["ok"] is True
-            rev_ok = ctrl.ops.run_critic_review(
-                session_id="s1",
-                aim_id="a_prim",
-                run_id=prim_run["run_id"],
-                table_id=prim_tid,
-                external_table_id=good_ext["payload"]["table_id"],
-                claim_type="differential_expression",
-                requested_tier="L3",
-            )
-            assert rev_ok["verdict"] == "PASS" and rev_ok["claim_tier"] == "L3"
+                _assert_retired(rev_veto, want_hold)
+                assert rev_veto["corroboration"] is None
 
             # P0 #3: discordant external parquet sign-flip + artifacts.sha256 tamper fails closed
             _, disc_run = _approve_and_run_confirmatory_mcp(
@@ -3203,7 +3715,31 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                 claim_type="differential_expression",
                 requested_tier="L3",
             )
-            assert rev_disc["verdict"] == "VETO"
+            _check_replication(
+                ctrl, "s1", prim_run, disc_run, rev_disc, family_size=60, concordant=False
+            )
+            # P0 #1a: fractional ambient_adjusted_counts refused cleanly by COUNT-1
+            amb_run = parse_strict_json(
+                ctrl.call_tool(
+                    "kernel_run",
+                    {
+                        "session_id": "s1",
+                        "kernel_id": "bulk_de",
+                        "purpose": "exploratory",
+                        "parameters": {
+                            "expression": "data/amb_frac.csv",
+                            "metadata": "data/prim_meta.csv",
+                            "formula": "~ arm + batch",
+                            "target_term": "arm",
+                            "measurement_class": "ambient_adjusted_counts",
+                        },
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(amb_run, dict) and amb_run["ok"] is False
+            assert "COUNT-1 verification failed" in amb_run["error"]
+
+            _seal_l1(ctrl, "s1", "a_prim", prim_run["run_id"])
             assert ctrl.ledger.verify_chain()[0] is True
 
             disc_path = ctrl.ops.resolve_table(disc_tid, session_id="s1")
@@ -3255,6 +3791,7 @@ def test_stage2_p0_1_p0_3_p1_5_p1_6_bulk_de_l3_and_approvals() -> None:
                 )[0].text  # type: ignore[union-attr]
             )
             assert isinstance(mcp_tamper, dict) and mcp_tamper["ok"] is False
+            assert "table_sha256" in mcp_tamper["diagnostics"][0]["message"]
         finally:
             ctrl.close()
 
@@ -3321,7 +3858,7 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
                 assert isinstance(sidecar, dict)
                 return dict(sidecar["epistemic_header"])
 
-            # 1) E6/L2 -> E_ABSTAIN MUST stay L1/exploratory
+            # 1) E6/L1 -> E_ABSTAIN MUST stay L1/exploratory
             _, r_abs = _approve_and_run_confirmatory_mcp(
                 ctrl,
                 session_id="s1",
@@ -3340,21 +3877,28 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
                 claim_type="differential_expression",
                 requested_tier="L2",
             )
-            assert rev_abs["verdict"] == "PASS"
-            ctrl.ops.transition_aim_with_approvals(
+            _assert_retired(rev_abs)
+            rev_abs = _review_l1(ctrl, "s1", "a_abs", r_abs["run_id"])
+            sealed = ctrl.ops.transition_aim_with_approvals(
                 session_id="s1",
                 aim_id="a_abs",
                 target_state="E6",
                 run_id=r_abs["run_id"],
                 review_id=rev_abs["review_id"],
-                requested_tier="L2",
+                requested_tier="L1",
             )
+            assert sealed["epistemic_state"] == "E6" and sealed["claim_tier"] == "L1"
             ctrl.ops.transition_aim_with_approvals(
                 session_id="s1",
                 aim_id="a_abs",
                 target_state="E_ABSTAIN",
                 reason="retracted_by_operator",
             )
+            with ctrl.ledger.transaction() as conn:
+                revoked = conn.execute(
+                    "SELECT stale FROM critic_reviews WHERE review_id = ?", (rev_abs["review_id"],)
+                ).fetchone()
+            assert revoked["stale"] == 1
             hdr_abs = _plot_header("a_abs", r_abs["run_id"], r_abs["payload"]["table_id"])
             assert hdr_abs["evidence_level"] == "L1"
             assert hdr_abs["epistemic_status"] == "exploratory"
@@ -3379,15 +3923,20 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
                 claim_type="differential_expression",
                 requested_tier="L2",
             )
-            assert rev_inv["verdict"] == "PASS"
-            ctrl.ops.transition_aim_with_approvals(
+            _assert_retired(rev_inv, "forking_paths_unsplit_cohort_peeked_L1_cap")
+            assert r_abs["run_id"] in {
+                link["run_id"] for link in rev_inv["forking_paths_audit"]["unexempted_peeking_runs"]
+            }
+            rev_inv = _review_l1(ctrl, "s1", "a_inv", r_inv["run_id"])
+            sealed = ctrl.ops.transition_aim_with_approvals(
                 session_id="s1",
                 aim_id="a_inv",
                 target_state="E6",
                 run_id=r_inv["run_id"],
                 review_id=rev_inv["review_id"],
-                requested_tier="L2",
+                requested_tier="L1",
             )
+            assert sealed["epistemic_state"] == "E6" and sealed["claim_tier"] == "L1"
             propagate_invalidation(
                 ctrl.ledger,
                 session_id="s1",
@@ -3404,12 +3953,31 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
             assert hdr_inv["evidence_level"] == "L1"
             assert hdr_inv["epistemic_status"] == "exploratory"
 
-            # 3) E6 sealed with requested_tier='none' MUST stay L1/exploratory
+            before_retry = ctrl.ledger.verify_chain()
+            with pytest.raises(PermissionError, match="Invalidated compute input"):
+                ctrl.executor.execute_tier1(
+                    ExecutionRequest(
+                        session_id="s1",
+                        branch_id="s1:main",
+                        execution_lane="tier1_curated",
+                        kernel_id="bulk_de",
+                        purpose="exploratory",
+                        parameters=params,
+                    )
+                )
+            assert ctrl.ledger.verify_chain() == before_retry
+
+            # 3) Refuse an implicit E6 tier. The unsealed plot must stay L1/exploratory.
             _, r_none = _approve_and_run_confirmatory_mcp(
                 ctrl,
                 session_id="s1",
                 aim_id="a_e6_none",
-                params=params,
+                # The independent synthetic cohort is unaffected by the retraction.
+                params={
+                    **params,
+                    "expression": "data/ext_counts.csv",
+                    "metadata": "data/ext_meta.csv",
+                },
                 sa=sa,
                 priv_a=priv_a,
                 sr=sr,
@@ -3423,18 +3991,22 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
                 claim_type="differential_expression",
                 requested_tier="L2",
             )
-            assert rev_none["verdict"] == "PASS"
-            ctrl.ops.transition_aim_with_approvals(
-                session_id="s1",
-                aim_id="a_e6_none",
-                target_state="E6",
-                run_id=r_none["run_id"],
-                review_id=rev_none["review_id"],
-                requested_tier="none",
-            )
+            _assert_retired(rev_none)
+            rev_none = _review_l1(ctrl, "s1", "a_e6_none", r_none["run_id"])
+            with pytest.raises(ValueError, match="explicit L1 request"):
+                ctrl.ops.transition_aim_with_approvals(
+                    session_id="s1",
+                    aim_id="a_e6_none",
+                    target_state="E6",
+                    run_id=r_none["run_id"],
+                    review_id=rev_none["review_id"],
+                    requested_tier="none",
+                )
             hdr_none = _plot_header("a_e6_none", r_none["run_id"], r_none["payload"]["table_id"])
             assert hdr_none["evidence_level"] == "L1"
             assert hdr_none["epistemic_status"] == "exploratory"
+
+            _seal_l1(ctrl, "s1", "a_e6_none", r_none["run_id"])
 
             # 4) Cross-session isolation in MCP table kernels & query_table
             ctrl.call_tool("session_open", {"session_id": "s2", "title": "Session2"})
@@ -3510,26 +4082,39 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
             df.insert(0, "feature_id", gids)
             df.to_csv(ws / "data" / name, index=False)
 
-        def _write_meta(name: str, donors: list[str], arm_l: list[str], bat_l: list[str]) -> None:
-            pd.DataFrame({"donor_id": donors, "arm": arm_l, "batch": bat_l}).to_csv(
-                ws / "data" / name, index=False
-            )
+        def _write_meta(
+            name: str, donors: list[str], arm_l: list[str], bat_l: list[str], prefix: str = "HS"
+        ) -> None:
+            pd.DataFrame(
+                {
+                    "sample_id": [f"{prefix}{i}" for i in range(len(donors))],
+                    "donor_id": donors,
+                    "arm": arm_l,
+                    "batch": bat_l,
+                }
+            ).to_csv(ws / "data" / name, index=False)
 
         _write_csv("prim.csv", c_prim, samples, genes)
         _write_meta("prim_meta.csv", [f"p{i:02d}" for i in range(n_donors)], arms, batches)
 
         # Attack 1: global +250 with renamed donors
         _write_csv("shift250.csv", c_prim + 250, [f"A{i}" for i in range(n_donors)], genes)
-        _write_meta("shift250_meta.csv", [f"A_D{i:02d}" for i in range(n_donors)], arms, batches)
+        _write_meta(
+            "shift250_meta.csv", [f"A_D{i:02d}" for i in range(n_donors)], arms, batches, prefix="A"
+        )
 
         # Attack 2: global +500 with renamed donors
         _write_csv("shift500.csv", c_prim + 500, [f"B{i}" for i in range(n_donors)], genes)
-        _write_meta("shift500_meta.csv", [f"B_D{i:02d}" for i in range(n_donors)], arms, batches)
+        _write_meta(
+            "shift500_meta.csv", [f"B_D{i:02d}" for i in range(n_donors)], arms, batches, prefix="B"
+        )
 
         # Attack 3: per-gene +c_g with renamed donors
         cg = rng.integers(5, 600, size=(n_genes, 1), dtype=np.int64)
         _write_csv("per_gene.csv", c_prim + cg, [f"C{i}" for i in range(n_donors)], genes)
-        _write_meta("per_gene_meta.csv", [f"C_D{i:02d}" for i in range(n_donors)], arms, batches)
+        _write_meta(
+            "per_gene_meta.csv", [f"C_D{i:02d}" for i in range(n_donors)], arms, batches, prefix="C"
+        )
 
         # Attack 4: integer scale + shift (2 * counts + 250) + row/col permutation + renamed donors
         g_perm = np.arange(n_genes)[::-1]
@@ -3545,6 +4130,7 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
             [f"D_D{i:02d}" for i in range(n_donors)],
             [arms[i] for i in s_perm],
             [batches[i] for i in s_perm],
+            prefix="D",
         )
 
         # Attack 5: AnnData H5AD (obs x vars) with per-gene +c_g and renamed donors
@@ -3561,7 +4147,9 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
             ),
             var=pd.DataFrame(index=genes),
         ).write_h5ad(h5_path)
-        _write_meta("h5_meta.csv", [f"H5_D{i:02d}" for i in range(n_donors)], arms, batches)
+        _write_meta(
+            "h5_meta.csv", [f"H5_D{i:02d}" for i in range(n_donors)], arms, batches, prefix="H5S"
+        )
 
         # Genuine independent heterogeneous biological cohort (fresh RNG draw, same biology)
         rng_ind = np.random.default_rng(999111)
@@ -3569,7 +4157,9 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
         c_ind[:10, 4:] *= 4
         c_ind[10:20, :4] *= 4
         _write_csv("indep.csv", c_ind, [f"I{i}" for i in range(n_donors)], genes)
-        _write_meta("indep_meta.csv", [f"IND_D{i:02d}" for i in range(n_donors)], arms, batches)
+        _write_meta(
+            "indep_meta.csv", [f"IND_D{i:02d}" for i in range(n_donors)], arms, batches, prefix="I"
+        )
 
         # Direct digest invariants across chunked CSR, per-gene shifts, scales, and signed floats
         _, _, c_base, _, _ = _canonical_csr_blocks_matrix_fingerprints(
@@ -3661,7 +4251,8 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
                     requested_tier="L3",
                 )
                 assert rev["verdict"] == "VETO", (aid, rev)
-                assert "L3_external_cohort_must_use_independent_expression_input" in rev["holds"]
+                _assert_retired(rev, _SIMILAR)
+                assert rev["corroboration"] is None
                 e6_refuse = parse_strict_json(
                     ctrl.call_tool(
                         "aim_transition",
@@ -3677,7 +4268,7 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
                 )
                 assert isinstance(e6_refuse, dict) and e6_refuse["ok"] is False, (aid, e6_refuse)
 
-            # Genuinely independent heterogeneous biological cohort seals E6/L3 cleanly
+            # Independent heterogeneous cohort gives diagnostic support without promotion.
             _, ind_r = _approve_and_run_confirmatory_mcp(
                 ctrl,
                 session_id="sh",
@@ -3695,7 +4286,7 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
             )
             assert ind_r is not None and ind_r["ok"] is True
             assert ind_r["payload"]["input_matrix_centered_sha256"] != prim_centered
-            rev_pass = ctrl.ops.run_critic_review(
+            rev_independent = ctrl.ops.run_critic_review(
                 session_id="sh",
                 aim_id="a_prim",
                 run_id=prim_run["run_id"],
@@ -3704,8 +4295,10 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
                 claim_type="differential_expression",
                 requested_tier="L3",
             )
-            assert rev_pass["verdict"] == "PASS" and rev_pass["claim_tier"] == "L3", rev_pass
-            e6_ok = parse_strict_json(
+            _check_replication(
+                ctrl, "sh", prim_run, ind_r, rev_independent, family_size=n_genes, gene_prefix="HG"
+            )
+            e6_denied = parse_strict_json(
                 ctrl.call_tool(
                     "aim_transition",
                     {
@@ -3713,13 +4306,13 @@ def test_stage2_p1_6c_heterogeneous_shift_scale_l3_veto_and_h5ad_parity() -> Non
                         "aim_id": "a_prim",
                         "target_state": "E6",
                         "run_id": prim_run["run_id"],
-                        "review_id": rev_pass["review_id"],
+                        "review_id": rev_independent["review_id"],
                         "requested_tier": "L3",
                     },
                 )[0].text  # type: ignore[union-attr]
             )
-            assert isinstance(e6_ok, dict) and e6_ok["ok"] is True
-            assert e6_ok["epistemic_state"] == "E6" and e6_ok["claim_tier"] == "L3"
+            assert isinstance(e6_denied, dict) and e6_denied["ok"] is False
+            _seal_l1(ctrl, "sh", "a_prim", prim_run["run_id"])
             assert ctrl.ledger.verify_chain()[0] is True
         finally:
             ctrl.close()
@@ -3738,7 +4331,7 @@ def _write_bulk_pair_for_stage2(
     df = pd.DataFrame(mat, columns=samples)
     df.insert(0, "feature_id", genes)
     df.to_csv(data_dir / f"{stem}.csv", index=False)
-    pd.DataFrame({"donor_id": donors, "arm": arms, "batch": batches}).to_csv(
+    pd.DataFrame({"sample_id": samples, "donor_id": donors, "arm": arms, "batch": batches}).to_csv(
         data_dir / f"{stem}_meta.csv", index=False
     )
     return f"data/{stem}.csv", f"data/{stem}_meta.csv"
@@ -3920,6 +4513,7 @@ def test_stage2_p1_1_l3_partial_edit_drop_one_float_boundary_and_scrna_pb() -> N
         ).write_h5ad(data_dir / "a6_h5_1cell.h5ad")
         pd.DataFrame(
             {
+                "sample_id": [f"A6S{i}" for i in range(n_donors)],
                 "donor_id": [f"A6D{i:02d}" for i in range(n_donors)],
                 "arm": arms12,
                 "batch": batches12,
@@ -4054,7 +4648,8 @@ def test_stage2_p1_1_l3_partial_edit_drop_one_float_boundary_and_scrna_pb() -> N
                     requested_tier="L3",
                 )
                 assert rev["verdict"] == "VETO", (aid, rev)
-                assert "L3_external_cohort_must_use_independent_expression_input" in rev["holds"]
+                _assert_retired(rev, _SIMILAR)
+                assert rev["corroboration"] is None
 
             # Attack 7: drop 1/8 zero-shift VETOed
             _, p8_r = _approve_and_run_confirmatory_mcp(
@@ -4098,7 +4693,8 @@ def test_stage2_p1_1_l3_partial_edit_drop_one_float_boundary_and_scrna_pb() -> N
                 requested_tier="L3",
             )
             assert rev_d7["verdict"] == "VETO"
-            assert "L3_external_cohort_must_use_independent_expression_input" in rev_d7["holds"]
+            _assert_retired(rev_d7, _SIMILAR)
+            assert rev_d7["corroboration"] is None
 
             # Attack 8: scRNA H5AD vs own donor-pseudobulk CSV + 250 VETOed
             _, sc1_r = _approve_and_run_confirmatory_mcp(
@@ -4145,9 +4741,10 @@ def test_stage2_p1_1_l3_partial_edit_drop_one_float_boundary_and_scrna_pb() -> N
                 requested_tier="L3",
             )
             assert rev_sc_pb["verdict"] == "VETO", rev_sc_pb
-            assert "L3_external_cohort_must_use_independent_expression_input" in rev_sc_pb["holds"]
+            _assert_retired(rev_sc_pb, _SIMILAR)
+            assert rev_sc_pb["corroboration"] is None
 
-            # Genuine independent bulk & independent scRNA cohorts PASS/L3 with 0 false positives
+            # Independent bulk and scRNA controls must both pass the diagnostic.
             _, ind_r = _approve_and_run_confirmatory_mcp(
                 ctrl,
                 session_id="sp11",
@@ -4191,7 +4788,7 @@ def test_stage2_p1_1_l3_partial_edit_drop_one_float_boundary_and_scrna_pb() -> N
                 claim_type="differential_expression",
                 requested_tier="L3",
             )
-            assert rev_ind["verdict"] == "PASS" and rev_ind["claim_tier"] == "L3", rev_ind
+            _check_replication(ctrl, "sp11", prim_r, ind_r, rev_ind, family_size=n_genes)
             rev_sc_ind = ctrl.ops.run_critic_review(
                 session_id="sp11",
                 aim_id="a_sc1",
@@ -4201,7 +4798,9 @@ def test_stage2_p1_1_l3_partial_edit_drop_one_float_boundary_and_scrna_pb() -> N
                 claim_type="differential_expression",
                 requested_tier="L3",
             )
-            assert rev_sc_ind["verdict"] == "PASS" and rev_sc_ind["claim_tier"] == "L3", rev_sc_ind
+            _check_replication(ctrl, "sp11", sc1_r, sc2_r, rev_sc_ind, family_size=len(sc_genes))
+            _seal_l1(ctrl, "sp11", "a_prim", prim_r["run_id"])
+            _seal_l1(ctrl, "sp11", "a_sc1", sc1_r["run_id"])
             assert ctrl.ledger.verify_chain()[0] is True
         finally:
             ctrl.close()
@@ -4339,6 +4938,7 @@ def test_stage2_apfs_case_isolation_staggered_e5_pii_sanitize_critic_and_pq() ->
                     execution_lane="tier1_curated",
                     kernel_id="bulk_de",
                     purpose="confirmatory",
+                    operator_acknowledged_l1=True,
                     parameters={
                         "expression": str(cp),
                         "metadata": str(mp),
