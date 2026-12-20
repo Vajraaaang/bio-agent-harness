@@ -729,7 +729,11 @@ class WorkspaceKernelService:
         """Resolve for current use only. Critic diagnostics can inspect prior bytes separately."""
         result = self._verified_bytes(artifact_id, session_id=session_id)
         with self.ledger.transaction() as conn:
-            require_current_artifact(conn, artifact_id)
+            producer = require_current_artifact(conn, artifact_id)
+            if producer:
+                self.ledger.require_current_ancestry(conn)
+            self.ledger.require_no_unpublished_input(artifact_id, conn=conn)
+            self.ledger.require_no_unpublished_input(str(result[0]), conn=conn)
         return result
 
     def _verified_bytes(self, artifact_id: str, *, session_id: str | None) -> tuple[Path, str]:
@@ -822,7 +826,8 @@ class WorkspaceKernelService:
                 ).fetchall()
             if arows:
                 for ar in arows:
-                    require_current_artifact(conn, str(ar["artifact_id"]))
+                    if require_current_artifact(conn, str(ar["artifact_id"])):
+                        self.ledger.require_current_ancestry(conn)
                 if active_bid is not None and valid_sid and active_sid is not None:
                     for ar in arows:
                         cand_aid = str(ar["artifact_id"])
@@ -838,6 +843,8 @@ class WorkspaceKernelService:
                         )
                 else:
                     found_aid = str(arows[0]["artifact_id"])
+            self.ledger.require_no_unpublished_input(ref, conn=conn)
+            self.ledger.require_no_unpublished_input(str(resolved), conn=conn)
         digest = _dir_tree_sha256(resolved) if resolved.is_dir() else sha256_file(resolved)
         return resolved, found_aid, digest
 
