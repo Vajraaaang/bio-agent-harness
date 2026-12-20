@@ -20,6 +20,8 @@ Derive the affected set from original source, admission, unit/assignment, design
 
 ## Independent V2 calibration hold
 
+**Historical decision.** See [R00 revision 1](RETIREMENT.md) for the approved prospective retirement and its implementation and verification conditions. This section preserves the original release hold and prior evidence.
+
 The V2 calibration authority owns a separate decision. The committed manifest binds both legacy bulk and pseudobulk to `1df6181b8f80b083d93160dc4722658e5104f9282bea0724f9540d05a388a627`. The snapshot in `src/devharness/bio/snapshot.py:13–39` covers design, measurement, multiplicity, storage and all kernels. U01, U02 and U03 can each invalidate both entries. The lookup in `src/devharness/bio/calibration.py:114–136` must return uncalibrated L1 on a mismatch. Keep historical L2 results at their original identities. The original calibration checks, including `tests/test_bio_kernels.py:47–63`, still require a current signed L2 entry. Report each failure. A correct refusal to grant a tier does not pass those release gates.
 
 Hold integration pending a separately approved decision on the final combined identity. An independent authorized calibration owner would need to verify compatibility, evaluate the exact affected paths and attest any eligible new revision through the approved process. The corrective phase cannot sign, qualify, reuse old authorization, change the hash boundary, substitute an ephemeral key, hide a failure or change required tests to accept L1. No authority may be inferred from the V3 program or offline engineering examples.
