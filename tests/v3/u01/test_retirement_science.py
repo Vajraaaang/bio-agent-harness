@@ -562,7 +562,7 @@ def test_pseudobulk_missing_labels(tmp_path: Path, missing: str) -> None:
 @pytest.mark.parametrize("all_failed", [True, False])
 def test_dispersion_failure(all_failed: bool) -> None:
     counts, meta = _arm_matrix()
-    counts = np.vstack([counts, [0] * 4 + [20] * 4])
+    counts = np.vstack([counts, [0] * 4 + [1, 1, 39, 39]])
     calls = 0
 
     def fit(*args: Any, **kwargs: Any) -> Any:
@@ -588,5 +588,61 @@ def test_dispersion_failure(all_failed: bool) -> None:
         assert row["status"] == "failed" and row["failure_reason"] == "dispersion_unavailable"
         assert all(row[k] is None for k in ("effect", "se", "lower", "upper", "p_value", "q_value"))
     if not all_failed:
+        reference = run_bulk_de(
+            counts[1:],
+            ["ctrl", "sep"],
+            meta,
+            formula="~ arm",
+            target_term="arm",
+            control_genes=["ctrl"],
+        )["rows"]
+        assert rows[1]["se"] == pytest.approx(reference[0]["se"], abs=1e-10)
+        assert rows[2]["effect"] == pytest.approx(reference[1]["effect"], abs=1e-10)
         assert rows[1]["se"] > 0 and rows[2]["effect"] > 5
         assert rows[2]["q_value"] == pytest.approx(3 * rows[2]["p_value"], rel=1e-9, abs=0)
+
+
+@pytest.mark.parametrize("subset", [None, "C"])
+def test_observed_subset_sums(tmp_path: Path, subset: str | None) -> None:
+    path, saved = tmp_path / "cells.h5ad", tmp_path / "aggregate.h5ad"
+    cells = _cells(path)
+    cells.obs["cell_type"] = ["C", "D"] * 72
+    cells.write_h5ad(path)
+    run_pseudobulk_aggregate(
+        path,
+        output_h5ad_path=saved,
+        condition_column="arm",
+        cell_type_column="cell_type",
+        target_cell_type=subset,
+    )
+    observed = ad.read_h5ad(saved)
+    expected = cells.X.reshape(12, 12, 10)[:, :: 2 if subset else 1]
+    assert observed.obs["cell_count"].tolist() == [expected.shape[1]] * 12
+    np.testing.assert_array_equal(observed.X.toarray(), expected.sum(axis=1))
+
+
+def test_flagged_pydeseq2_dispersion() -> None:
+    from pydeseq2.dds import DeseqDataSet
+
+    fit_map = DeseqDataSet.fit_MAP_dispersions
+
+    def unavailable(dataset: Any) -> None:
+        fit_map(dataset)
+        dataset.var.loc["g0", "dispersions"] = np.nan
+
+    _, meta = _arm_matrix()
+    counts = np.random.default_rng(123).negative_binomial(12.0, 12.0 / 132.0, size=(60, 8))
+    genes = [f"y{i}" for i in range(60)]
+    with patch.object(DeseqDataSet, "fit_MAP_dispersions", unavailable):
+        rows = run_bulk_de(
+            counts,
+            genes,
+            meta,
+            formula="~ arm",
+            target_term="arm",
+            use_pydeseq2=True,
+        )["rows"]
+    assert [row["feature_id"] for row in rows] == genes
+    assert rows[0]["status"] == "failed" and rows[0]["failure_reason"] == "dispersion_unavailable"
+    assert all(rows[0][k] is None for k in ("effect", "se", "lower", "upper", "p_value", "q_value"))
+    assert all(row["status"] == "estimated" for row in rows[1:])

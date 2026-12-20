@@ -168,3 +168,10 @@ complete separation, and no silent prior substitution. Retain valid
 features and whole-family BH. Require refusal on missing arm or batch
 categories and target cell type without a column. Keep an explicitly
 selected subset and all-cells aggregation with a cell-count column.
+
+The separate optional PyDESeq2 route returns per-feature diagnostics,
+including imputed nonfinite dispersions and unresolved convergence
+failures. The caller discards them on this base. Before correcting that
+path, inject one NaN in the real synthetic MAP output. Require a failed
+row with no effect, uncertainty or probabilities for that feature and
+retain successful rows. Successful optimizer retries alone are not failures.
