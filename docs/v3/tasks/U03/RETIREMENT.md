@@ -25,3 +25,56 @@ scale, assignment law or null is estimated. Statistical compatibility, family
 adjustment, eligibility, spend, replay and actual approval remain with their
 respective owners. No protected adaptation, A11 independence, Q12 inference,
 Q22 disclosure authorization or wider scientific coverage is claimed.
+
+## Evidence and remaining work
+
+[Public tests](../../../../tests/v3/u03/test_retirement_exposure.py) exercise
+`audit_run_forking_paths`, `summarize_session_forking_paths`, the G5 critic
+holds and the workspace audit. The original 20 cases at
+`7fe24caa2df871cca63087176690f5da0c5398aa` gave 19 failures and one pass
+on the unchanged source. Two failures involved the absent closure projection.
+The passing case froze the last peer at 4. Additional development checks
+found matching absent aims, an unrelated benchmark binding and a false
+rejection of disjoint folds with a common parent fingerprint. All three
+were reproduced before correction.
+
+| Symbols in the R04 test module | Expected and observed on source `92f132f30f79acaa11c412e558ca9c826b8ccea6` |
+|---|---|
+| `test_partial_output_survives_status`, `test_unknown_access_is_possible_without_a_result` | All five non-completed statuses retain potential access. Explicit output and unresolved history stay distinguishable. Blind curated work and distinct units remain separate. |
+| `test_independent_pre_access_closure`, `test_reconciled_failure_preserves_independent_peer_check` | A unique matching pre-dispatch record removes only its own link. Wrong bindings, contradictory evidence and repeated closure stay held. A peer still needs joint commitment. |
+| `test_unknown_exploratory_units`, `test_ancestral_units_survive_derivation` | Blank or missing identity and ancestral overlap hold. A disjoint source or a known later view clears this comparison. |
+| `test_joint_freeze_before_first_related_access`, `test_first_access_precedes_terminal_event`, `test_missing_joint_identity_and_contradictory_retirement` | All six delivery orders agree. An earlier partial view takes precedence over termination. Simultaneous commitment, absent aim and conflicting retirement fail joint commitment. |
+| `test_benchmark_requires_bound_pre_access_protocol`, `test_disjoint_folds_share_source_but_require_prior_split` | A bound E4 protocol and previously separated folds retain their narrow G5 exceptions. A late transition, mismatched plan or unverified split order fails. |
+| `test_workspace_failure_retained_without_a_table` | Duplicate input keys cause a real exploratory KEY_MISMATCH. Two workspace reads retain one unresolved attempt, zero completed runs and the unchanged ledger chain. |
+
+Focused Ruff and strict mypy passed. All 25 new cases and 62 total U03
+cases passed locally and with the source delta of Core
+`c2ecf82a07b616c798a423d6cdd92f72e5c50379`. Ports was still at the governance
+base. The first overlay run used pytest's checkout-first path and received
+no credit. The rerun explicitly set pytest's pythonpath to the disposable
+tree and checked imported paths inside pytest. Eleven isolated mutations
+targeted output presence, unresolved access, closure session, unknown units,
+ancestry, first family view, first access, split order, E4 equality, aim and
+conditional disclosure. Of 11 generated, 11 were detected, zero equivalent,
+surviving, untested or blocked. This is a bounded author check only.
+
+Adding the unchanged `tests/test_forking_paths.py` gave 67 passes and
+one failure in `test_clean_workflows_have_zero_false_positives` at line 217.
+That fixture supplies a failed exploratory attempt on the same intake
+without proof of non-access. Its original uncommitted comparison now retains
+both `r_fail` and `r_peer`. The integration owner must migrate the fixture
+outside R04 ownership. Preserve this unresolved case and add the independently
+closed case with a matching exploratory plan and queue and terminal sequences
+in both prefixes, as exercised by the reconciled-failure test. Retain the
+original peer and blind counts, the clean G5 comparison, an actual L1 scope
+check and the successor higher-tier refusal. A G5 ceiling by itself grants
+nothing.
+
+The legacy workspace projection supplies terminal events and no verified
+first-view or pre-dispatch records. Completed legacy outcomes use their
+recorded event unless earlier access is supplied. For incomplete attempts
+a terminal event alone cannot establish first access. The workspace owner
+would need independently reconciled events before projecting any earlier
+view or claiming a pre-access closure. Do not manufacture these from a
+receipt flag or lack of a table. Cross-session recovery, Core and Ports
+composition, full gates and independent review remain integration work.
