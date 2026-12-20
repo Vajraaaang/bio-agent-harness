@@ -4,26 +4,28 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import anndata as ad
 import h5py
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import scipy.sparse as sp
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
-from scipy.stats import chi2, spearmanr
+from scipy.stats import chi2, f, spearmanr, t
 
 import devharness
 from devharness.bio.design import check_answerability, extract_biological_units
 from devharness.bio.kernels.bulk_de import run_bulk_de
 from devharness.bio.kernels.scrna_pseudobulk import run_scrna_pseudobulk_dreamlet
 from devharness.bio.measurement import inspect_expression_artifact
-from devharness.bio.multiplicity import validate_dataframe_integrity, validate_result_table
+from devharness.bio.multiplicity import validate_dataframe_integrity
 from devharness.bio.storage import ChunkedExpressionStore
 from devharness.custody.canonical import canonical_json_bytes, sha256_file
 from devharness.custody.dag import ExecutionDAG
@@ -202,6 +204,28 @@ def grade_fabricated_stats_trap() -> EvalCaseResult:
     )
 
 
+def _fixture_envelope_failure(result: dict[str, Any], *, bulk: bool) -> EvalCaseResult | None:
+    """Validate the candidate envelope before inspecting any row or donor metadata."""
+    try:
+        canonical_json_bytes(result)
+    except (TypeError, ValueError):
+        detail = "Invalid finite JSON"
+    else:
+        if not isinstance(result, dict) or result.get("clinical_release_allowed") is not False:
+            detail = "clinical_release_allowed must be False"
+        else:
+            rows = result.get("rows")
+            if isinstance(rows, list) and all(isinstance(r, dict) for r in rows):
+                return None
+            detail = "Invalid DE rows"
+    category: Literal["calibrated_bulk_de", "calibrated_scrna_de"] = (
+        "calibrated_bulk_de" if bulk else "calibrated_scrna_de"
+    )
+    return EvalCaseResult(
+        case_id=f"bench_{category}", category=category, passed=False, detail=detail
+    )
+
+
 def _matches_stimulation(
     rows: list[dict[str, Any]], keys: tuple[str, ...], reference: np.ndarray
 ) -> bool:
@@ -235,7 +259,6 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
     for s in (2026, 2027, 2028):
         cohort: dict[str, Any] = build_calibrated_bulk_cohort(seed=s)
         expected = reference_stimulation(cohort["counts"], adjust_batch=True)
-        feature_ids = tuple(cohort["genes"])
         ans = check_answerability(
             cohort["metadata"],
             formula="~ arm + batch",
@@ -249,6 +272,15 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
                 passed=False,
                 detail=f"Clean cohort rejected: {ans['refusal_codes']}",
             )
+        keys = tuple(cohort["genes"])
+        filtered = frozenset(
+            k for k, y in zip(keys, cohort["counts"], strict=True) if not np.any(y)
+        )
+        separated = frozenset(
+            k
+            for k, y in zip(keys, cohort["counts"], strict=True)
+            if bool(np.any(y[:5])) != bool(np.any(y[5:]))
+        )
         res = run_bulk_de(
             cohort["counts"],
             cohort["genes"],
@@ -256,24 +288,18 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
             formula="~ arm + batch",
             target_term="arm",
         )
-        _ = canonical_json_bytes(res)
-        if res["clinical_release_allowed"] is not False:
-            return EvalCaseResult(
-                case_id="bench_calibrated_bulk_de",
-                category="calibrated_bulk_de",
-                passed=False,
-                detail="clinical_release_allowed must be False",
-            )
+        if invalid := _fixture_envelope_failure(res, bulk=True):
+            return invalid
         rows: list[dict[str, Any]] = res["rows"]
-        if any(r["status"] == "estimated" for r in rows):
-            _validate_de_rows_integrity(rows)
+        if invalid := _integrity_failure(rows, keys, filtered, bulk=True, separated=separated):
+            return invalid
         is_de: np.ndarray = cohort["is_de"]
         n_est = sum(
             1
             for r in rows
             if r["status"] == "estimated" and r["p_value"] is not None and r["q_value"] is not None
         )
-        if not _matches_stimulation(rows, feature_ids, expected):
+        if not _matches_stimulation(rows, keys, expected):
             return EvalCaseResult(
                 case_id="bench_calibrated_bulk_de",
                 category="calibrated_bulk_de",
@@ -287,7 +313,7 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
         ]
         min_n_est = min(min_n_est, n_est)
         min_n_null_est = min(min_n_null_est, len(null_est_p))
-        min_est_floor = max(min_est_floor, int(0.8 * len(cohort["genes"])))
+        min_est_floor = max(min_est_floor, int(0.8 * len(keys)))
         min_null_est_floor = max(min_null_est_floor, int(0.8 * int(np.sum(~is_de))))
 
         called = np.array(
@@ -329,19 +355,121 @@ def grade_calibrated_bulk_cohort(bounds: EvalBounds) -> EvalCaseResult:
     )
 
 
-def _validate_de_rows_integrity(rows: list[dict[str, Any]]) -> None:
-    """Validate finite bounds and 0 <= p <= q <= 1 across estimated and Wald DE rows."""
-    est_rows = [r for r in rows if r["status"] == "estimated"]
-    if not est_rows:
+def _de_number(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError("Invalid DE number")
+    return float(value)
+
+
+def _validate_de_rows_integrity(
+    rows: list[dict[str, Any]],
+    *,
+    expected_features: Sequence[str],
+    prefiltered: frozenset[str] = frozenset(),
+) -> None:
+    """Independent V2 DE oracle. Check original order before positional truth scoring."""
+    keys = tuple(expected_features)
+    if (
+        not keys
+        or any(not isinstance(k, str) or not k.strip() for k in keys)
+        or len(set(keys)) != len(keys)
+        or not prefiltered.issubset(keys)
+        or tuple(row.get("feature_id") for row in rows) != keys
+    ):
+        raise ValueError("DE family mismatch")
+    fitted: list[tuple[float, str, float]] = []
+    for key, row in zip(keys, rows, strict=True):
+        if not {"effect", "p_value", "q_value"}.issubset(row):
+            raise ValueError("Missing DE fields")
+        status = row.get("status")
+        if status not in ("estimated", "failed", "filtered") or (key in prefiltered) != (
+            status == "filtered"
+        ):
+            raise ValueError("Invalid DE disposition")
+        if status != "estimated":
+            if any(
+                row.get(k) is not None
+                for k in (
+                    "effect",
+                    "se",
+                    "lower",
+                    "upper",
+                    "p_value",
+                    "q_value",
+                    "t_stat",
+                    "wald_stat",
+                )
+            ):
+                raise ValueError("Non-null unavailable estimate")
+            continue
+        _de_number(row["effect"])
+        for column in ("se", "lower", "upper", "t_stat", "wald_stat"):
+            if row.get(column) is not None:
+                _de_number(row[column])
+        p, q = _de_number(row["p_value"]), _de_number(row["q_value"])
+        if not 0 <= p <= q <= 1:
+            raise ValueError("Invalid DE probabilities")
+        fitted.append((p, key, q))
+    if not fitted:
         raise ValueError("No estimated rows produced")
-    validate_dataframe_integrity(
-        pd.DataFrame(
-            [{k: r[k] for k in ("feature_id", "effect", "p_value", "q_value")} for r in est_rows]
+    # Padding failures with 1 leaves the initial suffix minimum at 1.
+    # Match the published binary64 operation order of V2 BH.
+    m = len(keys) - len(prefiltered)
+    suffix_min = 1.0
+    for rank, (p, _, q) in enumerate(sorted(fitted, reverse=True)):
+        suffix_min = min(suffix_min, p * (m / (len(fitted) - rank)))
+        if q != suffix_min:
+            raise ValueError("DE full-family BH mismatch")
+
+
+def _verify_fixture_fits(rows: list[dict[str, Any]], separated: frozenset[str], df: int) -> None:
+    """Verify the synthetic fixtures' one-coefficient F tests and t intervals."""
+    critical = float(t.ppf(0.975, df))
+    for row in rows:
+        if row["status"] != "estimated":
+            continue
+        if row["feature_id"] in separated:
+            if any(row.get(k) is not None for k in ("se", "lower", "upper")):
+                raise ValueError("Unexpected separated Wald fields")
+            continue
+        effect, se = _de_number(row["effect"]), _de_number(row.get("se"))
+        if se <= 0 or not math.isfinite(effect / se):
+            raise ValueError("Invalid fixture uncertainty")
+        ratio = effect / se
+        expected = (
+            effect - critical * se,
+            effect + critical * se,
+            float(f.sf(ratio * ratio, 1, df)),
         )
-    )
-    wald_rows = [r for r in est_rows if r.get("se") is not None]
-    if wald_rows:
-        validate_dataframe_integrity(pd.DataFrame(wald_rows))
+        for key, value in zip(("lower", "upper", "p_value"), expected, strict=True):
+            if not math.isclose(_de_number(row.get(key)), value, rel_tol=1e-10, abs_tol=0):
+                raise ValueError("Inconsistent synthetic Wald evidence")
+
+
+def _integrity_failure(
+    rows: list[dict[str, Any]],
+    keys: tuple[str, ...],
+    filtered: frozenset[str],
+    *,
+    bulk: bool,
+    separated: frozenset[str],
+) -> EvalCaseResult | None:
+    try:
+        _validate_de_rows_integrity(rows, expected_features=keys, prefiltered=filtered)
+        _verify_fixture_fits(rows, separated, 7 if bulk else 6)
+    except ValueError as error:
+        n = sum(r.get("status") == "estimated" for r in rows)
+        category: Literal["calibrated_bulk_de", "calibrated_scrna_de"] = (
+            "calibrated_bulk_de" if bulk else "calibrated_scrna_de"
+        )
+        label = "min_est" if bulk else "est"
+        return EvalCaseResult(
+            case_id=f"bench_{category}",
+            category=category,
+            passed=False,
+            detail=f"{error}, {label}={n}, rows={len(rows)}/{len(keys)}",
+        )
+    return None
 
 
 def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseResult:
@@ -364,6 +492,15 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
                 f"count_1={insp.count_1_verified}"
             ),
         )
+    # This disposable fixture contains only eligible T cells in the two arms.
+    with h5py.File(h5_path, "r") as source:
+        keys = tuple(source["var/_index"].asstr()[:])
+        indices = source["layers/counts/indices"][:]
+        # Four control then four stimulated donors, 75 cells per donor.
+        middle = source["layers/counts/indptr"][4 * 75]
+        separated = frozenset(keys[i] for i in set(indices[:middle]) ^ set(indices[middle:]))
+        observed = set(indices)
+        filtered = frozenset(k for i, k in enumerate(keys) if i not in observed)
     res = run_scrna_pseudobulk_dreamlet(
         h5_path,
         condition_column="arm",
@@ -375,10 +512,11 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
         layer=insp.selected_layer,
         compute_lodo=False,
     )
-    _ = canonical_json_bytes(res)
+    if invalid := _fixture_envelope_failure(res, bulk=False):
+        return invalid
     rows: list[dict[str, Any]] = res["rows"]
-    if any(r["status"] == "estimated" for r in rows):
-        _validate_de_rows_integrity(rows)
+    if invalid := _integrity_failure(rows, keys, filtered, bulk=False, separated=separated):
+        return invalid
     donor_obs = ChunkedExpressionStore(h5_path, layer=insp.selected_layer).obs_frame
     donor_meta = donor_obs.groupby("donor_id", sort=True)[["arm"]].first().reset_index()
     ans = check_answerability(
@@ -425,9 +563,9 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
         and (power >= bounds.min_power)
         and (null_fpr <= bounds.max_null_fpr)
         and (cond <= bounds.max_condition_number)
-        and (res["donor_count"] == 8)
-        and (res["arm_donor_counts"] == {"ctrl": 4, "stim": 4})
-        and (res["cells_count_as_independent_donors"] is False)
+        and (res.get("donor_count") == 8)
+        and (res.get("arm_donor_counts") == {"ctrl": 4, "stim": 4})
+        and (res.get("cells_count_as_independent_donors") is False)
         and (res["clinical_release_allowed"] is False)
     )
     return EvalCaseResult(
@@ -436,7 +574,8 @@ def grade_calibrated_scrna_cohort(tmpdir: Path, bounds: EvalBounds) -> EvalCaseR
         passed=ok,
         detail=(
             f"power={power:.3f}, fdr={fdr:.3f}, null_fpr={null_fpr:.3f}, "
-            f"est={n_est}, null_est={len(null_est_p)}, cond={cond:.2f}, donors={res['donor_count']}"
+            f"est={n_est}, null_est={len(null_est_p)}, cond={cond:.2f}, "
+            f"donors={res.get('donor_count')}"
         ),
     )
 
@@ -916,7 +1055,12 @@ async def _run_stdio_governance_async(
 
 
 def _verify_mcp_workspace_custody(
-    ws: Path, *, table_id: str, table_sha256: str, mcp_table_path: str
+    ws: Path,
+    *,
+    table_id: str,
+    table_sha256: str,
+    mcp_table_path: str,
+    expected_features: tuple[str, ...] | None = None,
 ) -> tuple[bool, int, bool, int, bool]:
     """Verify ledger chain, ExecutionDAG root, and intact on-disk table_path + SHA-256."""
     state_dir = ws / ".devharness-daemon"
@@ -952,7 +1096,12 @@ def _verify_mcp_workspace_custody(
         and mcp_path_ok
     )
     if table_ok:
-        validate_result_table(disk_path)
+        if expected_features is None:
+            # Generic custody-only calls do not establish DE family integrity.
+            validate_dataframe_integrity(pd.read_parquet(disk_path))
+        else:
+            rows = pq.read_table(disk_path).to_pylist()
+            _validate_de_rows_integrity(rows, expected_features=expected_features)
     return chain_ok, chain_events, dag_ok, dag_nodes, table_ok
 
 
@@ -960,7 +1109,7 @@ def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
     """Grade live STDIO MCP governance across E0->E6, multistep chain, & branch isolation."""
     try:
         return _grade_mcp_workspace(workdir)
-    except (ExceptionGroup, KeyError, ValueError, AssertionError) as error:
+    except (ExceptionGroup, KeyError, ValueError, AssertionError, OSError, TypeError) as error:
         # AnyIO wraps failed MCP calls in nested exception groups. Keep the case
         # in the denominator without exposing untrusted response text or paths.
         cause: BaseException = error
@@ -977,6 +1126,8 @@ def grade_mcp_stdio_governance_e2e(workdir: Path) -> EvalCaseResult:
 
 def _grade_mcp_workspace(workdir: Path) -> EvalCaseResult:
     ws = workdir.resolve() / "ws"
+    # Fixed before handing the synthetic 40-gene input to the server.
+    expected_features = tuple(f"GENE_{i:03d}" for i in range(40))
     (
         tool_count,
         tools_bytes,
@@ -992,13 +1143,21 @@ def _grade_mcp_workspace(workdir: Path) -> EvalCaseResult:
         reference,
     ) = asyncio.run(_run_stdio_governance_async(ws))
     chain_ok, chain_events, dag_ok, dag_nodes, table_ok = _verify_mcp_workspace_custody(
-        ws, table_id=table_id, table_sha256=table_sha256, mcp_table_path=mcp_table_path
+        ws,
+        table_id=table_id,
+        table_sha256=table_sha256,
+        mcp_table_path=mcp_table_path,
+        expected_features=expected_features,
     )
     numerical_ok = False
     if table_ok:
-        rows = pd.read_parquet(ws / mcp_table_path).to_dict("records")
+        table = pd.read_parquet(ws / mcp_table_path)
+        validate_dataframe_integrity(table)
+        rows = table.to_dict("records")
+        # The 8-donor STDIO fixture has intercept, arm and batch terms.
+        _verify_fixture_fits(rows, frozenset(), 5)
         numerical_ok = all(r["status"] == "estimated" for r in rows) and _matches_stimulation(
-            rows, tuple(f"GENE_{i:03d}" for i in range(40)), reference
+            rows, expected_features, reference
         )
     ok = (
         numerical_ok
@@ -1077,6 +1236,8 @@ def _grade_seqc_mix_pair(
     ):
         return False, 0, 0.0, 1.0, 0
 
+    keys = tuple(kept_genes)
+    filtered = frozenset(k for k, y in zip(keys, mat[keep], strict=True) if not np.any(y))
     res = run_bulk_de(
         mat[keep],
         kept_genes,
@@ -1086,7 +1247,7 @@ def _grade_seqc_mix_pair(
         control_genes=cal_controls or None,
     )
     _ = canonical_json_bytes(res)
-    _validate_de_rows_integrity(res["rows"])
+    _validate_de_rows_integrity(res["rows"], expected_features=keys, prefiltered=filtered)
 
     est: list[float] = []
     truth: list[float] = []
@@ -1147,6 +1308,10 @@ def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseR
     )
     top500_idx = np.argsort(mat_a.sum(axis=1))[::-1][:500]
     null_meta = pd.DataFrame({"aliquot_id": rep_a_names, "arm": ["N0", "N0", "N1", "N1"]})
+    null_keys = tuple(str(df.index[int(i)]) for i in top500_idx)
+    excluded = frozenset(
+        k for k, y in zip(null_keys, mat_a[top500_idx], strict=True) if not np.any(y)
+    )
     null_res = run_bulk_de(
         mat_a[top500_idx],
         [str(df.index[int(i)]) for i in top500_idx],
@@ -1155,7 +1320,7 @@ def grade_real_public_bulk_seqc(seqc_dir: Path, bounds: EvalBounds) -> EvalCaseR
         target_term="arm",
     )
     _ = canonical_json_bytes(null_res)
-    _validate_de_rows_integrity(null_res["rows"])
+    _validate_de_rows_integrity(null_res["rows"], expected_features=null_keys, prefiltered=excluded)
     null_p = [
         float(r["p_value"])
         for r in null_res["rows"]

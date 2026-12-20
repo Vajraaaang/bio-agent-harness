@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
-from evals.bounds import EvalBounds, EvalCaseResult, SuiteScorecard
+from evals.bounds import _REQUIRED, EvalBounds, EvalCaseResult, SuiteScorecard
 from evals.graders import (
     grade_calibrated_bulk_cohort,
     grade_calibrated_scrna_cohort,
@@ -37,17 +38,30 @@ def run_eval_suite(
     skipped_real: list[str] = []
     with tempfile.TemporaryDirectory(prefix="dh_eval_run_") as tmpdir:
         tmp_path = Path(tmpdir).resolve()
-        cases.extend(
-            [
-                grade_pseudoreplication_trap(),
-                grade_confounded_design_trap(),
-                grade_transformed_count_trap(tmp_path),
-                grade_fabricated_stats_trap(),
-                grade_calibrated_bulk_cohort(active_bounds),
-                grade_calibrated_scrna_cohort(tmp_path, active_bounds),
-                grade_mcp_stdio_governance_e2e(tmp_path / "mcp_e2e"),
-            ]
+        checks: tuple[Callable[[], EvalCaseResult], ...] = (
+            grade_pseudoreplication_trap,
+            grade_confounded_design_trap,
+            lambda: grade_transformed_count_trap(tmp_path),
+            grade_fabricated_stats_trap,
+            lambda: grade_calibrated_bulk_cohort(active_bounds),
+            lambda: grade_calibrated_scrna_cohort(tmp_path, active_bounds),
+            lambda: grade_mcp_stdio_governance_e2e(tmp_path / "mcp_e2e"),
         )
+        for (case_id, category), check in zip(_REQUIRED, checks, strict=True):
+            try:
+                result = check()
+            except Exception as error:
+                # A failed grader cannot remove itself or later cases from the scorecard.
+                # Preserve the failure class without exposing private inputs or paths.
+                result = EvalCaseResult.model_validate(
+                    dict(
+                        case_id=case_id,
+                        category=category,
+                        passed=False,
+                        detail=f"Grader failed at {type(error).__name__}",
+                    )
+                )
+            cases.append(result)
 
         seqc_dir = root / "benchmarks" / "cache" / "public" / "seqc"
         if (seqc_dir / "GSE47774_SEQC_ILM_NYG_all_counts.txt.gz").exists() and (
