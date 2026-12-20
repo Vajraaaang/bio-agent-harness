@@ -4012,7 +4012,7 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
             assert hdr_abs["evidence_level"] == "L1"
             assert hdr_abs["epistemic_status"] == "exploratory"
 
-            # 2) Invalidated aim stales critic_reviews via aim->critic_review edge & stays L1
+            # 2) Compute withdrawal stales the review and forbids new plots.
             prior_inv = _expose_bulk(ctrl, "s1", params)
             _, r_inv = _approve_and_run_confirmatory_mcp(
                 ctrl,
@@ -4059,9 +4059,21 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
                 ).fetchone()
             assert stale_row is not None and int(stale_row["stale"]) == 1
             assert ctrl.ledger.verify_chain()[0] is True
-            hdr_inv = _plot_header("a_inv", r_inv["run_id"], r_inv["payload"]["table_id"])
-            assert hdr_inv["evidence_level"] == "L1"
-            assert hdr_inv["epistemic_status"] == "exploratory"
+            denied = parse_strict_json(
+                ctrl.call_tool(
+                    "plot_render",
+                    {
+                        "session_id": "s1",
+                        "aim_id": "a_inv",
+                        "run_id": r_inv["run_id"],
+                        "table_id": r_inv["payload"]["table_id"],
+                        "chart_type": "volcano",
+                        "title": "Plot a_inv",
+                    },
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(denied, dict) and denied["ok"] is False
+            assert denied["diagnostics"][0]["message"] == "compute_evidence_withdrawn"
 
             before_retry = ctrl.ledger.verify_chain()
             # A stale L1 PASS can no longer be used for a seal. The separate
@@ -4120,7 +4132,15 @@ def test_stage2_p1_plot_abstention_invalidation_and_mcp_cross_session_isolation(
 
             # 4) Cross-session isolation in MCP table kernels & query_table
             ctrl.call_tool("session_open", {"session_id": "s2", "title": "Session2"})
-            s1_tid = r_abs["payload"]["table_id"]
+            qt_withdrawn = parse_strict_json(
+                ctrl.call_tool(
+                    "query_table", {"session_id": "s1", "table_id": r_abs["payload"]["table_id"]}
+                )[0].text  # type: ignore[union-attr]
+            )
+            assert isinstance(qt_withdrawn, dict) and qt_withdrawn["ok"] is False
+            assert qt_withdrawn["diagnostics"][0]["message"] == "compute_evidence_withdrawn"
+            # Keep the positive same-session query on the unaffected independent cohort.
+            s1_tid = r_none["payload"]["table_id"]
             for kid, kparams in (
                 ("meta_analysis", {"study_table_ids": [s1_tid, s1_tid]}),
                 (

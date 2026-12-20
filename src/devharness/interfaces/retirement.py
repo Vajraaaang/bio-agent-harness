@@ -14,6 +14,7 @@ from devharness.custody.v2_scope import RETIRED as RETIRED_AUTHORITY
 from devharness.custody.v2_scope import RETIREMENT_POLICY as POLICY
 from devharness.runtime.cache import TIER1_OUTPUT_ID_SHA_PAIRS
 
+WITHDRAWN = "compute_evidence_withdrawn"
 INVALID_FAMILY = "de_family_integrity_unverified"
 NO_ESTIMATE = "de_family_has_no_available_estimates"
 DE_KERNELS = ("bulk_de", "scrna_pseudobulk_dreamlet")
@@ -52,12 +53,14 @@ def require_current(*values: Any) -> None:
         raise PermissionError(RETIRED_AUTHORITY)
 
 
-def display_record(data: dict[str, Any], *, archived: bool) -> dict[str, Any]:
-    if archived or historical(data):
+def display_record(
+    data: dict[str, Any], *, archived: bool, withdrawn: bool = False
+) -> dict[str, Any]:
+    if withdrawn or archived or historical(data):
         return {
             "historical_only": True,
             "current_authority": False,
-            "hold": RETIRED_AUTHORITY,
+            "hold": WITHDRAWN if withdrawn else RETIRED_AUTHORITY,
             "historical_record": data,
             "clinical_release_allowed": False,
         }
@@ -132,6 +135,84 @@ def verify_standalone_family(df: pd.DataFrame, keys: list[str], excluded: set[st
     q = [None if pd.isna(x) else float(x) for x in eligible["q_value"]]
     if adjust_probabilities(p, method="BH") != q:
         raise ValueError("Incorrect DE adjustment")
+
+
+class WithdrawnCompute(PermissionError):
+    """Custody and diagnostic access survive withdrawal of compute evidence."""
+
+    def __init__(self) -> None:
+        super().__init__(WITHDRAWN)
+
+
+def compute_withdrawals(conn: sqlite3.Connection, sid: str) -> set[tuple[str, str]]:
+    """Replay compute impacts and follow later descendants, never claim-only edges."""
+    # Cache deliveries and parent runs have compute edges. Exports also have lineage,
+    # including plots without a run id. UNION bounds traversal even on a cyclic graph.
+    rows = conn.execute(
+        """
+        WITH RECURSIVE withdrawn(kind,id) AS (
+            SELECT json_extract(impact.value,'$.kind'), json_extract(impact.value,'$.id')
+            FROM events e, json_each(e.payload_json,'$.impact') impact
+            WHERE e.session_id=:sid AND e.kind='epistemic_invalidation'
+              AND COALESCE(json_extract(impact.value,'$.use'),'compute')='compute'
+              AND json_extract(impact.value,'$.kind') IN ('run','artifact')
+            UNION
+            SELECT 'run',r.run_id FROM withdrawn w JOIN runs r
+              ON w.kind='artifact' AND w.id=json_extract(r.receipt_json,'$.table_id')
+            WHERE r.session_id=:sid
+            UNION
+            SELECT d.target_kind,d.target_id FROM withdrawn w JOIN dependency_edges d
+              ON d.source_kind=w.kind AND d.source_id=w.id
+            WHERE d.session_id=:sid AND d.edge_use='compute'
+              AND d.target_kind IN ('run','artifact')
+            UNION
+            SELECT 'artifact',l.child_artifact_id FROM withdrawn w JOIN artifact_lineage l
+              ON w.kind='artifact' AND w.id=l.parent_artifact_id
+            JOIN artifacts a ON a.artifact_id=l.child_artifact_id AND a.session_id=:sid
+        )
+        SELECT kind,id FROM withdrawn
+        """,
+        {"sid": sid},
+    )
+    withdrawn = {(row[0], row[1]) for row in rows}
+    if withdrawn:
+        # Withdrawing only the primary output can stale the review while leaving
+        # the historical E6 state in custody. Check the most recent seal per aim.
+        seals = dict(
+            conn.execute(
+                "SELECT json_extract(payload_json,'$.aim_id'),"
+                "json_extract(payload_json,'$.run_id') "
+                "FROM events WHERE session_id=? AND kind='epistemic_transition' "
+                "AND json_extract(payload_json,'$.to_state')='E6' ORDER BY seq",
+                (sid,),
+            )
+        )
+        withdrawn.update(("seal", aim) for aim, rid in seals.items() if ("run", rid) in withdrawn)
+    return withdrawn
+
+
+def mark_withdrawn_seals(
+    aims: list[dict[str, Any]], stopping: dict[str, Any], withdrawn: set[tuple[str, str]]
+) -> None:
+    """Preserve recorded E6 state without presenting it as a current seal."""
+    for aim in [*aims, *stopping["aims"]]:
+        if aim["epistemic_state"] == "E6" and ("seal", aim["aim_id"]) in withdrawn:
+            aim.update(current_authority=False, hold=WITHDRAWN, claim_tier="none")
+            stopping.update(ready_to_seal=False, reason=WITHDRAWN)
+
+
+def mark_withdrawn(
+    records: list[dict[str, Any]], withdrawn: set[tuple[str, str]], kind: str = "run"
+) -> None:
+    """Annotate historical diagnostics without changing custody rows."""
+    for item in records:
+        if (kind, item[f"{kind}_id"]) in withdrawn:
+            item.update(current_authority=False, hold=WITHDRAWN)
+
+
+def require_available_run(conn: sqlite3.Connection, sid: str, rid: str) -> None:
+    if ("run", rid) in compute_withdrawals(conn, sid):
+        raise WithdrawnCompute
 
 
 def retired_run(conn: sqlite3.Connection, session_id: str, run_id: str) -> bool:
@@ -229,6 +310,7 @@ def _completed_receipt(conn: sqlite3.Connection, sid: str, rid: str) -> dict[str
         "AND r.evidence_tier='L1'",
         (sid, rid),
     ).fetchone()
+    require_available_run(conn, sid, rid)
     if row is None or retired_run(conn, sid, rid):
         raise QuarantinedOutput
     receipt = parse_strict_json(row["receipt_json"])
@@ -439,7 +521,11 @@ def require_current_artifact(
         row = conn.execute("SELECT * FROM artifacts WHERE artifact_id=?", (aid,)).fetchone()
         if row is None or (session is not None and row["session_id"] != session):
             raise QuarantinedOutput
-        session = row["session_id"]
+        if session is None:
+            session = str(row["session_id"])
+            withdrawn = compute_withdrawals(conn, session)
+        if ("artifact", aid) in withdrawn:
+            raise WithdrawnCompute
         parents = {
             str(p[0])
             for p in conn.execute(
@@ -465,7 +551,7 @@ def current_artifact_rows(
     for row in rows:
         try:
             producer = require_current_artifact(conn, row["artifact_id"])
-        except QuarantinedOutput:
+        except (QuarantinedOutput, WithdrawnCompute):
             continue
         visible.append({**dict(row), "producer_run_id": producer})
     return visible

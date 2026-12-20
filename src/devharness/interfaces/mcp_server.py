@@ -53,7 +53,10 @@ from devharness.interfaces.mcp_literature import search_public_literature
 from devharness.interfaces.mcp_query import query_result_table
 from devharness.interfaces.retirement import (
     acknowledged,
+    compute_withdrawals,
     display_record,
+    mark_withdrawn,
+    mark_withdrawn_seals,
     require_current,
     retired_run,
     retired_session,
@@ -804,10 +807,15 @@ class DevHarnessMcpController:
                 ).fetchall()
             ]
             archived = retired_session(conn, sid)
+            withdrawn = compute_withdrawals(conn, sid)
+            mark_withdrawn(runs, withdrawn)
+            mark_withdrawn(reviews, withdrawn)
+            mark_withdrawn(artifacts, withdrawn, "artifact")
         branches = self.ledger.list_branches(sid)
         lineage = self.ledger.list_artifact_lineage(sid)
         edges = self.ledger.list_dependency_edges(sid)
         stop = evaluate_stopping(self.ledger, session_id=sid)
+        mark_withdrawn_seals(aims, stop, withdrawn)
         fp_audit = self.ops.audit_forking_paths(sid)
         dead_ends = self.ops.project_dead_ends(sid)
         return list(
@@ -970,6 +978,7 @@ class DevHarnessMcpController:
             raise PermissionError("Stored run receipt SHA-256 verification failed")
         with self.ledger.transaction() as conn:
             archived = retired_run(conn, sid, run_id)
+            withdrawn = ("run", run_id) in compute_withdrawals(conn, sid)
         tasks_obj = parse_strict_json(str(row["tasks_json"])) if row["tasks_json"] else []
         return list(
             self._ok(
@@ -990,6 +999,7 @@ class DevHarnessMcpController:
                         "updated_at": str(row["updated_at"]),
                     },
                     archived=archived,
+                    withdrawn=withdrawn,
                 ),
             )
         )
@@ -1012,6 +1022,8 @@ class DevHarnessMcpController:
         else:
             info = dict(row)
         stop = evaluate_stopping(self.ledger, session_id=sid)
+        with self.ledger.transaction() as conn:
+            mark_withdrawn_seals([], stop, compute_withdrawals(conn, sid))
         return list(self._ok(sid, "session_open", {"session": info, "stopping": stop}))
 
     def _tool_intake_inspect(

@@ -39,9 +39,13 @@ from devharness.custody.v2_scope import RETIREMENT_POLICY as POLICY
 from devharness.interfaces.retirement import (
     INVALID_FAMILY,
     NO_ESTIMATE,
+    WITHDRAWN,
     UnverifiedFamily,
+    compute_withdrawals,
     current_artifact_rows,
     estimate_mask,
+    mark_withdrawn,
+    mark_withdrawn_seals,
     require_current,
     retired_session,
 )
@@ -1317,7 +1321,9 @@ def _process_reviews_and_tier(
             }
         )
 
-    sealed_aims = [a for a in aims if a["epistemic_state"] == "E6"]
+    sealed_aims = [
+        a for a in aims if a["epistemic_state"] == "E6" and a.get("current_authority") is not False
+    ]
     if sealed_aims:
         outcome = "Completed"
         best_tier = max(
@@ -1754,6 +1760,7 @@ def build_session_report(
             "FROM artifacts WHERE session_id = ? ORDER BY created_at ASC, artifact_id ASC",
             (session_id,),
         ).fetchall()
+        withdrawn = compute_withdrawals(conn, session_id)
         visible_artifacts = current_artifact_rows(conn, art_rows)
         plan_rows = conn.execute(
             "SELECT plan_id, aim_id, branch_id, kernel_id, purpose, execution_lane, "
@@ -1801,6 +1808,10 @@ def build_session_report(
     methods, runs, primary_runs, execution_diagnostics = _process_plans_and_runs(
         plan_rows, run_rows, outputs_by_run, session_id
     )
+    if withdrawn:
+        unmet_gates.append(WITHDRAWN)
+        mark_withdrawn([*methods, *runs], withdrawn)
+        primary_runs = [r for r in primary_runs if ("run", r["run_id"]) not in withdrawn]
     forking_paths_audit = ops.audit_forking_paths(session_id)
     dead_ends = ops.project_dead_ends(session_id)
     branches, workflow_graph = _build_workflow_structures(
@@ -1818,6 +1829,7 @@ def build_session_report(
     )
 
     stopping = evaluate_stopping(ledger, session_id=session_id)
+    mark_withdrawn_seals(aims, stopping, withdrawn)
     ok_chain, n_events, head_sha = ledger.verify_chain()
     ok_dag, n_nodes = dag.verify_root()
 
@@ -1832,6 +1844,7 @@ def build_session_report(
         stopping=stopping,
         unmet_gates=unmet_gates,
     )
+    mark_withdrawn(reviews, withdrawn)
     key_findings, verification_checks = _extract_findings_and_verification(
         tables=[t for t in tables if t["run_id"]],
         ops=ops,
@@ -1854,7 +1867,12 @@ def build_session_report(
         outcome=outcome,
         key_findings=key_findings,
         metadata_files=metadata_files,
-        transitions=workflow_graph["transitions"],
+        transitions=[
+            t
+            for t in workflow_graph["transitions"]
+            if ("run", t["run_id"]) not in withdrawn
+            and any(a["aim_id"] == t["aim_id"] and a["epistemic_state"] == "E6" for a in aims)
+        ],
         unmet_gates=unmet_gates,
         design_details=design_details,
     )
@@ -1869,6 +1887,9 @@ def build_session_report(
         executive_summary["lead"] = "No DE estimates are available. See the retained failure rows."
         executive_summary["seal_summary"] = None
         executive_summary["scope_note"] = NO_ESTIMATE
+    if withdrawn:
+        note = "The report excludes withdrawn compute evidence."
+        executive_summary["lead"] = f"{note} {executive_summary['lead']}" if key_findings else note
     approvals = [
         {
             "approval_id": str(r["approval_id"]),

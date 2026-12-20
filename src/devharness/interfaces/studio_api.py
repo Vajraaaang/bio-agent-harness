@@ -61,9 +61,12 @@ from devharness.custody.policy import WorkspacePolicy, load_workspace_policy
 from devharness.interfaces.mcp_diagnostics import TextScrubber, scrub_sensitive_text
 from devharness.interfaces.retirement import (
     acknowledged,
+    compute_withdrawals,
     current_artifact_rows,
     display_record,
     historical,
+    mark_withdrawn,
+    mark_withdrawn_seals,
     require_current,
     retired_run,
     retired_session,
@@ -1371,6 +1374,9 @@ class _StudioHandlers:
                 ).fetchall()
             ]
             archived = retired_session(conn, sid)
+            withdrawn = compute_withdrawals(conn, sid)
+            mark_withdrawn(runs, withdrawn)
+            mark_withdrawn(reviews, withdrawn)
             artifacts = (
                 [dict(r) for r in artifact_rows]
                 if archived
@@ -1379,6 +1385,7 @@ class _StudioHandlers:
         if not archived:
             artifacts, _ = verified_studio_rows(self.rt.ops, sid, artifacts)
         stop = evaluate_stopping(self.rt.ledger, session_id=sid)
+        mark_withdrawn_seals(aims, stop, withdrawn)
         priv = self.rt.ledger.list_private_identifiers()
         payload_out = self._scrub_value(
             {
@@ -2221,8 +2228,11 @@ class _StudioHandlers:
         }
         with self.rt.ledger.transaction() as conn:
             archived = retired_run(conn, sid, rid)
+            withdrawn = ("run", rid) in compute_withdrawals(conn, sid)
         return Response(
-            canonical_json_bytes(display_record(payload_out, archived=archived)),
+            canonical_json_bytes(
+                display_record(payload_out, archived=archived, withdrawn=withdrawn)
+            ),
             media_type="application/json",
         )
 

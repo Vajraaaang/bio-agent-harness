@@ -119,6 +119,7 @@ from devharness.interfaces.retirement import (
     UnverifiedFamily,
     de_census,
     estimate_mask,
+    require_available_run,
     require_current,
     require_current_artifact,
     retired_run,
@@ -2014,6 +2015,7 @@ class WorkspaceKernelService:
                 self._verify_plot_receipt_binding(
                     rec_obj, artifact_id=artifact_id, artifact_sha256=artifact_sha256
                 )
+                require_available_run(conn, session_id, run_id)
                 if retired_run(conn, session_id, run_id):
                     raise PermissionError(RETIRED_AUTHORITY)
                 if str(rrow["purpose"]) == "benchmark":
@@ -2431,6 +2433,8 @@ class WorkspaceKernelService:
                 raise PermissionError("Approval must bind the same aim")
         if sealing and run_id:
             self._require_bound_review(conn, session_id, aim_id, run_id, review_id, plan_id)
+        elif run_id:
+            require_available_run(conn, session_id, run_id)
 
     def _require_bound_review(
         self,
@@ -2452,6 +2456,7 @@ class WorkspaceKernelService:
         ).fetchone()
         if not row:
             raise ValueError("E6 requires a matching non-stale PASS critic review")
+        require_available_run(conn, session_id, run_id)
         report = self._safe_dict_json(row["report_json"])
         if (
             sha256_json(report) != row["report_sha256"]
@@ -2692,6 +2697,7 @@ class WorkspaceKernelService:
                     f"Cannot run critic_review on run {run_id!r} from retired branch "
                     f"{row['run_branch_id']!r}"
                 )
+            require_available_run(conn, session_id, run_id)
             visible_runs = self.ledger.branch_visible_run_ids(session_id, aim_branch_id, conn=conn)
             if run_id not in visible_runs:
                 raise PermissionError(
@@ -3382,6 +3388,7 @@ class WorkspaceKernelService:
         return corrob, external_fp_audit
 
     def _require_review_authority(self, conn: Any, session_id: str, run_id: str) -> None:
+        require_available_run(conn, session_id, run_id)
         plan = self.ledger.require_current_run(conn, session_id=session_id, run_id=run_id)
         if plan["purpose"] == "confirmatory":
             self.ledger.require_current_approvals(conn, plan=plan, run_id=run_id)
@@ -4125,6 +4132,7 @@ class WorkspaceKernelService:
         for cand in selected:
             assert cand.table_id is not None
             with self.ledger.transaction() as conn:
+                require_available_run(conn, session_id, cand.run_id)
                 if retired_run(conn, session_id, cand.run_id):
                     raise PermissionError(RETIRED_AUTHORITY)
             tpath = self.resolve_table(cand.table_id, session_id=session_id)
