@@ -12,6 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -1388,7 +1389,9 @@ class CustodyLedger:
             or last["payload_json"] != canonical_json_str(intent.model_dump())
         ):
             raise ValueError("Divergent DAG publication history")
-        check_pending(conn, self._verification_dag, intent)
+        check_pending(
+            conn, self._verification_dag, intent, partial(self.branch_visible_run_ids, conn=conn)
+        )
         return True
 
     def _check_publication(self, conn: sqlite3.Connection, *, writable: bool) -> None:
@@ -1405,7 +1408,9 @@ class CustodyLedger:
         tip, root, ledger_id = self._tip(conn), dag.head(), self._ledger_id(conn)
         proof = self._proof
         if proof is None or not proof.current(tip, root, ledger_id):
-            self._proof = check_history(conn, dag, ledger_id, tip, root)
+            self._proof = check_history(
+                conn, dag, ledger_id, tip, root, partial(self.branch_visible_run_ids, conn=conn)
+            )
 
     @contextmanager
     def publication(
@@ -1434,7 +1439,12 @@ class CustodyLedger:
                         kind="dag_publication",
                         payload=intent.model_dump(),
                     )
-                    check_pending(conn, self._verification_dag, intent)
+                    check_pending(
+                        conn,
+                        self._verification_dag,
+                        intent,
+                        partial(self.branch_visible_run_ids, conn=conn),
+                    )
             acknowledged = True
             if publication.record is not None:
                 publication.record.commit()

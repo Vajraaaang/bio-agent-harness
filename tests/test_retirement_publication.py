@@ -266,3 +266,151 @@ def test_an_inline_alias_cannot_replace_the_recorded_parent(runner: RuntimeExecu
     assert ex.dag.head() == alias and ex.ledger.verify_chain()[0]
     result = ex.execute_tier1(child)
     assert ex.dag.read_node(result.dag_node_sha256)["parents"] == [run.dag_node_sha256]
+
+
+def _producer(ex: RuntimeExecutor) -> RuntimeExecutor:
+    from devharness.custody.canonical import sha256_file
+
+    def produce(**kwargs: Any) -> dict[str, Any]:
+        if kwargs:
+            return {"observed": 2}
+        path = ex.workspace / "table.csv"
+        path.write_text("id,value\nx,1\n")
+        digest = sha256_file(path)
+        ex.ledger.register_artifact(
+            artifact_id="T",
+            session_id="s",
+            relative_path="table.csv",
+            sha256=digest,
+            fmt="csv",
+            measurement_class="derived_result",
+            count_1_verified=False,
+            tainted_noncount=True,
+            privacy_class="public",
+            source_lane="tier1_curated",
+            metadata={},
+        )
+        return {"table_id": "T", "table_sha256": digest}
+
+    return RuntimeExecutor(
+        workspace=ex.workspace,
+        ledger=ex.ledger,
+        policy=ex.policy,
+        dag=ex.dag,
+        tier1_handlers={"matrix_audit": produce},
+    )
+
+
+@pytest.mark.parametrize("phase", ["live", "settled", "pending"])
+@pytest.mark.parametrize("defect", ["omitted_producer", "different_branch", "different_kernel"])
+def test_bound_subject_and_inputs(runner: RuntimeExecutor, phase: str, defect: str) -> None:
+    ex = _producer(runner)
+    source = ex.execute_tier1(_request())
+    assert source.status == "completed"
+    fork_branch(
+        ex.ledger,
+        ex.dag,
+        session_id="s",
+        branch_id="B",
+        parent_branch_id="s:main",
+        from_run_id=source.run_id,
+        title="B",
+    )
+    child = _request().model_copy(
+        update={"branch_id": "B", "input_artifact_ids": ("T",), "parameters": {"expression": "T"}}
+    )
+    append = ex.ledger.append_event
+    stage = Publication.stage
+    delta = {"branch_id": "B"} if defect == "different_branch" else {"kernel_id": "bulk_de"}
+
+    def substitute(self: Publication, *, kind: str, payload: dict[str, Any], **kwargs: Any) -> str:
+        if kind == "plan_frozen":
+            payload = payload | delta
+        else:
+            assert kind == "run_completed" and kwargs["parents"] == (source.dag_node_sha256,)
+            kwargs["parents"] = ()
+        return stage(self, kind=kind, payload=payload, **kwargs)
+
+    def change_both(
+        conn: sqlite3.Connection, *, kind: str, payload: dict[str, Any], **kwargs: Any
+    ) -> tuple[int, str]:
+        return append(
+            conn, kind=kind, payload=payload | delta if kind == "plan_frozen" else payload, **kwargs
+        )
+
+    def attempt() -> None:
+        if defect == "omitted_producer":
+            ex.execute_tier1(child)
+        else:
+            ex.freeze_plan(_request())
+
+    before = ex.dag.head()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Publication, "stage", substitute)
+        patch.setattr(ex.ledger, "append_event", change_both)
+        if phase == "live":
+            with pytest.raises(ValueError, match="publication"):
+                attempt()
+        else:
+            patch.setattr(ex.ledger, "publication", _predecessor(ex.ledger, phase == "pending"))
+            attempt()
+    if phase == "live":
+        assert ex.dag.head() == before
+        plan = ex.freeze_plan(child)
+        result = ex.execute_tier1(child.model_copy(update={"plan_id": plan["plan_id"]}))
+        assert result.status == "completed"
+        assert ex.dag.read_node(result.dag_node_sha256)["parents"] == [source.dag_node_sha256]
+        assert ex.ledger.verify_workspace(ex.dag)[2] == 4
+        return
+    old_root = ex.dag.root_file.read_bytes()
+    for _ in range(2):
+        with pytest.raises(ValueError):
+            CustodyLedger(ex.ledger.db_path).verify_workspace(ex.dag)
+        assert ex.dag.root_file.read_bytes() == old_root
+        assert (ex.dag.root / PENDING).exists() == (phase == "pending")
+
+
+def test_unmatched_approval_projection_never_supports_a_run(runner: RuntimeExecutor) -> None:
+    ex = runner
+    frozen = ex.freeze_plan(_request())
+    head = ex.dag.record(
+        kind="approval_verified",
+        payload={
+            "approval_id": "orphan",
+            "plan_id": frozen["plan_id"],
+            "role": "author",
+            "event_sha256": "1" * 64,
+        },
+    )
+    with pytest.raises(ValueError, match="publication"):
+        ex.ledger.verify_workspace(ex.dag)
+    with pytest.raises(ValueError, match="publication"):
+        ex.execute_tier1(_request().model_copy(update={"plan_id": frozen["plan_id"]}))
+    assert ex.dag.head() == head
+    assert not list(ex.dag.root.parent.glob(".attempt-*"))
+
+
+def test_later_producer_edge_does_not_change_earlier_parents(runner: RuntimeExecutor) -> None:
+    ex = _producer(runner)
+    first = ex.execute_tier1(_request())
+    child = _request().model_copy(
+        update={"input_artifact_ids": ("T",), "parameters": {"expression": "T"}}
+    )
+    prior = ex.execute_tier1(child)
+    # An independent run declares the same stored result in a later operation.
+    other = RuntimeExecutor(
+        workspace=ex.workspace,
+        ledger=ex.ledger,
+        dag=ex.dag,
+        policy=ex.policy,
+        tier1_handlers={"matrix_audit": lambda: dict(first.payload)},
+    )
+    later = other.execute_tier1(_request())
+    assert ex.dag.read_node(prior.dag_node_sha256)["parents"] == [first.dag_node_sha256]
+    assert ex.ledger.verify_workspace(ex.dag)[2] == 3
+    new = ex.execute_tier1(child)
+    assert set(ex.dag.read_node(new.dag_node_sha256)["parents"]) == {
+        first.dag_node_sha256,
+        later.dag_node_sha256,
+    }
+    assert ex.ledger.verify_workspace(ex.dag)[2] == 4

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from devharness.custody.dag import EMPTY_ROOT, ExecutionDAG, PublicationIntent
 _RUNS = {"run_completed", "run_failed", "run_cancelled", "run_abstained"}
 _BRANCHES = {"branch_created", "branch_retired"}
 _PAIRED = _RUNS | _BRANCHES | {"branch_backtrack", "plan_frozen"}
+type Visibility = Callable[[str, str], set[str]]
 type Payload = dict[str, Any]
 type References = dict[str, tuple[str, str, Payload]]
 type BranchEvents = dict[tuple[str, str, str], dict[str, Any]]
@@ -72,8 +75,8 @@ def _legacy_events(
     branches: BranchEvents = {}
     it = iter(bindings)
     binding = next(it, None)
-    for seq, sid, kind, raw in conn.execute(
-        "SELECT seq,session_id,kind,payload_json FROM events ORDER BY seq"
+    for seq, sid, kind, raw, prev in conn.execute(
+        "SELECT seq,session_id,kind,payload_json,prev_sha256 FROM events ORDER BY seq"
     ):
         if binding and seq > binding.last_seq:
             binding = next(it, None)
@@ -95,6 +98,7 @@ def _legacy_events(
                 "SELECT plan_json FROM plans WHERE plan_id=?", (payload["plan_id"],)
             ).fetchone()
             if row and "branch_id" in payload and "design_regime" in parse_strict_json(row[0]):
+                _check_freeze(conn, sid, payload, prev)
                 plans.add(sha256_json(payload))
         elif payload.get("ledger_only") is not True:
             branches[kind, sid, payload["branch_id"]] = payload
@@ -238,7 +242,10 @@ def _operation(
     ):
         expected += 1
         _require(
-            seq == expected and prev == previous and session == sid and kind != "dag_publication"
+            seq == expected
+            and prev == previous
+            and session == sid
+            and kind not in ("dag_publication", "approval_verified")
         )
         previous = digest
         if kind in _PAIRED:
@@ -249,19 +256,110 @@ def _operation(
     return sid, paired, edges
 
 
+def _check_freeze(conn: sqlite3.Connection, sid: str, event: Payload, before: str) -> None:
+    """A matching event and node can still name a different stored subject."""
+    row = conn.execute(
+        "SELECT * FROM plans WHERE session_id=? AND plan_id=?", (sid, event.get("plan_id"))
+    ).fetchone()
+    if row is None:
+        raise ValueError("Missing stored plan for publication")
+    plan = parse_strict_json(row["plan_json"])
+    _require(sha256_json(plan) == row["plan_sha256"])
+    for key in (
+        "session_id",
+        "plan_id",
+        "branch_id",
+        "aim_id",
+        "purpose",
+        "execution_lane",
+        "kernel_id",
+    ):
+        _require(key in plan and row[key] == plan[key])
+    expected = {
+        key: row[key]
+        for key in (
+            "plan_id",
+            "plan_sha256",
+            "branch_id",
+            "aim_id",
+            "purpose",
+            "kernel_id",
+            "calibration_status",
+        )
+    }
+    if "retirement_policy" in plan:
+        expected["retirement_policy"] = plan["retirement_policy"]
+        ack = plan.get("operator_acknowledged_l1")
+        _require(type(ack) is bool and plan.get("predecessor_sha256") == before)
+        _require(
+            row["calibration_status"] == ("operator_acknowledged_L1" if ack else "uncalibrated_L1")
+        )
+    _require(sha256_json(expected) == sha256_json(event))
+
+
+@dataclass
+class _Inputs:
+    """Branch visibility is immutable by ancestry. Producer edges are time-dependent."""
+
+    visible: Visibility
+    producers: dict[tuple[str, str], list[tuple[int, str]]]
+
+    @classmethod
+    def index(cls, conn: sqlite3.Connection, visible: Visibility) -> _Inputs:
+        producers: dict[tuple[str, str], list[tuple[int, str]]] = {}
+        for seq, sid, raw in conn.execute(
+            "SELECT seq,session_id,payload_json FROM events WHERE kind='dependency_edge_recorded'"
+        ):
+            edge = parse_strict_json(raw)
+            if edge["source_kind"] == "run" and edge["target_kind"] == "artifact":
+                producers.setdefault((sid, edge["target_id"]), []).append((seq, edge["source_id"]))
+        return cls(cache(visible), producers)
+
+    def required_runs(self, sid: str, body: Payload, edges: list[Payload], before: int) -> set[str]:
+        inputs = body.get("input_artifact_ids", [])
+        incoming = [
+            edge
+            for edge in edges
+            if edge["target_kind"] == "run"
+            and edge["target_id"] == body["run_id"]
+            and edge["edge_use"] == "compute"
+        ]
+        _require(
+            inputs == [edge["source_id"] for edge in incoming if edge["source_kind"] == "artifact"]
+        )
+        required = {body[k] for k in ("parent_run_id", "cache_source_run_id") if k in body}
+        _require(
+            required == {edge["source_id"] for edge in incoming if edge["source_kind"] == "run"}
+        )
+        producers = {
+            rid
+            for aid in inputs
+            for seq, rid in self.producers.get((sid, aid), ())
+            if seq <= before
+        }
+        if required or producers:
+            visible = self.visible(sid, body["branch_id"])
+            _require(required <= visible)
+            required.update(producers & visible)
+        return required
+
+
 def _check_run(
     conn: sqlite3.Connection,
     dag: ExecutionDAG,
     sid: str,
     event: Payload,
+    edges: list[Payload],
     node: Payload,
     intent: PublicationIntent,
     *,
     publishing: bool,
+    inputs: _Inputs,
 ) -> None:
     body = node["payload"]
     row = conn.execute(
-        "SELECT r.receipt_json,r.plan_sha256,p.branch_id,p.aim_id,p.kernel_id "
+        "SELECT r.receipt_json,r.plan_sha256,p.branch_id,p.aim_id,p.kernel_id, "
+        "p.plan_id,p.plan_sha256,p.execution_lane,p.plan_json "
         "FROM runs r JOIN plans p ON p.plan_id=r.plan_id AND p.session_id=r.session_id "
         "WHERE r.run_id=? AND r.session_id=?",
         (event["run_id"], sid),
@@ -276,6 +374,9 @@ def _check_run(
         and row[2] == body["branch_id"]
         and row[3] == body.get("aim_id")
         and row[4] == body["kernel_id"]
+        and row[5] == body["plan_id"]
+        and row[6] == row[1]
+        and row[7] == body["execution_lane"]
     )
     _require(
         event["dag_node_sha256"] == intent.node
@@ -302,7 +403,13 @@ def _check_run(
         "retirement_policy",
     ):
         _require(sha256_json(body.get(field)) == sha256_json(event.get(field)))
-    required = {body[k] for k in ("parent_run_id", "cache_source_run_id") if k in body}
+    plan = parse_strict_json(row[8])
+    _require(
+        sha256_json(plan) == row[1]
+        and plan.get("parent_run_id") == body.get("parent_run_id")
+        and set(plan.get("input_artifact_ids", [])) <= set(body.get("input_artifact_ids", []))
+    )
+    required = inputs.required_runs(sid, body, edges, intent.before_seq)
     parents: set[str] = set()
     for digest in node["parents"]:
         parent = dag._read_node(digest)
@@ -312,19 +419,8 @@ def _check_run(
             and parent["payload"]["session_id"] == sid
             and pid not in parents
         )
-        if pid not in required:
-            _require(
-                any(
-                    row[0] in body.get("input_artifact_ids", [])
-                    for row in conn.execute(
-                        "SELECT target_id FROM dependency_edges WHERE session_id=? "
-                        "AND source_kind='run' AND source_id=? AND target_kind='artifact'",
-                        (sid, pid),
-                    )
-                )
-            )
         parents.add(pid)
-    _require(required <= parents)
+    _require(required == parents)
 
 
 def _check_branch(
@@ -410,6 +506,7 @@ def _check_pair(
     node: Payload,
     *,
     publishing: bool,
+    inputs: _Inputs,
 ) -> None:
     """Compare the SQL operation to the node, independent of their separate hashes."""
     sid, paired, edges = _operation(conn, intent)
@@ -426,28 +523,50 @@ def _check_pair(
         expected = ["branch_created", *(["branch_retired"] if body["retire_source"] else []), kind]
     _require([k for k, _ in paired] == expected)
     if kind in _RUNS:
-        _check_run(conn, dag, sid, paired[0][1], node, intent, publishing=publishing)
+        _check_run(
+            conn, dag, sid, paired[0][1], edges, node, intent, publishing=publishing, inputs=inputs
+        )
         return
     _require(intent.result is None and not node["objects"])
     if kind == "plan_frozen":
         _require(not node["parents"] and sha256_json(body) == sha256_json(paired[0][1]))
-        row = conn.execute(
-            "SELECT plan_json,plan_sha256 FROM plans WHERE session_id=? AND plan_id=?",
-            (sid, body["plan_id"]),
-        ).fetchone()
-        _require(
-            row is not None
-            and sha256_json(parse_strict_json(row[0])) == row[1] == body["plan_sha256"]
-        )
+        _check_freeze(conn, sid, body, intent.before_sha256)
     else:
         _check_branch(conn, dag, sid, node, paired, edges, intent)
 
 
-def check_pending(conn: sqlite3.Connection, dag: ExecutionDAG, intent: PublicationIntent) -> None:
+def check_pending(
+    conn: sqlite3.Connection, dag: ExecutionDAG, intent: PublicationIntent, visible: Visibility
+) -> None:
     """Called with both writer locks held. The public DAG reader is fenced here."""
     # Verify the predecessor as well as this operation. A valid later node cannot
     # heal an earlier mismatched SQL prefix on restart.
-    _walk_history(conn, dag, intent.ledger_id, intent.node, pending=intent)
+    _walk_history(conn, dag, intent.ledger_id, intent.node, visible, pending=intent)
+
+
+def _daemon_approvals(conn: sqlite3.Connection) -> dict[str, Payload]:
+    """The daemon emits a node per approval. In-transaction signatures are SQL-only."""
+    expected: dict[str, Payload] = {}
+    for row in conn.execute(
+        "SELECT e.event_sha256,e.payload_json,e.session_id,a.approval_id,a.plan_id,a.role,"
+        "a.plan_sha256,p.session_id,p.plan_sha256 FROM events e "
+        "JOIN approvals a ON a.event_seq=e.seq JOIN plans p ON a.plan_id=p.plan_id "
+        "WHERE e.kind='approval_verified'"
+    ):
+        event = parse_strict_json(row[1])
+        if "signature" in event:
+            continue
+        _require(
+            row[2] == row[7]
+            and row[6] == row[8] == event["plan_sha256"]
+            and event["approval_id"] == row[3]
+            and event["plan_id"] == row[4]
+            and event["role"] == row[5]
+        )
+        expected[row[0]] = dict(
+            approval_id=row[3], plan_id=row[4], role=row[5], event_sha256=row[0]
+        )
+    return expected
 
 
 def _walk_history(
@@ -455,6 +574,7 @@ def _walk_history(
     dag: ExecutionDAG,
     ledger_id: str,
     root: str,
+    visible: Visibility,
     *,
     pending: PublicationIntent | None = None,
 ) -> dict[Path, Stamp]:
@@ -462,6 +582,8 @@ def _walk_history(
     if pending is not None:
         _require(bool(bindings) and pending == bindings[-1])
     required, plans, branches = _legacy_events(conn, bindings)
+    inputs = _Inputs.index(conn, visible)
+    approvals = _daemon_approvals(conn)
     files: dict[Path, Stamp] = {}
     # Walk backwards. A parent must be an earlier, SQL-bound run, even if
     # another reachable standalone DAG node repeats its session and run ID.
@@ -470,6 +592,16 @@ def _walk_history(
     while cur != EMPTY_ROOT:
         _track(files, dag.nodes_dir, cur, ".json")
         node = dag._read_node(cur) if pending else dag.read_node(cur)
+        if node["kind"] == "approval_verified":
+            body = node["payload"]
+            # A standalone unbound annotation is not a signed approval. It
+            # cannot satisfy a missing daemon node or enter a paired write.
+            if pending or "event_sha256" in body or "plan_id" in body:
+                _require(
+                    not node["parents"]
+                    and not node["objects"]
+                    and approvals.pop(body.get("event_sha256"), None) == body
+                )
         if bindings and cur == bindings[-1].node:
             if node["kind"] in _RUNS:
                 ancestors.discard(cur)
@@ -480,6 +612,7 @@ def _walk_history(
                 bindings.pop(),
                 node,
                 publishing=pending is not None,
+                inputs=inputs,
             )
         elif bindings and not _standalone(node):
             raise ValueError("Unmatched DAG publication")
@@ -491,16 +624,21 @@ def _walk_history(
             if pending is None or cur != pending.node:
                 _track(files, dag.objects_dir, obj)
         cur = node["previous"]
-    _require(not ancestors)
+    _require(not ancestors and not approvals)
     if bindings or required or plans or branches:
         raise ValueError("Unreachable legacy DAG publication requires reconciliation")
     return files
 
 
 def check_history(
-    conn: sqlite3.Connection, dag: ExecutionDAG, ledger_id: str, tip: tuple[int, str], root: str
+    conn: sqlite3.Connection,
+    dag: ExecutionDAG,
+    ledger_id: str,
+    tip: tuple[int, str],
+    root: str,
+    visible: Visibility,
 ) -> VerifiedPublication:
-    files = _walk_history(conn, dag, ledger_id, root)
+    files = _walk_history(conn, dag, ledger_id, root, visible)
     if files:
         dag.verify_root()
     proof = VerifiedPublication(tip, root, ledger_id, files)
