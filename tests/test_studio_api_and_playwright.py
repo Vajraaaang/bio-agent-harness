@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import anndata as ad
 import numpy as np
@@ -19,9 +20,9 @@ import scipy.sparse as sp
 import uvicorn
 from starlette.testclient import TestClient
 
-from devharness.custody.canonical import sha256_file
+from devharness.custody.canonical import sha256_bytes, sha256_file
 from devharness.custody.epistemic import propose_aim
-from devharness.custody.policy import init_workspace_policy
+from devharness.custody.policy import init_workspace_policy, load_workspace_policy
 from devharness.custody.trust import (
     TrustedSigner,
     add_trusted_signer,
@@ -30,6 +31,53 @@ from devharness.custody.trust import (
     sign_approval,
 )
 from devharness.interfaces.studio_api import COOKIE_NAME, StudioRuntime, create_studio_app
+from devharness.interfaces.workspace_ops import WorkspaceKernelService
+from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor
+
+
+def _produce_studio_table(
+    ops: WorkspaceKernelService,
+    session_id: str,
+    artifact_id: str,
+    path: Path,
+    metadata: dict[str, Any],
+) -> str:
+    """Commit a synthetic display table through a real exploratory run and its DAG."""
+
+    def produce() -> dict[str, Any]:
+        digest = ops.register_derived_artifact(
+            artifact_id=artifact_id,
+            session_id=session_id,
+            path=path,
+            fmt=path.suffix[1:],
+            source_lane="tier1_curated",
+            metadata=metadata,
+        )
+        with pytest.raises(PermissionError, match="committed L1 producer"):
+            ops.resolve_artifact(artifact_id, session_id=session_id)
+        return {"table_id": artifact_id, "table_sha256": digest}
+
+    executor = RuntimeExecutor(
+        workspace=ops.workspace,
+        ledger=ops.ledger,
+        dag=ops.dag,
+        policy=load_workspace_policy(ops.workspace),
+        tier1_handlers={"matrix_audit": produce},
+    )
+    result = executor.execute_tier1(
+        ExecutionRequest(
+            session_id=session_id,
+            branch_id=f"{session_id}:main",
+            execution_lane="tier1_curated",
+            kernel_id="matrix_audit",
+            step_name=f"synthetic_{artifact_id}",
+            purpose="exploratory",
+        )
+    )
+    assert result.status == "completed" and result.evidence_tier == "L1", result.error
+    assert result.payload["table_sha256"] == sha256_file(path)
+    assert ops.resolve_artifact(artifact_id, session_id=session_id)[0] == path
+    return result.run_id
 
 
 def _seed_studio_workspace(
@@ -74,19 +122,7 @@ def _seed_studio_workspace(
     pd.DataFrame(
         {"feature_id": features, "effect": eff, "p_value": pvals, "q_value": qvals}
     ).to_parquet(pq_path, index=False)
-    rt.ledger.register_artifact(
-        artifact_id="art_de",
-        session_id="s_studio",
-        relative_path="data/de_results.parquet",
-        sha256=sha256_file(pq_path),
-        fmt="parquet",
-        measurement_class="derived_result",
-        count_1_verified=False,
-        tainted_noncount=False,
-        privacy_class="private",
-        source_lane="tier1_curated",
-        metadata={"n_rows": n_rows},
-    )
+    _produce_studio_table(rt.ops, "s_studio", "art_de", pq_path, {"n_rows": n_rows})
 
     # Seed 100k-point real embedding Parquet served by GET /api/sessions/{sid}/embedding/{aid}
     emb_path = data_dir / "umap_embedding.parquet"
@@ -103,18 +139,8 @@ def _seed_studio_workspace(
             "cluster": clusters,
         }
     ).to_parquet(emb_path, index=False)
-    rt.ledger.register_artifact(
-        artifact_id="art_umap",
-        session_id="s_studio",
-        relative_path="data/umap_embedding.parquet",
-        sha256=sha256_file(emb_path),
-        fmt="parquet",
-        measurement_class="derived_result",
-        count_1_verified=False,
-        tainted_noncount=True,
-        privacy_class="private",
-        source_lane="tier1_curated",
-        metadata={"kind": "embedding", "n_rows": n_cells},
+    _produce_studio_table(
+        rt.ops, "s_studio", "art_umap", emb_path, {"kind": "embedding", "n_rows": n_cells}
     )
     return rt, ws.as_posix()
 
@@ -313,6 +339,7 @@ def test_studio_api_mode_lock_integrity_and_private_workflow() -> None:
             )
             pd.DataFrame(
                 {
+                    "sample_id": df_counts.columns[1:],
                     "donor_id": [f"PRIV_DONOR_{i}" for i in range(n_donors)],
                     "arm": ["ctrl"] * 4 + ["stim"] * 4,
                     "batch": ["B1", "B2"] * 4,
@@ -691,6 +718,7 @@ def test_studio_p1_8_and_p2_host_export_upload_sessions_tuple_scrub() -> None:
             df_c.to_csv(ws / "data" / "p18_counts.csv", index=False)
             pd.DataFrame(
                 {
+                    "sample_id": df_c.columns[1:],
                     "donor_id": [f"P18_D{i}" for i in range(n_donors)],
                     "arm": ["ctrl"] * 4 + ["stim"] * 4,
                     "batch": ["B1", "B2"] * 4,
@@ -1289,7 +1317,6 @@ def test_studio_stage2_pii_vault_sse_cookie_table_workspace_referer() -> None:
 
             # 4) P1 #6.4: Non-ASCII cookie (caf\xe9) -> clean 401/200, never HTTP 500
             from collections.abc import MutableMapping
-            from typing import Any
 
             async def _raw_asgi_call(
                 method: str, path: str, cookie_bytes: bytes
@@ -1487,6 +1514,7 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
         df_c.to_csv(ws / "data" / "pw_counts.csv", index=False)
         pd.DataFrame(
             {
+                "sample_id": df_c.columns[1:],
                 "donor_id": [f"PW_DONOR_{i}" for i in range(n_donors)],
                 "arm": ["ctrl"] * 4 + ["stim"] * 4,
                 "batch": ["B1", "B2"] * 4,
@@ -1696,11 +1724,16 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                 assert not ack_run.is_checked() and run.is_disabled()
                 page.get_by_text("status: completed").wait_for(timeout=15_000)
 
-                page.get_by_role("button", name="Inspect Receipt").first.click()
+                submitted_run_id = page.locator("#rev-run-id").input_value()
+                assert submitted_run_id.startswith("run-")
+                page.get_by_role("listitem").filter(
+                    has_text=f"{submitted_run_id} · completed"
+                ).get_by_role("button", name="Inspect Receipt").click()
                 page.get_by_test_id("run-receipt-viewer").wait_for(timeout=10_000)
                 receipt_text = page.get_by_test_id("run-receipt-viewer").inner_text()
                 assert "receipt_sha256" in receipt_text
                 inspected_run = json.loads(receipt_text)["run"]
+                assert inspected_run["run_id"] == submitted_run_id
                 assert inspected_run["evidence_tier"] == "L1"
                 assert inspected_run["plan_sha256"] == plan_sha
                 receipt_dialog = page.get_by_role("dialog")
@@ -1804,7 +1837,11 @@ def test_studio_playwright_live_e2e_zero_console_errors() -> None:
                     assert len(report["references"]["custody"]["approvals"]) == 2
                     review = report["conclusions_and_uncertainty"]["reviews"][0]
                     assert review["review_id"] == review_id_val and review["claim_tier"] == "L1"
-                    reported_run = report["findings_and_figures"]["runs"][0]
+                    (reported_run,) = [
+                        item
+                        for item in report["findings_and_figures"]["runs"]
+                        if item["plan_id"] == frozen_plan_id
+                    ]
                     assert review["run_id"] == reported_run["run_id"] == inspected_run["run_id"]
                     assert reported_run["receipt_sha256"] == inspected_run["receipt_sha256"]
 
@@ -1834,14 +1871,14 @@ def test_studio_read_only_public_report_figures_and_package_zip() -> None:
     import io
     import json
     import zipfile
+    from unittest.mock import MagicMock
 
     from devharness.bio.viz.exporter import export_publication_figure
     from devharness.bio.viz.plot_spec import EpistemicPlotHeader, PlotSpecV2
-    from devharness.custody.canonical import sha256_bytes
     from devharness.custody.dag import ExecutionDAG
     from devharness.custody.epistemic import propose_aim, transition_aim
     from devharness.custody.ledger import CustodyLedger
-    from devharness.interfaces.workspace_ops import WorkspaceKernelService
+    from devharness.runtime.oci import OciEngine, OciExecutionResult, OciExecutionSpec
 
     with tempfile.TemporaryDirectory(prefix="dh_st_pub_") as tmpdir:
         tmp = Path(tmpdir).resolve()
@@ -1883,25 +1920,48 @@ def test_studio_read_only_public_report_figures_and_package_zip() -> None:
             source_lane="intake",
             metadata={"n_obs": 2, "n_vars": 2},
         )
-        summary_csv = state / "outputs" / "stage_summary.csv"
-        summary_csv.write_text("stage,fraction\nE9,0.15\nE10,0.30\nE11,0.63\n", encoding="utf-8")
-        ledger.register_artifact(
-            artifact_id="tbl_sum",
-            session_id="s_pub",
-            relative_path=".devharness-daemon/outputs/stage_summary.csv",
-            sha256=sha256_bytes(summary_csv.read_bytes()),
-            fmt="csv",
-            measurement_class="derived_result",
-            count_1_verified=False,
-            tainted_noncount=True,
-            privacy_class="public",
-            source_lane="tier2_exploratory",
-            metadata={
-                "bytes": summary_csv.stat().st_size,
-                "n_obs": 3,
-                "columns": ["stage", "fraction"],
-            },
+        # Simulate only the container. The executor stages, harvests and commits the preview.
+        summary = "stage,fraction\nE9,0.15\nE10,0.30\nE11,0.63\n"
+        code = (
+            f"from pathlib import Path\nPath('/outputs/stage_summary.csv').write_text({summary!r})"
         )
+
+        def write_summary(spec: OciExecutionSpec, **kwargs: Any) -> OciExecutionResult:
+            assert spec.input_dir and spec.output_dir
+            assert (Path(spec.input_dir) / "exploratory.py").read_text() == code
+            (Path(spec.output_dir) / "stage_summary.csv").write_text(summary, encoding="utf-8")
+            return OciExecutionResult(
+                engine="docker",
+                container_id="synthetic_summary",
+                returncode=0,
+                stdout="",
+                stderr="",
+                timed_out=False,
+            )
+
+        engine = MagicMock(spec=OciEngine)
+        engine.engine = "docker"
+        engine.run.side_effect = write_summary
+        executor = RuntimeExecutor(
+            workspace=ws,
+            ledger=ledger,
+            dag=dag,
+            policy=load_workspace_policy(ws),
+            oci_engine_factory=lambda: engine,
+        )
+        run = executor.execute_tier2_oci(
+            ExecutionRequest(
+                session_id="s_pub",
+                branch_id="s_pub:main",
+                execution_lane="tier2_exploratory",
+                kernel_id="tier2_exploratory",
+                purpose="exploratory",
+                inline_code=code,
+            )
+        )
+        assert run.status == "completed" and run.evidence_tier == "L1", run.error
+        (preview,) = run.payload["harvested_outputs"]
+        assert preview["sha256"] == sha256_bytes(summary.encode())
 
         # Derived DE table + exported PNG & SVG figures with provenance sidecars
         de_csv = state / "outputs" / "de_pub.csv"
@@ -1910,18 +1970,8 @@ def test_studio_read_only_public_report_figures_and_package_zip() -> None:
             encoding="utf-8",
         )
         de_sha = sha256_bytes(de_csv.read_bytes())
-        ledger.register_artifact(
-            artifact_id="tbl_de",
-            session_id="s_pub",
-            relative_path=".devharness-daemon/outputs/de_pub.csv",
-            sha256=de_sha,
-            fmt="csv",
-            measurement_class="derived_result",
-            count_1_verified=False,
-            tainted_noncount=True,
-            privacy_class="public",
-            source_lane="export",
-            metadata={"bytes": de_csv.stat().st_size},
+        de_run_id = _produce_studio_table(
+            ops, "s_pub", "tbl_de", de_csv, {"bytes": de_csv.stat().st_size}
         )
         hdr = EpistemicPlotHeader(
             evidence_level="L1",
@@ -1951,7 +2001,13 @@ def test_studio_read_only_public_report_figures_and_package_zip() -> None:
                 fmt=fmt,
                 source_lane="export",
                 measurement_class="plot_spec",
-                metadata={"chart_type": "volcano", "title": f"Public Volcano ({fmt})"},
+                metadata={
+                    "chart_type": "volcano",
+                    "title": f"Public Volcano ({fmt})",
+                    "source_artifact_id": "tbl_de",
+                    "run_id": de_run_id,
+                },
+                parents=(("tbl_de", "plot_source"),),
             )
 
         propose_aim(
@@ -2051,6 +2107,12 @@ def test_studio_read_only_public_report_figures_and_package_zip() -> None:
             assert rep["kpis"]["datasets"] == 1
             assert rep["kpis"]["figures"] == 2
             assert rep["kpis"]["verified_citations"] == 1
+            by_run = {
+                item["run_id"]: set(item["output_artifact_ids"])
+                for item in rep["findings_and_figures"]["runs"]
+            }
+            assert by_run[run.run_id] == {preview["artifact_id"]}
+            assert by_run[de_run_id] == {"tbl_de", "plt_png", "plt_svg"}
             assert rep["data_and_design"]["datasets"][0]["name"] == "intake_counts.csv"
             assert any(
                 "Embryo identifiers unavailable" in g
@@ -2102,7 +2164,6 @@ def test_studio_api_branch_parity_lineage_pii_scrub_and_bounded_posts() -> None:
     import asyncio
     import json
     import sqlite3
-    from typing import Any
 
     with tempfile.TemporaryDirectory(prefix="dh_st_hard_") as tmpdir:
         rt, _ = _seed_studio_workspace(Path(tmpdir).resolve())

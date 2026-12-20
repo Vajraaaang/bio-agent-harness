@@ -29,7 +29,7 @@ from devharness.custody.policy import init_workspace_policy
 from devharness.interfaces.mcp_diagnostics import scrub_sensitive_text
 from devharness.interfaces.mcp_literature import search_public_literature
 from devharness.interfaces.mcp_server import DevHarnessMcpController
-from devharness.runtime.executor import ExecutionRequest, _canonical_plan_body
+from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor, _canonical_plan_body
 
 
 def _call_json(ctrl: DevHarnessMcpController, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -450,19 +450,38 @@ def test_tier2_derived_staging_manifest_plotly_harvest_and_security() -> None:
                     ctrl.executor._resolve_workspace_artifact_src(blocked, "bad", session_id=sid)
 
             # Register derived_step1.csv and verify _stage_oci_inputs + manifest.json
-            ctrl.ledger.register_artifact(
-                artifact_id="der_step1",
-                session_id=sid,
-                relative_path=".devharness-daemon/outputs/derived_step1.csv",
-                sha256=sha256_file(out_file),
-                fmt="csv",
-                measurement_class="derived_result",
-                count_1_verified=False,
-                tainted_noncount=True,
-                privacy_class="public",
-                source_lane="tier1_curated",
-                metadata={"n_rows": 3},
+            def produce_step1() -> dict[str, Any]:
+                digest = ctrl.ops.register_derived_artifact(
+                    artifact_id="der_step1",
+                    session_id=sid,
+                    path=out_file,
+                    fmt="csv",
+                    source_lane="tier1_curated",
+                    metadata={"n_rows": 3},
+                )
+                with pytest.raises(PermissionError, match="committed L1 producer"):
+                    ctrl.ops.resolve_artifact("der_step1", session_id=sid)
+                return {"table_id": "der_step1", "table_sha256": digest}
+
+            producer = RuntimeExecutor(
+                workspace=ws,
+                ledger=ctrl.ledger,
+                dag=ctrl.dag,
+                policy=ctrl.policy,
+                tier1_handlers={"matrix_audit": produce_step1},
             )
+            step1 = producer.execute_tier1(
+                ExecutionRequest(
+                    session_id=sid,
+                    branch_id=f"{sid}:main",
+                    execution_lane="tier1_curated",
+                    kernel_id="matrix_audit",
+                    purpose="exploratory",
+                    step_name="synthetic_step1",
+                )
+            )
+            assert step1.status == "completed" and step1.evidence_tier == "L1", step1.error
+            assert ctrl.ops.resolve_artifact("der_step1", session_id=sid)[0] == out_file
             with tempfile.TemporaryDirectory(prefix="dh_stage_") as st_dir:
                 st_path = Path(st_dir)
                 staged = ctrl.executor._stage_oci_inputs(st_path, sid, ("der_step1",))
@@ -471,6 +490,7 @@ def test_tier2_derived_staging_manifest_plotly_harvest_and_security() -> None:
                 assert manifest["session_id"] == sid
                 assert len(manifest["inputs"]) == 1
                 assert manifest["inputs"][0]["artifact_id"] == "der_step1"
+                assert manifest["inputs"][0]["sha256"] == step1.payload["table_sha256"]
                 assert manifest["inputs"][0]["staged_path"] == "/inputs/data/der_step1.csv"
 
             # Harvest CSV + valid Plotly JSON, verify server L1 banner & plot_render receipt binding
@@ -518,6 +538,7 @@ def test_tier2_derived_staging_manifest_plotly_harvest_and_security() -> None:
                     kernel_id="exploratory_python",
                     purpose="exploratory",
                     input_artifact_ids=("der_step1",),
+                    parent_run_id=step1.run_id,
                     inline_code="print('ok')",
                     language="python",
                 )
