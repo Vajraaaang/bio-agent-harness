@@ -115,11 +115,13 @@ from devharness.interfaces.mcp_diagnostics import to_opaque_workspace_path
 from devharness.interfaces.retirement import (
     DE_KERNELS,
     NO_ESTIMATE,
+    UnverifiedFamily,
     de_census,
     estimate_mask,
     require_current,
     require_current_artifact,
     retired_run,
+    verify_standalone_family,
 )
 from devharness.runtime import current_execution_branch_id
 from devharness.runtime.executor import current_execution_session_id
@@ -1840,6 +1842,106 @@ class WorkspaceKernelService:
             "pseudobulk_aggregate": self.handle_pseudobulk_aggregate,
         }
 
+    def _standalone_display_family(
+        self, df: pd.DataFrame, receipt: dict[str, Any], params: dict[str, Any]
+    ) -> None:
+        """Before U03, reconstruct source features without refitting the model."""
+        sid = receipt["session_id"]
+        path, _, digest = self.resolve_input_artifact(params["expression"], session_id=sid)
+        bulk = receipt["kernel_id"] == "bulk_de"
+        if bulk and path.suffix.lower() in {".csv", ".tsv", ".parquet", ".pq", ".arrow", ".ipc"}:
+            matrix = read_tabular_file(path)
+            genes = matrix.iloc[:, 0].astype(str).tolist()
+            samples = list(map(str, matrix.columns[1:]))
+            values = matrix.iloc[:, 1:].to_numpy(dtype=float)
+            fingerprint = _canonical_csr_blocks_matrix_fingerprints(
+                [sp.csr_matrix(values.T)], samples, genes
+            )[0]
+            expressed = np.any(values != 0, axis=1)
+        else:
+            layer = inspect_expression_artifact(path, layer=params.get("layer")).selected_layer
+            store = ChunkedExpressionStore(path, layer=layer)
+            genes = list(store.var_names)
+            fingerprint = _canonical_csr_blocks_matrix_fingerprints(
+                store.iter_csr_blocks(), store.obs_names, genes
+            )[0]
+            if bulk:
+                expressed = np.zeros(len(genes), dtype=bool)
+                for block in store.iter_csr_blocks():
+                    expressed |= np.asarray(block.sum(axis=0)).ravel() > 0
+            else:
+                if _canonical_metadata_sha256(store.obs_frame) != receipt["input_metadata_sha256"]:
+                    raise ValueError("Changed donor metadata")
+                condition = params["condition_column"]
+                counts, metadata = aggregate_donor_pseudobulk(
+                    store,
+                    condition_column=condition,
+                    unit_column=params.get("unit_column"),
+                    cell_type_column=params.get("cell_type_column"),
+                    target_cell_type=params.get("target_cell_type"),
+                    covariates=tuple(params.get("covariates") or ()),
+                    min_cells_per_donor=int(params.get("min_cells_per_donor", 5)),
+                )
+                keep = metadata[condition].isin([params["numerator"], params["denominator"]])
+                expressed = np.any(counts[:, keep.to_numpy()] != 0, axis=1)
+        if (
+            fingerprint != receipt["input_matrix_sha256"]
+            or (_dir_tree_sha256(path) if path.is_dir() else sha256_file(path)) != digest
+        ):
+            raise ValueError("Changed expression source")
+        if bulk:
+            if receipt["model"] == "gaussian_ols":
+                expressed[:] = True
+            elif receipt["model"] != "negative_binomial_irls_lrt":
+                raise ValueError("Unrecognized DE model")
+        excluded = {k for k, keep in zip(genes, expressed, strict=True) if not keep}
+        verify_standalone_family(df, genes, excluded)
+
+    def verify_display_families(
+        self, session_id: str, artifact_id: str, *, plotted: pd.DataFrame | None = None
+    ) -> dict[str, int] | None:
+        """Check the producer of each DE ancestor, independent of review timing and tier."""
+        sources: dict[str, dict[str, Any]] = {}
+        with self.ledger.transaction() as conn:
+            require_current_artifact(conn, artifact_id, de_sources=sources)
+        result = None
+        for tid, receipt in sources.items():
+            if receipt["session_id"] != session_id:
+                raise PermissionError("DE table belongs to another session")
+            path, digest = self._verified_bytes(tid, session_id=session_id)
+            try:
+                df = read_tabular_file(path)
+                if hasattr(self, "_verify_critic_family"):
+                    census: dict[str, Any] = {}
+                    self._verify_critic_family(
+                        df, session_id=session_id, run_id=receipt["run_id"], census=census
+                    )
+                    if (
+                        census.get("adjustment_verified") is not True
+                        or census.get("receipt_sha256") != sha256_json(receipt)
+                        or census.get("table_sha256") != digest
+                    ):
+                        raise ValueError("Unbound DE verification")
+                else:
+                    with self.ledger.transaction() as conn:
+                        row = conn.execute(
+                            "SELECT plan_json FROM plans WHERE session_id=? AND plan_id=?",
+                            (session_id, receipt["plan_id"]),
+                        ).fetchone()
+                    plan = parse_strict_json(row["plan_json"])
+                    if sha256_json(plan) != receipt["plan_sha256"]:
+                        raise ValueError("Unbound DE plan")
+                    self._standalone_display_family(df, receipt, plan["parameters"])
+                if digest != receipt["table_sha256"] or sha256_file(path) != digest:
+                    raise ValueError("Table changed during verification")
+                if tid == artifact_id:
+                    if plotted is not None and not df.equals(plotted):
+                        raise ValueError("Plot does not use the original table")
+                    result = de_census(df)
+            except (ValueError, TypeError, KeyError, OSError, IndexError) as exc:
+                raise UnverifiedFamily(receipt) from exc
+        return result
+
     def derive_plot_epistemic_header(
         self,
         *,
@@ -1853,13 +1955,13 @@ class WorkspaceKernelService:
     ) -> EpistemicPlotHeader:
         """Derive a plot epistemic header strictly from custody DB + result table."""
         require_current(artifact_metadata)
+        if artifact_id:
+            self.verify_display_families(session_id, artifact_id, plotted=df)
         if is_de_result_columns(df.columns) and not estimate_mask(df).any():
             raise PermissionError(NO_ESTIMATE)
         ep_status: Literal["exploratory", "confirmatory", "descriptive"] = "exploratory"
         bio_units = int((artifact_metadata or {}).get("biological_unit_count") or 0)
         with self.ledger.transaction() as conn:
-            if artifact_id:
-                require_current_artifact(conn, artifact_id)
             if run_id:
                 rrow = conn.execute(
                     "SELECT r.status, r.evidence_tier, r.receipt_json, r.receipt_sha256, "

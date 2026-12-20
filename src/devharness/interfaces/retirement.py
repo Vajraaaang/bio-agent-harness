@@ -8,11 +8,13 @@ from typing import Any
 
 import pandas as pd
 
+from devharness.bio.multiplicity import adjust_probabilities, validate_dataframe_integrity
 from devharness.custody.canonical import parse_strict_json, sha256_json
 from devharness.custody.v2_scope import RETIRED as RETIRED_AUTHORITY
 from devharness.custody.v2_scope import RETIREMENT_POLICY as POLICY
 from devharness.runtime.cache import TIER1_OUTPUT_ID_SHA_PAIRS
 
+INVALID_FAMILY = "de_family_integrity_unverified"
 NO_ESTIMATE = "de_family_has_no_available_estimates"
 DE_KERNELS = ("bulk_de", "scrna_pseudobulk_dreamlet")
 
@@ -88,6 +90,48 @@ def de_census(df: pd.DataFrame) -> dict[str, int]:
         "failed": int(df["status"].eq("failed").sum()) if "status" in df else 0,
         "filtered": int(df["status"].eq("filtered").sum()) if "status" in df else 0,
     }
+
+
+class UnverifiedFamily(PermissionError):
+    """A committed table is retained for diagnosis but cannot support a finding."""
+
+    def __init__(self, receipt: dict[str, Any]) -> None:
+        super().__init__(INVALID_FAMILY)
+        self.run_id = receipt["run_id"]
+        self.table_id = receipt["table_id"]
+
+
+def verify_standalone_family(df: pd.DataFrame, keys: list[str], excluded: set[str]) -> None:
+    """R00 before U03. Replay the original ordered source axis and full BH denominator."""
+    if (
+        not keys
+        or any(not key.strip() for key in keys)
+        or len(set(keys)) != len(keys)
+        or not df.columns.is_unique
+        or df["feature_id"].tolist() != keys
+        or not df["status"].isin(["estimated", "failed", "filtered"]).all()
+        or not df["status"].eq("filtered").equals(df["feature_id"].isin(excluded))
+    ):
+        raise ValueError("DE source keys or eligibility mismatch")
+    validate_dataframe_integrity(df)
+    estimates = df["status"].eq("estimated")
+    stats = ["effect", "p_value", "q_value"]
+    stats.extend(c for c in ("se", "lower", "upper", "wald_stat", "t_stat") if c in df)
+    if (
+        df.loc[~estimates, stats].notna().any().any()
+        or not estimates.equals(estimate_mask(df))
+        or any(
+            isinstance(x, bool) or not isinstance(x, (int, float))
+            for column in stats
+            for x in df.loc[estimates, column].dropna()
+        )
+    ):
+        raise ValueError("Invalid DE estimate or failed row")
+    eligible = df.loc[~df["status"].eq("filtered")]
+    p = [None if pd.isna(x) else float(x) for x in eligible["p_value"]]
+    q = [None if pd.isna(x) else float(x) for x in eligible["q_value"]]
+    if adjust_probabilities(p, method="BH") != q:
+        raise ValueError("Incorrect DE adjustment")
 
 
 def retired_run(conn: sqlite3.Connection, session_id: str, run_id: str) -> bool:
@@ -341,7 +385,10 @@ def _check_export(
 
 
 def _artifact_binding(
-    conn: sqlite3.Connection, row: sqlite3.Row, parents: set[str]
+    conn: sqlite3.Connection,
+    row: sqlite3.Row,
+    parents: set[str],
+    de_sources: dict[str, dict[str, Any]] | None,
 ) -> tuple[str | None, set[str]]:
     sid, aid = row["session_id"], row["artifact_id"]
     meta = parse_strict_json(row["metadata_json"])
@@ -365,10 +412,22 @@ def _artifact_binding(
         raise QuarantinedOutput
     rid = str(producers[0]["source_id"])
     receipt = _producer_receipt(conn, sid, rid)
-    return rid, _check_output(row, meta, receipt, parents)
+    inputs = _check_output(row, meta, receipt, parents)
+    if (
+        de_sources is not None
+        and receipt["kernel_id"] in DE_KERNELS
+        and receipt.get("table_id") == aid
+    ):
+        de_sources[aid] = receipt
+    return rid, inputs
 
 
-def require_current_artifact(conn: sqlite3.Connection, artifact_id: str) -> str | None:
+def require_current_artifact(
+    conn: sqlite3.Connection,
+    artifact_id: str,
+    *,
+    de_sources: dict[str, dict[str, Any]] | None = None,
+) -> str | None:
     """Verify every lineage node, including when no run was specified by the caller."""
     pending = [artifact_id]
     graph: dict[str, set[str]] = {}
@@ -387,7 +446,7 @@ def require_current_artifact(conn: sqlite3.Connection, artifact_id: str) -> str 
                 "SELECT parent_artifact_id FROM artifact_lineage WHERE child_artifact_id=?", (aid,)
             )
         }
-        rid, graph[aid] = _artifact_binding(conn, row, parents)
+        rid, graph[aid] = _artifact_binding(conn, row, parents, de_sources)
         if aid == artifact_id:
             producer = rid
         pending.extend(graph[aid])

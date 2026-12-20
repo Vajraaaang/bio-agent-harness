@@ -76,6 +76,7 @@ from devharness.interfaces.studio_report import (
     read_provenance_sidecar,
     render_plotly_iframe_html,
     sort_dataframe_naturally,
+    verified_studio_rows,
 )
 from devharness.interfaces.workspace_ops import (
     SENSITIVE_PII_KEYS,
@@ -1119,7 +1120,9 @@ class _StudioHandlers:
         except PermissionError as exc:
             return self._err(400, "INVALID_IDENTIFIER", str(exc))
         try:
-            return self.rt.ops.resolve_artifact(aid, session_id=sid)
+            result = self.rt.ops.resolve_artifact(aid, session_id=sid)
+            self.rt.ops.verify_display_families(sid, aid)
+            return result
         except KeyError as exc:
             return self._err(404, "NOT_FOUND", str(exc))
         except FileNotFoundError as exc:
@@ -1365,6 +1368,8 @@ class _StudioHandlers:
                 if archived
                 else current_artifact_rows(conn, artifact_rows)
             )
+        if not archived:
+            artifacts, _ = verified_studio_rows(self.rt.ops, sid, artifacts)
         stop = evaluate_stopping(self.rt.ledger, session_id=sid)
         priv = self.rt.ledger.list_private_identifiers()
         payload_out = self._scrub_value(
@@ -1639,6 +1644,7 @@ class _StudioHandlers:
                 ).fetchall()
                 archived = retired_session(conn, sid)
                 visible_outputs = [] if archived else current_artifact_rows(conn, art_rows)
+            visible_outputs, _ = verified_studio_rows(self.rt.ops, sid, visible_outputs)
             if row["plan_json"]:
                 parsed = parse_strict_json(str(row["plan_json"]))
                 if isinstance(parsed, dict):

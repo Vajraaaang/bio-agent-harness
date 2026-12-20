@@ -17,7 +17,12 @@ from devharness.custody.epistemic import add_dependency_edge, propose_aim, trans
 from devharness.custody.policy import init_workspace_policy
 from devharness.interfaces.mcp_server import DevHarnessMcpController
 from devharness.interfaces.studio_api import StudioRuntime, create_studio_app
-from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor, _canonical_plan_body
+from devharness.runtime.executor import (
+    ExecutionRequest,
+    ExecutionResult,
+    RuntimeExecutor,
+    _canonical_plan_body,
+)
 
 Owner = StudioRuntime | DevHarnessMcpController
 
@@ -135,6 +140,52 @@ def _package(client: TestClient, forbidden: list[str]) -> dict[str, Any]:
     return dict(report)
 
 
+def _committed_feature(owner: Owner) -> ExecutionResult:
+    """Use a real one-feature continuous contrast with the same positive finding identity."""
+    (owner.workspace / "expression.csv").write_text(
+        "gene_id,S0,S1,S2,S3,S4,S5,S6,S7\nCOMMITTED_FEATURE,1.1,1.2,1.3,1.4,3.1,3.2,3.3,3.4\n"
+    )
+    (owner.workspace / "units.csv").write_text(
+        "sample_id,donor_id,arm\n" + "".join(f"S{i},D{i},{i // 4}\n" for i in range(8))
+    )
+    executor = RuntimeExecutor(
+        workspace=owner.workspace,
+        ledger=owner.ledger,
+        dag=owner.dag,
+        policy=owner.policy,
+        tier1_handlers=owner.ops.build_handlers(),
+    )
+    run = executor.execute_tier1(
+        _request(
+            "bulk_de",
+            parameters=dict(
+                expression="expression.csv",
+                metadata="units.csv",
+                measurement_class="continuous_normalized",
+                formula="~ arm",
+                target_term="arm",
+                unit_column="donor_id",
+            ),
+        )
+    )
+    assert run.status == "completed", run.error
+    return run
+
+
+def _assert_inconclusive(owner: Owner, client: TestClient, error: str) -> None:
+    """U03 rejects contradictory chronology. U04 fences the entire package."""
+    with pytest.raises(ValueError, match=error):
+        owner.ops.audit_forking_paths("s")
+    for endpoint in ("report", "package.zip"):
+        response = client.get(f"/api/sessions/s/{endpoint}")
+        assert response.status_code == 409
+        assert response.json() == {
+            "ok": False,
+            "error_code": "CUSTODY_INCONCLUSIVE",
+            "clinical_release_allowed": False,
+        }
+
+
 def test_late_failure_and_rejected_authority_after_unrelated_seal(
     owner: Owner, client: TestClient
 ) -> None:
@@ -186,12 +237,16 @@ def test_late_failure_and_rejected_authority_after_unrelated_seal(
     assert failed.run_id in {
         r["run_id"] for r in report["findings_and_figures"]["execution_diagnostics"]
     }
-    good = executor.execute_tier1(request)
-    assert good.status == "completed"
+    unbound = executor.execute_tier1(request)
+    assert unbound.status == "completed"
+    assert _package(client, forbidden)["key_findings"] == []
+    assert client.get(f"/api/sessions/s/table/{tables[2]}").status_code == 409
+    good = _committed_feature(owner)
     report = _package(client, forbidden)
     (finding,) = report["key_findings"]
     assert finding["label"] == "COMMITTED_FEATURE" and finding["source_run_id"] == good.run_id
-    assert finding["source_artifact_id"] == tables[2]
+    assert finding["source_artifact_id"] == good.payload["table_id"]
+    assert finding["source_artifact_id"] != tables[2]
     assert owner.ledger.verify_chain()[0] and owner.dag.verify_root()[0]
 
 
@@ -206,6 +261,8 @@ def test_orphan_and_descendant_cannot_borrow_completed_run(
         tier1_handlers={"matrix_audit": lambda: {"audit": True}},
     )
     rid = _seal_audit(owner, executor)
+    clean = _package(client, ["UNBOUND_LABEL", "research_findings.csv"])
+    assert clean["kpis"]["outcome"] == "Completed" and not clean["key_findings"]
     path = owner.workspace / "research_findings.csv"
     path.write_text("metric,value\nUNBOUND_LABEL,1\n")
     owner.ops.register_derived_artifact(
@@ -239,8 +296,13 @@ def test_orphan_and_descendant_cannot_borrow_completed_run(
         with pytest.raises(PermissionError, match="committed"):
             owner.ops.resolve_input_artifact(ref, session_id="s")
     assert client.get(f"/api/sessions/s/runs/{rid}/code").json()["output_artifacts"] == []
-    assert not _package(client, ["UNBOUND_LABEL", "research_findings.csv"])["key_findings"]
-    assert owner.ledger.verify_chain()[0]
+    if hasattr(owner.ledger, "verify_workspace") and hasattr(
+        owner.ops, "_first_output_registration"
+    ):
+        _assert_inconclusive(owner, client, "Missing or late output registration")
+    else:
+        assert not _package(client, ["UNBOUND_LABEL", "research_findings.csv"])["key_findings"]
+        assert owner.ledger.verify_chain()[0]
 
 
 def test_harvest_pending_failed_digest_and_valid(owner: Owner, client: TestClient) -> None:
@@ -331,7 +393,13 @@ def test_curated_receipt_requires_matching_session_run_and_digest(
     owner.ledger.create_session(
         session_id="other", title="Separate", workspace_mode=owner.policy.workspace_mode
     )
-    cases = iter(("session", "run", "digest", "valid"))
+    valid = _committed_feature(owner)
+    aid = valid.payload["table_id"]
+    assert client.get(f"/api/sessions/other/table/{aid}").status_code == 404
+    assert client.get(f"/api/sessions/s/table/{aid}").status_code == 200
+    clean = _package(client, [])
+    assert [f["source_run_id"] for f in clean["key_findings"]] == [valid.run_id]
+    cases = iter(("session", "run", "digest"))
 
     def handler() -> dict[str, Any]:
         case = next(cases)
@@ -366,10 +434,11 @@ def test_curated_receipt_requires_matching_session_run_and_digest(
         rejected.append(aid)
         with pytest.raises(PermissionError, match="committed"):
             owner.ops.resolve_artifact(aid, session_id="s")
-    valid = executor.execute_tier1(request)
-    aid = valid.payload["table_id"]
-    assert client.get(f"/api/sessions/other/table/{aid}").status_code == 404
-    assert client.get(f"/api/sessions/s/table/{aid}").status_code == 200
-    report = _package(client, rejected)
-    assert [f["source_run_id"] for f in report["key_findings"]] == [valid.run_id]
-    assert owner.ledger.verify_chain()[0]
+    if hasattr(owner.ledger, "verify_workspace") and hasattr(
+        owner.ops, "_first_output_registration"
+    ):
+        _assert_inconclusive(owner, client, "Unbound output registration")
+    else:
+        report = _package(client, rejected)
+        assert [f["source_run_id"] for f in report["key_findings"]] == [valid.run_id]
+        assert owner.ledger.verify_chain()[0]

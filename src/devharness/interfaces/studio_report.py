@@ -36,7 +36,9 @@ from devharness.custody.policy import WorkspacePolicy, load_workspace_policy
 from devharness.custody.v2_scope import RETIRED as RETIRED_AUTHORITY
 from devharness.custody.v2_scope import RETIREMENT_POLICY as POLICY
 from devharness.interfaces.retirement import (
+    INVALID_FAMILY,
     NO_ESTIMATE,
+    UnverifiedFamily,
     current_artifact_rows,
     estimate_mask,
     require_current,
@@ -758,6 +760,28 @@ def _resolve_row_dims(
     return n_obs, n_vars, cols
 
 
+def verified_studio_rows(
+    ops: WorkspaceKernelService, session_id: str, rows: list[dict[str, Any]]
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Withhold invalid families and their descendants, retaining the custody diagnostics."""
+    visible = []
+    failures: dict[str, dict[str, str]] = {}
+    for row in rows:
+        try:
+            census = ops.verify_display_families(session_id, row["artifact_id"])
+        except UnverifiedFamily as exc:
+            failures[exc.table_id] = {
+                "run_id": exc.run_id,
+                "table_id": exc.table_id,
+                "hold": INVALID_FAMILY,
+            }
+            continue
+        if census is not None:
+            row["verified_de_census"] = census
+        visible.append(row)
+    return visible, list(failures.values())
+
+
 def _collect_artifact_sections(
     *,
     art_rows: list[Any],
@@ -872,7 +896,8 @@ def _collect_artifact_sections(
                 "role": t_role,
                 "run_id": run_id,
                 "is_de_table": is_de,
-                "estimate_census": meta.get("estimate_census"),
+                "estimate_census": r.get("verified_de_census", meta.get("estimate_census")),
+                "de_family_verified": "verified_de_census" in r,
                 "n_rows": int(n_obs) if isinstance(n_obs, (int, float)) else None,
                 "n_columns": len(cols) if cols is not None else None,
                 "columns": cols,
@@ -1033,7 +1058,10 @@ def _synthesize_fallback_findings(
     evidence_tier: str,
 ) -> list[dict[str, Any]]:
     findings: list[dict[str, Any]] = []
-    de_tbl = next((t for t in tables if t.get("is_de_table")), None)
+    de_tbl = next(
+        (t for t in tables if t.get("de_family_verified") and t["estimate_census"]["estimated"]),
+        None,
+    )
     if de_tbl is not None:
         try:
             dpath, _ = ops.resolve_artifact(str(de_tbl["artifact_id"]), session_id=session_id)
@@ -1693,6 +1721,7 @@ def build_session_report(
             conn, session_id
         )
 
+    visible_artifacts, family_holds = verified_studio_rows(ops, session_id, visible_artifacts)
     aims, abstained_aims, unmet_gates, design_summary, headline, design_details = _process_aim_rows(
         aim_rows, session_title=str(srow["title"] or session_id)
     )
@@ -1746,7 +1775,9 @@ def build_session_report(
         session_id=session_id,
         evidence_tier=best_tier,
     )
-    de_tables = [t for t in tables if t.get("is_de_table")]
+    if family_holds:
+        unmet_gates.append(INVALID_FAMILY)
+    de_tables = [t for t in tables if t.get("de_family_verified")]
     no_estimates = bool(de_tables) and all(
         (t.get("estimate_census") or {}).get("estimated") == 0 for t in de_tables
     )
@@ -1763,6 +1794,10 @@ def build_session_report(
         unmet_gates=unmet_gates,
         design_details=design_details,
     )
+    if family_holds and not key_findings:
+        executive_summary["lead"] = "DE results withheld because family verification failed."
+        executive_summary["seal_summary"] = None
+        executive_summary["scope_note"] = INVALID_FAMILY
     if no_estimates:
         executive_summary["lead"] = "No DE estimates are available. See the retained failure rows."
         executive_summary["seal_summary"] = None
@@ -1826,6 +1861,7 @@ def build_session_report(
             "runs": runs,
             "primary_runs": primary_runs,
             "execution_diagnostics": execution_diagnostics,
+            "de_family_holds": family_holds,
             "figures": figures,
             "tables": tables,
             "table_previews": table_previews,
@@ -2049,6 +2085,7 @@ def build_plotly_spec_for_artifact(
 ) -> dict[str, Any]:
     """Build or load a validated interactive Plotly JSON spec + sidecar table for an artifact."""
     resolved, expected_sha = ops.resolve_artifact(artifact_id, session_id=session_id)
+    ops.verify_display_families(session_id, artifact_id)
     with ledger.transaction() as conn:
         arow = conn.execute(
             "SELECT artifact_id, relative_path, format, measurement_class, metadata_json "
@@ -2096,6 +2133,7 @@ def build_plotly_spec_for_artifact(
 
     if src_path is None and src_aid is not None:
         src_path, _ = ops.resolve_artifact(src_aid, session_id=session_id)
+        ops.verify_display_families(session_id, src_aid)
 
     require_current(sidecar, meta, plotly_doc)
     hdr = sidecar.get("epistemic_header")
