@@ -152,3 +152,19 @@ gates. No statistical qualification, estimator, estimand or approval change.
   adjustment must fail for the alias and succeed for crossed batches.
   Keep a constant nuisance harmless and preserve valid donor sums and
   batch evidence in exploratory aggregation.
+
+Follow-up amendment, still before production changes. At `fd68f51`
+16 failed, 15 passed. Two failures exposed an incorrect author oracle.
+In a blocked NB fit, ratios differing by block need not give the
+marginal ratio. Retain the original eight observations for the unblocked
+comparison and check blocked equivalence for those observations. Also
+use (18,20,22,20) in the first arm so every pair has ratio two for the
+exact blocked NB check. Keep 1e-10 throughout.
+
+The reviewer additionally requested checks on the initial dispersion
+fit and missing labels. Exhaust the real IRLS pilot alone. Require no
+effect, uncertainty or probabilities for any affected feature, including
+complete separation, and no silent prior substitution. Retain valid
+features and whole-family BH. Require refusal on missing arm or batch
+categories and target cell type without a column. Keep an explicitly
+selected subset and all-cells aggregation with a cell-count column.

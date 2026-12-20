@@ -13,7 +13,7 @@ import pytest
 
 from devharness.bio.design import check_answerability
 from devharness.bio.kernels.bulk_de import _fit_separated_gene_lrt, run_bulk_de
-from devharness.bio.kernels.nb_irls import DenseDesign
+from devharness.bio.kernels.nb_irls import DenseDesign, fit_statsmodels_nb
 from devharness.bio.kernels.scrna_pseudobulk import (
     run_pseudobulk_aggregate,
     run_scrna_pseudobulk_dreamlet,
@@ -365,12 +365,24 @@ def test_unsupported_arm_difference(formula: str) -> None:
 @pytest.mark.parametrize("paired", [True, False])
 def test_arm_difference_bases(continuous: bool, paired: bool) -> None:
     counts, meta = _arm_matrix()
+    if not paired:
+        plain = run_bulk_de(
+            counts,
+            ["g", "ctrl"],
+            meta,
+            formula="~ arm",
+            target_term="arm",
+            measurement_class="continuous_normalized" if continuous else "raw_integer_counts",
+            control_genes=["ctrl"],
+        )["rows"][0]
+        assert plain["effect"] == pytest.approx(-10 if continuous else -1, abs=1e-10)
     if paired:
         meta["donor_id"] = list("abcd") * 2
         block = "C(donor_id)"
     else:
         meta["group"] = list("aabb") * 2
         block = "C(group)"
+    original: list[float] = []
     for formula in (
         f"~ {block} + arm",
         f"~ 0 + {block} + arm",
@@ -379,8 +391,22 @@ def test_arm_difference_bases(continuous: bool, paired: bool) -> None:
     ):
         audit = check_answerability(meta, formula=formula, target_column="arm", bulk_fit=True)
         assert audit["answerable"]
+        original.append(
+            run_bulk_de(
+                counts,
+                ["g", "ctrl"],
+                meta,
+                formula=formula,
+                target_term="arm",
+                measurement_class="continuous_normalized" if continuous else "raw_integer_counts",
+                control_genes=["ctrl"],
+                audited_design_sha256=audit["bulk_design_sha256"],
+            )["rows"][0]["effect"]
+        )
+        proportional = counts.copy()
+        proportional[0, :4] = [18, 20, 22, 20]
         row = run_bulk_de(
-            counts,
+            proportional,
             ["g", "ctrl"],
             meta,
             formula=formula,
@@ -391,6 +417,8 @@ def test_arm_difference_bases(continuous: bool, paired: bool) -> None:
         )["rows"][0]
         assert row["status"] == "estimated"
         assert row["effect"] == pytest.approx(-10 if continuous else -1, abs=1e-10)
+
+    np.testing.assert_allclose(original, original[0], atol=1e-10, rtol=0)
 
 
 def test_nuisance_interaction_and_named_mean() -> None:
@@ -501,3 +529,64 @@ def test_known_pseudobulk_batch(tmp_path: Path, alias: bool) -> None:
     cells.obs["batch"] = 0
     cells.write_h5ad(source)
     assert fit([])["formula"] == "~ _arm"
+
+
+@pytest.mark.parametrize("missing", ["arm", "batch", "cell_type", "column"])
+def test_pseudobulk_missing_labels(tmp_path: Path, missing: str) -> None:
+    path = tmp_path / "cells.h5ad"
+    cells = _cells(path)
+    cells.obs["cell_type"] = ["C", "D"] * 72
+    cells.write_h5ad(path)
+
+    def fit() -> dict[str, Any]:
+        return run_scrna_pseudobulk_dreamlet(
+            path,
+            condition_column="arm",
+            numerator="B",
+            denominator="A",
+            covariates=["batch"],
+            cell_type_column=None if missing == "column" else "cell_type",
+            target_cell_type="C",
+            compute_lodo=False,
+        )
+
+    if missing != "column":
+        assert fit()["donor_count"] == 12
+        cells.obs[missing] = cells.obs[missing].astype(str).astype("category")
+        cells.obs.loc[cells.obs.index[:12], missing] = None
+        cells.write_h5ad(path)
+    with pytest.raises(ValueError, match="missing|DESIGN_MISMATCH"):
+        fit()
+
+
+@pytest.mark.parametrize("all_failed", [True, False])
+def test_dispersion_failure(all_failed: bool) -> None:
+    counts, meta = _arm_matrix()
+    counts = np.vstack([counts, [0] * 4 + [20] * 4])
+    calls = 0
+
+    def fit(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1 and all_failed:
+            kwargs["maxiter"] = 0
+        batch = fit_statsmodels_nb(*args, **kwargs)
+        if calls == 1 and not all_failed:
+            batch.params[0, 0] = np.nan
+        return batch
+
+    with patch("devharness.bio.kernels.bulk_de.fit_statsmodels_nb", side_effect=fit):
+        rows = run_bulk_de(
+            counts,
+            ["g", "ctrl", "sep"],
+            meta,
+            formula="~ arm",
+            target_term="arm",
+            control_genes=["ctrl"],
+        )["rows"]
+    for row in rows if all_failed else rows[:1]:
+        assert row["status"] == "failed" and row["failure_reason"] == "dispersion_unavailable"
+        assert all(row[k] is None for k in ("effect", "se", "lower", "upper", "p_value", "q_value"))
+    if not all_failed:
+        assert rows[1]["se"] > 0 and rows[2]["effect"] > 5
+        assert rows[2]["q_value"] == pytest.approx(3 * rows[2]["p_value"], rel=1e-9, abs=0)
