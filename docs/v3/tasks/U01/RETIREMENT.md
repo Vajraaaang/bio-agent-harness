@@ -31,3 +31,98 @@ SCI-10/12, other custody changes, T11 registration, study and exposure
 controls are outside this legacy numerical component. Retain historical
 results and hold affected descendants for reconciliation. Independent
 challenge and composed review remain outstanding.
+
+## Engineering record
+
+The preregistered author expectations are at
+`b809812f9e398d2696ffaec8f61c7d9d5bbb051b`.
+The ten initial cases at `4bb0ab477ac4392d01b68035f209c5c2f2ffd881`
+all failed on the unchanged #43 source. The imbalanced batch fixture gave
+14.630188679245272 instead of 5. The singular solve produced effect 0 and
+p = 1. Both ordinary failure and iteration exhaustion produced finite
+effects. The donor split and numeric conflict paths proceeded, as did
+both unqualified 0/2 fits. An earlier run without the orthogonal residual
+also had ten failures.
+
+Production and final controls are at
+`156a39bc418289ec38903982c97da0333009205a`.
+The 53 existing U01 cases are unchanged. No threshold or estimator was
+replaced. The results and scope for this source follow.
+
+- For recognized varying numeric batches, the bulk audit and kernel use
+  the same nominal metadata. When this conversion occurs, top-level
+  diagnostics describe the requested formula under the previous input
+  types (`diagnostic_scope=requested_formula`). Use `consumed_design` for
+  the actual rank, residual df and condition diagnostics. The digest
+  binds that matrix. In the new 12-row example, explicit batch indicators
+  plus quantitative age give rank 5 and df 7. The residual (3,−1,−2)
+  has zero inner product with all design columns. Three label permutations
+  reproduce effect 5 and independently reconstructed matrix digests.
+  Custom numeric batch labels declared at the service require explicit
+  `C(name)`. The service does not pass separate batch declarations to
+  the array kernel. A bare custom numeric term there means quantitative.
+- Non-unit binary numeric spans refuse with
+  `unsupported_binary_target_scale`. An explicit categorical reference
+  yields ±10 continuous units and ±1 log2 unit for the two directions.
+  The slope is never rescaled after a penalized fit.
+- Twelve synthetic donors with two libraries each produce twelve sums.
+  The same split under three selected label names refuses. Donor-level
+  covariates must have one observed value per retained donor. An arbitrary
+  cell mean would change the design. Leave-one-out tables preserve the
+  entire keyed feature axis, including filtered rows. In fixture development
+  forcing a zero column in a dense Poisson matrix triggered the unchanged
+  transformed-count screen in five tests. The original donor fixture stays
+  intact. A separate negative-binomial fixture checks zero-row retention.
+- Only binary complete separation uses the existing ridge LRT after a
+  converged reduced fit. Interruption propagates, singular and nonfinite
+  steps or exhaustion yield no estimate. A score identity independently
+  verifies the successful balanced solution. Opposite separated inputs
+  give opposite signed effects. The ordinary control gives log2 effect 1.
+  With two failures among four eligible features its q is four times p.
+  The fifth, all-zero feature remains filtered. The two-row all-failed
+  service table retains null values and method-specific failure reasons.
+  The first table check failed on missing reasons before they were added.
+
+Fourteen isolated source mutations were generated and killed, with zero
+equivalent, surviving, untested or blocked among those fourteen. They
+removed nominal typing, custom refusal, estimator typing, scale checks,
+donor checks, covariate consistency, nominal fold coding, fold census,
+separation eligibility, singular rejection, exhaustion rejection, signed
+orientation, legitimate fallback and missing-value handling in BH.
+These are author checks only. The injected interruptions and nonfinite
+steps affect the numerical solve alone.
+
+## Local verification and remaining work
+
+Python 3.13, offline, one OpenBLAS thread. Focused Ruff format, Ruff check
+and strict mypy passed on the four changed Python files. The command
+`python -m pytest -q -W error::RuntimeWarning` with the U01 directory,
+six relevant bio kernel tests, three measurement/design tests, the first
+two multistep tests and five architecture invariants passed 82 tests,
+zero skipped. The only warning concerned AnnData's future Zarr default.
+
+A disposable source export with the eight Core source deltas from
+`c2ecf82a07b616c798a423d6cdd92f72e5c50379` relative to
+`25811ee3e43d78551d3f6c6d7d448edf0a142c01` passed the same 77 science
+and multistep cases, zero skipped. The five architecture cases above
+inspect the checkout and were counted only there. Imports were checked
+in both runs. Both lookups were uncalibrated L1 by default. The Core
+overlay distinguished explicit acknowledged L1. The first overlay
+preparation used an unavailable Git option and was retried from a fresh
+export. No Ports delta was available for this run.
+
+| Local record | SHA-256 |
+|---|---|
+| Initial ten failures at 4bb0ab4 | `eadf862f784dbb11166c9ae592bd3df0dd601879205707174370d7f6e91aff14` |
+| Fixture and failure-reason development log | `2bd5af91bfd941b1d35af5f5aa161ebed253723bff7d0c9b4e18eb7ac1f8a5b1` |
+| Standalone JUnit | `ea692574bbf83acdf785e5113ff73aa8eb2a185fdd74bdf1bf9fe94c014cd4d3` |
+| Core overlay JUnit | `9a8c4fbf9b9079206a922cab1e0192511c424df134e02b3afa7795fe2267940b` |
+| Standalone bio snapshot | `07c8b219d08fe4f91fc3f8d81d609a773025aee5bec620244d774e88316dd542` |
+| Core overlay bio snapshot | `7d9aebf8e4fb6fa4a50937b37628c7171d1c55323384388ebd92d19bd07e5901` |
+
+The service already forwards the audited digest and unit and persists
+the full row list. No workspace_ops edit is required for these numerical
+paths. Primary integration must retain those bindings, preserve failures
+in critic input and enforce the no-estimate restriction through seal,
+display and export. The composed source, full gates and independent reviews
+remain pending. No release or scientific clearance.
