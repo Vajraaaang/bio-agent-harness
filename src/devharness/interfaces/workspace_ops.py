@@ -7,6 +7,7 @@ import hashlib
 import math
 import os
 import re
+import sqlite3
 import struct
 import uuid
 from collections.abc import Callable, Iterable, Sequence
@@ -90,6 +91,7 @@ from devharness.custody.epistemic import (
     BacktrackTrigger,
     add_dependency_edge,
     calibrated_abstention,
+    install_de_seal_verifier,
     transition_aim,
 )
 from devharness.custody.epistemic import backtrack_branch as custody_backtrack_branch
@@ -2310,7 +2312,7 @@ class WorkspaceKernelService:
         run_id: str,
         review_id: str | None,
         plan_id: str | None,
-    ) -> None:
+    ) -> dict[str, Any]:
         row = conn.execute(
             "SELECT r.plan_id,r.plan_sha256,r.receipt_sha256,p.branch_id,p.kernel_id, "
             "c.report_json,c.report_sha256 FROM runs r JOIN plans p ON p.plan_id=r.plan_id "
@@ -2341,10 +2343,124 @@ class WorkspaceKernelService:
             or (plan_id and plan_id != row["plan_id"])
         ):
             raise ValueError("E6 requires the current bound L1 review")
-        if row["kernel_id"] in DE_KERNELS and not report.get("estimate_census", {}).get(
-            "estimated"
+        census = report.get("estimate_census")
+        if row["kernel_id"] in DE_KERNELS and (
+            not isinstance(census, dict) or not census.get("estimated")
         ):
             raise ValueError(NO_ESTIMATE)
+        return report
+
+    @staticmethod
+    def _verify_de_seal(
+        ledger: CustodyLedger,
+        conn: sqlite3.Connection,
+        session_id: str,
+        aim_id: str,
+        run_id: str,
+        review_id: str,
+    ) -> dict[str, int]:
+        """Read the committed workspace under the transition's BEGIN IMMEDIATE."""
+        state = ledger.db_path.parent
+        workspace = state.parent if state.name == ".devharness-daemon" else state
+        # Opening a second writer here would deadlock. Derive the reader from
+        # the ledger, never from a caller-supplied path or an earlier PASS.
+        private = (
+            conn.execute(
+                "SELECT workspace_mode FROM sessions WHERE session_id=?", (session_id,)
+            ).fetchone()[0]
+            == "private_offline"
+        )
+        reader = WorkspaceKernelService(
+            workspace=workspace,
+            ledger=CustodyLedger(ledger.db_path, read_only=True),
+            dag=ExecutionDAG(state / "dag", read_only=True),
+            outputs_dir=state / "outputs",
+            allowed_input_managed_dirs=(state / "studio_uploads",) if private else (),
+            privacy_class="private" if private else "public",
+            create_dirs=False,
+        )
+        report = reader._require_bound_review(conn, session_id, aim_id, run_id, review_id, None)
+        receipt = reader._de_seal_receipt(conn, session_id, run_id)
+        _, _, path, tid, branch = reader._load_run_for_critic(
+            session_id=session_id, aim_id=aim_id, run_id=run_id, table_id=receipt["table_id"]
+        )
+        if not path or tid != receipt["table_id"] or branch != receipt["branch_id"]:
+            raise ValueError("E6 requires the original DE table and branch")
+        require_current_artifact(conn, tid)
+        census = de_census(read_tabular_file(path))
+        if not census["estimated"]:
+            raise ValueError(NO_ESTIMATE)
+        reader._verify_de_subject(conn, session_id, aim_id, report)
+        # U03 adds a keyed family recheck. Invoke it even for direct transitions,
+        # and never accept an extended review without its matching verifier.
+        if hasattr(reader, "_check_de_seal"):
+            reader._check_de_seal(conn, session_id, aim_id, run_id, review_id)
+        elif "review_scope" in report or "table_census" in report:
+            raise ValueError("E6 requires the keyed DE census verifier")
+        if sha256_file(path) != receipt["table_sha256"]:
+            raise ValueError("DE table integrity changed during E6 verification")
+        return census
+
+    def _de_seal_receipt(
+        self, conn: sqlite3.Connection, session_id: str, run_id: str
+    ) -> dict[str, Any]:
+        if retired_run(conn, session_id, run_id):
+            raise ValueError(RETIRED_AUTHORITY)
+        row = conn.execute(
+            "SELECT receipt_json FROM runs WHERE session_id=? AND run_id=?", (session_id, run_id)
+        ).fetchone()
+        receipt = self._safe_dict_json(row["receipt_json"])
+        if not receipt.get("table_id") or not receipt.get("table_sha256"):
+            raise ValueError("E6 requires a DE receipt with table_id and table_sha256")
+        # A cache delivery can have a new plan, but must preserve its source result.
+        current = receipt
+        while current.get("cache_hit") or current.get("cache_source_run_id"):
+            source = current.get("cache_source_run_id")
+            if current.get("cache_hit") is not True or not isinstance(source, str) or not source:
+                raise ValueError("E6 requires the original cache source receipt")
+            self.ledger.require_current_run(conn, session_id=session_id, run_id=source)
+            row = conn.execute(
+                "SELECT receipt_json FROM runs WHERE session_id=? AND run_id=?",
+                (session_id, source),
+            ).fetchone()
+            current = self._safe_dict_json(row["receipt_json"])
+            if any(
+                current.get(key) != receipt.get(key)
+                for key in (
+                    "table_id",
+                    "table_sha256",
+                    "kernel_id",
+                    "result_sha256",
+                    "cache_key_sha256",
+                )
+            ):
+                raise ValueError("E6 DE table disagrees with original receipt")
+        return receipt
+
+    @staticmethod
+    def _verify_de_subject(
+        conn: sqlite3.Connection, session_id: str, aim_id: str, report: dict[str, Any]
+    ) -> None:
+        # Replay has already checked the proposal against the aim columns. Bind
+        # the review to that original proposal, including the declared design.
+        row = conn.execute(
+            "SELECT e.payload_json,a.definition_json FROM aims a JOIN events e "
+            "ON e.session_id=a.session_id AND e.kind='aim_proposed' "
+            "AND json_extract(e.payload_json,'$.aim_id')=a.aim_id "
+            "WHERE a.session_id=? AND a.aim_id=?",
+            (session_id, aim_id),
+        ).fetchone()
+        if row is None:
+            raise ValueError("E6 requires the original DE review subject")
+        aim = parse_strict_json(row["payload_json"])
+        design = parse_strict_json(row["definition_json"]).get("design_kind", "observational")
+        if (
+            report.get("reviewed_aim_sha256") != sha256_json({**aim, "design_kind": design})
+            or report.get("claim_type") != aim["claim_type"]
+            or report.get("design_kind") != design
+            or aim["claim_type"] == "perturbation_causal"
+        ):
+            raise ValueError("E6 DE review subject disagrees with the original aim")
 
     @staticmethod
     def _effective_calibration_status(
@@ -4044,3 +4160,6 @@ class WorkspaceKernelService:
             failed_run_id=failed_run_id,
             defect_code=defect_code,
         )
+
+
+install_de_seal_verifier(WorkspaceKernelService._verify_de_seal)

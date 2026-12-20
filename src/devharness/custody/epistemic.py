@@ -5,8 +5,10 @@ from __future__ import annotations
 import sqlite3
 import uuid
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+from types import FunctionType
 from typing import Any, Literal
 
 from devharness.custody.canonical import (
@@ -391,6 +393,52 @@ def _verify_e5_confirmatory(
     return "L1"
 
 
+# The workspace service installs the reader once at composition time. A custody-only
+# process has no table reader and cannot promote a stored DE review on its own.
+type _DESealVerifier = Callable[
+    [CustodyLedger, sqlite3.Connection, str, str, str, str], dict[str, int]
+]
+_de_seal_verifier: _DESealVerifier | None = None
+
+
+def install_de_seal_verifier(verifier: _DESealVerifier) -> None:
+    """Wire the bundled workspace reader once, outside the transition API."""
+    global _de_seal_verifier
+    # A custody-only client must not be able to register its own assertion
+    # before the service loads. This is an in-process wiring check, not a
+    # sandbox against code changes or interpreter modification.
+    package = Path(__file__).resolve().parents[1]
+    if (
+        not isinstance(verifier, FunctionType)
+        or verifier.__code__.co_name != "_verify_de_seal"
+        or not Path(verifier.__code__.co_filename).is_absolute()
+        or not Path(verifier.__code__.co_filename).resolve().is_relative_to(package)
+    ):
+        raise ValueError("Only the bundled workspace DE seal verifier can be installed")
+    if _de_seal_verifier is not None:
+        raise RuntimeError("DE seal verifier already installed")
+    _de_seal_verifier = verifier
+
+
+def _verify_de_evidence(
+    conn: sqlite3.Connection,
+    ledger: CustodyLedger,
+    session_id: str,
+    aim_id: str,
+    run_id: str,
+    review_id: str,
+    review: sqlite3.Row,
+) -> None:
+    if _de_seal_verifier is None:
+        raise ValueError("E6 requires fresh workspace verification of DE evidence")
+    report = parse_strict_json(review["report_json"])
+    census = _de_seal_verifier(ledger, conn, session_id, aim_id, run_id, review_id)
+    if not census.get("estimated"):
+        raise ValueError("de_family_has_no_available_estimates")
+    if canonical_json_str(census) != canonical_json_str(report.get("estimate_census")):
+        raise ValueError("E6 DE census does not match the reviewed family")
+
+
 def _verify_e6_sealed(
     conn: sqlite3.Connection,
     ledger: CustodyLedger,
@@ -406,7 +454,7 @@ def _verify_e6_sealed(
     if review_id is None or run_id is None:
         raise ValueError("E6 transition requires both review_id and run_id")
     review = conn.execute(
-        "SELECT verdict, claim_tier, stale, run_id FROM critic_reviews "
+        "SELECT verdict, claim_tier, stale, run_id, report_json FROM critic_reviews "
         "WHERE review_id = ? AND session_id = ? AND aim_id = ?",
         (review_id, session_id, aim_id),
     ).fetchone()
@@ -434,6 +482,8 @@ def _verify_e6_sealed(
         ledger.require_current_approvals(conn, plan=current, run_id=run_id)
     elif current_state == "E5":
         raise ValueError("E5 sealing requires its own confirmatory run")
+    if current["kernel_id"] in ("bulk_de", "scrna_pseudobulk_dreamlet"):
+        _verify_de_evidence(conn, ledger, session_id, aim_id, run_id, review_id, review)
     return requested_tier
 
 
