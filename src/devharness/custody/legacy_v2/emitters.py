@@ -35,8 +35,8 @@ def daemon_approval(event: Event) -> bool:
         "public_key_sha256",
     }
     signed = common | {"nonce", "signature", "approval_sha256"}
-    require(set(event.body) in (common, signed), "INPUT_MISMATCH")
-    return set(event.body) == common
+    require(set(event.body) in (common, common | {"approval_sha256"}, signed), "INPUT_MISMATCH")
+    return set(event.body) != signed
 
 
 def receipt(event: Event) -> None:

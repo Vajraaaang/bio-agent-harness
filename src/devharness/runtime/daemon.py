@@ -33,6 +33,7 @@ from devharness.custody.policy import WorkspacePolicy, load_workspace_policy
 from devharness.custody.trust import (
     SignedApproval,
     TrustedSigner,
+    load_trust_store,
     verify_approval,
     verify_dual_approvals,
 )
@@ -201,6 +202,10 @@ class WorkspaceDaemon:
         secondary_approval: SignedApproval | None = None,
     ) -> dict[str, Any]:
         """Cryptographically verify Ed25519 approval(s) and record in immutable ledger."""
+        # A supplied registry may restrict the caller, never replace workspace trust.
+        workspace_signers = load_trust_store(self.workspace, required=True)
+        if any(workspace_signers.get(k) != v for k, v in trusted_signers.items()):
+            raise PermissionError("Approval signer not currently trusted in workspace")
         verified_receipts: list[dict[str, Any]]
         if secondary_approval is not None:
             verified_receipts = verify_dual_approvals(
@@ -238,7 +243,16 @@ class WorkspaceDaemon:
                 )
             if str(prow["plan_sha256"]) != plan_sha256:
                 raise PermissionError(f"plan_sha256 mismatch for plan_id {plan_id!r}")
+            self.ledger._verify_snapshot(conn)
+            self.ledger.require_current_plan(
+                conn, session_id=session_id, plan_id=plan_id, frozen=True
+            )
+            revision = conn.execute(
+                "SELECT revision FROM sessions WHERE session_id=?", (session_id,)
+            ).fetchone()[0]
             for receipt in verified_receipts:
+                if receipt["revision"] != revision:
+                    raise ValueError("Approval does not bind the current session revision")
                 approval_id = f"app-{uuid.uuid4().hex[:16]}"
                 approval_ids.append(approval_id)
                 seq, event_sha = self.ledger.append_event(
@@ -253,6 +267,7 @@ class WorkspaceDaemon:
                         "key_id": receipt["key_id"],
                         "signer_id": receipt["signer_id"],
                         "public_key_sha256": receipt["public_key_sha256"],
+                        "approval_sha256": receipt["approval_sha256"],
                     },
                 )
                 conn.execute(

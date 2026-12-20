@@ -18,10 +18,12 @@ from devharness.custody.canonical import (
 from devharness.custody.dag import ExecutionDAG, StagedDagRecord
 from devharness.custody.ledger import (
     ALLOWED_EPISTEMIC_TRANSITIONS,
+    RETIRED,
+    RETIREMENT_POLICY,
     CustodyLedger,
     append_ledger_event,
+    require_l1_scope,
 )
-from devharness.custody.trust import has_valid_dual_approval_pair
 
 EpistemicState = Literal["E0", "E1", "E2", "E3", "E4", "E5", "E6", "E_ABSTAIN"]
 ClaimTier = Literal["none", "L1", "L2", "L3"]
@@ -366,22 +368,12 @@ def propagate_invalidation(
         )
 
 
-def _verify_dual_plan_approvals(
-    conn: sqlite3.Connection, *, plan_id: str, plan_sha256: str
-) -> None:
-    approvals = conn.execute(
-        "SELECT role, signer_id, public_key_sha256 FROM approvals "
-        "WHERE plan_id = ? AND plan_sha256 = ?",
-        (plan_id, plan_sha256),
-    ).fetchall()
-    if not has_valid_dual_approval_pair(approvals):
-        raise ValueError(
-            "Confirmatory gate requires dual distinct-signer verified Ed25519 approvals"
-        )
-
-
 def _verify_e5_confirmatory(
-    conn: sqlite3.Connection, session_id: str, aim_id: str, plan_id: str | None
+    conn: sqlite3.Connection,
+    ledger: CustodyLedger,
+    session_id: str,
+    aim_id: str,
+    plan_id: str | None,
 ) -> ClaimTier:
     if plan_id is None:
         raise ValueError("E5 confirmatory transition requires a frozen confirmatory plan_id")
@@ -396,14 +388,16 @@ def _verify_e5_confirmatory(
         raise ValueError("E5 plan_id is not bound to the target aim_id")
     if plan["execution_lane"] != "tier1_curated":
         raise ValueError("E5 confirmatory plans cannot run on tier2_exploratory")
-    if plan["calibration_status"] not in ("calibrated_L2", "operator_acknowledged_L1"):
-        raise ValueError("E5 requires calibrated_L2 or operator_acknowledged_L1")
-    _verify_dual_plan_approvals(conn, plan_id=plan_id, plan_sha256=str(plan["plan_sha256"]))
-    return "L2" if plan["calibration_status"] == "calibrated_L2" else "L1"
+    current = ledger.require_current_plan(conn, session_id=session_id, plan_id=plan_id, frozen=True)
+    ledger.require_current_approvals(conn, plan=current, entering_e5=True)
+    return "L1"
 
 
 def _verify_e6_sealed(
     conn: sqlite3.Connection,
+    ledger: CustodyLedger,
+    plan_id: str | None,
+    current_state: str,
     *,
     session_id: str,
     aim_id: str,
@@ -420,7 +414,7 @@ def _verify_e6_sealed(
     ).fetchone()
     if review is None or int(review["stale"]) != 0 or review["verdict"] != "PASS":
         raise ValueError("E6 transition requires a non-stale PASS critic review")
-    if review["run_id"] is not None and str(review["run_id"]) != run_id:
+    if review["run_id"] != run_id:
         raise ValueError("Critic review run_id does not match requested run_id")
     run = conn.execute(
         "SELECT r.status, r.plan_id, r.plan_sha256, r.evidence_tier, p.aim_id AS plan_aim_id, "
@@ -433,24 +427,15 @@ def _verify_e6_sealed(
         raise ValueError("E6 transition requires a completed run record")
     if run["plan_aim_id"] is not None and str(run["plan_aim_id"]) != aim_id:
         raise ValueError("Completed run belongs to a different aim_id")
-    if requested_tier in ("L2", "L3"):
-        if run["plan_aim_id"] is None or str(run["plan_aim_id"]) != aim_id:
-            raise ValueError("L2/L3 E6 sealing requires a plan bound to target aim_id")
-        if str(run["purpose"]) != "confirmatory":
-            raise ValueError("L2/L3 E6 sealing requires a confirmatory run plan")
-        if str(run["calibration_status"]) != "calibrated_L2":
-            raise ValueError("L2/L3 E6 sealing requires calibrated_L2 plan")
-        if str(run["evidence_tier"]) != "L2":
-            raise ValueError("L2/L3 E6 sealing requires a completed L2 calibrated run")
-        _verify_dual_plan_approvals(
-            conn, plan_id=str(run["plan_id"]), plan_sha256=str(run["plan_sha256"])
-        )
-    allowed_tier = str(review["claim_tier"])
-    rank = {"none": 0, "L1": 1, "L2": 2, "L3": 3}
-    if rank[requested_tier] > rank[allowed_tier]:
-        raise ValueError(
-            f"Requested tier {requested_tier} exceeds critic review tier {allowed_tier}"
-        )
+    if requested_tier != "L1" or review["claim_tier"] != "L1":
+        raise ValueError("E6 requires an explicit L1 request and L1 PASS review")
+    if plan_id is not None and plan_id != run["plan_id"]:
+        raise ValueError("E6 plan does not match completed run")
+    current = ledger.require_current_run(conn, session_id=session_id, run_id=run_id)
+    if current["purpose"] == "confirmatory":
+        ledger.require_current_approvals(conn, plan=current, run_id=run_id)
+    elif current_state == "E5":
+        raise ValueError("E5 sealing requires its own confirmatory run")
     return requested_tier
 
 
@@ -552,6 +537,9 @@ def _verify_e3_e4_e5_transition(
             raise ValueError("E3 transition requires a completed run record")
         if run_id not in ledger.branch_visible_run_ids(session_id, aim_branch_id, conn=conn):
             raise ValueError(f"E3 run_id {run_id!r} is not visible on aim branch {aim_branch_id!r}")
+        current = ledger.require_current_run(conn, session_id=session_id, run_id=run_id)
+        if current["purpose"] == "confirmatory":
+            raise ValueError("E3 requires exploratory or benchmark execution")
         return "L1"
     if target_state == "E4":
         if plan_id is None:
@@ -568,6 +556,7 @@ def _verify_e3_e4_e5_transition(
             raise ValueError(
                 f"E4 plan_id {plan_id!r} is not visible on aim branch {aim_branch_id!r}"
             )
+        ledger.require_current_plan(conn, session_id=session_id, plan_id=plan_id)
         return "L1"
     if plan_id is not None:
         plan_exists = conn.execute(
@@ -580,7 +569,7 @@ def _verify_e3_e4_e5_transition(
             raise ValueError(
                 f"E5 plan_id {plan_id!r} is not visible on aim branch {aim_branch_id!r}"
             )
-    return _verify_e5_confirmatory(conn, session_id, aim_id, plan_id)
+    return _verify_e5_confirmatory(conn, ledger, session_id, aim_id, plan_id)
 
 
 def _verify_transition_from_db(
@@ -597,6 +586,8 @@ def _verify_transition_from_db(
     review_id: str | None,
     requested_tier: ClaimTier,
 ) -> ClaimTier:
+    if requested_tier not in ("none", "L1"):
+        raise ValueError(RETIRED)
     if target_state not in ALLOWED_EPISTEMIC_TRANSITIONS.get(current_state, frozenset()):
         raise ValueError(f"Illegal epistemic transition {current_state} -> {target_state}")
     if target_state == "E_ABSTAIN":
@@ -619,6 +610,9 @@ def _verify_transition_from_db(
         )
     tier = _verify_e6_sealed(
         conn,
+        ledger,
+        plan_id,
+        current_state,
         session_id=session_id,
         aim_id=aim_id,
         run_id=run_id,
@@ -716,6 +710,10 @@ def _transition_aim_in_conn(
     ).fetchone()
     if row is None:
         raise KeyError(f"Unknown aim {aim_id} in session {session_id}")
+    if outcome is not None:
+        require_l1_scope(outcome)
+    if target_state in ("E3", "E4", "E5", "E6"):
+        ledger._verify_snapshot(conn)
     verified_tier = _verify_transition_from_db(
         conn,
         ledger,
@@ -766,7 +764,10 @@ def _transition_aim_in_conn(
         "review_id": review_id,
         "reason": reason,
         "transition_id": uuid.uuid4().hex,
+        "retirement_policy": RETIREMENT_POLICY,
     }
+    if target_state == "E5":
+        event_payload["approval_revision"] = rev - 1
     if outcome_str is not None:
         event_payload["outcome_sha256"] = sha256_bytes(outcome_str.encode("utf-8"))
     if staled_review_ids:

@@ -25,7 +25,7 @@ from devharness.custody.canonical import (
 from devharness.custody.dag import ExecutionDAG
 from devharness.custody.failure_memory import collect_invalidated_compute_ids
 from devharness.custody.fs import DIR_FLAGS
-from devharness.custody.ledger import CustodyLedger
+from devharness.custody.ledger import RETIREMENT_POLICY, CustodyLedger, require_l1_scope
 
 ARTIFACT_BINDING_PARAM_KEYS: frozenset[str] = frozenset(
     {
@@ -81,7 +81,7 @@ class CacheHitRecord(FrozenContract):
     source_branch_id: NonemptyText
     source_dag_node_sha256: Digest
     result_sha256: Digest
-    calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"]
+    calibration_status: Literal["uncalibrated_L1", "operator_acknowledged_L1"]
     payload: dict[str, Any]
     verified_output_artifact_ids: tuple[str, ...] = ()
 
@@ -530,10 +530,13 @@ def compute_tier1_cache_key(
     kernel_snapshot_sha256: str | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 cache key for a Tier 1 execution."""
+    if type(operator_acknowledged_l1) is not bool:
+        raise ValueError("operator_acknowledged_l1 must be a boolean")
     snap_sha = kernel_snapshot_sha256 or str(collect_bio_source_snapshot()["snapshot_sha256"])
     return sha256_json(
         {
             "schema_version": "devharness.cache-key/1",
+            "retirement_policy": RETIREMENT_POLICY,
             "execution_lane": "tier1_curated",
             "kernel_id": kernel_id,
             "kernel_snapshot_sha256": snap_sha,
@@ -686,16 +689,23 @@ def _load_completed_run_events(
 
 
 def _load_verified_payload(
-    dag: ExecutionDAG, source_dag_node: str | None, result_sha: Any
+    dag: ExecutionDAG, source_dag_node: str | None, result_sha: Any, receipt: dict[str, Any]
 ) -> dict[str, Any] | None:
     if not isinstance(source_dag_node, str) or not DIGEST_RE.fullmatch(source_dag_node):
         return None
     if not isinstance(result_sha, str) or not DIGEST_RE.fullmatch(result_sha):
         return None
     try:
-        dag.read_node(source_dag_node)
+        node = dag.read_node(source_dag_node)
+        if (
+            node["kind"] != "run_completed"
+            or sha256_json(node["payload"]) != sha256_json(receipt)
+            or node["objects"] != [result_sha]
+        ):
+            return None
         raw_bytes = dag.read_object_bytes(result_sha, limit=MAX_JSON_BYTES)
         parsed = parse_strict_json(raw_bytes)
+        require_l1_scope(parsed)
     except Exception:
         return None
     if not isinstance(parsed, dict) or sha256_json(parsed) != result_sha:
@@ -719,6 +729,7 @@ def lookup_cached_run(
         return None
 
     def _lookup(tx_conn: sqlite3.Connection) -> CacheHitRecord | None:
+        ledger._verify_snapshot(tx_conn)
         visible_runs = ledger.branch_visible_run_ids(session_id, branch_id, conn=tx_conn)
         if not visible_runs:
             return None
@@ -733,7 +744,8 @@ def lookup_cached_run(
             "JOIN plans p ON r.plan_id = p.plan_id "
             "JOIN branches b ON p.session_id = b.session_id AND p.branch_id = b.branch_id "
             "WHERE r.session_id = ? AND r.status = 'completed' "
-            "AND p.execution_lane = 'tier1_curated' AND p.kernel_id = ?",
+            "AND p.purpose != 'confirmatory' AND p.execution_lane = 'tier1_curated' "
+            "AND p.kernel_id = ?",
             (session_id, kernel_id),
         ).fetchall()
 
@@ -742,11 +754,14 @@ def lookup_cached_run(
         for row in rows:
             rid = str(row["run_id"])
             rec = _parse_verified_receipt(row)
-            if rec is None:
+            if rec is None or rec.get("cache_key_sha256") != cache_key_sha256:
+                continue
+            try:
+                ledger.require_current_run(tx_conn, session_id=session_id, run_id=rid)
+            except PermissionError:
                 continue
             verified_rows[rid] = (row, rec)
-            if rec.get("cache_key_sha256") == cache_key_sha256:
-                ordered_candidates.append((run_seq.get(rid, -1), str(row["created_at"]), rid))
+            ordered_candidates.append((run_seq.get(rid, -1), str(row["created_at"]), rid))
 
         ordered_candidates.sort(reverse=True)
         for _, _, cand_rid in ordered_candidates:
@@ -765,7 +780,7 @@ def lookup_cached_run(
             src_rid = str(src_row["run_id"])
             src_dag_node = run_dag.get(src_rid)
             result_sha = src_rec.get("result_sha256")
-            payload = _load_verified_payload(dag, src_dag_node, result_sha)
+            payload = _load_verified_payload(dag, src_dag_node, result_sha, src_rec)
             if payload is None or src_dag_node is None or not isinstance(result_sha, str):
                 continue
             verified_arts = _verify_cached_output_artifacts(
@@ -780,14 +795,10 @@ def lookup_cached_run(
             if verified_arts is None:
                 continue
             cal_str = str(src_row["calibration_status"])
-            cal_lit: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"] = (
-                "calibrated_L2"
-                if cal_str == "calibrated_L2"
-                else (
-                    "operator_acknowledged_L1"
-                    if cal_str == "operator_acknowledged_L1"
-                    else "uncalibrated_L1"
-                )
+            cal_lit: Literal["uncalibrated_L1", "operator_acknowledged_L1"] = (
+                "operator_acknowledged_L1"
+                if cal_str == "operator_acknowledged_L1"
+                else "uncalibrated_L1"
             )
             return CacheHitRecord(
                 cache_key_sha256=cache_key_sha256,

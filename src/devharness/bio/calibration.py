@@ -1,4 +1,4 @@
-"""Signed CI-verified kernel calibration manifests unblocking real confirmatory E5/L2."""
+"""Historical signed calibration evidence and current execution-only V2 scope."""
 
 from __future__ import annotations
 
@@ -118,19 +118,14 @@ def lookup_calibration_status(
     manifest: CalibrationManifest | None = None,
     runtime_digest: str | None = None,
     operator_acknowledged_l1: bool = False,
-) -> Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"]:
-    """Resolve verified calibration status for (kernel_id, runtime_digest, design_regime)."""
-    digest = runtime_digest or str(collect_bio_source_snapshot()["snapshot_sha256"])
-    loaded = manifest if manifest is not None else load_calibration_manifest()
-    if loaded is not None:
-        verify_calibration_manifest(loaded)
-        for entry in loaded.entries:
-            if (
-                entry.kernel_id == kernel_id
-                and entry.runtime_digest == digest
-                and entry.design_regime == design_regime
-            ):
-                return entry.calibration_status
+) -> Literal["uncalibrated_L1", "operator_acknowledged_L1"]:
+    """Verify historical evidence even though no digest or regime grants authority."""
+    if type(operator_acknowledged_l1) is not bool:
+        raise ValueError("operator_acknowledged_l1 must be a boolean")
+    if manifest is None:
+        load_calibration_manifest()
+    else:
+        verify_calibration_manifest(manifest)
     if operator_acknowledged_l1:
         return "operator_acknowledged_L1"
     return "uncalibrated_L1"

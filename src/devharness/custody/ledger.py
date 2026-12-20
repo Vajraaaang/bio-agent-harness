@@ -25,9 +25,13 @@ from devharness.custody.canonical import (
 from devharness.custody.fs import DIR_FLAGS, FILE_FLAGS, canonical_workspace_path
 from devharness.custody.trust import (
     has_valid_dual_approval_pair,
+    load_trust_store,
     validate_canonical_ed25519_b64,
+    verify_approval,
 )
 
+RETIREMENT_POLICY = "devharness.v2.retirement/1"
+RETIRED = "v2_prospective_authority_retired"
 GENESIS_SHA256 = sha256_bytes(b"devharness.ledger.v2.genesis")
 SCHEMA_VERSION = "devharness.ledger/2"
 MIN_SQLITE_VERSION = (3, 51, 3)
@@ -1080,6 +1084,71 @@ def _compute_event_sha256(
     )
 
 
+def require_l1_scope(payload: dict[str, Any]) -> None:
+    """A current writer cannot repeat a historical grant or assert a stronger scope."""
+    if (
+        any(
+            payload.get(k, "none") not in ("none", "L1")
+            for k in ("evidence_tier", "claim_tier", "evidence_level")
+        )
+        or payload.get("calibration_status", "uncalibrated_L1")
+        not in ("operator_acknowledged_L1", "uncalibrated_L1")
+        or payload.get("clinical_release_allowed", False) is not False
+    ):
+        raise ValueError(RETIRED)
+
+
+def _install_write_ceiling(conn: sqlite3.Connection) -> None:
+    """Connection-local guards leave the historical schema and stored bytes untouched."""
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='events'").fetchone():
+        return
+    for table, action, test in (
+        ("plans", "INSERT", "NEW.calibration_status='calibrated_L2'"),
+        ("aims", "INSERT", "NEW.claim_tier IN ('L2','L3')"),
+        ("aims", "UPDATE", "NEW.claim_tier IN ('L2','L3')"),
+        (
+            "critic_reviews",
+            "INSERT",
+            "NEW.claim_tier IN ('L2','L3') OR "
+            "json_extract(NEW.report_json,'$.claim_tier') IN ('L2','L3')",
+        ),
+        (
+            "runs",
+            "INSERT",
+            "NEW.evidence_tier IN ('L2','L3') OR "
+            "json_extract(NEW.receipt_json,'$.evidence_tier') IN ('L2','L3') OR "
+            "json_extract(NEW.receipt_json,'$.calibration_status')='calibrated_L2'",
+        ),
+        (
+            "runs",
+            "UPDATE",
+            "NEW.evidence_tier IN ('L2','L3') OR "
+            "json_extract(NEW.receipt_json,'$.evidence_tier') IN ('L2','L3') OR "
+            "json_extract(NEW.receipt_json,'$.calibration_status')='calibrated_L2'",
+        ),
+        (
+            "events",
+            "INSERT",
+            "json_extract(NEW.payload_json,'$.claim_tier') IN ('L2','L3') OR "
+            "json_extract(NEW.payload_json,'$.evidence_tier') IN ('L2','L3') OR "
+            "json_extract(NEW.payload_json,'$.calibration_status')='calibrated_L2'",
+        ),
+    ):
+        conn.execute(
+            f"CREATE TEMP TRIGGER ceiling_{table}_{action} BEFORE {action} ON main.{table} "
+            f"WHEN {test} BEGIN SELECT RAISE(ABORT, '{RETIRED}'); END"
+        )
+
+
+def _current_status(body: dict[str, Any]) -> str:
+    if body.get("retirement_policy") != RETIREMENT_POLICY:
+        raise PermissionError(f"{RETIRED}: missing current retirement policy")
+    ack = body.get("operator_acknowledged_l1")
+    if type(ack) is not bool:
+        raise ValueError("operator_acknowledged_l1 must be a boolean")
+    return "operator_acknowledged_L1" if ack else "uncalibrated_L1"
+
+
 def append_ledger_event(
     conn: sqlite3.Connection,
     *,
@@ -1090,6 +1159,7 @@ def append_ledger_event(
     """Append a chained event row within an active SQLite ledger transaction."""
     if not conn.in_transaction:
         raise RuntimeError("append_event requires an active transaction")
+    require_l1_scope(payload)
     payload_str = canonical_json_str(payload)
     payload_sha = sha256_bytes(payload_str.encode("utf-8"))
     prev_row = conn.execute("SELECT event_sha256 FROM events ORDER BY seq DESC LIMIT 1").fetchone()
@@ -1272,6 +1342,7 @@ class CustodyLedger:
             conn.close()
             raise RuntimeError(f"Expected WAL journal_mode, got {mode!r}")
         self._enforce_private_db_perms()
+        _install_write_ceiling(conn)
         return conn
 
     def _init_schema(self, *, workspace_mode: str | None = None) -> None:
@@ -1352,6 +1423,193 @@ class CustodyLedger:
     ) -> tuple[int, str]:
         """Append a chained event row within an active transaction."""
         return append_ledger_event(conn, session_id=session_id, kind=kind, payload=payload)
+
+    def require_current_plan(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        session_id: str,
+        plan_id: str,
+        frozen: bool = False,
+    ) -> sqlite3.Row:
+        """Check current applicability separately from historical replay."""
+        row = conn.execute(
+            "SELECT p.*, b.status AS branch_status FROM plans p JOIN branches b "
+            "ON b.session_id=p.session_id AND b.branch_id=p.branch_id "
+            "WHERE p.plan_id=? AND p.session_id=?",
+            (plan_id, session_id),
+        ).fetchone()
+        if not isinstance(row, sqlite3.Row) or row["branch_status"] != "active":
+            raise PermissionError("Unknown or inactive plan branch")
+        body = parse_strict_json(row["plan_json"])
+        if (
+            _current_status(body) != row["calibration_status"]
+            or sha256_json(body) != row["plan_sha256"]
+            or any(
+                body.get(k) != row[k]
+                for k in (
+                    "plan_id",
+                    "aim_id",
+                    "branch_id",
+                    "session_id",
+                    "purpose",
+                    "execution_lane",
+                    "kernel_id",
+                )
+            )
+        ):
+            raise PermissionError(f"{RETIRED}: invalid plan binding")
+        if row["purpose"] == "confirmatory":
+            if row["calibration_status"] != "operator_acknowledged_L1":
+                raise PermissionError(f"{RETIRED}: explicit operator_acknowledged_l1=True required")
+            aim = conn.execute(
+                "SELECT branch_id,disposition FROM aims WHERE session_id=? AND aim_id=?",
+                (session_id, row["aim_id"]),
+            ).fetchone()
+            if (
+                row["execution_lane"] != "tier1_curated"
+                or aim is None
+                or aim["branch_id"] != row["branch_id"]
+                or aim["disposition"] != "active"
+            ):
+                raise PermissionError("Confirmatory plan requires its active aim and branch")
+        if frozen or row["purpose"] == "confirmatory":
+            event = conn.execute(
+                "SELECT prev_sha256,payload_json FROM events WHERE session_id=? AND "
+                "kind='plan_frozen' AND json_extract(payload_json,'$.plan_id')=?",
+                (session_id, plan_id),
+            ).fetchone()
+            if (
+                event is None
+                or body.get("predecessor_sha256") != event["prev_sha256"]
+                or parse_strict_json(event["payload_json"]).get("plan_sha256") != row["plan_sha256"]
+            ):
+                raise PermissionError("A current frozen plan and verified predecessor are required")
+        return row
+
+    def require_current_run(
+        self, conn: sqlite3.Connection, *, session_id: str, run_id: str
+    ) -> sqlite3.Row:
+        """Check the completed receipt against its actual plan in a verified snapshot."""
+        run = conn.execute(
+            "SELECT * FROM runs WHERE run_id=? AND session_id=? AND status='completed'",
+            (run_id, session_id),
+        ).fetchone()
+        if run is None or run["evidence_tier"] != "L1":
+            raise PermissionError(f"{RETIRED}: current completed L1 run required")
+        plan = self.require_current_plan(conn, session_id=session_id, plan_id=run["plan_id"])
+        receipt = self._verify_single_run_receipt(
+            run, expected_calibration=plan["calibration_status"]
+        )
+        if (
+            receipt is None
+            or receipt.get("retirement_policy") != RETIREMENT_POLICY
+            or any(
+                receipt.get(k) != plan[k]
+                for k in (
+                    "aim_id",
+                    "plan_sha256",
+                    "branch_id",
+                    "execution_lane",
+                    "kernel_id",
+                    "calibration_status",
+                )
+            )
+        ):
+            raise PermissionError(f"{RETIRED}: receipt does not match current plan")
+        return plan
+
+    def require_current_approvals(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        plan: sqlite3.Row,
+        entering_e5: bool = False,
+        run_id: str | None = None,
+    ) -> None:
+        """Verify live keys, signatures, TTL and the revision authorized at E5 or direct use."""
+        sid, pid = plan["session_id"], plan["plan_id"]
+        session = conn.execute(
+            "SELECT revision FROM sessions WHERE session_id=?", (sid,)
+        ).fetchone()
+        revision = int(session[0])
+        aim = conn.execute(
+            "SELECT epistemic_state FROM aims WHERE session_id=? AND aim_id=?",
+            (sid, plan["aim_id"]),
+        ).fetchone()
+        cutoff: int | None = None
+        if not entering_e5 and aim and aim[0] == "E5":
+            event = conn.execute(
+                "SELECT seq,payload_json FROM events WHERE session_id=? "
+                "AND kind='epistemic_transition' AND json_extract(payload_json,'$.aim_id')=? "
+                "ORDER BY seq DESC LIMIT 1",
+                (sid, plan["aim_id"]),
+            ).fetchone()
+            transition = parse_strict_json(event[1]) if event else {}
+            if (
+                transition.get("to_state") != "E5"
+                or transition.get("plan_id") != pid
+                or transition.get("retirement_policy") != RETIREMENT_POLICY
+            ):
+                raise PermissionError("Confirmatory plan does not match current E5")
+            revision = transition["approval_revision"]
+            cutoff = int(event[0])
+            if (
+                run_id is not None
+                and not conn.execute(
+                    "SELECT 1 FROM events WHERE session_id=? AND seq>? AND kind='run_completed' "
+                    "AND json_extract(payload_json,'$.run_id')=?",
+                    (sid, cutoff, run_id),
+                ).fetchone()
+            ):
+                raise PermissionError("Confirmatory run must follow its current E5")
+        elif run_id is not None:
+            raise PermissionError("A confirmatory seal requires the matching current E5")
+        root = self.db_path.parent
+        if root.name == ".devharness-daemon":
+            root = root.parent
+        try:
+            trust = load_trust_store(root, required=True)
+        except (ValueError, OSError) as exc:
+            raise PermissionError(f"Workspace Ed25519 trust store invalid: {exc}") from exc
+        active = []
+        for row in conn.execute(
+            "SELECT * FROM approvals WHERE plan_id=? AND plan_sha256=?",
+            (pid, plan["plan_sha256"]),
+        ):
+            if cutoff is not None and row["event_seq"] >= cutoff:
+                continue
+            try:
+                receipt = verify_approval(
+                    plan_id=pid,
+                    plan_sha256=plan["plan_sha256"],
+                    session_id=sid,
+                    approval={
+                        "payload": parse_strict_json(row["payload_json"]),
+                        "signature": row["signature"],
+                    },
+                    signers=trust,
+                    expected_revision=revision,
+                )
+            except ValueError:
+                continue
+            if all(
+                row[k] == receipt[k]
+                for k in (
+                    "key_id",
+                    "role",
+                    "signer_id",
+                    "public_key_sha256",
+                    "approval_sha256",
+                    "nonce",
+                )
+            ):
+                active.append(receipt)
+        if not has_valid_dual_approval_pair(active):
+            raise PermissionError(
+                "Confirmatory use requires dual verified Ed25519 approvals "
+                "from active trusted signers at the applicable revision"
+            )
 
     def _verify_triggers_and_meta(self, conn: sqlite3.Connection) -> str | None:
         table_rows = conn.execute(
@@ -2126,68 +2384,63 @@ class CustodyLedger:
         conn = self._connect()
         try:
             conn.execute("BEGIN")
-            try:
-                meta_workspace_mode = self._verify_triggers_and_meta(conn)
-                rows = conn.execute(
-                    "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
-                    "prev_sha256, event_sha256, created_at, clinical_release_allowed "
-                    "FROM events ORDER BY seq ASC"
-                ).fetchall()
-                session_rows = conn.execute(
-                    "SELECT session_id, title, workspace_mode, revision FROM sessions"
-                ).fetchall()
-                branch_rows = conn.execute(
-                    "SELECT branch_id, session_id, parent_branch_id, title, status FROM branches"
-                ).fetchall()
-                priv_rows = conn.execute("SELECT identifier FROM private_identifiers").fetchall()
-                family_rows = conn.execute(
-                    "SELECT family_id, session_id, procedure, status, specification_json, "
-                    "specification_sha256, release_json, release_sha256 FROM joint_families"
-                ).fetchall()
-                plan_rows = conn.execute(
-                    "SELECT plan_id, session_id, aim_id, branch_id, purpose, execution_lane, "
-                    "kernel_id, calibration_status, plan_json, plan_sha256, "
-                    "clinical_release_allowed FROM plans"
-                ).fetchall()
-                app_rows = conn.execute(
-                    "SELECT approval_id, plan_id, plan_sha256, role, key_id, signer_id, "
-                    "public_key_sha256, nonce, approval_sha256, signature, payload_json, event_seq "
-                    "FROM approvals"
-                ).fetchall()
-                review_rows = conn.execute(
-                    "SELECT review_id, session_id, aim_id, run_id, verdict, claim_tier, stale, "
-                    "report_json, report_sha256 FROM critic_reviews"
-                ).fetchall()
-                run_rows = conn.execute(
-                    "SELECT run_id, session_id, plan_id, plan_sha256, status, receipt_json, "
-                    "receipt_sha256, evidence_tier, clinical_release_allowed FROM runs"
-                ).fetchall()
-                artifact_rows = conn.execute(
-                    "SELECT artifact_id, session_id, relative_path, sha256, format, "
-                    "measurement_class, count_1_verified, tainted_noncount, privacy_class, "
-                    "source_lane, metadata_json FROM artifacts"
-                ).fetchall()
-                lineage_rows = conn.execute(
-                    "SELECT child_artifact_id, parent_artifact_id, relation FROM artifact_lineage"
-                ).fetchall()
-                aim_rows = conn.execute(
-                    "SELECT aim_id, session_id, branch_id, kind, question, estimand, claim_type, "
-                    "epistemic_state, claim_tier, disposition, definition_json, outcome_json, "
-                    "clinical_release_allowed FROM aims"
-                ).fetchall()
-                edge_rows = conn.execute(
-                    "SELECT session_id, source_kind, source_id, target_kind, target_id, edge_use "
-                    "FROM dependency_edges"
-                ).fetchall()
-            except Exception:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
-            else:
-                if conn.in_transaction:
-                    conn.execute("COMMIT")
+            return self._verify_snapshot(conn)
         finally:
             conn.close()
+
+    def _verify_snapshot(self, conn: sqlite3.Connection) -> tuple[bool, int, str]:
+        meta_workspace_mode = self._verify_triggers_and_meta(conn)
+        rows = conn.execute(
+            "SELECT seq, event_id, session_id, kind, payload_json, payload_sha256, "
+            "prev_sha256, event_sha256, created_at, clinical_release_allowed "
+            "FROM events ORDER BY seq ASC"
+        ).fetchall()
+        session_rows = conn.execute(
+            "SELECT session_id, title, workspace_mode, revision FROM sessions"
+        ).fetchall()
+        branch_rows = conn.execute(
+            "SELECT branch_id, session_id, parent_branch_id, title, status FROM branches"
+        ).fetchall()
+        priv_rows = conn.execute("SELECT identifier FROM private_identifiers").fetchall()
+        family_rows = conn.execute(
+            "SELECT family_id, session_id, procedure, status, specification_json, "
+            "specification_sha256, release_json, release_sha256 FROM joint_families"
+        ).fetchall()
+        plan_rows = conn.execute(
+            "SELECT plan_id, session_id, aim_id, branch_id, purpose, execution_lane, "
+            "kernel_id, calibration_status, plan_json, plan_sha256, "
+            "clinical_release_allowed FROM plans"
+        ).fetchall()
+        app_rows = conn.execute(
+            "SELECT approval_id, plan_id, plan_sha256, role, key_id, signer_id, "
+            "public_key_sha256, nonce, approval_sha256, signature, payload_json, event_seq "
+            "FROM approvals"
+        ).fetchall()
+        review_rows = conn.execute(
+            "SELECT review_id, session_id, aim_id, run_id, verdict, claim_tier, stale, "
+            "report_json, report_sha256 FROM critic_reviews"
+        ).fetchall()
+        run_rows = conn.execute(
+            "SELECT run_id, session_id, plan_id, plan_sha256, status, receipt_json, "
+            "receipt_sha256, evidence_tier, clinical_release_allowed FROM runs"
+        ).fetchall()
+        artifact_rows = conn.execute(
+            "SELECT artifact_id, session_id, relative_path, sha256, format, "
+            "measurement_class, count_1_verified, tainted_noncount, privacy_class, "
+            "source_lane, metadata_json FROM artifacts"
+        ).fetchall()
+        lineage_rows = conn.execute(
+            "SELECT child_artifact_id, parent_artifact_id, relation FROM artifact_lineage"
+        ).fetchall()
+        aim_rows = conn.execute(
+            "SELECT aim_id, session_id, branch_id, kind, question, estimand, claim_type, "
+            "epistemic_state, claim_tier, disposition, definition_json, outcome_json, "
+            "clinical_release_allowed FROM aims"
+        ).fetchall()
+        edge_rows = conn.execute(
+            "SELECT session_id, source_kind, source_id, target_kind, target_id, edge_use "
+            "FROM dependency_edges"
+        ).fetchall()
         head_sha, index = self._verify_events_chain(rows)
         self._verify_sessions_and_mode(
             session_rows,

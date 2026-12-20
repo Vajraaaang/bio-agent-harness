@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 import h5py
 import pyarrow.parquet as pq
-from pydantic import ValidationError
+from pydantic import StrictBool, ValidationError
 
 from devharness.bio.calibration import lookup_calibration_status
 from devharness.bio.kernels.registry import get_kernel
@@ -41,13 +41,8 @@ from devharness.custody.failure_memory import (
     compute_failure_fingerprint,
     match_deterministic_failure_loop,
 )
-from devharness.custody.ledger import CustodyLedger
+from devharness.custody.ledger import RETIRED, RETIREMENT_POLICY, CustodyLedger, require_l1_scope
 from devharness.custody.policy import WorkspacePolicy
-from devharness.custody.trust import (
-    has_valid_dual_approval_pair,
-    load_trust_store,
-    public_key_fingerprint,
-)
 from devharness.runtime.cache import (
     InputFingerprintResolution,
     compute_tier1_cache_key,
@@ -228,7 +223,9 @@ def _resolve_plan_calibration_status(
     design_regime: str,
     parameters: dict[str, Any],
     operator_acknowledged_l1: bool,
-) -> Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"]:
+) -> Literal["uncalibrated_L1", "operator_acknowledged_L1"]:
+    if type(operator_acknowledged_l1) is not bool:
+        raise ValueError("operator_acknowledged_l1 must be a boolean")
     if kernel_id == "bulk_de":
         raw_meas = parameters.get("measurement_class")
         if raw_meas is not None and raw_meas != "raw_integer_counts":
@@ -269,7 +266,7 @@ class ExecutionRequest(FrozenContract):
     kernel_id: NonemptyText
     purpose: Literal["exploratory", "confirmatory", "benchmark"] = "confirmatory"
     design_regime: str = "two_arm_independent_counts"
-    operator_acknowledged_l1: bool = False
+    operator_acknowledged_l1: StrictBool = False
     parameters: dict[str, Any] = {}
     input_artifact_ids: tuple[str, ...] = ()
     inline_code: str | None = None
@@ -281,6 +278,7 @@ class ExecutionRequest(FrozenContract):
 def _canonical_plan_body(request: ExecutionRequest, *, plan_id: str) -> dict[str, Any]:
     """Serialize frozen/auto plan body excluding runtime-only cache/retry controls."""
     body = request.model_dump(mode="json", exclude={"use_cache", "force_retry_reason"})
+    body["retirement_policy"] = RETIREMENT_POLICY
     body["plan_id"] = plan_id
     return body
 
@@ -300,8 +298,8 @@ class ExecutionResult(FrozenContract):
     plan_id: NonemptyText
     execution_lane: Literal["tier1_curated", "tier2_exploratory"]
     status: Literal["completed", "failed", "abstained", "cancelled"]
-    calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"]
-    evidence_tier: Literal["none", "L1", "L2", "L3"]
+    calibration_status: Literal["uncalibrated_L1", "operator_acknowledged_L1"]
+    evidence_tier: Literal["none", "L1"]
     clinical_release_allowed: Literal[False] = False
     execution_receipt_sha256: Digest
     dag_node_sha256: Digest
@@ -446,6 +444,7 @@ class RuntimeExecutor:
     ) -> None:
         def _validate(tx_conn: sqlite3.Connection) -> None:
             self._assert_branch_active(request.session_id, request.branch_id, conn=tx_conn)
+            self.ledger._verify_snapshot(tx_conn)
             if check_aim:
                 self._assert_aim_exists(tx_conn, request.session_id, request.aim_id)
             if request.parent_run_id is not None:
@@ -640,9 +639,9 @@ class RuntimeExecutor:
         request: ExecutionRequest,
         run_id: str,
         plan_id: str,
-        calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"],
+        calibration_status: Literal["uncalibrated_L1", "operator_acknowledged_L1"],
         status: Literal["completed", "failed", "abstained", "cancelled"],
-        evidence_tier: Literal["none", "L1", "L2", "L3"],
+        evidence_tier: Literal["none", "L1"],
         payload: dict[str, Any],
         error: str | None,
         all_input_aids: tuple[str, ...],
@@ -658,9 +657,29 @@ class RuntimeExecutor:
         force_retry_reason: str | None = None,
         loop_blocked: bool = False,
     ) -> dict[str, Any]:
+        require_l1_scope(payload)
+        if (
+            evidence_tier != ("L1" if status == "completed" else "none")
+            or calibration_status
+            != (
+                "operator_acknowledged_L1"
+                if request.operator_acknowledged_l1
+                else "uncalibrated_L1"
+            )
+            or type(request.operator_acknowledged_l1) is not bool
+        ):
+            raise ValueError(f"{RETIRED}: invalid receipt authority")
+        if request.purpose == "confirmatory" and (
+            not request.operator_acknowledged_l1
+            or request.plan_id != plan_id
+            or request.execution_lane != "tier1_curated"
+            or cache_hit
+        ):
+            raise PermissionError(f"{RETIRED}: explicit frozen operator_acknowledged_l1 required")
         bio_count = payload.get("biological_unit_count", payload.get("donor_count"))
         receipt_body: dict[str, Any] = {
             "schema_version": "devharness.receipt/2",
+            "retirement_policy": RETIREMENT_POLICY,
             "run_id": run_id,
             "plan_id": plan_id,
             "session_id": request.session_id,
@@ -855,6 +874,38 @@ class RuntimeExecutor:
                 edge_use="compute",
             )
 
+    def _check_run_commit(
+        self,
+        conn: sqlite3.Connection,
+        request: ExecutionRequest,
+        plan_id: str,
+        plan_sha256: str,
+        auto_plan_body: dict[str, Any] | None,
+    ) -> None:
+        self.ledger._verify_snapshot(conn)
+        self._assert_branch_active(request.session_id, request.branch_id, conn=conn)
+        if request.plan_id is not None:
+            plan = self.ledger.require_current_plan(
+                conn, session_id=request.session_id, plan_id=plan_id, frozen=True
+            )
+            self._verify_frozen_plan_fields(plan, parse_strict_json(plan["plan_json"]), request)
+            if plan["plan_sha256"] != plan_sha256 or plan_id != request.plan_id:
+                raise PermissionError("Frozen plan mismatch at commit")
+            if request.purpose == "confirmatory":
+                self.ledger.require_current_approvals(conn, plan=plan)
+        else:
+            body = _canonical_plan_body(request, plan_id=plan_id)
+            if request.execution_lane == "tier2_exploratory":
+                body["code_sha256"] = hashlib.sha256(
+                    (request.inline_code or "").encode()
+                ).hexdigest()
+            if (
+                request.purpose == "confirmatory"
+                or auto_plan_body != body
+                or sha256_json(body) != plan_sha256
+            ):
+                raise PermissionError("Invalid automatic plan at commit")
+
     def _record_run(
         self,
         *,
@@ -862,10 +913,10 @@ class RuntimeExecutor:
         run_id: str,
         plan_id: str,
         plan_sha256: str,
-        calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"],
+        calibration_status: Literal["uncalibrated_L1", "operator_acknowledged_L1"],
         status: Literal["completed", "failed", "abstained", "cancelled"],
         backend: str,
-        evidence_tier: Literal["none", "L1", "L2", "L3"],
+        evidence_tier: Literal["none", "L1"],
         payload: dict[str, Any],
         error: str | None,
         auto_plan_body: dict[str, Any] | None = None,
@@ -907,6 +958,7 @@ class RuntimeExecutor:
             force_retry_reason=force_retry_reason,
             loop_blocked=loop_blocked,
         )
+        receipt_body["plan_sha256"] = plan_sha256
         receipt_sha = sha256_json(receipt_body)
         ledger_status = "completed" if status == "completed" else "failed"
         if status == "cancelled":
@@ -916,6 +968,7 @@ class RuntimeExecutor:
         staged: StagedDagRecord | None = None
         try:
             with self.ledger.transaction() as conn:
+                self._check_run_commit(conn, request, plan_id, plan_sha256, auto_plan_body)
                 parent_dag_nodes = self._resolve_parent_dag_nodes(
                     session_id=request.session_id,
                     parent_run_id=request.parent_run_id,
@@ -963,6 +1016,7 @@ class RuntimeExecutor:
                             "branch_id": request.branch_id,
                             "purpose": request.purpose,
                             "calibration_status": calibration_status,
+                            "retirement_policy": RETIREMENT_POLICY,
                         },
                     )
                 conn.execute(
@@ -1010,6 +1064,7 @@ class RuntimeExecutor:
                     "status": status,
                     "evidence_tier": evidence_tier,
                     "calibration_status": calibration_status,
+                    "retirement_policy": RETIREMENT_POLICY,
                 }
                 if request.parent_run_id:
                     run_event_payload["parent_run_id"] = request.parent_run_id
@@ -1058,6 +1113,7 @@ class RuntimeExecutor:
 
     def freeze_plan(self, request: ExecutionRequest) -> dict[str, Any]:
         """Freeze an immutable execution plan in SQLite + DAG prior to approval/fit."""
+        request = ExecutionRequest.model_validate(request)
         if request.execution_lane != "tier1_curated":
             raise ValueError("freeze_plan requires execution_lane='tier1_curated'")
         if request.use_cache and request.purpose == "confirmatory":
@@ -1073,12 +1129,13 @@ class RuntimeExecutor:
         )
         plan_id = request.plan_id or f"plan-{uuid.uuid4().hex[:16]}"
         body = _canonical_plan_body(request, plan_id=plan_id)
-        plan_sha = sha256_json(body)
         now = utc_now_iso()
         staged: StagedDagRecord | None = None
         try:
             with self.ledger.transaction() as conn:
                 self._validate_branch_execution_inputs(request, check_aim=True, conn=conn)
+                _, _, body["predecessor_sha256"] = self.ledger._verify_snapshot(conn)
+                plan_sha = sha256_json(body)
                 conn.execute(
                     "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
                     "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
@@ -1110,6 +1167,7 @@ class RuntimeExecutor:
                         "branch_id": request.branch_id,
                         "purpose": request.purpose,
                         "calibration_status": cal_status,
+                        "retirement_policy": RETIREMENT_POLICY,
                     },
                 )
                 staged = self.dag.begin_staged_record(
@@ -1122,6 +1180,7 @@ class RuntimeExecutor:
                         "branch_id": request.branch_id,
                         "purpose": request.purpose,
                         "calibration_status": cal_status,
+                        "retirement_policy": RETIREMENT_POLICY,
                     },
                 )
             staged.commit()
@@ -1169,9 +1228,7 @@ class RuntimeExecutor:
             or str(prow["purpose"]) != request.purpose
         ):
             raise PermissionError("Execution request diverges from frozen plan purpose/regime")
-        if bool(parsed_plan.get("operator_acknowledged_l1", False)) != bool(
-            request.operator_acknowledged_l1
-        ):
+        if parsed_plan.get("operator_acknowledged_l1") is not request.operator_acknowledged_l1:
             raise PermissionError(
                 "Execution request operator_acknowledged_l1 diverges from frozen plan"
             )
@@ -1182,48 +1239,12 @@ class RuntimeExecutor:
         frozen_params = dict(parsed_plan.get("parameters") or {})
         if request.parameters and request.parameters != frozen_params:
             raise PermissionError("Frozen plan parameter mutation rejected")
+        expected = _canonical_plan_body(request, plan_id=str(request.plan_id))
+        expected["parameters"] = frozen_params
+        expected["predecessor_sha256"] = parsed_plan.get("predecessor_sha256")
+        if sha256_json(expected) != stored_sha:
+            raise PermissionError("Frozen plan mutation or retired policy rejected")
         return stored_sha, frozen_params
-
-    def _verify_frozen_plan_approvals(
-        self, conn: sqlite3.Connection, *, plan_id: str, stored_sha: str
-    ) -> None:
-        app_rows = conn.execute(
-            "SELECT key_id, role, signer_id, public_key_sha256 FROM approvals "
-            "WHERE plan_id = ? AND plan_sha256 = ?",
-            (plan_id, stored_sha),
-        ).fetchall()
-        try:
-            trust_store = load_trust_store(self.workspace, required=False)
-        except (ValueError, ValidationError, OSError) as exc:
-            raise PermissionError(f"Workspace Ed25519 trust store invalid: {exc}") from exc
-        if trust_store:
-            active_signers = {
-                (
-                    signer.key_id,
-                    signer.subject_id,
-                    signer.role,
-                    public_key_fingerprint(signer.public_key_pem),
-                )
-                for signer in trust_store.values()
-            }
-            active_rows = [
-                row
-                for row in app_rows
-                if (
-                    str(row["key_id"]),
-                    str(row["signer_id"]),
-                    str(row["role"]),
-                    str(row["public_key_sha256"]),
-                )
-                in active_signers
-            ]
-        else:
-            active_rows = list(app_rows)
-        if not has_valid_dual_approval_pair(active_rows):
-            raise PermissionError(
-                "Confirmatory execution requires dual verified Ed25519 approvals "
-                "from active trusted signers"
-            )
 
     def _load_and_verify_frozen_plan(
         self, request: ExecutionRequest
@@ -1244,10 +1265,12 @@ class RuntimeExecutor:
             stored_sha, frozen_params = self._verify_frozen_plan_fields(prow, parsed_plan, request)
             if request.use_cache and str(prow["purpose"]) == "confirmatory":
                 raise PermissionError("use_cache=True is forbidden for confirmatory plans")
+            self.ledger._verify_snapshot(conn)
+            plan = self.ledger.require_current_plan(
+                conn, session_id=request.session_id, plan_id=request.plan_id, frozen=True
+            )
             if request.purpose == "confirmatory":
-                self._verify_frozen_plan_approvals(
-                    conn, plan_id=request.plan_id, stored_sha=stored_sha
-                )
+                self.ledger.require_current_approvals(conn, plan=plan)
         return request.plan_id, stored_sha, frozen_params, str(prow["calibration_status"])
 
     _BINDING_KEYS = frozenset(
@@ -1344,7 +1367,7 @@ class RuntimeExecutor:
         run_id: str,
         plan_id: str,
         plan_sha256: str,
-        calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"],
+        calibration_status: Literal["uncalibrated_L1", "operator_acknowledged_L1"],
         exec_fp: str,
         loop_check: FailureLoopCheckResult,
         auto_plan_body: dict[str, Any] | None,
@@ -1391,7 +1414,7 @@ class RuntimeExecutor:
         plan_id: str,
         plan_sha256: str,
         exec_params: dict[str, Any],
-        cal_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"],
+        cal_status: Literal["uncalibrated_L1", "operator_acknowledged_L1"],
         input_res: InputFingerprintResolution,
         exec_fp: str | None,
         auto_plan_body: dict[str, Any] | None,
@@ -1419,7 +1442,7 @@ class RuntimeExecutor:
             kernel_id=request.kernel_id,
             cache_key_sha256=cache_key,
         )
-        if hit is None:
+        if hit is None or hit.calibration_status != cal_status:
             return cache_key, None
         res = self._record_run(
             request=request,
@@ -1450,7 +1473,7 @@ class RuntimeExecutor:
         run_id: str,
         plan_id: str,
         plan_sha256: str,
-        calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"],
+        calibration_status: Literal["uncalibrated_L1", "operator_acknowledged_L1"],
         status: Literal["failed", "abstained"],
         payload: dict[str, Any],
         error: str,
@@ -1480,6 +1503,7 @@ class RuntimeExecutor:
 
     def execute_tier1(self, request: ExecutionRequest) -> ExecutionResult:
         """Execute a Tier 1 curated kernel and record receipt + DAG regardless of outcome."""
+        request = ExecutionRequest.model_validate(request)
         if request.execution_lane != "tier1_curated":
             raise ValueError("execute_tier1 requires execution_lane='tier1_curated'")
         if request.use_cache and request.purpose == "confirmatory":
@@ -1492,14 +1516,12 @@ class RuntimeExecutor:
             plan_id, plan_sha, exec_params, cal_status_str = self._load_and_verify_frozen_plan(
                 request
             )
-            cal_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"] = (
-                "calibrated_L2"
-                if cal_status_str == "calibrated_L2"
-                else (
-                    "operator_acknowledged_L1"
-                    if cal_status_str == "operator_acknowledged_L1"
-                    else "uncalibrated_L1"
-                )
+            if cal_status_str not in ("uncalibrated_L1", "operator_acknowledged_L1"):
+                raise PermissionError(RETIRED)
+            cal_status: Literal["uncalibrated_L1", "operator_acknowledged_L1"] = (
+                "operator_acknowledged_L1"
+                if request.operator_acknowledged_l1
+                else "uncalibrated_L1"
             )
             if exec_params:
                 frozen_exec_req = request.model_copy(update={"parameters": exec_params})
@@ -1633,9 +1655,6 @@ class RuntimeExecutor:
                 )
             cal_status = "operator_acknowledged_L1" if effective_ack_l1 else "uncalibrated_L1"
 
-        tier: Literal["none", "L1", "L2", "L3"] = (
-            "L2" if (request.purpose == "confirmatory" and cal_status == "calibrated_L2") else "L1"
-        )
         return self._record_run(
             request=request,
             run_id=run_id,
@@ -1644,7 +1663,7 @@ class RuntimeExecutor:
             calibration_status=cal_status,
             status="completed",
             backend="tier1_python",
-            evidence_tier=tier,
+            evidence_tier="L1",
             payload=output,
             error=None,
             auto_plan_body=auto_plan_body,
@@ -1974,7 +1993,7 @@ class RuntimeExecutor:
         run_id: str,
         plan_id: str,
         plan_sha256: str,
-        calibration_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"],
+        calibration_status: Literal["uncalibrated_L1", "operator_acknowledged_L1"],
         status: Literal["completed", "failed", "abstained", "cancelled"],
         backend: str,
         payload: dict[str, Any],
@@ -2024,8 +2043,11 @@ class RuntimeExecutor:
         cancel_event: threading.Event | None = None,
     ) -> ExecutionResult:
         """Execute exploratory inline code strictly inside a hardened OCI container."""
+        request = ExecutionRequest.model_validate(request)
         if request.execution_lane != "tier2_exploratory":
             raise ValueError("execute_tier2_oci requires execution_lane='tier2_exploratory'")
+        if request.purpose == "confirmatory" or request.plan_id is not None:
+            raise PermissionError("Tier 2 cannot execute a confirmatory or frozen plan")
         self._validate_branch_execution_inputs(request, check_aim=True)
         if "script_path" in request.parameters:
             raise ValueError(
@@ -2040,7 +2062,7 @@ class RuntimeExecutor:
         plan_body = _canonical_plan_body(request, plan_id=plan_id)
         plan_body["code_sha256"] = code_sha
         plan_sha = sha256_json(plan_body)
-        cal_status: Literal["calibrated_L2", "uncalibrated_L1", "operator_acknowledged_L1"] = (
+        cal_status: Literal["uncalibrated_L1", "operator_acknowledged_L1"] = (
             "operator_acknowledged_L1" if request.operator_acknowledged_l1 else "uncalibrated_L1"
         )
 

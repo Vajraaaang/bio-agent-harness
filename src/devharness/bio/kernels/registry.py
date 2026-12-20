@@ -170,6 +170,7 @@ class KernelSpec:
             "supported_backends": list(self.supported_backends),
             "supports_confirmatory": self.supports_confirmatory,
             "calibration_status": cal_status,
+            "maximum_evidence_tier": "L1",
             "runtime_ready": runtime_ready,
         }
 
