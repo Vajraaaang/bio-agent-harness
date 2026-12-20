@@ -12,7 +12,7 @@ Map cells to capture, donor or specimen, library chemistry and flowcell where kn
 - For snRNA, document whether introns were counted, nuclear complexity and library size. Check genomic feature IDs and annotation before using mitochondrial fractions.
 - Run doublet/integration diagnostics cleanly inside OCI via `exploratory_run` (inline Python scripts inside the pinned `python-science` container reading `/inputs/manifest.json`) alongside `matrix_audit`, `dataset_transform`, and `scrna_nb_countsplit`, without pooling non-independent cells across batches that alias condition.
 
-Discover available registered implementations with `kernel_catalog` and verify rank/donor replication with `design_audit` before freezing via `plan_freeze`.
+Discover available registered implementations with `kernel_catalog` and verify rank/donor replication with `design_audit` before freezing via `plan_freeze`. Specify `purpose="exploratory"` on the plan and run for exploratory QC. Current V2 work is limited to L1 execution and custody.
 
 In `E2`, cross-tabulate stage or condition against capture, donor, chemistry and flowcell. Compare the design rank with and without the condition term and check the requested contrast. If a condition occurs only under one chemistry or batch, narrow the estimand, backtrack cleanly via `branch_manage(action="backtrack", ...)` to try a narrower cohort subset, or abstain into `E_ABSTAIN`.
 

@@ -6,7 +6,7 @@ Canonical skill definitions and General Research Mode guidance ([`AGENTS.md`](AG
 
 | Skill | Epistemic / Privacy Role | Summary |
 | --- | --- | --- |
-| [`rna-research-core`](rna-research-core/SKILL.md) | `E0`–`E6` core lifecycle | Initialize/resume governed investigations, use all 18 MCP tools, enforce `COUNT-1` & rank gates, and report supported evidence tiers (`L1`–`L3`). |
+| [`rna-research-core`](rna-research-core/SKILL.md) | `E0`–`E6` core lifecycle | Initialize/resume governed investigations, use all 18 MCP tools, enforce `COUNT-1` & rank gates, and report current `L1` execution separately from historical `L2`/`L3` records. |
 | [`scrna-snrna-qc-integration`](scrna-snrna-qc-integration/SKILL.md) | `E0`–`E2` single-cell QC | Assess droplet/nucleus quality, donor identity, chemistry/flowcell covariates, and integration representations before downstream inference. |
 | [`pseudobulk-and-de`](pseudobulk-and-de/SKILL.md) | `E1`–`E6` differential expression | Design donor-level bulk or pseudobulk DE (`bulk_de`, `scrna_pseudobulk_dreamlet`, `pseudobulk_aggregate`, `scrna_nb_countsplit`) and guard cluster markers. |
 | [`composition-and-da`](composition-and-da/SKILL.md) | `E1`–`E6` composition & DA | Run donor-level cell-type compositional testing (`scrna_propeller`) with independent biological units and retained-cell totals. |

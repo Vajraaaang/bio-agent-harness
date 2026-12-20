@@ -13,7 +13,7 @@ Each layer may import only from itself and lower layers—with **0 circular stro
 | Layer | Subpackage | Responsibility |
 | --- | --- | --- |
 | **Layer 0** | [`custody/`](custody/README.md) | Canonical finite JSON, chained WAL SQLite ledger, SHA-256 `ExecutionDAG`, POSIX `dir_fd` file custody, Ed25519 trust store, epistemic state machine (`E0`–`E6`, `E_ABSTAIN`), workspace policy, and Studio handoff codes. |
-| **Layer 1** | [`bio/`](bio/README.md) | `COUNT-1` ancestry, formula/design rank & donor audits, 11 Tier 1 statistical & transformation kernels, pinned Ed25519 calibration manifests, falsification probes, outcome-blind critic, out-of-core storage, and `PlotSpecV2` / Plotly / Matplotlib rendering. |
+| **Layer 1** | [`bio/`](bio/README.md) | `COUNT-1` ancestry, formula/design rank & donor audits, 11 Tier 1 statistical & transformation kernels, historical Ed25519 calibration manifests, falsification probes, outcome-blind critic, out-of-core storage, and `PlotSpecV2` / Plotly / Matplotlib rendering. |
 | **Layer 2** | [`runtime/`](runtime/README.md) | Mutually exclusive workspace mode daemon (`flock`), hardened Docker/Podman OCI executor + seccomp profile, frozen-plan `RuntimeExecutor`, and background `JobSupervisor`. |
 | **Layer 3** | [`interfaces/`](interfaces/README.md) | Unified `devharness` CLI, 18-tool STDIO MCP server, bounded query/literature/diagnostics helpers, shared `WorkspaceKernelService`, and loopback Companion Research Studio API + static assets. |
 

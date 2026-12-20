@@ -46,7 +46,14 @@ Never attach unauthenticated custom HTML report routes to Studio or serve the re
 | Plan freeze and execution | `plan_freeze`, `kernel_run`, `exploratory_run`, `job_status`, `run_receipt` |
 | Aims, review, and visualization | `aim_propose`, `aim_transition`, `query_table`, `plot_render`, `critic_review`, `literature_search` |
 
-Confirmatory progression into `E5` requires dual distinct-signer Ed25519 approvals verified against `.devharness-trust/signers.json` (`devharness approve keygen --out`, `devharness approve trust-add`, `devharness approve sign`).
+V2 supports L1 execution and custody only. Use `purpose="exploratory"` for exploration without `E5` approvals. A historical L2 or L3 record, cached output or previously frozen plan cannot authorize new work.
+
+The confirmatory workflow also ends at L1.
+
+1. Obtain explicit operator acknowledgement before a fresh `plan_freeze` with `purpose="confirmatory"` and `operator_acknowledged_l1=true`.
+2. Two distinct trusted signers must approve the exact session, plan ID, `plan_sha256` and current `session_revision` using Ed25519. Each signer controls their own private key (`devharness approve keygen --out`). Register public keys via `devharness approve trust-add` and pass the applicable `--revision` to `devharness approve sign`.
+3. Submit both approvals to `aim_transition` for `E5` against `.devharness-trust/signers.json`. Run `kernel_run` with `operator_acknowledged_l1=true` and the same plan, purpose, session, aim, branch, kernel and parameters.
+4. Request `requested_tier="L1"` at `critic_review` and at `E6`. Seal only on a valid review of the matching run. Refuse stronger requests explicitly.
 
 ## Packaged Assets & Skills
 

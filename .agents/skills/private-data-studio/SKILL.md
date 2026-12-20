@@ -29,4 +29,6 @@ DevHarness enforces an immutable workspace policy in `.devharness-policy.json` (
    - `POST /api/sessions/{sid}/reviews`
    - `POST /api/sessions/{sid}/export` (deterministic SVG/PDF/PNG with server-derived `EpistemicPlotHeader` and SHA-256 provenance sidecar)
 
+Limit current V2 work to L1 execution and custody. Keep historical L2/L3 results distinct in reports and exports. For confirmatory execution only, require explicit `operator_acknowledged_l1=true` at both new plan freeze and run, and two distinct trusted approvals of the frozen plan and current revision at `E5` before execution. If those controls are unavailable, stop that workflow. Valid L1 exploration remains available.
+
 Keep `clinical_release_allowed = false` permanently across all Studio reports, exports, banners, and receipts.

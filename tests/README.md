@@ -13,7 +13,7 @@ Automated verification suites covering architecture invariants, custody & securi
 | [`test_runtime_oci_and_daemon.py`](test_runtime_oci_and_daemon.py) | Seccomp profile, container inspect verification, OCI fail-closed behavior, `WorkspaceDaemon` mode lock, and `JobSupervisor`. |
 | [`test_mcp_conformance.py`](test_mcp_conformance.py) | 18-tool STDIO MCP conformance (`<= 25 KiB` `tools/list`), typed schemas, receipts, and image lock contracts. |
 | [`test_privacy_sentinel_leakage.py`](test_privacy_sentinel_leakage.py) | Wire sentinel leakage tests on STDIO MCP and `private_offline` isolation enforcement. |
-| [`test_e2e_confirmatory_l2_l3.py`](test_e2e_confirmatory_l2_l3.py) | End-to-end confirmatory workflows over STDIO MCP (`E0` -> `E5` -> `E3` -> `E6`) reaching `L2` and `L3`. |
+| [`test_e2e_confirmatory_l2_l3.py`](test_e2e_confirmatory_l2_l3.py) | STDIO MCP confirmatory workflow. The original `L2` and `L3` grants are historical. Current controls require refusal above L1 and valid L1 review and sealing. |
 | [`test_multistep_backtrack_and_plotly.py`](test_multistep_backtrack_and_plotly.py) | Multistep transforms (`parent_run_id`), `branch_manage` backtracking/forking, interactive Plotly validation, and literature links. |
 | [`test_studio_report_and_plotly.py`](test_studio_report_and_plotly.py) | Studio report projection, offline Plotly synthesis, branches, and custody-verified ZIP package export. |
 | [`test_studio_api_and_playwright.py`](test_studio_api_and_playwright.py) | Companion Studio API security (bootstrap auth, CSP, origin checks, read-only public mode, 413 caps) and `@pytest.mark.browser` Chromium E2E test. |

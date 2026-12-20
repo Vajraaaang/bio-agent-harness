@@ -2,7 +2,9 @@
 
 Visual documentation assets for DevHarness V2, stored in [`assets/`](assets/).
 
-## Animated Epistemic Workflow Maps
+## Historical workflow maps
+
+The maps preserve the original V2 workflow. Their L2 and L3 paths have been retired under the [V2 evidence policy](v3/wave7/corrective/RETIREMENT.md). Current exploration and explicitly acknowledged, dual-approved confirmatory runs are limited to L1 execution and custody.
 
 | File | Theme | Purpose |
 | --- | --- | --- |
@@ -13,16 +15,19 @@ Visual documentation assets for DevHarness V2, stored in [`assets/`](assets/).
 
 ## Embedding in `README.md`
 
-The root [`README.md`](../README.md) embeds both animated GIFs via a theme-aware `<picture>` element with fallback links to the static PNGs:
+The root [`README.md`](../README.md) groups the historical G8 animations and static PNGs under a disclosure. Retain the historical label when embedding them.
 
 ```html
+<details>
+<summary>Historical V2 workflow maps · L2 and L3 paths retired</summary>
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-map-dark.gif" />
-  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-map.gif" />
-  <img alt="Animated DevHarness V2 Epistemic Investigation Graph ..." src="docs/assets/workflow-map.gif" width="100%" />
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/workflow-map-g8-dark.gif" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/workflow-map-g8.gif" />
+  <img alt="Historical V2 investigation workflow" src="docs/assets/workflow-map-g8.gif" width="100%" />
 </picture>
 
 <sub>Static maps: [Light PNG](docs/assets/workflow-map.png) · [Dark PNG](docs/assets/workflow-map-dark.png)</sub>
+</details>
 ```
 
 Companion Research Studio also renders an interactive React lifecycle & branch backtracking view in [`studio-web/src/components/HarnessLifecycleVisual.tsx`](../studio-web/src/components/HarnessLifecycleVisual.tsx).

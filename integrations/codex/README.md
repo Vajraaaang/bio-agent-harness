@@ -20,7 +20,9 @@ uv run python integrations/codex/devharness/scripts/configure.py \
   --executable "$PWD/.venv/bin/devharness"
 ```
 
-The helper emits `workspace_mode`, `clinical_release_allowed`, `mcp_config`, and `studio_command`. Use the `studio_command` argument list to launch Studio with the same CLI executable and resolved workspace path in either mode. Keep inputs, workspace, and source checkout disjoint. For `public_only`, provision dual distinct-signer Ed25519 keys with `devharness approve keygen --out` and `devharness approve trust-add` before advancing confirmatory plans into `E5`.
+The helper emits `workspace_mode`, `clinical_release_allowed`, `mcp_config`, and `studio_command`. Use the `studio_command` argument list to launch Studio with the same CLI executable and resolved workspace path in either mode. Keep inputs, workspace, and source checkout disjoint.
+
+V2 documents execution and custody at L1 only. Preserve historical L2/L3 records separately. Use `purpose="exploratory"` for exploration without `E5` approvals. For confirmatory execution only, require explicit `operator_acknowledged_l1=true` at both a fresh `plan_freeze` and matching `kernel_run`. Obtain two distinct trusted Ed25519 approvals for that plan and current revision before `E5` execution. See the [approval sequence](devharness/README.md#public-workspace-mcp-tools).
 
 ## Open Companion Research Studio
 

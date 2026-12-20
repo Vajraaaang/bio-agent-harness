@@ -1,6 +1,6 @@
 # Layer 1: Biological Integrity, Kernels & Visualization (`bio/`)
 
-RNA-seq measurement auditing, experimental design verification, Tier 1 statistical kernels, calibration, falsification probes, critic review, out-of-core storage, and deterministic figure rendering. Imports only `custody` and external scientific libraries.
+RNA-seq measurement auditing, experimental design verification, Tier 1 statistical kernels, historical calibration verification, falsification probes, critic review, out-of-core storage, and deterministic figure rendering. Imports only `custody` and external scientific libraries.
 
 ## Core Modules
 
@@ -10,8 +10,8 @@ RNA-seq measurement auditing, experimental design verification, Tier 1 statistic
 | [`design.py`](design.py) | Non-`eval` formula parser, raw & RMS-standardized condition numbers (`cond <= 1000`), rational alias proof, donor/biological-unit forensics, and `E_ABSTAIN` answerability gates. |
 | [`multiplicity.py`](multiplicity.py) | Benjamini–Hochberg, BY, Holm, and `stageR` OFDR multiplicity adjustment plus finite tabular verification. |
 | [`probes.py`](probes.py) | Post-fit falsification probes (`FP-LODO`, `FP-COMP`, `FP-AMBIENT`, `FP-DEPTH`, `FP-NULL`). |
-| [`critic.py`](critic.py) | Outcome-blind scientific critic, `ClaimType` gating, and `L3` external cohort corroboration over intersected gene universes. |
-| [`calibration.py`](calibration.py) & `calibration/manifests.json` | Pinned-key Ed25519 calibration verifier unblocking confirmatory `E5`/`L2` for calibrated kernels. |
+| [`critic.py`](critic.py) | Outcome-blind review and `ClaimType` gating. Current decisions are limited to L1 execution and custody. |
+| [`calibration.py`](calibration.py) & `calibration/manifests.json` | Verifies the historical Ed25519 calibration manifest. Even exact matches confer no current scientific authority. |
 | [`snapshot.py`](snapshot.py) | Dynamic SHA-256 runtime snapshots across all Tier 1 Python kernels. |
 | [`storage.py`](storage.py) | Bounded out-of-core expression storage across H5AD, Zarr v3, Parquet, CSV/TSV, and 10x MTX. |
 
