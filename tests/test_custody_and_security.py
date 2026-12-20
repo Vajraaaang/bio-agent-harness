@@ -7,8 +7,10 @@ import json
 import os
 import sqlite3
 import tempfile
+from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
+from typing import Any, Literal
 
 import pytest
 
@@ -40,11 +42,161 @@ from devharness.custody.trust import (
     TrustedSigner,
     build_approval_payload,
     generate_ed25519_keypair,
+    init_trust_store,
     sign_approval,
     validate_public_point,
     verify_approval,
     verify_dual_approvals,
 )
+from devharness.interfaces.workspace_ops import WorkspaceKernelService
+from devharness.runtime.daemon import DaemonStartupConfig, WorkspaceDaemon
+from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor
+
+
+class _L1Workflow:
+    """Exercise real custody, execution and review with disposable synthetic table rows."""
+
+    def __init__(self, ws: Path) -> None:
+        self.keys: list[tuple[str, TrustedSigner]] = []
+        for role in ("author", "reviewer"):
+            private, public = generate_ed25519_keypair()
+            signer = TrustedSigner(key_id=role, role=role, subject_id=role, public_key_pem=public)
+            self.keys.append((private, signer))
+        self.trusted = {k.key_id: k for _, k in self.keys}
+        init_trust_store(ws, list(self.trusted.values()))
+        self.daemon = WorkspaceDaemon(
+            workspace=ws,
+            mode="mcp_public",
+            startup_config=DaemonStartupConfig(mode="mcp_public", session_secret="x" * 32),
+        )
+        self.ledger = self.daemon.ledger
+        self.service = WorkspaceKernelService(
+            workspace=ws, ledger=self.ledger, dag=self.daemon.dag, outputs_dir=ws / "results"
+        )
+        self.executor = RuntimeExecutor(
+            workspace=ws,
+            ledger=self.ledger,
+            dag=self.daemon.dag,
+            policy=self.daemon.policy,
+            tier1_handlers={"bulk_de": self._synthetic_table},
+        )
+
+    def close(self) -> None:
+        self.daemon.close()
+
+    def _synthetic_table(self) -> dict[str, Any]:
+        tid, _, digest = self.service.save_result_table(
+            "synthetic",
+            [
+                dict(
+                    feature_id="fixture",
+                    status="estimated",
+                    effect=0.0,
+                    se=1.0,
+                    p_value=1.0,
+                    q_value=1.0,
+                )
+            ],
+            session_id="s1",
+        )
+        return dict(
+            table_id=tid,
+            table_sha256=digest,
+            model="gaussian_ols",
+            measurement_class="continuous_normalized",
+            count_1_verified=False,
+        )
+
+    def run(self, aim: str, plan: str) -> str:
+        request = ExecutionRequest(
+            session_id="s1",
+            branch_id="s1:main",
+            plan_id=plan,
+            aim_id=aim,
+            purpose="confirmatory",
+            execution_lane="tier1_curated",
+            kernel_id="bulk_de",
+            operator_acknowledged_l1=True,
+        )
+        frozen = self.executor.freeze_plan(request)
+        assert frozen["calibration_status"] == "operator_acknowledged_L1"
+        with self.ledger.transaction() as conn:
+            revision = int(
+                conn.execute("SELECT revision FROM sessions WHERE session_id='s1'").fetchone()[0]
+            )
+        for index, (private, signer) in enumerate(self.keys):
+            payload = build_approval_payload(
+                plan_id=plan,
+                session_id="s1",
+                plan_sha256=frozen["plan_sha256"],
+                revision=revision,
+                signer=signer,
+            )
+            self.daemon.record_signed_approval(
+                session_id="s1",
+                plan_id=plan,
+                plan_sha256=frozen["plan_sha256"],
+                approval=sign_approval(payload, private),
+                trusted_signers=self.trusted,
+            )
+            if index == 0:
+                with pytest.raises(PermissionError, match="dual verified"):
+                    transition_aim(
+                        self.ledger, session_id="s1", aim_id=aim, target_state="E5", plan_id=plan
+                    )
+        approved = transition_aim(
+            self.ledger, session_id="s1", aim_id=aim, target_state="E5", plan_id=plan
+        )
+        assert approved["claim_tier"] == "L1"
+        result = self.executor.execute_tier1(request)
+        assert result.status == "completed" and result.evidence_tier == "L1"
+        assert result.calibration_status == "operator_acknowledged_L1"
+        return result.run_id
+
+    def seal(self, aim: str, run: str) -> str:
+        review = self.service.run_critic_review(
+            session_id="s1",
+            aim_id=aim,
+            run_id=run,
+            claim_type="differential_expression",
+            requested_tier="L1",
+        )
+        assert review["verdict"] == "PASS" and review["claim_tier"] == "L1"
+        assert not review["holds"] and review["clinical_release_allowed"] is False
+        rid = str(review["review_id"])
+        with pytest.raises(ValueError, match="v2_prospective_authority_retired"):
+            transition_aim(
+                self.ledger,
+                session_id="s1",
+                aim_id=aim,
+                target_state="E6",
+                run_id=run,
+                review_id=rid,
+                requested_tier="L2",
+            )
+        with pytest.raises(ValueError, match="E6 plan does not match completed run"):
+            transition_aim(
+                self.ledger,
+                session_id="s1",
+                aim_id=aim,
+                target_state="E6",
+                plan_id="p_other",
+                run_id=run,
+                review_id=rid,
+                requested_tier="L1",
+            )
+        sealed = transition_aim(
+            self.ledger,
+            session_id="s1",
+            aim_id=aim,
+            target_state="E6",
+            run_id=run,
+            review_id=rid,
+            requested_tier="L1",
+        )
+        assert sealed["claim_tier"] == "L1" and sealed["disposition"] == "sealed"
+        assert self.ledger.verify_chain()[0] and self.daemon.dag.verify_root()[0]
+        return rid
 
 
 def test_canonical_json_rejects_nonfinite_and_duplicate_keys() -> None:
@@ -232,176 +384,7 @@ def test_ledger_immutability_triggers_and_epistemic_invalidation() -> None:
             claim_type="differential_expression",
             definition={},
         )
-        # Insert real DB-backed plan, Ed25519 approval, completed run, and PASS critic review
-        p1_body = {
-            "plan_id": "p1",
-            "session_id": "s1",
-            "aim_id": "aim1",
-            "branch_id": "s1:main",
-            "purpose": "confirmatory",
-            "execution_lane": "tier1_curated",
-            "kernel_id": "bulk_de",
-            "design_regime": "two_arm_independent_counts",
-        }
-        p1_sha = sha256_json(p1_body)
-        r1_receipt = {
-            "schema_version": "devharness.receipt/2",
-            "run_id": "r1",
-            "plan_id": "p1",
-            "session_id": "s1",
-            "aim_id": "aim1",
-            "execution_lane": "tier1_curated",
-            "kernel_id": "bulk_de",
-            "status": "completed",
-            "calibration_status": "calibrated_L2",
-            "evidence_tier": "L2",
-            "clinical_release_allowed": False,
-        }
-        r1_sha = sha256_json(r1_receipt)
-        rev1_report = {
-            "review_id": "rev1",
-            "verdict": "PASS",
-            "claim_tier": "L2",
-            "holds": [],
-            "clinical_release_allowed": False,
-        }
-        rev1_sha = sha256_json(rev1_report)
-        priv_a, pub_a = generate_ed25519_keypair()
-        priv_r, pub_r = generate_ed25519_keypair()
-        signer_a = TrustedSigner(
-            key_id="k1", subject_id="alice", role="author", public_key_pem=pub_a
-        )
-        signer_r = TrustedSigner(
-            key_id="k2", subject_id="bob", role="reviewer", public_key_pem=pub_r
-        )
-        app_receipts = verify_dual_approvals(
-            plan_sha256=p1_sha,
-            plan_id="p1",
-            session_id="s1",
-            approvals=[
-                sign_approval(
-                    build_approval_payload(
-                        plan_sha256=p1_sha,
-                        plan_id="p1",
-                        session_id="s1",
-                        revision=1,
-                        signer=signer_a,
-                    ),
-                    priv_a,
-                ),
-                sign_approval(
-                    build_approval_payload(
-                        plan_sha256=p1_sha,
-                        plan_id="p1",
-                        session_id="s1",
-                        revision=1,
-                        signer=signer_r,
-                    ),
-                    priv_r,
-                ),
-            ],
-            signers=[signer_a, signer_r],
-        )
         with ledger.transaction() as c:
-            c.execute(
-                "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-                "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-                "clinical_release_allowed, created_at) VALUES "
-                "('p1', 's1', 'aim1', 's1:main', 'confirmatory', 'tier1_curated', 'bulk_de', "
-                "'calibrated_L2', ?, ?, 0, 'now')",
-                (canonical_json_str(p1_body), p1_sha),
-            )
-            ledger.append_event(
-                c,
-                session_id="s1",
-                kind="plan_frozen",
-                payload={
-                    "plan_id": "p1",
-                    "plan_sha256": p1_sha,
-                    "kernel_id": "bulk_de",
-                    "aim_id": "aim1",
-                    "purpose": "confirmatory",
-                    "calibration_status": "calibrated_L2",
-                },
-            )
-            for idx, rec in enumerate(app_receipts, start=1):
-                app_id = f"a{idx}"
-                app_seq, _ = ledger.append_event(
-                    c,
-                    session_id="s1",
-                    kind="approval_verified",
-                    payload={
-                        "approval_id": app_id,
-                        "plan_id": "p1",
-                        "plan_sha256": p1_sha,
-                        "role": rec["role"],
-                        "signer_id": rec["signer_id"],
-                        "key_id": rec["key_id"],
-                        "public_key_sha256": rec["public_key_sha256"],
-                        "nonce": rec["nonce"],
-                        "signature": rec["signature"],
-                        "approval_sha256": rec["approval_sha256"],
-                    },
-                )
-                c.execute(
-                    "INSERT INTO approvals (approval_id, plan_id, plan_sha256, role, key_id, "
-                    "signer_id, public_key_sha256, nonce, approval_sha256, signature, "
-                    "payload_json, verified_at, event_seq) "
-                    "VALUES (?, 'p1', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'now', ?)",
-                    (
-                        app_id,
-                        p1_sha,
-                        rec["role"],
-                        rec["key_id"],
-                        rec["signer_id"],
-                        rec["public_key_sha256"],
-                        rec["nonce"],
-                        rec["approval_sha256"],
-                        rec["signature"],
-                        rec["payload_json"],
-                        app_seq,
-                    ),
-                )
-            c.execute(
-                "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
-                "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
-                "clinical_release_allowed, created_at, updated_at) VALUES "
-                "('r1', 's1', 'p1', ?, 'completed', 'tier1_python', '[]', ?, ?, 'L2', "
-                "0, 'now', 'now')",
-                (p1_sha, canonical_json_str(r1_receipt), r1_sha),
-            )
-            ledger.append_event(
-                c,
-                session_id="s1",
-                kind="run_completed",
-                payload={
-                    "run_id": "r1",
-                    "plan_id": "p1",
-                    "plan_sha256": p1_sha,
-                    "receipt_sha256": r1_sha,
-                    "status": "completed",
-                    "evidence_tier": "L2",
-                },
-            )
-            c.execute(
-                "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
-                "claim_tier, stale, report_json, report_sha256, created_at) VALUES "
-                "('rev1', 's1', 'aim1', 'r1', 'PASS', 'L2', 0, ?, ?, 'now')",
-                (canonical_json_str(rev1_report), rev1_sha),
-            )
-            ledger.append_event(
-                c,
-                session_id="s1",
-                kind="critic_reviewed",
-                payload={
-                    "review_id": "rev1",
-                    "aim_id": "aim1",
-                    "run_id": "r1",
-                    "verdict": "PASS",
-                    "claim_tier": "L2",
-                    "report_sha256": rev1_sha,
-                },
-            )
             add_dependency_edge(
                 c,
                 session_id="s1",
@@ -414,16 +397,9 @@ def test_ledger_immutability_triggers_and_epistemic_invalidation() -> None:
         assert ledger.verify_chain()[0] is True
         transition_aim(ledger, session_id="s1", aim_id="aim1", target_state="E1")
         transition_aim(ledger, session_id="s1", aim_id="aim1", target_state="E2")
-        transition_aim(ledger, session_id="s1", aim_id="aim1", target_state="E5", plan_id="p1")
-        transition_aim(
-            ledger,
-            session_id="s1",
-            aim_id="aim1",
-            target_state="E6",
-            run_id="r1",
-            review_id="rev1",
-            requested_tier="L2",
-        )
+        with closing(_L1Workflow(ws)) as flow:
+            run = flow.run("aim1", "p1")
+            flow.seal("aim1", run)
         report = propagate_invalidation(
             ledger,
             session_id="s1",
@@ -630,251 +606,62 @@ def test_epistemic_skip_and_l2_l3_gate_rejections() -> None:
             )
         transition_aim(ledger, session_id="s1", aim_id="aim1", target_state="E1")
 
-        # Single approval alone cannot enter E5
-        p_sha = sha256_json({})
-        with ledger.transaction() as c:
-            c.execute(
-                "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-                "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-                "clinical_release_allowed, created_at) VALUES "
-                "('p_single', 's1', 'aim1', 's1:main', 'confirmatory', 'tier1_curated', "
-                "'bulk_de', 'calibrated_L2', '{}', ?, 0, 'now')",
-                (p_sha,),
-            )
-            c.execute(
-                "INSERT INTO approvals (approval_id, plan_id, plan_sha256, role, key_id, "
-                "signer_id, public_key_sha256, nonce, approval_sha256, signature, payload_json, "
-                "verified_at, event_seq) VALUES ('a1', 'p_single', ?, 'author', 'k1', 'alice', "
-                "?, 'n1', ?, 'sig', '{}', 'now', 1)",
-                (p_sha, "a" * 64, "b" * 64),
-            )
-        with pytest.raises(ValueError, match="dual"):
-            transition_aim(
-                ledger, session_id="s1", aim_id="aim1", target_state="E5", plan_id="p_single"
-            )
+        with closing(_L1Workflow(ws)) as flow:
+            run = flow.run("aim1", "p_single")
+            tiers: tuple[Literal["L2", "L3"], ...] = ("L2", "L3")
+            for tier in tiers:
+                veto = flow.service.run_critic_review(
+                    session_id="s1",
+                    aim_id="aim1",
+                    run_id=run,
+                    claim_type="differential_expression",
+                    requested_tier=tier,
+                )
+                assert veto["verdict"] == "VETO" and veto["claim_tier"] == "none"
+                assert "v2_prospective_authority_retired" in veto["holds"]
+                with pytest.raises(ValueError, match="v2_prospective_authority_retired"):
+                    transition_aim(
+                        ledger,
+                        session_id="s1",
+                        aim_id="aim1",
+                        target_state="E6",
+                        run_id=run,
+                        review_id=veto["review_id"],
+                        requested_tier=tier,
+                    )
+            flow.seal("aim1", run)
 
-        # Uncalibrated plan run cannot seal L2 at E6
-        p_l1_sha = sha256_json({"l": 1})
-        with ledger.transaction() as c:
-            c.execute(
-                "INSERT INTO approvals (approval_id, plan_id, plan_sha256, role, key_id, "
-                "signer_id, public_key_sha256, nonce, approval_sha256, signature, payload_json, "
-                "verified_at, event_seq) VALUES ('a2', 'p_single', ?, 'reviewer', 'k2', 'bob', "
-                "?, 'n2', ?, 'sig', '{}', 'now', 1)",
-                (p_sha, "c" * 64, "d" * 64),
-            )
-            c.execute(
-                "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-                "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-                "clinical_release_allowed, created_at) VALUES "
-                "('p_l1', 's1', 'aim1', 's1:main', 'confirmatory', 'tier1_curated', "
-                "'bulk_de', 'operator_acknowledged_L1', '{\"l\":1}', ?, 0, 'now')",
-                (p_l1_sha,),
-            )
-            c.execute(
-                "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
-                "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
-                "clinical_release_allowed, created_at, updated_at) VALUES "
-                "('r_l1', 's1', 'p_l1', ?, 'completed', 'tier1_python', '[]', '{}', ?, 'L1', "
-                "0, 'now', 'now')",
-                (p_l1_sha, "e" * 64),
-            )
-            c.execute(
-                "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
-                "claim_tier, stale, report_json, report_sha256, created_at) VALUES "
-                "('rev_l1', 's1', 'aim1', 'r_l1', 'PASS', 'L2', 0, '{}', ?, 'now')",
-                ("f" * 64,),
-            )
-        transition_aim(
-            ledger, session_id="s1", aim_id="aim1", target_state="E5", plan_id="p_single"
-        )
-        with pytest.raises(ValueError, match="calibrated_L2"):
-            transition_aim(
-                ledger,
-                session_id="s1",
-                aim_id="aim1",
-                target_state="E6",
-                run_id="r_l1",
-                review_id="rev_l1",
-                requested_tier="L2",
-            )
+
+def _restore_ledger(db_path: Path, name: str, digest: str) -> CustodyLedger:
+    """Restore a disposable copy of an original synthetic tamper control.
+
+    Captured at 25811ee3e43d78551d3f6c6d7d448edf0a142c01, tests/test_custody_and_security.py
+    SHA-256 f257dbff09391e904328266cb2007165c6f87dd83a5e806fc6dd0b5727953f50.
+    Preserve the L2 and VETO rows without issuing any new calibrated records.
+    """
+    import gzip
+    from hashlib import sha256
+
+    archive = Path(__file__).parent / "v3/t04" / name
+    data = gzip.decompress(archive.read_bytes())
+    assert sha256(data).hexdigest() == digest
+    with db_path.open("xb") as handle:
+        handle.write(data)
+    db_path.chmod(0o600)
+    return CustodyLedger(db_path, workspace_mode="public_only")
 
 
 def _seed_chained_custody_db(db_path: Path) -> CustodyLedger:
-    """Create a valid, chained ledger containing confirmatory/exploratory plans, runs, reviews."""
-    ledger = CustodyLedger(db_path, workspace_mode="public_only")
-    ledger.create_session(session_id="s1", title="Audit", workspace_mode="public_only")
-    propose_aim(
-        ledger,
-        session_id="s1",
-        branch_id="s1:main",
-        aim_id="a1",
-        kind="bulk_de",
-        question="Primary aim",
-        estimand="log2FC",
-        claim_type="differential_expression",
-        definition={},
+    ledger = _restore_ledger(
+        db_path,
+        "legacy-ledger.sqlite3.gz",
+        "9929a214e25c5c7a0b4bec9ef79f5124ff998f46e7162e9aa5fef0d871659442",
     )
-    p_conf = {
-        "plan_id": "p_conf",
-        "session_id": "s1",
-        "aim_id": "a1",
-        "branch_id": "s1:main",
-        "purpose": "confirmatory",
-        "execution_lane": "tier1_curated",
-        "kernel_id": "bulk_de",
-        "design_regime": "two_arm_independent_counts",
-    }
-    p_conf_sha = sha256_json(p_conf)
-    p_exp = {
-        "plan_id": "p_exp",
-        "session_id": "s1",
-        "aim_id": None,
-        "branch_id": "s1:main",
-        "purpose": "exploratory",
-        "execution_lane": "tier1_curated",
-        "kernel_id": "bulk_de",
-        "design_regime": "uncalibrated_exploratory",
-    }
-    p_exp_sha = sha256_json(p_exp)
-    r_conf_rec = {
-        "schema_version": "devharness.receipt/2",
-        "run_id": "r_conf",
-        "plan_id": "p_conf",
-        "session_id": "s1",
-        "aim_id": "a1",
-        "status": "completed",
-        "calibration_status": "calibrated_L2",
-        "evidence_tier": "L2",
-        "clinical_release_allowed": False,
-    }
-    r_conf_sha = sha256_json(r_conf_rec)
-    r_abst_rec = {
-        "schema_version": "devharness.receipt/2",
-        "run_id": "r_abst",
-        "plan_id": "p_exp",
-        "session_id": "s1",
-        "aim_id": None,
-        "status": "abstained",
-        "calibration_status": "uncalibrated_L1",
-        "evidence_tier": "none",
-        "clinical_release_allowed": False,
-    }
-    r_abst_sha = sha256_json(r_abst_rec)
-    rev_veto = {
-        "review_id": "rev_veto",
-        "verdict": "VETO",
-        "claim_tier": "none",
-        "holds": ["L3_external_cohort_must_use_independent_expression_input"],
-        "clinical_release_allowed": False,
-    }
-    rev_veto_sha = sha256_json(rev_veto)
-
-    with ledger.transaction() as c:
-        c.execute(
-            "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-            "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-            "clinical_release_allowed, created_at) VALUES "
-            "('p_conf', 's1', 'a1', 's1:main', 'confirmatory', 'tier1_curated', 'bulk_de', "
-            "'calibrated_L2', ?, ?, 0, 'now')",
-            (canonical_json_str(p_conf), p_conf_sha),
-        )
-        ledger.append_event(
-            c,
-            session_id="s1",
-            kind="plan_frozen",
-            payload={
-                "plan_id": "p_conf",
-                "plan_sha256": p_conf_sha,
-                "kernel_id": "bulk_de",
-                "aim_id": "a1",
-                "purpose": "confirmatory",
-                "calibration_status": "calibrated_L2",
-            },
-        )
-        c.execute(
-            "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-            "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-            "clinical_release_allowed, created_at) VALUES "
-            "('p_exp', 's1', NULL, 's1:main', 'exploratory', 'tier1_curated', 'bulk_de', "
-            "'uncalibrated_L1', ?, ?, 0, 'now')",
-            (canonical_json_str(p_exp), p_exp_sha),
-        )
-        ledger.append_event(
-            c,
-            session_id="s1",
-            kind="plan_auto_recorded",
-            payload={
-                "plan_id": "p_exp",
-                "plan_sha256": p_exp_sha,
-                "aim_id": None,
-                "purpose": "exploratory",
-                "calibration_status": "uncalibrated_L1",
-            },
-        )
-        c.execute(
-            "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
-            "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
-            "clinical_release_allowed, created_at, updated_at) VALUES "
-            "('r_conf', 's1', 'p_conf', ?, 'completed', 'tier1_python', '[]', ?, ?, 'L2', "
-            "0, 'now', 'now')",
-            (p_conf_sha, canonical_json_str(r_conf_rec), r_conf_sha),
-        )
-        ledger.append_event(
-            c,
-            session_id="s1",
-            kind="run_completed",
-            payload={
-                "run_id": "r_conf",
-                "plan_id": "p_conf",
-                "plan_sha256": p_conf_sha,
-                "receipt_sha256": r_conf_sha,
-                "status": "completed",
-                "evidence_tier": "L2",
-            },
-        )
-        c.execute(
-            "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
-            "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
-            "clinical_release_allowed, created_at, updated_at) VALUES "
-            "('r_abst', 's1', 'p_exp', ?, 'failed', 'tier1_python', '[]', ?, ?, 'none', "
-            "0, 'now', 'now')",
-            (p_exp_sha, canonical_json_str(r_abst_rec), r_abst_sha),
-        )
-        ledger.append_event(
-            c,
-            session_id="s1",
-            kind="run_abstained",
-            payload={
-                "run_id": "r_abst",
-                "plan_id": "p_exp",
-                "plan_sha256": p_exp_sha,
-                "receipt_sha256": r_abst_sha,
-                "status": "abstained",
-                "evidence_tier": "none",
-            },
-        )
-        c.execute(
-            "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
-            "claim_tier, stale, report_json, report_sha256, created_at) VALUES "
-            "('rev_veto', 's1', 'a1', 'r_conf', 'VETO', 'none', 0, ?, ?, 'now')",
-            (canonical_json_str(rev_veto), rev_veto_sha),
-        )
-        ledger.append_event(
-            c,
-            session_id="s1",
-            kind="critic_reviewed",
-            payload={
-                "review_id": "rev_veto",
-                "aim_id": "a1",
-                "run_id": "r_conf",
-                "verdict": "VETO",
-                "claim_tier": "none",
-                "report_sha256": rev_veto_sha,
-            },
-        )
-    ok, _cnt, _head = ledger.verify_chain()
-    assert ok is True
+    assert ledger.verify_chain() == (
+        True,
+        7,
+        "e43375c5a44c08af852039c020b13325d9135c92c5194a3a48f7a7d72f9602b4",
+    )
     return ledger
 
 
@@ -1909,8 +1696,95 @@ def test_p1_5_approvals_cryptographic_binding_tamper_detection() -> None:
 
 def test_e_abstain_and_aim_invalidation_stale_critic_reviews_and_runtime_downgrade() -> None:
     with tempfile.TemporaryDirectory(prefix="dh_stale_rev_") as tmpdir:
+        # Original control captured immediately before its offline stale-flag mutation.
         db = Path(tmpdir).resolve() / "stale.sqlite3"
-        ledger = CustodyLedger(db, workspace_mode="public_only")
+        original = _restore_ledger(
+            db,
+            "legacy-stale.sqlite3.gz",
+            "3b1d27f10eca109038b5be82847fb969299dcd6e337c8b21a621977950a5f91a",
+        )
+        assert original.verify_chain() == (
+            True,
+            35,
+            "3b200f692b361884aef5d381a77374f8faf49ecc9dcb2f4a32099cd330d2aa17",
+        )
+        with original.transaction() as c:
+            assert dict(c.execute("SELECT review_id, stale FROM critic_reviews")) == {
+                "rev_ab": 1,
+                "rev_ab_new": 0,
+                "rev_inv": 1,
+                "rev_dg": 0,
+            }
+            assert not c.execute(
+                "SELECT 1 FROM dependency_edges WHERE target_id='rev_inv'"
+            ).fetchall()
+            row = c.execute(
+                "SELECT p.calibration_status, r.receipt_json FROM runs r "
+                "JOIN plans p ON r.plan_id=p.plan_id WHERE r.run_id='r_dg'"
+            ).fetchone()
+            assert row[0] == "calibrated_L2"
+            receipt = json.loads(row[1])
+            assert (
+                receipt["calibration_status"] == "uncalibrated_L1"
+                and receipt["evidence_tier"] == "L1"
+            )
+        with pytest.raises(ValueError, match="v2_prospective_authority_retired"):
+            transition_aim(
+                original,
+                session_id="s1",
+                aim_id="aim_downgrade",
+                target_state="E6",
+                run_id="r_dg",
+                review_id="rev_dg",
+                requested_tier="L2",
+            )
+        assert original.verify_chain()[1] == 35
+        # The live ceiling must not mask the distinct historical replay defect.
+        replay = _restore_ledger(
+            db.with_name("downgraded.sqlite3"),
+            "legacy-stale.sqlite3.gz",
+            "3b1d27f10eca109038b5be82847fb969299dcd6e337c8b21a621977950a5f91a",
+        )
+        _forge_transition(
+            replay, "E5", "E6", "L2", "sealed", aim="aim_downgrade", run="r_dg", review="rev_dg"
+        )
+        with pytest.raises(ValueError, match="E6 L2/L3 epistemic_transition lacks calibrated run"):
+            replay.verify_chain()
+        # The original recovery review has no explicit aim -> review edge.
+        # Exercise invalidation on this copy in addition to inspecting the old flags.
+        with original.transaction() as c:
+            assert not c.execute(
+                "SELECT 1 FROM dependency_edges WHERE target_id='rev_ab_new'"
+            ).fetchall()
+            add_dependency_edge(
+                c,
+                session_id="s1",
+                source_kind="artifact",
+                source_id="art_in",
+                target_kind="aim",
+                target_id="aim_abstain",
+                edge_use="compute",
+            )
+        propagate_invalidation(
+            original,
+            session_id="s1",
+            seeds=[("artifact", "art_in", "compute")],
+            reason="upstream counts invalidated",
+        )
+        with original.transaction() as c:
+            assert (
+                c.execute(
+                    "SELECT stale FROM critic_reviews WHERE review_id='rev_ab_new'"
+                ).fetchone()[0]
+                == 1
+            )
+        assert original.verify_chain()[0]
+
+        ws = Path(tmpdir).resolve() / "live"
+        init_workspace_policy(ws, "public_only")
+        ledger = CustodyLedger(
+            ws / ".devharness-daemon/devharness.sqlite3", workspace_mode="public_only"
+        )
         ledger.create_session(session_id="s1", title="StaleReviews", workspace_mode="public_only")
         ledger.register_artifact(
             artifact_id="art_in",
@@ -1925,7 +1799,7 @@ def test_e_abstain_and_aim_invalidation_stale_critic_reviews_and_runtime_downgra
             source_lane="intake",
             metadata={},
         )
-        for aid in ("aim_abstain", "aim_inv", "aim_downgrade"):
+        for aid in ("aim_abstain", "aim_inv"):
             propose_aim(
                 ledger,
                 session_id="s1",
@@ -1938,248 +1812,57 @@ def test_e_abstain_and_aim_invalidation_stale_critic_reviews_and_runtime_downgra
                 definition={},
             )
 
-        def _seed_plan_run_review(
-            aim_id: str,
-            plan_id: str,
-            run_id: str,
-            review_id: str,
-            *,
-            rec_cal: str = "calibrated_L2",
-            ev_tier: str = "L2",
-        ) -> None:
-            p_body = {
-                "plan_id": plan_id,
-                "session_id": "s1",
-                "aim_id": aim_id,
-                "branch_id": "s1:main",
-                "purpose": "confirmatory",
-                "execution_lane": "tier1_curated",
-                "kernel_id": "bulk_de",
-                "design_regime": "two_arm_independent_counts",
-            }
-            p_sha = sha256_json(p_body)
-            r_rec = {
-                "schema_version": "devharness.receipt/2",
-                "run_id": run_id,
-                "plan_id": plan_id,
-                "session_id": "s1",
-                "aim_id": aim_id,
-                "status": "completed",
-                "calibration_status": rec_cal,
-                "evidence_tier": ev_tier,
-                "clinical_release_allowed": False,
-            }
-            r_sha = sha256_json(r_rec)
-            rev_rep = {
-                "review_id": review_id,
-                "verdict": "PASS",
-                "claim_tier": "L2",
-                "holds": [],
-                "clinical_release_allowed": False,
-            }
-            rev_sha = sha256_json(rev_rep)
-            with ledger.transaction() as c:
-                c.execute(
-                    "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-                    "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-                    "clinical_release_allowed, created_at) VALUES "
-                    "(?, 's1', ?, 's1:main', 'confirmatory', 'tier1_curated', 'bulk_de', "
-                    "'calibrated_L2', ?, ?, 0, 'now')",
-                    (plan_id, aim_id, canonical_json_str(p_body), p_sha),
-                )
-                ledger.append_event(
-                    c,
-                    session_id="s1",
-                    kind="plan_frozen",
-                    payload={
-                        "plan_id": plan_id,
-                        "plan_sha256": p_sha,
-                        "kernel_id": "bulk_de",
-                        "aim_id": aim_id,
-                        "purpose": "confirmatory",
-                        "calibration_status": "calibrated_L2",
-                    },
-                )
-            _seed_signed_dual_approvals(
-                ledger,
-                session_id="s1",
-                plan_id=plan_id,
-                plan_sha256=p_sha,
-                id_prefix=plan_id,
-            )
-            with ledger.transaction() as c:
-                c.execute(
-                    "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
-                    "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
-                    "clinical_release_allowed, created_at, updated_at) VALUES "
-                    "(?, 's1', ?, ?, 'completed', 'tier1_python', '[]', ?, ?, ?, 0, 'now', 'now')",
-                    (run_id, plan_id, p_sha, canonical_json_str(r_rec), r_sha, ev_tier),
-                )
-                ledger.append_event(
-                    c,
-                    session_id="s1",
-                    kind="run_completed",
-                    payload={
-                        "run_id": run_id,
-                        "plan_id": plan_id,
-                        "plan_sha256": p_sha,
-                        "receipt_sha256": r_sha,
-                        "status": "completed",
-                        "evidence_tier": ev_tier,
-                        "calibration_status": rec_cal,
-                    },
-                )
-                c.execute(
-                    "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
-                    "claim_tier, stale, report_json, report_sha256, created_at) VALUES "
-                    "(?, 's1', ?, ?, 'PASS', 'L2', 0, ?, ?, 'now')",
-                    (review_id, aim_id, run_id, canonical_json_str(rev_rep), rev_sha),
-                )
-                ledger.append_event(
-                    c,
-                    session_id="s1",
-                    kind="critic_reviewed",
-                    payload={
-                        "review_id": review_id,
-                        "aim_id": aim_id,
-                        "run_id": run_id,
-                        "verdict": "PASS",
-                        "claim_tier": "L2",
-                        "report_sha256": rev_sha,
-                    },
-                )
-
-        _seed_plan_run_review("aim_abstain", "p_ab", "r_ab", "rev_ab")
-        _seed_plan_run_review("aim_inv", "p_inv", "r_inv", "rev_inv")
-        _seed_plan_run_review(
-            "aim_downgrade",
-            "p_dg",
-            "r_dg",
-            "rev_dg",
-            rec_cal="uncalibrated_L1",
-            ev_tier="L1",
-        )
-        assert ledger.verify_chain()[0] is True
-
-        # Runtime-downgraded run (plan calibrated_L2 -> receipt uncalibrated_L1 / L1) cannot seal L2
-        transition_aim(ledger, session_id="s1", aim_id="aim_downgrade", target_state="E1")
-        transition_aim(
-            ledger, session_id="s1", aim_id="aim_downgrade", target_state="E5", plan_id="p_dg"
-        )
-        with pytest.raises(ValueError, match="completed L2 calibrated run"):
+        with closing(_L1Workflow(ws)) as flow:
+            transition_aim(ledger, session_id="s1", aim_id="aim_abstain", target_state="E1")
+            run = flow.run("aim_abstain", "p_ab")
+            prior = flow.seal("aim_abstain", run)
             transition_aim(
                 ledger,
                 session_id="s1",
-                aim_id="aim_downgrade",
-                target_state="E6",
-                run_id="r_dg",
-                review_id="rev_dg",
-                requested_tier="L2",
+                aim_id="aim_abstain",
+                target_state="E_ABSTAIN",
+                outcome=calibrated_abstention(
+                    reason_code="WITHDRAWN",
+                    explanation="withdrawn claim",
+                    blocking_gates=["design"],
+                ),
+                reason="withdrawn",
             )
+            with ledger.transaction() as c:
+                assert (
+                    c.execute(
+                        "SELECT stale FROM critic_reviews WHERE review_id=?", (prior,)
+                    ).fetchone()[0]
+                    == 1
+                )
+            assert ledger.verify_chain()[0]
+            transition_aim(ledger, session_id="s1", aim_id="aim_abstain", target_state="E1")
+            fresh = flow.run("aim_abstain", "p_ab_new")
+            with pytest.raises(ValueError, match="stale"):
+                transition_aim(
+                    ledger,
+                    session_id="s1",
+                    aim_id="aim_abstain",
+                    target_state="E6",
+                    run_id=run,
+                    review_id=prior,
+                    requested_tier="L1",
+                )
+            current = flow.seal("aim_abstain", fresh)
+            assert fresh != run and current != prior
 
-        # 1. Seal aim_abstain at E6/L2, then transition to E_ABSTAIN -> rev_ab MUST become stale=1
-        transition_aim(ledger, session_id="s1", aim_id="aim_abstain", target_state="E1")
-        transition_aim(
-            ledger, session_id="s1", aim_id="aim_abstain", target_state="E5", plan_id="p_ab"
-        )
-        transition_aim(
-            ledger,
-            session_id="s1",
-            aim_id="aim_abstain",
-            target_state="E6",
-            run_id="r_ab",
-            review_id="rev_ab",
-            requested_tier="L2",
-        )
-        transition_aim(
-            ledger,
-            session_id="s1",
-            aim_id="aim_abstain",
-            target_state="E_ABSTAIN",
-            outcome=calibrated_abstention(
-                reason_code="WITHDRAWN",
-                explanation="withdrawn claim",
-                blocking_gates=["design"],
-            ),
-            reason="withdrawn",
-        )
-        with ledger.transaction() as c:
-            stale_ab = int(
-                c.execute("SELECT stale FROM critic_reviews WHERE review_id = 'rev_ab'").fetchone()[
-                    "stale"
-                ]
-            )
-        assert stale_ab == 1
-        assert ledger.verify_chain()[0] is True
-
-        # Recovery after E_ABSTAIN: a NEW review created post-abstention stays stale=0 & verifies
-        transition_aim(ledger, session_id="s1", aim_id="aim_abstain", target_state="E1")
-        transition_aim(
-            ledger, session_id="s1", aim_id="aim_abstain", target_state="E5", plan_id="p_ab"
-        )
-        rev_new = {
-            "review_id": "rev_ab_new",
-            "verdict": "PASS",
-            "claim_tier": "L2",
-            "holds": [],
-            "clinical_release_allowed": False,
-        }
-        rev_new_sha = sha256_json(rev_new)
-        with ledger.transaction() as c:
-            c.execute(
-                "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
-                "claim_tier, stale, report_json, report_sha256, created_at) VALUES "
-                "('rev_ab_new', 's1', 'aim_abstain', 'r_ab', 'PASS', 'L2', 0, ?, ?, 'now')",
-                (canonical_json_str(rev_new), rev_new_sha),
-            )
-            ledger.append_event(
-                c,
-                session_id="s1",
-                kind="critic_reviewed",
-                payload={
-                    "review_id": "rev_ab_new",
-                    "aim_id": "aim_abstain",
-                    "run_id": "r_ab",
-                    "verdict": "PASS",
-                    "claim_tier": "L2",
-                    "report_sha256": rev_new_sha,
-                },
-            )
-        transition_aim(
-            ledger,
-            session_id="s1",
-            aim_id="aim_abstain",
-            target_state="E6",
-            run_id="r_ab",
-            review_id="rev_ab_new",
-            requested_tier="L2",
-        )
-        assert ledger.verify_chain()[0] is True
-
-        # 2. Seal aim_inv at E6/L2 with ONLY artifact -> aim edge (NO aim -> critic_review edge)
-        with ledger.transaction() as c:
-            add_dependency_edge(
-                c,
-                session_id="s1",
-                source_kind="artifact",
-                source_id="art_in",
-                target_kind="aim",
-                target_id="aim_inv",
-                edge_use="compute",
-            )
-        transition_aim(ledger, session_id="s1", aim_id="aim_inv", target_state="E1")
-        transition_aim(
-            ledger, session_id="s1", aim_id="aim_inv", target_state="E5", plan_id="p_inv"
-        )
-        transition_aim(
-            ledger,
-            session_id="s1",
-            aim_id="aim_inv",
-            target_state="E6",
-            run_id="r_inv",
-            review_id="rev_inv",
-            requested_tier="L2",
-        )
+            with ledger.transaction() as c:
+                add_dependency_edge(
+                    c,
+                    session_id="s1",
+                    source_kind="artifact",
+                    source_id="art_in",
+                    target_kind="aim",
+                    target_id="aim_inv",
+                    edge_use="compute",
+                )
+            transition_aim(ledger, session_id="s1", aim_id="aim_inv", target_state="E1")
+            inv = flow.seal("aim_inv", flow.run("aim_inv", "p_inv"))
         propagate_invalidation(
             ledger,
             session_id="s1",
@@ -2187,31 +1870,35 @@ def test_e_abstain_and_aim_invalidation_stale_critic_reviews_and_runtime_downgra
             reason="upstream counts invalidated",
         )
         with ledger.transaction() as c:
-            stale_inv = int(
-                c.execute(
-                    "SELECT stale FROM critic_reviews WHERE review_id = 'rev_inv'"
-                ).fetchone()["stale"]
-            )
-        assert stale_inv == 1
-        assert ledger.verify_chain()[0] is True
+            assert dict(c.execute("SELECT review_id, stale FROM critic_reviews")) == {
+                prior: 1,
+                current: 0,
+                inv: 1,
+            }
+        assert ledger.verify_chain()[0]
 
-        # Offline flip of rev_ab.stale back to 0 must fail verify_chain()
-        conn = sqlite3.connect(db)
-        try:
-            trig_sql = str(
-                conn.execute(
-                    "SELECT sql FROM sqlite_master WHERE type='trigger' "
-                    "AND name='critic_reviews_monotonic_stale'"
-                ).fetchone()[0]
-            )
-            with conn:
-                conn.execute("DROP TRIGGER critic_reviews_monotonic_stale")
-                conn.execute("UPDATE critic_reviews SET stale = 0 WHERE review_id = 'rev_ab'")
-                conn.execute(trig_sql)
-        finally:
-            conn.close()
-        with pytest.raises(ValueError, match="stale flag tampered"):
-            ledger.verify_chain()
+        _assert_stale_tamper_detected(original, "rev_ab")
+        _assert_stale_tamper_detected(ledger, prior)
+
+
+def _assert_stale_tamper_detected(ledger: CustodyLedger, prior: str) -> None:
+    db = ledger.db_path
+    conn = sqlite3.connect(db)
+    try:
+        trig_sql = str(
+            conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                "AND name='critic_reviews_monotonic_stale'"
+            ).fetchone()[0]
+        )
+        with conn:
+            conn.execute("DROP TRIGGER critic_reviews_monotonic_stale")
+            conn.execute("UPDATE critic_reviews SET stale = 0 WHERE review_id = ?", (prior,))
+            conn.execute(trig_sql)
+    finally:
+        conn.close()
+    with pytest.raises(ValueError, match="stale flag tampered"):
+        ledger.verify_chain()
 
 
 def test_p2_policy_sidecars_hardlinks_preplanted_and_symlink_eloop() -> None:
@@ -2611,6 +2298,61 @@ def test_stage2_p2_2_daemon_dir_perms_and_trust_store_symlinks() -> None:
             load_trust_store(ws_sym_dir, required=False)
 
 
+def _forge_transition(
+    ledger: CustodyLedger,
+    source: str,
+    target: str,
+    tier: str,
+    disposition: str,
+    *,
+    aim: str = "a1",
+    run: str | None = None,
+    review: str | None = None,
+) -> None:
+    """Exercise the write guard first, then independently corrupt the disposable file."""
+    update = (
+        "UPDATE aims SET epistemic_state=?,claim_tier=?,disposition=?,updated_revision=? "
+        "WHERE session_id='s1' AND aim_id=?"
+    )
+    with (
+        pytest.raises(sqlite3.IntegrityError, match="v2_prospective_authority_retired"),
+        ledger.transaction() as c,
+    ):
+        c.execute(update, (target, tier, disposition, ledger.bump_revision(c, "s1"), aim))
+    assert ledger.verify_chain()[0]
+    payload = dict(
+        aim_id=aim,
+        from_state=source,
+        to_state=target,
+        claim_tier=tier,
+        disposition=disposition,
+        plan_id=None,
+        run_id=run,
+        review_id=review,
+    )
+    with closing(sqlite3.connect(ledger.db_path)) as c, c:
+        c.row_factory = sqlite3.Row
+        c.execute("BEGIN IMMEDIATE")
+        c.execute(update, (target, tier, disposition, ledger.bump_revision(c, "s1"), aim))
+        previous = c.execute(
+            "SELECT event_sha256 FROM events ORDER BY seq DESC LIMIT 1"
+        ).fetchone()[0]
+        event = dict(
+            event_id="evt-forged",
+            session_id="s1",
+            kind="epistemic_transition",
+            payload_sha256=sha256_json(payload),
+            prev_sha256=previous,
+            created_at="now",
+        )
+        c.execute(
+            "INSERT INTO events(event_id,session_id,kind,payload_json,payload_sha256,prev_sha256,"
+            "event_sha256,created_at) VALUES (:event_id,:session_id,:kind,:body,:payload_sha256,"
+            ":prev_sha256,:digest,:created_at)",
+            dict(event, body=canonical_json_str(payload), digest=sha256_json(event)),
+        )
+
+
 def test_stage2_p2_3_verify_chain_rejects_illegal_epistemic_transition_replay() -> None:
     """Close #148 P2 #3: standalone verify_chain() enforces transition legality & evidence."""
     # 1. Re-chained forged E0 -> E6 (L3) jump with plan_id=run_id=review_id=None fails
@@ -2629,28 +2371,7 @@ def test_stage2_p2_3_verify_chain_rejects_illegal_epistemic_transition_replay() 
             claim_type="differential_expression",
             definition={},
         )
-        with ledger.transaction() as c:
-            rev = ledger.bump_revision(c, "s1")
-            c.execute(
-                "UPDATE aims SET epistemic_state='E6', claim_tier='L3', disposition='sealed', "
-                "updated_revision=? WHERE session_id='s1' AND aim_id='a1'",
-                (rev,),
-            )
-            ledger.append_event(
-                c,
-                session_id="s1",
-                kind="epistemic_transition",
-                payload={
-                    "aim_id": "a1",
-                    "from_state": "E0",
-                    "to_state": "E6",
-                    "claim_tier": "L3",
-                    "disposition": "sealed",
-                    "plan_id": None,
-                    "run_id": None,
-                    "review_id": None,
-                },
-            )
+        _forge_transition(ledger, "E0", "E6", "L3", "sealed")
         with pytest.raises(ValueError, match="Illegal epistemic_transition E0 -> E6"):
             ledger.verify_chain()
 
@@ -2671,30 +2392,24 @@ def test_stage2_p2_3_verify_chain_rejects_illegal_epistemic_transition_replay() 
             definition={},
         )
         transition_aim(ledger, session_id="s1", aim_id="a1", target_state="E1")
-        with ledger.transaction() as c:
-            rev = ledger.bump_revision(c, "s1")
-            c.execute(
-                "UPDATE aims SET epistemic_state='E5', claim_tier='L2', disposition='active', "
-                "updated_revision=? WHERE session_id='s1' AND aim_id='a1'",
-                (rev,),
-            )
-            ledger.append_event(
-                c,
-                session_id="s1",
-                kind="epistemic_transition",
-                payload={
-                    "aim_id": "a1",
-                    "from_state": "E1",
-                    "to_state": "E5",
-                    "claim_tier": "L2",
-                    "disposition": "active",
-                    "plan_id": None,
-                    "run_id": None,
-                    "review_id": None,
-                },
-            )
-        with pytest.raises(ValueError, match="E5 epistemic_transition lacks frozen plan_id"):
+        _forge_transition(ledger, "E1", "E5", "L2", "active")
+        with pytest.raises(ValueError, match="v2_prospective_authority_retired"):
             ledger.verify_chain()
+        # The same mutation of the original pre-cutover E1 prefix must still
+        # exercise plan validation, independently of the current ceiling.
+        historical = _restore_ledger(
+            db.with_name("e1.sqlite3"),
+            "legacy-e1.sqlite3.gz",
+            "6c260a3b522ff34e4bedb3fb20b03aa52a22c5f6408110bb2fc07659a99e3de5",
+        )
+        assert historical.verify_chain() == (
+            True,
+            3,
+            "479d1b3e2d80e8de6db61a249a41d7806caa7ae1ea9926b688a7df034d44c5ee",
+        )
+        _forge_transition(historical, "E1", "E5", "L2", "active")
+        with pytest.raises(ValueError, match="E5 epistemic_transition lacks frozen plan_id"):
+            historical.verify_chain()
 
 
 def _seed_completed_run(
@@ -2706,133 +2421,48 @@ def _seed_completed_run(
     plan_id: str,
     run_id: str,
     aim_id: str | None = None,
-    purpose: str = "exploratory",
-    calibration_status: str = "uncalibrated_L1",
-    evidence_tier: str = "L1",
     output_artifact_ids: tuple[str, ...] = (),
     input_artifact_ids: tuple[str, ...] = (),
 ) -> str:
-    """Seed a chained plan + completed run + DAG node + dependency edges for custody tests."""
-    p_body = {
-        "plan_id": plan_id,
-        "session_id": session_id,
-        "aim_id": aim_id,
-        "branch_id": branch_id,
-        "purpose": purpose,
-        "execution_lane": "tier1_curated",
-        "kernel_id": "bulk_de",
-    }
-    p_sha = sha256_json(p_body)
-    r_rec = {
-        "schema_version": "devharness.receipt/2",
-        "run_id": run_id,
-        "plan_id": plan_id,
-        "session_id": session_id,
-        "aim_id": aim_id,
-        "branch_id": branch_id,
-        "status": "completed",
-        "calibration_status": calibration_status,
-        "evidence_tier": evidence_tier,
-        "clinical_release_allowed": False,
-    }
-    r_sha = sha256_json(r_rec)
-    dag_node = dag.record(kind="run_completed", payload=r_rec)
-    with ledger.transaction() as c:
-        c.execute(
-            "INSERT INTO plans (plan_id, session_id, aim_id, branch_id, purpose, "
-            "execution_lane, kernel_id, calibration_status, plan_json, plan_sha256, "
-            "clinical_release_allowed, created_at) VALUES "
-            "(?, ?, ?, ?, ?, 'tier1_curated', 'bulk_de', ?, ?, ?, 0, 'now')",
-            (
-                plan_id,
-                session_id,
-                aim_id,
-                branch_id,
-                purpose,
-                calibration_status,
-                canonical_json_str(p_body),
-                p_sha,
-            ),
-        )
-        ledger.append_event(
-            c,
-            session_id=session_id,
-            kind="plan_frozen" if purpose == "confirmatory" else "plan_auto_recorded",
-            payload={
-                "plan_id": plan_id,
-                "plan_sha256": p_sha,
-                "kernel_id": "bulk_de",
-                "aim_id": aim_id,
-                "branch_id": branch_id,
-                "purpose": purpose,
-                "calibration_status": calibration_status,
-            },
-        )
-    if purpose == "confirmatory":
-        _seed_signed_dual_approvals(
-            ledger, session_id=session_id, plan_id=plan_id, plan_sha256=p_sha, id_prefix=plan_id
-        )
-    with ledger.transaction() as c:
-        c.execute(
-            "INSERT INTO runs (run_id, session_id, plan_id, plan_sha256, status, backend, "
-            "tasks_json, receipt_json, receipt_sha256, evidence_tier, "
-            "clinical_release_allowed, created_at, updated_at) VALUES "
-            "(?, ?, ?, ?, 'completed', 'tier1_python', '[]', ?, ?, ?, 0, 'now', 'now')",
-            (run_id, session_id, plan_id, p_sha, canonical_json_str(r_rec), r_sha, evidence_tier),
-        )
-        ledger.append_event(
-            c,
-            session_id=session_id,
-            kind="run_completed",
-            payload={
-                "run_id": run_id,
-                "plan_id": plan_id,
-                "plan_sha256": p_sha,
-                "branch_id": branch_id,
-                "receipt_sha256": r_sha,
-                "dag_node_sha256": dag_node,
-                "status": "completed",
-                "evidence_tier": evidence_tier,
-                "calibration_status": calibration_status,
-            },
-        )
-        for in_aid in input_artifact_ids:
-            add_dependency_edge(
-                c,
-                session_id=session_id,
-                source_kind="artifact",
-                source_id=in_aid,
-                target_kind="run",
-                target_id=run_id,
-                edge_use="compute",
-            )
-        for out_aid in output_artifact_ids:
-            add_dependency_edge(
-                c,
-                session_id=session_id,
-                source_kind="run",
-                source_id=run_id,
-                target_kind="artifact",
-                target_id=out_aid,
-                edge_use="compute",
-            )
-        if aim_id is not None:
-            add_dependency_edge(
-                c,
-                session_id=session_id,
-                source_kind="run",
-                source_id=run_id,
-                target_kind="aim",
-                target_id=aim_id,
-                edge_use="compute",
-            )
-    return dag_node
+    """Publish fixed-ID exploratory branch fixtures through the normal receipt writer."""
+    from devharness.runtime.executor import _canonical_plan_body
+
+    ws = ledger.db_path.parent.parent
+    executor = RuntimeExecutor(
+        workspace=ws, ledger=ledger, dag=dag, policy=load_workspace_policy(ws), tier1_handlers={}
+    )
+    request = ExecutionRequest(
+        session_id=session_id,
+        branch_id=branch_id,
+        aim_id=aim_id,
+        execution_lane="tier1_curated",
+        purpose="exploratory",
+        kernel_id="bulk_de",
+        input_artifact_ids=input_artifact_ids,
+    )
+    body = _canonical_plan_body(request, plan_id=plan_id)
+    assert len(output_artifact_ids) <= 1
+    result = executor._record_run(
+        request=request,
+        run_id=run_id,
+        plan_id=plan_id,
+        plan_sha256=sha256_json(body),
+        auto_plan_body=body,
+        status="completed",
+        evidence_tier="L1",
+        calibration_status="uncalibrated_L1",
+        backend="tier1_python",
+        error=None,
+        payload={"table_id": output_artifact_ids[0]} if output_artifact_ids else {},
+    )
+    assert result.status == "completed" and result.evidence_tier == "L1"
+    assert ledger.verify_chain()[0] and dag.verify_root()[0]
+    return result.dag_node_sha256
 
 
 def test_g1_backtrack_fault_injection_atomic_rollback(monkeypatch: pytest.MonkeyPatch) -> None:
     """G1: Faults at DAG stage, invalidation, commit, or concurrent retire roll back atomically."""
     from contextlib import contextmanager
-    from typing import Any
 
     from devharness.custody import epistemic as ep_mod
     from devharness.custody.epistemic import backtrack_branch, fork_branch
@@ -3244,20 +2874,12 @@ def test_g3_automatic_transitive_invalidation_and_idempotent_joint_families() ->
             transition_aim(ledger, session_id="s1", aim_id=aid, target_state="E1")
             transition_aim(ledger, session_id="s1", aim_id=aid, target_state="E2")
 
-        # Kept checkpoint run r1 + aim_kept -> E6 + rev_kept + fam_kept
-        _seed_completed_run(
-            ledger,
-            dag,
-            session_id="s1",
-            branch_id="s1:main",
-            plan_id="p_kept",
-            run_id="r1",
-            aim_id="aim_kept",
-            purpose="confirmatory",
-            calibration_status="calibrated_L2",
-            evidence_tier="L2",
-        )
-        # Post-checkpoint run r2 -> art_2 -> plot_2 + aim_post -> E6 + rev_post + fam_post
+        with closing(_L1Workflow(ws)) as flow:
+            kept = flow.run("aim_kept", "p_kept")
+            kept_review = flow.seal("aim_kept", kept)
+            post = flow.run("aim_post", "p_post")
+            post_review = flow.seal("aim_post", post)
+        # The post-checkpoint run also produced art_2 and its dependent plot.
         ledger.register_artifact(
             artifact_id="art_2",
             session_id="s1",
@@ -3285,56 +2907,19 @@ def test_g3_automatic_transitive_invalidation_and_idempotent_joint_families() ->
             metadata={},
             parents=(("art_2", "plot_source"),),
         )
-        _seed_completed_run(
-            ledger,
-            dag,
-            session_id="s1",
-            branch_id="s1:main",
-            plan_id="p_post",
-            run_id="r2",
-            aim_id="aim_post",
-            purpose="confirmatory",
-            calibration_status="calibrated_L2",
-            evidence_tier="L2",
-            output_artifact_ids=("art_2",),
-        )
-
-        # Seed PASS reviews & joint_families for both kept and post
-        for rev_id, aim_id, run_id in (
-            ("rev_kept", "aim_kept", "r1"),
-            ("rev_post", "aim_post", "r2"),
-        ):
-            rep = {
-                "review_id": rev_id,
-                "verdict": "PASS",
-                "claim_tier": "L2",
-                "holds": [],
-                "clinical_release_allowed": False,
-            }
-            rsha = sha256_json(rep)
-            with ledger.transaction() as c:
-                c.execute(
-                    "INSERT INTO critic_reviews (review_id, session_id, aim_id, run_id, verdict, "
-                    "claim_tier, stale, report_json, report_sha256, created_at) "
-                    "VALUES (?, 's1', ?, ?, 'PASS', 'L2', 0, ?, ?, 'now')",
-                    (rev_id, aim_id, run_id, canonical_json_str(rep), rsha),
-                )
-                ledger.append_event(
-                    c,
-                    session_id="s1",
-                    kind="critic_reviewed",
-                    payload={
-                        "review_id": rev_id,
-                        "aim_id": aim_id,
-                        "run_id": run_id,
-                        "verdict": "PASS",
-                        "claim_tier": "L2",
-                        "report_sha256": rsha,
-                    },
-                )
+        with ledger.transaction() as c:
+            add_dependency_edge(
+                c,
+                session_id="s1",
+                source_kind="run",
+                source_id=post,
+                target_kind="artifact",
+                target_id="art_2",
+                edge_use="compute",
+            )
         for fam_id, aim_id, run_id in (
-            ("fam_kept", "aim_kept", "r1"),
-            ("fam_post", "aim_post", "r2"),
+            ("fam_kept", "aim_kept", kept),
+            ("fam_post", "aim_post", post),
         ):
             spec = {"aim_ids": [aim_id], "run_ids": [run_id]}
             rel = {"released": True}
@@ -3364,31 +2949,6 @@ def test_g3_automatic_transitive_invalidation_and_idempotent_joint_families() ->
                     payload={"family_id": fam_id, "release_sha256": rlsha},
                 )
 
-        transition_aim(
-            ledger, session_id="s1", aim_id="aim_kept", target_state="E5", plan_id="p_kept"
-        )
-        transition_aim(
-            ledger,
-            session_id="s1",
-            aim_id="aim_kept",
-            target_state="E6",
-            run_id="r1",
-            review_id="rev_kept",
-            requested_tier="L2",
-        )
-        transition_aim(
-            ledger, session_id="s1", aim_id="aim_post", target_state="E5", plan_id="p_post"
-        )
-        transition_aim(
-            ledger,
-            session_id="s1",
-            aim_id="aim_post",
-            target_state="E6",
-            run_id="r2",
-            review_id="rev_post",
-            requested_tier="L2",
-        )
-
         # Backtrack with retire_source=False -> must NOT auto-invalidate anything
         bt_keep = backtrack_branch(
             ledger,
@@ -3398,7 +2958,7 @@ def test_g3_automatic_transitive_invalidation_and_idempotent_joint_families() ->
             new_branch_id="s1:parallel",
             title="Parallel",
             reason="parallel exploration",
-            from_run_id="r1",
+            from_run_id=kept,
             retire_source=False,
             invalidate_aim_ids=(),
         )
@@ -3413,19 +2973,19 @@ def test_g3_automatic_transitive_invalidation_and_idempotent_joint_families() ->
             new_branch_id="s1:clean",
             title="Clean",
             reason="drop post-checkpoint tail",
-            from_run_id="r1",
+            from_run_id=kept,
             retire_source=True,
             invalidate_aim_ids=(),
         )
         impacted = {(item["kind"], item["id"]) for item in bt["invalidation_impact"]}
-        assert ("run", "r2") in impacted
+        assert ("run", post) in impacted
         assert ("artifact", "art_2") in impacted
         assert ("artifact", "plot_2") in impacted
         assert ("aim", "aim_post") in impacted
-        assert ("critic_review", "rev_post") in impacted
+        assert ("critic_review", post_review) in impacted
         assert ("joint_bh_family", "fam_post") in impacted
         assert ("aim", "aim_kept") not in impacted
-        assert ("critic_review", "rev_kept") not in impacted
+        assert ("critic_review", kept_review) not in impacted
         assert ("joint_bh_family", "fam_kept") not in impacted
 
         with ledger.transaction() as c:
@@ -3449,7 +3009,7 @@ def test_g3_automatic_transitive_invalidation_and_idempotent_joint_families() ->
             }
         assert aims_map["aim_post"] == ("E1", "invalidated")
         assert aims_map["aim_kept"] == ("E6", "sealed")
-        assert rev_map == {"rev_post": 1, "rev_kept": 0}
+        assert rev_map == {post_review: 1, kept_review: 0}
         assert fam_map == {"fam_post": "invalidated", "fam_kept": "released"}
 
         # Idempotent re-invalidation of already-invalidated joint_families must NOT crash

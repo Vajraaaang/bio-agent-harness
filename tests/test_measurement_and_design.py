@@ -301,7 +301,25 @@ def test_multiplicity_tables_probes_and_critic() -> None:
         calibration_status="calibrated_L2",
         requested_tier="L2",
     )
-    assert holds == ["causal_claim_requires_perturbation_design"]
+    assert sorted(holds) == [
+        "causal_claim_requires_perturbation_design",
+        "v2_prospective_authority_retired",
+    ]
+    assert validate_claim_scope(
+        claim_type="perturbation_causal",
+        design_kind="observational",
+        calibration_status="operator_acknowledged_L1",
+        requested_tier="L1",
+    ) == ["causal_claim_requires_perturbation_design"]
+    assert (
+        validate_claim_scope(
+            claim_type="perturbation_causal",
+            design_kind="perturbation",
+            calibration_status="operator_acknowledged_L1",
+            requested_tier="L1",
+        )
+        == []
+    )
 
     ext_rows = [
         {
@@ -328,6 +346,7 @@ def test_multiplicity_tables_probes_and_critic() -> None:
         requested_tier="L2",
     )
     assert "uncalibrated_kernel_cannot_support_L2_or_L3" in holds_l1
+    assert "v2_prospective_authority_retired" in holds_l1
 
     # 2) Positive claim_type with 0 primary hits cannot slip through null equivalence
     null_prim = [

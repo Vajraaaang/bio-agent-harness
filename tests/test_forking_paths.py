@@ -216,12 +216,19 @@ def test_clean_workflows_have_zero_false_positives() -> None:
     assert audit.holds == ()
     assert audit.active_confirmatory_peer_count == 1
     assert audit.outcome_blind_prior_count == 1
+    assert validate_claim_scope(
+        claim_type="differential_expression",
+        design_kind="observational",
+        calibration_status="calibrated_L2",
+        requested_tier="L3",
+        forking_paths_audit=audit,
+    ) == ["v2_prospective_authority_retired"]
     assert (
         validate_claim_scope(
             claim_type="differential_expression",
             design_kind="observational",
-            calibration_status="calibrated_L2",
-            requested_tier="L3",
+            calibration_status="operator_acknowledged_L1",
+            requested_tier="L1",
             forking_paths_audit=audit,
         )
         == []

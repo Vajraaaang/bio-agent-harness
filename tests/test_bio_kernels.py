@@ -44,24 +44,83 @@ from devharness.bio.viz.plot_spec import (
 from devharness.custody.canonical import sha256_file
 
 
+def _assert_retired_export_refused(spec: PlotSpecV2, data: Path, output: Path) -> None:
+    historical = spec.epistemic_header.model_copy(update={"evidence_level": "L2"})
+    retired = spec.model_copy(update={"epistemic_header": historical})
+    assert retired.epistemic_header.evidence_level == "L2"
+    before = set(output.parent.iterdir())
+    with pytest.raises((ValueError, PermissionError), match="retired|L1"):
+        export_publication_figure(
+            retired, output_path=output, fmt="png" if output.suffix == ".png" else "svg", data=data
+        )
+    assert set(output.parent.iterdir()) == before
+
+
 def test_calibration_manifest_loaded_and_verified() -> None:
+    import base64
+    import json
+    from hashlib import sha256
+
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+
+    from devharness.bio.calibration import MANIFEST_PATH, verify_calibration_manifest
+
+    raw = MANIFEST_PATH.read_bytes()
+    assert (
+        sha256(raw).hexdigest()
+        == "94b97b54ce7ccecffa73a285a195199d2018828e23669b73677923f96c2dfc38"
+    )
+    packet = json.loads(raw)
+    key = load_pem_public_key(packet.pop("calibrator_public_key_pem").encode())
+    assert isinstance(key, Ed25519PublicKey)
+    signature = base64.b64decode(packet.pop("signature"), validate=True)
+    key.verify(signature, json.dumps(packet, sort_keys=True, separators=(",", ":")).encode())
+
     manifest = load_calibration_manifest()
     assert manifest is not None
-    assert (
-        lookup_calibration_status(
-            kernel_id="bulk_de",
-            design_regime="two_arm_independent_counts",
+    assert [
+        (e.kernel_id, e.design_regime, e.seed, e.n_genes, e.n_donors) for e in manifest.entries
+    ] == [
+        ("bulk_de", "two_arm_independent_counts", 2026, 160, 10),
+        ("scrna_pseudobulk_dreamlet", "two_arm_donor_pseudobulk", 2126, 120, 10),
+    ]
+    for index, entry in enumerate(manifest.entries):
+        assert (
+            entry.runtime_digest
+            == "1df6181b8f80b083d93160dc4722658e5104f9282bea0724f9540d05a388a627"
         )
-        == "calibrated_L2"
-    )
-    assert (
-        lookup_calibration_status(
-            kernel_id="scrna_pseudobulk_dreamlet",
-            design_regime="two_arm_donor_pseudobulk",
-        )
-        == "calibrated_L2"
-    )
-    for entry in manifest.entries:
+        assert entry.calibration_status == "calibrated_L2"
+        for source in (None, manifest):
+            for digest in (None, entry.runtime_digest, "0" * 64):
+                for ack, expected in (
+                    (False, "uncalibrated_L1"),
+                    (True, "operator_acknowledged_L1"),
+                ):
+                    assert (
+                        lookup_calibration_status(
+                            kernel_id=entry.kernel_id,
+                            design_regime=entry.design_regime,
+                            manifest=source,
+                            runtime_digest=digest,
+                            operator_acknowledged_l1=ack,
+                        )
+                        == expected
+                    )
+
+        altered = list(manifest.entries)
+        altered[index] = entry.model_copy(update={"seed": entry.seed + 1})
+        tampered = manifest.model_copy(update={"entries": tuple(altered)})
+        with pytest.raises(ValueError, match="Invalid detached Ed25519 signature"):
+            verify_calibration_manifest(tampered)
+        with pytest.raises(ValueError, match="Invalid detached Ed25519 signature"):
+            lookup_calibration_status(
+                kernel_id=entry.kernel_id,
+                design_regime=entry.design_regime,
+                manifest=tampered,
+                runtime_digest=entry.runtime_digest,
+                operator_acknowledged_l1=True,
+            )
         assert entry.null_fpr <= 0.08
         assert entry.empirical_fdr <= 0.12
         assert entry.empirical_power >= 0.70
@@ -316,13 +375,14 @@ def test_bulk_de_modes_ccc_annotation_pathways_and_plotspec2() -> None:
             y_field="q_value",
             feature_field="feature_id",
             epistemic_header=EpistemicPlotHeader(
-                evidence_level="L2",
+                evidence_level="L1",
                 epistemic_status="confirmatory",
                 biological_unit_count=8,
                 observation_count=8,
                 tested_universe_size=3,
             ),
         )
+        _assert_retired_export_refused(spec, pq_file, tmp / "retired.png")
         svg_out = tmp / "volcano.svg"
         png_out = tmp / "volcano.png"
         exp = export_publication_figure(spec, output_path=png_out, fmt="png", data=pq_file, dpi=300)
@@ -493,7 +553,7 @@ def test_phase3_exporter_all_chart_types_arrow_and_determinism() -> None:
     with tempfile.TemporaryDirectory(prefix="dh_exp_all_") as tmpdir:
         tmp = Path(tmpdir)
         hdr = EpistemicPlotHeader(
-            evidence_level="L2",
+            evidence_level="L1",
             epistemic_status="confirmatory",
             biological_unit_count=8,
             observation_count=6,
@@ -548,6 +608,7 @@ def test_phase3_exporter_all_chart_types_arrow_and_determinism() -> None:
                 y_field="value" if chart == "violin_kde" else None,
                 epistemic_header=hdr,
             )
+            _assert_retired_export_refused(spec, arrow_path, tmp / f"retired-{chart}.svg")
             out_svg = tmp / f"{chart}.svg"
             res = export_publication_figure(
                 spec,
@@ -559,6 +620,7 @@ def test_phase3_exporter_all_chart_types_arrow_and_determinism() -> None:
             assert out_svg.exists()
             sidecar = json.loads(Path(res["sidecar_path"]).read_text(encoding="utf-8"))
             assert sidecar["provenance_sha256"] == res["provenance_sha256"]
+            assert sidecar["epistemic_header"]["evidence_level"] == "L1"
             assert sidecar["epistemic_header"]["n_failed"] == 2
             assert sidecar["clinical_release_allowed"] is False
 

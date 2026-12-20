@@ -1,201 +1,63 @@
+"""Historical V2 synthetic workspaces, never a source of current authority.
+
+legacy-a.zip and legacy-b.zip preserve two independent calls to history(root)
+from tests/v3/t04/test_history.py at 25811ee3e43d78551d3f6c6d7d448edf0a142c01
+(source SHA-256 c93177cb2088ff2ad9e82bbd0ec7328031a32ad63c93e38dd4b34b673ee264f9).
+legacy-runtime.zip preserves the workspace at TemporaryDirectory cleanup
+of test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging in
+tests/test_runtime_oci_and_daemon.py at the same revision (source SHA-256
+04b438224c735b9f2ad71feff1df564a80147ee0fa210a42297b0545711607d3).
+Each contains the closed public-only workspace with original modes and a
+separate signers.json of public keys returned by that fixture. The L2 rows
+are synthetic test records. Only the disposable plan approvals were signed.
+"""
+
+import json
+from hashlib import sha256
 from pathlib import Path
 from shutil import copytree
-from typing import Any
+from zipfile import ZipFile
 
 import pytest
 
-from devharness.custody.canonical import canonical_json_bytes, canonical_json_str, sha256_json
-from devharness.custody.epistemic import calibrated_abstention, propose_aim, transition_aim
+from devharness.custody.canonical import canonical_json_bytes, sha256_json
 from devharness.custody.legacy_v2.history import KeyHistory
 from devharness.custody.legacy_v2.reader import inspect_archive
 from devharness.custody.legacy_v2.snapshot import DAG
-from devharness.custody.policy import init_workspace_policy
-from devharness.custody.trust import (
-    TrustedSigner,
-    build_approval_payload,
-    generate_ed25519_keypair,
-    public_key_fingerprint,
-    sign_approval,
-)
+from devharness.custody.trust import TrustedSigner, generate_ed25519_keypair, public_key_fingerprint
 from devharness.custody.v3.codec import Refusal
-from devharness.runtime.daemon import DaemonStartupConfig, WorkspaceDaemon
-from devharness.runtime.executor import ExecutionRequest, RuntimeExecutor
 
 from .test_migration import service
 from .test_reader import inventory
 
+_ARCHIVES = {
+    "legacy-runtime.zip": "b973bf2e691697dfbadf5df5401cf3b28ad2a833c992b011079d5e782c414739",
+    "legacy-a.zip": "11dc85e8277f025be0e106855105be760830e91a24bc2b5a0573c5f6019cbd0a",
+    "legacy-b.zip": "6036f2c75f19aca760994505b6c503501145d4c3c43d91f25e9f85bd943421fe",
+}
 
-def history(root: Path) -> KeyHistory:
+
+def history(root: Path, name: str = "legacy-a.zip") -> KeyHistory:
+    path = Path(__file__).with_name(name)
+    assert sha256(path.read_bytes()).hexdigest() == _ARCHIVES[name]
     root.mkdir(mode=0o700)
-    init_workspace_policy(root, "public_only")
-    daemon = WorkspaceDaemon(
-        workspace=root,
-        mode="mcp_public",
-        startup_config=DaemonStartupConfig(mode="mcp_public", session_secret="x" * 32),
-    )
-    ledger = daemon.ledger
-
-    def failed(**kwargs: Any) -> dict[str, Any]:
-        raise ValueError("synthetic failure")
-
-    try:
-        for sid in ("s", "t"):
-            ledger.create_session(session_id=sid, title=sid, workspace_mode="public_only")
-            propose_aim(
-                ledger,
-                session_id=sid,
-                aim_id="shared",
-                kind="bulk_de",
-                question="synthetic",
-                estimand="fixture",
-                claim_type="differential_expression",
-                definition={},
-            )
-        executor = RuntimeExecutor(
-            workspace=root,
-            ledger=ledger,
-            dag=daemon.dag,
-            policy=daemon.policy,
-            tier1_handlers={"matrix_audit": failed},
+    with ZipFile(path) as archive:
+        keys = tuple(
+            TrustedSigner.model_validate(k) for k in json.loads(archive.read("signers.json"))
         )
-        failed_request = ExecutionRequest(
-            session_id="s",
-            branch_id="s:main",
-            kernel_id="matrix_audit",
-            execution_lane="tier1_curated",
-            purpose="exploratory",
-            parameters={},
-        )
-        assert executor.execute_tier1(failed_request).status == "failed"
-        request = ExecutionRequest(
-            session_id="s",
-            branch_id="s:main",
-            kernel_id="bulk_de",
-            execution_lane="tier1_curated",
-            aim_id="shared",
-            purpose="confirmatory",
-            design_regime="two_arm_independent_counts",
-            parameters={},
-        )
-        plan = executor.freeze_plan(request)
-        pid = plan["plan_id"]
-        digest = plan["plan_sha256"]
-        signers = []
-        for role in ("author", "reviewer"):
-            priv, pub = generate_ed25519_keypair()
-            key = TrustedSigner(key_id=role, role=role, subject_id=role, public_key_pem=pub)
-            signers.append(key)
-            payload = build_approval_payload(
-                plan_sha256=digest, plan_id=pid, session_id="s", revision=1, signer=key
-            )
-            daemon.record_signed_approval(
-                session_id="s",
-                plan_id=pid,
-                plan_sha256=digest,
-                approval=sign_approval(payload, priv),
-                trusted_signers={role: key},
-            )
-        for status in ("abstained", "completed"):
-            result = {"synthetic": status}
-            obj = daemon.dag.store_bytes(canonical_json_bytes(result))
-            receipt = dict(
-                schema_version="devharness.receipt/2",
-                run_id=status,
-                plan_id=pid,
-                session_id="s",
-                aim_id="shared",
-                status=status,
-                branch_id="s:main",
-                workspace_mode="public_only",
-                calibration_status="calibrated_L2",
-                evidence_tier="L2" if status == "completed" else "none",
-                clinical_release_allowed=False,
-                result_sha256=obj,
-            )
-            node = daemon.dag.record(kind="run_" + status, payload=receipt, object_digests=(obj,))
-            with ledger.transaction() as conn:
-                conn.execute(
-                    """INSERT INTO runs (run_id,session_id,plan_id,plan_sha256,status,
-                backend,tasks_json,receipt_json,receipt_sha256,evidence_tier,
-                clinical_release_allowed,created_at,updated_at) VALUES
-                (?,'s',?,?,?,'tier1_python','[]',?,?,?,0,'now','now')""",
-                    (
-                        status,
-                        pid,
-                        digest,
-                        "failed" if status == "abstained" else status,
-                        canonical_json_str(receipt),
-                        sha256_json(receipt),
-                        receipt["evidence_tier"],
-                    ),
-                )
-                ledger.append_event(
-                    conn,
-                    session_id="s",
-                    kind="run_" + status,
-                    payload=dict(
-                        run_id=status,
-                        plan_id=pid,
-                        plan_sha256=digest,
-                        status=status,
-                        receipt_sha256=sha256_json(receipt),
-                        calibration_status="calibrated_L2",
-                        evidence_tier=receipt["evidence_tier"],
-                        dag_node_sha256=node,
-                    ),
-                )
-        review = dict(
-            review_id="review",
-            verdict="PASS",
-            claim_tier="L2",
-            holds=[],
-            clinical_release_allowed=False,
-        )
-        with ledger.transaction() as conn:
-            conn.execute(
-                """INSERT INTO critic_reviews (review_id,session_id,aim_id,run_id,
-            verdict,claim_tier,stale,report_json,report_sha256,created_at)
-            VALUES ('review','s','shared','completed','PASS','L2',0,?,?,'now')""",
-                (canonical_json_str(review), sha256_json(review)),
-            )
-            ledger.append_event(
-                conn,
-                session_id="s",
-                kind="critic_reviewed",
-                payload=dict(
-                    review_id="review",
-                    aim_id="shared",
-                    run_id="completed",
-                    verdict="PASS",
-                    claim_tier="L2",
-                    report_sha256=sha256_json(review),
-                ),
-            )
-        transition_aim(ledger, session_id="s", aim_id="shared", target_state="E1")
-        transition_aim(ledger, session_id="s", aim_id="shared", target_state="E5", plan_id=pid)
-        transition_aim(
-            ledger,
-            session_id="s",
-            aim_id="shared",
-            target_state="E6",
-            run_id="completed",
-            review_id="review",
-            requested_tier="L2",
-        )
-        transition_aim(
-            ledger,
-            session_id="s",
-            aim_id="shared",
-            target_state="E_ABSTAIN",
-            outcome=calibrated_abstention(
-                reason_code="WITHDRAWN", explanation="fixture", blocking_gates=["design"]
-            ),
-            reason="withdrawn",
-        )
-        assert ledger.verify_chain()[0]
-        return KeyHistory(tuple(signers), (public_key_fingerprint(signers[0].public_key_pem),))
-    finally:
-        daemon.close()
+        for member in archive.infolist():
+            if member.filename == "signers.json":
+                continue
+            target = root / member.filename
+            assert target.resolve().is_relative_to(root.resolve())
+            if member.is_dir():
+                target.mkdir(mode=0o700)
+            else:
+                target.write_bytes(archive.read(member))
+            target.chmod((member.external_attr >> 16) & 0o777)
+    if name == "legacy-runtime.zip":
+        return KeyHistory(keys)
+    return KeyHistory(keys, (public_key_fingerprint(keys[0].public_key_pem),))
 
 
 def test_originals(tmp_path: Path) -> None:
@@ -229,7 +91,11 @@ def test_unknown(tmp_path: Path, fault: str) -> None:
         (dag / "root.sha256").unlink()
     elif fault == "mixed":
         other = tmp_path / "other"
-        history(other)
+        other_keys = history(other, "legacy-b.zip")
+        assert (
+            inspect_archive(other, tmp_path, other_keys).root
+            != inspect_archive(root, tmp_path).root
+        )
         (root / DAG).rename(tmp_path / "saved")
         copytree(other / DAG, root / DAG)
     else:
@@ -241,8 +107,6 @@ def test_unknown(tmp_path: Path, fault: str) -> None:
 
 
 def test_rehashed_wrong_result(tmp_path: Path) -> None:
-    import json
-
     from devharness.custody.dag import ExecutionDAG
 
     root = tmp_path / "source"
@@ -268,7 +132,6 @@ def test_rehashed_wrong_result(tmp_path: Path) -> None:
 
 
 def test_read_only_entry_point(tmp_path: Path) -> None:
-    import json
     import subprocess
     import sys
 
@@ -295,3 +158,54 @@ def test_read_only_entry_point(tmp_path: Path) -> None:
     assert report["verified_signatures"] == 2
     assert report["stale_reviews"] == 1 and report["replayable"] is False
     assert inventory(source) == before
+
+
+def test_historical_bulk_de_runtime_gates(tmp_path: Path) -> None:
+    """Retain the original post-execution checks behind the current pre-execution gate."""
+    import sqlite3
+    from contextlib import closing
+
+    from devharness.custody.legacy_v2.snapshot import DB
+
+    root = tmp_path / "runtime"
+    keys = history(root, "legacy-runtime.zip")
+    before = inventory(root)
+    view = inspect_archive(root, tmp_path, keys)
+    assert [s for _, s in view.signatures] == ["verified"] * 6
+    assert [(status, tier) for _, status, tier in view.outcomes] == [
+        ("abstained", "none"),
+        ("completed", "L1"),
+        ("abstained", "none"),
+        ("abstained", "none"),
+        ("completed", "L1"),
+        ("completed", "L2"),
+    ]
+    with closing(sqlite3.connect((root / DB).as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        rows = [
+            db.execute(
+                "SELECT p.calibration_status,r.receipt_json FROM runs r JOIN plans p "
+                "ON r.plan_id=p.plan_id WHERE r.run_id=?",
+                (rid,),
+            ).fetchone()
+            for rid, _, _ in view.outcomes
+        ]
+    receipts = [json.loads(raw) for _, raw in rows]
+    for index, model, measurement, count in (
+        (0, "gaussian_ols", "continuous_normalized", False),
+        (2, "negative_binomial_irls_lrt", "ambient_adjusted_counts", True),
+        (3, "negative_binomial_irls_lrt", "raw_integer_counts", False),
+    ):
+        assert rows[index][0] == "calibrated_L2"
+        rec = receipts[index]
+        assert rec["model"] == model and rec["measurement_class"] == measurement
+        assert rec["count_1_verified"] is count
+        assert rec["calibration_status"] == "uncalibrated_L1"
+        assert rec["error"] == (
+            "bulk_de confirmatory calibrated_L2 requires COUNT-1 verified "
+            "raw_integer_counts with negative_binomial_irls_lrt"
+        )
+    assert receipts[1]["calibration_status"] == "operator_acknowledged_L1"
+    assert receipts[4]["calibration_status"] == "uncalibrated_L1"
+    assert receipts[5]["calibration_status"] == "calibrated_L2"
+    assert receipts[5]["input_matrix_values_sha256"] == "8" * 64
+    assert inventory(root) == before

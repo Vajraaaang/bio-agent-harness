@@ -45,7 +45,15 @@ def emit(root: Path, action: str) -> None:
                 claim_type="differential_expression",
             )
             call(ctrl, "aim_transition", aim_id="aim", target_state="E1")
-            plan = call(ctrl, "plan_freeze", aim_id="aim", kernel_id="bulk_de", parameters={})
+            plan = call(
+                ctrl,
+                "plan_freeze",
+                aim_id="aim",
+                kernel_id="bulk_de",
+                parameters={},
+                operator_acknowledged_l1=True,
+            )
+            assert plan["calibration_status"] == "operator_acknowledged_L1"
             keys = []
             approvals = []
             for role in ("author", "reviewer"):
@@ -139,7 +147,7 @@ def test_contradictions(tmp_path: Path, fault: str) -> None:
     """Both individual chains remain valid after the injected contradiction."""
     import sqlite3
 
-    from devharness.custody.canonical import sha256_json
+    from devharness.custody.canonical import canonical_json_bytes, canonical_json_str, sha256_json
     from devharness.custody.dag import ExecutionDAG
     from devharness.custody.ledger import CustodyLedger
     from devharness.custody.legacy_v2.snapshot import DAG, DB
@@ -168,6 +176,10 @@ def test_contradictions(tmp_path: Path, fault: str) -> None:
             if fault == "outer"
             else sha256_json(dict(kind=kind, payload=data, clinical_release_allowed=False))
         )
+        if fault == "claim":
+            with pytest.raises(ValueError, match="v2_prospective_authority_retired"):
+                dag.record(kind=kind, payload=data)
+            assert dag.head() == head
         with closing(sqlite3.connect(source / DB)) as db, db:
             db.row_factory = sqlite3.Row
             trigger = db.execute(
@@ -177,11 +189,37 @@ def test_contradictions(tmp_path: Path, fault: str) -> None:
             db.execute("DELETE FROM events WHERE seq=(SELECT MAX(seq) FROM events)")
             db.execute(trigger)
             db.execute("UPDATE sqlite_sequence SET seq=seq-1 WHERE name='events'")
-            ledger.append_event(db, session_id="s", kind=kind, payload=data)
+            if fault == "claim":
+                with pytest.raises(ValueError, match="v2_prospective_authority_retired"):
+                    ledger.append_event(db, session_id="s", kind=kind, payload=data)
+                # Independently corrupt the offline copy. Even with a consistent hash
+                # chain, this wrapper disagrees with the original E5 transition.
+                previous = db.execute(
+                    "SELECT event_sha256 FROM events ORDER BY seq DESC LIMIT 1"
+                ).fetchone()[0]
+                event = dict(
+                    event_id="evt-forged",
+                    session_id="s",
+                    kind=kind,
+                    payload_sha256=sha256_json(data),
+                    prev_sha256=previous,
+                    created_at="now",
+                )
+                db.execute(
+                    "INSERT INTO events(event_id,session_id,kind,payload_json,payload_sha256,"
+                    "prev_sha256,event_sha256,created_at) VALUES (:event_id,:session_id,:kind,"
+                    ":body,:payload_sha256,:prev_sha256,:digest,:created_at)",
+                    dict(event, body=canonical_json_str(data), digest=sha256_json(event)),
+                )
+            else:
+                ledger.append_event(db, session_id="s", kind=kind, payload=data)
         dag.root_file.chmod(0o600)
-        dag.root_file.write_text(last["previous"])
         (dag.nodes_dir / (head + ".json")).unlink()
-        dag.record(kind=kind, payload=data)
+        digest = sha256_json(last)
+        forged = dag.nodes_dir / (digest + ".json")
+        forged.write_bytes(canonical_json_bytes(last))
+        forged.chmod(0o444)
+        dag.root_file.write_text(digest + "\n")
     assert ledger.verify_chain()[0] and dag.verify_root()[0]
     with pytest.raises(Refusal):
         inspect_archive(source, tmp_path)

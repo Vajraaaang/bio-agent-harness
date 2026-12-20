@@ -27,7 +27,7 @@ from devharness.custody.canonical import (
     sha256_file,
     sha256_json,
 )
-from devharness.custody.epistemic import backtrack_branch, propose_aim
+from devharness.custody.epistemic import backtrack_branch, propose_aim, transition_aim
 from devharness.custody.policy import init_workspace_policy
 from devharness.custody.trust import (
     TrustedSigner,
@@ -285,16 +285,17 @@ def test_python_oci_contract_r_refusal_and_no_non_oci_fallback() -> None:
             policy=daemon.policy,
             oci_engine_factory=fail_oci,
         )
-        res = executor.execute_tier2_oci(
-            ExecutionRequest(
-                session_id="s1",
-                branch_id="s1:main",
-                execution_lane="tier2_exploratory",
-                kernel_id="exploratory_python",
-                inline_code="print('hello')",
-                language="python",
-            )
+        request = ExecutionRequest(
+            session_id="s1",
+            branch_id="s1:main",
+            execution_lane="tier2_exploratory",
+            kernel_id="exploratory_python",
+            inline_code="print('hello')",
+            language="python",
         )
+        with pytest.raises(PermissionError, match="Tier 2 cannot execute a confirmatory"):
+            executor.execute_tier2_oci(request)
+        res = executor.execute_tier2_oci(request.model_copy(update={"purpose": "exploratory"}))
         assert res.status == "failed"
         assert res.evidence_tier == "none"
         assert len(res.execution_receipt_sha256) == 64
@@ -337,6 +338,13 @@ def test_python_oci_contract_r_refusal_and_no_non_oci_fallback() -> None:
         )
 
 
+def _session_revision(daemon: WorkspaceDaemon) -> int:
+    with daemon.ledger.transaction() as conn:
+        return int(
+            conn.execute("SELECT revision FROM sessions WHERE session_id='s1'").fetchone()[0]
+        )
+
+
 def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
     with tempfile.TemporaryDirectory(prefix="dh_daemon_") as tmpdir:
         base = Path(tmpdir).resolve()
@@ -376,6 +384,7 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
             claim_type="differential_expression",
             definition={},
         )
+        transition_aim(daemon.ledger, session_id="s1", aim_id="a1", target_state="E1")
         real_exec = RuntimeExecutor(
             workspace=ws_priv,
             ledger=daemon.ledger,
@@ -397,6 +406,7 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
             execution_lane="tier1_curated",
             kernel_id="bulk_de",
             purpose="confirmatory",
+            operator_acknowledged_l1=True,
             design_regime="two_arm_independent_counts",
         )
         frozen_p1 = real_exec.freeze_plan(plan_req.model_copy(update={"plan_id": "p1"}))
@@ -410,12 +420,13 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
         signer2 = TrustedSigner(
             key_id="rev1", subject_id="reviewer-1", role="reviewer", public_key_pem=pub_k2
         )
+        init_trust_store(ws_priv, [signer, signer2])
         app = sign_approval(
             build_approval_payload(
                 plan_sha256=plan_sha,
                 plan_id="p1",
                 session_id="s1",
-                revision=1,
+                revision=_session_revision(daemon),
                 signer=signer,
             ),
             priv_k,
@@ -425,7 +436,7 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
                 plan_sha256=plan_sha,
                 plan_id="p1",
                 session_id="s1",
-                revision=1,
+                revision=_session_revision(daemon),
                 signer=signer2,
             ),
             priv_k2,
@@ -449,6 +460,7 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
             approval=app2,
             trusted_signers={"op1": signer, "rev1": signer2},
         )
+        transition_aim(daemon.ledger, session_id="s1", aim_id="a1", target_state="E5", plan_id="p1")
         with pytest.raises(PermissionError, match="mutation"):
             real_exec.execute_tier1(
                 plan_req.model_copy(update={"plan_id": "p1", "parameters": {"fdr": 0.25}})
@@ -466,7 +478,11 @@ def test_daemon_mutually_exclusive_modes_approvals_and_supervisor() -> None:
                 wait_sec=5.0,
             )
             assert job.status == "completed"
-            assert job.result is not None and job.result.calibration_status == "calibrated_L2"
+            assert (
+                job.result is not None
+                and job.result.calibration_status == "operator_acknowledged_L1"
+            )
+            assert job.result.evidence_tier == "L1"
             events = []
             while not q2.empty():
                 events.append(q2.get_nowait())
@@ -861,7 +877,9 @@ def test_p1_6_executor_artifact_symlink_managed_state_umask_and_receipt_contract
                 assert f_pl["plan_id"] == frozen["plan_id"]
                 assert f_pl["aim_id"] == "a_freeze"
                 assert f_pl["purpose"] == "confirmatory"
-                assert f_pl["calibration_status"] == "calibrated_L2"
+                assert (
+                    f_pl["calibration_status"] == frozen["calibration_status"] == "uncalibrated_L1"
+                )
         finally:
             daemon.close()
 
@@ -1380,6 +1398,9 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
             )
             trusted = {"op1": sa, "rev1": sr}
 
+            init_trust_store(ws, [sa, sr])
+            transition_aim(daemon.ledger, session_id="s1", aim_id="a1", target_state="E1")
+
             def _approve_plan(plan_id: str, plan_sha: str) -> None:
                 for priv, signer in ((priv_a, sa), (priv_r, sr)):
                     app = sign_approval(
@@ -1387,7 +1408,7 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
                             plan_sha256=plan_sha,
                             plan_id=plan_id,
                             session_id="s1",
-                            revision=1,
+                            revision=_session_revision(daemon),
                             signer=signer,
                         ),
                         priv,
@@ -1407,7 +1428,10 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
                 "input_matrix_values_sha256": "9" * 64,
             }
 
+            calls: list[dict[str, object]] = []
+
             def _bulk_handler(**_kwargs: object) -> dict[str, object]:
+                calls.append(dict(mode_box))
                 return dict(mode_box)
 
             executor = RuntimeExecutor(
@@ -1438,38 +1462,38 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
                 )
                 assert f_nonraw["calibration_status"] == "uncalibrated_L1", non_raw
 
-            # 2) freeze_plan allows calibrated_L2 for raw_integer_counts or omitted class
-            f_raw = executor.freeze_plan(
-                ExecutionRequest(
-                    session_id="s1",
-                    branch_id="s1:main",
-                    aim_id="a1",
-                    execution_lane="tier1_curated",
-                    kernel_id="bulk_de",
-                    purpose="confirmatory",
-                    design_regime="two_arm_independent_counts",
-                    parameters={"measurement_class": "raw_integer_counts"},
-                )
+            # The original abstentions and their exact reasons are preserved in
+            # T04 test_historical_bulk_de_runtime_gates. Current authority is checked
+            # before dispatch, including when the class is omitted.
+            base = ExecutionRequest(
+                session_id="s1",
+                branch_id="s1:main",
+                aim_id="a1",
+                execution_lane="tier1_curated",
+                kernel_id="bulk_de",
+                purpose="confirmatory",
+                design_regime="two_arm_independent_counts",
             )
-            assert f_raw["calibration_status"] == "calibrated_L2"
-            _approve_plan(str(f_raw["plan_id"]), str(f_raw["plan_sha256"]))
-
-            f_omitted = executor.freeze_plan(
-                ExecutionRequest(
-                    session_id="s1",
-                    branch_id="s1:main",
-                    aim_id="a1",
-                    execution_lane="tier1_curated",
-                    kernel_id="bulk_de",
-                    purpose="confirmatory",
-                    design_regime="two_arm_independent_counts",
-                    parameters={},
-                )
+            raw = base.model_copy(
+                update={"parameters": {"measurement_class": "raw_integer_counts"}}
             )
-            assert f_omitted["calibration_status"] == "calibrated_L2"
-            _approve_plan(str(f_omitted["plan_id"]), str(f_omitted["plan_sha256"]))
+            for unacknowledged in (base, raw):
+                frozen = executor.freeze_plan(unacknowledged)
+                assert frozen["calibration_status"] == "uncalibrated_L1"
+                request = unacknowledged.model_copy(update={"plan_id": frozen["plan_id"]})
+                with pytest.raises(PermissionError, match="acknowledged"):
+                    _approve_plan(str(frozen["plan_id"]), str(frozen["plan_sha256"]))
+                with pytest.raises(PermissionError, match="acknowledged"):
+                    executor.execute_tier1(request)
+                with pytest.raises(PermissionError, match="operator_acknowledged_l1"):
+                    executor.execute_tier1(
+                        request.model_copy(update={"operator_acknowledged_l1": True})
+                    )
+                assert calls == []
+                with daemon.ledger.transaction() as conn:
+                    assert conn.execute("SELECT COUNT(*) FROM approvals").fetchone()[0] == 0
+                    assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 0
 
-            # 3) Confirmatory omitted-class plan running Gaussian OLS MUST abstain (fail closed)
             mode_box.clear()
             mode_box.update(
                 {
@@ -1478,39 +1502,6 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
                     "count_1_verified": False,
                 }
             )
-            abstained_ols = executor.execute_tier1(
-                ExecutionRequest(
-                    session_id="s1",
-                    branch_id="s1:main",
-                    aim_id="a1",
-                    plan_id=str(f_omitted["plan_id"]),
-                    execution_lane="tier1_curated",
-                    kernel_id="bulk_de",
-                    purpose="confirmatory",
-                    design_regime="two_arm_independent_counts",
-                )
-            )
-            assert abstained_ols.status == "abstained"
-            assert abstained_ols.calibration_status == "uncalibrated_L1"
-            assert abstained_ols.evidence_tier == "none"
-            assert "negative_binomial_irls_lrt" in (abstained_ols.error or "")
-
-            # Replaying a plan frozen with operator_acknowledged_l1=False using True MUST fail
-            with pytest.raises(PermissionError, match="operator_acknowledged_l1"):
-                executor.execute_tier1(
-                    ExecutionRequest(
-                        session_id="s1",
-                        branch_id="s1:main",
-                        aim_id="a1",
-                        plan_id=str(f_omitted["plan_id"]),
-                        execution_lane="tier1_curated",
-                        kernel_id="bulk_de",
-                        purpose="confirmatory",
-                        design_regime="two_arm_independent_counts",
-                        operator_acknowledged_l1=True,
-                    )
-                )
-
             # A separately frozen & dual-approved operator_acknowledged_l1=True plan caps at L1
             f_ack = executor.freeze_plan(
                 ExecutionRequest(
@@ -1526,6 +1517,13 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
                 )
             )
             _approve_plan(str(f_ack["plan_id"]), str(f_ack["plan_sha256"]))
+            transition_aim(
+                daemon.ledger,
+                session_id="s1",
+                aim_id="a1",
+                target_state="E5",
+                plan_id=str(f_ack["plan_id"]),
+            )
             ack_ols = executor.execute_tier1(
                 ExecutionRequest(
                     session_id="s1",
@@ -1543,7 +1541,14 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
             assert ack_ols.calibration_status == "operator_acknowledged_L1"
             assert ack_ols.evidence_tier == "L1"
 
-            # 4) Confirmatory run with ambient_adjusted_counts or count_1_verified=False abstains
+            assert calls == [mode_box]
+            # Preserve the model/measurement checks as pure diagnostics even when
+            # the unacknowledged request can no longer reach the handler.
+            from devharness.runtime.executor import _is_bulk_de_uncalibrated_execution
+
+            assert _is_bulk_de_uncalibrated_execution(
+                kernel_id="bulk_de", exec_params={}, payload=dict(mode_box)
+            )
             for bad_payload in (
                 {
                     "model": "negative_binomial_irls_lrt",
@@ -1558,21 +1563,12 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
             ):
                 mode_box.clear()
                 mode_box.update(bad_payload)
-                res_bad = executor.execute_tier1(
-                    ExecutionRequest(
-                        session_id="s1",
-                        branch_id="s1:main",
-                        aim_id="a1",
-                        plan_id=str(f_omitted["plan_id"]),
-                        execution_lane="tier1_curated",
-                        kernel_id="bulk_de",
-                        purpose="confirmatory",
-                        design_regime="two_arm_independent_counts",
-                    )
+                assert _is_bulk_de_uncalibrated_execution(
+                    kernel_id="bulk_de", exec_params={}, payload=dict(mode_box)
                 )
-                assert res_bad.status == "abstained"
-                assert res_bad.calibration_status == "uncalibrated_L1"
-                assert res_bad.evidence_tier == "none"
+                with pytest.raises(PermissionError, match="acknowledged"):
+                    executor.execute_tier1(base.model_copy(update={"plan_id": f_ack["plan_id"]}))
+                assert len(calls) == 1
 
             # 5) Exploratory OLS completes cleanly but is downgraded to uncalibrated_L1 / L1
             mode_box.clear()
@@ -1598,7 +1594,7 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
             assert exp_ols.calibration_status == "uncalibrated_L1"
             assert exp_ols.evidence_tier == "L1"
 
-            # 6) Legitimate raw_integer_counts NB-IRLS receives calibrated_L2 / L2 + receipt fields
+            # Legitimate raw NB-IRLS retains its measurement receipt at acknowledged L1.
             mode_box.clear()
             mode_box.update(
                 {
@@ -1608,22 +1604,36 @@ def test_p0_1_executor_bulk_de_calibration_gate_and_duplicate_staging() -> None:
                     "input_matrix_values_sha256": "8" * 64,
                 }
             )
-            ok_nb = executor.execute_tier1(
-                ExecutionRequest(
-                    session_id="s1",
-                    branch_id="s1:main",
-                    aim_id="a1",
-                    plan_id=str(f_raw["plan_id"]),
-                    execution_lane="tier1_curated",
-                    kernel_id="bulk_de",
-                    purpose="confirmatory",
-                    design_regime="two_arm_independent_counts",
-                    parameters={"measurement_class": "raw_integer_counts"},
-                )
+            assert not _is_bulk_de_uncalibrated_execution(
+                kernel_id="bulk_de", exec_params=raw.parameters, payload=dict(mode_box)
             )
+            propose_aim(
+                daemon.ledger,
+                session_id="s1",
+                aim_id="raw",
+                kind="bulk_de",
+                question="Q",
+                estimand="log2FC",
+                claim_type="differential_expression",
+                definition={},
+            )
+            transition_aim(daemon.ledger, session_id="s1", aim_id="raw", target_state="E1")
+            raw_ack = raw.model_copy(update={"aim_id": "raw", "operator_acknowledged_l1": True})
+            f_raw = executor.freeze_plan(raw_ack)
+            assert f_raw["calibration_status"] == "operator_acknowledged_L1"
+            _approve_plan(str(f_raw["plan_id"]), str(f_raw["plan_sha256"]))
+            transition_aim(
+                daemon.ledger,
+                session_id="s1",
+                aim_id="raw",
+                target_state="E5",
+                plan_id=str(f_raw["plan_id"]),
+            )
+            ok_nb = executor.execute_tier1(raw_ack.model_copy(update={"plan_id": f_raw["plan_id"]}))
+            assert len(calls) == 3 and calls[-1] == mode_box
             assert ok_nb.status == "completed"
-            assert ok_nb.calibration_status == "calibrated_L2"
-            assert ok_nb.evidence_tier == "L2"
+            assert ok_nb.calibration_status == "operator_acknowledged_L1"
+            assert ok_nb.evidence_tier == "L1"
             with daemon.ledger.transaction() as conn:
                 rrow = conn.execute(
                     "SELECT receipt_json FROM runs WHERE run_id = ?", (ok_nb.run_id,)
@@ -2305,6 +2315,7 @@ def test_stage2_p1_5_2_and_custody_executor_regressions() -> None:
 
             # #150 P1 #5.2: uncalibrated plan frozen with operator_acknowledged_l1=False
             # cannot be replayed with operator_acknowledged_l1=True
+            transition_aim(daemon.ledger, session_id="s1", aim_id="a1", target_state="E1")
             f_unack = executor.freeze_plan(
                 ExecutionRequest(
                     session_id="s1",
@@ -2325,18 +2336,19 @@ def test_stage2_p1_5_2_and_custody_executor_regressions() -> None:
                         plan_sha256=str(f_unack["plan_sha256"]),
                         plan_id=str(f_unack["plan_id"]),
                         session_id="s1",
-                        revision=1,
+                        revision=_session_revision(daemon),
                         signer=signer,
                     ),
                     priv,
                 )
-                daemon.record_signed_approval(
-                    session_id="s1",
-                    plan_id=str(f_unack["plan_id"]),
-                    plan_sha256=str(f_unack["plan_sha256"]),
-                    approval=app,
-                    trusted_signers=trusted,
-                )
+                with pytest.raises(PermissionError, match="acknowledged"):
+                    daemon.record_signed_approval(
+                        session_id="s1",
+                        plan_id=str(f_unack["plan_id"]),
+                        plan_sha256=str(f_unack["plan_sha256"]),
+                        approval=app,
+                        trusted_signers=trusted,
+                    )
             with pytest.raises(PermissionError, match="operator_acknowledged_l1"):
                 executor.execute_tier1(
                     ExecutionRequest(
@@ -2363,6 +2375,7 @@ def test_stage2_p1_5_2_and_custody_executor_regressions() -> None:
                     execution_lane="tier1_curated",
                     kernel_id="bulk_de",
                     purpose="confirmatory",
+                    operator_acknowledged_l1=True,
                     design_regime="two_arm_independent_counts",
                     parameters={"measurement_class": "raw_integer_counts"},
                 )
@@ -2373,7 +2386,7 @@ def test_stage2_p1_5_2_and_custody_executor_regressions() -> None:
                         plan_sha256=str(f_ok["plan_sha256"]),
                         plan_id=str(f_ok["plan_id"]),
                         session_id="s1",
-                        revision=1,
+                        revision=_session_revision(daemon),
                         signer=signer,
                     ),
                     priv,
@@ -2385,6 +2398,13 @@ def test_stage2_p1_5_2_and_custody_executor_regressions() -> None:
                     approval=app,
                     trusted_signers=trusted,
                 )
+            transition_aim(
+                daemon.ledger,
+                session_id="s1",
+                aim_id="a1",
+                target_state="E5",
+                plan_id=str(f_ok["plan_id"]),
+            )
             exec_req_ok = ExecutionRequest(
                 session_id="s1",
                 branch_id="s1:main",
@@ -2393,11 +2413,13 @@ def test_stage2_p1_5_2_and_custody_executor_regressions() -> None:
                 execution_lane="tier1_curated",
                 kernel_id="bulk_de",
                 purpose="confirmatory",
+                operator_acknowledged_l1=True,
                 design_regime="two_arm_independent_counts",
                 parameters={"measurement_class": "raw_integer_counts"},
             )
             res_ok = executor.execute_tier1(exec_req_ok)
-            assert res_ok.status == "completed" and res_ok.evidence_tier == "L2"
+            assert res_ok.status == "completed" and res_ok.evidence_tier == "L1"
+            assert res_ok.calibration_status == "operator_acknowledged_L1"
             with daemon.ledger.transaction() as conn:
                 rrow = conn.execute(
                     "SELECT receipt_json, receipt_sha256 FROM runs WHERE run_id = ?",
@@ -2671,6 +2693,7 @@ def test_audit_g3_runtime_branch_and_frozen_plan_isolation() -> None:
                 source_lane="intake",
                 metadata={},
             )
+            transition_aim(daemon.ledger, session_id="s1", aim_id="a1", target_state="E1")
             plan_req = ExecutionRequest(
                 session_id="s1",
                 branch_id="s1:main",
@@ -2679,6 +2702,7 @@ def test_audit_g3_runtime_branch_and_frozen_plan_isolation() -> None:
                 execution_lane="tier1_curated",
                 kernel_id="bulk_de",
                 purpose="confirmatory",
+                operator_acknowledged_l1=True,
                 design_regime="two_arm_independent_counts",
                 input_artifact_ids=("art_in",),
             )
@@ -2695,13 +2719,21 @@ def test_audit_g3_runtime_branch_and_frozen_plan_isolation() -> None:
             init_trust_store(ws, [sa, sr], overwrite=True)
             a1_sig = sign_approval(
                 build_approval_payload(
-                    plan_sha256=psha, plan_id=pid, session_id="s1", revision=1, signer=sa
+                    plan_sha256=psha,
+                    plan_id=pid,
+                    session_id="s1",
+                    revision=_session_revision(daemon),
+                    signer=sa,
                 ),
                 priv_a,
             )
             a2_sig = sign_approval(
                 build_approval_payload(
-                    plan_sha256=psha, plan_id=pid, session_id="s1", revision=1, signer=sr
+                    plan_sha256=psha,
+                    plan_id=pid,
+                    session_id="s1",
+                    revision=_session_revision(daemon),
+                    signer=sr,
                 ),
                 priv_r,
             )
@@ -2714,6 +2746,9 @@ def test_audit_g3_runtime_branch_and_frozen_plan_isolation() -> None:
                 trusted_signers={"op1": sa, "rev1": sr},
             )
 
+            transition_aim(
+                daemon.ledger, session_id="s1", aim_id="a1", target_state="E5", plan_id=pid
+            )
             # Mutating parent_run_id or input_artifact_ids raises PermissionError
             with pytest.raises(PermissionError, match="parent_run_id"):
                 executor.execute_tier1(
@@ -2780,6 +2815,7 @@ def test_audit_custody_rollback_zero_orphan_dag_and_corrupt_event() -> None:
                     execution_lane="tier1_curated",
                     kernel_id="bulk_de",
                     purpose="confirmatory",
+                    operator_acknowledged_l1=True,
                 )
             )
             pid = str(frozen["plan_id"])
@@ -2793,10 +2829,15 @@ def test_audit_custody_rollback_zero_orphan_dag_and_corrupt_event() -> None:
             )
             trusted = {"op1": sa, "rev1": sr}
 
+            init_trust_store(ws, [sa, sr])
             # Mismatched plan_sha256 or cross-session plan_id rejected cleanly
             bad_app = sign_approval(
                 build_approval_payload(
-                    plan_sha256="f" * 64, plan_id=pid, session_id="s1", revision=1, signer=sa
+                    plan_sha256="f" * 64,
+                    plan_id=pid,
+                    session_id="s1",
+                    revision=_session_revision(daemon),
+                    signer=sa,
                 ),
                 priv_a,
             )
@@ -2810,7 +2851,11 @@ def test_audit_custody_rollback_zero_orphan_dag_and_corrupt_event() -> None:
                 )
             bad_sess_app = sign_approval(
                 build_approval_payload(
-                    plan_sha256=psha, plan_id=pid, session_id="s2", revision=1, signer=sa
+                    plan_sha256=psha,
+                    plan_id=pid,
+                    session_id="s2",
+                    revision=_session_revision(daemon),
+                    signer=sa,
                 ),
                 priv_a,
             )
@@ -2832,6 +2877,7 @@ def test_audit_custody_rollback_zero_orphan_dag_and_corrupt_event() -> None:
                     execution_lane="tier1_curated",
                     kernel_id="bulk_de",
                     purpose="confirmatory",
+                    operator_acknowledged_l1=True,
                 )
             )
             replayed_nonce = "replayed-nonce-001"
@@ -2840,7 +2886,7 @@ def test_audit_custody_rollback_zero_orphan_dag_and_corrupt_event() -> None:
                     plan_sha256=str(frozen_other["plan_sha256"]),
                     plan_id=str(frozen_other["plan_id"]),
                     session_id="s1",
-                    revision=1,
+                    revision=_session_revision(daemon),
                     signer=sa,
                 ).model_copy(update={"nonce": replayed_nonce}),
                 priv_a,
@@ -2858,7 +2904,7 @@ def test_audit_custody_rollback_zero_orphan_dag_and_corrupt_event() -> None:
                     plan_sha256=psha,
                     plan_id=pid,
                     session_id="s1",
-                    revision=1,
+                    revision=_session_revision(daemon),
                     signer=sa,
                 ).model_copy(update={"nonce": "fresh-nonce-001"}),
                 priv_a,
@@ -2868,7 +2914,7 @@ def test_audit_custody_rollback_zero_orphan_dag_and_corrupt_event() -> None:
                     plan_sha256=psha,
                     plan_id=pid,
                     session_id="s1",
-                    revision=1,
+                    revision=_session_revision(daemon),
                     signer=sr,
                 ).model_copy(update={"nonce": replayed_nonce}),
                 priv_r,
@@ -2905,12 +2951,31 @@ def test_audit_custody_rollback_zero_orphan_dag_and_corrupt_event() -> None:
             ok_res = executor.execute_tier1(req_exp)
             head_ok = daemon.dag.head()
             chain_ok = len(daemon.dag.list_chain())
-            with pytest.raises(sqlite3.IntegrityError):
+            with pytest.raises(PermissionError, match="Invalid automatic plan"):
                 executor._record_run(
                     request=req_exp,
                     run_id=ok_res.run_id,
                     plan_id="plan-dup-test",
                     plan_sha256="a" * 64,
+                    calibration_status="uncalibrated_L1",
+                    status="completed",
+                    backend="tier1_python",
+                    evidence_tier="L1",
+                    payload={"ok": True},
+                    error=None,
+                )
+            from devharness.runtime.executor import _canonical_plan_body
+
+            body = _canonical_plan_body(req_exp, plan_id="plan-dup-test")
+            with pytest.raises(
+                sqlite3.IntegrityError, match="UNIQUE constraint failed: runs.run_id"
+            ):
+                executor._record_run(
+                    request=req_exp,
+                    run_id=ok_res.run_id,
+                    plan_id="plan-dup-test",
+                    plan_sha256=sha256_json(body),
+                    auto_plan_body=body,
                     calibration_status="uncalibrated_L1",
                     status="completed",
                     backend="tier1_python",
@@ -2924,7 +2989,9 @@ def test_audit_custody_rollback_zero_orphan_dag_and_corrupt_event() -> None:
             assert daemon.dag.verify_root()[0] is True
 
             # Corrupt run event payload_json raises ValueError in _resolve_parent_dag_nodes
-            with daemon.ledger.transaction() as conn:
+            from contextlib import closing
+
+            with closing(sqlite3.connect(daemon.ledger.db_path)) as conn, conn:
                 conn.execute(
                     "INSERT INTO events (event_id, session_id, kind, payload_json, "
                     "payload_sha256, prev_sha256, event_sha256, created_at) "
