@@ -23,3 +23,42 @@ continuous or count model log2 scale. No causal or null inference. Preserve
 the complete expressed family, failed rows and independently known zero
 exclusions. No refitting or change to BH, claim thresholds or sealed history.
 The Q12 and Q22 limitations and A06/A11 safeguards in R04 remain in force.
+
+## Retained checks
+
+[Projection controls](../../../../tests/v3/u03/test_retirement_projection.py)
+at `12149aed8aa21c65b065ddd621008b7f1e8559ea` produced five failures
+on the ad04b6d overlay. Three nominal design digests disagreed and two
+pseudobulk results lacked the new formula binding. The next development
+run with the added tests at `09387f3` exposed a missing batch omission
+hold and an unclassified missing registration. Five cases passed and
+two failed. A later check against `d067949` exposed the projection of
+a partial fold registration at 3 as if it were sufficient for the
+split completed at 8. The final check leaves the outcome-blind producer's
+first view unset, retaining completion for publication. The exposure
+owner separately verifies split chronology in the typed audit.
+
+| Permanent controls | Result at `269fe62a54441255c6c37dc1f8ea5df42a1e6509` |
+|---|---|
+| `test_registered_bulk_basis`, `test_consumed_bulk_review` | Explicit and composed bare nominal fits recover effect 5 and 8 residual df. Legacy bare slope digest refused. Reversed categorical contrast and full block accepted. Wrong direction, through-origin, target interaction and numeric 0/2 refused. |
+| `test_registered_donor_basis`, `test_donor_basis_proof` | All ten fitted interval widths match the t multiplier for 7 df on the nominal design. The old bare slope consumes 8 df and gets a VETO. Missing or inconsistent formulas, aliased design, omitted varying batch and missing nuisance labels fail. Both nominal control paths pass L1 review with intact chains. |
+| `test_registration_chronology`, `test_registered_donor_basis` | Earliest of two registered outputs projected before the terminal event. Missing, late or digest-inconsistent records refused. Incomplete cases have no inferred first view, so prior exposure remains possible. |
+
+Focused Ruff and strict mypy passed. The U03 and legacy forking-path tests
+passed 77/77 standalone and 77/77 in the ad04b6d archive overlay. A second
+archive added the three R01 files and U01 tests at
+`b20d301769273d3905d90e48e5e200318f14b714` plus the R04 forking-path
+module and exposure tests at `f89876caf880073e800de59da6883131d27d5629`.
+The same suites with U01 passed 200/200. All were offline, with no skips.
+These are author checks, pending independent review and full integration.
+
+The donor result and registered table metadata carry the kernel formula.
+The receipt binds the result digest and table identity. The reviewer
+constructs the donor indicators directly, checks rank and reconciles
+the required formula. Older metadata without this proof stays historical.
+The reviewer shares the public identity vocabulary, source aggregation,
+bulk formula builder and numerical diagnostics with the implementation.
+The tests use independently specified columns and interval widths.
+Registration indicates potential visibility, never proof of human access.
+These checks cannot establish authentic computation or rule out earlier
+unrecorded exposure. No historical bytes, authority or spending changed.
