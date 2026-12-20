@@ -214,7 +214,9 @@ def test_clean_workflows_have_zero_false_positives() -> None:
     assert uncommitted.requires_l1_cap
     assert uncommitted.max_supported_tier == "L1"
     assert uncommitted.holds == (HOLD_UNSPLIT_COHORT_PEEKING,)
-    assert tuple(r.run_id for r in uncommitted.unexempted_peeking_runs) == ("r_peer",)
+    assert {r.run_id for r in uncommitted.unexempted_peeking_runs} == {"r_peer", "r_fail"}
+    # A missing exposure record is not proof of no access. Commitments for
+    # the two peers cannot excuse the separate failed exploratory attempt.
 
     # Independent fixture declarations precede any outcomes. Reserve sequence 1
     # for intake and 2–3 for commitments, preserving the original run order.
@@ -242,7 +244,22 @@ def test_clean_workflows_have_zero_false_positives() -> None:
         for run in data.runs
     )
     data = data.model_copy(update={"plans": plans, "runs": runs})
-    audit = audit_run_forking_paths(data, target_run_id="r_target")
+    unresolved = audit_run_forking_paths(data, target_run_id="r_target")
+    assert unresolved.requires_l1_cap
+    # Unresolved first access gives no lower bound against which the two
+    # commitments can be ordered, so the peer cannot be exempted either.
+    exposure = {r.run_id: r for r in unresolved.unexempted_peeking_runs}
+    assert set(exposure) == {"r_fail", "r_peer"}
+    assert exposure["r_fail"].access_unresolved
+
+    # Matched study with a failed exploratory run on the disjoint cohort.
+    disjoint = tuple(
+        r.model_copy(update={"input_artifact_ids": ("in_b",)}) if r.run_id == "r_fail" else r
+        for r in runs
+    )
+    audit = audit_run_forking_paths(
+        data.model_copy(update={"runs": disjoint}), target_run_id="r_target"
+    )
     assert not audit.requires_l1_cap
     assert audit.max_supported_tier == "L3"
     assert audit.holds == ()

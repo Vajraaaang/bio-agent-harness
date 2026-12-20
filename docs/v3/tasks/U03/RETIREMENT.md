@@ -78,3 +78,15 @@ would need independently reconciled events before projecting any earlier
 view or claiming a pre-access closure. Do not manufacture these from a
 receipt flag or lack of a table. Cross-session recovery, Core and Ports
 composition, full gates and independent review remain integration work.
+
+### Integration follow-up
+
+The project thread retained the earlier 67/68 result. It reproduced the failure
+and checked the independent rule in RET-06. Unknown first access leaves both
+the failed overlapping attempt and the peer unresolved, even after the two
+plan commitments. The first revised expectation incorrectly exempted that peer
+and also failed 1/68. The final matched case moves only the failed attempt to
+the independently disjoint input. The uncommitted, ambiguous and clean
+scenarios now run in the original test. All 68 focused tests passed with the
+original scientific holds preserved. The prospective authority retirement is
+a separate prerequisite.
